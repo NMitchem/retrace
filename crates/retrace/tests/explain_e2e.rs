@@ -270,3 +270,17 @@ fn explain_names_the_callee_that_computed_a_value() {
     let lw = if op["origin"]["last_write"].is_null() { &op["last_write"] } else { &op["origin"]["last_write"] };
     assert!(lw["computed"]["function"].as_str().unwrap().contains("total"), "{o}");
 }
+
+/// The counter was bumped by `fetch_add` (an atomic that is not a decoded store) in another function; the older
+/// `AtomicU64::new(0)` in the test's own frame must not be named as the origin of the 2.
+#[test]
+fn explain_does_not_skip_an_atomic_write() {
+    if skip("explain_does_not_skip_an_atomic_write") { return; }
+    let trace = getter_trace("atomic_fails");
+    let (code, out, err) = debug(&trace, &["--script", "explain"]);
+    assert_eq!(code, 0, "{err}");
+    let new = getter_line("lib.rs", "AtomicU64::new(0)");
+    let bump = getter_line("counter.rs", "c.fetch_add(1, Ordering::Relaxed)");
+    assert!(!out.contains(&format!("lib.rs:{new}")) || out.contains("last write"), "must not name the constructor as the origin:\n{out}");
+    assert!(out.contains(&format!("counter.rs:{bump}")), "the fetch_add line {bump}:\n{out}");
+}

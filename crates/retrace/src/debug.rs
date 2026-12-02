@@ -2186,14 +2186,19 @@ impl Exec<'_> {
     /// M62 T3: how the run ended, and for each of its first 3 panics the program's own frame, the left operand of a
     /// failing `assert_eq!` and the last write to it. Never fails for want of an operand: what it could not do it says.
     pub(crate) fn cmd_explain<W: Write>(&mut self, out: &mut W) -> Result<Vec<(&'static str, J)>, String> {
-        use crate::explain::{frame_loc, frame_text, get, get_str, get_u64, own_frame, panic_messages, primitive_size};
+        use crate::explain::{frame_loc, frame_text, get, get_str, get_u64, own_frame, pair_messages, panic_blocks, primitive_size};
         let summary = self.cmd_summary(&mut std::io::sink())?;
         let field = |k: &str| summary.iter().find(|(key, _)| *key == k).map(|(_, v)| v.clone());
         let ending = field("ending").unwrap_or(J::Null);
         let panics = match field("panics") { Some(J::Arr(p)) => p, _ => Vec::new() };
         let tails = format!("{}\n{}", get_str_of(&summary, "stdout_tail"), get_str_of(&summary, "stderr_tail"));
-        let mut messages = panic_messages(&tails);
-        if messages.len() != panics.len() { messages.clear(); }
+        let own_locs: Vec<Option<(String, u64)>> = panics.iter().take(EXPLAIN_PANIC_CAP).map(|p| {
+            let frames = get(p, "frames").cloned().unwrap_or(J::Null);
+            let J::Arr(fs) = &frames else { return None };
+            let f = fs.get(own_frame(&frames)?)?;
+            Some((get_str(f, "file")?.to_string(), get_u64(f, "line")?))
+        }).collect();
+        let messages = pair_messages(&panic_blocks(&tails), &own_locs);
         let trace = self.trace.display().to_string();
         let ask_of = |n: u64, k: u64| format!("retrace debug {trace} --script 'goto {n} {k}; bt'");
         let pos_of = |j: &J| match get(j, "position") { Some(J::Arr(p)) => match p[..] { [J::UInt(n), J::UInt(k)] => (n, k), _ => (1, 0) }, _ => (1, 0) };
@@ -2237,7 +2242,7 @@ impl Exec<'_> {
             let own = own_frame(&frames).and_then(|i| match &frames { J::Arr(fs) => fs.get(i).cloned(), _ => None });
             line(out, format_args!("retrace: panic on thread {t} at ({n}, {k})"))?;
             let mut jp = vec![("thread", J::UInt(t)), ("position", J::Arr(vec![J::UInt(n), J::UInt(k)]))];
-            if let Some(m) = messages.get(pi) {
+            if let Some(m) = messages.get(pi).and_then(Option::as_ref) {
                 for l in m.lines() { line(out, format_args!("retrace:   {l}"))?; }
                 jp.push(("message", J::Str(m.clone())));
             }
@@ -2266,7 +2271,7 @@ impl Exec<'_> {
                 // is told by the value the assert printed. The smallest size that holds it is the safe watch, since
                 // any store to the whole variable covers those bytes.
                 let mut from_value: Option<String> = None;
-                if let (Err(why), Some(v)) = (&ty, messages.get(pi).and_then(|m| crate::explain::left_value(m))) {
+                if let (Err(why), Some(v)) = (&ty, messages.get(pi).and_then(Option::as_ref).and_then(|m| crate::explain::left_value(m))) {
                     if self.cmd_goto(n as usize, k, &mut std::io::sink()).is_ok() {
                         let bytes = self.sess().read_mem_prefix(addr, 8);
                         if let Some((s, tn)) = crate::explain::integer_size(&v, &bytes) {
@@ -2281,7 +2286,7 @@ impl Exec<'_> {
                             op.push(("type", J::Null));
                             op.push(("size", J::UInt(size)));
                             op.push(("size_from", J::Str("value".into())));
-                            line(out, format_args!("retrace:   left is an integer at {addr:#x} (its type is not in the debug info; watching the {size} bytes that hold {v})"))?;
+                            line(out, format_args!("retrace:   left is an integer at {addr:#x} (its type is not in the debug info; watching the {} that {} {v})", if size == 1 { "byte" } else { "bytes" }, if size == 1 { "holds" } else { "hold" }))?;
                         } else {
                             op.push(("type", J::Str(t.clone())));
                             op.push(("size", J::UInt(size)));

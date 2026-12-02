@@ -244,8 +244,9 @@ A passing test binary leaves nothing. A failing one keeps its recording and prin
 failure: the panic, the program's own frame with its file and line, and for an `assert_eq!` on a primitive
 value the last write to the left operand, with its function, file and line, thread, the value after the write
 and its callers. An `ask:` line gives the command to go further, and names the recording. If the left operand
-was computed on the assert line (a getter's result or a local), the output says so and gives the `ask:`
-command instead of naming a writer.
+is a getter's result or was moved, explain follows it to the field or the copy's source and names the store that
+wrote that. Where the value was computed instead (arithmetic in the assert's own function, say), the output says
+where, and the `ask:` command goes further.
 
 Then retrace runs the binary again natively and prints one of two lines. `retrace: a native run fails too
 (exit <n>)` means the failure is real. `retrace: a native run passed; this failure happened only under

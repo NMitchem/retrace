@@ -168,22 +168,48 @@ pub fn left_type(lldb_text: &str) -> Option<String> {
     })
 }
 
-/// The panic messages libtest printed, one block per `panicked at` line, in order: that line's text after the
-/// location, and the lines that follow it up to a blank line or the next block.
-pub fn panic_messages(text: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let mut cur: Option<Vec<&str>> = None;
+/// The panic messages libtest printed, one block per `panicked at` line, in order: that line's `file:line` and its
+/// text after the location, and the lines that follow it up to a blank line or the next block.
+pub fn panic_blocks(text: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut cur: Option<(String, Vec<&str>)> = None;
+    let flush = |out: &mut Vec<(String, String)>, c: (String, Vec<&str>)| out.push((c.0, c.1.join("\n")));
     for l in text.lines() {
-        if l.contains("panicked at ") {
-            if let Some(c) = cur.take() { out.push(c.join("\n")); }
-            cur = Some(Vec::new());
+        if let Some(i) = l.find("panicked at ") {
+            if let Some(c) = cur.take() { flush(&mut out, c); }
+            // `<file>:<line>:<col>:` after the marker.
+            let mut parts = l[i + "panicked at ".len()..].trim().trim_end_matches(':').rsplitn(3, ':');
+            let (_col, line, file) = (parts.next(), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+            cur = Some((format!("{file}:{line}"), Vec::new()));
         } else if let Some(c) = cur.as_mut() {
-            if l.trim().is_empty() || l.starts_with("note:") || l.starts_with("stack backtrace") { out.push(std::mem::take(c).join("\n")); cur = None; }
-            else { c.push(l.trim()); }
+            if l.trim().is_empty() || l.starts_with("note:") || l.starts_with("stack backtrace") { flush(&mut out, cur.take().expect("some")); }
+            else { c.1.push(l.trim()); }
         }
     }
-    if let Some(c) = cur { out.push(c.join("\n")); }
+    if let Some(c) = cur { flush(&mut out, c); }
     out
+}
+
+/// The messages alone, in order.
+#[cfg(test)]
+pub fn panic_messages(text: &str) -> Vec<String> { panic_blocks(text).into_iter().map(|b| b.1).collect() }
+
+/// For each panic's own frame (`file:line`, `None` when it has none), the message block whose `panicked at` names
+/// that file and line: libtest prints failures in completion order, so the order of the recording says nothing.
+/// A block serves one panic; a panic with no match gets none, never another test's message.
+pub fn pair_messages(blocks: &[(String, String)], frames: &[Option<(String, u64)>]) -> Vec<Option<String>> {
+    let mut used = vec![false; blocks.len()];
+    frames.iter().map(|f| {
+        let (file, line) = f.as_ref()?;
+        let at = blocks.iter().enumerate().position(|(i, (loc, _))| {
+            if used[i] { return false; }
+            let Some((bf, bl)) = loc.rsplit_once(':') else { return false };
+            let (bf, file) = (bf.trim_start_matches("./"), file.trim_start_matches("./"));
+            bl.parse::<u64>() == Ok(*line) && !bf.is_empty() && (file.ends_with(bf) || bf.ends_with(file))
+        })?;
+        used[at] = true;
+        Some(blocks[at].1.clone())
+    }).collect()
 }
 
 /// One instruction of a replayed window: where it ran, its word, and the general registers before it
@@ -278,6 +304,12 @@ pub fn walk(steps: &[Step], s: usize, a0: u64, size: u64) -> Result<Walk, String
                     let mut found = None;
                     'back: for j in (0..i).rev() {
                         let prior = decode(steps[j].word);
+                        // A word that may write memory without decoding as a store (an atomic, `stlr`, `stxr`,
+                        // `st1`, `dc zva`) may have changed these bytes: stop, and let `last-write` decide.
+                        let w = steps[j].word;
+                        if matches!(prior, Insn::Other) && ((w >> 25) & 5 == 4 || w & 0xffff_ffe0 == 0xd50b_7420) {
+                            return Ok(Walk::Mem { addr: a, at: i });
+                        }
                         let Insn::Store { regs: sr, .. } = &prior else { continue };
                         let Some(sea) = effective_address(&prior, &steps[j].x) else { continue };
                         for (r, so, sb) in laid_out(sr) {
@@ -401,6 +433,19 @@ mod tests {
         let t = "thread 'a' (1) panicked at src/lib.rs:63:9:\nassertion `left == right` failed\n  left: 99\n right: 100\nnote: run with RUST_BACKTRACE\n";
         assert_eq!(panic_messages(t), vec!["assertion `left == right` failed\nleft: 99\nright: 100".to_string()]);
     }
+
+    #[test]
+    fn messages_pair_by_location_not_by_index() {
+        // libtest printed b's failure before a's; the recording has a's panic first.
+        let t = "thread 'b' panicked at /w/src/lib.rs:30:9:\nmsg b\n\nthread 'a' panicked at /w/src/lib.rs:20:9:\nmsg a\n\n";
+        let b = panic_blocks(t);
+        assert_eq!(b[0].0, "/w/src/lib.rs:30");
+        let frames = vec![Some(("/w/src/lib.rs".to_string(), 20)), Some(("/w/src/lib.rs".to_string(), 30)), Some(("/w/src/lib.rs".to_string(), 99)), None];
+        assert_eq!(pair_messages(&b, &frames), vec![Some("msg a".to_string()), Some("msg b".to_string()), None, None]);
+        // A relative location in the message still matches an absolute frame file.
+        let b = panic_blocks("thread 'a' panicked at src/lib.rs:20:9:\nmsg a\n");
+        assert_eq!(pair_messages(&b, &[Some(("/w/src/lib.rs".to_string(), 20))]), vec![Some("msg a".to_string())]);
+    }
     fn steps(words: &[u32], set: impl Fn(usize, &mut [u64; 32])) -> Vec<Step> {
         words.iter().enumerate().map(|(i, &w)| {
             let mut x = [0u64; 32];
@@ -421,6 +466,21 @@ mod tests {
         // ldr x9, [x8, #24]; mov x0, x9; str x0, [sp, #8]
         let w = steps(&[0xf9400d09, 0xaa0903e0, 0xf90007e0], |_, _| {});
         assert_eq!(walk(&w, 2, 0x2_0008, 8), Ok(Walk::Mem { addr: 0x9000 + 24, at: 0 }));
+    }
+
+    #[test]
+    fn walk_stops_at_a_write_it_cannot_decode() {
+        // The slot at x8 is a local one (sp <= x8 < fp). str xzr, [x8]; ldadd x1, x2, [x8]; ldr x0, [x8];
+        // str x0, [sp, #8]: the ldadd wrote what the ldr read, so the older `str xzr` is not the origin.
+        let local = |_: usize, x: &mut [u64; 32]| { x[8] = 0x2_0010; x[29] = 0x3_0000; };
+        let w = steps(&[0xf900011f, 0xf8210102, 0xf9400100, 0xf90007e0], local);
+        assert_eq!(walk(&w, 3, 0x2_0008, 8), Ok(Walk::Mem { addr: 0x2_0010, at: 2 }));
+        // dc zva, x8 in the same place
+        let w = steps(&[0xf900011f, 0xd50b7428, 0xf9400100, 0xf90007e0], local);
+        assert_eq!(walk(&w, 3, 0x2_0008, 8), Ok(Walk::Mem { addr: 0x2_0010, at: 2 }));
+        // without the atomic the older local store is found, as before: the zero register computed it
+        let w = steps(&[0xf900011f, 0xf9400100, 0xf90007e0], local);
+        assert_eq!(walk(&w, 2, 0x2_0008, 8), Ok(Walk::Computed { at: 0 }));
     }
 
     #[test]
