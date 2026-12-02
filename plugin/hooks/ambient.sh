@@ -20,7 +20,7 @@ main() {
     esac
     command -v retrace >/dev/null 2>&1 || return 0
     retrace test --check >/dev/null 2>&1 || return 0
-    { printf '%s\n' 'export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER="retrace test"'; } >>"$CLAUDE_ENV_FILE" 2>/dev/null || return 0
+    { printf '%s\n' 'export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER="retrace test"'; } 2>/dev/null >>"$CLAUDE_ENV_FILE" || return 0
     printf '%s\n' 'retrace is recording cargo test runs: a failing test prints retrace: lines naming the line that wrote the bad value; RETRACE_AMBIENT=0 turns it off.'
 }
 
