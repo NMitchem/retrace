@@ -2527,7 +2527,7 @@ impl ReplaySession {
             }
             K::Ignore => Ok(None),
             K::Terminate => {
-                if call.is_none() { self.idx += 1; }
+                if call.is_none() { self.consume_landmark(); }
                 self.signal_terminal(sig, pc).map(Some)
             }
             K::Deliver | K::Interrupt => {
