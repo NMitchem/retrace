@@ -53,7 +53,9 @@ network sockets, a GUI, a thread that spins while others wait, a run past the ti
 runs the binary natively after 1 `retrace: not recorded` line. If the recording had started, the test runs
 again from the beginning, so its side effects, such as files it writes, happen twice. A failure is confirmed with
 a native run. If that run passes, the failure happened only under recording; the exit status is then the native
-run's, and the `retrace:` line is the only sign.
+run's, and the `retrace:` line is the only sign. A test that fails natively only because it is slow (a bound on
+elapsed time) can pass under recording, since CPU work does not advance the program's clock, and a native run
+happens only after a failure. Benchmarks (a binary run with `--bench`) are not recorded: they run natively.
 
 **One process.** A program that replaces itself (`execve`, `posix_spawn` with `POSIX_SPAWN_SETEXEC`, a `#!`
 script) runs, recorded and replayed, and the debugger follows each image. A program that starts a child with

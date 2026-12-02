@@ -103,6 +103,65 @@ fn a_failing_binary_explains_itself() {
     assert_eq!(line, 14);
 }
 
+/// The ledger's unit-test binary built with rustup's `stable` toolchain, whose cargo (1.100 and later) lays test
+/// executables out as `<target>/<profile>/build/<pkg>/<H>/out/<name>-<H>`. `None` (announced) when `cargo +stable`
+/// does not run or still uses `deps/`.
+fn stable_ledger_binary() -> Option<(PathBuf, PathBuf)> {
+    let env = env_with(&[]);
+    let envr: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let v = util::run_bounded("cargo", &["+stable", "--version"], &envr, 60);
+    if v.code != Some(0) {
+        util::announce("SKIPPED: ambient_e2e stable-layout row needs rustup's stable toolchain (`cargo +stable --version` fails here)");
+        return None;
+    }
+    let dir = copy_fixture(LEDGER_MANIFEST, "ambient-ledger-stable");
+    let manifest = dir.join("Cargo.toml");
+    let target = dir.join("target");
+    let r = util::run_bounded("cargo", &["+stable", "test", "--offline", "--no-run", "--message-format=json", "--manifest-path",
+        manifest.to_str().unwrap(), "--target-dir", target.to_str().unwrap()], &envr, 600);
+    assert_eq!(r.code, Some(0), "building the ledger with +stable: {}", r.stderr);
+    let exe = String::from_utf8_lossy(&r.stdout).lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v["reason"] == "compiler-artifact" && v["profile"]["test"] == true)
+        .filter(|v| v["target"]["kind"].as_array().is_some_and(|k| k.iter().any(|x| x == "lib")))
+        .find_map(|v| v["executable"].as_str().map(PathBuf::from))
+        .expect("the ledger's unit-test executable in cargo's JSON");
+    if !exe.to_string_lossy().contains("/build/") {
+        util::announce(&format!("SKIPPED: ambient_e2e stable-layout row: the stable cargo puts the test at {}, not under build/", exe.display()));
+        return None;
+    }
+    // `<target>/<profile>/build/<pkg>/<H>/out/<exe>`: the recordings go in the directory above the profile's, which
+    // is `target/<triple>` when the build names a target.
+    let rec = exe.ancestors().nth(6).expect("build layout").join("retrace");
+    Some((exe, rec))
+}
+
+#[test]
+fn a_failing_binary_in_cargos_build_layout_explains_itself() {
+    let Some((exe, dir)) = stable_ledger_binary() else { return };
+    let r = retrace_test(exe.to_str().unwrap(), &[], &[]);
+    println!("{}", r.stderr);
+    assert_eq!(r.code, Some(101), "stderr: {}", r.stderr);
+    assert!(r.stderr.contains("fees.rs:14"), "explain names the bad store: {}", r.stderr);
+    let kept = recordings(&dir);
+    assert_eq!(kept.len(), 1, "one recording kept in <target>/retrace: {kept:?}");
+}
+
+#[test]
+fn a_benchmark_runs_natively() {
+    // cargo runs a bench binary as `<bin> --bench`; its calibration loop never converges on the synthetic clock.
+    let dir = scratch("ambient-bench");
+    let deps = dir.join("deps");
+    std::fs::create_dir_all(&deps).unwrap();
+    let prog = deps.join("hello-0123456789abcdef");
+    std::fs::copy(retrace_guest::HELLO_DYN, &prog).unwrap();
+    let nat = native(prog.to_str().unwrap(), &["--bench"]);
+    let r = retrace_test(prog.to_str().unwrap(), &["--bench"], &[]);
+    assert_eq!(r.code, nat.code);
+    assert_eq!(r.stdout, nat.stdout);
+    assert_eq!(lines_of(&r.stderr, "retrace:"), 0, "{}", r.stderr);
+    assert!(!dir.join("retrace").exists(), "nothing was recorded");
+}
+
 #[test]
 fn explain_past_its_bound_keeps_the_exit_status() {
     let Some((exe, dir)) = ledger_binary() else { return };
@@ -190,8 +249,18 @@ fn a_project_runner_is_honoured() {
     let dir = scratch("ambient-projrunner");
     std::fs::create_dir_all(dir.join(".cargo")).unwrap();
     std::fs::write(dir.join(".cargo/config.toml"), "[target.aarch64-apple-darwin]\nrunner = \"/usr/bin/true\"\n").unwrap();
-    let r = retrace_test(retrace_guest::HELLO_DYN, &[], &[("RETRACE_TEST_ALL", "1"), ("CARGO_MANIFEST_DIR", dir.to_str().unwrap()),
-        ("RETRACE_DIR", dir.join("rec").to_str().unwrap())]);
+    let rec = dir.join("rec");
+    let env = [("CARGO_MANIFEST_DIR", dir.to_str().unwrap()), ("RETRACE_DIR", rec.to_str().unwrap())];
+    // A program that is not a cargo test binary gets the project's runner and no line.
+    let r = retrace_test(retrace_guest::HELLO_DYN, &[], &env);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert_eq!(lines_of(&r.stderr, "own cargo runner"), 0, "{}", r.stderr);
+    // A test binary gets one line.
+    let deps = dir.join("deps");
+    std::fs::create_dir_all(&deps).unwrap();
+    let prog = deps.join("hello-0123456789abcdef");
+    std::fs::copy(retrace_guest::HELLO_DYN, &prog).unwrap();
+    let r = retrace_test(prog.to_str().unwrap(), &[], &env);
     assert_eq!(r.code, Some(0), "{}", r.stderr);
     assert_eq!(lines_of(&r.stderr, "own cargo runner"), 1, "{}", r.stderr);
     assert!(!dir.join("rec").exists(), "no recording was made");

@@ -83,18 +83,36 @@ pub fn parse_status(json: &str) -> Option<Status> {
     Some(Status { kind: kind?, code, signal, line })
 }
 
-/// Is `p` a cargo test binary: `.../deps/<name>-<16 lowercase hex digits>`?
+fn is_hash16(h: &str) -> bool { h.len() == 16 && h.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) }
+
+/// For cargo's newer layout `<target>/<profile>/build/<pkg>/<H>/out/<name>-<H>`, the `<target>` directory.
+fn build_layout_target(p: &Path) -> Option<&Path> {
+    let name = p.file_name()?.to_str()?;
+    let (stem, hash) = name.rsplit_once('-')?;
+    if stem.is_empty() || !is_hash16(hash) { return None; }
+    let out = p.parent().filter(|d| d.file_name() == Some(OsStr::new("out")))?;
+    let h = out.parent().filter(|d| d.file_name() == Some(OsStr::new(hash)))?;
+    let pkg = h.parent()?;
+    let build = pkg.parent().filter(|d| d.file_name() == Some(OsStr::new("build")))?;
+    let target = build.parent()?.parent()?;
+    Some(target)
+}
+
+/// Is `p` a cargo test binary: `.../deps/<name>-<16 lowercase hex digits>`, or, in the layout cargo 1.100 uses,
+/// `.../build/<pkg>/<H>/out/<name>-<H>` with `H` the file's own suffix?
 pub fn is_cargo_test_binary(p: &Path) -> bool {
+    if build_layout_target(p).is_some() { return true; }
     if p.parent().and_then(Path::file_name) != Some(OsStr::new("deps")) { return false; }
     let Some(name) = p.file_name().and_then(OsStr::to_str) else { return false };
     let Some((stem, hash)) = name.rsplit_once('-') else { return false };
-    !stem.is_empty() && hash.len() == 16 && hash.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+    !stem.is_empty() && is_hash16(hash)
 }
 
 /// Where recordings go (spec 6a): `$RETRACE_DIR`; else `<target>/retrace` when the program sits in
-/// `<target>/<profile>/deps`; else `$TMPDIR/retrace`.
+/// `<target>/<profile>/deps` or in cargo 1.100's `<target>/<profile>/build/<pkg>/<H>/out`; else `$TMPDIR/retrace`.
 pub fn trace_dir(program: &Path, retrace_dir: Option<&OsStr>, tmpdir: &Path) -> PathBuf {
     if let Some(d) = retrace_dir.filter(|d| !d.is_empty()) { return PathBuf::from(d); }
+    if let Some(t) = build_layout_target(program).filter(|t| !t.as_os_str().is_empty()) { return t.join("retrace"); }
     let deps = program.parent().filter(|d| d.file_name() == Some(OsStr::new("deps")));
     if let Some(target) = deps.and_then(Path::parent).and_then(Path::parent).filter(|t| !t.as_os_str().is_empty()) {
         return target.join("retrace");
@@ -118,7 +136,21 @@ fn target_section(header: &str) -> bool {
     let q = strip_quotes(h);
     if q == "target.aarch64-apple-darwin" { return true; }
     if let Some(cfg) = q.strip_prefix("target.cfg(") {
-        return !["windows", "linux", "x86", "android", "wasm"].iter().any(|w| cfg.contains(w));
+        // A name inside `not(` is the other-OS case negated, which does apply here.
+        let mut rest = cfg;
+        let mut kept = String::new();
+        while let Some(i) = rest.find("not(") {
+            kept.push_str(&rest[..i]);
+            // skip the balanced group
+            let mut depth = 0;
+            let mut end = rest.len();
+            for (k, c) in rest[i + 3..].char_indices() {
+                match c { '(' => depth += 1, ')' => { depth -= 1; if depth == 0 { end = i + 3 + k + 1; break; } } _ => {} }
+            }
+            rest = &rest[end..];
+        }
+        kept.push_str(rest);
+        return !["windows", "linux", "x86", "android", "wasm"].iter().any(|w| kept.contains(w));
     }
     false
 }
@@ -217,7 +249,7 @@ fn free_gib(dir: &Path) -> Option<f64> {
 
 /// A recorded failure's retention: keep the newest eight, spare anything under ten minutes old. Ages are taken
 /// against the just-kept recording's mtime, since the wall clock is off limits.
-fn apply_retention(dir: &Path, newest: &Path) {
+fn apply_retention(dir: &Path, newest: &Path, young: u64) {
     let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
     let reference = mtime(newest);
     let mut kept = Vec::new();
@@ -229,15 +261,42 @@ fn apply_retention(dir: &Path, newest: &Path) {
         if !stem.rsplit_once('.').is_some_and(|(_, pid)| !pid.is_empty() && pid.bytes().all(|c| c.is_ascii_digit())) { continue; }
         kept.push((p.clone(), reference.duration_since(mtime(&p)).map(|d| d.as_secs()).unwrap_or(0)));
     }
-    for v in retention_victims(&kept, KEEP, YOUNG_SECS) { let _ = std::fs::remove_file(v); }
-    // What an interrupted run left behind: hidden partials and status files, swept by the same young-file rule.
-    let mut hidden = Vec::new();
-    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let p = e.path();
-        let n = p.file_name().and_then(OsStr::to_str).unwrap_or("");
-        if is_hidden_leftover(n) { hidden.push((p.clone(), reference.duration_since(mtime(&p)).map(|d| d.as_secs()).unwrap_or(0))); }
+    for v in retention_victims(&kept, KEEP, young) { let _ = std::fs::remove_file(v); }
+    sweep_hidden(dir, young);
+}
+
+/// Move `partial` to `wanted`, or to `<stem>.<n>.retrace` for the first free n: a kept recording is never
+/// overwritten, so a reused pid cannot replace one an earlier line named. `hard_link` fails if the name exists.
+fn keep_unique(partial: &Path, wanted: &Path) -> std::io::Result<PathBuf> {
+    let mut target = wanted.to_path_buf();
+    for n in 2..1000u32 {
+        match std::fs::hard_link(partial, &target) {
+            Ok(()) => { let _ = std::fs::remove_file(partial); return Ok(target); }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let stem = wanted.file_name().and_then(OsStr::to_str).and_then(|n| n.strip_suffix(".retrace")).unwrap_or("kept");
+                target = wanted.with_file_name(format!("{stem}.{n}.retrace"));
+            }
+            Err(e) => return Err(e),
+        }
     }
-    for v in sweep_victims(&hidden, YOUNG_SECS) { let _ = std::fs::remove_file(v); }
+    Err(std::io::Error::other("too many recordings of this name"))
+}
+
+/// How old a run's leftovers must be before another run may delete them: older than any run's own budget.
+pub fn young_secs(budget: u64) -> u64 { YOUNG_SECS.max(budget.saturating_add(60)) }
+
+/// What an interrupted run left behind: hidden partials and status files, swept by the young-file rule, ages taken
+/// against the newest file in `dir` (the wall clock is off limits).
+fn sweep_hidden(dir: &Path, young: u64) {
+    let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
+    let entries: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).collect();
+    let Some(reference) = entries.iter().map(|p| mtime(p)).max() else { return };
+    let mut hidden = Vec::new();
+    for p in &entries {
+        let n = p.file_name().and_then(OsStr::to_str).unwrap_or("");
+        if is_hidden_leftover(n) { hidden.push((p.clone(), reference.duration_since(mtime(p)).map(|d| d.as_secs()).unwrap_or(0))); }
+    }
+    for v in sweep_victims(&hidden, young) { let _ = std::fs::remove_file(v); }
 }
 
 /// A hidden file `retrace test` makes while it runs: `.<name>.<pid>.retrace.partial`, `.<name>.<pid>.status[.tmp]`.
@@ -259,7 +318,7 @@ fn reason_of(line: &str) -> String {
 
 /// `retrace test <program> [args...]`, or `retrace test --check`. The whole argv is `a`.
 pub fn run(a: &[String]) -> i32 {
-    if a.get(2).map(String::as_str) == Some("--check") { return 0; }
+    if a.get(2).map(String::as_str) == Some("--check") { return crate::vm_preflight().err().unwrap_or(0); }
     let Some(program) = a.get(2) else {
         say("retrace: usage: retrace test <program> [<args>...]");
         return 2;
@@ -269,21 +328,27 @@ pub fn run(a: &[String]) -> i32 {
     let name = ppath.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| program.clone());
 
     // 1. The project's own runner is never replaced.
+    let is_test = is_cargo_test_binary(ppath);
     let manifest = std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from);
     let home = std::env::var_os("CARGO_HOME").map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")));
     if let Some((runner, base)) = home.as_deref().map(|h| find_runner(manifest.as_deref(), h))
         .unwrap_or_else(|| find_runner(manifest.as_deref(), Path::new("/nonexistent")))
     {
-        say(&format!("retrace: not recorded (this project has its own cargo runner, {})", runner.join(" ")));
+        if is_test {
+            say(&format!("retrace: not recorded (this project has its own cargo runner, {})", runner.join(" ")));
+        }
         let mut prog = PathBuf::from(&runner[0]);
         if prog.is_relative() && runner[0].contains('/') { prog = base.join(prog); }
         let err = Command::new(&prog).args(&runner[1..]).arg(program).args(args).exec();
         say(&format!("retrace: could not run {}: {err}", prog.display()));
         return 127;
     }
-    // 2. Not a test.
-    if std::env::var_os("RETRACE_TEST_ALL").is_none_or(|v| v.is_empty()) && !is_cargo_test_binary(ppath) {
+    // 2. Not a test, or a benchmark (a calibration loop never converges on the synthetic clock).
+    if args.iter().any(|a| a == "--bench") {
+        return exec_native(program, args);
+    }
+    if std::env::var_os("RETRACE_TEST_ALL").is_none_or(|v| v.is_empty()) && !is_test {
         return exec_native(program, args);
     }
     // 3. Somewhere to record, with room.
@@ -302,6 +367,9 @@ pub fn run(a: &[String]) -> i32 {
     if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&status_path, b"")) {
         return natively(format!("cannot write to {}: {e}", dir.display()));
     }
+    let budget = env_secs("RETRACE_TEST_BUDGET", DEFAULT_BUDGET);
+    // The empty status file just written is the newest file, so it is the age reference for the sweep.
+    sweep_hidden(&dir, young_secs(budget));
     let _ = std::fs::remove_file(&status_path);
     if let Some(g) = free_gib(&dir).filter(|g| *g < MIN_FREE_GIB) {
         return natively(format!("only {g:.1} GiB free on {}", dir.display()));
@@ -309,7 +377,6 @@ pub fn run(a: &[String]) -> i32 {
     // 4. Record.
     let exe = match std::env::current_exe() { Ok(e) => e, Err(e) => return natively(format!("retrace failed: {e}")) };
     let tmp_status = format!("{}.tmp", status_path.display());
-    let budget = env_secs("RETRACE_TEST_BUDGET", DEFAULT_BUDGET);
     let mut child = match Command::new(&exe).arg("record").arg("--status").arg(&status_path).arg("-o").arg(&partial)
         .arg(program).args(args).env("RETRACE_STALL_ENDS", "1").spawn()
     {
@@ -341,17 +408,20 @@ pub fn run(a: &[String]) -> i32 {
         // 7. Nothing usable was recorded.
         Some(r) if !r.is_empty() => {
             drop_trace();
-            say(&format!("retrace: not recorded ({r}): the output above is from the partial recorded run; running {name} natively"));
+            let ran = !(status.is_none() && waited.as_ref().is_some_and(|st| matches!(st.code(), Some(2 | 4))));
+            let note = if ran { "the output above is from the partial recorded run; " } else { "" };
+            say(&format!("retrace: not recorded ({r}): {note}running {name} natively"));
             exec_native(program, args)
         }
         // 6. A failure: keep it, explain it, confirm it natively.
         Some(_) => {
-            if let Err(e) = std::fs::rename(&partial, &trace) {
+            let kept = keep_unique(&partial, &trace);
+            let trace = match kept { Ok(t) => t, Err(e) => {
                 drop_trace();
                 say(&format!("retrace: not recorded (cannot keep the recording: {e}): running {name} natively"));
                 return exec_native(program, args);
-            }
-            apply_retention(&dir, &trace);
+            } };
+            apply_retention(&dir, &trace, young_secs(budget));
             explain(&exe, &trace);
             // The recorded run's own status: what the program did, and what we exit with if a native run cannot tell.
             let recorded = status.as_ref().map(|s| match (s.kind.as_str(), s.code, s.signal) {
@@ -405,6 +475,12 @@ mod tests {
         assert!(!is_cargo_test_binary(&p("target/debug/deps/ledger-844be10fb1d57b0")));
         assert!(!is_cargo_test_binary(&p("target/debug/deps/ledger-844BE10FB1D57B0C")));
         assert!(!is_cargo_test_binary(&p("/tmp/rustdoctestX/rust_out")));
+        // cargo 1.100's layout: the hash directory must be the file's own suffix.
+        assert!(is_cargo_test_binary(&p("/w/target/debug/build/ledger/844be10fb1d57b0c/out/ledger-844be10fb1d57b0c")));
+        assert!(!is_cargo_test_binary(&p("/w/target/debug/build/ledger/0000000000000000/out/ledger-844be10fb1d57b0c")));
+        assert!(!is_cargo_test_binary(&p("/w/target/debug/build/ledger/844be10fb1d57b0c/out/ledger")));
+        assert!(!is_cargo_test_binary(&p("/w/target/debug/build/ledger/844be10fb1d57b0c/ledger-844be10fb1d57b0c")));
+        assert!(!is_cargo_test_binary(&p("/w/target/debug/xx/ledger/844be10fb1d57b0c/out/ledger-844be10fb1d57b0c")));
     }
 
     #[test]
@@ -415,6 +491,9 @@ mod tests {
         assert_eq!(trace_dir(&prog, Some(OsStr::new("")), t), p("/w/target/retrace"));
         assert_eq!(trace_dir(&prog, None, t), p("/w/target/retrace"));
         assert_eq!(trace_dir(&p("/w/hello"), None, t), p("/tmpdir/retrace"));
+        let new = p("/w/target/debug/build/ledger/844be10fb1d57b0c/out/ledger-844be10fb1d57b0c");
+        assert_eq!(trace_dir(&new, None, t), p("/w/target/retrace"));
+        assert_eq!(trace_dir(&new, Some(OsStr::new("/x")), t), p("/x"));
     }
 
     #[test]
@@ -448,6 +527,10 @@ mod tests {
         assert_eq!(project_runner(Some(&sub), &home), Some(vec!["tools/codesign-run.sh".into()]));
         std::fs::write(d.join(".cargo/config.toml"), "[target.'cfg(target_os = \"macos\")']\nrunner = [\"wrap\", \"--x\"]\n").unwrap();
         assert_eq!(project_runner(Some(&sub), &home), Some(vec!["wrap".into(), "--x".into()]));
+        std::fs::write(d.join(".cargo/config.toml"), "[target.'cfg(not(windows))']\nrunner = \"w\"\n").unwrap();
+        assert_eq!(project_runner(Some(&sub), &home), Some(vec!["w".into()]));
+        std::fs::write(d.join(".cargo/config.toml"), "[target.'cfg(windows)']\nrunner = \"w\"\n").unwrap();
+        assert_eq!(project_runner(Some(&sub), &home), None);
         std::fs::write(d.join(".cargo/config.toml"), "[target.x86_64-unknown-linux-gnu]\nrunner = \"qemu\"\n").unwrap();
         assert_eq!(project_runner(Some(&sub), &home), None);
         std::fs::write(d.join(".cargo/config.toml"), "[target.aarch64-apple-darwin]\nrunner = \"retrace test\"\n").unwrap();
@@ -467,6 +550,47 @@ mod tests {
         // Ten hidden leftovers beside eight kept recordings change nothing about the kept ones' victims.
         let kept: Vec<_> = (0..8u64).map(|a| (p(&format!("r{a}")), a)).collect();
         assert!(retention_victims(&kept, 8, 600).is_empty());
+    }
+
+    #[test]
+    fn every_run_sweeps_old_hidden_leftovers_and_the_threshold_follows_the_budget() {
+        assert_eq!(young_secs(300), 600);
+        assert_eq!(young_secs(600), 660);
+        assert_eq!(young_secs(0), 600);
+        let d = std::env::temp_dir().join(format!("retrace-sweep-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let old = d.join(".t.1.retrace.partial");
+        let young = d.join(".t.2.retrace.partial");
+        let kept = d.join("t.3.retrace");
+        for f in [&old, &young, &kept] { std::fs::write(f, b"x").unwrap(); }
+        // The wall clock is off limits: ages are relative to a fixed epoch offset, the kept file the newest.
+        let at = |f: &Path, secs: u64| std::fs::File::options().write(true).open(f).unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
+        at(&old, 1_000_000 - 5000);
+        at(&young, 1_000_000 - 100);
+        at(&kept, 1_000_000);
+        sweep_hidden(&d, young_secs(300));
+        assert!(!old.exists() && young.exists() && kept.exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_kept_recording_never_overwrites_an_earlier_one() {
+        let d = std::env::temp_dir().join(format!("retrace-keep-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let want = d.join("t.7.retrace");
+        for (i, body) in ["one", "two", "three"].iter().enumerate() {
+            let part = d.join(format!(".t.7.retrace.partial{i}"));
+            std::fs::write(&part, body).unwrap();
+            let got = keep_unique(&part, &want).unwrap();
+            assert_eq!(std::fs::read_to_string(&got).unwrap(), *body);
+            assert!(!part.exists());
+            if i == 0 { assert_eq!(got, want); } else { assert_eq!(got, d.join(format!("t.7.{}.retrace", i + 1))); }
+        }
+        assert_eq!(std::fs::read_to_string(&want).unwrap(), "one");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
