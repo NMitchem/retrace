@@ -7,6 +7,7 @@ wrote each bad value, then ask the same questions in lldb. Every command is list
 ## Contents
 
 - [The loop: record, summarise, find the writer](#the-loop)
+- [Recording every test as it runs](#recording-every-test-as-it-runs)
 - [Debugging the same way in lldb](#debugging-the-same-way-in-lldb)
 - [Commands and exit codes](#commands-and-exit-codes)
 - [Telling your agent about retrace](#telling-your-agent-about-retrace)
@@ -229,6 +230,42 @@ libtest shows a failing test's output with its failure. The example crate has th
 environment variable: recorded with `LEDGER_SHOW_ADDR=1` set, its failure output starts with
 `balance at 0x304125c0`, and `last-write 0x304125c0 8` from the panic finds the same store in
 `fees::charge`. Without a position to `goto`, `break rust_panic; continue` stops at the first panic.
+
+## Recording every test as it runs
+
+`retrace record` as cargo's runner keeps a recording of every test binary, passing or not. `retrace test` keeps
+only the ones that matter:
+
+```sh
+CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER="retrace test" cargo test
+```
+
+A passing test binary leaves nothing. A failing one keeps its recording and prints `retrace:` lines under its
+failure: the panic, the program's own frame with its file and line, and for an `assert_eq!` on a primitive
+value the last write to the left operand, with its function, file and line, thread, the value after the write
+and its callers. An `ask:` line gives the command to go further, and names the recording. If the left operand
+is a getter's result or was moved, explain follows it to the field or the copy's source and names the store that
+wrote that. Where the value was computed instead (arithmetic in the assert's own function, say), the output says
+where, and the `ask:` command goes further.
+
+Then retrace runs the binary again natively and prints one of two lines. `retrace: a native run fails too
+(exit <n>)` means the failure is real. `retrace: a native run passed; this failure happened only under
+recording (…): the recording is kept` means it isn't: the run's exit status is the native run's, 0, so that
+line is the only sign of the failure.
+
+Recordings go to `$RETRACE_DIR`, else `<target>/retrace/` beside cargo's profile directories, else
+`$TMPDIR/retrace/`. The newest 8 in a directory are kept.
+
+Some programs can't be recorded: ones that start child processes, use network sockets or a GUI, a thread that
+spins while others wait (it ends the recording after 20 s), a run past `RETRACE_TEST_BUDGET` (300 s by
+default), or a disk with under 2 GiB free. Each runs natively after one line,
+`retrace: not recorded (<reason>)…`. A test that was part-way through runs again natively, so anything it
+writes to disk happens twice. A project's own cargo runner is honoured: `retrace test` runs the binary through
+it, unrecorded, and says so in one line.
+
+The Claude Code plugin sets the runner variable for each session unless `RETRACE_AMBIENT=0` is set, and tells
+the agent. `RETRACE_AMBIENT=0` turns that off; in a shell, unset the variable. The same questions work on a kept
+recording: `retrace debug <trace> --script explain` prints the explanation again.
 
 ## Debugging the same way in lldb
 

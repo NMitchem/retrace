@@ -1,0 +1,576 @@
+//! `explain`: the pure parts. Which frame is the program's own, how big an operand of a primitive type is, how its
+//! bytes read, and what lldb says an `assert_failed` instantiation's `left` is. The command itself, which needs the
+//! debugger's cursor, is `Exec::cmd_explain` in `debug.rs`.
+
+use crate::a64::{decode, effective_address, writes_back, Insn, Reg};
+use crate::json::J;
+
+/// The size of a value of a primitive Rust type, as a last-write watch needs it; `None` for anything else.
+pub fn primitive_size(rust_type: &str) -> Option<u64> {
+    let t = rust_type.trim();
+    // A pointer is 8 bytes unless its pointee is unsized (str, a slice, a trait object): that is a 16-byte fat pointer.
+    for p in ["&mut ", "&", "*const ", "*mut "] {
+        if let Some(pointee) = t.strip_prefix(p) {
+            let pointee = pointee.trim();
+            let slice = is_slice(pointee);
+            return if pointee == "str" || slice || pointee.starts_with("dyn ") { None } else { Some(8) };
+        }
+    }
+    match t {
+        "bool" | "u8" | "i8" => Some(1),
+        "u16" | "i16" => Some(2),
+        "u32" | "i32" | "f32" | "char" => Some(4),
+        "u64" | "i64" | "usize" | "isize" | "f64" => Some(8),
+        _ => None,
+    }
+}
+
+/// Whether a pointee type is a slice `[T]`: bracketed, with no `;` at bracket depth 1 (that would be an array `[T; N]`).
+fn is_slice(t: &str) -> bool {
+    if !(t.starts_with('[') && t.ends_with(']')) { return false; }
+    let mut depth = 0;
+    for c in t.chars() {
+        match c {
+            '[' => depth += 1,
+            ']' => depth -= 1,
+            ';' if depth == 1 => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+/// A named field of a JSON object.
+pub fn get<'a>(j: &'a J, key: &str) -> Option<&'a J> {
+    let J::Obj(kv) = j else { return None };
+    kv.iter().find(|(k, _)| *k == key).map(|(_, v)| v)
+}
+
+pub fn get_str<'a>(j: &'a J, key: &str) -> Option<&'a str> {
+    match get(j, key) { Some(J::Str(s)) => Some(s), _ => None }
+}
+
+pub fn get_u64(j: &J, key: &str) -> Option<u64> {
+    match get(j, key) { Some(J::UInt(u)) => Some(*u), _ => None }
+}
+
+/// Function-name prefixes that are never the program's own code.
+const RUNTIME: [&str; 8] = ["std::", "core::", "alloc::", "__rustc::", "rust_panic", "rust_begin_unwind", "panic_unwind", "test::"];
+
+/// Whether a backtrace frame (as `bt` gives it, JSON) is in the program's own code: it has a name, is not in a
+/// system library image (those frames carry `library`), and is not the Rust runtime or the test harness.
+pub fn is_own_frame(frame: &J) -> bool {
+    if get(frame, "library").is_some_and(|l| !matches!(l, J::Null)) { return false; }
+    let Some(name) = get_str(frame, "function") else { return false };
+    // A name may print with a leading `<`, as in `<std::...>::f`, and a C symbol with one more underscore.
+    // `<X as Y>::f` is the runtime's when either X or Y is.
+    let inner = name.trim_start_matches('<');
+    let parts: Vec<&str> = match inner.split_once(" as ") { Some((x, y)) => vec![x, y], None => vec![inner] };
+    !parts.iter().any(|name| {
+        let bare = name.strip_prefix('_').unwrap_or(name);
+        RUNTIME.iter().any(|p| name.starts_with(p) || bare.starts_with(p))
+    })
+}
+
+/// The index of the first frame of the program's own code.
+pub fn own_frame(frames: &J) -> Option<usize> {
+    let J::Arr(fs) = frames else { return None };
+    fs.iter().position(is_own_frame)
+}
+
+/// `file:line` of a frame, when it has both.
+pub fn frame_loc(frame: &J) -> Option<String> {
+    Some(format!("{}:{}", get_str(frame, "file")?, get_u64(frame, "line")?))
+}
+
+/// `function at file:line` (or what of it there is) of a frame.
+pub fn frame_text(frame: &J) -> String {
+    let f = get_str(frame, "function").map_or_else(|| "(unknown)".to_string(), str::to_string);
+    match frame_loc(frame) { Some(l) => format!("{f} at {l}"), None => f }
+}
+
+/// The program's own frames after the first, at most `max`, as `function at file:line`.
+pub fn callers(frames: &J, max: usize) -> Vec<String> {
+    let J::Arr(fs) = frames else { return Vec::new() };
+    // A `::{closure…}` frame of the previous kept frame's function is libtest's wrapper around it: left out.
+    let mut kept: Vec<(String, String)> = Vec::new();
+    for f in fs.iter().skip(1).filter(|f| is_own_frame(f)) {
+        let name = get_str(f, "function").unwrap_or("").to_string();
+        if kept.last().is_some_and(|(prev, _)| name.strip_prefix(prev.as_str()).is_some_and(|r| r.starts_with("::{"))) { continue; }
+        kept.push((name, frame_text(f)));
+    }
+    kept.into_iter().take(max).map(|(_, t)| t).collect()
+}
+
+/// The little-endian bytes in a hex string (`last-write`'s `value_after`).
+pub fn bytes_of_hex(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) { return None; }
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
+}
+
+/// A primitive value's bytes, read as `rust_type`: signed for `i*`, a `char` as its character, a pointer in hex.
+pub fn decode_value(bytes: &[u8], rust_type: &str) -> Option<String> {
+    let t = rust_type.trim();
+    let n = primitive_size(t)? as usize;
+    if bytes.len() < n { return None; }
+    let mut raw = [0u8; 8];
+    raw[..n].copy_from_slice(&bytes[..n]);
+    let u = u64::from_le_bytes(raw);
+    // Sign-extend from the type's width.
+    let signed = if n == 8 { u as i64 } else { ((u << (64 - 8 * n)) as i64) >> (64 - 8 * n) };
+    Some(match t {
+        "bool" => (u != 0).to_string(),
+        "char" => char::from_u32(u as u32).map_or_else(|| format!("{u:#x}"), |c| format!("{c:?}")),
+        "f32" => f32::from_bits(u as u32).to_string(),
+        "f64" => f64::from_bits(u).to_string(),
+        "i8" | "i16" | "i32" | "i64" | "isize" => signed.to_string(),
+        "u8" | "u16" | "u32" | "u64" | "usize" => u.to_string(),
+        _ => format!("{u:#x}"),
+    })
+}
+
+/// The value on a panic message's `left:` line, when it is a decimal integer.
+pub fn left_value(message: &str) -> Option<String> {
+    let v = message.lines().find_map(|l| l.trim().strip_prefix("left:"))?.trim();
+    let digits = v.strip_prefix('-').unwrap_or(v);
+    (!digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())).then(|| v.to_string())
+}
+
+/// The smallest of 1, 2, 4 and 8 bytes whose little-endian contents at the start of `bytes` equal the decimal integer
+/// `value` (signed when it is negative, unsigned otherwise), with the Rust type of that width and signedness.
+pub fn integer_size(value: &str, bytes: &[u8]) -> Option<(u64, &'static str)> {
+    let neg = value.starts_with('-');
+    let (signed, unsigned) = (value.parse::<i64>().ok(), value.parse::<u64>().ok());
+    for (size, s_ty, u_ty) in [(1usize, "i8", "u8"), (2, "i16", "u16"), (4, "i32", "u32"), (8, "i64", "u64")] {
+        if bytes.len() < size { break; }
+        let mut raw = [0u8; 8];
+        raw[..size].copy_from_slice(&bytes[..size]);
+        let u = u64::from_le_bytes(raw);
+        if neg {
+            let sext = ((u << (64 - 8 * size)) as i64) >> (64 - 8 * size);
+            if signed == Some(sext) { return Some((size as u64, s_ty)); }
+        } else if unsigned == Some(u) {
+            return Some((size as u64, u_ty));
+        }
+    }
+    None
+}
+
+/// The type `T` of the `left: &T` parameter in lldb's `image lookup -v -a` output for an `assert_failed`
+/// instantiation.
+pub fn left_type(lldb_text: &str) -> Option<String> {
+    lldb_text.lines().find_map(|l| {
+        let l = l.trim();
+        let rest = l.strip_prefix("Variable:")?;
+        if !rest.contains("name = \"left\"") { return None; }
+        let t = rest.split("type = \"").nth(1)?.split('"').next()?;
+        Some(t.strip_prefix('&').unwrap_or(t).trim().to_string())
+    })
+}
+
+/// The panic messages libtest printed, one block per `panicked at` line, in order: that line's `file:line` and its
+/// text after the location, and the lines that follow it up to a blank line or the next block.
+pub fn panic_blocks(text: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut cur: Option<(String, Vec<&str>)> = None;
+    let flush = |out: &mut Vec<(String, String)>, c: (String, Vec<&str>)| out.push((c.0, c.1.join("\n")));
+    for l in text.lines() {
+        if let Some(i) = l.find("panicked at ") {
+            if let Some(c) = cur.take() { flush(&mut out, c); }
+            // `<file>:<line>:<col>:` after the marker.
+            let mut parts = l[i + "panicked at ".len()..].trim().trim_end_matches(':').rsplitn(3, ':');
+            let (_col, line, file) = (parts.next(), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+            cur = Some((format!("{file}:{line}"), Vec::new()));
+        } else if let Some(c) = cur.as_mut() {
+            if l.trim().is_empty() || l.starts_with("note:") || l.starts_with("stack backtrace") { flush(&mut out, cur.take().expect("some")); }
+            else { c.1.push(l.trim()); }
+        }
+    }
+    if let Some(c) = cur { flush(&mut out, c); }
+    out
+}
+
+/// The messages alone, in order.
+#[cfg(test)]
+pub fn panic_messages(text: &str) -> Vec<String> { panic_blocks(text).into_iter().map(|b| b.1).collect() }
+
+/// For each panic's own frame (`file:line`, `None` when it has none), the message block whose `panicked at` names
+/// that file and line: libtest prints failures in completion order, so the order of the recording says nothing.
+/// A block serves one panic; a panic with no match gets none, never another test's message.
+pub fn pair_messages(blocks: &[(String, String)], frames: &[Option<(String, u64)>]) -> Vec<Option<String>> {
+    let mut used = vec![false; blocks.len()];
+    frames.iter().map(|f| {
+        let (file, line) = f.as_ref()?;
+        let at = blocks.iter().enumerate().position(|(i, (loc, _))| {
+            if used[i] { return false; }
+            let Some((bf, bl)) = loc.rsplit_once(':') else { return false };
+            let (bf, file) = (bf.trim_start_matches("./"), file.trim_start_matches("./"));
+            bl.parse::<u64>() == Ok(*line) && !bf.is_empty() && (file.ends_with(bf) || bf.ends_with(file))
+        })?;
+        used[at] = true;
+        Some(blocks[at].1.clone())
+    }).collect()
+}
+
+/// One instruction of a replayed window: where it ran, its word, and the general registers before it
+/// (`x[0..=30]`, `x[31]` the stack pointer).
+#[derive(Clone, Debug)]
+pub struct Step { pub pc: u64, pub word: u32, pub x: [u64; 32] }
+
+/// Where a backwards walk over a window ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Walk {
+    /// The value was read from memory at `addr` by the instruction at window index `at`.
+    Mem { addr: u64, at: usize },
+    /// The instruction at window index `at` computed it.
+    Computed { at: usize },
+    /// The window began first.
+    Before,
+}
+
+/// The register, and byte within it, that holds the value being followed.
+#[derive(Clone, Copy)]
+struct Loc { reg: Reg, off: u64 }
+
+/// The registers of a load or store with the byte offset of each from the first one's address.
+fn laid_out(regs: &[(Reg, u8)]) -> Vec<(Reg, u64, u64)> {
+    let mut at = 0;
+    regs.iter().map(|&(r, b)| { let o = at; at += u64::from(b); (r, o, u64::from(b)) }).collect()
+}
+
+/// Whether the instruction is integer data processing (immediate or register) whose `Rd` field is `r`: it computes
+/// the register even when the result equals the old value (`adds x8, x8, #0`). A conditional compare's low bits are
+/// flags, not a register.
+fn computes_x(word: u32, r: u8) -> bool {
+    let dp = (word >> 25) & 0xe == 0x8 || (word >> 25) & 7 == 5;
+    let ccmp = word & 0x3fe0_0000 == 0x3a40_0000; // ccmn and ccmp, both forms
+    dp && !ccmp && word & 31 == u32::from(r)
+}
+
+/// Whether an instruction retrace does not decode loads (or, for an exclusive store, reports a status) into general
+/// register `r`: exclusive and acquire loads, `cas`, atomics and `swp`, literal loads.
+fn loads_x(word: u32, r: u8) -> bool {
+    let (rt, rs) = (word & 31, (word >> 16) & 31);
+    let r = u32::from(r);
+    if word & 0x3f00_0000 == 0x0800_0000 { return (word >> 22) & 1 == 1 && rt == r || rs == r; }
+    if word & 0x3f20_0c00 == 0x3820_0000 { return rt == r; }
+    word & 0x3b00_0000 == 0x1800_0000 && (word >> 26) & 1 == 0 && rt == r
+}
+
+/// Whether an instruction retrace does not decode loads into SIMD&FP register `r`: structure loads (`ld1`..`ld4`,
+/// `ld1r`) and literal loads.
+fn loads_v(word: u32, r: u8) -> bool {
+    let rt = word & 31 == u32::from(r);
+    let structure = word & 0xbf40_0000 == 0x0c40_0000 || word & 0xbf40_0000 == 0x0d40_0000;
+    let literal = word & 0x3b00_0000 == 0x1800_0000 && (word >> 26) & 1 == 1;
+    rt && (structure || literal)
+}
+
+/// Whether the instruction names SIMD&FP register `r` as its destination: a SIMD or FP data-processing word whose
+/// `Rd` field is `r`.
+fn computes_v(word: u32, r: u8) -> bool {
+    // fcmp and fccmp have flag bits where a destination would be.
+    let compare = word & 0xff20_fc07 == 0x1e20_2000 || word & 0xff20_0c00 == 0x1e20_0400;
+    (word >> 25) & 7 == 7 && !compare && word & 31 == u32::from(r)
+}
+
+/// Follow the `size` bytes at `a0`, which the store at window index `s` wrote, backwards through registers, spills,
+/// copies and moves to the memory they were read from, or to the instruction that computed them. The window's
+/// instructions all ran on one thread, in order.
+pub fn walk(steps: &[Step], s: usize, a0: u64, size: u64) -> Result<Walk, String> {
+    let Insn::Store { regs, .. } = decode(steps[s].word) else { return Err("the write is not a store retrace decodes".into()) };
+    let ea = effective_address(&decode(steps[s].word), &steps[s].x).ok_or("a store's address could not be formed")?;
+    let mut loc = None;
+    for (r, o, b) in laid_out(&regs) {
+        if ea + o <= a0 && a0 + size <= ea + o + b { loc = Some(Loc { reg: r, off: a0 - (ea + o) }); }
+    }
+    let Some(mut loc) = loc else { return Err("the store does not cover the value".into()) };
+    if loc.reg == Reg::X(31) { return Ok(Walk::Computed { at: s }); } // the zero register
+    // The first earlier store to memory that is not a local slot of the storing function (a spill): where the value
+    // was written, if what follows it turns out to be computed rather than copied again.
+    let mut first: Option<(u64, usize)> = None;
+    let end = |first: Option<(u64, usize)>, w: Walk| match first { Some((addr, at)) => Walk::Mem { addr, at }, None => w };
+    let mut i = s;
+    while i > 0 {
+        i -= 1;
+        let insn = decode(steps[i].word);
+        match &insn {
+            Insn::Load { regs, base, .. } => {
+                if let Some(&(_, o, b)) = laid_out(regs).iter().find(|(r, _, _)| *r == loc.reg && *r != Reg::X(31)) {
+                    if loc.off + size > b { return Ok(end(first, Walk::Computed { at: i })); }
+                    let ea = effective_address(&insn, &steps[i].x).ok_or("a load's address could not be formed")?;
+                    let a = ea + o + loc.off;
+                    // The latest earlier store to those bytes: a spill or a copy, followed; a partial one, stopped at.
+                    let mut found = None;
+                    'back: for j in (0..i).rev() {
+                        let prior = decode(steps[j].word);
+                        // A word that may write memory without decoding as a store (an atomic, `stlr`, `stxr`,
+                        // `st1`, `dc zva`) may have changed these bytes: stop, and let `last-write` decide.
+                        let w = steps[j].word;
+                        if matches!(prior, Insn::Other) && ((w >> 25) & 5 == 4 || w & 0xffff_ffe0 == 0xd50b_7420) {
+                            return Ok(Walk::Mem { addr: a, at: i });
+                        }
+                        let Insn::Store { regs: sr, .. } = &prior else { continue };
+                        let Some(sea) = effective_address(&prior, &steps[j].x) else { continue };
+                        for (r, so, sb) in laid_out(sr) {
+                            let (lo, hi) = (sea + so, sea + so + sb);
+                            if hi <= a || lo >= a + size { continue; }
+                            if lo <= a && a + size <= hi { found = Some((j, Loc { reg: r, off: a - lo })); }
+                            break 'back;
+                        }
+                    }
+                    match found {
+                        Some((j, l)) => {
+                            let st = &steps[j];
+                            let sea = effective_address(&decode(st.word), &st.x).unwrap_or(0);
+                            // A pre-indexed push (`stp x20, x19, [sp, #-32]!`) writes below the sp it started with.
+                            let sp = match decode(st.word) {
+                                Insn::Store { base: 31, .. } if writes_back(&decode(st.word)) => st.x[31].min(sea),
+                                _ => st.x[31],
+                            };
+                            let fp = st.x[29];
+                            let local = sp <= sea && fp >= sp && sea < fp.saturating_add(16);
+                            if first.is_none() && !local { first = Some((a, i)); }
+                            if l.reg == Reg::X(31) { return Ok(end(first, Walk::Computed { at: j })); }
+                            (i, loc) = (j, l);
+                        }
+                        None => return Ok(Walk::Mem { addr: a, at: i }),
+                    }
+                    continue;
+                }
+                if writes_back(&insn) && loc.reg == Reg::X(*base) { return Ok(end(first, Walk::Computed { at: i })); }
+            }
+            Insn::Store { base, .. } => {
+                if writes_back(&insn) && loc.reg == Reg::X(*base) { return Ok(end(first, Walk::Computed { at: i })); }
+            }
+            Insn::Mov { rd, rm } => {
+                if *rd == loc.reg { loc.reg = *rm; }
+            }
+            Insn::Other => match loc.reg {
+                Reg::X(r) => if steps[i].x[r as usize] != steps[i + 1].x[r as usize] || computes_x(steps[i].word, r) || loads_x(steps[i].word, r) { return Ok(end(first, Walk::Computed { at: i })); },
+                Reg::V(r) => if computes_v(steps[i].word, r) || loads_v(steps[i].word, r) { return Ok(end(first, Walk::Computed { at: i })); },
+            },
+        }
+    }
+    Ok(end(first, Walk::Before))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(function: &str, library: Option<&str>) -> J {
+        let mut v = vec![("function", J::Str(function.into())), ("file", J::Str("src/lib.rs".into())), ("line", J::UInt(7))];
+        if let Some(l) = library { v.push(("library", J::Str(l.into()))); }
+        J::Obj(v)
+    }
+
+    #[test]
+    fn sizes() {
+        assert_eq!(primitive_size("i64"), Some(8));
+        assert_eq!(primitive_size("&i64"), Some(8));
+        assert_eq!(primitive_size("*const u8"), Some(8));
+        assert_eq!(primitive_size("u8"), Some(1));
+        assert_eq!(primitive_size("bool"), Some(1));
+        assert_eq!(primitive_size("i16"), Some(2));
+        assert_eq!(primitive_size("char"), Some(4));
+        assert_eq!(primitive_size("f32"), Some(4));
+        assert_eq!(primitive_size("usize"), Some(8));
+        assert_eq!(primitive_size("alloc::string::String"), None);
+        assert_eq!(primitive_size("(i32, i32)"), None);
+        for fat in ["&str", "&mut str", "&[u8]", "&mut [i32]", "&dyn core::fmt::Debug", "*const [u8]", "*const str", "*mut dyn Foo"] {
+            assert_eq!(primitive_size(fat), None, "{fat} is a fat pointer");
+        }
+        assert_eq!(primitive_size("&[u8; 4]"), Some(8));
+        assert_eq!(primitive_size("&[[u8; 4]]"), None);
+        assert_eq!(primitive_size("*const [[u8; 4]]"), None);
+        assert_eq!(primitive_size("&[[u8; 4]; 2]"), Some(8));
+        assert_eq!(primitive_size("&mut i64"), Some(8));
+    }
+
+    #[test]
+    fn own_frame_skips_the_runtime() {
+        let frames = J::Arr(vec![
+            frame("__rustc::rust_panic", None),
+            frame("rust_panic", None),
+            frame("std::panicking::rust_panic_without_hook", None),
+            frame("core::panicking::assert_failed_inner", None),
+            frame("core::panicking::assert_failed::<i64, i64>", None),
+            frame("ledger::tests::settling_four_hundred_leaves_the_rest", None),
+            frame("ledger::tests::settling_four_hundred_leaves_the_rest::{{closure}}", None),
+            frame("core::ops::function::FnOnce::call_once", None),
+            frame("test::run_test", None),
+        ]);
+        assert_eq!(own_frame(&frames), Some(5));
+        assert_eq!(own_frame(&J::Arr(vec![frame("_main", None)])), Some(0));
+        assert_eq!(own_frame(&J::Arr(vec![frame("_start", Some("dyld"))])), None);
+        assert_eq!(callers(&frames, 3), vec![
+            "ledger::tests::settling_four_hundred_leaves_the_rest at src/lib.rs:7".to_string()]);
+    }
+
+    #[test]
+    fn values_read_as_their_type() {
+        let b = (-20i64).to_le_bytes();
+        assert_eq!(decode_value(&b, "i64").as_deref(), Some("-20"));
+        assert_eq!(decode_value(&[0xff], "i8").as_deref(), Some("-1"));
+        assert_eq!(decode_value(&[0xff], "u8").as_deref(), Some("255"));
+        assert_eq!(decode_value(&[1], "bool").as_deref(), Some("true"));
+        assert_eq!(decode_value(&[0, 0, 0x80, 0x3f], "f32").as_deref(), Some("1"));
+        assert_eq!(decode_value(&[1, 2], "u64"), None);
+        assert_eq!(bytes_of_hex("ecffffffffffffff"), Some(vec![0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]));
+        assert_eq!(bytes_of_hex("abc"), None);
+    }
+
+    #[test]
+    fn lldb_left_type() {
+        let t = "     Variable: id = {0x1}, name = \"kind\", type = \"AssertKind\"\n     Variable: id = {0x2}, name = \"left\", type = \"&i64\", valid ranges = <block>\n";
+        assert_eq!(left_type(t).as_deref(), Some("i64"));
+        assert_eq!(left_type("nothing"), None);
+    }
+
+    #[test]
+    fn messages() {
+        let t = "thread 'a' (1) panicked at src/lib.rs:63:9:\nassertion `left == right` failed\n  left: 99\n right: 100\nnote: run with RUST_BACKTRACE\n";
+        assert_eq!(panic_messages(t), vec!["assertion `left == right` failed\nleft: 99\nright: 100".to_string()]);
+    }
+
+    #[test]
+    fn messages_pair_by_location_not_by_index() {
+        // libtest printed b's failure before a's; the recording has a's panic first.
+        let t = "thread 'b' panicked at /w/src/lib.rs:30:9:\nmsg b\n\nthread 'a' panicked at /w/src/lib.rs:20:9:\nmsg a\n\n";
+        let b = panic_blocks(t);
+        assert_eq!(b[0].0, "/w/src/lib.rs:30");
+        let frames = vec![Some(("/w/src/lib.rs".to_string(), 20)), Some(("/w/src/lib.rs".to_string(), 30)), Some(("/w/src/lib.rs".to_string(), 99)), None];
+        assert_eq!(pair_messages(&b, &frames), vec![Some("msg a".to_string()), Some("msg b".to_string()), None, None]);
+        // A relative location in the message still matches an absolute frame file.
+        let b = panic_blocks("thread 'a' panicked at src/lib.rs:20:9:\nmsg a\n");
+        assert_eq!(pair_messages(&b, &[Some(("/w/src/lib.rs".to_string(), 20))]), vec![Some("msg a".to_string())]);
+    }
+    fn steps(words: &[u32], set: impl Fn(usize, &mut [u64; 32])) -> Vec<Step> {
+        words.iter().enumerate().map(|(i, &w)| {
+            let mut x = [0u64; 32];
+            x[8] = 0x9000; x[1] = 0x5000; x[0] = 0x7000; x[29] = 0x1_0000; x[31] = 0x2_0000;
+            set(i, &mut x);
+            Step { pc: 0x4000 + 4 * i as u64, word: w, x }
+        }).collect()
+    }
+
+    #[test]
+    fn walk_follows_a_load_through_spills_and_moves() {
+        // ldr x0, [x8, #24]; str x0, [sp, #8]
+        let w = steps(&[0xf9400d00, 0xf90007e0], |_, _| {});
+        assert_eq!(walk(&w, 1, 0x2_0008, 8), Ok(Walk::Mem { addr: 0x9000 + 24, at: 0 }));
+        // ldr x0, [x8, #24]; str x0, [sp, #8]; ldr x1, [sp, #8]; stur x1, [x29, #-16]
+        let w = steps(&[0xf9400d00, 0xf90007e0, 0xf94007e1, 0xf81f03a1], |_, _| {});
+        assert_eq!(walk(&w, 3, 0x1_0000 - 16, 8), Ok(Walk::Mem { addr: 0x9000 + 24, at: 0 }));
+        // ldr x9, [x8, #24]; mov x0, x9; str x0, [sp, #8]
+        let w = steps(&[0xf9400d09, 0xaa0903e0, 0xf90007e0], |_, _| {});
+        assert_eq!(walk(&w, 2, 0x2_0008, 8), Ok(Walk::Mem { addr: 0x9000 + 24, at: 0 }));
+    }
+
+    #[test]
+    fn walk_stops_at_a_write_it_cannot_decode() {
+        // The slot at x8 is a local one (sp <= x8 < fp). str xzr, [x8]; ldadd x1, x2, [x8]; ldr x0, [x8];
+        // str x0, [sp, #8]: the ldadd wrote what the ldr read, so the older `str xzr` is not the origin.
+        let local = |_: usize, x: &mut [u64; 32]| { x[8] = 0x2_0010; x[29] = 0x3_0000; };
+        let w = steps(&[0xf900011f, 0xf8210102, 0xf9400100, 0xf90007e0], local);
+        assert_eq!(walk(&w, 3, 0x2_0008, 8), Ok(Walk::Mem { addr: 0x2_0010, at: 2 }));
+        // dc zva, x8 in the same place
+        let w = steps(&[0xf900011f, 0xd50b7428, 0xf9400100, 0xf90007e0], local);
+        assert_eq!(walk(&w, 3, 0x2_0008, 8), Ok(Walk::Mem { addr: 0x2_0010, at: 2 }));
+        // without the atomic the older local store is found, as before: the zero register computed it
+        let w = steps(&[0xf900011f, 0xf9400100, 0xf90007e0], local);
+        assert_eq!(walk(&w, 2, 0x2_0008, 8), Ok(Walk::Computed { at: 0 }));
+    }
+
+    #[test]
+    fn walk_follows_a_q_pair_copy() {
+        // ldp q0, q1, [x1]; stp q0, q1, [x0, #32]: the 8 bytes at +40 are q1's, from x1 + 24
+        let w = steps(&[0xad400420, 0xad010400], |_, _| {});
+        assert_eq!(walk(&w, 1, 0x7000 + 32 + 16 + 8, 8), Ok(Walk::Mem { addr: 0x5000 + 16 + 8, at: 0 }));
+        assert_eq!(walk(&w, 1, 0x7000 + 32 + 4, 4), Ok(Walk::Mem { addr: 0x5000 + 4, at: 0 }));
+    }
+
+    #[test]
+    fn walk_stops_where_a_value_is_computed_or_the_window_begins() {
+        // add x0, x0, #1; str x0, [sp, #8]: x0 changes across the add
+        let w = steps(&[0x91000400, 0xf90007e0], |i, x| if i == 1 { x[0] = 0x7001 });
+        assert_eq!(walk(&w, 1, 0x2_0008, 8), Ok(Walk::Computed { at: 0 }));
+        // adds x0, x0, #0; str x0, [sp, #8]: the register keeps its value, but the instruction computed it
+        let w = steps(&[0xb1000000, 0xf90007e0], |_, _| {});
+        assert_eq!(walk(&w, 1, 0x2_0008, 8), Ok(Walk::Computed { at: 0 }));
+        // str x0, [sp, #8] alone: nothing before it
+        let w = steps(&[0xf90007e0], |_, _| {});
+        assert_eq!(walk(&w, 0, 0x2_0008, 8), Ok(Walk::Before));
+        // str xzr, [x0]: a constant
+        let w = steps(&[0xf900001f], |_, _| {});
+        assert_eq!(walk(&w, 0, 0x7000, 8), Ok(Walk::Computed { at: 0 }));
+        // a store that does not cover the bytes
+        assert!(walk(&w, 0, 0x7008, 8).is_err());
+        // a load of a different register is not the value's source: str x0 after ldr x1
+        let w = steps(&[0xf9400d01, 0xf90007e0], |_, _| {});
+        assert_eq!(walk(&w, 1, 0x2_0008, 8), Ok(Walk::Before));
+    }
+    #[test]
+    fn a_trait_impl_of_the_runtime_is_not_the_programs() {
+        assert!(!is_own_frame(&frame("<getter::tests::t::{closure#0} as core::ops::function::FnOnce<()>>::call_once", None)));
+        assert!(is_own_frame(&frame("<getter::account::Account>::balance", None)));
+        assert!(is_own_frame(&frame("<getter::A as getter::Tr>::f", None)));
+        assert!(!is_own_frame(&frame("<alloc::vec::Vec<u8> as core::fmt::Debug>::fmt", None)));
+    }
+
+    #[test]
+    fn walk_does_not_take_a_prologue_push_for_a_data_store() {
+        // add x19, x19, #1; (callee) stp x20, x19, [sp, #-32]!; ldp x20, x19, [sp], #32; str x19, [x1]
+        let sp = [0x2_0000u64, 0x2_0000, 0x1_ffe0, 0x2_0000];
+        let w = steps(&[0x91000673, 0xa9be4ff4, 0xa8c24ff4, 0xf9000033], |i, x| {
+            x[31] = sp[i]; x[29] = 0x3_0000;
+            if i >= 1 { x[19] = 0x1234; }
+        });
+        assert_eq!(walk(&w, 3, 0x5000, 8), Ok(Walk::Computed { at: 0 }));
+    }
+
+    #[test]
+    fn walk_stops_at_loads_it_does_not_decode_and_passes_compares() {
+        // ld1 {v0.16b}, [x1]; ldr q1... : v0 is loaded by ld1, so a copy of an older v0 is not followed
+        // ldp q0, q1, [x2]; ld1 {v0.16b}, [x1]; str q0, [x0]
+        let w = steps(&[0xad400440, 0x4c407020, 0x3d800000], |_, _| {});
+        assert_eq!(walk(&w, 2, 0x7000, 8), Ok(Walk::Computed { at: 1 }));
+        // ldr x1, [x8, #24]; ldar x0, [x1]: x0 is loaded by an undecoded load, and unchanged
+        let w = steps(&[0xf9400d00, 0xc8dffc20, 0xf90007e0], |_, _| {});
+        assert_eq!(walk(&w, 2, 0x2_0008, 8), Ok(Walk::Computed { at: 1 }));
+        // ldr x0, [x8, #24]; ccmp x1, x2, #0, ne; str x0, [sp, #8]: ccmp's low bits are flags, not x0
+        let w = steps(&[0xf9400d00, 0xfa421020, 0xf90007e0], |_, _| {});
+        assert_eq!(walk(&w, 2, 0x2_0008, 8), Ok(Walk::Mem { addr: 0x9000 + 24, at: 0 }));
+        // ldr q0, [x8, #16]; fcmp d0, d1; str q0, [x0]: fcmp has opcode bits where a destination would be
+        let w = steps(&[0x3dc00500, 0x1e612000, 0x3d800000], |_, _| {});
+        assert_eq!(walk(&w, 2, 0x7000, 8), Ok(Walk::Mem { addr: 0x9000 + 16, at: 0 }));
+    }
+
+    #[test]
+    fn walk_names_the_data_store_but_not_a_spill() {
+        let frame = |_: usize, x: &mut [u64; 32]| { x[31] = 0xffc0; };
+        // add x8, x8, #1; str x8, [x0]; ldr x1, [x0]; stur x1, [x29, #-16]: x8 changes across the add. The store to
+        // [x0] is not in the function's own frame, so the value is "read from 0x7000", whose writer is that store.
+        let w = steps(&[0x91000508, 0xf9000008, 0xf9400001, 0xf81f03a1], |i, x| { frame(i, x); if i >= 1 { x[8] = 0x9001; } });
+        assert_eq!(walk(&w, 3, 0x1_0000 - 16, 8), Ok(Walk::Mem { addr: 0x7000, at: 2 }));
+        // The same through a spill slot in the frame: the walk goes through it to the computation.
+        // add x8, x8, #1; str x8, [sp, #8]; ldr x1, [sp, #8]; stur x1, [x29, #-16]
+        let w = steps(&[0x91000508, 0xf90007e8, 0xf94007e1, 0xf81f03a1], |i, x| { frame(i, x); if i >= 1 { x[8] = 0x9001; } });
+        assert_eq!(walk(&w, 3, 0x1_0000 - 16, 8), Ok(Walk::Computed { at: 0 }));
+    }
+    #[test]
+    fn the_size_that_holds_a_value() {
+        assert_eq!(integer_size("1102", &[0x4e, 0x04, 0, 0, 0, 0, 0, 0]), Some((2, "u16")));
+        assert_eq!(integer_size("-5", &[0xfb, 0xff, 0xff, 0xff]), Some((1, "i8")));
+        assert_eq!(integer_size("300000", &[0xe0, 0x93, 0x04, 0, 0, 0, 0, 0]), Some((4, "u32")));
+        assert_eq!(integer_size("1102", &[0x4f, 0x04, 0, 0, 0, 0, 0, 0]), None);
+        assert_eq!(integer_size("-5", &[0xfa, 0, 0, 0]), None);
+        assert_eq!(integer_size("0", &[0, 1]), Some((1, "u8")));
+        assert_eq!(integer_size("5", &[]), None);
+        assert_eq!(left_value("assertion `left == right` failed: m\nleft: 1102\nright: 1100").as_deref(), Some("1102"));
+        assert_eq!(left_value("left: -7\nright: 1").as_deref(), Some("-7"));
+        assert_eq!(left_value("left: \"a\"\nright: \"b\""), None);
+        assert_eq!(left_value("left: 1.5"), None);
+    }
+}

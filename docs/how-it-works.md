@@ -12,9 +12,10 @@ instructions, but it never executes a system call. It checks each one against th
 writes and return values, and compares the final memory byte for byte. The first mismatch stops it, loudly.
 
 Anything that could differ between runs is regenerated the same way on both sides instead of recorded. The shared
-cache is paged in from disk and re-signed with fixed keys. The clock is synthetic. The scheduler switches threads
-only at points that follow from the program's own system calls. Timed waits, `sleep()` and `alarm()` run on the
-synthetic clock, so a 2-second timer takes no wall-clock time at all.
+cache is paged in from disk and re-signed with fixed keys. The clock is synthetic: it advances with the program's
+own steps and by each system call's recorded duration. The scheduler switches threads only at points that follow
+from the program's own system calls. Timed waits, `sleep()` and `alarm()` run on the synthetic clock, so a 2-second
+timer takes no wall-clock time at all.
 
 Running backwards is replaying forwards to the right place. Apple Silicon has no retired-instruction counter, so a
 position is a system call plus a count of single-stepped instructions after it, and checkpoints bound how far any

@@ -1,14 +1,17 @@
 use std::path::{Path, PathBuf};
 use std::process::exit;
 
+mod a64;
 mod debug;
 mod demangle;
+mod explain;
 mod json;
 mod rsp;
 mod gdbserver;
 mod image;
 mod source;
 mod tool;
+mod runner;
 mod unwind;
 mod lldbcmd;
 
@@ -24,6 +27,10 @@ fn help() -> String {
 
   record [-o <trace>] <program> [<args>...]   record a program (static or dynamic); the trace is <-o>, or
                                               the program's basename plus .retrace in the working directory
+                                              (before the program, --status <file> writes how the run ended as JSON)
+  test <program> [<args>...]                  run a program as cargo's test runner would: record it, keep the
+                                              recording and explain the cause only if it fails (RETRACE_TEST_ALL=1
+                                              records any program); a program retrace cannot record runs natively
   replay <trace>                              replay a recording, bit for bit
   lldb <trace> [--exe <path>] [-- <lldb args>...]   debug a recording in lldb, with reverse commands
   debug <trace> [--json] [--script '<cmds>']  run debugger commands over a recording; with no script it runs
@@ -187,6 +194,7 @@ fn run(a: &[String]) -> i32 {
         Some("debug") => debug_cmd(a),
         Some("gdbserver") => gdbserver_cmd(a),
         Some("lldb") => lldbcmd::run(a),
+        Some("test") => runner::run(a),
         // `retrace` alone: the same text as `--help`, and still bad input.
         None => { say(&help()); 2 }
         _ => bad_input(USAGE),
@@ -279,14 +287,19 @@ fn signing_fix(exe: &Path) -> String {
 /// What `retrace record` was given (M56 section 3b): options come before the program, and
 /// everything after the program is the program's.
 #[derive(Debug, PartialEq)]
-struct RecordArgs { out: Option<String>, program: String, args: Vec<String> }
+struct RecordArgs { out: Option<String>, status: Option<String>, program: String, args: Vec<String> }
 
 /// `a` is the whole argv. `Err` is the usage line.
 fn parse_record_args(a: &[String]) -> Result<RecordArgs, String> {
     let mut i = 2;
     let mut out = None;
+    let mut status = None;
     loop {
         match a.get(i).map(String::as_str) {
+            Some("--status") => match a.get(i + 1) {
+                Some(f) => { status = Some(f.clone()); i += 2; }
+                None => return Err(RECORD_USAGE.into()),
+            },
             Some("-o") => match a.get(i + 1) {
                 Some(t) => { out = Some(t.clone()); i += 2; }
                 None => return Err(RECORD_USAGE.into()),
@@ -296,7 +309,7 @@ fn parse_record_args(a: &[String]) -> Result<RecordArgs, String> {
         }
     }
     match a.get(i) {
-        Some(p) => Ok(RecordArgs { out, program: p.clone(), args: a[i + 1..].to_vec() }),
+        Some(p) => Ok(RecordArgs { out, status, program: p.clone(), args: a[i + 1..].to_vec() }),
         None => Err(RECORD_USAGE.into()),
     }
 }
@@ -305,7 +318,7 @@ fn parse_record_args(a: &[String]) -> Result<RecordArgs, String> {
 /// name is still reachable as `./--help`, or after `--`.
 fn record_wants_help(a: &[String]) -> bool {
     let mut i = 2;
-    while a.get(i).map(String::as_str) == Some("-o") { i += 2; }
+    while matches!(a.get(i).map(String::as_str), Some("-o" | "--status")) { i += 2; }
     matches!(a.get(i).map(String::as_str), Some("--help" | "-h"))
 }
 
@@ -379,12 +392,49 @@ fn record(a: &[String]) -> i32 {
     };
     match summary {
         Ok(s) => {
-            let code = finish(s.fall_throughs, &s.outcome);
+            let code = finish(s.fall_throughs, &s.outcome, r.status.is_some());
+            if let Some(f) = r.status.as_deref() { write_status(f, &s.outcome); }
             if !named { say(&format!("retrace: saved the recording to {out}")); }
             code
         }
         Err(e) => bad_input(&format!("cannot write the trace {out}: {e}")),
     }
+}
+
+/// M62 T2: how a recording ended, as the one JSON object `retrace record --status` writes:
+/// `kind` (exit, crash, signal, wall, stall or incomplete), `code` for an exit, `signal` for a crash or a
+/// signal, and `line`, retrace's own closing line or empty. It is the only input of `retrace test`'s
+/// supervisor, so its keys and kind strings are a contract.
+fn status_json(outcome: &retrace_core::Outcome) -> String {
+    use json::J;
+    use retrace_core::Outcome;
+    let mut o: Vec<(&'static str, J)> = Vec::new();
+    let line = match outcome {
+        Outcome::Exit { code } => { o.push(("kind", J::Str("exit".into()))); o.push(("code", J::UInt(*code))); String::new() }
+        Outcome::Crash { sig, .. } => {
+            o.push(("kind", J::Str("crash".into()))); o.push(("signal", J::UInt(*sig)));
+            retrace_core::closing_line(outcome).unwrap_or_default()
+        }
+        Outcome::Signal { sig } => {
+            o.push(("kind", J::Str("signal".into()))); o.push(("signal", J::UInt(*sig)));
+            retrace_core::closing_line(outcome).unwrap_or_default()
+        }
+        Outcome::Refused(u) => {
+            o.push(("kind", J::Str(if u.is_stall() { "stall" } else { "wall" }.into())));
+            u.line()
+        }
+        Outcome::Incomplete(at) => { o.push(("kind", J::Str("incomplete".into()))); retrace_arch::incomplete_line(at) }
+    };
+    o.push(("line", J::Str(line)));
+    J::Obj(o).render()
+}
+
+/// Write the status file whole or not at all: to `<file>.tmp`, then a rename. A failure is retrace's own
+/// line on stderr and changes nothing else about the recording.
+fn write_status(file: &str, outcome: &retrace_core::Outcome) {
+    let tmp = format!("{file}.tmp");
+    let r = std::fs::write(&tmp, status_json(outcome) + "\n").and_then(|()| std::fs::rename(&tmp, file));
+    if let Err(e) = r { say(&format!("retrace: cannot write the status file {file}: {e}")); }
 }
 
 /// `replay <trace>`.
@@ -395,7 +445,7 @@ fn replay(a: &[String]) -> i32 {
     if let Err(code) = vm_preflight() { return code; }
     if let Err(code) = host_pin(trace) { return code; }
     match retrace_core::replay_opts(Path::new(trace), Some(Box::new(LiveOutput::default()))) {
-        Ok(r) => finish(r.fall_throughs, &r.outcome),
+        Ok(r) => finish(r.fall_throughs, &r.outcome, false),
         Err(d) => {
             say(&format!("DIVERGENCE at landmark {} pc=0x{:x}: {}", d.landmark, d.pc, d.detail));
             say(&format!("repro: retrace replay {trace}"));
@@ -405,7 +455,11 @@ fn replay(a: &[String]) -> i32 {
 }
 
 /// How the program ended, after its output (printed live), and the exit code (spec §3b).
-fn finish(fall_throughs: u64, outcome: &retrace_core::Outcome) -> i32 {
+///
+/// `quiet` (M62: `record --status`) leaves retrace's own closing line to the status file, where the
+/// supervisor reads it; the exit code and the program's output are unchanged.
+fn finish(fall_throughs: u64, outcome: &retrace_core::Outcome, quiet: bool) -> i32 {
+    let say = |l: &str| if !quiet { say(l) };
     // M23 t2: both sides report the EL1 vector fall-through count so the gate can compare them
     // (crates/retrace/tests/fallthrough_e2e.rs). It is not in the trace — an Event variant would
     // renumber every landmark. M51 §3e (R4): it is a diagnostic, printed under RETRACE_VERBOSE.
@@ -497,13 +551,23 @@ mod record_args_tests {
     #[test]
     fn a_bare_program() {
         let r = parse_record_args(&v(&["retrace", "record", "./p"])).unwrap();
-        assert_eq!(r, RecordArgs { out: None, program: "./p".into(), args: vec![] });
+        assert_eq!(r, RecordArgs { out: None, status: None, program: "./p".into(), args: vec![] });
     }
 
     #[test]
     fn options_after_the_program_are_the_programs() {
         let r = parse_record_args(&v(&["retrace", "record", "-o", "t", "./p", "-o", "x", "--help"])).unwrap();
-        assert_eq!(r, RecordArgs { out: Some("t".into()), program: "./p".into(), args: v(&["-o", "x", "--help"]) });
+        assert_eq!(r, RecordArgs { out: Some("t".into()), status: None, program: "./p".into(), args: v(&["-o", "x", "--help"]) });
+    }
+
+    #[test]
+    fn parse_record_args_takes_status() {
+        let r = parse_record_args(&v(&["retrace", "record", "--status", "s.json", "-o", "t", "./p", "a"])).unwrap();
+        assert_eq!(r.status.as_deref(), Some("s.json"));
+        assert_eq!(r.out.as_deref(), Some("t"));
+        assert_eq!(r.program, "./p");
+        assert_eq!(r.args, v(&["a"]));
+        assert!(parse_record_args(&v(&["retrace", "record", "--status"])).is_err());
     }
 
     #[test]

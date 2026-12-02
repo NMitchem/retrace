@@ -50,6 +50,9 @@ pub enum Cmd {
     LastWrite(Operand, Option<u64>),
     /// M58 B6: how the run ended and every Rust panic, from the recording's start.
     Summary,
+    /// M62 T3: a failure's cause in one command: the panic or crash, its place in the program's own code, and for a
+    /// failing `assert_eq!` the last write to its left operand.
+    Explain,
 }
 
 /// The non-empty, trimmed command segments of a script, in order. `break;;continue;` → the two
@@ -210,6 +213,7 @@ fn parse_one(seg: &str) -> Result<Cmd, String> {
         }
         "unwatch"         => { one_operand(verb, &ops)?; Ok(Cmd::Unwatch(parse_addr(ops[0])?)) }
         "summary"         => expect_none(Cmd::Summary, &ops),
+        "explain"         => expect_none(Cmd::Explain, &ops),
         "continue"        => expect_none(Cmd::Continue, &ops),
         "reverse-continue"=> expect_none(Cmd::ReverseContinue, &ops),
         "stepi"           => { at_most_one(verb, &ops)?; Ok(Cmd::Stepi(parse_count(ops.first().copied())?)) }
@@ -682,6 +686,7 @@ impl<'a> Exec<'a> {
             Cmd::Goto(n, k)       => self.cmd_goto(*n, *k, out),
             Cmd::LastWrite(op, l) => self.cmd_last_write(op, *l, out).map(|_| ()),
             Cmd::Summary          => self.cmd_summary(out).map(|_| ()),
+            Cmd::Explain          => self.cmd_explain(out).map(|_| ()),
         }
     }
 
@@ -2015,6 +2020,427 @@ impl Exec<'_> {
     }
 }
 
+/// The most panics `explain` digs into.
+/// How many instructions back `explain` follows a value before it gives up on the window.
+const CHASE_WINDOW: u64 = 8192;
+/// How many copies of a value `explain` follows.
+const CHASE_HOPS: usize = 8;
+/// The most instructions, counted whole for every window, the chase steps before it gives up.
+const CHASE_BUDGET: u64 = 200_000;
+
+/// Where `explain`'s chase of a value ended.
+enum Chase {
+    /// Read from `address`, whose last writer is `last_write`.
+    Origin(Origin),
+    /// Computed by the instruction at this position.
+    Computed { pos: (u64, u64), loc: J },
+    /// The chase could not start or go on, and why.
+    Stuck(String),
+}
+
+struct Origin { address: u64, load: J, last_write: J, stopped: Option<String> }
+
+/// `lw` with a `computed` field `{file, line}` from `loc`, when `loc` is in the same function as the store on another line.
+fn with_computed(lw: J, loc: Option<&J>) -> J {
+    use crate::explain::{get, get_str, get_u64};
+    let (J::Obj(mut v), Some(loc)) = (lw.clone(), loc) else { return lw };
+    let (file, line) = (get_str(loc, "file"), get_u64(loc, "line"));
+    let named = get(loc, "function").is_some_and(|f| *f != J::Null);
+    let same_fn = named && get(loc, "function") == get(&lw, "function");
+    if let (true, Some(file), Some(line)) = (named, file, line) {
+        let mut c = Vec::new();
+        // A callee whose return value was stored is named; the writer's own function needs only the line.
+        if !same_fn { c.push(("function", get(loc, "function").cloned().unwrap_or(J::Null))); }
+        c.push(("file", J::Str(file.to_string())));
+        c.push(("line", J::UInt(line)));
+        if !same_fn || get(&lw, "line") != Some(&J::UInt(line)) || get_str(&lw, "file") != Some(file) {
+            v.push(("computed", J::Obj(c)));
+        }
+    }
+    J::Obj(v)
+}
+
+fn get_of<'a>(j: &'a J, key: &str) -> Option<&'a J> { crate::explain::get(j, key) }
+
+const EXPLAIN_PANIC_CAP: usize = 3;
+/// The most caller frames `explain` prints under a store.
+const EXPLAIN_CALLERS: usize = 3;
+
+/// `extra` laid over `base`: a field of a name `base` has replaces it.
+fn overlay(mut base: Vec<(&'static str, J)>, extra: Vec<(&'static str, J)>) -> Vec<(&'static str, J)> {
+    for (k, v) in extra {
+        match base.iter_mut().find(|(bk, _)| *bk == k) { Some(slot) => slot.1 = v, None => base.push((k, v)) }
+    }
+    base
+}
+
+impl Exec<'_> {
+    /// The type `T` of the left operand of the `assert_failed` instantiation starting at `start`, from the
+    /// recorded program's debug info: lldb lists the instantiation's parameters, and `left` is a `&T`.
+    fn assert_left_type(&self, start: u64) -> Result<String, String> {
+        let image = self.epoch_image().map_err(|e| if e.is_empty() { "the program's path is not in the recording".into() }
+                                                   else { e.trim_start_matches("retrace: ").to_string() })?;
+        let lldb = crate::lldbcmd::lldb_usable()?;
+        let arch = std::fs::read(&image).ok().and_then(|b| crate::source::arch_of(&b)).unwrap_or("arm64");
+        let mut cmd = std::process::Command::new(lldb);
+        cmd.args(["-x", "-b", "-a", arch, "-o", &format!("image lookup -v -a {start:#x}"), "--"]).arg(&image);
+        let res = match crate::tool::run(&mut cmd, None, crate::tool::ATOS_SECS) {
+            Ok(r) => r,
+            Err(crate::tool::ToolError::TimedOut) => return Err(format!("lldb timed out after {} s", crate::tool::ATOS_SECS)),
+            Err(e) => return Err(format!("lldb did not run: {e:?}")),
+        };
+        let text = format!("{}{}", String::from_utf8_lossy(&res.stdout), String::from_utf8_lossy(&res.stderr));
+        crate::explain::left_type(&text).ok_or_else(|| "the debug info does not list the assert's left operand".to_string())
+    }
+
+    /// The window of up to `CHASE_WINDOW` instructions that ends at `(n, k)`, single-stepped on thread `t`: each
+    /// instruction's pc, word and general registers before it, the last being the instruction at `(n, k)` itself.
+    /// Returns the position of the first. Within one landmark only one thread runs, so these are its own, callees
+    /// included.
+    fn chase_window(&mut self, n: usize, k: u64, t: u32, spent: &mut u64) -> Result<(u64, Vec<crate::explain::Step>), String> {
+        let k0 = k.saturating_sub(CHASE_WINDOW);
+        // Reaching (n, k0) steps up to k0 instructions from the landmark's start (a cached checkpoint may spare some),
+        // and the window steps the rest: k in all, counted whole so the worst case is bounded.
+        *spent += k;
+        if *spent > CHASE_BUDGET { return Err(format!("too far into the run ({} instructions)", *spent)); }
+        self.reseek(n, k0)?;
+        if self.sess().current_thread() != t { return Err(format!("thread {t} is not the one running at ({n}, {k0})")); }
+        let mut steps = Vec::with_capacity((k - k0 + 1) as usize);
+        for j in 0..=(k - k0) {
+            let ctx = self.sess().thread_ctx(t as usize).ok_or_else(|| format!("no such thread: {t}"))?;
+            let pc = ctx.regs.pc;
+            let word = self.sess().read_mem(pc, 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .ok_or_else(|| format!("the instruction at {pc:#x} is not readable"))?;
+            let mut x = [0u64; 32];
+            x[..31].copy_from_slice(&ctx.regs.x);
+            x[31] = ctx.regs.sp_el0;
+            steps.push(crate::explain::Step { pc, word, x });
+            if j < k - k0 { self.sess_mut().step_insns(1)?; }
+        }
+        Ok((k0, steps))
+    }
+
+    /// `function`, `file` and `line` of the instruction at `pc`, as the cursor's epoch names them.
+    fn chase_loc(&self, pc: u64) -> J {
+        let (f, _) = self.pc_fields(Some(pc));
+        J::Obj(f.into_iter().filter(|(k, _)| matches!(*k, "function" | "file" | "line")).collect())
+    }
+
+    /// M62 T3b: follow the value the store at `(n, k)` on thread `t` wrote to `addr` (`size` bytes) back to the
+    /// memory it was read from, through registers, spills, copies and `memcpy`, and name that memory's writer; and
+    /// again from that writer if it too only copied the value, up to `CHASE_HOPS` times. Leaves the cursor at the
+    /// last writer it found.
+    fn chase_value(&mut self, n: usize, k: u64, t: u32, addr: u64, size: u64) -> Chase {
+        let (mut at, mut a) = ((n, k, t), addr);
+        let mut spent = 0u64;
+        let mut last: Option<Origin> = None;
+        for hop in 0..=CHASE_HOPS {
+            let stuck = |last: Option<Origin>, why: String| match last {
+                Some(o) => Chase::Origin(Origin { stopped: Some(why), ..o }),
+                None => Chase::Stuck(why),
+            };
+            let walked = self.chase_window(at.0, at.1, at.2, &mut spent).and_then(|(k0, steps)| {
+                let s = steps.len() - 1;
+                crate::explain::walk(&steps, s, a, size).map(|w| (k0, steps, w))
+            });
+            let (k0, steps, w) = match walked { Ok(r) => r, Err(e) => return stuck(last, e) };
+            match w {
+                crate::explain::Walk::Computed { at: i } => {
+                    let loc = self.chase_loc(steps[i].pc);
+                    return match last {
+                        // The value the last writer stored was made here: its line, when that is not the store's own.
+                        Some(o) => Chase::Origin(Origin { last_write: with_computed(o.last_write, Some(&loc)), ..o }),
+                        None => Chase::Computed { pos: (at.0 as u64, k0 + i as u64), loc },
+                    };
+                }
+                crate::explain::Walk::Before => {
+                    return stuck(last, if k0 == 0 { "the value came from before the last system call".into() }
+                                       else { format!("the value came from before the {CHASE_WINDOW}-instruction window") });
+                }
+                crate::explain::Walk::Mem { addr: from, at: i } => {
+                    if hop == CHASE_HOPS { return stuck(last, format!("it was copied more than {CHASE_HOPS} times")); }
+                    let moved = self.cmd_goto(at.0, k0 + i as u64, &mut std::io::sink())
+                        .and_then(|()| { let load = self.chase_loc(steps[i].pc);
+                                         self.cmd_last_write(&Operand::Addr(from), Some(size), &mut std::io::sink()).map(|e| (load, e)) });
+                    let (load, extra) = match moved { Ok(r) => r, Err(e) => return stuck(last, e) };
+                    let lw = J::Obj(overlay(self.state_fields(), extra));
+                    let next = match (get_of(&lw, "found"), get_of(&lw, "kind")) {
+                        (Some(J::Bool(true)), Some(J::Str(k))) if k == "store" => {
+                            let pos = match get_of(&lw, "position") { Some(J::Arr(p)) => match p[..] { [J::UInt(n), J::UInt(k)] => Some((n as usize, k)), _ => None }, _ => None };
+                            let th = match get_of(&lw, "thread") { Some(J::UInt(t)) => Some(*t as u32), _ => None };
+                            pos.zip(th)
+                        }
+                        _ => None,
+                    };
+                    last = Some(Origin { address: from, load, last_write: lw, stopped: None });
+                    match next {
+                        Some(((wn, wk), wt)) => { at = (wn, wk, wt); a = from; }
+                        None => return Chase::Origin(last.expect("just set")),
+                    }
+                }
+            }
+        }
+        Chase::Stuck("the hop limit".into())
+    }
+
+    /// M62 T3: how the run ended, and for each of its first 3 panics the program's own frame, the left operand of a
+    /// failing `assert_eq!` and the last write to it. Never fails for want of an operand: what it could not do it says.
+    pub(crate) fn cmd_explain<W: Write>(&mut self, out: &mut W) -> Result<Vec<(&'static str, J)>, String> {
+        use crate::explain::{frame_loc, frame_text, get, get_str, get_u64, own_frame, pair_messages, panic_blocks, primitive_size};
+        let summary = self.cmd_summary(&mut std::io::sink())?;
+        let field = |k: &str| summary.iter().find(|(key, _)| *key == k).map(|(_, v)| v.clone());
+        let ending = field("ending").unwrap_or(J::Null);
+        let panics = match field("panics") { Some(J::Arr(p)) => p, _ => Vec::new() };
+        let tails = format!("{}\n{}", get_str_of(&summary, "stdout_tail"), get_str_of(&summary, "stderr_tail"));
+        let own_locs: Vec<Option<(String, u64)>> = panics.iter().take(EXPLAIN_PANIC_CAP).map(|p| {
+            let frames = get(p, "frames").cloned().unwrap_or(J::Null);
+            let J::Arr(fs) = &frames else { return None };
+            let f = fs.get(own_frame(&frames)?)?;
+            Some((get_str(f, "file")?.to_string(), get_u64(f, "line")?))
+        }).collect();
+        let messages = pair_messages(&panic_blocks(&tails), &own_locs);
+        let trace = self.trace.display().to_string();
+        let ask_of = |n: u64, k: u64| format!("retrace debug {trace} --script 'goto {n} {k}; bt'");
+        let pos_of = |j: &J| match get(j, "position") { Some(J::Arr(p)) => match p[..] { [J::UInt(n), J::UInt(k)] => (n, k), _ => (1, 0) }, _ => (1, 0) };
+
+        let kind = get_str(&ending, "kind").unwrap_or("exit").to_string();
+        let ended = match kind.as_str() {
+            "exit" => format!("exited with {}", get_u64(&ending, "code").unwrap_or(0)),
+            "crash" => format!("killed by {}, fault at {}", get_str(&ending, "signal").unwrap_or("a signal"), get_str(&ending, "fault_address").unwrap_or("?")),
+            _ => format!("killed by {}", get_str(&ending, "signal").unwrap_or("a signal")),
+        };
+        line(out, format_args!("retrace: ended: {ended}"))?;
+        let mut ask = format!("retrace debug {trace} --script 'summary'");
+        let mut notes: Vec<String> = Vec::new();
+        let mut jpanics: Vec<J> = Vec::new();
+
+        if kind != "exit" {
+            let t = get_u64(&ending, "thread").unwrap_or(0);
+            let (n, k) = pos_of(&ending);
+            let frames = get(&ending, "frames").cloned().unwrap_or(J::Null);
+            let sig = get_str(&ending, "signal").unwrap_or("a signal");
+            match get_str(&ending, "fault_address") {
+                Some(a) => line(out, format_args!("retrace: crash on thread {t}: {sig} at fault address {a}"))?,
+                None => line(out, format_args!("retrace: crash on thread {t}: {sig}"))?,
+            }
+            if let J::Arr(fs) = &frames {
+                if let Some(f0) = fs.first() {
+                    let pc = get_str(f0, "pc").unwrap_or("?");
+                    line(out, format_args!("retrace:   #0 {pc} {}", frame_text(f0)))?;
+                }
+                if let Some(i) = own_frame(&frames).filter(|&i| i > 0) {
+                    line(out, format_args!("retrace:   in {}", frame_text(&fs[i])))?;
+                }
+            }
+            ask = ask_of(n, k);
+        }
+
+        for (pi, p) in panics.iter().take(EXPLAIN_PANIC_CAP).enumerate() {
+            let t = get_u64(p, "thread").unwrap_or(0);
+            let (n, k) = pos_of(p);
+            let frames = get(p, "frames").cloned().unwrap_or(J::Null);
+            let own = own_frame(&frames).and_then(|i| match &frames { J::Arr(fs) => fs.get(i).cloned(), _ => None });
+            line(out, format_args!("retrace: panic on thread {t} at ({n}, {k})"))?;
+            let mut jp = vec![("thread", J::UInt(t)), ("position", J::Arr(vec![J::UInt(n), J::UInt(k)]))];
+            if let Some(m) = messages.get(pi).and_then(Option::as_ref) {
+                for l in m.lines() { line(out, format_args!("retrace:   {l}"))?; }
+                jp.push(("message", J::Str(m.clone())));
+            }
+            match &own {
+                Some(f) => {
+                    line(out, format_args!("retrace:   in {}", frame_text(f)))?;
+                    jp.push(("frame", J::Obj(vec![("function", get(f, "function").cloned().unwrap_or(J::Null)),
+                        ("file", get(f, "file").cloned().unwrap_or(J::Null)), ("line", get(f, "line").cloned().unwrap_or(J::Null))])));
+                }
+                None => line(out, format_args!("retrace:   no frame in the program's own code"))?,
+            }
+            let panic_ask = ask_of(n, k);
+            if pi == 0 { ask = panic_ask.clone(); }
+
+            // The left operand of a failing assert_eq!/assert_ne!.
+            let left = get(p, "assert").and_then(|a| get_str(a, "left")).and_then(|l| u64::from_str_radix(l.trim_start_matches("0x"), 16).ok());
+            if let Some(addr) = left {
+                let ty = match assert_failed_start(&frames) {
+                    Some(start) => self.assert_left_type(start),
+                    None => Err("the panic's backtrace has no assert_failed frame".to_string()),
+                };
+                let mut op = vec![("address", hex(addr))];
+                let mut ty = ty;
+                let mut size = ty.as_ref().ok().and_then(|t| primitive_size(t));
+                // No type in the debug info (an `assert_failed` shared from the standard library has none): an integer
+                // is told by the value the assert printed. The smallest size that holds it is the safe watch, since
+                // any store to the whole variable covers those bytes.
+                let mut from_value: Option<String> = None;
+                if let (Err(why), Some(v)) = (&ty, messages.get(pi).and_then(Option::as_ref).and_then(|m| crate::explain::left_value(m))) {
+                    if self.cmd_goto(n as usize, k, &mut std::io::sink()).is_ok() {
+                        let bytes = self.sess().read_mem_prefix(addr, 8);
+                        if let Some((s, tn)) = crate::explain::integer_size(&v, &bytes) {
+                            let _ = why;
+                            (ty, size, from_value) = (Ok(tn.to_string()), Some(s), Some(v));
+                        }
+                    }
+                }
+                match (&ty, size) {
+                    (Ok(t), Some(size)) => {
+                        if let Some(v) = &from_value {
+                            op.push(("type", J::Null));
+                            op.push(("size", J::UInt(size)));
+                            op.push(("size_from", J::Str("value".into())));
+                            line(out, format_args!("retrace:   left is an integer at {addr:#x} (its type is not in the debug info; watching the {} that {} {v})", if size == 1 { "byte" } else { "bytes" }, if size == 1 { "holds" } else { "hold" }))?;
+                        } else {
+                            op.push(("type", J::Str(t.clone())));
+                            op.push(("size", J::UInt(size)));
+                            line(out, format_args!("retrace:   left is a value of type {t} at {addr:#x} ({size} bytes)"))?;
+                        }
+                        let found = self.cmd_goto(n as usize, k, &mut std::io::sink())
+                            .and_then(|()| self.cmd_last_write(&Operand::Addr(addr), Some(size), &mut std::io::sink()));
+                        match found {
+                            Ok(extra) => {
+                                let lw = J::Obj(overlay(self.state_fields(), extra));
+                                let temporary = get(&lw, "kind") == Some(&J::Str("store".into())) && own.as_ref().is_some_and(|o|
+                                    get(o, "function") == get(&lw, "function") && get(o, "function").is_some_and(|f| *f != J::Null)
+                                    && get(o, "file") == get(&lw, "file") && get(o, "line") == get(&lw, "line"));
+                                let (sn, sk) = pos_of(&lw);
+                                let stored = get(&lw, "found") == Some(&J::Bool(true)) && get_str(&lw, "kind") == Some("store");
+                                // A store's value is followed back to the memory it was copied or read from.
+                                let chase = if stored { Some(self.chase_value(sn as usize, sk, get_u64(&lw, "thread").unwrap_or(0) as u32, addr, size)) } else { None };
+                                let tyname = ty.as_ref().map(String::as_str).unwrap_or("");
+                                let no_source = |w: &J| get(w, "file").is_none_or(|f| *f == J::Null);
+                                match chase {
+                                    Some(Chase::Origin(o)) => {
+                                        let at = o.address;
+                                        // A copy made by the program's own code on another line is its line to keep.
+                                        if !temporary && get(&lw, "file").is_some_and(|f| *f != J::Null) && crate::explain::is_own_frame(&lw)
+                                            && get_str(&lw, "file").is_some_and(|f| !f.contains("/rustc/") && !f.contains("/rustlib/")) {
+                                            let th = get_u64(&lw, "thread").unwrap_or(0);
+                                            line(out, format_args!("retrace:   copied by {} on thread {th}, ({sn}, {sk})", loc_text(&lw)))?;
+                                        }
+                                        line(out, format_args!("retrace:   left came from {at:#x} (read in {})", loc_text(&o.load)))?;
+                                        let (wn, wk) = pos_of(&o.last_write);
+                                        if get(&o.last_write, "found") == Some(&J::Bool(true)) {
+                                            print_writer(out, &o.last_write, tyname, (wn, wk))?;
+                                            if pi == 0 { ask = ask_of(wn, wk); }
+                                        } else {
+                                            line(out, format_args!("retrace:   no earlier write to it: it holds what it held when the program started"))?;
+                                        }
+                                        if let Some(why) = o.stopped.as_ref().filter(|_| no_source(&o.last_write)) {
+                                            line(out, format_args!("retrace:   could not follow it further: {why}"))?;
+                                        }
+                                        op.push(("temporary", J::Bool(temporary)));
+                                        let mut origin = vec![("address", hex(at)), ("load", o.load), ("last_write", o.last_write.clone())];
+                                        if let Some(why) = o.stopped { origin.push(("stopped", J::Str(why))); }
+                                        op.push(("origin", J::Obj(origin)));
+                                        op.push(("last_write", lw));
+                                    }
+                                    Some(Chase::Computed { pos, loc }) if temporary => {
+                                        line(out, format_args!("retrace:   left was computed in {}: ask: {}", loc_text(&loc), ask_of(pos.0, pos.1)))?;
+                                        op.push(("temporary", J::Bool(true)));
+                                        op.push(("origin", J::Obj(vec![("computed", loc)])));
+                                        op.push(("last_write", lw));
+                                    }
+                                    other => {
+                                        let lw = match &other {
+                                            Some(Chase::Computed { loc, .. }) if !temporary => with_computed(lw, Some(loc)),
+                                            _ => lw,
+                                        };
+                                        if temporary {
+                                            let loc = own.as_ref().and_then(frame_loc).unwrap_or_default();
+                                            line(out, format_args!("retrace:   left is a value computed on the assert line ({loc}), not stored elsewhere: ask: {}", ask_of(sn, sk)))?;
+                                        } else if get(&lw, "found") == Some(&J::Bool(true)) {
+                                            print_writer(out, &lw, tyname, (sn, sk))?;
+                                            if pi == 0 { ask = ask_of(sn, sk); }
+                                        } else {
+                                            line(out, format_args!("retrace:   no earlier write to it: it holds what it held when the program started"))?;
+                                        }
+                                        if let Some(Chase::Stuck(why)) = other {
+                                            if temporary || no_source(&lw) { line(out, format_args!("retrace:   could not follow it further: {why}"))?; }
+                                        }
+                                        op.push(("temporary", J::Bool(temporary)));
+                                        op.push(("last_write", lw));
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                line(out, format_args!("retrace:   could not find the last write: {e}"))?;
+                                notes.push(format!("last-write: {e}"));
+                            }
+                        }
+                    }
+                    (Ok(t), None) => {
+                        op.push(("type", J::Str(t.clone())));
+                        line(out, format_args!("retrace:   left is a value of type {t} at {addr:#x}: watch one of its fields with last-write <field address> <size>"))?;
+                    }
+                    (Err(why), _) => {
+                        op.push(("type", J::Null));
+                        line(out, format_args!("retrace:   left is a value of unknown type at {addr:#x}: watch one of its fields with last-write <field address> <size>"))?;
+                        notes.push(format!("the operand's type: {why}"));
+                    }
+                }
+                jp.push(("operand", J::Obj(op)));
+            }
+            jpanics.push(J::Obj(jp));
+        }
+        if panics.len() > EXPLAIN_PANIC_CAP {
+            line(out, format_args!("retrace: {} more panics not explained: summary lists them", panics.len() - EXPLAIN_PANIC_CAP))?;
+        }
+        for n in &notes { line(out, format_args!("retrace:   note: {n}"))?; }
+        line(out, format_args!("retrace:   ask: {ask}"))?;
+        Ok(vec![("ending", ending), ("panics", J::Arr(jpanics)), ("ask", J::Str(ask)),
+                ("notes", J::Arr(notes.into_iter().map(J::Str).collect()))])
+    }
+}
+
+/// `function at file:line` of a `{function, file, line}` object, as much of it as there is.
+fn loc_text(j: &J) -> String {
+    let f = crate::explain::get_str(j, "function").unwrap_or("an unknown function");
+    match (crate::explain::get_str(j, "file"), crate::explain::get_u64(j, "line")) {
+        (Some(file), Some(l)) => format!("{f} at {file}:{l}"),
+        _ => f.to_string(),
+    }
+}
+
+/// `explain`'s lines for a found last write `lw`, at `(n, k)`: a store with its value and callers, or a system call.
+fn print_writer<W: Write>(out: &mut W, lw: &J, ty: &str, (sn, sk): (u64, u64)) -> Result<(), String> {
+    use crate::explain::{bytes_of_hex, callers, decode_value, frame_text, get, get_str, get_u64};
+    let thread = get_u64(lw, "thread").unwrap_or(0);
+    match get_str(lw, "kind") {
+        Some("store") => {
+            let wf = match get(lw, "frames") { Some(J::Arr(fs)) => fs.first().cloned(), _ => None };
+            let at = match (get_str(lw, "function"), crate::explain::frame_loc(lw)) {
+                (Some(f), Some(l)) => format!("{f} at {l}"),
+                (Some(f), None) => f.to_string(),
+                _ => wf.as_ref().map_or_else(|| "an unknown function".into(), frame_text),
+            };
+            line(out, format_args!("retrace:   last write: {at} on thread {thread}, ({sn}, {sk})"))?;
+            let dec = |key: &str| get_str(lw, key).and_then(bytes_of_hex).and_then(|b| decode_value(&b, ty));
+            if let Some(after) = dec("value_after") {
+                let before = dec("value_before").map_or(String::new(), |b| format!(" (before: {b})"));
+                line(out, format_args!("retrace:     value after: {after}{before}"))?;
+            }
+            if let Some(c) = get(lw, "computed") {
+                if let (Some(f), Some(l)) = (get_str(c, "file"), get_u64(c, "line")) {
+                    match get_str(c, "function") {
+                        Some(func) => line(out, format_args!("retrace:     computed in {func} at {f}:{l}"))?,
+                        None => line(out, format_args!("retrace:     computed at {f}:{l}"))?,
+                    }
+                }
+            }
+            let fr = get(lw, "frames").cloned().unwrap_or(J::Null);
+            for c in callers(&fr, EXPLAIN_CALLERS) { line(out, format_args!("retrace:     called from {c}"))?; }
+        }
+        _ => {
+            let name = get(lw, "syscall").and_then(|s| get_str(s, "name")).unwrap_or("a system call");
+            line(out, format_args!("retrace:   last write: syscall {name} on thread {thread}, ({sn}, {sk})"))?;
+        }
+    }
+    Ok(())
+}
+
+/// A string field of a command's extra fields, or "".
+fn get_str_of(fields: &[(&'static str, J)], key: &str) -> String {
+    match fields.iter().find(|(k, _)| *k == key) { Some((_, J::Str(s))) => s.clone(), _ => String::new() }
+}
+
 /// Output mode of a script run (M58 B1).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode { Text, Json }
@@ -2092,6 +2518,7 @@ impl Exec<'_> {
         if let Cmd::Bt(tid) = cmd { return self.cmd_bt(*tid, out); }
         if let Cmd::LastWrite(op, len) = cmd { return self.cmd_last_write(op, *len, out); }
         if let Cmd::Summary = cmd { return self.cmd_summary(out); }
+        if let Cmd::Explain = cmd { return self.cmd_explain(out); }
         self.exec(cmd, out)?;
         Ok(Vec::new())
     }

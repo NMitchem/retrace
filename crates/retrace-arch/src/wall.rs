@@ -47,6 +47,9 @@ impl WallCategory {
     }
 }
 
+/// The mark that makes a `Threads` wall the stall ending. Part of `what`, so it travels through `marked()`.
+const STALL_WHAT_PREFIX: &str = "stall: ";
+
 /// One wall: what the program did that retrace does not model, and which kind of thing it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unsupported { pub category: WallCategory, pub what: String }
@@ -72,6 +75,17 @@ impl Unsupported {
         let s = payload.downcast_ref::<String>().map(String::as_str)
             .or_else(|| payload.downcast_ref::<&str>().copied())?;
         Unsupported::from_marked(s)
+    }
+
+    /// M62 T2: whether this wall is the stall watch's ending (`RETRACE_STALL_ENDS`), which the box builds
+    /// with `Unsupported::stall` and nothing else builds.
+    pub fn is_stall(&self) -> bool {
+        self.category == WallCategory::Threads && self.what.starts_with(STALL_WHAT_PREFIX)
+    }
+
+    /// M62 T2: the wall a stall that ends the recording is. `what` is the stall line's own text.
+    pub fn stall(what: &str) -> Unsupported {
+        Unsupported::new(WallCategory::Threads, format!("{STALL_WHAT_PREFIX}{what}"))
     }
 
     /// The line a user sees (spec §3b): `retrace: unsupported: <what> - see <WALLS_URL>#<anchor>`.

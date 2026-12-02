@@ -135,7 +135,8 @@ fn skill_frontmatter_is_valid() {
     assert!(d.chars().count() < 1536, "description is {} chars", d.chars().count());
     let first = d.split(". ").next().unwrap();
     assert!(first.contains("Use when"), "the first sentence must carry the trigger: {first}");
-    assert!(s.lines().count() < 250, "SKILL.md stays under 250 lines");
+    // 275: room for the ambient section without cutting guidance agents use.
+    assert!(s.lines().count() < 275, "SKILL.md stays under 275 lines");
 }
 
 #[test]
@@ -155,4 +156,97 @@ fn plugin_manifests_agree() {
     assert_eq!(m["plugins"][0]["name"], p["name"]);
     assert_eq!(m["plugins"][0]["source"], "./plugin");
     assert_eq!(p["author"]["name"], "Noah Mitchem");
+}
+
+const CONTEXT_LINE: &str = "retrace is recording cargo test runs: a failing test prints retrace: lines naming the line that wrote the bad value; RETRACE_AMBIENT=0 turns it off.";
+const EXPORT_LINE: &str = "export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER=\"retrace test\"";
+
+#[test]
+fn ambient_hook_is_registered() {
+    use std::os::unix::fs::PermissionsExt;
+    let h: serde_json::Value = serde_json::from_str(&read("plugin/hooks/hooks.json")).expect("hooks.json");
+    let entries = h["hooks"]["SessionStart"].as_array().expect("SessionStart entries");
+    let mut matchers = Vec::new();
+    for e in entries {
+        matchers.push(e["matcher"].as_str().expect("matcher").to_string());
+        let cmd = &e["hooks"][0];
+        assert_eq!(cmd["type"], "command");
+        assert!(cmd["command"].as_str().unwrap().contains("hooks/ambient.sh"), "{cmd}");
+    }
+    for m in ["startup", "resume", "clear", "compact"] {
+        assert!(matchers.iter().any(|x| x.split('|').any(|y| y == m)), "no SessionStart matcher {m}: {matchers:?}");
+    }
+    let mode = fs::metadata(root().join("plugin/hooks/ambient.sh")).expect("ambient.sh").permissions().mode();
+    assert!(mode & 0o111 != 0, "ambient.sh must be executable");
+}
+
+/// Runs `ambient.sh` (or a copy with `DEFAULT_ON=0` when `default_on` is false) with a fake `retrace` whose
+/// `test --check` exits `check_status`. `env` is added to a bare environment. Returns the env file's text and
+/// the script's stdout, and asserts exit 0.
+fn run_hook_with(tag: &str, default_on: bool, check_status: i32, env: &[(&str, &str)]) -> (String, String) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("retrace-hook-{}-{tag}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let fake = dir.join("retrace");
+    fs::write(&fake, format!("#!/bin/sh\n[ \"$1 $2\" = \"test --check\" ] && exit {check_status}\nexit 2\n")).unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let envfile = dir.join("env");
+    fs::write(&envfile, "").unwrap();
+    let shipped = read("plugin/hooks/ambient.sh");
+    let script = dir.join("ambient.sh");
+    fs::write(&script, if default_on { shipped } else { shipped.replace("DEFAULT_ON=1\n", "DEFAULT_ON=0\n") }).unwrap();
+    let mut cmd = std::process::Command::new("bash");
+    cmd.arg(&script)
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+        .env("CLAUDE_ENV_FILE", &envfile);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().expect("run ambient.sh");
+    assert!(out.status.success(), "ambient.sh must exit 0: {out:?}");
+    let written = fs::read_to_string(&envfile).unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    (written, String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn run_hook(tag: &str, check_status: i32, env: &[(&str, &str)]) -> (String, String) {
+    run_hook_with(tag, true, check_status, env)
+}
+
+fn assert_on(tag: &str, (file, stdout): (String, String)) {
+    assert_eq!(file.matches(EXPORT_LINE).count(), 1, "{tag}: {file:?}");
+    assert_eq!(file.lines().count(), 1, "{tag}: {file:?}");
+    assert_eq!(stdout.trim_end(), CONTEXT_LINE, "{tag}");
+}
+
+fn assert_silent(tag: &str, (file, stdout): (String, String)) {
+    assert!(file.is_empty(), "{tag}: wrote {file:?}");
+    assert!(stdout.is_empty(), "{tag}: printed {stdout:?}");
+}
+
+#[test]
+fn ambient_hook_default_is_on() {
+    let shipped = read("plugin/hooks/ambient.sh");
+    assert_eq!(shipped.lines().filter(|l| *l == "DEFAULT_ON=1").count(), 1, "exactly one DEFAULT_ON=1 line");
+    assert_on("unset", run_hook("default", 0, &[]));
+    assert_on("explicit 1", run_hook("on", 0, &[("RETRACE_AMBIENT", "1")]));
+}
+
+#[test]
+fn ambient_hook_respects_off_and_existing() {
+    assert_silent("off", run_hook("off", 0, &[("RETRACE_AMBIENT", "0")]));
+    assert_silent(
+        "existing",
+        run_hook("existing", 0, &[("CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER", "retrace record")]),
+    );
+    assert_silent("nocheck", run_hook("nocheck", 1, &[]));
+}
+
+#[test]
+fn ambient_hook_opt_in_variant() {
+    assert_silent("opt-in unset", run_hook_with("optin-unset", false, 0, &[]));
+    assert_silent("opt-in off", run_hook_with("optin-off", false, 0, &[("RETRACE_AMBIENT", "0")]));
+    assert_on("opt-in on", run_hook_with("optin-on", false, 0, &[("RETRACE_AMBIENT", "1")]));
 }

@@ -262,10 +262,11 @@ pub const STALL_AFTER_SECS: u64 = 20;
 
 extern "C" { fn mach_absolute_time() -> u64; }
 
-/// The host clock, for the stall watch alone. Control-plane only: the value never reaches the
-/// trace, a guest register or guest memory, and it decides only whether one stderr line prints,
-/// on record (the founding design's vtimer row). `clippy.toml` bans `Instant::now`; this call is
-/// the one deliberate, documented exception. Replay has no stall watch and never calls it.
+/// The host clock. Two uses, both on record: the stall watch (control-plane, decides only whether one
+/// stderr line prints), and since M62 the duration of each host call that forwards a guest call, which
+/// reaches the trace through `Event::Syscall::clock` and advances the guest's clock identically on
+/// record and replay (`take_host_clock`, `advance_clock`). Replay never calls it: it reads the recorded
+/// value. `clippy.toml` bans `Instant::now`; this call is the one deliberate, documented exception.
 fn host_ticks() -> u64 { unsafe { mach_absolute_time() } }
 
 /// M57 §3c: the guest IPA width. 40 bits (1 TiB): macOS 27's xzone malloc reserves a 24 GiB range group at an address
@@ -654,6 +655,11 @@ pub struct Box_ {
     // Deterministic synthetic timebase counter (see SYNTH_TSC_*), advanced per emulated timebase
     // MRS. Plain u64; declared last, so the vcpu-before-vm drop order is unaffected.
     synthetic_tsc: u64,
+    // M62: host ticks the guest's forwarded host calls have taken since the last `take_host_clock`, and the
+    // ticks taken for landmarks not yet advanced past. Record-only, never in `BoxState`: consumed before
+    // the next landmark (`take_clock_owed` at the record loop top).
+    host_clock: u64,
+    clock_owed: u64,
     // Re-fault loop guard (page_in_cache): the last already-mapped cache IPA that re-faulted and how
     // many times in a row, so an unfixable re-fault panics loudly instead of hanging the VM. Plain
     // u64s; declared before `cache`, so the vcpu-before-vm drop order is unaffected.
@@ -1600,6 +1606,24 @@ pub fn hypervisor_check() -> Result<(), String> {
 }
 
 impl Box_ {
+    /// M62: the host ticks the guest's forwarded host calls took since the last take, zeroed. Record
+    /// puts the value in `Event::Syscall::clock`; it is also owed to the guest clock at the record loop
+    /// top (`take_clock_owed`), where `advance_clock` adds it, as replay's `finish_event` adds the
+    /// recorded value.
+    pub fn take_host_clock(&mut self) -> u64 {
+        let t = std::mem::take(&mut self.host_clock);
+        self.clock_owed = self.clock_owed.wrapping_add(t);
+        t
+    }
+
+    /// M62: the ticks taken for landmarks since the last call, zeroed (record loop top).
+    pub fn take_clock_owed(&mut self) -> u64 { std::mem::take(&mut self.clock_owed) }
+
+    /// M62: advance the synthetic clock by a recorded host duration. The one add, run by both sides.
+    pub fn advance_clock(&mut self, ticks: u64) {
+        self.synthetic_tsc = self.synthetic_tsc.wrapping_add(ticks);
+    }
+
     // Promote every 32 MiB L2 block covering [ipa, ipa+len) from a data BLOCK to an L3 TABLE
     // (identity-filled with ATTR_DATA), then set the pages this range covers to `attr`. A block
     // already promoted to a table (by an earlier call/range) is REUSED, not re-promoted: its
@@ -2002,7 +2026,7 @@ impl Box_ {
         vcpu.set_sys(sysreg::SP_EL0, STACK_TOP_IPA).unwrap();
         vcpu.set_reg(reg::CPSR, 0x0).unwrap();                  // EL0t
         vcpu.set_reg(reg::PC, loaded.entry).unwrap();
-        Box_ { vm, vcpu, backings, reservations: Vec::new(), noaccess: Vec::new(), mmap_next: MMAP_BASE, bootstrap_port: None, l2_host, next_l3, last_far: 0, synthetic_tsc: SYNTH_TSC_START, cache_refault_ipa: 0, cache_refault_count: 0, cache: None, bps_armed: false, wps_armed: false, watch_ranges: Vec::new(), syscall_watch_hit: None, pac_enabled: pac, stack_top: STACK_TOP_IPA, stack_size: GRANULE as u64, tlbi_stub_ready: false, fds: FdTable::new(), sigtable: SigTable::default(), threads: thread::ThreadTable::new(thread::ThreadCtx::zeroed()), thread_start_pc: None, wq_thread_pc: None, pthread_size: None, fall_throughs: 0, window_cap: PTR_WINDOW_CAP, canary_disturbances: 0, kq: kq::WorkqKqueue::default(), excl: None, gkq: gkq::GuestKqueues::default(), psynch: psynch::Psynch::default(), jit: jit::JitSet::default(), sleep: sleep::SleepModel::default(), sems: sema::Semaphores::default(), itimer: timer::RealTimer::default(), stall: None, reclaim: None, shared_region_end: SHARED_REGION_END_MIN }
+        Box_ { vm, vcpu, backings, reservations: Vec::new(), noaccess: Vec::new(), mmap_next: MMAP_BASE, bootstrap_port: None, l2_host, next_l3, last_far: 0, synthetic_tsc: SYNTH_TSC_START, cache_refault_ipa: 0, cache_refault_count: 0, cache: None, bps_armed: false, wps_armed: false, watch_ranges: Vec::new(), syscall_watch_hit: None, pac_enabled: pac, stack_top: STACK_TOP_IPA, stack_size: GRANULE as u64, tlbi_stub_ready: false, fds: FdTable::new(), sigtable: SigTable::default(), threads: thread::ThreadTable::new(thread::ThreadCtx::zeroed()), thread_start_pc: None, wq_thread_pc: None, pthread_size: None, fall_throughs: 0, window_cap: PTR_WINDOW_CAP, canary_disturbances: 0, kq: kq::WorkqKqueue::default(), excl: None, gkq: gkq::GuestKqueues::default(), psynch: psynch::Psynch::default(), jit: jit::JitSet::default(), sleep: sleep::SleepModel::default(), sems: sema::Semaphores::default(), itimer: timer::RealTimer::default(), stall: None, host_clock: 0, clock_owed: 0, reclaim: None, shared_region_end: SHARED_REGION_END_MIN }
     }
 
     pub fn sp(&self) -> u64 { self.vcpu.get_sys(sysreg::SP_EL0).unwrap() }
@@ -2727,7 +2751,7 @@ impl Box_ {
         Self::start_sysregs(&vcpu, &st);
         let StagedImage { l2_host, next_l3, pac, cache: cache_meta, .. } = st;
         let shared_region_end = { let (base, size) = cache_meta.window(); shared_region_end_for(base, size) };
-        let mut b = Box_ { vm, vcpu, backings, reservations: Vec::new(), noaccess: Vec::new(), mmap_next: MMAP_BASE, bootstrap_port: None, l2_host, next_l3, last_far: 0, synthetic_tsc: SYNTH_TSC_START, cache_refault_ipa: 0, cache_refault_count: 0, cache: Some(cache_meta), bps_armed: false, wps_armed: false, watch_ranges: Vec::new(), syscall_watch_hit: None, pac_enabled: pac, stack_top: DYN_STACK_TOP, stack_size: DYN_STACK_SIZE, tlbi_stub_ready: false, fds: FdTable::new(), sigtable: SigTable::default(), threads: thread::ThreadTable::new(thread::ThreadCtx::zeroed()), thread_start_pc: None, wq_thread_pc: None, pthread_size: None, fall_throughs: 0, window_cap: PTR_WINDOW_CAP, canary_disturbances: 0, kq: kq::WorkqKqueue::default(), excl: None, gkq: gkq::GuestKqueues::default(), psynch: psynch::Psynch::default(), jit: jit::JitSet::default(), sleep: sleep::SleepModel::default(), sems: sema::Semaphores::default(), itimer: timer::RealTimer::default(), stall: None, reclaim: None, shared_region_end };
+        let mut b = Box_ { vm, vcpu, backings, reservations: Vec::new(), noaccess: Vec::new(), mmap_next: MMAP_BASE, bootstrap_port: None, l2_host, next_l3, last_far: 0, synthetic_tsc: SYNTH_TSC_START, cache_refault_ipa: 0, cache_refault_count: 0, cache: Some(cache_meta), bps_armed: false, wps_armed: false, watch_ranges: Vec::new(), syscall_watch_hit: None, pac_enabled: pac, stack_top: DYN_STACK_TOP, stack_size: DYN_STACK_SIZE, tlbi_stub_ready: false, fds: FdTable::new(), sigtable: SigTable::default(), threads: thread::ThreadTable::new(thread::ThreadCtx::zeroed()), thread_start_pc: None, wq_thread_pc: None, pthread_size: None, fall_throughs: 0, window_cap: PTR_WINDOW_CAP, canary_disturbances: 0, kq: kq::WorkqKqueue::default(), excl: None, gkq: gkq::GuestKqueues::default(), psynch: psynch::Psynch::default(), jit: jit::JitSet::default(), sleep: sleep::SleepModel::default(), sems: sema::Semaphores::default(), itimer: timer::RealTimer::default(), stall: None, host_clock: 0, clock_owed: 0, reclaim: None, shared_region_end };
         b.reserve_believed_stack();
         // M14: thread 0's context was zeroed above (the table exists before the vCPU does); overwrite
         // it with the real startup state just written to the vCPU so it reflects reality from the
@@ -3818,7 +3842,7 @@ impl Box_ {
             // a native stop cannot infer a load-exclusive at or before a point after it.
             let entry_pc = self.pc();
             let e = self.vcpu.run().expect("hv_vcpu_run");
-            self.check_stall();
+            if let Some(u) = self.check_stall() { return Stop::Unsupported(u); }
             if e.reason != EXIT_EXCEPTION { self.note_exit(false); continue; } // vtimer/canceled: control-plane only
             match ec_of(e.syndrome) {
                 Ec::Hvc => {
@@ -4415,7 +4439,7 @@ impl Box_ {
             let h = host_cache_header();
             shared_region_end_for(h.base, h.size)
         } else { SHARED_REGION_END_MIN };
-        let mut b = Box_ { vm, vcpu, backings, reservations: Vec::new(), noaccess: Vec::new(), mmap_next: MMAP_BASE, bootstrap_port: None, l2_host, next_l3, last_far: 0, synthetic_tsc: SYNTH_TSC_START, cache_refault_ipa: 0, cache_refault_count: 0, cache: None, bps_armed: false, wps_armed: false, watch_ranges: Vec::new(), syscall_watch_hit: None, pac_enabled: pac, stack_top, stack_size, tlbi_stub_ready: false, fds: FdTable::new(), sigtable: SigTable::default(), threads: thread::ThreadTable::new(thread::ThreadCtx::zeroed()), thread_start_pc: None, wq_thread_pc: None, pthread_size: None, fall_throughs: 0, window_cap: PTR_WINDOW_CAP, canary_disturbances: 0, kq: kq::WorkqKqueue::default(), excl: None, gkq: gkq::GuestKqueues::default(), psynch: psynch::Psynch::default(), jit: jit::JitSet::default(), sleep: sleep::SleepModel::default(), sems: sema::Semaphores::default(), itimer: timer::RealTimer::default(), stall: None, reclaim: None, shared_region_end };
+        let mut b = Box_ { vm, vcpu, backings, reservations: Vec::new(), noaccess: Vec::new(), mmap_next: MMAP_BASE, bootstrap_port: None, l2_host, next_l3, last_far: 0, synthetic_tsc: SYNTH_TSC_START, cache_refault_ipa: 0, cache_refault_count: 0, cache: None, bps_armed: false, wps_armed: false, watch_ranges: Vec::new(), syscall_watch_hit: None, pac_enabled: pac, stack_top, stack_size, tlbi_stub_ready: false, fds: FdTable::new(), sigtable: SigTable::default(), threads: thread::ThreadTable::new(thread::ThreadCtx::zeroed()), thread_start_pc: None, wq_thread_pc: None, pthread_size: None, fall_throughs: 0, window_cap: PTR_WINDOW_CAP, canary_disturbances: 0, kq: kq::WorkqKqueue::default(), excl: None, gkq: gkq::GuestKqueues::default(), psynch: psynch::Psynch::default(), jit: jit::JitSet::default(), sleep: sleep::SleepModel::default(), sems: sema::Semaphores::default(), itimer: timer::RealTimer::default(), stall: None, host_clock: 0, clock_owed: 0, reclaim: None, shared_region_end };
         // M21 task 2.5: replay never runs `load_dynamic`, so the believed-stack reservation it makes
         // would not exist here and the first stack-growth fault would go unserviced and report as a
         // divergence — M21 would be record-only. Re-establish it, gated on the DYNAMIC geometry so a
@@ -5209,7 +5233,9 @@ impl Box_ {
         // padding.
         let mut sa = [0u64; 8];
         for i in 0..8 { sa[i] = hargs[i] as u64; }
+        let t0 = host_ticks();
         let (ret, ret1, err) = unsafe { host_svc(num, sa) };
+        self.host_clock = self.host_clock.wrapping_add(host_ticks().wrapping_sub(t0));
         // M35 (H2): the capture — and the guard band inside it — runs on the FAILING path too.
         // Until M35 this loop sat under `if !err` on the stated assumption that a failed syscall
         // wrote nothing; M27 narrowed it (`ps`'s 83 sysctls all succeeded), M28 measured one case
@@ -7758,7 +7784,9 @@ impl Box_ {
                 sa[1] = array.as_ptr() as u64;
                 sa[2] = spans.len().max(1) as u64;
                 if matches!(num, 540..=543) { sa[3] = args[3]; }
+                let t0 = host_ticks();
                 let (mut ret, _ret1, mut err) = unsafe { host_svc(num, sa) };
+                self.host_clock = self.host_clock.wrapping_add(host_ticks().wrapping_sub(t0));
                 let mut writes = Vec::new();
                 if reader {
                     for (&(ipa, len), pre) in spans.iter().zip(&pres) {
@@ -9188,7 +9216,12 @@ impl Box_ {
     /// M52 §3i: start watching for a stall. Record calls this once, after the initial snapshot;
     /// replay never does. Every pick `schedule_after_block` makes then restarts the watch.
     pub fn watch_for_stalls(&mut self) {
-        self.stall = Some(stall::StallWatch::new(STALL_AFTER_SECS * stall::TICKS_PER_SEC));
+        // M62 T2: record-only control plane. `RETRACE_STALL_SECS` replaces the threshold, and
+        // `RETRACE_STALL_ENDS` makes a fired line end the recording as a wall. Neither reaches the trace.
+        let secs = std::env::var("RETRACE_STALL_SECS").ok().and_then(|v| v.parse::<u64>().ok()).filter(|&n| n > 0)
+            .unwrap_or(STALL_AFTER_SECS);
+        let ends = std::env::var_os("RETRACE_STALL_ENDS").is_some_and(|v| !v.is_empty());
+        self.stall = Some(stall::StallWatch::new(secs * stall::TICKS_PER_SEC).ending(ends));
         self.stall_switched_in();
     }
 
@@ -9216,20 +9249,28 @@ impl Box_ {
     /// nothing: the ready set cannot change without a VM exit (a thread becomes runnable only by a
     /// wake from the running thread's own traps or by a deadline, which moves only on timebase
     /// reads, themselves exits), and this runs after every `vcpu.run()`.
-    fn check_stall(&mut self) {
-        let Some(w) = self.stall.as_mut() else { return };
+    fn check_stall(&mut self) -> Option<Unsupported> {
+        let w = self.stall.as_mut()?;
         let now = host_ticks();
-        if !w.elapsed(now) { return; }
+        if !w.elapsed(now) { return None; }
         let cur = self.threads.current();
         let runnable = self.threads.runnable_except(cur);
         let timed = self.threads.timed_blocked_except(cur);
         let w = self.stall.as_mut().unwrap();
+        let ends = w.ends();
         if let Some(line) = w.check(now, cur, &runnable, &timed) {
+            if ends {
+                // M62 T2: the recording ends here as at a wall; the closing line is printed once, by the CLI.
+                let what = line.strip_prefix("retrace: ").unwrap_or(&line);
+                let what = what.strip_suffix(" (see docs/walls.md#threads)").unwrap_or(what);
+                return Some(Unsupported::stall(what));
+            }
             // Not `eprintln!`, which panics once stderr's reader is gone: a diagnostic line must
             // never end a recording with the bug banner.
             use std::io::Write;
             let _ = writeln!(std::io::stderr(), "{line}");
         }
+        None
     }
 
     /// Switch the vCPU from the running thread to `tid`.
@@ -9616,7 +9657,7 @@ impl Box_ {
             // M42: RESTORED from the capture, never reset (spec §3f); see the `BoxState` field.
             kq: state.kq.clone(),
             excl: state.excl.clone(),
-            stall: None,
+            stall: None, host_clock: 0, clock_owed: 0,
             shared_region_end: state.shared_region_end,
             gkq: state.gkq.clone(),
             psynch: state.psynch.clone(),

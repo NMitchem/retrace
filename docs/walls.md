@@ -11,6 +11,10 @@ stays on disk, and `retrace replay` replays it to the same point (see
 [Incomplete recordings](#incomplete-recordings)). To see every call the program made before the wall, run the same
 `record` command again with `RETRACE_TRACE=1` set. That log is the most useful thing you can attach to a report.
 
+Under `retrace test` a wall doesn't end the run. A test binary that reaches one runs again natively, after 1
+`retrace: not recorded (<reason>)` line, and exits with the program's status, not 4. That fallback isn't a wall
+exit and has no recording to replay.
+
 A wall isn't a bug. It's a limit retrace documents, and retrace stops at it on purpose. A bug
 looks different: retrace prints this line and exits with status 70.
 

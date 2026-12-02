@@ -349,7 +349,10 @@ pub fn assert_trace_reproducible(guest: &str) {
     let (r2, t2) = record(guest);
     assert_eq!(r2.code, 0, "second recording of {guest} failed: {}", r2.stderr);
     assert_eq!(r1.stdout, r2.stdout, "stdout differed between two recordings of {guest}");
-    let (b1, b2) = (std::fs::read(&t1).expect("read trace 1"), std::fs::read(&t2).expect("read trace 2"));
+    // M62: compare with every `clock` zeroed: the recorded clock is host time and differs run to run.
+    let (e1, e2) = (retrace_trace::without_clock(retrace_trace::Reader::open(&t1).expect("read trace 1")),
+                    retrace_trace::without_clock(retrace_trace::Reader::open(&t2).expect("read trace 2")));
+    let (b1, b2) = (bincode::serialize(&e1).expect("encode 1"), bincode::serialize(&e2).expect("encode 2"));
     if b1 != b2 {
         let at = b1.iter().zip(b2.iter()).position(|(x, y)| x != y);
         panic!("two recordings of {guest} produced different traces (lengths {} vs {}, first byte \

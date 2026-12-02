@@ -64,3 +64,59 @@ fn replaying_a_stalled_recording_never_prints_the_stall_line() {
     assert_eq!(r.code, None, "the replay spins and the bound ends it: {}", r.stderr);
     assert!(!r.stderr.contains("has run for"), "{}", r.stderr);
 }
+
+/// M62 T2: the status file's one JSON object. Parsed by key, not by text, so a reordering is no failure.
+fn status_value(path: &std::path::Path, key: &str) -> Option<String> {
+    let s = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("status file {}: {e}", path.display()));
+    let pat = format!("\"{key}\":");
+    let rest = &s[s.find(&pat)? + pat.len()..];
+    // A string value may hold commas; `line` is last, so it runs to the closing `"}`.
+    let end = if key == "line" { rest.rfind("\"}").unwrap() }
+        else if let Some(inner) = rest.strip_prefix('"') { 1 + inner.find('"').unwrap() } else { rest.find([',', '}']).unwrap() };
+    Some(rest[..end].trim().trim_matches('"').to_string())
+}
+
+fn status_path(name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("retrace-status-{}-{name}.json", std::process::id()))
+}
+
+#[test]
+fn a_stall_ends_the_recording_when_asked() {
+    let trace = std::env::temp_dir().join(format!("retrace-stall-{}-ends.bin", std::process::id()));
+    let status = status_path("stall");
+    let r = util::run_bounded(util::bin(),
+        &["record", "--status", status.to_str().unwrap(), "-o", trace.to_str().unwrap(), retrace_guest::STALL_DYN],
+        &[("RETRACE_STALL_ENDS", "1"), ("RETRACE_STALL_SECS", "2")], 60);
+    assert_eq!(r.code, Some(4), "a stall ends like a wall; stderr: {}", r.stderr);
+    assert_eq!(status_value(&status, "kind").as_deref(), Some("stall"));
+    let line = status_value(&status, "line").unwrap();
+    assert!(line.contains("has run for"), "{line}");
+    assert!(!r.stderr.contains("has run for"), "the line is in the status file only: {}", r.stderr);
+}
+
+#[test]
+fn status_file_names_each_ending() {
+    let run = |name: &str, prog: &str| {
+        let trace = std::env::temp_dir().join(format!("retrace-status-{}-{name}.bin", std::process::id()));
+        let status = status_path(name);
+        let r = util::run_bounded(util::bin(),
+            &["record", "--status", status.to_str().unwrap(), "-o", trace.to_str().unwrap(), prog], &[], 120);
+        (r, status)
+    };
+    let (r, s) = run("exit", retrace_guest::HELLO_DYN);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert_eq!(status_value(&s, "kind").as_deref(), Some("exit"));
+    assert_eq!(status_value(&s, "code").as_deref(), Some("0"));
+
+    let (r, s) = run("crash", retrace_guest::CRASHY);
+    assert_eq!(r.code, Some(139), "{}", r.stderr);
+    assert_eq!(status_value(&s, "kind").as_deref(), Some("crash"));
+    assert_eq!(status_value(&s, "signal").as_deref(), Some("11"));
+    assert!(!r.stderr.contains("retrace: the program was killed"), "{}", r.stderr);
+
+    let (r, s) = run("wall", retrace_guest::FC_SPAWN_CHILD);
+    assert_eq!(r.code, Some(4), "{}", r.stderr);
+    assert_eq!(status_value(&s, "kind").as_deref(), Some("wall"));
+    assert!(status_value(&s, "line").unwrap().contains("posix_spawn"));
+    assert!(!r.stderr.contains("posix_spawn"), "the wall line is in the status file only: {}", r.stderr);
+}
