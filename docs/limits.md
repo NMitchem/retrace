@@ -20,7 +20,7 @@ And when not to:
   rerun.
 - A Python or JavaScript bug. retrace records the interpreter, so you'd be debugging its machine code, not your
   script.
-- Anything that needs the network or a child process.
+- Anything that needs the network. A bug inside a child process the program starts, because the child isn't recorded.
 
 ## What it runs, and where it stops
 
@@ -48,8 +48,7 @@ spins waiting for another one, without ever blocking, hangs the run. After 20 se
 1 `retrace: thread N has run for 20 s` line naming the threads it's starving (ready to run, or waiting on a
 timeout). A program that spins without a system call never reaches its `alarm` either.
 
-**A test run under `retrace test` can run twice.** When retrace can't record a test binary (child processes,
-network sockets, a GUI, a thread that spins while others wait, a run past the time budget, low disk space), it
+**A test run under `retrace test` can run twice.** When retrace can't record a test binary (network sockets, a GUI, a thread that spins while others wait, a run past the time budget, low disk space), it
 runs the binary natively after 1 `retrace: not recorded` line. If the recording had started, the test runs
 again from the beginning, so its side effects, such as files it writes, happen twice. A failure is confirmed with
 a native run. If that run passes, the failure happened only under recording; the exit status is then the native
@@ -59,10 +58,14 @@ happens only after a failure. Benchmarks (a binary run with `--bench`) are not r
 
 **One process.** A program that replaces itself (`execve`, `posix_spawn` with `POSIX_SPAWN_SETEXEC`, a `#!`
 script) runs, recorded and replayed, and the debugger follows each image. A program that starts a child with
-`posix_spawn`, `system()` or `popen()` stops at a wall, and `fork` fails with `EAGAIN`. A Rust test that runs a
-command through `std::process::Command` stops at the same wall. With Xcode selected, an `xcrun` shim such as
-`/usr/bin/git` can start a child first (when xcrun's cache is cold), which stops at that wall: run the tool
-itself, or select the Command Line Tools.
+`posix_spawn`, `system()`, `popen()` or Rust's `std::process::Command` records and replays, and `fork` fails with
+`EAGAIN`. The child itself runs natively and isn't recorded, so `retrace debug` sees the parent only. While the
+parent waits for a child, or reads a pipe the child holds, no other thread of the parent runs. What a child
+writes to an inherited terminal is shown while recording and is absent on replay. A child gets only the descriptors
+the spawn's file actions name and the parent's standard descriptors that are still open, whatever their
+close-on-exec flag; natively a descriptor without the flag would be inherited too. Rust's `Command` never relies on
+that. A few shapes still stop at a wall (a `SIGCHLD` handler, `waitid`, a `kevent` on a child's pipe): see
+[walls](walls.md#process-creation).
 
 **Command-line programs only.** XPC service lookups, I/O Kit and GUI frameworks aren't modelled. kqueue, `poll`
 and `select` readiness cover only a program's own pipes and `socketpair`s, so waiting on a terminal, an inherited
@@ -74,12 +77,12 @@ and so does a handled signal sent to a thread blocked in a condition variable or
 
 **A system call or Mach message retrace has no model for stops the recording at a wall.** In the latest sweep, 46
 of the 54 Apple binaries in the committed sample recorded and replayed with native's stdout and exit status, and
-48 recorded and replayed identically. Most of the rest start another process, which stops at a wall, or print
+48 recorded and replayed identically. Most of the rest stop at another call retrace doesn't model, or print
 host state.
 
 **Small programs mostly just work.** Of the 42 small C, C++, Rust and Swift programs in the first-contact corpus
 (`firstcontact_e2e`), the kind a newcomer tries first, 39 record and replay as they run natively. The other 3 are a
-program that starts a child process, which stops at a wall, and 2 Swift programs that stop at a libdispatch call
+program that starts a child process (unmeasured since children were supported), and 2 Swift programs that stop at a libdispatch call
 retrace doesn't model (a workloop, a workqueue opcode).
 
 **A recording holds the program's environment.** A recording you share shares it. Run retrace under `env -i` to
