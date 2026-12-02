@@ -230,6 +230,25 @@ fn apply_retention(dir: &Path, newest: &Path) {
         kept.push((p.clone(), reference.duration_since(mtime(&p)).map(|d| d.as_secs()).unwrap_or(0)));
     }
     for v in retention_victims(&kept, KEEP, YOUNG_SECS) { let _ = std::fs::remove_file(v); }
+    // What an interrupted run left behind: hidden partials and status files, swept by the same young-file rule.
+    let mut hidden = Vec::new();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        let n = p.file_name().and_then(OsStr::to_str).unwrap_or("");
+        if is_hidden_leftover(n) { hidden.push((p.clone(), reference.duration_since(mtime(&p)).map(|d| d.as_secs()).unwrap_or(0))); }
+    }
+    for v in sweep_victims(&hidden, YOUNG_SECS) { let _ = std::fs::remove_file(v); }
+}
+
+/// A hidden file `retrace test` makes while it runs: `.<name>.<pid>.retrace.partial`, `.<name>.<pid>.status[.tmp]`.
+fn is_hidden_leftover(n: &str) -> bool {
+    n.starts_with('.') && (n.ends_with(".retrace.partial") || n.ends_with(".status") || n.ends_with(".status.tmp"))
+}
+
+/// Of hidden leftovers (path, age in seconds), those at least `young_secs` old; a younger one may be a live run's.
+/// They never count toward the cap of kept recordings.
+pub fn sweep_victims(hidden: &[(PathBuf, u64)], young_secs: u64) -> Vec<PathBuf> {
+    hidden.iter().filter(|e| e.1 >= young_secs).map(|e| e.0.clone()).collect()
 }
 
 /// `<reason>` of a fallback line from retrace's own last line: no `retrace: ` prefix, no ` - see <url>` suffix.
@@ -273,6 +292,9 @@ pub fn run(a: &[String]) -> i32 {
     let pid = std::process::id();
     let status_path = dir.join(format!(".{name}.{pid}.status"));
     let trace = dir.join(format!("{name}.{pid}.retrace"));
+    // Recorded under a hidden name and renamed only when kept, so an interrupted run never leaves a recording
+    // that counts among the newest eight.
+    let partial = dir.join(format!(".{name}.{pid}.retrace.partial"));
     let natively = |why: String| -> i32 {
         say(&format!("retrace: not recorded ({why}): running {name} natively"));
         exec_native(program, args)
@@ -288,7 +310,7 @@ pub fn run(a: &[String]) -> i32 {
     let exe = match std::env::current_exe() { Ok(e) => e, Err(e) => return natively(format!("retrace failed: {e}")) };
     let tmp_status = format!("{}.tmp", status_path.display());
     let budget = env_secs("RETRACE_TEST_BUDGET", DEFAULT_BUDGET);
-    let mut child = match Command::new(&exe).arg("record").arg("--status").arg(&status_path).arg("-o").arg(&trace)
+    let mut child = match Command::new(&exe).arg("record").arg("--status").arg(&status_path).arg("-o").arg(&partial)
         .arg(program).args(args).env("RETRACE_STALL_ENDS", "1").spawn()
     {
         Ok(c) => c,
@@ -298,7 +320,7 @@ pub fn run(a: &[String]) -> i32 {
     let text = std::fs::read_to_string(&status_path).ok();
     let _ = std::fs::remove_file(&status_path);
     let _ = std::fs::remove_file(&tmp_status);
-    let drop_trace = || { let _ = std::fs::remove_file(&trace); };
+    let drop_trace = || { let _ = std::fs::remove_file(&partial); };
 
     let status = match (&waited, text.as_deref().and_then(parse_status)) {
         (None, _) => None,
@@ -324,17 +346,29 @@ pub fn run(a: &[String]) -> i32 {
         }
         // 6. A failure: keep it, explain it, confirm it natively.
         Some(_) => {
+            if let Err(e) = std::fs::rename(&partial, &trace) {
+                drop_trace();
+                say(&format!("retrace: not recorded (cannot keep the recording: {e}): running {name} natively"));
+                return exec_native(program, args);
+            }
             apply_retention(&dir, &trace);
             explain(&exe, &trace);
-            let native = Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
-                .ok().and_then(|mut c| wait_bounded(&mut c, budget));
-            match native {
-                Some(st) if st.success() => {
-                    say("retrace: a native run passed; this failure happened only under recording (a flaky test, or retrace's own infidelity): the recording is kept");
-                    0
-                }
-                Some(st) => { say(&format!("retrace: a native run fails too (exit {})", code_of(st))); code_of(st) }
-                None => { say(&format!("retrace: a native run fails too (exit {})", 128 + libc::SIGKILL)); 128 + libc::SIGKILL }
+            // The recorded run's own status: what the program did, and what we exit with if a native run cannot tell.
+            let recorded = status.as_ref().map(|s| match (s.kind.as_str(), s.code, s.signal) {
+                ("exit", Some(c), _) => c as i32,
+                (_, _, Some(sig)) => 128 + sig as i32,
+                _ => 1,
+            }).unwrap_or(1);
+            match Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+                Err(e) => { say(&format!("retrace: could not run {name} natively: {e}")); recorded }
+                Ok(mut c) => match wait_bounded(&mut c, budget) {
+                    Some(st) if st.success() => {
+                        say("retrace: a native run passed; this failure happened only under recording (a flaky test, or retrace's own infidelity): the recording is kept");
+                        0
+                    }
+                    Some(st) => { say(&format!("retrace: a native run fails too (exit {})", code_of(st))); code_of(st) }
+                    None => { say(&format!("retrace: a native run did not finish within {budget} s: the recording is kept")); recorded }
+                },
             }
         }
     }
@@ -347,9 +381,13 @@ fn explain(exe: &Path, trace: &Path) {
     cmd.arg("debug").arg(trace).args(["--script", "explain"]);
     match crate::tool::run(&mut cmd, None, secs) {
         Ok(o) => {
-            for l in String::from_utf8_lossy(&o.stdout).lines().filter(|l| l.starts_with("retrace:")) { say(l); }
+            let text = String::from_utf8_lossy(&o.stdout);
+            let mut any = false;
+            for l in text.lines().filter(|l| l.starts_with("retrace:")) { say(l); any = true; }
+            if !any { say(&format!("retrace: no explanation: ask retrace debug {}", trace.display())); }
         }
-        Err(_) => say(&format!("retrace: no explanation within {secs} s: ask retrace debug {}", trace.display())),
+        Err(crate::tool::ToolError::TimedOut) => say(&format!("retrace: no explanation within {secs} s: ask retrace debug {}", trace.display())),
+        Err(crate::tool::ToolError::Spawn(e)) => say(&format!("retrace: could not run explain ({e}): ask retrace debug {}", trace.display())),
     }
 }
 
@@ -417,6 +455,18 @@ mod tests {
         std::fs::write(home.join("config.toml"), "[target.aarch64-apple-darwin]\nrunner = \"homewrap\"\n").unwrap();
         assert_eq!(project_runner(Some(&sub), &home), Some(vec!["homewrap".into()]));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_sweep_spares_young_hidden_files_and_they_never_count() {
+        assert!(is_hidden_leftover(".a-0123456789abcdef.12.retrace.partial"));
+        assert!(is_hidden_leftover(".a.12.status") && is_hidden_leftover(".a.12.status.tmp"));
+        assert!(!is_hidden_leftover("a.12.retrace") && !is_hidden_leftover(".keep.me"));
+        let h = vec![(p(".a.1.retrace.partial"), 5000), (p(".a.2.status"), 9000), (p(".a.3.retrace.partial"), 30), (p(".a.4.status.tmp"), 599)];
+        assert_eq!(sweep_victims(&h, 600), vec![p(".a.1.retrace.partial"), p(".a.2.status")]);
+        // Ten hidden leftovers beside eight kept recordings change nothing about the kept ones' victims.
+        let kept: Vec<_> = (0..8u64).map(|a| (p(&format!("r{a}")), a)).collect();
+        assert!(retention_victims(&kept, 8, 600).is_empty());
     }
 
     #[test]
