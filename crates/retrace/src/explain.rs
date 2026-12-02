@@ -11,7 +11,7 @@ pub fn primitive_size(rust_type: &str) -> Option<u64> {
     for p in ["&mut ", "&", "*const ", "*mut "] {
         if let Some(pointee) = t.strip_prefix(p) {
             let pointee = pointee.trim();
-            let slice = pointee.starts_with('[') && !pointee.contains(';');
+            let slice = is_slice(pointee);
             return if pointee == "str" || slice || pointee.starts_with("dyn ") { None } else { Some(8) };
         }
     }
@@ -22,6 +22,21 @@ pub fn primitive_size(rust_type: &str) -> Option<u64> {
         "u64" | "i64" | "usize" | "isize" | "f64" => Some(8),
         _ => None,
     }
+}
+
+/// Whether a pointee type is a slice `[T]`: bracketed, with no `;` at bracket depth 1 (that would be an array `[T; N]`).
+fn is_slice(t: &str) -> bool {
+    if !(t.starts_with('[') && t.ends_with(']')) { return false; }
+    let mut depth = 0;
+    for c in t.chars() {
+        match c {
+            '[' => depth += 1,
+            ']' => depth -= 1,
+            ';' if depth == 1 => return false,
+            _ => {}
+        }
+    }
+    true
 }
 
 /// A named field of a JSON object.
@@ -166,6 +181,9 @@ mod tests {
             assert_eq!(primitive_size(fat), None, "{fat} is a fat pointer");
         }
         assert_eq!(primitive_size("&[u8; 4]"), Some(8));
+        assert_eq!(primitive_size("&[[u8; 4]]"), None);
+        assert_eq!(primitive_size("*const [[u8; 4]]"), None);
+        assert_eq!(primitive_size("&[[u8; 4]; 2]"), Some(8));
         assert_eq!(primitive_size("&mut i64"), Some(8));
     }
 
