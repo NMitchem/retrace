@@ -7,7 +7,14 @@ use crate::json::J;
 /// The size of a value of a primitive Rust type, as a last-write watch needs it; `None` for anything else.
 pub fn primitive_size(rust_type: &str) -> Option<u64> {
     let t = rust_type.trim();
-    if t.starts_with('&') || t.starts_with("*const ") || t.starts_with("*mut ") { return Some(8); }
+    // A pointer is 8 bytes unless its pointee is unsized (str, a slice, a trait object): that is a 16-byte fat pointer.
+    for p in ["&mut ", "&", "*const ", "*mut "] {
+        if let Some(pointee) = t.strip_prefix(p) {
+            let pointee = pointee.trim();
+            let slice = pointee.starts_with('[') && !pointee.contains(';');
+            return if pointee == "str" || slice || pointee.starts_with("dyn ") { None } else { Some(8) };
+        }
+    }
     match t {
         "bool" | "u8" | "i8" => Some(1),
         "u16" | "i16" => Some(2),
@@ -65,7 +72,14 @@ pub fn frame_text(frame: &J) -> String {
 /// The program's own frames after the first, at most `max`, as `function at file:line`.
 pub fn callers(frames: &J, max: usize) -> Vec<String> {
     let J::Arr(fs) = frames else { return Vec::new() };
-    fs.iter().skip(1).filter(|f| is_own_frame(f)).take(max).map(frame_text).collect()
+    // A `::{closure…}` frame of the previous kept frame's function is libtest's wrapper around it: left out.
+    let mut kept: Vec<(String, String)> = Vec::new();
+    for f in fs.iter().skip(1).filter(|f| is_own_frame(f)) {
+        let name = get_str(f, "function").unwrap_or("").to_string();
+        if kept.last().is_some_and(|(prev, _)| name.strip_prefix(prev.as_str()).is_some_and(|r| r.starts_with("::{"))) { continue; }
+        kept.push((name, frame_text(f)));
+    }
+    kept.into_iter().take(max).map(|(_, t)| t).collect()
 }
 
 /// The little-endian bytes in a hex string (`last-write`'s `value_after`).
@@ -148,6 +162,11 @@ mod tests {
         assert_eq!(primitive_size("usize"), Some(8));
         assert_eq!(primitive_size("alloc::string::String"), None);
         assert_eq!(primitive_size("(i32, i32)"), None);
+        for fat in ["&str", "&mut str", "&[u8]", "&mut [i32]", "&dyn core::fmt::Debug", "*const [u8]", "*const str", "*mut dyn Foo"] {
+            assert_eq!(primitive_size(fat), None, "{fat} is a fat pointer");
+        }
+        assert_eq!(primitive_size("&[u8; 4]"), Some(8));
+        assert_eq!(primitive_size("&mut i64"), Some(8));
     }
 
     #[test]
@@ -167,8 +186,7 @@ mod tests {
         assert_eq!(own_frame(&J::Arr(vec![frame("_main", None)])), Some(0));
         assert_eq!(own_frame(&J::Arr(vec![frame("_start", Some("dyld"))])), None);
         assert_eq!(callers(&frames, 3), vec![
-            "ledger::tests::settling_four_hundred_leaves_the_rest at src/lib.rs:7".to_string(),
-            "ledger::tests::settling_four_hundred_leaves_the_rest::{{closure}} at src/lib.rs:7".to_string()]);
+            "ledger::tests::settling_four_hundred_leaves_the_rest at src/lib.rs:7".to_string()]);
     }
 
     #[test]

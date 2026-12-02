@@ -111,3 +111,25 @@ fn explain_says_a_temporary_is_a_temporary() {
     let o: serde_json::Value = serde_json::from_str(js.lines().next().unwrap()).unwrap();
     assert_eq!(o["panics"][0]["operand"]["temporary"], true, "{o}");
 }
+
+/// A panic with no assert operands (`assert!` with a message): the panic, its frame and the ask line still print.
+#[test]
+fn explain_a_panic_without_operands() {
+    if skip("explain_a_panic_without_operands") { return; }
+    let dir = copy_fixture(LEDGER_MANIFEST, "explain-plain");
+    let lib = dir.join("src/lib.rs");
+    let src = std::fs::read_to_string(&lib).unwrap();
+    let edited = src.replace("assert_eq!(l.balance, 100);", "assert!(l.balance == 100, \"balance wrong\");");
+    assert_ne!(src, edited, "the fixture's assert moved");
+    std::fs::write(&lib, edited).unwrap();
+    let (code, out) = readme_recipe_in(&dir, &[]);
+    assert_eq!(code, Some(101), "{out}");
+    let pairs = saved_after_running(&out);
+    let (_, trace) = pairs.iter().find(|(r, _)| r.contains("unittests")).unwrap_or_else(|| panic!("{pairs:?}\n{out}"));
+    let (code, text, err) = debug(trace, &["--script", "explain"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(text.contains("retrace: panic on thread "), "{text}");
+    assert!(text.contains("retrace:   in ledger::tests::settling_four_hundred_leaves_the_rest at ") && text.contains("lib.rs:"), "{text}");
+    assert!(!text.contains("left is a value"), "no operand: {text}");
+    assert!(text.lines().any(|l| l.starts_with("retrace:   ask: retrace debug ")), "{text}");
+}
