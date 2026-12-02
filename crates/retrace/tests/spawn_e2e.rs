@@ -193,3 +193,29 @@ fn a_redirected_stdout_is_inherited_as_the_file() {
     }
     let _ = (std::fs::remove_file(&file), std::fs::remove_file(&trace));
 }
+
+// M63 t2: pipes between the parent and a child. The child's bytes reach the parent through the pipe, so they are in
+// the recording: native, record and both replays print the same, and a replay reads no host pipe.
+
+#[test]
+fn a_child_pipe_read_to_eof_records_and_replays() {
+    as_native("pipe", &[], 2, Some("got:child line\n[11 bytes, n=0]\nexit=0\n"));
+}
+
+#[test]
+fn a_big_child_pipe_through_poll_records_and_replays() {
+    as_native("big", &[], 2, Some("read=300000\nexit=0\n"));
+}
+
+#[test]
+fn a_big_child_pipe_through_select_records_and_replays() {
+    as_native("select", &[], 2, Some("read=300000\nexit=0\n"));
+}
+
+#[test]
+fn a_child_reading_and_writing_pipes_records_and_replays() {
+    as_native("stdin", &[], 2, Some("got:ping\n[5 bytes, n=0]\nexit=0\n"));
+}
+
+#[test]
+fn kevent_on_a_child_pipe_walls() { wall("kevent", "parent: registering\n", "kevent on a child's pipe"); }

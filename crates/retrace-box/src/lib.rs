@@ -7617,6 +7617,9 @@ impl Box_ {
             _ => return Ok(()),
         };
         let Some(e) = self.gkq.io_end(args[0]) else { return Ok(()) };
+        // M63 §6b: an end of a pipe a child holds is a real wait for a real process, forwarded and replayed like a
+        // file's, never a wall; the model keeps no count for it.
+        if e.external { return Ok(()); }
         if e.nonblock || flags & MSG_DONTWAIT != 0 || !e.other_open { return Ok(()); }
         if (read && !e.readable) || (!read && !e.writable) { return Ok(()); }
         let len = match len {

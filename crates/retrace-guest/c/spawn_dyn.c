@@ -3,6 +3,9 @@
 // line, replays add none). Every mode prints its result lines. The children inherit this program's stdio.
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <sys/event.h>
+#include <sys/select.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
@@ -38,6 +41,50 @@ static void wait_mark(off_t before) {
 static void report(int st) {
     if (WIFSIGNALED(st)) printf("signaled=%d\n", WTERMSIG(st));
     else printf("exit=%d\n", WEXITSTATUS(st));
+}
+
+
+// M63 t2: pipes between the parent and a child. Every end is FD_CLOEXEC, so a child holds only what its file
+// actions dup2 for it, natively and under retrace alike.
+static void mkpipe(int p[2]) {
+    if (pipe(p)) { perror("pipe"); exit(1); }
+    fcntl(p[0], F_SETFD, FD_CLOEXEC); fcntl(p[1], F_SETFD, FD_CLOEXEC);
+}
+
+// Spawn `cmd` with `out_w` as its stdout and, if >= 0, `in_r` as its stdin.
+static int sh_pipes(pid_t *pid, const char *cmd, int in_r, int out_w) {
+    posix_spawn_file_actions_t fa; posix_spawn_file_actions_init(&fa);
+    if (in_r >= 0) posix_spawn_file_actions_adddup2(&fa, in_r, 0);
+    posix_spawn_file_actions_adddup2(&fa, out_w, 1);
+    return sh(pid, cmd, NULL, &fa);
+}
+
+// Read `fd` to EOF, a blocking read at a time, and print what came.
+static void read_all_print(int fd) {
+    char buf[4096]; ssize_t n; size_t total = 0;
+    printf("got:");
+    while ((n = read(fd, buf, sizeof buf)) > 0) { fwrite(buf, 1, n, stdout); total += n; }
+    printf("[%zu bytes, n=%zd]\n", total, n);
+}
+
+static void set_nonblock(int fd) { fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK); }
+
+// Read `fd` (O_NONBLOCK) to EOF, waiting with poll or select; returns the byte count.
+static size_t drain(int fd, int use_select) {
+    static char buf[65536]; size_t total = 0;
+    for (;;) {
+        if (use_select) {
+            fd_set rs; FD_ZERO(&rs); FD_SET(fd, &rs);
+            if (select(fd + 1, &rs, NULL, NULL, NULL) < 0) { perror("select"); exit(1); }
+        } else {
+            struct pollfd pf = {fd, POLLIN, 0};
+            if (poll(&pf, 1, -1) < 0) { perror("poll"); exit(1); }
+        }
+        ssize_t n = read(fd, buf, sizeof buf);
+        if (n > 0) total += n;
+        else if (n == 0) return total;
+        else if (errno != EAGAIN) { perror("read"); exit(1); }
+    }
 }
 
 static void on_chld(int s) { (void)s; }
@@ -127,6 +174,40 @@ int main(int argc, char **argv) {
         waitpid(pid, &st, 0); report(st);
         printf("killing a reaped child\n"); fflush(stdout);
         printf("kill=%d\n", kill(pid, SIGTERM));
+    } else if (!strcmp(mode, "pipe")) {
+        int p[2]; mkpipe(p);
+        rc = sh_pipes(&pid, "echo child line", -1, p[1]);
+        if (rc) { printf("spawn errno=%d\n", rc); return 1; }
+        close(p[1]);
+        read_all_print(p[0]);
+        waitpid(pid, &st, 0); report(st);
+    } else if (!strcmp(mode, "big") || !strcmp(mode, "select")) {
+        int p[2]; mkpipe(p);
+        rc = sh_pipes(&pid, "head -c 300000 /dev/zero", -1, p[1]);
+        if (rc) { printf("spawn errno=%d\n", rc); return 1; }
+        close(p[1]);
+        set_nonblock(p[0]);
+        printf("read=%zu\n", drain(p[0], !strcmp(mode, "select")));
+        waitpid(pid, &st, 0); report(st);
+    } else if (!strcmp(mode, "stdin")) {
+        int in[2], out[2]; mkpipe(in); mkpipe(out);
+        rc = sh_pipes(&pid, "cat", in[0], out[1]);
+        if (rc) { printf("spawn errno=%d\n", rc); return 1; }
+        close(in[0]); close(out[1]);
+        if (write(in[1], "ping\n", 5) != 5) return 1;
+        close(in[1]);
+        read_all_print(out[0]);
+        waitpid(pid, &st, 0); report(st);
+    } else if (!strcmp(mode, "kevent")) {
+        int p[2]; mkpipe(p);
+        rc = sh_pipes(&pid, "echo child line", -1, p[1]);
+        if (rc) { printf("spawn errno=%d\n", rc); return 1; }
+        close(p[1]);
+        printf("parent: registering\n"); fflush(stdout);
+        int kq = kqueue();
+        struct kevent ev; EV_SET(&ev, p[0], EVFILT_READ, EV_ADD, 0, 0, NULL);
+        printf("kevent=%d\n", kevent(kq, &ev, 1, NULL, 0, NULL));
+        waitpid(pid, &st, 0); report(st);
     } else { fprintf(stderr, "spawn_dyn: unknown mode %s\n", mode); return 2; }
     return 0;
 }

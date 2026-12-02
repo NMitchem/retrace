@@ -1731,10 +1731,18 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>)
             // or the sets, now or at a later wake, are box output the mirror recomputes from the same
             // guest memory and box state; the exit-time full-memory comparison still covers every byte.
             Stop::Syscall { num, args } if retrace_arch::is_poll_family(num) => {
-                let (rc, err) = b.guest_poll(num, args).map_err(wall_or_bug)?;
-                w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err, writes: vec![], thread, clock: b.take_host_clock() })
-                    .map_err(|e| format!("append poll: {e}"))?; count += 1;
-                b.set_x0_err_and_return(rc, err);
+                // M63 §6b: a set that holds an end of a pipe a child holds is forwarded as one host call, and its
+                // answer recorded as writes; replay applies them. Any other set is M53's model, below.
+                if let Some((rc, err, writes)) = b.forward_poll_external(num, &args).map_err(wall_or_bug)? {
+                    w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err, writes, thread, clock: b.take_host_clock() })
+                        .map_err(|e| format!("append poll: {e}"))?; count += 1;
+                    b.set_x0_err_and_return(rc, err);
+                } else {
+                    let (rc, err) = b.guest_poll(num, args).map_err(wall_or_bug)?;
+                    w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err, writes: vec![], thread, clock: b.take_host_clock() })
+                        .map_err(|e| format!("append poll: {e}"))?; count += 1;
+                    b.set_x0_err_and_return(rc, err);
+                }
             }
             // M53 §3g: flock is forwarded with LOCK_NB added (Box_::forward_flock), so the recorder
             // never waits; a call that would wait is a wall. The landmark carries the GUEST's args
@@ -3810,6 +3818,18 @@ impl ReplaySession {
                             // `verify_thread` and adds none. A refusal is a divergence, never a panic.
                             if retrace_arch::is_poll_family(num) {
                                 let name = retrace_arch::syscall_display(num);
+                                // M63 §6b: the record arm's external set (same box state, same decision): the
+                                // recorded answer is applied and no host poll is made.
+                                match self.b.poll_is_external(num, &args) {
+                                    Ok(true) => {
+                                        self.b.apply_and_return(*ret, *err, writes);
+                                        return self.finish_event();
+                                    }
+                                    Ok(false) => {}
+                                    Err(m) => return Err(Divergence { landmark: self.idx, pc, detail: format!(
+                                        "{name} refused on replay, though the recording accepted it \
+                                         — replay diverged before this landmark: {m}") }),
+                                }
                                 let (rc, e) = match self.b.guest_poll(num, args) {
                                     Ok(r) => r,
                                     Err(m) => return Err(Divergence { landmark: self.idx, pc, detail: format!(

@@ -113,6 +113,10 @@ here, each naming itself in the line:
   action on a descriptor the program has closed, or a binary preference with a cputype.
 - A `posix_spawn` attribute or extension outside the list below (`POSIX_SPAWN_SETPGROUP` is accepted for a
   child), named by value.
+- A `kevent` on an end of a pipe a child holds (`kevent on a child's pipe`): the child's writes never pass through
+  a call of the program's, so the model can't tell when the end is ready. `poll`, `select` and `pselect` over such a
+  pipe are fine (retrace makes the one call on the host and records the answer), unless the set also holds a guest
+  kqueue, or `pselect` carries a signal mask.
 - `waitid` and `vfork`. `fork` returns `EAGAIN`, and what the program does next with that error is up to it.
 
 The child gets only the descriptors the spawn's file actions name and the program's standard descriptors still open (a stdout the program redirected to a file or pipe is inherited, one it closed is not),

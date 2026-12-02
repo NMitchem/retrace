@@ -291,12 +291,18 @@ impl Box_ {
         let call = self.read_exec_call(retrace_arch::SYS_POSIX_SPAWN, *args).map_err(|e| wall(format!(
             "posix_spawn: replay cannot read the call the recording started a child with ({e:?}), so replay diverged before this landmark (syscall 244)")))?;
         let plan = call.spawn.expect("a posix_spawn call carries a plan");
+        // M63 t2: every guest pipe end the child holds makes its whole pipe external (both ends), so the model
+        // stops counting it: the child's bytes never pass through a guest call. `fds` includes an inherited 0, 1
+        // or 2 slot that is a guest pipe end (a guest that `dup2`d a pipe over its stdout). Both sides run this,
+        // so replay's model matches record's with nothing recorded.
+        // Known limits: a NULL `*pid` leaves the child untracked, and a source host fd
+        // that equals a child number an earlier action made is not told apart.
+        let held = held_fds(&self.fds, &plan);
+        for &fd in &held {
+            self.gkq.mark_external(u64::from(fd)).map_err(|m| Unsupported::from_marked(&m).unwrap_or_else(|| wall(m)))?;
+        }
         let Some(pid) = pid else { return Ok(()) };
-        // Task 2 marks the pipe ends among `fds` external here (`self.gkq.mark_external(fd)`). `fds` includes an
-        // inherited 0, 1 or 2 slot that is a guest pipe end (a guest that `dup2`d a pipe over its stdout).
-        // Known limits: a NULL `*pid` leaves the child untracked, and a source host fd that equals a child number
-        // an earlier action made is not told apart.
-        self.children.add(Child { pid, reaped: false, fds: held_fds(&self.fds, &plan) });
+        self.children.add(Child { pid, reaped: false, fds: held });
         Ok(())
     }
 }
@@ -335,5 +341,193 @@ impl Drop for IgnoreGuard {
             // SAFETY: restores the action the guard replaced.
             unsafe { libc::sigaction(*sig, old, std::ptr::null_mut()); }
         }
+    }
+}
+
+// ---- M63 t2: poll, select and pselect over a pipe a child holds ----
+
+/// A poll-family call that has an external end in its set, parsed.
+enum ExtCall {
+    /// `poll`: the array at `va` as the guest passed it, and the timeout in ms.
+    Poll { va: u64, raw: Vec<u8>, timeout_ms: i32 },
+    /// `select`/`pselect`: `nfds`, the guest VAs of the three sets (0 for NULL), the read and write sets as
+    /// passed, and the timeout struct's 16 bytes (None for NULL).
+    Select { nfds: usize, vas: [u64; 3], rset: Vec<u8>, wset: Vec<u8>, timeout: Option<[u8; 16]> },
+}
+
+/// A host descriptor no process has open, so a closed guest descriptor in a `poll` array answers `POLLNVAL`.
+const NO_SUCH_HOST_FD: i32 = 1 << 20;
+/// `FD_SETSIZE`: the host's `select` takes descriptors below it.
+const FD_SETSIZE: usize = 1024;
+
+impl Box_ {
+    /// M63 §6b: is this `poll`, `select` or `pselect` one whose set holds an end of a pipe a child holds? Both
+    /// sides ask it with the call's `(num, args)` and the box state they share, so they agree; a call whose
+    /// arguments cannot be read, or whose set has no external end, is M53's (`guest_poll` answers it, EFAULT
+    /// and all). Makes the reply's pages present on the way (`prepare_reply`), as record and replay both need
+    /// before the reply is written. A mixed set the host cannot answer is a wall by value.
+    pub fn poll_is_external(&mut self, num: u64, args: &[u64; 8]) -> Result<bool, String> {
+        Ok(self.parse_external_poll(num, args)?.is_some())
+    }
+
+    fn parse_external_poll(&mut self, num: u64, args: &[u64; 8]) -> Result<Option<ExtCall>, String> {
+        let name = retrace_arch::syscall_display(num);
+        let wall = |why: String| retrace_arch::wall(WallCategory::ProcessCreation, format!("{name} {why}"));
+        let is_poll = matches!(num, retrace_arch::SYS_POLL | retrace_arch::SYS_POLL_NOCANCEL);
+        let call = if is_poll {
+            let (va, nfds, ms) = (args[0], args[1] as u32, args[2] as u32 as i32);
+            // The longest array M53 reads; a longer one is M53's wall.
+            if nfds > 4096 { return Ok(None); }
+            let len = nfds as usize * 8;
+            let raw = if len == 0 { vec![] } else { match self.read_va_checked(va, len) { Some(b) => b, None => return Ok(None) } };
+            if !raw.chunks_exact(8).any(|e| {
+                let fd = i32::from_le_bytes(e[..4].try_into().unwrap());
+                fd >= 0 && self.gkq.is_external(fd as u64)
+            }) { return Ok(None); }
+            if len > 0 && !self.prepare_reply(va, len) { return Ok(None); }
+            ExtCall::Poll { va, raw, timeout_ms: ms }
+        } else {
+            let nfds = args[0] as u32 as i32;
+            if !(0..=FD_SETSIZE as i32).contains(&nfds) { return Ok(None); }
+            let nfds = nfds as usize;
+            let len = nfds.div_ceil(32) * 4;
+            let mut sets: [Vec<u8>; 3] = Default::default();
+            for (i, set) in sets.iter_mut().enumerate() {
+                if args[1 + i] == 0 { continue; }
+                *set = match self.read_va_checked(args[1 + i], len) { Some(b) => b, None => return Ok(None) };
+            }
+            let in_set = |fd: usize| Self::set_has(&sets[0], fd) || Self::set_has(&sets[1], fd);
+            if !(0..nfds).any(|fd| in_set(fd) && self.gkq.is_external(fd as u64)) { return Ok(None); }
+            let timeout = if args[4] == 0 { None } else {
+                match self.read_va_checked(args[4], 16) { Some(t) => Some(<[u8; 16]>::try_from(&t[..]).unwrap()), None => return Ok(None) }
+            };
+            for i in 0..3 {
+                if args[1 + i] != 0 && len > 0 && !self.prepare_reply(args[1 + i], len) { return Ok(None); }
+            }
+            if matches!(num, retrace_arch::SYS_PSELECT | retrace_arch::SYS_PSELECT_NOCANCEL) && args[5] != 0 {
+                return Err(wall(format!("with a signal mask at {:#x}, over a pipe a child holds: swapping the mask for \
+                                         the wait is not modelled", args[5])));
+            }
+            let [rset, wset, _] = sets;
+            ExtCall::Select { nfds, vas: [args[1], args[2], args[3]], rset, wset, timeout }
+        };
+        // Every descriptor in the set needs a host descriptor to be forwarded; a guest kqueue has none.
+        let fds: Vec<u64> = match &call {
+            ExtCall::Poll { raw, .. } => raw.chunks_exact(8)
+                .map(|e| i32::from_le_bytes(e[..4].try_into().unwrap()))
+                .filter(|&fd| fd >= 0).map(|fd| fd as u64).collect(),
+            ExtCall::Select { nfds, rset, wset, .. } => (0..*nfds)
+                .filter(|&fd| Self::set_has(rset, fd) || Self::set_has(wset, fd)).map(|fd| fd as u64).collect(),
+        };
+        for fd in fds {
+            if !self.fds.is_open(fd) { continue; }
+            // Decided from the model alone, so replay decides alike (it has no host descriptors); a descriptor the
+            // model does not know that has no host one either is refused by `forward_poll_external`, record only.
+            if matches!(self.gkq.kind_of(fd), gkq::FdKind::Kqueue) {
+                return Err(wall(format!("with fd {fd} in a set that holds an end of a pipe a child holds: {fd} is a \
+                                         guest kqueue, which has no host descriptor, so the set cannot be one host call")));
+            }
+        }
+        Ok(Some(call))
+    }
+
+    /// M63 §6b (record): `poll`, `select` or `pselect` whose set holds an end of a pipe a child holds, forwarded as
+    /// **one host call** with every descriptor translated to its host descriptor, the host's answer rewritten in
+    /// guest numbering. `None` when the set has no external end (M53's model answers it). The answer is written
+    /// into guest memory here, and returned as the writes the landmark records: replay applies them with
+    /// `apply_and_return` and calls no host poll (symmetry rule 1: it decides external-or-not by
+    /// `poll_is_external`, from the same box state). The call may wait for the child for real, which blocks the
+    /// whole recorder: no other guest thread runs meanwhile (spec §6c).
+    pub fn forward_poll_external(&mut self, num: u64, args: &[u64; 8]) -> Result<Option<(u64, bool, Vec<Region>)>, String> {
+        let Some(call) = self.parse_external_poll(num, args)? else { return Ok(None) };
+        let name = retrace_arch::syscall_display(num);
+        let wall = |why: String| retrace_arch::wall(WallCategory::ProcessCreation, format!("{name} {why}"));
+        let mut writes: Vec<(u64, Vec<u8>)> = Vec::new();
+        let open_without_host = match &call {
+            ExtCall::Poll { raw, .. } => raw.chunks_exact(8).map(|e| i32::from_le_bytes(e[..4].try_into().unwrap()))
+                .find(|&fd| fd >= 0 && self.fds.is_open(fd as u64) && self.fds.host(fd as u64).is_none()),
+            ExtCall::Select { nfds, rset, wset, .. } => (0..*nfds)
+                .find(|&fd| (Self::set_has(rset, fd) || Self::set_has(wset, fd)) && self.fds.is_open(fd as u64)
+                    && self.fds.host(fd as u64).is_none()).map(|fd| fd as i32),
+        };
+        if let Some(fd) = open_without_host {
+            return Err(wall(format!("with fd {fd} in a set that holds an end of a pipe a child holds: {fd} has no host \
+                                     descriptor to forward, so the set cannot be one host call")));
+        }
+        let t0 = host_ticks();
+        let (ret, err) = match &call {
+            ExtCall::Poll { va, raw, timeout_ms } => {
+                let mut host = raw.clone();
+                for e in host.chunks_exact_mut(8) {
+                    let fd = i32::from_le_bytes(e[..4].try_into().unwrap());
+                    let h = if fd < 0 { fd } else { self.fds.host(fd as u64).unwrap_or(NO_SUCH_HOST_FD) };
+                    e[..4].copy_from_slice(&h.to_le_bytes());
+                }
+                // SAFETY: `host` is retrace's own buffer of `raw.len() / 8` pollfds, alive for the call.
+                let (r, _, e) = unsafe { host_svc(num, [host.as_mut_ptr() as u64, (raw.len() / 8) as u64, *timeout_ms as i64 as u64, 0, 0, 0, 0, 0]) };
+                if !e && !raw.is_empty() {
+                    let mut out = raw.clone();
+                    for (o, h) in out.chunks_exact_mut(8).zip(host.chunks_exact(8)) { o[6..8].copy_from_slice(&h[6..8]); }
+                    writes.push((*va, out));
+                }
+                (r, e)
+            }
+            ExtCall::Select { nfds, vas, rset, wset, timeout } => {
+                // A closed descriptor in a set is EBADF, the sets untouched (the kernel's answer; the host would
+                // see the guest's number).
+                if (0..*nfds).any(|fd| (Self::set_has(rset, fd) || Self::set_has(wset, fd)) && !self.fds.is_open(fd as u64)) {
+                    (9, true)
+                } else {
+                    let len = nfds.div_ceil(32) * 4;
+                    let mut hr = [0u8; FD_SETSIZE / 8];
+                    let mut hw = [0u8; FD_SETSIZE / 8];
+                    let mut hn = 0usize;
+                    let mut map: Vec<(usize, usize)> = Vec::new();
+                    for fd in 0..*nfds {
+                        let (inr, inw) = (Self::set_has(rset, fd), Self::set_has(wset, fd));
+                        if !inr && !inw { continue; }
+                        let h = self.fds.host(fd as u64).expect("an open descriptor in the set has a host one") as usize;
+                        if h >= FD_SETSIZE {
+                            return Err(wall(format!("with fd {fd}, host descriptor {h}: the host's select takes descriptors below {FD_SETSIZE}")));
+                        }
+                        if inr { hr[h / 8] |= 1 << (h % 8); }
+                        if inw { hw[h / 8] |= 1 << (h % 8); }
+                        hn = hn.max(h + 1);
+                        map.push((fd, h));
+                    }
+                    let mut tv = timeout.unwrap_or([0; 16]);
+                    let p = |va: u64, buf: &mut [u8; FD_SETSIZE / 8]| if va == 0 { 0 } else { buf.as_mut_ptr() as u64 };
+                    let tvp = if timeout.is_some() { tv.as_mut_ptr() as u64 } else { 0 };
+                    // SAFETY: the sets and the timeout are retrace's own buffers, alive for the call.
+                    let (r, _, e) = unsafe { host_svc(num, [hn as u64, p(vas[0], &mut hr), p(vas[1], &mut hw), 0, tvp, 0, 0, 0]) };
+                    if !e {
+                        let mut rout = vec![0u8; len];
+                        let mut wout = vec![0u8; len];
+                        for &(fd, h) in &map {
+                            if Self::set_has(rset, fd) && hr[h / 8] >> (h % 8) & 1 != 0 { rout[fd / 8] |= 1 << (fd % 8); }
+                            if Self::set_has(wset, fd) && hw[h / 8] >> (h % 8) & 1 != 0 { wout[fd / 8] |= 1 << (fd % 8); }
+                        }
+                        for (i, bytes) in [rout, wout, vec![0u8; len]].into_iter().enumerate() {
+                            if vas[i] != 0 && len > 0 { writes.push((vas[i], bytes)); }
+                        }
+                    }
+                    (r, e)
+                }
+            }
+        };
+        self.host_clock = self.host_clock.wrapping_add(host_ticks().wrapping_sub(t0));
+        let mut regions = Vec::new();
+        for (va, bytes) in &writes {
+            self.write_va_committing(*va, bytes).map_err(|m| format!("{name}: reply at {va:#x}: {m}"))?;
+            let mut done = 0;
+            while done < bytes.len() {
+                let a = va + done as u64;
+                let ipa = self.va_to_ipa(a).expect("write_va_committing just translated it");
+                let n = (((a | (GRANULE as u64 - 1)) + 1 - a) as usize).min(bytes.len() - done);
+                regions.push(Region { ipa, bytes: bytes[done..done + n].to_vec() });
+                done += n;
+            }
+        }
+        Ok(Some((ret, err, regions)))
     }
 }
