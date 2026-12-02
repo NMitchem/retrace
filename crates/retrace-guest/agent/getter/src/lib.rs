@@ -33,4 +33,15 @@ mod tests {
         let charged = fees::charge_into(&acct, 400);
         assert_eq!(charged.balance, 100);
     }
+
+    #[test]
+    fn total_fails() {
+        let mut acct = Account::new(500);
+        fees::charge(&mut acct, 400);
+        assert_eq!(
+            acct.total(),
+            100,
+            "the total after the charge"
+        );
+    }
 }

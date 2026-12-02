@@ -231,7 +231,7 @@ fn explain_names_a_user_copy() {
     let trace = edited_getter_trace("moved_fails", "let snap = make_and_charge();", "let snap = make_and_charge().snapshot();");
     let (code, out, err) = debug(&trace, &["--script", "explain"]);
     assert_eq!(code, 0, "{err}");
-    let copy = getter_line("account.rs", "Account { balance: self.balance, history: self.history }");
+    let copy = getter_line("account.rs", "Account { balance: self.balance, history: self.history, pending: self.pending }");
     let want = format!("fees.rs:{}", getter_line("fees.rs", GETTER_BAD_STORE));
     assert!(out.lines().any(|l| l.starts_with("retrace:   copied by ") && l.contains(&format!("account.rs:{copy}"))), "the copy {copy}:\n{out}");
     assert!(out.lines().any(|l| l.starts_with("retrace:   last write: ") && l.contains(&want)), "the writer {want}:\n{out}");
@@ -252,4 +252,21 @@ fn explain_names_where_a_stored_value_was_computed() {
     let lw = &o["panics"][0]["operand"]["origin"]["last_write"];
     let lw = if lw.is_null() { &o["panics"][0]["operand"]["last_write"] } else { lw };
     assert_eq!(lw["computed"]["line"].as_u64(), Some(getter_line("fees.rs", "balance: acct.balance - amount - fee,")), "{o}");
+}
+
+/// A multi-line `assert_eq!` on a getter that returns a sum: the sum was computed inside the getter, a different
+/// function from the one that stored it, and explain names that function and line.
+#[test]
+fn explain_names_the_callee_that_computed_a_value() {
+    if skip("explain_names_the_callee_that_computed_a_value") { return; }
+    let trace = getter_trace("total_fails");
+    let (code, out, err) = debug(&trace, &["--script", "explain"]);
+    assert_eq!(code, 0, "{err}");
+    let at = format!("account.rs:{}", getter_line("account.rs", "self.balance + self.pending"));
+    assert!(out.lines().any(|l| l.starts_with("retrace:     computed in ") && l.contains("total") && l.ends_with(&at)), "computed in total at {at}:\n{out}");
+    let (_, js, _) = debug(&trace, &["--json", "--script", "explain"]);
+    let o: serde_json::Value = serde_json::from_str(js.lines().next().unwrap()).unwrap();
+    let op = &o["panics"][0]["operand"];
+    let lw = if op["origin"]["last_write"].is_null() { &op["last_write"] } else { &op["origin"]["last_write"] };
+    assert!(lw["computed"]["function"].as_str().unwrap().contains("total"), "{o}");
 }

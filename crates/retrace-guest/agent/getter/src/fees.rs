@@ -23,5 +23,6 @@ pub(crate) fn charge_into(acct: &Account, amount: i64) -> Account {
     Account {
         history: acct.history,
         balance: acct.balance - amount - fee,
+        pending: acct.pending,
     }
 }

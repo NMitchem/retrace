@@ -2045,10 +2045,16 @@ fn with_computed(lw: J, loc: Option<&J>) -> J {
     use crate::explain::{get, get_str, get_u64};
     let (J::Obj(mut v), Some(loc)) = (lw.clone(), loc) else { return lw };
     let (file, line) = (get_str(loc, "file"), get_u64(loc, "line"));
-    let same_fn = get(loc, "function").is_some_and(|f| *f != J::Null) && get(loc, "function") == get(&lw, "function");
-    if let (true, Some(file), Some(line)) = (same_fn, file, line) {
-        if get(&lw, "line") != Some(&J::UInt(line)) || get_str(&lw, "file") != Some(file) {
-            v.push(("computed", J::Obj(vec![("file", J::Str(file.to_string())), ("line", J::UInt(line))])));
+    let named = get(loc, "function").is_some_and(|f| *f != J::Null);
+    let same_fn = named && get(loc, "function") == get(&lw, "function");
+    if let (true, Some(file), Some(line)) = (named, file, line) {
+        let mut c = Vec::new();
+        // A callee whose return value was stored is named; the writer's own function needs only the line.
+        if !same_fn { c.push(("function", get(loc, "function").cloned().unwrap_or(J::Null))); }
+        c.push(("file", J::Str(file.to_string())));
+        c.push(("line", J::UInt(line)));
+        if !same_fn || get(&lw, "line") != Some(&J::UInt(line)) || get_str(&lw, "file") != Some(file) {
+            v.push(("computed", J::Obj(c)));
         }
     }
     J::Obj(v)
@@ -2264,7 +2270,7 @@ impl Exec<'_> {
                     if self.cmd_goto(n as usize, k, &mut std::io::sink()).is_ok() {
                         let bytes = self.sess().read_mem_prefix(addr, 8);
                         if let Some((s, tn)) = crate::explain::integer_size(&v, &bytes) {
-                            notes.push(format!("the operand's type: {why}"));
+                            let _ = why;
                             (ty, size, from_value) = (Ok(tn.to_string()), Some(s), Some(v));
                         }
                     }
@@ -2408,7 +2414,10 @@ fn print_writer<W: Write>(out: &mut W, lw: &J, ty: &str, (sn, sk): (u64, u64)) -
             }
             if let Some(c) = get(lw, "computed") {
                 if let (Some(f), Some(l)) = (get_str(c, "file"), get_u64(c, "line")) {
-                    line(out, format_args!("retrace:     computed at {f}:{l}"))?;
+                    match get_str(c, "function") {
+                        Some(func) => line(out, format_args!("retrace:     computed in {func} at {f}:{l}"))?,
+                        None => line(out, format_args!("retrace:     computed at {f}:{l}"))?,
+                    }
                 }
             }
             let fr = get(lw, "frames").cloned().unwrap_or(J::Null);
