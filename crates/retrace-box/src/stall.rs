@@ -9,10 +9,16 @@ pub struct StallWatch {
     threshold: u64,
     since: u64,
     fired: bool,
+    /// M62 T2: a fired line ends the recording (`RETRACE_STALL_ENDS`) instead of only being printed.
+    ends: bool,
 }
 
 impl StallWatch {
-    pub fn new(threshold: u64) -> Self { Self { threshold, since: 0, fired: false } }
+    pub fn new(threshold: u64) -> Self { Self { threshold, since: 0, fired: false, ends: false } }
+
+    pub fn ending(mut self, ends: bool) -> Self { self.ends = ends; self }
+
+    pub fn ends(&self) -> bool { self.ends }
 
     /// A thread was picked to run (C8): restart the clock and allow the line again.
     pub fn switched_in(&mut self, now: u64) { self.since = now; self.fired = false; }

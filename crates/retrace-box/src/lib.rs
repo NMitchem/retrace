@@ -3842,7 +3842,7 @@ impl Box_ {
             // a native stop cannot infer a load-exclusive at or before a point after it.
             let entry_pc = self.pc();
             let e = self.vcpu.run().expect("hv_vcpu_run");
-            self.check_stall();
+            if let Some(u) = self.check_stall() { return Stop::Unsupported(u); }
             if e.reason != EXIT_EXCEPTION { self.note_exit(false); continue; } // vtimer/canceled: control-plane only
             match ec_of(e.syndrome) {
                 Ec::Hvc => {
@@ -9216,7 +9216,12 @@ impl Box_ {
     /// M52 §3i: start watching for a stall. Record calls this once, after the initial snapshot;
     /// replay never does. Every pick `schedule_after_block` makes then restarts the watch.
     pub fn watch_for_stalls(&mut self) {
-        self.stall = Some(stall::StallWatch::new(STALL_AFTER_SECS * stall::TICKS_PER_SEC));
+        // M62 T2: record-only control plane. `RETRACE_STALL_SECS` replaces the threshold, and
+        // `RETRACE_STALL_ENDS` makes a fired line end the recording as a wall. Neither reaches the trace.
+        let secs = std::env::var("RETRACE_STALL_SECS").ok().and_then(|v| v.parse::<u64>().ok()).filter(|&n| n > 0)
+            .unwrap_or(STALL_AFTER_SECS);
+        let ends = std::env::var_os("RETRACE_STALL_ENDS").is_some_and(|v| !v.is_empty());
+        self.stall = Some(stall::StallWatch::new(secs * stall::TICKS_PER_SEC).ending(ends));
         self.stall_switched_in();
     }
 
@@ -9244,20 +9249,28 @@ impl Box_ {
     /// nothing: the ready set cannot change without a VM exit (a thread becomes runnable only by a
     /// wake from the running thread's own traps or by a deadline, which moves only on timebase
     /// reads, themselves exits), and this runs after every `vcpu.run()`.
-    fn check_stall(&mut self) {
-        let Some(w) = self.stall.as_mut() else { return };
+    fn check_stall(&mut self) -> Option<Unsupported> {
+        let w = self.stall.as_mut()?;
         let now = host_ticks();
-        if !w.elapsed(now) { return; }
+        if !w.elapsed(now) { return None; }
         let cur = self.threads.current();
         let runnable = self.threads.runnable_except(cur);
         let timed = self.threads.timed_blocked_except(cur);
         let w = self.stall.as_mut().unwrap();
+        let ends = w.ends();
         if let Some(line) = w.check(now, cur, &runnable, &timed) {
+            if ends {
+                // M62 T2: the recording ends here as at a wall; the closing line is printed once, by the CLI.
+                let what = line.strip_prefix("retrace: ").unwrap_or(&line);
+                let what = what.strip_suffix(" (see docs/walls.md#threads)").unwrap_or(what);
+                return Some(Unsupported::stall(what));
+            }
             // Not `eprintln!`, which panics once stderr's reader is gone: a diagnostic line must
             // never end a recording with the bug banner.
             use std::io::Write;
             let _ = writeln!(std::io::stderr(), "{line}");
         }
+        None
     }
 
     /// Switch the vCPU from the running thread to `tid`.
