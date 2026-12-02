@@ -20,19 +20,26 @@ fn fixed_exec_over_touched_backing_records_and_replays() {
 #[test]
 fn fixed_exec_over_touched_backing_is_trace_reproducible() {
     // Freestanding (-nostdlib -static): no clock, no entropy, no libmalloc — so the second oracle
-    // applies. Two recordings must be byte-identical, proving the TLBI path introduces nothing
-    // nondeterministic into the trace.
+    // applies. Two recordings must be identical apart from the recorded host clock, proving the TLBI
+    // path introduces nothing nondeterministic into the trace.
     //
     // Inlined rather than `util::assert_trace_reproducible` (which hardcodes exit 0 — right for its
     // existing HELLO/USRSTACK callers, both of which exit 0): this fixture deliberately exits 42, the
     // mapped code's return value, so a wrong answer cannot look like success (see tlbiexec.s's header
-    // comment). Same two-recording byte-compare as that helper, gated on 42 instead.
+    // comment). Same clock-free two-recording compare as that helper, gated on 42 instead.
     let (r1, t1) = util::record(retrace_guest::TLBIEXEC);
     assert_eq!(r1.code, 42, "first recording of tlbiexec failed: {}", r1.stderr);
     let (r2, t2) = util::record(retrace_guest::TLBIEXEC);
     assert_eq!(r2.code, 42, "second recording of tlbiexec failed: {}", r2.stderr);
     assert_eq!(r1.stdout, r2.stdout, "stdout differed between two recordings of tlbiexec");
-    let (b1, b2) = (std::fs::read(&t1).expect("read trace 1"), std::fs::read(&t2).expect("read trace 2"));
-    assert_eq!(b1, b2, "two recordings of tlbiexec produced different traces — a nondeterministic \
-                         value is entering the trace");
+    // M62: compare with every `clock` zeroed: the recorded clock is host time and differs run to run.
+    let (e1, e2) = (retrace_trace::without_clock(retrace_trace::Reader::open(&t1).expect("read trace 1")),
+                    retrace_trace::without_clock(retrace_trace::Reader::open(&t2).expect("read trace 2")));
+    let (b1, b2) = (bincode::serialize(&e1).expect("encode 1"), bincode::serialize(&e2).expect("encode 2"));
+    if b1 != b2 {
+        let at = b1.iter().zip(b2.iter()).position(|(x, y)| x != y);
+        panic!("two recordings of tlbiexec produced different traces (lengths {} vs {}, first byte \
+                difference at {:?}) — a nondeterministic value is entering the trace",
+               b1.len(), b2.len(), at);
+    }
 }
