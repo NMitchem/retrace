@@ -212,6 +212,7 @@ name = "retrace"
 version = "0.1.2"
 dependencies = [
  "bincode",
+ "libc",
  "retrace-arch",
  "retrace-box",
  "retrace-core",

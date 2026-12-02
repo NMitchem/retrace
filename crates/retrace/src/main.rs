@@ -10,6 +10,7 @@ mod gdbserver;
 mod image;
 mod source;
 mod tool;
+mod runner;
 mod unwind;
 mod lldbcmd;
 
@@ -26,6 +27,9 @@ fn help() -> String {
   record [-o <trace>] <program> [<args>...]   record a program (static or dynamic); the trace is <-o>, or
                                               the program's basename plus .retrace in the working directory
                                               (before the program, --status <file> writes how the run ended as JSON)
+  test <program> [<args>...]                  run a program as cargo's test runner would: record it, keep the
+                                              recording and explain the cause only if it fails (RETRACE_TEST_ALL=1
+                                              records any program); a program retrace cannot record runs natively
   replay <trace>                              replay a recording, bit for bit
   lldb <trace> [--exe <path>] [-- <lldb args>...]   debug a recording in lldb, with reverse commands
   debug <trace> [--json] [--script '<cmds>']  run debugger commands over a recording; with no script it runs
@@ -189,6 +193,7 @@ fn run(a: &[String]) -> i32 {
         Some("debug") => debug_cmd(a),
         Some("gdbserver") => gdbserver_cmd(a),
         Some("lldb") => lldbcmd::run(a),
+        Some("test") => runner::run(a),
         // `retrace` alone: the same text as `--help`, and still bad input.
         None => { say(&help()); 2 }
         _ => bad_input(USAGE),

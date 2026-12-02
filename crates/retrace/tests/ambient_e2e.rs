@@ -1,0 +1,204 @@
+//! M62 T4: `retrace test`, the ambient runner (spec 6a and 12). It is what an agent's session sets as cargo's
+//! runner, so its promise is the assertion here: never worse than native. A passing binary leaves nothing and says
+//! nothing; a failing one keeps its recording, prints `explain`'s lines and exits as the program does; anything
+//! retrace cannot record runs natively after one `not recorded` line. The ledger's unit-test binary is the failing
+//! cargo test binary (skips loudly without cargo); the C fixtures stand for the programs that fall back. Every run
+//! is bounded, so a hang fails.
+mod util;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use util::cargo::{cargo_path, copy_fixture, LEDGER_BAD_STORE, LEDGER_MANIFEST};
+use util::Bounded;
+
+const BOUND: u64 = 300;
+
+/// An environment a runner can work in: PATH and HOME for the debugger's tools, TMPDIR, plus the test's own pairs.
+fn env_with(extra: &[(&str, &str)]) -> Vec<(String, String)> {
+    let mut v: Vec<(String, String)> = Vec::new();
+    for k in ["PATH", "HOME", "TMPDIR"] {
+        if let Ok(x) = std::env::var(k) { v.push((k.into(), x)); }
+    }
+    v.extend(extra.iter().map(|(k, x)| (k.to_string(), x.to_string())));
+    v
+}
+
+fn retrace_test(program: &str, args: &[&str], extra: &[(&str, &str)]) -> Bounded {
+    let env = env_with(extra);
+    let envr: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let mut a = vec!["test", program];
+    a.extend_from_slice(args);
+    util::run_bounded(util::bin(), &a, &envr, BOUND)
+}
+
+fn native(program: &str, args: &[&str]) -> Bounded { util::run_bounded(program, args, &[], BOUND) }
+
+fn lines_of(s: &str, needle: &str) -> usize { s.lines().filter(|l| l.contains(needle)).count() }
+
+fn recordings(dir: &Path) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).collect();
+    v.sort();
+    v
+}
+
+fn scratch(tag: &str) -> PathBuf {
+    let d = util::cargo::fresh_dir(tag);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// The ledger's unit-test binary, built once in a private copy; `None` (announced) without cargo.
+fn ledger_binary() -> Option<&'static (PathBuf, PathBuf)> {
+    static B: OnceLock<Option<(PathBuf, PathBuf)>> = OnceLock::new();
+    B.get_or_init(|| {
+        let Some(cargo) = cargo_path() else {
+            util::announce("SKIPPED: ambient_e2e ledger rows need cargo, which is not runnable here");
+            return None;
+        };
+        let dir = copy_fixture(LEDGER_MANIFEST, "ambient-ledger");
+        let mut env: Vec<(String, String)> = env_with(&[]);
+        for k in ["CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"] {
+            if let Ok(v) = std::env::var(k) { env.push((k.into(), v)); }
+        }
+        let manifest = dir.join("Cargo.toml");
+        let envr: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let r = util::run_bounded(&cargo, &["test", "--offline", "--no-run", "--message-format=json", "--manifest-path",
+            manifest.to_str().unwrap(), "--target-dir", dir.join("target").to_str().unwrap()], &envr, 600);
+        assert_eq!(r.code, Some(0), "building the ledger: {}", r.stderr);
+        let exe = String::from_utf8_lossy(&r.stdout).lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter(|v| v["reason"] == "compiler-artifact" && v["profile"]["test"] == true)
+            .filter(|v| v["target"]["kind"].as_array().is_some_and(|k| k.iter().any(|x| x == "lib")))
+            .find_map(|v| v["executable"].as_str().map(PathBuf::from))
+            .expect("the ledger's unit-test executable in cargo's JSON");
+        let rec = exe.parent().and_then(Path::parent).and_then(Path::parent).expect("deps layout").join("retrace");
+        Some((exe, rec))
+    }).as_ref()
+}
+
+#[test]
+fn a_passing_binary_leaves_nothing() {
+    let Some((exe, _)) = ledger_binary() else { return };
+    let dir = scratch("ambient-pass");
+    let dir = &dir;
+    let r = retrace_test(exe.to_str().unwrap(), &["deposits_add_up"], &[("RETRACE_DIR", dir.to_str().unwrap())]);
+    assert_eq!(r.code, Some(0), "stderr: {}", r.stderr);
+    assert_eq!(lines_of(&r.stderr, "retrace:"), 0, "a passing run is not news: {}", r.stderr);
+    assert!(recordings(dir).is_empty(), "nothing is kept: {:?}", recordings(dir));
+}
+
+#[test]
+fn a_failing_binary_explains_itself() {
+    let Some((exe, dir)) = ledger_binary() else { return };
+    for f in recordings(dir) { let _ = std::fs::remove_file(f); }
+    let r = retrace_test(exe.to_str().unwrap(), &[], &[]);
+    println!("{}", r.stderr);
+    assert_eq!(r.code, Some(101), "stderr: {}", r.stderr);
+    assert!(r.stderr.contains("fees.rs:14"), "explain names the bad store: {}", r.stderr);
+    assert!(r.stderr.contains("a native run fails too (exit 101)"), "{}", r.stderr);
+    let kept = recordings(dir);
+    assert_eq!(kept.len(), 1, "one recording kept: {kept:?}");
+    assert!(kept[0].extension().is_some_and(|e| e == "retrace"), "{kept:?}");
+    // The line is where the source says the bad store is, not a number written here.
+    let src = std::fs::read_to_string(Path::new(LEDGER_MANIFEST).parent().unwrap().join("src/fees.rs")).unwrap();
+    let line = src.lines().position(|l| l.contains(LEDGER_BAD_STORE)).unwrap() + 1;
+    assert_eq!(line, 14);
+}
+
+#[test]
+fn explain_past_its_bound_keeps_the_exit_status() {
+    let Some((exe, dir)) = ledger_binary() else { return };
+    for f in recordings(dir) { let _ = std::fs::remove_file(f); }
+    let r = retrace_test(exe.to_str().unwrap(), &[], &[("RETRACE_EXPLAIN_SECS", "0")]);
+    assert_eq!(r.code, Some(101), "stderr: {}", r.stderr);
+    assert!(r.stderr.contains("no explanation within 0 s"), "{}", r.stderr);
+    assert_eq!(recordings(dir).len(), 1);
+}
+
+#[test]
+fn a_child_process_falls_back() {
+    let nat = native(retrace_guest::FC_SPAWN_CHILD, &[]);
+    let dir = scratch("ambient-spawn");
+    let r = retrace_test(retrace_guest::FC_SPAWN_CHILD, &[], &[("RETRACE_TEST_ALL", "1"), ("RETRACE_DIR", dir.to_str().unwrap())]);
+    println!("{}", r.stderr);
+    assert!(r.stderr.contains("not recorded (unsupported: posix_spawn"), "{}", r.stderr);
+    assert!(r.stderr.contains("running fc_spawn_child natively"), "{}", r.stderr);
+    assert!(r.stdout.ends_with(&nat.stdout), "the native run's stdout follows: {:?}", String::from_utf8_lossy(&r.stdout));
+    assert_eq!(r.code, nat.code);
+    assert!(recordings(&dir).is_empty(), "{:?}", recordings(&dir));
+}
+
+#[test]
+fn a_stall_falls_back() {
+    let dir = scratch("ambient-stall");
+    let r = retrace_test(retrace_guest::STALL_DYN, &[], &[("RETRACE_TEST_ALL", "1"), ("RETRACE_STALL_SECS", "2"), ("RETRACE_DIR", dir.to_str().unwrap())]);
+    println!("{}", r.stderr);
+    assert!(r.stderr.contains("not recorded ("), "{}", r.stderr);
+    assert!(r.stderr.contains("has run for"), "{}", r.stderr);
+    assert_eq!(r.code, Some(0));
+    assert!(String::from_utf8_lossy(&r.stdout).ends_with("stall_dyn done\n"), "{:?}", String::from_utf8_lossy(&r.stdout));
+    assert!(recordings(&dir).is_empty());
+}
+
+#[test]
+fn the_budget_falls_back() {
+    // The stall never ends this recording (RETRACE_STALL_ENDS is the runner's, and its threshold is out of reach).
+    let dir = scratch("ambient-budget");
+    let r = retrace_test(retrace_guest::STALL_DYN, &[], &[("RETRACE_TEST_ALL", "1"), ("RETRACE_TEST_BUDGET", "1"),
+        ("RETRACE_STALL_SECS", "100000"), ("RETRACE_DIR", dir.to_str().unwrap())]);
+    println!("{}", r.stderr);
+    assert!(r.stderr.contains("the recording ran past 1 s"), "{}", r.stderr);
+    assert_eq!(r.code, Some(0));
+    assert!(String::from_utf8_lossy(&r.stdout).ends_with("stall_dyn done\n"));
+    assert!(recordings(&dir).is_empty(), "{:?}", recordings(&dir));
+}
+
+#[test]
+fn a_non_test_program_runs_natively() {
+    let dir = scratch("ambient-nontest");
+    let prog = dir.join("hello_dyn");
+    std::fs::copy(retrace_guest::HELLO_DYN, &prog).unwrap();
+    let nat = native(prog.to_str().unwrap(), &[]);
+    let r = retrace_test(prog.to_str().unwrap(), &[], &[("TMPDIR", dir.to_str().unwrap())]);
+    assert_eq!(r.code, nat.code);
+    assert_eq!(r.stdout, nat.stdout);
+    assert_eq!(lines_of(&r.stderr, "retrace:"), 0, "{}", r.stderr);
+    assert!(!dir.join("retrace").exists(), "no recording directory was made");
+}
+
+#[test]
+fn an_unwritable_dir_falls_back() {
+    let r = retrace_test(retrace_guest::HELLO_DYN, &[], &[("RETRACE_TEST_ALL", "1"), ("RETRACE_DIR", "/")]);
+    println!("{}", r.stderr);
+    assert_eq!(lines_of(&r.stderr, "not recorded ("), 1, "{}", r.stderr);
+    assert_eq!(r.code, Some(0));
+    assert!(!r.stdout.is_empty());
+}
+
+#[test]
+fn a_crash_is_explained_and_exits_as_native() {
+    let dir = scratch("ambient-crash");
+    let r = retrace_test(retrace_guest::CRASHY, &[], &[("RETRACE_TEST_ALL", "1"), ("RETRACE_DIR", dir.to_str().unwrap())]);
+    println!("{}", r.stderr);
+    assert_eq!(r.code, Some(139), "{}", r.stderr);
+    assert!(r.stderr.contains("SIGSEGV"), "{}", r.stderr);
+    assert!(r.stderr.contains("a native run fails too (exit 139)"), "{}", r.stderr);
+    assert_eq!(recordings(&dir).len(), 1);
+}
+
+#[test]
+fn a_project_runner_is_honoured() {
+    let dir = scratch("ambient-projrunner");
+    std::fs::create_dir_all(dir.join(".cargo")).unwrap();
+    std::fs::write(dir.join(".cargo/config.toml"), "[target.aarch64-apple-darwin]\nrunner = \"/usr/bin/true\"\n").unwrap();
+    let r = retrace_test(retrace_guest::HELLO_DYN, &[], &[("RETRACE_TEST_ALL", "1"), ("CARGO_MANIFEST_DIR", dir.to_str().unwrap()),
+        ("RETRACE_DIR", dir.join("rec").to_str().unwrap())]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert_eq!(lines_of(&r.stderr, "own cargo runner"), 1, "{}", r.stderr);
+    assert!(!dir.join("rec").exists(), "no recording was made");
+}
+
+#[test]
+fn check_exits_zero() {
+    let r = util::run_bounded(util::bin(), &["test", "--check"], &[], 60);
+    assert_eq!(r.code, Some(0));
+    assert!(r.stdout.is_empty() && r.stderr.is_empty());
+}

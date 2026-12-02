@@ -1,0 +1,438 @@
+//! M62 T4: `retrace test <program> [args...]`, the ambient runner (spec 6a and 12). It is what an agent's session
+//! sets as cargo's runner, so every test binary runs under it. Its promise is never worse than native: a passing
+//! test leaves nothing, a failing one keeps its recording and prints `explain`'s lines, and anything retrace cannot
+//! record runs natively after one line saying why.
+//!
+//! clippy denies `Instant::now` and `SystemTime::now` here (determinism), so every bound is a count of short
+//! sleeps between `try_wait` polls, as in `tool.rs`, and a recording's age is measured against the newest one.
+use std::ffi::OsStr;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, SystemTime};
+
+const TICK: Duration = Duration::from_millis(10);
+const MIN_FREE_GIB: f64 = 2.0;
+const KEEP: usize = 8;
+const YOUNG_SECS: u64 = 600;
+const DEFAULT_BUDGET: u64 = 300;
+const DEFAULT_EXPLAIN: u64 = 60;
+
+/// How a recording ended, from the recorder's status file (`record --status`).
+#[derive(Debug, PartialEq)]
+pub struct Status { pub kind: String, pub code: Option<i64>, pub signal: Option<i64>, pub line: String }
+
+/// Parse the status file's one flat JSON object. `None` for anything that is not one with a `kind`.
+pub fn parse_status(json: &str) -> Option<Status> {
+    let b: Vec<char> = json.trim().chars().collect();
+    let mut i = 0;
+    let ws = |i: &mut usize| while *i < b.len() && b[*i].is_whitespace() { *i += 1 };
+    fn string(b: &[char], i: &mut usize) -> Option<String> {
+        if b.get(*i) != Some(&'"') { return None; }
+        *i += 1;
+        let mut s = String::new();
+        loop {
+            let c = *b.get(*i)?;
+            *i += 1;
+            match c {
+                '"' => return Some(s),
+                '\\' => {
+                    let e = *b.get(*i)?;
+                    *i += 1;
+                    match e {
+                        'n' => s.push('\n'), 'r' => s.push('\r'), 't' => s.push('\t'), 'b' => s.push('\u{8}'), 'f' => s.push('\u{c}'),
+                        'u' => {
+                            let h: String = b.get(*i..*i + 4)?.iter().collect();
+                            *i += 4;
+                            s.push(char::from_u32(u32::from_str_radix(&h, 16).ok()?)?);
+                        }
+                        c => s.push(c),
+                    }
+                }
+                c => s.push(c),
+            }
+        }
+    }
+    ws(&mut i);
+    if b.get(i) != Some(&'{') { return None; }
+    i += 1;
+    let (mut kind, mut code, mut signal, mut line) = (None, None, None, String::new());
+    loop {
+        ws(&mut i);
+        match b.get(i)? {
+            '}' => break,
+            ',' => { i += 1; continue; }
+            _ => {}
+        }
+        let key = string(&b, &mut i)?;
+        ws(&mut i);
+        if b.get(i) != Some(&':') { return None; }
+        i += 1;
+        ws(&mut i);
+        if b.get(i) == Some(&'"') {
+            let v = string(&b, &mut i)?;
+            match key.as_str() { "kind" => kind = Some(v), "line" => line = v, _ => {} }
+        } else {
+            let st = i;
+            while i < b.len() && !matches!(b[i], ',' | '}') { i += 1; }
+            let t: String = b[st..i].iter().collect();
+            let n = t.trim().parse::<i64>().ok();
+            match key.as_str() { "code" => code = n, "signal" => signal = n, _ => {} }
+        }
+    }
+    Some(Status { kind: kind?, code, signal, line })
+}
+
+/// Is `p` a cargo test binary: `.../deps/<name>-<16 lowercase hex digits>`?
+pub fn is_cargo_test_binary(p: &Path) -> bool {
+    if p.parent().and_then(Path::file_name) != Some(OsStr::new("deps")) { return false; }
+    let Some(name) = p.file_name().and_then(OsStr::to_str) else { return false };
+    let Some((stem, hash)) = name.rsplit_once('-') else { return false };
+    !stem.is_empty() && hash.len() == 16 && hash.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Where recordings go (spec 6a): `$RETRACE_DIR`; else `<target>/retrace` when the program sits in
+/// `<target>/<profile>/deps`; else `$TMPDIR/retrace`.
+pub fn trace_dir(program: &Path, retrace_dir: Option<&OsStr>, tmpdir: &Path) -> PathBuf {
+    if let Some(d) = retrace_dir.filter(|d| !d.is_empty()) { return PathBuf::from(d); }
+    let deps = program.parent().filter(|d| d.file_name() == Some(OsStr::new("deps")));
+    if let Some(target) = deps.and_then(Path::parent).and_then(Path::parent).filter(|t| !t.as_os_str().is_empty()) {
+        return target.join("retrace");
+    }
+    tmpdir.join("retrace")
+}
+
+/// The recordings to delete: of `kept` (path, age in seconds), all but the newest `cap`, and of those never one
+/// younger than `young_secs` (another session may be reading it).
+pub fn retention_victims(kept: &[(PathBuf, u64)], cap: usize, young_secs: u64) -> Vec<PathBuf> {
+    let mut v: Vec<&(PathBuf, u64)> = kept.iter().collect();
+    v.sort_by_key(|e| e.1);
+    v.into_iter().skip(cap).filter(|e| e.1 >= young_secs).map(|e| e.0.clone()).collect()
+}
+
+fn strip_quotes(s: &str) -> String { s.chars().filter(|c| !matches!(c, '"' | '\'')).collect() }
+
+/// Is this `[section]` header one that can hold this Mac's runner?
+fn target_section(header: &str) -> bool {
+    let h = header.trim().trim_start_matches('[').trim_end_matches(']').trim();
+    let q = strip_quotes(h);
+    if q == "target.aarch64-apple-darwin" { return true; }
+    if let Some(cfg) = q.strip_prefix("target.cfg(") {
+        return !["windows", "linux", "x86", "android", "wasm"].iter().any(|w| cfg.contains(w));
+    }
+    false
+}
+
+/// The first `runner = ...` of a target section of one config file's text, split into words.
+fn runner_in(text: &str) -> Option<Vec<String>> {
+    let mut inside = false;
+    let mut lines = text.lines();
+    while let Some(raw) = lines.next() {
+        let l = raw.split('#').next().unwrap_or("").trim();
+        if l.starts_with('[') { inside = target_section(l); continue; }
+        if !inside { continue; }
+        let Some(rest) = l.strip_prefix("runner").map(str::trim_start).and_then(|r| r.strip_prefix('=')) else { continue };
+        let mut val = rest.trim().to_string();
+        if val.starts_with('[') {
+            while !val.contains(']') {
+                match lines.next() { Some(n) => { val.push(' '); val.push_str(n.split('#').next().unwrap_or("").trim()); } None => break }
+            }
+            let inner = val.trim_start_matches('[').split(']').next().unwrap_or("");
+            let words: Vec<String> = inner.split(',').map(|w| strip_quotes(w.trim())).filter(|w| !w.is_empty()).collect();
+            if !words.is_empty() { return Some(words); }
+        } else {
+            let words: Vec<String> = strip_quotes(&val).split_whitespace().map(String::from).collect();
+            if !words.is_empty() { return Some(words); }
+        }
+    }
+    None
+}
+
+/// The runner and the directory its relative path is taken from.
+fn find_runner(manifest_dir: Option<&Path>, cargo_home: &Path) -> Option<(Vec<String>, PathBuf)> {
+    let try_dir = |dot_cargo: &Path| -> Option<(Vec<String>, PathBuf)> {
+        for name in ["config.toml", "config"] {
+            if let Some(r) = std::fs::read_to_string(dot_cargo.join(name)).ok().and_then(|t| runner_in(&t)) {
+                // `retrace test` as its own runner would exec itself forever.
+                if r.first().is_some_and(|p| Path::new(p).file_name() == Some(OsStr::new("retrace"))) && r.get(1).map(String::as_str) == Some("test") {
+                    return None;
+                }
+                return Some((r, dot_cargo.parent().unwrap_or(Path::new(".")).to_path_buf()));
+            }
+        }
+        None
+    };
+    for d in manifest_dir.into_iter().flat_map(Path::ancestors) {
+        if let Some(r) = try_dir(&d.join(".cargo")) { return Some(r); }
+    }
+    try_dir(cargo_home)
+}
+
+/// The project's own cargo runner for this target, if its configuration names one (spec 12.3): the first `runner`
+/// in `.cargo/config.toml` or `.cargo/config` in the manifest directory and its ancestors, then in `cargo_home`.
+#[cfg_attr(not(test), allow(dead_code))] // the spec's interface; `run` uses `find_runner`, which also returns the base directory
+pub fn project_runner(manifest_dir: Option<&Path>, cargo_home: &Path) -> Option<Vec<String>> {
+    find_runner(manifest_dir, cargo_home).map(|r| r.0)
+}
+
+fn say(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
+/// Replace this process with the program, natively. Returns only on failure, as an exit code.
+fn exec_native(program: &str, args: &[String]) -> i32 {
+    let err = Command::new(program).args(args).exec();
+    say(&format!("retrace: could not run {program}: {err}"));
+    127
+}
+
+fn env_secs(name: &str, default: u64) -> u64 {
+    std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
+}
+
+fn code_of(st: ExitStatus) -> i32 { st.code().unwrap_or_else(|| 128 + st.signal().unwrap_or(0)) }
+
+/// Wait for `child` for `secs` seconds; on the bound, SIGKILL it. `None` is the bound.
+fn wait_bounded(child: &mut Child, secs: u64) -> Option<ExitStatus> {
+    for _ in 0..=secs.saturating_mul(100) {
+        match child.try_wait() {
+            Ok(Some(st)) => return Some(st),
+            Ok(None) => std::thread::sleep(TICK),
+            Err(_) => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    None
+}
+
+fn free_gib(dir: &Path) -> Option<f64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 { return None; }
+    Some(s.f_bavail as f64 * s.f_frsize as f64 / (1u64 << 30) as f64)
+}
+
+/// A recorded failure's retention: keep the newest eight, spare anything under ten minutes old. Ages are taken
+/// against the just-kept recording's mtime, since the wall clock is off limits.
+fn apply_retention(dir: &Path, newest: &Path) {
+    let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
+    let reference = mtime(newest);
+    let mut kept = Vec::new();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        let n = p.file_name().and_then(OsStr::to_str).unwrap_or("");
+        // `<name>.<pid>.retrace` only: a directory shared with other files loses none of them.
+        let Some(stem) = n.strip_suffix(".retrace") else { continue };
+        if !stem.rsplit_once('.').is_some_and(|(_, pid)| !pid.is_empty() && pid.bytes().all(|c| c.is_ascii_digit())) { continue; }
+        kept.push((p.clone(), reference.duration_since(mtime(&p)).map(|d| d.as_secs()).unwrap_or(0)));
+    }
+    for v in retention_victims(&kept, KEEP, YOUNG_SECS) { let _ = std::fs::remove_file(v); }
+}
+
+/// `<reason>` of a fallback line from retrace's own last line: no `retrace: ` prefix, no ` - see <url>` suffix.
+fn reason_of(line: &str) -> String {
+    let l = line.strip_prefix("retrace: ").unwrap_or(line);
+    l.rsplit_once(" - see ").map(|(a, _)| a).unwrap_or(l).to_string()
+}
+
+/// `retrace test <program> [args...]`, or `retrace test --check`. The whole argv is `a`.
+pub fn run(a: &[String]) -> i32 {
+    if a.get(2).map(String::as_str) == Some("--check") { return 0; }
+    let Some(program) = a.get(2) else {
+        say("retrace: usage: retrace test <program> [<args>...]");
+        return 2;
+    };
+    let args = &a[3..];
+    let ppath = Path::new(program);
+    let name = ppath.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| program.clone());
+
+    // 1. The project's own runner is never replaced.
+    let manifest = std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from);
+    let home = std::env::var_os("CARGO_HOME").map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")));
+    if let Some((runner, base)) = home.as_deref().map(|h| find_runner(manifest.as_deref(), h))
+        .unwrap_or_else(|| find_runner(manifest.as_deref(), Path::new("/nonexistent")))
+    {
+        say(&format!("retrace: not recorded (this project has its own cargo runner, {})", runner.join(" ")));
+        let mut prog = PathBuf::from(&runner[0]);
+        if prog.is_relative() && runner[0].contains('/') { prog = base.join(prog); }
+        let err = Command::new(&prog).args(&runner[1..]).arg(program).args(args).exec();
+        say(&format!("retrace: could not run {}: {err}", prog.display()));
+        return 127;
+    }
+    // 2. Not a test.
+    if std::env::var_os("RETRACE_TEST_ALL").is_none_or(|v| v.is_empty()) && !is_cargo_test_binary(ppath) {
+        return exec_native(program, args);
+    }
+    // 3. Somewhere to record, with room.
+    let tmp = std::env::var_os("TMPDIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"));
+    let dir = trace_dir(ppath, std::env::var_os("RETRACE_DIR").as_deref(), &tmp);
+    let pid = std::process::id();
+    let status_path = dir.join(format!(".{name}.{pid}.status"));
+    let trace = dir.join(format!("{name}.{pid}.retrace"));
+    let natively = |why: String| -> i32 {
+        say(&format!("retrace: not recorded ({why}): running {name} natively"));
+        exec_native(program, args)
+    };
+    if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&status_path, b"")) {
+        return natively(format!("cannot write to {}: {e}", dir.display()));
+    }
+    let _ = std::fs::remove_file(&status_path);
+    if let Some(g) = free_gib(&dir).filter(|g| *g < MIN_FREE_GIB) {
+        return natively(format!("only {g:.1} GiB free on {}", dir.display()));
+    }
+    // 4. Record.
+    let exe = match std::env::current_exe() { Ok(e) => e, Err(e) => return natively(format!("retrace failed: {e}")) };
+    let tmp_status = format!("{}.tmp", status_path.display());
+    let budget = env_secs("RETRACE_TEST_BUDGET", DEFAULT_BUDGET);
+    let mut child = match Command::new(&exe).arg("record").arg("--status").arg(&status_path).arg("-o").arg(&trace)
+        .arg(program).args(args).env("RETRACE_STALL_ENDS", "1").spawn()
+    {
+        Ok(c) => c,
+        Err(e) => return natively(format!("retrace failed: {e}")),
+    };
+    let waited = wait_bounded(&mut child, budget);
+    let text = std::fs::read_to_string(&status_path).ok();
+    let _ = std::fs::remove_file(&status_path);
+    let _ = std::fs::remove_file(&tmp_status);
+    let drop_trace = || { let _ = std::fs::remove_file(&trace); };
+
+    let status = match (&waited, text.as_deref().and_then(parse_status)) {
+        (None, _) => None,
+        (Some(_), s) => s,
+    };
+    let reason = match (&waited, &status) {
+        (None, _) => Some(format!("the recording ran past {budget} s")),
+        (Some(st), None) => Some(match st.code() { Some(c) => format!("retrace failed: exit {c}"), None => format!("retrace failed: signal {}", st.signal().unwrap_or(0)) }),
+        (Some(_), Some(s)) => match (s.kind.as_str(), s.code) {
+            ("exit", Some(0)) => None,
+            ("exit" | "crash" | "signal", _) => Some(String::new()),
+            _ => Some(if s.line.is_empty() { format!("the recording ended as {}", s.kind) } else { reason_of(&s.line) }),
+        },
+    };
+    match reason {
+        // 5. A passing run leaves nothing.
+        None => { drop_trace(); 0 }
+        // 7. Nothing usable was recorded.
+        Some(r) if !r.is_empty() => {
+            drop_trace();
+            say(&format!("retrace: not recorded ({r}): the output above is from the partial recorded run; running {name} natively"));
+            exec_native(program, args)
+        }
+        // 6. A failure: keep it, explain it, confirm it natively.
+        Some(_) => {
+            apply_retention(&dir, &trace);
+            explain(&exe, &trace);
+            let native = Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+                .ok().and_then(|mut c| wait_bounded(&mut c, budget));
+            match native {
+                Some(st) if st.success() => {
+                    say("retrace: a native run passed; this failure happened only under recording (a flaky test, or retrace's own infidelity): the recording is kept");
+                    0
+                }
+                Some(st) => { say(&format!("retrace: a native run fails too (exit {})", code_of(st))); code_of(st) }
+                None => { say(&format!("retrace: a native run fails too (exit {})", 128 + libc::SIGKILL)); 128 + libc::SIGKILL }
+            }
+        }
+    }
+}
+
+/// `retrace debug <trace> --script explain`, its `retrace:` lines on our stderr, bounded.
+fn explain(exe: &Path, trace: &Path) {
+    let secs = env_secs("RETRACE_EXPLAIN_SECS", DEFAULT_EXPLAIN);
+    let mut cmd = Command::new(exe);
+    cmd.arg("debug").arg(trace).args(["--script", "explain"]);
+    match crate::tool::run(&mut cmd, None, secs) {
+        Ok(o) => {
+            for l in String::from_utf8_lossy(&o.stdout).lines().filter(|l| l.starts_with("retrace:")) { say(l); }
+        }
+        Err(_) => say(&format!("retrace: no explanation within {secs} s: ask retrace debug {}", trace.display())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(s: &str) -> PathBuf { PathBuf::from(s) }
+
+    #[test]
+    fn cargo_test_binaries_are_recognised() {
+        assert!(is_cargo_test_binary(&p("target/debug/deps/ledger-844be10fb1d57b0c")));
+        assert!(!is_cargo_test_binary(&p("target/debug/ledger")));
+        assert!(!is_cargo_test_binary(&p("target/debug/deps/ledger")));
+        assert!(!is_cargo_test_binary(&p("target/debug/deps/ledger-844be10fb1d57b0")));
+        assert!(!is_cargo_test_binary(&p("target/debug/deps/ledger-844BE10FB1D57B0C")));
+        assert!(!is_cargo_test_binary(&p("/tmp/rustdoctestX/rust_out")));
+    }
+
+    #[test]
+    fn trace_dir_follows_the_spec() {
+        let t = Path::new("/tmpdir");
+        let prog = p("/w/target/debug/deps/ledger-844be10fb1d57b0c");
+        assert_eq!(trace_dir(&prog, Some(OsStr::new("/x")), t), p("/x"));
+        assert_eq!(trace_dir(&prog, Some(OsStr::new("")), t), p("/w/target/retrace"));
+        assert_eq!(trace_dir(&prog, None, t), p("/w/target/retrace"));
+        assert_eq!(trace_dir(&p("/w/hello"), None, t), p("/tmpdir/retrace"));
+    }
+
+    #[test]
+    fn retention_spares_young_and_newest() {
+        // Ten recordings, ages in seconds: the two oldest beyond the newest eight go, unless young.
+        let mk = |ages: &[u64]| ages.iter().map(|a| (p(&format!("r{a}")), *a)).collect::<Vec<_>>();
+        let old = mk(&[10, 20, 30, 40, 50, 60, 70, 80, 5000, 9000]);
+        let mut v = retention_victims(&old, 8, 600);
+        v.sort();
+        assert_eq!(v, vec![p("r5000"), p("r9000")]);
+        // The same ten, all young: nothing is deleted.
+        let young = mk(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert!(retention_victims(&young, 8, 600).is_empty());
+        // The ninth and tenth are beyond the cap, but one is young.
+        let mixed = mk(&[1, 2, 3, 4, 5, 6, 7, 8, 100, 9000]);
+        assert_eq!(retention_victims(&mixed, 8, 600), vec![p("r9000")]);
+        assert!(retention_victims(&mk(&[5000, 6000]), 8, 600).is_empty());
+    }
+
+    #[test]
+    fn project_runner_reads_the_config() {
+        let d = std::env::temp_dir().join(format!("retrace-runner-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let sub = d.join("a/b");
+        std::fs::create_dir_all(&sub).unwrap();
+        let home = d.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        assert_eq!(project_runner(Some(&sub), &home), None);
+        std::fs::create_dir_all(d.join(".cargo")).unwrap();
+        std::fs::write(d.join(".cargo/config.toml"), "[build]\nrunner = \"no\"\n[target.aarch64-apple-darwin]\nrunner = \"tools/codesign-run.sh\"\n").unwrap();
+        assert_eq!(project_runner(Some(&sub), &home), Some(vec!["tools/codesign-run.sh".into()]));
+        std::fs::write(d.join(".cargo/config.toml"), "[target.'cfg(target_os = \"macos\")']\nrunner = [\"wrap\", \"--x\"]\n").unwrap();
+        assert_eq!(project_runner(Some(&sub), &home), Some(vec!["wrap".into(), "--x".into()]));
+        std::fs::write(d.join(".cargo/config.toml"), "[target.x86_64-unknown-linux-gnu]\nrunner = \"qemu\"\n").unwrap();
+        assert_eq!(project_runner(Some(&sub), &home), None);
+        std::fs::write(d.join(".cargo/config.toml"), "[target.aarch64-apple-darwin]\nrunner = \"retrace test\"\n").unwrap();
+        assert_eq!(project_runner(Some(&sub), &home), None, "retrace test as its own runner is not a project runner");
+        std::fs::write(home.join("config.toml"), "[target.aarch64-apple-darwin]\nrunner = \"homewrap\"\n").unwrap();
+        assert_eq!(project_runner(Some(&sub), &home), Some(vec!["homewrap".into()]));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn status_parses() {
+        assert_eq!(parse_status("{\"kind\":\"exit\",\"code\":101,\"line\":\"\"}\n"),
+            Some(Status { kind: "exit".into(), code: Some(101), signal: None, line: String::new() }));
+        let s = parse_status("{\"kind\":\"wall\",\"line\":\"retrace: unsupported: \\\"x\\\" - see u\"}").unwrap();
+        assert_eq!((s.kind.as_str(), s.line.as_str()), ("wall", "retrace: unsupported: \"x\" - see u"));
+        assert_eq!(parse_status("{\"kind\":\"crash\",\"signal\":11,\"line\":\"l\"}").unwrap().signal, Some(11));
+        assert_eq!(parse_status(""), None);
+        assert_eq!(parse_status("{\"code\":1}"), None);
+    }
+
+    #[test]
+    fn reasons_lose_their_frame() {
+        assert_eq!(reason_of("retrace: unsupported: posix_spawn (x) - see https://h/walls.md#process-creation"), "unsupported: posix_spawn (x)");
+        assert_eq!(reason_of("plain"), "plain");
+    }
+}
