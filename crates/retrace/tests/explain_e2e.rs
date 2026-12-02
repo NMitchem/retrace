@@ -1,0 +1,113 @@
+//! M62 T3: `explain`, a failure's cause in one command. On the ledger's failing test it must name the bad store's
+//! file and line (the operand's type comes from lldb on the recorded program), say when the left operand is only
+//! a temporary computed on the assert line, and on a crash name the signal, the fault address and frame 0.
+//! The cargo fixtures skip loudly without cargo, the operand's type without lldb.
+mod util;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+use util::cargo::{cargo_path, copy_fixture, readme_recipe_in, saved_after_running, LEDGER_BAD_STORE, LEDGER_MANIFEST};
+
+fn debug(trace: &str, extra: &[&str]) -> (i32, String, String) {
+    let mut args = vec!["debug", trace];
+    args.extend_from_slice(extra);
+    let r = util::run_bounded(util::bin(), &args, &[], 300);
+    (r.code.unwrap_or(-1), String::from_utf8_lossy(&r.stdout).into_owned(), r.stderr)
+}
+
+fn lldb_runs() -> bool {
+    Command::new("/usr/bin/lldb").arg("--version").stdin(Stdio::null()).output().ok()
+        .is_some_and(|o| o.status.success() && o.stdout.starts_with(b"lldb-"))
+}
+
+fn skip(name: &str) -> bool {
+    if cargo_path().is_none() || !lldb_runs() {
+        util::announce(&format!("SKIPPED {name}: cargo or lldb did not run. This gate did NOT run."));
+        return true;
+    }
+    false
+}
+
+fn ledger() -> &'static str {
+    static T: OnceLock<String> = OnceLock::new();
+    T.get_or_init(|| {
+        let dir = copy_fixture(LEDGER_MANIFEST, "explain-ledger");
+        let (code, out) = readme_recipe_in(&dir, &[]);
+        assert_eq!(code, Some(101), "cargo's failing exit:\n{out}");
+        let pairs = saved_after_running(&out);
+        let (_, saved) = pairs.iter().find(|(r, _)| r.contains("unittests")).unwrap_or_else(|| panic!("{pairs:?}\n{out}"));
+        saved.clone()
+    })
+}
+
+fn line_of(file: &str, text: &str) -> u64 {
+    let src = std::fs::read_to_string(Path::new(LEDGER_MANIFEST).parent().unwrap().join("src").join(file)).unwrap();
+    1 + src.lines().position(|l| l.contains(text)).unwrap_or_else(|| panic!("{text} not in {file}")) as u64
+}
+
+#[test]
+fn explain_names_the_bad_store() {
+    if skip("explain_names_the_bad_store") { return; }
+    let (code, out, err) = debug(ledger(), &["--script", "explain"]);
+    assert_eq!(code, 0, "{err}");
+    let want = format!("fees.rs:{}", line_of("fees.rs", LEDGER_BAD_STORE));
+    assert!(out.contains(&want), "the store {want}:\n{out}");
+    assert!(out.contains("lib.rs:"), "the panicking test's line:\n{out}");
+    assert!(out.lines().any(|l| l.starts_with("retrace:   ask: retrace debug ")), "an ask line:\n{out}");
+    assert!(out.lines().filter(|l| !l.starts_with("> ")).all(|l| l.starts_with("retrace:")), "every line starts retrace::\n{out}");
+}
+
+#[test]
+fn explain_json_has_the_operand() {
+    if skip("explain_json_has_the_operand") { return; }
+    let (code, out, err) = debug(ledger(), &["--json", "--script", "explain"]);
+    assert_eq!(code, 0, "{err}");
+    let o: serde_json::Value = serde_json::from_str(out.lines().next().unwrap()).unwrap();
+    assert_eq!(o["command"], "explain", "{o}");
+    assert_eq!(o["ok"], true, "{o}");
+    assert_eq!(o["ending"]["kind"], "exit", "{o}");
+    let op = &o["panics"][0]["operand"];
+    assert_eq!(op["type"], "i64", "{o}");
+    assert_eq!(op["size"], 8, "{o}");
+    assert_eq!(op["last_write"]["found"], true, "{o}");
+    assert!(op["last_write"]["file"].as_str().unwrap().ends_with("fees.rs"), "{o}");
+    assert_eq!(op["last_write"]["line"].as_u64(), Some(line_of("fees.rs", LEDGER_BAD_STORE)), "{o}");
+    assert!(op.get("temporary").is_none() || op["temporary"] == false, "{o}");
+    assert!(o["ask"].as_str().unwrap().contains("goto "), "{o}");
+}
+
+#[test]
+fn explain_on_a_crash() {
+    let (rec, trace) = util::record_dynamic(retrace_guest::CRASHY);
+    assert_eq!(rec.code, 139, "record: {}", rec.stderr);
+    util::discover_crashy_addrs(&trace);
+    let (code, out, err) = debug(trace.to_str().unwrap(), &["--script", "explain"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("SIGSEGV") && out.contains("0x4000dead0000"), "{out}");
+    assert!(out.contains("#0 ") && out.contains("_main"), "frame 0:\n{out}");
+    assert!(out.lines().any(|l| l.starts_with("retrace:   ask: retrace debug ") && l.contains("bt")), "{out}");
+}
+
+/// A scratch crate whose failing assert compares a computed value: its left operand is a temporary, and the last
+/// write to it is on the assert's own line, in the test itself.
+#[test]
+fn explain_says_a_temporary_is_a_temporary() {
+    if skip("explain_says_a_temporary_is_a_temporary") { return; }
+    let dir = copy_fixture(LEDGER_MANIFEST, "explain-temp");
+    let lib = dir.join("src/lib.rs");
+    let src = std::fs::read_to_string(&lib).unwrap();
+    let edited = src.replace("assert_eq!(l.balance, 100);", "assert_eq!(l.balance + 0, 100);");
+    assert_ne!(src, edited, "the fixture's assert moved");
+    std::fs::write(&lib, edited).unwrap();
+    let (code, out) = readme_recipe_in(&dir, &[]);
+    assert_eq!(code, Some(101), "{out}");
+    let pairs = saved_after_running(&out);
+    let (_, trace) = pairs.iter().find(|(r, _)| r.contains("unittests")).unwrap_or_else(|| panic!("{pairs:?}\n{out}"));
+    let (code, text, err) = debug(trace, &["--script", "explain"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(text.contains("left is a value computed on the assert line (") && text.contains("not stored elsewhere"), "{text}");
+    assert!(!text.contains("fees.rs"), "a temporary is not presented as the cause:\n{text}");
+    let (_, js, _) = debug(trace, &["--json", "--script", "explain"]);
+    let o: serde_json::Value = serde_json::from_str(js.lines().next().unwrap()).unwrap();
+    assert_eq!(o["panics"][0]["operand"]["temporary"], true, "{o}");
+}

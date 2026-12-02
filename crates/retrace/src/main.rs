@@ -3,6 +3,7 @@ use std::process::exit;
 
 mod debug;
 mod demangle;
+mod explain;
 mod json;
 mod rsp;
 mod gdbserver;

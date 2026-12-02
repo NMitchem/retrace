@@ -50,6 +50,9 @@ pub enum Cmd {
     LastWrite(Operand, Option<u64>),
     /// M58 B6: how the run ended and every Rust panic, from the recording's start.
     Summary,
+    /// M62 T3: a failure's cause in one command: the panic or crash, its place in the program's own code, and for a
+    /// failing `assert_eq!` the last write to its left operand.
+    Explain,
 }
 
 /// The non-empty, trimmed command segments of a script, in order. `break;;continue;` → the two
@@ -210,6 +213,7 @@ fn parse_one(seg: &str) -> Result<Cmd, String> {
         }
         "unwatch"         => { one_operand(verb, &ops)?; Ok(Cmd::Unwatch(parse_addr(ops[0])?)) }
         "summary"         => expect_none(Cmd::Summary, &ops),
+        "explain"         => expect_none(Cmd::Explain, &ops),
         "continue"        => expect_none(Cmd::Continue, &ops),
         "reverse-continue"=> expect_none(Cmd::ReverseContinue, &ops),
         "stepi"           => { at_most_one(verb, &ops)?; Ok(Cmd::Stepi(parse_count(ops.first().copied())?)) }
@@ -682,6 +686,7 @@ impl<'a> Exec<'a> {
             Cmd::Goto(n, k)       => self.cmd_goto(*n, *k, out),
             Cmd::LastWrite(op, l) => self.cmd_last_write(op, *l, out).map(|_| ()),
             Cmd::Summary          => self.cmd_summary(out).map(|_| ()),
+            Cmd::Explain          => self.cmd_explain(out).map(|_| ()),
         }
     }
 
@@ -2015,6 +2020,199 @@ impl Exec<'_> {
     }
 }
 
+/// The most panics `explain` digs into.
+const EXPLAIN_PANIC_CAP: usize = 3;
+/// The most caller frames `explain` prints under a store.
+const EXPLAIN_CALLERS: usize = 3;
+
+/// `extra` laid over `base`: a field of a name `base` has replaces it.
+fn overlay(mut base: Vec<(&'static str, J)>, extra: Vec<(&'static str, J)>) -> Vec<(&'static str, J)> {
+    for (k, v) in extra {
+        match base.iter_mut().find(|(bk, _)| *bk == k) { Some(slot) => slot.1 = v, None => base.push((k, v)) }
+    }
+    base
+}
+
+impl Exec<'_> {
+    /// The type `T` of the left operand of the `assert_failed` instantiation starting at `start`, from the
+    /// recorded program's debug info: lldb lists the instantiation's parameters, and `left` is a `&T`.
+    fn assert_left_type(&self, start: u64) -> Result<String, String> {
+        let image = self.epoch_image().map_err(|e| if e.is_empty() { "the program's path is not in the recording".into() }
+                                                   else { e.trim_start_matches("retrace: ").to_string() })?;
+        let lldb = crate::lldbcmd::lldb_usable()?;
+        let arch = std::fs::read(&image).ok().and_then(|b| crate::source::arch_of(&b)).unwrap_or("arm64");
+        let mut cmd = std::process::Command::new(lldb);
+        cmd.args(["-x", "-b", "-a", arch, "-o", &format!("image lookup -v -a {start:#x}"), "--"]).arg(&image);
+        let res = match crate::tool::run(&mut cmd, None, crate::tool::ATOS_SECS) {
+            Ok(r) => r,
+            Err(crate::tool::ToolError::TimedOut) => return Err(format!("lldb timed out after {} s", crate::tool::ATOS_SECS)),
+            Err(e) => return Err(format!("lldb did not run: {e:?}")),
+        };
+        let text = format!("{}{}", String::from_utf8_lossy(&res.stdout), String::from_utf8_lossy(&res.stderr));
+        crate::explain::left_type(&text).ok_or_else(|| "the debug info does not list the assert's left operand".to_string())
+    }
+
+    /// M62 T3: how the run ended, and for each of its first 3 panics the program's own frame, the left operand of a
+    /// failing `assert_eq!` and the last write to it. Never fails for want of an operand: what it could not do it says.
+    pub(crate) fn cmd_explain<W: Write>(&mut self, out: &mut W) -> Result<Vec<(&'static str, J)>, String> {
+        use crate::explain::{bytes_of_hex, callers, decode_value, frame_loc, frame_text, get, get_str, get_u64, own_frame, panic_messages, primitive_size};
+        let summary = self.cmd_summary(&mut std::io::sink())?;
+        let field = |k: &str| summary.iter().find(|(key, _)| *key == k).map(|(_, v)| v.clone());
+        let ending = field("ending").unwrap_or(J::Null);
+        let panics = match field("panics") { Some(J::Arr(p)) => p, _ => Vec::new() };
+        let tails = format!("{}\n{}", get_str_of(&summary, "stdout_tail"), get_str_of(&summary, "stderr_tail"));
+        let mut messages = panic_messages(&tails);
+        if messages.len() != panics.len() { messages.clear(); }
+        let trace = self.trace.display().to_string();
+        let ask_of = |n: u64, k: u64| format!("retrace debug {trace} --script 'goto {n} {k}; bt'");
+        let pos_of = |j: &J| match get(j, "position") { Some(J::Arr(p)) => match p[..] { [J::UInt(n), J::UInt(k)] => (n, k), _ => (1, 0) }, _ => (1, 0) };
+
+        let kind = get_str(&ending, "kind").unwrap_or("exit").to_string();
+        let ended = match kind.as_str() {
+            "exit" => format!("exited with {}", get_u64(&ending, "code").unwrap_or(0)),
+            "crash" => format!("killed by {}, fault at {}", get_str(&ending, "signal").unwrap_or("a signal"), get_str(&ending, "fault_address").unwrap_or("?")),
+            _ => format!("killed by {}", get_str(&ending, "signal").unwrap_or("a signal")),
+        };
+        line(out, format_args!("retrace: ended: {ended}"))?;
+        let mut ask = format!("retrace debug {trace} --script 'summary'");
+        let mut notes: Vec<String> = Vec::new();
+        let mut jpanics: Vec<J> = Vec::new();
+
+        if kind != "exit" {
+            let t = get_u64(&ending, "thread").unwrap_or(0);
+            let (n, k) = pos_of(&ending);
+            let frames = get(&ending, "frames").cloned().unwrap_or(J::Null);
+            let sig = get_str(&ending, "signal").unwrap_or("a signal");
+            match get_str(&ending, "fault_address") {
+                Some(a) => line(out, format_args!("retrace: crash on thread {t}: {sig} at fault address {a}"))?,
+                None => line(out, format_args!("retrace: crash on thread {t}: {sig}"))?,
+            }
+            if let J::Arr(fs) = &frames {
+                if let Some(f0) = fs.first() {
+                    let pc = get_str(f0, "pc").unwrap_or("?");
+                    line(out, format_args!("retrace:   #0 {pc} {}", frame_text(f0)))?;
+                }
+                if let Some(i) = own_frame(&frames).filter(|&i| i > 0) {
+                    line(out, format_args!("retrace:   in {}", frame_text(&fs[i])))?;
+                }
+            }
+            ask = ask_of(n, k);
+        }
+
+        for (pi, p) in panics.iter().take(EXPLAIN_PANIC_CAP).enumerate() {
+            let t = get_u64(p, "thread").unwrap_or(0);
+            let (n, k) = pos_of(p);
+            let frames = get(p, "frames").cloned().unwrap_or(J::Null);
+            let own = own_frame(&frames).and_then(|i| match &frames { J::Arr(fs) => fs.get(i).cloned(), _ => None });
+            line(out, format_args!("retrace: panic on thread {t} at ({n}, {k})"))?;
+            let mut jp = vec![("thread", J::UInt(t)), ("position", J::Arr(vec![J::UInt(n), J::UInt(k)]))];
+            if let Some(m) = messages.get(pi) {
+                for l in m.lines() { line(out, format_args!("retrace:   {l}"))?; }
+                jp.push(("message", J::Str(m.clone())));
+            }
+            match &own {
+                Some(f) => {
+                    line(out, format_args!("retrace:   in {}", frame_text(f)))?;
+                    jp.push(("frame", J::Obj(vec![("function", get(f, "function").cloned().unwrap_or(J::Null)),
+                        ("file", get(f, "file").cloned().unwrap_or(J::Null)), ("line", get(f, "line").cloned().unwrap_or(J::Null))])));
+                }
+                None => line(out, format_args!("retrace:   no frame in the program's own code"))?,
+            }
+            let panic_ask = ask_of(n, k);
+            if pi == 0 { ask = panic_ask.clone(); }
+
+            // The left operand of a failing assert_eq!/assert_ne!.
+            let left = get(p, "assert").and_then(|a| get_str(a, "left")).and_then(|l| u64::from_str_radix(l.trim_start_matches("0x"), 16).ok());
+            if let Some(addr) = left {
+                let ty = match assert_failed_start(&frames) {
+                    Some(start) => self.assert_left_type(start),
+                    None => Err("the panic's backtrace has no assert_failed frame".to_string()),
+                };
+                let mut op = vec![("address", hex(addr))];
+                let size = ty.as_ref().ok().and_then(|t| primitive_size(t));
+                match (&ty, size) {
+                    (Ok(t), Some(size)) => {
+                        op.push(("type", J::Str(t.clone())));
+                        op.push(("size", J::UInt(size)));
+                        line(out, format_args!("retrace:   left is a value of type {t} at {addr:#x} ({size} bytes)"))?;
+                        let found = self.cmd_goto(n as usize, k, &mut std::io::sink())
+                            .and_then(|()| self.cmd_last_write(&Operand::Addr(addr), Some(size), &mut std::io::sink()));
+                        match found {
+                            Ok(extra) => {
+                                let lw = J::Obj(overlay(self.state_fields(), extra));
+                                let temporary = get(&lw, "kind") == Some(&J::Str("store".into())) && own.as_ref().is_some_and(|o|
+                                    get(o, "function") == get(&lw, "function") && get(o, "function").is_some_and(|f| *f != J::Null)
+                                    && get(o, "file") == get(&lw, "file") && get(o, "line") == get(&lw, "line"));
+                                let (sn, sk) = pos_of(&lw);
+                                if temporary {
+                                    let loc = own.as_ref().and_then(frame_loc).unwrap_or_default();
+                                    line(out, format_args!("retrace:   left is a value computed on the assert line ({loc}), not stored elsewhere: ask: {}", ask_of(sn, sk)))?;
+                                } else if get(&lw, "found") == Some(&J::Bool(true)) {
+                                    let thread = get_u64(&lw, "thread").unwrap_or(0);
+                                    match get_str(&lw, "kind") {
+                                        Some("store") => {
+                                            let wf = match get(&lw, "frames") { Some(J::Arr(fs)) => fs.first().cloned(), _ => None };
+                                            let at = match (get_str(&lw, "function"), frame_loc(&lw)) {
+                                                (Some(f), Some(l)) => format!("{f} at {l}"),
+                                                (Some(f), None) => f.to_string(),
+                                                _ => wf.as_ref().map_or_else(|| "an unknown function".into(), frame_text),
+                                            };
+                                            line(out, format_args!("retrace:   last write: {at} on thread {thread}, ({sn}, {sk})"))?;
+                                            let dec = |key: &str| get_str(&lw, key).and_then(bytes_of_hex).and_then(|b| decode_value(&b, ty.as_ref().unwrap()));
+                                            if let Some(after) = dec("value_after") {
+                                                let before = dec("value_before").map_or(String::new(), |b| format!(" (before: {b})"));
+                                                line(out, format_args!("retrace:     value after: {after}{before}"))?;
+                                            }
+                                            let fr = get(&lw, "frames").cloned().unwrap_or(J::Null);
+                                            for c in callers(&fr, EXPLAIN_CALLERS) { line(out, format_args!("retrace:     called from {c}"))?; }
+                                        }
+                                        _ => {
+                                            let name = get(&lw, "syscall").and_then(|s| get_str(s, "name")).unwrap_or("a system call");
+                                            line(out, format_args!("retrace:   last write: syscall {name} on thread {thread}, ({sn}, {sk})"))?;
+                                        }
+                                    }
+                                    if pi == 0 { ask = ask_of(sn, sk); }
+                                } else {
+                                    line(out, format_args!("retrace:   no earlier write to it: it holds what it held when the program started"))?;
+                                }
+                                op.push(("temporary", J::Bool(temporary)));
+                                op.push(("last_write", lw));
+                            }
+                            Err(e) => {
+                                line(out, format_args!("retrace:   could not find the last write: {e}"))?;
+                                notes.push(format!("last-write: {e}"));
+                            }
+                        }
+                    }
+                    (Ok(t), None) => {
+                        op.push(("type", J::Str(t.clone())));
+                        line(out, format_args!("retrace:   left is a value of type {t} at {addr:#x}: watch one of its fields with last-write <field address> <size>"))?;
+                    }
+                    (Err(why), _) => {
+                        op.push(("type", J::Null));
+                        line(out, format_args!("retrace:   left is a value of unknown type at {addr:#x}: watch one of its fields with last-write <field address> <size>"))?;
+                        notes.push(format!("the operand's type: {why}"));
+                    }
+                }
+                jp.push(("operand", J::Obj(op)));
+            }
+            jpanics.push(J::Obj(jp));
+        }
+        if panics.len() > EXPLAIN_PANIC_CAP {
+            line(out, format_args!("retrace: {} more panics not explained: summary lists them", panics.len() - EXPLAIN_PANIC_CAP))?;
+        }
+        for n in &notes { line(out, format_args!("retrace:   note: {n}"))?; }
+        line(out, format_args!("retrace:   ask: {ask}"))?;
+        Ok(vec![("ending", ending), ("panics", J::Arr(jpanics)), ("ask", J::Str(ask)),
+                ("notes", J::Arr(notes.into_iter().map(J::Str).collect()))])
+    }
+}
+
+/// A string field of a command's extra fields, or "".
+fn get_str_of(fields: &[(&'static str, J)], key: &str) -> String {
+    match fields.iter().find(|(k, _)| *k == key) { Some((_, J::Str(s))) => s.clone(), _ => String::new() }
+}
+
 /// Output mode of a script run (M58 B1).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode { Text, Json }
@@ -2092,6 +2290,7 @@ impl Exec<'_> {
         if let Cmd::Bt(tid) = cmd { return self.cmd_bt(*tid, out); }
         if let Cmd::LastWrite(op, len) = cmd { return self.cmd_last_write(op, *len, out); }
         if let Cmd::Summary = cmd { return self.cmd_summary(out); }
+        if let Cmd::Explain = cmd { return self.cmd_explain(out); }
         self.exec(cmd, out)?;
         Ok(Vec::new())
     }
