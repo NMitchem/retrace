@@ -520,6 +520,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>)
     loop {
         // M62 (§12.6): the host time of the landmarks appended since the last run, advanced past before
         // the next `run()` settles the schedule; replay adds each recorded `clock` in `finish_event`.
+        // Must run before EVERY `b.run()` on record: it is the only place the owed ticks are advanced.
         { let owed = b.take_clock_owed(); b.advance_clock(owed); }
         let stop = b.run();
         // M42 §3f: record never steps and never arms a debug register, so no debug exit reaches it
@@ -2543,7 +2544,7 @@ impl ReplaySession {
                             format!("expected the recorded caught raise, got {other:?} (live: num={num}, args={args:?})") }),
                     }
                 }
-                self.idx += 1;
+                self.consume_landmark();
                 // Record completes the raising call BEFORE building the frame (spikes/sigraisex0.c).
                 self.b.complete_syscall_before_delivery(ret, err);
                 // M53 §3f (C2): the same interruption record makes, ahead of the same frame.
@@ -2683,7 +2684,15 @@ impl ReplaySession {
         Ok(())
     }
 
-    /// Finish consuming one trace event: bump idx and report it — as `WatchSyscall` if this event's
+    /// M62 (§12.6): consume the event at `idx`. A `Syscall` first advances the clock by its recorded host
+    /// time, after the landmark's own handling and before any settle, as record does at its loop top.
+    /// The one place replay moves `idx` past a `Syscall`: `finish_event` and every by-hand site use it.
+    fn consume_landmark(&mut self) {
+        if let Some(Event::Syscall { clock, .. }) = self.events.get(self.idx) { self.b.advance_clock(*clock); }
+        self.idx += 1;
+    }
+
+    /// Finish consuming one trace event (through `consume_landmark`, so a `Syscall`'s clock is added): report it — as `WatchSyscall` if this event's
     /// applied writes overlapped an armed watch range (the event is consumed identically either
     /// way; only the report differs), else as plain `Event`.
     ///
@@ -2697,10 +2706,7 @@ impl ReplaySession {
     /// oracle still compares the issuing thread. Record never calls this; its `run()` makes the
     /// same switch on entry.
     fn finish_event(&mut self) -> Result<Advance, Divergence> {
-        // M62 (§12.6): the host time the recorded call took, added to the clock after the landmark's own
-        // handling and before the settle, as record adds it at its loop top before the next `run()`.
-        if let Some(Event::Syscall { clock, .. }) = self.events.get(self.idx) { self.b.advance_clock(*clock); }
-        self.idx += 1;
+        self.consume_landmark();
         let adv = match self.b.take_syscall_watch_hit() {
             Some((watched, _ipa)) => Advance::WatchSyscall { watched, thread: self.current_thread() },
             None => Advance::Event,
@@ -2953,7 +2959,7 @@ impl ReplaySession {
                                 // Consume the Syscall landmark by hand, because this stop consumes
                                 // TWO and `finish_event` consumes one: `mirror_delivery` takes the
                                 // second. Same shape as the caught-raise mirror above.
-                                self.idx += 1;
+                                self.consume_landmark();
                                 // Record completes the syscall BEFORE building the frame — the
                                 // frame's PSTATE comes from SPSR_EL1, which `apply_and_return`
                                 // never writes — so this side must too, or every materialised
@@ -3741,7 +3747,7 @@ impl ReplaySession {
                                                 "sigsuspend returned at once on replay (a signal was pending), but the \
                                                  recording answered {want_ret:#x} (err={want_err})") });
                                         }
-                                        self.idx += 1;
+                                        self.consume_landmark();
                                         self.b.complete_syscall_before_delivery(retrace_arch::EINTR, true);
                                         self.mirror_delivery(cur, psig, retrace_arch::SI_USER, 0, 0, 0, pc)
                                     }
@@ -3989,7 +3995,7 @@ impl ReplaySession {
                                                 self.b.complete_saved_syscall_before_delivery(wtid, false);
                                                 // Consume the Syscall landmark by hand;
                                                 // mirror_delivery takes the SignalDelivery.
-                                                self.idx += 1;
+                                                self.consume_landmark();
                                                 self.mirror_delivery(wtid, psig, retrace_arch::SI_USER,
                                                                      0, 0, 0, pc)
                                             }
