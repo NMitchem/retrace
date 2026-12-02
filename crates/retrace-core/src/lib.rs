@@ -300,6 +300,13 @@ fn learn_semaphore(b: &mut Box_, m: &machmsg::Msg2, req: Option<SemRequest>, ret
     }
 }
 
+/// Flush retrace's own stdout and stderr (record only, before a child can write to them).
+fn flush_console() {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+}
+
 /// M51 §3h: the landmark of a call answered with an error before it did anything, as a pointer the
 /// program could not pass natively is: `ret` (an errno with `err`, or a `kern_return_t` without), no
 /// writes, and the program resumes past it. Never forwarded or serviced.
@@ -1502,6 +1509,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>)
             // M63 t1 (spec §6c): `kill(pid, sig)` to a child of this program that has not been reaped is
             // forwarded and its return recorded, as signal 0 is. Replay's kill mirror leaves it to the generic
             // tail (the same `live_child`), which applies the recorded return: it signals nothing.
+            // `kill(child, 0)` never gets here: the signal-0 arm above forwards it for any pid.
             Stop::Syscall { num, args } if num == retrace_arch::SYS_KILL && b.live_child(args[0]) => {
                 let (ret, _, err, writes) = b.forward_and_diff(num, args);
                 w.append(&Event::Syscall { num, args, ret, ret1: 0, err, writes, thread, clock: b.take_host_clock() })
@@ -1959,6 +1967,9 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>)
                     append_refused(&mut w, &mut b, &mut count, num, args, e, true, thread)?;
                     continue;
                 }
+                // The CLI's sink writes and flushes each console write as it lands; flush again so the child's lines
+                // follow the parent's in native order (spec §12.2).
+                flush_console();
                 let out = b.spawn_child(&args).map_err(|u| u.marked())?;
                 w.append(&Event::Syscall { num, args, ret: out.ret, ret1: 0, err: out.err, writes: out.writes, thread,
                                            clock: b.take_host_clock() })
@@ -2208,6 +2219,8 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>)
                 // M10: `ret` is already a GUEST descriptor when this syscall produced one, and a
                 // successful close has already retired its slot — forward_and_diff owns both halves
                 // of the fd contract so no caller has to remember the second one.
+                // M63: before a forwarded wait for a child, so its lines and the parent's keep native order.
+                if num == retrace_arch::SYS_WAIT4 || num == retrace_arch::SYS_WAIT4_NOCANCEL { flush_console(); }
                 let (ret, ret1, err, mut writes) = b.forward_and_diff(num, args);
                 // M38: pipe's write end. Gated on the row, not on `ret1 != 0`, so the guest's x1
                 // is touched for exactly the rows replay touches it for.

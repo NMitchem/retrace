@@ -104,6 +104,8 @@ here, each naming itself in the line:
 - A `posix_spawn` of a child while the program has a `SIGCHLD` handler installed: running the handler when
   the child exits would be an asynchronous signal, which isn't modelled. The line reads
   `posix_spawn of a child process while a SIGCHLD handler is installed (syscall 244)`.
+- A `posix_spawn` of a child while `SIGCHLD` is ignored or `SA_NOCLDWAIT` is set: natively the kernel reaps the
+  child itself and `wait4` answers `ECHILD`, which isn't modelled.
 - A `kill` to a child the program already waited for (`kill to a reaped child`): the pid may belong to
   another process by now. A `kill` to a pid that isn't a child of the program stops under
   [Signals](#signals).
@@ -113,7 +115,7 @@ here, each naming itself in the line:
   child), named by value.
 - `waitid` and `vfork`. `fork` returns `EAGAIN`, and what the program does next with that error is up to it.
 
-The child gets only the descriptors the spawn's file actions name and the program's standard descriptors,
+The child gets only the descriptors the spawn's file actions name and the program's standard descriptors still open (a stdout the program redirected to a file or pipe is inherited, one it closed is not),
 whatever their close-on-exec flag: a descriptor the program didn't name that natively would be inherited
 isn't. Rust's `Command` never relies on that.
 

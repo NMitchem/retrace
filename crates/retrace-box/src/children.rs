@@ -43,6 +43,9 @@ extern "C" {
 fn wall(what: impl Into<String>) -> Unsupported { Unsupported::new(WallCategory::ProcessCreation, what) }
 
 /// `SIGKILL` and `SIGSTOP`: neither can be caught, ignored or masked, so neither goes in a spawn's sets.
+/// `SA_NOCLDWAIT` (sys/signal.h).
+const SA_NOCLDWAIT: u32 = 0x20;
+
 const UNSETTABLE: [u64; 2] = [9, 17];
 
 /// The host file actions and attributes of one child spawn, freed on drop.
@@ -128,15 +131,21 @@ impl Box_ {
         let plan = call.spawn.clone().expect("a posix_spawn call carries a plan");
         // A SIGCHLD handler would have to run when the child exits, which is an asynchronous signal at a point
         // no landmark marks. Refused before anything is started.
-        if matches!(self.sigtable.action(retrace_arch::SIGCHLD).disp, Disposition::Handler(_)) {
+        let chld = self.sigtable.action(retrace_arch::SIGCHLD);
+        if matches!(chld.disp, Disposition::Handler(_)) {
             return Err(wall("posix_spawn of a child process while a SIGCHLD handler is installed (syscall 244)"));
+        }
+        // Natively `wait4` answers ECHILD once the child exits when SIGCHLD is ignored or SA_NOCLDWAIT is set: the
+        // kernel reaps it. Here the host's SIGCHLD is the default, so the status would come back instead.
+        if chld.disp == Disposition::Ign || chld.flags & SA_NOCLDWAIT != 0 {
+            return Err(wall("posix_spawn of a child process while SIGCHLD is ignored or SA_NOCLDWAIT is set: the kernel would reap the child itself (syscall 244)"));
         }
         if plan.binpref.0 != 0 {
             return Err(wall(format!("posix_spawn of a child process with a binary preference (cputype {:#x}) (syscall 244)",
                 plan.binpref.0)));
         }
         let mut host = HostSpawn::new();
-        self.host_actions(&mut host, &plan)?;
+        if let Some(errno) = self.host_actions(&mut host, &plan)? { return refused(errno); }
         // The child's dispositions are the guest's: SETSIGDEF for every signal it does not ignore, plus the ones
         // the program asked for; a signal the guest ignores that retrace's own process does not is ignored on
         // retrace's process for the length of the host call (retrace's core is single-threaded).
@@ -197,8 +206,11 @@ impl Box_ {
     }
 
     /// The host half of a child spawn's file actions (record only): the standard descriptors the guest still has
-    /// open, then the program's own actions, each with its guest descriptors translated to host ones.
-    fn host_actions(&self, host: &mut HostSpawn, plan: &SpawnPlan) -> Result<(), Unsupported> {
+    /// open (console, or redirected to a file or pipe: the child gets the host descriptor behind it; a closed one is
+    /// not inherited), then the program's own actions, each with its guest descriptors translated to host ones.
+    /// `Ok(Some(errno))` is a descriptor value the kernel's action calls refuse (EBADF for a bad one), which the
+    /// program is answered as the spawn's own errno; never a panic, the values are the guest's.
+    fn host_actions(&self, host: &mut HostSpawn, plan: &SpawnPlan) -> Result<Option<u64>, Unsupported> {
         let fa = &mut host.fa;
         let no_host = |what: &str, fd: u32| wall(format!(
             "posix_spawn of a child process with guest descriptor {fd} {what}, which has no host descriptor to give it (syscall 244)"));
@@ -206,9 +218,8 @@ impl Box_ {
         // across exec, so an identity mapping is an inherit.
         let put = |fa: &mut libc::posix_spawn_file_actions_t, h: i32, to: i32| {
             // SAFETY: the file actions were initialised.
-            let rc = unsafe { if h == to { posix_spawn_file_actions_addinherit_np(fa, to) }
-                              else { libc::posix_spawn_file_actions_adddup2(fa, h, to) } };
-            assert_eq!(rc, 0, "posix_spawn_file_actions: a dup2 or inherit action");
+            unsafe { if h == to { posix_spawn_file_actions_addinherit_np(fa, to) }
+                     else { libc::posix_spawn_file_actions_adddup2(fa, h, to) } }
         };
         // The host descriptor an action's source names: a descriptor an earlier action made is the child's own
         // number; any other is the guest's, through its host mapping.
@@ -220,7 +231,8 @@ impl Box_ {
         for n in 0..3u32 {
             if !self.fds.is_open(u64::from(n)) { continue; }
             let h = self.fds.host(u64::from(n)).ok_or_else(|| no_host("(a standard descriptor)", n))?;
-            put(fa, h, n as i32);
+            let rc = put(fa, h, n as i32);
+            if rc != 0 { return Ok(Some(rc as u64)); }
         }
         // Descriptors an action has already made in the child: later actions name them by their child number.
         let mut made: BTreeSet<u32> = (0..3u32).filter(|&n| self.fds.is_open(u64::from(n))).collect();
@@ -228,26 +240,28 @@ impl Box_ {
             match a {
                 FileAction::Dup2 { from, to } => {
                     let h = source(&made, *from, "named by a dup2 action")?;
-                    put(fa, h, *to as i32);
+                    let rc = put(fa, h, *to as i32);
+                    if rc != 0 { return Ok(Some(rc as u64)); }
                     made.insert(*to);
                 }
                 FileAction::Inherit { fd } => {
                     let h = source(&made, *fd, "named by an inherit action")?;
-                    put(fa, h, *fd as i32);
+                    let rc = put(fa, h, *fd as i32);
+                    if rc != 0 { return Ok(Some(rc as u64)); }
                     made.insert(*fd);
                 }
                 FileAction::Open { fd, path, oflag, mode } => {
                     let c = cstr_of(path);
                     // SAFETY: initialised actions and a NUL-terminated path.
                     let rc = unsafe { libc::posix_spawn_file_actions_addopen(fa, *fd as i32, c.as_ptr(), *oflag, *mode as libc::mode_t) };
-                    assert_eq!(rc, 0, "posix_spawn_file_actions_addopen");
+                    if rc != 0 { return Ok(Some(rc as u64)); }
                     made.insert(*fd);
                 }
                 FileAction::Close { fd } => {
                     if made.remove(fd) {
                         // SAFETY: initialised actions.
                         let rc = unsafe { libc::posix_spawn_file_actions_addclose(fa, *fd as i32) };
-                        assert_eq!(rc, 0, "posix_spawn_file_actions_addclose");
+                        if rc != 0 { return Ok(Some(rc as u64)); }
                     } else if !self.fds.is_open(u64::from(*fd)) {
                         return Err(wall(format!(
                             "posix_spawn of a child process with a close action on descriptor {fd}, which the guest does not have open (syscall 244)")));
@@ -258,17 +272,17 @@ impl Box_ {
                     let c = cstr_of(path);
                     // SAFETY: initialised actions and a NUL-terminated path.
                     let rc = unsafe { posix_spawn_file_actions_addchdir_np(fa, c.as_ptr()) };
-                    assert_eq!(rc, 0, "posix_spawn_file_actions_addchdir_np");
+                    if rc != 0 { return Ok(Some(rc as u64)); }
                 }
                 FileAction::Fchdir { fd } => {
                     let h = source(&made, *fd, "named by an fchdir action")?;
                     // SAFETY: initialised actions.
                     let rc = unsafe { posix_spawn_file_actions_addfchdir_np(fa, h) };
-                    assert_eq!(rc, 0, "posix_spawn_file_actions_addfchdir_np");
+                    if rc != 0 { return Ok(Some(rc as u64)); }
                 }
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Both sides, after a spawn that started a child (`pid` is what the program's `*pid` now holds): learn the
@@ -278,7 +292,10 @@ impl Box_ {
             "posix_spawn: replay cannot read the call the recording started a child with ({e:?}), so replay diverged before this landmark (syscall 244)")))?;
         let plan = call.spawn.expect("a posix_spawn call carries a plan");
         let Some(pid) = pid else { return Ok(()) };
-        // Task 2 marks the pipe ends among `fds` external here (`self.gkq.mark_external(fd)`).
+        // Task 2 marks the pipe ends among `fds` external here (`self.gkq.mark_external(fd)`). `fds` includes an
+        // inherited 0, 1 or 2 slot that is a guest pipe end (a guest that `dup2`d a pipe over its stdout).
+        // Known limits: a NULL `*pid` leaves the child untracked, and a source host fd that equals a child number
+        // an earlier action made is not told apart.
         self.children.add(Child { pid, reaped: false, fds: held_fds(&self.fds, &plan) });
         Ok(())
     }

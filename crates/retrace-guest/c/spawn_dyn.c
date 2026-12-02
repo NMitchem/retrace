@@ -2,6 +2,7 @@
 // named by $SPAWN_MARK, so a test can count how many times a child really ran (native runs and recordings add a
 // line, replays add none). Every mode prints its result lines. The children inherit this program's stdio.
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
@@ -98,6 +99,28 @@ int main(int argc, char **argv) {
         rc = sh(&pid, "exit 0", &at, NULL);
         if (rc) { printf("spawn errno=%d\n", rc); return 1; }
         waitpid(pid, &st, 0); report(st);
+    } else if (!strcmp(mode, "partial")) {
+        // A partial line written straight to fd 1 before the spawn: the child's line must follow it.
+        if (write(1, "before ", 7) != 7) return 1;
+        char *a[] = {"/bin/echo", "child", NULL};
+        rc = posix_spawn(&pid, "/bin/echo", NULL, NULL, a, environ);
+        if (rc) { printf("spawn errno=%d\n", rc); return 1; }
+        waitpid(pid, &st, 0); report(st);
+    } else if (!strcmp(mode, "redirect")) {
+        // fd 1 is a file ($SPAWN_OUT), not the console: the child inherits it with no actions.
+        int f = open(getenv("SPAWN_OUT"), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (f < 0 || dup2(f, 1) < 0) return 1;
+        close(f);
+        char *a[] = {"/bin/echo", "redirected", NULL};
+        rc = posix_spawn(&pid, "/bin/echo", NULL, NULL, a, environ);
+        if (rc) { fprintf(stderr, "spawn errno=%d\n", rc); return 1; }
+        waitpid(pid, &st, 0);
+        fprintf(stderr, "redirect status=%d\n", WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+    } else if (!strcmp(mode, "sigchld_ign")) {
+        signal(SIGCHLD, SIG_IGN);
+        printf("parent: spawning\n"); fflush(stdout);
+        rc = sh(&pid, "exit 0", NULL, NULL);
+        printf("spawn rc=%d\n", rc);
     } else if (!strcmp(mode, "reaped_kill")) {
         rc = sh(&pid, "exit 0", NULL, NULL);
         if (rc) { printf("spawn errno=%d\n", rc); return 1; }

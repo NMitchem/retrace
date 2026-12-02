@@ -24,6 +24,13 @@ fn fresh_mark() -> PathBuf {
     p
 }
 
+fn out_file(mark: &Path) -> PathBuf { PathBuf::from(format!("{}.out", mark.to_str().unwrap())) }
+
+fn run_env(prog: &str, args: &[&str], mark: &Path) -> util::Bounded {
+    let out = out_file(mark);
+    util::run_bounded(prog, args, &[("SPAWN_MARK", mark.to_str().unwrap()), ("SPAWN_OUT", out.to_str().unwrap())], BOUND)
+}
+
 fn mark_lines(p: &Path) -> usize { std::fs::read_to_string(p).unwrap_or_default().lines().count() }
 
 fn wrap(b: util::Bounded) -> Out {
@@ -31,21 +38,19 @@ fn wrap(b: util::Bounded) -> Out {
 }
 
 fn native(mode: &str, mark: &Path) -> Out {
-    wrap(util::run_bounded(retrace_guest::SPAWN_DYN, &[mode], &[("SPAWN_MARK", mark.to_str().unwrap())], BOUND))
+    wrap(run_env(retrace_guest::SPAWN_DYN, &[mode], mark))
 }
 
 fn record(mode: &str, mark: &Path) -> (Out, PathBuf) {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let trace = std::env::temp_dir().join(format!("retrace-spawn-{}-{n}.bin", std::process::id()));
-    let r = util::run_bounded(util::bin(), &["record", "-o", trace.to_str().unwrap(), retrace_guest::SPAWN_DYN, mode],
-        &[("SPAWN_MARK", mark.to_str().unwrap())], BOUND);
+    let r = run_env(util::bin(), &["record", "-o", trace.to_str().unwrap(), retrace_guest::SPAWN_DYN, mode], mark);
     (wrap(r), trace)
 }
 
 fn replay(trace: &Path, mark: &Path) -> Out {
-    wrap(util::run_bounded(util::bin(), &["replay", trace.to_str().unwrap()],
-        &[("SPAWN_MARK", mark.to_str().unwrap())], BOUND))
+    wrap(run_env(util::bin(), &["replay", trace.to_str().unwrap()], mark))
 }
 
 /// `text` without the lines in `child`.
@@ -129,8 +134,12 @@ fn wall(mode: &str, before: &str, names: &str) {
     assert!(lines[0].contains(names), "{mode}: {}", lines[0]);
     assert!(lines[0].ends_with(&format!("{WALLS}#process-creation")), "{mode}: {}", lines[0]);
     assert_eq!(rec.out, before, "{mode}: the output before the wall");
+    // The wall is raised by a record arm, so replay meets no landmark for it and ends at the incomplete-recording line.
+    let rp = replay(&trace, &mark);
+    assert!(rp.err.lines().any(|l| l.starts_with("retrace: incomplete recording: ")), "{mode}: replay: {}", rp.err);
+    assert_eq!(rp.out, rec.out, "{mode}: replay's stdout is the recording's");
     let _ = std::fs::remove_file(&trace);
-    if mode == "sigchld" { assert_eq!(mark_lines(&mark), 0, "{mode}: nothing was spawned"); }
+    if mode.starts_with("sigchld") { assert_eq!(mark_lines(&mark), 0, "{mode}: nothing was spawned"); }
 }
 
 #[test]
@@ -139,4 +148,48 @@ fn a_sigchld_handler_is_a_wall_at_the_spawn() { wall("sigchld", "parent: spawnin
 #[test]
 fn a_kill_to_a_reaped_child_is_a_wall() {
     wall("reaped_kill", "exit=0\nkilling a reaped child\n", "kill to a reaped child");
+}
+
+#[test]
+fn ignored_sigchld_is_a_wall_at_the_spawn() { wall("sigchld_ign", "parent: spawning\n", "SIGCHLD is ignored or SA_NOCLDWAIT"); }
+
+/// A partial line the parent wrote before the spawn comes before the child's line (live output is flushed first).
+/// The replays have the parent's text only: the child's line is a terminal write, not in the recording.
+#[test]
+fn a_partial_line_before_a_spawn_keeps_native_order() {
+    let mark = fresh_mark();
+    let nat = native("partial", &mark);
+    assert_eq!(nat.out, "before child\nexit=0\n");
+    let (rec, trace) = record("partial", &mark);
+    assert_eq!(rec.out, nat.out, "record's stdout is native's byte for byte; stderr {}", rec.err);
+    for i in 0..2 {
+        let r = replay(&trace, &mark);
+        assert_eq!(r.out, "before exit=0\n", "replay {i}");
+    }
+    assert_eq!(mark_lines(&mark), 0);
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// The program redirected fd 1 to a file: the child inherits that file, not the console. The file holds the
+/// child's line after native and after the recording, and no replay writes (or truncates) it.
+#[test]
+fn a_redirected_stdout_is_inherited_as_the_file() {
+    let mark = fresh_mark();
+    let file = out_file(&mark);
+    let nat = native("redirect", &mark);
+    assert_eq!(nat.err, "redirect status=0\n");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "redirected\n", "native");
+    let _ = std::fs::remove_file(&file);
+    let (rec, trace) = record("redirect", &mark);
+    assert_eq!(rec.err, nat.err, "record's stderr is native's");
+    assert_eq!(rec.out, "", "nothing reached the console");
+    let after = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(after, "redirected\n", "the recording");
+    std::fs::write(&file, "sentinel\n").unwrap();
+    for i in 0..2 {
+        let r = replay(&trace, &mark);
+        assert_eq!((r.code, r.err.as_str(), r.out.as_str()), (Some(0), "redirect status=0\n", ""), "replay {i}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "sentinel\n", "replay {i} wrote the file");
+    }
+    let _ = (std::fs::remove_file(&file), std::fs::remove_file(&trace));
 }
