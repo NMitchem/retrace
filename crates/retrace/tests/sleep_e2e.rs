@@ -102,7 +102,7 @@ type Lm = (usize, u32, [u64; 8], u64, u64, bool, Vec<retrace_trace::Region>);
 /// Every `__semwait_signal` landmark.
 fn semwaits(trace: &Path) -> Vec<Lm> {
     events(trace).into_iter().filter_map(|(i, e)| match e {
-        Event::Syscall { num, args, ret, ret1, err, writes, thread } if num == retrace_arch::SYS___SEMWAIT_SIGNAL =>
+        Event::Syscall { num, args, ret, ret1, err, writes, thread, .. } if num == retrace_arch::SYS___SEMWAIT_SIGNAL =>
             Some((i, thread, args, ret, ret1, err, writes)),
         _ => None,
     }).collect()
@@ -111,7 +111,7 @@ fn semwaits(trace: &Path) -> Vec<Lm> {
 /// Every `mach_msg2` landmark whose `msgh_id` is `id`.
 fn msgs(trace: &Path, id: u64) -> Vec<Lm> {
     events(trace).into_iter().filter_map(|(i, e)| match e {
-        Event::Syscall { num, args, ret, ret1, err, writes, thread } if num == MACH_MSG2 && args[4] >> 32 == id =>
+        Event::Syscall { num, args, ret, ret1, err, writes, thread, .. } if num == MACH_MSG2 && args[4] >> 32 == id =>
             Some((i, thread, args, ret, ret1, err, writes)),
         _ => None,
     }).collect()

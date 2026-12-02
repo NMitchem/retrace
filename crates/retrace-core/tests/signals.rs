@@ -94,7 +94,9 @@ fn two_recordings_of_the_sigign_guest_are_byte_identical() {
     let (t1, t2) = (dir.join("i1.bin"), dir.join("i2.bin"));
     retrace_core::record(&loaded, &t1).expect("record 1");
     retrace_core::record(&loaded, &t2).expect("record 2");
-    assert_eq!(std::fs::read(&t1).unwrap(), std::fs::read(&t2).unwrap(),
+    // M62: the recorded clock is host time and differs run to run; everything else must not.
+    assert_eq!(retrace_trace::without_clock(retrace_trace::Reader::open(&t1).unwrap()),
+               retrace_trace::without_clock(retrace_trace::Reader::open(&t2).unwrap()),
                "a nondeterministic value entered the trace (sigaction servicing is the new code \
                 path here — it must not introduce one)");
     std::fs::remove_file(&t1).ok();
@@ -110,7 +112,9 @@ fn two_recordings_of_the_raise_guest_are_byte_identical() {
     let (t1, t2) = (dir.join("d1.bin"), dir.join("d2.bin"));
     retrace_core::record(&loaded, &t1).expect("record 1");
     retrace_core::record(&loaded, &t2).expect("record 2");
-    assert_eq!(std::fs::read(&t1).unwrap(), std::fs::read(&t2).unwrap(),
+    // M62: the recorded clock is host time and differs run to run; everything else must not.
+    assert_eq!(retrace_trace::without_clock(retrace_trace::Reader::open(&t1).unwrap()),
+               retrace_trace::without_clock(retrace_trace::Reader::open(&t2).unwrap()),
                "a nondeterministic value entered the trace");
     std::fs::remove_file(&t1).ok();
     std::fs::remove_file(&t2).ok();

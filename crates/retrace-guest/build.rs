@@ -588,6 +588,15 @@ fn main() {
         .status().expect("clang stall_dyn");
     assert!(status.success(), "stall_dyn guest build failed");
 
+    // clockio_dyn: the M62 fixture — a 200 ms time-bounded write+fsync loop. Same recipe as hello_dyn.
+    let src = format!("{}/c/clockio_dyn.c", env!("CARGO_MANIFEST_DIR"));
+    let bin = format!("{out}/clockio_dyn");
+    println!("cargo:rerun-if-changed={src}");
+    let status = Command::new("clang")
+        .args(["-arch","arm64","-o",&bin,&src])
+        .status().expect("clang clockio_dyn");
+    assert!(status.success(), "clockio_dyn guest build failed");
+
     // tvloop_dyn: the M52 fast-follow's fixture — 1000 gettimeofday calls with the timeval on the
     // stack. Same recipe as hello_dyn.
     let src = format!("{}/c/tvloop_dyn.c", env!("CARGO_MANIFEST_DIR"));
