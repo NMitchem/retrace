@@ -91,6 +91,7 @@ fn a_stall_ends_the_recording_when_asked() {
     assert_eq!(status_value(&status, "kind").as_deref(), Some("stall"));
     let line = status_value(&status, "line").unwrap();
     assert!(line.contains("has run for"), "{line}");
+    assert!(!r.stderr.contains("has run for"), "the line is in the status file only: {}", r.stderr);
 }
 
 #[test]
@@ -111,9 +112,11 @@ fn status_file_names_each_ending() {
     assert_eq!(r.code, Some(139), "{}", r.stderr);
     assert_eq!(status_value(&s, "kind").as_deref(), Some("crash"));
     assert_eq!(status_value(&s, "signal").as_deref(), Some("11"));
+    assert!(!r.stderr.contains("retrace: the program was killed"), "{}", r.stderr);
 
     let (r, s) = run("wall", retrace_guest::FC_SPAWN_CHILD);
     assert_eq!(r.code, Some(4), "{}", r.stderr);
     assert_eq!(status_value(&s, "kind").as_deref(), Some("wall"));
     assert!(status_value(&s, "line").unwrap().contains("posix_spawn"));
+    assert!(!r.stderr.contains("posix_spawn"), "the wall line is in the status file only: {}", r.stderr);
 }

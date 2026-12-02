@@ -121,6 +121,7 @@ fn a_child_process_falls_back() {
     println!("{}", r.stderr);
     assert!(r.stderr.contains("not recorded (unsupported: posix_spawn"), "{}", r.stderr);
     assert!(r.stderr.contains("running fc_spawn_child natively"), "{}", r.stderr);
+    assert_eq!(r.stderr.lines().filter(|l| l.starts_with("retrace:")).count(), 1, "one line per fallback: {}", r.stderr);
     assert!(r.stdout.ends_with(&nat.stdout), "the native run's stdout follows: {:?}", String::from_utf8_lossy(&r.stdout));
     assert_eq!(r.code, nat.code);
     assert!(recordings(&dir).is_empty(), "{:?}", recordings(&dir));

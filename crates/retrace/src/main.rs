@@ -391,7 +391,7 @@ fn record(a: &[String]) -> i32 {
     };
     match summary {
         Ok(s) => {
-            let code = finish(s.fall_throughs, &s.outcome);
+            let code = finish(s.fall_throughs, &s.outcome, r.status.is_some());
             if let Some(f) = r.status.as_deref() { write_status(f, &s.outcome); }
             if !named { say(&format!("retrace: saved the recording to {out}")); }
             code
@@ -444,7 +444,7 @@ fn replay(a: &[String]) -> i32 {
     if let Err(code) = vm_preflight() { return code; }
     if let Err(code) = host_pin(trace) { return code; }
     match retrace_core::replay_opts(Path::new(trace), Some(Box::new(LiveOutput::default()))) {
-        Ok(r) => finish(r.fall_throughs, &r.outcome),
+        Ok(r) => finish(r.fall_throughs, &r.outcome, false),
         Err(d) => {
             say(&format!("DIVERGENCE at landmark {} pc=0x{:x}: {}", d.landmark, d.pc, d.detail));
             say(&format!("repro: retrace replay {trace}"));
@@ -454,7 +454,11 @@ fn replay(a: &[String]) -> i32 {
 }
 
 /// How the program ended, after its output (printed live), and the exit code (spec §3b).
-fn finish(fall_throughs: u64, outcome: &retrace_core::Outcome) -> i32 {
+///
+/// `quiet` (M62: `record --status`) leaves retrace's own closing line to the status file, where the
+/// supervisor reads it; the exit code and the program's output are unchanged.
+fn finish(fall_throughs: u64, outcome: &retrace_core::Outcome, quiet: bool) -> i32 {
+    let say = |l: &str| if !quiet { say(l) };
     // M23 t2: both sides report the EL1 vector fall-through count so the gate can compare them
     // (crates/retrace/tests/fallthrough_e2e.rs). It is not in the trace — an Event variant would
     // renumber every landmark. M51 §3e (R4): it is a diagnostic, printed under RETRACE_VERBOSE.
