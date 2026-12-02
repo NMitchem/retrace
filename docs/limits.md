@@ -82,7 +82,7 @@ host state.
 
 **Small programs mostly just work.** Of the 42 small C, C++, Rust and Swift programs in the first-contact corpus
 (`firstcontact_e2e`), the kind a newcomer tries first, 39 record and replay as they run natively. The other 3 are a
-program that starts a child process (unmeasured since children were supported), and 2 Swift programs that stop at a libdispatch call
+program that starts a child process (this count predates child-process support), and 2 Swift programs that stop at a libdispatch call
 retrace doesn't model (a workloop, a workqueue opcode).
 
 **A recording holds the program's environment.** A recording you share shares it. Run retrace under `env -i` to

@@ -288,6 +288,7 @@ pub const DUP2_DYN: &str = concat!(env!("OUT_DIR"), "/dup2_dyn");
 /// M38: `pipe()`, then a write into the write end and a read from the read end — prints
 /// `pair=1\nlow=1\nbytes=pipe\n` when both ends are the guest's own adjacent numbers.
 pub const PIPE_DYN: &str = concat!(env!("OUT_DIR"), "/pipe_dyn");
+pub const FDWIDTH_DYN: &str = concat!(env!("OUT_DIR"), "/fdwidth_dyn");
 /// M38: `fcntl(F_DUPFD, 10)` returns 10, writes through it reach the file, `F_DUPFD_CLOEXEC` on
 /// stdout is a console alias. Takes the file path as `argv[1]`.
 pub const DUPFD_DYN: &str = concat!(env!("OUT_DIR"), "/dupfd_dyn");

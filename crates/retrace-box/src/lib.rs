@@ -3940,6 +3940,7 @@ impl Box_ {
                     let num = self.vcpu.get_reg(reg::x(16)).unwrap();
                     let mut args = [0u64;8];
                     for (i, a) in args.iter_mut().enumerate() { *a = self.vcpu.get_reg(reg::x(i as u32)).unwrap(); }
+                    retrace_arch::normalize_fd_operands(num, &mut args);
                     return Stop::Syscall { num, args };
                 }
                 // A software-step exception delivers direct to EL2 (F1: EC2=0x32/0x33), so it lands
@@ -4252,6 +4253,7 @@ impl Box_ {
                     let num = self.vcpu.get_reg(reg::x(16)).unwrap();
                     let mut args = [0u64;8];
                     for (i, a) in args.iter_mut().enumerate() { *a = self.vcpu.get_reg(reg::x(i as u32)).unwrap(); }
+                    retrace_arch::normalize_fd_operands(num, &mut args);
                     return Stop::Syscall { num, args };
                 }
                 // A stage-2 abort (e.g. a cache-window fault) taken direct to EL2 while stepping: the

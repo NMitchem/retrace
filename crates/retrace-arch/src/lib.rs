@@ -1517,6 +1517,14 @@ pub fn is_fcntl_dupfd(num: u64, args: &[u64; 8]) -> bool {
 pub fn fd_operands(num: u64) -> impl Iterator<Item = usize> {
     arg_kinds(num).into_iter().flat_map(Shape::fd_operands)
 }
+/// A C `int` descriptor arrives in `w<n>`, and the upper half of `x<n>` is whatever the caller left there (Rust
+/// packs two descriptors into one register). Only the low 32 bits name the descriptor, as the kernel reads it.
+/// `Box_::run` and `Box_::step` apply this to every descriptor operand of a trap before anything reads it, so
+/// record, replay and every model (the fd table, the guest pipes, the console checks) see one width. `-1` and
+/// `AT_FDCWD` stay negative as an `i32`.
+pub fn normalize_fd_operands(num: u64, args: &mut [u64; 8]) {
+    for i in fd_operands(num) { args[i] = args[i] as u32 as u64; }
+}
 /// Does `num`'s RETURN value need binding to a fresh guest fd slot? View over `arg_kinds`.
 pub fn allocates_fd(num: u64) -> bool { arg_kinds(num).is_some_and(Shape::allocates_fd) }
 /// Does `num` return TWO new descriptors in `x0`/`x1` (`pipe`)? View over `arg_kinds`. The pair

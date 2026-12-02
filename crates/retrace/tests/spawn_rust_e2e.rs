@@ -120,31 +120,36 @@ fn json_lines(s: &str) -> Vec<serde_json::Value> {
     s.lines().map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("not JSON ({e}): {l}"))).collect()
 }
 
-/// A checkpointed seek into the middle of the poll-and-read loop equals a cold one: the same `where` and `regs`
-/// from a session that first went to the end and came back, and from one that went straight there.
+/// A checkpointed seek into the poll-and-read loop of `big` equals a cold one: registers, SIMD registers and
+/// memory. The cache is asked for one position, which it keeps, and the second seek, a few instructions on, must
+/// resume from that checkpoint (its single-step cost says so) and land where a cold seek lands.
 #[test]
-fn a_seek_into_a_child_pipe_read_equals_a_cold_one() {
-    let Some(p) = have("a_seek_into_a_child_pipe_read_equals_a_cold_one") else { return };
+fn a_checkpointed_seek_in_a_child_pipe_read_equals_a_cold_one() {
+    let Some(p) = have("a_checkpointed_seek_in_a_child_pipe_read_equals_a_cold_one") else { return };
     let trace = as_native(p, "big", &[], 2, "len=300000 status=exit status: 0\n");
-    let end = json_lines(&debug(&trace, "continue; where", true));
-    let pos = end.last().unwrap()["position"].clone();
-    let n = pos[0].as_u64().expect("a position") ;
-    assert!(n > 20, "the loop has landmarks: {pos}");
-    // Between two reads of the loop: the landmark midway through the child's output is a read of the pipe.
     let evs = retrace_trace::Reader::open(&trace).unwrap();
-    let reads: Vec<usize> = evs.iter().filter(|e| matches!(e, retrace_trace::Event::Syscall { num: 3 | 396, ret, err: false, .. } if *ret > 0 && *ret < (1 << 30)))
-        .enumerate().map(|(i, _)| i).collect();
+    let is_pipe_read = |e: &retrace_trace::Event| {
+        matches!(e, retrace_trace::Event::Syscall { num: 3 | 396, ret, err: false, .. } if *ret > 0 && *ret < (1 << 30))
+    };
+    let reads: Vec<usize> = evs.iter().filter(|e| matches!(e, retrace_trace::Event::Syscall { .. })).enumerate()
+        .filter(|(_, e)| is_pipe_read(e)).map(|(i, _)| i + 1).collect(); // 1-based landmarks
     assert!(reads.len() > 3, "several reads: {}", reads.len());
-    // Landmarks count the Syscall events after the snapshot, 1-based.
-    let landmark = evs.iter().filter(|e| matches!(e, retrace_trace::Event::Syscall { .. })).enumerate()
-        .filter(|(_, e)| matches!(e, retrace_trace::Event::Syscall { num: 3 | 396, ret, err: false, .. } if *ret > 0 && *ret < (1 << 30)))
-        .map(|(i, _)| i + 1).nth(reads.len() / 2).unwrap();
-    let there = format!("goto {landmark} 0; where; regs");
-    let cold = debug(&trace, &there, false);
-    let warm = debug(&trace, &format!("continue; goto {} 0; reverse-stepi 1; goto {landmark} 0; where; regs", landmark + 2), false);
-    let tail = |s: &str| s.lines().rev().take_while(|l| !l.starts_with("> goto")).collect::<Vec<_>>().join("\n");
-    assert!(!tail(&cold).is_empty());
-    assert_eq!(tail(&warm), tail(&cold), "a warm seek equals a cold one:\ncold:\n{cold}\nwarm:\n{warm}");
+    let landmark = reads[reads.len() / 2];
+    let mut cache = retrace_core::CheckpointCache::new(256 * 1024 * 1024, 1);
+    drop(retrace_core::checkpointed_seek(&trace, &mut cache, landmark, 30).unwrap());
+    assert_eq!(cache.len(), 1, "the first seek is cached");
+    let before = cache.total_single_steps();
+    let (regs, fp, mem) = {
+        let mut s = retrace_core::checkpointed_seek(&trace, &mut cache, landmark, 34).unwrap();
+        (s.dbg_regs(), s.dbg_fp_regs(), { let (_, mem) = s.snapshot(); mem })
+    };
+    let paid = cache.total_single_steps() - before;
+    assert!(paid <= 8, "the second seek resumed from the checkpoint: it stepped {paid} instructions, a cold one 34");
+    let cold = retrace_core::seek(&trace, landmark, 34).unwrap();
+    assert_eq!(cold.dbg_regs(), regs, "registers: checkpointed vs cold");
+    assert_eq!(cold.dbg_fp_regs(), fp, "SIMD registers: checkpointed vs cold");
+    assert!(cold.diff_memory(&mem).is_none(), "memory: checkpointed vs cold");
+    drop(cold);
     let _ = std::fs::remove_file(trace);
 }
 
