@@ -82,7 +82,7 @@ CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER="retrace test" cargo test   # record ev
 ```
 
 `retrace test` keeps nothing for a passing test. For a failing one it keeps the recording and prints `retrace:`
-lines naming the line that wrote the bad value. The Claude Code plugin can set it up for a session (`RETRACE_AMBIENT=1`), so an agent
+lines naming the line that wrote the bad value. The Claude Code plugin sets it up for every session unless `RETRACE_AMBIENT=0`, so an agent
 gets those lines without asking for them.
 
 Every command is one line of shell, and its answer is plain text. Add `--json` to `debug` and each command

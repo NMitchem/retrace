@@ -263,7 +263,7 @@ default), or a disk with under 2 GiB free. Each runs natively after one line,
 writes to disk happens twice. A project's own cargo runner is honoured: `retrace test` runs the binary through
 it, unrecorded, and says so in one line.
 
-The Claude Code plugin sets the runner variable for each session when `RETRACE_AMBIENT=1` is set, and tells
+The Claude Code plugin sets the runner variable for each session unless `RETRACE_AMBIENT=0` is set, and tells
 the agent. `RETRACE_AMBIENT=0` turns that off; in a shell, unset the variable. The same questions work on a kept
 recording: `retrace debug <trace> --script explain` prints the explanation again.
 

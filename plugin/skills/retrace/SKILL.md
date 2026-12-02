@@ -219,8 +219,8 @@ retrace lldb crash.retrace -- --batch -o 'process continue' -k 'bt' -k 'frame va
 
 ## When a failing test prints retrace: lines
 
-With `CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER="retrace test"` set, which the plugin's hook does when
-`RETRACE_AMBIENT=1` (opt-in for now; `RETRACE_AMBIENT=0` turns it off), `cargo test` keeps the recording of a failing
+With `CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER="retrace test"` set, which the plugin's hook does in every
+session (`RETRACE_AMBIENT=0` turns it off), `cargo test` keeps the recording of a failing
 test binary and prints `retrace:` lines: the panic, the program's own frame, the last write to an `assert_eq!`'s
 primitive left operand, and an `ask:` command. The `ask:` line names the recording, and every command above works
 on it. A line follows: `a native run fails too (exit <n>)`, or `a native run passed; this failure happened only

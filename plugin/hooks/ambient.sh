@@ -2,12 +2,12 @@
 # SessionStart hook: make cargo record every test run through `retrace test`.
 #
 # It appends one export to $CLAUDE_ENV_FILE and prints one line for the session's context, only when:
-# this is arm64 macOS, CLAUDE_ENV_FILE is set, no cargo runner is already chosen, RETRACE_AMBIENT is not 0,
-# the default below allows it, and `retrace test --check` succeeds. Otherwise it prints nothing, because
+# this is arm64 macOS, CLAUDE_ENV_FILE is set, no cargo runner is already chosen, RETRACE_AMBIENT is not 0
+# (or the default below is 0 and RETRACE_AMBIENT is 1), and `retrace test --check` succeeds. Otherwise it prints nothing, because
 # Claude Code shows a SessionStart hook's output to the model. It always exits 0.
 
-# 1 records by default; 0 records only when RETRACE_AMBIENT=1.
-DEFAULT_ON=0
+# 1 records unless RETRACE_AMBIENT=0; 0 records only when RETRACE_AMBIENT=1.
+DEFAULT_ON=1
 
 main() {
     [ "$(uname -sm 2>/dev/null)" = "Darwin arm64" ] || return 0
