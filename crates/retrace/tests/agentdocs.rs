@@ -135,7 +135,8 @@ fn skill_frontmatter_is_valid() {
     assert!(d.chars().count() < 1536, "description is {} chars", d.chars().count());
     let first = d.split(". ").next().unwrap();
     assert!(first.contains("Use when"), "the first sentence must carry the trigger: {first}");
-    assert!(s.lines().count() < 250, "SKILL.md stays under 250 lines");
+    // 275: room for the ambient section without cutting guidance agents use; Claude Code's own limit for a skill is far above this.
+    assert!(s.lines().count() < 275, "SKILL.md stays under 275 lines");
 }
 
 #[test]
