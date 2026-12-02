@@ -26,4 +26,11 @@ mod tests {
         let snap = make_and_charge();
         assert_eq!(snap.balance, 100);
     }
+
+    #[test]
+    fn literal_fails() {
+        let acct = Account::new(500);
+        let charged = fees::charge_into(&acct, 400);
+        assert_eq!(charged.balance, 100);
+    }
 }

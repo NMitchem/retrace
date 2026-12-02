@@ -2040,6 +2040,20 @@ enum Chase {
 
 struct Origin { address: u64, load: J, last_write: J, stopped: Option<String> }
 
+/// `lw` with a `computed` field `{file, line}` from `loc`, when `loc` is in the same function as the store on another line.
+fn with_computed(lw: J, loc: Option<&J>) -> J {
+    use crate::explain::{get, get_str, get_u64};
+    let (J::Obj(mut v), Some(loc)) = (lw.clone(), loc) else { return lw };
+    let (file, line) = (get_str(loc, "file"), get_u64(loc, "line"));
+    let same_fn = get(loc, "function").is_some_and(|f| *f != J::Null) && get(loc, "function") == get(&lw, "function");
+    if let (true, Some(file), Some(line)) = (same_fn, file, line) {
+        if get(&lw, "line") != Some(&J::UInt(line)) || get_str(&lw, "file") != Some(file) {
+            v.push(("computed", J::Obj(vec![("file", J::Str(file.to_string())), ("line", J::UInt(line))])));
+        }
+    }
+    J::Obj(v)
+}
+
 fn get_of<'a>(j: &'a J, key: &str) -> Option<&'a J> { crate::explain::get(j, key) }
 
 const EXPLAIN_PANIC_CAP: usize = 3;
@@ -2126,9 +2140,11 @@ impl Exec<'_> {
             let (k0, steps, w) = match walked { Ok(r) => r, Err(e) => return stuck(last, e) };
             match w {
                 crate::explain::Walk::Computed { at: i } => {
+                    let loc = self.chase_loc(steps[i].pc);
                     return match last {
-                        Some(o) => Chase::Origin(o),
-                        None => { let pos = (at.0 as u64, k0 + i as u64); Chase::Computed { pos, loc: self.chase_loc(steps[i].pc) } }
+                        // The value the last writer stored was made here: its line, when that is not the store's own.
+                        Some(o) => Chase::Origin(Origin { last_write: with_computed(o.last_write, Some(&loc)), ..o }),
+                        None => Chase::Computed { pos: (at.0 as u64, k0 + i as u64), loc },
                     };
                 }
                 crate::explain::Walk::Before => {
@@ -2238,12 +2254,33 @@ impl Exec<'_> {
                     None => Err("the panic's backtrace has no assert_failed frame".to_string()),
                 };
                 let mut op = vec![("address", hex(addr))];
-                let size = ty.as_ref().ok().and_then(|t| primitive_size(t));
+                let mut ty = ty;
+                let mut size = ty.as_ref().ok().and_then(|t| primitive_size(t));
+                // No type in the debug info (an `assert_failed` shared from the standard library has none): an integer
+                // is told by the value the assert printed. The smallest size that holds it is the safe watch, since
+                // any store to the whole variable covers those bytes.
+                let mut from_value: Option<String> = None;
+                if let (Err(why), Some(v)) = (&ty, messages.get(pi).and_then(|m| crate::explain::left_value(m))) {
+                    if self.cmd_goto(n as usize, k, &mut std::io::sink()).is_ok() {
+                        let bytes = self.sess().read_mem_prefix(addr, 8);
+                        if let Some((s, tn)) = crate::explain::integer_size(&v, &bytes) {
+                            notes.push(format!("the operand's type: {why}"));
+                            (ty, size, from_value) = (Ok(tn.to_string()), Some(s), Some(v));
+                        }
+                    }
+                }
                 match (&ty, size) {
                     (Ok(t), Some(size)) => {
-                        op.push(("type", J::Str(t.clone())));
-                        op.push(("size", J::UInt(size)));
-                        line(out, format_args!("retrace:   left is a value of type {t} at {addr:#x} ({size} bytes)"))?;
+                        if let Some(v) = &from_value {
+                            op.push(("type", J::Null));
+                            op.push(("size", J::UInt(size)));
+                            op.push(("size_from", J::Str("value".into())));
+                            line(out, format_args!("retrace:   left is an integer at {addr:#x} (its type is not in the debug info; watching the {size} bytes that hold {v})"))?;
+                        } else {
+                            op.push(("type", J::Str(t.clone())));
+                            op.push(("size", J::UInt(size)));
+                            line(out, format_args!("retrace:   left is a value of type {t} at {addr:#x} ({size} bytes)"))?;
+                        }
                         let found = self.cmd_goto(n as usize, k, &mut std::io::sink())
                             .and_then(|()| self.cmd_last_write(&Operand::Addr(addr), Some(size), &mut std::io::sink()));
                         match found {
@@ -2262,7 +2299,8 @@ impl Exec<'_> {
                                     Some(Chase::Origin(o)) => {
                                         let at = o.address;
                                         // A copy made by the program's own code on another line is its line to keep.
-                                        if !temporary && get(&lw, "file").is_some_and(|f| *f != J::Null) {
+                                        if !temporary && get(&lw, "file").is_some_and(|f| *f != J::Null) && crate::explain::is_own_frame(&lw)
+                                            && get_str(&lw, "file").is_some_and(|f| !f.contains("/rustc/") && !f.contains("/rustlib/")) {
                                             let th = get_u64(&lw, "thread").unwrap_or(0);
                                             line(out, format_args!("retrace:   copied by {} on thread {th}, ({sn}, {sk})", loc_text(&lw)))?;
                                         }
@@ -2290,6 +2328,10 @@ impl Exec<'_> {
                                         op.push(("last_write", lw));
                                     }
                                     other => {
+                                        let lw = match &other {
+                                            Some(Chase::Computed { loc, .. }) if !temporary => with_computed(lw, Some(loc)),
+                                            _ => lw,
+                                        };
                                         if temporary {
                                             let loc = own.as_ref().and_then(frame_loc).unwrap_or_default();
                                             line(out, format_args!("retrace:   left is a value computed on the assert line ({loc}), not stored elsewhere: ask: {}", ask_of(sn, sk)))?;
@@ -2363,6 +2405,11 @@ fn print_writer<W: Write>(out: &mut W, lw: &J, ty: &str, (sn, sk): (u64, u64)) -
             if let Some(after) = dec("value_after") {
                 let before = dec("value_before").map_or(String::new(), |b| format!(" (before: {b})"));
                 line(out, format_args!("retrace:     value after: {after}{before}"))?;
+            }
+            if let Some(c) = get(lw, "computed") {
+                if let (Some(f), Some(l)) = (get_str(c, "file"), get_u64(c, "line")) {
+                    line(out, format_args!("retrace:     computed at {f}:{l}"))?;
+                }
             }
             let fr = get(lw, "frames").cloned().unwrap_or(J::Null);
             for c in callers(&fr, EXPLAIN_CALLERS) { line(out, format_args!("retrace:     called from {c}"))?; }

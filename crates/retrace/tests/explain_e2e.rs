@@ -236,3 +236,20 @@ fn explain_names_a_user_copy() {
     assert!(out.lines().any(|l| l.starts_with("retrace:   copied by ") && l.contains(&format!("account.rs:{copy}"))), "the copy {copy}:\n{out}");
     assert!(out.lines().any(|l| l.starts_with("retrace:   last write: ") && l.contains(&want)), "the writer {want}:\n{out}");
 }
+
+/// The wrong arithmetic is on its own line inside a struct literal that starts on an earlier one, so the compiler
+/// attributes the field's store to the literal's first line. explain names the line that computed the value.
+#[test]
+fn explain_names_where_a_stored_value_was_computed() {
+    if skip("explain_names_where_a_stored_value_was_computed") { return; }
+    let trace = getter_trace("literal_fails");
+    let (code, out, err) = debug(&trace, &["--script", "explain"]);
+    assert_eq!(code, 0, "{err}");
+    let want = format!("fees.rs:{}", getter_line("fees.rs", "balance: acct.balance - amount - fee,"));
+    assert!(out.lines().any(|l| l.starts_with("retrace:     computed at ") && l.ends_with(&want)), "computed at {want}:\n{out}");
+    let (_, js, _) = debug(&trace, &["--json", "--script", "explain"]);
+    let o: serde_json::Value = serde_json::from_str(js.lines().next().unwrap()).unwrap();
+    let lw = &o["panics"][0]["operand"]["origin"]["last_write"];
+    let lw = if lw.is_null() { &o["panics"][0]["operand"]["last_write"] } else { lw };
+    assert_eq!(lw["computed"]["line"].as_u64(), Some(getter_line("fees.rs", "balance: acct.balance - amount - fee,")), "{o}");
+}

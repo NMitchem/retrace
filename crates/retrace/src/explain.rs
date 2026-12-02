@@ -129,6 +129,33 @@ pub fn decode_value(bytes: &[u8], rust_type: &str) -> Option<String> {
     })
 }
 
+/// The value on a panic message's `left:` line, when it is a decimal integer.
+pub fn left_value(message: &str) -> Option<String> {
+    let v = message.lines().find_map(|l| l.trim().strip_prefix("left:"))?.trim();
+    let digits = v.strip_prefix('-').unwrap_or(v);
+    (!digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())).then(|| v.to_string())
+}
+
+/// The smallest of 1, 2, 4 and 8 bytes whose little-endian contents at the start of `bytes` equal the decimal integer
+/// `value` (signed when it is negative, unsigned otherwise), with the Rust type of that width and signedness.
+pub fn integer_size(value: &str, bytes: &[u8]) -> Option<(u64, &'static str)> {
+    let neg = value.starts_with('-');
+    let (signed, unsigned) = (value.parse::<i64>().ok(), value.parse::<u64>().ok());
+    for (size, s_ty, u_ty) in [(1usize, "i8", "u8"), (2, "i16", "u16"), (4, "i32", "u32"), (8, "i64", "u64")] {
+        if bytes.len() < size { break; }
+        let mut raw = [0u8; 8];
+        raw[..size].copy_from_slice(&bytes[..size]);
+        let u = u64::from_le_bytes(raw);
+        if neg {
+            let sext = ((u << (64 - 8 * size)) as i64) >> (64 - 8 * size);
+            if signed == Some(sext) { return Some((size as u64, s_ty)); }
+        } else if unsigned == Some(u) {
+            return Some((size as u64, u_ty));
+        }
+    }
+    None
+}
+
 /// The type `T` of the `left: &T` parameter in lldb's `image lookup -v -a` output for an `assert_failed`
 /// instantiation.
 pub fn left_type(lldb_text: &str) -> Option<String> {
@@ -265,7 +292,10 @@ pub fn walk(steps: &[Step], s: usize, a0: u64, size: u64) -> Result<Walk, String
                             let st = &steps[j];
                             let sea = effective_address(&decode(st.word), &st.x).unwrap_or(0);
                             // A pre-indexed push (`stp x20, x19, [sp, #-32]!`) writes below the sp it started with.
-                            let sp = if writes_back(&decode(st.word)) { st.x[31].min(sea) } else { st.x[31] };
+                            let sp = match decode(st.word) {
+                                Insn::Store { base: 31, .. } if writes_back(&decode(st.word)) => st.x[31].min(sea),
+                                _ => st.x[31],
+                            };
                             let fp = st.x[29];
                             let local = sp <= sea && fp >= sp && sea < fp.saturating_add(16);
                             if first.is_none() && !local { first = Some((a, i)); }
@@ -468,5 +498,19 @@ mod tests {
         // add x8, x8, #1; str x8, [sp, #8]; ldr x1, [sp, #8]; stur x1, [x29, #-16]
         let w = steps(&[0x91000508, 0xf90007e8, 0xf94007e1, 0xf81f03a1], |i, x| { frame(i, x); if i >= 1 { x[8] = 0x9001; } });
         assert_eq!(walk(&w, 3, 0x1_0000 - 16, 8), Ok(Walk::Computed { at: 0 }));
+    }
+    #[test]
+    fn the_size_that_holds_a_value() {
+        assert_eq!(integer_size("1102", &[0x4e, 0x04, 0, 0, 0, 0, 0, 0]), Some((2, "u16")));
+        assert_eq!(integer_size("-5", &[0xfb, 0xff, 0xff, 0xff]), Some((1, "i8")));
+        assert_eq!(integer_size("300000", &[0xe0, 0x93, 0x04, 0, 0, 0, 0, 0]), Some((4, "u32")));
+        assert_eq!(integer_size("1102", &[0x4f, 0x04, 0, 0, 0, 0, 0, 0]), None);
+        assert_eq!(integer_size("-5", &[0xfa, 0, 0, 0]), None);
+        assert_eq!(integer_size("0", &[0, 1]), Some((1, "u8")));
+        assert_eq!(integer_size("5", &[]), None);
+        assert_eq!(left_value("assertion `left == right` failed: m\nleft: 1102\nright: 1100").as_deref(), Some("1102"));
+        assert_eq!(left_value("left: -7\nright: 1").as_deref(), Some("-7"));
+        assert_eq!(left_value("left: \"a\"\nright: \"b\""), None);
+        assert_eq!(left_value("left: 1.5"), None);
     }
 }

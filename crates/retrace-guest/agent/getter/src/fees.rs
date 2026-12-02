@@ -16,3 +16,12 @@ pub(crate) fn charge(acct: &mut Account, amount: i64) {
     acct.balance -= amount + fee;
     acct.history[0] = amount;
 }
+
+/// A charged copy of the account, built in one literal.
+pub(crate) fn charge_into(acct: &Account, amount: i64) -> Account {
+    let fee = fee_for(amount);
+    Account {
+        history: acct.history,
+        balance: acct.balance - amount - fee,
+    }
+}
