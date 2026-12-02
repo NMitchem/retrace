@@ -192,3 +192,47 @@ fn explain_follows_a_move() {
     let op = &o["panics"][0]["operand"];
     assert_eq!(op["origin"]["last_write"]["line"].as_u64(), Some(getter_line("fees.rs", GETTER_BAD_STORE)), "{o}");
 }
+
+/// The getter fixture with `edit` applied to its lib.rs, its test `name` recorded: the trace.
+fn edited_getter_trace(name: &str, from: &str, to: &str) -> String {
+    let dir = copy_fixture(GETTER_MANIFEST, &format!("explain-edit-{name}"));
+    let lib = dir.join("src/lib.rs");
+    let src = std::fs::read_to_string(&lib).unwrap();
+    let edited = src.replace(from, to);
+    assert_ne!(src, edited, "the fixture's text moved");
+    std::fs::write(&lib, edited).unwrap();
+    let (code, out) = cargo_in(&dir, &["test", "--offline", "--no-fail-fast", "--lib", "--", name], &[]);
+    assert_eq!(code, Some(101), "cargo's failing exit:\n{out}");
+    let pairs = saved_after_running(&out);
+    let (_, saved) = pairs.iter().find(|(r, _)| r.contains("unittests")).unwrap_or_else(|| panic!("{pairs:?}\n{out}"));
+    saved.clone()
+}
+
+/// Millions of instructions between the writer and the assert, in one stretch with no system call: the chase gives
+/// up with a line saying so, keeps what explain already said, and finishes well inside the runner's bound.
+#[test]
+fn explain_gives_up_far_into_the_run() {
+    if skip("explain_gives_up_far_into_the_run") { return; }
+    let trace = edited_getter_trace("getter_fails", "        assert_eq!(acct.balance(), 100);",
+        "        for i in 0..5_000u64 { std::hint::black_box(i); }\n        assert_eq!(acct.balance(), 100);");
+    let r = util::run_bounded(util::bin(), &["debug", &trace, "--script", "explain"], &[], 55);
+    assert_eq!(r.code, Some(0), "explain within 55 s: {}", r.stderr);
+    let out = String::from_utf8_lossy(&r.stdout).into_owned();
+    assert!(out.contains("could not follow it further: too far into the run ("), "{out}");
+    assert!(out.contains("left is a value of type i64 at 0x"), "the earlier lines stay:\n{out}");
+    assert!(out.lines().any(|l| l.starts_with("retrace:   ask: retrace debug ")), "{out}");
+}
+
+/// The program's own copy (`snapshot` copies the balance field by field): its line is printed before the origin,
+/// and the chase goes on to the store in `charge`.
+#[test]
+fn explain_names_a_user_copy() {
+    if skip("explain_names_a_user_copy") { return; }
+    let trace = edited_getter_trace("moved_fails", "let snap = make_and_charge();", "let snap = make_and_charge().snapshot();");
+    let (code, out, err) = debug(&trace, &["--script", "explain"]);
+    assert_eq!(code, 0, "{err}");
+    let copy = getter_line("account.rs", "Account { balance: self.balance, history: self.history }");
+    let want = format!("fees.rs:{}", getter_line("fees.rs", GETTER_BAD_STORE));
+    assert!(out.lines().any(|l| l.starts_with("retrace:   copied by ") && l.contains(&format!("account.rs:{copy}"))), "the copy {copy}:\n{out}");
+    assert!(out.lines().any(|l| l.starts_with("retrace:   last write: ") && l.contains(&want)), "the writer {want}:\n{out}");
+}

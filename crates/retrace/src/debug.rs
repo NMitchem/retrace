@@ -2025,6 +2025,8 @@ impl Exec<'_> {
 const CHASE_WINDOW: u64 = 8192;
 /// How many copies of a value `explain` follows.
 const CHASE_HOPS: usize = 8;
+/// The most instructions, counted whole for every window, the chase steps before it gives up.
+const CHASE_BUDGET: u64 = 200_000;
 
 /// Where `explain`'s chase of a value ended.
 enum Chase {
@@ -2075,8 +2077,12 @@ impl Exec<'_> {
     /// instruction's pc, word and general registers before it, the last being the instruction at `(n, k)` itself.
     /// Returns the position of the first. Within one landmark only one thread runs, so these are its own, callees
     /// included.
-    fn chase_window(&mut self, n: usize, k: u64, t: u32) -> Result<(u64, Vec<crate::explain::Step>), String> {
+    fn chase_window(&mut self, n: usize, k: u64, t: u32, spent: &mut u64) -> Result<(u64, Vec<crate::explain::Step>), String> {
         let k0 = k.saturating_sub(CHASE_WINDOW);
+        // Reaching (n, k0) steps up to k0 instructions from the landmark's start (a cached checkpoint may spare some),
+        // and the window steps the rest: k in all, counted whole so the worst case is bounded.
+        *spent += k;
+        if *spent > CHASE_BUDGET { return Err(format!("too far into the run ({} instructions)", *spent)); }
         self.reseek(n, k0)?;
         if self.sess().current_thread() != t { return Err(format!("thread {t} is not the one running at ({n}, {k0})")); }
         let mut steps = Vec::with_capacity((k - k0 + 1) as usize);
@@ -2106,13 +2112,14 @@ impl Exec<'_> {
     /// last writer it found.
     fn chase_value(&mut self, n: usize, k: u64, t: u32, addr: u64, size: u64) -> Chase {
         let (mut at, mut a) = ((n, k, t), addr);
+        let mut spent = 0u64;
         let mut last: Option<Origin> = None;
         for hop in 0..=CHASE_HOPS {
             let stuck = |last: Option<Origin>, why: String| match last {
                 Some(o) => Chase::Origin(Origin { stopped: Some(why), ..o }),
                 None => Chase::Stuck(why),
             };
-            let walked = self.chase_window(at.0, at.1, at.2).and_then(|(k0, steps)| {
+            let walked = self.chase_window(at.0, at.1, at.2, &mut spent).and_then(|(k0, steps)| {
                 let s = steps.len() - 1;
                 crate::explain::walk(&steps, s, a, size).map(|w| (k0, steps, w))
             });
@@ -2125,7 +2132,8 @@ impl Exec<'_> {
                     };
                 }
                 crate::explain::Walk::Before => {
-                    return stuck(last, "the value came from before the last system call".into());
+                    return stuck(last, if k0 == 0 { "the value came from before the last system call".into() }
+                                       else { format!("the value came from before the {CHASE_WINDOW}-instruction window") });
                 }
                 crate::explain::Walk::Mem { addr: from, at: i } => {
                     if hop == CHASE_HOPS { return stuck(last, format!("it was copied more than {CHASE_HOPS} times")); }
@@ -2253,6 +2261,11 @@ impl Exec<'_> {
                                 match chase {
                                     Some(Chase::Origin(o)) => {
                                         let at = o.address;
+                                        // A copy made by the program's own code on another line is its line to keep.
+                                        if !temporary && get(&lw, "file").is_some_and(|f| *f != J::Null) {
+                                            let th = get_u64(&lw, "thread").unwrap_or(0);
+                                            line(out, format_args!("retrace:   copied by {} on thread {th}, ({sn}, {sk})", loc_text(&lw)))?;
+                                        }
                                         line(out, format_args!("retrace:   left came from {at:#x} (read in {})", loc_text(&o.load)))?;
                                         let (wn, wk) = pos_of(&o.last_write);
                                         if get(&o.last_write, "found") == Some(&J::Bool(true)) {

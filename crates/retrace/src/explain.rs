@@ -63,9 +63,13 @@ pub fn is_own_frame(frame: &J) -> bool {
     if get(frame, "library").is_some_and(|l| !matches!(l, J::Null)) { return false; }
     let Some(name) = get_str(frame, "function") else { return false };
     // A name may print with a leading `<`, as in `<std::...>::f`, and a C symbol with one more underscore.
-    let name = name.trim_start_matches('<');
-    let bare = name.strip_prefix('_').unwrap_or(name);
-    !RUNTIME.iter().any(|p| name.starts_with(p) || bare.starts_with(p))
+    // `<X as Y>::f` is the runtime's when either X or Y is.
+    let inner = name.trim_start_matches('<');
+    let parts: Vec<&str> = match inner.split_once(" as ") { Some((x, y)) => vec![x, y], None => vec![inner] };
+    !parts.iter().any(|name| {
+        let bare = name.strip_prefix('_').unwrap_or(name);
+        RUNTIME.iter().any(|p| name.starts_with(p) || bare.starts_with(p))
+    })
 }
 
 /// The index of the first frame of the program's own code.
@@ -186,12 +190,36 @@ fn laid_out(regs: &[(Reg, u8)]) -> Vec<(Reg, u64, u64)> {
 /// flags, not a register.
 fn computes_x(word: u32, r: u8) -> bool {
     let dp = (word >> 25) & 0xe == 0x8 || (word >> 25) & 7 == 5;
-    dp && word & 31 == u32::from(r) && word & 0x1fe0_0800 != 0x1a40_0800
+    let ccmp = word & 0x3fe0_0000 == 0x3a40_0000; // ccmn and ccmp, both forms
+    dp && !ccmp && word & 31 == u32::from(r)
+}
+
+/// Whether an instruction retrace does not decode loads (or, for an exclusive store, reports a status) into general
+/// register `r`: exclusive and acquire loads, `cas`, atomics and `swp`, literal loads.
+fn loads_x(word: u32, r: u8) -> bool {
+    let (rt, rs) = (word & 31, (word >> 16) & 31);
+    let r = u32::from(r);
+    if word & 0x3f00_0000 == 0x0800_0000 { return (word >> 22) & 1 == 1 && rt == r || rs == r; }
+    if word & 0x3f20_0c00 == 0x3820_0000 { return rt == r; }
+    word & 0x3b00_0000 == 0x1800_0000 && (word >> 26) & 1 == 0 && rt == r
+}
+
+/// Whether an instruction retrace does not decode loads into SIMD&FP register `r`: structure loads (`ld1`..`ld4`,
+/// `ld1r`) and literal loads.
+fn loads_v(word: u32, r: u8) -> bool {
+    let rt = word & 31 == u32::from(r);
+    let structure = word & 0xbf40_0000 == 0x0c40_0000 || word & 0xbf40_0000 == 0x0d40_0000;
+    let literal = word & 0x3b00_0000 == 0x1800_0000 && (word >> 26) & 1 == 1;
+    rt && (structure || literal)
 }
 
 /// Whether the instruction names SIMD&FP register `r` as its destination: a SIMD or FP data-processing word whose
 /// `Rd` field is `r`.
-fn computes_v(word: u32, r: u8) -> bool { (word >> 25) & 7 == 7 && word & 31 == u32::from(r) }
+fn computes_v(word: u32, r: u8) -> bool {
+    // fcmp and fccmp have flag bits where a destination would be.
+    let compare = word & 0xff20_fc07 == 0x1e20_2000 || word & 0xff20_0c00 == 0x1e20_0400;
+    (word >> 25) & 7 == 7 && !compare && word & 31 == u32::from(r)
+}
 
 /// Follow the `size` bytes at `a0`, which the store at window index `s` wrote, backwards through registers, spills,
 /// copies and moves to the memory they were read from, or to the instruction that computed them. The window's
@@ -236,7 +264,9 @@ pub fn walk(steps: &[Step], s: usize, a0: u64, size: u64) -> Result<Walk, String
                         Some((j, l)) => {
                             let st = &steps[j];
                             let sea = effective_address(&decode(st.word), &st.x).unwrap_or(0);
-                            let (sp, fp) = (st.x[31], st.x[29]);
+                            // A pre-indexed push (`stp x20, x19, [sp, #-32]!`) writes below the sp it started with.
+                            let sp = if writes_back(&decode(st.word)) { st.x[31].min(sea) } else { st.x[31] };
+                            let fp = st.x[29];
                             let local = sp <= sea && fp >= sp && sea < fp.saturating_add(16);
                             if first.is_none() && !local { first = Some((a, i)); }
                             if l.reg == Reg::X(31) { return Ok(end(first, Walk::Computed { at: j })); }
@@ -255,8 +285,8 @@ pub fn walk(steps: &[Step], s: usize, a0: u64, size: u64) -> Result<Walk, String
                 if *rd == loc.reg { loc.reg = *rm; }
             }
             Insn::Other => match loc.reg {
-                Reg::X(r) => if steps[i].x[r as usize] != steps[i + 1].x[r as usize] || computes_x(steps[i].word, r) { return Ok(end(first, Walk::Computed { at: i })); },
-                Reg::V(r) => if computes_v(steps[i].word, r) { return Ok(end(first, Walk::Computed { at: i })); },
+                Reg::X(r) => if steps[i].x[r as usize] != steps[i + 1].x[r as usize] || computes_x(steps[i].word, r) || loads_x(steps[i].word, r) { return Ok(end(first, Walk::Computed { at: i })); },
+                Reg::V(r) => if computes_v(steps[i].word, r) || loads_v(steps[i].word, r) { return Ok(end(first, Walk::Computed { at: i })); },
             },
         }
     }
@@ -391,6 +421,42 @@ mod tests {
         let w = steps(&[0xf9400d01, 0xf90007e0], |_, _| {});
         assert_eq!(walk(&w, 1, 0x2_0008, 8), Ok(Walk::Before));
     }
+    #[test]
+    fn a_trait_impl_of_the_runtime_is_not_the_programs() {
+        assert!(!is_own_frame(&frame("<getter::tests::t::{closure#0} as core::ops::function::FnOnce<()>>::call_once", None)));
+        assert!(is_own_frame(&frame("<getter::account::Account>::balance", None)));
+        assert!(is_own_frame(&frame("<getter::A as getter::Tr>::f", None)));
+        assert!(!is_own_frame(&frame("<alloc::vec::Vec<u8> as core::fmt::Debug>::fmt", None)));
+    }
+
+    #[test]
+    fn walk_does_not_take_a_prologue_push_for_a_data_store() {
+        // add x19, x19, #1; (callee) stp x20, x19, [sp, #-32]!; ldp x20, x19, [sp], #32; str x19, [x1]
+        let sp = [0x2_0000u64, 0x2_0000, 0x1_ffe0, 0x2_0000];
+        let w = steps(&[0x91000673, 0xa9be4ff4, 0xa8c24ff4, 0xf9000033], |i, x| {
+            x[31] = sp[i]; x[29] = 0x3_0000;
+            if i >= 1 { x[19] = 0x1234; }
+        });
+        assert_eq!(walk(&w, 3, 0x5000, 8), Ok(Walk::Computed { at: 0 }));
+    }
+
+    #[test]
+    fn walk_stops_at_loads_it_does_not_decode_and_passes_compares() {
+        // ld1 {v0.16b}, [x1]; ldr q1... : v0 is loaded by ld1, so a copy of an older v0 is not followed
+        // ldp q0, q1, [x2]; ld1 {v0.16b}, [x1]; str q0, [x0]
+        let w = steps(&[0xad400440, 0x4c407020, 0x3d800000], |_, _| {});
+        assert_eq!(walk(&w, 2, 0x7000, 8), Ok(Walk::Computed { at: 1 }));
+        // ldr x1, [x8, #24]; ldar x0, [x1]: x0 is loaded by an undecoded load, and unchanged
+        let w = steps(&[0xf9400d00, 0xc8dffc20, 0xf90007e0], |_, _| {});
+        assert_eq!(walk(&w, 2, 0x2_0008, 8), Ok(Walk::Computed { at: 1 }));
+        // ldr x0, [x8, #24]; ccmp x1, x2, #0, ne; str x0, [sp, #8]: ccmp's low bits are flags, not x0
+        let w = steps(&[0xf9400d00, 0xfa421020, 0xf90007e0], |_, _| {});
+        assert_eq!(walk(&w, 2, 0x2_0008, 8), Ok(Walk::Mem { addr: 0x9000 + 24, at: 0 }));
+        // ldr q0, [x8, #16]; fcmp d0, d1; str q0, [x0]: fcmp has opcode bits where a destination would be
+        let w = steps(&[0x3dc00500, 0x1e612000, 0x3d800000], |_, _| {});
+        assert_eq!(walk(&w, 2, 0x7000, 8), Ok(Walk::Mem { addr: 0x9000 + 16, at: 0 }));
+    }
+
     #[test]
     fn walk_names_the_data_store_but_not_a_spill() {
         let frame = |_: usize, x: &mut [u64; 32]| { x[31] = 0xffc0; };
