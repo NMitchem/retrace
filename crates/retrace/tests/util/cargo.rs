@@ -6,11 +6,13 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const LEDGER_MANIFEST: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../retrace-guest/agent/ledger/Cargo.toml");
+pub const GETTER_MANIFEST: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../retrace-guest/agent/getter/Cargo.toml");
 pub const INVENTORY_MANIFEST: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../retrace-guest/agent/inventory/Cargo.toml");
 
 /// The statement in each fixture that stores the wrong value, exactly as written. Tests find its line by this
 /// text (the fixtures carry no marker comment, since the README shows their source).
 pub const LEDGER_BAD_STORE: &str = "*balance -= amount + fee;";
+pub const GETTER_BAD_STORE: &str = "acct.balance -= amount + fee;";
 pub const INVENTORY_BAD_STORE: &str = "*slot += cases * CASE + loose;";
 
 /// Is cargo runnable here? (The tests skip loudly when it is not.)

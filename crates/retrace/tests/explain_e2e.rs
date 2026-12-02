@@ -6,7 +6,7 @@ mod util;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
-use util::cargo::{cargo_path, copy_fixture, readme_recipe_in, saved_after_running, LEDGER_BAD_STORE, LEDGER_MANIFEST};
+use util::cargo::{cargo_path, copy_fixture, readme_recipe_in, saved_after_running, cargo_in, GETTER_BAD_STORE, GETTER_MANIFEST, LEDGER_BAD_STORE, LEDGER_MANIFEST};
 
 fn debug(trace: &str, extra: &[&str]) -> (i32, String, String) {
     let mut args = vec!["debug", trace];
@@ -105,11 +105,14 @@ fn explain_says_a_temporary_is_a_temporary() {
     let (_, trace) = pairs.iter().find(|(r, _)| r.contains("unittests")).unwrap_or_else(|| panic!("{pairs:?}\n{out}"));
     let (code, text, err) = debug(trace, &["--script", "explain"]);
     assert_eq!(code, 0, "{err}");
-    assert!(text.contains("left is a value computed on the assert line (") && text.contains("not stored elsewhere"), "{text}");
+    // The chase finds the sum was computed in the test itself, on the assert's line, and goes no further.
+    assert!(text.contains("left was computed in ") && text.contains("tests::settling_four_hundred_leaves_the_rest at "), "{text}");
+    assert!(text.contains("lib.rs:63"), "the assert's line:\n{text}");
     assert!(!text.contains("fees.rs"), "a temporary is not presented as the cause:\n{text}");
     let (_, js, _) = debug(trace, &["--json", "--script", "explain"]);
     let o: serde_json::Value = serde_json::from_str(js.lines().next().unwrap()).unwrap();
     assert_eq!(o["panics"][0]["operand"]["temporary"], true, "{o}");
+    assert!(o["panics"][0]["operand"]["origin"]["computed"]["file"].as_str().unwrap().ends_with("lib.rs"), "{o}");
 }
 
 /// A panic with no assert operands (`assert!` with a message): the panic, its frame and the ask line still print.
@@ -132,4 +135,60 @@ fn explain_a_panic_without_operands() {
     assert!(text.contains("retrace:   in ledger::tests::settling_four_hundred_leaves_the_rest at ") && text.contains("lib.rs:"), "{text}");
     assert!(!text.contains("left is a value"), "no operand: {text}");
     assert!(text.lines().any(|l| l.starts_with("retrace:   ask: retrace debug ")), "{text}");
+}
+
+/// The getter fixture's failing test `name`, recorded alone: its trace.
+fn getter_trace(name: &str) -> String {
+    let dir = copy_fixture(GETTER_MANIFEST, &format!("explain-{name}"));
+    let (code, out) = cargo_in(&dir, &["test", "--offline", "--no-fail-fast", "--lib", "--", name], &[]);
+    assert_eq!(code, Some(101), "cargo's failing exit:\n{out}");
+    let pairs = saved_after_running(&out);
+    let (_, saved) = pairs.iter().find(|(r, _)| r.contains("unittests")).unwrap_or_else(|| panic!("{pairs:?}\n{out}"));
+    saved.clone()
+}
+
+fn getter_line(file: &str, text: &str) -> u64 {
+    let src = std::fs::read_to_string(Path::new(GETTER_MANIFEST).parent().unwrap().join("src").join(file)).unwrap();
+    1 + src.lines().position(|l| l.contains(text)).unwrap_or_else(|| panic!("{text} not in {file}")) as u64
+}
+
+/// `assert_eq!(acct.balance(), 100)`: the left operand is the getter's result, a temporary stored on the assert's
+/// own line. explain follows it to the field it was read from and names the store that wrote that field.
+#[test]
+fn explain_follows_a_getter() {
+    if skip("explain_follows_a_getter") { return; }
+    let trace = getter_trace("getter_fails");
+    // The runner kills explain at 60 s: with the chase it must finish well inside that (bounded at 45 s here).
+    let r = util::run_bounded(util::bin(), &["debug", &trace, "--script", "explain"], &[], 45);
+    assert_eq!(r.code, Some(0), "explain within 45 s: {}", r.stderr);
+    let out = String::from_utf8_lossy(&r.stdout).into_owned();
+    let want = format!("fees.rs:{}", getter_line("fees.rs", GETTER_BAD_STORE));
+    assert!(out.contains("left came from 0x"), "{out}");
+    assert!(out.lines().any(|l| l.starts_with("retrace:   last write: ") && l.contains(&want)), "the writer {want}:\n{out}");
+    assert!(!out.contains("computed on the assert line"), "{out}");
+    let (_, js, _) = debug(&trace, &["--json", "--script", "explain"]);
+    let o: serde_json::Value = serde_json::from_str(js.lines().next().unwrap()).unwrap();
+    let op = &o["panics"][0]["operand"];
+    assert_eq!(op["temporary"], true, "{o}");
+    assert_eq!(op["origin"]["last_write"]["found"], true, "{o}");
+    assert_eq!(op["origin"]["last_write"]["line"].as_u64(), Some(getter_line("fees.rs", GETTER_BAD_STORE)), "{o}");
+    assert!(op["origin"]["load"]["function"].is_string(), "{o}");
+    assert!(op["origin"]["address"].as_str().unwrap().starts_with("0x"), "{o}");
+}
+
+/// `let snap = make_and_charge(); assert_eq!(snap.balance, 100)`: the struct was moved by `memcpy`, so the last
+/// write to the operand is the copy. explain follows the copy back to the store in `charge`.
+#[test]
+fn explain_follows_a_move() {
+    if skip("explain_follows_a_move") { return; }
+    let trace = getter_trace("moved_fails");
+    let (code, out, err) = debug(&trace, &["--script", "explain"]);
+    assert_eq!(code, 0, "{err}");
+    let want = format!("fees.rs:{}", getter_line("fees.rs", GETTER_BAD_STORE));
+    assert!(out.lines().any(|l| l.starts_with("retrace:   last write: ") && l.contains(&want)), "the writer {want}:\n{out}");
+    assert!(!out.contains("could not follow it further"), "{out}");
+    let (_, js, _) = debug(&trace, &["--json", "--script", "explain"]);
+    let o: serde_json::Value = serde_json::from_str(js.lines().next().unwrap()).unwrap();
+    let op = &o["panics"][0]["operand"];
+    assert_eq!(op["origin"]["last_write"]["line"].as_u64(), Some(getter_line("fees.rs", GETTER_BAD_STORE)), "{o}");
 }

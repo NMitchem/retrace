@@ -2,6 +2,7 @@
 //! bytes read, and what lldb says an `assert_failed` instantiation's `left` is. The command itself, which needs the
 //! debugger's cursor, is `Exec::cmd_explain` in `debug.rs`.
 
+use crate::a64::{decode, effective_address, writes_back, Insn, Reg};
 use crate::json::J;
 
 /// The size of a value of a primitive Rust type, as a last-write watch needs it; `None` for anything else.
@@ -154,6 +155,114 @@ pub fn panic_messages(text: &str) -> Vec<String> {
     out
 }
 
+/// One instruction of a replayed window: where it ran, its word, and the general registers before it
+/// (`x[0..=30]`, `x[31]` the stack pointer).
+#[derive(Clone, Debug)]
+pub struct Step { pub pc: u64, pub word: u32, pub x: [u64; 32] }
+
+/// Where a backwards walk over a window ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Walk {
+    /// The value was read from memory at `addr` by the instruction at window index `at`.
+    Mem { addr: u64, at: usize },
+    /// The instruction at window index `at` computed it.
+    Computed { at: usize },
+    /// The window began first.
+    Before,
+}
+
+/// The register, and byte within it, that holds the value being followed.
+#[derive(Clone, Copy)]
+struct Loc { reg: Reg, off: u64 }
+
+/// The registers of a load or store with the byte offset of each from the first one's address.
+fn laid_out(regs: &[(Reg, u8)]) -> Vec<(Reg, u64, u64)> {
+    let mut at = 0;
+    regs.iter().map(|&(r, b)| { let o = at; at += u64::from(b); (r, o, u64::from(b)) }).collect()
+}
+
+/// Whether the instruction is integer data processing (immediate or register) whose `Rd` field is `r`: it computes
+/// the register even when the result equals the old value (`adds x8, x8, #0`). A conditional compare's low bits are
+/// flags, not a register.
+fn computes_x(word: u32, r: u8) -> bool {
+    let dp = (word >> 25) & 0xe == 0x8 || (word >> 25) & 7 == 5;
+    dp && word & 31 == u32::from(r) && word & 0x1fe0_0800 != 0x1a40_0800
+}
+
+/// Whether the instruction names SIMD&FP register `r` as its destination: a SIMD or FP data-processing word whose
+/// `Rd` field is `r`.
+fn computes_v(word: u32, r: u8) -> bool { (word >> 25) & 7 == 7 && word & 31 == u32::from(r) }
+
+/// Follow the `size` bytes at `a0`, which the store at window index `s` wrote, backwards through registers, spills,
+/// copies and moves to the memory they were read from, or to the instruction that computed them. The window's
+/// instructions all ran on one thread, in order.
+pub fn walk(steps: &[Step], s: usize, a0: u64, size: u64) -> Result<Walk, String> {
+    let Insn::Store { regs, .. } = decode(steps[s].word) else { return Err("the write is not a store retrace decodes".into()) };
+    let ea = effective_address(&decode(steps[s].word), &steps[s].x).ok_or("a store's address could not be formed")?;
+    let mut loc = None;
+    for (r, o, b) in laid_out(&regs) {
+        if ea + o <= a0 && a0 + size <= ea + o + b { loc = Some(Loc { reg: r, off: a0 - (ea + o) }); }
+    }
+    let Some(mut loc) = loc else { return Err("the store does not cover the value".into()) };
+    if loc.reg == Reg::X(31) { return Ok(Walk::Computed { at: s }); } // the zero register
+    // The first earlier store to memory that is not a local slot of the storing function (a spill): where the value
+    // was written, if what follows it turns out to be computed rather than copied again.
+    let mut first: Option<(u64, usize)> = None;
+    let end = |first: Option<(u64, usize)>, w: Walk| match first { Some((addr, at)) => Walk::Mem { addr, at }, None => w };
+    let mut i = s;
+    while i > 0 {
+        i -= 1;
+        let insn = decode(steps[i].word);
+        match &insn {
+            Insn::Load { regs, base, .. } => {
+                if let Some(&(_, o, b)) = laid_out(regs).iter().find(|(r, _, _)| *r == loc.reg && *r != Reg::X(31)) {
+                    if loc.off + size > b { return Ok(end(first, Walk::Computed { at: i })); }
+                    let ea = effective_address(&insn, &steps[i].x).ok_or("a load's address could not be formed")?;
+                    let a = ea + o + loc.off;
+                    // The latest earlier store to those bytes: a spill or a copy, followed; a partial one, stopped at.
+                    let mut found = None;
+                    'back: for j in (0..i).rev() {
+                        let prior = decode(steps[j].word);
+                        let Insn::Store { regs: sr, .. } = &prior else { continue };
+                        let Some(sea) = effective_address(&prior, &steps[j].x) else { continue };
+                        for (r, so, sb) in laid_out(sr) {
+                            let (lo, hi) = (sea + so, sea + so + sb);
+                            if hi <= a || lo >= a + size { continue; }
+                            if lo <= a && a + size <= hi { found = Some((j, Loc { reg: r, off: a - lo })); }
+                            break 'back;
+                        }
+                    }
+                    match found {
+                        Some((j, l)) => {
+                            let st = &steps[j];
+                            let sea = effective_address(&decode(st.word), &st.x).unwrap_or(0);
+                            let (sp, fp) = (st.x[31], st.x[29]);
+                            let local = sp <= sea && fp >= sp && sea < fp.saturating_add(16);
+                            if first.is_none() && !local { first = Some((a, i)); }
+                            if l.reg == Reg::X(31) { return Ok(end(first, Walk::Computed { at: j })); }
+                            (i, loc) = (j, l);
+                        }
+                        None => return Ok(Walk::Mem { addr: a, at: i }),
+                    }
+                    continue;
+                }
+                if writes_back(&insn) && loc.reg == Reg::X(*base) { return Ok(end(first, Walk::Computed { at: i })); }
+            }
+            Insn::Store { base, .. } => {
+                if writes_back(&insn) && loc.reg == Reg::X(*base) { return Ok(end(first, Walk::Computed { at: i })); }
+            }
+            Insn::Mov { rd, rm } => {
+                if *rd == loc.reg { loc.reg = *rm; }
+            }
+            Insn::Other => match loc.reg {
+                Reg::X(r) => if steps[i].x[r as usize] != steps[i + 1].x[r as usize] || computes_x(steps[i].word, r) { return Ok(end(first, Walk::Computed { at: i })); },
+                Reg::V(r) => if computes_v(steps[i].word, r) { return Ok(end(first, Walk::Computed { at: i })); },
+            },
+        }
+    }
+    Ok(end(first, Walk::Before))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -231,5 +340,67 @@ mod tests {
     fn messages() {
         let t = "thread 'a' (1) panicked at src/lib.rs:63:9:\nassertion `left == right` failed\n  left: 99\n right: 100\nnote: run with RUST_BACKTRACE\n";
         assert_eq!(panic_messages(t), vec!["assertion `left == right` failed\nleft: 99\nright: 100".to_string()]);
+    }
+    fn steps(words: &[u32], set: impl Fn(usize, &mut [u64; 32])) -> Vec<Step> {
+        words.iter().enumerate().map(|(i, &w)| {
+            let mut x = [0u64; 32];
+            x[8] = 0x9000; x[1] = 0x5000; x[0] = 0x7000; x[29] = 0x1_0000; x[31] = 0x2_0000;
+            set(i, &mut x);
+            Step { pc: 0x4000 + 4 * i as u64, word: w, x }
+        }).collect()
+    }
+
+    #[test]
+    fn walk_follows_a_load_through_spills_and_moves() {
+        // ldr x0, [x8, #24]; str x0, [sp, #8]
+        let w = steps(&[0xf9400d00, 0xf90007e0], |_, _| {});
+        assert_eq!(walk(&w, 1, 0x2_0008, 8), Ok(Walk::Mem { addr: 0x9000 + 24, at: 0 }));
+        // ldr x0, [x8, #24]; str x0, [sp, #8]; ldr x1, [sp, #8]; stur x1, [x29, #-16]
+        let w = steps(&[0xf9400d00, 0xf90007e0, 0xf94007e1, 0xf81f03a1], |_, _| {});
+        assert_eq!(walk(&w, 3, 0x1_0000 - 16, 8), Ok(Walk::Mem { addr: 0x9000 + 24, at: 0 }));
+        // ldr x9, [x8, #24]; mov x0, x9; str x0, [sp, #8]
+        let w = steps(&[0xf9400d09, 0xaa0903e0, 0xf90007e0], |_, _| {});
+        assert_eq!(walk(&w, 2, 0x2_0008, 8), Ok(Walk::Mem { addr: 0x9000 + 24, at: 0 }));
+    }
+
+    #[test]
+    fn walk_follows_a_q_pair_copy() {
+        // ldp q0, q1, [x1]; stp q0, q1, [x0, #32]: the 8 bytes at +40 are q1's, from x1 + 24
+        let w = steps(&[0xad400420, 0xad010400], |_, _| {});
+        assert_eq!(walk(&w, 1, 0x7000 + 32 + 16 + 8, 8), Ok(Walk::Mem { addr: 0x5000 + 16 + 8, at: 0 }));
+        assert_eq!(walk(&w, 1, 0x7000 + 32 + 4, 4), Ok(Walk::Mem { addr: 0x5000 + 4, at: 0 }));
+    }
+
+    #[test]
+    fn walk_stops_where_a_value_is_computed_or_the_window_begins() {
+        // add x0, x0, #1; str x0, [sp, #8]: x0 changes across the add
+        let w = steps(&[0x91000400, 0xf90007e0], |i, x| if i == 1 { x[0] = 0x7001 });
+        assert_eq!(walk(&w, 1, 0x2_0008, 8), Ok(Walk::Computed { at: 0 }));
+        // adds x0, x0, #0; str x0, [sp, #8]: the register keeps its value, but the instruction computed it
+        let w = steps(&[0xb1000000, 0xf90007e0], |_, _| {});
+        assert_eq!(walk(&w, 1, 0x2_0008, 8), Ok(Walk::Computed { at: 0 }));
+        // str x0, [sp, #8] alone: nothing before it
+        let w = steps(&[0xf90007e0], |_, _| {});
+        assert_eq!(walk(&w, 0, 0x2_0008, 8), Ok(Walk::Before));
+        // str xzr, [x0]: a constant
+        let w = steps(&[0xf900001f], |_, _| {});
+        assert_eq!(walk(&w, 0, 0x7000, 8), Ok(Walk::Computed { at: 0 }));
+        // a store that does not cover the bytes
+        assert!(walk(&w, 0, 0x7008, 8).is_err());
+        // a load of a different register is not the value's source: str x0 after ldr x1
+        let w = steps(&[0xf9400d01, 0xf90007e0], |_, _| {});
+        assert_eq!(walk(&w, 1, 0x2_0008, 8), Ok(Walk::Before));
+    }
+    #[test]
+    fn walk_names_the_data_store_but_not_a_spill() {
+        let frame = |_: usize, x: &mut [u64; 32]| { x[31] = 0xffc0; };
+        // add x8, x8, #1; str x8, [x0]; ldr x1, [x0]; stur x1, [x29, #-16]: x8 changes across the add. The store to
+        // [x0] is not in the function's own frame, so the value is "read from 0x7000", whose writer is that store.
+        let w = steps(&[0x91000508, 0xf9000008, 0xf9400001, 0xf81f03a1], |i, x| { frame(i, x); if i >= 1 { x[8] = 0x9001; } });
+        assert_eq!(walk(&w, 3, 0x1_0000 - 16, 8), Ok(Walk::Mem { addr: 0x7000, at: 2 }));
+        // The same through a spill slot in the frame: the walk goes through it to the computation.
+        // add x8, x8, #1; str x8, [sp, #8]; ldr x1, [sp, #8]; stur x1, [x29, #-16]
+        let w = steps(&[0x91000508, 0xf90007e8, 0xf94007e1, 0xf81f03a1], |i, x| { frame(i, x); if i >= 1 { x[8] = 0x9001; } });
+        assert_eq!(walk(&w, 3, 0x1_0000 - 16, 8), Ok(Walk::Computed { at: 0 }));
     }
 }
