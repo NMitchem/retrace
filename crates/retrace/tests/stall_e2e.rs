@@ -96,27 +96,28 @@ fn a_stall_ends_the_recording_when_asked() {
 
 #[test]
 fn status_file_names_each_ending() {
-    let run = |name: &str, prog: &str| {
+    let run = |name: &str, prog: &str, args: &[&str]| {
         let trace = std::env::temp_dir().join(format!("retrace-status-{}-{name}.bin", std::process::id()));
         let status = status_path(name);
         let r = util::run_bounded(util::bin(),
-            &["record", "--status", status.to_str().unwrap(), "-o", trace.to_str().unwrap(), prog], &[], 120);
+            &[&["record", "--status", status.to_str().unwrap(), "-o", trace.to_str().unwrap(), prog][..], args].concat(), &[], 120);
         (r, status)
     };
-    let (r, s) = run("exit", retrace_guest::HELLO_DYN);
+    let (r, s) = run("exit", retrace_guest::HELLO_DYN, &[]);
     assert_eq!(r.code, Some(0), "{}", r.stderr);
     assert_eq!(status_value(&s, "kind").as_deref(), Some("exit"));
     assert_eq!(status_value(&s, "code").as_deref(), Some("0"));
 
-    let (r, s) = run("crash", retrace_guest::CRASHY);
+    let (r, s) = run("crash", retrace_guest::CRASHY, &[]);
     assert_eq!(r.code, Some(139), "{}", r.stderr);
     assert_eq!(status_value(&s, "kind").as_deref(), Some("crash"));
     assert_eq!(status_value(&s, "signal").as_deref(), Some("11"));
     assert!(!r.stderr.contains("retrace: the program was killed"), "{}", r.stderr);
 
-    let (r, s) = run("wall", retrace_guest::FC_SPAWN_CHILD);
+    // M63: a child spawn records now; `chroot` is the unmodelled call that still ends a recording at a wall.
+    let (r, s) = run("wall", retrace_guest::CF_WALLS, &["chroot"]);
     assert_eq!(r.code, Some(4), "{}", r.stderr);
     assert_eq!(status_value(&s, "kind").as_deref(), Some("wall"));
-    assert!(status_value(&s, "line").unwrap().contains("posix_spawn"));
-    assert!(!r.stderr.contains("posix_spawn"), "the wall line is in the status file only: {}", r.stderr);
+    assert!(status_value(&s, "line").unwrap().contains("chroot"));
+    assert!(!r.stderr.contains("chroot"), "the wall line is in the status file only: {}", r.stderr);
 }

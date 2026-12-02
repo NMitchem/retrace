@@ -1,0 +1,109 @@
+// M63 t1: a recorded program starts a child process. The mode is argv[1]; the child appends `run` to the file
+// named by $SPAWN_MARK, so a test can count how many times a child really ran (native runs and recordings add a
+// line, replays add none). Every mode prints its result lines. The children inherit this program's stdio.
+#include <errno.h>
+#include <signal.h>
+#include <spawn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+extern char **environ;
+
+static const char *MARK_ECHO = "echo run >> \"$SPAWN_MARK\"; ";
+
+// Spawn `/bin/sh -c <MARK_ECHO><cmd>`. Returns posix_spawn's result; the pid in *pid.
+static int sh(pid_t *pid, const char *cmd, const posix_spawnattr_t *at, const posix_spawn_file_actions_t *fa) {
+    char full[512];
+    snprintf(full, sizeof full, "%s%s", MARK_ECHO, cmd);
+    char *argv[] = {"/bin/sh", "-c", full, NULL};
+    return posix_spawn(pid, "/bin/sh", fa, at, argv, environ);
+}
+
+static off_t mark_size(void) {
+    struct stat st;
+    const char *m = getenv("SPAWN_MARK");
+    return m && stat(m, &st) == 0 ? st.st_size : 0;
+}
+
+// Wait until the child has written its marker line (a real `stat` loop: forwarded on record, recorded). It lets
+// `term` kill a child that has already started, so the count of marker lines does not depend on a race.
+static void wait_mark(off_t before) {
+    for (long i = 0; i < 40000000L && mark_size() < before + 4; i++) {}
+}
+
+static void report(int st) {
+    if (WIFSIGNALED(st)) printf("signaled=%d\n", WTERMSIG(st));
+    else printf("exit=%d\n", WEXITSTATUS(st));
+}
+
+static void on_chld(int s) { (void)s; }
+
+int main(int argc, char **argv) {
+    const char *mode = argc > 1 ? argv[1] : "echo";
+    pid_t pid = 0;
+    int st = 0, rc;
+    if (!strcmp(mode, "echo")) {
+        printf("parent: spawning\n"); fflush(stdout);
+        rc = sh(&pid, "echo child says hi", NULL, NULL);
+        if (rc) { printf("spawn errno=%d\n", rc); return 1; }
+        waitpid(pid, &st, 0); report(st);
+    } else if (!strcmp(mode, "exit3")) {
+        rc = sh(&pid, "exit 3", NULL, NULL);
+        if (rc) { printf("spawn errno=%d\n", rc); return 1; }
+        waitpid(pid, &st, 0); report(st);
+    } else if (!strcmp(mode, "term")) {
+        off_t before = mark_size();
+        rc = sh(&pid, "exec sleep 30", NULL, NULL);
+        if (rc) { printf("spawn errno=%d\n", rc); return 1; }
+        wait_mark(before);
+        printf("kill=%d\n", kill(pid, SIGTERM)); fflush(stdout);
+        waitpid(pid, &st, 0); report(st);
+    } else if (!strcmp(mode, "enoent")) {
+        char *a[] = {"/nonexistent", NULL};
+        rc = posix_spawn(&pid, "/nonexistent", NULL, NULL, a, environ);
+        printf("spawn errno=%d\n", rc);
+    } else if (!strcmp(mode, "sigdefault")) {
+        // SIGPIPE is ignored in retrace's own process; the child must start with the default, as natively.
+        rc = sh(&pid, "kill -PIPE $$; echo survived", NULL, NULL);
+        if (rc) { printf("spawn errno=%d\n", rc); return 1; }
+        waitpid(pid, &st, 0); report(st);
+    } else if (!strcmp(mode, "sigign")) {
+        signal(SIGINT, SIG_IGN);
+        rc = sh(&pid, "kill -INT $$; echo survived", NULL, NULL);
+        if (rc) { printf("spawn errno=%d\n", rc); return 1; }
+        waitpid(pid, &st, 0); report(st);
+    } else if (!strcmp(mode, "fds")) {
+        rc = sh(&pid, "ls /dev/fd", NULL, NULL);
+        if (rc) { printf("spawn errno=%d\n", rc); return 1; }
+        waitpid(pid, &st, 0); report(st);
+    } else if (!strcmp(mode, "closed1")) {
+        close(1);
+        char *a[] = {"/bin/echo", "x", NULL};
+        rc = posix_spawn(&pid, "/bin/echo", NULL, NULL, a, environ);
+        if (rc) { fprintf(stderr, "closed1 spawn errno=%d\n", rc); return 1; }
+        waitpid(pid, &st, 0);
+        fprintf(stderr, "closed1 status=%d\n", WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+    } else if (!strcmp(mode, "sigchld")) {
+        struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_handler = on_chld;
+        sigaction(SIGCHLD, &sa, NULL);
+        printf("parent: spawning\n"); fflush(stdout);
+        rc = sh(&pid, "exit 0", NULL, NULL);
+        printf("spawn rc=%d\n", rc);
+    } else if (!strcmp(mode, "pgroup")) {
+        posix_spawnattr_t at; posix_spawnattr_init(&at);
+        posix_spawnattr_setflags(&at, POSIX_SPAWN_SETPGROUP); posix_spawnattr_setpgroup(&at, 0);
+        rc = sh(&pid, "exit 0", &at, NULL);
+        if (rc) { printf("spawn errno=%d\n", rc); return 1; }
+        waitpid(pid, &st, 0); report(st);
+    } else if (!strcmp(mode, "reaped_kill")) {
+        rc = sh(&pid, "exit 0", NULL, NULL);
+        if (rc) { printf("spawn errno=%d\n", rc); return 1; }
+        waitpid(pid, &st, 0); report(st);
+        printf("killing a reaped child\n"); fflush(stdout);
+        printf("kill=%d\n", kill(pid, SIGTERM));
+    } else { fprintf(stderr, "spawn_dyn: unknown mode %s\n", mode); return 2; }
+    return 0;
+}

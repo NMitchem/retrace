@@ -93,12 +93,29 @@ system services, such as I/O Kit or an XPC service, reach this.
 
 ## Process creation
 
-The program tried to wait for another process, with `wait4` or `waitid`, or to start one. retrace
-records one process, so a `posix_spawn` that starts a child (one without `POSIX_SPAWN_SETEXEC`, which
-`system()` and `popen()` reach through libc) ends the recording here, with
-`retrace: unsupported: posix_spawn of a child process (syscall 244)`. That's retrace's limit, and the same
-call can succeed natively. `fork` returns `EAGAIN`, and what the program does next with that error is up
-to it. A shell that then waits for its child stops at `wait4`.
+A program may start a child process with `posix_spawn` (what `system()`, `popen()` and Rust's
+`std::process::Command` reach through libc), wait for it with `wait4` and signal it with `kill`. retrace
+starts the child on the host as the program asked, with the descriptors, arguments, environment, signal
+dispositions and signal mask the program gave it, and records the spawn, the wait and the kill. The child
+runs natively and isn't recorded, and a replay starts no process. What the child writes straight to an
+inherited standard output or error is shown while recording and isn't in the recording. These shapes stop
+here, each naming itself in the line:
+
+- A `posix_spawn` of a child while the program has a `SIGCHLD` handler installed: running the handler when
+  the child exits would be an asynchronous signal, which isn't modelled. The line reads
+  `posix_spawn of a child process while a SIGCHLD handler is installed (syscall 244)`.
+- A `kill` to a child the program already waited for (`kill to a reaped child`): the pid may belong to
+  another process by now. A `kill` to a pid that isn't a child of the program stops under
+  [Signals](#signals).
+- A spawn that gives the child a descriptor retrace has no host descriptor for (a guest kqueue), a close
+  action on a descriptor the program has closed, or a binary preference with a cputype.
+- A `posix_spawn` attribute or extension outside the list below (`POSIX_SPAWN_SETPGROUP` is accepted for a
+  child), named by value.
+- `waitid` and `vfork`. `fork` returns `EAGAIN`, and what the program does next with that error is up to it.
+
+The child gets only the descriptors the spawn's file actions name and the program's standard descriptors,
+whatever their close-on-exec flag: a descriptor the program didn't name that natively would be inherited
+isn't. Rust's `Command` never relies on that.
 
 A program may replace its own image: `execve`, a `posix_spawn` with `POSIX_SPAWN_SETEXEC` and a
 `#!` script (one level) run in place, recorded and replayed. These shapes of exec stop here, each
@@ -116,7 +133,7 @@ naming itself in the line:
 - Arguments and environment together past retrace's 128 KiB start-stack limit (past 1 MiB the call returns
   `E2BIG`, as natively).
 - A `posix_spawn` attribute or extension retrace doesn't model, named by value: a flag other than
-  `SETEXEC`, `SETSIGMASK`, `SETSIGDEF` or `CLOEXEC_DEFAULT`, a binary preference with no arm64 entry, a
+  `SETEXEC`, `SETSIGMASK`, `SETSIGDEF` or `CLOEXEC_DEFAULT` (and, for a child, `SETPGROUP`), a binary preference with no arm64 entry, a
   non-default priority, memory-limit, QoS or jetsam field, port actions, MAC, coalition, persona or
   credential extensions, a subsystem root, a conclave id, a fileport `dup2` action, and an `addinherit_np`
   of a guest kqueue. macOS accepts all of these, so the wall is retrace's limit.

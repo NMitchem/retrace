@@ -699,6 +699,10 @@ pub fn arg_kinds(num: u64) -> Option<&'static Shape> {
         // getrusage(int who, struct rusage *rusage): a fixed 144-byte struct (sizeof, measured
         // against the SDK; bsd/kern/kern_resource.c `getrusage` copies out `user64_rusage`).
         117 => row!(P, [Scalar, Ptr]),
+        // M63: wait4(pid_t pid, int *status, int options, struct rusage *rusage) and its _nocancel twin. The pid
+        // and options are numbers (a pid is `Scalar`: M34's lesson), the status is 4 bytes out and the rusage the
+        // same 144-byte struct as getrusage's, both NULL-able and both written by the kernel only on success.
+        SYS_WAIT4 | SYS_WAIT4_NOCANCEL => row!(P, [Scalar, Ptr, Scalar, Ptr]),
         // getrlimit(u_int which, struct rlimit *rlp) / setrlimit: a fixed 16-byte struct, out for
         // 194 and in for 195 (bsd/kern/kern_resource.c, `copyin(uap->rlp, …, sizeof(struct
         // rlimit))`). getrlimit is serviced above the trace for RLIMIT_STACK (M8), forwarded
@@ -1248,11 +1252,11 @@ pub fn proc_info_refusal(num: u64, args: &[u64; 8]) -> Option<Unsupported> {
 }
 
 /// The wall an unrowed number is (spec §3b). Waiting for another process, or starting one without
-/// `fork`'s refusal, is `process-creation`: wait4 (7), vfork (66) and waitid (173), from the SDK's
+/// `fork`'s refusal, is `process-creation`: vfork (66) and waitid (173) (wait4 has a row since M63), from the SDK's
 /// `sys/syscall.h`. Anything else is a syscall retrace has no row for yet.
 fn unrowed_category(num: u64) -> WallCategory {
     match num {
-        7 | 66 | 173 => WallCategory::ProcessCreation,
+        66 | 173 => WallCategory::ProcessCreation,
         _ => WallCategory::Syscalls,
     }
 }
@@ -1452,6 +1456,8 @@ pub fn ptr_use(num: u64, i: usize) -> Option<PtrUse> {
         | (SYS_SIGALTSTACK, 1) | (SYS_BSDTHREAD_CREATE, 3) | (SYS_KEVENT_QOS, 3 | 5 | 6) | (SYS_KEVENT, 3)
         // M53 §3b: getgroups `grouplist`; readlinkat `buf`.
         | (79, 1) | (473, 2)
+        // M63: wait4 `status` and `rusage`.
+        | (SYS_WAIT4 | SYS_WAIT4_NOCANCEL, 1 | 3)
         | (58, 1) | (SYS_SHARED_REGION_CHECK_NP, 0) | (483, 1) | (427, 0)
         // task_read_for_pid `t` (4 bytes out, bsd/kern/kern_proc.c); posix_spawn `pid` (refused, M38).
         | (539, 2) | (244, 0)
@@ -1690,6 +1696,8 @@ pub const ITIMER_PROF: u64 = 2;
 pub const SIGALRM: u64 = 14;
 /// `SIGPIPE`, raised by a write that returns `EPIPE` (M55).
 pub const SIGPIPE: u64 = 13;
+/// M63: a child spawn is refused while the guest has a handler for it.
+pub const SIGCHLD: u64 = 20;
 pub const SYS_SIGRETURN: u64 = 184;
 /// xnu's `sigreturn` infostyle values libplatform's `longjmp`/`siglongjmp` pass (through `_sigunaltstack`) to set
 /// or clear the thread's on-alternate-stack flag. Not in the SDK headers; measured natively on 2026-11-17 (both return 0).
@@ -1952,6 +1960,8 @@ pub fn spawn_is_setexec(desc_flags: Option<u16>) -> bool {
 }
 
 /// M54 t4: the `psa_flags` bits a SETEXEC spawn accepts (t0 §M3, SDK `spawn.h`).
+/// M63: a child spawn (never exec in place) accepts it; `psa_pgroup` carries the group.
+pub const POSIX_SPAWN_SETPGROUP: u16 = 0x0002;
 pub const POSIX_SPAWN_SETSIGDEF: u16 = 0x0004;
 pub const POSIX_SPAWN_SETSIGMASK: u16 = 0x0008;
 pub const POSIX_SPAWN_CLOEXEC_DEFAULT: u16 = 0x4000;
@@ -2431,6 +2441,9 @@ pub const USER_WAKE_EVENT: KeventQos = KeventQos {
 pub const SYS_MADVISE: u64 = 75;
 /// `fork` (SDK `SYS_fork 2`). Refused since M47, never forwarded (`fork_refusal_errno`).
 pub const SYS_FORK: u64 = 2;
+/// M63: `wait4`, forwarded for any pid (the recorder has no children but the guest's).
+pub const SYS_WAIT4: u64 = 7;
+pub const SYS_WAIT4_NOCANCEL: u64 = 400;
 /// `MADV_FREE_REUSABLE` (`sys/mman.h:217`): libmalloc marks a freed span reusable.
 pub const MADV_FREE_REUSABLE: u32 = 7;
 /// `MADV_FREE_REUSE` (`sys/mman.h:218`): libmalloc takes a reusable span back.
@@ -2905,7 +2918,9 @@ mod tests {
     fn refusal_before_forward_refuses_exactly_what_cannot_be_forwarded() {
         assert_eq!(refusal_before_forward(3), None, "read (3) has a row and forwards");
         assert_eq!(refusal_before_forward(61), Some(Unsupported::new(WallCategory::Syscalls, "chroot (syscall 61)")));
-        assert_eq!(refusal_before_forward(7).map(|u| u.category), Some(WallCategory::ProcessCreation), "wait4");
+        assert_eq!(refusal_before_forward(7), None, "wait4 has a row since M63");
+        assert_eq!(refusal_before_forward(66).map(|u| u.category), Some(WallCategory::ProcessCreation), "vfork");
+        assert_eq!(refusal_before_forward(173).map(|u| u.category), Some(WallCategory::ProcessCreation), "waitid");
         assert_eq!(refusal_before_forward((-38i64) as u64),
             Some(Unsupported::new(WallCategory::Threads, "semaphore_timedwait_trap (mach trap -38)")));
         let nested = (0..600u64).find(|&n| writes_via_nested_pointer(n)).expect("a nested-pointer row");

@@ -1151,6 +1151,8 @@ mod fat_tests {
 }
 /// M54 t2: a `posix_spawn` of a real child (`/bin/echo`), which is a ProcessCreation wall.
 pub const FC_SPAWN_CHILD: &str = concat!(env!("OUT_DIR"), "/fc_spawn_child");
+/// M63: a recorded program starts children (modes by argv[1]); each child appends to `$SPAWN_MARK`.
+pub const SPAWN_DYN: &str = concat!(env!("OUT_DIR"), "/spawn_dyn");
 
 #[cfg(test)]
 mod uuid_tests {

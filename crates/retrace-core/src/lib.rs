@@ -1499,6 +1499,16 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>)
                 b.set_x0_err_and_return(retrace_arch::EINVAL, true);
             }
 
+            // M63 t1 (spec §6c): `kill(pid, sig)` to a child of this program that has not been reaped is
+            // forwarded and its return recorded, as signal 0 is. Replay's kill mirror leaves it to the generic
+            // tail (the same `live_child`), which applies the recorded return: it signals nothing.
+            Stop::Syscall { num, args } if num == retrace_arch::SYS_KILL && b.live_child(args[0]) => {
+                let (ret, _, err, writes) = b.forward_and_diff(num, args);
+                w.append(&Event::Syscall { num, args, ret, ret1: 0, err, writes, thread, clock: b.take_host_clock() })
+                    .map_err(|e| format!("append kill of a child: {e}"))?; count += 1;
+                b.set_x0_err_and_return(ret, err);
+            }
+
             // The raise path. `kill(pid, sig)` and `__pthread_kill(port, sig)` differ only in how
             // the target is validated; the disposition decision below is shared.
             Stop::Syscall { num, args }
@@ -1509,6 +1519,13 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>)
                     // measured, not assumed (M11 Task 1 Step 0 answer 2).
                     let self_pid = std::process::id() as u64;
                     if args[0] != self_pid {
+                        // M63: a child this program already waited for. Its pid may belong to another process
+                        // by now, so signalling it is refused by value (spec §12.3).
+                        if b.reaped_child(args[0]) {
+                            return Err(wall(WallCategory::ProcessCreation, format!(
+                                "kill to a reaped child (pid {}, syscall 37): the pid may belong to another process by now",
+                                args[0] as u32 as i32)));
+                        }
                         return Err(wall(WallCategory::Signals, format!("kill to a pid other than the guest's \
                             own ({} != {self_pid}) is not modelled: the guest has no children and no other \
                             process it may signal, and forwarding would signal a REAL host process. \
@@ -1929,14 +1946,25 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>)
                 }
             }
 
-            // M54 t2: a posix_spawn that starts a CHILD is a ProcessCreation wall: retrace records one
-            // process. Read the descriptor's attrp and psa_flags through the checked reader; an
-            // unreadable one falls through to the exec arm below (it answers EFAULT).
-            // The recording ends here, so replay has no mirror to this arm.
+            // M63 t1: a posix_spawn that starts a CHILD. Read the descriptor's attrp and psa_flags through the
+            // checked reader; an unreadable one falls through to the exec arm below (it answers EFAULT). The host
+            // `posix_spawn` happens here and only here (`Box_::spawn_child`, record only); the landmark is an
+            // ordinary `Event::Syscall` whose recorded pid write replay applies, with no mirror arm of its own:
+            // replay's generic tail takes it (symmetry rule 2) and learns the child through `note_fd_effects`,
+            // which this arm calls too. The generic arm's assert below stays: a forwarded spawn is never this.
             Stop::Syscall { num, args } if num == retrace_arch::SYS_POSIX_SPAWN
                 && b.spawn_flags(args[2]).is_some_and(|f| !retrace_arch::spawn_is_setexec(f)) => {
-                return Err(retrace_arch::wall(retrace_arch::WallCategory::ProcessCreation,
-                    "posix_spawn of a child process (syscall 244)"));
+                // The same pointer step the exec arm (and replay's generic tail, for every 244) makes.
+                if let Err(e) = b.prepare_exec_pointers(num, &args) {
+                    append_refused(&mut w, &mut b, &mut count, num, args, e, true, thread)?;
+                    continue;
+                }
+                let out = b.spawn_child(&args).map_err(|u| u.marked())?;
+                w.append(&Event::Syscall { num, args, ret: out.ret, ret1: 0, err: out.err, writes: out.writes, thread,
+                                           clock: b.take_host_clock() })
+                    .map_err(|e| format!("append child spawn: {e}"))?; count += 1;
+                b.set_x0_err_and_return(out.ret, out.err);
+                b.note_fd_effects(num, args, out.ret, 0, out.err).map_err(wall_or_bug)?;
             }
 
             // M54 t3: exec in place, never forwarded (a forwarded exec would replace retrace's own process;
@@ -2796,7 +2824,8 @@ impl ReplaySession {
                             other => return Err(Divergence { landmark: self.idx, pc, detail: format!(
                                 "a signal outside 0..=31 ({:#x}) is EINVAL, but the recording has {other:?}", args[1]) }),
                         }
-                    } else if (num == retrace_arch::SYS_KILL || num == retrace_arch::SYS_PTHREAD_KILL) && args[1] != 0 {
+                    } else if (num == retrace_arch::SYS_KILL || num == retrace_arch::SYS_PTHREAD_KILL) && args[1] != 0
+                        && !(num == retrace_arch::SYS_KILL && self.b.live_child(args[0])) {
                         // M16 Task 8: resolve the TARGET by the same route record used — the same
                         // `Box_` methods with the same arguments (symmetry rule 1), which is what
                         // makes "both sides pick the same thread" true by construction. Recomputed,

@@ -1,0 +1,142 @@
+// M63 t1 gate: a recorded program starts a child process with `posix_spawn`, waits for it and kills it, with the
+// child's stdio inherited, on the repo-owned fixture `crates/retrace-guest/c/spawn_dyn.c`.
+//
+// Each mode is run natively, recorded and replayed twice. What the child writes to an inherited stdout or stderr
+// goes straight to the terminal and is not in the recording, so the recording's output equals native's and each
+// replay's equals native's without the child's own lines (spec §6d, §12.2). The child appends a line to
+// `$SPAWN_MARK` as it starts: the file gains one line per native run and per recording and none per replay,
+// which is how these tests know replay started no process (spec §13). Every run is bounded so a hang fails.
+mod util;
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const BOUND: u64 = 120;
+const WALLS: &str = "walls.md";
+
+struct Out { code: Option<i32>, out: String, err: String }
+
+fn fresh_mark() -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let p = std::env::temp_dir().join(format!("retrace-spawn-mark-{}-{n}", std::process::id()));
+    std::fs::write(&p, b"").expect("create marker file");
+    p
+}
+
+fn mark_lines(p: &Path) -> usize { std::fs::read_to_string(p).unwrap_or_default().lines().count() }
+
+fn wrap(b: util::Bounded) -> Out {
+    Out { code: b.code, out: String::from_utf8_lossy(&b.stdout).into_owned(), err: b.stderr }
+}
+
+fn native(mode: &str, mark: &Path) -> Out {
+    wrap(util::run_bounded(retrace_guest::SPAWN_DYN, &[mode], &[("SPAWN_MARK", mark.to_str().unwrap())], BOUND))
+}
+
+fn record(mode: &str, mark: &Path) -> (Out, PathBuf) {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let trace = std::env::temp_dir().join(format!("retrace-spawn-{}-{n}.bin", std::process::id()));
+    let r = util::run_bounded(util::bin(), &["record", "-o", trace.to_str().unwrap(), retrace_guest::SPAWN_DYN, mode],
+        &[("SPAWN_MARK", mark.to_str().unwrap())], BOUND);
+    (wrap(r), trace)
+}
+
+fn replay(trace: &Path, mark: &Path) -> Out {
+    wrap(util::run_bounded(util::bin(), &["replay", trace.to_str().unwrap()],
+        &[("SPAWN_MARK", mark.to_str().unwrap())], BOUND))
+}
+
+/// `text` without the lines in `child`.
+fn without(text: &str, child: &[&str]) -> String {
+    text.lines().filter(|l| !child.contains(l)).map(|l| format!("{l}\n")).collect()
+}
+
+/// Native, record and two replays of `mode`. `child_lines` are the lines the child itself prints to the inherited
+/// stdout or stderr; `marks` how many marker lines native + record leave (the child's own, one each).
+fn as_native(mode: &str, child_lines: &[&str], marks: usize, want_out: Option<&str>) {
+    let mark = fresh_mark();
+    let nat = native(mode, &mark);
+    assert!(nat.code.is_some(), "{mode}: the native run outlived the bound");
+    if let Some(want) = want_out { assert_eq!(nat.out, want, "{mode}: native stdout"); }
+    let (rec, trace) = record(mode, &mark);
+    assert_eq!(rec.code, nat.code, "{mode}: record's exit {:?}, stderr {}", rec.code, rec.err);
+    assert_eq!(rec.out, nat.out, "{mode}: record's stdout is native's");
+    assert_eq!(rec.err, nat.err, "{mode}: record's stderr is native's");
+    assert_eq!(mark_lines(&mark), marks, "{mode}: marker lines after native and record");
+    let (want_o, want_e) = (without(&nat.out, child_lines), without(&nat.err, child_lines));
+    let (r1, r2) = (replay(&trace, &mark), replay(&trace, &mark));
+    for (i, r) in [&r1, &r2].into_iter().enumerate() {
+        assert_eq!(r.code, nat.code, "{mode}: replay {i} exit; stderr {}", r.err);
+        assert_eq!(r.out, want_o, "{mode}: replay {i} stdout is native's without the child's lines");
+        assert_eq!(r.err, want_e, "{mode}: replay {i} stderr is native's without the child's lines");
+    }
+    assert_eq!(mark_lines(&mark), marks, "{mode}: a replay started a child");
+    let _ = std::fs::remove_file(&trace);
+}
+
+#[test]
+fn echo_records_and_replays() {
+    as_native("echo", &["child says hi"], 2, Some("parent: spawning\nchild says hi\nexit=0\n"));
+}
+
+#[test]
+fn exit3_records_and_replays() { as_native("exit3", &[], 2, Some("exit=3\n")); }
+
+#[test]
+fn a_child_killed_by_sigterm_records_and_replays() {
+    as_native("term", &[], 2, Some("kill=0\nsignaled=15\n"));
+}
+
+#[test]
+fn a_missing_program_is_enoent() { as_native("enoent", &[], 0, Some("spawn errno=2\n")); }
+
+#[test]
+fn the_child_starts_with_the_default_sigpipe() { as_native("sigdefault", &[], 2, Some("signaled=13\n")); }
+
+#[test]
+fn an_ignored_signal_is_ignored_in_the_child() {
+    as_native("sigign", &["survived"], 2, Some("survived\nexit=0\n"));
+}
+
+/// The child holds the standard descriptors and what `ls` opens, none of retrace's own.
+#[test]
+fn the_child_inherits_only_the_standard_descriptors() {
+    // The listing is whatever native's is (its own descriptors depend on the harness); the recording must equal it.
+    as_native("fds", &["0", "1", "2", "3", "4", "5", "6", "7"], 2, None);
+}
+
+/// The guest closed its stdout before spawning: the child gets none, as natively (`echo` fails with status 1).
+#[test]
+fn a_closed_stdout_is_not_inherited() {
+    let mark = fresh_mark();
+    let nat = native("closed1", &mark);
+    assert!(nat.err.contains("closed1 status=1"), "native: {}", nat.err);
+    as_native("closed1", &["echo: write error: Bad file descriptor", "echo: fflush: Bad file descriptor"], 0, Some(""));
+}
+
+#[test]
+fn a_new_process_group_records_and_replays() { as_native("pgroup", &[], 2, Some("exit=0\n")); }
+
+/// Both walls: one `retrace: unsupported:` line naming the call and its anchor, exit 4, nothing spawned.
+fn wall(mode: &str, before: &str, names: &str) {
+    let mark = fresh_mark();
+    let (rec, trace) = record(mode, &mark);
+    assert_eq!(rec.code, Some(4), "{mode}: {}", rec.err);
+    let lines: Vec<&str> = rec.err.lines().filter(|l| l.starts_with("retrace: unsupported:")).collect();
+    assert_eq!(lines.len(), 1, "{mode}: one wall line in {}", rec.err);
+    assert!(lines[0].contains(names), "{mode}: {}", lines[0]);
+    assert!(lines[0].ends_with(&format!("{WALLS}#process-creation")), "{mode}: {}", lines[0]);
+    assert_eq!(rec.out, before, "{mode}: the output before the wall");
+    let _ = std::fs::remove_file(&trace);
+    if mode == "sigchld" { assert_eq!(mark_lines(&mark), 0, "{mode}: nothing was spawned"); }
+}
+
+#[test]
+fn a_sigchld_handler_is_a_wall_at_the_spawn() { wall("sigchld", "parent: spawning\n", "a SIGCHLD handler"); }
+
+#[test]
+fn a_kill_to_a_reaped_child_is_a_wall() {
+    wall("reaped_kill", "exit=0\nkilling a reaped child\n", "kill to a reaped child");
+}
