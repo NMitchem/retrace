@@ -4841,7 +4841,10 @@ impl Box_ {
         // M38: `shape_of` is `forwarded_shape` plus the fcntl/ioctl per-command refinement, and
         // is exactly as loud on an unenumerated number.
         for i in retrace_arch::shape_of(num, &*args).fd_operands() {
-            let v = args[i];
+            // A C `int` argument arrives in w0 and the upper half of x0 is whatever the caller left there
+            // (Rust packs a pair of fds into one register and leaves the other in it), so only the low
+            // 32 bits are the descriptor, as the kernel reads it.
+            let v = args[i] as u32 as u64;
             // AT_FDCWD (-2) and friends are sentinels, not descriptors. `int fd` arrives in w0,
             // so the sentinel is 0xffff_fffe in x0, not the sign-extended form — the low 32 bits
             // are what carry the sign (M33 Ruling 10, fixed M38). A real descriptor never has
