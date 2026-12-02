@@ -6,6 +6,7 @@
 #include <poll.h>
 #include <sys/event.h>
 #include <sys/select.h>
+#include <sys/socket.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
@@ -207,6 +208,57 @@ int main(int argc, char **argv) {
         int kq = kqueue();
         struct kevent ev; EV_SET(&ev, p[0], EVFILT_READ, EV_ADD, 0, 0, NULL);
         printf("kevent=%d\n", kevent(kq, &ev, 1, NULL, 0, NULL));
+        waitpid(pid, &st, 0); report(st);
+    } else if (!strcmp(mode, "sockchild")) {
+        int sv[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) return 1;
+        fcntl(sv[0], F_SETFD, FD_CLOEXEC); fcntl(sv[1], F_SETFD, FD_CLOEXEC);
+        printf("parent: spawning\n"); fflush(stdout);
+        rc = sh_pipes(&pid, "echo child line", -1, sv[1]);
+        printf("spawn rc=%d\n", rc);
+    } else if (!strcmp(mode, "kqwatch")) {
+        int p[2]; mkpipe(p);
+        int kq = kqueue();
+        struct kevent ev; EV_SET(&ev, p[0], EVFILT_READ, EV_ADD, 0, 0, NULL);
+        printf("kevent=%d\n", kevent(kq, &ev, 1, NULL, 0, NULL)); fflush(stdout);
+        rc = sh_pipes(&pid, "echo child line", -1, p[1]);
+        printf("spawn rc=%d\n", rc);
+    } else if (!strcmp(mode, "mixed")) {
+        // An external pipe (the child's) and an ordinary guest pipe (this program's own) in one poll set.
+        int p[2], q[2]; mkpipe(p); mkpipe(q);
+        rc = sh_pipes(&pid, "sleep 1; echo child line", -1, p[1]);
+        if (rc) { printf("spawn errno=%d\n", rc); return 1; }
+        close(p[1]);
+        if (write(q[1], "own\n", 4) != 4) return 1;
+        struct pollfd pf[3] = {{p[0], POLLIN, 0}, {q[0], POLLIN, 0}, {77, POLLIN, 0}};
+        int n = poll(pf, 3, -1);
+        printf("n=%d p=%#x q=%#x closed=%#x\n", n, pf[0].revents, pf[1].revents, pf[2].revents);
+        char b[16]; ssize_t r = read(q[0], b, sizeof b); printf("own read=%zd\n", r);
+        pf[2].fd = -1;
+        n = poll(pf, 3, -1);
+        printf("n=%d p=%#x q=%#x\n", n, pf[0].revents, pf[1].revents);
+        read_all_print(p[0]);
+        waitpid(pid, &st, 0); report(st);
+    } else if (!strcmp(mode, "pollto")) {
+        // The child holds the write end for a second: a 100 ms poll expires with nothing ready.
+        int p[2]; mkpipe(p);
+        rc = sh_pipes(&pid, "sleep 1", -1, p[1]);
+        if (rc) { printf("spawn errno=%d\n", rc); return 1; }
+        close(p[1]);
+        struct pollfd pf = {p[0], POLLIN, 0};
+        int n = poll(&pf, 1, 100);
+        printf("n=%d revents=%#x\n", n, pf.revents);
+        read_all_print(p[0]);
+        waitpid(pid, &st, 0); report(st);
+    } else if (!strcmp(mode, "kqpoll")) {
+        int p[2]; mkpipe(p);
+        rc = sh_pipes(&pid, "sleep 1", -1, p[1]);
+        if (rc) { printf("spawn errno=%d\n", rc); return 1; }
+        close(p[1]);
+        int kq = kqueue();
+        struct pollfd pf[2] = {{p[0], POLLIN, 0}, {kq, POLLIN, 0}};
+        printf("parent: polling\n"); fflush(stdout);
+        printf("n=%d\n", poll(pf, 2, 100));
         waitpid(pid, &st, 0); report(st);
     } else { fprintf(stderr, "spawn_dyn: unknown mode %s\n", mode); return 2; }
     return 0;

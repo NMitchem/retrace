@@ -42,10 +42,10 @@ extern "C" {
 
 fn wall(what: impl Into<String>) -> Unsupported { Unsupported::new(WallCategory::ProcessCreation, what) }
 
-/// `SIGKILL` and `SIGSTOP`: neither can be caught, ignored or masked, so neither goes in a spawn's sets.
 /// `SA_NOCLDWAIT` (sys/signal.h).
 const SA_NOCLDWAIT: u32 = 0x20;
 
+/// `SIGKILL` and `SIGSTOP`: neither can be caught, ignored or masked, so neither goes in a spawn's sets.
 const UNSETTABLE: [u64; 2] = [9, 17];
 
 /// The host file actions and attributes of one child spawn, freed on drop.
@@ -143,6 +143,19 @@ impl Box_ {
         if plan.binpref.0 != 0 {
             return Err(wall(format!("posix_spawn of a child process with a binary preference (cputype {:#x}) (syscall 244)",
                 plan.binpref.0)));
+        }
+        // M63 t2: descriptors the child would hold that the model cannot follow past the spawn, refused before
+        // anything is started (a wall after the host spawn would leave the child running).
+        for fd in held_fds(&self.fds, &plan) {
+            let fd = u64::from(fd);
+            if self.gkq.sock_state(fd).is_some() {
+                return Err(wall(format!("posix_spawn of a child process that receives descriptor {fd}, an end of a socket pair: \
+                                         what the child writes to it would not reach the model's byte count (syscall 244)")));
+            }
+            if self.gkq.pipe_watched(fd) {
+                return Err(wall(format!("posix_spawn of a child process that receives pipe descriptor {fd}, which a kqueue \
+                                         already watches: kevent on a child's pipe is not modelled (syscall 244)")));
+            }
         }
         let mut host = HostSpawn::new();
         if let Some(errno) = self.host_actions(&mut host, &plan)? { return refused(errno); }

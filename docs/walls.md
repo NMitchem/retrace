@@ -117,6 +117,10 @@ here, each naming itself in the line:
   a call of the program's, so the model can't tell when the end is ready. `poll`, `select` and `pselect` over such a
   pipe are fine (retrace makes the one call on the host and records the answer), unless the set also holds a guest
   kqueue, or `pselect` carries a signal mask.
+- A spawn that gives the child an end of a socket pair, or a pipe a kqueue already watches: refused before the
+  child starts.
+- A blocking read or poll on a child's pipe holds every other thread of the program until the child acts, so a
+  program whose own other thread must act first waits until the child exits or the call's timeout.
 - `waitid` and `vfork`. `fork` returns `EAGAIN`, and what the program does next with that error is up to it.
 
 The child gets only the descriptors the spawn's file actions name and the program's standard descriptors still open (a stdout the program redirected to a file or pipe is inherited, one it closed is not),

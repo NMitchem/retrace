@@ -483,8 +483,7 @@ impl GuestKqueues {
     /// record's with nothing recorded.
     pub fn mark_external(&mut self, fd: u64) -> Result<(), String> {
         let Some(&(id, _)) = self.pipes.ends.get(&fd) else { return Ok(()) };
-        let watched = self.kqs.values().any(|k| k.knotes.values().any(|n| matches!(n.watch,
-            Some(FdKind::PipeRead(i) | FdKind::PipeWrite(i)) if i == id)));
+        let watched = self.pipe_watched(fd);
         if watched {
             return Err(retrace_arch::wall(retrace_arch::WallCategory::ProcessCreation, format!(
                 "spawn gave a child pipe descriptor {fd}, which a kqueue already watches: kevent on a child's pipe \
@@ -492,6 +491,13 @@ impl GuestKqueues {
         }
         self.pipes.pipes.get_mut(&id).expect("a bound end's pipe exists").external = true;
         Ok(())
+    }
+
+    /// M63: does a kqueue watch (any end of) the pipe `fd` is an end of?
+    pub fn pipe_watched(&self, fd: u64) -> bool {
+        let Some(&(id, _)) = self.pipes.ends.get(&fd) else { return false };
+        self.kqs.values().any(|k| k.knotes.values().any(|n| matches!(n.watch,
+            Some(FdKind::PipeRead(i) | FdKind::PipeWrite(i)) if i == id)))
     }
 
     /// M63: is `fd` an end of a pipe a child holds?

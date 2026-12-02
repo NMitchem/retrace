@@ -139,7 +139,7 @@ fn wall(mode: &str, before: &str, names: &str) {
     assert!(rp.err.lines().any(|l| l.starts_with("retrace: incomplete recording: ")), "{mode}: replay: {}", rp.err);
     assert_eq!(rp.out, rec.out, "{mode}: replay's stdout is the recording's");
     let _ = std::fs::remove_file(&trace);
-    if mode.starts_with("sigchld") { assert_eq!(mark_lines(&mark), 0, "{mode}: nothing was spawned"); }
+    if mode.starts_with("sigchld") || matches!(mode, "sockchild" | "kqwatch") { assert_eq!(mark_lines(&mark), 0, "{mode}: nothing was spawned"); }
 }
 
 #[test]
@@ -219,3 +219,33 @@ fn a_child_reading_and_writing_pipes_records_and_replays() {
 
 #[test]
 fn kevent_on_a_child_pipe_walls() { wall("kevent", "parent: registering\n", "kevent on a child's pipe"); }
+
+// M63 t2 fix round 1.
+
+/// A socket pair end given to a child is refused before the child starts, so no marker line is written.
+#[test]
+fn a_socket_pair_end_given_to_a_child_is_a_wall_before_it_starts() {
+    wall("sockchild", "parent: spawning\n", "an end of a socket pair");
+}
+
+/// A pipe a kqueue already watches, given to a child: refused before the host spawn.
+#[test]
+fn a_pipe_a_kqueue_watches_given_to_a_child_is_a_wall_before_it_starts() {
+    wall("kqwatch", "kevent=0\n", "which a kqueue already watches");
+}
+
+/// One poll set with the child's pipe, the program's own pipe and a closed descriptor: every one translated.
+#[test]
+fn a_poll_set_mixing_a_child_pipe_an_own_pipe_and_a_closed_fd_records_and_replays() {
+    as_native("mixed", &[], 2, None);
+}
+
+/// A poll timeout expiring on a pipe the child holds answers nothing ready, and replay does not wait.
+#[test]
+fn a_poll_timeout_on_a_child_pipe_records_and_replays() { as_native("pollto", &[], 2, None); }
+
+/// A guest kqueue in a set with a child's pipe cannot be one host call: a wall by value.
+#[test]
+fn a_kqueue_in_a_poll_set_with_a_child_pipe_is_a_wall() {
+    wall("kqpoll", "parent: polling\n", "guest kqueue");
+}
