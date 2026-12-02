@@ -78,7 +78,12 @@ retrace debug prog.retrace        # how it ended: the crash or panic, its thread
 retrace debug prog.retrace --script 'last-write counter'   # which line last wrote a global (or an address)
 retrace lldb prog.retrace         # lldb, with reverse-continue and reverse-step
 CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER="retrace record" cargo test   # record every test binary
+CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER="retrace test" cargo test   # record every test; a failure explains itself
 ```
+
+`retrace test` keeps nothing for a passing test. For a failing one it keeps the recording and prints `retrace:`
+lines naming the line that wrote the bad value. The Claude Code plugin can set it up for a session (`RETRACE_AMBIENT=1`), so an agent
+gets those lines without asking for them.
 
 Every command is one line of shell, and its answer is plain text. Add `--json` to `debug` and each command
 prints one JSON object instead, so an agent runs the same loop you do and parses the answer. The

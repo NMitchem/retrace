@@ -38,11 +38,22 @@ build that made it.
 offer. GitHub's hosted arm64 macOS runners are reported not to offer it, and retrace hasn't been run on one.
 On a Mac you run yourself, a self-hosted runner included, it works as it does at your desk.
 
+**The program's clock tracks I/O.** Besides advancing on its own, the clock advances by each system call's
+recorded duration, so a loop that waits on the clock while doing I/O ends as it does natively. With several
+threads doing I/O at once, the program's clock can run somewhat ahead of the wall clock.
+
 **Threads run 1 at a time.** They switch only when one blocks or exits. That keeps the schedule replayable without
 recording it, but races that need preemption won't reproduce, and parallel programs run serially. A thread that
 spins waiting for another one, without ever blocking, hangs the run. After 20 seconds of that, the recorder prints
 1 `retrace: thread N has run for 20 s` line naming the threads it's starving (ready to run, or waiting on a
 timeout). A program that spins without a system call never reaches its `alarm` either.
+
+**A test run under `retrace test` can run twice.** When retrace can't record a test binary (child processes,
+network sockets, a GUI, a thread that spins while others wait, a run past the time budget, low disk space), it
+runs the binary natively after 1 `retrace: not recorded` line. If the recording had started, the test runs
+again from the beginning, so its side effects, such as files it writes, happen twice. A failure is confirmed with
+a native run. If that run passes, the failure happened only under recording; the exit status is then the native
+run's, and the `retrace:` line is the only sign.
 
 **One process.** A program that replaces itself (`execve`, `posix_spawn` with `POSIX_SPAWN_SETEXEC`, a `#!`
 script) runs, recorded and replayed, and the debugger follows each image. A program that starts a child with
