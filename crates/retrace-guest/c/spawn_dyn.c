@@ -299,6 +299,18 @@ int main(int argc, char **argv) {
         rc = posix_spawn(&pid, "/bin/sleep", NULL, NULL, a, environ);
         if (rc) { printf("spawn errno=%d\n", rc); return 1; }
         waitpid(pid, &st, 0); report(st);
+    } else if (!strcmp(mode, "stallpoll")) {
+        // As stallwait, but main waits in a poll on the pipe the child holds (the forwarded external poll).
+        pthread_t t; pthread_create(&t, NULL, napper, NULL);
+        usleep(1000);
+        int p[2]; mkpipe(p);
+        rc = sh_pipes(&pid, "sleep 4; echo done", -1, p[1]);
+        if (rc) { printf("spawn errno=%d\n", rc); return 1; }
+        close(p[1]);
+        struct pollfd pf = {p[0], POLLIN, 0};
+        int n = poll(&pf, 1, -1);
+        printf("n=%d\n", n);
+        waitpid(pid, &st, 0); report(st);
     } else if (!strcmp(mode, "fork")) {
         // M63 F1: fork. Plain record answers EAGAIN (M47); under `retrace test` the recording ends at a wall.
         printf("parent: forking\n"); fflush(stdout);
