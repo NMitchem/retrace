@@ -32,7 +32,7 @@ Please report it at https://github.com/NMitchem/retrace/issues, with the line it
 | 70 | A bug in retrace. |
 
 Some calls retrace answers with an error the program can handle, instead of stopping at a wall. For those it
-prints `retrace: refused: <call>, returned <error> to the program` and keeps recording. `fork` is refused this way.
+prints `retrace: refused: <call>, returned <error> to the program` and keeps recording. `fork` is refused this way under `retrace record`; under `retrace test` it ends the recording instead.
 So is a message to a system service retrace doesn't host, such as an XPC daemon, but its line prints only with
 `RETRACE_VERBOSE=1`: almost every program that sends one carries on without an answer. If a program says it
 couldn't reach a service, record it again with `RETRACE_VERBOSE=1` to see the calls retrace refused.
@@ -125,13 +125,11 @@ here, each naming itself in the line:
   child starts.
 - A blocking read or poll on a child's pipe holds every other thread of the program until the child acts, so a
   program whose own other thread must act first waits until the child exits or the call's timeout.
-- A guest sleep or timed wait while a child runs takes the real time the wait names (retrace sleeps the host for
-  it while recording), so a timeout around a child sees the time pass as it does natively; a replay never sleeps.
 - A `fork` under `retrace test`: `fork (syscall 2): a child that is a copy of this program`. Rust's `Command`
   takes fork+exec when a program name has no slash and the child's environment is cleared and set, so a test that
   does that stops here and runs natively after the `not recorded` line. Plain `retrace record` answers `fork` with
   `EAGAIN` instead and goes on.
-- `waitid` and `vfork`. `fork` returns `EAGAIN`, and what the program does next with that error is up to it.
+- `waitid` and `vfork`. Under `retrace record`, `fork` returns `EAGAIN`, and what the program does next with that error is up to it.
 
 The child gets only the descriptors the spawn's file actions name and the program's standard descriptors still open (a stdout the program redirected to a file or pipe is inherited, one it closed is not),
 whatever their close-on-exec flag: a descriptor the program didn't name that natively would be inherited

@@ -59,12 +59,13 @@ happens only after a failure. Benchmarks (a binary run with `--bench`) are not r
 **One process.** A program that replaces itself (`execve`, `posix_spawn` with `POSIX_SPAWN_SETEXEC`, a `#!`
 script) runs, recorded and replayed, and the debugger follows each image. A program that starts a child with
 `posix_spawn`, `system()`, `popen()` or Rust's `std::process::Command` records and replays, and `fork` fails with
-`EAGAIN`. The child itself runs natively and isn't recorded, so `retrace debug` sees the parent only. While the
+`EAGAIN` under `retrace record` (under `retrace test` a `fork` ends the recording and the binary runs natively). The child itself runs natively and isn't recorded, so `retrace debug` sees the parent only. While the
 parent waits for a child, or reads a pipe the child holds, no other thread of the parent runs. What a child
 writes to an inherited terminal is shown while recording and is absent on replay. A child gets only the descriptors
 the spawn's file actions name and the parent's standard descriptors that are still open, whatever their
 close-on-exec flag; natively a descriptor without the flag would be inherited too. Rust's `Command` never relies on
-that. A few shapes still stop at a wall (a `SIGCHLD` handler, `waitid`, a `kevent` on a child's pipe): see
+that. A sleep or timed wait in the parent while a child runs takes the real time it names (the recorder sleeps the
+host for it), so a timeout around a child sees time pass as it does natively; a replay never sleeps. A few shapes still stop at a wall (a `SIGCHLD` handler, `waitid`, a `kevent` on a child's pipe): see
 [walls](walls.md#process-creation).
 
 **Command-line programs only.** XPC service lookups, I/O Kit and GUI frameworks aren't modelled. kqueue, `poll`

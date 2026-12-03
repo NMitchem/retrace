@@ -32,7 +32,7 @@ sight of the assert that caught it.
   or `select` is refused.
 - Bugs inside a child process. A program may start one (`posix_spawn`, `system()`, `popen()`, Rust's `Command`), but
   the child runs natively and isn't recorded: `retrace debug` sees the parent only, and a child's output to the
-  terminal is absent on replay. `fork` fails with `EAGAIN` (retrace prints a `retrace: refused:` line and the program
+  terminal is absent on replay. `fork` fails with `EAGAIN` under `retrace record` (under `retrace test` it ends the recording and the binary runs natively; retrace prints a `retrace: refused:` line and the program
   goes on).
 - GUI programs, or ones that need a daemon or XPC service (`RETRACE_VERBOSE=1` shows each refused call).
 - Races that need preemption. Guest threads switch only when one blocks, so a race that depends on the scheduler
