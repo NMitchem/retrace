@@ -36,6 +36,22 @@ fn main() {
             let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
             println!("bound {}", l.local_addr().map(|a| a.ip().to_string()).unwrap_or_default());
         }
+        // A child that stays alive in real time: CLITOOL_SPINS (default 1000) `stat` calls. Under recording a
+        // `thread::sleep` is a jump of the synthetic clock and takes no time, and a forwarded call takes real time,
+        // so this is what the runner's budget and interrupt rows wait on. Natively it ends at once.
+        "sleep" => {
+            let n: u64 = std::env::var("CLITOOL_SPINS").ok().and_then(|v| v.parse().ok()).unwrap_or(1000);
+            for _ in 0..n { let _ = std::fs::metadata("/"); }
+            println!("slept");
+        }
+        // Starts `clitool sleep` and exits without waiting: a child that outlives its parent.
+        "orphan" => {
+            let me = std::env::current_exe().expect("current_exe");
+            #[allow(clippy::zombie_processes)]
+            let _c = Command::new(me).arg("sleep").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null()).spawn().expect("spawn clitool sleep");
+            println!("orphaned");
+        }
         "argv0" => println!("{}", std::env::args().next().unwrap_or_default()),
         "env" => println!("{}", std::env::var("CLITOOL_X").unwrap_or_default()),
         other => { eprintln!("unknown mode {other:?}"); std::process::exit(64); }

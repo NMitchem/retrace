@@ -89,3 +89,18 @@ fn many() {
         assert!(o.status.success(), "run {i}");
     }
 }
+
+#[test]
+fn sleeper() {
+    // CLITOOL_SPINS sets how long the child runs in real time (see `clitool`'s `sleep` mode).
+    let o = tool().arg("sleep").output().unwrap();
+    assert!(o.status.success());
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "slept\n");
+}
+
+/// The test returns while its child (`clitool sleep`) still runs: the child outlives the test.
+#[test]
+#[allow(clippy::zombie_processes)]
+fn orphan() {
+    let _c = tool().arg("sleep").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+}
