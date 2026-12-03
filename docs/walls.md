@@ -4,7 +4,7 @@ retrace records a program by running it in a small virtual machine and answering
 makes. A **wall** is something the program does that retrace doesn't handle yet. At a wall, retrace prints the
 program's output so far, then 1 line, and exits with status 4:
 
-    retrace: unsupported: fsync (syscall 95) - see https://github.com/NMitchem/retrace/blob/main/docs/walls.md#syscalls
+    retrace: unsupported: chroot (syscall 61) - see https://github.com/NMitchem/retrace/blob/main/docs/walls.md#syscalls
 
 The line names what the program did and links the section below that explains it. The recording up to the wall
 stays on disk, and `retrace replay` replays it to the same point (see
@@ -45,7 +45,7 @@ program. They're off by default, because they aren't the program's output.
 ## Syscalls
 
 The program made a system call that retrace has no model of yet. The line names the call the way
-the macOS SDK does, with its number, for example `fsync (syscall 95)`, or a Mach trap with its
+the macOS SDK does, with its number, for example `chroot (syscall 61)`, or a Mach trap with its
 negative number, for example `swtch_pri (mach trap -59)`. A program that waits in a call retrace
 doesn't model may also stop here: `sched_yield`, `clock_sleep_trap` and `mach_wait_until` do.
 
@@ -93,12 +93,49 @@ system services, such as I/O Kit or an XPC service, reach this.
 
 ## Process creation
 
-The program tried to wait for another process, with `wait4` or `waitid`, or to start one. retrace
-records one process, so a `posix_spawn` that starts a child (one without `POSIX_SPAWN_SETEXEC`, which
-`system()` and `popen()` reach through libc) ends the recording here, with
-`retrace: unsupported: posix_spawn of a child process (syscall 244)`. That's retrace's limit, and the same
-call can succeed natively. `fork` returns `EAGAIN`, and what the program does next with that error is up
-to it. A shell that then waits for its child stops at `wait4`.
+A program may start a child process with `posix_spawn` (what `system()`, `popen()` and Rust's
+`std::process::Command` reach through libc), wait for it with `wait4` and signal it with `kill`. retrace
+starts the child on the host as the program asked, with the descriptors, arguments, environment, signal
+dispositions and signal mask the program gave it, and records the spawn, the wait and the kill. The child
+runs natively and isn't recorded, and a replay starts no process. What the child writes straight to an
+inherited standard output or error is shown while recording and isn't in the recording. These shapes stop
+here, each naming itself in the line:
+
+- A `posix_spawn` of a child while the program has a `SIGCHLD` handler installed: running the handler when
+  the child exits would be an asynchronous signal, which isn't modelled. The line reads
+  `posix_spawn of a child process while a SIGCHLD handler is installed (syscall 244)`.
+- A `posix_spawn` of a child while `SIGCHLD` is ignored or `SA_NOCLDWAIT` is set: natively the kernel reaps the
+  child itself and `wait4` answers `ECHILD`, which isn't modelled.
+- A `sigaction(SIGCHLD)` that installs a handler, `SIG_IGN` or `SA_NOCLDWAIT` while a child the program started
+  is unreaped (`sigaction(SIGCHLD) installing a handler, SIG_IGN or SA_NOCLDWAIT while a child process this
+  program started is unreaped`): the handler would run, or the kernel would reap the child, when it exits. Install
+  the handler before the first spawn and the spawn stops instead, or wait for the child first.
+- A `kill` to a child the program already waited for (`kill to a reaped child`): the pid may belong to
+  another process by now. A `kill` to a pid that isn't a child of the program stops under
+  [Signals](#signals).
+- A spawn that gives the child a descriptor retrace has no host descriptor for (a guest kqueue), a close
+  action on a descriptor the program has closed, or a binary preference with a cputype.
+- A `posix_spawn` attribute or extension outside the list below (`POSIX_SPAWN_SETPGROUP` is accepted for a
+  child), named by value.
+- A `kevent` on an end of a pipe a child holds (`kevent on a child's pipe`): the child's writes never pass through
+  a call of the program's, so the model can't tell when the end is ready. `poll`, `select` and `pselect` over such a
+  pipe are fine (retrace makes the one call on the host and records the answer), unless the set also holds a guest
+  kqueue, or `pselect` carries a signal mask.
+- A spawn that gives the child an end of a socket pair, or a pipe a kqueue already watches: refused before the
+  child starts.
+- A blocking read or poll on a child's pipe holds every other thread of the program until the child acts, so a
+  program whose own other thread must act first waits until the child exits or the call's timeout.
+- A guest sleep or timed wait while a child runs takes the real time the wait names (retrace sleeps the host for
+  it while recording), so a timeout around a child sees the time pass as it does natively; a replay never sleeps.
+- A `fork` under `retrace test`: `fork (syscall 2): a child that is a copy of this program`. Rust's `Command`
+  takes fork+exec when a program name has no slash and the child's environment is cleared and set, so a test that
+  does that stops here and runs natively after the `not recorded` line. Plain `retrace record` answers `fork` with
+  `EAGAIN` instead and goes on.
+- `waitid` and `vfork`. `fork` returns `EAGAIN`, and what the program does next with that error is up to it.
+
+The child gets only the descriptors the spawn's file actions name and the program's standard descriptors still open (a stdout the program redirected to a file or pipe is inherited, one it closed is not),
+whatever their close-on-exec flag: a descriptor the program didn't name that natively would be inherited
+isn't. Rust's `Command` never relies on that.
 
 A program may replace its own image: `execve`, a `posix_spawn` with `POSIX_SPAWN_SETEXEC` and a
 `#!` script (one level) run in place, recorded and replayed. These shapes of exec stop here, each
@@ -116,7 +153,7 @@ naming itself in the line:
 - Arguments and environment together past retrace's 128 KiB start-stack limit (past 1 MiB the call returns
   `E2BIG`, as natively).
 - A `posix_spawn` attribute or extension retrace doesn't model, named by value: a flag other than
-  `SETEXEC`, `SETSIGMASK`, `SETSIGDEF` or `CLOEXEC_DEFAULT`, a binary preference with no arm64 entry, a
+  `SETEXEC`, `SETSIGMASK`, `SETSIGDEF` or `CLOEXEC_DEFAULT` (and, for a child, `SETPGROUP`), a binary preference with no arm64 entry, a
   non-default priority, memory-limit, QoS or jetsam field, port actions, MAC, coalition, persona or
   credential extensions, a subsystem root, a conclave id, a fileport `dup2` action, and an `addinherit_np`
   of a guest kqueue. macOS accepts all of these, so the wall is retrace's limit.
@@ -268,7 +305,7 @@ The line names the wall when replay meets it itself, in code the recording and t
     retrace: incomplete recording: it ends at semaphore_signal_trap (-33) on port 0x1003 found 2 waiters parked ([1, 2]), but -33 wakes exactly ONE. ... - see https://github.com/NMitchem/retrace/blob/main/docs/walls.md#incomplete-recordings
 
 Otherwise it names the last landmark it replayed and that landmark's address, as it does for a
-recording whose recorder was killed. A call that stops at the first form is `fsync`: the recording
+recording whose recorder was killed. A call that stops at the first form is `chroot`: the recording
 ended before it, so replay has nothing to meet. A difference before that point is still a divergence, with exit status 3.
 
 A recording whose tail was torn, because the recorder was killed in the middle of a write or the

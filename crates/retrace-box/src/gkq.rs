@@ -56,6 +56,9 @@ pub struct IoEnd {
     pub other_open: bool,
     pub nonblock: bool,
     pub nosigpipe: bool,
+    /// M63: a child process holds an end of this pipe, so its bytes follow from the child and not from the
+    /// guest's own calls: its calls are forwarded and replayed like a file's, and the byte count is not kept.
+    pub external: bool,
 }
 
 /// The refusal for a guest end whose byte count the model lost (the pipe and socket spellings).
@@ -195,6 +198,9 @@ struct Pipe {
     /// shares the open file, so they live here and not per descriptor.
     nonblock: [bool; 2],
     nosigpipe: [bool; 2],
+    /// M63: a child holds an end (set by `mark_external`, both sides, from the spawn's plan). Never cleared: the
+    /// child's copy is not counted in `readers` or `writers`, so nothing says when it has gone.
+    external: bool,
 }
 
 /// The guest's pipes, by descriptor (R4). The counts move only by the calls' own returns:
@@ -408,7 +414,7 @@ impl GuestKqueues {
         }
         let id = self.pipes.next;
         self.pipes.next += 1;
-        self.pipes.pipes.insert(id, Pipe { count: Some(0), size: PIPE_SIZE, readers: 0, writers: 0, nonblock: [false; 2], nosigpipe: [false; 2] });
+        self.pipes.pipes.insert(id, Pipe { count: Some(0), size: PIPE_SIZE, readers: 0, writers: 0, nonblock: [false; 2], nosigpipe: [false; 2], external: false });
         self.pipes.bind(r, id, false);
         self.pipes.bind(w, id, true);
         Ok(())
@@ -461,13 +467,42 @@ impl GuestKqueues {
         if let Some(&e) = self.socks.fds.get(&fd) {
             let st = self.socks.state(e);
             return Some(IoEnd { socket: true, writable: true, readable: true, unread: st.unread, held: st.peer_unread,
-                                capacity: SOCK_CAPACITY, other_open: st.peer_open, nonblock: st.nonblock, nosigpipe: st.nosigpipe });
+                                capacity: SOCK_CAPACITY, other_open: st.peer_open, nonblock: st.nonblock, nosigpipe: st.nosigpipe, external: false });
         }
         let &(id, w) = self.pipes.ends.get(&fd)?;
         let p = self.pipes.pipes[&id];
         Some(IoEnd { socket: false, writable: w, readable: !w, unread: p.count, held: p.count, capacity: PIPE_WRITE_CAPACITY,
                      other_open: if w { p.readers > 0 } else { p.writers > 0 },
-                     nonblock: p.nonblock[w as usize], nosigpipe: p.nosigpipe[w as usize] })
+                     nonblock: p.nonblock[w as usize], nosigpipe: p.nosigpipe[w as usize], external: p.external })
+    }
+
+    /// M63: a child process now holds guest descriptor `fd` (a spawn's file actions or an inherited standard
+    /// descriptor). If `fd` is a pipe end, the whole pipe becomes external, both ends. Any other descriptor is
+    /// ignored. A knote already watching the pipe is a wall by value: its readiness would be the model's count,
+    /// which a child's writes never move. Called by `Box_::note_spawn` on both sides, so replay's model matches
+    /// record's with nothing recorded.
+    pub fn mark_external(&mut self, fd: u64) -> Result<(), String> {
+        let Some(&(id, _)) = self.pipes.ends.get(&fd) else { return Ok(()) };
+        let watched = self.pipe_watched(fd);
+        if watched {
+            return Err(retrace_arch::wall(retrace_arch::WallCategory::ProcessCreation, format!(
+                "spawn gave a child pipe descriptor {fd}, which a kqueue already watches: kevent on a child's pipe \
+                 is not modelled")));
+        }
+        self.pipes.pipes.get_mut(&id).expect("a bound end's pipe exists").external = true;
+        Ok(())
+    }
+
+    /// M63: does a kqueue watch (any end of) the pipe `fd` is an end of?
+    pub fn pipe_watched(&self, fd: u64) -> bool {
+        let Some(&(id, _)) = self.pipes.ends.get(&fd) else { return false };
+        self.kqs.values().any(|k| k.knotes.values().any(|n| matches!(n.watch,
+            Some(FdKind::PipeRead(i) | FdKind::PipeWrite(i)) if i == id)))
+    }
+
+    /// M63: is `fd` an end of a pipe a child holds?
+    pub fn is_external(&self, fd: u64) -> bool {
+        self.pipes.ends.get(&fd).is_some_and(|&(id, _)| self.pipes.pipes[&id].external)
     }
 
     /// M54 t3 (spec 2b, measured): exec closes every kqueue descriptor, and the threads that waited on
@@ -548,6 +583,7 @@ impl GuestKqueues {
         }
         let Some(&(id, false)) = self.pipes.ends.get(&fd) else { return Ok(()) };
         let p = self.pipes.pipes.get_mut(&id).expect("a bound end's pipe exists");
+        if p.external { return Ok(()); }
         p.count = p.count.and_then(|c| c.checked_sub(n));
         if n > 0 { self.activate(fd, Activation::PipeIo)?; }
         self.refresh()
@@ -565,6 +601,7 @@ impl GuestKqueues {
         }
         let Some(&(id, true)) = self.pipes.ends.get(&fd) else { return Ok(()) };
         let p = self.pipes.pipes.get_mut(&id).expect("a bound end's pipe exists");
+        if p.external { return Ok(()); }
         p.count = p.count.map(|c| c + n);
         if p.count.is_some_and(|c| c > PIPE_SIZE) { p.size = PIPE_SIZE_GROWN; }
         if n > 0 { self.activate(fd, Activation::PipeIo)?; }
@@ -704,6 +741,11 @@ impl GuestKqueues {
                                 enabled: flags & EV_DISABLE == 0, active: None, watch: None };
             if fd_filter {
                 let watch = self.kind_of(c.ident);
+                if self.is_external(c.ident) {
+                    return Err(retrace_arch::wall(retrace_arch::WallCategory::ProcessCreation, format!(
+                        "kevent on a child's pipe: {at} registers fd {}, an end of a pipe a child process holds; \
+                         its readiness comes from the child, which the model cannot see", c.ident)));
+                }
                 match (watch, c.filter) {
                     (FdKind::PipeRead(_), EVFILT_READ) | (FdKind::PipeWrite(_), EVFILT_READ | EVFILT_WRITE) => {}
                     (FdKind::Sock(_), EVFILT_READ | EVFILT_WRITE) => {}
@@ -824,6 +866,10 @@ impl GuestKqueues {
     pub fn pipe_state(&self, fd: u64) -> Result<PipeState, String> {
         let lost = || format!("pipe {fd}: the byte count is unknown: a read returned more bytes than the model \
                                counted, so a write reached the pipe by a path note_fd_effects does not see");
+        if self.is_external(fd) {
+            return Err("an end of a pipe a child holds: its readiness is the host's, forwarded only when the \
+                        whole set is one call".to_string());
+        }
         match self.kind_of(fd) {
             FdKind::PipeRead(id) => {
                 let p = self.pipes.pipes[&id];
@@ -1387,5 +1433,25 @@ mod tests {
         assert_eq!(data(&mut g), None, "4 x 4096: not ready");
         g.note_write(6, 4096).unwrap();
         assert_eq!(data(&mut g), Some(45056), "a fifth succeeds");
+    }
+
+    /// M63 §6b: marking one end external marks the pipe (both ends and every dup), the model stops counting
+    /// it (a read of more than was counted loses nothing), and a clone keeps the mark (a checkpoint).
+    #[test]
+    fn an_external_pipe_is_not_counted() {
+        let mut g = kq();
+        g.pipe(5, 6).unwrap();
+        g.pipe(7, 8).unwrap();
+        g.dup(6, 9).unwrap();
+        g.mark_external(9).unwrap();
+        assert!([5, 6, 9].iter().all(|&fd| g.is_external(fd)), "the whole pipe");
+        assert!(!g.is_external(7) && !g.is_external(8) && !g.is_external(100), "no other");
+        assert!(g.io_end(5).unwrap().external && !g.io_end(7).unwrap().external);
+        g.note_read(5, 300_000).unwrap();
+        g.note_write(6, 10).unwrap();
+        assert!(g.pipe_state(5).unwrap_err().contains("a child holds"));
+        assert!(g.clone().is_external(6), "a checkpoint keeps the mark");
+        assert_eq!(g, g.clone());
+        g.mark_external(100).unwrap();
     }
 }

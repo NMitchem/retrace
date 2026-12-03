@@ -378,7 +378,7 @@ pub fn run(a: &[String]) -> i32 {
     let exe = match std::env::current_exe() { Ok(e) => e, Err(e) => return natively(format!("retrace failed: {e}")) };
     let tmp_status = format!("{}.tmp", status_path.display());
     let mut child = match Command::new(&exe).arg("record").arg("--status").arg(&status_path).arg("-o").arg(&partial)
-        .arg(program).args(args).env("RETRACE_STALL_ENDS", "1").spawn()
+        .arg(program).args(args).env("RETRACE_STALL_ENDS", "1").env("RETRACE_FORK_ENDS", "1").spawn()
     {
         Ok(c) => c,
         Err(e) => return natively(format!("retrace failed: {e}")),

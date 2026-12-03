@@ -11,6 +11,7 @@ use cache::{walk_page, CacheMeta};
 
 mod sig;
 mod exec;
+pub mod children;
 pub use exec::{decode_spawn, final_args_refusal, image_layout_refusal, script_argv, SHEBANG_MAX, ExecCall, ExecImage, ExecRefusal, FileAction, SpawnFail, SpawnPlan, SpawnTxn};
 pub mod thread;
 pub mod kq;
@@ -807,6 +808,9 @@ pub struct Box_ {
     /// both sides from the guest's own `setitimer` calls and carried through every rebuild path
     /// (`BoxState`).
     itimer: timer::RealTimer,
+    /// M63: the children the program started (`children.rs`). Box state, rebuilt on both sides from the
+    /// guest's own spawn and wait calls and carried through every rebuild path (`BoxState`).
+    children: children::Children,
 }
 
 /// Byte offset of the thread's mach port name (the "kport") inside libpthread's `pthread` struct,
@@ -1401,6 +1405,9 @@ pub struct BoxState {
     // the checkpoint. Dropped, a seek past an `alarm` would restore a guest whose pause waits for a
     // signal nothing sends (alarm_e2e's seek test).
     pub itimer: timer::RealTimer,
+    // M63: carried because a mid-run capture cannot re-derive it: the spawn happened behind the checkpoint.
+    // Dropped, a seek past a spawn would leave `kill` of the child a wall and its reaping unknown.
+    pub children: children::Children,
 }
 
 /// M40: bytes of guest backing currently mapped by `alloc_pages` and not yet released — a
@@ -2026,7 +2033,7 @@ impl Box_ {
         vcpu.set_sys(sysreg::SP_EL0, STACK_TOP_IPA).unwrap();
         vcpu.set_reg(reg::CPSR, 0x0).unwrap();                  // EL0t
         vcpu.set_reg(reg::PC, loaded.entry).unwrap();
-        Box_ { vm, vcpu, backings, reservations: Vec::new(), noaccess: Vec::new(), mmap_next: MMAP_BASE, bootstrap_port: None, l2_host, next_l3, last_far: 0, synthetic_tsc: SYNTH_TSC_START, cache_refault_ipa: 0, cache_refault_count: 0, cache: None, bps_armed: false, wps_armed: false, watch_ranges: Vec::new(), syscall_watch_hit: None, pac_enabled: pac, stack_top: STACK_TOP_IPA, stack_size: GRANULE as u64, tlbi_stub_ready: false, fds: FdTable::new(), sigtable: SigTable::default(), threads: thread::ThreadTable::new(thread::ThreadCtx::zeroed()), thread_start_pc: None, wq_thread_pc: None, pthread_size: None, fall_throughs: 0, window_cap: PTR_WINDOW_CAP, canary_disturbances: 0, kq: kq::WorkqKqueue::default(), excl: None, gkq: gkq::GuestKqueues::default(), psynch: psynch::Psynch::default(), jit: jit::JitSet::default(), sleep: sleep::SleepModel::default(), sems: sema::Semaphores::default(), itimer: timer::RealTimer::default(), stall: None, host_clock: 0, clock_owed: 0, reclaim: None, shared_region_end: SHARED_REGION_END_MIN }
+        Box_ { vm, vcpu, backings, reservations: Vec::new(), noaccess: Vec::new(), mmap_next: MMAP_BASE, bootstrap_port: None, l2_host, next_l3, last_far: 0, synthetic_tsc: SYNTH_TSC_START, cache_refault_ipa: 0, cache_refault_count: 0, cache: None, bps_armed: false, wps_armed: false, watch_ranges: Vec::new(), syscall_watch_hit: None, pac_enabled: pac, stack_top: STACK_TOP_IPA, stack_size: GRANULE as u64, tlbi_stub_ready: false, fds: FdTable::new(), sigtable: SigTable::default(), threads: thread::ThreadTable::new(thread::ThreadCtx::zeroed()), thread_start_pc: None, wq_thread_pc: None, pthread_size: None, fall_throughs: 0, window_cap: PTR_WINDOW_CAP, canary_disturbances: 0, kq: kq::WorkqKqueue::default(), excl: None, gkq: gkq::GuestKqueues::default(), psynch: psynch::Psynch::default(), jit: jit::JitSet::default(), sleep: sleep::SleepModel::default(), sems: sema::Semaphores::default(), itimer: timer::RealTimer::default(), children: children::Children::default(), stall: None, host_clock: 0, clock_owed: 0, reclaim: None, shared_region_end: SHARED_REGION_END_MIN }
     }
 
     pub fn sp(&self) -> u64 { self.vcpu.get_sys(sysreg::SP_EL0).unwrap() }
@@ -2751,7 +2758,7 @@ impl Box_ {
         Self::start_sysregs(&vcpu, &st);
         let StagedImage { l2_host, next_l3, pac, cache: cache_meta, .. } = st;
         let shared_region_end = { let (base, size) = cache_meta.window(); shared_region_end_for(base, size) };
-        let mut b = Box_ { vm, vcpu, backings, reservations: Vec::new(), noaccess: Vec::new(), mmap_next: MMAP_BASE, bootstrap_port: None, l2_host, next_l3, last_far: 0, synthetic_tsc: SYNTH_TSC_START, cache_refault_ipa: 0, cache_refault_count: 0, cache: Some(cache_meta), bps_armed: false, wps_armed: false, watch_ranges: Vec::new(), syscall_watch_hit: None, pac_enabled: pac, stack_top: DYN_STACK_TOP, stack_size: DYN_STACK_SIZE, tlbi_stub_ready: false, fds: FdTable::new(), sigtable: SigTable::default(), threads: thread::ThreadTable::new(thread::ThreadCtx::zeroed()), thread_start_pc: None, wq_thread_pc: None, pthread_size: None, fall_throughs: 0, window_cap: PTR_WINDOW_CAP, canary_disturbances: 0, kq: kq::WorkqKqueue::default(), excl: None, gkq: gkq::GuestKqueues::default(), psynch: psynch::Psynch::default(), jit: jit::JitSet::default(), sleep: sleep::SleepModel::default(), sems: sema::Semaphores::default(), itimer: timer::RealTimer::default(), stall: None, host_clock: 0, clock_owed: 0, reclaim: None, shared_region_end };
+        let mut b = Box_ { vm, vcpu, backings, reservations: Vec::new(), noaccess: Vec::new(), mmap_next: MMAP_BASE, bootstrap_port: None, l2_host, next_l3, last_far: 0, synthetic_tsc: SYNTH_TSC_START, cache_refault_ipa: 0, cache_refault_count: 0, cache: Some(cache_meta), bps_armed: false, wps_armed: false, watch_ranges: Vec::new(), syscall_watch_hit: None, pac_enabled: pac, stack_top: DYN_STACK_TOP, stack_size: DYN_STACK_SIZE, tlbi_stub_ready: false, fds: FdTable::new(), sigtable: SigTable::default(), threads: thread::ThreadTable::new(thread::ThreadCtx::zeroed()), thread_start_pc: None, wq_thread_pc: None, pthread_size: None, fall_throughs: 0, window_cap: PTR_WINDOW_CAP, canary_disturbances: 0, kq: kq::WorkqKqueue::default(), excl: None, gkq: gkq::GuestKqueues::default(), psynch: psynch::Psynch::default(), jit: jit::JitSet::default(), sleep: sleep::SleepModel::default(), sems: sema::Semaphores::default(), itimer: timer::RealTimer::default(), children: children::Children::default(), stall: None, host_clock: 0, clock_owed: 0, reclaim: None, shared_region_end };
         b.reserve_believed_stack();
         // M14: thread 0's context was zeroed above (the table exists before the vCPU does); overwrite
         // it with the real startup state just written to the vCPU so it reflects reality from the
@@ -3933,6 +3940,7 @@ impl Box_ {
                     let num = self.vcpu.get_reg(reg::x(16)).unwrap();
                     let mut args = [0u64;8];
                     for (i, a) in args.iter_mut().enumerate() { *a = self.vcpu.get_reg(reg::x(i as u32)).unwrap(); }
+                    retrace_arch::normalize_fd_operands(num, &mut args);
                     return Stop::Syscall { num, args };
                 }
                 // A software-step exception delivers direct to EL2 (F1: EC2=0x32/0x33), so it lands
@@ -4245,6 +4253,7 @@ impl Box_ {
                     let num = self.vcpu.get_reg(reg::x(16)).unwrap();
                     let mut args = [0u64;8];
                     for (i, a) in args.iter_mut().enumerate() { *a = self.vcpu.get_reg(reg::x(i as u32)).unwrap(); }
+                    retrace_arch::normalize_fd_operands(num, &mut args);
                     return Stop::Syscall { num, args };
                 }
                 // A stage-2 abort (e.g. a cache-window fault) taken direct to EL2 while stepping: the
@@ -4439,7 +4448,7 @@ impl Box_ {
             let h = host_cache_header();
             shared_region_end_for(h.base, h.size)
         } else { SHARED_REGION_END_MIN };
-        let mut b = Box_ { vm, vcpu, backings, reservations: Vec::new(), noaccess: Vec::new(), mmap_next: MMAP_BASE, bootstrap_port: None, l2_host, next_l3, last_far: 0, synthetic_tsc: SYNTH_TSC_START, cache_refault_ipa: 0, cache_refault_count: 0, cache: None, bps_armed: false, wps_armed: false, watch_ranges: Vec::new(), syscall_watch_hit: None, pac_enabled: pac, stack_top, stack_size, tlbi_stub_ready: false, fds: FdTable::new(), sigtable: SigTable::default(), threads: thread::ThreadTable::new(thread::ThreadCtx::zeroed()), thread_start_pc: None, wq_thread_pc: None, pthread_size: None, fall_throughs: 0, window_cap: PTR_WINDOW_CAP, canary_disturbances: 0, kq: kq::WorkqKqueue::default(), excl: None, gkq: gkq::GuestKqueues::default(), psynch: psynch::Psynch::default(), jit: jit::JitSet::default(), sleep: sleep::SleepModel::default(), sems: sema::Semaphores::default(), itimer: timer::RealTimer::default(), stall: None, host_clock: 0, clock_owed: 0, reclaim: None, shared_region_end };
+        let mut b = Box_ { vm, vcpu, backings, reservations: Vec::new(), noaccess: Vec::new(), mmap_next: MMAP_BASE, bootstrap_port: None, l2_host, next_l3, last_far: 0, synthetic_tsc: SYNTH_TSC_START, cache_refault_ipa: 0, cache_refault_count: 0, cache: None, bps_armed: false, wps_armed: false, watch_ranges: Vec::new(), syscall_watch_hit: None, pac_enabled: pac, stack_top, stack_size, tlbi_stub_ready: false, fds: FdTable::new(), sigtable: SigTable::default(), threads: thread::ThreadTable::new(thread::ThreadCtx::zeroed()), thread_start_pc: None, wq_thread_pc: None, pthread_size: None, fall_throughs: 0, window_cap: PTR_WINDOW_CAP, canary_disturbances: 0, kq: kq::WorkqKqueue::default(), excl: None, gkq: gkq::GuestKqueues::default(), psynch: psynch::Psynch::default(), jit: jit::JitSet::default(), sleep: sleep::SleepModel::default(), sems: sema::Semaphores::default(), itimer: timer::RealTimer::default(), children: children::Children::default(), stall: None, host_clock: 0, clock_owed: 0, reclaim: None, shared_region_end };
         // M21 task 2.5: replay never runs `load_dynamic`, so the believed-stack reservation it makes
         // would not exist here and the first stack-growth fault would go unserviced and report as a
         // divergence — M21 would be record-only. Re-establish it, gated on the DYNAMIC geometry so a
@@ -4834,7 +4843,10 @@ impl Box_ {
         // M38: `shape_of` is `forwarded_shape` plus the fcntl/ioctl per-command refinement, and
         // is exactly as loud on an unenumerated number.
         for i in retrace_arch::shape_of(num, &*args).fd_operands() {
-            let v = args[i];
+            // A C `int` argument arrives in w0 and the upper half of x0 is whatever the caller left there
+            // (Rust packs a pair of fds into one register and leaves the other in it), so only the low
+            // 32 bits are the descriptor, as the kernel reads it.
+            let v = args[i] as u32 as u64;
             // AT_FDCWD (-2) and friends are sentinels, not descriptors. `int fd` arrives in w0,
             // so the sentinel is 0xffff_fffe in x0, not the sign-extended form — the low 32 bits
             // are what carry the sign (M33 Ruling 10, fixed M38). A real descriptor never has
@@ -6800,6 +6812,24 @@ impl Box_ {
                     None => Err(format!("socketpair: the descriptor pair at {:#x} is not readable after the call", args[si])),
                 }
             }
+            // M63: a `posix_spawn` that succeeded and reached here started a child (a successful SETEXEC spawn is an
+            // `Event::Exec`, and a refused one has `err`). Both sides read the pid back out of the program's own
+            // `*pid`, which the recorded write put there. Returned directly: a wall must keep its marker.
+            retrace_arch::SYS_POSIX_SPAWN => {
+                let pid = if args[0] == 0 { None } else {
+                    self.read_va_checked(args[0], 4).map(|b| i32::from_le_bytes(b[..4].try_into().unwrap()))
+                };
+                return self.note_spawn(&args, pid).map_err(|u| u.marked());
+            }
+            // M63: a `wait4` that returned a pid reaped it, unless the status says it only stopped or continued.
+            retrace_arch::SYS_WAIT4 | retrace_arch::SYS_WAIT4_NOCANCEL => {
+                let status = if args[1] == 0 { None } else {
+                    self.read_va_checked(args[1], 4).map(|b| u32::from_le_bytes(b[..4].try_into().unwrap()))
+                };
+                let ended = status.is_none_or(|st| st & 0x7f != 0x7f && st != 0x13);
+                if ret as i64 > 0 && ended { self.children.mark_reaped(ret as i32); }
+                return Ok(());
+            }
             n if retrace_arch::is_close_syscall(n) => self.gkq.close(args[0]),
             n if n == retrace_arch::SYS_DUP || n == retrace_arch::SYS_DUP2 || retrace_arch::is_fcntl_dupfd(n, &args) =>
                 self.gkq.dup(args[0], ret),
@@ -7592,6 +7622,9 @@ impl Box_ {
             _ => return Ok(()),
         };
         let Some(e) = self.gkq.io_end(args[0]) else { return Ok(()) };
+        // M63 §6b: an end of a pipe a child holds is a real wait for a real process, forwarded and replayed like a
+        // file's, never a wall; the model keeps no count for it.
+        if e.external { return Ok(()); }
         if e.nonblock || flags & MSG_DONTWAIT != 0 || !e.other_open { return Ok(()); }
         if (read && !e.readable) || (!read && !e.writable) { return Ok(()); }
         let len = match len {
@@ -9189,7 +9222,9 @@ impl Box_ {
             let earliest = [self.kq.earliest_deadline(), self.threads.earliest_deadline(), self.itimer.deadline()]
                 .into_iter().flatten().min();
             let Some(deadline) = earliest else { break };
+            let before = self.synthetic_tsc;
             self.synthetic_tsc = kq::tsc_for_deadline(self.synthetic_tsc, self.timebase_offset(), deadline);
+            self.sleep_for_child(self.synthetic_tsc.wrapping_sub(before));
             self.fire_due_timers();
             self.fire_itimer();
             if self.itimer.has_terminal() { return Ok(()); }
@@ -9531,6 +9566,7 @@ impl Box_ {
             sems: self.sems.clone(),
             reclaim: self.reclaim,
             itimer: self.itimer.clone(),
+            children: self.children.clone(),
         }
     }
 
@@ -9666,6 +9702,7 @@ impl Box_ {
             sems: state.sems.clone(),
             reclaim: state.reclaim,
             itimer: state.itimer.clone(),
+            children: state.children.clone(),
         };
         if state.cache_installed { b.install_cache_pager(); }
         b.assert_jit_stamped();
@@ -9693,10 +9730,10 @@ impl Box_ {
     /// round-trip that have no other observable accessor. Never used by production code.
     #[doc(hidden)]
     pub fn dbg_internal_state(&self) -> String {
-        format!("reservations={:?} mmap_next={:#x} bootstrap_port={:?} cache_installed={} last_far={:#x} synthetic_tsc={:#x} cache_refault_ipa={:#x} cache_refault_count={} pac_enabled={} kq={:?} gkq={:?} psynch={:?} jit={:?} sleep={:?} sems={:?} reclaim={:?} itimer={:?} shared_region_end={:#x}",
+        format!("reservations={:?} mmap_next={:#x} bootstrap_port={:?} cache_installed={} last_far={:#x} synthetic_tsc={:#x} cache_refault_ipa={:#x} cache_refault_count={} pac_enabled={} kq={:?} gkq={:?} psynch={:?} jit={:?} sleep={:?} sems={:?} reclaim={:?} itimer={:?} children={:?} shared_region_end={:#x}",
             self.reservations, self.mmap_next, self.bootstrap_port, self.cache.is_some(),
             self.last_far, self.synthetic_tsc, self.cache_refault_ipa, self.cache_refault_count,
-            self.pac_enabled, self.kq, self.gkq, self.psynch, self.jit, self.sleep, self.sems, self.reclaim, self.itimer, self.shared_region_end)
+            self.pac_enabled, self.kq, self.gkq, self.psynch, self.jit, self.sleep, self.sems, self.reclaim, self.itimer, self.children, self.shared_region_end)
     }
 
     /// Test-only (M46): the workqueue kqueue, for `checkpointparity.rs` and the box-level manager

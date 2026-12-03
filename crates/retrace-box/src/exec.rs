@@ -33,6 +33,9 @@ pub struct SpawnPlan {
     pub sigdefault: u32,
     pub actions: Vec<FileAction>,
     pub binpref: (u32, i32),
+    /// M63: `psa_pgroup`, meaningful only with `POSIX_SPAWN_SETPGROUP` in `flags`, which only a child spawn
+    /// accepts (exec in place keeps refusing it).
+    pub pgroup: i32,
 }
 
 /// One `posix_spawn_file_actions` entry. The descriptors are the guest's `int`s, zero-extended; a negative
@@ -111,7 +114,7 @@ pub fn decode_spawn(desc: &[u8], attr: Option<&[u8]>, actions: Option<&[u8]>) ->
                       (96, "POSIX credentials"), (112, "a subsystem root path"), (128, "a conclave id")] {
         if q(o) != 0 { return Err(spawn_wall(name)); }
     }
-    let mut plan = SpawnPlan { flags: 0, sigmask: None, sigdefault: 0, actions: Vec::new(), binpref: (0, -1) };
+    let mut plan = SpawnPlan { flags: 0, sigmask: None, sigdefault: 0, actions: Vec::new(), binpref: (0, -1), pgroup: 0 };
     if let Some(a) = attr {
         if !ATTR_SIZES.contains(&(q(0) as usize)) || a.len() as u64 != q(0) {
             return Err(spawn_wall(&format!("an attribute block of {} bytes", q(0))));
@@ -122,7 +125,12 @@ pub fn decode_spawn(desc: &[u8], attr: Option<&[u8]>, actions: Option<&[u8]>) ->
             return Err(spawn_wall(&format!("an unmodelled attribute field at {off:#x} set")));
         }
         let flags = u16::from_le_bytes([a[0], a[1]]);
+        // M63: a CHILD spawn (no SETEXEC) accepts SETPGROUP, which Rust's `process_group` sets; exec in place
+        // would move retrace's own process group, so it keeps refusing it.
+        let child = flags & retrace_arch::POSIX_SPAWN_SETEXEC == 0;
+        let has_pg = child && flags & retrace_arch::POSIX_SPAWN_SETPGROUP != 0;
         for bit in 0..16 {
+            if has_pg && (1u16 << bit) == retrace_arch::POSIX_SPAWN_SETPGROUP { continue; }
             if let Some(name) = retrace_arch::spawn_refused_flag_name(1u16 << bit).filter(|_| flags & (1 << bit) != 0) {
                 return Err(spawn_wall(&name));
             }
@@ -131,7 +139,7 @@ pub fn decode_spawn(desc: &[u8], attr: Option<&[u8]>, actions: Option<&[u8]>) ->
         let (has_def, has_mask) = (flags & retrace_arch::POSIX_SPAWN_SETSIGDEF != 0, flags & retrace_arch::POSIX_SPAWN_SETSIGMASK != 0);
         for (off, &byte) in a.iter().enumerate().take(0xc0) {
             let accepted = off < 2 || (4..8).contains(&off) && has_def || (8..12).contains(&off) && has_mask
-                || (0x10..0x20).contains(&off) || (0x70..0x80).contains(&off);
+                || (0x0c..0x10).contains(&off) && has_pg || (0x10..0x20).contains(&off) || (0x70..0x80).contains(&off);
             if !accepted && byte != attr_init_byte(off) { return Err(spawn_wall(&format!("{} set", attr_field(off)))); }
         }
         // Entry 0 decides (D); entries 1..3 must be unset (cputype 0, subcpupref -1).
@@ -146,6 +154,7 @@ pub fn decode_spawn(desc: &[u8], attr: Option<&[u8]>, actions: Option<&[u8]>) ->
         plan.binpref = (cpu, sub);
         if has_def { plan.sigdefault = u32_at(4); }
         if has_mask { plan.sigmask = Some(u32_at(8)); }
+        if has_pg { plan.pgroup = u32_at(0x0c) as i32; }
     }
     if let Some(b) = actions {
         let count = if b.len() >= 8 { i32::from_le_bytes(b[4..8].try_into().unwrap()) } else { -1 };
@@ -511,7 +520,9 @@ impl Box_ {
     pub fn read_exec_call(&self, num: u64, args: [u64; 8]) -> Result<ExecCall, ExecRefusal> {
         let efault = || ExecRefusal::Errno(retrace_arch::EFAULT);
         let (spawn, a) = if num == retrace_arch::SYS_POSIX_SPAWN {
-            if args[2] == 0 { return Err(efault()); }
+            // M63: a NULL descriptor is a spawn with no attributes and no actions (a child spawn reaches here with
+            // one; a SETEXEC spawn always has the attributes that say so).
+            let plan = if args[2] == 0 { SpawnPlan { flags: 0, sigmask: None, sigdefault: 0, actions: Vec::new(), binpref: (0, -1), pgroup: 0 } } else {
             let desc = self.read_va_checked(args[2], 144).ok_or_else(efault)?;
             let q = |o: usize| u64::from_le_bytes(desc[o..o + 8].try_into().unwrap());
             let (attr_size, attrp, fa_size, fa) = (q(0), q(8), q(16), q(24));
@@ -525,8 +536,9 @@ impl Box_ {
                 let want = if (0..=ACT_MAX as i32).contains(&count) { 8 + count as u64 * ACT_STRIDE as u64 } else { u64::MAX };
                 Some(if fa_size == want { self.read_va_checked(fa, fa_size as usize).ok_or_else(efault)? } else { hdr })
             };
-            let plan = decode_spawn(&desc, attr.as_deref(), acts.as_deref())
-                .map_err(|m| ExecRefusal::Wall(retrace_arch::wall(WallCategory::ProcessCreation, m)))?;
+            decode_spawn(&desc, attr.as_deref(), acts.as_deref())
+                .map_err(|m| ExecRefusal::Wall(retrace_arch::wall(WallCategory::ProcessCreation, m)))?
+            };
             (Some(plan), [args[1], args[3], args[4]])
         } else { (None, [args[0], args[1], args[2]]) };
         let path = self.read_exec_cstr(a[0], PATH_MAX, ENAMETOOLONG)?;

@@ -173,15 +173,32 @@ fn explain_past_its_bound_keeps_the_exit_status() {
 }
 
 #[test]
-fn a_child_process_falls_back() {
-    let nat = native(retrace_guest::FC_SPAWN_CHILD, &[]);
-    let dir = scratch("ambient-spawn");
-    let r = retrace_test(retrace_guest::FC_SPAWN_CHILD, &[], &[("RETRACE_TEST_ALL", "1"), ("RETRACE_DIR", dir.to_str().unwrap())]);
+fn an_unmodelled_call_falls_back() {
+    // M63: a child spawn records now, so `chroot` stands for the program a wall still ends.
+    let nat = native(retrace_guest::CF_WALLS, &["chroot"]);
+    let dir = scratch("ambient-wall");
+    let r = retrace_test(retrace_guest::CF_WALLS, &["chroot"], &[("RETRACE_TEST_ALL", "1"), ("RETRACE_DIR", dir.to_str().unwrap())]);
     println!("{}", r.stderr);
-    assert!(r.stderr.contains("not recorded (unsupported: posix_spawn"), "{}", r.stderr);
-    assert!(r.stderr.contains("running fc_spawn_child natively"), "{}", r.stderr);
+    assert!(r.stderr.contains("not recorded (unsupported: chroot"), "{}", r.stderr);
+    assert!(r.stderr.contains("running cf_walls natively"), "{}", r.stderr);
     assert_eq!(r.stderr.lines().filter(|l| l.starts_with("retrace:")).count(), 1, "one line per fallback: {}", r.stderr);
     assert!(r.stdout.ends_with(&nat.stdout), "the native run's stdout follows: {:?}", String::from_utf8_lossy(&r.stdout));
+    assert_eq!(r.code, nat.code);
+    assert!(recordings(&dir).is_empty(), "{:?}", recordings(&dir));
+}
+
+/// M63 F1: under `retrace test` a fork ends the recording at a wall (plain `record` answers EAGAIN, M47), so the
+/// runner runs the binary natively after its one line, and the result is native's.
+#[test]
+fn a_fork_falls_back() {
+    let dir = scratch("ambient-fork");
+    let nat = native(retrace_guest::SPAWN_DYN, &["fork"]);
+    assert_eq!(String::from_utf8_lossy(&nat.stdout), "parent: forking\nfork=1\n");
+    let r = retrace_test(retrace_guest::SPAWN_DYN, &["fork"], &[("RETRACE_TEST_ALL", "1"), ("RETRACE_DIR", dir.to_str().unwrap())]);
+    println!("{}", r.stderr);
+    assert_eq!(r.stderr.lines().filter(|l| l.starts_with("retrace: not recorded (unsupported: fork")).count(), 1, "{}", r.stderr);
+    assert_eq!(r.stderr.lines().filter(|l| l.starts_with("retrace:")).count(), 1, "one line per fallback: {}", r.stderr);
+    assert!(String::from_utf8_lossy(&r.stdout).ends_with("fork=1\n"), "{:?}", String::from_utf8_lossy(&r.stdout));
     assert_eq!(r.code, nat.code);
     assert!(recordings(&dir).is_empty(), "{:?}", recordings(&dir));
 }

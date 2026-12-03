@@ -300,6 +300,13 @@ fn learn_semaphore(b: &mut Box_, m: &machmsg::Msg2, req: Option<SemRequest>, ret
     }
 }
 
+/// Flush retrace's own stdout and stderr (record only, before a child can write to them).
+fn flush_console() {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+}
+
 /// M51 §3h: the landmark of a call answered with an error before it did anything, as a pointer the
 /// program could not pass natively is: `ret` (an errno with `err`, or a `kern_return_t` without), no
 /// writes, and the program resumes past it. Never forwarded or serviced.
@@ -1345,6 +1352,11 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>)
                 let new = if args[1] != 0 {
                     Some(retrace_box::decode_act(&b.read_guest(args[1], 24)))
                 } else { None };
+                // M63 final C1: a SIGCHLD action that a live child makes unfaithful ends the recording here,
+                // before the action is set and before any append, so replay has no landmark to mirror.
+                if let Some(a) = &new {
+                    if let Some(u) = b.sigchld_action_wall(sig, a) { return Err(u.marked()); }
+                }
                 let old = match new {
                     Some(a) => b.sigtable_mut().set_action(sig, a),
                     None => b.sigtable().action(sig),
@@ -1499,6 +1511,17 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>)
                 b.set_x0_err_and_return(retrace_arch::EINVAL, true);
             }
 
+            // M63 t1 (spec §6c): `kill(pid, sig)` to a child of this program that has not been reaped is
+            // forwarded and its return recorded, as signal 0 is. Replay's kill mirror leaves it to the generic
+            // tail (the same `live_child`), which applies the recorded return: it signals nothing.
+            // `kill(child, 0)` never gets here: the signal-0 arm above forwards it for any pid.
+            Stop::Syscall { num, args } if num == retrace_arch::SYS_KILL && b.live_child(args[0]) => {
+                let (ret, _, err, writes) = b.forward_and_diff(num, args);
+                w.append(&Event::Syscall { num, args, ret, ret1: 0, err, writes, thread, clock: b.take_host_clock() })
+                    .map_err(|e| format!("append kill of a child: {e}"))?; count += 1;
+                b.set_x0_err_and_return(ret, err);
+            }
+
             // The raise path. `kill(pid, sig)` and `__pthread_kill(port, sig)` differ only in how
             // the target is validated; the disposition decision below is shared.
             Stop::Syscall { num, args }
@@ -1509,9 +1532,16 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>)
                     // measured, not assumed (M11 Task 1 Step 0 answer 2).
                     let self_pid = std::process::id() as u64;
                     if args[0] != self_pid {
+                        // M63: a child this program already waited for. Its pid may belong to another process
+                        // by now, so signalling it is refused by value (spec §12.3).
+                        if b.reaped_child(args[0]) {
+                            return Err(wall(WallCategory::ProcessCreation, format!(
+                                "kill to a reaped child (pid {}, syscall 37): the pid may belong to another process by now",
+                                args[0] as u32 as i32)));
+                        }
                         return Err(wall(WallCategory::Signals, format!("kill to a pid other than the guest's \
-                            own ({} != {self_pid}) is not modelled: the guest has no children and no other \
-                            process it may signal, and forwarding would signal a REAL host process. \
+                            own ({} != {self_pid}) is not modelled: it is a pid that is not a child this program started, so there is no \
+                            process the guest may signal, and forwarding would signal a REAL host process. \
                             Implement a guest pid namespace before a guest needs this.", args[0])));
                     }
                 }
@@ -1706,10 +1736,19 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>)
             // or the sets, now or at a later wake, are box output the mirror recomputes from the same
             // guest memory and box state; the exit-time full-memory comparison still covers every byte.
             Stop::Syscall { num, args } if retrace_arch::is_poll_family(num) => {
-                let (rc, err) = b.guest_poll(num, args).map_err(wall_or_bug)?;
-                w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err, writes: vec![], thread, clock: b.take_host_clock() })
-                    .map_err(|e| format!("append poll: {e}"))?; count += 1;
-                b.set_x0_err_and_return(rc, err);
+                // M63 §6b: a set that holds an end of a pipe a child holds is forwarded as one host call, and its
+                // answer recorded as writes; replay applies them. Any other set is M53's model, below.
+                if let Some((rc, err, writes)) = b.forward_poll_external(num, &args).map_err(wall_or_bug)? {
+                    w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err, writes, thread, clock: b.take_host_clock() })
+                        .map_err(|e| format!("append poll: {e}"))?; count += 1;
+                    b.set_x0_err_and_return(rc, err);
+                    b.note_child_poll();
+                } else {
+                    let (rc, err) = b.guest_poll(num, args).map_err(wall_or_bug)?;
+                    w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err, writes: vec![], thread, clock: b.take_host_clock() })
+                        .map_err(|e| format!("append poll: {e}"))?; count += 1;
+                    b.set_x0_err_and_return(rc, err);
+                }
             }
             // M53 §3g: flock is forwarded with LOCK_NB added (Box_::forward_flock), so the recorder
             // never waits; a call that would wait is a wall. The landmark carries the GUEST's args
@@ -1929,14 +1968,28 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>)
                 }
             }
 
-            // M54 t2: a posix_spawn that starts a CHILD is a ProcessCreation wall: retrace records one
-            // process. Read the descriptor's attrp and psa_flags through the checked reader; an
-            // unreadable one falls through to the exec arm below (it answers EFAULT).
-            // The recording ends here, so replay has no mirror to this arm.
+            // M63 t1: a posix_spawn that starts a CHILD. Read the descriptor's attrp and psa_flags through the
+            // checked reader; an unreadable one falls through to the exec arm below (it answers EFAULT). The host
+            // `posix_spawn` happens here and only here (`Box_::spawn_child`, record only); the landmark is an
+            // ordinary `Event::Syscall` whose recorded pid write replay applies, with no mirror arm of its own:
+            // replay's generic tail takes it (symmetry rule 2) and learns the child through `note_fd_effects`,
+            // which this arm calls too. The generic arm's assert below stays: a forwarded spawn is never this.
             Stop::Syscall { num, args } if num == retrace_arch::SYS_POSIX_SPAWN
                 && b.spawn_flags(args[2]).is_some_and(|f| !retrace_arch::spawn_is_setexec(f)) => {
-                return Err(retrace_arch::wall(retrace_arch::WallCategory::ProcessCreation,
-                    "posix_spawn of a child process (syscall 244)"));
+                // The same pointer step the exec arm (and replay's generic tail, for every 244) makes.
+                if let Err(e) = b.prepare_exec_pointers(num, &args) {
+                    append_refused(&mut w, &mut b, &mut count, num, args, e, true, thread)?;
+                    continue;
+                }
+                // The CLI's sink writes and flushes each console write as it lands; flush again so the child's lines
+                // follow the parent's in native order (spec §12.2).
+                flush_console();
+                let out = b.spawn_child(&args).map_err(|u| u.marked())?;
+                w.append(&Event::Syscall { num, args, ret: out.ret, ret1: 0, err: out.err, writes: out.writes, thread,
+                                           clock: b.take_host_clock() })
+                    .map_err(|e| format!("append child spawn: {e}"))?; count += 1;
+                b.set_x0_err_and_return(out.ret, out.err);
+                b.note_fd_effects(num, args, out.ret, 0, out.err).map_err(wall_or_bug)?;
             }
 
             // M54 t3: exec in place, never forwarded (a forwarded exec would replace retrace's own process;
@@ -2021,6 +2074,15 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>)
             // libc's fork then runs its parent handlers and returns -1, a path it already has.
             Stop::Syscall { num, args } if retrace_arch::fork_refusal_errno(num).is_some() => {
                 let e = retrace_arch::fork_refusal_errno(num).unwrap();
+                // M63 F1: under `retrace test` (RETRACE_FORK_ENDS, set by the runner for its `record` child) a fork ends
+                // the recording at a wall before any append, so the runner runs the binary natively. A program that
+                // forks and expects the child (Rust's `Command` with a bare program name and a cleared environment
+                // takes fork+exec) would otherwise see EAGAIN and fail where native passes. Plain `record` keeps
+                // M47's refusal. Replay meets no landmark for it.
+                if std::env::var_os("RETRACE_FORK_ENDS").is_some_and(|v| !v.is_empty()) {
+                    return Err(wall(WallCategory::ProcessCreation,
+                        format!("fork (syscall {num}): a child that is a copy of this program")));
+                }
                 // fork_refusal_errno is EAGAIN (35), fork's documented process-limit failure (M47 R2).
                 say_err(&retrace_arch::refused_line(&retrace_arch::syscall_display(num), "EAGAIN"));
                 w.append(&Event::Syscall { num, args, ret: e, ret1: 0, err: true, writes: vec![], thread, clock: b.take_host_clock() })
@@ -2180,7 +2242,10 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>)
                 // M10: `ret` is already a GUEST descriptor when this syscall produced one, and a
                 // successful close has already retired its slot — forward_and_diff owns both halves
                 // of the fd contract so no caller has to remember the second one.
+                // M63: before a forwarded wait for a child, so its lines and the parent's keep native order.
+                if num == retrace_arch::SYS_WAIT4 || num == retrace_arch::SYS_WAIT4_NOCANCEL { flush_console(); }
                 let (ret, ret1, err, mut writes) = b.forward_and_diff(num, args);
+                b.note_child_wait(num, &args);
                 // M38: pipe's write end. Gated on the row, not on `ret1 != 0`, so the guest's x1
                 // is touched for exactly the rows replay touches it for.
                 if retrace_arch::returns_fd_pair(num) { b.set_ret1(ret1); }
@@ -2796,7 +2861,8 @@ impl ReplaySession {
                             other => return Err(Divergence { landmark: self.idx, pc, detail: format!(
                                 "a signal outside 0..=31 ({:#x}) is EINVAL, but the recording has {other:?}", args[1]) }),
                         }
-                    } else if (num == retrace_arch::SYS_KILL || num == retrace_arch::SYS_PTHREAD_KILL) && args[1] != 0 {
+                    } else if (num == retrace_arch::SYS_KILL || num == retrace_arch::SYS_PTHREAD_KILL) && args[1] != 0
+                        && !(num == retrace_arch::SYS_KILL && self.b.live_child(args[0])) {
                         // M16 Task 8: resolve the TARGET by the same route record used — the same
                         // `Box_` methods with the same arguments (symmetry rule 1), which is what
                         // makes "both sides pick the same thread" true by construction. Recomputed,
@@ -3768,6 +3834,18 @@ impl ReplaySession {
                             // `verify_thread` and adds none. A refusal is a divergence, never a panic.
                             if retrace_arch::is_poll_family(num) {
                                 let name = retrace_arch::syscall_display(num);
+                                // M63 §6b: the record arm's external set (same box state, same decision): the
+                                // recorded answer is applied and no host poll is made.
+                                match self.b.poll_is_external(num, &args) {
+                                    Ok(true) => {
+                                        self.b.apply_and_return(*ret, *err, writes);
+                                        return self.finish_event();
+                                    }
+                                    Ok(false) => {}
+                                    Err(m) => return Err(Divergence { landmark: self.idx, pc, detail: format!(
+                                        "{name} refused on replay, though the recording accepted it \
+                                         — replay diverged before this landmark: {m}") }),
+                                }
                                 let (rc, e) = match self.b.guest_poll(num, args) {
                                     Ok(r) => r,
                                     Err(m) => return Err(Divergence { landmark: self.idx, pc, detail: format!(

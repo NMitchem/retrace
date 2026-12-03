@@ -34,6 +34,9 @@ use std::path::Path;
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Expect {
     Pass,
+    /// M63: a pass whose replays lack the lines a child process wrote straight to the inherited stdout: the
+    /// recording's stdout equals native's, each replay's equals it without those lines (spec §6d).
+    PassChild(&'static [&'static str]),
     Refused(&'static str),
     Toolchain,
 }
@@ -82,9 +85,9 @@ const ROWS: &[Row] = &[
     Row { name: "fc_sigpipe", bin: retrace_guest::FC_SIGPIPE, args: &[], expect: Expect::Pass },
     // M55 t4: std's UnixStream::pair(), nonblocking, a round trip, one end dropped: 0 from read, BrokenPipe.
     Row { name: "fc_rs_sockpair", bin: retrace_guest::FC_RS_SOCKPAIR, args: &[], expect: Expect::Pass },
-    // M54 t2: a posix_spawn that starts a child is a ProcessCreation wall (was M38's EFAULT).
-    Row { name: "fc_spawn_child", bin: retrace_guest::FC_SPAWN_CHILD, args: &[],
-          expect: Expect::Refused("retrace: unsupported: posix_spawn of a child process (syscall 244)") },
+    // M63 t1: a posix_spawn that starts a child (was M54's ProcessCreation wall). `/bin/echo` writes its line to the
+    // inherited stdout: native and the recording show it, a replay starts no process and does not.
+    Row { name: "fc_spawn_child", bin: retrace_guest::FC_SPAWN_CHILD, args: &[], expect: Expect::PassChild(&["child"]) },
     // M54 t3: the program replaces itself with the target through a plain execve (argv with a space and an empty
     // argument, X=fc added to the environment); the target prints what it was given.
     Row { name: "fc_execve", bin: retrace_guest::FC_EXECVE, args: &[retrace_guest::EXEC_TARGET_DYN], expect: Expect::Pass },
@@ -333,7 +336,7 @@ fn refused(nout: &[u8], nerr: &str, rec: &util::Bounded, rcode: i32, line: &str,
 }
 
 /// The first difference between native's run and the recording's, then the two replays' (spec §3b).
-fn judge(ncode: i32, nout: &[u8], nerr: &str, rec: &util::Bounded, trace: &str) -> Outcome {
+fn judge(ncode: i32, nout: &[u8], nerr: &str, rec: &util::Bounded, trace: &str, child_lines: &[&str]) -> Outcome {
     let wall = Outcome::Wall;
     let Some(rcode) = rec.code else { return wall("TIMEOUT record".into()) };
     if let Some(m) = bug_message(&rec.stderr).or_else(|| panic_message(&rec.stderr)) {
@@ -354,6 +357,8 @@ fn judge(ncode: i32, nout: &[u8], nerr: &str, rec: &util::Bounded, trace: &str) 
         if let Some(m) = terminal_mismatch(Path::new(trace), ncode - 128) { return wall(m); }
     }
     let rout = String::from_utf8_lossy(&rec.stdout);
+    // M63: a child's own lines went to the terminal, so no replay has them.
+    let replay_out: String = rout.split_inclusive('\n').filter(|l| !child_lines.contains(&l.trim_end_matches('\n'))).collect();
     let rerr = stderr_of(&rec.stderr);
     for i in 1..=2 {
         let rp = util::run_bounded(util::bin(), &["replay", trace], &[], PHASE_SECS);
@@ -365,7 +370,7 @@ fn judge(ncode: i32, nout: &[u8], nerr: &str, rec: &util::Bounded, trace: &str) 
             return Outcome::Bug(format!("BUG replay {i}: {m}"));
         }
         if pcode != rcode { return wall(format!("MISMATCH replay {i} exit {pcode}, record {rcode}")); }
-        if let Some(d) = first_difference(&rout, &String::from_utf8_lossy(&rp.stdout), "record", "replay") {
+        if let Some(d) = first_difference(&replay_out, &String::from_utf8_lossy(&rp.stdout), "record", "replay") {
             return wall(format!("MISMATCH replay {i} stdout {d}"));
         }
         if let Some(d) = first_difference(&rerr, &stderr_of(&rp.stderr), "record", "replay") {
@@ -388,7 +393,8 @@ fn measure(row: &Row) -> Outcome {
     let mut argv = vec!["record", "-o", t, row.bin];
     if !row.args.is_empty() { argv.extend_from_slice(row.args); }
     let rec = util::run_bounded(util::bin(), &argv, ENV, PHASE_SECS);
-    let got = match judge(ncode, &native.stdout, &native.stderr, &rec, t) {
+    let got = match judge(ncode, &native.stdout, &native.stderr, &rec, t,
+                     match row.expect { Expect::PassChild(l) => l, _ => &[] }) {
         Outcome::Wall(l) => Outcome::Wall(mask_addresses(&l)),
         Outcome::Refused(l) => Outcome::Refused(mask_addresses(&l)),
         Outcome::Bug(l) => Outcome::Bug(mask_addresses(&l)),
@@ -411,7 +417,7 @@ fn every_corpus_row_meets_its_pinned_outcome() {
         });
         let want = expected(row);
         let ok = match (&got, want) {
-            (Outcome::Pass, Expect::Pass) | (Outcome::Toolchain, Expect::Toolchain) => true,
+            (Outcome::Pass, Expect::Pass | Expect::PassChild(_)) | (Outcome::Toolchain, Expect::Toolchain) => true,
             (Outcome::Refused(line), Expect::Refused(prefix)) => line.starts_with(prefix),
             _ => false,
         };

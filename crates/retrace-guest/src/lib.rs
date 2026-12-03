@@ -288,6 +288,9 @@ pub const DUP2_DYN: &str = concat!(env!("OUT_DIR"), "/dup2_dyn");
 /// M38: `pipe()`, then a write into the write end and a read from the read end — prints
 /// `pair=1\nlow=1\nbytes=pipe\n` when both ends are the guest's own adjacent numbers.
 pub const PIPE_DYN: &str = concat!(env!("OUT_DIR"), "/pipe_dyn");
+/// M63: raw-`svc` `read`, `write`, `fcntl`, `close`, `dup2` and `F_DUPFD` with garbage in the upper half of each
+/// descriptor register, on a pipe and on a regular file, printing each result. Takes a file path as `argv[1]`.
+pub const FDWIDTH_DYN: &str = concat!(env!("OUT_DIR"), "/fdwidth_dyn");
 /// M38: `fcntl(F_DUPFD, 10)` returns 10, writes through it reach the file, `F_DUPFD_CLOEXEC` on
 /// stdout is a console alias. Takes the file path as `argv[1]`.
 pub const DUPFD_DYN: &str = concat!(env!("OUT_DIR"), "/dupfd_dyn");
@@ -1151,6 +1154,8 @@ mod fat_tests {
 }
 /// M54 t2: a `posix_spawn` of a real child (`/bin/echo`), which is a ProcessCreation wall.
 pub const FC_SPAWN_CHILD: &str = concat!(env!("OUT_DIR"), "/fc_spawn_child");
+/// M63: a recorded program starts children (modes by argv[1]); each child appends to `$SPAWN_MARK`.
+pub const SPAWN_DYN: &str = concat!(env!("OUT_DIR"), "/spawn_dyn");
 
 #[cfg(test)]
 mod uuid_tests {

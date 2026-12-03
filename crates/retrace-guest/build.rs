@@ -367,6 +367,15 @@ fn main() {
         .status().expect("clang pipe_dyn");
     assert!(status.success(), "pipe_dyn guest build failed");
 
+    // fdwidth_dyn: raw descriptor-operand calls with garbage in the register's upper half. Same recipe as hello_dyn.
+    let src = format!("{}/c/fdwidth_dyn.c", env!("CARGO_MANIFEST_DIR"));
+    let bin = format!("{out}/fdwidth_dyn");
+    println!("cargo:rerun-if-changed={src}");
+    let status = Command::new("clang")
+        .args(["-arch","arm64","-o",&bin,&src])
+        .status().expect("clang fdwidth_dyn");
+    assert!(status.success(), "fdwidth_dyn guest build failed");
+
     // dupfd_dyn: the M38 F_DUPFD fixture — the new descriptor honours the guest minimum, writes
     // through it reach the file, F_DUPFD_CLOEXEC on stdout is a console alias. Same recipe as
     // hello_dyn.
@@ -1248,7 +1257,7 @@ fn main() {
     let dir = env!("CARGO_MANIFEST_DIR");
     for name in ["fc_null_load", "fc_null_store", "fc_null_call", "fc_munmapped", "fc_low_store",
                  "fc_stack_overflow", "fc_uaf", "fc_assert", "fc_sleep", "fc_usleep", "fc_nanosleep",
-                 "fc_mutex", "fc_fileio", "fc_env", "fc_c_trap", "fc_signal", "fc_posix", "fc_spawn_child", "fc_sockpair", "fc_sigpipe"] {
+                 "fc_mutex", "fc_fileio", "fc_env", "fc_c_trap", "fc_signal", "fc_posix", "fc_spawn_child", "spawn_dyn", "fc_sockpair", "fc_sigpipe"] {
         let src = format!("{dir}/c/{name}.c");
         let bin = format!("{out}/{name}");
         println!("cargo:rerun-if-changed={src}");
