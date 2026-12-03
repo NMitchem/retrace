@@ -389,7 +389,6 @@ fn record(a: &[String]) -> i32 {
     if r.stall_ends { std::env::set_var("RETRACE_STALL_ENDS", "1"); }
     if r.fork_ends { std::env::set_var("RETRACE_FORK_ENDS", "1"); }
     if r.child {
-        childrec::clear_crash_ports();
         r.out = r.out.as_deref().map(childrec::substitute_pid);
         r.status = r.status.as_deref().map(childrec::substitute_pid);
     }
@@ -468,6 +467,9 @@ fn record(a: &[String]) -> i32 {
     let forced_err = debug_failure.as_deref() == Some("err");
     #[cfg(not(debug_assertions))]
     let forced_err = false;
+    // Task exception ports survive `execve`, so they are cleared only now, when no native fallback can follow
+    // but a panic in VM creation: a fallback child that crashes natively must still be reported as natively.
+    if r.child { childrec::clear_crash_ports(); }
     let summary = if forced_err {
         Err("create trace: a deliberate error before the program starts".to_string())
     } else if dynamic {

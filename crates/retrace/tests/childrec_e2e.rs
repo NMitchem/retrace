@@ -222,6 +222,31 @@ fn an_error_before_the_program_starts_runs_it_natively_not_exit_2() {
 }
 
 #[test]
+fn a_fallback_child_that_crashes_is_reported_as_natively() {
+    // Task exception ports survive execve: clearing them before a fallback would make a native crash
+    // unreported. (The ports are not readable as a difference through task_get_exception_ports, so the row
+    // looks for the report itself.) It leaves one crash report of child_dyn in ~/Library/Logs/DiagnosticReports,
+    // as the native crash would.
+    let Some(before) = reports() else {
+        util::announce("SKIPPED a_fallback_child_that_crashes_is_reported_as_natively: DiagnosticReports is unreadable");
+        return;
+    };
+    let d = dir("fallback-crash");
+    let mut c = Command::new(util::bin());
+    c.args(["record", "--child", "--status"]).arg(d.join("s")).arg("-o").arg(d.join("t"))
+        .args(["--", retrace_guest::CHILD_DYN, "segv"]);
+    let got = bounded_with(c, 120, &d, &[("RETRACE_DEBUG_PANIC_BEFORE_START", "panic")]);
+    assert_eq!(got.status.signal(), Some(11), "{:?}", got.status);
+    assert!(status_of(&d).contains(r#""kind":"native""#));
+    let mut found = false;
+    for _ in 0..30 {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        if reports().unwrap().iter().any(|n| !before.contains(n) && n.contains("child_dyn")) { found = true; break; }
+    }
+    assert!(found, "a native crash after a fallback wrote no crash report: the crash ports were cleared too early");
+}
+
+#[test]
 fn the_recorded_trace_replays_to_the_same_output() {
     let d = dir("replay");
     let got = child(retrace_guest::CHILD_DYN, &["exit3"], &[], &d);
