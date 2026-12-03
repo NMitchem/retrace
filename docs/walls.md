@@ -4,7 +4,7 @@ retrace records a program by running it in a small virtual machine and answering
 makes. A **wall** is something the program does that retrace doesn't handle yet. At a wall, retrace prints the
 program's output so far, then 1 line, and exits with status 4:
 
-    retrace: unsupported: fsync (syscall 95) - see https://github.com/NMitchem/retrace/blob/main/docs/walls.md#syscalls
+    retrace: unsupported: chroot (syscall 61) - see https://github.com/NMitchem/retrace/blob/main/docs/walls.md#syscalls
 
 The line names what the program did and links the section below that explains it. The recording up to the wall
 stays on disk, and `retrace replay` replays it to the same point (see
@@ -45,7 +45,7 @@ program. They're off by default, because they aren't the program's output.
 ## Syscalls
 
 The program made a system call that retrace has no model of yet. The line names the call the way
-the macOS SDK does, with its number, for example `fsync (syscall 95)`, or a Mach trap with its
+the macOS SDK does, with its number, for example `chroot (syscall 61)`, or a Mach trap with its
 negative number, for example `swtch_pri (mach trap -59)`. A program that waits in a call retrace
 doesn't model may also stop here: `sched_yield`, `clock_sleep_trap` and `mach_wait_until` do.
 
@@ -106,6 +106,10 @@ here, each naming itself in the line:
   `posix_spawn of a child process while a SIGCHLD handler is installed (syscall 244)`.
 - A `posix_spawn` of a child while `SIGCHLD` is ignored or `SA_NOCLDWAIT` is set: natively the kernel reaps the
   child itself and `wait4` answers `ECHILD`, which isn't modelled.
+- A `sigaction(SIGCHLD)` that installs a handler, `SIG_IGN` or `SA_NOCLDWAIT` while a child the program started
+  is unreaped (`sigaction(SIGCHLD) installing a handler, SIG_IGN or SA_NOCLDWAIT while a child process this
+  program started is unreaped`): the handler would run, or the kernel would reap the child, when it exits. Install
+  the handler before the first spawn and the spawn stops instead, or wait for the child first.
 - A `kill` to a child the program already waited for (`kill to a reaped child`): the pid may belong to
   another process by now. A `kill` to a pid that isn't a child of the program stops under
   [Signals](#signals).
@@ -121,6 +125,8 @@ here, each naming itself in the line:
   child starts.
 - A blocking read or poll on a child's pipe holds every other thread of the program until the child acts, so a
   program whose own other thread must act first waits until the child exits or the call's timeout.
+- A guest sleep or timed wait while a child runs takes the real time the wait names (retrace sleeps the host for
+  it while recording), so a timeout around a child sees the time pass as it does natively; a replay never sleeps.
 - `waitid` and `vfork`. `fork` returns `EAGAIN`, and what the program does next with that error is up to it.
 
 The child gets only the descriptors the spawn's file actions name and the program's standard descriptors still open (a stdout the program redirected to a file or pipe is inherited, one it closed is not),
@@ -295,7 +301,7 @@ The line names the wall when replay meets it itself, in code the recording and t
     retrace: incomplete recording: it ends at semaphore_signal_trap (-33) on port 0x1003 found 2 waiters parked ([1, 2]), but -33 wakes exactly ONE. ... - see https://github.com/NMitchem/retrace/blob/main/docs/walls.md#incomplete-recordings
 
 Otherwise it names the last landmark it replayed and that landmark's address, as it does for a
-recording whose recorder was killed. A call that stops at the first form is `fsync`: the recording
+recording whose recorder was killed. A call that stops at the first form is `chroot`: the recording
 ended before it, so replay has nothing to meet. A difference before that point is still a divergence, with exit status 3.
 
 A recording whose tail was torn, because the recorder was killed in the middle of a write or the

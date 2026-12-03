@@ -1524,6 +1524,9 @@ pub fn fd_operands(num: u64) -> impl Iterator<Item = usize> {
 /// `AT_FDCWD` stay negative as an `i32`.
 pub fn normalize_fd_operands(num: u64, args: &mut [u64; 8]) {
     for i in fd_operands(num) { args[i] = args[i] as u32 as u64; }
+    // M63 final M7: the descriptor-valued Scalars are `int`s too: dup2's target slot, and F_DUPFD's minimum.
+    if num == SYS_DUP2 { args[1] = args[1] as u32 as u64; }
+    if is_fcntl_dupfd(num, args) { args[2] = args[2] as u32 as u64; }
 }
 /// Does `num`'s RETURN value need binding to a fresh guest fd slot? View over `arg_kinds`.
 pub fn allocates_fd(num: u64) -> bool { arg_kinds(num).is_some_and(Shape::allocates_fd) }

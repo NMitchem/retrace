@@ -9222,7 +9222,9 @@ impl Box_ {
             let earliest = [self.kq.earliest_deadline(), self.threads.earliest_deadline(), self.itimer.deadline()]
                 .into_iter().flatten().min();
             let Some(deadline) = earliest else { break };
+            let before = self.synthetic_tsc;
             self.synthetic_tsc = kq::tsc_for_deadline(self.synthetic_tsc, self.timebase_offset(), deadline);
+            self.sleep_for_child(self.synthetic_tsc.wrapping_sub(before));
             self.fire_due_timers();
             self.fire_itimer();
             if self.itimer.has_terminal() { return Ok(()); }

@@ -399,7 +399,7 @@ A wall prints the program's output so far, then one line that names what the pro
 its section of [`docs/walls.md`](walls.md):
 
 ```
-retrace: unsupported: fsync (syscall 95) - see https://github.com/NMitchem/retrace/blob/main/docs/walls.md#syscalls
+retrace: unsupported: chroot (syscall 61) - see https://github.com/NMitchem/retrace/blob/main/docs/walls.md#syscalls
 ```
 
 The limit is retrace's, and the program hasn't failed: debug it some other way, or change it so it

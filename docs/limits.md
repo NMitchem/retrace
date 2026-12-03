@@ -77,12 +77,13 @@ and so does a handled signal sent to a thread blocked in a condition variable or
 
 **A system call or Mach message retrace has no model for stops the recording at a wall.** In the latest sweep, 46
 of the 54 Apple binaries in the committed sample recorded and replayed with native's stdout and exit status, and
-48 recorded and replayed identically. Most of the rest stop at another call retrace doesn't model, or print
-host state.
+48 recorded and replayed identically (that sweep predates child-process support). Four of the rest, `csh`, `tcsh`,
+`flex` and `desdp`, stopped at a process call that retrace records since then, and are unmeasured since; the others
+stop at another call retrace doesn't model, or print host state.
 
 **Small programs mostly just work.** Of the 42 small C, C++, Rust and Swift programs in the first-contact corpus
-(`firstcontact_e2e`), the kind a newcomer tries first, 39 record and replay as they run natively. The other 3 are a
-program that starts a child process (this count predates child-process support), and 2 Swift programs that stop at a libdispatch call
+(`firstcontact_e2e`), the kind a newcomer tries first, 40 record and replay as they run natively, one of them a
+program that starts a child process. The other 2 are Swift programs that stop at a libdispatch call
 retrace doesn't model (a workloop, a workqueue opcode).
 
 **A recording holds the program's environment.** A recording you share shares it. Run retrace under `env -i` to

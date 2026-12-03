@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sys/event.h>
 #include <sys/select.h>
 #include <sys/socket.h>
@@ -89,6 +90,7 @@ static size_t drain(int fd, int use_select) {
 }
 
 static void on_chld(int s) { (void)s; }
+static void *napper(void *a) { (void)a; sleep(30); return NULL; }
 
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "echo";
@@ -260,6 +262,52 @@ int main(int argc, char **argv) {
         printf("parent: polling\n"); fflush(stdout);
         printf("n=%d\n", poll(pf, 2, 100));
         waitpid(pid, &st, 0); report(st);
+    } else if (!strcmp(mode, "chld_late")) {
+        // M63 final C1: a SIGCHLD handler installed AFTER the spawn (wait-timeout's order), while the child runs.
+        off_t before = mark_size();
+        rc = sh(&pid, "sleep 1", NULL, NULL);
+        if (rc) { printf("spawn errno=%d\n", rc); return 1; }
+        wait_mark(before); // the child has started, so the marker count does not depend on a race
+        printf("parent: installing the handler\n"); fflush(stdout);
+        struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_handler = on_chld;
+        sigaction(SIGCHLD, &sa, NULL);
+        printf("handler installed\n");
+        waitpid(pid, &st, 0); report(st);
+    } else if (!strcmp(mode, "trywait")) {
+        // M63 final I1: a WNOHANG + usleep loop with a 5 s deadline around a child that takes 1 s. A guest sleep
+        // takes no host time on its own, so retrace sleeps the host while a child is live. The poll count that
+        // prints depends on timing, so the test asserts only that it finished.
+        off_t before = mark_size();
+        rc = sh(&pid, "sleep 1", NULL, NULL);
+        if (rc) { printf("spawn errno=%d\n", rc); return 1; }
+        wait_mark(before);
+        int i;
+        for (i = 0; i < 50; i++) {
+            if (waitpid(pid, &st, WNOHANG) == pid) { printf("done after polls, exit=%d\n", WEXITSTATUS(st)); return 0; }
+            usleep(100000);
+        }
+        printf("TIMEOUT: killing the child\n");
+        kill(pid, SIGKILL); waitpid(pid, &st, 0);
+        return 1;
+    } else if (!strcmp(mode, "stallwait")) {
+        // M63 final I2: main waits for a child while another thread sleeps on a timeout, so a watch that counted
+        // the wait as running would call it a stall. The child takes $SPAWN_SECS seconds (default 4).
+        pthread_t t; pthread_create(&t, NULL, napper, NULL);
+        usleep(1000); // let the napper reach its sleep
+        const char *secs = getenv("SPAWN_SECS");
+        char *a[] = {"/bin/sleep", (char *)(secs ? secs : "4"), NULL};
+        rc = posix_spawn(&pid, "/bin/sleep", NULL, NULL, a, environ);
+        if (rc) { printf("spawn errno=%d\n", rc); return 1; }
+        waitpid(pid, &st, 0); report(st);
+    } else if (!strcmp(mode, "swap")) {
+        // M63 final M5: stdout and stderr swapped (a dup2 dance), then a child that writes to each.
+        int tmp = dup(1);
+        dup2(2, 1); dup2(tmp, 2); close(tmp);
+        char *a[] = {"/bin/sh", "-c", "echo out; echo err >&2", NULL};
+        rc = posix_spawn(&pid, "/bin/sh", NULL, NULL, a, environ);
+        if (rc) return 1;
+        waitpid(pid, &st, 0);
+        return WEXITSTATUS(st);
     } else { fprintf(stderr, "spawn_dyn: unknown mode %s\n", mode); return 2; }
     return 0;
 }

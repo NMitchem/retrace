@@ -249,3 +249,57 @@ fn a_poll_timeout_on_a_child_pipe_records_and_replays() { as_native("pollto", &[
 fn a_kqueue_in_a_poll_set_with_a_child_pipe_is_a_wall() {
     wall("kqpoll", "parent: polling\n", "guest kqueue");
 }
+
+// ---- M63 final-review fixes ----------------------------------------------------------------------------------
+
+/// C1: a SIGCHLD handler installed after the spawn, while the child runs, is a wall at the `sigaction`: natively
+/// the handler would run when the child exits, and retrace's own SIGCHLD is the default. The child ran once.
+#[test]
+fn a_sigchld_handler_installed_while_a_child_runs_is_a_wall() {
+    let mark = fresh_mark();
+    let (rec, trace) = record("chld_late", &mark);
+    assert_eq!(rec.code, Some(4), "{}", rec.err);
+    let lines: Vec<&str> = rec.err.lines().filter(|l| l.starts_with("retrace: unsupported:")).collect();
+    assert_eq!(lines.len(), 1, "one wall line in {}", rec.err);
+    assert!(lines[0].contains("sigaction(SIGCHLD)"), "{}", lines[0]);
+    assert!(lines[0].ends_with(&format!("{WALLS}#process-creation")), "{}", lines[0]);
+    assert_eq!(rec.out, "parent: installing the handler\n", "the output before the wall");
+    assert_eq!(mark_lines(&mark), 1, "the child ran once");
+    let rp = replay(&trace, &mark);
+    assert!(rp.err.lines().any(|l| l.starts_with("retrace: incomplete recording: ")), "replay: {}", rp.err);
+    assert_eq!(rp.out, rec.out, "replay's stdout is the recording's");
+    assert_eq!(mark_lines(&mark), 1, "a replay started a child");
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// I1: a `WNOHANG` + `usleep(100 ms)` loop with a 5 s deadline around a child that takes 1 s finishes, as natively.
+/// The poll count it took is timing and is not printed, so this asserts that it finished, not how many polls.
+#[test]
+fn a_try_wait_loop_with_a_deadline_sees_the_child_finish() {
+    as_native("trywait", &[], 2, Some("done after polls, exit=0\n"));
+}
+
+/// M5: stdout and stderr swapped by the program give the child the swapped streams, as natively.
+#[test]
+fn a_swapped_stdout_and_stderr_reach_the_child_swapped() {
+    let mark = fresh_mark();
+    let nat = native("swap", &mark);
+    assert_eq!((nat.out.as_str(), nat.err.as_str()), ("err\n", "out\n"), "native: the streams are swapped");
+    as_native("swap", &["out", "err"], 0, Some("err\n"));
+}
+
+/// I2: a thread that waits 4 s for a child while another sleeps on a timeout is not a stall, though the watch
+/// is at 2 s and ends the recording when it fires (`retrace test` sets both).
+#[test]
+fn waiting_for_a_child_is_not_a_stall() {
+    let mark = fresh_mark();
+    let trace = std::env::temp_dir().join(format!("retrace-spawn-stall-{}.bin", std::process::id()));
+    let out = out_file(&mark);
+    let r = util::run_bounded(util::bin(), &["record", "-o", trace.to_str().unwrap(), retrace_guest::SPAWN_DYN, "stallwait"],
+        &[("SPAWN_MARK", mark.to_str().unwrap()), ("SPAWN_OUT", out.to_str().unwrap()),
+          ("RETRACE_STALL_SECS", "2"), ("RETRACE_STALL_ENDS", "1")], BOUND);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert!(!r.stderr.contains("without blocking") && !r.stderr.contains("stall"), "no stall line: {}", r.stderr);
+    assert_eq!(String::from_utf8_lossy(&r.stdout), "exit=0\n");
+    let _ = std::fs::remove_file(&trace);
+}

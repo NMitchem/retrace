@@ -48,5 +48,11 @@ int main(int argc, char **argv) {
     printf("file reopened on the same number: %d\n", g == f);
     printf("file read=%ld %.5s\n", RD(g, buf, 16), buf);
     printf("file close=%ld\n", CL(g));
+    // Descriptor-valued scalars are ints too: dup2's target slot and F_DUPFD's minimum, with garbage above them.
+    int h = open(argv[1], O_RDONLY);
+    printf("dup2 to a slot with garbage above it=%ld\n", raw(90, (long)((unsigned long)h | G), (long)(20UL | G), 0));
+    printf("read through the dup=%ld %.5s\n", RD(20, buf, 16), buf);
+    printf("F_DUPFD with a minimum with garbage above it=%ld\n", raw(92, (long)((unsigned long)h | G), 0, (long)(30UL | G)));
+    printf("close the dups=%ld %ld %ld\n", CL(20), CL(30), CL(h));
     return 0;
 }

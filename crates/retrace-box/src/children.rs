@@ -105,6 +105,47 @@ impl Box_ {
         self.children.get(arg as u32 as i32).is_some_and(|c| !c.reaped)
     }
 
+    /// Whether the program holds a child it has not waited for.
+    pub fn has_live_child(&self) -> bool { self.children.list.iter().any(|c| !c.reaped) }
+
+    /// Record only: the wall for a `sigaction(SIGCHLD)` that installs a handler, `SIG_IGN` or `SA_NOCLDWAIT`
+    /// while a child is unreaped. The spawn-time check cannot see this order; natively the handler would run or
+    /// the kernel would reap the child, and retrace's own SIGCHLD stays at its default. Decided from box state
+    /// before the action is set, so the recording ends before any append and replay needs no mirror.
+    pub fn sigchld_action_wall(&self, sig: u64, new: &SigAction) -> Option<Unsupported> {
+        if sig != retrace_arch::SIGCHLD || !self.has_live_child() { return None; }
+        if matches!(new.disp, Disposition::Handler(_)) || new.disp == Disposition::Ign || new.flags & SA_NOCLDWAIT != 0 {
+            return Some(wall("sigaction(SIGCHLD) installing a handler, SIG_IGN or SA_NOCLDWAIT while a child process this \
+                              program started is unreaped: the handler would run, or the kernel would reap the child, \
+                              and retrace does not deliver the host's SIGCHLD (syscall 46)"));
+        }
+        None
+    }
+
+    /// M63 final I1, record only: an idle jump of the synthetic clock costs no host time, but a live child runs
+    /// in real time, so a guest timeout around it (a `WNOHANG` poll with a sleep, `wait-timeout`) would give the
+    /// child far less time than natively. While a child is unreaped, sleep the host for the jumped duration
+    /// (24 MHz ticks). The jump itself is unchanged, replay never sleeps (`stall` is set by record alone), and
+    /// the sleep is not added to `host_clock`.
+    pub(crate) fn sleep_for_child(&self, jump_ticks: u64) {
+        if self.stall.is_none() || !self.has_live_child() || jump_ticks == 0 { return; }
+        // A wrapped (huge) difference is not a jump; the clock never moves backwards.
+        if jump_ticks > (1 << 62) { return; }
+        let ticks = u128::from(jump_ticks) * 1_000_000_000 / u128::from(stall::TICKS_PER_SEC);
+        std::thread::sleep(std::time::Duration::from_nanos(ticks.min(u128::from(u64::MAX)) as u64));
+    }
+
+    /// M63 final I2, record only: after a forwarded call that can wait on a child (`wait4`, a call on a pipe end a
+    /// child holds), restart the stall watch, so the host time spent waiting for the child is not a thread
+    /// "running" without blocking.
+    pub fn note_child_wait(&mut self, num: u64, args: &[u64; 8]) {
+        let wait4 = num == retrace_arch::SYS_WAIT4 || num == retrace_arch::SYS_WAIT4_NOCANCEL;
+        if wait4 || (self.has_live_child() && self.gkq.is_external(args[0] as u32 as u64)) { self.stall_switched_in(); }
+    }
+
+    /// Restart the stall watch after `forward_poll_external` (final I2).
+    pub fn note_child_poll(&mut self) { self.stall_switched_in(); }
+
     /// Whether `arg` names a child this program already waited for: a `kill` to it is a wall, because the pid
     /// may belong to another process by now (spec §12.3).
     pub fn reaped_child(&self, arg: u64) -> bool {
@@ -123,11 +164,8 @@ impl Box_ {
             Err(ExecRefusal::Errno(e)) => return refused(e),
             Err(ExecRefusal::Wall(m)) => return Err(Unsupported::from_marked(&m).expect("read_exec_call walls are marked")),
         };
-        match call.args_refusal.clone() {
-            Some(ExecRefusal::Errno(e)) => return refused(e),
-            Some(ExecRefusal::Wall(m)) => return Err(Unsupported::from_marked(&m).expect("read_exec_call walls are marked")),
-            None => {}
-        }
+        // Only an errno is a native child's too: the start-stack wall is exec's own limit (a child's ARG_MAX is 1 MiB).
+        if let Some(ExecRefusal::Errno(e)) = call.args_refusal.clone() { return refused(e); }
         let plan = call.spawn.clone().expect("a posix_spawn call carries a plan");
         // A SIGCHLD handler would have to run when the child exits, which is an asynchronous signal at a point
         // no landmark marks. Refused before anything is started.
@@ -157,6 +195,9 @@ impl Box_ {
                                          already watches: kevent on a child's pipe is not modelled (syscall 244)")));
             }
         }
+        // M63 final M6: the pid slot is checked before anything starts, so a bad one never leaves a running child
+        // the model did not learn (and whose pipes would never become external).
+        if args[0] != 0 && !self.prepare_reply(args[0], 4) { return refused(retrace_arch::EFAULT); }
         let mut host = HostSpawn::new();
         if let Some(errno) = self.host_actions(&mut host, &plan)? { return refused(errno); }
         // The child's dispositions are the guest's: SETSIGDEF for every signal it does not ignore, plus the ones
@@ -202,7 +243,6 @@ impl Box_ {
         if rc != 0 { return refused(rc as u64); }
         if args[0] == 0 { return Ok(SpawnOutcome { ret: 0, err: false, writes: Vec::new() }); }
         // The kernel stores the pid through `*pid`: a recorded write, which replay applies.
-        if !self.prepare_reply(args[0], 4) { return refused(retrace_arch::EFAULT); }
         let bytes = (pid as u32).to_le_bytes();
         self.write_va_committing(args[0], &bytes)
             .map_err(|m| wall(format!("posix_spawn: the pid slot at {:#x}, which prepare_reply passed: {m} (syscall 244)", args[0])))?;
@@ -241,11 +281,35 @@ impl Box_ {
         };
         // The standard descriptors: the child holds what the guest holds there (never retrace's own 0, 1, 2
         // under a guest that closed or redirected them).
+        let mut std_map: Vec<(i32, i32)> = Vec::new();
         for n in 0..3u32 {
             if !self.fds.is_open(u64::from(n)) { continue; }
             let h = self.fds.host(u64::from(n)).ok_or_else(|| no_host("(a standard descriptor)", n))?;
-            let rc = put(fa, h, n as i32);
-            if rc != 0 { return Ok(Some(rc as u64)); }
+            std_map.push((h, n as i32));
+        }
+        // M63 final M5: a guest whose standard slots sit on each other's host descriptors (stdout and stderr
+        // swapped) would have a plain 0, 1, 2 sequence of dup2s overwrite a source before it is read. Then every
+        // slot goes through a temporary descriptor above all the sources, closed again afterwards.
+        if std_map.iter().any(|&(h, n)| h < 3 && h != n) {
+            let base = std_map.iter().map(|&(h, _)| h).max().unwrap_or(0).max(255) + 1;
+            for &(h, n) in &std_map {
+                // SAFETY: the file actions were initialised.
+                let rc = unsafe { libc::posix_spawn_file_actions_adddup2(fa, h, base + n) };
+                if rc != 0 { return Ok(Some(rc as u64)); }
+            }
+            for &(_, n) in &std_map {
+                // SAFETY: as above.
+                let rc = unsafe { libc::posix_spawn_file_actions_adddup2(fa, base + n, n) };
+                if rc != 0 { return Ok(Some(rc as u64)); }
+                // SAFETY: as above.
+                let rc = unsafe { libc::posix_spawn_file_actions_addclose(fa, base + n) };
+                if rc != 0 { return Ok(Some(rc as u64)); }
+            }
+        } else {
+            for &(h, n) in &std_map {
+                let rc = put(fa, h, n);
+                if rc != 0 { return Ok(Some(rc as u64)); }
+            }
         }
         // Descriptors an action has already made in the child: later actions name them by their child number.
         let mut made: BTreeSet<u32> = (0..3u32).filter(|&n| self.fds.is_open(u64::from(n))).collect();

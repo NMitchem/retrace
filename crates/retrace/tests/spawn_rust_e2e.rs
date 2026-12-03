@@ -139,6 +139,18 @@ fn a_checkpointed_seek_in_a_child_pipe_read_equals_a_cold_one() {
     drop(retrace_core::checkpointed_seek(&trace, &mut cache, landmark, 30).unwrap());
     assert_eq!(cache.len(), 1, "the first seek is cached");
     let before = cache.total_single_steps();
+    // M63 final M8: after the seek the restored session continues to the end of the recording, past the later
+    // external polls and reads and the `wait4`, so the restored `children` and each pipe's `external` flag are
+    // exercised (a lost one answers a later call differently, or refuses it). `advance` checks every landmark
+    // against the recording and the exit compares the whole memory, so a wrong restoration is a divergence.
+    let run_out = |mut s: retrace_core::ReplaySession| {
+        loop {
+            let adv = s.advance().unwrap_or_else(|d| panic!("diverged at {}: {}", d.landmark, d.detail));
+            if let retrace_core::Advance::Exited(r) = adv {
+                break (format!("{:?} {:?} {:?}", r.stdout, r.stderr, r.outcome), s.dbg_regs(), { let (_, mem) = s.snapshot(); mem });
+            }
+        }
+    };
     let (regs, fp, mem) = {
         let mut s = retrace_core::checkpointed_seek(&trace, &mut cache, landmark, 34).unwrap();
         (s.dbg_regs(), s.dbg_fp_regs(), { let (_, mem) = s.snapshot(); mem })
@@ -150,6 +162,12 @@ fn a_checkpointed_seek_in_a_child_pipe_read_equals_a_cold_one() {
     assert_eq!(cold.dbg_fp_regs(), fp, "SIMD registers: checkpointed vs cold");
     assert!(cold.diff_memory(&mem).is_none(), "memory: checkpointed vs cold");
     drop(cold);
+    // The final state: a session restored from the checkpoint and run on equals a cold one run on.
+    let warm_end = run_out(retrace_core::checkpointed_seek(&trace, &mut cache, landmark, 34).unwrap());
+    let cold_end = run_out(retrace_core::seek(&trace, landmark, 34).unwrap());
+    assert_eq!(warm_end.0, cold_end.0, "the replay report at the end: checkpointed vs cold");
+    assert_eq!(warm_end.1, cold_end.1, "registers at the end: checkpointed vs cold");
+    assert!(warm_end.2 == cold_end.2, "memory at the end: checkpointed vs cold");
     let _ = std::fs::remove_file(trace);
 }
 

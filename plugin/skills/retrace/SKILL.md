@@ -247,7 +247,7 @@ the binary ran natively and there is no recording. A passing binary leaves nothi
 A wall prints the program's output so far, then one line:
 
 ```
-retrace: unsupported: fsync (syscall 95) - see https://github.com/NMitchem/retrace/blob/main/docs/walls.md#syscalls
+retrace: unsupported: chroot (syscall 61) - see https://github.com/NMitchem/retrace/blob/main/docs/walls.md#syscalls
 ```
 
 The line names what the program did and links the section of `docs/walls.md` that explains it. That is retrace's

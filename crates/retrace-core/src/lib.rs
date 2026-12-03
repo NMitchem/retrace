@@ -1352,6 +1352,11 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>)
                 let new = if args[1] != 0 {
                     Some(retrace_box::decode_act(&b.read_guest(args[1], 24)))
                 } else { None };
+                // M63 final C1: a SIGCHLD action that a live child makes unfaithful ends the recording here,
+                // before the action is set and before any append, so replay has no landmark to mirror.
+                if let Some(a) = &new {
+                    if let Some(u) = b.sigchld_action_wall(sig, a) { return Err(u.marked()); }
+                }
                 let old = match new {
                     Some(a) => b.sigtable_mut().set_action(sig, a),
                     None => b.sigtable().action(sig),
@@ -1535,8 +1540,8 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>)
                                 args[0] as u32 as i32)));
                         }
                         return Err(wall(WallCategory::Signals, format!("kill to a pid other than the guest's \
-                            own ({} != {self_pid}) is not modelled: the guest has no children and no other \
-                            process it may signal, and forwarding would signal a REAL host process. \
+                            own ({} != {self_pid}) is not modelled: it is a pid that is not a child this program started, so there is no \
+                            process the guest may signal, and forwarding would signal a REAL host process. \
                             Implement a guest pid namespace before a guest needs this.", args[0])));
                     }
                 }
@@ -1737,6 +1742,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>)
                     w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err, writes, thread, clock: b.take_host_clock() })
                         .map_err(|e| format!("append poll: {e}"))?; count += 1;
                     b.set_x0_err_and_return(rc, err);
+                    b.note_child_poll();
                 } else {
                     let (rc, err) = b.guest_poll(num, args).map_err(wall_or_bug)?;
                     w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err, writes: vec![], thread, clock: b.take_host_clock() })
@@ -2230,6 +2236,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>)
                 // M63: before a forwarded wait for a child, so its lines and the parent's keep native order.
                 if num == retrace_arch::SYS_WAIT4 || num == retrace_arch::SYS_WAIT4_NOCANCEL { flush_console(); }
                 let (ret, ret1, err, mut writes) = b.forward_and_diff(num, args);
+                b.note_child_wait(num, &args);
                 // M38: pipe's write end. Gated on the row, not on `ret1 != 0`, so the guest's x1
                 // is touched for exactly the rows replay touches it for.
                 if retrace_arch::returns_fd_pair(num) { b.set_ret1(ret1); }
