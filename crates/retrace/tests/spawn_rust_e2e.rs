@@ -193,3 +193,20 @@ fn last_write_names_the_read() {
     assert!(o["value_after"].as_str().unwrap().starts_with("68"), "'h': {o}");
     let _ = std::fs::remove_file(trace);
 }
+
+/// M63 F1: a bare program name with a cleared environment makes std take fork+exec. Plain `record` keeps M47's
+/// refusal, so the spawn fails with EAGAIN, as the recording and both replays show (native runs the child).
+#[test]
+fn a_fork_exec_command_fails_with_eagain_under_plain_record() {
+    let Some(p) = have("a_fork_exec_command_fails_with_eagain_under_plain_record") else { return };
+    let mark = fresh_mark();
+    let nat = run_env(p, &["envpath"], &mark);
+    assert_eq!(nat.out, "ok stdout=\"hi\\n\"\n", "native: {}", nat.err);
+    let (rec, trace) = record(p, "envpath", &mark);
+    assert_eq!(rec.out, "error: Resource temporarily unavailable (os error 35)\n", "record: {}", rec.err);
+    for i in 0..2 {
+        let r = replay(&trace, &mark);
+        assert_eq!(r.out, rec.out, "replay {i}: {}", r.err);
+    }
+    let _ = std::fs::remove_file(trace);
+}

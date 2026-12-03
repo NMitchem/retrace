@@ -2074,6 +2074,15 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>)
             // libc's fork then runs its parent handlers and returns -1, a path it already has.
             Stop::Syscall { num, args } if retrace_arch::fork_refusal_errno(num).is_some() => {
                 let e = retrace_arch::fork_refusal_errno(num).unwrap();
+                // M63 F1: under `retrace test` (RETRACE_FORK_ENDS, set by the runner for its `record` child) a fork ends
+                // the recording at a wall before any append, so the runner runs the binary natively. A program that
+                // forks and expects the child (Rust's `Command` with a bare program name and a cleared environment
+                // takes fork+exec) would otherwise see EAGAIN and fail where native passes. Plain `record` keeps
+                // M47's refusal. Replay meets no landmark for it.
+                if std::env::var_os("RETRACE_FORK_ENDS").is_some_and(|v| !v.is_empty()) {
+                    return Err(wall(WallCategory::ProcessCreation,
+                        format!("fork (syscall {num}): a child that is a copy of this program")));
+                }
                 // fork_refusal_errno is EAGAIN (35), fork's documented process-limit failure (M47 R2).
                 say_err(&retrace_arch::refused_line(&retrace_arch::syscall_display(num), "EAGAIN"));
                 w.append(&Event::Syscall { num, args, ret: e, ret1: 0, err: true, writes: vec![], thread, clock: b.take_host_clock() })

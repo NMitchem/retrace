@@ -187,6 +187,22 @@ fn an_unmodelled_call_falls_back() {
     assert!(recordings(&dir).is_empty(), "{:?}", recordings(&dir));
 }
 
+/// M63 F1: under `retrace test` a fork ends the recording at a wall (plain `record` answers EAGAIN, M47), so the
+/// runner runs the binary natively after its one line, and the result is native's.
+#[test]
+fn a_fork_falls_back() {
+    let dir = scratch("ambient-fork");
+    let nat = native(retrace_guest::SPAWN_DYN, &["fork"]);
+    assert_eq!(String::from_utf8_lossy(&nat.stdout), "parent: forking\nfork=1\n");
+    let r = retrace_test(retrace_guest::SPAWN_DYN, &["fork"], &[("RETRACE_TEST_ALL", "1"), ("RETRACE_DIR", dir.to_str().unwrap())]);
+    println!("{}", r.stderr);
+    assert_eq!(r.stderr.lines().filter(|l| l.starts_with("retrace: not recorded (unsupported: fork")).count(), 1, "{}", r.stderr);
+    assert_eq!(r.stderr.lines().filter(|l| l.starts_with("retrace:")).count(), 1, "one line per fallback: {}", r.stderr);
+    assert!(String::from_utf8_lossy(&r.stdout).ends_with("fork=1\n"), "{:?}", String::from_utf8_lossy(&r.stdout));
+    assert_eq!(r.code, nat.code);
+    assert!(recordings(&dir).is_empty(), "{:?}", recordings(&dir));
+}
+
 #[test]
 fn a_stall_falls_back() {
     let dir = scratch("ambient-stall");

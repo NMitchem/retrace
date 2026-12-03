@@ -48,7 +48,7 @@ spins waiting for another one, without ever blocking, hangs the run. After 20 se
 1 `retrace: thread N has run for 20 s` line naming the threads it's starving (ready to run, or waiting on a
 timeout). A program that spins without a system call never reaches its `alarm` either.
 
-**A test run under `retrace test` can run twice.** When retrace can't record a test binary (network sockets, a GUI, a thread that spins while others wait, a run past the time budget, low disk space), it
+**A test run under `retrace test` can run twice.** When retrace can't record a test binary (network sockets, a GUI, a thread that spins while others wait, a `fork`, a run past the time budget, low disk space), it
 runs the binary natively after 1 `retrace: not recorded` line. If the recording had started, the test runs
 again from the beginning, so its side effects, such as files it writes, happen twice. A failure is confirmed with
 a native run. If that run passes, the failure happened only under recording; the exit status is then the native

@@ -127,6 +127,10 @@ here, each naming itself in the line:
   program whose own other thread must act first waits until the child exits or the call's timeout.
 - A guest sleep or timed wait while a child runs takes the real time the wait names (retrace sleeps the host for
   it while recording), so a timeout around a child sees the time pass as it does natively; a replay never sleeps.
+- A `fork` under `retrace test`: `fork (syscall 2): a child that is a copy of this program`. Rust's `Command`
+  takes fork+exec when a program name has no slash and the child's environment is cleared and set, so a test that
+  does that stops here and runs natively after the `not recorded` line. Plain `retrace record` answers `fork` with
+  `EAGAIN` instead and goes on.
 - `waitid` and `vfork`. `fork` returns `EAGAIN`, and what the program does next with that error is up to it.
 
 The child gets only the descriptors the spawn's file actions name and the program's standard descriptors still open (a stdout the program redirected to a file or pipe is inherited, one it closed is not),

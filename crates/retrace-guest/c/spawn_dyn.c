@@ -299,6 +299,13 @@ int main(int argc, char **argv) {
         rc = posix_spawn(&pid, "/bin/sleep", NULL, NULL, a, environ);
         if (rc) { printf("spawn errno=%d\n", rc); return 1; }
         waitpid(pid, &st, 0); report(st);
+    } else if (!strcmp(mode, "fork")) {
+        // M63 F1: fork. Plain record answers EAGAIN (M47); under `retrace test` the recording ends at a wall.
+        printf("parent: forking\n"); fflush(stdout);
+        pid = fork();
+        if (pid == 0) _exit(0);
+        printf("fork=%d\n", pid < 0 ? -1 : 1);
+        if (pid > 0) waitpid(pid, &st, 0);
     } else if (!strcmp(mode, "swap")) {
         // M63 final M5: stdout and stderr swapped (a dup2 dance), then a child that writes to each.
         int tmp = dup(1);

@@ -17,6 +17,14 @@ fn mark_size() -> u64 {
 fn main() {
     let mode = std::env::args().nth(1).unwrap_or_default();
     match mode.as_str() {
+        // M63 F1: a bare program name with a cleared environment that holds PATH makes std take fork+exec (a
+        // posix_spawnp would search the parent's PATH, not the child's).
+        "envpath" => {
+            match Command::new("echo").env_clear().env("PATH", "/bin:/usr/bin").arg("hi").output() {
+                Ok(o) => println!("ok stdout={:?}", String::from_utf8_lossy(&o.stdout)),
+                Err(e) => println!("error: {e}"),
+            }
+        }
         "output" => {
             let o = sh("echo hi", false).output().expect("output");
             println!("stdout={:?} status={}", String::from_utf8_lossy(&o.stdout), o.status);
