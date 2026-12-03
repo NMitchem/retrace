@@ -327,6 +327,21 @@ int main(int argc, char **argv) {
         if (rc) return 1;
         waitpid(pid, &st, 0);
         return WEXITSTATUS(st);
+    } else if (!strcmp(mode, "sib") || !strcmp(mode, "sib3")) {
+        // M63b: a program that sits beside this one ($SPAWN_SIB), which `record --children` records as a child,
+        // or, given descriptor 3 by a dup2 action (sib3), runs natively.
+        const char *sib = getenv("SPAWN_SIB");
+        if (!sib) return 2;
+        posix_spawn_file_actions_t fa; posix_spawn_file_actions_init(&fa);
+        if (!strcmp(mode, "sib3")) {
+            int z = open("/dev/null", O_RDONLY | O_CLOEXEC);
+            if (z < 0) return 1;
+            posix_spawn_file_actions_adddup2(&fa, z, 3);
+        }
+        char *a[] = {(char *)sib, "exit3", NULL};
+        rc = posix_spawn(&pid, sib, &fa, NULL, a, environ);
+        if (rc) { printf("spawn errno=%d\n", rc); return 1; }
+        waitpid(pid, &st, 0); report(st);
     } else { fprintf(stderr, "spawn_dyn: unknown mode %s\n", mode); return 2; }
     return 0;
 }

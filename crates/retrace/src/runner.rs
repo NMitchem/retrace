@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, SystemTime};
 
+use crate::cargo_layout::{build_layout_target, hashed_name, target_dir};
+
 const TICK: Duration = Duration::from_millis(10);
 const MIN_FREE_GIB: f64 = 2.0;
 const KEEP: usize = 8;
@@ -20,7 +22,11 @@ const DEFAULT_EXPLAIN: u64 = 60;
 
 /// How a recording ended, from the recorder's status file (`record --status`).
 #[derive(Debug, PartialEq)]
-pub struct Status { pub kind: String, pub code: Option<i64>, pub signal: Option<i64>, pub line: String }
+pub struct Status {
+    pub kind: String, pub code: Option<i64>, pub signal: Option<i64>, pub line: String,
+    /// M63b: the status carries a non-empty `children_incomplete` list (a child was not fully recorded).
+    pub children_incomplete: bool,
+}
 
 /// Parse the status file's one flat JSON object. `None` for anything that is not one with a `kind`.
 pub fn parse_status(json: &str) -> Option<Status> {
@@ -56,7 +62,7 @@ pub fn parse_status(json: &str) -> Option<Status> {
     ws(&mut i);
     if b.get(i) != Some(&'{') { return None; }
     i += 1;
-    let (mut kind, mut code, mut signal, mut line) = (None, None, None, String::new());
+    let (mut kind, mut code, mut signal, mut line, mut gaps) = (None, None, None, String::new(), false);
     loop {
         ws(&mut i);
         match b.get(i)? {
@@ -72,6 +78,22 @@ pub fn parse_status(json: &str) -> Option<Status> {
         if b.get(i) == Some(&'"') {
             let v = string(&b, &mut i)?;
             match key.as_str() { "kind" => kind = Some(v), "line" => line = v, _ => {} }
+        } else if b.get(i) == Some(&'[') {
+            // A list (`children_incomplete`): skip to its matching `]`, strings and all; it is non-empty when
+            // anything but whitespace sits between the brackets.
+            let (mut depth, mut empty) = (0usize, true);
+            loop {
+                let c = *b.get(i)?;
+                match c {
+                    '"' => { string(&b, &mut i)?; empty = false; continue; }
+                    '[' => depth += 1,
+                    ']' => { depth -= 1; if depth == 0 { i += 1; break; } }
+                    c if !c.is_whitespace() => empty = false,
+                    _ => {}
+                }
+                i += 1;
+            }
+            if key == "children_incomplete" { gaps = !empty; }
         } else {
             let st = i;
             while i < b.len() && !matches!(b[i], ',' | '}') { i += 1; }
@@ -80,22 +102,7 @@ pub fn parse_status(json: &str) -> Option<Status> {
             match key.as_str() { "code" => code = n, "signal" => signal = n, _ => {} }
         }
     }
-    Some(Status { kind: kind?, code, signal, line })
-}
-
-fn is_hash16(h: &str) -> bool { h.len() == 16 && h.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) }
-
-/// For cargo's newer layout `<target>/<profile>/build/<pkg>/<H>/out/<name>-<H>`, the `<target>` directory.
-fn build_layout_target(p: &Path) -> Option<&Path> {
-    let name = p.file_name()?.to_str()?;
-    let (stem, hash) = name.rsplit_once('-')?;
-    if stem.is_empty() || !is_hash16(hash) { return None; }
-    let out = p.parent().filter(|d| d.file_name() == Some(OsStr::new("out")))?;
-    let h = out.parent().filter(|d| d.file_name() == Some(OsStr::new(hash)))?;
-    let pkg = h.parent()?;
-    let build = pkg.parent().filter(|d| d.file_name() == Some(OsStr::new("build")))?;
-    let target = build.parent()?.parent()?;
-    Some(target)
+    Some(Status { kind: kind?, code, signal, line, children_incomplete: gaps })
 }
 
 /// Is `p` a cargo test binary: `.../deps/<name>-<16 lowercase hex digits>`, or, in the layout cargo 1.100 uses,
@@ -103,20 +110,14 @@ fn build_layout_target(p: &Path) -> Option<&Path> {
 pub fn is_cargo_test_binary(p: &Path) -> bool {
     if build_layout_target(p).is_some() { return true; }
     if p.parent().and_then(Path::file_name) != Some(OsStr::new("deps")) { return false; }
-    let Some(name) = p.file_name().and_then(OsStr::to_str) else { return false };
-    let Some((stem, hash)) = name.rsplit_once('-') else { return false };
-    !stem.is_empty() && is_hash16(hash)
+    p.file_name().and_then(OsStr::to_str).and_then(hashed_name).is_some()
 }
 
 /// Where recordings go (spec 6a): `$RETRACE_DIR`; else `<target>/retrace` when the program sits in
 /// `<target>/<profile>/deps` or in cargo 1.100's `<target>/<profile>/build/<pkg>/<H>/out`; else `$TMPDIR/retrace`.
 pub fn trace_dir(program: &Path, retrace_dir: Option<&OsStr>, tmpdir: &Path) -> PathBuf {
     if let Some(d) = retrace_dir.filter(|d| !d.is_empty()) { return PathBuf::from(d); }
-    if let Some(t) = build_layout_target(program).filter(|t| !t.as_os_str().is_empty()) { return t.join("retrace"); }
-    let deps = program.parent().filter(|d| d.file_name() == Some(OsStr::new("deps")));
-    if let Some(target) = deps.and_then(Path::parent).and_then(Path::parent).filter(|t| !t.as_os_str().is_empty()) {
-        return target.join("retrace");
-    }
+    if let Some(t) = target_dir(program).filter(|t| !t.as_os_str().is_empty()) { return t.join("retrace"); }
     tmpdir.join("retrace")
 }
 
@@ -596,10 +597,14 @@ mod tests {
     #[test]
     fn status_parses() {
         assert_eq!(parse_status("{\"kind\":\"exit\",\"code\":101,\"line\":\"\"}\n"),
-            Some(Status { kind: "exit".into(), code: Some(101), signal: None, line: String::new() }));
+            Some(Status { kind: "exit".into(), code: Some(101), signal: None, line: String::new(), children_incomplete: false }));
         let s = parse_status("{\"kind\":\"wall\",\"line\":\"retrace: unsupported: \\\"x\\\" - see u\"}").unwrap();
         assert_eq!((s.kind.as_str(), s.line.as_str()), ("wall", "retrace: unsupported: \"x\" - see u"));
         assert_eq!(parse_status("{\"kind\":\"crash\",\"signal\":11,\"line\":\"l\"}").unwrap().signal, Some(11));
+        let g = parse_status("{\"kind\":\"exit\",\"code\":0,\"line\":\"\",\"children_incomplete\":[{\"pid\":1,\"program\":\"/x]\",\"line\":\"l\"}]}").unwrap();
+        assert!(g.children_incomplete && g.kind == "exit" && g.code == Some(0));
+        assert!(!parse_status("{\"kind\":\"exit\",\"children_incomplete\":[ ],\"code\":2}").unwrap().children_incomplete);
+        assert_eq!(parse_status("{\"kind\":\"exit\",\"children_incomplete\":[ ],\"code\":2}").unwrap().code, Some(2));
         assert_eq!(parse_status(""), None);
         assert_eq!(parse_status("{\"code\":1}"), None);
     }

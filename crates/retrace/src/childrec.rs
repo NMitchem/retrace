@@ -5,6 +5,7 @@
 //! `--child` adds to `record` lives here, and `record` calls it at a few branch points.
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 
 use crate::json::J;
 
@@ -93,9 +94,9 @@ pub fn exec_native(program: &str, argv: &[String], envp: &[Vec<u8>], status: Opt
 /// End as the program did, after writing the status: `exit(n)` for an exit; for a fault or a fatal signal that
 /// signal, set to its default, unblocked and raised, so the parent's wait sees what it would natively. A wall or
 /// a stall is reported in the status alone (`--child` is quiet) and exits 4, as `record` does. Never returns.
-pub fn exit_like(outcome: &retrace_core::Outcome, status: Option<&str>) -> ! {
+pub fn exit_like(outcome: &retrace_core::Outcome, status: Option<&str>, gaps: &[Gap]) -> ! {
     use retrace_core::Outcome;
-    if let Some(f) = status { crate::write_status(f, outcome); }
+    if let Some(f) = status { crate::write_status(f, outcome, gaps); }
     let sig = match outcome {
         Outcome::Exit { code } => std::process::exit(*code as i32),
         Outcome::Crash { sig, .. } | Outcome::Signal { sig } => *sig as i32,
@@ -119,6 +120,65 @@ pub fn exit_like(outcome: &retrace_core::Outcome, status: Option<&str>) -> ! {
     std::process::exit(128 + sig)
 }
 
+/// A trace's stem (R5): its file name minus a trailing `.retrace.partial` or `.retrace`, else the whole name; a
+/// partial's stem drops its leading `.`. The directory is kept: `<dir>/<stem>`, which names its children.
+pub fn children_stem(trace: &Path) -> PathBuf {
+    let name = trace.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let stem = if let Some(s) = name.strip_suffix(".retrace.partial") { s.strip_prefix('.').unwrap_or(s) }
+        else { name.strip_suffix(".retrace").unwrap_or(&name) };
+    trace.with_file_name(stem)
+}
+
+/// A child that was not fully recorded: its pid, its program and why.
+#[derive(Debug, PartialEq)]
+pub struct Gap { pub pid: i32, pub program: String, pub reason: String }
+
+impl Gap {
+    /// The line a recorder prints for it.
+    pub fn line(&self) -> String {
+        format!("retrace: child {} ({}) was not fully recorded: {}", self.pid, self.program, self.reason)
+    }
+}
+
+/// At a recording's end (R2, R3): read each child's status and remove the status files; a child whose status is
+/// a wall, a stall, an incomplete recording, missing or unreadable, or that itself reports a child not fully
+/// recorded, is a `Gap`. Then, unless this recording's own trace is a `.partial` (the runner's, or a child
+/// recorder's, which leave their children's partials for whoever keeps them), each child's partial trace, and its
+/// own children's, is renamed to its final name `X.child-<pid>….retrace`.
+pub fn finish_children(out: &Path, children: &[retrace_core::RecordedChild]) -> Vec<Gap> {
+    let mut gaps = Vec::new();
+    for c in children {
+        let text = std::fs::read_to_string(&c.status).ok();
+        let why = match (&text, text.as_deref().and_then(crate::runner::parse_status)) {
+            (None, _) => Some("no status was written: the child recorder did not finish".to_string()),
+            (Some(_), None) => Some("its status file could not be read".to_string()),
+            (_, Some(s)) if matches!(s.kind.as_str(), "wall" | "stall" | "incomplete") =>
+                Some(if s.line.is_empty() { s.kind.clone() } else { s.line.clone() }),
+            (_, Some(s)) if s.children_incomplete => Some("a child process of it was not fully recorded".to_string()),
+            _ => None,
+        };
+        if let Some(reason) = why { gaps.push(Gap { pid: c.pid, program: c.program.clone(), reason }); }
+        let _ = std::fs::remove_file(&c.status);
+        let _ = std::fs::remove_file(format!("{}.tmp", c.status.display()));
+    }
+    if !out.file_name().is_some_and(|n| n.to_string_lossy().ends_with(".partial")) {
+        let stem = children_stem(out);
+        let (dir, name) = (stem.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(".")),
+            stem.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+        for c in children {
+            let prefix = format!(".{name}.child-{}.", c.pid);
+            let Ok(rd) = std::fs::read_dir(dir) else { continue };
+            for e in rd.filter_map(|e| e.ok()) {
+                let n = e.file_name().to_string_lossy().into_owned();
+                if let Some(kept) = n.strip_prefix('.').filter(|_| n.starts_with(&prefix)).and_then(|k| k.strip_suffix(".partial")) {
+                    if kept.ends_with(".retrace") { let _ = std::fs::rename(e.path(), dir.join(kept)); }
+                }
+            }
+        }
+    }
+    gaps
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -129,6 +189,16 @@ mod tests {
         assert_eq!(substitute_pid("d/.x.child-{pid}.status"), format!("d/.x.child-{pid}.status"));
         assert_eq!(substitute_pid("{pid}/{pid}"), format!("{pid}/{pid}"));
         assert_eq!(substitute_pid("plain"), "plain");
+    }
+
+    #[test]
+    fn a_trace_names_its_children_by_its_stem() {
+        let s = |p: &str| children_stem(Path::new(p)).to_str().unwrap().to_string();
+        assert_eq!(s("d/t.retrace"), "d/t");
+        assert_eq!(s("d/.t.retrace.partial"), "d/t");
+        assert_eq!(s("d/t.bin"), "d/t.bin");
+        assert_eq!(s("d/.t.child-5.retrace.partial"), "d/t.child-5");
+        assert_eq!(s("t.bin"), "t.bin");
     }
 
     #[test]

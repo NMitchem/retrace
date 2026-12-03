@@ -1,0 +1,84 @@
+// One test per `clitool` mode. Each runs the binary the way a test in a real crate does and asserts the native
+// outcome, so the tests for `exit2`, `panic`, `segv` and `abort` assert success and fail natively: they are what
+// the recorder is run on.
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+fn tool() -> Command { Command::new(env!("CARGO_BIN_EXE_clitool")) }
+
+#[test]
+fn ok() {
+    let o = tool().arg("ok").output().unwrap();
+    assert!(o.status.success());
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "ok\n");
+}
+
+#[test]
+fn exit2() {
+    let o = tool().arg("exit2").output().unwrap();
+    assert!(o.status.success(), "clitool exit2: {:?} {}", o.status, String::from_utf8_lossy(&o.stderr));
+}
+
+#[test]
+fn panic() {
+    let o = tool().arg("panic").output().unwrap();
+    assert!(o.status.success(), "clitool panic: {:?} {}", o.status, String::from_utf8_lossy(&o.stderr));
+}
+
+#[test]
+fn segv() {
+    let o = tool().arg("segv").output().unwrap();
+    assert!(o.status.success(), "clitool segv: {:?}", o.status);
+}
+
+#[test]
+fn abort() {
+    let o = tool().arg("abort").output().unwrap();
+    assert!(o.status.success(), "clitool abort: {:?}", o.status);
+}
+
+#[test]
+fn echo() {
+    let mut c = tool().arg("echo").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    c.stdin.take().unwrap().write_all(b"ping\n").unwrap();
+    let o = c.wait_with_output().unwrap();
+    assert!(o.status.success());
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "ping\n");
+}
+
+#[test]
+fn nest() {
+    let o = tool().arg("nest").output().unwrap();
+    assert!(o.status.success());
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "nested: ok\n");
+}
+
+#[test]
+fn bind() {
+    let o = tool().arg("bind").output().unwrap();
+    assert!(o.status.success());
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "bound 127.0.0.1\n");
+}
+
+#[test]
+fn argv0() {
+    use std::os::unix::process::CommandExt;
+    let o = tool().arg0("renamed-tool").arg("argv0").output().unwrap();
+    assert!(o.status.success());
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "renamed-tool\n");
+}
+
+#[test]
+fn env() {
+    let o = tool().arg("env").env("CLITOOL_X", "seen").output().unwrap();
+    assert!(o.status.success());
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "seen\n");
+}
+
+#[test]
+fn many() {
+    for i in 0..40 {
+        let o = tool().arg("ok").output().unwrap();
+        assert!(o.status.success(), "run {i}");
+    }
+}

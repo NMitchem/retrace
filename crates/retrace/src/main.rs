@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::exit;
 
 mod a64;
+mod cargo_layout;
 mod childrec;
 mod debug;
 mod demangle;
@@ -28,7 +29,9 @@ fn help() -> String {
 
   record [-o <trace>] <program> [<args>...]   record a program (static or dynamic); the trace is <-o>, or
                                               the program's basename plus .retrace in the working directory
-                                              (before the program, --status <file> writes how the run ended as JSON)
+                                              (before the program, --status <file> writes how the run ended as JSON;
+                                              --children also records the program's own child binaries, each as
+                                              <trace>.child-<pid>.retrace)
   test <program> [<args>...]                  run a program as cargo's test runner would: record it, keep the
                                               recording and explain the cause only if it fails (RETRACE_TEST_ALL=1
                                               records any program); a program retrace cannot record runs natively
@@ -97,8 +100,8 @@ fn write_failure_line(e: &std::io::Error) -> Option<String> {
 }
 
 /// The options every CLI recording takes: the live sink, and the program's environment.
-fn live(envp: Vec<Vec<u8>>) -> retrace_core::RecordOpts {
-    retrace_core::RecordOpts { sink: Some(Box::new(LiveOutput::default())), envp }
+fn live(envp: Vec<Vec<u8>>, children: Option<retrace_core::ChildRecording>) -> retrace_core::RecordOpts {
+    retrace_core::RecordOpts { sink: Some(Box::new(LiveOutput::default())), envp, children }
 }
 
 /// M51 §3f (R2): the environment the program gets: retrace's own, as raw `name=value` bytes in the
@@ -310,11 +313,12 @@ fn signing_fix(exe: &Path) -> String {
 ///
 /// M63b: `--child` records as a recorded program's child process (see `childrec.rs`); `--argv0 <s>` is the
 /// program's `argv[0]` when it is not the path; `--stall-ends` and `--fork-ends` are `RETRACE_STALL_ENDS=1` and
-/// `RETRACE_FORK_ENDS=1`.
+/// `RETRACE_FORK_ENDS=1`; `--children` records the program's own child binaries as traces of their own (`--child`
+/// implies it, so a child's own children are recorded too).
 #[derive(Debug, PartialEq, Default)]
 struct RecordArgs {
     out: Option<String>, status: Option<String>, program: String, args: Vec<String>,
-    child: bool, argv0: Option<String>, stall_ends: bool, fork_ends: bool,
+    child: bool, argv0: Option<String>, stall_ends: bool, fork_ends: bool, children: bool,
 }
 
 /// `a` is the whole argv. `Err` is the usage line.
@@ -324,6 +328,7 @@ fn parse_record_args(a: &[String]) -> Result<RecordArgs, String> {
     loop {
         match a.get(i).map(String::as_str) {
             Some("--child") => { r.child = true; i += 1; }
+            Some("--children") => { r.children = true; i += 1; }
             Some("--stall-ends") => { r.stall_ends = true; i += 1; }
             Some("--fork-ends") => { r.fork_ends = true; i += 1; }
             Some("--argv0") => match a.get(i + 1) {
@@ -355,7 +360,7 @@ fn record_wants_help(a: &[String]) -> bool {
     loop {
         match a.get(i).map(String::as_str) {
             Some("-o" | "--status" | "--argv0") => i += 2,
-            Some("--child" | "--stall-ends" | "--fork-ends") => i += 1,
+            Some("--child" | "--children" | "--stall-ends" | "--fork-ends") => i += 1,
             _ => break,
         }
     }
@@ -469,21 +474,35 @@ fn record(a: &[String]) -> i32 {
     let forced_err = debug_failure.as_deref() == Some("err");
     #[cfg(not(debug_assertions))]
     let forced_err = false;
+    // M63b: the program's own child binaries are recorded beside it, under the directory of its cargo target (or
+    // its own, outside one); a child recorder (`--child`) records its children too.
+    let children = (r.children || r.child).then(|| {
+        let prog = std::fs::canonicalize(guest).unwrap_or_else(|_| PathBuf::from(guest));
+        let root = cargo_layout::target_dir(&prog).map(Path::to_path_buf).or_else(|| prog.parent().map(Path::to_path_buf)).unwrap_or_default();
+        let on = |v: &str| std::env::var_os(v).is_some_and(|x| !x.is_empty());
+        let stem = childrec::children_stem(&std::path::absolute(&out_path).unwrap_or_else(|_| out_path.clone()));
+        retrace_core::ChildRecording { root, stem, stall_ends: on("RETRACE_STALL_ENDS"), fork_ends: on("RETRACE_FORK_ENDS") }
+    });
     let summary = if forced_err {
         Err("create trace: a deliberate error before the program starts".to_string())
     } else if dynamic {
         let dyld_path = exe.dylinker.clone().unwrap_or_else(|| retrace_guest::DYLD_PATH.to_string());
         let dyld_bytes = std::fs::read(&dyld_path).unwrap_or_else(|e| panic!("read dyld {dyld_path}: {e}"));
         let dyld = retrace_guest::parse_macho(retrace_guest::slice_arm64e(&dyld_bytes));
-        retrace_core::record_dynamic_exec_opts(&exe, &dyld, &argv, guest, Path::new(&out), live(envp))
+        retrace_core::record_dynamic_exec_opts(&exe, &dyld, &argv, guest, Path::new(&out), live(envp, children))
     } else {
-        retrace_core::record_opts(&exe, Path::new(&out), live(envp))
+        retrace_core::record_opts(&exe, Path::new(&out), live(envp, children))
     };
     match summary {
         Ok(s) => {
-            let code = finish(s.fall_throughs, &s.outcome, r.status.is_some() || r.child);
-            if r.child { childrec::exit_like(&s.outcome, r.status.as_deref()) }
-            if let Some(f) = r.status.as_deref() { write_status(f, &s.outcome); }
+            let quiet = r.status.is_some() || r.child;
+            let code = finish(s.fall_throughs, &s.outcome, quiet);
+            // M63b: read the children's statuses, keep their traces (unless this recording is itself a partial)
+            // and say which were not fully recorded.
+            let gaps = childrec::finish_children(&out_path, &s.children);
+            if !quiet { for g in &gaps { say(&g.line()); } }
+            if r.child { childrec::exit_like(&s.outcome, r.status.as_deref(), &gaps) }
+            if let Some(f) = r.status.as_deref() { write_status(f, &s.outcome, &gaps); }
             if !named { say(&format!("retrace: saved the recording to {out}")); }
             code
         }
@@ -499,7 +518,7 @@ fn record(a: &[String]) -> i32 {
 /// `kind` (exit, crash, signal, wall, stall or incomplete), `code` for an exit, `signal` for a crash or a
 /// signal, and `line`, retrace's own closing line or empty. It is the only input of `retrace test`'s
 /// supervisor, so its keys and kind strings are a contract.
-fn status_json(outcome: &retrace_core::Outcome) -> String {
+fn status_json(outcome: &retrace_core::Outcome, gaps: &[childrec::Gap]) -> String {
     use json::J;
     use retrace_core::Outcome;
     let mut o: Vec<(&'static str, J)> = Vec::new();
@@ -520,12 +539,20 @@ fn status_json(outcome: &retrace_core::Outcome) -> String {
         Outcome::Incomplete(at) => { o.push(("kind", J::Str("incomplete".into()))); retrace_arch::incomplete_line(at) }
     };
     o.push(("line", J::Str(line)));
+    // M63b: the children a recording did not fully record; absent when there are none.
+    if !gaps.is_empty() {
+        o.push(("children_incomplete", J::Arr(gaps.iter().map(|g| J::Obj(vec![
+            ("pid", J::Int(i64::from(g.pid))), ("program", J::Str(g.program.clone())), ("line", J::Str(g.reason.clone())),
+        ])).collect())));
+    }
     J::Obj(o).render()
 }
 
 /// Write the status file whole or not at all: to `<file>.tmp`, then a rename. A failure is retrace's own
 /// line on stderr and changes nothing else about the recording.
-fn write_status(file: &str, outcome: &retrace_core::Outcome) { write_status_text(file, &status_json(outcome)); }
+fn write_status(file: &str, outcome: &retrace_core::Outcome, gaps: &[childrec::Gap]) {
+    write_status_text(file, &status_json(outcome, gaps));
+}
 
 /// `write_status` for a status object already rendered (a child recorder's `kind: native`).
 fn write_status_text(file: &str, json: &str) {
@@ -673,7 +700,7 @@ mod record_args_tests {
                                         "--status", "s-{pid}", "-o", "t-{pid}", "--", "./p", "--child", "a"])).unwrap();
         assert_eq!(r, RecordArgs {
             out: Some("t-{pid}".into()), status: Some("s-{pid}".into()), program: "./p".into(), args: v(&["--child", "a"]),
-            child: true, argv0: Some("foo".into()), stall_ends: true, fork_ends: true,
+            child: true, argv0: Some("foo".into()), stall_ends: true, fork_ends: true, children: false,
         });
         let r = parse_record_args(&v(&["retrace", "record", "--stall-ends", "-o", "t", "./p"])).unwrap();
         assert_eq!((r.child, r.stall_ends, r.fork_ends, r.argv0.as_deref()), (false, true, false, None));
@@ -683,6 +710,17 @@ mod record_args_tests {
         assert_eq!((r.child, r.argv0.as_deref()), (false, Some("x")));
         let r = parse_record_args(&v(&["retrace", "record", "--child", "./p"])).unwrap();
         assert!(r.child && r.argv0.is_none() && !r.stall_ends && !r.fork_ends);
+    }
+
+    #[test]
+    fn children_is_an_option_before_the_program() {
+        let r = parse_record_args(&v(&["retrace", "record", "--children", "-o", "t", "./p", "--children"])).unwrap();
+        assert!(r.children && !r.child);
+        assert_eq!(r.args, v(&["--children"]));
+        let r = parse_record_args(&v(&["retrace", "record", "--child", "./p"])).unwrap();
+        assert!(!r.children && r.child, "--child implies --children in `record`, not in the parse");
+        assert!(record_wants_help(&v(&["retrace", "record", "--children", "--help"])));
+        assert!(!record_wants_help(&v(&["retrace", "record", "--children", "./p", "--help"])));
     }
 
     #[test]
