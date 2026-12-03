@@ -149,6 +149,9 @@ fn main() {
     // its line after the guest's output.
     std::panic::set_hook(Box::new(|info| {
         if retrace_arch::Unsupported::from_panic(info.payload()).is_some() { return; }
+        // M63b: a child recorder's panic before the program started is answered by running the program, and the
+        // child's stderr is its parent's, so nothing is printed.
+        if childrec::fallback_pending() { return; }
         let msg = info.payload().downcast_ref::<String>().map(String::as_str)
             .or_else(|| info.payload().downcast_ref::<&str>().copied())
             .unwrap_or("a panic with no message");
@@ -170,10 +173,20 @@ fn main() {
                 say(&u.line());
                 if matches!(a.get(1).map(String::as_str), Some("debug" | "gdbserver")) { 5 } else { 4 }
             }
-            None => 70,
+            None => match childrec::fallback_pending().then(|| panic_message(payload.as_ref())) {
+                // M63b (spec 12.1): nothing of the program has run, so it runs natively; never returns.
+                Some(msg) => childrec::exec_pending(&format!("retrace failed before the program started: {msg}")),
+                None => 70,
+            },
         },
     };
     exit(code);
+}
+
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    let m = payload.downcast_ref::<String>().map(String::as_str).or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("a panic with no message");
+    m.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// One subcommand, as its exit code (spec §3b): the guest's own exit, or 128 + its signal; 2 for bad
@@ -383,6 +396,9 @@ fn record(a: &[String]) -> i32 {
     // `--argv0` names another, which changes only what the program sees.
     let mut argv = vec![r.argv0.clone().unwrap_or_else(|| guest.clone())];
     argv.extend(r.args.iter().cloned());
+    if r.child {
+        childrec::set_fallback(guest, &argv, r.status.as_deref());
+    }
     // A failure before the program starts: bad input for `record`, the program itself for `--child`.
     let bail = |line: &str, reason: &str| -> i32 {
         if r.child { childrec::exec_native(guest, &argv, &program_env(), r.status.as_deref(), reason) }
@@ -433,6 +449,11 @@ fn record(a: &[String]) -> i32 {
             Err(e) => return bail("", &format!("cannot create the trace {out}: {e}")),
         }
     } else if let Err(code) = vm_preflight() { return code; }
+    // The control for the pre-start panic fallback; debug builds only, as RETRACE_DEBUG_PANIC is.
+    #[cfg(debug_assertions)]
+    if r.child && std::env::var_os("RETRACE_DEBUG_PANIC_BEFORE_START").is_some() {
+        panic!("RETRACE_DEBUG_PANIC_BEFORE_START is set: a deliberate failure before the program starts");
+    }
     let summary = if dynamic {
         let dyld_path = exe.dylinker.clone().unwrap_or_else(|| retrace_guest::DYLD_PATH.to_string());
         let dyld_bytes = std::fs::read(&dyld_path).unwrap_or_else(|e| panic!("read dyld {dyld_path}: {e}"));

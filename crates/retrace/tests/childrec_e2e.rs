@@ -21,9 +21,11 @@ fn dir(name: &str) -> PathBuf {
 }
 
 /// Wait for `c`, killing it after `secs`. A bound counts short sleeps: clippy bans reading a clock.
-fn bounded(mut c: Command, secs: u64, d: &Path) -> Ran {
+fn bounded(c: Command, secs: u64, d: &Path) -> Ran { bounded_with(c, secs, d, &[]) }
+
+fn bounded_with(mut c: Command, secs: u64, d: &Path, env: &[(&str, &str)]) -> Ran {
     let (o, e) = (d.join("stdout"), d.join("stderr"));
-    c.env_clear().stdin(Stdio::null())
+    c.env_clear().envs(env.iter().copied()).stdin(Stdio::null())
         .stdout(std::fs::File::create(&o).unwrap()).stderr(std::fs::File::create(&e).unwrap());
     let mut child = c.spawn().expect("spawn");
     let mut status = None;
@@ -184,6 +186,23 @@ fn a_pre_start_failure_runs_the_program_natively_and_leaves_no_trace() {
     assert_eq!(got.stderr, "");
     let s = status_of(&d);
     assert!(s.contains(r#""kind":"native""#) && s.contains(r#""reason":"#), "{s}");
+    assert!(!d.join("t").exists(), "a fallback leaves no trace");
+}
+
+#[test]
+fn a_panic_before_the_program_starts_runs_it_natively_without_a_banner() {
+    // RETRACE_DEBUG_PANIC_BEFORE_START (debug builds) stands in for a failure such as VM creation.
+    let (d, nd) = (dir("prepanic"), dir("prepanic-native"));
+    let want = native(retrace_guest::CHILD_DYN, &["exit3"], &nd);
+    let mut c = Command::new(util::bin());
+    c.args(["record", "--child", "--status"]).arg(d.join("s")).arg("-o").arg(d.join("t"))
+        .args(["--", retrace_guest::CHILD_DYN, "exit3"]);
+    let got = bounded_with(c, 120, &d, &[("RETRACE_DEBUG_PANIC_BEFORE_START", "1")]);
+    assert_eq!(got.status.code(), want.status.code(), "{}", got.stderr);
+    assert_eq!(got.stdout, want.stdout);
+    assert_eq!(got.stderr, "", "no bug banner: the child's stderr is its parent's");
+    let s = status_of(&d);
+    assert!(s.contains(r#""kind":"native""#) && s.contains("retrace failed before the program started"), "{s}");
     assert!(!d.join("t").exists(), "a fallback leaves no trace");
 }
 

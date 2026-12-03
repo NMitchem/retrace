@@ -193,6 +193,15 @@ fn mach_trap_name(n: i64) -> Option<&'static str> {
     })
 }
 
+static GUEST_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// M63b: record calls this just before the program's first instruction runs. Until then a failure of retrace's
+/// own is one the program never saw, which a child recorder answers by running the program natively.
+pub fn mark_guest_started() { GUEST_STARTED.store(true, std::sync::atomic::Ordering::SeqCst); }
+
+/// M63b: whether the program has begun to run (see `mark_guest_started`).
+pub fn guest_started() -> bool { GUEST_STARTED.load(std::sync::atomic::Ordering::SeqCst) }
+
 #[cfg(test)]
 mod tests {
     use super::*;

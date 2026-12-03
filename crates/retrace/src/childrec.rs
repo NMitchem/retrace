@@ -35,6 +35,24 @@ pub fn clear_crash_ports() {
     }
 }
 
+/// What a panic before the program started needs to run it natively instead (set by `record --child`).
+struct Fallback { program: String, argv: Vec<String>, status: Option<String> }
+static FALLBACK: std::sync::OnceLock<Fallback> = std::sync::OnceLock::new();
+
+pub fn set_fallback(program: &str, argv: &[String], status: Option<&str>) {
+    let _ = FALLBACK.set(Fallback { program: program.into(), argv: argv.into(), status: status.map(String::from) });
+}
+
+/// Whether a panic now is one a child recorder answers by running the program: `--child`, and the program has
+/// not begun to run (`retrace_arch::guest_started`).
+pub fn fallback_pending() -> bool { FALLBACK.get().is_some() && !retrace_arch::guest_started() }
+
+/// `exec_native` for the panic path in `main`; the caller has checked `fallback_pending`.
+pub fn exec_pending(reason: &str) -> ! {
+    let f = FALLBACK.get().expect("fallback_pending was true");
+    exec_native(&f.program, &f.argv, &crate::program_env(), f.status.as_deref(), reason)
+}
+
 /// The status file of a child that ran natively: `kind: native`, and why.
 fn native_status(reason: &str) -> String {
     J::Obj(vec![("kind", J::Str("native".into())), ("reason", J::Str(reason.into())), ("line", J::Str(String::new()))]).render()

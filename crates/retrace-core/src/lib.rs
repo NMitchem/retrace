@@ -512,6 +512,8 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>)
     w.append(&b.snapshot()).map_err(|e| format!("append snapshot: {e}"))?; count += 1;
     // M52 §3i: after the snapshot, so no timer register is in it. Record only.
     b.watch_for_stalls();
+    // M63b: from here the program's instructions run; a failure before this line is one it never saw.
+    retrace_arch::mark_guest_started();
 
     let mut console = Console { sink, ..Console::default() };
     // M50 §3c (C1): the record loop runs inside this catch. A wall ends it either as a marked `Err`
