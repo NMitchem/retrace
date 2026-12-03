@@ -194,11 +194,21 @@ fn mach_trap_name(n: i64) -> Option<&'static str> {
 }
 
 static GUEST_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static START_HOOK: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// M63b: `f` runs exactly once, at the moment the program is about to start (`mark_guest_started`). A child
+/// recorder registers its crash-port clearing here, so the ports are cleared if and only if the program started.
+pub fn set_start_hook(f: fn()) { let _ = START_HOOK.set(f); }
 
 /// M63b: the flag is process-global and never reset (one recording per process).
-/// Record calls this just before the program's first instruction runs. Until then a failure of retrace's
-/// own is one the program never saw, which a child recorder answers by running the program natively.
-pub fn mark_guest_started() { GUEST_STARTED.store(true, std::sync::atomic::Ordering::SeqCst); }
+/// Record calls this just before the program's first instruction runs. Until then a failure of retrace's own is
+/// one the program never saw, which a child recorder answers by running the program natively. The first call runs
+/// the start hook.
+pub fn mark_guest_started() {
+    if !GUEST_STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        if let Some(f) = START_HOOK.get() { f(); }
+    }
+}
 
 /// M63b: whether the program has begun to run (see `mark_guest_started`).
 pub fn guest_started() -> bool { GUEST_STARTED.load(std::sync::atomic::Ordering::SeqCst) }

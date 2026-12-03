@@ -218,7 +218,7 @@ fn a_wall_before_the_program_starts_runs_it_natively_without_its_line() {
 
 #[test]
 fn an_error_before_the_program_starts_runs_it_natively_not_exit_2() {
-    pre_start_failure("err", "cannot write the trace");
+    pre_start_failure("err", "retrace failed before the program started: create trace");
 }
 
 #[test]
@@ -230,13 +230,20 @@ fn a_fallback_child_that_crashes_is_reported_as_natively() {
         util::announce("SKIPPED a_fallback_child_that_crashes_is_reported_as_natively: DiagnosticReports is unreadable");
         return;
     };
-    let d = dir("fallback-crash");
-    let mut c = Command::new(util::bin());
-    c.args(["record", "--child", "--status"]).arg(d.join("s")).arg("-o").arg(d.join("t"))
-        .args(["--", retrace_guest::CHILD_DYN, "segv"]);
-    let got = bounded_with(c, 120, &d, &[("RETRACE_DEBUG_PANIC_BEFORE_START", "panic")]);
-    assert_eq!(got.status.signal(), Some(11), "{:?}", got.status);
-    assert!(status_of(&d).contains(r#""kind":"native""#));
+    for how in ["panic", "err", "wall"] {
+        let d = dir(&format!("fallback-crash-{how}"));
+        let mut c = Command::new(util::bin());
+        c.args(["record", "--child", "--status"]).arg(d.join("s")).arg("-o").arg(d.join("t"))
+            .args(["--", retrace_guest::CHILD_DYN, "segv"]);
+        let got = bounded_with(c, 120, &d, &[("RETRACE_DEBUG_PANIC_BEFORE_START", how)]);
+        assert_eq!(got.status.signal(), Some(11), "{how}: {:?}", got.status);
+        assert!(status_of(&d).contains(r#""kind":"native""#));
+        fallback_report_appears(&before, how);
+    }
+}
+
+/// Wait for the crash report of the native `child_dyn` crash, then remove exactly the reports it caused.
+fn fallback_report_appears(before: &[String], how: &str) {
     let mut ours: Vec<String> = Vec::new();
     for _ in 0..30 {
         std::thread::sleep(std::time::Duration::from_secs(1));
@@ -247,7 +254,7 @@ fn a_fallback_child_that_crashes_is_reported_as_natively() {
     let home = std::env::var_os("HOME").unwrap();
     for n in &ours { let _ = std::fs::remove_file(Path::new(&home).join("Library/Logs/DiagnosticReports").join(n)); }
     let found = !ours.is_empty();
-    assert!(found, "a native crash after a fallback wrote no crash report: the crash ports were cleared too early");
+    assert!(found, "{how}: a native crash after a fallback wrote no crash report: the crash ports were cleared too early");
 }
 
 #[test]

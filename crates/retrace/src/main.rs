@@ -399,6 +399,8 @@ fn record(a: &[String]) -> i32 {
     argv.extend(r.args.iter().cloned());
     if r.child {
         childrec::set_fallback(guest, &argv, r.status.as_deref());
+        // Task exception ports survive `execve`, so they are cleared exactly when the program starts.
+        retrace_arch::set_start_hook(childrec::clear_crash_ports);
     }
     // A failure before the program starts: bad input for `record`, the program itself for `--child`.
     let bail = |line: &str, reason: &str| -> i32 {
@@ -467,9 +469,6 @@ fn record(a: &[String]) -> i32 {
     let forced_err = debug_failure.as_deref() == Some("err");
     #[cfg(not(debug_assertions))]
     let forced_err = false;
-    // Task exception ports survive `execve`, so they are cleared only now, when no native fallback can follow
-    // but a panic in VM creation: a fallback child that crashes natively must still be reported as natively.
-    if r.child { childrec::clear_crash_ports(); }
     let summary = if forced_err {
         Err("create trace: a deliberate error before the program starts".to_string())
     } else if dynamic {
@@ -490,7 +489,7 @@ fn record(a: &[String]) -> i32 {
         }
         // M63b (spec 12.1): an error before the program's first instruction is a child that never started.
         Err(e) if r.child && !retrace_arch::guest_started() => {
-            bail("", &format!("retrace failed before the program started: cannot write the trace {out}: {e}"))
+            bail("", &format!("retrace failed before the program started: {e}"))
         }
         Err(e) => bad_input(&format!("cannot write the trace {out}: {e}")),
     }
