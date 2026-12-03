@@ -271,7 +271,7 @@ fn hidden_family(dir: &Path, stem: &str) -> Vec<PathBuf> {
 /// nothing else (async-signal-safe).
 static GROUP: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static GOT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-const FORWARDED: [i32; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+const FORWARDED: [i32; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
 
 extern "C" fn forward(sig: i32) {
     use std::sync::atomic::Ordering::SeqCst;
@@ -281,7 +281,7 @@ extern "C" fn forward(sig: i32) {
     if g > 0 { unsafe { libc::kill(-g, sig); } }
 }
 
-/// While the recorder runs, SIGINT, SIGTERM and SIGHUP go to its whole process group (it is in its own, so a
+/// While the recorder runs, SIGINT, SIGTERM, SIGHUP and SIGQUIT go to its whole process group (it is in its own, so a
 /// terminal's ^C does not reach it). Returns the dispositions to restore.
 fn install_forwarding() -> Vec<(i32, libc::sighandler_t)> {
     GROUP.store(0, std::sync::atomic::Ordering::SeqCst);
@@ -481,7 +481,10 @@ pub fn run(a: &[String]) -> i32 {
     {
         Ok(c) => c,
         Err(e) => {
-            for (sig, prev) in restore { unsafe { libc::signal(sig, prev); } }
+            for (sig, prev) in restore {
+                // SAFETY: restores the disposition read by `install_forwarding`.
+                unsafe { libc::signal(sig, prev); }
+            }
             return natively(format!("retrace failed: {e}"));
         }
     };
@@ -528,7 +531,7 @@ pub fn run(a: &[String]) -> i32 {
         (None | Some(_), Some((prog, line))) if reason.as_ref().is_none_or(String::is_empty) => {
             let prog = Path::new(prog).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| prog.clone());
             drop_trace();
-            say(&format!("retrace: not recorded (a child process, {prog}, stopped at: {}): running {name} natively", reason_of(line)));
+            say(&format!("retrace: not recorded (a child process, {prog}, stopped at: {}): the output above is from the partial recorded run; running {name} natively", reason_of(line)));
             return exec_native(program, args);
         }
         _ => reason,
