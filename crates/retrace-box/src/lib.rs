@@ -2730,6 +2730,12 @@ impl Box_ {
     /// laid out between `argv` and `apple[]` as the kernel does (`build_start_stack`). The start
     /// stack is in the opening snapshot, so replay restores the environment and never reads one.
     pub fn load_dynamic_env(exe: &Loaded, dyld: &Loaded, argv: &[String], envp: &[Vec<u8>]) -> Box_ {
+        Self::load_dynamic_env_at(exe, dyld, argv, envp, argv.first().map_or(&[][..], |a| a.as_bytes()))
+    }
+
+    /// M63b: `load_dynamic_env` with dyld's `executable_path=` given apart from `argv[0]`, for a child
+    /// recorder whose `--argv0` changes only what the program sees as its own name.
+    pub fn load_dynamic_env_at(exe: &Loaded, dyld: &Loaded, argv: &[String], envp: &[Vec<u8>], exec_path: &[u8]) -> Box_ {
         // M40: declared before `vm`/`vcpu` so an unwind mid-construction (a panic after some
         // backing is already `vm.map`ped) drops in reverse declaration order vcpu -> vm ->
         // backings, matching the field-order invariant on `pub struct Box_` above — never
@@ -2753,7 +2759,7 @@ impl Box_ {
                 Self::stage_map(vm, backings, cp, &bytes, GRANULE);
             }
         };
-        let st = Self::stage_image(&vm, &mut backings, exe, dyld, &argv_b, envp, argv_b.first().map(Vec::as_slice).unwrap_or(b""), thread::MAIN_THREAD_ID, &mut before_tsd);
+        let st = Self::stage_image(&vm, &mut backings, exe, dyld, &argv_b, envp, exec_path, thread::MAIN_THREAD_ID, &mut before_tsd);
         Self::set_pac_keys(&vcpu);
         Self::start_sysregs(&vcpu, &st);
         let StagedImage { l2_host, next_l3, pac, cache: cache_meta, .. } = st;

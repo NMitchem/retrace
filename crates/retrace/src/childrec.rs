@@ -1,0 +1,120 @@
+//! M63b: `retrace record --child`, the recorder a recorded program's child process runs under. To the parent
+//! that started it, it must be indistinguishable from the child run natively: the same exit code, or the same
+//! terminating signal (a parent's `waitpid` sees WIFSIGNALED, not 128+sig), no crash report, no line of its
+//! own on stderr, and, when it cannot record the program at all, the program itself in its place. Everything
+//! `--child` adds to `record` lives here, and `record` calls it at a few branch points.
+use std::ffi::CString;
+use std::os::unix::ffi::OsStrExt;
+
+use crate::json::J;
+
+/// `{pid}` in a path the parent passed, replaced by this recorder's own pid. The parent cannot know the pid of
+/// the process it is starting, so it passes the literal and each child recorder substitutes before it opens
+/// anything.
+pub fn substitute_pid(s: &str) -> String {
+    s.replace("{pid}", &std::process::id().to_string())
+}
+
+/// Stop a fault of this process from writing a crash report: a recorded child's SIGSEGV or SIGABRT is raised
+/// on the recorder by `exit_like`, and macOS's crash reporter would otherwise log the recorder. Setting the
+/// task's crash and corpse-notify exception ports to none was measured to leave no `.ips` and to leave the
+/// parent's `waitpid` seeing the signal.
+pub fn clear_crash_ports() {
+    extern "C" {
+        static mach_task_self_: u32;
+        fn task_set_exception_ports(task: u32, mask: u32, port: u32, behavior: i32, flavor: i32) -> i32;
+    }
+    const EXC_MASK_CRASH: u32 = 1 << 10;
+    const EXC_MASK_CORPSE_NOTIFY: u32 = 1 << 13;
+    const EXCEPTION_DEFAULT: i32 = 1;
+    const THREAD_STATE_NONE: i32 = 5;
+    // SAFETY: a Mach call on this process's own task port; it reads `mach_task_self_`, an immutable port name.
+    // A failure leaves the ports as they were, which costs a crash report and nothing else.
+    unsafe {
+        task_set_exception_ports(mach_task_self_, EXC_MASK_CRASH | EXC_MASK_CORPSE_NOTIFY, 0, EXCEPTION_DEFAULT, THREAD_STATE_NONE);
+    }
+}
+
+/// The status file of a child that ran natively: `kind: native`, and why.
+fn native_status(reason: &str) -> String {
+    J::Obj(vec![("kind", J::Str("native".into())), ("reason", J::Str(reason.into())), ("line", J::Str(String::new()))]).render()
+}
+
+/// Every signal back to its default and an empty mask, as a process the parent spawned natively would start.
+fn reset_signals() {
+    // SAFETY: plain signal(2) and sigprocmask(2) calls with valid arguments on this process.
+    unsafe {
+        for sig in 1..=31 {
+            if sig != libc::SIGKILL && sig != libc::SIGSTOP { libc::signal(sig, libc::SIG_DFL); }
+        }
+        let mut empty: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut empty);
+        libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
+    }
+}
+
+/// The recorder cannot record this program: write the status (`kind: native`, `reason`), reset signals and
+/// `execve` the program with the argv and envp the parent gave, so it runs as it would have. Never returns.
+pub fn exec_native(program: &str, argv: &[String], envp: &[Vec<u8>], status: Option<&str>, reason: &str) -> ! {
+    if let Some(f) = status { crate::write_status_text(f, &native_status(reason)); }
+    reset_signals();
+    let cs = |b: &[u8]| CString::new(b.to_vec()).unwrap_or_default();
+    let path = cs(std::ffi::OsStr::new(program).as_bytes());
+    let argv: Vec<CString> = argv.iter().map(|a| cs(a.as_bytes())).collect();
+    let envp: Vec<CString> = envp.iter().map(|e| cs(e)).collect();
+    let mut av: Vec<*const libc::c_char> = argv.iter().map(|a| a.as_ptr()).collect();
+    av.push(std::ptr::null());
+    let mut ev: Vec<*const libc::c_char> = envp.iter().map(|e| e.as_ptr()).collect();
+    ev.push(std::ptr::null());
+    // SAFETY: `path`, `av` and `ev` are NUL-terminated and outlive the call, which replaces the process or fails.
+    unsafe { libc::execve(path.as_ptr(), av.as_ptr(), ev.as_ptr()); }
+    // The parent started a program that will not exec; its own spawn would have said so with the shell's code.
+    std::process::exit(127)
+}
+
+/// End as the program did, after writing the status: `exit(n)` for an exit; for a fault or a fatal signal that
+/// signal, set to its default, unblocked and raised, so the parent's wait sees what it would natively. A wall or
+/// a stall is reported in the status alone (`--child` is quiet) and exits 4, as `record` does. Never returns.
+pub fn exit_like(outcome: &retrace_core::Outcome, status: Option<&str>) -> ! {
+    use retrace_core::Outcome;
+    if let Some(f) = status { crate::write_status(f, outcome); }
+    let sig = match outcome {
+        Outcome::Exit { code } => std::process::exit(*code as i32),
+        Outcome::Crash { sig, .. } | Outcome::Signal { sig } => *sig as i32,
+        Outcome::Refused(_) | Outcome::Incomplete(_) => std::process::exit(4),
+    };
+    {
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+    }
+    // SAFETY: signal, sigprocmask and raise on this process with a signal number the guest produced (1..=31).
+    unsafe {
+        libc::signal(sig, libc::SIG_DFL);
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, sig);
+        libc::sigprocmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+        libc::raise(sig);
+    }
+    // A signal whose default action is to ignore it, or to stop, returns here; the program ended by it all the same.
+    std::process::exit(128 + sig)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_pid_is_this_recorders_and_every_occurrence_is_replaced() {
+        let pid = std::process::id().to_string();
+        assert_eq!(substitute_pid("d/.x.child-{pid}.status"), format!("d/.x.child-{pid}.status"));
+        assert_eq!(substitute_pid("{pid}/{pid}"), format!("{pid}/{pid}"));
+        assert_eq!(substitute_pid("plain"), "plain");
+    }
+
+    #[test]
+    fn a_native_status_names_the_kind_and_the_reason() {
+        assert_eq!(native_status("static image"), r#"{"kind":"native","reason":"static image","line":""}"#);
+    }
+}

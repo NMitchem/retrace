@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::exit;
 
 mod a64;
+mod childrec;
 mod debug;
 mod demangle;
 mod explain;
@@ -244,20 +245,25 @@ fn host_pin(trace: &str) -> Result<(), i32> {
 /// M57: what every command that creates a VM checks first, in order: the guest address width this Mac allows (§3c),
 /// then the entitlement (M50), after the OS gate (§3e). `Err` is the exit code, its line printed.
 fn vm_preflight() -> Result<(), i32> {
-    if let Some(u) = retrace_arch::host::os_refusal(&gate_os()) { say(&u.line()); return Err(4); }
+    vm_refusal().map_err(|(code, line)| { say(&line); code })
+}
+
+/// `vm_preflight` without the printing: `Err` is the exit code and the line it would print. A child recorder
+/// (`record --child`) says nothing and runs the program natively instead, with the line as its reason.
+fn vm_refusal() -> Result<(), (i32, String)> {
+    if let Some(u) = retrace_arch::host::os_refusal(&gate_os()) { return Err((4, u.line())); }
     if let Err(why) = retrace_core::ipa_check() {
-        say(&retrace_arch::Unsupported::new(retrace_arch::WallCategory::MacosVersion, why).line());
-        return Err(4);
+        return Err((4, retrace_arch::Unsupported::new(retrace_arch::WallCategory::MacosVersion, why).line()));
     }
-    if let Err(why) = retrace_core::hypervisor_check() { return Err(no_hypervisor(&why)); }
+    if let Err(why) = retrace_core::hypervisor_check() { return Err((2, format!("retrace: {}", no_hypervisor_text(&why)))); }
     Ok(())
 }
 
 /// R2: the one line for a process the hypervisor refuses, most often for want of the entitlement.
-fn no_hypervisor(why: &str) -> i32 {
+fn no_hypervisor_text(why: &str) -> String {
     let exe = std::env::current_exe().unwrap_or_else(|_| "retrace".into());
-    bad_input(&format!("cannot create a VM ({why}). retrace needs the com.apple.security.hypervisor \
-        entitlement. {}", signing_fix(&exe)))
+    format!("cannot create a VM ({why}). retrace needs the com.apple.security.hypervisor \
+        entitlement. {}", signing_fix(&exe))
 }
 
 /// The fix text for an unsigned `exe` (M56 section 3f), one that works without the repository: the
@@ -286,22 +292,35 @@ fn signing_fix(exe: &Path) -> String {
 
 /// What `retrace record` was given (M56 section 3b): options come before the program, and
 /// everything after the program is the program's.
-#[derive(Debug, PartialEq)]
-struct RecordArgs { out: Option<String>, status: Option<String>, program: String, args: Vec<String> }
+///
+/// M63b: `--child` records as a recorded program's child process (see `childrec.rs`); `--argv0 <s>` is the
+/// program's `argv[0]` when it is not the path; `--stall-ends` and `--fork-ends` are `RETRACE_STALL_ENDS=1` and
+/// `RETRACE_FORK_ENDS=1`.
+#[derive(Debug, PartialEq, Default)]
+struct RecordArgs {
+    out: Option<String>, status: Option<String>, program: String, args: Vec<String>,
+    child: bool, argv0: Option<String>, stall_ends: bool, fork_ends: bool,
+}
 
 /// `a` is the whole argv. `Err` is the usage line.
 fn parse_record_args(a: &[String]) -> Result<RecordArgs, String> {
     let mut i = 2;
-    let mut out = None;
-    let mut status = None;
+    let mut r = RecordArgs::default();
     loop {
         match a.get(i).map(String::as_str) {
+            Some("--child") => { r.child = true; i += 1; }
+            Some("--stall-ends") => { r.stall_ends = true; i += 1; }
+            Some("--fork-ends") => { r.fork_ends = true; i += 1; }
+            Some("--argv0") => match a.get(i + 1) {
+                Some(s) => { r.argv0 = Some(s.clone()); i += 2; }
+                None => return Err(RECORD_USAGE.into()),
+            },
             Some("--status") => match a.get(i + 1) {
-                Some(f) => { status = Some(f.clone()); i += 2; }
+                Some(f) => { r.status = Some(f.clone()); i += 2; }
                 None => return Err(RECORD_USAGE.into()),
             },
             Some("-o") => match a.get(i + 1) {
-                Some(t) => { out = Some(t.clone()); i += 2; }
+                Some(t) => { r.out = Some(t.clone()); i += 2; }
                 None => return Err(RECORD_USAGE.into()),
             },
             Some("--") => { i += 1; break; }
@@ -309,7 +328,7 @@ fn parse_record_args(a: &[String]) -> Result<RecordArgs, String> {
         }
     }
     match a.get(i) {
-        Some(p) => Ok(RecordArgs { out, status, program: p.clone(), args: a[i + 1..].to_vec() }),
+        Some(p) => { r.program = p.clone(); r.args = a[i + 1..].to_vec(); Ok(r) }
         None => Err(RECORD_USAGE.into()),
     }
 }
@@ -318,7 +337,13 @@ fn parse_record_args(a: &[String]) -> Result<RecordArgs, String> {
 /// name is still reachable as `./--help`, or after `--`.
 fn record_wants_help(a: &[String]) -> bool {
     let mut i = 2;
-    while matches!(a.get(i).map(String::as_str), Some("-o" | "--status")) { i += 2; }
+    loop {
+        match a.get(i).map(String::as_str) {
+            Some("-o" | "--status" | "--argv0") => i += 2,
+            Some("--child" | "--stall-ends" | "--fork-ends") => i += 1,
+            _ => break,
+        }
+    }
     matches!(a.get(i).map(String::as_str), Some("--help" | "-h"))
 }
 
@@ -340,25 +365,45 @@ fn trace_path(out: Option<&str>, program: &str, dir: Option<&std::ffi::OsStr>) -
 
 /// `record [-o <trace>] <program> [<args>...]`. LC_LOAD_DYLINKER present records through the named
 /// dylinker (real dyld); absent, the freestanding static path.
+///
+/// M63b: with `--child` every failure before the program's first instruction runs the program natively
+/// instead (`childrec::exec_native`), and the end is `childrec::exit_like`, so the parent sees the child.
 fn record(a: &[String]) -> i32 {
     if record_wants_help(a) { say_out(&help()); return 0; }
-    let r = match parse_record_args(a) { Ok(r) => r, Err(u) => return bad_input(&u) };
+    let mut r = match parse_record_args(a) { Ok(r) => r, Err(u) => return bad_input(&u) };
+    if r.stall_ends { std::env::set_var("RETRACE_STALL_ENDS", "1"); }
+    if r.fork_ends { std::env::set_var("RETRACE_FORK_ENDS", "1"); }
+    if r.child {
+        childrec::clear_crash_ports();
+        r.out = r.out.as_deref().map(childrec::substitute_pid);
+        r.status = r.status.as_deref().map(childrec::substitute_pid);
+    }
     let guest = &r.program;
+    // Guest argv: argv[0] is the path as typed (what dyld's `executable_path=` is derived from), unless
+    // `--argv0` names another, which changes only what the program sees.
+    let mut argv = vec![r.argv0.clone().unwrap_or_else(|| guest.clone())];
+    argv.extend(r.args.iter().cloned());
+    // A failure before the program starts: bad input for `record`, the program itself for `--child`.
+    let bail = |line: &str, reason: &str| -> i32 {
+        if r.child { childrec::exec_native(guest, &argv, &program_env(), r.status.as_deref(), reason) }
+        bad_input(line)
+    };
     let bytes = match std::fs::read(guest) {
         Ok(b) => b,
         Err(e) => {
             let hint = if guest.contains('/') { String::new() }
                 else { format!(" - give a path, such as ./{guest} or /bin/{guest}") };
-            return bad_input(&format!("cannot read {guest}: {e}{hint}"));
+            return bail(&format!("cannot read {guest}: {e}{hint}"), "cannot read the program");
         }
     };
     let exe = match retrace_guest::try_parse_macho(&bytes) {
         Ok(l) => l,
-        Err(why) => return bad_input(&format!("{guest} {why}")),
+        Err(why) => return bail(&format!("{guest} {why}"), &format!("the image is not one retrace records: {why}")),
     };
     let dynamic = exe.dylinker.is_some();
+    if r.child && !dynamic { return bail("", "static image"); }
     if !dynamic && !r.args.is_empty() {
-        return bad_input(&format!("a static program takes no arguments ({guest}); {RECORD_USAGE}"));
+        return bail(&format!("a static program takes no arguments ({guest}); {RECORD_USAGE}"), "static image with arguments");
     }
     let named = r.out.is_some();
     let dir = std::env::var_os("RETRACE_DIR");
@@ -371,28 +416,35 @@ fn record(a: &[String]) -> i32 {
         }
     }
     let out = out_path.to_string_lossy().into_owned();
-    // Guest argv: argv[0] is the path as typed (what dyld's `executable_path=` is derived from).
-    let mut argv = vec![guest.clone()];
-    argv.extend(r.args.iter().cloned());
     let envp = if dynamic { program_env() } else { Vec::new() };
     // M51 section 3f (R3): refused before the VM exists, so nothing is written.
     let size = retrace_core::start_args_bytes(&argv, &envp);
     if size > retrace_core::START_ARGS_LIMIT {
-        return bad_input(&format!("the arguments and environment take {} KiB, more than retrace's limit of {} KiB - run it \
-            under `env -i` with only what the program needs", size.div_ceil(1024), retrace_core::START_ARGS_LIMIT / 1024));
+        return bail(&format!("the arguments and environment take {} KiB, more than retrace's limit of {} KiB - run it \
+            under `env -i` with only what the program needs", size.div_ceil(1024), retrace_core::START_ARGS_LIMIT / 1024),
+            "the arguments and environment are too large to record");
     }
-    if let Err(code) = vm_preflight() { return code; }
+    if r.child {
+        if let Err((_, line)) = vm_refusal() { return bail("", &line); }
+        // Whether the trace can be created is learned before the program starts, and the probe file is gone
+        // again at once, so a failure from here on (VM creation) leaves nothing behind.
+        match std::fs::File::create(&out) {
+            Ok(f) => { drop(f); let _ = std::fs::remove_file(&out); }
+            Err(e) => return bail("", &format!("cannot create the trace {out}: {e}")),
+        }
+    } else if let Err(code) = vm_preflight() { return code; }
     let summary = if dynamic {
         let dyld_path = exe.dylinker.clone().unwrap_or_else(|| retrace_guest::DYLD_PATH.to_string());
         let dyld_bytes = std::fs::read(&dyld_path).unwrap_or_else(|e| panic!("read dyld {dyld_path}: {e}"));
         let dyld = retrace_guest::parse_macho(retrace_guest::slice_arm64e(&dyld_bytes));
-        retrace_core::record_dynamic_opts(&exe, &dyld, &argv, Path::new(&out), live(envp))
+        retrace_core::record_dynamic_exec_opts(&exe, &dyld, &argv, guest, Path::new(&out), live(envp))
     } else {
         retrace_core::record_opts(&exe, Path::new(&out), live(envp))
     };
     match summary {
         Ok(s) => {
-            let code = finish(s.fall_throughs, &s.outcome, r.status.is_some());
+            let code = finish(s.fall_throughs, &s.outcome, r.status.is_some() || r.child);
+            if r.child { childrec::exit_like(&s.outcome, r.status.as_deref()) }
             if let Some(f) = r.status.as_deref() { write_status(f, &s.outcome); }
             if !named { say(&format!("retrace: saved the recording to {out}")); }
             code
@@ -431,9 +483,12 @@ fn status_json(outcome: &retrace_core::Outcome) -> String {
 
 /// Write the status file whole or not at all: to `<file>.tmp`, then a rename. A failure is retrace's own
 /// line on stderr and changes nothing else about the recording.
-fn write_status(file: &str, outcome: &retrace_core::Outcome) {
+fn write_status(file: &str, outcome: &retrace_core::Outcome) { write_status_text(file, &status_json(outcome)); }
+
+/// `write_status` for a status object already rendered (a child recorder's `kind: native`).
+fn write_status_text(file: &str, json: &str) {
     let tmp = format!("{file}.tmp");
-    let r = std::fs::write(&tmp, status_json(outcome) + "\n").and_then(|()| std::fs::rename(&tmp, file));
+    let r = std::fs::write(&tmp, json.to_string() + "\n").and_then(|()| std::fs::rename(&tmp, file));
     if let Err(e) = r { say(&format!("retrace: cannot write the status file {file}: {e}")); }
 }
 
@@ -551,13 +606,13 @@ mod record_args_tests {
     #[test]
     fn a_bare_program() {
         let r = parse_record_args(&v(&["retrace", "record", "./p"])).unwrap();
-        assert_eq!(r, RecordArgs { out: None, status: None, program: "./p".into(), args: vec![] });
+        assert_eq!(r, RecordArgs { program: "./p".into(), ..Default::default() });
     }
 
     #[test]
     fn options_after_the_program_are_the_programs() {
         let r = parse_record_args(&v(&["retrace", "record", "-o", "t", "./p", "-o", "x", "--help"])).unwrap();
-        assert_eq!(r, RecordArgs { out: Some("t".into()), status: None, program: "./p".into(), args: v(&["-o", "x", "--help"]) });
+        assert_eq!(r, RecordArgs { out: Some("t".into()), program: "./p".into(), args: v(&["-o", "x", "--help"]), ..Default::default() });
     }
 
     #[test]
@@ -568,6 +623,38 @@ mod record_args_tests {
         assert_eq!(r.program, "./p");
         assert_eq!(r.args, v(&["a"]));
         assert!(parse_record_args(&v(&["retrace", "record", "--status"])).is_err());
+    }
+
+    #[test]
+    fn the_child_options_parse_with_and_without_child() {
+        let r = parse_record_args(&v(&["retrace", "record", "--child", "--stall-ends", "--fork-ends", "--argv0", "foo",
+                                        "--status", "s-{pid}", "-o", "t-{pid}", "--", "./p", "--child", "a"])).unwrap();
+        assert_eq!(r, RecordArgs {
+            out: Some("t-{pid}".into()), status: Some("s-{pid}".into()), program: "./p".into(), args: v(&["--child", "a"]),
+            child: true, argv0: Some("foo".into()), stall_ends: true, fork_ends: true,
+        });
+        let r = parse_record_args(&v(&["retrace", "record", "--stall-ends", "-o", "t", "./p"])).unwrap();
+        assert_eq!((r.child, r.stall_ends, r.fork_ends, r.argv0.as_deref()), (false, true, false, None));
+        let r = parse_record_args(&v(&["retrace", "record", "--fork-ends", "./p"])).unwrap();
+        assert_eq!((r.child, r.stall_ends, r.fork_ends), (false, false, true));
+        let r = parse_record_args(&v(&["retrace", "record", "--argv0", "x", "./p"])).unwrap();
+        assert_eq!((r.child, r.argv0.as_deref()), (false, Some("x")));
+        let r = parse_record_args(&v(&["retrace", "record", "--child", "./p"])).unwrap();
+        assert!(r.child && r.argv0.is_none() && !r.stall_ends && !r.fork_ends);
+    }
+
+    #[test]
+    fn the_child_options_after_the_program_are_the_programs() {
+        let r = parse_record_args(&v(&["retrace", "record", "./p", "--child", "--argv0", "x", "--fork-ends"])).unwrap();
+        assert!(!r.child && r.argv0.is_none() && !r.fork_ends);
+        assert_eq!(r.args, v(&["--child", "--argv0", "x", "--fork-ends"]));
+    }
+
+    #[test]
+    fn argv0_without_a_value_is_an_error_and_the_options_do_not_hide_help() {
+        assert!(parse_record_args(&v(&["retrace", "record", "--child", "--argv0"])).is_err());
+        assert!(record_wants_help(&v(&["retrace", "record", "--child", "--argv0", "x", "--stall-ends", "--help"])));
+        assert!(!record_wants_help(&v(&["retrace", "record", "--child", "./p", "--help"])));
     }
 
     #[test]

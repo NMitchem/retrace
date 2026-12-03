@@ -187,6 +187,12 @@ pub fn record_dynamic_opts(exe: &retrace_guest::Loaded, dyld: &retrace_guest::Lo
     record_box(Box_::load_dynamic_env(exe, dyld, argv, &opts.envp), trace_path, opts.sink)
 }
 
+/// M63b: `record_dynamic_opts` with dyld's `executable_path=` apart from `argv[0]` (`record --argv0`).
+pub fn record_dynamic_exec_opts(exe: &retrace_guest::Loaded, dyld: &retrace_guest::Loaded, argv: &[String],
+                                exec_path: &str, trace_path: &Path, opts: RecordOpts) -> Result<RecordSummary, String> {
+    record_box(Box_::load_dynamic_env_at(exe, dyld, argv, &opts.envp, exec_path.as_bytes()), trace_path, opts.sink)
+}
+
 /// M16 Task 9: the decision made about a thread's pending set at an unmask (`sigprocmask`/
 /// `pthread_sigmask`) or, since M17, a wake (`__ulock_wake`) that just made a peer runnable.
 /// Written ONCE and called by record's mask and wake arms and replay's mirrors with the SAME
