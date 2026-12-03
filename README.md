@@ -99,7 +99,7 @@ saved answers back. It never calls the kernel, so it's exact. Going backwards is
 instruction.
 
 If you know [rr](https://rr-project.org/), the record-and-replay debugger for Linux, retrace does that job on
-macOS. It differs in 2 ways: threads switch only when one blocks, and a child process a program starts is recorded only if it is one of the program's own binaries.
+macOS. It differs in 2 ways: threads switch only when one blocks, and a child process a program starts is recorded only if it is one of the program's own binaries, and only under `retrace test` or `retrace record --children`.
 
 The cost: about 0.3 s to start, then computation within about 11% of native. System calls that move a lot of
 memory are the slow part. [More](docs/how-it-works.md).
@@ -113,9 +113,10 @@ retrace is a technical preview. These are the limits you'll hit first:
 - Network support is minimal. `curl` stops, and so does any program that looks up a host name (`getaddrinfo`)
   or serves (`bind`, `listen`, `accept`). A client that connects to a numeric address records and replays.
 - A recording covers a process and its own child binaries. A program can replace itself with `exec` or start child
-  processes. A child that is one of the program's own binaries (in a cargo project, anything in the same target
-  directory) is recorded too, beside the parent's recording, and `retrace debug` lists it. Any other child runs
-  natively and isn't recorded.
+  processes. Under `retrace test` (unless `RETRACE_CHILDREN=0`) and `retrace record --children`, a child that is one of
+  the program's own binaries (in a cargo project, anything in the same target directory) is recorded too, beside the
+  parent's recording, and `retrace debug` lists it. Plain `retrace record` records the parent only. Any other child
+  runs natively and isn't recorded.
 - Threads switch only when one blocks, so a race that needs 2 threads running at once won't reproduce.
 
 When a program reaches something retrace can't run, retrace prints 1 line naming the call and a link to
