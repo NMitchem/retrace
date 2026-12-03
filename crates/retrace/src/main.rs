@@ -626,6 +626,11 @@ fn debug_cmd(a: &[String]) -> i32 {
     if let Err(e) = check_recording(trace) { return bad_input(&e); }
     if let Err(code) = vm_preflight() { return code; }
     if let Err(code) = host_pin(trace) { return code; }
+    // The control for a child summary that does not finish; debug builds only, as RETRACE_DEBUG_PANIC is.
+    #[cfg(debug_assertions)]
+    if let (Some(_), Some(n)) = (std::env::var_os("RETRACE_CHILD_SUMMARY"), std::env::var("RETRACE_DEBUG_CHILD_SUMMARY_HANG").ok().and_then(|v| v.parse::<u64>().ok())) {
+        std::thread::sleep(std::time::Duration::from_secs(n));
+    }
     let mode = if json { debug::Mode::Json } else { debug::Mode::Text };
     match debug::run_script_mode(Path::new(trace), script, mode, &mut std::io::stdout()) {
         Ok(()) => 0,

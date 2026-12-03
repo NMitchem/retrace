@@ -2035,7 +2035,8 @@ impl Exec<'_> {
     /// M63b: the recording's direct recorded children, each summarised once per session.
     fn children(&mut self) -> &[crate::childsum::Child] {
         let trace = self.trace;
-        self.children.get_or_insert_with(|| crate::childsum::gather(trace))
+        let nested = std::env::var_os("RETRACE_CHILD_SUMMARY").is_some();
+        self.children.get_or_insert_with(|| if nested { Vec::new() } else { crate::childsum::gather(trace) })
     }
 }
 
@@ -2437,7 +2438,8 @@ fn child_lines<W: Write>(out: &mut W, c: &crate::childsum::Child) -> Result<(), 
 fn children_after_read<W: Write>(out: &mut W, lw: &J, children: &[crate::childsum::Child], listed: &mut bool) -> Result<(), String> {
     use crate::explain::{get, get_str};
     let name = get(lw, "syscall").and_then(|s| get_str(s, "name")).unwrap_or("");
-    if get_str(lw, "kind") != Some("syscall") || !name.starts_with("read") && !name.starts_with("pread") || children.is_empty() || *listed { return Ok(()); }
+    let read = matches!(name.strip_suffix("_nocancel").unwrap_or(name), "read" | "readv" | "pread" | "preadv");
+    if get_str(lw, "kind") != Some("syscall") || !read || children.is_empty() || *listed { return Ok(()); }
     *listed = true;
     line(out, format_args!("retrace:   it was read from a file or pipe; this run's recorded children:"))?;
     for c in children { child_lines(out, c)?; }

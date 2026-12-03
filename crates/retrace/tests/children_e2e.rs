@@ -86,6 +86,13 @@ fn reports() -> Option<Vec<String>> {
     Some(names)
 }
 
+/// The reports added since `before` that name this fixture, the test binary or retrace: other processes' reports
+/// coming and going in the directory are not ours.
+fn new_reports(before: &Option<Vec<String>>) -> Vec<String> {
+    let (Some(before), Some(after)) = (before, reports()) else { return Vec::new() };
+    after.into_iter().filter(|n| !before.contains(n) && (n.contains("clitool") || n.contains("retrace") || n.starts_with("cli-"))).collect()
+}
+
 fn replay(trace: &Path) -> util::Bounded {
     util::run_bounded(util::bin(), &["replay", trace.to_str().unwrap()], &[], BOUND)
 }
@@ -144,7 +151,7 @@ fn check(mode: &str, want: Want, nested: bool) {
     }
     assert_eq!(leftovers(&dir), Vec::<String>::new(), "{mode}: no status file or partial is left");
     if matches!(mode, "segv" | "abort") { std::thread::sleep(std::time::Duration::from_secs(4)); }
-    assert_eq!(reports(), before, "{mode}: no new crash report");
+    assert_eq!(new_reports(&before), Vec::<String>::new(), "{mode}: no new crash report");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -660,5 +667,27 @@ fn summary_lists_the_recorded_child_as_json_and_text() {
     let ov: serde_json::Value = serde_json::from_str(String::from_utf8_lossy(&own.stdout).lines().next().unwrap()).unwrap();
     assert!(ov.get("children").is_none(), "{ov}");
     assert_eq!(ov["panics"].as_array().unwrap().len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A child summary that never finishes is cut off at its share of `RETRACE_EXPLAIN_SECS` (half), the child is listed
+/// as unread under its trace's name, the parent's summary still ends, and no summary process is left running.
+#[test]
+fn a_child_summary_that_hangs_is_cut_off_and_leaves_no_process() {
+    let Some(f) = have("a_child_summary_that_hangs_is_cut_off_and_leaves_no_process") else { return };
+    let dir = fresh_dir("sum-hang");
+    let (_r, parent, kids) = failing(f, "panic", &dir);
+    let o = util::run_bounded(util::bin(), &["debug", parent.to_str().unwrap(), "--json"],
+        &[("RETRACE_EXPLAIN_SECS", "6"), ("RETRACE_DEBUG_CHILD_SUMMARY_HANG", "120")], BOUND);
+    assert_eq!(o.code, Some(0), "{}", o.stderr);
+    let v: serde_json::Value = serde_json::from_str(String::from_utf8_lossy(&o.stdout).lines().next().unwrap()).unwrap();
+    let c = &v["children"][0];
+    assert_eq!(c["ended"], "could not be read (no summary within 3 s)", "{c}");
+    assert_eq!(c["trace"], kids[0].to_str().unwrap());
+    assert_eq!(running_with(&dir), 0, "no summary process of the child is left");
+    let t = util::run_bounded(util::bin(), &["debug", parent.to_str().unwrap()],
+        &[("RETRACE_EXPLAIN_SECS", "6"), ("RETRACE_DEBUG_CHILD_SUMMARY_HANG", "120")], BOUND);
+    let name = kids[0].file_name().unwrap().to_str().unwrap();
+    assert!(String::from_utf8_lossy(&t.stdout).contains(&format!("({name}) could not be read")), "{}", String::from_utf8_lossy(&t.stdout));
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -28,7 +28,11 @@ pub struct Child {
 
 impl Child {
     /// The program's file name: what the lines call it.
-    pub fn name(&self) -> &str { Path::new(&self.program).file_name().and_then(|n| n.to_str()).unwrap_or(&self.program) }
+    /// A child whose summary could not be read has no program: its trace's file name stands in.
+    pub fn name(&self) -> &str {
+        let from = if self.program.is_empty() { self.trace.as_path() } else { Path::new(&self.program) };
+        from.file_name().and_then(|n| n.to_str()).unwrap_or(&self.program)
+    }
 
     /// Whether it ended in a way a reader should look at: not exit 0, or a panic caught on the way.
     pub fn abnormal(&self) -> bool { self.ended != "exited 0" || !self.panics.is_empty() }
@@ -76,7 +80,9 @@ pub fn direct_children(trace: &Path) -> Vec<(u64, PathBuf)> {
 pub fn gather(trace: &Path) -> Vec<Child> {
     let kids = direct_children(trace);
     if kids.is_empty() { return Vec::new(); }
-    let secs: u64 = std::env::var("RETRACE_EXPLAIN_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
+    // The children run at once and share half of what `explain` is given (`runner.rs` bounds the whole command by
+    // `RETRACE_EXPLAIN_SECS`, and the parent has its own work beside this), so a slow child cannot push it past that.
+    let secs: u64 = (std::env::var("RETRACE_EXPLAIN_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(60) / 2).max(1);
     let exe = std::env::current_exe().unwrap_or_else(|_| "retrace".into());
     std::thread::scope(|s| {
         let hs: Vec<_> = kids.iter().map(|(pid, t)| {
@@ -94,7 +100,9 @@ fn unread(pid: u64, trace: &Path, why: &str) -> Child {
 
 fn summarise(exe: &Path, pid: u64, trace: &Path, secs: u64) -> Child {
     let mut cmd = std::process::Command::new(exe);
-    cmd.arg("debug").arg(trace).arg("--json");
+    // `RETRACE_CHILD_SUMMARY`: this summary does not gather the child's own children, so it starts no process of its
+    // own that a timeout here could leave running.
+    cmd.arg("debug").arg(trace).arg("--json").env("RETRACE_CHILD_SUMMARY", "1");
     let out = match crate::tool::run(&mut cmd, None, secs) {
         Ok(o) => o,
         Err(crate::tool::ToolError::TimedOut) => return unread(pid, trace, &format!("no summary within {secs} s")),

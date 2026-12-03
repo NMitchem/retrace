@@ -34,9 +34,9 @@ sight of the assert that caught it.
   (`posix_spawn`, `system()`, `popen()`, Rust's `Command`), but it runs natively and isn't recorded, and its output
   to the terminal is absent on replay. A child that is the project's own binary (in a cargo project, anything in the
   same target directory) is recorded as a trace beside the parent's: `retrace debug <trace>` lists it under
-  `children`, and a failing `retrace test` names it with an `ask:` line to debug it. Under `retrace record`, `fork` fails with `EAGAIN`, retrace prints a
-  `retrace: refused:` line and the program goes on; under `retrace test`, a `fork` ends the recording and the binary
-  runs natively.
+  `children`, and a failing `retrace test` names it with an `ask:` line to debug it. Under `retrace record`, `fork`
+  fails with `EAGAIN`, retrace prints a `retrace: refused:` line and the program goes on; under `retrace test`, a
+  `fork` ends the recording and the binary runs natively.
 - GUI programs, or ones that need a daemon or XPC service (`RETRACE_VERBOSE=1` shows each refused call).
 - Races that need preemption. Guest threads switch only when one blocks, so a race that depends on the scheduler
   interrupting a thread won't reproduce.
