@@ -2341,7 +2341,7 @@ impl Exec<'_> {
                                         let (wn, wk) = pos_of(&o.last_write);
                                         if get(&o.last_write, "found") == Some(&J::Bool(true)) {
                                             print_writer(out, &o.last_write, tyname, (wn, wk))?;
-                                            children_after_read(out, &o.last_write, &children, &mut children_listed)?;
+                                            children_after_read(out, &o.last_write, &children, &trace, &mut children_listed)?;
                                             if pi == 0 { ask = ask_of(wn, wk); }
                                         } else {
                                             line(out, format_args!("retrace:   no earlier write to it: it holds what it held when the program started"))?;
@@ -2371,7 +2371,7 @@ impl Exec<'_> {
                                             line(out, format_args!("retrace:   left is a value computed on the assert line ({loc}), not stored elsewhere: ask: {}", ask_of(sn, sk)))?;
                                         } else if get(&lw, "found") == Some(&J::Bool(true)) {
                                             print_writer(out, &lw, tyname, (sn, sk))?;
-                                            children_after_read(out, &lw, &children, &mut children_listed)?;
+                                            children_after_read(out, &lw, &children, &trace, &mut children_listed)?;
                                             if pi == 0 { ask = ask_of(sn, sk); }
                                         } else {
                                             line(out, format_args!("retrace:   no earlier write to it: it holds what it held when the program started"))?;
@@ -2409,7 +2409,8 @@ impl Exec<'_> {
         }
         // A child that ended badly, unless the lines above already listed every child.
         if !children_listed {
-            for c in children.iter().filter(|c| c.abnormal()) { child_lines(out, c)?; }
+            let bad: Vec<&crate::childsum::Child> = children.iter().filter(|c| c.abnormal()).collect();
+            child_list(out, &bad, &trace)?;
         }
         for n in &notes { line(out, format_args!("retrace:   note: {n}"))?; }
         line(out, format_args!("retrace:   ask: {ask}"))?;
@@ -2435,14 +2436,26 @@ fn child_lines<W: Write>(out: &mut W, c: &crate::childsum::Child) -> Result<(), 
 
 /// After `print_writer` named a `read`-family system call as the last write of the operand: the bytes came from a
 /// file or a pipe, which `explain` does not follow, so with recorded children it lists every one of them.
-fn children_after_read<W: Write>(out: &mut W, lw: &J, children: &[crate::childsum::Child], listed: &mut bool) -> Result<(), String> {
+fn children_after_read<W: Write>(out: &mut W, lw: &J, children: &[crate::childsum::Child], trace: &str, listed: &mut bool) -> Result<(), String> {
     use crate::explain::{get, get_str};
     let name = get(lw, "syscall").and_then(|s| get_str(s, "name")).unwrap_or("");
     let read = matches!(name.strip_suffix("_nocancel").unwrap_or(name), "read" | "readv" | "pread" | "preadv");
     if get_str(lw, "kind") != Some("syscall") || !read || children.is_empty() || *listed { return Ok(()); }
     *listed = true;
     line(out, format_args!("retrace:   it was read from a file or pipe; this run's recorded children:"))?;
-    for c in children { child_lines(out, c)?; }
+    child_list(out, &children.iter().collect::<Vec<_>>(), trace)
+}
+
+/// The most children `explain` describes; the rest are one line naming the command that lists them.
+const EXPLAIN_CHILD_CAP: usize = 3;
+
+/// `child_lines` for at most `EXPLAIN_CHILD_CAP` children, in the order given (the kept traces' pid order: the
+/// recording does not keep spawn order), then one line for the rest.
+fn child_list<W: Write>(out: &mut W, cs: &[&crate::childsum::Child], trace: &str) -> Result<(), String> {
+    for c in cs.iter().take(EXPLAIN_CHILD_CAP) { child_lines(out, c)?; }
+    if cs.len() > EXPLAIN_CHILD_CAP {
+        line(out, format_args!("retrace:   and {} more: retrace debug {trace}", cs.len() - EXPLAIN_CHILD_CAP))?;
+    }
     Ok(())
 }
 
@@ -2645,6 +2658,22 @@ mod tests {
     fn frame(function: Option<&str>, pc: u64, offset: Option<u64>) -> J {
         J::Obj(vec![("pc", hex(pc)), ("function", function.map_or(J::Null, |f| J::Str(f.into()))),
             ("offset", offset.map_or(J::Null, J::UInt))])
+    }
+
+    #[test] fn explain_describes_three_children_and_counts_the_rest() {
+        let kid = |pid: u64| crate::childsum::Child { pid, program: "/p/clitool".into(), trace: format!("/d/t.child-{pid}.retrace").into(),
+            ended: "exited 2".into(), code: Some(2), signal: None, panics: Vec::new(), stderr_tail: String::new() };
+        let kids: Vec<crate::childsum::Child> = (1..=5).map(kid).collect();
+        let refs: Vec<&crate::childsum::Child> = kids.iter().collect();
+        let mut out = Vec::new();
+        child_list(&mut out, &refs, "/d/t.retrace").unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text.matches("retrace: child ").count(), 3, "{text}");
+        assert!(text.contains("child 1 ") && text.contains("child 3 ") && !text.contains("child 4 "), "{text}");
+        assert!(text.ends_with("retrace:   and 2 more: retrace debug /d/t.retrace\n"), "{text}");
+        let mut out = Vec::new();
+        child_list(&mut out, &refs[..3], "/d/t.retrace").unwrap();
+        assert!(!String::from_utf8(out).unwrap().contains("more"));
     }
 
     #[test] fn a_panic_s_own_assert_failed_is_its_function_start() {

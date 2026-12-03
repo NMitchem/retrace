@@ -76,21 +76,33 @@ pub fn direct_children(trace: &Path) -> Vec<(u64, PathBuf)> {
     v
 }
 
-/// Every direct recorded child of `trace`, each summarised in a process of its own (all at once).
+/// At most this many child summaries run at once: each is a VM of its own.
+const AT_ONCE: usize = 4;
+
+/// Every direct recorded child of `trace`, each summarised in a process of its own, `AT_ONCE` at a time.
 pub fn gather(trace: &Path) -> Vec<Child> {
     let kids = direct_children(trace);
     if kids.is_empty() { return Vec::new(); }
-    // The children run at once and share half of what `explain` is given (`runner.rs` bounds the whole command by
-    // `RETRACE_EXPLAIN_SECS`, and the parent has its own work beside this), so a slow child cannot push it past that.
-    let secs: u64 = (std::env::var("RETRACE_EXPLAIN_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(60) / 2).max(1);
+    // The summaries share half of what `explain` is given (`runner.rs` bounds the whole command by
+    // `RETRACE_EXPLAIN_SECS`, and the parent has its own work beside this): that half is split over the rounds of
+    // `AT_ONCE`, so a slow child cannot push the command past it.
+    let half: u64 = std::env::var("RETRACE_EXPLAIN_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(60) / 2;
+    let secs = (half / kids.len().div_ceil(AT_ONCE) as u64).max(1);
     let exe = std::env::current_exe().unwrap_or_else(|_| "retrace".into());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let done: std::sync::Mutex<Vec<Option<Child>>> = std::sync::Mutex::new(vec![None; kids.len()]);
     std::thread::scope(|s| {
-        let hs: Vec<_> = kids.iter().map(|(pid, t)| {
-            let exe = &exe;
-            s.spawn(move || summarise(exe, *pid, t, secs))
-        }).collect();
-        hs.into_iter().zip(&kids).map(|(h, (pid, t))| h.join().unwrap_or_else(|_| unread(*pid, t, "its summary panicked"))).collect()
-    })
+        for _ in 0..AT_ONCE.min(kids.len()) {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let Some((pid, t)) = kids.get(i) else { break };
+                let c = summarise(&exe, *pid, t, secs, i);
+                if let Ok(mut d) = done.lock() { d[i] = Some(c); }
+            });
+        }
+    });
+    let done = done.into_inner().unwrap_or_default();
+    kids.iter().zip(done).map(|((pid, t), c)| c.unwrap_or_else(|| unread(*pid, t, "its summary panicked"))).collect()
 }
 
 fn unread(pid: u64, trace: &Path, why: &str) -> Child {
@@ -98,12 +110,24 @@ fn unread(pid: u64, trace: &Path, why: &str) -> Child {
         signal: None, panics: Vec::new(), stderr_tail: String::new() }
 }
 
-fn summarise(exe: &Path, pid: u64, trace: &Path, secs: u64) -> Child {
+fn summarise(exe: &Path, pid: u64, trace: &Path, secs: u64, index: usize) -> Child {
+    // A fresh TMPDIR of its own, removed when the summary ends, so a summary killed at its deadline leaves no
+    // `retrace-dsym-*` directory (its `dsymutil` output goes there) in the caller's.
+    let scratch = std::env::temp_dir().join(format!("retrace-childsum-{}-{index}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    let made = std::fs::create_dir_all(&scratch).is_ok();
+    let child = summarise_in(exe, pid, trace, secs, made.then_some(scratch.as_path()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    child
+}
+
+fn summarise_in(exe: &Path, pid: u64, trace: &Path, secs: u64, tmp: Option<&Path>) -> Child {
     let mut cmd = std::process::Command::new(exe);
+    if let Some(t) = tmp { cmd.env("TMPDIR", t); }
     // `RETRACE_CHILD_SUMMARY`: this summary does not gather the child's own children, so it starts no process of its
     // own that a timeout here could leave running.
     cmd.arg("debug").arg(trace).arg("--json").env("RETRACE_CHILD_SUMMARY", "1");
-    let out = match crate::tool::run(&mut cmd, None, secs) {
+    let out = match crate::tool::run_in_group(&mut cmd, None, secs) {
         Ok(o) => o,
         Err(crate::tool::ToolError::TimedOut) => return unread(pid, trace, &format!("no summary within {secs} s")),
         Err(crate::tool::ToolError::Spawn(e)) => return unread(pid, trace, &e),

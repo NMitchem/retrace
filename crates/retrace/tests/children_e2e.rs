@@ -93,6 +93,12 @@ fn new_reports(before: &Option<Vec<String>>) -> Vec<String> {
     after.into_iter().filter(|n| !before.contains(n) && (n.contains("clitool") || n.contains("retrace") || n.starts_with("cli-"))).collect()
 }
 
+/// Delete the crash reports a native run of the fixture made (by name, in the user's DiagnosticReports).
+fn remove_reports(names: &[String]) {
+    let Some(home) = std::env::var_os("HOME") else { return };
+    for n in names { let _ = std::fs::remove_file(Path::new(&home).join("Library/Logs/DiagnosticReports").join(n)); }
+}
+
 fn replay(trace: &Path) -> util::Bounded {
     util::run_bounded(util::bin(), &["replay", trace.to_str().unwrap()], &[], BOUND)
 }
@@ -106,9 +112,13 @@ fn check(mode: &str, want: Want, nested: bool) {
     let Some(f) = have(mode) else { return };
     // The native run's own crash (segv, abort) is reported by macOS, so the reports are read after it: what the
     // recorded run adds is the difference.
+    let before_native = reports();
     let nat = util::run_bounded(&f.cli, &["--exact", mode, "--test-threads=1"], &[], BOUND);
     // macOS writes the report a moment after the crash.
-    if matches!(mode, "segv" | "abort") { std::thread::sleep(std::time::Duration::from_secs(4)); }
+    if matches!(mode, "segv" | "abort") {
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        remove_reports(&new_reports(&before_native));
+    }
     let before = reports();
     let dir = fresh_dir(mode);
     let trace = dir.join("t.bin");
@@ -151,7 +161,9 @@ fn check(mode: &str, want: Want, nested: bool) {
     }
     assert_eq!(leftovers(&dir), Vec::<String>::new(), "{mode}: no status file or partial is left");
     if matches!(mode, "segv" | "abort") { std::thread::sleep(std::time::Duration::from_secs(4)); }
-    assert_eq!(new_reports(&before), Vec::<String>::new(), "{mode}: no new crash report");
+    let added = new_reports(&before);
+    remove_reports(&added);
+    assert_eq!(added, Vec::<String>::new(), "{mode}: no new crash report");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -183,6 +195,66 @@ fn the_cap_is_32_children() {
     assert_eq!(leftovers(&dir), Vec::<String>::new());
     let rp = replay(&trace);
     assert_eq!(rp.code, Some(0), "the parent replays: {}", rp.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Final review I2: recording again to the same `-o` replaces the parent, so the children the earlier recording kept
+/// are stale: only this run's child is listed and kept.
+#[test]
+fn a_second_recording_replaces_the_first_ones_children() {
+    let Some(f) = have("a_second_recording_replaces_the_first_ones_children") else { return };
+    let dir = fresh_dir("again");
+    let trace = dir.join("t.bin");
+    for _ in 0..2 {
+        let rec = util::run_bounded(util::bin(), &["record", "--children", "-o", trace.to_str().unwrap(), &f.cli,
+            "--exact", "ok", "--test-threads=1"], &[], BOUND);
+        assert_eq!(rec.code, Some(0), "{}", rec.stderr);
+    }
+    assert_eq!(child_traces(&dir).len(), 1, "{:?}", child_traces(&dir));
+    let o = util::run_bounded(util::bin(), &["debug", trace.to_str().unwrap(), "--json"], &[], BOUND);
+    let v: serde_json::Value = serde_json::from_str(String::from_utf8_lossy(&o.stdout).lines().next().unwrap()).expect("one JSON line");
+    assert_eq!(v["children"].as_array().map(Vec::len), Some(1), "{v}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Final review I3: a child the program kills is not a gap. Under `record` no line names it and no file of it is
+/// kept; under `retrace test` the binary is recorded (no fallback line) and its result is native's.
+#[test]
+fn a_child_the_program_kills_is_not_a_gap() {
+    let Some(f) = have("a_child_the_program_kills_is_not_a_gap") else { return };
+    let (b, dir) = record_cli(f, "killed", true, "t.bin", "killed-rec");
+    assert_eq!(b.code, Some(0), "{}", b.stderr);
+    let st = std::fs::read_to_string(dir.join("status")).expect("the status file");
+    assert!(!st.contains("children_incomplete"), "no gap in {st}");
+    // The program's child (`clitool killed`) is kept; its own child, the one it killed, has no file.
+    let names = child_traces(&dir);
+    assert_eq!(names.len(), 1, "{names:?}");
+    assert_eq!(names_in(&dir).iter().filter(|n| n.matches(".child-").count() > 1).count(), 0, "the killed grandchild leaves no file: {:?}", names_in(&dir));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let dir = fresh_dir("rt-killed");
+    let r = retrace_test(f, "killed", &dir, &[]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert!(!r.stderr.contains("not recorded"), "recorded, no fallback line: {}", r.stderr);
+    assert!(String::from_utf8_lossy(&r.stdout).contains("test result: ok. 1 passed"), "{}", String::from_utf8_lossy(&r.stdout));
+    assert_eq!(names_in(&dir), Vec::<String>::new());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Final review M1: a program that changes directory (the test binary's own `chdir /`) must not move where its children are kept: with a relative `-o`
+/// the child's partial is still renamed to its final name.
+#[test]
+fn a_program_that_changes_directory_still_keeps_its_children() {
+    let Some(f) = have("a_program_that_changes_directory_still_keeps_its_children") else { return };
+    let dir = fresh_dir("cdok");
+    let rec = util::run_in(&dir, &["record", "--children", "-o", "t.bin", &f.cli, "--exact", "cdok", "--test-threads=1"], &[], BOUND);
+    assert_eq!(rec.code, Some(0), "{}", rec.stderr);
+    assert!(String::from_utf8_lossy(&rec.stdout).contains("test result: ok. 1 passed"), "{}", String::from_utf8_lossy(&rec.stdout));
+    // The `clitool ok` it runs after the program's `chdir /`: kept under its final name beside the relative `-o`.
+    let names = child_traces(&dir);
+    assert_eq!(names.len(), 1, "{:?}", names_in(&dir));
+    assert!(names[0].starts_with("t.bin.child-"), "{names:?}");
+    assert_eq!(leftovers(&dir), Vec::<String>::new());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -444,7 +516,7 @@ fn a_child_that_walls_runs_the_binary_natively() {
     let lines: Vec<&str> = r.stderr.lines().filter(|l| l.starts_with("retrace: not recorded")).collect();
     assert_eq!(lines.len(), 1, "{}", r.stderr);
     assert!(lines[0].starts_with("retrace: not recorded (a child process, clitool, stopped at: ") 
-        && lines[0].contains("): running cli-") && lines[0].ends_with(" natively"), "{}", lines[0]);
+        && lines[0].contains("): the output above is from the partial recorded run; running cli-") && lines[0].ends_with(" natively"), "{}", lines[0]);
     assert!(String::from_utf8_lossy(&r.stdout).contains("test result: ok. 1 passed"), "{}", String::from_utf8_lossy(&r.stdout));
     assert_eq!(names_in(&dir), Vec::<String>::new());
     let _ = std::fs::remove_dir_all(&dir);
@@ -677,9 +749,14 @@ fn a_child_summary_that_hangs_is_cut_off_and_leaves_no_process() {
     let Some(f) = have("a_child_summary_that_hangs_is_cut_off_and_leaves_no_process") else { return };
     let dir = fresh_dir("sum-hang");
     let (_r, parent, kids) = failing(f, "panic", &dir);
+    // The summary runs under a TMPDIR of its own; the hung one leaves a `retrace-dsym-` directory in it (as a hung
+    // `dsymutil` would), which must not reach this one.
+    let tmp = fresh_dir("sum-hang-tmp");
     let o = util::run_bounded(util::bin(), &["debug", parent.to_str().unwrap(), "--json"],
-        &[("RETRACE_EXPLAIN_SECS", "6"), ("RETRACE_DEBUG_CHILD_SUMMARY_HANG", "120")], BOUND);
+        &[("RETRACE_EXPLAIN_SECS", "6"), ("RETRACE_DEBUG_CHILD_SUMMARY_HANG", "120"), ("TMPDIR", tmp.to_str().unwrap())], BOUND);
     assert_eq!(o.code, Some(0), "{}", o.stderr);
+    assert_eq!(names_in(&tmp), Vec::<String>::new(), "no summary scratch or retrace-dsym- directory is left");
+    let _ = std::fs::remove_dir_all(&tmp);
     let v: serde_json::Value = serde_json::from_str(String::from_utf8_lossy(&o.stdout).lines().next().unwrap()).unwrap();
     let c = &v["children"][0];
     assert_eq!(c["ended"], "could not be read (no summary within 3 s)", "{c}");
