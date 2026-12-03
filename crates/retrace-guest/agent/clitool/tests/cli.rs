@@ -54,6 +54,13 @@ fn nest() {
 }
 
 #[test]
+fn nestbind() {
+    let o = tool().arg("nestbind").output().unwrap();
+    assert!(o.status.success());
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "nested: bound 127.0.0.1\n");
+}
+
+#[test]
 fn bind() {
     let o = tool().arg("bind").output().unwrap();
     assert!(o.status.success());

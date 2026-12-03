@@ -129,6 +129,14 @@ pub fn children_stem(trace: &Path) -> PathBuf {
     trace.with_file_name(stem)
 }
 
+/// A diagnostic on stderr under RETRACE_VERBOSE only.
+fn note(msg: &str) {
+    if retrace_arch::verbose() {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "retrace: {msg}");
+    }
+}
+
 /// A child that was not fully recorded: its pid, its program and why.
 #[derive(Debug, PartialEq)]
 pub struct Gap { pub pid: i32, pub program: String, pub reason: String }
@@ -158,8 +166,9 @@ pub fn finish_children(out: &Path, children: &[retrace_core::RecordedChild]) -> 
             _ => None,
         };
         if let Some(reason) = why { gaps.push(Gap { pid: c.pid, program: c.program.clone(), reason }); }
-        let _ = std::fs::remove_file(&c.status);
-        let _ = std::fs::remove_file(format!("{}.tmp", c.status.display()));
+        for f in [c.status.clone(), PathBuf::from(format!("{}.tmp", c.status.display()))] {
+            if let Err(e) = std::fs::remove_file(&f) { if e.kind() != std::io::ErrorKind::NotFound { note(&format!("cannot remove {}: {e}", f.display())); } }
+        }
     }
     if !out.file_name().is_some_and(|n| n.to_string_lossy().ends_with(".partial")) {
         let stem = children_stem(out);
@@ -171,7 +180,9 @@ pub fn finish_children(out: &Path, children: &[retrace_core::RecordedChild]) -> 
             for e in rd.filter_map(|e| e.ok()) {
                 let n = e.file_name().to_string_lossy().into_owned();
                 if let Some(kept) = n.strip_prefix('.').filter(|_| n.starts_with(&prefix)).and_then(|k| k.strip_suffix(".partial")) {
-                    if kept.ends_with(".retrace") { let _ = std::fs::rename(e.path(), dir.join(kept)); }
+                    if kept.ends_with(".retrace") {
+                        if let Err(err) = std::fs::rename(e.path(), dir.join(kept)) { note(&format!("cannot keep {}: {err}", e.path().display())); }
+                    }
                 }
             }
         }
@@ -199,6 +210,75 @@ mod tests {
         assert_eq!(s("d/t.bin"), "d/t.bin");
         assert_eq!(s("d/.t.child-5.retrace.partial"), "d/t.child-5");
         assert_eq!(s("t.bin"), "t.bin");
+    }
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("retrace-finish-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn child(d: &Path, pid: i32, status: Option<&str>) -> retrace_core::RecordedChild {
+        let c = retrace_core::RecordedChild { pid, program: format!("/p/{pid}"),
+            trace: d.join(format!(".t.child-{pid}.retrace.partial")), status: d.join(format!(".t.child-{pid}.status")) };
+        std::fs::write(&c.trace, b"x").unwrap();
+        if let Some(s) = status { std::fs::write(&c.status, s).unwrap(); }
+        c
+    }
+
+    #[test]
+    fn the_gaps_are_walls_stalls_missing_unreadable_and_a_childs_own() {
+        let d = tmpdir("gaps");
+        let kids = [
+            child(&d, 1, Some(r#"{"kind":"exit","code":0,"line":""}"#)),
+            child(&d, 2, Some(r#"{"kind":"wall","line":"retrace: unsupported: x"}"#)),
+            child(&d, 3, None),
+            child(&d, 4, Some("not json")),
+            child(&d, 5, Some(r#"{"kind":"exit","code":0,"line":"","children_incomplete":[{"pid":9,"program":"g","line":"l"}]}"#)),
+            child(&d, 6, Some(r#"{"kind":"stall","line":"retrace: stalled"}"#)),
+            child(&d, 7, Some(r#"{"kind":"native","reason":"static image","line":""}"#)),
+        ];
+        let gaps = finish_children(&d.join("t.retrace"), &kids);
+        let got: Vec<(i32, &str)> = gaps.iter().map(|g| (g.pid, g.reason.as_str())).collect();
+        assert_eq!(got, vec![
+            (2, "retrace: unsupported: x"),
+            (3, "no status was written: the child recorder did not finish"),
+            (4, "its status file could not be read"),
+            (5, "a child process of it was not fully recorded"),
+            (6, "retrace: stalled"),
+        ]);
+        assert_eq!(gaps[0].line(), "retrace: child 2 (/p/2) was not fully recorded: retrace: unsupported: x");
+        let mut names: Vec<String> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        assert!(names.iter().all(|n| !n.contains("status")), "every child status is removed: {names:?}");
+        assert!(names.contains(&"t.child-1.retrace".to_string()) && !names.iter().any(|n| n.ends_with(".partial")), "{names:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_partial_recorder_leaves_its_childrens_partials_and_a_final_one_renames_nested_ones_too() {
+        let d = tmpdir("partial");
+        let kids = [child(&d, 1, Some(r#"{"kind":"exit","code":0,"line":""}"#))];
+        std::fs::write(d.join(".t.child-1.child-2.retrace.partial"), b"x").unwrap();
+        let _ = finish_children(&d.join(".t.retrace.partial"), &kids);
+        assert!(d.join(".t.child-1.retrace.partial").exists() && d.join(".t.child-1.child-2.retrace.partial").exists());
+        assert!(!d.join(".t.child-1.status").exists(), "its status is read and removed all the same");
+        let _ = finish_children(&d.join("t.retrace"), &kids);
+        assert!(d.join("t.child-1.retrace").exists() && d.join("t.child-1.child-2.retrace").exists());
+        assert!(!d.join(".t.child-1.retrace.partial").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_status_lists_the_gaps_only_when_there_are_some() {
+        let out = retrace_core::Outcome::Exit { code: 0 };
+        assert_eq!(crate::status_json(&out, &[]), r#"{"kind":"exit","code":0,"line":""}"#);
+        let g = [Gap { pid: 7, program: "/p".into(), reason: "r\"q".into() }];
+        assert_eq!(crate::status_json(&out, &g),
+            r#"{"kind":"exit","code":0,"line":"","children_incomplete":[{"pid":7,"program":"/p","line":"r\"q"}]}"#);
+        let parsed = crate::runner::parse_status(&crate::status_json(&out, &g)).unwrap();
+        assert!(parsed.children_incomplete && parsed.code == Some(0));
     }
 
     #[test]

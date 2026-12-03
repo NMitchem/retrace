@@ -26,6 +26,12 @@ fn main() {
             let o = Command::new(me).arg("ok").output().expect("run clitool ok");
             print!("nested: {}", String::from_utf8_lossy(&o.stdout));
         }
+        // The grandchild that walls: a child whose own child (`clitool bind`) cannot be recorded.
+        "nestbind" => {
+            let me = std::env::current_exe().expect("current_exe");
+            let o = Command::new(me).arg("bind").output().expect("run clitool bind");
+            print!("nested: {}", String::from_utf8_lossy(&o.stdout));
+        }
         "bind" => {
             let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
             println!("bound {}", l.local_addr().map(|a| a.ip().to_string()).unwrap_or_default());

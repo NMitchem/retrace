@@ -327,21 +327,34 @@ int main(int argc, char **argv) {
         if (rc) return 1;
         waitpid(pid, &st, 0);
         return WEXITSTATUS(st);
-    } else if (!strcmp(mode, "sib") || !strcmp(mode, "sib3")) {
-        // M63b: a program that sits beside this one ($SPAWN_SIB), which `record --children` records as a child,
-        // or, given descriptor 3 by a dup2 action (sib3), runs natively.
+    } else if (!strncmp(mode, "sib", 3)) {
+        // M63b: a program that sits beside this one ($SPAWN_SIB), which `record --children` records as a child
+        // unless the spawn is one the rule refuses: sib3 gives it descriptor 3 (dup2), sibclose1 closes this
+        // program's stdout first, sibcloseact adds a close action for 1, sibsig ignores SIGINT, sibpg asks for
+        // its own process group. The result goes to stderr, since stdout may be closed.
         const char *sib = getenv("SPAWN_SIB");
         if (!sib) return 2;
         posix_spawn_file_actions_t fa; posix_spawn_file_actions_init(&fa);
+        posix_spawnattr_t at; posix_spawnattr_init(&at);
         if (!strcmp(mode, "sib3")) {
             int z = open("/dev/null", O_RDONLY | O_CLOEXEC);
             if (z < 0) return 1;
             posix_spawn_file_actions_adddup2(&fa, z, 3);
+        } else if (!strcmp(mode, "sibclose1")) {
+            close(1);
+        } else if (!strcmp(mode, "sibcloseact")) {
+            posix_spawn_file_actions_addclose(&fa, 1);
+        } else if (!strcmp(mode, "sibsig")) {
+            signal(SIGINT, SIG_IGN);
+        } else if (!strcmp(mode, "sibpg")) {
+            posix_spawnattr_setflags(&at, POSIX_SPAWN_SETPGROUP); posix_spawnattr_setpgroup(&at, 0);
         }
         char *a[] = {(char *)sib, "exit3", NULL};
-        rc = posix_spawn(&pid, sib, &fa, NULL, a, environ);
-        if (rc) { printf("spawn errno=%d\n", rc); return 1; }
-        waitpid(pid, &st, 0); report(st);
+        rc = posix_spawn(&pid, sib, &fa, &at, a, environ);
+        if (rc) { fprintf(stderr, "spawn errno=%d\n", rc); return 1; }
+        waitpid(pid, &st, 0);
+        if (WIFSIGNALED(st)) fprintf(stderr, "signaled=%d\n", WTERMSIG(st));
+        else fprintf(stderr, "exit=%d\n", WEXITSTATUS(st));
     } else { fprintf(stderr, "spawn_dyn: unknown mode %s\n", mode); return 2; }
     return 0;
 }

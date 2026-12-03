@@ -20,7 +20,7 @@ pub struct ChildRecording { pub root: PathBuf, pub stem: PathBuf, pub stall_ends
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordedChild { pub pid: i32, pub program: String, pub trace: PathBuf, pub status: PathBuf }
 
-/// A child that runs natively, with the reason: `rule`, `fds`, `signals`, `pgroup` or `cap`.
+/// A child that runs natively, with the reason: `rule`, `fds`, `signals`, `pgroup`, `cap` or `exe`.
 pub type Unrecorded = (i32, String, &'static str);
 
 /// The record-only child-recording state of a `Box_`.
@@ -81,9 +81,19 @@ impl Box_ {
         let fds_ok = plan.actions.iter().all(|a| match a {
             FileAction::Dup2 { to, .. } => standard(to),
             FileAction::Inherit { fd } | FileAction::Open { fd, .. } => standard(fd),
-            FileAction::Close { .. } | FileAction::Chdir { .. } | FileAction::Fchdir { .. } => true,
+            // Closing a standard descriptor would start the recorder with it closed, so its own files would take
+            // that number; closing any other is a no-op for a child that holds nothing else.
+            FileAction::Close { fd } => !standard(fd),
+            FileAction::Chdir { .. } | FileAction::Fchdir { .. } => true,
         });
         if !fds_ok { return Some(Err("fds")); }
+        // The same for a standard slot the guest has closed and no action supplies again: natively the child's
+        // descriptor is closed (EBADF), the recorder's would be a file of its own.
+        let supplied = |n: u32| plan.actions.iter().any(|a| match a {
+            FileAction::Dup2 { to: fd, .. } | FileAction::Inherit { fd } | FileAction::Open { fd, .. } => *fd == n,
+            _ => false,
+        });
+        if (0..3u32).any(|n| !self.fds.is_open(u64::from(n)) && !supplied(n)) { return Some(Err("fds")); }
         // 3. The child starts with an empty mask and no ignored signal (the recorder's own start is the default).
         if sig.mask != 0 || sig.ignored { return Some(Err("signals")); }
         // 4. Its own process group would let a budget kill of the runner's group miss the recorder.
@@ -91,7 +101,7 @@ impl Box_ {
         // 5. The cap: this recording's children, and their traces' size on disk now.
         let bytes: u64 = self.child_rec.recorded.iter().filter_map(|c| std::fs::metadata(&c.trace).ok()).map(|m| m.len()).sum();
         if self.child_rec.recorded.len() >= MAX_CHILDREN || bytes >= MAX_CHILD_BYTES { return Some(Err("cap")); }
-        let exe = std::env::current_exe().ok()?;
+        let Ok(exe) = std::env::current_exe() else { return Some(Err("exe")) };
         let (dir, name) = (cfg.stem.parent().unwrap_or(Path::new("")), cfg.stem.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
         let at = |ext: &str| dir.join(format!(".{name}.child-{{pid}}.{ext}")).to_string_lossy().into_owned();
         let (trace, status) = (at("retrace.partial"), at("status"));

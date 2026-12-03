@@ -219,7 +219,7 @@ fn a_program_outside_the_root_runs_natively() {
 fn a_sibling_in_the_programs_directory_is_recorded() {
     let (rec, dir, _) = spawn_dyn("sib", Some(retrace_guest::CHILD_DYN), "sib");
     assert_eq!(rec.code, Some(0), "{}", rec.stderr);
-    assert!(String::from_utf8_lossy(&rec.stdout).contains("exit=3"), "{:?}", String::from_utf8_lossy(&rec.stdout));
+    assert!(rec.stderr.contains("exit=3"), "{}", rec.stderr);
     let names = child_traces(&dir);
     assert_eq!(names.len(), 1, "{names:?} {}", rec.stderr);
     assert!(!rec.stderr.contains("runs natively"), "{}", rec.stderr);
@@ -235,8 +235,104 @@ fn a_sibling_in_the_programs_directory_is_recorded() {
 fn a_child_given_descriptor_3_runs_natively() {
     let (rec, dir, _) = spawn_dyn("sib3", Some(retrace_guest::CHILD_DYN), "sib3");
     assert_eq!(rec.code, Some(0), "{}", rec.stderr);
-    assert!(String::from_utf8_lossy(&rec.stdout).contains("exit=3"), "{:?}", String::from_utf8_lossy(&rec.stdout));
+    assert!(rec.stderr.contains("exit=3"), "{}", rec.stderr);
     assert_eq!(child_traces(&dir), Vec::<String>::new());
     assert!(rec.stderr.contains("runs natively: fds"), "{}", rec.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The program's own result lines: stderr without retrace's.
+fn program_lines(stderr: &str) -> Vec<String> {
+    stderr.lines().filter(|l| !l.starts_with("retrace:") && !l.starts_with("[retrace")).map(String::from).collect()
+}
+
+/// A spawn the rule refuses runs natively with its reason, and the program's own lines and exit are native's.
+fn refused(mode: &str, reason: &str) {
+    let mark = fresh_dir(&format!("{mode}-native")).join("mark");
+    std::fs::write(&mark, b"").unwrap();
+    let nat = util::run_bounded(retrace_guest::SPAWN_DYN, &[mode], &[("SPAWN_MARK", mark.to_str().unwrap()),
+        ("SPAWN_SIB", retrace_guest::CHILD_DYN)], BOUND);
+    let (rec, dir, _) = spawn_dyn(mode, Some(retrace_guest::CHILD_DYN), mode);
+    assert_eq!(nat.code, Some(0), "native {mode}: {}", nat.stderr);
+    assert_eq!(rec.code, nat.code, "{mode}: {}", rec.stderr);
+    assert_eq!(program_lines(&rec.stderr), program_lines(&nat.stderr), "{mode}: the program's own lines are native's");
+    assert!(program_lines(&nat.stderr).contains(&"exit=3".to_string()), "{mode}: native's lines {}", nat.stderr);
+    assert_eq!(child_traces(&dir), Vec::<String>::new(), "{mode}: no child trace");
+    assert!(rec.stderr.contains(&format!("runs natively: {reason}")), "{mode}: {}", rec.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(mark.parent().unwrap());
+}
+
+/// A program that closed its own stdout, or a spawn that closes 1, would start the recorder with 1 closed, so the
+/// recorder's own files would take that number: both run natively (I1).
+#[test] fn a_program_with_its_stdout_closed_starts_its_child_natively() { refused("sibclose1", "fds"); }
+#[test] fn a_close_action_on_a_standard_descriptor_starts_its_child_natively() { refused("sibcloseact", "fds"); }
+#[test] fn an_ignored_signal_starts_the_child_natively() { refused("sibsig", "signals"); }
+#[test] fn its_own_process_group_starts_the_child_natively() { refused("sibpg", "pgroup"); }
+
+/// `clitool`'s test binary `mode`, recorded under `--children` (with `--status <dir>/status` when `status`), in a
+/// fresh directory, to `<dir>/<out>`.
+fn record_cli(f: &Fixture, mode: &str, status: bool, out: &str, tag: &str) -> (util::Bounded, PathBuf) {
+    let dir = fresh_dir(tag);
+    let (trace, st) = (dir.join(out), dir.join("status"));
+    let mut args = vec!["record", "--children"];
+    if status { args.extend(["--status", st.to_str().unwrap()]); }
+    args.extend(["-o", trace.to_str().unwrap(), &f.cli, "--exact", mode, "--test-threads=1"]);
+    (util::run_bounded(util::bin(), &args, &[], BOUND), dir)
+}
+
+/// A child that walls halfway (`clitool bind`): the parent recorder names it in one line, and in the status JSON as
+/// `children_incomplete`; the child's partial is kept as its trace and its status file is gone.
+#[test]
+fn a_child_that_walls_is_named_in_the_line_and_the_status() {
+    let Some(f) = have("a_child_that_walls_is_named_in_the_line_and_the_status") else { return };
+    let (b, dir) = record_cli(f, "bind", false, "t.bin", "wall-line");
+    assert!(b.stderr.contains("was not fully recorded: retrace: unsupported"), "{}", b.stderr);
+    assert!(b.stderr.lines().any(|l| l.starts_with("retrace: child ") && l.contains("clitool")), "{}", b.stderr);
+    assert_eq!(child_traces(&dir).len(), 1);
+    assert_eq!(leftovers(&dir), Vec::<String>::new());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let (b, dir) = record_cli(f, "bind", true, "t.bin", "wall-status");
+    assert!(!b.stderr.contains("was not fully recorded"), "a --status recorder is quiet: {}", b.stderr);
+    let st = std::fs::read_to_string(dir.join("status")).expect("the status file");
+    let v: serde_json::Value = serde_json::from_str(&st).unwrap_or_else(|e| panic!("{e}: {st}"));
+    let gaps = v["children_incomplete"].as_array().unwrap_or_else(|| panic!("no children_incomplete in {st}"));
+    assert_eq!(gaps.len(), 1, "{st}");
+    assert!(gaps[0]["program"].as_str().unwrap().ends_with("clitool"), "{st}");
+    assert!(gaps[0]["line"].as_str().unwrap().starts_with("retrace: unsupported"), "{st}");
+    assert!(gaps[0]["pid"].as_i64().unwrap() > 0);
+    assert_eq!(leftovers(&dir), Vec::<String>::new(), "no child status file (the recorder's own is `status`)");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// R3: a grandchild's wall makes its parent (the child) incomplete for the top recorder.
+#[test]
+fn a_grandchild_that_walls_makes_its_parent_incomplete() {
+    let Some(f) = have("a_grandchild_that_walls_makes_its_parent_incomplete") else { return };
+    let (b, dir) = record_cli(f, "nestbind", true, "t.bin", "grandwall");
+    let st = std::fs::read_to_string(dir.join("status")).expect("the status file");
+    let v: serde_json::Value = serde_json::from_str(&st).unwrap();
+    let gaps = v["children_incomplete"].as_array().unwrap_or_else(|| panic!("no children_incomplete in {st}\n{}", b.stderr));
+    assert_eq!(gaps.len(), 1, "only the child is listed: {st}");
+    assert_eq!(gaps[0]["line"], "a child process of it was not fully recorded", "{st}");
+    let names = child_traces(&dir);
+    assert_eq!(names.len(), 2, "child and grandchild traces are kept: {names:?}");
+    assert_eq!(leftovers(&dir), Vec::<String>::new());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// R2: a recorder whose own trace is a `.partial` (the runner's) leaves its children's partials unrenamed, and still
+/// reads and removes their status files.
+#[test]
+fn a_partial_recorder_leaves_its_childrens_partials() {
+    let Some(f) = have("a_partial_recorder_leaves_its_childrens_partials") else { return };
+    let (b, dir) = record_cli(f, "ok", true, ".t.retrace.partial", "partial");
+    assert_eq!(b.code, Some(0), "{}", b.stderr);
+    let mut names: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    assert!(names.iter().any(|n| n.starts_with(".t.child-") && n.ends_with(".retrace.partial")), "{names:?}");
+    assert!(!names.iter().any(|n| n.starts_with("t.child-")), "none renamed: {names:?}");
+    assert!(!names.iter().any(|n| n.contains(".child-") && n.contains(".status")), "child statuses removed: {names:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
