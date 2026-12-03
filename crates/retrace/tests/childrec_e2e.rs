@@ -225,8 +225,7 @@ fn an_error_before_the_program_starts_runs_it_natively_not_exit_2() {
 fn a_fallback_child_that_crashes_is_reported_as_natively() {
     // Task exception ports survive execve: clearing them before a fallback would make a native crash
     // unreported. (The ports are not readable as a difference through task_get_exception_ports, so the row
-    // looks for the report itself.) It leaves one crash report of child_dyn in ~/Library/Logs/DiagnosticReports,
-    // as the native crash would.
+    // looks for the report itself.) It removes the child_dyn crash report it caused.
     let Some(before) = reports() else {
         util::announce("SKIPPED a_fallback_child_that_crashes_is_reported_as_natively: DiagnosticReports is unreadable");
         return;
@@ -238,11 +237,16 @@ fn a_fallback_child_that_crashes_is_reported_as_natively() {
     let got = bounded_with(c, 120, &d, &[("RETRACE_DEBUG_PANIC_BEFORE_START", "panic")]);
     assert_eq!(got.status.signal(), Some(11), "{:?}", got.status);
     assert!(status_of(&d).contains(r#""kind":"native""#));
-    let mut found = false;
+    let mut ours: Vec<String> = Vec::new();
     for _ in 0..30 {
         std::thread::sleep(std::time::Duration::from_secs(1));
-        if reports().unwrap().iter().any(|n| !before.contains(n) && n.contains("child_dyn")) { found = true; break; }
+        ours = reports().unwrap().into_iter().filter(|n| !before.contains(n) && n.contains("child_dyn")).collect();
+        if !ours.is_empty() { break; }
     }
+    // Leave the report directory as it was found: remove exactly the reports this row caused.
+    let home = std::env::var_os("HOME").unwrap();
+    for n in &ours { let _ = std::fs::remove_file(Path::new(&home).join("Library/Logs/DiagnosticReports").join(n)); }
+    let found = !ours.is_empty();
     assert!(found, "a native crash after a fallback wrote no crash report: the crash ports were cleared too early");
 }
 
