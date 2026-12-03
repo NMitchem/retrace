@@ -291,15 +291,21 @@ fn a_swapped_stdout_and_stderr_reach_the_child_swapped() {
 /// I2: a thread that waits 4 s for a child while another sleeps on a timeout is not a stall, though the watch
 /// is at 2 s and ends the recording when it fires (`retrace test` sets both).
 #[test]
-fn waiting_for_a_child_is_not_a_stall() {
+fn waiting_for_a_child_is_not_a_stall() { not_a_stall("stallwait", "exit=0\n"); }
+
+/// I2, the poll side: the same wait, in a `poll` on a pipe the child holds.
+#[test]
+fn polling_a_childs_pipe_is_not_a_stall() { not_a_stall("stallpoll", "n=1\nexit=0\n"); }
+
+fn not_a_stall(mode: &str, want_stdout: &str) {
     let mark = fresh_mark();
     let trace = std::env::temp_dir().join(format!("retrace-spawn-stall-{}.bin", std::process::id()));
     let out = out_file(&mark);
-    let r = util::run_bounded(util::bin(), &["record", "-o", trace.to_str().unwrap(), retrace_guest::SPAWN_DYN, "stallwait"],
+    let r = util::run_bounded(util::bin(), &["record", "-o", trace.to_str().unwrap(), retrace_guest::SPAWN_DYN, mode],
         &[("SPAWN_MARK", mark.to_str().unwrap()), ("SPAWN_OUT", out.to_str().unwrap()),
           ("RETRACE_STALL_SECS", "2"), ("RETRACE_STALL_ENDS", "1")], BOUND);
     assert_eq!(r.code, Some(0), "{}", r.stderr);
     assert!(!r.stderr.contains("without blocking") && !r.stderr.contains("stall"), "no stall line: {}", r.stderr);
-    assert_eq!(String::from_utf8_lossy(&r.stdout), "exit=0\n");
+    assert_eq!(String::from_utf8_lossy(&r.stdout), want_stdout);
     let _ = std::fs::remove_file(&trace);
 }
