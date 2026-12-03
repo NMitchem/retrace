@@ -1537,6 +1537,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
             // `kill(child, 0)` never gets here: the signal-0 arm above forwards it for any pid.
             Stop::Syscall { num, args } if num == retrace_arch::SYS_KILL && b.live_child(args[0]) => {
                 let (ret, _, err, writes) = b.forward_and_diff(num, args);
+                if !err { b.note_child_kill(args[0], args[1]); }
                 w.append(&Event::Syscall { num, args, ret, ret1: 0, err, writes, thread, clock: b.take_host_clock() })
                     .map_err(|e| format!("append kill of a child: {e}"))?; count += 1;
                 b.set_x0_err_and_return(ret, err);
@@ -2104,7 +2105,11 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                         format!("fork (syscall {num}): a child that is a copy of this program")));
                 }
                 // fork_refusal_errno is EAGAIN (35), fork's documented process-limit failure (M47 R2).
-                say_err(&retrace_arch::refused_line(&retrace_arch::syscall_display(num), "EAGAIN"));
+                // M63b: a child recorder (`record --child`, which sets RETRACE_CHILD_QUIET) keeps its own lines off the
+                // child's stderr.
+                if std::env::var_os("RETRACE_CHILD_QUIET").is_none() {
+                    say_err(&retrace_arch::refused_line(&retrace_arch::syscall_display(num), "EAGAIN"));
+                }
                 w.append(&Event::Syscall { num, args, ret: e, ret1: 0, err: true, writes: vec![], thread, clock: b.take_host_clock() })
                     .map_err(|e| format!("append fork refusal: {e}"))?; count += 1;
                 b.apply_and_return(e, true, &[]);

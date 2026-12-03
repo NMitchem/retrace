@@ -9313,8 +9313,12 @@ impl Box_ {
             }
             // Not `eprintln!`, which panics once stderr's reader is gone: a diagnostic line must
             // never end a recording with the bug banner.
-            use std::io::Write;
-            let _ = writeln!(std::io::stderr(), "{line}");
+            // M63b: a child recorder (`record --child`, which sets RETRACE_CHILD_QUIET) keeps its own lines off the
+            // child's stderr.
+            if std::env::var_os("RETRACE_CHILD_QUIET").is_none() {
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "{line}");
+            }
         }
         None
     }

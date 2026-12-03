@@ -18,9 +18,11 @@ pub struct ChildRecording { pub root: PathBuf, pub stem: PathBuf, pub stall_ends
 
 /// A child started under its own recorder, with the paths its recorder writes (its pid substituted).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RecordedChild { pub pid: i32, pub program: String, pub trace: PathBuf, pub status: PathBuf }
+pub struct RecordedChild { pub pid: i32, pub program: String, pub trace: PathBuf, pub status: PathBuf,
+    /// The program sent this child a non-zero signal while it was alive: its recording is torn on purpose.
+    pub killed: bool }
 
-/// A child that runs natively, with the reason: `rule`, `fds`, `signals`, `pgroup`, `cap` or `exe`.
+/// A child that runs natively, with the reason: `rule`, `fds`, `signals`, `pgroup`, `cap`, `args` or `exe`.
 pub type Unrecorded = (i32, String, &'static str);
 
 /// The record-only child-recording state of a `Box_`.
@@ -39,6 +41,14 @@ impl Box_ {
 
     /// The children this recording started under their own recorders, in spawn order.
     pub fn recorded_children(&self) -> &[RecordedChild] { &self.child_rec.recorded }
+
+    /// Record only: the program sent `sig` to the child `pid` while it was alive (`kill`). A non-zero signal marks
+    /// a recorded child, whose recording the signal may end mid-run, as killed by its parent: that is not a gap.
+    pub fn note_child_kill(&mut self, pid: u64, sig: u64) {
+        if sig == 0 { return; }
+        let pid = pid as u32 as i32;
+        if let Some(c) = self.child_rec.recorded.iter_mut().find(|c| c.pid == pid) { c.killed = true; }
+    }
 
     /// The children that ran natively although child recording was on: pid, program, reason.
     pub fn unrecorded_children(&self) -> &[Unrecorded] { &self.child_rec.unrecorded }
@@ -101,6 +111,8 @@ impl Box_ {
         // 5. The cap: this recording's children, and their traces' size on disk now.
         let bytes: u64 = self.child_rec.recorded.iter().filter_map(|c| std::fs::metadata(&c.trace).ok()).map(|m| m.len()).sum();
         if self.child_rec.recorded.len() >= MAX_CHILDREN || bytes >= MAX_CHILD_BYTES { return Some(Err("cap")); }
+        // 6. The child recorder takes its command line as text: an argument or path that is not UTF-8 runs natively.
+        if resolved.to_str().is_none() || call.argv.iter().any(|a| std::str::from_utf8(a).is_err()) { return Some(Err("args")); }
         let Ok(exe) = std::env::current_exe() else { return Some(Err("exe")) };
         let (dir, name) = (cfg.stem.parent().unwrap_or(Path::new("")), cfg.stem.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
         let at = |ext: &str| dir.join(format!(".{name}.child-{{pid}}.{ext}")).to_string_lossy().into_owned();
@@ -122,7 +134,7 @@ impl Box_ {
             None => {}
             Some(Ok(l)) => {
                 let sub = |s: &str| PathBuf::from(s.replace("{pid}", &pid.to_string()));
-                self.child_rec.recorded.push(RecordedChild { pid, program: l.program.clone(), trace: sub(&l.trace), status: sub(&l.status) });
+                self.child_rec.recorded.push(RecordedChild { pid, program: l.program.clone(), trace: sub(&l.trace), status: sub(&l.status), killed: false });
             }
             Some(Err(reason)) => {
                 let program = resolve_program(&call.path, plan).map_or_else(|| String::from_utf8_lossy(&call.path).into_owned(),

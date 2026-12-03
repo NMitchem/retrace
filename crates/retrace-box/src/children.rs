@@ -220,25 +220,32 @@ impl Box_ {
         let cstr = |v: &[u8]| CString::new(v.to_vec()).expect("a guest string read to its NUL has none inside");
         // M63b: a child the rule records starts under a child recorder (retrace's own binary, `record --child`),
         // everything else about the host spawn unchanged; any other child is M63's native one.
-        let launch = self.child_launch(&call, &plan, &sigs);
-        let started = launch.as_ref().and_then(|l| l.as_ref().ok());
-        let path = match started { Some(l) => cstr(l.exe.as_os_str().as_bytes()), None => cstr(&call.path) };
-        let argv: Vec<CString> = match started {
-            Some(l) => l.argv.iter().map(|s| cstr(s)).collect(),
-            None => call.argv.iter().map(|s| cstr(s)).collect(),
-        };
+        let mut launch = self.child_launch(&call, &plan, &sigs);
         let envp: Vec<CString> = call.envp.iter().map(|s| cstr(s)).collect();
-        let mut argp: Vec<*mut libc::c_char> = argv.iter().map(|s| s.as_ptr() as *mut libc::c_char).collect();
-        argp.push(std::ptr::null_mut());
         let mut envp_p: Vec<*mut libc::c_char> = envp.iter().map(|s| s.as_ptr() as *mut libc::c_char).collect();
         envp_p.push(std::ptr::null_mut());
-        let restore = ignore_temporarily(&temp_ign);
         let mut pid: libc::pid_t = 0;
-        let t0 = host_ticks();
-        // SAFETY: every pointer is a live NUL-terminated string or a null-terminated array of them.
-        let rc = unsafe { libc::posix_spawn(&mut pid, path.as_ptr(), &host.fa, &host.attr, argp.as_ptr(), envp_p.as_ptr()) };
-        self.host_clock = self.host_clock.wrapping_add(host_ticks().wrapping_sub(t0));
-        drop(restore);
+        let mut rc;
+        loop {
+            let started = launch.as_ref().and_then(|l| l.as_ref().ok());
+            let path = match started { Some(l) => cstr(l.exe.as_os_str().as_bytes()), None => cstr(&call.path) };
+            let argv: Vec<CString> = match started {
+                Some(l) => l.argv.iter().map(|s| cstr(s)).collect(),
+                None => call.argv.iter().map(|s| cstr(s)).collect(),
+            };
+            let mut argp: Vec<*mut libc::c_char> = argv.iter().map(|s| s.as_ptr() as *mut libc::c_char).collect();
+            argp.push(std::ptr::null_mut());
+            let restore = ignore_temporarily(&temp_ign);
+            let t0 = host_ticks();
+            // SAFETY: every pointer is a live NUL-terminated string or a null-terminated array of them.
+            rc = unsafe { libc::posix_spawn(&mut pid, path.as_ptr(), &host.fa, &host.attr, argp.as_ptr(), envp_p.as_ptr()) };
+            self.host_clock = self.host_clock.wrapping_add(host_ticks().wrapping_sub(t0));
+            drop(restore);
+            // M63b final M6: the child recorder could not be started, so the program's own spawn runs as M63's
+            // native one, and behaves as it would without `--children`.
+            if rc != 0 && started.is_some() { launch = Some(Err("exe")); continue; }
+            break;
+        }
         if rc != 0 { return refused(rc as u64); }
         self.note_child_launch(pid, launch.as_ref().map(|l| l.as_ref().map_err(|r| *r)), &call, &plan);
         if args[0] == 0 { return Ok(SpawnOutcome { ret: 0, err: false, writes: Vec::new() }); }

@@ -112,3 +112,20 @@ fn sleeper() {
 fn orphan() {
     let _c = tool().arg("sleep").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
 }
+
+/// The test kills its child (`clitool sleep`) and waits for it: a child its parent ends.
+#[test]
+fn killed() {
+    let o = tool().arg("killed").output().unwrap();
+    assert!(o.status.success());
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "killed\n");
+}
+
+/// The test changes directory, then runs `clitool ok` by its absolute path (cargo's `CARGO_BIN_EXE_` is absolute).
+#[test]
+fn cdok() {
+    std::env::set_current_dir("/").unwrap();
+    let o = tool().arg("ok").output().unwrap();
+    assert!(o.status.success());
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "ok\n");
+}

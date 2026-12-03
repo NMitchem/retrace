@@ -54,6 +54,16 @@ fn main() {
                 .stderr(std::process::Stdio::null()).spawn().expect("spawn clitool sleep");
             println!("orphaned");
         }
+        // Starts `clitool sleep`, kills it at once and waits for it: a child its parent ends. Prints nothing of the
+        // child's status, which natively depends on how far it got.
+        "killed" => {
+            let me = std::env::current_exe().expect("current_exe");
+            let mut c = Command::new(me).arg("sleep").env("CLITOOL_SPINS", "3000000").stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null()).spawn().expect("spawn clitool sleep");
+            c.kill().expect("kill the child");
+            let _ = c.wait();
+            println!("killed");
+        }
         "argv0" => println!("{}", std::env::args().next().unwrap_or_default()),
         "env" => println!("{}", std::env::var("CLITOOL_X").unwrap_or_default()),
         other => { eprintln!("unknown mode {other:?}"); std::process::exit(64); }

@@ -13,11 +13,16 @@ use std::process::{Command, ExitStatus, Stdio};
 
 struct Ran { status: ExitStatus, stdout: String, stderr: String }
 
-fn dir(name: &str) -> PathBuf {
+/// A scratch directory, removed when the test ends (passing or not).
+struct Scratch(PathBuf);
+impl std::ops::Deref for Scratch { type Target = Path; fn deref(&self) -> &Path { &self.0 } }
+impl Drop for Scratch { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+
+fn dir(name: &str) -> Scratch {
     let d = std::env::temp_dir().join(format!("retrace-childrec-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
-    d
+    Scratch(d)
 }
 
 /// Wait for `c`, killing it after `secs`. A bound counts short sleeps: clippy bans reading a clock.

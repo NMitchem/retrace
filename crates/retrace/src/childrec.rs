@@ -36,6 +36,12 @@ pub fn clear_crash_ports() {
     }
 }
 
+/// The child's own trace file, once its path is known: removed if the program runs natively instead, so no
+/// partial recording of a program that never ran under the recorder is left behind.
+static TRACE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+pub fn set_trace(path: &str) { let _ = TRACE.set(path.into()); }
+
 /// What a panic before the program started needs to run it natively instead (set by `record --child`).
 struct Fallback { program: String, argv: Vec<String>, status: Option<String> }
 static FALLBACK: std::sync::OnceLock<Fallback> = std::sync::OnceLock::new();
@@ -75,6 +81,7 @@ fn reset_signals() {
 /// The recorder cannot record this program: write the status (`kind: native`, `reason`), reset signals and
 /// `execve` the program with the argv and envp the parent gave, so it runs as it would have. Never returns.
 pub fn exec_native(program: &str, argv: &[String], envp: &[Vec<u8>], status: Option<&str>, reason: &str) -> ! {
+    if let Some(t) = TRACE.get() { let _ = std::fs::remove_file(t); }
     if let Some(f) = status { crate::write_status_text(f, &native_status(reason)); }
     reset_signals();
     let cs = |b: &[u8]| CString::new(b.to_vec()).unwrap_or_default();
@@ -155,6 +162,11 @@ impl Gap {
 /// own children's, is renamed to its final name `X.child-<pid>….retrace`.
 pub fn finish_children(out: &Path, children: &[retrace_core::RecordedChild]) -> Vec<Gap> {
     let mut gaps = Vec::new();
+    let stem = children_stem(out);
+    let (dir, name) = (stem.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf(),
+        stem.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+    // Children the program killed whose recording the signal tore: removed, not a gap (final review I3).
+    let mut torn: Vec<i32> = Vec::new();
     for c in children {
         let text = std::fs::read_to_string(&c.status).ok();
         let why = match (&text, text.as_deref().and_then(crate::runner::parse_status)) {
@@ -165,15 +177,22 @@ pub fn finish_children(out: &Path, children: &[retrace_core::RecordedChild]) -> 
             (_, Some(s)) if s.children_incomplete => Some("a child process of it was not fully recorded".to_string()),
             _ => None,
         };
-        if let Some(reason) = why { gaps.push(Gap { pid: c.pid, program: c.program.clone(), reason }); }
+        let usable = text.as_deref().and_then(crate::runner::parse_status).is_some();
+        if c.killed && !usable {
+            torn.push(c.pid);
+        } else if let Some(reason) = why { gaps.push(Gap { pid: c.pid, program: c.program.clone(), reason }); }
         for f in [c.status.clone(), PathBuf::from(format!("{}.tmp", c.status.display()))] {
             if let Err(e) = std::fs::remove_file(&f) { if e.kind() != std::io::ErrorKind::NotFound { note(&format!("cannot remove {}: {e}", f.display())); } }
         }
     }
+    for pid in &torn {
+        let prefix = format!(".{name}.child-{pid}.");
+        for e in std::fs::read_dir(&dir).into_iter().flatten().filter_map(|e| e.ok()) {
+            if e.file_name().to_string_lossy().starts_with(&prefix) { let _ = std::fs::remove_file(e.path()); }
+        }
+    }
     if !out.file_name().is_some_and(|n| n.to_string_lossy().ends_with(".partial")) {
-        let stem = children_stem(out);
-        let (dir, name) = (stem.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(".")),
-            stem.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+        let dir = dir.as_path();
         for c in children {
             let prefix = format!(".{name}.child-{}.", c.pid);
             let Ok(rd) = std::fs::read_dir(dir) else { continue };
@@ -221,7 +240,7 @@ mod tests {
 
     fn child(d: &Path, pid: i32, status: Option<&str>) -> retrace_core::RecordedChild {
         let c = retrace_core::RecordedChild { pid, program: format!("/p/{pid}"),
-            trace: d.join(format!(".t.child-{pid}.retrace.partial")), status: d.join(format!(".t.child-{pid}.status")) };
+            trace: d.join(format!(".t.child-{pid}.retrace.partial")), status: d.join(format!(".t.child-{pid}.status")), killed: false };
         std::fs::write(&c.trace, b"x").unwrap();
         if let Some(s) = status { std::fs::write(&c.status, s).unwrap(); }
         c
@@ -267,6 +286,23 @@ mod tests {
         let _ = finish_children(&d.join("t.retrace"), &kids);
         assert!(d.join("t.child-1.retrace").exists() && d.join("t.child-1.child-2.retrace").exists());
         assert!(!d.join(".t.child-1.retrace.partial").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_child_the_program_killed_is_no_gap_and_its_torn_recording_goes() {
+        let d = tmpdir("killed");
+        let mut kids = [child(&d, 1, None), child(&d, 2, None), child(&d, 3, Some(r#"{"kind":"wall","line":"w"}"#))];
+        kids[0].killed = true;
+        kids[2].killed = true;
+        std::fs::write(d.join(".t.child-1.child-5.retrace.partial"), b"x").unwrap();
+        let gaps = finish_children(&d.join("t.retrace"), &kids);
+        let got: Vec<(i32, &str)> = gaps.iter().map(|g| (g.pid, g.reason.as_str())).collect();
+        // The killed one with no status is torn and dropped; a killed one that still wrote a usable status is judged by it.
+        assert_eq!(got, vec![(2, "no status was written: the child recorder did not finish"), (3, "w")]);
+        let names: Vec<String> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert!(!names.iter().any(|n| n.contains("child-1")), "{names:?}");
+        assert!(names.contains(&"t.child-2.retrace".to_string()) && names.contains(&"t.child-3.retrace".to_string()), "{names:?}");
         let _ = std::fs::remove_dir_all(&d);
     }
 

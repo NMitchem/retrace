@@ -168,7 +168,9 @@ fn main() {
         let bt = std::backtrace::Backtrace::capture();
         if bt.status() == std::backtrace::BacktraceStatus::Captured { eprintln!("{bt}"); }
     }));
-    let a: Vec<String> = std::env::args().collect();
+    // Lossy, never a panic: a child recorder is only started with arguments that are UTF-8 (the launch rule's
+    // `args` reason), but an argument that is not must not end retrace before its fallback is set.
+    let a: Vec<String> = std::env::args_os().map(|s| s.to_string_lossy().into_owned()).collect();
     let code = match std::panic::catch_unwind(|| run(&a)) {
         Ok(code) => code,
         Err(payload) => match retrace_arch::Unsupported::from_panic(payload.as_ref()) {
@@ -395,6 +397,8 @@ fn record(a: &[String]) -> i32 {
     if r.stall_ends { std::env::set_var("RETRACE_STALL_ENDS", "1"); }
     if r.fork_ends { std::env::set_var("RETRACE_FORK_ENDS", "1"); }
     if r.child {
+        // The child's stderr is the program's: retrace's own lines about it stay in the status file.
+        std::env::set_var("RETRACE_CHILD_QUIET", "1");
         r.out = r.out.as_deref().map(childrec::substitute_pid);
         r.status = r.status.as_deref().map(childrec::substitute_pid);
     }
@@ -441,6 +445,17 @@ fn record(a: &[String]) -> i32 {
         }
     }
     let out = out_path.to_string_lossy().into_owned();
+    // Absolute before the program runs: a program that changes directory must not move where its children are kept.
+    let abs_out = std::path::absolute(&out_path).unwrap_or_else(|_| out_path.clone());
+    if r.child { childrec::set_trace(&out); }
+    // Final review I2: this recording replaces the file at `out`, so the children an earlier recording of the same
+    // name kept are stale; they are removed before the program starts, or its summary would list them as this run's.
+    if r.children && !r.child && !out.ends_with(".partial") {
+        let stem = childrec::children_stem(&abs_out);
+        if let (Some(dir), Some(name)) = (stem.parent(), stem.file_name()) {
+            for f in runner::family_of(dir, &name.to_string_lossy()) { let _ = std::fs::remove_file(f); }
+        }
+    }
     let envp = if dynamic { program_env() } else { Vec::new() };
     // M51 section 3f (R3): refused before the VM exists, so nothing is written.
     let size = retrace_core::start_args_bytes(&argv, &envp);
@@ -481,7 +496,7 @@ fn record(a: &[String]) -> i32 {
         let prog = std::fs::canonicalize(guest).unwrap_or_else(|_| PathBuf::from(guest));
         let root = cargo_layout::target_dir(&prog).map(Path::to_path_buf).or_else(|| prog.parent().map(Path::to_path_buf)).unwrap_or_default();
         let on = |v: &str| std::env::var_os(v).is_some_and(|x| !x.is_empty());
-        let stem = childrec::children_stem(&std::path::absolute(&out_path).unwrap_or_else(|_| out_path.clone()));
+        let stem = childrec::children_stem(&abs_out);
         retrace_core::ChildRecording { root, stem, stall_ends: on("RETRACE_STALL_ENDS"), fork_ends: on("RETRACE_FORK_ENDS") }
     });
     let summary = if forced_err {
@@ -500,7 +515,7 @@ fn record(a: &[String]) -> i32 {
             let code = finish(s.fall_throughs, &s.outcome, quiet);
             // M63b: read the children's statuses, keep their traces (unless this recording is itself a partial)
             // and say which were not fully recorded.
-            let gaps = childrec::finish_children(&out_path, &s.children);
+            let gaps = childrec::finish_children(&abs_out, &s.children);
             if !quiet { for g in &gaps { say(&g.line()); } }
             if r.child { childrec::exit_like(&s.outcome, r.status.as_deref(), &gaps) }
             if let Some(f) = r.status.as_deref() { write_status(f, &s.outcome, &gaps); }
@@ -511,6 +526,8 @@ fn record(a: &[String]) -> i32 {
         Err(e) if r.child && !retrace_arch::guest_started() => {
             bail("", &format!("retrace failed before the program started: {e}"))
         }
+        // A child recorder's own lines stay off the child's stderr; the status carries what matters.
+        Err(_) if r.child => 2,
         Err(e) => bad_input(&format!("cannot write the trace {out}: {e}")),
     }
 }
@@ -629,6 +646,8 @@ fn debug_cmd(a: &[String]) -> i32 {
     // The control for a child summary that does not finish; debug builds only, as RETRACE_DEBUG_PANIC is.
     #[cfg(debug_assertions)]
     if let (Some(_), Some(n)) = (std::env::var_os("RETRACE_CHILD_SUMMARY"), std::env::var("RETRACE_DEBUG_CHILD_SUMMARY_HANG").ok().and_then(|v| v.parse::<u64>().ok())) {
+        // What a hung `dsymutil` leaves: a `retrace-dsym-` directory in this process's TMPDIR.
+        let _ = std::fs::create_dir_all(std::env::temp_dir().join("retrace-dsym-hang"));
         std::thread::sleep(std::time::Duration::from_secs(n));
     }
     let mode = if json { debug::Mode::Json } else { debug::Mode::Text };
