@@ -195,7 +195,8 @@ fn mach_trap_name(n: i64) -> Option<&'static str> {
 
 static GUEST_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// M63b: record calls this just before the program's first instruction runs. Until then a failure of retrace's
+/// M63b: the flag is process-global and never reset (one recording per process).
+/// Record calls this just before the program's first instruction runs. Until then a failure of retrace's
 /// own is one the program never saw, which a child recorder answers by running the program natively.
 pub fn mark_guest_started() { GUEST_STARTED.store(true, std::sync::atomic::Ordering::SeqCst); }
 

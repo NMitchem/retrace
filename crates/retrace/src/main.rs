@@ -170,6 +170,8 @@ fn main() {
         Err(payload) => match retrace_arch::Unsupported::from_panic(payload.as_ref()) {
             // C7: only `debug` and `gdbserver` drive replay without `replay()`'s own catch.
             Some(u) => {
+                // M63b (spec 12.1): a wall before the program started is no ending the parent should see.
+                if childrec::fallback_pending() { childrec::exec_pending(&u.line()) }
                 say(&u.line());
                 if matches!(a.get(1).map(String::as_str), Some("debug" | "gdbserver")) { 5 } else { 4 }
             }
@@ -450,11 +452,25 @@ fn record(a: &[String]) -> i32 {
         }
     } else if let Err(code) = vm_preflight() { return code; }
     // The control for the pre-start panic fallback; debug builds only, as RETRACE_DEBUG_PANIC is.
+    // Its value picks the failure: `wall` a wall's panic, `err` an `Err` return, anything else a plain panic.
     #[cfg(debug_assertions)]
-    if r.child && std::env::var_os("RETRACE_DEBUG_PANIC_BEFORE_START").is_some() {
-        panic!("RETRACE_DEBUG_PANIC_BEFORE_START is set: a deliberate failure before the program starts");
+    let debug_failure = r.child.then(|| std::env::var("RETRACE_DEBUG_PANIC_BEFORE_START").ok()).flatten();
+    #[cfg(debug_assertions)]
+    if let Some(kind) = debug_failure.as_deref() {
+        match kind {
+            "wall" => std::panic::panic_any(
+                retrace_arch::Unsupported::new(retrace_arch::WallCategory::Threads, "a deliberate wall before the program starts").marked()),
+            "err" => {}
+            _ => panic!("RETRACE_DEBUG_PANIC_BEFORE_START is set: a deliberate failure before the program starts"),
+        }
     }
-    let summary = if dynamic {
+    #[cfg(debug_assertions)]
+    let forced_err = debug_failure.as_deref() == Some("err");
+    #[cfg(not(debug_assertions))]
+    let forced_err = false;
+    let summary = if forced_err {
+        Err("create trace: a deliberate error before the program starts".to_string())
+    } else if dynamic {
         let dyld_path = exe.dylinker.clone().unwrap_or_else(|| retrace_guest::DYLD_PATH.to_string());
         let dyld_bytes = std::fs::read(&dyld_path).unwrap_or_else(|e| panic!("read dyld {dyld_path}: {e}"));
         let dyld = retrace_guest::parse_macho(retrace_guest::slice_arm64e(&dyld_bytes));
@@ -469,6 +485,10 @@ fn record(a: &[String]) -> i32 {
             if let Some(f) = r.status.as_deref() { write_status(f, &s.outcome); }
             if !named { say(&format!("retrace: saved the recording to {out}")); }
             code
+        }
+        // M63b (spec 12.1): an error before the program's first instruction is a child that never started.
+        Err(e) if r.child && !retrace_arch::guest_started() => {
+            bail("", &format!("retrace failed before the program started: cannot write the trace {out}: {e}"))
         }
         Err(e) => bad_input(&format!("cannot write the trace {out}: {e}")),
     }

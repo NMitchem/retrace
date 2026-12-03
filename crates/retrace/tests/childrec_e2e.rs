@@ -189,21 +189,36 @@ fn a_pre_start_failure_runs_the_program_natively_and_leaves_no_trace() {
     assert!(!d.join("t").exists(), "a fallback leaves no trace");
 }
 
-#[test]
-fn a_panic_before_the_program_starts_runs_it_natively_without_a_banner() {
-    // RETRACE_DEBUG_PANIC_BEFORE_START (debug builds) stands in for a failure such as VM creation.
-    let (d, nd) = (dir("prepanic"), dir("prepanic-native"));
+/// A failure before the program starts, as the debug control makes it (`how`: `panic`, `wall` or `err`): the
+/// program must run natively, with native's exit and output, no line of retrace's own, no trace, `kind: native`.
+fn pre_start_failure(how: &str, reason: &str) {
+    let (d, nd) = (dir(&format!("pre-{how}")), dir(&format!("pre-{how}-native")));
     let want = native(retrace_guest::CHILD_DYN, &["exit3"], &nd);
     let mut c = Command::new(util::bin());
     c.args(["record", "--child", "--status"]).arg(d.join("s")).arg("-o").arg(d.join("t"))
         .args(["--", retrace_guest::CHILD_DYN, "exit3"]);
-    let got = bounded_with(c, 120, &d, &[("RETRACE_DEBUG_PANIC_BEFORE_START", "1")]);
+    let got = bounded_with(c, 120, &d, &[("RETRACE_DEBUG_PANIC_BEFORE_START", how)]);
     assert_eq!(got.status.code(), want.status.code(), "{}", got.stderr);
     assert_eq!(got.stdout, want.stdout);
-    assert_eq!(got.stderr, "", "no bug banner: the child's stderr is its parent's");
+    assert_eq!(got.stderr, "", "no banner and no wall line: the child's stderr is its parent's");
     let s = status_of(&d);
-    assert!(s.contains(r#""kind":"native""#) && s.contains("retrace failed before the program started"), "{s}");
+    assert!(s.contains(r#""kind":"native""#) && s.contains(reason), "{s}");
     assert!(!d.join("t").exists(), "a fallback leaves no trace");
+}
+
+#[test]
+fn a_panic_before_the_program_starts_runs_it_natively_without_a_banner() {
+    pre_start_failure("panic", "retrace failed before the program started");
+}
+
+#[test]
+fn a_wall_before_the_program_starts_runs_it_natively_without_its_line() {
+    pre_start_failure("wall", "a deliberate wall before the program starts");
+}
+
+#[test]
+fn an_error_before_the_program_starts_runs_it_natively_not_exit_2() {
+    pre_start_failure("err", "cannot write the trace");
 }
 
 #[test]
