@@ -70,6 +70,94 @@ impl J {
     }
 }
 
+/// Parse one JSON value (what `retrace debug --json` prints: no floats). `None` for anything else. An object's keys
+/// are leaked to get `J`'s `'static` names: the reader is a one-shot CLI and a summary has a few dozen distinct keys.
+pub fn parse(s: &str) -> Option<J> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    let v = value(b, &mut i)?;
+    ws(b, &mut i);
+    (i == b.len()).then_some(v)
+}
+
+fn ws(b: &[u8], i: &mut usize) { while b.get(*i).is_some_and(u8::is_ascii_whitespace) { *i += 1; } }
+
+fn eat(b: &[u8], i: &mut usize, lit: &str) -> Option<()> {
+    b[*i..].starts_with(lit.as_bytes()).then(|| *i += lit.len())
+}
+
+fn value(b: &[u8], i: &mut usize) -> Option<J> {
+    ws(b, i);
+    match *b.get(*i)? {
+        b'n' => eat(b, i, "null").map(|()| J::Null),
+        b't' => eat(b, i, "true").map(|()| J::Bool(true)),
+        b'f' => eat(b, i, "false").map(|()| J::Bool(false)),
+        b'"' => string(b, i).map(J::Str),
+        b'[' => {
+            *i += 1;
+            let mut v = Vec::new();
+            ws(b, i);
+            if b.get(*i) == Some(&b']') { *i += 1; return Some(J::Arr(v)); }
+            loop {
+                v.push(value(b, i)?);
+                ws(b, i);
+                match *b.get(*i)? { b',' => *i += 1, b']' => { *i += 1; return Some(J::Arr(v)); } _ => return None }
+            }
+        }
+        b'{' => {
+            *i += 1;
+            let mut v: Vec<(&'static str, J)> = Vec::new();
+            ws(b, i);
+            if b.get(*i) == Some(&b'}') { *i += 1; return Some(J::Obj(v)); }
+            loop {
+                ws(b, i);
+                let k = string(b, i)?;
+                ws(b, i);
+                eat(b, i, ":")?;
+                v.push((Box::leak(k.into_boxed_str()), value(b, i)?));
+                ws(b, i);
+                match *b.get(*i)? { b',' => *i += 1, b'}' => { *i += 1; return Some(J::Obj(v)); } _ => return None }
+            }
+        }
+        _ => {
+            let start = *i;
+            while b.get(*i).is_some_and(|c| c.is_ascii_digit() || *c == b'-') { *i += 1; }
+            let t = std::str::from_utf8(&b[start..*i]).ok()?;
+            t.parse::<u64>().map(J::UInt).or_else(|_| t.parse::<i64>().map(J::Int)).ok()
+        }
+    }
+}
+
+fn string(b: &[u8], i: &mut usize) -> Option<String> {
+    eat(b, i, "\"")?;
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        let c = *b.get(*i)?;
+        *i += 1;
+        match c {
+            b'"' => return String::from_utf8(out).ok(),
+            b'\\' => {
+                let e = *b.get(*i)?;
+                *i += 1;
+                match e {
+                    b'n' => out.push(b'\n'), b't' => out.push(b'\t'), b'r' => out.push(b'\r'),
+                    b'b' => out.push(8), b'f' => out.push(12),
+                    b'"' | b'\\' | b'/' => out.push(e),
+                    b'u' => {
+                        let h = std::str::from_utf8(b.get(*i..*i + 4)?).ok()?;
+                        *i += 4;
+                        let ch = char::from_u32(u32::from_str_radix(h, 16).ok()?)?;
+                        let mut buf = [0u8; 4];
+                        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    }
+                    _ => return None,
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -89,5 +177,14 @@ mod tests {
     fn hex_is_lowercase_0x() {
         assert_eq!(hex(0xabcdef).render(), "\"0xabcdef\"");
         assert_eq!(hex(0).render(), "\"0x0\"");
+    }
+
+    #[test]
+    fn parse_reads_what_render_writes() {
+        let o = J::Obj(vec![("z", J::Int(-1)), ("a", J::Arr(vec![J::Null, J::Bool(true), J::UInt(7), J::Str("q\"\\\n\u{1}é".into())])), ("e", J::Obj(vec![]))]);
+        assert_eq!(parse(&o.render()), Some(o));
+        assert_eq!(parse(" [ 1 , 2 ] "), Some(J::Arr(vec![J::UInt(1), J::UInt(2)])));
+        assert_eq!(parse("{\"a\":1} x"), None);
+        assert_eq!(parse("{\"a\""), None);
     }
 }

@@ -4,6 +4,7 @@ use std::process::exit;
 mod a64;
 mod cargo_layout;
 mod childrec;
+mod childsum;
 mod debug;
 mod demangle;
 mod explain;

@@ -16,6 +16,8 @@ fn main() {
             unsafe { std::ptr::write_volatile(std::ptr::null_mut::<u8>(), 1); }
         }
         "abort" => std::process::abort(),
+        // Prints a value the test that starts it gets wrong: `0` where the test asserts `1`, and exits 0.
+        "wrongout" => println!("0"),
         "echo" => {
             let mut s = Vec::new();
             std::io::stdin().read_to_end(&mut s).expect("read stdin");

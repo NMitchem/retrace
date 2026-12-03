@@ -531,3 +531,134 @@ fn retention_deletes_and_keeps_whole_families() {
     assert!(parents.iter().any(|p| p.starts_with("cli-")) && kids.iter().any(|k| k.starts_with("cli-")), "the new family stays");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---- M63b Task 4: `summary` and `explain` name a test's recorded children ----
+
+/// The line of `needle` in the fixture's `src/main.rs`.
+fn main_rs_line(needle: &str) -> usize {
+    let src = std::fs::read_to_string(Path::new(CLITOOL_MANIFEST).with_file_name("src").join("main.rs")).unwrap();
+    1 + src.lines().position(|l| l.contains(needle)).unwrap_or_else(|| panic!("{needle} is not in main.rs"))
+}
+
+/// `retrace test <cli> --exact <mode>` failing under `dir`: its result, the kept parent trace, and its child traces.
+fn failing(f: &Fixture, mode: &str, dir: &Path) -> (util::Bounded, PathBuf, Vec<PathBuf>) {
+    let r = retrace_test(f, mode, dir, &[]);
+    assert_ne!(r.code, Some(0), "{}", r.stderr);
+    let (parents, kids) = families(dir);
+    assert_eq!(parents.len(), 1, "{:?}", names_in(dir));
+    (r, dir.join(&parents[0]), kids.iter().map(|k| dir.join(k)).collect())
+}
+
+/// The `retrace: child` lines of a run's stderr, with the indented lines that follow each.
+fn child_lines(stderr: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut on = false;
+    for l in stderr.lines() {
+        if l.starts_with("retrace: child ") { on = true; }
+        else if !l.starts_with("retrace:   ") { on = false; }
+        if on { out.push(l.to_string()); }
+    }
+    out
+}
+
+#[test]
+fn explain_names_a_childs_panic_at_its_line() {
+    let Some(f) = have("explain_names_a_childs_panic_at_its_line") else { return };
+    let dir = fresh_dir("ex-panic");
+    let (r, _parent, kids) = failing(f, "panic", &dir);
+    assert_eq!(kids.len(), 1);
+    let line = main_rs_line("panic!(\"clitool broke\")");
+    let lines = child_lines(&r.stderr);
+    assert!(lines[0].starts_with("retrace: child ") && lines[0].contains(" (clitool) panicked at ")
+        && lines[0].ends_with(&format!("main.rs:{line}: clitool broke")), "{lines:?}\n{}", r.stderr);
+    assert!(lines.contains(&format!("retrace:   ask: retrace debug {}", kids[0].display())), "{lines:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn explain_names_a_childs_exit_and_its_stderr() {
+    let Some(f) = have("explain_names_a_childs_exit_and_its_stderr") else { return };
+    let dir = fresh_dir("ex-exit2");
+    let (r, _parent, kids) = failing(f, "exit2", &dir);
+    let lines = child_lines(&r.stderr);
+    assert!(lines[0].starts_with("retrace: child ") && lines[0].ends_with(" (clitool) exited 2"), "{lines:?}");
+    assert!(lines.contains(&"retrace:   stderr: bad input".to_string()), "{lines:?}");
+    assert!(lines.contains(&format!("retrace:   ask: retrace debug {}", kids[0].display())), "{lines:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn explain_names_a_childs_signal() {
+    let Some(f) = have("explain_names_a_childs_signal") else { return };
+    let dir = fresh_dir("ex-segv");
+    let (r, _parent, _kids) = failing(f, "segv", &dir);
+    let lines = child_lines(&r.stderr);
+    assert!(lines[0].starts_with("retrace: child ") && lines[0].ends_with(" (clitool) was killed by SIGSEGV"), "{lines:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The wrong value came from a child through a pipe, and the child itself exited 0: `explain` says the value was
+/// read, then lists every recorded child whatever its ending.
+#[test]
+fn explain_lists_the_children_when_the_value_was_read() {
+    let Some(f) = have("explain_lists_the_children_when_the_value_was_read") else { return };
+    let dir = fresh_dir("ex-wrongout");
+    let (r, _parent, kids) = failing(f, "wrongout", &dir);
+    assert_eq!(kids.len(), 1);
+    let want = "retrace:   it was read from a file or pipe; this run's recorded children:";
+    let at = r.stderr.lines().position(|l| l == want).unwrap_or_else(|| panic!("no read line in:\n{}", r.stderr));
+    let rest: Vec<&str> = r.stderr.lines().skip(at + 1).collect();
+    assert!(rest[0].starts_with("retrace: child ") && rest[0].ends_with(" (clitool) exited 0"), "{rest:?}");
+    assert_eq!(rest[1], format!("retrace:   ask: retrace debug {}", kids[0].display()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_passing_test_with_children_prints_no_child_line() {
+    let Some(f) = have("a_passing_test_with_children_prints_no_child_line") else { return };
+    let dir = fresh_dir("ex-pass");
+    let r = retrace_test(f, "ok", &dir, &[]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert!(!r.stderr.contains("retrace: child "), "{}", r.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn summary_lists_the_recorded_child_as_json_and_text() {
+    let Some(f) = have("summary_lists_the_recorded_child_as_json_and_text") else { return };
+    let dir = fresh_dir("sum-panic");
+    let (_r, parent, kids) = failing(f, "panic", &dir);
+    let line = main_rs_line("panic!(\"clitool broke\")");
+    let o = util::run_bounded(util::bin(), &["debug", parent.to_str().unwrap(), "--json"], &[], BOUND);
+    assert_eq!(o.code, Some(0), "{}", o.stderr);
+    let v: serde_json::Value = serde_json::from_str(String::from_utf8_lossy(&o.stdout).lines().next().unwrap()).expect("one JSON line");
+    let ch = v["children"].as_array().unwrap_or_else(|| panic!("no children in {v}"));
+    assert_eq!(ch.len(), 1, "{v}");
+    let c = &ch[0];
+    assert_eq!(c["recorded"], true);
+    assert_eq!(c["trace"], kids[0].to_str().unwrap());
+    assert!(c["program"].as_str().unwrap().ends_with("clitool"), "{c}");
+    assert!(c["pid"].as_u64().unwrap() > 0);
+    assert_eq!(c["ended"], "exited 101");
+    assert_eq!(c["code"], 101);
+    let p = &c["panics"][0];
+    assert_eq!(p["message"], "clitool broke");
+    assert!(p["file"].as_str().unwrap().ends_with("main.rs"), "{p}");
+    assert_eq!(p["line"], line);
+    assert!(c["stderr_tail"].as_str().unwrap().contains("clitool broke"), "{c}");
+    // The text form lists it too.
+    let t = util::run_bounded(util::bin(), &["debug", parent.to_str().unwrap()], &[], BOUND);
+    assert_eq!(t.code, Some(0), "{}", t.stderr);
+    let tout = String::from_utf8_lossy(&t.stdout).into_owned();
+    let at = tout.lines().position(|l| l == "children:").unwrap_or_else(|| panic!("no children in:\n{tout}"));
+    let rest: Vec<&str> = tout.lines().skip(at + 1).collect();
+    assert!(rest[0].starts_with("  child ") && rest[0].ends_with(" (clitool) exited 101"), "{rest:?}");
+    assert!(rest[1].starts_with("    panic at ") && rest[1].ends_with(&format!("main.rs:{line}: clitool broke")), "{rest:?}");
+    assert_eq!(rest[2], format!("    trace: {}", kids[0].display()));
+    // The child's own summary is the same code: it names its panic too and has no children of its own.
+    let own = util::run_bounded(util::bin(), &["debug", kids[0].to_str().unwrap(), "--json"], &[], BOUND);
+    let ov: serde_json::Value = serde_json::from_str(String::from_utf8_lossy(&own.stdout).lines().next().unwrap()).unwrap();
+    assert!(ov.get("children").is_none(), "{ov}");
+    assert_eq!(ov["panics"].as_array().unwrap().len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}

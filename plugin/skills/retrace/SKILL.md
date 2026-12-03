@@ -1,6 +1,6 @@
 ---
 name: retrace
-description: Use when a Rust, C or C++ test or program on an Apple Silicon Mac crashes or fails because a value is wrong, and you need to know what set that value, from which line and on which thread, or a crash happens far from its cause, or a failure is rare and you want to keep the one run that showed it. retrace records the run once and replays it identically every time. retrace debug then says how the run ended and finds the last write to a value, with its function, file and line, thread and backtrace, as text or JSON. If the source shows the bug at a glance, read the source instead. retrace pays off when the value was written out of sight of the failing assert (in another module, on another thread, by one of many writers, or long before the check), when the failure doesn't reproduce on demand, or for a crash. Don't use it for Python or JavaScript bugs, for a bug inside a child process the program starts (a child runs natively and isn't recorded), or for programs that serve or wait on network sockets or need a GUI.
+description: Use when a Rust, C or C++ test or program on an Apple Silicon Mac crashes or fails because a value is wrong, and you need to know what set that value, from which line and on which thread, or a crash happens far from its cause, or a failure is rare and you want to keep the one run that showed it. retrace records the run once and replays it identically every time. retrace debug then says how the run ended and finds the last write to a value, with its function, file and line, thread and backtrace, as text or JSON. If the source shows the bug at a glance, read the source instead. retrace pays off when the value was written out of sight of the failing assert (in another module, on another thread, by one of many writers, or long before the check), when the failure doesn't reproduce on demand, or for a crash. Don't use it for Python or JavaScript bugs, for a bug in a child process other than the program's own binaries (those run unrecorded), or for programs that serve or wait on network sockets or need a GUI.
 ---
 
 # Debugging a recorded run with retrace
@@ -30,9 +30,11 @@ sight of the assert that caught it.
   tests stop at `bind`. A client that connects to a numeric address and uses blocking reads and writes records and
   replays, but looking up a host name (`getaddrinfo`) stops at a wall, and waiting on a socket through kqueue, `poll`
   or `select` is refused.
-- Bugs inside a child process. A program may start one (`posix_spawn`, `system()`, `popen()`, Rust's `Command`), but
-  the child runs natively and isn't recorded: `retrace debug` sees the parent only, and a child's output to the
-  terminal is absent on replay. Under `retrace record`, `fork` fails with `EAGAIN`, retrace prints a
+- Bugs inside a child process that isn't one of the program's own binaries. A program may start one
+  (`posix_spawn`, `system()`, `popen()`, Rust's `Command`), but it runs natively and isn't recorded, and its output
+  to the terminal is absent on replay. A child that is the project's own binary (in a cargo project, anything in the
+  same target directory) is recorded as a trace beside the parent's: `retrace debug <trace>` lists it under
+  `children`, and a failing `retrace test` names it with an `ask:` line to debug it. Under `retrace record`, `fork` fails with `EAGAIN`, retrace prints a
   `retrace: refused:` line and the program goes on; under `retrace test`, a `fork` ends the recording and the binary
   runs natively.
 - GUI programs, or ones that need a daemon or XPC service (`RETRACE_VERBOSE=1` shows each refused call).

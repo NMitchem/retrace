@@ -37,6 +37,14 @@ fn abort() {
     assert!(o.status.success(), "clitool abort: {:?}", o.status);
 }
 
+/// The child exits 0 and prints `0`; the test wants `1`. The wrong value comes from the child, through a pipe.
+#[test]
+fn wrongout() {
+    let o = tool().arg("wrongout").output().unwrap();
+    assert!(o.status.success());
+    assert_eq!(o.stdout[0], b'1');
+}
+
 #[test]
 fn echo() {
     let mut c = tool().arg("echo").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
