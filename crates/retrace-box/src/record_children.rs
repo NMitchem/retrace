@@ -14,7 +14,9 @@ pub const MAX_CHILD_BYTES: u64 = 4 << 30;
 /// children are named from (`<dir>/<stem>`: a child records to `<dir>/.<stem>.child-<pid>.retrace.partial` and
 /// writes `<dir>/.<stem>.child-<pid>.status`), and the modes the child recorder inherits.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChildRecording { pub root: PathBuf, pub stem: PathBuf, pub stall_ends: bool, pub fork_ends: bool }
+pub struct ChildRecording { pub root: PathBuf, pub stem: PathBuf, pub stall_ends: bool, pub fork_ends: bool,
+    /// M63c: count the children that would be recorded and run them natively (`record --count-children`).
+    pub count_only: bool }
 
 /// A child started under its own recorder, with the paths its recorder writes (its pid substituted).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,7 +24,8 @@ pub struct RecordedChild { pub pid: i32, pub program: String, pub trace: PathBuf
     /// The program sent this child a non-zero signal while it was alive: its recording is torn on purpose.
     pub killed: bool }
 
-/// A child that runs natively, with the reason: `rule`, `fds`, `signals`, `pgroup`, `cap`, `args` or `exe`.
+/// A child that runs natively, with the reason: `rule`, `fds`, `signals`, `pgroup`, `cap`, `args`, `exe`, or `skipped` (M63c: it would have been recorded,
+/// but the recording only counts).
 pub type Unrecorded = (i32, String, &'static str);
 
 /// The record-only child-recording state of a `Box_`.
@@ -114,6 +117,7 @@ impl Box_ {
         // 6. The child recorder takes its command line as text: an argument or path that is not UTF-8 runs natively.
         if resolved.to_str().is_none() || call.argv.iter().any(|a| std::str::from_utf8(a).is_err()) { return Some(Err("args")); }
         let Ok(exe) = std::env::current_exe() else { return Some(Err("exe")) };
+        if cfg.count_only { return Some(Err("skipped")); }
         let (dir, name) = (cfg.stem.parent().unwrap_or(Path::new("")), cfg.stem.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
         let at = |ext: &str| dir.join(format!(".{name}.child-{{pid}}.{ext}")).to_string_lossy().into_owned();
         let (trace, status) = (at("retrace.partial"), at("status"));

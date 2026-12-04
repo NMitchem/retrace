@@ -791,3 +791,51 @@ fn a_child_summary_that_hangs_is_cut_off_and_leaves_no_process() {
     assert!(String::from_utf8_lossy(&t.stdout).contains(&format!("({name}) could not be read")), "{}", String::from_utf8_lossy(&t.stdout));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// M63c: `clitool`'s test binary `mode` under `record --count-children --status`, in a fresh directory.
+fn count_record(f: &Fixture, mode: &str, tag: &str, count: bool) -> (util::Bounded, PathBuf, serde_json::Value) {
+    let dir = fresh_dir(tag);
+    let (trace, st) = (dir.join("t.retrace"), dir.join("status"));
+    let mut args = vec!["record"];
+    if count { args.push("--count-children"); }
+    args.extend(["--status", st.to_str().unwrap(), "-o", trace.to_str().unwrap(), &f.cli, "--exact", mode, "--test-threads=1"]);
+    let b = util::run_bounded(util::bin(), &args, &[], BOUND);
+    let text = std::fs::read_to_string(&st).expect("the status file");
+    let v = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}"));
+    (b, dir, v)
+}
+
+/// `--count-children` runs the child natively, counts it and names the failing test; no child recorder starts and
+/// no child trace is written; the parent's recording replays to the same exit.
+#[test]
+fn count_children_counts_and_records_none() {
+    let Some(f) = have("count_children_counts_and_records_none") else { return };
+    let (b, dir, v) = count_record(f, "panic", "count-panic", true);
+    assert_eq!(v["children_skipped"], 1, "{v}");
+    assert_eq!(v["failed_tests"], serde_json::json!(["panic"]), "{v}");
+    assert_eq!(b.code, Some(101), "{}", b.stderr);
+    assert!(names_in(&dir).iter().all(|n| !n.contains(".child-")), "{:?}", names_in(&dir));
+    assert_eq!(running_with(&dir), 0);
+    let r = replay(&dir.join("t.retrace"));
+    assert_eq!(r.code, Some(101), "{}", r.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn count_children_on_a_pass_lists_no_failures() {
+    let Some(f) = have("count_children_on_a_pass_lists_no_failures") else { return };
+    let (_, dir, v) = count_record(f, "ok", "count-ok", true);
+    assert_eq!(v["children_skipped"], 1, "{v}");
+    assert!(v.get("failed_tests").is_none(), "{v}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn without_count_children_the_status_has_no_count() {
+    let Some(f) = have("without_count_children_the_status_has_no_count") else { return };
+    let (_, dir, v) = count_record(f, "panic", "count-off", false);
+    // `failed_tests` is read from the stdout of any failed run (spec §5b); only the count needs the option.
+    assert!(v.get("children_skipped").is_none(), "{v}");
+    assert_eq!(v["failed_tests"], serde_json::json!(["panic"]), "{v}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

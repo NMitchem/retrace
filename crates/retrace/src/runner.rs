@@ -604,11 +604,39 @@ fn explain(exe: &Path, trace: &Path) {
     }
 }
 
+/// M63c: the test names of the last `failures:` list in libtest's output (read lossily): after the last line that
+/// is exactly `failures:`, the lines of four spaces and a name, blank lines before the first name skipped.
+pub fn libtest_failures(stdout: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(stdout);
+    let lines: Vec<&str> = text.lines().collect();
+    let Some(at) = lines.iter().rposition(|l| *l == "failures:") else { return Vec::new() };
+    let mut names = Vec::new();
+    for l in &lines[at + 1..] {
+        match l.strip_prefix("    ") {
+            Some(n) if !n.is_empty() => names.push(n.to_string()),
+            _ if l.is_empty() && names.is_empty() => {}
+            _ => break,
+        }
+    }
+    names
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn p(s: &str) -> PathBuf { PathBuf::from(s) }
+
+    #[test]
+    fn libtest_failures_reads_the_last_list() {
+        let pretty = b"running 3 tests\ntest a ... ok\ntest b::c ... FAILED\ntest d - should panic ... FAILED\n\nfailures:\n\n---- b::c stdout ----\nfailures:\n    not_a_test\n\nthread 'b::c' panicked\n\nfailures:\n    b::c\n    d\n\ntest result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n";
+        assert_eq!(libtest_failures(pretty), vec!["b::c".to_string(), "d".to_string()]);
+        let terse = b"running 2 tests\n.F\nfailures:\n\n---- x stdout ----\nboom\n\nfailures:\n    x\n\ntest result: FAILED. 1 passed; 1 failed;\n";
+        assert_eq!(libtest_failures(terse), vec!["x".to_string()]);
+        assert!(libtest_failures(b"running 1 test\ntest a ... ok\n\ntest result: ok.\n").is_empty());
+        assert!(libtest_failures(b"\xff\xfe not utf-8 failures:\n").is_empty());
+        assert_eq!(libtest_failures(b"failures:\n    \xffbad\n\n"), vec!["\u{fffd}bad".to_string()]);
+    }
 
     #[test]
     fn cargo_test_binaries_are_recognised() {

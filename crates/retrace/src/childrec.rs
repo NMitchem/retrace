@@ -103,7 +103,7 @@ pub fn exec_native(program: &str, argv: &[String], envp: &[Vec<u8>], status: Opt
 /// a stall is reported in the status alone (`--child` is quiet) and exits 4, as `record` does. Never returns.
 pub fn exit_like(outcome: &retrace_core::Outcome, status: Option<&str>, gaps: &[Gap]) -> ! {
     use retrace_core::Outcome;
-    if let Some(f) = status { crate::write_status(f, outcome, gaps); }
+    if let Some(f) = status { crate::write_status(f, outcome, gaps, 0, &[]); }
     let sig = match outcome {
         Outcome::Exit { code } => std::process::exit(*code as i32),
         Outcome::Crash { sig, .. } | Outcome::Signal { sig } => *sig as i32,
@@ -309,11 +309,11 @@ mod tests {
     #[test]
     fn the_status_lists_the_gaps_only_when_there_are_some() {
         let out = retrace_core::Outcome::Exit { code: 0 };
-        assert_eq!(crate::status_json(&out, &[]), r#"{"kind":"exit","code":0,"line":""}"#);
+        assert_eq!(crate::status_json(&out, &[], 0, &[]), r#"{"kind":"exit","code":0,"line":""}"#);
         let g = [Gap { pid: 7, program: "/p".into(), reason: "r\"q".into() }];
-        assert_eq!(crate::status_json(&out, &g),
+        assert_eq!(crate::status_json(&out, &g, 0, &[]),
             r#"{"kind":"exit","code":0,"line":"","children_incomplete":[{"pid":7,"program":"/p","line":"r\"q"}]}"#);
-        let parsed = crate::runner::parse_status(&crate::status_json(&out, &g)).unwrap();
+        let parsed = crate::runner::parse_status(&crate::status_json(&out, &g, 0, &[])).unwrap();
         assert!(parsed.children_incomplete && parsed.code == Some(0));
     }
 
