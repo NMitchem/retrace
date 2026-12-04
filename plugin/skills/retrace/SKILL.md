@@ -32,7 +32,7 @@ sight of the assert that caught it.
   or `select` is refused.
 - Bugs inside a child process that isn't one of the program's own binaries. A program may start one
   (`posix_spawn`, `system()`, `popen()`, Rust's `Command`), but it runs natively and isn't recorded, and its output
-  to the terminal is absent on replay. Under `retrace test` (unless `RETRACE_CHILDREN=0`) and
+  to the terminal is absent on replay. Under `retrace test` with `RETRACE_CHILDREN=1` and
   `retrace record --children`, a child that is the project's own binary (in a cargo project, anything in the same
   target directory) is recorded as a trace beside the parent's: `retrace debug <trace>` lists it under `children`,
   and a failing `retrace test` names it with an `ask:` line to debug it. Under `retrace record`, `fork`
