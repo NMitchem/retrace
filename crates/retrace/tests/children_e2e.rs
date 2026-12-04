@@ -1,4 +1,7 @@
-// M63b Task 2 gate: `retrace record --children` records the program's own child binaries as traces of their own.
+// M63b gate: `retrace record --children` records the program's own child binaries as traces of their own.
+// M63c gate: under plain `retrace test`, a failing binary whose run started one of the program's own binaries runs
+// its first three failing tests again, hidden, with their children recorded, and keeps that recording (the rerun's
+// lines, the options reaching it, the wall and unusable-recorder fallbacks, and nothing left on disk or running).
 // The fixture is the dependency-free crate `crates/retrace-guest/agent/clitool/`, built once per run from a copy with
 // `cargo build --offline --tests`; its `cli` test binary (one test per `clitool` mode) is recorded under
 // `--children`, and `clitool` itself sits under the same cargo target directory, so each run of it is recorded as
@@ -512,8 +515,8 @@ fn a_failing_test_keeps_its_children_beside_it() {
 
 /// `RETRACE_CHILDREN=0` keeps the parent alone: one parent, no child, no rerun line and no `child` line.
 #[test]
-fn by_default_the_runner_keeps_the_parent_alone() {
-    let Some(f) = have("by_default_the_runner_keeps_the_parent_alone") else { return };
+fn children_off_keeps_the_parent_alone() {
+    let Some(f) = have("children_off_keeps_the_parent_alone") else { return };
     let dir = fresh_dir("rt-nochild0");
     let r = retrace_test_raw(f, "panic", &dir, &[("RETRACE_CHILDREN", "0")]);
     assert_eq!(r.code, Some(101), "{}", r.stderr);
@@ -958,10 +961,14 @@ fn at_most_three_failing_tests_run_again() {
     remove_reports(&new_reports(&before));
     assert_eq!(r.code, Some(101), "{}", r.stderr);
     assert_eq!(rerun_lines(&r.stderr), vec![
-        format!("{BEFORE}abort, exit2, panic (and 1 more)"), AFTER_KEPT.to_string()], "{}", r.stderr);
+        format!("{BEFORE}abort, exit2, panic (1 more failed, not run again)"), AFTER_KEPT.to_string()], "{}", r.stderr);
     let (parents, kids) = families(&dir);
     assert_eq!(parents.len(), 1, "{:?}", names_in(&dir));
-    assert!((1..=3).contains(&kids.len()), "{kids:?}");
+    // The kept family's children are the three tests' own: abort, exit2 and panic, never the left-out segv (139).
+    assert_eq!(kids.len(), 3, "{kids:?}");
+    let mut codes: Vec<Option<i32>> = kids.iter().map(|k| replay(&dir.join(k)).code).collect();
+    codes.sort();
+    assert_eq!(codes, vec![Some(2), Some(101), Some(134)], "{kids:?}");
     nothing_left(&dir);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1014,14 +1021,15 @@ fn always_records_children_in_the_first_run() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The user's substring filter does not reach the rerun's names, and the rerun still runs the failing test.
+/// The user's options reach the rerun, and their filter does not: `--include-ignored` keeps the ignored test in the
+/// rerun, which would otherwise match nothing and report a pass.
 #[test]
-fn the_users_filter_reaches_the_rerun() {
-    let Some(f) = have("the_users_filter_reaches_the_rerun") else { return };
-    let dir = fresh_dir("rr-filter");
-    let r = retrace_test_with(&f.cli, &["pani", "--test-threads=1"], &dir, &[]);
+fn the_users_options_reach_the_rerun() {
+    let Some(f) = have("the_users_options_reach_the_rerun") else { return };
+    let dir = fresh_dir("rr-options");
+    let r = retrace_test_with(&f.cli, &["--include-ignored", "ignored_child", "--test-threads=1"], &dir, &[]);
     assert_eq!(r.code, Some(101), "{}", r.stderr);
-    assert_eq!(rerun_lines(&r.stderr), vec![format!("{BEFORE}panic"), AFTER_KEPT.to_string()], "{}", r.stderr);
+    assert_eq!(rerun_lines(&r.stderr), vec![format!("{BEFORE}ignored_child_fails"), AFTER_KEPT.to_string()], "{}", r.stderr);
     let (parents, kids) = families(&dir);
     assert_eq!((parents.len(), kids.len()), (1, 1), "{:?}", names_in(&dir));
     nothing_left(&dir);

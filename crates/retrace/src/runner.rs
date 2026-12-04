@@ -612,22 +612,25 @@ pub fn run(a: &[String]) -> i32 {
         say(&format!("retrace: not recorded (a child process, {prog}, stopped at: {line}): the output above is from the partial recorded run; running {name} natively"));
         return exec_native(program, args);
     }
-    let reason: Option<String> = match &class { Class::Pass => None, Class::Failure => Some(String::new()), Class::Unusable(r) => Some(r.clone()), Class::Gap(..) => unreachable!() };
+    let reason: Option<String> = match &class { Class::Pass => None, Class::Unusable(r) => Some(r.clone()), Class::Failure | Class::Gap(..) => Some(String::new()) };
     // M63c: a failure whose run started programs `--children` would have recorded is run again with them recorded.
     let (mut kept_partial, mut kept_stem) = (partial.clone(), stem.clone());
     if let (Class::Failure, ChildMode::Rerun, Some(s)) = (&class, mode, &status) {
         if s.children_skipped > 0 {
             let (rargs, left) = rerun_args(args, &s.failed_tests);
+            if let Some(g) = free_gib(&dir).filter(|g| *g < MIN_FREE_GIB) {
+                say(&format!("retrace: the run with child processes was not recorded (only {g:.1} GiB free on {}); the recording kept is the first run's, without child processes", dir.display()));
+            } else {
             if s.failed_tests.is_empty() {
                 say(&format!("retrace: running {name} again with its child processes recorded"));
             } else {
                 let names = s.failed_tests.iter().take(RERUN_MAX).cloned().collect::<Vec<_>>().join(", ");
-                let more = if left > 0 { format!(" (and {left} more)") } else { String::new() };
+                let more = if left > 0 { format!(" ({left} more failed, not run again)") } else { String::new() };
                 say(&format!("retrace: running the failing tests again with their child processes recorded: {names}{more}"));
             }
             let again = record_run(&exe, &["--children"], (&rstatus, &rpartial), program, &rargs, budget, true);
-            if std::sync::atomic::AtomicI32::load(&GOT, std::sync::atomic::Ordering::SeqCst) != 0 {
-                let sig = std::sync::atomic::AtomicI32::load(&GOT, std::sync::atomic::Ordering::SeqCst);
+            let sig = std::sync::atomic::AtomicI32::load(&GOT, std::sync::atomic::Ordering::SeqCst);
+            if sig != 0 {
                 drop_trace();
                 // SAFETY: as above.
                 unsafe { libc::signal(sig, libc::SIG_DFL); libc::raise(sig); }
@@ -636,6 +639,9 @@ pub fn run(a: &[String]) -> i32 {
             let not_recorded = |why: &str| say(&format!("retrace: the run with child processes was not recorded ({why}); the recording kept is the first run's, without child processes"));
             match again {
                 Err(e) => { not_recorded(&format!("retrace failed: {e}")); }
+                Ok(r) if r.waited.as_ref().is_some_and(|w| w.code() == Some(70)) => {
+                    not_recorded(&format!("an internal error in retrace, a bug: please report it at {}", crate::ISSUES_URL));
+                }
                 Ok(r) => {
                     let st2 = match (&r.waited, r.text.as_deref().and_then(parse_status)) { (None, _) => None, (Some(_), s) => s };
                     match classify(&r.waited, &st2, budget) {
@@ -660,6 +666,7 @@ pub fn run(a: &[String]) -> i32 {
             if kept_partial != rpartial {
                 let _ = std::fs::remove_file(&rpartial);
                 for f in hidden_family(&dir, &rstem) { let _ = std::fs::remove_file(f); }
+            }
             }
         }
     }
@@ -731,14 +738,17 @@ fn explain(exe: &Path, trace: &Path) {
     }
 }
 
-/// M63c: the test names of the last `failures:` list in libtest's output (read lossily): after the last line that
-/// is exactly `failures:`, the lines of four spaces and a name, blank lines before the first name skipped.
+/// M63c: the test names of the last `failures:` list in libtest's output (read lossily) that a `test result: ` line
+/// follows: after the last line that is exactly `failures:`, the lines of four spaces and a name, blank lines before
+/// the first name skipped.
 pub fn libtest_failures(stdout: &[u8]) -> Vec<String> {
     let text = String::from_utf8_lossy(stdout);
     let lines: Vec<&str> = text.lines().collect();
-    let Some(at) = lines.iter().rposition(|l| *l == "failures:") else { return Vec::new() };
+    // Only a list libtest's summary follows counts: a later line starting `test result: `.
+    let Some(last) = lines.iter().rposition(|l| l.starts_with("test result: ")) else { return Vec::new() };
+    let Some(at) = lines[..last].iter().rposition(|l| *l == "failures:") else { return Vec::new() };
     let mut names = Vec::new();
-    for l in &lines[at + 1..] {
+    for l in &lines[at + 1..last] {
         match l.strip_prefix("    ") {
             Some(n) if !n.is_empty() => names.push(n.to_string()),
             _ if l.is_empty() && names.is_empty() => {}
@@ -762,7 +772,12 @@ mod tests {
         assert_eq!(libtest_failures(terse), vec!["x".to_string()]);
         assert!(libtest_failures(b"running 1 test\ntest a ... ok\n\ntest result: ok.\n").is_empty());
         assert!(libtest_failures(b"\xff\xfe not utf-8 failures:\n").is_empty());
-        assert_eq!(libtest_failures(b"failures:\n    \xffbad\n\n"), vec!["\u{fffd}bad".to_string()]);
+        assert_eq!(libtest_failures(b"failures:\n    \xffbad\n\ntest result: FAILED.\n"), vec!["\u{fffd}bad".to_string()]);
+        // A list no `test result:` follows is not libtest's.
+        assert!(libtest_failures(b"failures:\n    x\n").is_empty());
+        assert!(libtest_failures(b"test result: FAILED.\nfailures:\n    x\n").is_empty());
+        let timed = b"failures:\n    a\n    b\n\nfailures (time limit exceeded):\n    b\n\ntest result: FAILED. 0 passed; 2 failed;\n";
+        assert_eq!(libtest_failures(timed), vec!["a".to_string(), "b".to_string()]);
     }
 
     #[test]

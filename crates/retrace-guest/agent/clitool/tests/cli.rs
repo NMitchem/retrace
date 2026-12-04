@@ -167,3 +167,13 @@ fn sleep_fails() {
     assert!(o.status.success());
     panic!("sleep_fails");
 }
+
+/// Ignored, and run only under `--include-ignored`: starts `clitool panic`, then fails. A rerun that dropped the
+/// user's option would match no test and report a pass.
+#[test]
+#[ignore = "run with --include-ignored: the row that pins options reaching the rerun"]
+fn ignored_child_fails() {
+    let o = tool().arg("panic").output().unwrap();
+    assert!(o.status.success());
+    panic!("ignored_child_fails");
+}

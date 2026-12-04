@@ -522,12 +522,12 @@ fn record(a: &[String]) -> i32 {
             let gaps = childrec::finish_children(&abs_out, &s.children);
             if !quiet { for g in &gaps { say(&g.line()); } }
             let skipped = s.unrecorded.iter().filter(|u| u.2 == "skipped").count();
+            if r.child { childrec::exit_like(&s.outcome, r.status.as_deref(), &gaps) }
             let failed = match &s.outcome {
                 retrace_core::Outcome::Exit { code } if *code != 0 => runner::libtest_failures(&s.stdout),
                 retrace_core::Outcome::Crash { .. } | retrace_core::Outcome::Signal { .. } => runner::libtest_failures(&s.stdout),
                 _ => Vec::new(),
             };
-            if r.child { childrec::exit_like(&s.outcome, r.status.as_deref(), &gaps) }
             if let Some(f) = r.status.as_deref() { write_status(f, &s.outcome, &gaps, skipped, &failed); }
             if !named { say(&format!("retrace: saved the recording to {out}")); }
             code
@@ -749,7 +749,6 @@ mod record_args_tests {
         let r = parse_record_args(&v(&["retrace", "record", "--child", "./p"])).unwrap();
         assert!(r.child && r.argv0.is_none() && !r.stall_ends && !r.fork_ends);
     }
-
 
     #[test]
     fn count_children_parses_and_status_names_skipped_and_failures() {
