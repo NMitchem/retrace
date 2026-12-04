@@ -254,9 +254,22 @@ recording (…): the recording is kept` means it isn't: the run's exit status is
 line is the only sign of the failure.
 
 A test of a command-line tool often fails in a child: it runs the crate's own binary and checks what comes back.
-With `RETRACE_CHILDREN=1`, `retrace test` records that binary too, as a trace of its own beside the test's
-(`<test>.child-<pid>.retrace`), and the failure output names it: `retrace: child <pid> (<program>) panicked at <file>:<line>: <message>`, or how it exited
-or which signal killed it and what it wrote to stderr, then an `ask:` line with the `retrace debug` command for the
+`retrace test` records that binary too, as a trace of its own beside the test's (`<test>.child-<pid>.retrace`).
+It does so by running the test again. The first run records the parent only. If a test binary fails and its run
+started one of the program's own binaries, retrace runs up to three of the failing tests again, by name and with your
+options kept, with their children recorded:
+
+```
+retrace: running the failing tests again with their child processes recorded: <test>, <test>
+retrace: failed again; the recording kept has its child processes
+```
+
+If the test fails again with a child recorded, that recording is kept. If it doesn't, the first run's recording is
+kept and a line says why: the rerun passed (a test that fails only after other tests, or a flaky one), or it started
+none of the program's own binaries. A passing suite costs nothing more, and the exit status and the native
+confirmation run are the same. `RETRACE_CHILDREN=1` records children in every run, with no second run, and
+`RETRACE_CHILDREN=0` never records them. The failure output names the child:
+`retrace: child <pid> (<program>) panicked at <file>:<line>: <message>`, or how it exited or which signal killed it and what it wrote to stderr, then an `ask:` line with the `retrace debug` command for the
 child's trace. When the wrong value came from a child through a pipe, explain says it was read from a file or pipe
 and lists every recorded child the same way. `retrace debug` on the test's trace lists its children under
 `children` (`--json`: an array with each child's pid, trace, ending and panics). Debug the child's trace like any
@@ -441,7 +454,7 @@ For an `AGENTS.md` or `CLAUDE.md`, these lines tell an agent that retrace is the
 
 ```markdown
 retrace records a failing Rust, C or C++ program or test on an Apple Silicon Mac, once, and replays it exactly, so you can ask the recording which instruction last wrote a value, from which line and on which thread.
-Reach for it when a value is wrong and the code that set it isn't obvious, or a crash happens long after its cause. Skip it for logic errors a rerun will solve, Python or JavaScript bugs, a bug inside a child process that isn't one of the program's own binaries (only those are recorded, and only under `retrace record --children`, or `retrace test` with `RETRACE_CHILDREN=1`), and programs that use the network or a GUI.
+Reach for it when a value is wrong and the code that set it isn't obvious, or a crash happens long after its cause. Skip it for logic errors a rerun will solve, Python or JavaScript bugs, a bug inside a child process that isn't one of the program's own binaries (only those are recorded, and only under `retrace record --children`, or under `retrace test`, which runs a failing test again to record them), and programs that use the network or a GUI.
 Record: `CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER="retrace record" RETRACE_DIR="$PWD/target/retrace" cargo test --no-fail-fast`, or `retrace record ./prog`. Then `retrace debug <trace>` says how the run ended, with each panic's backtrace, and `retrace debug <trace> --script 'goto <n> <k>; last-write <address> 8'` finds the last write to a value. Add `--json` for JSON.
 The full recipe is the retrace skill (`claude plugin install retrace@retrace`), also installed at `$(brew --prefix)/share/retrace/skills/retrace/SKILL.md`.
 ```

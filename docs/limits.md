@@ -20,7 +20,9 @@ And when not to:
   rerun.
 - A Python or JavaScript bug. retrace records the interpreter, so you'd be debugging its machine code, not your
   script.
-- Anything that needs the network. A bug inside a child process the program starts, when the child isn't one of the program's own binaries: only those are recorded, and only under `retrace record --children`, or `retrace test` with `RETRACE_CHILDREN=1`.
+- Anything that needs the network. A bug inside a child process the program starts, when the child isn't one of the
+  program's own binaries: only those are recorded, and only under `retrace record --children`, or under `retrace
+  test`, which runs a failing test again to record them.
 
 ## What it runs, and where it stops
 
@@ -56,35 +58,38 @@ run's, and the `retrace:` line is the only sign. A test that fails natively only
 elapsed time) can pass under recording, since CPU work does not advance the program's clock, and a native run
 happens only after a failure. Benchmarks (a binary run with `--bench`) are not recorded: they run natively.
 
-**One process.** A program that replaces itself (`execve`, `posix_spawn` with `POSIX_SPAWN_SETEXEC`, a `#!`
-script) runs, recorded and replayed, and the debugger follows each image. A program that starts a child with
-`posix_spawn`, `system()`, `popen()` or Rust's `std::process::Command` records and replays, and `fork` fails with
-`EAGAIN` under `retrace record` (under `retrace test` a `fork` ends the recording and the binary runs natively). Under
-`retrace test` with `RETRACE_CHILDREN=1` and under `retrace record --children`, a child that is one of the
-program's own binaries is recorded as a trace of its own, beside the parent's. The directory its executable must lie
-under is the cargo target directory of the program, else the program's own directory. `retrace debug` on the parent
-lists the child, and `retrace test` keeps it with the parent's recording. Plain `retrace record` and a plain `retrace test` record the parent
-only, because recording children makes a suite that runs its own CLI several times slower. Any other child runs natively and isn't recorded, so `retrace debug` sees the parent only. A child the program
-kills (a signal sent to it while it runs) is not kept: its recording ends with the signal, and `retrace test` still
-records the program. A recorded child that closes its stdout gives its parent end-of-file only when it exits, and its
-writes to a pipe whose reader has closed don't fail with `EPIPE` or `SIGPIPE`: it runs on. Under plain `retrace record --children`,
-a child still running when the parent ends leaves its status file behind and its recording unrenamed. A recorded
-child's own children, recorded or not, write no crash report when they crash. A child is recorded only if its file actions touch just descriptors 0, 1
-and 2, it takes no signal mask or ignored signals from the parent, it isn't put in its own process group, and its
-program path and arguments are UTF-8; otherwise it runs natively. A
-recording takes at most 32 children. A recorded child starts about 0.3 s slower and runs slower, so a parent's
-timeout around it can fire where native would not. A `RETRACE_*` variable the parent sets for its child isn't passed
-to it. A handler in a recorded child for a signal sent from outside doesn't run, and its recording ends incomplete.
-Under `retrace test` the recording runs in its own process group, so a test that reads or configures the terminal is
-stopped by `SIGTTIN` or `SIGTTOU`. While the
-parent waits for a child, or reads a pipe the child holds, no other thread of the parent runs. What a child
-writes to an inherited terminal is shown while recording and is absent on replay. A child gets only the descriptors
-the spawn's file actions name and the parent's standard descriptors that are still open, whatever their
-close-on-exec flag; natively a descriptor without the flag would be inherited too. Rust's `Command` never relies on
-that. A sleep or timed wait in the parent while a child runs takes the real time it names (the recorder sleeps the
-host for it), so a timeout around a child sees time pass as it does natively; a replay never sleeps. A few shapes
-still stop at a wall (a `SIGCHLD` handler, `waitid`, a `kevent` on a child's pipe): see
-[walls](walls.md#process-creation).
+**One process.** A program that replaces itself (`execve`, `posix_spawn` with `POSIX_SPAWN_SETEXEC`, a `#!` script)
+runs, recorded and replayed, and the debugger follows each image. A program that starts a child with `posix_spawn`,
+`system()`, `popen()` or Rust's `std::process::Command` records and replays, and `fork` fails with `EAGAIN` under
+`retrace record` (under `retrace test` a `fork` ends the recording and the binary runs natively). Under `retrace
+record --children`, and under `retrace test` when a failing test is run again, a child that is one of the program's
+own binaries is recorded as a trace of its own, beside the parent's. The directory its executable must lie under is
+the cargo target directory of the program, else the program's own directory. `retrace debug` on the parent lists
+the child, and `retrace test` keeps it with the parent's recording. Plain `retrace record` records the parent only.
+`retrace test` records the parent only in its first run; when a test binary fails and its run started one of the
+program's own binaries, it runs up to three of the failing tests again with their children recorded, and keeps that
+recording if they fail again. `RETRACE_CHILDREN=1` records children in every run, with no second run, and
+`RETRACE_CHILDREN=0` never. A test that fails only after other tests have run passes when run alone by name, so its
+recording is kept without its children. Any other child runs natively and isn't recorded, so `retrace debug` sees
+the parent only. A child the program kills (a signal sent to it while it runs) is not kept: its recording ends with
+the signal, and `retrace test` still records the program. A recorded child that closes its stdout gives its parent
+end-of-file only when it exits, and its writes to a pipe whose reader has closed don't fail with `EPIPE` or
+`SIGPIPE`: it runs on. Under plain `retrace record --children`, a child still running when the parent ends leaves
+its status file behind and its recording unrenamed. A recorded child's own children, recorded or not, write no
+crash report when they crash. A child is recorded only if its file actions touch just descriptors 0, 1 and 2, it
+takes no signal mask or ignored signals from the parent, it isn't put in its own process group, and its program
+path and arguments are UTF-8; otherwise it runs natively. A recording takes at most 32 children. A recorded child
+starts about 0.3 s slower and runs slower, so a parent's timeout around it can fire where native would not. A
+`RETRACE_*` variable the parent sets for its child isn't passed to it. A handler in a recorded child for a signal
+sent from outside doesn't run, and its recording ends incomplete. Under `retrace test` the recording runs in its
+own process group, so a test that reads or configures the terminal is stopped by `SIGTTIN` or `SIGTTOU`. While the
+parent waits for a child, or reads a pipe the child holds, no other thread of the parent runs. What a child writes
+to an inherited terminal is shown while recording and is absent on replay. A child gets only the descriptors the
+spawn's file actions name and the parent's standard descriptors that are still open, whatever their close-on-exec
+flag; natively a descriptor without the flag would be inherited too. Rust's `Command` never relies on that. A sleep
+or timed wait in the parent while a child runs takes the real time it names (the recorder sleeps the host for it),
+so a timeout around a child sees time pass as it does natively; a replay never sleeps. A few shapes still stop at a
+wall (a `SIGCHLD` handler, `waitid`, a `kevent` on a child's pipe): see [walls](walls.md#process-creation).
 
 **Command-line programs only.** XPC service lookups, I/O Kit and GUI frameworks aren't modelled. kqueue, `poll`
 and `select` readiness cover only a program's own pipes and `socketpair`s, so waiting on a terminal, an inherited
