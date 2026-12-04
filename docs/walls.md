@@ -98,10 +98,10 @@ A program may start a child process with `posix_spawn` (what `system()`, `popen(
 `std::process::Command` reach through libc), wait for it with `wait4` and signal it with `kill`. retrace
 starts the child on the host as the program asked, with the descriptors, arguments, environment, signal
 dispositions and signal mask the program gave it, and records the spawn, the wait and the kill. The child
-runs natively and isn't recorded, unless it is one of the program's own binaries and the run is `retrace test` with
-`RETRACE_CHILDREN=1` or `retrace record --children`, and a replay starts no process. What the child writes straight to an
-inherited standard output or error is shown while recording and isn't in the recording. These shapes stop
-here, each naming itself in the line:
+runs natively and isn't recorded, unless it is one of the program's own binaries and the run is `retrace
+record --children` or a `retrace test` rerun of a failing test (or `RETRACE_CHILDREN=1`), and a replay
+starts no process. What the child writes straight to an inherited standard output or error is shown while
+recording and isn't in the recording. These shapes stop here, each naming itself in the line:
 
 - A `posix_spawn` of a child while the program has a `SIGCHLD` handler installed: running the handler when
   the child exits would be an asynchronous signal, which isn't modelled. The line reads

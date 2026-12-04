@@ -1,4 +1,7 @@
-// M63b Task 2 gate: `retrace record --children` records the program's own child binaries as traces of their own.
+// M63b gate: `retrace record --children` records the program's own child binaries as traces of their own.
+// M63c gate: under plain `retrace test`, a failing binary whose run started one of the program's own binaries runs
+// its first three failing tests again, hidden, with their children recorded, and keeps that recording (the rerun's
+// lines, the options reaching it, the wall and unusable-recorder fallbacks, and nothing left on disk or running).
 // The fixture is the dependency-free crate `crates/retrace-guest/agent/clitool/`, built once per run from a copy with
 // `cargo build --offline --tests`; its `cli` test binary (one test per `clitool` mode) is recorded under
 // `--children`, and `clitool` itself sits under the same cargo target directory, so each run of it is recorded as
@@ -18,7 +21,7 @@ use util::cargo::{cargo_path, copy_fixture};
 const BOUND: u64 = 400;
 const CLITOOL_MANIFEST: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../retrace-guest/agent/clitool/Cargo.toml");
 
-struct Fixture { cli: String }
+struct Fixture { cli: String, plain: String }
 
 /// The built `cli` test binary, or `None` (announced by the caller) without cargo. A build that fails is a failure.
 fn fixture() -> Option<&'static Fixture> {
@@ -33,12 +36,13 @@ fn fixture() -> Option<&'static Fixture> {
         }
         let o = c.output().expect("run cargo");
         assert!(o.status.success(), "building the clitool fixture:\n{}", String::from_utf8_lossy(&o.stderr));
-        let cli = String::from_utf8_lossy(&o.stdout).lines()
+        let built: Vec<String> = String::from_utf8_lossy(&o.stdout).lines()
             .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-            .filter_map(|v| v["executable"].as_str().map(String::from))
-            .find(|p| Path::new(p).file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("cli-")))
-            .expect("cargo built the cli test binary");
-        Some(Fixture { cli })
+            .filter_map(|v| v["executable"].as_str().map(String::from)).collect();
+        let find = |prefix: &str| built.iter()
+            .find(|p| Path::new(p).file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(prefix)))
+            .cloned().unwrap_or_else(|| panic!("cargo built the {prefix} test binary"));
+        Some(Fixture { cli: find("cli-"), plain: find("plain-") })
     }).as_ref()
 }
 
@@ -439,10 +443,17 @@ fn retrace_test(f: &Fixture, mode: &str, dir: &Path, extra: &[(&str, &str)]) -> 
 
 /// The same with exactly the row's variables: `RETRACE_CHILDREN` stays unset unless a pair sets it.
 fn retrace_test_raw(f: &Fixture, mode: &str, dir: &Path, extra: &[(&str, &str)]) -> util::Bounded {
+    retrace_test_with(&f.cli, &["--exact", mode, "--test-threads=1"], dir, extra)
+}
+
+/// `retrace test <program> <args…>` with exactly the row's variables.
+fn retrace_test_with(program: &str, args: &[&str], dir: &Path, extra: &[(&str, &str)]) -> util::Bounded {
     let d = dir.to_str().unwrap();
     let env = runner_env(d, extra);
     let envr: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    util::run_bounded(util::bin(), &["test", &f.cli, "--exact", mode, "--test-threads=1"], &envr, BOUND)
+    let mut a = vec!["test", program];
+    a.extend_from_slice(args);
+    util::run_bounded(util::bin(), &a, &envr, BOUND)
 }
 
 fn names_in(dir: &Path) -> Vec<String> {
@@ -502,23 +513,17 @@ fn a_failing_test_keeps_its_children_beside_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Under `retrace test` children are off unless `RETRACE_CHILDREN=1`: unset, the parent is kept alone and no
-/// `child` line is printed.
+/// `RETRACE_CHILDREN=0` keeps the parent alone: one parent, no child, no rerun line and no `child` line.
 #[test]
-fn by_default_the_runner_keeps_the_parent_alone() {
-    let Some(f) = have("by_default_the_runner_keeps_the_parent_alone") else { return };
-    let dir = fresh_dir("rt-nochild");
-    let r = retrace_test_raw(f, "panic", &dir, &[]);
+fn children_off_keeps_the_parent_alone() {
+    let Some(f) = have("children_off_keeps_the_parent_alone") else { return };
+    let dir = fresh_dir("rt-nochild0");
+    let r = retrace_test_raw(f, "panic", &dir, &[("RETRACE_CHILDREN", "0")]);
     assert_eq!(r.code, Some(101), "{}", r.stderr);
     let (parents, kids) = families(&dir);
     assert_eq!((parents.len(), kids.len()), (1, 0), "{:?}", names_in(&dir));
     assert_eq!(leftovers(&dir), Vec::<String>::new());
-    assert!(!r.stderr.lines().any(|l| l.starts_with("retrace: child ")), "{}", r.stderr);
-    let _ = std::fs::remove_dir_all(&dir);
-    let dir = fresh_dir("rt-nochild0");
-    let r = retrace_test_raw(f, "panic", &dir, &[("RETRACE_CHILDREN", "0")]);
-    assert_eq!(r.code, Some(101), "{}", r.stderr);
-    assert_eq!(families(&dir).1.len(), 0, "{:?}", names_in(&dir));
+    assert!(!r.stderr.lines().any(|l| l.starts_with("retrace: child ") || l.starts_with("retrace: running")), "{}", r.stderr);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -789,5 +794,286 @@ fn a_child_summary_that_hangs_is_cut_off_and_leaves_no_process() {
         &[("RETRACE_EXPLAIN_SECS", "6"), ("RETRACE_DEBUG_CHILD_SUMMARY_HANG", "120")], BOUND);
     let name = kids[0].file_name().unwrap().to_str().unwrap();
     assert!(String::from_utf8_lossy(&t.stdout).contains(&format!("({name}) could not be read")), "{}", String::from_utf8_lossy(&t.stdout));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// M63c: `clitool`'s test binary `mode` under `record --count-children --status`, in a fresh directory.
+fn count_record(f: &Fixture, mode: &str, tag: &str, count: bool) -> (util::Bounded, PathBuf, serde_json::Value) {
+    let dir = fresh_dir(tag);
+    let (trace, st) = (dir.join("t.retrace"), dir.join("status"));
+    let mut args = vec!["record"];
+    if count { args.push("--count-children"); }
+    args.extend(["--status", st.to_str().unwrap(), "-o", trace.to_str().unwrap(), &f.cli, "--exact", mode, "--test-threads=1"]);
+    let b = util::run_bounded(util::bin(), &args, &[], BOUND);
+    let text = std::fs::read_to_string(&st).expect("the status file");
+    let v = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}"));
+    (b, dir, v)
+}
+
+/// `--count-children` runs the child natively, counts it and names the failing test; no child recorder starts and
+/// no child trace is written; the parent's recording replays to the same exit.
+#[test]
+fn count_children_counts_and_records_none() {
+    let Some(f) = have("count_children_counts_and_records_none") else { return };
+    let (b, dir, v) = count_record(f, "panic", "count-panic", true);
+    assert_eq!(v["children_skipped"], 1, "{v}");
+    assert_eq!(v["failed_tests"], serde_json::json!(["panic"]), "{v}");
+    assert_eq!(b.code, Some(101), "{}", b.stderr);
+    assert!(names_in(&dir).iter().all(|n| !n.contains(".child-")), "{:?}", names_in(&dir));
+    assert_eq!(running_with(&dir), 0);
+    let r = replay(&dir.join("t.retrace"));
+    assert_eq!(r.code, Some(101), "{}", r.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn count_children_on_a_pass_lists_no_failures() {
+    let Some(f) = have("count_children_on_a_pass_lists_no_failures") else { return };
+    let (_, dir, v) = count_record(f, "ok", "count-ok", true);
+    assert_eq!(v["children_skipped"], 1, "{v}");
+    assert!(v.get("failed_tests").is_none(), "{v}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn without_count_children_the_status_has_no_count() {
+    let Some(f) = have("without_count_children_the_status_has_no_count") else { return };
+    let (_, dir, v) = count_record(f, "panic", "count-off", false);
+    // `failed_tests` is read from the stdout of any failed run (spec §5b); only the count needs the option.
+    assert!(v.get("children_skipped").is_none(), "{v}");
+    assert_eq!(v["failed_tests"], serde_json::json!(["panic"]), "{v}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- M63c Task 2: the runner records the failing tests again with their children ----
+
+const BEFORE: &str = "retrace: running the failing tests again with their child processes recorded: ";
+const AFTER_KEPT: &str = "retrace: failed again; the recording kept has its child processes";
+const AFTER_NONE: &str = "retrace: failed again, but started none of the program's own binaries; the recording kept is the first run's";
+const AFTER_PASSED: &str = "retrace: passed when run again (a test that fails only after other tests, or a flaky one); the recording kept is the first run's, without child processes";
+const AFTER_NOT: &str = "retrace: the run with child processes was not recorded (";
+
+/// The runner's own rerun lines (before and after), in order.
+fn rerun_lines(stderr: &str) -> Vec<String> {
+    stderr.lines().filter(|l| l.starts_with("retrace: running ") || l.starts_with("retrace: failed again")
+        || l.starts_with("retrace: passed when run again") || l.starts_with(AFTER_NOT)).map(String::from).collect()
+}
+
+/// No `.rerun` file anywhere in `dir`, and no partial or status file.
+fn nothing_left(dir: &Path) {
+    assert_eq!(leftovers(dir), Vec::<String>::new());
+    assert!(names_in(dir).iter().all(|n| !n.contains(".rerun")), "{:?}", names_in(dir));
+}
+
+#[test]
+fn a_failing_test_is_recorded_again_with_its_child() {
+    let Some(f) = have("a_failing_test_is_recorded_again_with_its_child") else { return };
+    let dir = fresh_dir("rr-panic");
+    let r = retrace_test_raw(f, "panic", &dir, &[]);
+    assert_eq!(r.code, Some(101), "{}", r.stderr);
+    assert_eq!(rerun_lines(&r.stderr), vec![format!("{BEFORE}panic"), AFTER_KEPT.to_string()], "{}", r.stderr);
+    let (parents, kids) = families(&dir);
+    assert_eq!((parents.len(), kids.len()), (1, 1), "{:?}", names_in(&dir));
+    assert!(r.stderr.lines().any(|l| l.starts_with("retrace: child ") && l.contains("(clitool) panicked")), "{}", r.stderr);
+    nothing_left(&dir);
+    assert_eq!(running_with(&dir), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A passing suite pays nothing: no line, no kept file, and no child recorder ever starts while it runs.
+#[test]
+fn a_passing_test_starts_no_child_recorder() {
+    let Some(f) = have("a_passing_test_starts_no_child_recorder") else { return };
+    let dir = fresh_dir("rr-ok");
+    let d = dir.to_str().unwrap();
+    let env = runner_env(d, &[]);
+    let mut c = std::process::Command::new(util::bin());
+    c.args(["test", &f.cli, "--exact", "ok", "--test-threads=1"]).env_clear().envs(env)
+        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let mut child = c.spawn().expect("spawn the runner");
+    let pattern = format!("record --child.*{d}");
+    let mut seen = 0;
+    let mut st = None;
+    for _ in 0..4000 {
+        let o = std::process::Command::new("pgrep").args(["-f", &pattern]).output().expect("run pgrep");
+        seen += String::from_utf8_lossy(&o.stdout).lines().filter(|l| !l.trim().is_empty()).count();
+        if let Some(s) = child.try_wait().unwrap() { st = Some(s); break; }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let Some(st) = st else { let _ = child.kill(); let _ = child.wait(); panic!("the runner did not finish") };
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(st.success(), "{stderr}");
+    assert_eq!(seen, 0, "a child recorder ran");
+    assert!(!stderr.contains("retrace: running"), "{stderr}");
+    assert_eq!(names_in(&dir), Vec::<String>::new());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_failing_test_in_a_binary_without_children_runs_once() {
+    let Some(f) = have("a_failing_test_in_a_binary_without_children_runs_once") else { return };
+    let dir = fresh_dir("rr-plain");
+    let r = retrace_test_with(&f.plain, &["--exact", "plain_fails", "--test-threads=1"], &dir, &[]);
+    assert_eq!(r.code, Some(101), "{}", r.stderr);
+    assert_eq!(rerun_lines(&r.stderr), Vec::<String>::new(), "{}", r.stderr);
+    let (parents, kids) = families(&dir);
+    assert_eq!((parents.len(), kids.len()), (1, 0), "{:?}", names_in(&dir));
+    nothing_left(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_failing_test_that_started_nothing_keeps_the_first() {
+    let Some(f) = have("a_failing_test_that_started_nothing_keeps_the_first") else { return };
+    let dir = fresh_dir("rr-nochild");
+    let r = retrace_test_with(&f.cli, &["--exact", "ok", "nochild_fails", "--test-threads=1"], &dir, &[]);
+    assert_eq!(r.code, Some(101), "{}", r.stderr);
+    assert_eq!(rerun_lines(&r.stderr), vec![format!("{BEFORE}nochild_fails"), AFTER_NONE.to_string()], "{}", r.stderr);
+    let (parents, kids) = families(&dir);
+    assert_eq!((parents.len(), kids.len()), (1, 0), "{:?}", names_in(&dir));
+    nothing_left(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_order_dependent_failure_keeps_the_first() {
+    let Some(f) = have("an_order_dependent_failure_keeps_the_first") else { return };
+    let dir = fresh_dir("rr-order");
+    let r = retrace_test_with(&f.cli, &["--exact", "order_1_sets", "order_2_fails_after", "--test-threads=1"], &dir, &[]);
+    assert_eq!(r.code, Some(101), "{}", r.stderr);
+    assert_eq!(rerun_lines(&r.stderr), vec![format!("{BEFORE}order_2_fails_after"), AFTER_PASSED.to_string()], "{}", r.stderr);
+    let (parents, kids) = families(&dir);
+    assert_eq!((parents.len(), kids.len()), (1, 0), "{:?}", names_in(&dir));
+    nothing_left(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Four tests fail, three run again (the first three in libtest's order); the children of the kept family are those
+/// tests' own. The native crashes (segv, abort) leave reports, which this row removes.
+#[test]
+fn at_most_three_failing_tests_run_again() {
+    let Some(f) = have("at_most_three_failing_tests_run_again") else { return };
+    let before = reports();
+    let dir = fresh_dir("rr-three");
+    let r = retrace_test_with(&f.cli, &["--exact", "abort", "exit2", "panic", "segv", "--test-threads=1"], &dir, &[]);
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    remove_reports(&new_reports(&before));
+    assert_eq!(r.code, Some(101), "{}", r.stderr);
+    assert_eq!(rerun_lines(&r.stderr), vec![
+        format!("{BEFORE}abort, exit2, panic (1 more failed, not run again)"), AFTER_KEPT.to_string()], "{}", r.stderr);
+    let (parents, kids) = families(&dir);
+    assert_eq!(parents.len(), 1, "{:?}", names_in(&dir));
+    // The kept family's children are the three tests' own: abort, exit2 and panic, never the left-out segv (139).
+    assert_eq!(kids.len(), 3, "{kids:?}");
+    let mut codes: Vec<Option<i32>> = kids.iter().map(|k| replay(&dir.join(k)).code).collect();
+    codes.sort();
+    assert_eq!(codes, vec![Some(2), Some(101), Some(134)], "{kids:?}");
+    nothing_left(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_rerun_whose_child_walls_keeps_the_first() {
+    let Some(f) = have("a_rerun_whose_child_walls_keeps_the_first") else { return };
+    let dir = fresh_dir("rr-wall");
+    let r = retrace_test_raw(f, "bind_fails", &dir, &[]);
+    assert_eq!(r.code, Some(101), "{}", r.stderr);
+    let lines = rerun_lines(&r.stderr);
+    assert_eq!(lines.len(), 2, "{}", r.stderr);
+    assert_eq!(lines[0], format!("{BEFORE}bind_fails"));
+    assert!(lines[1].starts_with("retrace: the run with child processes was not recorded (a child process, clitool, stopped at: ")
+        && lines[1].ends_with("); the recording kept is the first run's, without child processes"), "{}", lines[1]);
+    let (parents, kids) = families(&dir);
+    assert_eq!((parents.len(), kids.len()), (1, 0), "{:?}", names_in(&dir));
+    nothing_left(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Review Focus 4: a rerun whose recorder cannot be spawned keeps the first recording and leaves nothing else.
+#[cfg(debug_assertions)]
+#[test]
+fn a_rerun_that_cannot_start_keeps_the_first() {
+    let Some(f) = have("a_rerun_that_cannot_start_keeps_the_first") else { return };
+    let dir = fresh_dir("rr-spawnfail");
+    let r = retrace_test_raw(f, "panic", &dir, &[("RETRACE_DEBUG_RERUN_SPAWN_FAIL", "1")]);
+    assert_eq!(r.code, Some(101), "{}", r.stderr);
+    let lines = rerun_lines(&r.stderr);
+    assert_eq!(lines.len(), 2, "{}", r.stderr);
+    assert_eq!(lines[0], format!("{BEFORE}panic"));
+    assert!(lines[1].starts_with("retrace: the run with child processes was not recorded (retrace failed: ")
+        && lines[1].ends_with("); the recording kept is the first run's, without child processes"), "{}", lines[1]);
+    let (parents, kids) = families(&dir);
+    assert_eq!((parents.len(), kids.len()), (1, 0), "{:?}", names_in(&dir));
+    nothing_left(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn always_records_children_in_the_first_run() {
+    let Some(f) = have("always_records_children_in_the_first_run") else { return };
+    let dir = fresh_dir("rr-always");
+    let r = retrace_test_raw(f, "panic", &dir, &[("RETRACE_CHILDREN", "1")]);
+    assert_eq!(r.code, Some(101), "{}", r.stderr);
+    assert_eq!(rerun_lines(&r.stderr), Vec::<String>::new(), "{}", r.stderr);
+    let (parents, kids) = families(&dir);
+    assert_eq!((parents.len(), kids.len()), (1, 1), "{:?}", names_in(&dir));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The user's options reach the rerun, and their filter does not: `--include-ignored` keeps the ignored test in the
+/// rerun, which would otherwise match nothing and report a pass.
+#[test]
+fn the_users_options_reach_the_rerun() {
+    let Some(f) = have("the_users_options_reach_the_rerun") else { return };
+    let dir = fresh_dir("rr-options");
+    let r = retrace_test_with(&f.cli, &["--include-ignored", "ignored_child", "--test-threads=1"], &dir, &[]);
+    assert_eq!(r.code, Some(101), "{}", r.stderr);
+    assert_eq!(rerun_lines(&r.stderr), vec![format!("{BEFORE}ignored_child_fails"), AFTER_KEPT.to_string()], "{}", r.stderr);
+    let (parents, kids) = families(&dir);
+    assert_eq!((parents.len(), kids.len()), (1, 1), "{:?}", names_in(&dir));
+    nothing_left(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sigint_during_the_rerun_leaves_nothing() {
+    use std::os::unix::process::ExitStatusExt;
+    let Some(f) = have("sigint_during_the_rerun_leaves_nothing") else { return };
+    let dir = fresh_dir("rr-sigint");
+    let d = dir.to_str().unwrap();
+    // `sleep_fails`'s child is instant natively (the first run) and slow recorded (the rerun).
+    let env = runner_env(d, &[("CLITOOL_SPINS", "200000")]);
+    let mut c = std::process::Command::new(util::bin());
+    c.args(["test", &f.cli, "--exact", "sleep_fails", "--test-threads=1"]).env_clear().envs(env)
+        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    // The runner starts with SIGINT at its default, whatever launched this test (see the row above).
+    // SAFETY: pre_exec runs in the forked child before exec; signal(2) is async-signal-safe.
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        c.pre_exec(|| { libc::signal(libc::SIGINT, libc::SIG_DFL); Ok(()) });
+    }
+    let mut child = c.spawn().expect("spawn the runner");
+    // Wait until the rerun's recorder runs: only it has `.rerun.` in its arguments.
+    let pattern = format!("{d}/\\.[^ ]*\\.rerun\\.");
+    let mut up = false;
+    for _ in 0..1200 {
+        let o = std::process::Command::new("pgrep").args(["-f", &pattern]).output().expect("run pgrep");
+        if !String::from_utf8_lossy(&o.stdout).trim().is_empty() { up = true; break; }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    if !up { let _ = child.kill(); let _ = child.wait(); }
+    assert!(up, "the rerun never started");
+    // SAFETY: kill(2) on the runner this test started.
+    unsafe { libc::kill(child.id() as i32, libc::SIGINT); }
+    let mut st = None;
+    for _ in 0..600 {
+        if let Some(s) = child.try_wait().unwrap() { st = Some(s); break; }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let Some(st) = st else { let _ = child.kill(); let _ = child.wait(); panic!("the runner outlived the interrupt") };
+    assert_eq!(st.signal(), Some(2), "the runner ends by SIGINT: {st:?}");
+    assert_eq!(running_with(&dir), 0, "no recorder is left");
+    assert_eq!(names_in(&dir), Vec::<String>::new());
     let _ = std::fs::remove_dir_all(&dir);
 }

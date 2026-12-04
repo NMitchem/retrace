@@ -37,7 +37,9 @@ That model covers:
 `bt`, registers, memory and threads.
 
 On Linux, this job belongs to rr, the record-and-replay debugger. retrace does it for macOS, with 2 differences:
-threads switch only when one blocks, and a child process a program starts is recorded only if it is one of the program's own binaries, and only under `retrace record --children`, or `retrace test` with `RETRACE_CHILDREN=1`.
+threads switch only when one blocks, and a child process a program starts is recorded only if it is one of the
+program's own binaries, and only under `retrace record --children`, or under `retrace test`, which runs a failing
+test again to record them.
 
 ## Built on Warpspeed's idea
 

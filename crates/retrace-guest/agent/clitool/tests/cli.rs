@@ -129,3 +129,51 @@ fn cdok() {
     assert!(o.status.success());
     assert_eq!(String::from_utf8_lossy(&o.stdout), "ok\n");
 }
+
+/// Fails without starting anything: a failing test in a binary that has no child to record.
+#[test]
+fn nochild_fails() {
+    assert!(false, "nochild_fails");
+}
+
+static FLAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Starts a child, passes, and leaves a flag behind for the next test.
+#[test]
+fn order_1_sets() {
+    let o = tool().arg("ok").output().unwrap();
+    assert!(o.status.success());
+    FLAG.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Fails only after `order_1_sets` ran in the same process; alone it passes.
+#[test]
+fn order_2_fails_after() {
+    assert!(!FLAG.load(std::sync::atomic::Ordering::SeqCst), "ran after order_1_sets");
+}
+
+/// Runs `clitool bind` (a child retrace cannot record), then fails.
+#[test]
+fn bind_fails() {
+    let o = tool().arg("bind").output().unwrap();
+    assert!(o.status.success());
+    panic!("bind_fails");
+}
+
+/// Runs `clitool sleep` (instant natively, slow when recorded), then fails: the rerun is the long run.
+#[test]
+fn sleep_fails() {
+    let o = tool().arg("sleep").output().unwrap();
+    assert!(o.status.success());
+    panic!("sleep_fails");
+}
+
+/// Ignored, and run only under `--include-ignored`: starts `clitool panic`, then fails. A rerun that dropped the
+/// user's option would match no test and report a pass.
+#[test]
+#[ignore = "run with --include-ignored: the row that pins options reaching the rerun"]
+fn ignored_child_fails() {
+    let o = tool().arg("panic").output().unwrap();
+    assert!(o.status.success());
+    panic!("ignored_child_fails");
+}

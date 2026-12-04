@@ -28,6 +28,47 @@ pub struct Status {
     pub children_incomplete: bool,
     /// The first entry of `children_incomplete`: its program and why (empty when the list is).
     pub gap: Option<(String, String)>,
+    /// M63c: children `--children` would have recorded, started natively under `--count-children` (0 when absent).
+    pub children_skipped: u64,
+    /// M63c: libtest's failing test names, in the listed order (empty when absent).
+    pub failed_tests: Vec<String>,
+}
+
+/// M63c: what `RETRACE_CHILDREN` asks of `retrace test`: unset or any other value than `0` and `1` records the
+/// failing tests again with their children, `1` records children in the first run, `0` never.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum ChildMode { Rerun, Always, Never }
+
+pub fn child_mode(v: Option<&str>) -> ChildMode {
+    match v { Some("1") => ChildMode::Always, Some("0") => ChildMode::Never, _ => ChildMode::Rerun }
+}
+
+/// The most failing tests the rerun names.
+pub const RERUN_MAX: usize = 3;
+
+/// libtest options that take a value, joined (`--x=v`, `-Zv`) or followed by it.
+const VALUE_OPTS: [&str; 7] = ["--logfile", "--test-threads", "--skip", "--color", "--format", "-Z", "--shuffle-seed"];
+
+/// The rerun's arguments (spec §11): the user's options with their values, without libtest's free arguments (the
+/// filters), the user's own `--exact` and anything from `--` on; then `--exact` and the first `RERUN_MAX` of `failed`.
+/// Returns them and how many failures were left out. Without `failed`, the arguments unchanged.
+pub fn rerun_args(args: &[String], failed: &[String]) -> (Vec<String>, usize) {
+    if failed.is_empty() { return (args.to_vec(), 0); }
+    let mut out = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--" { break; }
+        if a == "--exact" { continue; }
+        if VALUE_OPTS.contains(&a.as_str()) {
+            out.push(a.clone());
+            if let Some(v) = it.next() { out.push(v.clone()); }
+        } else if a.starts_with('-') {
+            out.push(a.clone());
+        }
+    }
+    out.push("--exact".to_string());
+    out.extend(failed.iter().take(RERUN_MAX).cloned());
+    (out, failed.len().saturating_sub(RERUN_MAX))
 }
 
 /// Parse the status file's one flat JSON object. `None` for anything that is not one with a `kind`.
@@ -65,6 +106,7 @@ pub fn parse_status(json: &str) -> Option<Status> {
     if b.get(i) != Some(&'{') { return None; }
     i += 1;
     let (mut kind, mut code, mut signal, mut line, mut gaps, mut gap) = (None, None, None, String::new(), false, None);
+    let (mut skipped, mut failed_tests) = (0u64, Vec::new());
     loop {
         ws(&mut i);
         match b.get(i)? {
@@ -95,6 +137,7 @@ pub fn parse_status(json: &str) -> Option<Status> {
                 }
                 i += 1;
             }
+            if key == "failed_tests" { failed_tests = strs.clone(); }
             if key == "children_incomplete" {
                 gaps = !empty;
                 // The first entry's `program` and `line` values: the string after each key's first mention.
@@ -106,10 +149,10 @@ pub fn parse_status(json: &str) -> Option<Status> {
             while i < b.len() && !matches!(b[i], ',' | '}') { i += 1; }
             let t: String = b[st..i].iter().collect();
             let n = t.trim().parse::<i64>().ok();
-            match key.as_str() { "code" => code = n, "signal" => signal = n, _ => {} }
+            match key.as_str() { "code" => code = n, "signal" => signal = n, "children_skipped" => skipped = n.unwrap_or(0).max(0) as u64, _ => {} }
         }
     }
-    Some(Status { kind: kind?, code, signal, line, children_incomplete: gaps, gap })
+    Some(Status { kind: kind?, code, signal, line, children_incomplete: gaps, gap, children_skipped: skipped, failed_tests })
 }
 
 /// Is `p` a cargo test binary: `.../deps/<name>-<16 lowercase hex digits>`, or, in the layout cargo 1.100 uses,
@@ -408,6 +451,67 @@ fn reason_of(line: &str) -> String {
     l.rsplit_once(" - see ").map(|(a, _)| a).unwrap_or(l).to_string()
 }
 
+/// What one recording run left: how the recorder ended and its status file's text.
+struct Recorded { waited: Option<ExitStatus>, text: Option<String> }
+
+/// How a recording run is read (the first run's steps 5-7, and the rerun's).
+enum Class { Pass, Failure, Unusable(String), Gap(String, String) }
+
+fn classify(waited: &Option<ExitStatus>, status: &Option<Status>, budget: u64) -> Class {
+    let reason = match (waited, status) {
+        (None, _) => Some(format!("the recording ran past {budget} s")),
+        (Some(st), None) => Some(match st.code() { Some(c) => format!("retrace failed: exit {c}"), None => format!("retrace failed: signal {}", st.signal().unwrap_or(0)) }),
+        (Some(_), Some(s)) => match (s.kind.as_str(), s.code) {
+            ("exit", Some(0)) => None,
+            ("exit" | "crash" | "signal", _) => Some(String::new()),
+            _ => Some(if s.line.is_empty() { format!("the recording ended as {}", s.kind) } else { reason_of(&s.line) }),
+        },
+    };
+    // A child that was not fully recorded leaves nothing usable (R2: the recorder has read the children's statuses).
+    if reason.as_ref().is_none_or(String::is_empty) {
+        if let Some((prog, line)) = status.as_ref().and_then(|s| s.gap.as_ref()) {
+            let prog = Path::new(prog).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| prog.clone());
+            return Class::Gap(prog, reason_of(line));
+        }
+    }
+    match reason { None => Class::Pass, Some(r) if r.is_empty() => Class::Failure, Some(r) => Class::Unusable(r) }
+}
+
+/// One recorder run in its own process group with the runner's signal forwarding, bounded by `budget`: spawn, wait,
+/// kill what the group still holds, read and remove the status file. `quiet` points stdin, stdout and stderr at
+/// `/dev/null` (the rerun). `Err` when the recorder cannot be spawned.
+fn record_run(exe: &Path, flags: &[&str], (status_path, partial): (&Path, &Path), program: &str, args: &[String],
+              budget: u64, quiet: bool) -> std::io::Result<Recorded>
+{
+    #[cfg(debug_assertions)]
+    if quiet && std::env::var_os("RETRACE_DEBUG_RERUN_SPAWN_FAIL").is_some() {
+        return Err(std::io::Error::other("injected spawn failure"));
+    }
+    let mut cmd = Command::new(exe);
+    cmd.arg("record").arg("--status").arg(status_path).arg("-o").arg(partial).args(flags);
+    cmd.arg(program).args(args).env("RETRACE_STALL_ENDS", "1").env("RETRACE_FORK_ENDS", "1").process_group(0);
+    if quiet { cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()); }
+    let restore = install_forwarding();
+    let restore_all = |restore: Vec<(i32, libc::sighandler_t)>| for (sig, prev) in restore {
+        // SAFETY: restores the disposition read by `install_forwarding`.
+        unsafe { libc::signal(sig, prev); }
+    };
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => { restore_all(restore); return Err(e); }
+    };
+    let group = child.id() as i32;
+    let waited = wait_group(&mut child, budget, group);
+    // Whatever the group still holds (a child the test did not wait for) goes with it.
+    kill_group(group, libc::SIGKILL);
+    GROUP.store(0, std::sync::atomic::Ordering::SeqCst);
+    restore_all(restore);
+    let text = std::fs::read_to_string(status_path).ok();
+    let _ = std::fs::remove_file(status_path);
+    let _ = std::fs::remove_file(format!("{}.tmp", status_path.display()));
+    Ok(Recorded { waited, text })
+}
+
 /// `retrace test <program> [args...]`, or `retrace test --check`. The whole argv is `a`.
 pub fn run(a: &[String]) -> i32 {
     if a.get(2).map(String::as_str) == Some("--check") { return crate::vm_preflight().err().unwrap_or(0); }
@@ -468,41 +572,26 @@ pub fn run(a: &[String]) -> i32 {
     }
     // 4. Record.
     let exe = match std::env::current_exe() { Ok(e) => e, Err(e) => return natively(format!("retrace failed: {e}")) };
-    let tmp_status = format!("{}.tmp", status_path.display());
     // The family's stem: the partial's name without its dot and suffix, which its children's names extend.
     let stem = format!("{name}.{pid}");
-    let mut cmd = Command::new(&exe);
-    cmd.arg("record").arg("--status").arg(&status_path).arg("-o").arg(&partial);
-    if std::env::var("RETRACE_CHILDREN").ok().as_deref() == Some("1") { cmd.arg("--children"); }
-    // Its own process group, so a budget kill or an interrupt reaches the recorder's child recorders too.
-    let restore = install_forwarding();
-    let mut child = match cmd.arg(program).args(args).env("RETRACE_STALL_ENDS", "1").env("RETRACE_FORK_ENDS", "1")
-        .process_group(0).spawn()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            for (sig, prev) in restore {
-                // SAFETY: restores the disposition read by `install_forwarding`.
-                unsafe { libc::signal(sig, prev); }
-            }
-            return natively(format!("retrace failed: {e}"));
-        }
+    let mode = child_mode(std::env::var("RETRACE_CHILDREN").ok().as_deref());
+    let flag = match mode { ChildMode::Always => "--children", ChildMode::Rerun => "--count-children", ChildMode::Never => "" };
+    let flags: Vec<&str> = if flag.is_empty() { vec![] } else { vec![flag] };
+    // The rerun's own hidden names.
+    let rstem = format!("{name}.{pid}.rerun");
+    let rstatus = dir.join(format!(".{rstem}.status"));
+    let rpartial = dir.join(format!(".{rstem}.retrace.partial"));
+    let first = match record_run(&exe, &flags, (&status_path, &partial), program, args, budget, false) {
+        Ok(r) => r,
+        Err(e) => return natively(format!("retrace failed: {e}")),
     };
-    let group = child.id() as i32;
-    let waited = wait_group(&mut child, budget, group);
-    // Whatever the group still holds (a child the test did not wait for) goes with it.
-    kill_group(group, libc::SIGKILL);
-    GROUP.store(0, std::sync::atomic::Ordering::SeqCst);
-    for (sig, prev) in restore {
-        // SAFETY: restores the disposition read by `install_forwarding`.
-        unsafe { libc::signal(sig, prev); }
-    }
-    let text = std::fs::read_to_string(&status_path).ok();
-    let _ = std::fs::remove_file(&status_path);
-    let _ = std::fs::remove_file(&tmp_status);
+    let (waited, text) = (first.waited, first.text);
     let drop_trace = || {
-        let _ = std::fs::remove_file(&partial);
-        for f in hidden_family(&dir, &stem) { let _ = std::fs::remove_file(f); }
+        for (p, s) in [(&partial, &stem), (&rpartial, &rstem)] {
+            let _ = std::fs::remove_file(p);
+            for f in hidden_family(&dir, s) { let _ = std::fs::remove_file(f); }
+        }
+        let _ = std::fs::remove_file(&rstatus);
     };
     let interrupted = std::sync::atomic::AtomicI32::load(&GOT, std::sync::atomic::Ordering::SeqCst);
     if interrupted != 0 {
@@ -517,25 +606,70 @@ pub fn run(a: &[String]) -> i32 {
         (None, _) => None,
         (Some(_), s) => s,
     };
-    let reason = match (&waited, &status) {
-        (None, _) => Some(format!("the recording ran past {budget} s")),
-        (Some(st), None) => Some(match st.code() { Some(c) => format!("retrace failed: exit {c}"), None => format!("retrace failed: signal {}", st.signal().unwrap_or(0)) }),
-        (Some(_), Some(s)) => match (s.kind.as_str(), s.code) {
-            ("exit", Some(0)) => None,
-            ("exit" | "crash" | "signal", _) => Some(String::new()),
-            _ => Some(if s.line.is_empty() { format!("the recording ended as {}", s.kind) } else { reason_of(&s.line) }),
-        },
-    };
-    // A child that was not fully recorded leaves nothing usable (R2: the recorder has read the children's statuses).
-    let reason = match (&reason, status.as_ref().and_then(|s| s.gap.as_ref())) {
-        (None | Some(_), Some((prog, line))) if reason.as_ref().is_none_or(String::is_empty) => {
-            let prog = Path::new(prog).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| prog.clone());
-            drop_trace();
-            say(&format!("retrace: not recorded (a child process, {prog}, stopped at: {}): the output above is from the partial recorded run; running {name} natively", reason_of(line)));
-            return exec_native(program, args);
+    let class = classify(&waited, &status, budget);
+    if let Class::Gap(prog, line) = &class {
+        drop_trace();
+        say(&format!("retrace: not recorded (a child process, {prog}, stopped at: {line}): the output above is from the partial recorded run; running {name} natively"));
+        return exec_native(program, args);
+    }
+    let reason: Option<String> = match &class { Class::Pass => None, Class::Unusable(r) => Some(r.clone()), Class::Failure | Class::Gap(..) => Some(String::new()) };
+    // M63c: a failure whose run started programs `--children` would have recorded is run again with them recorded.
+    let (mut kept_partial, mut kept_stem) = (partial.clone(), stem.clone());
+    if let (Class::Failure, ChildMode::Rerun, Some(s)) = (&class, mode, &status) {
+        if s.children_skipped > 0 {
+            let (rargs, left) = rerun_args(args, &s.failed_tests);
+            if let Some(g) = free_gib(&dir).filter(|g| *g < MIN_FREE_GIB) {
+                say(&format!("retrace: the run with child processes was not recorded (only {g:.1} GiB free on {}); the recording kept is the first run's, without child processes", dir.display()));
+            } else {
+            if s.failed_tests.is_empty() {
+                say(&format!("retrace: running {name} again with its child processes recorded"));
+            } else {
+                let names = s.failed_tests.iter().take(RERUN_MAX).cloned().collect::<Vec<_>>().join(", ");
+                let more = if left > 0 { format!(" ({left} more failed, not run again)") } else { String::new() };
+                say(&format!("retrace: running the failing tests again with their child processes recorded: {names}{more}"));
+            }
+            let again = record_run(&exe, &["--children"], (&rstatus, &rpartial), program, &rargs, budget, true);
+            let sig = std::sync::atomic::AtomicI32::load(&GOT, std::sync::atomic::Ordering::SeqCst);
+            if sig != 0 {
+                drop_trace();
+                // SAFETY: as above.
+                unsafe { libc::signal(sig, libc::SIG_DFL); libc::raise(sig); }
+                return 128 + sig;
+            }
+            let not_recorded = |why: &str| say(&format!("retrace: the run with child processes was not recorded ({why}); the recording kept is the first run's, without child processes"));
+            match again {
+                Err(e) => { not_recorded(&format!("retrace failed: {e}")); }
+                Ok(r) if r.waited.as_ref().is_some_and(|w| w.code() == Some(70)) => {
+                    not_recorded(&format!("an internal error in retrace, a bug: please report it at {}", crate::ISSUES_URL));
+                }
+                Ok(r) => {
+                    let st2 = match (&r.waited, r.text.as_deref().and_then(parse_status)) { (None, _) => None, (Some(_), s) => s };
+                    match classify(&r.waited, &st2, budget) {
+                        Class::Failure => {
+                            if hidden_family(&dir, &rstem).iter().any(|p| p.file_name().and_then(OsStr::to_str).is_some_and(|n| n.contains(".child-") && n.ends_with(".retrace.partial"))) {
+                                say("retrace: failed again; the recording kept has its child processes");
+                                let _ = std::fs::remove_file(&partial);
+                                for f in hidden_family(&dir, &stem) { let _ = std::fs::remove_file(f); }
+                                kept_partial = rpartial.clone();
+                                kept_stem = rstem.clone();
+                            } else {
+                                say("retrace: failed again, but started none of the program's own binaries; the recording kept is the first run's");
+                            }
+                        }
+                        Class::Pass => say("retrace: passed when run again (a test that fails only after other tests, or a flaky one); the recording kept is the first run's, without child processes"),
+                        Class::Unusable(why) => not_recorded(&why),
+                        Class::Gap(prog, line) => not_recorded(&format!("a child process, {prog}, stopped at: {line}")),
+                    }
+                }
+            }
+            // Whatever the rerun left that is not the kept recording.
+            if kept_partial != rpartial {
+                let _ = std::fs::remove_file(&rpartial);
+                for f in hidden_family(&dir, &rstem) { let _ = std::fs::remove_file(f); }
+            }
+            }
         }
-        _ => reason,
-    };
+    }
     match reason {
         // 5. A passing run leaves nothing.
         None => { drop_trace(); 0 }
@@ -549,7 +683,7 @@ pub fn run(a: &[String]) -> i32 {
         }
         // 6. A failure: keep it, explain it, confirm it natively.
         Some(_) => {
-            let kept = keep_unique(&partial, &trace);
+            let kept = keep_unique(&kept_partial, &trace);
             let trace = match kept { Ok(t) => t, Err(e) => {
                 drop_trace();
                 say(&format!("retrace: not recorded (cannot keep the recording: {e}): running {name} natively"));
@@ -557,9 +691,9 @@ pub fn run(a: &[String]) -> i32 {
             } };
             // R4: each child's partial becomes `Y.child-<pid>.retrace` beside `Y.retrace`, before retention and explain.
             let ykept = trace.file_name().and_then(OsStr::to_str).and_then(|n| n.strip_suffix(".retrace")).unwrap_or("").to_string();
-            for f in hidden_family(&dir, &stem) {
+            for f in hidden_family(&dir, &kept_stem) {
                 let n = f.file_name().and_then(OsStr::to_str).unwrap_or("").to_string();
-                if let Some(rest) = n.strip_prefix(&format!(".{stem}")).and_then(|r| r.strip_suffix(".partial")).filter(|r| r.ends_with(".retrace")) {
+                if let Some(rest) = n.strip_prefix(&format!(".{kept_stem}")).and_then(|r| r.strip_suffix(".partial")).filter(|r| r.ends_with(".retrace")) {
                     let _ = std::fs::hard_link(&f, dir.join(format!("{ykept}{rest}")));
                 }
                 let _ = std::fs::remove_file(&f);
@@ -604,11 +738,47 @@ fn explain(exe: &Path, trace: &Path) {
     }
 }
 
+/// M63c: the test names of the last `failures:` list in libtest's output (read lossily) that a `test result: ` line
+/// follows: after the last line that is exactly `failures:`, the lines of four spaces and a name, blank lines before
+/// the first name skipped.
+pub fn libtest_failures(stdout: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(stdout);
+    let lines: Vec<&str> = text.lines().collect();
+    // Only a list libtest's summary follows counts: a later line starting `test result: `.
+    let Some(last) = lines.iter().rposition(|l| l.starts_with("test result: ")) else { return Vec::new() };
+    let Some(at) = lines[..last].iter().rposition(|l| *l == "failures:") else { return Vec::new() };
+    let mut names = Vec::new();
+    for l in &lines[at + 1..last] {
+        match l.strip_prefix("    ") {
+            Some(n) if !n.is_empty() => names.push(n.to_string()),
+            _ if l.is_empty() && names.is_empty() => {}
+            _ => break,
+        }
+    }
+    names
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn p(s: &str) -> PathBuf { PathBuf::from(s) }
+
+    #[test]
+    fn libtest_failures_reads_the_last_list() {
+        let pretty = b"running 3 tests\ntest a ... ok\ntest b::c ... FAILED\ntest d - should panic ... FAILED\n\nfailures:\n\n---- b::c stdout ----\nfailures:\n    not_a_test\n\nthread 'b::c' panicked\n\nfailures:\n    b::c\n    d\n\ntest result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n";
+        assert_eq!(libtest_failures(pretty), vec!["b::c".to_string(), "d".to_string()]);
+        let terse = b"running 2 tests\n.F\nfailures:\n\n---- x stdout ----\nboom\n\nfailures:\n    x\n\ntest result: FAILED. 1 passed; 1 failed;\n";
+        assert_eq!(libtest_failures(terse), vec!["x".to_string()]);
+        assert!(libtest_failures(b"running 1 test\ntest a ... ok\n\ntest result: ok.\n").is_empty());
+        assert!(libtest_failures(b"\xff\xfe not utf-8 failures:\n").is_empty());
+        assert_eq!(libtest_failures(b"failures:\n    \xffbad\n\ntest result: FAILED.\n"), vec!["\u{fffd}bad".to_string()]);
+        // A list no `test result:` follows is not libtest's.
+        assert!(libtest_failures(b"failures:\n    x\n").is_empty());
+        assert!(libtest_failures(b"test result: FAILED.\nfailures:\n    x\n").is_empty());
+        let timed = b"failures:\n    a\n    b\n\nfailures (time limit exceeded):\n    b\n\ntest result: FAILED. 0 passed; 2 failed;\n";
+        assert_eq!(libtest_failures(timed), vec!["a".to_string(), "b".to_string()]);
+    }
 
     #[test]
     fn cargo_test_binaries_are_recognised() {
@@ -739,7 +909,7 @@ mod tests {
     #[test]
     fn status_parses() {
         assert_eq!(parse_status("{\"kind\":\"exit\",\"code\":101,\"line\":\"\"}\n"),
-            Some(Status { kind: "exit".into(), code: Some(101), signal: None, line: String::new(), children_incomplete: false, gap: None }));
+            Some(Status { kind: "exit".into(), code: Some(101), signal: None, line: String::new(), children_incomplete: false, gap: None, children_skipped: 0, failed_tests: vec![] }));
         let s = parse_status("{\"kind\":\"wall\",\"line\":\"retrace: unsupported: \\\"x\\\" - see u\"}").unwrap();
         assert_eq!((s.kind.as_str(), s.line.as_str()), ("wall", "retrace: unsupported: \"x\" - see u"));
         assert_eq!(parse_status("{\"kind\":\"crash\",\"signal\":11,\"line\":\"l\"}").unwrap().signal, Some(11));
@@ -777,5 +947,42 @@ mod tests {
     fn reasons_lose_their_frame() {
         assert_eq!(reason_of("retrace: unsupported: posix_spawn (x) - see https://h/walls.md#process-creation"), "unsupported: posix_spawn (x)");
         assert_eq!(reason_of("plain"), "plain");
+    }
+
+    #[test]
+    fn child_mode_is_three_way() {
+        assert_eq!(child_mode(Some("1")), ChildMode::Always);
+        assert_eq!(child_mode(Some("0")), ChildMode::Never);
+        for v in [None, Some(""), Some("yes"), Some("2")] { assert_eq!(child_mode(v), ChildMode::Rerun); }
+    }
+
+    #[test]
+    fn rerun_args_keep_the_users_and_name_three() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(rerun_args(&a(&["foo", "--skip", "bar", "--include-ignored", "--test-threads=1"]), &a(&["x::b", "x::a"])),
+            (a(&["--skip", "bar", "--include-ignored", "--test-threads=1", "--exact", "x::b", "x::a"]), 0));
+        assert_eq!(rerun_args(&a(&["--exact", "ok", "nochild_fails", "--test-threads", "1"]), &a(&["nochild_fails"])),
+            (a(&["--test-threads", "1", "--exact", "nochild_fails"]), 0));
+        assert_eq!(rerun_args(&a(&["-Z", "unstable-options", "--format=json", "-Zx", "a", "--", "b"]), &a(&["t"])),
+            (a(&["-Z", "unstable-options", "--format=json", "-Zx", "--exact", "t"]), 0));
+        assert_eq!(rerun_args(&a(&["--test-threads=1"]), &a(&["a", "b", "c", "d", "e"])),
+            (a(&["--test-threads=1", "--exact", "a", "b", "c"]), 2));
+        assert_eq!(rerun_args(&a(&["--format", "json", "f"]), &[]), (a(&["--format", "json", "f"]), 0));
+    }
+
+    #[test]
+    fn parse_status_reads_the_m63c_fields() {
+        let s = parse_status(r#"{"kind":"exit","code":101,"line":"","children_skipped":2,"failed_tests":["a::b","c \"q\""]}"#).unwrap();
+        assert_eq!((s.children_skipped, s.failed_tests.clone()), (2, vec!["a::b".to_string(), "c \"q\"".to_string()]));
+        let t = parse_status(r#"{"kind":"exit","code":0,"line":""}"#).unwrap();
+        assert_eq!((t.children_skipped, t.failed_tests.len()), (0, 0));
+    }
+
+    #[test]
+    fn the_reruns_leftovers_are_swept() {
+        for n in [".t-0123456789abcdef.77.rerun.retrace.partial", ".t-0123456789abcdef.77.rerun.status",
+                  ".t-0123456789abcdef.77.rerun.status.tmp", ".t-0123456789abcdef.77.rerun.child-9.retrace.partial"] {
+            assert!(is_hidden_leftover(n), "{n}");
+        }
     }
 }

@@ -32,12 +32,12 @@ sight of the assert that caught it.
   or `select` is refused.
 - Bugs inside a child process that isn't one of the program's own binaries. A program may start one
   (`posix_spawn`, `system()`, `popen()`, Rust's `Command`), but it runs natively and isn't recorded, and its output
-  to the terminal is absent on replay. Under `retrace test` with `RETRACE_CHILDREN=1` and
-  `retrace record --children`, a child that is the project's own binary (in a cargo project, anything in the same
-  target directory) is recorded as a trace beside the parent's: `retrace debug <trace>` lists it under `children`,
-  and a failing `retrace test` names it with an `ask:` line to debug it. Under `retrace record`, `fork`
-  fails with `EAGAIN`, retrace prints a `retrace: refused:` line and the program goes on; under `retrace test`, a
-  `fork` ends the recording and the binary runs natively.
+  to the terminal is absent on replay. Under `retrace record --children`, and under `retrace test` when a failing
+  test is run again (`RETRACE_CHILDREN=1` records every run, `0` none), a child that is the project's own binary
+  (in a cargo project, anything in the same target directory) is recorded as a trace beside the parent's:
+  `retrace debug <trace>` lists it under `children`, and a failing `retrace test` names it with an `ask:` line to
+  debug it. Under `retrace record`, `fork` fails with `EAGAIN`, retrace prints a `retrace: refused:` line and the
+  program goes on; under `retrace test`, a `fork` ends the recording and the binary runs natively.
 - GUI programs, or ones that need a daemon or XPC service (`RETRACE_VERBOSE=1` shows each refused call).
 - Races that need preemption. Guest threads switch only when one blocks, so a race that depends on the scheduler
   interrupting a thread won't reproduce.
@@ -231,7 +231,11 @@ test binary and prints `retrace:` lines: the panic, the program's own frame, the
 primitive left operand, and an `ask:` command. The `ask:` line names the recording, and every command above works
 on it. A line follows: `a native run fails too (exit <n>)`, or `a native run passed; this failure happened only
 under recording (…)`, whose exit status is 0, so the line is the only sign. `retrace: not recorded (<reason>)…` means
-the binary ran natively and there is no recording. A passing binary leaves nothing. The rest is in
+the binary ran natively and there is no recording. When a failing test started one of the program's own binaries,
+retrace runs up to three failing tests again, hidden, with the children recorded (`retrace: running the failing tests
+again…`, then `failed again; the recording kept has its child processes`, or a line saying the first run's recording is
+kept). A kept rerun recording holds only the tests run again, so its `summary` differs from the output you saw.
+A passing binary leaves nothing. The rest is in
 [docs/guide.md](https://github.com/NMitchem/retrace/blob/main/docs/guide.md#recording-every-test-as-it-runs).
 
 ## Read the result
