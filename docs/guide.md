@@ -256,24 +256,24 @@ line is the only sign of the failure.
 A test of a command-line tool often fails in a child: it runs the crate's own binary and checks what comes back.
 `retrace test` records that binary too, as a trace of its own beside the test's (`<test>.child-<pid>.retrace`).
 It does so by running the test again. The first run records the parent only. If a test binary fails and its run
-started one of the program's own binaries, retrace runs up to three of the failing tests again, by name and with your
-options kept, with their children recorded:
+started one of the program's own binaries, retrace runs up to three of the failing tests again, by name and with
+your options kept, with their children recorded:
 
 ```
 retrace: running the failing tests again with their child processes recorded: <test>, <test>
 retrace: failed again; the recording kept has its child processes
 ```
 
-If the test fails again with a child recorded, that recording is kept. If it doesn't, the first run's recording is
-kept and a line says why: the rerun passed (a test that fails only after other tests, or a flaky one), or it started
-none of the program's own binaries. A passing suite costs nothing more, and the exit status and the native
-confirmation run are the same. `RETRACE_CHILDREN=1` records children in every run, with no second run, and
-`RETRACE_CHILDREN=0` never records them. The failure output names the child:
-`retrace: child <pid> (<program>) panicked at <file>:<line>: <message>`, or how it exited or which signal killed it and what it wrote to stderr, then an `ask:` line with the `retrace debug` command for the
-child's trace. When the wrong value came from a child through a pipe, explain says it was read from a file or pipe
-and lists every recorded child the same way. `retrace debug` on the test's trace lists its children under
-`children` (`--json`: an array with each child's pid, trace, ending and panics). Debug the child's trace like any
-other.
+If the test fails again with a child recorded, that recording is kept. If it doesn't, the first run's recording
+is kept and a line says why: the rerun passed (a test that fails only after other tests, or a flaky one), or it
+started none of the program's own binaries. A passing suite costs nothing more, and the exit status and the
+native confirmation run are the same. `RETRACE_CHILDREN=1` records children in every run, with no second run,
+and `RETRACE_CHILDREN=0` never records them. The failure output names the child: `retrace: child <pid>
+(<program>) panicked at <file>:<line>: <message>`, or how it exited or which signal killed it and what it wrote
+to stderr, then an `ask:` line with the `retrace debug` command for the child's trace. When the wrong value came
+from a child through a pipe, explain says it was read from a file or pipe and lists every recorded child the
+same way. `retrace debug` on the test's trace lists its children under `children` (`--json`: an array with each
+child's pid, trace, ending and panics). Debug the child's trace like any other.
 
 Recordings go to `$RETRACE_DIR`, else `<target>/retrace/` beside cargo's profile directories, else
 `$TMPDIR/retrace/`. The newest 8 in a directory are kept.
