@@ -578,6 +578,13 @@ fn sigint_to_the_runner_leaves_no_recorder_and_no_file() {
     let mut c = std::process::Command::new(util::bin());
     c.args(["test", &f.cli, "--exact", "sleeper", "--test-threads=1"]).env_clear().envs(env)
         .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    // A shell that starts a background job (a gate, CI) leaves SIGINT ignored, and cargo and this test inherit it. The
+    // runner keeps a SIGINT its caller ignores, so the row would then test nothing: the runner starts with the default.
+    // SAFETY: pre_exec runs in the forked child before exec; signal(2) is async-signal-safe.
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        c.pre_exec(|| { libc::signal(libc::SIGINT, libc::SIG_DFL); Ok(()) });
+    }
     let mut child = c.spawn().expect("spawn the runner");
     // Wait until the parent recorder and its child recorder both run.
     let mut up = false;
