@@ -473,7 +473,7 @@ pub fn run(a: &[String]) -> i32 {
     let stem = format!("{name}.{pid}");
     let mut cmd = Command::new(&exe);
     cmd.arg("record").arg("--status").arg(&status_path).arg("-o").arg(&partial);
-    if std::env::var("RETRACE_CHILDREN").ok().as_deref() != Some("0") { cmd.arg("--children"); }
+    if std::env::var("RETRACE_CHILDREN").ok().as_deref() == Some("1") { cmd.arg("--children"); }
     // Its own process group, so a budget kill or an interrupt reaches the recorder's child recorders too.
     let restore = install_forwarding();
     let mut child = match cmd.arg(program).args(args).env("RETRACE_STALL_ENDS", "1").env("RETRACE_FORK_ENDS", "1")

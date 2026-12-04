@@ -429,8 +429,16 @@ fn runner_env<'a>(dir: &'a str, extra: &[(&'a str, &'a str)]) -> Vec<(String, St
     v
 }
 
-/// `retrace test <cli> --exact <mode>` with `dir` as the trace directory.
+/// `retrace test <cli> --exact <mode>` with `dir` as the trace directory and children on (`RETRACE_CHILDREN=1`),
+/// unless the row sets that variable itself.
 fn retrace_test(f: &Fixture, mode: &str, dir: &Path, extra: &[(&str, &str)]) -> util::Bounded {
+    let mut extra = extra.to_vec();
+    if !extra.iter().any(|(k, _)| *k == "RETRACE_CHILDREN") { extra.push(("RETRACE_CHILDREN", "1")); }
+    retrace_test_raw(f, mode, dir, &extra)
+}
+
+/// The same with exactly the row's variables: `RETRACE_CHILDREN` stays unset unless a pair sets it.
+fn retrace_test_raw(f: &Fixture, mode: &str, dir: &Path, extra: &[(&str, &str)]) -> util::Bounded {
     let d = dir.to_str().unwrap();
     let env = runner_env(d, extra);
     let envr: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
@@ -494,15 +502,23 @@ fn a_failing_test_keeps_its_children_beside_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Under `retrace test` children are off unless `RETRACE_CHILDREN=1`: unset, the parent is kept alone and no
+/// `child` line is printed.
 #[test]
-fn retrace_children_0_keeps_the_parent_alone() {
-    let Some(f) = have("retrace_children_0_keeps_the_parent_alone") else { return };
+fn by_default_the_runner_keeps_the_parent_alone() {
+    let Some(f) = have("by_default_the_runner_keeps_the_parent_alone") else { return };
     let dir = fresh_dir("rt-nochild");
-    let r = retrace_test(f, "panic", &dir, &[("RETRACE_CHILDREN", "0")]);
+    let r = retrace_test_raw(f, "panic", &dir, &[]);
     assert_eq!(r.code, Some(101), "{}", r.stderr);
     let (parents, kids) = families(&dir);
     assert_eq!((parents.len(), kids.len()), (1, 0), "{:?}", names_in(&dir));
     assert_eq!(leftovers(&dir), Vec::<String>::new());
+    assert!(!r.stderr.lines().any(|l| l.starts_with("retrace: child ")), "{}", r.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+    let dir = fresh_dir("rt-nochild0");
+    let r = retrace_test_raw(f, "panic", &dir, &[("RETRACE_CHILDREN", "0")]);
+    assert_eq!(r.code, Some(101), "{}", r.stderr);
+    assert_eq!(families(&dir).1.len(), 0, "{:?}", names_in(&dir));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -558,7 +574,7 @@ fn sigint_to_the_runner_leaves_no_recorder_and_no_file() {
     let Some(f) = have("sigint_to_the_runner_leaves_no_recorder_and_no_file") else { return };
     let dir = fresh_dir("rt-sigint");
     let d = dir.to_str().unwrap();
-    let env = runner_env(d, &[("CLITOOL_SPINS", "200000")]);
+    let env = runner_env(d, &[("CLITOOL_SPINS", "200000"), ("RETRACE_CHILDREN", "1")]);
     let mut c = std::process::Command::new(util::bin());
     c.args(["test", &f.cli, "--exact", "sleeper", "--test-threads=1"]).env_clear().envs(env)
         .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
