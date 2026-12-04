@@ -20,7 +20,7 @@ And when not to:
   rerun.
 - A Python or JavaScript bug. retrace records the interpreter, so you'd be debugging its machine code, not your
   script.
-- Anything that needs the network. A bug inside a child process the program starts, because the child isn't recorded.
+- Anything that needs the network. A bug inside a child process the program starts, when the child isn't one of the program's own binaries: only those are recorded, and only under `retrace record --children`, or `retrace test` with `RETRACE_CHILDREN=1`.
 
 ## What it runs, and where it stops
 
@@ -59,8 +59,24 @@ happens only after a failure. Benchmarks (a binary run with `--bench`) are not r
 **One process.** A program that replaces itself (`execve`, `posix_spawn` with `POSIX_SPAWN_SETEXEC`, a `#!`
 script) runs, recorded and replayed, and the debugger follows each image. A program that starts a child with
 `posix_spawn`, `system()`, `popen()` or Rust's `std::process::Command` records and replays, and `fork` fails with
-`EAGAIN` under `retrace record` (under `retrace test` a `fork` ends the recording and the binary runs natively). The
-child itself runs natively and isn't recorded, so `retrace debug` sees the parent only. While the
+`EAGAIN` under `retrace record` (under `retrace test` a `fork` ends the recording and the binary runs natively). Under
+`retrace test` with `RETRACE_CHILDREN=1` and under `retrace record --children`, a child that is one of the
+program's own binaries is recorded as a trace of its own, beside the parent's. The directory its executable must lie
+under is the cargo target directory of the program, else the program's own directory. `retrace debug` on the parent
+lists the child, and `retrace test` keeps it with the parent's recording. Plain `retrace record` and a plain `retrace test` record the parent
+only, because recording children makes a suite that runs its own CLI several times slower. Any other child runs natively and isn't recorded, so `retrace debug` sees the parent only. A child the program
+kills (a signal sent to it while it runs) is not kept: its recording ends with the signal, and `retrace test` still
+records the program. A recorded child that closes its stdout gives its parent end-of-file only when it exits, and its
+writes to a pipe whose reader has closed don't fail with `EPIPE` or `SIGPIPE`: it runs on. Under plain `retrace record --children`,
+a child still running when the parent ends leaves its status file behind and its recording unrenamed. A recorded
+child's own children, recorded or not, write no crash report when they crash. A child is recorded only if its file actions touch just descriptors 0, 1
+and 2, it takes no signal mask or ignored signals from the parent, it isn't put in its own process group, and its
+program path and arguments are UTF-8; otherwise it runs natively. A
+recording takes at most 32 children. A recorded child starts about 0.3 s slower and runs slower, so a parent's
+timeout around it can fire where native would not. A `RETRACE_*` variable the parent sets for its child isn't passed
+to it. A handler in a recorded child for a signal sent from outside doesn't run, and its recording ends incomplete.
+Under `retrace test` the recording runs in its own process group, so a test that reads or configures the terminal is
+stopped by `SIGTTIN` or `SIGTTOU`. While the
 parent waits for a child, or reads a pipe the child holds, no other thread of the parent runs. What a child
 writes to an inherited terminal is shown while recording and is absent on replay. A child gets only the descriptors
 the spawn's file actions name and the parent's standard descriptors that are still open, whatever their

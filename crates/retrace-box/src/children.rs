@@ -6,6 +6,7 @@ use super::*;
 use exec::{ExecRefusal, FileAction, SpawnPlan};
 use std::collections::BTreeSet;
 use std::ffi::CString;
+use std::os::unix::ffi::OsStrExt;
 
 /// A child this program started. `fds` are the guest descriptors the child holds a copy of (the sources of its
 /// `dup2` and inherit actions, and the standard descriptors it inherited), in ascending order: Task 2 marks the
@@ -46,7 +47,7 @@ fn wall(what: impl Into<String>) -> Unsupported { Unsupported::new(WallCategory:
 const SA_NOCLDWAIT: u32 = 0x20;
 
 /// `SIGKILL` and `SIGSTOP`: neither can be caught, ignored or masked, so neither goes in a spawn's sets.
-const UNSETTABLE: [u64; 2] = [9, 17];
+pub(crate) const UNSETTABLE: [u64; 2] = [9, 17];
 
 /// The host file actions and attributes of one child spawn, freed on drop.
 struct HostSpawn {
@@ -203,17 +204,8 @@ impl Box_ {
         // The child's dispositions are the guest's: SETSIGDEF for every signal it does not ignore, plus the ones
         // the program asked for; a signal the guest ignores that retrace's own process does not is ignored on
         // retrace's process for the length of the host call (retrace's core is single-threaded).
-        let mut sigdef: libc::sigset_t = 0;
-        let mut temp_ign = Vec::new();
-        for sig in 1..=31u64 {
-            if UNSETTABLE.contains(&sig) { continue; }
-            let bit = 1u32 << (sig - 1);
-            let guest_ignores = self.sigtable.action(sig).disp == Disposition::Ign && plan.sigdefault & bit == 0;
-            if !guest_ignores { sigdef |= bit; }
-            else if !host_ignores(sig as libc::c_int) { temp_ign.push(sig as libc::c_int); }
-        }
-        let mask = plan.sigmask.unwrap_or_else(|| self.threads.mask_of(self.threads.current()))
-            & !((1u32 << 8) | (1 << 16));
+        let sigs = self.spawn_signals(&plan);
+        let (sigdef, temp_ign, mask) = (sigs.sigdef, sigs.temp_ign.clone(), sigs.mask);
         let mut flags = libc::POSIX_SPAWN_CLOEXEC_DEFAULT | libc::POSIX_SPAWN_SETSIGDEF | libc::POSIX_SPAWN_SETSIGMASK;
         // SAFETY: attr was initialised; the sets are plain integers on this platform.
         unsafe {
@@ -226,21 +218,36 @@ impl Box_ {
             libc::posix_spawnattr_setflags(&mut host.attr, flags as libc::c_short);
         }
         let cstr = |v: &[u8]| CString::new(v.to_vec()).expect("a guest string read to its NUL has none inside");
-        let path = cstr(&call.path);
-        let argv: Vec<CString> = call.argv.iter().map(|s| cstr(s)).collect();
+        // M63b: a child the rule records starts under a child recorder (retrace's own binary, `record --child`),
+        // everything else about the host spawn unchanged; any other child is M63's native one.
+        let mut launch = self.child_launch(&call, &plan, &sigs);
         let envp: Vec<CString> = call.envp.iter().map(|s| cstr(s)).collect();
-        let mut argp: Vec<*mut libc::c_char> = argv.iter().map(|s| s.as_ptr() as *mut libc::c_char).collect();
-        argp.push(std::ptr::null_mut());
         let mut envp_p: Vec<*mut libc::c_char> = envp.iter().map(|s| s.as_ptr() as *mut libc::c_char).collect();
         envp_p.push(std::ptr::null_mut());
-        let restore = ignore_temporarily(&temp_ign);
         let mut pid: libc::pid_t = 0;
-        let t0 = host_ticks();
-        // SAFETY: every pointer is a live NUL-terminated string or a null-terminated array of them.
-        let rc = unsafe { libc::posix_spawn(&mut pid, path.as_ptr(), &host.fa, &host.attr, argp.as_ptr(), envp_p.as_ptr()) };
-        self.host_clock = self.host_clock.wrapping_add(host_ticks().wrapping_sub(t0));
-        drop(restore);
+        let mut rc;
+        loop {
+            let started = launch.as_ref().and_then(|l| l.as_ref().ok());
+            let path = match started { Some(l) => cstr(l.exe.as_os_str().as_bytes()), None => cstr(&call.path) };
+            let argv: Vec<CString> = match started {
+                Some(l) => l.argv.iter().map(|s| cstr(s)).collect(),
+                None => call.argv.iter().map(|s| cstr(s)).collect(),
+            };
+            let mut argp: Vec<*mut libc::c_char> = argv.iter().map(|s| s.as_ptr() as *mut libc::c_char).collect();
+            argp.push(std::ptr::null_mut());
+            let restore = ignore_temporarily(&temp_ign);
+            let t0 = host_ticks();
+            // SAFETY: every pointer is a live NUL-terminated string or a null-terminated array of them.
+            rc = unsafe { libc::posix_spawn(&mut pid, path.as_ptr(), &host.fa, &host.attr, argp.as_ptr(), envp_p.as_ptr()) };
+            self.host_clock = self.host_clock.wrapping_add(host_ticks().wrapping_sub(t0));
+            drop(restore);
+            // M63b final M6: the child recorder could not be started, so the program's own spawn runs as M63's
+            // native one, and behaves as it would without `--children`.
+            if rc != 0 && started.is_some() { launch = Some(Err("exe")); continue; }
+            break;
+        }
         if rc != 0 { return refused(rc as u64); }
+        self.note_child_launch(pid, launch.as_ref().map(|l| l.as_ref().map_err(|r| *r)), &call, &plan);
         if args[0] == 0 { return Ok(SpawnOutcome { ret: 0, err: false, writes: Vec::new() }); }
         // The kernel stores the pid through `*pid`: a recorded write, which replay applies.
         let bytes = (pid as u32).to_le_bytes();
@@ -387,7 +394,7 @@ impl Box_ {
 fn cstr_of(v: &[u8]) -> CString { CString::new(v.to_vec()).expect("a guest path read to its NUL has none inside") }
 
 /// Does retrace's own process ignore `sig` right now?
-fn host_ignores(sig: libc::c_int) -> bool {
+pub(crate) fn host_ignores(sig: libc::c_int) -> bool {
     // SAFETY: a null new action only reads the current one.
     unsafe {
         let mut old: libc::sigaction = std::mem::zeroed();

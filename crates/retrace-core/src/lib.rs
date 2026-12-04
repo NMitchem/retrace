@@ -125,14 +125,21 @@ fn crash_site_of(final_snap: &Event, pc: u64, shared_region_end: u64) -> String 
 /// computes its own and the GATE compares the two — no single process holds both numbers.
 ///
 /// M51 §3e: `stdout` and `stderr` are the program's two console streams, kept apart.
+///
+/// M63b: `children` are the child processes started under their own recorders (`record --children`), `unrecorded`
+/// the ones that ran natively with their reasons; both empty unless the recording asked for children.
 pub struct RecordSummary { pub stdout: Vec<u8>, pub stderr: Vec<u8>, pub outcome: Outcome, pub events: usize,
-                           pub fall_throughs: u64 }
+                           pub fall_throughs: u64, pub children: Vec<RecordedChild>,
+                           pub unrecorded: Vec<Unrecorded> }
 
 /// M51 §3e: somewhere the program's console writes go as it makes them. The CLI's prints them on
 /// retrace's own stdout and stderr; a test passes none and reads the summary's copies.
 pub trait OutputSink {
     fn write(&mut self, stream: Stream, bytes: &[u8]);
 }
+
+/// M63b: what `record --children` configures and reports, re-exported for the CLI.
+pub use retrace_box::{ChildRecording, RecordedChild, Unrecorded};
 
 /// M51: what a caller adds to a recording beyond the program and its arguments. `Default` is what
 /// `record` and `record_dynamic` pass: no live output, so the summary alone carries it.
@@ -143,6 +150,9 @@ pub struct RecordOpts {
     /// The program's environment (§3f), each entry one raw `name=value`, in order. The static
     /// `record` path has none: its programs are the repo's own assembly fixtures.
     pub envp: Vec<Vec<u8>>,
+    /// M63b: record the program's own child binaries as traces of their own (record only; the parent's trace
+    /// and replay do not depend on it).
+    pub children: Option<ChildRecording>,
 }
 
 /// M51 §3e: one side's console output, record's or replay's. Both streams are captured, and each
@@ -171,7 +181,7 @@ pub fn record(loaded: &retrace_guest::Loaded, trace_path: &Path) -> Result<Recor
 
 /// M51: `record`, with a live sink.
 pub fn record_opts(loaded: &retrace_guest::Loaded, trace_path: &Path, opts: RecordOpts) -> Result<RecordSummary, String> {
-    record_box(Box_::load(loaded), trace_path, opts.sink)
+    record_box(Box_::load(loaded), trace_path, opts.sink, opts.children)
 }
 
 /// Dynamic record: run the exe through real dyld (mapped via `load_dynamic`) and record. Same
@@ -184,7 +194,13 @@ pub fn record_dynamic(exe: &retrace_guest::Loaded, dyld: &retrace_guest::Loaded,
 /// M51: `record_dynamic`, with a live sink.
 pub fn record_dynamic_opts(exe: &retrace_guest::Loaded, dyld: &retrace_guest::Loaded, argv: &[String],
                            trace_path: &Path, opts: RecordOpts) -> Result<RecordSummary, String> {
-    record_box(Box_::load_dynamic_env(exe, dyld, argv, &opts.envp), trace_path, opts.sink)
+    record_box(Box_::load_dynamic_env(exe, dyld, argv, &opts.envp), trace_path, opts.sink, opts.children)
+}
+
+/// M63b: `record_dynamic_opts` with dyld's `executable_path=` apart from `argv[0]` (`record --argv0`).
+pub fn record_dynamic_exec_opts(exe: &retrace_guest::Loaded, dyld: &retrace_guest::Loaded, argv: &[String],
+                                exec_path: &str, trace_path: &Path, opts: RecordOpts) -> Result<RecordSummary, String> {
+    record_box(Box_::load_dynamic_env_at(exe, dyld, argv, &opts.envp, exec_path.as_bytes()), trace_path, opts.sink, opts.children)
 }
 
 /// M16 Task 9: the decision made about a thread's pending set at an unmask (`sigprocmask`/
@@ -491,7 +507,8 @@ fn record_sigpipe(w: &mut Writer, b: &mut Box_, count: &mut usize, thread: u32, 
                                               landmark: false, kernel: true })
 }
 
-fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>) -> Result<RecordSummary, String> {
+fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
+              children: Option<ChildRecording>) -> Result<RecordSummary, String> {
     // M57 §3e: the real host, never the startup gate's override, so a recording never carries a stand-in.
     let os = retrace_arch::host_os();
     let host = retrace_trace::Host { product: os.product, build: os.build, cache_uuid: b.cache_uuid() };
@@ -506,6 +523,9 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>)
     w.append(&b.snapshot()).map_err(|e| format!("append snapshot: {e}"))?; count += 1;
     // M52 §3i: after the snapshot, so no timer register is in it. Record only.
     b.watch_for_stalls();
+    if let Some(c) = children { b.set_child_recording(c); }
+    // M63b: from here the program's instructions run; a failure before this line is one it never saw.
+    retrace_arch::mark_guest_started();
 
     let mut console = Console { sink, ..Console::default() };
     // M50 §3c (C1): the record loop runs inside this catch. A wall ends it either as a marked `Err`
@@ -1517,6 +1537,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>)
             // `kill(child, 0)` never gets here: the signal-0 arm above forwards it for any pid.
             Stop::Syscall { num, args } if num == retrace_arch::SYS_KILL && b.live_child(args[0]) => {
                 let (ret, _, err, writes) = b.forward_and_diff(num, args);
+                if !err { b.note_child_kill(args[0], args[1]); }
                 w.append(&Event::Syscall { num, args, ret, ret1: 0, err, writes, thread, clock: b.take_host_clock() })
                     .map_err(|e| format!("append kill of a child: {e}"))?; count += 1;
                 b.set_x0_err_and_return(ret, err);
@@ -2084,7 +2105,11 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>)
                         format!("fork (syscall {num}): a child that is a copy of this program")));
                 }
                 // fork_refusal_errno is EAGAIN (35), fork's documented process-limit failure (M47 R2).
-                say_err(&retrace_arch::refused_line(&retrace_arch::syscall_display(num), "EAGAIN"));
+                // M63b: a child recorder (`record --child`, which sets RETRACE_CHILD_QUIET) keeps its own lines off the
+                // child's stderr.
+                if std::env::var_os("RETRACE_CHILD_QUIET").is_none() {
+                    say_err(&retrace_arch::refused_line(&retrace_arch::syscall_display(num), "EAGAIN"));
+                }
                 w.append(&Event::Syscall { num, args, ret: e, ret1: 0, err: true, writes: vec![], thread, clock: b.take_host_clock() })
                     .map_err(|e| format!("append fork refusal: {e}"))?; count += 1;
                 b.apply_and_return(e, true, &[]);
@@ -2312,7 +2337,8 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>)
             None => std::panic::resume_unwind(payload),
         },
     };
-    Ok(RecordSummary { stdout: console.stdout, stderr: console.stderr, outcome, events: count, fall_throughs: b.fall_throughs() })
+    Ok(RecordSummary { stdout: console.stdout, stderr: console.stderr, outcome, events: count, fall_throughs: b.fall_throughs(),
+                    children: b.recorded_children().to_vec(), unrecorded: b.unrecorded_children().to_vec() })
 }
 
 #[derive(Debug)]

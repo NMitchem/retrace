@@ -1,0 +1,203 @@
+//! A recording's recorded children, as `summary` and `explain` report them. A kept trace `D/Y.retrace` has its direct
+//! children beside it as `D/Y.child-<pid>.retrace` (a trace named otherwise follows `childrec::children_stem`). Each
+//! child is an ordinary recording, so it is summarised by running `retrace debug <child> --json` on it: the debugger
+//! holds one VM per process, and the parent's session already has it.
+
+use std::path::{Path, PathBuf};
+
+use crate::explain::{get, get_str, get_u64, own_frame, pair_messages, panic_blocks};
+use crate::json::J;
+
+/// One panic in a child: its message and where its own code panicked.
+#[derive(Clone)]
+pub struct ChildPanic { pub message: String, pub file: String, pub line: u64 }
+
+/// A recorded child's trace and how it ended.
+#[derive(Clone)]
+pub struct Child {
+    pub pid: u64,
+    pub program: String,
+    pub trace: PathBuf,
+    /// `exited 2` or `was killed by SIGSEGV`.
+    pub ended: String,
+    pub code: Option<u64>,
+    pub signal: Option<String>,
+    pub panics: Vec<ChildPanic>,
+    pub stderr_tail: String,
+}
+
+impl Child {
+    /// The program's file name: what the lines call it.
+    /// A child whose summary could not be read has no program: its trace's file name stands in.
+    pub fn name(&self) -> &str {
+        let from = if self.program.is_empty() { self.trace.as_path() } else { Path::new(&self.program) };
+        from.file_name().and_then(|n| n.to_str()).unwrap_or(&self.program)
+    }
+
+    /// Whether it ended in a way a reader should look at: not exit 0, or a panic caught on the way.
+    pub fn abnormal(&self) -> bool { self.ended != "exited 0" || !self.panics.is_empty() }
+
+    pub fn to_json(&self) -> J {
+        let mut v = vec![
+            ("pid", J::UInt(self.pid)),
+            ("program", J::Str(self.program.clone())),
+            ("trace", J::Str(self.trace.display().to_string())),
+            ("recorded", J::Bool(true)),
+            ("ended", J::Str(self.ended.clone())),
+        ];
+        if let Some(s) = &self.signal { v.push(("signal", J::Str(s.clone()))); }
+        if let Some(c) = self.code { v.push(("code", J::UInt(c))); }
+        v.push(("panics", J::Arr(self.panics.iter().map(|p| J::Obj(vec![
+            ("message", J::Str(p.message.clone())), ("file", J::Str(p.file.clone())), ("line", J::UInt(p.line))])).collect())));
+        v.push(("stderr_tail", J::Str(self.stderr_tail.clone())));
+        J::Obj(v)
+    }
+
+    /// `file:line: message` for a panic.
+    pub fn panic_text(p: &ChildPanic) -> String {
+        let msg = p.message.lines().map(str::trim).collect::<Vec<_>>().join(" ");
+        if msg.is_empty() { format!("{}:{}", p.file, p.line) } else { format!("{}:{}: {msg}", p.file, p.line) }
+    }
+}
+
+/// The pids and traces of `trace`'s direct children that were kept, by pid.
+pub fn direct_children(trace: &Path) -> Vec<(u64, PathBuf)> {
+    let stem = crate::childrec::children_stem(trace);
+    let Some(name) = stem.file_name().map(|n| n.to_string_lossy().into_owned()) else { return Vec::new() };
+    let dir = match stem.parent() { Some(d) if !d.as_os_str().is_empty() => d, _ => Path::new(".") };
+    let prefix = format!("{name}.child-");
+    let mut v: Vec<(u64, PathBuf)> = crate::runner::family_of(dir, &name).into_iter().filter_map(|p| {
+        let n = p.file_name()?.to_string_lossy().into_owned();
+        // A grandchild's name has another `.child-`, so its remainder is not a bare number.
+        let pid: u64 = n.strip_prefix(&prefix)?.strip_suffix(".retrace")?.parse().ok()?;
+        Some((pid, trace.with_file_name(&n)))
+    }).collect();
+    v.sort();
+    v
+}
+
+/// At most this many child summaries run at once: each is a VM of its own.
+const AT_ONCE: usize = 4;
+
+/// Every direct recorded child of `trace`, each summarised in a process of its own, `AT_ONCE` at a time.
+pub fn gather(trace: &Path) -> Vec<Child> {
+    let kids = direct_children(trace);
+    if kids.is_empty() { return Vec::new(); }
+    // The summaries share half of what `explain` is given (`runner.rs` bounds the whole command by
+    // `RETRACE_EXPLAIN_SECS`, and the parent has its own work beside this): that half is split over the rounds of
+    // `AT_ONCE`, so a slow child cannot push the command past it.
+    let half: u64 = std::env::var("RETRACE_EXPLAIN_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(60) / 2;
+    let secs = (half / kids.len().div_ceil(AT_ONCE) as u64).max(1);
+    let exe = std::env::current_exe().unwrap_or_else(|_| "retrace".into());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let done: std::sync::Mutex<Vec<Option<Child>>> = std::sync::Mutex::new(vec![None; kids.len()]);
+    std::thread::scope(|s| {
+        for _ in 0..AT_ONCE.min(kids.len()) {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let Some((pid, t)) = kids.get(i) else { break };
+                let c = summarise(&exe, *pid, t, secs, i);
+                if let Ok(mut d) = done.lock() { d[i] = Some(c); }
+            });
+        }
+    });
+    let done = done.into_inner().unwrap_or_default();
+    kids.iter().zip(done).map(|((pid, t), c)| c.unwrap_or_else(|| unread(*pid, t, "its summary panicked"))).collect()
+}
+
+fn unread(pid: u64, trace: &Path, why: &str) -> Child {
+    Child { pid, program: String::new(), trace: trace.to_path_buf(), ended: format!("could not be read ({why})"), code: None,
+        signal: None, panics: Vec::new(), stderr_tail: String::new() }
+}
+
+fn summarise(exe: &Path, pid: u64, trace: &Path, secs: u64, index: usize) -> Child {
+    // A fresh TMPDIR of its own, removed when the summary ends, so a summary killed at its deadline leaves no
+    // `retrace-dsym-*` directory (its `dsymutil` output goes there) in the caller's.
+    let scratch = std::env::temp_dir().join(format!("retrace-childsum-{}-{index}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    let made = std::fs::create_dir_all(&scratch).is_ok();
+    let child = summarise_in(exe, pid, trace, secs, made.then_some(scratch.as_path()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    child
+}
+
+fn summarise_in(exe: &Path, pid: u64, trace: &Path, secs: u64, tmp: Option<&Path>) -> Child {
+    let mut cmd = std::process::Command::new(exe);
+    if let Some(t) = tmp { cmd.env("TMPDIR", t); }
+    // `RETRACE_CHILD_SUMMARY`: this summary does not gather the child's own children, so it starts no process of its
+    // own that a timeout here could leave running.
+    cmd.arg("debug").arg(trace).arg("--json").env("RETRACE_CHILD_SUMMARY", "1");
+    let out = match crate::tool::run_in_group(&mut cmd, None, secs) {
+        Ok(o) => o,
+        Err(crate::tool::ToolError::TimedOut) => return unread(pid, trace, &format!("no summary within {secs} s")),
+        Err(crate::tool::ToolError::Spawn(e)) => return unread(pid, trace, &e),
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let Some(j) = text.lines().next().and_then(crate::json::parse) else { return unread(pid, trace, "its summary is not JSON") };
+    from_summary(pid, trace, &j)
+}
+
+/// A child from the JSON of its own `summary`.
+pub fn from_summary(pid: u64, trace: &Path, j: &J) -> Child {
+    let ending = get(j, "ending").cloned().unwrap_or(J::Null);
+    let (code, signal) = (get_u64(&ending, "code"), get_str(&ending, "signal").map(str::to_string));
+    let ended = match (get_str(&ending, "kind"), code, &signal) {
+        (Some("exit"), Some(c), _) => format!("exited {c}"),
+        (_, _, Some(s)) => format!("was killed by {s}"),
+        _ => "ended in a way its summary does not say".to_string(),
+    };
+    let programs: Vec<&str> = match get(j, "programs") {
+        Some(J::Arr(p)) => p.iter().filter_map(|x| if let J::Str(s) = x { Some(s.as_str()) } else { None }).collect(),
+        _ => Vec::new(),
+    };
+    let panics = match get(j, "panics") { Some(J::Arr(p)) => p.clone(), _ => Vec::new() };
+    let locs: Vec<Option<(String, u64)>> = panics.iter().map(|p| {
+        let frames = get(p, "frames").cloned().unwrap_or(J::Null);
+        let J::Arr(fs) = &frames else { return None };
+        let f = fs.get(own_frame(&frames)?)?;
+        Some((get_str(f, "file")?.to_string(), get_u64(f, "line")?))
+    }).collect();
+    let tails = format!("{}\n{}", get_str(j, "stdout_tail").unwrap_or(""), get_str(j, "stderr_tail").unwrap_or(""));
+    let messages = pair_messages(&panic_blocks(&tails), &locs);
+    let panics = locs.into_iter().zip(messages).filter_map(|(l, m)| {
+        let (file, line) = l?;
+        Some(ChildPanic { message: m.unwrap_or_default(), file, line })
+    }).collect();
+    Child { pid, program: programs.last().map(|s| s.to_string()).unwrap_or_default(), trace: trace.to_path_buf(), ended, code, signal,
+        panics, stderr_tail: get_str(j, "stderr_tail").unwrap_or("").to_string() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_children_are_the_kept_traces_one_level_down() {
+        let d = std::env::temp_dir().join(format!("retrace-childsum-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        for n in ["t.7.retrace", "t.7.child-12.retrace", "t.7.child-9.retrace", "t.7.child-12.child-30.retrace", ".t.7.child-5.retrace.partial", "t.70.child-1.retrace"] {
+            std::fs::write(d.join(n), b"x").unwrap();
+        }
+        let got = direct_children(&d.join("t.7.retrace"));
+        assert_eq!(got, vec![(9, d.join("t.7.child-9.retrace")), (12, d.join("t.7.child-12.retrace"))]);
+        // A trace with another name: R5.
+        std::fs::write(d.join("u.bin.child-3.retrace"), b"x").unwrap();
+        assert_eq!(direct_children(&d.join("u.bin")), vec![(3, d.join("u.bin.child-3.retrace"))]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_summary_gives_ending_panic_and_program() {
+        let j = crate::json::parse(r#"{"programs":["/w/target/debug/clitool"],"ending":{"kind":"exit","code":101},
+            "panics":[{"frames":[{"function":"std::panicking::begin","file":null,"line":null},{"function":"clitool::main","file":"/w/src/main.rs","line":12}]}],
+            "stdout_tail":"","stderr_tail":"\nthread 'main' panicked at src/main.rs:12:13:\nclitool broke\nnote: run with"}"#).unwrap();
+        let c = from_summary(4, Path::new("/x/t.child-4.retrace"), &j);
+        assert_eq!((c.ended.as_str(), c.name(), c.code), ("exited 101", "clitool", Some(101)));
+        assert_eq!(c.panics.len(), 1);
+        assert_eq!(Child::panic_text(&c.panics[0]), "/w/src/main.rs:12: clitool broke");
+        assert!(c.abnormal());
+        let k = crate::json::parse(r#"{"programs":["/a/b"],"ending":{"kind":"crash","signal":"SIGSEGV"},"panics":[],"stderr_tail":"","stdout_tail":""}"#).unwrap();
+        assert_eq!(from_summary(1, Path::new("t"), &k).ended, "was killed by SIGSEGV");
+    }
+}

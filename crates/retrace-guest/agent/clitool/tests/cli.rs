@@ -1,0 +1,131 @@
+// One test per `clitool` mode. Each runs the binary the way a test in a real crate does and asserts the native
+// outcome, so the tests for `exit2`, `panic`, `segv` and `abort` assert success and fail natively: they are what
+// the recorder is run on.
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+fn tool() -> Command { Command::new(env!("CARGO_BIN_EXE_clitool")) }
+
+#[test]
+fn ok() {
+    let o = tool().arg("ok").output().unwrap();
+    assert!(o.status.success());
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "ok\n");
+}
+
+#[test]
+fn exit2() {
+    let o = tool().arg("exit2").output().unwrap();
+    assert!(o.status.success(), "clitool exit2: {:?} {}", o.status, String::from_utf8_lossy(&o.stderr));
+}
+
+#[test]
+fn panic() {
+    let o = tool().arg("panic").output().unwrap();
+    assert!(o.status.success(), "clitool panic: {:?} {}", o.status, String::from_utf8_lossy(&o.stderr));
+}
+
+#[test]
+fn segv() {
+    let o = tool().arg("segv").output().unwrap();
+    assert!(o.status.success(), "clitool segv: {:?}", o.status);
+}
+
+#[test]
+fn abort() {
+    let o = tool().arg("abort").output().unwrap();
+    assert!(o.status.success(), "clitool abort: {:?}", o.status);
+}
+
+/// The child exits 0 and prints `0`; the test wants `1`. The wrong value comes from the child, through a pipe.
+#[test]
+fn wrongout() {
+    let o = tool().arg("wrongout").output().unwrap();
+    assert!(o.status.success());
+    assert_eq!(o.stdout[0], b'1');
+}
+
+#[test]
+fn echo() {
+    let mut c = tool().arg("echo").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    c.stdin.take().unwrap().write_all(b"ping\n").unwrap();
+    let o = c.wait_with_output().unwrap();
+    assert!(o.status.success());
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "ping\n");
+}
+
+#[test]
+fn nest() {
+    let o = tool().arg("nest").output().unwrap();
+    assert!(o.status.success());
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "nested: ok\n");
+}
+
+#[test]
+fn nestbind() {
+    let o = tool().arg("nestbind").output().unwrap();
+    assert!(o.status.success());
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "nested: bound 127.0.0.1\n");
+}
+
+#[test]
+fn bind() {
+    let o = tool().arg("bind").output().unwrap();
+    assert!(o.status.success());
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "bound 127.0.0.1\n");
+}
+
+#[test]
+fn argv0() {
+    use std::os::unix::process::CommandExt;
+    let o = tool().arg0("renamed-tool").arg("argv0").output().unwrap();
+    assert!(o.status.success());
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "renamed-tool\n");
+}
+
+#[test]
+fn env() {
+    let o = tool().arg("env").env("CLITOOL_X", "seen").output().unwrap();
+    assert!(o.status.success());
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "seen\n");
+}
+
+#[test]
+fn many() {
+    for i in 0..40 {
+        let o = tool().arg("ok").output().unwrap();
+        assert!(o.status.success(), "run {i}");
+    }
+}
+
+#[test]
+fn sleeper() {
+    // CLITOOL_SPINS sets how long the child runs in real time (see `clitool`'s `sleep` mode).
+    let o = tool().arg("sleep").output().unwrap();
+    assert!(o.status.success());
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "slept\n");
+}
+
+/// The test returns while its child (`clitool sleep`) still runs: the child outlives the test.
+#[test]
+#[allow(clippy::zombie_processes)]
+fn orphan() {
+    let _c = tool().arg("sleep").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+}
+
+/// The test kills its child (`clitool sleep`) and waits for it: a child its parent ends.
+#[test]
+fn killed() {
+    let o = tool().arg("killed").output().unwrap();
+    assert!(o.status.success());
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "killed\n");
+}
+
+/// The test changes directory, then runs `clitool ok` by its absolute path (cargo's `CARGO_BIN_EXE_` is absolute).
+#[test]
+fn cdok() {
+    std::env::set_current_dir("/").unwrap();
+    let o = tool().arg("ok").output().unwrap();
+    assert!(o.status.success());
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "ok\n");
+}

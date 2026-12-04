@@ -32,11 +32,18 @@ pub enum ToolError {
 
 /// Run `cmd` with `input` on its stdin (or `/dev/null`), killed after `secs` seconds.
 pub fn run(cmd: &mut Command, input: Option<String>, secs: u64) -> Result<Output, ToolError> {
-    run_ticks(cmd, input, secs.saturating_mul(1000 / TICK.as_millis() as u64))
+    run_ticks(cmd, input, secs.saturating_mul(1000 / TICK.as_millis() as u64), false)
+}
+
+/// `run` with the tool in a process group of its own, which the deadline kills whole: a process the tool started
+/// (`dsymutil` under `retrace debug`) dies with it.
+pub fn run_in_group(cmd: &mut Command, input: Option<String>, secs: u64) -> Result<Output, ToolError> {
+    run_ticks(cmd, input, secs.saturating_mul(1000 / TICK.as_millis() as u64), true)
 }
 
 /// `run` with the deadline given as a count of `TICK`s.
-fn run_ticks(cmd: &mut Command, input: Option<String>, ticks: u64) -> Result<Output, ToolError> {
+fn run_ticks(cmd: &mut Command, input: Option<String>, ticks: u64, group: bool) -> Result<Output, ToolError> {
+    if group { std::os::unix::process::CommandExt::process_group(cmd, 0); }
     cmd.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| ToolError::Spawn(e.to_string()))?;
     if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
@@ -58,6 +65,10 @@ fn run_ticks(cmd: &mut Command, input: Option<String>, ticks: u64) -> Result<Out
             Ok(None) => std::thread::sleep(TICK),
             Err(e) => { let _ = child.kill(); let _ = child.wait(); return Err(ToolError::Spawn(e.to_string())); }
         }
+    }
+    if group {
+        // SAFETY: kill(2) of the process group the child leads (`process_group(0)` made it one).
+        unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL); }
     }
     let _ = child.kill();
     let _ = child.wait();
@@ -85,7 +96,7 @@ mod tests {
     #[test]
     fn a_tool_past_its_deadline_is_killed() {
         // 5 ticks of 10 ms against a 30 s sleep: the run must come back long before the sleep would end.
-        assert_eq!(run_ticks(Command::new("/bin/sleep").arg("30"), None, 5), Err(ToolError::TimedOut));
+        assert_eq!(run_ticks(Command::new("/bin/sleep").arg("30"), None, 5, false), Err(ToolError::TimedOut));
     }
 
     #[test]
