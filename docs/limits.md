@@ -52,7 +52,9 @@ timeout). A program that spins without a system call never reaches its `alarm` e
 
 **A test run under `retrace test` can run twice.** When retrace can't record a test binary (network sockets, a GUI, a thread that spins while others wait, a `fork`, a run past the time budget, low disk space), it
 runs the binary natively after 1 `retrace: not recorded` line. If the recording had started, the test runs
-again from the beginning, so its side effects, such as files it writes, happen twice. A failure is confirmed with
+again from the beginning, so its side effects, such as files it writes, happen twice. A failing test that started one of the program's own binaries runs a third time, recorded with its
+children, before the native run, so its side effects happen three times; if that run fails differently (because of
+what the first run left, or a timeout around a slower recorded child), its recording is still the one kept. A failure is confirmed with
 a native run. If that run passes, the failure happened only under recording; the exit status is then the native
 run's, and the `retrace:` line is the only sign. A test that fails natively only because it is slow (a bound on
 elapsed time) can pass under recording, since CPU work does not advance the program's clock, and a native run
@@ -70,7 +72,8 @@ the child, and `retrace test` keeps it with the parent's recording. Plain `retra
 program's own binaries, it runs up to three of the failing tests again with their children recorded, and keeps that
 recording if they fail again. `RETRACE_CHILDREN=1` records children in every run, with no second run, and
 `RETRACE_CHILDREN=0` never. A test that fails only after other tests have run passes when run alone by name, so its
-recording is kept without its children. Any other child runs natively and isn't recorded, so `retrace debug` sees
+recording is kept without its children. When the second run's recording is kept, failing tests beyond three are in
+no kept recording. Any other child runs natively and isn't recorded, so `retrace debug` sees
 the parent only. A child the program kills (a signal sent to it while it runs) is not kept: its recording ends with
 the signal, and `retrace test` still records the program. A recorded child that closes its stdout gives its parent
 end-of-file only when it exits, and its writes to a pipe whose reader has closed don't fail with `EPIPE` or
