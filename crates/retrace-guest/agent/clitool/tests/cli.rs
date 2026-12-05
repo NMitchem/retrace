@@ -177,3 +177,13 @@ fn ignored_child_fails() {
     assert!(o.status.success());
     panic!("ignored_child_fails");
 }
+
+/// Passes doing nothing unless `CLITOOL_ONCE` names a path: then it passes if that path exists, else creates it and
+/// fails. It starts no child. The second of two runs passes: the row for "passed this time".
+#[test]
+fn fails_once() {
+    let Some(path) = std::env::var_os("CLITOOL_ONCE") else { return };
+    if std::path::Path::new(&path).exists() { return; }
+    std::fs::write(&path, b"").unwrap();
+    panic!("fails_once: first run");
+}

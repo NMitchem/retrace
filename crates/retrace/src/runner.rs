@@ -71,6 +71,20 @@ pub fn rerun_args(args: &[String], failed: &[String]) -> (Vec<String>, usize) {
     (out, failed.len().saturating_sub(RERUN_MAX))
 }
 
+/// M63d: what follows `retrace: failed again` (spec Goal 1): `: ` and the second run's failing names (at most three,
+/// then `, and <k> more`), then, when the second run was given names (`ran`), ` (<names> passed this time)` for those
+/// that no longer fail. Empty when nothing failed.
+pub fn again_names(ran: Option<&[String]>, failed: &[String]) -> String {
+    if failed.is_empty() { return String::new(); }
+    let mut out = format!(": {}", failed.iter().take(RERUN_MAX).cloned().collect::<Vec<_>>().join(", "));
+    if failed.len() > RERUN_MAX { out.push_str(&format!(", and {} more", failed.len() - RERUN_MAX)); }
+    if let Some(ran) = ran {
+        let passed = ran.iter().filter(|r| !failed.contains(r)).cloned().collect::<Vec<_>>();
+        if !passed.is_empty() { out.push_str(&format!(" ({} passed this time)", passed.join(", "))); }
+    }
+    out
+}
+
 /// Parse the status file's one flat JSON object. `None` for anything that is not one with a `kind`.
 pub fn parse_status(json: &str) -> Option<Status> {
     let b: Vec<char> = json.trim().chars().collect();
@@ -644,16 +658,18 @@ pub fn run(a: &[String]) -> i32 {
                 }
                 Ok(r) => {
                     let st2 = match (&r.waited, r.text.as_deref().and_then(parse_status)) { (None, _) => None, (Some(_), s) => s };
+                    let ran: Option<Vec<String>> = (!s.failed_tests.is_empty()).then(|| s.failed_tests.iter().take(RERUN_MAX).cloned().collect());
+                    let n = again_names(ran.as_deref(), st2.as_ref().map_or(&[][..], |x| x.failed_tests.as_slice()));
                     match classify(&r.waited, &st2, budget) {
                         Class::Failure => {
                             if hidden_family(&dir, &rstem).iter().any(|p| p.file_name().and_then(OsStr::to_str).is_some_and(|n| n.contains(".child-") && n.ends_with(".retrace.partial"))) {
-                                say("retrace: failed again; the recording kept has its child processes");
+                                say(&format!("retrace: failed again{n}; the recording kept has its child processes"));
                                 let _ = std::fs::remove_file(&partial);
                                 for f in hidden_family(&dir, &stem) { let _ = std::fs::remove_file(f); }
                                 kept_partial = rpartial.clone();
                                 kept_stem = rstem.clone();
                             } else {
-                                say("retrace: failed again, but started none of the program's own binaries; the recording kept is the first run's");
+                                say(&format!("retrace: failed again{n}, but started none of the program's own binaries; the recording kept is the first run's"));
                             }
                         }
                         Class::Pass => say("retrace: passed when run again (a test that fails only after other tests, or a flaky one); the recording kept is the first run's, without child processes"),
@@ -968,6 +984,20 @@ mod tests {
         assert_eq!(rerun_args(&a(&["--test-threads=1"]), &a(&["a", "b", "c", "d", "e"])),
             (a(&["--test-threads=1", "--exact", "a", "b", "c"]), 2));
         assert_eq!(rerun_args(&a(&["--format", "json", "f"]), &[]), (a(&["--format", "json", "f"]), 0));
+    }
+
+    #[test]
+    fn again_names_say_which_failed_and_which_passed() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        assert_eq!(again_names(Some(s(&["panic", "wrongout"]).as_slice()), &s(&["panic", "wrongout"])), ": panic, wrongout");
+        assert_eq!(again_names(Some(s(&["panic", "wrongout"]).as_slice()), &s(&["panic"])), ": panic (wrongout passed this time)");
+        assert_eq!(again_names(Some(s(&["a", "b", "c"]).as_slice()), &s(&["b"])), ": b (a, c passed this time)");
+        // The second run's order, whatever the first's.
+        assert_eq!(again_names(Some(s(&["a", "b"]).as_slice()), &s(&["b", "a"])), ": b, a");
+        assert_eq!(again_names(None, &s(&["a", "b", "c", "d", "e"])), ": a, b, c, and 2 more");
+        assert_eq!(again_names(None, &s(&["a"])), ": a");
+        assert_eq!(again_names(Some(s(&["a"]).as_slice()), &[]), "");
+        assert_eq!(again_names(None, &[]), "");
     }
 
     #[test]

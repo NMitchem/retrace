@@ -261,8 +261,11 @@ your options kept, with their children recorded:
 
 ```
 retrace: running the failing tests again with their child processes recorded: <test>, <test>
-retrace: failed again; the recording kept has its child processes
+retrace: failed again: <test>; the recording kept has its child processes
 ```
+
+The second line names the tests that failed again. A test that failed the first time and passed the second is
+named after them: `failed again: panic (fails_once passed this time); …`.
 
 If the test fails again with a child recorded, that recording is kept. If it doesn't, the first run's recording
 is kept and a line says why: the rerun passed (a test that fails only after other tests, or a flaky one), or it
