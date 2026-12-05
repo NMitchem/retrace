@@ -279,7 +279,9 @@ same way. `retrace debug` on the test's trace lists its children under `children
 child's pid, trace, ending and panics). Debug the child's trace like any other.
 
 Recordings go to `$RETRACE_DIR`, else `<target>/retrace/` beside cargo's profile directories, else
-`$TMPDIR/retrace/`. The newest 8 in a directory are kept.
+`$TMPDIR/retrace/`. The newest 8 in a directory are kept, and older ones go while the directory's recordings, each with its child
+processes' traces, total more than 4 GiB. Nothing under 10 minutes old is deleted, and neither is the recording just
+kept.
 
 Some programs can't be recorded: ones that use network sockets or a GUI, a thread that
 spins while others wait (it ends the recording after 20 s), a run past `RETRACE_TEST_BUDGET` (300 s by
