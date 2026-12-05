@@ -2447,7 +2447,8 @@ fn child_lines<W: Write>(out: &mut W, c: &crate::childsum::Child) -> Result<(), 
 }
 
 /// After `print_writer` named a `read`-family system call as the last write of the operand: the bytes came from a
-/// file or a pipe, which `explain` does not follow, so with recorded children it lists every one of them.
+/// file or a pipe, which `explain` does not follow, so with recorded children it lists them: the panicking threads'
+/// children when they started any, else all of them, and one line counting the other threads' children.
 fn children_after_read<W: Write>(out: &mut W, lw: &J, children: &[crate::childsum::Child], threads: &[u32], trace: &str, listed: &mut bool) -> Result<(), String> {
     use crate::explain::{get, get_str};
     let name = get(lw, "syscall").and_then(|s| get_str(s, "name")).unwrap_or("");
@@ -2472,8 +2473,9 @@ fn other_threads_line<W: Write>(out: &mut W, k: usize, trace: &str) -> Result<()
 /// The most children `explain` describes; the rest are one line naming the command that lists them.
 const EXPLAIN_CHILD_CAP: usize = 3;
 
-/// `child_lines` for at most `EXPLAIN_CHILD_CAP` children, in the order given (the kept traces' pid order: the
-/// recording does not keep spawn order), then one line for the rest.
+/// `child_lines` for at most `EXPLAIN_CHILD_CAP` children, in the order given, then one line for the rest. The order
+/// comes from `for_panics`: within the panicking threads' children the abnormal ones first, else the fallback list
+/// in the kept traces' pid order.
 fn child_list<W: Write>(out: &mut W, cs: &[&crate::childsum::Child], trace: &str) -> Result<(), String> {
     for c in cs.iter().take(EXPLAIN_CHILD_CAP) { child_lines(out, c)?; }
     if cs.len() > EXPLAIN_CHILD_CAP {
@@ -2676,6 +2678,14 @@ impl Exec<'_> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn other_threads_line_counts_the_children_of_other_threads() {
+        let text = |k| { let mut v = Vec::new(); other_threads_line(&mut v, k, "t.retrace").unwrap(); String::from_utf8(v).unwrap() };
+        assert_eq!(text(0), "");
+        assert_eq!(text(1), "retrace:   and 1 more child of another thread: retrace debug t.retrace\n");
+        assert_eq!(text(2), "retrace:   and 2 more children of other threads: retrace debug t.retrace\n");
+    }
+
     use super::*;
 
     fn frame(function: Option<&str>, pc: u64, offset: Option<u64>) -> J {

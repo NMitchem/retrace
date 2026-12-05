@@ -1119,8 +1119,6 @@ fn explain_lists_the_panicking_threads_children() {
     let panic_thread = v["panics"][0]["thread"].as_u64().unwrap_or_else(|| panic!("no panic thread in {v}"));
     let ch = v["children"].as_array().unwrap_or_else(|| panic!("no children in {v}"));
     assert_eq!(ch.len(), 2, "{v}");
-    eprintln!("explain JSON: panic thread {panic_thread}, children {:?}",
-        ch.iter().map(|c| (c["pid"].clone(), c["thread"].clone(), c["panics"].as_array().map_or(0, Vec::len))).collect::<Vec<_>>());
     let bad = ch.iter().find(|c| !c["panics"].as_array().unwrap().is_empty()).unwrap_or_else(|| panic!("no panicking child in {v}"));
     let other = ch.iter().find(|c| c["panics"].as_array().unwrap().is_empty()).unwrap();
     assert_eq!(bad["thread"].as_u64(), Some(panic_thread), "{v}");

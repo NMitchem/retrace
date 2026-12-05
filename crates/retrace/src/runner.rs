@@ -15,9 +15,10 @@ use crate::cargo_layout::{build_layout_target, hashed_name, target_dir};
 
 const TICK: Duration = Duration::from_millis(10);
 const MIN_FREE_GIB: f64 = 2.0;
-/// The newest eight recordings of a directory are kept, and as many more as fit in `KEEP_BYTES` (a family's bytes
-/// are its trace plus its children's).
+/// At most this many kept recordings per directory (a recording with its children counts once).
 const KEEP: usize = 8;
+/// Of those, the oldest go while the families (a trace plus its children) total more than this; never one under the
+/// young threshold, and never the one just kept.
 const KEEP_BYTES: u64 = 4 << 30;
 const YOUNG_SECS: u64 = 600;
 const DEFAULT_BUDGET: u64 = 300;
@@ -405,8 +406,8 @@ fn free_gib(dir: &Path) -> Option<f64> {
     Some(s.f_bavail as f64 * s.f_frsize as f64 / (1u64 << 30) as f64)
 }
 
-/// A recorded failure's retention: keep the newest eight and at most 4 GiB, spare anything under ten minutes old. Ages are taken
-/// against the just-kept recording's mtime, since the wall clock is off limits.
+/// A recorded failure's retention (`KEEP`, `KEEP_BYTES`). Ages are taken against the just-kept recording's mtime,
+/// since the wall clock is off limits.
 fn apply_retention(dir: &Path, newest: &Path, young: u64) {
     let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
     let reference = mtime(newest);
@@ -678,7 +679,7 @@ pub fn run(a: &[String]) -> i32 {
                     let n = again_names(ran.as_deref(), st2.as_ref().map_or(&[][..], |x| x.failed_tests.as_slice()));
                     match classify(&r.waited, &st2, budget) {
                         Class::Failure => {
-                            if hidden_family(&dir, &rstem).iter().any(|p| p.file_name().and_then(OsStr::to_str).is_some_and(|n| n.contains(".child-") && n.ends_with(".retrace.partial"))) {
+                            if hidden_family(&dir, &rstem).iter().any(|p| p.file_name().and_then(OsStr::to_str).is_some_and(|named| named.contains(".child-") && named.ends_with(".retrace.partial"))) {
                                 say(&format!("retrace: failed again{n}; the recording kept has its child processes"));
                                 let _ = std::fs::remove_file(&partial);
                                 for f in hidden_family(&dir, &stem) { let _ = std::fs::remove_file(f); }
@@ -887,7 +888,7 @@ mod tests {
             ("a-0123456789abcdef.11.child-5.retrace", 1, 9000),
             ("a-0123456789abcdef.22.retrace", 2, 5000),
             ("a-0123456789abcdef.33.retrace", 1, 0),
-            ("notes.bin", 50, 9000),
+            ("notes.bin", 5, 9000),
         ] {
             let f = std::fs::File::create(d.join(name)).unwrap();
             f.set_len(gib * G).unwrap();

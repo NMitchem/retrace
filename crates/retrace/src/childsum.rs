@@ -170,13 +170,14 @@ pub fn from_summary(pid: u64, trace: &Path, j: &J) -> Child {
         panics, stderr_tail: get_str(j, "stderr_tail").unwrap_or("").to_string(), thread: None }
 }
 
-/// M63d: (child pid, spawning thread) for each successful `posix_spawn` landmark after the recording's last exec (an
-/// exec restarts thread numbering, so earlier spawns name threads of another image). The pid is the 4 bytes the call
+/// M63d: (child pid, spawning thread) for each successful `posix_spawn` landmark before the recording's first exec:
+/// the image the recording started as, whose panics `summary` finds. An exec restarts thread numbering, so spawns
+/// after it name threads of another image and would not match those panics. The pid is the 4 bytes the call
 /// wrote through its `*pid` argument; a call with no such write (null pointer) or that failed gives no pair.
 pub fn spawn_threads(events: &[retrace_trace::Event]) -> Vec<(u64, u32)> {
     use retrace_trace::Event;
-    let from = events.iter().rposition(|e| matches!(e, Event::Exec { .. })).map_or(0, |i| i + 1);
-    events[from..].iter().filter_map(|e| match e {
+    let to = events.iter().position(|e| matches!(e, Event::Exec { .. })).unwrap_or(events.len());
+    events[..to].iter().filter_map(|e| match e {
         Event::Syscall { num, err: false, writes, thread, .. } if *num == retrace_arch::SYS_POSIX_SPAWN => {
             let bytes: Vec<u8> = writes.iter().flat_map(|w| w.bytes.iter().copied()).collect();
             let pid: [u8; 4] = bytes.try_into().ok()?;
@@ -205,16 +206,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn spawn_threads_reads_each_pid_after_the_last_exec() {
+    fn spawn_threads_reads_each_pid_before_the_first_exec() {
         use retrace_trace::{Event, Region};
         let spawn = |thread: u32, err: bool, writes: Vec<Region>| Event::Syscall { num: retrace_arch::SYS_POSIX_SPAWN,
             args: [0x1000, 0, 0, 0, 0, 0, 0, 0], ret: u64::from(err), ret1: 0, err, writes, thread, clock: 0 };
         let pid = |p: u32| vec![Region { ipa: 0x4000, bytes: p.to_le_bytes().to_vec() }];
         let split = |p: u32| { let b = p.to_le_bytes(); vec![Region { ipa: 0x7ffe, bytes: b[..2].to_vec() }, Region { ipa: 0x8000, bytes: b[2..].to_vec() }] };
         let exec = Event::Exec { num: 59, args: [0; 8], path: vec![], image: vec![], script: vec![], dylinker: vec![], closed: vec![], thread: 1 };
-        let ev = vec![spawn(1, false, pid(100)), exec, spawn(2, false, pid(200)), spawn(5, true, vec![]),
-            spawn(3, false, split(400)), spawn(4, false, vec![])];
-        assert_eq!(spawn_threads(&ev), vec![(200, 2), (400, 3)]);
+        let ev = vec![spawn(1, false, pid(100)), spawn(5, true, vec![]), spawn(3, false, split(400)),
+            spawn(4, false, vec![]), exec, spawn(2, false, pid(200))];
+        assert_eq!(spawn_threads(&ev), vec![(100, 1), (400, 3)]);
     }
 
     #[test]
