@@ -1097,3 +1097,34 @@ fn sigint_during_the_rerun_leaves_nothing() {
     assert_eq!(names_in(&dir), Vec::<String>::new());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// With children on in every run, a passing test whose child exits 2 on purpose is counted, not listed beside the
+/// failing test's child; each child's JSON names the thread that started it.
+#[test]
+fn explain_lists_the_panicking_threads_children() {
+    let Some(f) = have("explain_lists_the_panicking_threads_children") else { return };
+    let dir = fresh_dir("ex-thread");
+    let r = retrace_test_with(&f.cli, &["--exact", "panic", "expects_exit2"], &dir, &[("RETRACE_CHILDREN", "1")]);
+    assert_eq!(r.code, Some(101), "{}", r.stderr);
+    let kids: Vec<&str> = r.stderr.lines().filter(|l| l.starts_with("retrace: child ")).collect();
+    assert_eq!(kids.len(), 1, "{}", r.stderr);
+    assert!(kids[0].contains("(clitool) panicked at"), "{}", r.stderr);
+    assert!(r.stderr.lines().any(|l| l.starts_with("retrace:   and 1 more child of another thread: retrace debug ")), "{}", r.stderr);
+    let (parents, children) = families(&dir);
+    assert_eq!((parents.len(), children.len()), (1, 2), "{:?}", names_in(&dir));
+    let parent = dir.join(&parents[0]);
+    let o = util::run_bounded(util::bin(), &["debug", parent.to_str().unwrap(), "--script", "explain", "--json"], &[], BOUND);
+    assert_eq!(o.code, Some(0), "{}", o.stderr);
+    let v: serde_json::Value = serde_json::from_str(String::from_utf8_lossy(&o.stdout).lines().next().unwrap()).expect("one JSON line");
+    let panic_thread = v["panics"][0]["thread"].as_u64().unwrap_or_else(|| panic!("no panic thread in {v}"));
+    let ch = v["children"].as_array().unwrap_or_else(|| panic!("no children in {v}"));
+    assert_eq!(ch.len(), 2, "{v}");
+    eprintln!("explain JSON: panic thread {panic_thread}, children {:?}",
+        ch.iter().map(|c| (c["pid"].clone(), c["thread"].clone(), c["panics"].as_array().map_or(0, Vec::len))).collect::<Vec<_>>());
+    let bad = ch.iter().find(|c| !c["panics"].as_array().unwrap().is_empty()).unwrap_or_else(|| panic!("no panicking child in {v}"));
+    let other = ch.iter().find(|c| c["panics"].as_array().unwrap().is_empty()).unwrap();
+    assert_eq!(bad["thread"].as_u64(), Some(panic_thread), "{v}");
+    let ot = other["thread"].as_u64().unwrap_or_else(|| panic!("other child has no thread: {v}"));
+    assert_ne!(ot, panic_thread, "{v}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

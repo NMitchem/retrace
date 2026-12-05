@@ -187,3 +187,11 @@ fn fails_once() {
     std::fs::write(&path, b"").unwrap();
     panic!("fails_once: first run");
 }
+
+/// Starts `clitool exit2` and passes: the child exits 2 on purpose. The row for "a passing test's child is not
+/// listed beside the failing test's".
+#[test]
+fn expects_exit2() {
+    let o = tool().arg("exit2").output().unwrap();
+    assert_eq!(o.status.code(), Some(2));
+}

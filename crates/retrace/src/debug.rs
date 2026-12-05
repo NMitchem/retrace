@@ -2036,7 +2036,17 @@ impl Exec<'_> {
     fn children(&mut self) -> &[crate::childsum::Child] {
         let trace = self.trace;
         let nested = std::env::var_os("RETRACE_CHILD_SUMMARY").is_some();
-        self.children.get_or_insert_with(|| if nested { Vec::new() } else { crate::childsum::gather(trace) })
+        let cache = &mut self.cache;
+        self.children.get_or_insert_with(|| {
+            if nested { return Vec::new(); }
+            let mut kids = crate::childsum::gather(trace);
+            // M63d: each child's spawning thread, from this recording's own `posix_spawn` landmarks.
+            if let Ok(t) = cache.decoded(trace) {
+                let by_pid = crate::childsum::spawn_threads(t.events());
+                for k in &mut kids { k.thread = by_pid.iter().find(|(p, _)| *p == k.pid).map(|(_, th)| *th); }
+            }
+            kids
+        })
     }
 }
 
@@ -2220,6 +2230,7 @@ impl Exec<'_> {
         }).collect();
         let messages = pair_messages(&panic_blocks(&tails), &own_locs);
         let children: Vec<crate::childsum::Child> = self.children().to_vec();
+        let threads: Vec<u32> = panics.iter().take(EXPLAIN_PANIC_CAP).filter_map(|p| get_u64(p, "thread")).map(|t| t as u32).collect();
         let mut children_listed = false;
         let trace = self.trace.display().to_string();
         let ask_of = |n: u64, k: u64| format!("retrace debug {trace} --script 'goto {n} {k}; bt'");
@@ -2341,7 +2352,7 @@ impl Exec<'_> {
                                         let (wn, wk) = pos_of(&o.last_write);
                                         if get(&o.last_write, "found") == Some(&J::Bool(true)) {
                                             print_writer(out, &o.last_write, tyname, (wn, wk))?;
-                                            children_after_read(out, &o.last_write, &children, &trace, &mut children_listed)?;
+                                            children_after_read(out, &o.last_write, &children, &threads, &trace, &mut children_listed)?;
                                             if pi == 0 { ask = ask_of(wn, wk); }
                                         } else {
                                             line(out, format_args!("retrace:   no earlier write to it: it holds what it held when the program started"))?;
@@ -2371,7 +2382,7 @@ impl Exec<'_> {
                                             line(out, format_args!("retrace:   left is a value computed on the assert line ({loc}), not stored elsewhere: ask: {}", ask_of(sn, sk)))?;
                                         } else if get(&lw, "found") == Some(&J::Bool(true)) {
                                             print_writer(out, &lw, tyname, (sn, sk))?;
-                                            children_after_read(out, &lw, &children, &trace, &mut children_listed)?;
+                                            children_after_read(out, &lw, &children, &threads, &trace, &mut children_listed)?;
                                             if pi == 0 { ask = ask_of(sn, sk); }
                                         } else {
                                             line(out, format_args!("retrace:   no earlier write to it: it holds what it held when the program started"))?;
@@ -2409,8 +2420,9 @@ impl Exec<'_> {
         }
         // A child that ended badly, unless the lines above already listed every child.
         if !children_listed {
-            let bad: Vec<&crate::childsum::Child> = children.iter().filter(|c| c.abnormal()).collect();
+            let (bad, others) = crate::childsum::for_panics(&children, &threads, true);
             child_list(out, &bad, &trace)?;
+            other_threads_line(out, others, &trace)?;
         }
         for n in &notes { line(out, format_args!("retrace:   note: {n}"))?; }
         line(out, format_args!("retrace:   ask: {ask}"))?;
@@ -2436,14 +2448,25 @@ fn child_lines<W: Write>(out: &mut W, c: &crate::childsum::Child) -> Result<(), 
 
 /// After `print_writer` named a `read`-family system call as the last write of the operand: the bytes came from a
 /// file or a pipe, which `explain` does not follow, so with recorded children it lists every one of them.
-fn children_after_read<W: Write>(out: &mut W, lw: &J, children: &[crate::childsum::Child], trace: &str, listed: &mut bool) -> Result<(), String> {
+fn children_after_read<W: Write>(out: &mut W, lw: &J, children: &[crate::childsum::Child], threads: &[u32], trace: &str, listed: &mut bool) -> Result<(), String> {
     use crate::explain::{get, get_str};
     let name = get(lw, "syscall").and_then(|s| get_str(s, "name")).unwrap_or("");
     let read = matches!(name.strip_suffix("_nocancel").unwrap_or(name), "read" | "readv" | "pread" | "preadv");
     if get_str(lw, "kind") != Some("syscall") || !read || children.is_empty() || *listed { return Ok(()); }
     *listed = true;
     line(out, format_args!("retrace:   it was read from a file or pipe; this run's recorded children:"))?;
-    child_list(out, &children.iter().collect::<Vec<_>>(), trace)
+    let (all, others) = crate::childsum::for_panics(children, threads, false);
+    child_list(out, &all, trace)?;
+    other_threads_line(out, others, trace)
+}
+
+/// M63d: the line counting the children `explain` left out because other threads started them.
+fn other_threads_line<W: Write>(out: &mut W, k: usize, trace: &str) -> Result<(), String> {
+    match k {
+        0 => Ok(()),
+        1 => line(out, format_args!("retrace:   and 1 more child of another thread: retrace debug {trace}")),
+        k => line(out, format_args!("retrace:   and {k} more children of other threads: retrace debug {trace}")),
+    }
 }
 
 /// The most children `explain` describes; the rest are one line naming the command that lists them.
@@ -2662,7 +2685,7 @@ mod tests {
 
     #[test] fn explain_describes_three_children_and_counts_the_rest() {
         let kid = |pid: u64| crate::childsum::Child { pid, program: "/p/clitool".into(), trace: format!("/d/t.child-{pid}.retrace").into(),
-            ended: "exited 2".into(), code: Some(2), signal: None, panics: Vec::new(), stderr_tail: String::new() };
+            ended: "exited 2".into(), code: Some(2), signal: None, panics: Vec::new(), stderr_tail: String::new(), thread: None };
         let kids: Vec<crate::childsum::Child> = (1..=5).map(kid).collect();
         let refs: Vec<&crate::childsum::Child> = kids.iter().collect();
         let mut out = Vec::new();

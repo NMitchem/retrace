@@ -275,8 +275,10 @@ and `RETRACE_CHILDREN=0` never records them. The failure output names the child:
 (<program>) panicked at <file>:<line>: <message>`, or how it exited or which signal killed it and what it wrote
 to stderr, then an `ask:` line with the `retrace debug` command for the child's trace. When the wrong value came
 from a child through a pipe, explain says it was read from a file or pipe and lists every recorded child the
-same way. `retrace debug` on the test's trace lists its children under `children` (`--json`: an array with each
-child's pid, trace, ending and panics). Debug the child's trace like any other.
+same way. When the panicking thread started some of the children, explain lists those (three at most), and one line
+counts the rest: `and 2 more children of other threads: retrace debug <trace>`. `retrace debug` on the test's trace
+lists all its children under `children` (`--json`: an array with each child's pid, the parent's thread that started
+it, trace, ending and panics). Debug the child's trace like any other.
 
 Recordings go to `$RETRACE_DIR`, else `<target>/retrace/` beside cargo's profile directories, else
 `$TMPDIR/retrace/`. The newest 8 in a directory are kept, and older ones go while the directory's recordings, each with its child
