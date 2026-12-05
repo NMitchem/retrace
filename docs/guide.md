@@ -265,7 +265,7 @@ retrace: failed again: <test>; the recording kept has its child processes
 ```
 
 The second line names the tests that failed again. A test that failed the first time and passed the second is
-named after them: `failed again: panic (fails_once passed this time); …`.
+named after them: `failed again: panic (<test> passed this time); …`.
 
 If the test fails again with a child recorded, that recording is kept. If it doesn't, the first run's recording
 is kept and a line says why: the rerun passed (a test that fails only after other tests, or a flaky one), or it
@@ -274,16 +274,17 @@ native confirmation run are the same. `RETRACE_CHILDREN=1` records children in e
 and `RETRACE_CHILDREN=0` never records them. The failure output names the child: `retrace: child <pid>
 (<program>) panicked at <file>:<line>: <message>`, or how it exited or which signal killed it and what it wrote
 to stderr, then an `ask:` line with the `retrace debug` command for the child's trace. When the wrong value came
-from a child through a pipe, explain says it was read from a file or pipe and lists every recorded child the
-same way. When the panicking thread started some of the children, explain lists those (three at most), and one line
-counts the rest: `and 2 more children of other threads: retrace debug <trace>`. `retrace debug` on the test's trace
-lists all its children under `children` (`--json`: an array with each child's pid, the parent's thread that started
-it, trace, ending and panics). Debug the child's trace like any other.
+from a child through a pipe, explain says it was read from a file or pipe and lists the recorded children the
+same way. When the panicking thread started some of the children, explain lists those (three at most), and one
+line counts the others: the other threads' children that ended badly, or, after a read, all of them: `and 2 more
+children of other threads: retrace debug <trace>`. `retrace debug` on the test's trace lists all its children
+under `children` (`--json`: an array with each child's pid, the parent's thread that started it, trace, ending
+and panics). Debug the child's trace like any other.
 
 Recordings go to `$RETRACE_DIR`, else `<target>/retrace/` beside cargo's profile directories, else
-`$TMPDIR/retrace/`. The newest 8 in a directory are kept, and older ones go while the directory's recordings, each with its child
-processes' traces, total more than 4 GiB. Nothing under 10 minutes old is deleted, and neither is the recording just
-kept.
+`$TMPDIR/retrace/`. The newest 8 in a directory are kept, and older ones go while the directory's recordings,
+each with its child processes' traces, total more than 4 GiB. Nothing under 10 minutes old is deleted, and
+neither is the recording just kept.
 
 Some programs can't be recorded: ones that use network sockets or a GUI, a thread that
 spins while others wait (it ends the recording after 20 s), a run past `RETRACE_TEST_BUDGET` (300 s by

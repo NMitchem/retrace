@@ -234,8 +234,9 @@ on it. A line follows: `a native run fails too (exit <n>)`, or `a native run pas
 under recording (…)`, whose exit status is 0, so the line is the only sign. `retrace: not recorded (<reason>)…` means
 the binary ran natively and there is no recording. When a failing test started one of the program's own binaries,
 retrace runs up to three failing tests again, hidden, with the children recorded (`retrace: running the failing tests
-again…`, then `failed again: <tests>; the recording kept has its child processes`, naming the tests that failed again and, in
-parentheses, any that passed this time, or a line saying the first run's recording is kept). A kept rerun recording holds only the tests run again, so its `summary` differs from the output you saw.
+again…`, then `failed again: <tests>; the recording kept has its child processes`, naming the tests that failed
+again and, in parentheses, any that passed this time, or a line saying the first run's recording is kept). A kept
+rerun recording holds only the tests run again, so its `summary` differs from the output you saw.
 A passing binary leaves nothing. The rest is in
 [docs/guide.md](https://github.com/NMitchem/retrace/blob/main/docs/guide.md#recording-every-test-as-it-runs).
 

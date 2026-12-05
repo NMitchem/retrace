@@ -118,8 +118,9 @@ pass only what the program needs.
 
 **Traces are big:** tens of MiB to over a GiB, uncompressed. Each `ledger` recording in the guide is tens of MiB,
 and node's `console.log(1)` is about 501 MiB, because retrace backs V8's address-space reservations in full.
-`retrace test` keeps at most 8 failing recordings per directory and at most 4 GiB of them. Delete them when you're
-done. The format isn't stable, and recordings from an older retrace are rejected.
+`retrace test` keeps the newest 8 failing recordings per directory, and older ones only while the total stays under
+4 GiB. It never deletes one under 10 minutes old, or the one just kept, so a directory can exceed 4 GiB. Delete them
+when you're done. The format isn't stable, and recordings from an older retrace are rejected.
 
 **`retrace debug` works in addresses, functions, files and lines.** It reads globals by name for `last-write`
 (through lldb, from a C or C++ program built with `-g`), but no other variables. File and line come from the
