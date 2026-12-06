@@ -93,6 +93,8 @@ pub mod sysreg {
     // M52 §3i: the guest's virtual timer, armed only by the recorder's stall watch.
     pub const CNTV_CTL_EL0:  SysReg = SysReg(hv_sys_reg_t_HV_SYS_REG_CNTV_CTL_EL0);
     pub const CNTV_CVAL_EL0: SysReg = SysReg(hv_sys_reg_t_HV_SYS_REG_CNTV_CVAL_EL0);
+    // M64: read once, to know the guest cannot read the virtual counter or timer without an exit.
+    pub const CNTKCTL_EL1: SysReg = SysReg(hv_sys_reg_t_HV_SYS_REG_CNTKCTL_EL1);
     // Hardware instruction-breakpoint slots (6 comparators on Apple Silicon). DBGBVRn holds the
     // match VA; DBGBCRn is the control word. Verified in the M3 sstep spike (F3): a match delivers
     // direct to EL2 with ESR_EL2 EC=0x30 at pc==BVR, before the instruction retires.

@@ -80,18 +80,76 @@ fn status_path(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("retrace-status-{}-{name}.json", std::process::id()))
 }
 
+const ENDS: &[(&str, &str)] = &[("RETRACE_STALL_ENDS", "1"), ("RETRACE_STALL_SECS", "2"), ("RETRACE_VERBOSE", "1")];
+
+/// Records `mode` of the fixture with `--status` under `ENDS`; the run, the status file and the trace.
+fn record_ending(name: &str, mode: &str, secs: u64) -> (util::Bounded, PathBuf, PathBuf) {
+    let trace = std::env::temp_dir().join(format!("retrace-stall-{}-{name}.bin", std::process::id()));
+    let status = status_path(name);
+    let _ = std::fs::remove_file(&status);
+    let r = util::run_bounded(util::bin(),
+        &["record", "--status", status.to_str().unwrap(), "-o", trace.to_str().unwrap(), retrace_guest::STALL_DYN, mode],
+        ENDS, secs);
+    (r, status, trace)
+}
+
+fn assert_proven(r: &util::Bounded, status: &std::path::Path) {
+    assert_eq!(r.code, Some(4), "a proven stall ends like a wall; stderr: {}", r.stderr);
+    assert_eq!(status_value(status, "kind").as_deref(), Some("stall"));
+    let line = status_value(status, "line").unwrap();
+    assert!(line.contains("is in a loop it cannot leave"), "{line}");
+    assert!(line.contains("thread(s) 1 are ready to run"), "{line}");
+    assert!(!line.contains("has run for"), "{line}");
+    assert!(!r.stderr.contains("has run for"), "the line is in the status file only: {}", r.stderr);
+}
+
 #[test]
 fn a_stall_ends_the_recording_when_asked() {
-    let trace = std::env::temp_dir().join(format!("retrace-stall-{}-ends.bin", std::process::id()));
-    let status = status_path("stall");
-    let r = util::run_bounded(util::bin(),
-        &["record", "--status", status.to_str().unwrap(), "-o", trace.to_str().unwrap(), retrace_guest::STALL_DYN],
-        &[("RETRACE_STALL_ENDS", "1"), ("RETRACE_STALL_SECS", "2")], 60);
-    assert_eq!(r.code, Some(4), "a stall ends like a wall; stderr: {}", r.stderr);
-    assert_eq!(status_value(&status, "kind").as_deref(), Some("stall"));
-    let line = status_value(&status, "line").unwrap();
-    assert!(line.contains("has run for"), "{line}");
-    assert!(!r.stderr.contains("has run for"), "the line is in the status file only: {}", r.stderr);
+    let (r, status, _) = record_ending("stall", "", 60);
+    assert_proven(&r, &status);
+}
+
+#[test]
+fn a_spin_that_calls_a_function_is_proven() {
+    let (r, status, _) = record_ending("callspin", "callspin", 60);
+    assert_proven(&r, &status);
+}
+
+/// Natively `mode` prints its own line and `stall_dyn done`; recording must reach the same end, and replay too.
+fn assert_runs_to_its_end(name: &str, mode: &str) {
+    let native = util::run_bounded(retrace_guest::STALL_DYN, &[mode], &[], 120);
+    assert_eq!(native.code, Some(0), "native exit");
+    let (r, status, trace) = record_ending(name, mode, 120);
+    assert_eq!(r.code, Some(0), "the work runs to its end; stderr: {}", r.stderr);
+    assert_eq!(status_value(&status, "kind").as_deref(), Some("exit"));
+    assert_eq!(r.stdout, native.stdout, "stdout as native prints it");
+    assert!(r.stderr.contains("[retrace] stall watch: thread 0 has run 2 s"), "{}", r.stderr);
+    assert!(!r.stderr.contains("cannot leave"), "{}", r.stderr);
+    let rp = util::replay(&trace);
+    assert_eq!(rp.code, 0, "replay: {}", rp.stderr);
+    assert_eq!(rp.stdout, native.stdout, "replay's stdout");
+}
+
+#[test]
+fn long_work_beside_a_ready_thread_records_to_its_end() {
+    assert_runs_to_its_end("compute", "compute");
+}
+
+/// Fails if memory is left out of the proof: every pass of this loop starts with the same registers.
+#[test]
+fn a_loop_that_counts_in_memory_is_not_mistaken_for_a_spin() {
+    assert_runs_to_its_end("memcount", "memcount");
+}
+
+/// The documented cost of the proof: a counter in a register never repeats the registers, so this spin is
+/// never proven and runs on until the bound ends it.
+#[test]
+fn a_spin_with_a_register_counter_is_not_proven_and_runs_on() {
+    let (r, status, _) = record_ending("regcount", "regcount", 60);
+    assert_eq!(r.code, None, "the bound ends it; stderr: {}", r.stderr);
+    assert!(r.stderr.contains("checking whether it can leave its loop"), "{}", r.stderr);
+    assert!(!status.exists(), "no status file was written");
+    assert!(!r.stderr.contains("cannot leave"), "{}", r.stderr);
 }
 
 #[test]

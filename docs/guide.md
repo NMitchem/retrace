@@ -287,7 +287,7 @@ each with its child processes' traces, total more than 4 GiB. Nothing under 10 m
 neither is the recording just kept.
 
 Some programs can't be recorded: ones that use network sockets or a GUI, a thread that
-spins while others wait (it ends the recording after 20 s), a run past `RETRACE_TEST_BUDGET` (300 s by
+spins while others wait (it ends the recording once retrace can see the loop never ends, checked from 20 s on), a run past `RETRACE_TEST_BUDGET` (300 s by
 default), or a disk with under 2 GiB free. Each runs natively after one line,
 `retrace: not recorded (<reason>)…`. A test that was part-way through runs again natively, so anything it
 writes to disk happens twice. A project's own cargo runner is honoured: `retrace test` runs the binary through

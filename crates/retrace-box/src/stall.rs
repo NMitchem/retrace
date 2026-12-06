@@ -22,6 +22,9 @@ impl StallWatch {
 
     pub fn ends(&self) -> bool { self.ends }
 
+    /// M64: the threshold in host ticks (the verbose line names it in seconds).
+    pub fn threshold(&self) -> u64 { self.threshold }
+
     /// A thread was picked to run (C8): restart the clock and allow the line again.
     pub fn switched_in(&mut self, now: u64) { self.since = now; self.fired = false; self.prover = None; }
 

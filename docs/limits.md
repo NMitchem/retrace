@@ -48,7 +48,10 @@ threads doing I/O at once, the program's clock can run somewhat ahead of the wal
 recording it, but races that need preemption won't reproduce, and parallel programs run serially. A thread that
 spins waiting for another one, without ever blocking, hangs the run. After 20 seconds of that, the recorder prints
 1 `retrace: thread N has run for 20 s` line naming the threads it's starving (ready to run, or waiting on a
-timeout). A program that spins without a system call never reaches its `alarm` either.
+timeout). A program that spins without a system call never reaches its `alarm` either. Under `retrace test`, a
+thread that runs 20 seconds without blocking while others wait ends the recording only when retrace sees it return
+to the same registers and memory with nothing in between (a loop it cannot leave). A loop that changes something
+each pass runs on to the time budget, then natively.
 
 **A test run under `retrace test` can run twice.** When retrace can't record a test binary (network sockets, a GUI, a thread that spins while others wait, a `fork`, a run past the time budget, low disk space), it
 runs the binary natively after 1 `retrace: not recorded` line. If the recording had started, the test runs

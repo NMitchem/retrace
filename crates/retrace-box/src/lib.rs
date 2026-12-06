@@ -1,4 +1,4 @@
-use hv_sys::{Vm, Vcpu, reg, sysreg, simd, MemFlags, EXIT_EXCEPTION};
+use hv_sys::{Vm, Vcpu, reg, sysreg, simd, MemFlags, EXIT_EXCEPTION, EXIT_VTIMER};
 use retrace_arch::{decode_excl, ec_of, Ec, ExclInsn, SprrAccess, Unsupported, WallCategory};
 use retrace_guest::Loaded;
 use retrace_trace::{Regs, Region};
@@ -3860,7 +3860,7 @@ impl Box_ {
             // a native stop cannot infer a load-exclusive at or before a point after it.
             let entry_pc = self.pc();
             let e = self.vcpu.run().expect("hv_vcpu_run");
-            if let Some(u) = self.check_stall() { return Stop::Unsupported(u); }
+            if let Some(u) = self.check_stall(e.reason) { return Stop::Unsupported(u); }
             if e.reason != EXIT_EXCEPTION { self.note_exit(false); continue; } // vtimer/canceled: control-plane only
             match ec_of(e.syndrome) {
                 Ec::Hvc => {
@@ -9266,7 +9266,11 @@ impl Box_ {
         // `RETRACE_STALL_ENDS` makes a fired line end the recording as a wall. Neither reaches the trace.
         let secs = std::env::var("RETRACE_STALL_SECS").ok().and_then(|v| v.parse::<u64>().ok()).filter(|&n| n > 0)
             .unwrap_or(STALL_AFTER_SECS);
-        let ends = std::env::var_os("RETRACE_STALL_ENDS").is_some_and(|v| !v.is_empty());
+        let mut ends = std::env::var_os("RETRACE_STALL_ENDS").is_some_and(|v| !v.is_empty());
+        // M64: the proof assumes the guest cannot see time pass except through an exit. With CNTKCTL_EL1.EL0VCTEN
+        // (bit 1) or EL0VTEN (bit 8) set the guest could read the counter or timer directly, and two samples
+        // with equal registers and memory would prove nothing. Then the watch never proves, so never ends.
+        if ends && self.cntkctl_el1() & ((1 << 1) | (1 << 8)) != 0 { ends = false; }
         self.stall = Some(stall::StallWatch::new(secs * stall::TICKS_PER_SEC).ending(ends));
         self.stall_switched_in();
     }
@@ -9289,38 +9293,123 @@ impl Box_ {
         self.vcpu.set_vtimer_mask(false).expect("unmask vtimer");
     }
 
-    /// After every `hv_vcpu_run` on record: print C8's line if the running thread has stalled.
+    /// M64: the registers a sample compares, in `stall::RegState`'s layout.
+    pub fn reg_state(&self) -> stall::RegState {
+        let mut s = [0u64; stall::REG_WORDS];
+        let r = self.regs_snapshot();
+        s[..31].copy_from_slice(&r.x);
+        s[31] = r.pc;
+        s[32] = r.sp_el0;
+        s[33] = r.cpsr;
+        for i in 0..32u32 {
+            let q = self.vcpu.get_simd(simd::q(i)).unwrap();
+            s[34 + 2 * i as usize] = q as u64;
+            s[35 + 2 * i as usize] = (q >> 64) as u64;
+        }
+        s[98] = self.vcpu.get_reg(reg::FPCR).unwrap();
+        s[99] = self.vcpu.get_reg(reg::FPSR).unwrap();
+        s[100] = self.vcpu.get_sys(sysreg::TPIDR_EL0).unwrap();
+        s[101] = self.vcpu.get_sys(sysreg::TPIDRRO_EL0).unwrap();
+        s
+    }
+
+    /// M64: a digest of all guest memory, read in place from the backings (no copy, no allocation):
+    /// each backing's `ipa` and `len`, then its bytes as little-endian words (lengths are page
+    /// multiples), in four interleaved lanes folded at the end.
+    pub fn memory_digest(&self) -> u64 {
+        const K: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut lane = [0u64; 4];
+        let mix = |l: u64, w: u64| (l ^ w).wrapping_mul(K).rotate_left(29);
+        for (n, bk) in self.backings.iter().enumerate() {
+            lane[0] = mix(lane[0], bk.ipa);
+            lane[1] = mix(lane[1], bk.len as u64);
+            // SAFETY: `host`/`len` are a live, page-aligned `alloc_pages` range owned by this Backing.
+            let words = unsafe { std::slice::from_raw_parts(bk.host as *const u64, bk.len / 8) };
+            let mut chunks = words.chunks_exact(4);
+            for c in &mut chunks {
+                for k in 0..4 { lane[k] = mix(lane[k], u64::from_le(c[k])); }
+            }
+            for w in chunks.remainder() { lane[n & 3] = mix(lane[n & 3], u64::from_le(*w)); }
+        }
+        lane.iter().fold(0, |a, &l| mix(a, l))
+    }
+
+    /// M64: CNTKCTL_EL1, whose bits 1 (EL0VCTEN) and 8 (EL0VTEN) let EL0 read the virtual counter and
+    /// timer without an exit. Test-facing and read once by `watch_for_stalls`.
+    pub fn cntkctl_el1(&self) -> u64 { self.vcpu.get_sys(sysreg::CNTKCTL_EL1).unwrap() }
+
+    /// Print one diagnostic line of the stall watch. Not `eprintln!`, which panics once stderr's reader
+    /// is gone: a diagnostic line must never end a recording with the bug banner. M63b: a child recorder
+    /// (`record --child`, which sets RETRACE_CHILD_QUIET) keeps its own lines off the child's stderr.
+    fn stall_say(line: &str) {
+        if std::env::var_os("RETRACE_CHILD_QUIET").is_none() {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "{line}");
+        }
+    }
+
+    /// After every `hv_vcpu_run` on record, with that exit's `reason`: the stall watch.
+    ///
+    /// Without `RETRACE_STALL_ENDS`, C8's line is printed once when the running thread has stalled.
     /// HVF masks the vtimer on its exit and it stays masked until the next switch-in re-arms it,
     /// so a stalled thread costs one exit. No re-arm is needed after a vtimer exit that names
     /// nothing: the ready set cannot change without a VM exit (a thread becomes runnable only by a
     /// wake from the running thread's own traps or by a deadline, which moves only on timebase
     /// reads, themselves exits), and this runs after every `vcpu.run()`.
-    fn check_stall(&mut self) -> Option<Unsupported> {
+    ///
+    /// M64: with it, the line fires into a prover instead. Every 10 ms of host time a timer exit at EL0
+    /// is a sample of registers and (at most once a second) memory; the recording ends only when the
+    /// same registers and memory recur with nothing in between. Any other exit, and a timer exit that
+    /// lands in retrace's own EL1 vector code, is an interruption that forgets the samples: two samples
+    /// must never straddle a trap.
+    fn check_stall(&mut self, reason: u32) -> Option<Unsupported> {
         let w = self.stall.as_mut()?;
         let now = host_ticks();
-        if !w.elapsed(now) { return None; }
         let cur = self.threads.current();
+        if !w.ends() {
+            if !w.elapsed(now) { return None; }
+            let runnable = self.threads.runnable_except(cur);
+            let timed = self.threads.timed_blocked_except(cur);
+            if let Some(line) = self.stall.as_mut().unwrap().check(now, cur, &runnable, &timed) { Self::stall_say(&line); }
+            return None;
+        }
+        if w.prover().is_none() {
+            if !w.elapsed(now) { return None; }
+            let runnable = self.threads.runnable_except(cur);
+            let timed = self.threads.timed_blocked_except(cur);
+            if runnable.is_empty() && timed.is_empty() { return None; }
+            self.stall.as_mut().unwrap().start_proving();
+            if retrace_arch::verbose() {
+                let secs = self.stall.as_ref().unwrap().threshold() / stall::TICKS_PER_SEC;
+                Self::stall_say(&format!("[retrace] stall watch: thread {cur} has run {secs} s without blocking; checking whether it can leave its loop"));
+            }
+            self.arm_stall_timer(now + stall::SAMPLE_TICKS);
+            return None;
+        }
+        let timer = reason == EXIT_VTIMER;
+        let at_el0 = (self.vcpu.get_reg(reg::CPSR).unwrap() >> 2) & 3 == 0;
+        if !timer || !at_el0 {
+            self.stall.as_mut().unwrap().prover().unwrap().interrupted();
+            if timer { self.arm_stall_timer(now + stall::SAMPLE_TICKS); }
+            return None;
+        }
         let runnable = self.threads.runnable_except(cur);
         let timed = self.threads.timed_blocked_except(cur);
-        let w = self.stall.as_mut().unwrap();
-        let ends = w.ends();
-        if let Some(line) = w.check(now, cur, &runnable, &timed) {
-            if ends {
-                // M62 T2: the recording ends here as at a wall; the closing line is printed once, by the CLI.
-                let what = line.strip_prefix("retrace: ").unwrap_or(&line);
-                let what = what.strip_suffix(" (see docs/walls.md#threads)").unwrap_or(what);
-                return Some(Unsupported::stall(what));
-            }
-            // Not `eprintln!`, which panics once stderr's reader is gone: a diagnostic line must
-            // never end a recording with the bug banner.
-            // M63b: a child recorder (`record --child`, which sets RETRACE_CHILD_QUIET) keeps its own lines off the
-            // child's stderr.
-            if std::env::var_os("RETRACE_CHILD_QUIET").is_none() {
-                use std::io::Write;
-                let _ = writeln!(std::io::stderr(), "{line}");
-            }
+        if runnable.is_empty() && timed.is_empty() {
+            self.stall.as_mut().unwrap().prover().unwrap().interrupted();
+            self.arm_stall_timer(now + stall::SAMPLE_TICKS);
+            return None;
         }
-        None
+        let regs = self.reg_state();
+        // The watch leaves `self` for the call so the digest closure can borrow it.
+        let mut watch = self.stall.take().unwrap();
+        let verdict = watch.prover().unwrap().sample(now, &regs, &mut || self.memory_digest());
+        self.stall = Some(watch);
+        self.arm_stall_timer(now + stall::SAMPLE_TICKS);
+        match verdict {
+            stall::Verdict::Proven { apart } => Some(Unsupported::stall(&stall::proven_what(cur, &runnable, &timed, apart))),
+            stall::Verdict::Continue => None,
+        }
     }
 
     /// Switch the vCPU from the running thread to `tid`.

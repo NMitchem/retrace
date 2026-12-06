@@ -249,9 +249,9 @@ retrace, that's a bug in retrace: please report it. A handled signal to a thread
 when it's raised (see [Signals](#signals)).
 
 A program that spins forever waiting for another thread, without blocking, isn't a wall: it hangs
-under retrace, where natively the other thread would run on another core. retrace can't tell a spin from slow work by anything in the
-recording, and reading the wall clock into it would make recordings differ from run to run. The
-line below is the one thing it does with the clock.
+under retrace, where natively the other thread would run on another core. Nothing in the recording tells a spin
+from slow work, and reading the wall clock into it would make recordings differ from run to run. What the
+recorder does with the clock is below, and none of it is in a recording.
 
 The recorder does read the host clock for one thing, a single stderr line. A thread that
 runs for 20 seconds of real time without blocking, while other threads are ready to run, prints
@@ -260,6 +260,13 @@ time that thread was picked to run. The line is control-plane only: it's in no r
 never prints it, and the recording goes on. It means the program is probably waiting for one of
 those threads, which retrace won't run until this one blocks. The fix is preemption, which is
 not planned.
+
+Under `retrace test` the recorder goes one step further, on record only. From the 20 seconds on it samples the
+thread's registers every 10 ms of real time, and when the same registers recur it hashes the guest's memory, at
+most once a second. If the registers and the memory are the same at two points at least a second apart, with no
+system call or trap in between, the thread can never leave its loop and the recording ends at this wall, naming
+the thread and the time between the two points. A loop that changes a register or a byte each pass is never
+proven, so it runs on to the time budget, then natively.
 
 ## Memory
 
