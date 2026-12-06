@@ -848,8 +848,9 @@ fn without_count_children_the_status_has_no_count() {
 // ---- M63c Task 2: the runner records the failing tests again with their children ----
 
 const BEFORE: &str = "retrace: running the failing tests again with their child processes recorded: ";
-const AFTER_KEPT: &str = "retrace: failed again; the recording kept has its child processes";
-const AFTER_NONE: &str = "retrace: failed again, but started none of the program's own binaries; the recording kept is the first run's";
+/// The after-lines, with `names` as `again_names` makes them (`: panic`, or empty).
+fn after_kept(names: &str) -> String { format!("retrace: failed again{names}; the recording kept has its child processes") }
+fn after_none(names: &str) -> String { format!("retrace: failed again{names}, but started none of the program's own binaries; the recording kept is the first run's") }
 const AFTER_PASSED: &str = "retrace: passed when run again (a test that fails only after other tests, or a flaky one); the recording kept is the first run's, without child processes";
 const AFTER_NOT: &str = "retrace: the run with child processes was not recorded (";
 
@@ -871,7 +872,7 @@ fn a_failing_test_is_recorded_again_with_its_child() {
     let dir = fresh_dir("rr-panic");
     let r = retrace_test_raw(f, "panic", &dir, &[]);
     assert_eq!(r.code, Some(101), "{}", r.stderr);
-    assert_eq!(rerun_lines(&r.stderr), vec![format!("{BEFORE}panic"), AFTER_KEPT.to_string()], "{}", r.stderr);
+    assert_eq!(rerun_lines(&r.stderr), vec![format!("{BEFORE}panic"), after_kept(": panic")], "{}", r.stderr);
     let (parents, kids) = families(&dir);
     assert_eq!((parents.len(), kids.len()), (1, 1), "{:?}", names_in(&dir));
     assert!(r.stderr.lines().any(|l| l.starts_with("retrace: child ") && l.contains("(clitool) panicked")), "{}", r.stderr);
@@ -929,10 +930,29 @@ fn a_failing_test_that_started_nothing_keeps_the_first() {
     let dir = fresh_dir("rr-nochild");
     let r = retrace_test_with(&f.cli, &["--exact", "ok", "nochild_fails", "--test-threads=1"], &dir, &[]);
     assert_eq!(r.code, Some(101), "{}", r.stderr);
-    assert_eq!(rerun_lines(&r.stderr), vec![format!("{BEFORE}nochild_fails"), AFTER_NONE.to_string()], "{}", r.stderr);
+    assert_eq!(rerun_lines(&r.stderr), vec![format!("{BEFORE}nochild_fails"), after_none(": nochild_fails")], "{}", r.stderr);
     let (parents, kids) = families(&dir);
     assert_eq!((parents.len(), kids.len()), (1, 0), "{:?}", names_in(&dir));
     nothing_left(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two tests fail; run again, one fails again and one passes: the after-line says which.
+#[test]
+fn the_after_line_names_the_tests_that_failed_again() {
+    let Some(f) = have("the_after_line_names_the_tests_that_failed_again") else { return };
+    let dir = fresh_dir("rr-names");
+    let mark = std::env::temp_dir().join(format!("m63d-fails-once-{}", std::process::id()));
+    let _ = std::fs::remove_file(&mark);
+    let r = retrace_test_with(&f.cli, &["--exact", "fails_once", "panic", "--test-threads=1"], &dir,
+        &[("CLITOOL_ONCE", mark.to_str().unwrap())]);
+    assert_eq!(r.code, Some(101), "{}", r.stderr);
+    assert_eq!(rerun_lines(&r.stderr), vec![format!("{BEFORE}fails_once, panic"),
+        after_kept(": panic (fails_once passed this time)")], "{}", r.stderr);
+    let (parents, kids) = families(&dir);
+    assert_eq!((parents.len(), kids.len()), (1, 1), "{:?}", names_in(&dir));
+    nothing_left(&dir);
+    let _ = std::fs::remove_file(&mark);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -961,7 +981,7 @@ fn at_most_three_failing_tests_run_again() {
     remove_reports(&new_reports(&before));
     assert_eq!(r.code, Some(101), "{}", r.stderr);
     assert_eq!(rerun_lines(&r.stderr), vec![
-        format!("{BEFORE}abort, exit2, panic (1 more failed, not run again)"), AFTER_KEPT.to_string()], "{}", r.stderr);
+        format!("{BEFORE}abort, exit2, panic (1 more failed, not run again)"), after_kept(": abort, exit2, panic")], "{}", r.stderr);
     let (parents, kids) = families(&dir);
     assert_eq!(parents.len(), 1, "{:?}", names_in(&dir));
     // The kept family's children are the three tests' own: abort, exit2 and panic, never the left-out segv (139).
@@ -1029,7 +1049,7 @@ fn the_users_options_reach_the_rerun() {
     let dir = fresh_dir("rr-options");
     let r = retrace_test_with(&f.cli, &["--include-ignored", "ignored_child", "--test-threads=1"], &dir, &[]);
     assert_eq!(r.code, Some(101), "{}", r.stderr);
-    assert_eq!(rerun_lines(&r.stderr), vec![format!("{BEFORE}ignored_child_fails"), AFTER_KEPT.to_string()], "{}", r.stderr);
+    assert_eq!(rerun_lines(&r.stderr), vec![format!("{BEFORE}ignored_child_fails"), after_kept(": ignored_child_fails")], "{}", r.stderr);
     let (parents, kids) = families(&dir);
     assert_eq!((parents.len(), kids.len()), (1, 1), "{:?}", names_in(&dir));
     nothing_left(&dir);
@@ -1075,5 +1095,34 @@ fn sigint_during_the_rerun_leaves_nothing() {
     assert_eq!(st.signal(), Some(2), "the runner ends by SIGINT: {st:?}");
     assert_eq!(running_with(&dir), 0, "no recorder is left");
     assert_eq!(names_in(&dir), Vec::<String>::new());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// With children on in every run, a passing test whose child exits 2 on purpose is counted, not listed beside the
+/// failing test's child; each child's JSON names the thread that started it.
+#[test]
+fn explain_lists_the_panicking_threads_children() {
+    let Some(f) = have("explain_lists_the_panicking_threads_children") else { return };
+    let dir = fresh_dir("ex-thread");
+    let r = retrace_test_with(&f.cli, &["--exact", "panic", "expects_exit2"], &dir, &[("RETRACE_CHILDREN", "1")]);
+    assert_eq!(r.code, Some(101), "{}", r.stderr);
+    let kids: Vec<&str> = r.stderr.lines().filter(|l| l.starts_with("retrace: child ")).collect();
+    assert_eq!(kids.len(), 1, "{}", r.stderr);
+    assert!(kids[0].contains("(clitool) panicked at"), "{}", r.stderr);
+    assert!(r.stderr.lines().any(|l| l.starts_with("retrace:   and 1 more child of another thread: retrace debug ")), "{}", r.stderr);
+    let (parents, children) = families(&dir);
+    assert_eq!((parents.len(), children.len()), (1, 2), "{:?}", names_in(&dir));
+    let parent = dir.join(&parents[0]);
+    let o = util::run_bounded(util::bin(), &["debug", parent.to_str().unwrap(), "--script", "explain", "--json"], &[], BOUND);
+    assert_eq!(o.code, Some(0), "{}", o.stderr);
+    let v: serde_json::Value = serde_json::from_str(String::from_utf8_lossy(&o.stdout).lines().next().unwrap()).expect("one JSON line");
+    let panic_thread = v["panics"][0]["thread"].as_u64().unwrap_or_else(|| panic!("no panic thread in {v}"));
+    let ch = v["children"].as_array().unwrap_or_else(|| panic!("no children in {v}"));
+    assert_eq!(ch.len(), 2, "{v}");
+    let bad = ch.iter().find(|c| !c["panics"].as_array().unwrap().is_empty()).unwrap_or_else(|| panic!("no panicking child in {v}"));
+    let other = ch.iter().find(|c| c["panics"].as_array().unwrap().is_empty()).unwrap();
+    assert_eq!(bad["thread"].as_u64(), Some(panic_thread), "{v}");
+    let ot = other["thread"].as_u64().unwrap_or_else(|| panic!("other child has no thread: {v}"));
+    assert_ne!(ot, panic_thread, "{v}");
     let _ = std::fs::remove_dir_all(&dir);
 }

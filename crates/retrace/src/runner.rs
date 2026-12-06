@@ -15,7 +15,11 @@ use crate::cargo_layout::{build_layout_target, hashed_name, target_dir};
 
 const TICK: Duration = Duration::from_millis(10);
 const MIN_FREE_GIB: f64 = 2.0;
+/// At most this many kept recordings per directory (a recording with its children counts once).
 const KEEP: usize = 8;
+/// Of those, the oldest go while the families (a trace plus its children) total more than this; never one under the
+/// young threshold, and never the one just kept.
+const KEEP_BYTES: u64 = 4 << 30;
 const YOUNG_SECS: u64 = 600;
 const DEFAULT_BUDGET: u64 = 300;
 const DEFAULT_EXPLAIN: u64 = 60;
@@ -69,6 +73,20 @@ pub fn rerun_args(args: &[String], failed: &[String]) -> (Vec<String>, usize) {
     out.push("--exact".to_string());
     out.extend(failed.iter().take(RERUN_MAX).cloned());
     (out, failed.len().saturating_sub(RERUN_MAX))
+}
+
+/// M63d: what follows `retrace: failed again` (spec Goal 1): `: ` and the second run's failing names (at most three,
+/// then `, and <k> more`), then, when the second run was given names (`ran`), ` (<names> passed this time)` for those
+/// that no longer fail. Empty when nothing failed.
+pub fn again_names(ran: Option<&[String]>, failed: &[String]) -> String {
+    if failed.is_empty() { return String::new(); }
+    let mut out = format!(": {}", failed.iter().take(RERUN_MAX).cloned().collect::<Vec<_>>().join(", "));
+    if failed.len() > RERUN_MAX { out.push_str(&format!(", and {} more", failed.len() - RERUN_MAX)); }
+    if let Some(ran) = ran {
+        let passed = ran.iter().filter(|r| !failed.contains(r)).cloned().collect::<Vec<_>>();
+        if !passed.is_empty() { out.push_str(&format!(" ({} passed this time)", passed.join(", "))); }
+    }
+    out
 }
 
 /// Parse the status file's one flat JSON object. `None` for anything that is not one with a `kind`.
@@ -171,12 +189,23 @@ pub fn trace_dir(program: &Path, retrace_dir: Option<&OsStr>, tmpdir: &Path) -> 
     tmpdir.join("retrace")
 }
 
-/// The recordings to delete: of `kept` (path, age in seconds), all but the newest `cap`, and of those never one
-/// younger than `young_secs` (another session may be reading it).
-pub fn retention_victims(kept: &[(PathBuf, u64)], cap: usize, young_secs: u64) -> Vec<PathBuf> {
-    let mut v: Vec<&(PathBuf, u64)> = kept.iter().collect();
+/// The recordings to delete: of `kept` (path, age in seconds, the family's bytes: the trace plus its children), all
+/// but the newest `cap`, then the oldest of the rest while their bytes exceed `cap_bytes`. Never one younger than
+/// `young_secs` (another session may be reading it), and a young one over the byte cap is skipped, not a stop.
+pub fn retention_victims(kept: &[(PathBuf, u64, u64)], cap: usize, cap_bytes: u64, young_secs: u64) -> Vec<PathBuf> {
+    let mut v: Vec<&(PathBuf, u64, u64)> = kept.iter().collect();
     v.sort_by_key(|e| e.1);
-    v.into_iter().skip(cap).filter(|e| e.1 >= young_secs).map(|e| e.0.clone()).collect()
+    let mut victims: Vec<PathBuf> = Vec::new();
+    let mut left: Vec<&(PathBuf, u64, u64)> = Vec::new();
+    for (i, e) in v.into_iter().enumerate() {
+        if i >= cap && e.1 >= young_secs { victims.push(e.0.clone()); } else { left.push(e); }
+    }
+    let mut total: u64 = left.iter().map(|e| e.2).sum();
+    for e in left.into_iter().rev() {
+        if total <= cap_bytes { break; }
+        if e.1 >= young_secs { victims.push(e.0.clone()); total -= e.2; }
+    }
+    victims
 }
 
 fn strip_quotes(s: &str) -> String { s.chars().filter(|c| !matches!(c, '"' | '\'')).collect() }
@@ -377,8 +406,8 @@ fn free_gib(dir: &Path) -> Option<f64> {
     Some(s.f_bavail as f64 * s.f_frsize as f64 / (1u64 << 30) as f64)
 }
 
-/// A recorded failure's retention: keep the newest eight, spare anything under ten minutes old. Ages are taken
-/// against the just-kept recording's mtime, since the wall clock is off limits.
+/// A recorded failure's retention (`KEEP`, `KEEP_BYTES`). Ages are taken against the just-kept recording's mtime,
+/// since the wall clock is off limits.
 fn apply_retention(dir: &Path, newest: &Path, young: u64) {
     let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
     let reference = mtime(newest);
@@ -389,9 +418,11 @@ fn apply_retention(dir: &Path, newest: &Path, young: u64) {
         // `<name>.<pid>.retrace` only: a directory shared with other files loses none of them.
         let Some(stem) = n.strip_suffix(".retrace") else { continue };
         if !stem.rsplit_once('.').is_some_and(|(_, pid)| !pid.is_empty() && pid.bytes().all(|c| c.is_ascii_digit())) { continue; }
-        kept.push((p.clone(), reference.duration_since(mtime(&p)).map(|d| d.as_secs()).unwrap_or(0)));
+        let len = |f: &Path| std::fs::metadata(f).map(|m| m.len()).unwrap_or(0);
+        let bytes = len(&p) + family_of(dir, stem).iter().filter(|f| !f.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'))).map(|f| len(f)).sum::<u64>();
+        kept.push((p.clone(), reference.duration_since(mtime(&p)).map(|d| d.as_secs()).unwrap_or(0), bytes));
     }
-    for v in retention_victims(&kept, KEEP, young) {
+    for v in retention_victims(&kept, KEEP, KEEP_BYTES, young) {
         if let Some(stem) = v.file_name().and_then(OsStr::to_str).and_then(|n| n.strip_suffix(".retrace")) {
             for f in family_of(dir, stem) { let _ = std::fs::remove_file(f); }
         }
@@ -644,16 +675,18 @@ pub fn run(a: &[String]) -> i32 {
                 }
                 Ok(r) => {
                     let st2 = match (&r.waited, r.text.as_deref().and_then(parse_status)) { (None, _) => None, (Some(_), s) => s };
+                    let ran: Option<Vec<String>> = (!s.failed_tests.is_empty()).then(|| s.failed_tests.iter().take(RERUN_MAX).cloned().collect());
+                    let n = again_names(ran.as_deref(), st2.as_ref().map_or(&[][..], |x| x.failed_tests.as_slice()));
                     match classify(&r.waited, &st2, budget) {
                         Class::Failure => {
-                            if hidden_family(&dir, &rstem).iter().any(|p| p.file_name().and_then(OsStr::to_str).is_some_and(|n| n.contains(".child-") && n.ends_with(".retrace.partial"))) {
-                                say("retrace: failed again; the recording kept has its child processes");
+                            if hidden_family(&dir, &rstem).iter().any(|p| p.file_name().and_then(OsStr::to_str).is_some_and(|named| named.contains(".child-") && named.ends_with(".retrace.partial"))) {
+                                say(&format!("retrace: failed again{n}; the recording kept has its child processes"));
                                 let _ = std::fs::remove_file(&partial);
                                 for f in hidden_family(&dir, &stem) { let _ = std::fs::remove_file(f); }
                                 kept_partial = rpartial.clone();
                                 kept_stem = rstem.clone();
                             } else {
-                                say("retrace: failed again, but started none of the program's own binaries; the recording kept is the first run's");
+                                say(&format!("retrace: failed again{n}, but started none of the program's own binaries; the recording kept is the first run's"));
                             }
                         }
                         Class::Pass => say("retrace: passed when run again (a test that fails only after other tests, or a flaky one); the recording kept is the first run's, without child processes"),
@@ -812,18 +845,60 @@ mod tests {
     #[test]
     fn retention_spares_young_and_newest() {
         // Ten recordings, ages in seconds: the two oldest beyond the newest eight go, unless young.
-        let mk = |ages: &[u64]| ages.iter().map(|a| (p(&format!("r{a}")), *a)).collect::<Vec<_>>();
+        let mk = |ages: &[u64]| ages.iter().map(|a| (p(&format!("r{a}")), *a, 0)).collect::<Vec<_>>();
         let old = mk(&[10, 20, 30, 40, 50, 60, 70, 80, 5000, 9000]);
-        let mut v = retention_victims(&old, 8, 600);
+        let mut v = retention_victims(&old, 8, KEEP_BYTES, 600);
         v.sort();
         assert_eq!(v, vec![p("r5000"), p("r9000")]);
         // The same ten, all young: nothing is deleted.
         let young = mk(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
-        assert!(retention_victims(&young, 8, 600).is_empty());
+        assert!(retention_victims(&young, 8, KEEP_BYTES, 600).is_empty());
         // The ninth and tenth are beyond the cap, but one is young.
         let mixed = mk(&[1, 2, 3, 4, 5, 6, 7, 8, 100, 9000]);
-        assert_eq!(retention_victims(&mixed, 8, 600), vec![p("r9000")]);
-        assert!(retention_victims(&mk(&[5000, 6000]), 8, 600).is_empty());
+        assert_eq!(retention_victims(&mixed, 8, KEEP_BYTES, 600), vec![p("r9000")]);
+        assert!(retention_victims(&mk(&[5000, 6000]), 8, KEEP_BYTES, 600).is_empty());
+    }
+
+    #[test]
+    fn retention_caps_the_total_size() {
+        const G: u64 = 1 << 30;
+        let mk = |v: &[(u64, u64)]| v.iter().map(|(a, b)| (p(&format!("r{a}")), *a, *b * G)).collect::<Vec<_>>();
+        let sorted = |mut v: Vec<PathBuf>| { v.sort(); v };
+        // 7 GiB: the oldest go until 3 GiB remain.
+        assert_eq!(sorted(retention_victims(&mk(&[(10, 3), (5000, 2), (9000, 2)]), 8, 4 * G, 600)), vec![p("r5000"), p("r9000")]);
+        // Only as many as needed.
+        assert_eq!(retention_victims(&mk(&[(10, 2), (5000, 1), (9000, 2)]), 8, 4 * G, 600), vec![p("r9000")]);
+        // Young families stay over the cap; an old one behind them still goes.
+        assert_eq!(retention_victims(&mk(&[(10, 3), (20, 3), (9000, 1)]), 8, 4 * G, 600), vec![p("r9000")]);
+        // The just-kept one (age 0) alone over the cap stays.
+        assert!(retention_victims(&mk(&[(0, 5)]), 8, 4 * G, 600).is_empty());
+        // Count first, then size: ten 1 GiB families; count takes the two oldest, size four more.
+        let ten = mk(&(1..=10u64).map(|i| (i * 1000, 1)).collect::<Vec<_>>());
+        assert_eq!(sorted(retention_victims(&ten, 8, 4 * G, 600)), sorted((5..=10u64).map(|i| p(&format!("r{}", i * 1000))).collect()));
+    }
+
+    #[test]
+    fn apply_retention_deletes_whole_families_by_size_and_nothing_else() {
+        const G: u64 = 1 << 30;
+        let d = std::env::temp_dir().join(format!("retrace-retention-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        for (name, gib, age) in [
+            ("a-0123456789abcdef.11.retrace", 3, 9000u64),
+            ("a-0123456789abcdef.11.child-5.retrace", 1, 9000),
+            ("a-0123456789abcdef.22.retrace", 2, 5000),
+            ("a-0123456789abcdef.33.retrace", 1, 0),
+            ("notes.bin", 5, 9000),
+        ] {
+            let f = std::fs::File::create(d.join(name)).unwrap();
+            f.set_len(gib * G).unwrap();
+            f.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000 - age)).unwrap();
+        }
+        apply_retention(&d, &d.join("a-0123456789abcdef.33.retrace"), 600);
+        let mut names_left: Vec<String> = std::fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        names_left.sort();
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(names_left, vec!["a-0123456789abcdef.22.retrace", "a-0123456789abcdef.33.retrace", "notes.bin"]);
     }
 
     #[test]
@@ -861,8 +936,8 @@ mod tests {
         let h = vec![(p(".a.1.retrace.partial"), 5000), (p(".a.2.status"), 9000), (p(".a.3.retrace.partial"), 30), (p(".a.4.status.tmp"), 599)];
         assert_eq!(sweep_victims(&h, 600), vec![p(".a.1.retrace.partial"), p(".a.2.status")]);
         // Ten hidden leftovers beside eight kept recordings change nothing about the kept ones' victims.
-        let kept: Vec<_> = (0..8u64).map(|a| (p(&format!("r{a}")), a)).collect();
-        assert!(retention_victims(&kept, 8, 600).is_empty());
+        let kept: Vec<_> = (0..8u64).map(|a| (p(&format!("r{a}")), a, 0)).collect();
+        assert!(retention_victims(&kept, 8, KEEP_BYTES, 600).is_empty());
     }
 
     #[test]
@@ -968,6 +1043,20 @@ mod tests {
         assert_eq!(rerun_args(&a(&["--test-threads=1"]), &a(&["a", "b", "c", "d", "e"])),
             (a(&["--test-threads=1", "--exact", "a", "b", "c"]), 2));
         assert_eq!(rerun_args(&a(&["--format", "json", "f"]), &[]), (a(&["--format", "json", "f"]), 0));
+    }
+
+    #[test]
+    fn again_names_say_which_failed_and_which_passed() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<String>>();
+        assert_eq!(again_names(Some(s(&["panic", "wrongout"]).as_slice()), &s(&["panic", "wrongout"])), ": panic, wrongout");
+        assert_eq!(again_names(Some(s(&["panic", "wrongout"]).as_slice()), &s(&["panic"])), ": panic (wrongout passed this time)");
+        assert_eq!(again_names(Some(s(&["a", "b", "c"]).as_slice()), &s(&["b"])), ": b (a, c passed this time)");
+        // The second run's order, whatever the first's.
+        assert_eq!(again_names(Some(s(&["a", "b"]).as_slice()), &s(&["b", "a"])), ": b, a");
+        assert_eq!(again_names(None, &s(&["a", "b", "c", "d", "e"])), ": a, b, c, and 2 more");
+        assert_eq!(again_names(None, &s(&["a"])), ": a");
+        assert_eq!(again_names(Some(s(&["a"]).as_slice()), &[]), "");
+        assert_eq!(again_names(None, &[]), "");
     }
 
     #[test]

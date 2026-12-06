@@ -24,6 +24,8 @@ pub struct Child {
     pub signal: Option<String>,
     pub panics: Vec<ChildPanic>,
     pub stderr_tail: String,
+    /// M63d: the parent's thread that started it; filled by the parent's `Exec::children`, `None` when unknown.
+    pub thread: Option<u32>,
 }
 
 impl Child {
@@ -40,6 +42,7 @@ impl Child {
     pub fn to_json(&self) -> J {
         let mut v = vec![
             ("pid", J::UInt(self.pid)),
+            ("thread", self.thread.map_or(J::Null, |t| J::UInt(u64::from(t)))),
             ("program", J::Str(self.program.clone())),
             ("trace", J::Str(self.trace.display().to_string())),
             ("recorded", J::Bool(true)),
@@ -107,7 +110,7 @@ pub fn gather(trace: &Path) -> Vec<Child> {
 
 fn unread(pid: u64, trace: &Path, why: &str) -> Child {
     Child { pid, program: String::new(), trace: trace.to_path_buf(), ended: format!("could not be read ({why})"), code: None,
-        signal: None, panics: Vec::new(), stderr_tail: String::new() }
+        signal: None, panics: Vec::new(), stderr_tail: String::new(), thread: None }
 }
 
 fn summarise(exe: &Path, pid: u64, trace: &Path, secs: u64, index: usize) -> Child {
@@ -164,12 +167,72 @@ pub fn from_summary(pid: u64, trace: &Path, j: &J) -> Child {
         Some(ChildPanic { message: m.unwrap_or_default(), file, line })
     }).collect();
     Child { pid, program: programs.last().map(|s| s.to_string()).unwrap_or_default(), trace: trace.to_path_buf(), ended, code, signal,
-        panics, stderr_tail: get_str(j, "stderr_tail").unwrap_or("").to_string() }
+        panics, stderr_tail: get_str(j, "stderr_tail").unwrap_or("").to_string(), thread: None }
+}
+
+/// M63d: (child pid, spawning thread) for each successful `posix_spawn` landmark before the recording's first exec:
+/// the image the recording started as, whose panics `summary` finds. An exec restarts thread numbering, so spawns
+/// after it name threads of another image and would not match those panics. The pid is the 4 bytes the call
+/// wrote through its `*pid` argument; a call with no such write (null pointer) or that failed gives no pair.
+pub fn spawn_threads(events: &[retrace_trace::Event]) -> Vec<(u64, u32)> {
+    use retrace_trace::Event;
+    let to = events.iter().position(|e| matches!(e, Event::Exec { .. })).unwrap_or(events.len());
+    events[..to].iter().filter_map(|e| match e {
+        Event::Syscall { num, err: false, writes, thread, .. } if *num == retrace_arch::SYS_POSIX_SPAWN => {
+            let bytes: Vec<u8> = writes.iter().flat_map(|w| w.bytes.iter().copied()).collect();
+            let pid: [u8; 4] = bytes.try_into().ok()?;
+            Some((u64::from(u32::from_le_bytes(pid)), *thread))
+        }
+        _ => None,
+    }).collect()
+}
+
+/// M63d: the children `explain` lists for panics on `threads`, and how many others it leaves to `retrace debug`. When
+/// those threads started any child: theirs (the abnormal ones first), and the count of the rest the fallback would
+/// have listed (the abnormal ones when `bad_only`, else all). When they started none: the fallback list, and 0.
+pub fn for_panics<'c>(all: &'c [Child], threads: &[u32], bad_only: bool) -> (Vec<&'c Child>, usize) {
+    let mine = |c: &&Child| c.thread.is_some_and(|t| threads.contains(&t));
+    let listed = |c: &&Child| !bad_only || c.abnormal();
+    if !all.iter().any(|c| mine(&c)) {
+        return (all.iter().filter(listed).collect(), 0);
+    }
+    let (bad, ok): (Vec<&Child>, Vec<&Child>) = all.iter().filter(mine).partition(|c| c.abnormal());
+    let others = all.iter().filter(|c| !mine(c)).filter(listed).count();
+    (bad.into_iter().chain(ok).collect(), others)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spawn_threads_reads_each_pid_before_the_first_exec() {
+        use retrace_trace::{Event, Region};
+        let spawn = |thread: u32, err: bool, writes: Vec<Region>| Event::Syscall { num: retrace_arch::SYS_POSIX_SPAWN,
+            args: [0x1000, 0, 0, 0, 0, 0, 0, 0], ret: u64::from(err), ret1: 0, err, writes, thread, clock: 0 };
+        let pid = |p: u32| vec![Region { ipa: 0x4000, bytes: p.to_le_bytes().to_vec() }];
+        let split = |p: u32| { let b = p.to_le_bytes(); vec![Region { ipa: 0x7ffe, bytes: b[..2].to_vec() }, Region { ipa: 0x8000, bytes: b[2..].to_vec() }] };
+        let exec = Event::Exec { num: 59, args: [0; 8], path: vec![], image: vec![], script: vec![], dylinker: vec![], closed: vec![], thread: 1 };
+        let ev = vec![spawn(1, false, pid(100)), spawn(5, true, vec![]), spawn(3, false, split(400)),
+            spawn(4, false, vec![]), exec, spawn(2, false, pid(200))];
+        assert_eq!(spawn_threads(&ev), vec![(100, 1), (400, 3)]);
+    }
+
+    #[test]
+    fn for_panics_lists_the_panicking_threads_children_and_counts_the_rest() {
+        let c = |pid: u64, thread: Option<u32>, ended: &str| Child { pid, program: "clitool".into(),
+            trace: PathBuf::from(format!("t.child-{pid}.retrace")), ended: ended.into(), code: None, signal: None,
+            panics: Vec::new(), stderr_tail: String::new(), thread };
+        let cs = vec![c(10, Some(2), "exited 2"), c(11, Some(1), "exited 0"), c(12, Some(1), "exited 101"),
+            c(13, None, "exited 2"), c(14, Some(2), "exited 0")];
+        let pids = |(l, k): (Vec<&Child>, usize)| (l.iter().map(|x| x.pid).collect::<Vec<_>>(), k);
+        assert_eq!(pids(for_panics(&cs, &[1], true)), (vec![12, 11], 2));
+        assert_eq!(pids(for_panics(&cs, &[1], false)), (vec![12, 11], 3));
+        assert_eq!(pids(for_panics(&cs, &[7], true)), (vec![10, 12, 13], 0));
+        assert_eq!(pids(for_panics(&cs, &[7], false)), (vec![10, 11, 12, 13, 14], 0));
+        assert_eq!(pids(for_panics(&cs, &[], true)), (vec![10, 12, 13], 0));
+        assert_eq!(pids(for_panics(&cs, &[1, 2], true)), (vec![10, 12, 11, 14], 1));
+    }
 
     #[test]
     fn direct_children_are_the_kept_traces_one_level_down() {

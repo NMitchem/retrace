@@ -171,7 +171,8 @@ readable name alone), `offset` (into the function), `file` and `line`. Beyond th
 
 - `summary`: `programs`; `ending` (`kind` is `exit`, `crash` or `signal`, with `code` or `signal`, a crash's
   `fault_address`, and its `frames`); `panics` (each with `position`, `thread`, `frames` and, for an `assert_eq!`,
-  `assert` with `left` and `right`); `threads`; `stdout_tail`; `stderr_tail`.
+  `assert` with `left` and `right`); `threads`; `stdout_tail`; `stderr_tail`; `children` when child processes were
+  recorded (each with `pid`, `thread`, the parent's thread that started it or null, `trace`, `ended` and `panics`).
 - `last-write`: `found`. When true, `kind` (`store` or `syscall`), `value_before`, `value_after`, and `frames` for a
   store or `syscall` (`number`, `name`) for a kernel write. When false, `reason` (`start` or `exec`).
 - `bt`: `frames`, each with `index`, `pc`, `function`, `offset`, `file` and `line`.
@@ -233,8 +234,9 @@ on it. A line follows: `a native run fails too (exit <n>)`, or `a native run pas
 under recording (…)`, whose exit status is 0, so the line is the only sign. `retrace: not recorded (<reason>)…` means
 the binary ran natively and there is no recording. When a failing test started one of the program's own binaries,
 retrace runs up to three failing tests again, hidden, with the children recorded (`retrace: running the failing tests
-again…`, then `failed again; the recording kept has its child processes`, or a line saying the first run's recording is
-kept). A kept rerun recording holds only the tests run again, so its `summary` differs from the output you saw.
+again…`, then `failed again: <tests>; the recording kept has its child processes`, naming the tests that failed
+again and, in parentheses, any that passed this time, or a line saying the first run's recording is kept). A kept
+rerun recording holds only the tests run again, so its `summary` differs from the output you saw.
 A passing binary leaves nothing. The rest is in
 [docs/guide.md](https://github.com/NMitchem/retrace/blob/main/docs/guide.md#recording-every-test-as-it-runs).
 
