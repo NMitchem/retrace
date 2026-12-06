@@ -204,6 +204,8 @@ pub const EXPECTED_DIFFS: &[(u64, View, &str)] = &[
     (341, View::DestBuffer, "stat64_extended's xsecurity is a Dest whose length is the size_t behind x3 (measured, t6) — M53 t6; unexercised"),
     (342, View::DestBuffer, "lstat64_extended's xsecurity is a Dest whose length is the size_t behind x3 (measured, t6) — M53 t6; unexercised"),
     (343, View::DestBuffer, "fstat64_extended's xsecurity is a Dest whose length is the size_t behind x3 (measured, t6) — M53 t6; unexercised"),
+    (283, View::FdOperands, "fchmod_extended(fd, uid, gid, mode, xsecurity): fd is a descriptor — M64; unexercised by the census, measured through quarantine_e2e's copy rows"),
+    (245, View::FdOperands, "ffsctl(fd, cmd, data, options): fd is a descriptor — M64; unexercised by the census, measured through quarantine_e2e's copy rows"),
 ];
 
 /// The BSD numbers, the mach traps (negative, as the two's-complement `u64` the trap carries), and

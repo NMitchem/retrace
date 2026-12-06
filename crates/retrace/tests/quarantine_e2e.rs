@@ -110,43 +110,25 @@ fn copy_case(guest: &str, mk_args: impl Fn(&str, &str) -> Vec<String>, labelled:
     assert_eq!(has_label(&rd), labelled, "recorded dst label");
 }
 
-// `fcopyfile(COPYFILE_ALL)` and `std::fs::copy` onto an existing file get past Quarantine's 0x52 and then
-// stop at `fchmod_extended` (283), uid 501, gid 0, mode 0x81a4, xsecurity NULL, which is unmodelled and
-// not Quarantine's (R4: not modelled here). Each row is parked at that wall, not loosened.
-const COPY_WALL: &str = "retrace: unsupported: fchmod_extended (syscall 283) - see https://github.com/NMitchem/retrace/blob/main/docs/walls.md#syscalls";
+// `fcopyfile(COPYFILE_ALL)` and `std::fs::copy` onto an existing file read the source's label (0x52), and
+// for a labelled source write it onto the destination (0x53), beside `fchmod_extended` and `ffsctl`.
 
 #[test]
-#[ignore = "retrace: unsupported: fchmod_extended (syscall 283) - see https://github.com/NMitchem/retrace/blob/main/docs/walls.md#syscalls"]
 fn fcopyfile_onto_an_existing_file_from_a_plain_source_matches_native() {
-    let _ = COPY_WALL;
     let args = |s: &str, d: &str| vec!["fcopyfile".to_owned(), s.to_owned(), d.to_owned()];
     copy_case(retrace_guest::QTN_DYN, args, false, "fcp-plain");
 }
 
 #[test]
-#[ignore = "retrace: unsupported: fchmod_extended (syscall 283) - see https://github.com/NMitchem/retrace/blob/main/docs/walls.md#syscalls"]
 fn fcopyfile_onto_an_existing_file_from_a_quarantined_source_matches_native() {
     let args = |s: &str, d: &str| vec!["fcopyfile".to_owned(), s.to_owned(), d.to_owned()];
     copy_case(retrace_guest::QTN_DYN, args, true, "fcp-quar");
 }
 
 #[test]
-#[ignore = "retrace: unsupported: fchmod_extended (syscall 283) - see https://github.com/NMitchem/retrace/blob/main/docs/walls.md#syscalls"]
 fn rust_fs_copy_onto_an_existing_file_matches_native() {
     let args = |s: &str, d: &str| vec![s.to_owned(), d.to_owned()];
     copy_case(retrace_guest::FSCOPY, args, false, "fscopy");
-}
-
-/// What the copy rows reach today: past Quarantine's 0x52, at the one wall above, with the program's
-/// output first and nothing else on stderr's `retrace:` lines.
-#[test]
-fn fs_copy_gets_past_getinfo_fd_and_stops_at_the_next_wall() {
-    let d = scratch("copywall");
-    let (s, t) = (file(&d, "src", "x", false), file(&d, "dst", "y", false));
-    let (rec, _) = util::record_dynamic_args(retrace_guest::FSCOPY, &[&s, &t]);
-    assert_eq!(rec.code, 4, "{}", rec.stderr);
-    assert!(rec.stderr.contains(COPY_WALL), "{}", rec.stderr);
-    assert!(!rec.stderr.contains("Quarantine"), "must be past 0x52: {}", rec.stderr);
 }
 
 #[test]

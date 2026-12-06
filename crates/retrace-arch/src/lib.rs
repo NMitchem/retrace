@@ -576,6 +576,13 @@ pub fn arg_kinds(num: u64) -> Option<&'static Shape> {
         // residual is named here, not modelled. M38: `FIOCLEX`/`FIONCLEX` are `Scalar` via
         // `shape_of`.
         SYS_IOCTL => row!(P, [Fd, Scalar, Ptr]),
+        // ffsctl(int fd, u_long cmd, caddr_t data, u_int options) (245) (syscalls.master): `ioctl`'s
+        // shape, the kernel copies IOCPARM_LEN(cmd) <= IOCPARM_MASK = 0x1fff bytes of `data` in and/or
+        // out (sys/ioccom.h), so the same cited bound as `ioctl`'s row: Ptr. MEASURED (copyfile onto an
+        // existing file, `fs::copy`'s fallback): cmd 0xc00c4114, IOC_INOUT, len 12, group 'A'. The
+        // measured command's parameter is direct; a command whose parameter nests a pointer is the same
+        // residual `ioctl`'s row names, not modelled here.
+        245 => row!(P, [Fd, Scalar, Ptr, Scalar]),
         // fgetattrlist(int fd, struct attrlist *alist, void *attrbuf, size_t bufsize, u_long opts):
         // alist is a fixed 24-byte struct (sys/attr.h, sizeof). attrbuf is a destination the KERNEL
         // bounds, not the caller: it reaches `getattrlist_internal` → `getvolattrlist` /
@@ -925,6 +932,11 @@ pub fn arg_kinds(num: u64) -> Option<&'static Shape> {
         15 => row!(P, [Path, Scalar]),
         124 => row!(P, [Fd, Scalar]),
         467 => row!(P, [Fd, Path, Scalar, Scalar]),
+        // fchmod_extended(int fd, uid_t uid, gid_t gid, int mode, user_addr_t xsecurity) (283)
+        // (syscalls.master). `xsecurity` is a kauth_filesec the kernel only READS (NULL for a file with
+        // no ACL: measured, copyfile passes NULL), at most a few KiB for an ACL, far inside the diff
+        // window; Ptr, as the other fixed-bound readers. uid and gid are -1 for "unchanged", so Scalar.
+        283 => row!(P, [Fd, Scalar, Scalar, Scalar, Ptr]),
         // chown(const char *path, uid_t, gid_t) / lchown (364) / fchown(int fd, uid_t, gid_t) /
         // fchownat(int fd, const char *path, uid_t, gid_t, int flag)
         16 | 364 => row!(P, [Path, Scalar, Scalar]),
@@ -1436,7 +1448,8 @@ pub fn ptr_use(num: u64, i: usize) -> Option<PtrUse> {
         | (SYS_FGETATTRLIST, 1) | (220, 1) | (SYS_GETATTRLISTBULK, 1) | (427, 2)
         // M53 §3b: futimes `times`; setattrlist and fsetattrlist `alist` and `attributeBuffer`, setattrlistat
         // the same one operand later; the xattr calls' `name`.
-        | (139, 1) | (221 | 229, 1 | 2) | (524, 2 | 3) | (234..=239, 1)
+        // M64: fchmod_extended `xsecurity`.
+        | (283, 4) | (139, 1) | (221 | 229, 1 | 2) | (524, 2 | 3) | (234..=239, 1)
         // The mach traps (negative numbers, which the pre-check never judges): port_construct `options`,
         // host_create_mach_voucher `recipes`.
         | (MACH_PORT_CONSTRUCT_TRAP, 1) | (MACH_HOST_CREATE_MACH_VOUCHER_TRAP, 1) => Reads,
@@ -1467,7 +1480,7 @@ pub fn ptr_use(num: u64, i: usize) -> Option<PtrUse> {
         // `name` and `voucher`, mach_timebase_info `info`.
         | (MACH_VM_ALLOCATE_TRAP, 1) | (MACH_VM_MAP_TRAP, 1) | (MACH_PORT_CONSTRUCT_TRAP, 3)
         | (MACH_HOST_CREATE_MACH_VOUCHER_TRAP, 3) | (MACH_TIMEBASE_INFO_TRAP, 0) => Writes,
-        (SYS_FCNTL | SYS_FCNTL_NOCANCEL, 2) | (SYS_IOCTL, 2) | (SYS_WORKQ_KERNRETURN, 1) | (478, 3)
+        (SYS_FCNTL | SYS_FCNTL_NOCANCEL, 2) | (SYS_IOCTL, 2) | (245, 2) | (SYS_WORKQ_KERNRETURN, 1) | (478, 3)
         | (SYS_ULOCK_WAIT, 1) | (SYS_PSYNCH_CVBROAD, 0 | 4) | (SYS_PSYNCH_CVSIGNAL, 0 | 4)
         | (SYS_PSYNCH_CVWAIT, 0 | 3) => Either,
         (75, 0) => Range,
