@@ -1551,6 +1551,29 @@ pub enum MacSyscall {
     SandboxCheck { errno: u64 },
     /// `("Sandbox", 4)`: `sandbox_container_path_for_pid`; answered ENOTSUP with nothing written.
     SandboxContainerPath { errno: u64 },
+    /// `("Quarantine", 0x52)` (M64): `arg` is `{i64 fd; u64 *lenp; char *buf}`; every field here is a guest
+    /// address or value, `len` being the `*lenp` classification read.
+    QuarantineGetinfoFd { gfd: u64, lenp: u64, len: u64, buf: u64 },
+    /// `("Quarantine", 0x53)` (M64): `arg` is `{i64 fd; u64 len; const char *buf}`.
+    QuarantineSetinfoFd { gfd: u64, buf: u64, len: u64 },
+    /// A Quarantine call the model answers with no host call: `EBADF` for a descriptor that is not open,
+    /// `setinfo_fd`'s `EFAULT` for an unreadable label.
+    QuarantineAnswer { errno: u64 },
+}
+
+/// M64: Quarantine's `getinfo_fd` / `setinfo_fd` for the host descriptor behind a guest one. Every
+/// pointer handed to the host kernel is host-owned; the guest's label bytes are copied, never
+/// pointed at.
+fn host_quarantine_call(call: u32, fd: i32, a1: u64, a2: *mut u8) -> Result<(), u64> {
+    #[repr(C)]
+    struct Arg { fd: i64, a1: u64, a2: *mut u8 }
+    unsafe extern "C" {
+        fn __mac_syscall(policy: *const std::ffi::c_char, call: i32, arg: *mut std::ffi::c_void) -> i32;
+    }
+    let mut a = Arg { fd: fd as i64, a1, a2 };
+    // SAFETY: the caller's pointers outlive the call, and the policy name is a NUL-terminated literal.
+    let r = unsafe { __mac_syscall(c"Quarantine".as_ptr(), call as i32, (&mut a as *mut Arg).cast()) };
+    if r == 0 { Ok(()) } else { Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u64) }
 }
 
 // --- M2-xpcport: mint a real bootstrap send right in retrace's own IPC space ---
@@ -7990,6 +8013,117 @@ impl Box_ {
                 }
                 Ok(MacSyscall::SandboxContainerPath { errno: retrace_arch::ENOTSUP })
             }
+            which @ (retrace_arch::MacCall::QuarantineGetinfoFd | retrace_arch::MacCall::QuarantineSetinfoFd) => {
+                let get = which == retrace_arch::MacCall::QuarantineGetinfoFd;
+                let name = if get { "getinfo_fd" } else { "setinfo_fd" };
+                let wall = |m: String| fail(retrace_arch::wall(retrace_arch::WallCategory::Syscalls, m));
+                let Some(a) = self.read_va_checked(args[2], 24) else {
+                    return Err(wall(format!("Quarantine argument struct at {:#x} is not mapped for 24 bytes", args[2])));
+                };
+                let word = |i: usize| u64::from_le_bytes(a[i * 8..i * 8 + 8].try_into().unwrap());
+                // The descriptor is the whole 64-bit field: natively a valid one with junk above is EBADF.
+                let gfd = word(0);
+                if gfd > i32::MAX as u64 || !self.fds.is_open(gfd) {
+                    return Ok(MacSyscall::QuarantineAnswer { errno: EBADF });
+                }
+                // Replay holds no host descriptors, so the check is the guest's own: a kqueue is the one
+                // open object retrace models with nothing behind it (a pipe or socket end has a host fd on record).
+                if self.gkq.is_kqueue(gfd) {
+                    return Err(wall(format!("a Quarantine call on descriptor {gfd}, which retrace models without a host descriptor")));
+                }
+                if get {
+                    let (lenp, buf) = (word(1), word(2));
+                    let len = match self.read_va_checked(lenp, 8) {
+                        Some(l) if self.prepare_reply(lenp, 8) => u64::from_le_bytes(l.try_into().unwrap()),
+                        _ => return Err(wall(format!("Quarantine getinfo_fd's length pointer {lenp:#x} is not mapped for 8 bytes"))),
+                    };
+                    if len > retrace_arch::QUARANTINE_BUF_MAX {
+                        return Err(wall(format!("Quarantine getinfo_fd with a {len}-byte buffer, over retrace's 64 KiB")));
+                    }
+                    Ok(MacSyscall::QuarantineGetinfoFd { gfd, lenp, len, buf })
+                } else {
+                    let (len, buf) = (word(1), word(2));
+                    if len > retrace_arch::QUARANTINE_BUF_MAX {
+                        return Err(wall(format!("Quarantine {name} with a {len}-byte buffer, over retrace's 64 KiB")));
+                    }
+                    if self.read_va_checked(buf, len as usize).is_none() {
+                        return Ok(MacSyscall::QuarantineAnswer { errno: retrace_arch::EFAULT });
+                    }
+                    Ok(MacSyscall::QuarantineSetinfoFd { gfd, buf, len })
+                }
+            }
+        }
+    }
+
+    /// M64: `bytes` at guest `va` as one `Region` per 16 KiB page, at each page's IPA. Empty for no bytes.
+    /// `None` when a page does not translate (callers have already passed `prepare_reply`).
+    fn va_regions(&self, va: u64, bytes: &[u8]) -> Option<Vec<Region>> {
+        let mut out = Vec::new();
+        let (mut a, mut off) = (va, 0usize);
+        while off < bytes.len() {
+            let n = (((a | (GRANULE as u64 - 1)) + 1 - a) as usize).min(bytes.len() - off);
+            out.push(Region { ipa: self.va_to_ipa(a)?, bytes: bytes[off..off + n].to_vec() });
+            a += n as u64;
+            off += n;
+        }
+        Some(out)
+    }
+
+    /// M64: the host's answer to a Quarantine call, as `(ret, err, writes)`. Record only. `getinfo_fd`'s
+    /// writes are `*lenp` then the label at `buf`, when `buf` is a writable guest range for the label's
+    /// length and `EFAULT` with no write otherwise; `setinfo_fd` writes nothing. Replay applies the
+    /// recording after `quarantine_recording_fits`.
+    pub fn host_quarantine(&mut self, call: MacSyscall) -> (u64, bool, Vec<Region>) {
+        let fault = (retrace_arch::EFAULT, true, vec![]);
+        match call {
+            MacSyscall::QuarantineAnswer { errno } => (errno, true, vec![]),
+            MacSyscall::QuarantineGetinfoFd { gfd, lenp, len, buf } => {
+                let Some(hfd) = self.fds.host(gfd) else { return (EBADF, true, vec![]) };
+                let mut host = vec![0u8; len as usize];
+                let mut hlen = len;
+                if let Err(e) = host_quarantine_call(retrace_arch::QUARANTINE_GETINFO_FD, hfd, (&mut hlen as *mut u64) as u64, host.as_mut_ptr()) {
+                    return (e, true, vec![]);
+                }
+                let n = hlen.min(len);
+                if !self.prepare_reply(buf, n as usize) { return fault; }
+                let (Some(mut w), Some(l)) = (self.va_regions(lenp, &n.to_le_bytes()), self.va_regions(buf, &host[..n as usize])) else { return fault };
+                w.extend(l);
+                (0, false, w)
+            }
+            MacSyscall::QuarantineSetinfoFd { gfd, buf, len } => {
+                let Some(hfd) = self.fds.host(gfd) else { return (EBADF, true, vec![]) };
+                let Some(mut label) = self.read_va_checked(buf, len as usize) else { return fault };
+                match host_quarantine_call(retrace_arch::QUARANTINE_SETINFO_FD, hfd, len, label.as_mut_ptr()) {
+                    Ok(()) => (0, false, vec![]),
+                    Err(e) => (e, true, vec![]),
+                }
+            }
+            _ => unreachable!("host_quarantine called on a non-Quarantine call"),
+        }
+    }
+
+    /// M64: replay's check of a Quarantine recording against the classification. `getinfo_fd` is an error
+    /// with no write, or 0 with writes exactly at `*lenp` (a value n up to the length read) and then
+    /// covering exactly `[buf, buf + n)`. Calls `prepare_reply(buf, n)` as record did.
+    pub fn quarantine_recording_fits(&mut self, call: MacSyscall, ret: u64, err: bool, writes: &[Region]) -> bool {
+        match call {
+            MacSyscall::QuarantineAnswer { errno } => err && ret == errno && writes.is_empty(),
+            MacSyscall::QuarantineSetinfoFd { .. } => writes.is_empty() && (err || ret == 0),
+            MacSyscall::QuarantineGetinfoFd { lenp, len, buf, .. } => {
+                if err { return writes.is_empty(); }
+                if ret != 0 { return false; }
+                let Some(lw) = self.va_regions(lenp, &[0u8; 8]) else { return false };
+                if writes.len() < lw.len() || !lw.iter().zip(writes).all(|(e, g)| e.ipa == g.ipa && e.bytes.len() == g.bytes.len()) {
+                    return false;
+                }
+                let lenbytes: Vec<u8> = writes[..lw.len()].iter().flat_map(|r| r.bytes.iter().copied()).collect();
+                let n = u64::from_le_bytes(lenbytes.try_into().unwrap());
+                if n > len || !self.prepare_reply(buf, n as usize) { return false; }
+                let Some(bw) = self.va_regions(buf, &vec![0u8; n as usize]) else { return false };
+                let rest = &writes[lw.len()..];
+                rest.len() == bw.len() && bw.iter().zip(rest).all(|(e, g)| e.ipa == g.ipa && e.bytes.len() == g.bytes.len())
+            }
+            _ => false,
         }
     }
 

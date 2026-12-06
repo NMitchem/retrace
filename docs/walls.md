@@ -65,6 +65,9 @@ their neighbours) and `readv`, `writev`, `preadv` and `pwritev` are modelled. Th
 - A Sandbox check retrace doesn't answer (`a Sandbox check for "mach-lookup": retrace answers only
   "syscall-unix" and "file-write-data"`). `curl` stops here, and so does a program that looks up a host name
   with `getaddrinfo`, at the check for `"process-fork"`.
+- Any `__mac_syscall` other than the ones programs were measured making: AMFI's dyld policy, two Sandbox
+  calls, and Quarantine's label read and write on a descriptor (which `copyfile` makes when it copies onto an
+  existing file, as Rust's `std::fs::copy` does). A Quarantine call on a guest kqueue stops here too.
 - `chroot`, which is privileged and stays out of scope for good.
 
 `socketpair` of a Unix-domain stream pair runs, which is what tokio's runtime needs, and the pair

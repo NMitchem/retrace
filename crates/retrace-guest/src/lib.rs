@@ -366,6 +366,10 @@ pub const FC_SOCKPAIR: &str = concat!(env!("OUT_DIR"), "/fc_sockpair");
 /// M52 §3i: main spins on a flag a created thread would set; natively it exits 0 at once, under
 /// retrace's cooperative scheduler it never finishes (see the source's header).
 pub const STALL_DYN: &str = concat!(env!("OUT_DIR"), "/stall_dyn");
+/// M64: Quarantine's `getinfo_fd` and `setinfo_fd` probes, and `fcopyfile` onto an existing file.
+pub const QTN_DYN: &str = concat!(env!("OUT_DIR"), "/qtn_dyn");
+/// M64: `std::fs::copy` onto an existing file (a full-`std` Rust binary).
+pub const FSCOPY: &str = concat!(env!("OUT_DIR"), "/fscopy");
 pub const MANYTHREADS_DYN: &str = concat!(env!("OUT_DIR"), "/manythreads_dyn");
 /// M62: a 200 ms time-bounded write+fsync loop; its round count is what the recorded clock keeps near native.
 pub const CLOCKIO_DYN: &str = concat!(env!("OUT_DIR"), "/clockio_dyn");

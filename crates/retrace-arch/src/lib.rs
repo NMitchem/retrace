@@ -2513,6 +2513,16 @@ pub const SANDBOX_CONTAINER_PATH: u32 = 4;
 /// `ENOTSUP` (SDK `sys/errno.h`): Sandbox call 4's answer for a process with no container (t0, H7).
 pub const ENOTSUP: u64 = 45;
 
+/// Quarantine's `getinfo_fd`: `arg` is `{i64 fd; u64 *lenp; char *buf}`; the kernel writes the file's
+/// quarantine label to `buf` and its length to `*lenp` (M64, libquarantine's wrapper). Issued by
+/// `copyfile` when it copies onto an existing file, as `std::fs::copy` does.
+pub const QUARANTINE_GETINFO_FD: u32 = 0x52;
+/// Quarantine's `setinfo_fd`: `arg` is `{i64 fd; u64 len; const char *buf}`, read-only to the caller;
+/// it sets the file's quarantine label (M64).
+pub const QUARANTINE_SETINFO_FD: u32 = 0x53;
+/// M64's cap on a Quarantine label buffer: every measured caller passes 0x180.
+pub const QUARANTINE_BUF_MAX: u64 = 64 << 10;
+
 /// A modelled `__mac_syscall` (M47 §3d).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MacCall {
@@ -2524,19 +2534,25 @@ pub enum MacCall {
     /// `("Sandbox", 4)`: answered ENOTSUP (45) with no write, which is what a forwarded call returned and
     /// what native returns for an unsandboxed process.
     SandboxContainerPath,
+    /// `("Quarantine", 0x52)`: read a descriptor's quarantine label, answered by the host (M64).
+    QuarantineGetinfoFd,
+    /// `("Quarantine", 0x53)`: write a descriptor's quarantine label, answered by the host (M64).
+    QuarantineSetinfoFd,
 }
 
 /// Classify `__mac_syscall(policy, call, …)`. `call` is the `int` the kernel reads (the caller
-/// passes the register's low 32 bits). Exactly the three measured pairs are modelled; every other is
+/// passes the register's low 32 bits). Exactly the five measured pairs are modelled; every other is
 /// refused, naming both, because its struct may carry a pointer the policy writes through.
 pub fn mac_syscall_model(policy: &[u8], call: u32) -> Result<MacCall, String> {
     match (policy, call) {
         (b"AMFI", AMFI_DYLD_POLICY_SELF) => Ok(MacCall::AmfiDyldPolicy),
         (b"Sandbox", SANDBOX_CHECK) => Ok(MacCall::SandboxCheck),
         (b"Sandbox", SANDBOX_CONTAINER_PATH) => Ok(MacCall::SandboxContainerPath),
+        (b"Quarantine", QUARANTINE_GETINFO_FD) => Ok(MacCall::QuarantineGetinfoFd),
+        (b"Quarantine", QUARANTINE_SETINFO_FD) => Ok(MacCall::QuarantineSetinfoFd),
         _ => Err(wall(WallCategory::Syscalls, format!(
             "unmodelled __mac_syscall policy {:?} call {call:#x}. Modelled: (\"AMFI\", 0x5a), \
-             (\"Sandbox\", 0x2) and (\"Sandbox\", 0x4). A policy's argument struct may carry \
+             (\"Sandbox\", 0x2), (\"Sandbox\", 0x4), (\"Quarantine\", 0x52) and (\"Quarantine\", 0x53). A policy's argument struct may carry \
              pointers the policy writes through, so it is never forwarded (ArgKind::NestedDest); \
              measure this one's struct and its native answer before modelling it", String::from_utf8_lossy(policy)))),
     }

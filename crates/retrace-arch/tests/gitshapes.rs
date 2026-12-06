@@ -2,7 +2,7 @@
 //! `mac_syscall_model` with `sandbox_check_continuity`, and `fork_refusal_errno`. VM-free. Every
 //! number is read from the SDK's headers at test time (M44 R5's method), so a value typed from
 //! memory cannot satisfy these.
-use retrace_arch::{arg_kinds, fork_refusal_errno, mac_syscall_model, madvise_effect, sandbox_check_continuity, ArgKind, MacCall, MadviseEffect, Ret,
+use retrace_arch::{arg_kinds, fork_refusal_errno, mac_syscall_model, madvise_effect, sandbox_check_continuity, ArgKind, QUARANTINE_GETINFO_FD, QUARANTINE_SETINFO_FD, MacCall, MadviseEffect, Ret,
                    AMFI_DYLD_POLICY_SELF, ENOTSUP, MADV_FREE_REUSABLE, MADV_FREE_REUSE, MADV_ZERO, SANDBOX_CHECK,
                    SANDBOX_CONTAINER_PATH, SYS_FORK, SYS_MADVISE, SYS_MAC_SYSCALL};
 
@@ -94,6 +94,8 @@ fn the_three_modelled_mac_syscalls_are_classified() {
     assert_eq!(mac_syscall_model(b"AMFI", AMFI_DYLD_POLICY_SELF), Ok(MacCall::AmfiDyldPolicy));
     assert_eq!(mac_syscall_model(b"Sandbox", SANDBOX_CHECK), Ok(MacCall::SandboxCheck));
     assert_eq!(mac_syscall_model(b"Sandbox", SANDBOX_CONTAINER_PATH), Ok(MacCall::SandboxContainerPath));
+    assert_eq!(mac_syscall_model(b"Quarantine", QUARANTINE_GETINFO_FD), Ok(MacCall::QuarantineGetinfoFd));
+    assert_eq!(mac_syscall_model(b"Quarantine", QUARANTINE_SETINFO_FD), Ok(MacCall::QuarantineSetinfoFd));
 }
 
 /// M47 §3d: a policy with any bit flipped or any byte missing, or a call with any bit flipped, is a
@@ -102,7 +104,8 @@ fn the_three_modelled_mac_syscalls_are_classified() {
 #[test]
 fn every_flipped_or_truncated_policy_or_call_is_refused() {
     for (policy, call) in [(&b"AMFI"[..], AMFI_DYLD_POLICY_SELF), (&b"Sandbox"[..], SANDBOX_CHECK),
-                           (&b"Sandbox"[..], SANDBOX_CONTAINER_PATH)] {
+                           (&b"Sandbox"[..], SANDBOX_CONTAINER_PATH), (&b"Quarantine"[..], QUARANTINE_GETINFO_FD),
+                           (&b"Quarantine"[..], QUARANTINE_SETINFO_FD)] {
         for i in 0..policy.len() {
             for bit in 0..8 {
                 let mut p = policy.to_vec();
@@ -112,7 +115,11 @@ fn every_flipped_or_truncated_policy_or_call_is_refused() {
             }
         }
         for n in 0..policy.len() { assert!(mac_syscall_model(&policy[..n], call).is_err(), "{policy:?} cut to {n}"); }
-        for bit in 0..32 { assert!(mac_syscall_model(policy, call ^ (1 << bit)).is_err(), "{policy:?} call bit {bit}"); }
+        for bit in 0..32 {
+            // 0x52 and 0x53 differ in one bit and are both Quarantine pairs.
+            if policy == b"Quarantine" && (call ^ (1 << bit)) & !1 == QUARANTINE_GETINFO_FD { continue; }
+            assert!(mac_syscall_model(policy, call ^ (1 << bit)).is_err(), "{policy:?} call bit {bit}");
+        }
     }
     assert!(mac_syscall_model(b"AMFI", SANDBOX_CHECK).is_err() && mac_syscall_model(b"Sandbox", AMFI_DYLD_POLICY_SELF).is_err());
     assert!(mac_syscall_model(b"AMFI", SANDBOX_CONTAINER_PATH).is_err());

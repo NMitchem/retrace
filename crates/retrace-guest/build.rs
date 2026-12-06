@@ -597,6 +597,15 @@ fn main() {
         .status().expect("clang stall_dyn");
     assert!(status.success(), "stall_dyn guest build failed");
 
+    // qtn_dyn: M64 — Quarantine's getinfo_fd and setinfo_fd through __mac_syscall. Same recipe as stall_dyn.
+    let src = format!("{}/c/qtn_dyn.c", env!("CARGO_MANIFEST_DIR"));
+    let bin = format!("{out}/qtn_dyn");
+    println!("cargo:rerun-if-changed={src}");
+    let status = Command::new("clang")
+        .args(["-arch","arm64","-o",&bin,&src])
+        .status().expect("clang qtn_dyn");
+    assert!(status.success(), "qtn_dyn guest build failed");
+
     // manythreads_dyn: the M64 fixture — 1 100 threads over a run, one signal, one os_unfair_lock.
     let src = format!("{}/c/manythreads_dyn.c", env!("CARGO_MANIFEST_DIR"));
     let bin = format!("{out}/manythreads_dyn");
@@ -833,6 +842,16 @@ fn main() {
         .args(["--target", "aarch64-apple-darwin", "-o", &bin, &src])
         .status().expect("rustc yieldspin");
     assert!(status.success(), "yieldspin guest build failed");
+
+    // fscopy: M64 — std::fs::copy onto an existing file. Same rustc recipe as yieldspin.
+    let src = format!("{}/rs/fscopy.rs", env!("CARGO_MANIFEST_DIR"));
+    let bin = format!("{out}/fscopy");
+    println!("cargo:rerun-if-changed={src}");
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+    let status = Command::new(rustc)
+        .args(["--target", "aarch64-apple-darwin", "-o", &bin, &src])
+        .status().expect("rustc fscopy");
+    assert!(status.success(), "fscopy guest build failed");
 
     // clockreads: M52 §3h — a full-std Rust binary that reads Instant::now() 4 000 000 times and
     // prints whether its own first and last readings are under one second apart. Same rustc recipe

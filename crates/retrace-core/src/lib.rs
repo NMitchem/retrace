@@ -2155,6 +2155,10 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                         },
                     retrace_box::MacSyscall::SandboxCheck { errno } => (errno, true, vec![]),
                     retrace_box::MacSyscall::SandboxContainerPath { errno } => (errno, true, vec![]),
+                    // M64: Quarantine's label read and write on a descriptor, answered by the host.
+                    c @ (retrace_box::MacSyscall::QuarantineGetinfoFd { .. }
+                        | retrace_box::MacSyscall::QuarantineSetinfoFd { .. }
+                        | retrace_box::MacSyscall::QuarantineAnswer { .. }) => b.host_quarantine(c),
                 };
                 w.append(&Event::Syscall { num, args, ret, ret1: 0, err, writes: writes.clone(), thread, clock: b.take_host_clock() })
                     .map_err(|e| format!("append __mac_syscall: {e}"))?; count += 1;
@@ -3152,6 +3156,10 @@ impl ReplaySession {
                                         || (*err && writes.is_empty()),
                                     retrace_box::MacSyscall::SandboxCheck { errno } => *err && *ret == errno && writes.is_empty(),
                                     retrace_box::MacSyscall::SandboxContainerPath { errno } => *err && *ret == errno && writes.is_empty(),
+                                    c @ (retrace_box::MacSyscall::QuarantineGetinfoFd { .. }
+                                        | retrace_box::MacSyscall::QuarantineSetinfoFd { .. }
+                                        | retrace_box::MacSyscall::QuarantineAnswer { .. }) =>
+                                        self.b.quarantine_recording_fits(c, *ret, *err, writes),
                                 };
                                 if !ok {
                                     return Err(Divergence { landmark: self.idx, pc, detail: format!(
