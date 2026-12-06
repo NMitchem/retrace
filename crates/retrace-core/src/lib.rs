@@ -2252,6 +2252,8 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 if let Some(u) = retrace_arch::refusal_before_forward(num) { return Err(u.marked()); }
                 // M52 §3c (T2-pidinfo): a thread looked up by id names an id the host never issued.
                 if let Some(u) = retrace_arch::proc_info_refusal(num, &args) { return Err(u.marked()); }
+                // M64: ffsctl admits only copyfile's measured command; any other is a wall before the forward.
+                if let Some(u) = retrace_arch::ffsctl_refusal(num, &args) { return Err(u.marked()); }
                 // M27: the destination sits behind a pointer INSIDE a guest struct, which
                 // forward_and_diff never translates — so forwarding hands the host kernel a guest
                 // IPA as a host address. No guest in the gate calls these (measured: absent from

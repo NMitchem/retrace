@@ -158,3 +158,21 @@ fn fork_alone_is_refused_with_eagain() {
     for n in (0..=1023u64).filter(|&n| n != SYS_FORK) { assert_eq!(fork_refusal_errno(n), None, "{n}"); }
     assert_eq!(arg_kinds(SYS_FORK).map(|s| (s.args.len(), s.ret)), Some((0, Ret::Plain)));
 }
+
+/// M64: the two rows the copy path reaches, pinned apart from the copy: `fchmod_extended` (283) and
+/// `ffsctl` (245), and `ffsctl`'s refusal of every command but copyfile's measured one.
+#[test]
+fn fchmod_extended_and_ffsctl_have_their_rows_and_ffsctl_admits_one_command() {
+    use retrace_arch::{ffsctl_refusal, ptr_use, PtrUse, FFSCTL_COPYFILE_CMD};
+    assert_eq!(arg_kinds(283).unwrap().args, &[ArgKind::Fd, ArgKind::Scalar, ArgKind::Scalar, ArgKind::Scalar, ArgKind::Ptr]);
+    assert_eq!(ptr_use(283, 4), Some(PtrUse::Reads));
+    assert_eq!(arg_kinds(245).unwrap().args, &[ArgKind::Fd, ArgKind::Scalar, ArgKind::Ptr, ArgKind::Scalar]);
+    assert_eq!(ptr_use(245, 2), Some(PtrUse::Either));
+    let call = |cmd: u64| [4, cmd, 0x27f_0000, 0, 0, 0, 0, 0];
+    assert_eq!(ffsctl_refusal(245, &call(FFSCTL_COPYFILE_CMD)), None);
+    for cmd in [0x2000_4114u64, 0x4004_4114, 0xc00c_4115, 0, 0x1_c00c_4114] {
+        let u = ffsctl_refusal(245, &call(cmd)).unwrap_or_else(|| panic!("{cmd:#x} must be refused"));
+        assert!(u.what.contains(&format!("{cmd:#x}")), "{}", u.what);
+    }
+    assert_eq!(ffsctl_refusal(54, &call(0)), None, "only ffsctl is judged");
+}

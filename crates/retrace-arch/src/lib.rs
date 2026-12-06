@@ -580,7 +580,8 @@ pub fn arg_kinds(num: u64) -> Option<&'static Shape> {
         // shape, the kernel copies IOCPARM_LEN(cmd) <= IOCPARM_MASK = 0x1fff bytes of `data` in and/or
         // out (sys/ioccom.h), so the same cited bound as `ioctl`'s row: Ptr. MEASURED (copyfile onto an
         // existing file, `fs::copy`'s fallback): cmd 0xc00c4114, IOC_INOUT, len 12, group 'A'. The
-        // measured command's parameter is direct; a command whose parameter nests a pointer is the same
+        // Only that command is admitted (`ffsctl_refusal`, before the forward): an IOC_VOID command's `data` is
+        // a value, not a pointer, and nothing here would tell. The measured command's parameter is direct; a command whose parameter nests a pointer is the same
         // residual `ioctl`'s row names, not modelled here.
         245 => row!(P, [Fd, Scalar, Ptr, Scalar]),
         // fgetattrlist(int fd, struct attrlist *alist, void *attrbuf, size_t bufsize, u_long opts):
@@ -1259,6 +1260,22 @@ pub fn proc_info_refusal(num: u64, args: &[u64; 8]) -> Option<Unsupported> {
     if num == 336 && args[0] == PROC_INFO_CALL_PIDINFO && args[2] == PROC_PIDTHREADID64INFO {
         return Some(Unsupported::new(WallCategory::Threads,
             "proc_info (syscall 336) PROC_PIDTHREADID64INFO, a thread looked up by id: guest thread ids are synthetic"));
+    }
+    None
+}
+
+/// `ffsctl` (245): the one command measured, `copyfile`'s `0xc00c4114` (IOC_INOUT, 12 bytes, group 'A').
+pub const FFSCTL_COPYFILE_CMD: u64 = 0xc00c_4114;
+
+/// M64: `ffsctl`'s data argument is a pointer for an IOC_IN/IOC_OUT command and a plain value for an
+/// IOC_VOID one, and the row cannot tell them apart, so every command but the measured one is refused
+/// by value before the forward, naming it in hex. `args` is `ffsctl(fd, cmd, data, options)`; the
+/// kernel's `cmd` is an `unsigned long`, so the whole register is compared.
+pub fn ffsctl_refusal(num: u64, args: &[u64; 8]) -> Option<Unsupported> {
+    if num == 245 && args[1] != FFSCTL_COPYFILE_CMD {
+        return Some(Unsupported::new(WallCategory::Syscalls, format!(
+            "ffsctl (syscall 245) with command {:#x}: retrace admits only copyfile's measured command {:#x}",
+            args[1], FFSCTL_COPYFILE_CMD)));
     }
     None
 }
