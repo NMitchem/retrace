@@ -9390,7 +9390,9 @@ impl Box_ {
         let at_el0 = (self.vcpu.get_reg(reg::CPSR).unwrap() >> 2) & 3 == 0;
         if !timer || !at_el0 {
             self.stall.as_mut().unwrap().prover().unwrap().interrupted();
-            if timer { self.arm_stall_timer(now + stall::SAMPLE_TICKS); }
+            // HVF masks the vtimer on its own exit, and a sign or TLBI stub can swallow one without
+            // calling here, so re-arm at every exit while proving, not only after a timer exit.
+            self.arm_stall_timer(now + stall::SAMPLE_TICKS);
             return None;
         }
         let runnable = self.threads.runnable_except(cur);
