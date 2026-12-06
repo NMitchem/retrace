@@ -3859,6 +3859,7 @@ impl Box_ {
             // M42 §3d: where this entry resumes the guest. That entry's ERET cleared the monitor, so
             // a native stop cannot infer a load-exclusive at or before a point after it.
             let entry_pc = self.pc();
+            self.arm_sample_timer();
             let e = self.vcpu.run().expect("hv_vcpu_run");
             if let Some(u) = self.check_stall(e.reason) { return Stop::Unsupported(u); }
             if e.reason != EXIT_EXCEPTION { self.note_exit(false); continue; } // vtimer/canceled: control-plane only
@@ -9293,6 +9294,15 @@ impl Box_ {
         self.vcpu.set_vtimer_mask(false).expect("unmask vtimer");
     }
 
+    /// M64: while proving, arm the next sample 10 ms out before every guest entry. HVF masks the vtimer on
+    /// its own exit and a sign or TLBI stub can swallow one, so arming here, whatever ran since the last
+    /// exit, means the guest never enters with the timer masked. Nothing changes when not proving.
+    fn arm_sample_timer(&mut self) {
+        if self.stall.as_mut().is_some_and(|w| w.ends() && w.prover().is_some()) {
+            self.arm_stall_timer(host_ticks() + stall::SAMPLE_TICKS);
+        }
+    }
+
     /// M64: the registers a sample compares, in `stall::RegState`'s layout.
     pub fn reg_state(&self) -> stall::RegState {
         let mut s = [0u64; stall::REG_WORDS];
@@ -9383,23 +9393,18 @@ impl Box_ {
                 let secs = self.stall.as_ref().unwrap().threshold() / stall::TICKS_PER_SEC;
                 Self::stall_say(&format!("[retrace] stall watch: thread {cur} has run {secs} s without blocking; checking whether it can leave its loop"));
             }
-            self.arm_stall_timer(now + stall::SAMPLE_TICKS);
             return None;
         }
         let timer = reason == EXIT_VTIMER;
         let at_el0 = (self.vcpu.get_reg(reg::CPSR).unwrap() >> 2) & 3 == 0;
         if !timer || !at_el0 {
             self.stall.as_mut().unwrap().prover().unwrap().interrupted();
-            // HVF masks the vtimer on its own exit, and a sign or TLBI stub can swallow one without
-            // calling here, so re-arm at every exit while proving, not only after a timer exit.
-            self.arm_stall_timer(now + stall::SAMPLE_TICKS);
             return None;
         }
         let runnable = self.threads.runnable_except(cur);
         let timed = self.threads.timed_blocked_except(cur);
         if runnable.is_empty() && timed.is_empty() {
             self.stall.as_mut().unwrap().prover().unwrap().interrupted();
-            self.arm_stall_timer(now + stall::SAMPLE_TICKS);
             return None;
         }
         let regs = self.reg_state();
@@ -9407,7 +9412,6 @@ impl Box_ {
         let mut watch = self.stall.take().unwrap();
         let verdict = watch.prover().unwrap().sample(now, &regs, &mut || self.memory_digest());
         self.stall = Some(watch);
-        self.arm_stall_timer(now + stall::SAMPLE_TICKS);
         match verdict {
             stall::Verdict::Proven { apart } => Some(Unsupported::stall(&stall::proven_what(cur, &runnable, &timed, apart))),
             stall::Verdict::Continue => None,
