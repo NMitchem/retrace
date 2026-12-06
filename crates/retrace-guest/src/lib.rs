@@ -366,6 +366,7 @@ pub const FC_SOCKPAIR: &str = concat!(env!("OUT_DIR"), "/fc_sockpair");
 /// M52 §3i: main spins on a flag a created thread would set; natively it exits 0 at once, under
 /// retrace's cooperative scheduler it never finishes (see the source's header).
 pub const STALL_DYN: &str = concat!(env!("OUT_DIR"), "/stall_dyn");
+pub const MANYTHREADS_DYN: &str = concat!(env!("OUT_DIR"), "/manythreads_dyn");
 /// M62: a 200 ms time-bounded write+fsync loop; its round count is what the recorded clock keeps near native.
 pub const CLOCKIO_DYN: &str = concat!(env!("OUT_DIR"), "/clockio_dyn");
 /// M52 fast-follow: 1000 `gettimeofday` calls with the timeval on the stack, then `tvloop 1000`.

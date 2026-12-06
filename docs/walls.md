@@ -214,7 +214,7 @@ here: a contended `os_unfair_lock` or any `__ulock_wait2` (544), the mach semaph
 (-37) and `semaphore_timedwait_signal_trap` (-39), a wait on a semaphore that was destroyed, a
 `pthread_mutex` with the fairshare policy, a condition-variable wait that carries a mutex, a
 `thread_switch` with an option other than none, depress or wait, and a `proc_pidinfo` thread lookup
-by thread id.
+by thread id, and a program that creates more than 65,535 threads over its run (retrace never reuses a thread id).
 
 A duplicated kqueue is one kqueue, and `poll`, `select` and `pselect` over a program's own pipes and socket
 pairs are modelled. What stops here: `poll`, `select` or `pselect` on a

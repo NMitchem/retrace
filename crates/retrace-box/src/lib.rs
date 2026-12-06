@@ -873,25 +873,37 @@ const PTHREAD_START_TSD_BASE_SET: u64 = 0x1000_0000;
 /// `bsdthread_terminate`'s `port` argument, both of which stay inside the box.
 const GUEST_THREAD_PORT_BASE: u32 = 0x0BAD_7000;
 
-/// The mach port name of box-spawned thread `tid`: `GUEST_THREAD_PORT_BASE | (tid << 2) | 3`
-/// (M46 Ruling T4-a). The low two bits are set because real names always end in `0b11`, and the
-/// guest's lock code reads them as flags: libplatform's `OS_ULOCK_OWNER` reads bit 0, and
-/// libdispatch's `DLOCK_OWNER_MASK` reads both (measured by M46 Task 4: with bit 0 clear, a
-/// recursive `os_unfair_lock` waited on itself). A pre-M46 recording with a box-spawned thread
-/// replays with a different kport and diverges loudly.
+/// Base of the second range of synthetic thread port names (M64), for `0x400 <= tid < 0x1_0000`.
+const GUEST_THREAD_PORT_BASE2: u32 = 0x0BB0_0000;
+
+/// The mach port name of box-spawned thread `tid` (M46 Ruling T4-a). The low two bits are set
+/// because real names always end in `0b11`, and the guest's lock code reads them as flags:
+/// libplatform's `OS_ULOCK_OWNER` reads bit 0, and libdispatch's `DLOCK_OWNER_MASK` reads both
+/// (measured by M46 Task 4: with bit 0 clear, a recursive `os_unfair_lock` waited on itself).
 ///
-/// **Bounded at `tid < 0x400`, and asserted.** `GUEST_THREAD_PORT_BASE` has bits 12–14 set, and
-/// `tid << 2` reaches bit 12 at tid `0x400`, so from there a name repeats an earlier thread's:
-/// tid `0x401` would get tid 1's `0x0BAD_7007`. Nothing downstream would notice. `thread_of_port`
-/// takes the first live match, and two lock owners would merge into one. The bound is reachable,
-/// because M18 never reuses a parked worker, so every workqueue request spawns a new tid. A guest
-/// that spawns more than 1023 threads stops here by design, rather than aliasing.
-fn guest_thread_kport(tid: usize) -> u32 {
+/// Two ranges (M64):
+/// - `tid < 0x400`: `0x0BAD_7000 | (tid << 2) | 3`, unchanged since M46, so every name a 0.2.0
+///   recording can hold is the same and `TRACE_MAGIC` did not move. The base has bits 12-14 set,
+///   and `tid << 2` reaches bit 12 at tid `0x400`, so the OR would alias an earlier thread there
+///   (tid `0x401` would get tid 1's `0x0BAD_7007`); the first range therefore stops at `0x3ff`.
+/// - `0x400 <= tid < 0x1_0000`: `0x0BB0_0000 | (tid << 2) | 3`. The base's low 20 bits are clear
+///   and `tid << 2 < 0x4_0000`, so the OR is an add; the names run `0x0BB0_1003..=0x0BB3_FFFF`,
+///   disjoint from the first range (`0x0BAD_....`) and from `SYNTHETIC_BOOTSTRAP_PORT`
+///   (`0x0BAD_0B03`), and every one ends in binary 11.
+///
+/// The cap, 65 535 threads over a run, is a choice about memory: thread ids are never reused
+/// (M18 never reuses a parked worker), each thread keeps about 1 KiB of context for the run, and
+/// checkpoints clone the table. It is 26 times the 2 450 `pthread_create` calls charpente's
+/// simulation binary makes. `thread_of_port` reads names back out of each pthread struct and
+/// needs no change.
+#[doc(hidden)]
+pub fn guest_thread_kport(tid: usize) -> u32 {
+    if tid >= 0x1_0000 {
+        retrace_arch::refuse!(Threads, "a program that creates more than 65,535 threads over its run: retrace gives each \
+         thread a new id and never reuses one, and its synthetic thread port names end at id 0xffff");
+    }
     if tid >= 0x400 {
-        retrace_arch::refuse!(Threads, "a box-spawned thread id past 0x3ff reaches GUEST_THREAD_PORT_BASE's bits 12-14, so its \
-         mach port name would alias an earlier thread's (tid 0x401 would get tid 1's 0x0BAD7007) and \
-         two threads would share one name. A parked worker is never reused, so a guest that spawns \
-         more than 1023 threads stops here.");
+        return GUEST_THREAD_PORT_BASE2 | ((tid as u32) << 2) | 3;
     }
     GUEST_THREAD_PORT_BASE | ((tid as u32) << 2) | 3
 }
