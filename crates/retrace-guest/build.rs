@@ -406,6 +406,15 @@ fn main() {
         .status().expect("clang dupfd_dyn");
     assert!(status.success(), "dupfd_dyn guest build failed");
 
+    // bigsnap_dyn: the M64 fixture whose final snapshot passes 4 GiB (the trace's u64 record length).
+    let src = format!("{}/c/bigsnap_dyn.c", env!("CARGO_MANIFEST_DIR"));
+    let bin = format!("{out}/bigsnap_dyn");
+    println!("cargo:rerun-if-changed={src}");
+    let status = Command::new("clang")
+        .args(["-arch","arm64","-o",&bin,&src])
+        .status().expect("clang bigsnap_dyn");
+    assert!(status.success(), "bigsnap_dyn guest build failed");
+
     // vmremap_dyn: the M39 wall-1 guard — two shared mach_vm_remaps (own text page, called
     // through the alias; libffi-trampolines.dylib's __TEXT, compared through it). Also the native
     // protections probe. Same recipe as hello_dyn.

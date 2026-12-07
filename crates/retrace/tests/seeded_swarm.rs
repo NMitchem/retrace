@@ -39,7 +39,7 @@ fn swarm_over(bin: &str, tag: &str, guest: &str, expected_stdout: &[u8]) {
             let mut off = first;
             for e in &events {
                 let body = bincode::serialize(e).unwrap();
-                off += 8 + body.len();
+                off += retrace_trace::FRAME_HEADER_LEN + body.len();
                 offsets.push(off);
             }
         }

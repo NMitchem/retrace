@@ -297,6 +297,8 @@ pub const PIPE_DYN: &str = concat!(env!("OUT_DIR"), "/pipe_dyn");
 /// M63: raw-`svc` `read`, `write`, `fcntl`, `close`, `dup2` and `F_DUPFD` with garbage in the upper half of each
 /// descriptor register, on a pipe and on a regular file, printing each result. Takes a file path as `argv[1]`.
 pub const FDWIDTH_DYN: &str = concat!(env!("OUT_DIR"), "/fdwidth_dyn");
+/// M64: maps 4.25 GiB and touches every 16 KiB page, so the final snapshot passes 4 GiB. Prints `touched 278528`.
+pub const BIGSNAP_DYN: &str = concat!(env!("OUT_DIR"), "/bigsnap_dyn");
 /// M38: `fcntl(F_DUPFD, 10)` returns 10, writes through it reach the file, `F_DUPFD_CLOEXEC` on
 /// stdout is a console alias. Takes the file path as `argv[1]`.
 pub const DUPFD_DYN: &str = concat!(env!("OUT_DIR"), "/dupfd_dyn");
