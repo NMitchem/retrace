@@ -23,9 +23,8 @@ fn a_snapshot_over_four_gib_records_and_replays() {
     assert!(matches!(events.last(), Some(retrace_trace::Event::Snapshot { .. })), "the last event must be the final Snapshot");
     drop(events);
 
-    for run in 1..=2 {
-        let rp = util::replay(&trace);
-        assert_eq!(rp.code, 0, "replay {run} failed: {}", rp.stderr);
-        assert_eq!(rp.stdout, rec.stdout, "replay {run} stdout differs from the recording");
-    }
+    // One replay, not two: the property is the framing, and a second pass adds ~9.5 min and another 14 GB for nothing.
+    let rp = util::replay(&trace);
+    assert_eq!(rp.code, 0, "replay failed: {}", rp.stderr);
+    assert_eq!(rp.stdout, rec.stdout, "replay stdout differs from the recording");
 }
