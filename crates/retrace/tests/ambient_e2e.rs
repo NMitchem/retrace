@@ -209,7 +209,9 @@ fn a_stall_falls_back() {
     let r = retrace_test(retrace_guest::STALL_DYN, &[], &[("RETRACE_TEST_ALL", "1"), ("RETRACE_STALL_SECS", "2"), ("RETRACE_DIR", dir.to_str().unwrap())]);
     println!("{}", r.stderr);
     assert!(r.stderr.contains("not recorded ("), "{}", r.stderr);
-    assert!(r.stderr.contains("has run for"), "{}", r.stderr);
+    // Under `retrace test` a stall falls back only on a proof (M64), so the line is the proof's, not "has run for".
+    assert!(r.stderr.contains("is in a loop it cannot leave"), "{}", r.stderr);
+    assert!(!r.stderr.contains("has run for"), "{}", r.stderr);
     assert_eq!(r.code, Some(0));
     assert!(String::from_utf8_lossy(&r.stdout).ends_with("stall_dyn done\n"), "{:?}", String::from_utf8_lossy(&r.stdout));
     assert!(recordings(&dir).is_empty());
