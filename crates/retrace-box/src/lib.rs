@@ -3956,7 +3956,7 @@ impl Box_ {
                              nowhere else, so this is not the padding fall-through it claims to be");
                         self.fall_throughs += 1;
                     }
-                    // The trampoline (VBAR_EL1) fires `hvc #0` for ANY exception EL0 takes to EL1;
+                    // The trampoline (VBAR_EL1) fires `hvc #2` for ANY exception EL0 takes to EL1;
                     // ESR_EL1 says which. SVC => a syscall/mach-trap. Anything else (a trapped
                     // sysreg access, an EL0 fault) is surfaced as Stop::Other carrying the EL1 ESR
                     // so describe_stop can decode it, instead of panicking.
