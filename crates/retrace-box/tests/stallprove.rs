@@ -6,8 +6,8 @@ use retrace_guest::{parse_macho, slice_arm64e, DYLD_PATH, HELLO_DYN, SPINLOOP};
 fn static_box() -> Box_ { Box_::load(&parse_macho(&std::fs::read(SPINLOOP).unwrap())) }
 
 /// The spec's soundness argument needs the guest unable to read the virtual counter or timer without an
-/// exit: CNTKCTL_EL1.EL0VCTEN (bit 1) and EL0VTEN (bit 8) clear. Measured on macOS 27.2 (M-series): see
-/// CNTKCTL_EL1 = 0x0, so both bits are clear.
+/// exit: CNTKCTL_EL1.EL0PCTEN, EL0VCTEN, EL0VTEN and EL0PTEN (bits 0, 1, 8, 9) clear. Measured on macOS 27.2 (M-series): see
+/// CNTKCTL_EL1 = 0x0, so all four bits are clear.
 #[test]
 fn the_guest_cannot_read_the_timer_without_an_exit() {
     let exe = parse_macho(&std::fs::read(HELLO_DYN).unwrap());
@@ -15,7 +15,7 @@ fn the_guest_cannot_read_the_timer_without_an_exit() {
     let b = Box_::load_dynamic(&exe, &dyld, &["hello_dyn".to_string()]);
     let v = b.cntkctl_el1();
     eprintln!("CNTKCTL_EL1 = {v:#x}");
-    assert_eq!(v & ((1 << 1) | (1 << 8)), 0, "CNTKCTL_EL1 = {v:#x}");
+    assert_eq!(v & ((1 << 0) | (1 << 1) | (1 << 8) | (1 << 9)), 0, "CNTKCTL_EL1 = {v:#x}");
 }
 
 #[test]

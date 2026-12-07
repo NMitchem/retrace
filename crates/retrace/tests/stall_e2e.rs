@@ -105,13 +105,13 @@ fn assert_proven(r: &util::Bounded, status: &std::path::Path) {
 
 #[test]
 fn a_stall_ends_the_recording_when_asked() {
-    let (r, status, _) = record_ending("stall", "", 60);
+    let (r, status, _) = record_ending("stall", "", BOUND);
     assert_proven(&r, &status);
 }
 
 #[test]
 fn a_spin_that_calls_a_function_is_proven() {
-    let (r, status, _) = record_ending("callspin", "callspin", 60);
+    let (r, status, _) = record_ending("callspin", "callspin", BOUND);
     assert_proven(&r, &status);
 }
 

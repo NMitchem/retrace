@@ -4,6 +4,7 @@
 //   qtn_dyn setinfo <file>
 //   qtn_dyn kq
 //   qtn_dyn fcopyfile <src> <dst>
+//   qtn_dyn ffsctl <file>     (an IOC_VOID command copyfile never makes: refused)
 #include <copyfile.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -13,6 +14,7 @@
 #include <sys/event.h>
 #include <sys/mman.h>
 #include <unistd.h>
+int ffsctl(int, unsigned long, void *, unsigned int);
 int __mac_syscall(const char *policy, int call, void *arg);
 struct get_arg { long fd; size_t *lenp; char *buf; };
 struct set_arg { long fd; size_t len; const char *buf; };
@@ -83,6 +85,11 @@ int main(int argc, char **argv) {
     } else if (!strcmp(mode, "kq")) {
         int kq = kqueue();
         get("kqueue", kq, 0x180, 0);
+    } else if (!strcmp(mode, "ffsctl") && argc >= 3) {
+        int f = open(argv[2], O_RDONLY);
+        // _IO('A', 99) = 0x20004163, IOC_VOID: data is a value (0), not a pointer.
+        long r = ffsctl(f, 0x20004163UL, (void *)0, 0u);
+        printf("ffsctl r=%ld errno=%d\n", r, errno);
     } else if (!strcmp(mode, "fcopyfile") && argc >= 4) {
         int s = open(argv[2], O_RDONLY), d = open(argv[3], O_WRONLY);
         int r = fcopyfile(s, d, NULL, COPYFILE_ALL);

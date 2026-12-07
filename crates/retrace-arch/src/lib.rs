@@ -579,10 +579,10 @@ pub fn arg_kinds(num: u64) -> Option<&'static Shape> {
         // ffsctl(int fd, u_long cmd, caddr_t data, u_int options) (245) (syscalls.master): `ioctl`'s
         // shape, the kernel copies IOCPARM_LEN(cmd) <= IOCPARM_MASK = 0x1fff bytes of `data` in and/or
         // out (sys/ioccom.h), so the same cited bound as `ioctl`'s row: Ptr. MEASURED (copyfile onto an
-        // existing file, `fs::copy`'s fallback): cmd 0xc00c4114, IOC_INOUT, len 12, group 'A'. The
-        // Only that command is admitted (`ffsctl_refusal`, before the forward): an IOC_VOID command's `data` is
-        // a value, not a pointer, and nothing here would tell. The measured command's parameter is direct; a command whose parameter nests a pointer is the same
-        // residual `ioctl`'s row names, not modelled here.
+        // existing file, `fs::copy`'s fallback): cmd 0xc00c4114, IOC_INOUT, len 12, group 'A'. Only that
+        // command is admitted (`ffsctl_refusal`, before the forward): an IOC_VOID command's `data` is a
+        // value, not a pointer, and nothing here would tell. The measured command's parameter is direct;
+        // a command whose parameter nests a pointer is the same residual `ioctl`'s row names, not modelled.
         245 => row!(P, [Fd, Scalar, Ptr, Scalar]),
         // fgetattrlist(int fd, struct attrlist *alist, void *attrbuf, size_t bufsize, u_long opts):
         // alist is a fixed 24-byte struct (sys/attr.h, sizeof). attrbuf is a destination the KERNEL
@@ -937,6 +937,8 @@ pub fn arg_kinds(num: u64) -> Option<&'static Shape> {
         // (syscalls.master). `xsecurity` is a kauth_filesec the kernel only READS (NULL for a file with
         // no ACL: measured, copyfile passes NULL), at most a few KiB for an ACL, far inside the diff
         // window; Ptr, as the other fixed-bound readers. uid and gid are -1 for "unchanged", so Scalar.
+        // A sentinel `xsecurity` below 16 KiB (`_FILESEC_REMOVE_ACL`) passes through raw, as natively
+        // (`prepare_forward_pointers` skips it).
         283 => row!(P, [Fd, Scalar, Scalar, Scalar, Ptr]),
         // chown(const char *path, uid_t, gid_t) / lchown (364) / fchown(int fd, uid_t, gid_t) /
         // fchownat(int fd, const char *path, uid_t, gid_t, int flag)
@@ -1496,8 +1498,10 @@ pub fn ptr_use(num: u64, i: usize) -> Option<PtrUse> {
         // The mach traps: vm_allocate and vm_map `address`, port_construct and host_create_mach_voucher
         // `name` and `voucher`, mach_timebase_info `info`.
         | (MACH_VM_ALLOCATE_TRAP, 1) | (MACH_VM_MAP_TRAP, 1) | (MACH_PORT_CONSTRUCT_TRAP, 3)
-        | (MACH_HOST_CREATE_MACH_VOUCHER_TRAP, 3) | (MACH_TIMEBASE_INFO_TRAP, 0) => Writes,
-        (SYS_FCNTL | SYS_FCNTL_NOCANCEL, 2) | (SYS_IOCTL, 2) | (245, 2) | (SYS_WORKQ_KERNRETURN, 1) | (478, 3)
+        | (MACH_HOST_CREATE_MACH_VOUCHER_TRAP, 3) | (MACH_TIMEBASE_INFO_TRAP, 0)
+        // M64: ffsctl `data`; only copyfile's IOC_INOUT command is admitted, so the kernel writes through it.
+        | (245, 2) => Writes,
+        (SYS_FCNTL | SYS_FCNTL_NOCANCEL, 2) | (SYS_IOCTL, 2) | (SYS_WORKQ_KERNRETURN, 1) | (478, 3)
         | (SYS_ULOCK_WAIT, 1) | (SYS_PSYNCH_CVBROAD, 0 | 4) | (SYS_PSYNCH_CVSIGNAL, 0 | 4)
         | (SYS_PSYNCH_CVWAIT, 0 | 3) => Either,
         (75, 0) => Range,

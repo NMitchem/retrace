@@ -167,7 +167,7 @@ fn fchmod_extended_and_ffsctl_have_their_rows_and_ffsctl_admits_one_command() {
     assert_eq!(arg_kinds(283).unwrap().args, &[ArgKind::Fd, ArgKind::Scalar, ArgKind::Scalar, ArgKind::Scalar, ArgKind::Ptr]);
     assert_eq!(ptr_use(283, 4), Some(PtrUse::Reads));
     assert_eq!(arg_kinds(245).unwrap().args, &[ArgKind::Fd, ArgKind::Scalar, ArgKind::Ptr, ArgKind::Scalar]);
-    assert_eq!(ptr_use(245, 2), Some(PtrUse::Either));
+    assert_eq!(ptr_use(245, 2), Some(PtrUse::Writes));
     let call = |cmd: u64| [4, cmd, 0x27f_0000, 0, 0, 0, 0, 0];
     assert_eq!(ffsctl_refusal(245, &call(FFSCTL_COPYFILE_CMD)), None);
     for cmd in [0x2000_4114u64, 0x4004_4114, 0xc00c_4115, 0, 0x1_c00c_4114] {

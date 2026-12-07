@@ -251,15 +251,16 @@ mod tests {
         let mut p = Prover::new();
         let ab = [st(1), st(2)];
         assert_eq!(run(&mut p, 0, 3, &ab, &mut || 7), None); // A, B, A: candidate formed
-        let t_int = 3 * SAMPLE_TICKS;
+        // Interrupt long after the last digest (several DIGEST_GAPs), so a surviving candidate would prove at
+        // the very first sample after it; a forgotten one needs two fresh digests a DIGEST_GAP apart.
+        let t_int = 3 * SAMPLE_TICKS + 5 * DIGEST_GAP;
         p.interrupted();
         let mut first = None;
-        for i in 3..10_000u64 {
-            let now = i * SAMPLE_TICKS;
+        for k in 0..10_000u64 {
+            let now = t_int + k * SAMPLE_TICKS;
             if let Verdict::Proven { .. } = p.sample(now, &st(1), &mut || 7) { first = Some(now); break; }
-            if i < 53 { assert!(first.is_none()); }
         }
-        assert!(first.expect("proven again") >= t_int + DIGEST_GAP);
+        assert!(first.expect("proven again") >= t_int + DIGEST_GAP + SAMPLE_TICKS);
     }
 
     #[test]

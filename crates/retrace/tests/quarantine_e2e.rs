@@ -103,8 +103,7 @@ fn copy_case(guest: &str, mk_args: impl Fn(&str, &str) -> Vec<String>, labelled:
     let na = mk_args(&ns, &nd);
     let want = native(guest, &na.iter().map(String::as_str).collect::<Vec<_>>());
     let ra = mk_args(&rs, &rd);
-    let trace = records_and_replays(guest, &ra.iter().map(String::as_str).collect::<Vec<_>>(), &want);
-    let _ = trace;
+    records_and_replays(guest, &ra.iter().map(String::as_str).collect::<Vec<_>>(), &want);
     assert_eq!(std::fs::read(&rd).unwrap(), std::fs::read(&nd).unwrap(), "dst contents as native's");
     assert_eq!(has_label(&nd), labelled, "native dst label");
     assert_eq!(has_label(&rd), labelled, "recorded dst label");
@@ -132,18 +131,77 @@ fn rust_fs_copy_onto_an_existing_file_matches_native() {
 }
 
 #[test]
-fn a_moved_label_write_is_a_divergence() {
-    let d = scratch("tamper");
+fn ffsctl_with_another_command_is_refused_by_value() {
+    let d = scratch("ffsctl");
+    let f = file(&d, "f", "x", false);
+    let (rec, _) = util::record_dynamic_args(retrace_guest::QTN_DYN, &["ffsctl", &f]);
+    assert_eq!(rec.code, 4, "{}", rec.stderr);
+    let lines: Vec<_> = rec.stderr.lines().filter(|l| l.starts_with("retrace: unsupported:")).collect();
+    assert_eq!(lines.len(), 1, "{}", rec.stderr);
+    assert!(lines[0].contains("ffsctl (syscall 245)") && lines[0].contains("0x20004163") && lines[0].contains("#syscalls"), "{}", lines[0]);
+}
+
+/// Replay of `bad` must end in a divergence that names the Quarantine classification.
+fn assert_quarantine_divergence(bad: &Path, why: &str) {
+    let rp = util::replay(bad);
+    assert_eq!(rp.code, 3, "{why}: {}", rp.stderr);
+    assert!(rp.stderr.contains("QuarantineGetinfoFd"), "{why}: the divergence must name the Quarantine classification: {}", rp.stderr);
+}
+
+fn getinfo_trace(tag: &str) -> PathBuf {
+    let d = scratch(tag);
     let (p, q) = (file(&d, "plain", "p", false), file(&d, "quar", "q", true));
     let want = native(retrace_guest::QTN_DYN, &["getinfo", &p, &q]);
-    let trace = records_and_replays(retrace_guest::QTN_DYN, &["getinfo", &p, &q], &want);
+    records_and_replays(retrace_guest::QTN_DYN, &["getinfo", &p, &q], &want)
+}
+
+fn is_getinfo(num: u64, args: &[u64; 8]) -> bool {
+    num == retrace_arch::SYS_MAC_SYSCALL && args[1] as u32 == retrace_arch::QUARANTINE_GETINFO_FD
+}
+
+#[test]
+fn a_moved_label_write_is_a_divergence() {
+    let trace = getinfo_trace("tamper");
     let bad = tamper(&trace, "qtn", |e| match e {
-        Event::Syscall { num, writes, .. } if *num == retrace_arch::SYS_MAC_SYSCALL && !writes.is_empty() => {
+        Event::Syscall { num, args, writes, .. } if is_getinfo(*num, args) && !writes.is_empty() => {
             writes.last_mut().unwrap().ipa += 1;
             true
         }
         _ => false,
     });
-    let rp = util::replay(&bad);
-    assert_eq!(rp.code, 3, "a moved label write is a divergence: {}", rp.stderr);
+    assert_quarantine_divergence(&bad, "a moved label write");
+}
+
+#[test]
+fn a_recorded_length_above_the_one_read_is_a_divergence() {
+    let trace = getinfo_trace("tamper-len");
+    let bad = tamper(&trace, "qtnlen", |e| match e {
+        Event::Syscall { num, args, writes, .. } if is_getinfo(*num, args) && !writes.is_empty() && writes[0].bytes.len() == 8 => {
+            writes[0].bytes = 0x10000u64.to_le_bytes().to_vec();
+            true
+        }
+        _ => false,
+    });
+    assert_quarantine_divergence(&bad, "a recorded *lenp above the length read");
+}
+
+#[test]
+fn a_write_added_to_an_error_recording_is_a_divergence() {
+    let trace = getinfo_trace("tamper-err");
+    // Copy the first write of a successful getinfo onto an error getinfo (the plain file's ENOATTR-style answer).
+    let mut w = None;
+    for e in retrace_trace::Reader::open(&trace).unwrap().iter() {
+        if let Event::Syscall { num, args, err: false, writes, .. } = e {
+            if is_getinfo(*num, args) && !writes.is_empty() { w = Some(writes[0].clone()); break; }
+        }
+    }
+    let w = w.expect("a successful getinfo");
+    let bad = tamper(&trace, "qtnerr", |e| match e {
+        Event::Syscall { num, args, err: true, writes, .. } if is_getinfo(*num, args) && writes.is_empty() => {
+            writes.push(w.clone());
+            true
+        }
+        _ => false,
+    });
+    assert_quarantine_divergence(&bad, "a write on an error recording");
 }

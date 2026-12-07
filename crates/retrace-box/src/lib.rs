@@ -2637,6 +2637,8 @@ impl Box_ {
     /// where `hv_vcpu_run` never returns is caught by the external process-group timeout.)
     fn run_sign_stub(&mut self) {
         for _ in 0..SIGN_STUB_BOUND {
+            // M64: enters the guest without the pre-entry stall arm: this runs only while handling an exit
+            // that already interrupted the stall prover, which therefore holds no candidate across it.
             let e = self.vcpu.run().expect("hv_vcpu_run (sign stub)");
             if e.reason != EXIT_EXCEPTION { continue; }
             match ec_of(e.syndrome) {
@@ -2716,6 +2718,8 @@ impl Box_ {
     /// whose EL0 `svc` arrives via the guest's EL1 trampoline).
     fn run_tlbi_stub(&mut self) {
         for _ in 0..TLBI_STUB_BOUND {
+            // M64: no pre-entry stall arm, as in `run_sign_stub`: only reached while handling an exit that
+            // already interrupted the stall prover.
             let e = self.vcpu.run().expect("hv_vcpu_run (tlbi stub)");
             if e.reason != EXIT_EXCEPTION { continue; }
             match ec_of(e.syndrome) {
@@ -4235,6 +4239,8 @@ impl Box_ {
     /// window-ending svc is returned unconsumed as `Stop::Syscall`).
     fn run_one_for_step(&mut self, pre: Option<(ExclInsn, u64)>) -> Stop {
         loop {
+            // M64: enters the guest without the pre-entry stall arm: `step()` is the debugger's entry and is
+            // unreachable on record, and the stall watch only ends recordings.
             let e = self.vcpu.run().expect("hv_vcpu_run");
             // M42 (plan R12): a vtimer/cancel exit inside a step is retrace's own, like the step
             // exit. Record never takes it at this instruction, so it leaves the shadow standing.
@@ -8108,9 +8114,10 @@ impl Box_ {
     pub fn quarantine_recording_fits(&mut self, call: MacSyscall, ret: u64, err: bool, writes: &[Region]) -> bool {
         match call {
             MacSyscall::QuarantineAnswer { errno } => err && ret == errno && writes.is_empty(),
-            MacSyscall::QuarantineSetinfoFd { .. } => writes.is_empty() && (err || ret == 0),
+            MacSyscall::QuarantineSetinfoFd { .. } => writes.is_empty() && if err { ret != 0 } else { ret == 0 },
             MacSyscall::QuarantineGetinfoFd { lenp, len, buf, .. } => {
-                if err { return writes.is_empty(); }
+                // An error recording carries an errno: ret 0 with err set is not one the host produces.
+                if err { return ret != 0 && writes.is_empty(); }
                 if ret != 0 { return false; }
                 let Some(lw) = self.va_regions(lenp, &[0u8; 8]) else { return false };
                 if writes.len() < lw.len() || !lw.iter().zip(writes).all(|(e, g)| e.ipa == g.ipa && e.bytes.len() == g.bytes.len()) {
@@ -9415,9 +9422,9 @@ impl Box_ {
             .unwrap_or(STALL_AFTER_SECS);
         let mut ends = std::env::var_os("RETRACE_STALL_ENDS").is_some_and(|v| !v.is_empty());
         // M64: the proof assumes the guest cannot see time pass except through an exit. With CNTKCTL_EL1.EL0VCTEN
-        // (bit 1) or EL0VTEN (bit 8) set the guest could read the counter or timer directly, and two samples
+        // (bit 1), EL0VTEN (bit 8), EL0PCTEN (bit 0) or EL0PTEN (bit 9) set the guest could read a counter or timer directly, and two samples
         // with equal registers and memory would prove nothing. Then the watch never proves, so never ends.
-        if ends && self.cntkctl_el1() & ((1 << 1) | (1 << 8)) != 0 { ends = false; }
+        if ends && self.cntkctl_el1() & ((1 << 0) | (1 << 1) | (1 << 8) | (1 << 9)) != 0 { ends = false; }
         self.stall = Some(stall::StallWatch::new(secs * stall::TICKS_PER_SEC).ending(ends));
         self.stall_switched_in();
     }
@@ -9490,7 +9497,7 @@ impl Box_ {
         lane.iter().fold(0, |a, &l| mix(a, l))
     }
 
-    /// M64: CNTKCTL_EL1, whose bits 1 (EL0VCTEN) and 8 (EL0VTEN) let EL0 read the virtual counter and
+    /// M64: CNTKCTL_EL1, whose bits 0 (EL0PCTEN), 1 (EL0VCTEN), 8 (EL0VTEN) and 9 (EL0PTEN) let EL0 read a counter and
     /// timer without an exit. Test-facing and read once by `watch_for_stalls`.
     pub fn cntkctl_el1(&self) -> u64 { self.vcpu.get_sys(sysreg::CNTKCTL_EL1).unwrap() }
 
