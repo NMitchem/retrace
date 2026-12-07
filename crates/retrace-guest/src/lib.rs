@@ -197,6 +197,10 @@ pub fn slice_native(fat: &[u8]) -> &[u8] {
 }
 
 pub const HELLO: &str = concat!(env!("OUT_DIR"), "/hello");
+/// M64: a getpid with x0 = 0xC112_3000, in HVF's SMCCC window.
+pub const SMCCC: &str = concat!(env!("OUT_DIR"), "/smccc");
+/// M64: access() and sigaltstack() on a pointer at 0x3C1000000.
+pub const SMCCC_DYN: &str = concat!(env!("OUT_DIR"), "/smccc_dyn");
 pub const STEPPY: &str = concat!(env!("OUT_DIR"), "/steppy");
 pub const FILEIO: &str = concat!(env!("OUT_DIR"), "/fileio");
 pub const FIXTURE: &str = concat!(env!("OUT_DIR"), "/fixture.txt");

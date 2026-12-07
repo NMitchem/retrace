@@ -52,15 +52,26 @@ pub const PSTATE_USER_MASK: u64 = 0xf000_0000;
 
 pub const TRAMPOLINE_IPA: u64 = 0x0000_4000; // 16 KiB-aligned (hv_vm_map rejects 4 KiB alignment under the default granule)
 
-/// `hvc #0` — the instruction at each EL1 vector slot head; traps straight to EL2 so the VMM sees
+/// The immediate of every `hvc` retrace writes into guest memory to leave the guest (the vector slot
+/// heads and the TLBI stub's last word).
+///
+/// M64: never `#0`. Hypervisor.framework services an EL1 `hvc #0` itself, as an Arm SMCCC call, with no
+/// VM exit, whenever the low 32 bits of x0 are in `0xC100_0000..=0xC1FF_FFFF` (SMC64 fast call, owner 1):
+/// it writes x0 = 0xffff_ffff (NOT_SUPPORTED) and resumes at the next instruction. A guest syscall whose
+/// `w0` lay in that window therefore fell through to the padding and was dispatched with `x0 = -1` on
+/// record and replay alike. That is the M23 "fall-through" that was long left unexplained. A nonzero
+/// immediate is never serviced, whatever x0 holds (measured with `hvcprobe.c`).
+pub const HVC_EXIT_IMM: u16 = 2;
+/// `hvc #2` — the instruction at each EL1 vector slot head; traps straight to EL2 so the VMM sees
 /// every exception the guest takes.
-const HVC_VECTOR_HEAD: u32 = 0xd400_0002;
+const HVC_VECTOR_HEAD: u32 = 0xd400_0002 | ((HVC_EXIT_IMM as u32) << 5);
 /// `hvc #1` — the instruction filling the rest of every slot. A slot is 0x80 bytes but only its
 /// first 4 are the head, and the remaining 0x7c used to be left ZERO, which decodes as `UDF #0`.
 ///
-/// M23 t1: execution occasionally falls through a slot head (measured ~0.27% of vector entries;
-/// whether the head's `hvc` fails to trap or HVF coalesces two exceptions into one exit is still
-/// unresolved and sits below retrace). Landing on `UDF #0` raised an undefined-instruction exception
+/// M23 t1: execution occasionally fell through a slot head (measured ~0.27% of vector entries). M64
+/// found the cause: HVF serviced the head's `hvc #0` as an SMCCC call when x0 was in its window (see
+/// `HVC_EXIT_IMM`), and the head is now `hvc #2`, so none should occur; the recovery stays for any
+/// other cause. Landing on `UDF #0` raised an undefined-instruction exception
 /// **at EL1**, which overwrote ELR_EL1/SPSR_EL1 with the trampoline's own address and re-vectored to
 /// VBAR+0x200 — destroying the original exception before any handler could read it, and reporting
 /// `pc=0x4204`. That one misattribution accounted for 13 of the 20 Apple-system-binary failures in
@@ -74,7 +85,7 @@ const HVC_VECTOR_PAD: u32 = 0xd400_0022;
 /// The `HVC_VECTOR_PAD` immediate, as it appears in ESR_EL2's ISS field on a fall-through exit.
 pub const VECTOR_PAD_IMM: u64 = 1;
 
-/// Build the 16-slot EL1 vector table: `hvc #0` at each slot head, `hvc #1` filling the rest.
+/// Build the 16-slot EL1 vector table: `hvc #2` at each slot head, `hvc #1` filling the rest.
 ///
 /// **One builder, deliberately.** There are two construction sites (`load_with_pac` and
 /// `load_dynamic`) and `record-dyn` uses the second; while these were two copies of the same loop,
@@ -504,7 +515,7 @@ const SIGN_STUB: [u32; 19] = [
 // --- Guest TLBI oracle (M9 t2) ---
 // The TLBI stub page. W^X: RO + EL1-exec (ATTR_TRAMP) — `tlbi` is an EL1 instruction, so this
 // CANNOT share the sign stub's ATTR_CODE page (ATTR_CODE sets PXN: EL0-exec, EL1 no-exec).
-const TLBI_STUB_IPA: u64 = 0x0004_8000; // 288 KiB: a fresh IPA the guest never translates
+pub const TLBI_STUB_IPA: u64 = 0x0004_8000; // 288 KiB: a fresh IPA the guest never translates
 
 // --- The VMM scratch window (M13 t7) ---
 // The three scratch IPAs above (sign stub, sign table, TLBI stub) are contiguous, and every one of
@@ -526,11 +537,11 @@ const SCRATCH_RESERVED_END:   u64 = TLBI_STUB_IPA + GRANULE as u64; // 0x4C000, 
 const TLBI_STUB_BOUND: u32 = 4;
 // The TLBI stub, hand-assembled. Encodings verified with `clang -arch arm64 -c` + `otool -t`
 // (Task 1's spike, spikes/tlbi.c):
-//   tlbi vmalle1 ; dsb ish ; isb ; hvc #0
-// Runs at EL1 (ATTR_TRAMP is EL1-exec) and ends with `hvc #0`, which from EL1 traps DIRECTLY to
+//   tlbi vmalle1 ; dsb ish ; isb ; hvc #2   (M64: not #0, see HVC_EXIT_IMM: the guest's x0 is still loaded)
+// Runs at EL1 (ATTR_TRAMP is EL1-exec) and ends with `hvc #2`, which from EL1 traps DIRECTLY to
 // EL2 — no trampoline indirection, unlike the sign stub's EL0 `svc`.
 // VMALLE1 (not VMALLE1IS): single-vCPU, so there is no other PE whose TLB needs invalidating.
-const TLBI_STUB: [u32; 4] = [0xd508_871f, 0xd503_3b9f, 0xd503_3fdf, 0xd400_0002];
+const TLBI_STUB: [u32; 4] = [0xd508_871f, 0xd503_3b9f, 0xd503_3fdf, HVC_VECTOR_HEAD];
 // EL1h with DAIF masked — the exception level `tlbi` requires.
 const TLBI_STUB_CPSR: u64 = 0x3C5;
 // M49 F2: PSTATE on an exception entry from EL0 to EL1 — EL1h with DAIF masked, PAN unchanged
@@ -2040,7 +2051,7 @@ impl Box_ {
         for s in &loaded.segments { map(&vm, &mut backings, s.vaddr, &s.data, s.memsz); }
         // Stack.
         map(&vm, &mut backings, STACK_TOP_IPA - GRANULE as u64, &[], GRANULE);
-        // EL1 vector table (see build_vector_table): `hvc #0` heads, trapping padding.
+        // EL1 vector table (see build_vector_table): `hvc #2` heads, trapping padding.
         let vectors = build_vector_table();
         map(&vm, &mut backings, TRAMPOLINE_IPA, &vectors, 0x800);
 
@@ -2341,7 +2352,7 @@ impl Box_ {
     ///   0x07 (R2).
     /// - CPSR is `EXC_ENTRY_CPSR`, and the pc is VBAR_EL1 + 0x400, the lower-EL synchronous vector.
     ///
-    /// The next `run()` executes that slot's `hvc #0` and returns `Stop::Fault` through the arm a
+    /// The next `run()` executes that slot's `hvc #2` and returns `Stop::Fault` through the arm a
     /// stage-1 fault takes, so `signal_of_esr`, `deliver_signal_to` and `Event::Crash` run as they
     /// do for any stage-1 fault. `Err` names why the stop stays loud. M51: the writes are `enter_el1`'s.
     ///
@@ -2371,7 +2382,7 @@ impl Box_ {
     /// SPSR_EL1 the PSTATE with `PSTATE_SS` cleared, FAR_EL1, ESR_EL1, CPSR `EXC_ENTRY_CPSR`, and the
     /// pc VBAR_EL1 + 0x400, the lower-EL synchronous vector. Returns the pc it entered from. M49's
     /// stage-2 conversion and M51's `brk` (which `MDCR_EL2.TDE` sends to EL2 instead) share it; the
-    /// next `run()` executes that slot's `hvc #0`.
+    /// next `run()` executes that slot's `hvc #2`.
     fn enter_el1(&mut self, esr1: u64, far: u64) -> u64 {
         let cpsr = self.vcpu.get_reg(reg::CPSR).unwrap();
         let pc = self.pc();
@@ -2723,7 +2734,15 @@ impl Box_ {
             let e = self.vcpu.run().expect("hv_vcpu_run (tlbi stub)");
             if e.reason != EXIT_EXCEPTION { continue; }
             match ec_of(e.syndrome) {
-                Ec::Hvc => return, // the stub's terminating hvc: the flush is done
+                Ec::Hvc => {
+                    // M64: the exit must be the stub's own last word. An `hvc #0` HVF serviced as SMCCC
+                    // would fall into the zero word behind it and exit from the vector table instead.
+                    let pc = self.vcpu.get_reg(reg::PC).unwrap();
+                    assert_eq!(pc, TLBI_STUB_IPA + 16,
+                        "tlbi stub left through an hvc at pc {pc:#x}, not at its own last word: the \
+                         stub's exit was serviced by Hypervisor.framework or the stub ran off its end");
+                    return; // the stub's terminating hvc: the flush is done
+                }
                 other => panic!(
                     "tlbi stub faulted at EL1: EC={other:?} (syndrome={:#x} far={:#x}) — bad \
                      encoding, a non-EL1-exec stub page (ATTR_TRAMP required), or CPSR not EL1h",
@@ -2789,7 +2808,7 @@ impl Box_ {
         let vcpu = Vcpu::create(&vm).expect("hv_vcpu_create");
         let argv_b: Vec<Vec<u8>> = argv.iter().map(|a| a.clone().into_bytes()).collect();
         let mut before_tsd = |vm: &Vm, backings: &mut Backings| {
-            // EL1 vector table (see build_vector_table): `hvc #0` heads, trapping padding.
+            // EL1 vector table (see build_vector_table): `hvc #2` heads, trapping padding.
             let vectors = build_vector_table();
             Self::stage_map(vm, backings, TRAMPOLINE_IPA, &vectors, 0x800);
             // Frozen commpage copies (see COMMPAGE_IPA / COMMPAGE2_IPA): SAFETY — each is a live RO
@@ -5744,6 +5763,10 @@ impl Box_ {
         self.vcpu.set_sys(sysreg::ESR_EL1, esr).unwrap();
         esr
     }
+
+    /// ESR_EL1 as it stands. Test accessor (M64): a stub run must leave it as it found it.
+    #[doc(hidden)]
+    pub fn esr_el1(&self) -> u64 { self.vcpu.get_sys(sysreg::ESR_EL1).unwrap() }
 
     /// The saved PSTATE at the current trap (SPSR_EL1) — the sibling of `position()`'s ELR_EL1.
     pub fn spsr(&self) -> u64 { self.vcpu.get_sys(sysreg::SPSR_EL1).unwrap() }

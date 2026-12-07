@@ -19,32 +19,25 @@ mod util;
 /// determinism broke, not where. Recording positions would be a trace-format change, and this gate
 /// is what would justify spending it; if it ever fires, that is the moment.
 ///
-/// **Two fixtures, and the second one is the whole point.** `hello_dyn` takes zero fall-throughs, as
-/// does every one of the 34 Apple system binaries that recorded before this milestone (t2 sweep:
-/// 34/34 `rec=0 rep=0`). A `0 == 0` fixture catches a count that is OFFSET or MISSING but *cannot*
-/// catch a replay side that stops counting and reports a constant 0 — verified by mutation, not
-/// assumed. When t2 was written no nonzero fixture existed: the guests that fall through were
-/// exactly the ones stuck at the XPC wall. **t5 cleared that wall**, so `/usr/bin/aa` now records
-/// and replays with a stable count of 5 (four consecutive runs, record and replay alike), and the
-/// constant-0 mutation is caught. It skips loudly rather than passing quietly if the binary is
-/// absent, the rule `jq_e2e` established for a fixture that is not a repo artifact.
+/// **M64:** the cause of the fall-throughs is known (see `smccc_e2e`) and removed, so both fixtures,
+/// `hello_dyn` and `/usr/bin/aa`, now pin 0. `aa` used to pin 5, which was the SMCCC window's doing.
+/// The recovery and the counter stay for any other cause. It skips loudly if `aa` is absent.
 #[test]
 fn fall_through_counts_match_between_record_and_replay() {
     // The always-available baseline: zero, but it proves the reporting path exists at all.
     check("hello_dyn", retrace_guest::HELLO_DYN, None);
 
-    // The fixture that actually exercises the phenomenon.
+    // M64: `/usr/bin/aa` used to be the nonzero fixture, with a stable 5. Those were not an anomaly in
+    // the box: a syscall whose w0 lay in Hypervisor.framework's SMCCC window (0xC1xx_xxxx) had its
+    // `hvc #0` vector head serviced as an SMCCC call. Heads are `hvc #2` now, so aa takes none. The
+    // record-equals-replay comparison stays; `check` asserts the two sides' counts agree.
+    // The box-level `a_fall_through_onto_vector_padding_is_counted` guards a counter that stops counting.
     const AA: &str = "/usr/bin/aa";
     if !std::path::Path::new(AA).exists() {
-        util::announce(&format!("SKIPPING the nonzero half of this gate: {AA} is missing. The zero fixture cannot \
-                   catch a replay side that stops counting, so this run checked strictly less."));
+        util::announce(&format!("SKIPPING the second half of this gate: {AA} is missing."));
         return;
     }
-    let n = check("aa", AA, None);
-    assert!(n > 0,
-        "/usr/bin/aa took {n} fall-throughs, but 5 were measured on this platform. A zero here means \
-         the counter stopped counting, which is the exact silent failure this gate exists for — \
-         investigate before relaxing this assertion.");
+    check("aa", AA, Some(0));
 }
 
 /// Record and replay `guest`, require BOTH sides to report a count, and return it. `expect` pins the

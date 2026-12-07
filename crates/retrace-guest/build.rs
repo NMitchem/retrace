@@ -14,6 +14,25 @@ fn main() {
         .status().expect("clang");
     assert!(status.success(), "guest assembly failed");
 
+    // smccc: a getpid whose x0 is in HVF's SMCCC window (M64). Same recipe as hello.
+    let src = format!("{}/asm/smccc.s", env!("CARGO_MANIFEST_DIR"));
+    let bin = format!("{out}/smccc");
+    println!("cargo:rerun-if-changed={src}");
+    let status = Command::new("clang")
+        .args(["-arch","arm64","-nostdlib","-static","-Wl,-e,_start","-o",&bin,&src])
+        .status().expect("clang smccc");
+    assert!(status.success(), "smccc guest assembly failed");
+
+    // smccc_dyn: access() and sigaltstack() on a pointer at 0x3C1000000 (M64); the address is above 4 GiB because a
+    // page-zero covers the 4 GiB below, with the same low 32 bits.
+    let src = format!("{}/c/smccc_dyn.c", env!("CARGO_MANIFEST_DIR"));
+    let bin = format!("{out}/smccc_dyn");
+    println!("cargo:rerun-if-changed={src}");
+    let status = Command::new("clang")
+        .args(["-arch","arm64","-o",&bin,&src])
+        .status().expect("clang smccc_dyn");
+    assert!(status.success(), "smccc_dyn guest build failed");
+
     // steppy: nop×4; mrs cntvct_el0 (one step whether it traps+emulates or retires natively);
     // nop×3; then hello.s's exit(0) svc sequence. The M3 single-step micro-guest — Box_::step()
     // must advance exactly one instruction per call.
