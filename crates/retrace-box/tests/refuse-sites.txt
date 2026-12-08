@@ -12,7 +12,7 @@ crates/retrace-box/src/lib.rs	guest_bsdthread_create	Threads	bsdthread_create pt
 crates/retrace-box/src/lib.rs	guest_mmap_file	Memory	guest_mmap_file: neither pread nor mmap
 crates/retrace-box/src/lib.rs	guest_sem_signal	Threads	semaphore_signal_trap (-33) on port
 crates/retrace-box/src/lib.rs	guest_sem_wait	Threads	semaphore_wait_trap (-36) on port
-crates/retrace-box/src/lib.rs	guest_thread_kport	Threads	a box-spawned thread id past 0x3ff reach
+crates/retrace-box/src/lib.rs	guest_thread_kport	Threads	a program that creates more than 65,535
 crates/retrace-box/src/lib.rs	guest_ulock_wait	Threads	guest_ulock_wait: unmeasured operation w
 crates/retrace-box/src/lib.rs	guest_ulock_wake	Threads	guest_ulock_wake: unmeasured operation w
 crates/retrace-box/src/lib.rs	guest_vm_map_masked	Memory	unmeasured mach_vm_map mask

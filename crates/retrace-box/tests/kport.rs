@@ -55,11 +55,38 @@ fn tid_0x3ff_is_the_last_kport_the_scheme_can_name_and_it_ends_in_binary_11() {
     assert_eq!(k & 3, 3, "{k:#x} must end in binary 11");
 }
 
-/// From tid `0x400` on, `tid << 2` reaches the base's bits, and tid `0x401` would be handed tid 1's
-/// `0x0BAD_7007`. Two threads with one name alias silently in `thread_of_port` and in lock owners,
-/// and M18 never reuses a worker, so the box stops at the 1024th spawn instead.
+/// The names a 0.2.0 recording can hold; they must never change (why `TRACE_MAGIC` stays).
 #[test]
-#[should_panic(expected = "A parked worker is never reused, so a guest that spawns more than 1023 threads stops here")]
-fn tid_0x400_is_refused_because_its_kport_would_alias_an_earlier_threads() {
-    spawn_through(0x400);
+fn kport_names_below_0x400_are_unchanged() {
+    assert_eq!(retrace_box::guest_thread_kport(1), 0x0BAD_7007);
+    assert_eq!(retrace_box::guest_thread_kport(2), 0x0BAD_700B);
+    assert_eq!(retrace_box::guest_thread_kport(0x3ff), 0x0BAD_7FFF);
+}
+
+#[test]
+fn kport_names_from_0x400_use_the_second_range() {
+    assert_eq!(retrace_box::guest_thread_kport(0x400), 0x0BB0_1003);
+    assert_eq!(retrace_box::guest_thread_kport(0xffff), 0x0BB3_FFFF);
+}
+
+#[test]
+fn every_name_is_distinct_ends_in_binary_11_and_is_not_the_bootstrap_port() {
+    let mut seen = std::collections::HashSet::new();
+    for tid in 1..=0xffffusize {
+        let k = retrace_box::guest_thread_kport(tid);
+        assert_eq!(k & 3, 3, "tid {tid:#x}: {k:#x}");
+        assert_ne!(k, 0x0BAD_0B03, "tid {tid:#x} is the bootstrap port");
+        assert!(seen.insert(k & !3), "tid {tid:#x}: {k:#x} repeats an earlier name");
+    }
+}
+
+#[test]
+fn tid_0x400_spawns_through_the_box() {
+    assert_eq!(spawn_through(0x400).kport_of(0x400), Some(0x0BB0_1003));
+}
+
+#[test]
+#[should_panic(expected = "a program that creates more than 65,535 threads over its run")]
+fn tid_0x10000_is_refused() {
+    retrace_box::guest_thread_kport(0x1_0000);
 }

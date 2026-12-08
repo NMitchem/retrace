@@ -105,6 +105,9 @@ a bug: the `internal error` banner and exit 70. Decide which at the site, never 
 - **Anonymous memory only.** A file-backed `hv_vm_map` panics macOS. File contents are copied into anonymous
   pages.
 - **One VM per process.**
+- **Never leave the guest with `hvc #0`.** Hypervisor.framework services it as an SMCCC call when `w0` is
+  `0xC1xx_xxxx`: it writes `x0 = 0xffff_ffff` and resumes at the next instruction, with no exit. retrace's exits
+  (the vector heads and the TLBI stub) use `hvc #2` (`HVC_EXIT_IMM`).
 - **Field order in `Box_`.** `vcpu` is declared before `vm` so the vCPU is destroyed first. Don't reorder them.
 - **Don't reimplement Apple's PAC.** Sign and authenticate by running `pac*` and `aut*` on the guest vCPU (the
   signing stub in `retrace-box`), with keys that are the same on every run.

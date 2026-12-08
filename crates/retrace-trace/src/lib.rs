@@ -90,7 +90,7 @@ pub enum Event {
     },
 }
 
-pub const TRACE_MAGIC: [u8;4] = *b"RT\x00\x15"; // "RT" + format version 0x0015. M63 bumped it because a recording may now hold a successful child spawn, a `wait4` of it and a `kill` of it, and a pre-M63 retrace would replay those landmarks into a false divergence (its box has no child to reap or signal, and its pipe model counts a child's bytes as lost). It also changed what a recorded `args` means: a descriptor operand (and dup2's target and F_DUPFD's minimum) is now normalised to its low 32 bits before the landmark is built, so a pre-M63 recording of a call with garbage in the upper half holds the 64-bit value. 0x0014 was M62's: M62 bumped it because `Event::Syscall` gained `clock`, the host ticks the call took, which advances the guest's synthetic clock on record and replay, so a pre-M62 recording replays with a clock it never had. 0x0013 was M59's: M59 bumped it because xzone malloc's deferred-reclamation ring (MIG 4822) is now granted where every earlier retrace refused it, so a pre-M59 recording's 4822 landmark holds a refusal this retrace recomputes as a ring, and replay would diverge at the first malloc instead of being refused by name. 0x0012 was M57's: M57 bumped it for two reasons. The header now carries a host record (the macOS product, build and shared-cache UUID) after the magic, which changes its layout, so a recording replays only on the macOS build that made it. And the guest address space is 40 bits, which moved retrace's L2 page-table array from IPA 0x8000 to `PT_L2_IPA`, so a snapshot's page-table bytes mean something different and a pre-M57 snapshot restored under the new layout would be wrong. 0x0011 was M55's: M55 bumped it because a write that returns `EPIPE` on a guest pipe or socket end raises SIGPIPE, so a pre-M55 recording's `EPIPE` would replay with a signal its recording never took. 0x0010 was M54's: M54 bumped it because a successful exec is an `Event::Exec` carrying the new image, and a pre-M54 recording's exec landmark is the M38 refusal. 0x000f was M53's: M53 bumped it because `readv`, `writev`, `preadv` and `pwritev` are translated (a console `writev` is a console write; a forwarded iovec lands as per-entry writes), so a pre-M53 recording of one holds an EFAULT or a wall where this retrace records the transfer. 0x000e was M52's: M52 bumped it because the synthetic clock moves 5 ticks per timebase read, not 0x2400, so a pre-M52 recording carries a clock whose meaning differs (the clock is regenerated, not recorded, but every recorded timeout, sleep deadline and `gettimeofday` out-parameter was computed against it). 0x000d was M51's: M51 bumped it because `Event::Crash` gained `sig` and J1 changes the ESR a recorded instruction abort carries, so a pre-M51 recording is refused whole. 0x000c was M49's: a translation fault's SignalDelivery frame carries SEGV_ACCERR and the store-exclusive rewrite changes the code bytes a snapshot holds, so a pre-M49 recording would replay into a false divergence. 0x000b was M47's, for `mach_vm_map`'s mask.
+pub const TRACE_MAGIC: [u8;4] = *b"RT\x00\x16"; // "RT" + format version 0x0016. M64 bumped it for two reasons. Every snapshot's EL1 vector table (and the TLBI stub) now ends in `hvc #2` instead of `hvc #0`, and restore asserts the table equals this build's, so a 0x0015 recording is refused by name rather than at that assert. And an event record's length is a `u64`, so a snapshot over 4 GiB keeps its length (charpente_sim's final snapshot is about 4.8 GB). 0x0015 was M63's: M63 bumped it because a recording may now hold a successful child spawn, a `wait4` of it and a `kill` of it, and a pre-M63 retrace would replay those landmarks into a false divergence (its box has no child to reap or signal, and its pipe model counts a child's bytes as lost). It also changed what a recorded `args` means: a descriptor operand (and dup2's target and F_DUPFD's minimum) is now normalised to its low 32 bits before the landmark is built, so a pre-M63 recording of a call with garbage in the upper half holds the 64-bit value. 0x0014 was M62's: M62 bumped it because `Event::Syscall` gained `clock`, the host ticks the call took, which advances the guest's synthetic clock on record and replay, so a pre-M62 recording replays with a clock it never had. 0x0013 was M59's: M59 bumped it because xzone malloc's deferred-reclamation ring (MIG 4822) is now granted where every earlier retrace refused it, so a pre-M59 recording's 4822 landmark holds a refusal this retrace recomputes as a ring, and replay would diverge at the first malloc instead of being refused by name. 0x0012 was M57's: M57 bumped it for two reasons. The header now carries a host record (the macOS product, build and shared-cache UUID) after the magic, which changes its layout, so a recording replays only on the macOS build that made it. And the guest address space is 40 bits, which moved retrace's L2 page-table array from IPA 0x8000 to `PT_L2_IPA`, so a snapshot's page-table bytes mean something different and a pre-M57 snapshot restored under the new layout would be wrong. 0x0011 was M55's: M55 bumped it because a write that returns `EPIPE` on a guest pipe or socket end raises SIGPIPE, so a pre-M55 recording's `EPIPE` would replay with a signal its recording never took. 0x0010 was M54's: M54 bumped it because a successful exec is an `Event::Exec` carrying the new image, and a pre-M54 recording's exec landmark is the M38 refusal. 0x000f was M53's: M53 bumped it because `readv`, `writev`, `preadv` and `pwritev` are translated (a console `writev` is a console write; a forwarded iovec lands as per-entry writes), so a pre-M53 recording of one holds an EFAULT or a wall where this retrace records the transfer. 0x000e was M52's: M52 bumped it because the synthetic clock moves 5 ticks per timebase read, not 0x2400, so a pre-M52 recording carries a clock whose meaning differs (the clock is regenerated, not recorded, but every recorded timeout, sleep deadline and `gettimeofday` out-parameter was computed against it). 0x000d was M51's: M51 bumped it because `Event::Crash` gained `sig` and J1 changes the ESR a recorded instruction abort carries, so a pre-M51 recording is refused whole. 0x000c was M49's: a translation fault's SignalDelivery frame carries SEGV_ACCERR and the store-exclusive rewrite changes the code bytes a snapshot holds, so a pre-M49 recording would replay into a false divergence. 0x000b was M47's, for `mach_vm_map`'s mask.
 
 // Minimal in-tree CRC32 (IEEE) — no external checksum dependency.
 fn crc32(data: &[u8]) -> u32 {
@@ -109,7 +109,19 @@ pub struct Host { pub product: String, pub build: String, pub cache_uuid: Option
 /// The longest host body a reader will believe.
 const HOST_BODY_MAX: usize = 4096;
 
-/// One record's frame: length, CRC32, body.
+/// The length of an event record's header: a `u64` body length, then the body's `u32` CRC32. M64: the length
+/// was a `u32`, so a final snapshot over 4 GiB wrapped it and was dropped as a torn tail.
+pub const FRAME_HEADER_LEN: usize = 12;
+
+/// An event record's header for a body of `len` bytes with checksum `crc`.
+fn event_header(len: u64, crc: u32) -> [u8; FRAME_HEADER_LEN] {
+    let mut h = [0u8; FRAME_HEADER_LEN];
+    h[0..8].copy_from_slice(&len.to_le_bytes());
+    h[8..12].copy_from_slice(&crc.to_le_bytes());
+    h
+}
+
+/// The host record's frame: u32 length, CRC32, body (bounded by `HOST_BODY_MAX`).
 fn frame(body: &[u8]) -> Vec<u8> {
     let mut v = Vec::with_capacity(8 + body.len());
     v.extend_from_slice(&(body.len() as u32).to_le_bytes());
@@ -150,7 +162,9 @@ impl Writer {
     }
     pub fn append(&mut self, e: &Event) -> io::Result<()> {
         let body = bincode::serialize(e).expect("serialize event");
-        self.inner.write_all(&frame(&body))?;
+        // Two writes, so a multi-GiB body is never copied into a second buffer.
+        self.inner.write_all(&event_header(body.len() as u64, crc32(&body)))?;
+        self.inner.write_all(&body)?;
         self.inner.flush()
     }
 }
@@ -185,11 +199,12 @@ impl Reader {
         };
         let mut out = Vec::new();
         let mut truncated = false;
-        while off + 8 <= buf.len() {
-            let len = u32::from_le_bytes(buf[off..off+4].try_into().unwrap()) as usize;
-            let crc = u32::from_le_bytes(buf[off+4..off+8].try_into().unwrap());
-            let start = off + 8;
-            if start + len > buf.len() { truncated = true; break; }        // torn length
+        while off + FRAME_HEADER_LEN <= buf.len() {
+            let len = u64::from_le_bytes(buf[off..off+8].try_into().unwrap());
+            let crc = u32::from_le_bytes(buf[off+8..off+12].try_into().unwrap());
+            let start = off + FRAME_HEADER_LEN;
+            if len > (buf.len() - start) as u64 { truncated = true; break; }        // torn length
+            let len = len as usize;
             let body = &buf[start..start+len];
             if crc32(body) != crc { truncated = true; break; }              // torn body
             match bincode::deserialize::<Event>(body) {
@@ -268,6 +283,37 @@ mod tests {
             assert!(truncated, "magic {prior_magic:?} must be rejected");
             assert!(got.is_empty(), "magic {prior_magic:?} must keep nothing");
         }
+    }
+    #[test]
+    fn a_frame_header_carries_a_length_past_four_gib() {
+        let h = event_header(5u64 << 30, 0xdead_beef);
+        assert_eq!(h.len(), FRAME_HEADER_LEN);
+        assert_eq!(u64::from_le_bytes(h[0..8].try_into().unwrap()), 5u64 << 30);
+        assert_eq!(u32::from_le_bytes(h[8..12].try_into().unwrap()), 0xdead_beef);
+    }
+    #[test]
+    fn a_length_past_the_file_is_torn_not_misread() {
+        let f = tempfile();
+        let mut w = Writer::create(&f).unwrap();
+        w.append(&sample()[0]).unwrap();
+        drop(w);
+        let mut bytes = std::fs::read(&f).unwrap();
+        let body = [7u8; 100];
+        bytes.extend_from_slice(&event_header(5u64 << 30, crc32(&body)));
+        bytes.extend_from_slice(&body);
+        std::fs::write(&f, &bytes).unwrap();
+        let (got, truncated) = Reader::open_checked(&f).unwrap();
+        assert!(truncated);
+        assert_eq!(got, sample()[..1].to_vec());
+        // A length of u64::MAX must not overflow the bounds check.
+        let mut bytes = std::fs::read(&f).unwrap();
+        bytes.truncate(bytes.len() - FRAME_HEADER_LEN - 100);
+        bytes.extend_from_slice(&event_header(u64::MAX, crc32(&body)));
+        bytes.extend_from_slice(&body);
+        std::fs::write(&f, &bytes).unwrap();
+        let (got, truncated) = Reader::open_checked(&f).unwrap();
+        assert!(truncated);
+        assert_eq!(got, sample()[..1].to_vec());
     }
     #[test]
     fn roundtrip() {
@@ -420,7 +466,8 @@ mod tests {
         // M57: a host record follows the magic, and the 40-bit IPA moved the page tables a snapshot holds.
         // M59: the deferred-reclamation ring is granted, so a pre-M59 4822 landmark would diverge.
         // M63: a recording may hold a child spawn, its wait4 and its kill, which a pre-M63 retrace would replay into a false divergence.
-        assert_eq!(TRACE_MAGIC, *b"RT\x00\x15");
+        // M64: every snapshot's vector table ends in `hvc #2`, so a 0x0015 recording is refused by name.
+        assert_eq!(TRACE_MAGIC, *b"RT\x00\x16");
     }
 
     fn host() -> Host { Host { product: "27.2".into(), build: "26B123".into(), cache_uuid: Some([0x11; 16]) } }
@@ -435,7 +482,7 @@ mod tests {
         body.extend_from_slice(&6u64.to_le_bytes()); body.extend_from_slice(b"26B123");
         body.push(1); body.extend_from_slice(&[0x11; 16]);
         assert_eq!(body.len(), 43);
-        let mut want = b"RT\x00\x15".to_vec();
+        let mut want = b"RT\x00\x16".to_vec();
         want.extend_from_slice(&43u32.to_le_bytes());
         want.extend_from_slice(&crc32(&body).to_le_bytes());
         want.extend_from_slice(&body);
@@ -478,7 +525,7 @@ mod tests {
         let f = named_tempfile("prem57");
         std::fs::write(&f, b"RT\x00\x11rest-of-a-pre-M57-trace").unwrap();
         let msg = Reader::format_skew(&f).unwrap().expect("skew");
-        assert!(msg.contains(r"RT\x00\x11") && msg.contains(r"RT\x00\x15"), "{msg}");
+        assert!(msg.contains(r"RT\x00\x11") && msg.contains(r"RT\x00\x16"), "{msg}");
         assert_eq!(Reader::host(&f).unwrap(), None);
         std::fs::remove_file(&f).ok();
     }

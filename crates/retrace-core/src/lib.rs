@@ -2155,6 +2155,10 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                         },
                     retrace_box::MacSyscall::SandboxCheck { errno } => (errno, true, vec![]),
                     retrace_box::MacSyscall::SandboxContainerPath { errno } => (errno, true, vec![]),
+                    // M64: Quarantine's label read and write on a descriptor, answered by the host.
+                    c @ (retrace_box::MacSyscall::QuarantineGetinfoFd { .. }
+                        | retrace_box::MacSyscall::QuarantineSetinfoFd { .. }
+                        | retrace_box::MacSyscall::QuarantineAnswer { .. }) => b.host_quarantine(c),
                 };
                 w.append(&Event::Syscall { num, args, ret, ret1: 0, err, writes: writes.clone(), thread, clock: b.take_host_clock() })
                     .map_err(|e| format!("append __mac_syscall: {e}"))?; count += 1;
@@ -2248,6 +2252,8 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 if let Some(u) = retrace_arch::refusal_before_forward(num) { return Err(u.marked()); }
                 // M52 §3c (T2-pidinfo): a thread looked up by id names an id the host never issued.
                 if let Some(u) = retrace_arch::proc_info_refusal(num, &args) { return Err(u.marked()); }
+                // M64: ffsctl admits only copyfile's measured command; any other is a wall before the forward.
+                if let Some(u) = retrace_arch::ffsctl_refusal(num, &args) { return Err(u.marked()); }
                 // M27: the destination sits behind a pointer INSIDE a guest struct, which
                 // forward_and_diff never translates — so forwarding hands the host kernel a guest
                 // IPA as a host address. No guest in the gate calls these (measured: absent from
@@ -3152,6 +3158,10 @@ impl ReplaySession {
                                         || (*err && writes.is_empty()),
                                     retrace_box::MacSyscall::SandboxCheck { errno } => *err && *ret == errno && writes.is_empty(),
                                     retrace_box::MacSyscall::SandboxContainerPath { errno } => *err && *ret == errno && writes.is_empty(),
+                                    c @ (retrace_box::MacSyscall::QuarantineGetinfoFd { .. }
+                                        | retrace_box::MacSyscall::QuarantineSetinfoFd { .. }
+                                        | retrace_box::MacSyscall::QuarantineAnswer { .. }) =>
+                                        self.b.quarantine_recording_fits(c, *ret, *err, writes),
                                 };
                                 if !ok {
                                     return Err(Divergence { landmark: self.idx, pc, detail: format!(

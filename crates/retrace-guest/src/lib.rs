@@ -197,6 +197,10 @@ pub fn slice_native(fat: &[u8]) -> &[u8] {
 }
 
 pub const HELLO: &str = concat!(env!("OUT_DIR"), "/hello");
+/// M64: a getpid with x0 = 0xC112_3000, in HVF's SMCCC window.
+pub const SMCCC: &str = concat!(env!("OUT_DIR"), "/smccc");
+/// M64: access() and sigaltstack() on a pointer at 0x3C1000000.
+pub const SMCCC_DYN: &str = concat!(env!("OUT_DIR"), "/smccc_dyn");
 pub const STEPPY: &str = concat!(env!("OUT_DIR"), "/steppy");
 pub const FILEIO: &str = concat!(env!("OUT_DIR"), "/fileio");
 pub const FIXTURE: &str = concat!(env!("OUT_DIR"), "/fixture.txt");
@@ -293,6 +297,8 @@ pub const PIPE_DYN: &str = concat!(env!("OUT_DIR"), "/pipe_dyn");
 /// M63: raw-`svc` `read`, `write`, `fcntl`, `close`, `dup2` and `F_DUPFD` with garbage in the upper half of each
 /// descriptor register, on a pipe and on a regular file, printing each result. Takes a file path as `argv[1]`.
 pub const FDWIDTH_DYN: &str = concat!(env!("OUT_DIR"), "/fdwidth_dyn");
+/// M64: maps 4.25 GiB and touches every 16 KiB page, so the final snapshot passes 4 GiB. Prints `touched 278528`.
+pub const BIGSNAP_DYN: &str = concat!(env!("OUT_DIR"), "/bigsnap_dyn");
 /// M38: `fcntl(F_DUPFD, 10)` returns 10, writes through it reach the file, `F_DUPFD_CLOEXEC` on
 /// stdout is a console alias. Takes the file path as `argv[1]`.
 pub const DUPFD_DYN: &str = concat!(env!("OUT_DIR"), "/dupfd_dyn");
@@ -366,6 +372,11 @@ pub const FC_SOCKPAIR: &str = concat!(env!("OUT_DIR"), "/fc_sockpair");
 /// M52 §3i: main spins on a flag a created thread would set; natively it exits 0 at once, under
 /// retrace's cooperative scheduler it never finishes (see the source's header).
 pub const STALL_DYN: &str = concat!(env!("OUT_DIR"), "/stall_dyn");
+/// M64: Quarantine's `getinfo_fd` and `setinfo_fd` probes, and `fcopyfile` onto an existing file.
+pub const QTN_DYN: &str = concat!(env!("OUT_DIR"), "/qtn_dyn");
+/// M64: `std::fs::copy` onto an existing file (a full-`std` Rust binary).
+pub const FSCOPY: &str = concat!(env!("OUT_DIR"), "/fscopy");
+pub const MANYTHREADS_DYN: &str = concat!(env!("OUT_DIR"), "/manythreads_dyn");
 /// M62: a 200 ms time-bounded write+fsync loop; its round count is what the recorded clock keeps near native.
 pub const CLOCKIO_DYN: &str = concat!(env!("OUT_DIR"), "/clockio_dyn");
 /// M52 fast-follow: 1000 `gettimeofday` calls with the timeval on the stack, then `tvloop 1000`.

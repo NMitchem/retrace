@@ -29,7 +29,7 @@ fn swarm_over(bin: &str, tag: &str, guest: &str, expected_stdout: &[u8]) {
 
         // Inject a seeded trace-IO fault. record_offsets are cumulative on-disk record
         // boundaries computed exactly as the writer framed them (the magic and the M57 host
-        // record come first, then each record's 8-byte header + body), so TruncateAfter(index) cuts on a real
+        // record come first, then each record's `FRAME_HEADER_LEN` header + body), so TruncateAfter(index) cuts on a real
         // record boundary. The accumulator starts past the host record, not at 0.
         let events = retrace_trace::Reader::open(&trace).unwrap();
         let mut bytes = std::fs::read(&trace).unwrap();
@@ -39,7 +39,7 @@ fn swarm_over(bin: &str, tag: &str, guest: &str, expected_stdout: &[u8]) {
             let mut off = first;
             for e in &events {
                 let body = bincode::serialize(e).unwrap();
-                off += 8 + body.len();
+                off += retrace_trace::FRAME_HEADER_LEN + body.len();
                 offsets.push(off);
             }
         }

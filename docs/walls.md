@@ -65,6 +65,11 @@ their neighbours) and `readv`, `writev`, `preadv` and `pwritev` are modelled. Th
 - A Sandbox check retrace doesn't answer (`a Sandbox check for "mach-lookup": retrace answers only
   "syscall-unix" and "file-write-data"`). `curl` stops here, and so does a program that looks up a host name
   with `getaddrinfo`, at the check for `"process-fork"`.
+- Any `__mac_syscall` other than the ones programs were measured making: AMFI's dyld policy, two Sandbox
+  calls, and Quarantine's label read and write on a descriptor (which `copyfile` makes when it copies onto an
+  existing file, as Rust's `std::fs::copy` does). A Quarantine call on a guest kqueue stops here too.
+- An `ffsctl` with any command other than the one `copyfile` was measured making (`ffsctl (syscall 245) with
+  command 0x…`).
 - `chroot`, which is privileged and stays out of scope for good.
 
 `socketpair` of a Unix-domain stream pair runs, which is what tokio's runtime needs, and the pair
@@ -214,7 +219,7 @@ here: a contended `os_unfair_lock` or any `__ulock_wait2` (544), the mach semaph
 (-37) and `semaphore_timedwait_signal_trap` (-39), a wait on a semaphore that was destroyed, a
 `pthread_mutex` with the fairshare policy, a condition-variable wait that carries a mutex, a
 `thread_switch` with an option other than none, depress or wait, and a `proc_pidinfo` thread lookup
-by thread id.
+by thread id, or a program that creates more than 65,535 threads over its run (retrace never reuses a thread id).
 
 A duplicated kqueue is one kqueue, and `poll`, `select` and `pselect` over a program's own pipes and socket
 pairs are modelled. What stops here: `poll`, `select` or `pselect` on a
@@ -248,10 +253,10 @@ sender is. If the same program doesn't hang outside
 retrace, that's a bug in retrace: please report it. A handled signal to a thread blocked in `poll`, a condition variable or a mutex is refused
 when it's raised (see [Signals](#signals)).
 
-A program that spins forever waiting for another thread, without blocking, isn't a wall: it hangs
-under retrace, where natively the other thread would run on another core. retrace can't tell a spin from slow work by anything in the
-recording, and reading the wall clock into it would make recordings differ from run to run. The
-line below is the one thing it does with the clock.
+A program that spins forever waiting for another thread, without blocking, isn't a wall for a plain
+`retrace record`: it hangs under retrace, where natively the other thread would run on another core. Nothing in the recording tells a spin
+from slow work, and reading the wall clock into it would make recordings differ from run to run. What the
+recorder does with the clock is below, and none of it is in a recording.
 
 The recorder does read the host clock for one thing, a single stderr line. A thread that
 runs for 20 seconds of real time without blocking, while other threads are ready to run, prints
@@ -260,6 +265,14 @@ time that thread was picked to run. The line is control-plane only: it's in no r
 never prints it, and the recording goes on. It means the program is probably waiting for one of
 those threads, which retrace won't run until this one blocks. The fix is preemption, which is
 not planned.
+
+Under `retrace test` the recorder goes one step further, on record only. From the 20 seconds on it samples the
+thread's registers every 10 ms of real time, and when the same registers recur it hashes the guest's memory, at
+most once a second. If the registers and the memory are the same at two points at least a second apart, with no
+system call or trap in between, the thread can never leave its loop and the recording ends at this wall (the
+only case where a spin is one), naming
+the thread and the time between the two points. A loop that changes a register or a byte each pass is never
+proven, so it runs on to the time budget, then natively.
 
 ## Memory
 

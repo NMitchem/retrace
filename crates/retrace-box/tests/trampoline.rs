@@ -26,7 +26,7 @@ fn hvc_imm(insn: u32) -> Option<u32> {
 
 /// Every byte of the EL1 vector table must be a *trapping* instruction, not `UDF #0`.
 ///
-/// M23 t1. Each of the 16 slots is 0x80 bytes but only its first 4 hold `hvc #0`; the remaining 0x7c
+/// M23 t1. Each of the 16 slots is 0x80 bytes but only its first 4 hold the head's `hvc`; the remaining 0x7c
 /// were left zero, which decodes as `UDF #0`. When execution falls through a slot head (measured:
 /// ~0.27% of vector entries, M23 measurements S2) the guest then executes that `UDF` **at EL1**,
 /// which overwrites ELR_EL1/SPSR_EL1 with the trampoline's own address and vectors to VBAR+0x200 —
@@ -44,8 +44,8 @@ fn assert_vectors_all_trap(b: &Box_, path: &str) {
     for slot in 0..16u64 {
         let base = TRAMPOLINE_IPA + slot * 0x80;
         let head = u32::from_le_bytes(b.read_guest(base, 4).try_into().unwrap());
-        assert_eq!(hvc_imm(head), Some(0),
-            "{path}: slot {slot} head at {base:#x} must be `hvc #0`, got {head:#010x}");
+        assert_eq!(hvc_imm(head), Some(HVC_EXIT_IMM as u32),
+            "{path}: slot {slot} head at {base:#x} must be `hvc #{HVC_EXIT_IMM}`, got {head:#010x}");
         for w in 1..0x20u64 {
             let a = base + w * 4;
             let insn = u32::from_le_bytes(b.read_guest(a, 4).try_into().unwrap());
@@ -98,7 +98,7 @@ fn a_fall_through_onto_vector_padding_is_counted() {
 }
 
 /// ...and a NORMAL vector entry must not be counted. The guest's `write()` reaches the VMM through
-/// the slot head's `hvc #0`; counting that too would make the record/replay comparison in t2 compare
+/// the slot head's `hvc`; counting that too would make the record/replay comparison in t2 compare
 /// syscall counts instead of anomalies, and it would never fail.
 #[test]
 fn normal_vector_entries_are_not_counted_as_fall_throughs() {
@@ -182,4 +182,26 @@ fn a_fall_through_from_outside_the_vector_table_fails_loud() {
     ctx.regs.cpsr = 0x3C5;
     b.load_ctx(&ctx);
     let _ = b.run();
+}
+
+/// M64: no `hvc` retrace writes into guest memory to leave the guest uses immediate 0. HVF services an
+/// EL1 `hvc #0` as an SMCCC call (and resumes the guest) whenever x0's low 32 bits are in
+/// 0xC100_0000..=0xC1FF_FFFF, so the 16 slot heads and the TLBI stub's last word carry `HVC_EXIT_IMM`,
+/// which is neither 0 nor the padding's `VECTOR_PAD_IMM` (a head must stay distinguishable from a
+/// fall-through at the exit).
+#[test]
+fn no_exit_hvc_uses_immediate_zero() {
+    assert_ne!(HVC_EXIT_IMM, 0);
+    assert_ne!(HVC_EXIT_IMM as u64, VECTOR_PAD_IMM);
+    let loaded = retrace_guest::parse_macho(&std::fs::read(retrace_guest::HELLO).unwrap());
+    let mut b = Box_::load(&loaded);
+    for slot in 0..16u64 {
+        let a = TRAMPOLINE_IPA + slot * 0x80;
+        let head = u32::from_le_bytes(b.read_guest(a, 4).try_into().unwrap());
+        assert_eq!(hvc_imm(head), Some(HVC_EXIT_IMM as u32), "slot {slot} head {head:#010x}");
+    }
+    // The stub page exists once the guest has flushed; force it, then read its last word.
+    b.flush_guest_tlb();
+    let stub = u32::from_le_bytes(b.read_guest(TLBI_STUB_IPA + 12, 4).try_into().unwrap());
+    assert_eq!(hvc_imm(stub), Some(HVC_EXIT_IMM as u32), "TLBI stub's last word {stub:#010x}");
 }

@@ -14,6 +14,25 @@ fn main() {
         .status().expect("clang");
     assert!(status.success(), "guest assembly failed");
 
+    // smccc: a getpid whose x0 is in HVF's SMCCC window (M64). Same recipe as hello.
+    let src = format!("{}/asm/smccc.s", env!("CARGO_MANIFEST_DIR"));
+    let bin = format!("{out}/smccc");
+    println!("cargo:rerun-if-changed={src}");
+    let status = Command::new("clang")
+        .args(["-arch","arm64","-nostdlib","-static","-Wl,-e,_start","-o",&bin,&src])
+        .status().expect("clang smccc");
+    assert!(status.success(), "smccc guest assembly failed");
+
+    // smccc_dyn: access() and sigaltstack() on a pointer at 0x3C1000000 (M64); the address is above 4 GiB because a
+    // page-zero covers the 4 GiB below, with the same low 32 bits.
+    let src = format!("{}/c/smccc_dyn.c", env!("CARGO_MANIFEST_DIR"));
+    let bin = format!("{out}/smccc_dyn");
+    println!("cargo:rerun-if-changed={src}");
+    let status = Command::new("clang")
+        .args(["-arch","arm64","-o",&bin,&src])
+        .status().expect("clang smccc_dyn");
+    assert!(status.success(), "smccc_dyn guest build failed");
+
     // steppy: nop×4; mrs cntvct_el0 (one step whether it traps+emulates or retires natively);
     // nop×3; then hello.s's exit(0) svc sequence. The M3 single-step micro-guest — Box_::step()
     // must advance exactly one instruction per call.
@@ -387,6 +406,15 @@ fn main() {
         .status().expect("clang dupfd_dyn");
     assert!(status.success(), "dupfd_dyn guest build failed");
 
+    // bigsnap_dyn: the M64 fixture whose final snapshot passes 4 GiB (the trace's u64 record length).
+    let src = format!("{}/c/bigsnap_dyn.c", env!("CARGO_MANIFEST_DIR"));
+    let bin = format!("{out}/bigsnap_dyn");
+    println!("cargo:rerun-if-changed={src}");
+    let status = Command::new("clang")
+        .args(["-arch","arm64","-o",&bin,&src])
+        .status().expect("clang bigsnap_dyn");
+    assert!(status.success(), "bigsnap_dyn guest build failed");
+
     // vmremap_dyn: the M39 wall-1 guard — two shared mach_vm_remaps (own text page, called
     // through the alias; libffi-trampolines.dylib's __TEXT, compared through it). Also the native
     // protections probe. Same recipe as hello_dyn.
@@ -596,6 +624,24 @@ fn main() {
         .args(["-arch","arm64","-o",&bin,&src])
         .status().expect("clang stall_dyn");
     assert!(status.success(), "stall_dyn guest build failed");
+
+    // qtn_dyn: M64 — Quarantine's getinfo_fd and setinfo_fd through __mac_syscall. Same recipe as stall_dyn.
+    let src = format!("{}/c/qtn_dyn.c", env!("CARGO_MANIFEST_DIR"));
+    let bin = format!("{out}/qtn_dyn");
+    println!("cargo:rerun-if-changed={src}");
+    let status = Command::new("clang")
+        .args(["-arch","arm64","-o",&bin,&src])
+        .status().expect("clang qtn_dyn");
+    assert!(status.success(), "qtn_dyn guest build failed");
+
+    // manythreads_dyn: the M64 fixture — 1 100 threads over a run, one signal, one os_unfair_lock.
+    let src = format!("{}/c/manythreads_dyn.c", env!("CARGO_MANIFEST_DIR"));
+    let bin = format!("{out}/manythreads_dyn");
+    println!("cargo:rerun-if-changed={src}");
+    let status = Command::new("clang")
+        .args(["-arch","arm64","-o",&bin,&src])
+        .status().expect("clang manythreads_dyn");
+    assert!(status.success(), "manythreads_dyn guest build failed");
 
     // clockio_dyn: the M62 fixture — a 200 ms time-bounded write+fsync loop. Same recipe as hello_dyn.
     let src = format!("{}/c/clockio_dyn.c", env!("CARGO_MANIFEST_DIR"));
@@ -824,6 +870,16 @@ fn main() {
         .args(["--target", "aarch64-apple-darwin", "-o", &bin, &src])
         .status().expect("rustc yieldspin");
     assert!(status.success(), "yieldspin guest build failed");
+
+    // fscopy: M64 — std::fs::copy onto an existing file. Same rustc recipe as yieldspin.
+    let src = format!("{}/rs/fscopy.rs", env!("CARGO_MANIFEST_DIR"));
+    let bin = format!("{out}/fscopy");
+    println!("cargo:rerun-if-changed={src}");
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+    let status = Command::new(rustc)
+        .args(["--target", "aarch64-apple-darwin", "-o", &bin, &src])
+        .status().expect("rustc fscopy");
+    assert!(status.success(), "fscopy guest build failed");
 
     // clockreads: M52 §3h — a full-std Rust binary that reads Instant::now() 4 000 000 times and
     // prints whether its own first and last readings are under one second apart. Same rustc recipe

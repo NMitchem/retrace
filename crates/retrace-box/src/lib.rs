@@ -1,4 +1,4 @@
-use hv_sys::{Vm, Vcpu, reg, sysreg, simd, MemFlags, EXIT_EXCEPTION};
+use hv_sys::{Vm, Vcpu, reg, sysreg, simd, MemFlags, EXIT_EXCEPTION, EXIT_VTIMER};
 use retrace_arch::{decode_excl, ec_of, Ec, ExclInsn, SprrAccess, Unsupported, WallCategory};
 use retrace_guest::Loaded;
 use retrace_trace::{Regs, Region};
@@ -52,15 +52,26 @@ pub const PSTATE_USER_MASK: u64 = 0xf000_0000;
 
 pub const TRAMPOLINE_IPA: u64 = 0x0000_4000; // 16 KiB-aligned (hv_vm_map rejects 4 KiB alignment under the default granule)
 
-/// `hvc #0` — the instruction at each EL1 vector slot head; traps straight to EL2 so the VMM sees
+/// The immediate of every `hvc` retrace writes into guest memory to leave the guest (the vector slot
+/// heads and the TLBI stub's last word).
+///
+/// M64: never `#0`. Hypervisor.framework services an EL1 `hvc #0` itself, as an Arm SMCCC call, with no
+/// VM exit, whenever the low 32 bits of x0 are in `0xC100_0000..=0xC1FF_FFFF` (SMC64 fast call, owner 1):
+/// it writes x0 = 0xffff_ffff (NOT_SUPPORTED) and resumes at the next instruction. A guest syscall whose
+/// `w0` lay in that window therefore fell through to the padding and was dispatched with `x0 = -1` on
+/// record and replay alike. That is the M23 "fall-through" that was long left unexplained. A nonzero
+/// immediate is never serviced, whatever x0 holds (measured with `hvcprobe.c`).
+pub const HVC_EXIT_IMM: u16 = 2;
+/// `hvc #2` — the instruction at each EL1 vector slot head; traps straight to EL2 so the VMM sees
 /// every exception the guest takes.
-const HVC_VECTOR_HEAD: u32 = 0xd400_0002;
+const HVC_VECTOR_HEAD: u32 = 0xd400_0002 | ((HVC_EXIT_IMM as u32) << 5);
 /// `hvc #1` — the instruction filling the rest of every slot. A slot is 0x80 bytes but only its
 /// first 4 are the head, and the remaining 0x7c used to be left ZERO, which decodes as `UDF #0`.
 ///
-/// M23 t1: execution occasionally falls through a slot head (measured ~0.27% of vector entries;
-/// whether the head's `hvc` fails to trap or HVF coalesces two exceptions into one exit is still
-/// unresolved and sits below retrace). Landing on `UDF #0` raised an undefined-instruction exception
+/// M23 t1: execution occasionally fell through a slot head (measured ~0.27% of vector entries). M64
+/// found the cause: HVF serviced the head's `hvc #0` as an SMCCC call when x0 was in its window (see
+/// `HVC_EXIT_IMM`), and the head is now `hvc #2`, so none should occur; the recovery stays for any
+/// other cause. Landing on `UDF #0` raised an undefined-instruction exception
 /// **at EL1**, which overwrote ELR_EL1/SPSR_EL1 with the trampoline's own address and re-vectored to
 /// VBAR+0x200 — destroying the original exception before any handler could read it, and reporting
 /// `pc=0x4204`. That one misattribution accounted for 13 of the 20 Apple-system-binary failures in
@@ -74,7 +85,7 @@ const HVC_VECTOR_PAD: u32 = 0xd400_0022;
 /// The `HVC_VECTOR_PAD` immediate, as it appears in ESR_EL2's ISS field on a fall-through exit.
 pub const VECTOR_PAD_IMM: u64 = 1;
 
-/// Build the 16-slot EL1 vector table: `hvc #0` at each slot head, `hvc #1` filling the rest.
+/// Build the 16-slot EL1 vector table: `hvc #2` at each slot head, `hvc #1` filling the rest.
 ///
 /// **One builder, deliberately.** There are two construction sites (`load_with_pac` and
 /// `load_dynamic`) and `record-dyn` uses the second; while these were two copies of the same loop,
@@ -504,7 +515,7 @@ const SIGN_STUB: [u32; 19] = [
 // --- Guest TLBI oracle (M9 t2) ---
 // The TLBI stub page. W^X: RO + EL1-exec (ATTR_TRAMP) — `tlbi` is an EL1 instruction, so this
 // CANNOT share the sign stub's ATTR_CODE page (ATTR_CODE sets PXN: EL0-exec, EL1 no-exec).
-const TLBI_STUB_IPA: u64 = 0x0004_8000; // 288 KiB: a fresh IPA the guest never translates
+pub const TLBI_STUB_IPA: u64 = 0x0004_8000; // 288 KiB: a fresh IPA the guest never translates
 
 // --- The VMM scratch window (M13 t7) ---
 // The three scratch IPAs above (sign stub, sign table, TLBI stub) are contiguous, and every one of
@@ -526,11 +537,11 @@ const SCRATCH_RESERVED_END:   u64 = TLBI_STUB_IPA + GRANULE as u64; // 0x4C000, 
 const TLBI_STUB_BOUND: u32 = 4;
 // The TLBI stub, hand-assembled. Encodings verified with `clang -arch arm64 -c` + `otool -t`
 // (Task 1's spike, spikes/tlbi.c):
-//   tlbi vmalle1 ; dsb ish ; isb ; hvc #0
-// Runs at EL1 (ATTR_TRAMP is EL1-exec) and ends with `hvc #0`, which from EL1 traps DIRECTLY to
+//   tlbi vmalle1 ; dsb ish ; isb ; hvc #2   (M64: not #0, see HVC_EXIT_IMM: the guest's x0 is still loaded)
+// Runs at EL1 (ATTR_TRAMP is EL1-exec) and ends with `hvc #2`, which from EL1 traps DIRECTLY to
 // EL2 — no trampoline indirection, unlike the sign stub's EL0 `svc`.
 // VMALLE1 (not VMALLE1IS): single-vCPU, so there is no other PE whose TLB needs invalidating.
-const TLBI_STUB: [u32; 4] = [0xd508_871f, 0xd503_3b9f, 0xd503_3fdf, 0xd400_0002];
+const TLBI_STUB: [u32; 4] = [0xd508_871f, 0xd503_3b9f, 0xd503_3fdf, HVC_VECTOR_HEAD];
 // EL1h with DAIF masked — the exception level `tlbi` requires.
 const TLBI_STUB_CPSR: u64 = 0x3C5;
 // M49 F2: PSTATE on an exception entry from EL0 to EL1 — EL1h with DAIF masked, PAN unchanged
@@ -873,25 +884,37 @@ const PTHREAD_START_TSD_BASE_SET: u64 = 0x1000_0000;
 /// `bsdthread_terminate`'s `port` argument, both of which stay inside the box.
 const GUEST_THREAD_PORT_BASE: u32 = 0x0BAD_7000;
 
-/// The mach port name of box-spawned thread `tid`: `GUEST_THREAD_PORT_BASE | (tid << 2) | 3`
-/// (M46 Ruling T4-a). The low two bits are set because real names always end in `0b11`, and the
-/// guest's lock code reads them as flags: libplatform's `OS_ULOCK_OWNER` reads bit 0, and
-/// libdispatch's `DLOCK_OWNER_MASK` reads both (measured by M46 Task 4: with bit 0 clear, a
-/// recursive `os_unfair_lock` waited on itself). A pre-M46 recording with a box-spawned thread
-/// replays with a different kport and diverges loudly.
+/// Base of the second range of synthetic thread port names (M64), for `0x400 <= tid < 0x1_0000`.
+const GUEST_THREAD_PORT_BASE2: u32 = 0x0BB0_0000;
+
+/// The mach port name of box-spawned thread `tid` (M46 Ruling T4-a). The low two bits are set
+/// because real names always end in `0b11`, and the guest's lock code reads them as flags:
+/// libplatform's `OS_ULOCK_OWNER` reads bit 0, and libdispatch's `DLOCK_OWNER_MASK` reads both
+/// (measured by M46 Task 4: with bit 0 clear, a recursive `os_unfair_lock` waited on itself).
 ///
-/// **Bounded at `tid < 0x400`, and asserted.** `GUEST_THREAD_PORT_BASE` has bits 12–14 set, and
-/// `tid << 2` reaches bit 12 at tid `0x400`, so from there a name repeats an earlier thread's:
-/// tid `0x401` would get tid 1's `0x0BAD_7007`. Nothing downstream would notice. `thread_of_port`
-/// takes the first live match, and two lock owners would merge into one. The bound is reachable,
-/// because M18 never reuses a parked worker, so every workqueue request spawns a new tid. A guest
-/// that spawns more than 1023 threads stops here by design, rather than aliasing.
-fn guest_thread_kport(tid: usize) -> u32 {
+/// Two ranges (M64):
+/// - `tid < 0x400`: `0x0BAD_7000 | (tid << 2) | 3`, unchanged since M46, so every name a 0.2.0
+///   recording can hold is the same and `TRACE_MAGIC` did not move. The base has bits 12-14 set,
+///   and `tid << 2` reaches bit 12 at tid `0x400`, so the OR would alias an earlier thread there
+///   (tid `0x401` would get tid 1's `0x0BAD_7007`); the first range therefore stops at `0x3ff`.
+/// - `0x400 <= tid < 0x1_0000`: `0x0BB0_0000 | (tid << 2) | 3`. The base's low 20 bits are clear
+///   and `tid << 2 < 0x4_0000`, so the OR is an add; the names run `0x0BB0_1003..=0x0BB3_FFFF`,
+///   disjoint from the first range (`0x0BAD_....`) and from `SYNTHETIC_BOOTSTRAP_PORT`
+///   (`0x0BAD_0B03`), and every one ends in binary 11.
+///
+/// The cap, 65 535 threads over a run, is a choice about memory: thread ids are never reused
+/// (M18 never reuses a parked worker), each thread keeps about 1 KiB of context for the run, and
+/// checkpoints clone the table. It is 26 times the 2 450 `pthread_create` calls charpente's
+/// simulation binary makes. `thread_of_port` reads names back out of each pthread struct and
+/// needs no change.
+#[doc(hidden)]
+pub fn guest_thread_kport(tid: usize) -> u32 {
+    if tid >= 0x1_0000 {
+        retrace_arch::refuse!(Threads, "a program that creates more than 65,535 threads over its run: retrace gives each \
+         thread a new id and never reuses one, and its synthetic thread port names end at id 0xffff");
+    }
     if tid >= 0x400 {
-        retrace_arch::refuse!(Threads, "a box-spawned thread id past 0x3ff reaches GUEST_THREAD_PORT_BASE's bits 12-14, so its \
-         mach port name would alias an earlier thread's (tid 0x401 would get tid 1's 0x0BAD7007) and \
-         two threads would share one name. A parked worker is never reused, so a guest that spawns \
-         more than 1023 threads stops here.");
+        return GUEST_THREAD_PORT_BASE2 | ((tid as u32) << 2) | 3;
     }
     GUEST_THREAD_PORT_BASE | ((tid as u32) << 2) | 3
 }
@@ -1539,6 +1562,29 @@ pub enum MacSyscall {
     SandboxCheck { errno: u64 },
     /// `("Sandbox", 4)`: `sandbox_container_path_for_pid`; answered ENOTSUP with nothing written.
     SandboxContainerPath { errno: u64 },
+    /// `("Quarantine", 0x52)` (M64): `arg` is `{i64 fd; u64 *lenp; char *buf}`; every field here is a guest
+    /// address or value, `len` being the `*lenp` classification read.
+    QuarantineGetinfoFd { gfd: u64, lenp: u64, len: u64, buf: u64 },
+    /// `("Quarantine", 0x53)` (M64): `arg` is `{i64 fd; u64 len; const char *buf}`.
+    QuarantineSetinfoFd { gfd: u64, buf: u64, len: u64 },
+    /// A Quarantine call the model answers with no host call: `EBADF` for a descriptor that is not open,
+    /// `setinfo_fd`'s `EFAULT` for an unreadable label.
+    QuarantineAnswer { errno: u64 },
+}
+
+/// M64: Quarantine's `getinfo_fd` / `setinfo_fd` for the host descriptor behind a guest one. Every
+/// pointer handed to the host kernel is host-owned; the guest's label bytes are copied, never
+/// pointed at.
+fn host_quarantine_call(call: u32, fd: i32, a1: u64, a2: *mut u8) -> Result<(), u64> {
+    #[repr(C)]
+    struct Arg { fd: i64, a1: u64, a2: *mut u8 }
+    unsafe extern "C" {
+        fn __mac_syscall(policy: *const std::ffi::c_char, call: i32, arg: *mut std::ffi::c_void) -> i32;
+    }
+    let mut a = Arg { fd: fd as i64, a1, a2 };
+    // SAFETY: the caller's pointers outlive the call, and the policy name is a NUL-terminated literal.
+    let r = unsafe { __mac_syscall(c"Quarantine".as_ptr(), call as i32, (&mut a as *mut Arg).cast()) };
+    if r == 0 { Ok(()) } else { Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u64) }
 }
 
 // --- M2-xpcport: mint a real bootstrap send right in retrace's own IPC space ---
@@ -2005,7 +2051,7 @@ impl Box_ {
         for s in &loaded.segments { map(&vm, &mut backings, s.vaddr, &s.data, s.memsz); }
         // Stack.
         map(&vm, &mut backings, STACK_TOP_IPA - GRANULE as u64, &[], GRANULE);
-        // EL1 vector table (see build_vector_table): `hvc #0` heads, trapping padding.
+        // EL1 vector table (see build_vector_table): `hvc #2` heads, trapping padding.
         let vectors = build_vector_table();
         map(&vm, &mut backings, TRAMPOLINE_IPA, &vectors, 0x800);
 
@@ -2306,7 +2352,7 @@ impl Box_ {
     ///   0x07 (R2).
     /// - CPSR is `EXC_ENTRY_CPSR`, and the pc is VBAR_EL1 + 0x400, the lower-EL synchronous vector.
     ///
-    /// The next `run()` executes that slot's `hvc #0` and returns `Stop::Fault` through the arm a
+    /// The next `run()` executes that slot's `hvc #2` and returns `Stop::Fault` through the arm a
     /// stage-1 fault takes, so `signal_of_esr`, `deliver_signal_to` and `Event::Crash` run as they
     /// do for any stage-1 fault. `Err` names why the stop stays loud. M51: the writes are `enter_el1`'s.
     ///
@@ -2336,7 +2382,7 @@ impl Box_ {
     /// SPSR_EL1 the PSTATE with `PSTATE_SS` cleared, FAR_EL1, ESR_EL1, CPSR `EXC_ENTRY_CPSR`, and the
     /// pc VBAR_EL1 + 0x400, the lower-EL synchronous vector. Returns the pc it entered from. M49's
     /// stage-2 conversion and M51's `brk` (which `MDCR_EL2.TDE` sends to EL2 instead) share it; the
-    /// next `run()` executes that slot's `hvc #0`.
+    /// next `run()` executes that slot's `hvc #2`.
     fn enter_el1(&mut self, esr1: u64, far: u64) -> u64 {
         let cpsr = self.vcpu.get_reg(reg::CPSR).unwrap();
         let pc = self.pc();
@@ -2602,6 +2648,8 @@ impl Box_ {
     /// where `hv_vcpu_run` never returns is caught by the external process-group timeout.)
     fn run_sign_stub(&mut self) {
         for _ in 0..SIGN_STUB_BOUND {
+            // M64: enters the guest without the pre-entry stall arm: this runs only while handling an exit
+            // that already interrupted the stall prover, which therefore holds no candidate across it.
             let e = self.vcpu.run().expect("hv_vcpu_run (sign stub)");
             if e.reason != EXIT_EXCEPTION { continue; }
             match ec_of(e.syndrome) {
@@ -2681,10 +2729,20 @@ impl Box_ {
     /// whose EL0 `svc` arrives via the guest's EL1 trampoline).
     fn run_tlbi_stub(&mut self) {
         for _ in 0..TLBI_STUB_BOUND {
+            // M64: no pre-entry stall arm, as in `run_sign_stub`: only reached while handling an exit that
+            // already interrupted the stall prover.
             let e = self.vcpu.run().expect("hv_vcpu_run (tlbi stub)");
             if e.reason != EXIT_EXCEPTION { continue; }
             match ec_of(e.syndrome) {
-                Ec::Hvc => return, // the stub's terminating hvc: the flush is done
+                Ec::Hvc => {
+                    // M64: the exit must be the stub's own last word. An `hvc #0` HVF serviced as SMCCC
+                    // would fall into the zero word behind it and exit from the vector table instead.
+                    let pc = self.vcpu.get_reg(reg::PC).unwrap();
+                    assert_eq!(pc, TLBI_STUB_IPA + 16,
+                        "tlbi stub left through an hvc at pc {pc:#x}, not at its own last word: the \
+                         stub's exit was serviced by Hypervisor.framework or the stub ran off its end");
+                    return; // the stub's terminating hvc: the flush is done
+                }
                 other => panic!(
                     "tlbi stub faulted at EL1: EC={other:?} (syndrome={:#x} far={:#x}) — bad \
                      encoding, a non-EL1-exec stub page (ATTR_TRAMP required), or CPSR not EL1h",
@@ -2750,7 +2808,7 @@ impl Box_ {
         let vcpu = Vcpu::create(&vm).expect("hv_vcpu_create");
         let argv_b: Vec<Vec<u8>> = argv.iter().map(|a| a.clone().into_bytes()).collect();
         let mut before_tsd = |vm: &Vm, backings: &mut Backings| {
-            // EL1 vector table (see build_vector_table): `hvc #0` heads, trapping padding.
+            // EL1 vector table (see build_vector_table): `hvc #2` heads, trapping padding.
             let vectors = build_vector_table();
             Self::stage_map(vm, backings, TRAMPOLINE_IPA, &vectors, 0x800);
             // Frozen commpage copies (see COMMPAGE_IPA / COMMPAGE2_IPA): SAFETY — each is a live RO
@@ -3859,8 +3917,9 @@ impl Box_ {
             // M42 §3d: where this entry resumes the guest. That entry's ERET cleared the monitor, so
             // a native stop cannot infer a load-exclusive at or before a point after it.
             let entry_pc = self.pc();
+            self.arm_sample_timer();
             let e = self.vcpu.run().expect("hv_vcpu_run");
-            if let Some(u) = self.check_stall() { return Stop::Unsupported(u); }
+            if let Some(u) = self.check_stall(e.reason) { return Stop::Unsupported(u); }
             if e.reason != EXIT_EXCEPTION { self.note_exit(false); continue; } // vtimer/canceled: control-plane only
             match ec_of(e.syndrome) {
                 Ec::Hvc => {
@@ -3897,7 +3956,7 @@ impl Box_ {
                              nowhere else, so this is not the padding fall-through it claims to be");
                         self.fall_throughs += 1;
                     }
-                    // The trampoline (VBAR_EL1) fires `hvc #0` for ANY exception EL0 takes to EL1;
+                    // The trampoline (VBAR_EL1) fires `hvc #2` for ANY exception EL0 takes to EL1;
                     // ESR_EL1 says which. SVC => a syscall/mach-trap. Anything else (a trapped
                     // sysreg access, an EL0 fault) is surfaced as Stop::Other carrying the EL1 ESR
                     // so describe_stop can decode it, instead of panicking.
@@ -4199,6 +4258,8 @@ impl Box_ {
     /// window-ending svc is returned unconsumed as `Stop::Syscall`).
     fn run_one_for_step(&mut self, pre: Option<(ExclInsn, u64)>) -> Stop {
         loop {
+            // M64: enters the guest without the pre-entry stall arm: `step()` is the debugger's entry and is
+            // unreachable on record, and the stall watch only ends recordings.
             let e = self.vcpu.run().expect("hv_vcpu_run");
             // M42 (plan R12): a vtimer/cancel exit inside a step is retrace's own, like the step
             // exit. Record never takes it at this instruction, so it leaves the shadow standing.
@@ -5702,6 +5763,10 @@ impl Box_ {
         self.vcpu.set_sys(sysreg::ESR_EL1, esr).unwrap();
         esr
     }
+
+    /// ESR_EL1 as it stands. Test accessor (M64): a stub run must leave it as it found it.
+    #[doc(hidden)]
+    pub fn esr_el1(&self) -> u64 { self.vcpu.get_sys(sysreg::ESR_EL1).unwrap() }
 
     /// The saved PSTATE at the current trap (SPSR_EL1) — the sibling of `position()`'s ELR_EL1.
     pub fn spsr(&self) -> u64 { self.vcpu.get_sys(sysreg::SPSR_EL1).unwrap() }
@@ -7977,6 +8042,118 @@ impl Box_ {
                 }
                 Ok(MacSyscall::SandboxContainerPath { errno: retrace_arch::ENOTSUP })
             }
+            which @ (retrace_arch::MacCall::QuarantineGetinfoFd | retrace_arch::MacCall::QuarantineSetinfoFd) => {
+                let get = which == retrace_arch::MacCall::QuarantineGetinfoFd;
+                let name = if get { "getinfo_fd" } else { "setinfo_fd" };
+                let wall = |m: String| fail(retrace_arch::wall(retrace_arch::WallCategory::Syscalls, m));
+                let Some(a) = self.read_va_checked(args[2], 24) else {
+                    return Err(wall(format!("Quarantine argument struct at {:#x} is not mapped for 24 bytes", args[2])));
+                };
+                let word = |i: usize| u64::from_le_bytes(a[i * 8..i * 8 + 8].try_into().unwrap());
+                // The descriptor is the whole 64-bit field: natively a valid one with junk above is EBADF.
+                let gfd = word(0);
+                if gfd > i32::MAX as u64 || !self.fds.is_open(gfd) {
+                    return Ok(MacSyscall::QuarantineAnswer { errno: EBADF });
+                }
+                // Replay holds no host descriptors, so the check is the guest's own: a kqueue is the one
+                // open object retrace models with nothing behind it (a pipe or socket end has a host fd on record).
+                if self.gkq.is_kqueue(gfd) {
+                    return Err(wall(format!("a Quarantine call on descriptor {gfd}, which retrace models without a host descriptor")));
+                }
+                if get {
+                    let (lenp, buf) = (word(1), word(2));
+                    let len = match self.read_va_checked(lenp, 8) {
+                        Some(l) if self.prepare_reply(lenp, 8) => u64::from_le_bytes(l.try_into().unwrap()),
+                        _ => return Err(wall(format!("Quarantine getinfo_fd's length pointer {lenp:#x} is not mapped for 8 bytes"))),
+                    };
+                    if len > retrace_arch::QUARANTINE_BUF_MAX {
+                        return Err(wall(format!("Quarantine getinfo_fd with a {len}-byte buffer, over retrace's 64 KiB")));
+                    }
+                    Ok(MacSyscall::QuarantineGetinfoFd { gfd, lenp, len, buf })
+                } else {
+                    let (len, buf) = (word(1), word(2));
+                    if len > retrace_arch::QUARANTINE_BUF_MAX {
+                        return Err(wall(format!("Quarantine {name} with a {len}-byte buffer, over retrace's 64 KiB")));
+                    }
+                    if self.read_va_checked(buf, len as usize).is_none() {
+                        return Ok(MacSyscall::QuarantineAnswer { errno: retrace_arch::EFAULT });
+                    }
+                    Ok(MacSyscall::QuarantineSetinfoFd { gfd, buf, len })
+                }
+            }
+        }
+    }
+
+    /// M64: `bytes` at guest `va` as one `Region` per 16 KiB page, at each page's IPA. Empty for no bytes.
+    /// `None` when a page does not translate (callers have already passed `prepare_reply`).
+    fn va_regions(&self, va: u64, bytes: &[u8]) -> Option<Vec<Region>> {
+        let mut out = Vec::new();
+        let (mut a, mut off) = (va, 0usize);
+        while off < bytes.len() {
+            let n = (((a | (GRANULE as u64 - 1)) + 1 - a) as usize).min(bytes.len() - off);
+            out.push(Region { ipa: self.va_to_ipa(a)?, bytes: bytes[off..off + n].to_vec() });
+            a += n as u64;
+            off += n;
+        }
+        Some(out)
+    }
+
+    /// M64: the host's answer to a Quarantine call, as `(ret, err, writes)`. Record only. `getinfo_fd`'s
+    /// writes are `*lenp` then the label at `buf`, when `buf` is a writable guest range for the label's
+    /// length and `EFAULT` with no write otherwise; `setinfo_fd` writes nothing. Replay applies the
+    /// recording after `quarantine_recording_fits`.
+    pub fn host_quarantine(&mut self, call: MacSyscall) -> (u64, bool, Vec<Region>) {
+        let fault = (retrace_arch::EFAULT, true, vec![]);
+        match call {
+            MacSyscall::QuarantineAnswer { errno } => (errno, true, vec![]),
+            MacSyscall::QuarantineGetinfoFd { gfd, lenp, len, buf } => {
+                let Some(hfd) = self.fds.host(gfd) else { return (EBADF, true, vec![]) };
+                let mut host = vec![0u8; len as usize];
+                let mut hlen = len;
+                if let Err(e) = host_quarantine_call(retrace_arch::QUARANTINE_GETINFO_FD, hfd, (&mut hlen as *mut u64) as u64, host.as_mut_ptr()) {
+                    return (e, true, vec![]);
+                }
+                let n = hlen.min(len);
+                if !self.prepare_reply(buf, n as usize) { return fault; }
+                let (Some(mut w), Some(l)) = (self.va_regions(lenp, &n.to_le_bytes()), self.va_regions(buf, &host[..n as usize])) else { return fault };
+                w.extend(l);
+                (0, false, w)
+            }
+            MacSyscall::QuarantineSetinfoFd { gfd, buf, len } => {
+                let Some(hfd) = self.fds.host(gfd) else { return (EBADF, true, vec![]) };
+                let Some(mut label) = self.read_va_checked(buf, len as usize) else { return fault };
+                match host_quarantine_call(retrace_arch::QUARANTINE_SETINFO_FD, hfd, len, label.as_mut_ptr()) {
+                    Ok(()) => (0, false, vec![]),
+                    Err(e) => (e, true, vec![]),
+                }
+            }
+            _ => unreachable!("host_quarantine called on a non-Quarantine call"),
+        }
+    }
+
+    /// M64: replay's check of a Quarantine recording against the classification. `getinfo_fd` is an error
+    /// with no write, or 0 with writes exactly at `*lenp` (a value n up to the length read) and then
+    /// covering exactly `[buf, buf + n)`. Calls `prepare_reply(buf, n)` as record did.
+    pub fn quarantine_recording_fits(&mut self, call: MacSyscall, ret: u64, err: bool, writes: &[Region]) -> bool {
+        match call {
+            MacSyscall::QuarantineAnswer { errno } => err && ret == errno && writes.is_empty(),
+            MacSyscall::QuarantineSetinfoFd { .. } => writes.is_empty() && if err { ret != 0 } else { ret == 0 },
+            MacSyscall::QuarantineGetinfoFd { lenp, len, buf, .. } => {
+                // An error recording carries an errno: ret 0 with err set is not one the host produces.
+                if err { return ret != 0 && writes.is_empty(); }
+                if ret != 0 { return false; }
+                let Some(lw) = self.va_regions(lenp, &[0u8; 8]) else { return false };
+                if writes.len() < lw.len() || !lw.iter().zip(writes).all(|(e, g)| e.ipa == g.ipa && e.bytes.len() == g.bytes.len()) {
+                    return false;
+                }
+                let lenbytes: Vec<u8> = writes[..lw.len()].iter().flat_map(|r| r.bytes.iter().copied()).collect();
+                let n = u64::from_le_bytes(lenbytes.try_into().unwrap());
+                if n > len || !self.prepare_reply(buf, n as usize) { return false; }
+                let Some(bw) = self.va_regions(buf, &vec![0u8; n as usize]) else { return false };
+                let rest = &writes[lw.len()..];
+                rest.len() == bw.len() && bw.iter().zip(rest).all(|(e, g)| e.ipa == g.ipa && e.bytes.len() == g.bytes.len())
+            }
+            _ => false,
         }
     }
 
@@ -9266,7 +9443,11 @@ impl Box_ {
         // `RETRACE_STALL_ENDS` makes a fired line end the recording as a wall. Neither reaches the trace.
         let secs = std::env::var("RETRACE_STALL_SECS").ok().and_then(|v| v.parse::<u64>().ok()).filter(|&n| n > 0)
             .unwrap_or(STALL_AFTER_SECS);
-        let ends = std::env::var_os("RETRACE_STALL_ENDS").is_some_and(|v| !v.is_empty());
+        let mut ends = std::env::var_os("RETRACE_STALL_ENDS").is_some_and(|v| !v.is_empty());
+        // M64: the proof assumes the guest cannot see time pass except through an exit. With CNTKCTL_EL1.EL0VCTEN
+        // (bit 1), EL0VTEN (bit 8), EL0PCTEN (bit 0) or EL0PTEN (bit 9) set the guest could read a counter or timer directly, and two samples
+        // with equal registers and memory would prove nothing. Then the watch never proves, so never ends.
+        if ends && self.cntkctl_el1() & ((1 << 0) | (1 << 1) | (1 << 8) | (1 << 9)) != 0 { ends = false; }
         self.stall = Some(stall::StallWatch::new(secs * stall::TICKS_PER_SEC).ending(ends));
         self.stall_switched_in();
     }
@@ -9289,38 +9470,128 @@ impl Box_ {
         self.vcpu.set_vtimer_mask(false).expect("unmask vtimer");
     }
 
-    /// After every `hv_vcpu_run` on record: print C8's line if the running thread has stalled.
+    /// M64: while proving, arm the next sample 10 ms out before every guest entry. HVF masks the vtimer on
+    /// its own exit and a sign or TLBI stub can swallow one, so arming here, whatever ran since the last
+    /// exit, means the guest never enters with the timer masked. Nothing changes when not proving.
+    fn arm_sample_timer(&mut self) {
+        if self.stall.as_mut().is_some_and(|w| w.ends() && w.prover().is_some()) {
+            self.arm_stall_timer(host_ticks() + stall::SAMPLE_TICKS);
+        }
+    }
+
+    /// M64: the registers a sample compares, in `stall::RegState`'s layout.
+    pub fn reg_state(&self) -> stall::RegState {
+        let mut s = [0u64; stall::REG_WORDS];
+        let r = self.regs_snapshot();
+        s[..31].copy_from_slice(&r.x);
+        s[31] = r.pc;
+        s[32] = r.sp_el0;
+        s[33] = r.cpsr;
+        for i in 0..32u32 {
+            let q = self.vcpu.get_simd(simd::q(i)).unwrap();
+            s[34 + 2 * i as usize] = q as u64;
+            s[35 + 2 * i as usize] = (q >> 64) as u64;
+        }
+        s[98] = self.vcpu.get_reg(reg::FPCR).unwrap();
+        s[99] = self.vcpu.get_reg(reg::FPSR).unwrap();
+        s[100] = self.vcpu.get_sys(sysreg::TPIDR_EL0).unwrap();
+        s[101] = self.vcpu.get_sys(sysreg::TPIDRRO_EL0).unwrap();
+        s
+    }
+
+    /// M64: a digest of all guest memory, read in place from the backings (no copy, no allocation):
+    /// each backing's `ipa` and `len`, then its bytes as little-endian words (lengths are page
+    /// multiples), in four interleaved lanes folded at the end.
+    pub fn memory_digest(&self) -> u64 {
+        const K: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut lane = [0u64; 4];
+        let mix = |l: u64, w: u64| (l ^ w).wrapping_mul(K).rotate_left(29);
+        for (n, bk) in self.backings.iter().enumerate() {
+            lane[0] = mix(lane[0], bk.ipa);
+            lane[1] = mix(lane[1], bk.len as u64);
+            // SAFETY: `host`/`len` are a live, page-aligned `alloc_pages` range owned by this Backing.
+            let words = unsafe { std::slice::from_raw_parts(bk.host as *const u64, bk.len / 8) };
+            let mut chunks = words.chunks_exact(4);
+            for c in &mut chunks {
+                for k in 0..4 { lane[k] = mix(lane[k], u64::from_le(c[k])); }
+            }
+            for w in chunks.remainder() { lane[n & 3] = mix(lane[n & 3], u64::from_le(*w)); }
+        }
+        lane.iter().fold(0, |a, &l| mix(a, l))
+    }
+
+    /// M64: CNTKCTL_EL1, whose bits 0 (EL0PCTEN), 1 (EL0VCTEN), 8 (EL0VTEN) and 9 (EL0PTEN) let EL0 read a counter and
+    /// timer without an exit. Test-facing and read once by `watch_for_stalls`.
+    pub fn cntkctl_el1(&self) -> u64 { self.vcpu.get_sys(sysreg::CNTKCTL_EL1).unwrap() }
+
+    /// Print one diagnostic line of the stall watch. Not `eprintln!`, which panics once stderr's reader
+    /// is gone: a diagnostic line must never end a recording with the bug banner. M63b: a child recorder
+    /// (`record --child`, which sets RETRACE_CHILD_QUIET) keeps its own lines off the child's stderr.
+    fn stall_say(line: &str) {
+        if std::env::var_os("RETRACE_CHILD_QUIET").is_none() {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "{line}");
+        }
+    }
+
+    /// After every `hv_vcpu_run` on record, with that exit's `reason`: the stall watch.
+    ///
+    /// Without `RETRACE_STALL_ENDS`, C8's line is printed once when the running thread has stalled.
     /// HVF masks the vtimer on its exit and it stays masked until the next switch-in re-arms it,
     /// so a stalled thread costs one exit. No re-arm is needed after a vtimer exit that names
     /// nothing: the ready set cannot change without a VM exit (a thread becomes runnable only by a
     /// wake from the running thread's own traps or by a deadline, which moves only on timebase
     /// reads, themselves exits), and this runs after every `vcpu.run()`.
-    fn check_stall(&mut self) -> Option<Unsupported> {
+    ///
+    /// M64: with it, the line fires into a prover instead. Every 10 ms of host time a timer exit at EL0
+    /// is a sample of registers and (at most once a second) memory; the recording ends only when the
+    /// same registers and memory recur with nothing in between. Any other exit, and a timer exit that
+    /// lands in retrace's own EL1 vector code, is an interruption that forgets the samples: two samples
+    /// must never straddle a trap.
+    fn check_stall(&mut self, reason: u32) -> Option<Unsupported> {
         let w = self.stall.as_mut()?;
         let now = host_ticks();
-        if !w.elapsed(now) { return None; }
         let cur = self.threads.current();
+        if !w.ends() {
+            if !w.elapsed(now) { return None; }
+            let runnable = self.threads.runnable_except(cur);
+            let timed = self.threads.timed_blocked_except(cur);
+            if let Some(line) = self.stall.as_mut().unwrap().check(now, cur, &runnable, &timed) { Self::stall_say(&line); }
+            return None;
+        }
+        if w.prover().is_none() {
+            if !w.elapsed(now) { return None; }
+            let runnable = self.threads.runnable_except(cur);
+            let timed = self.threads.timed_blocked_except(cur);
+            if runnable.is_empty() && timed.is_empty() { return None; }
+            self.stall.as_mut().unwrap().start_proving();
+            if retrace_arch::verbose() {
+                let secs = self.stall.as_ref().unwrap().threshold() / stall::TICKS_PER_SEC;
+                Self::stall_say(&format!("[retrace] stall watch: thread {cur} has run {secs} s without blocking; checking whether it can leave its loop"));
+            }
+            return None;
+        }
+        let timer = reason == EXIT_VTIMER;
+        let at_el0 = (self.vcpu.get_reg(reg::CPSR).unwrap() >> 2) & 3 == 0;
+        if !timer || !at_el0 {
+            self.stall.as_mut().unwrap().prover().unwrap().interrupted();
+            return None;
+        }
         let runnable = self.threads.runnable_except(cur);
         let timed = self.threads.timed_blocked_except(cur);
-        let w = self.stall.as_mut().unwrap();
-        let ends = w.ends();
-        if let Some(line) = w.check(now, cur, &runnable, &timed) {
-            if ends {
-                // M62 T2: the recording ends here as at a wall; the closing line is printed once, by the CLI.
-                let what = line.strip_prefix("retrace: ").unwrap_or(&line);
-                let what = what.strip_suffix(" (see docs/walls.md#threads)").unwrap_or(what);
-                return Some(Unsupported::stall(what));
-            }
-            // Not `eprintln!`, which panics once stderr's reader is gone: a diagnostic line must
-            // never end a recording with the bug banner.
-            // M63b: a child recorder (`record --child`, which sets RETRACE_CHILD_QUIET) keeps its own lines off the
-            // child's stderr.
-            if std::env::var_os("RETRACE_CHILD_QUIET").is_none() {
-                use std::io::Write;
-                let _ = writeln!(std::io::stderr(), "{line}");
-            }
+        if runnable.is_empty() && timed.is_empty() {
+            self.stall.as_mut().unwrap().prover().unwrap().interrupted();
+            return None;
         }
-        None
+        let regs = self.reg_state();
+        // The watch leaves `self` for the call so the digest closure can borrow it.
+        let mut watch = self.stall.take().unwrap();
+        let verdict = watch.prover().unwrap().sample(now, &regs, &mut || self.memory_digest());
+        self.stall = Some(watch);
+        match verdict {
+            stall::Verdict::Proven { apart } => Some(Unsupported::stall(&stall::proven_what(cur, &runnable, &timed, apart))),
+            stall::Verdict::Continue => None,
+        }
     }
 
     /// Switch the vCPU from the running thread to `tid`.

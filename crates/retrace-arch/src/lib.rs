@@ -576,6 +576,14 @@ pub fn arg_kinds(num: u64) -> Option<&'static Shape> {
         // residual is named here, not modelled. M38: `FIOCLEX`/`FIONCLEX` are `Scalar` via
         // `shape_of`.
         SYS_IOCTL => row!(P, [Fd, Scalar, Ptr]),
+        // ffsctl(int fd, u_long cmd, caddr_t data, u_int options) (245) (syscalls.master): `ioctl`'s
+        // shape, the kernel copies IOCPARM_LEN(cmd) <= IOCPARM_MASK = 0x1fff bytes of `data` in and/or
+        // out (sys/ioccom.h), so the same cited bound as `ioctl`'s row: Ptr. MEASURED (copyfile onto an
+        // existing file, `fs::copy`'s fallback): cmd 0xc00c4114, IOC_INOUT, len 12, group 'A'. Only that
+        // command is admitted (`ffsctl_refusal`, before the forward): an IOC_VOID command's `data` is a
+        // value, not a pointer, and nothing here would tell. The measured command's parameter is direct;
+        // a command whose parameter nests a pointer is the same residual `ioctl`'s row names, not modelled.
+        245 => row!(P, [Fd, Scalar, Ptr, Scalar]),
         // fgetattrlist(int fd, struct attrlist *alist, void *attrbuf, size_t bufsize, u_long opts):
         // alist is a fixed 24-byte struct (sys/attr.h, sizeof). attrbuf is a destination the KERNEL
         // bounds, not the caller: it reaches `getattrlist_internal` → `getvolattrlist` /
@@ -925,6 +933,13 @@ pub fn arg_kinds(num: u64) -> Option<&'static Shape> {
         15 => row!(P, [Path, Scalar]),
         124 => row!(P, [Fd, Scalar]),
         467 => row!(P, [Fd, Path, Scalar, Scalar]),
+        // fchmod_extended(int fd, uid_t uid, gid_t gid, int mode, user_addr_t xsecurity) (283)
+        // (syscalls.master). `xsecurity` is a kauth_filesec the kernel only READS (NULL for a file with
+        // no ACL: measured, copyfile passes NULL), at most a few KiB for an ACL, far inside the diff
+        // window; Ptr, as the other fixed-bound readers. uid and gid are -1 for "unchanged", so Scalar.
+        // A sentinel `xsecurity` below 16 KiB (`_FILESEC_REMOVE_ACL`) passes through raw, as natively
+        // (`prepare_forward_pointers` skips it).
+        283 => row!(P, [Fd, Scalar, Scalar, Scalar, Ptr]),
         // chown(const char *path, uid_t, gid_t) / lchown (364) / fchown(int fd, uid_t, gid_t) /
         // fchownat(int fd, const char *path, uid_t, gid_t, int flag)
         16 | 364 => row!(P, [Path, Scalar, Scalar]),
@@ -1251,6 +1266,22 @@ pub fn proc_info_refusal(num: u64, args: &[u64; 8]) -> Option<Unsupported> {
     None
 }
 
+/// `ffsctl` (245): the one command measured, `copyfile`'s `0xc00c4114` (IOC_INOUT, 12 bytes, group 'A').
+pub const FFSCTL_COPYFILE_CMD: u64 = 0xc00c_4114;
+
+/// M64: `ffsctl`'s data argument is a pointer for an IOC_IN/IOC_OUT command and a plain value for an
+/// IOC_VOID one, and the row cannot tell them apart, so every command but the measured one is refused
+/// by value before the forward, naming it in hex. `args` is `ffsctl(fd, cmd, data, options)`; the
+/// kernel's `cmd` is an `unsigned long`, so the whole register is compared.
+pub fn ffsctl_refusal(num: u64, args: &[u64; 8]) -> Option<Unsupported> {
+    if num == 245 && args[1] != FFSCTL_COPYFILE_CMD {
+        return Some(Unsupported::new(WallCategory::Syscalls, format!(
+            "ffsctl (syscall 245) with command {:#x}: retrace admits only copyfile's measured command {:#x}",
+            args[1], FFSCTL_COPYFILE_CMD)));
+    }
+    None
+}
+
 /// The wall an unrowed number is (spec §3b). Waiting for another process, or starting one without
 /// `fork`'s refusal, is `process-creation`: vfork (66) and waitid (173) (wait4 has a row since M63), from the SDK's
 /// `sys/syscall.h`. Anything else is a syscall retrace has no row for yet.
@@ -1436,7 +1467,8 @@ pub fn ptr_use(num: u64, i: usize) -> Option<PtrUse> {
         | (SYS_FGETATTRLIST, 1) | (220, 1) | (SYS_GETATTRLISTBULK, 1) | (427, 2)
         // M53 §3b: futimes `times`; setattrlist and fsetattrlist `alist` and `attributeBuffer`, setattrlistat
         // the same one operand later; the xattr calls' `name`.
-        | (139, 1) | (221 | 229, 1 | 2) | (524, 2 | 3) | (234..=239, 1)
+        // M64: fchmod_extended `xsecurity`.
+        | (283, 4) | (139, 1) | (221 | 229, 1 | 2) | (524, 2 | 3) | (234..=239, 1)
         // The mach traps (negative numbers, which the pre-check never judges): port_construct `options`,
         // host_create_mach_voucher `recipes`.
         | (MACH_PORT_CONSTRUCT_TRAP, 1) | (MACH_HOST_CREATE_MACH_VOUCHER_TRAP, 1) => Reads,
@@ -1466,7 +1498,9 @@ pub fn ptr_use(num: u64, i: usize) -> Option<PtrUse> {
         // The mach traps: vm_allocate and vm_map `address`, port_construct and host_create_mach_voucher
         // `name` and `voucher`, mach_timebase_info `info`.
         | (MACH_VM_ALLOCATE_TRAP, 1) | (MACH_VM_MAP_TRAP, 1) | (MACH_PORT_CONSTRUCT_TRAP, 3)
-        | (MACH_HOST_CREATE_MACH_VOUCHER_TRAP, 3) | (MACH_TIMEBASE_INFO_TRAP, 0) => Writes,
+        | (MACH_HOST_CREATE_MACH_VOUCHER_TRAP, 3) | (MACH_TIMEBASE_INFO_TRAP, 0)
+        // M64: ffsctl `data`; only copyfile's IOC_INOUT command is admitted, so the kernel writes through it.
+        | (245, 2) => Writes,
         (SYS_FCNTL | SYS_FCNTL_NOCANCEL, 2) | (SYS_IOCTL, 2) | (SYS_WORKQ_KERNRETURN, 1) | (478, 3)
         | (SYS_ULOCK_WAIT, 1) | (SYS_PSYNCH_CVBROAD, 0 | 4) | (SYS_PSYNCH_CVSIGNAL, 0 | 4)
         | (SYS_PSYNCH_CVWAIT, 0 | 3) => Either,
@@ -2513,6 +2547,16 @@ pub const SANDBOX_CONTAINER_PATH: u32 = 4;
 /// `ENOTSUP` (SDK `sys/errno.h`): Sandbox call 4's answer for a process with no container (t0, H7).
 pub const ENOTSUP: u64 = 45;
 
+/// Quarantine's `getinfo_fd`: `arg` is `{i64 fd; u64 *lenp; char *buf}`; the kernel writes the file's
+/// quarantine label to `buf` and its length to `*lenp` (M64, libquarantine's wrapper). Issued by
+/// `copyfile` when it copies onto an existing file, as `std::fs::copy` does.
+pub const QUARANTINE_GETINFO_FD: u32 = 0x52;
+/// Quarantine's `setinfo_fd`: `arg` is `{i64 fd; u64 len; const char *buf}`, read-only to the caller;
+/// it sets the file's quarantine label (M64).
+pub const QUARANTINE_SETINFO_FD: u32 = 0x53;
+/// M64's cap on a Quarantine label buffer: every measured caller passes 0x180.
+pub const QUARANTINE_BUF_MAX: u64 = 64 << 10;
+
 /// A modelled `__mac_syscall` (M47 §3d).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MacCall {
@@ -2524,19 +2568,25 @@ pub enum MacCall {
     /// `("Sandbox", 4)`: answered ENOTSUP (45) with no write, which is what a forwarded call returned and
     /// what native returns for an unsandboxed process.
     SandboxContainerPath,
+    /// `("Quarantine", 0x52)`: read a descriptor's quarantine label, answered by the host (M64).
+    QuarantineGetinfoFd,
+    /// `("Quarantine", 0x53)`: write a descriptor's quarantine label, answered by the host (M64).
+    QuarantineSetinfoFd,
 }
 
 /// Classify `__mac_syscall(policy, call, …)`. `call` is the `int` the kernel reads (the caller
-/// passes the register's low 32 bits). Exactly the three measured pairs are modelled; every other is
+/// passes the register's low 32 bits). Exactly the five measured pairs are modelled; every other is
 /// refused, naming both, because its struct may carry a pointer the policy writes through.
 pub fn mac_syscall_model(policy: &[u8], call: u32) -> Result<MacCall, String> {
     match (policy, call) {
         (b"AMFI", AMFI_DYLD_POLICY_SELF) => Ok(MacCall::AmfiDyldPolicy),
         (b"Sandbox", SANDBOX_CHECK) => Ok(MacCall::SandboxCheck),
         (b"Sandbox", SANDBOX_CONTAINER_PATH) => Ok(MacCall::SandboxContainerPath),
+        (b"Quarantine", QUARANTINE_GETINFO_FD) => Ok(MacCall::QuarantineGetinfoFd),
+        (b"Quarantine", QUARANTINE_SETINFO_FD) => Ok(MacCall::QuarantineSetinfoFd),
         _ => Err(wall(WallCategory::Syscalls, format!(
             "unmodelled __mac_syscall policy {:?} call {call:#x}. Modelled: (\"AMFI\", 0x5a), \
-             (\"Sandbox\", 0x2) and (\"Sandbox\", 0x4). A policy's argument struct may carry \
+             (\"Sandbox\", 0x2), (\"Sandbox\", 0x4), (\"Quarantine\", 0x52) and (\"Quarantine\", 0x53). A policy's argument struct may carry \
              pointers the policy writes through, so it is never forwarded (ArgKind::NestedDest); \
              measure this one's struct and its native answer before modelling it", String::from_utf8_lossy(policy)))),
     }
