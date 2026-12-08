@@ -6,7 +6,7 @@ use std::path::Path;
 use retrace_box::{ExecRefusal, SpawnFail};
 use std::rc::Rc;
 use retrace_box::{Box_, FaultAction, Stage2, Stop};
-use retrace_trace::{Writer, Event, Region};
+use retrace_trace::{Writer, Event, Region, NetNote};
 use retrace_arch::{wall, Unsupported, WallCategory, SYS_EXIT};
 pub use retrace_box::thread::{BlockReason, ThreadState, ThreadCtx};
 pub use retrace_box::{Excl, SetBy};
@@ -600,7 +600,14 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
             // blocks, its pc is rewound onto the `svc`, and it is resumed on that `svc` with its own `x0`. No landmark
             // is appended, so replay decides the same from the model (see `ReplaySession::advance`). This arm is the
             // first of the match, ahead of the iovec arm, the generic arm and `would_block`.
+            //
+            // R-T6-parklandmark: the park IS a landmark, as the workq park is. It carries the guest's own `num` and
+            // `args`, returns nothing, and is marked `NetNote::Parked`; a piece of a write the park moved belongs to
+            // it (its host time is in `clock`). The re-issued call completes as a landmark of its own.
             Stop::Syscall { num, args } if b.park_socket_call(num, args).map_err(wall_or_bug)? => {
+                w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock(),
+                                           net: Some(NetNote::Parked) })
+                    .map_err(|e| format!("append park: {e}"))?; count += 1;
                 b.set_x0_err_and_return(args[0], false);
                 continue;
             }
@@ -2796,7 +2803,7 @@ impl ReplaySession {
 
     /// M15 Task 4, fix round 1: the thread comparison shared by every point in `advance` that
     /// consumes a recorded landmark and returns before reaching the generic dispatch below (itself
-    /// one of the call sites). There are SEVEN call sites now, not three — each added because a new
+    /// one of the call sites). There are NINE call sites now (the eighth is `Event::Exec`'s mirror, the ninth the park landmark's), not three — each added because a new
     /// mirror was found to return before ever reaching the generic dispatch, so it needed its own
     /// call:
     ///   - M15 Task 4's original three: the generic dispatch below (`Event::Syscall`), the
@@ -2881,13 +2888,32 @@ impl ReplaySession {
         loop {
             match self.b.run() {
                 Stop::Syscall { num, args } => {
-                    // M65 §3e: the mirror of record's first arm. The same call with the same arguments decides from the
-                    // model alone, so a call record parked is parked here, and no event is consumed for it.
-                    if self.b.park_socket_call(num, args).map_err(|m| Divergence { landmark: self.idx, pc: self.b.position(), detail: m })? {
-                        self.b.set_x0_err_and_return(args[0], false);
-                        continue;
-                    }
                     let pc = self.b.position();
+                    // M65 §3e, R-T6-parklandmark: the mirror of record's first arm. The same call with the same
+                    // arguments decides from the model alone, so a call record parked is parked here, and the
+                    // recording's next event must be its `Parked` landmark. A park the recording lacks, or a recorded
+                    // park this replay does not make, is a divergence.
+                    let parks = self.b.park_socket_call(num, args)
+                        .map_err(|m| Divergence { landmark: self.idx, pc, detail: m })?;
+                    let recorded = self.events.get(self.idx);
+                    let recorded_park = matches!(recorded, Some(Event::Syscall { net: Some(NetNote::Parked), .. }));
+                    if parks {
+                        match recorded {
+                            Some(Event::Syscall { num: rn, args: ra, thread: rthread, net: Some(NetNote::Parked), .. })
+                                if *rn == num && *ra == args => {
+                                // The ninth `verify_thread` site: this arm consumes a landmark and returns.
+                                self.verify_thread(*rthread, pc)?;
+                            }
+                            other => return Err(Divergence { landmark: self.idx, pc, detail: format!(
+                                "this call parks its thread on replay (num={num}, args={args:?}), but the recording has {other:?}") }),
+                        }
+                        self.b.set_x0_err_and_return(args[0], false);
+                        return self.finish_event();
+                    }
+                    if recorded_park {
+                        return Err(Divergence { landmark: self.idx, pc, detail: format!(
+                            "the recording parked its thread at {recorded:?}, but this call does not park on replay (num={num}, args={args:?})") });
+                    }
                     if num == SYS_EXIT {
                         // Verify Exit, then the final-memory landmark.
                         match self.events.get(self.idx) {

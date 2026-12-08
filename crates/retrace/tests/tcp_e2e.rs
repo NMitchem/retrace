@@ -415,7 +415,7 @@ fn a_seek_into_a_parked_write_equals_a_cold_one() {
         _ => None,
     }).expect("the server thread's first read");
     let write = ev.iter().find_map(|(i, e)| match e {
-        Event::Syscall { num: 4 | 397, thread: 0, ret, args, err: false, .. } if args[2] == 2 * 262144 + 12345 => {
+        Event::Syscall { num: 4 | 397, thread: 0, ret, args, err: false, net: None, .. } if args[2] == 2 * 262144 + 12345 => {
             assert_eq!(*ret, 2 * 262144 + 12345, "the write answers its whole length");
             Some(*i)
         }
@@ -425,5 +425,81 @@ fn a_seek_into_a_parked_write_equals_a_cold_one() {
     assert!(parked.contains("send_done: {0: 262144}"), "main is parked with its first piece moved:\n{parked}");
     let done = warm_matches_cold(&trace, first_read + 1, write + 1);
     assert!(done.contains("send_done: {}") && done.contains("parked: {}"), "the write finished:\n{done}");
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// Measured natively (20 of 20): `SO_RCVTIMEO` on a listener does not end an accept. The blocking accept with no client waits
+/// for the program's own `alarm(3)`, which ends the process with 142. Parked and never timed, the recording ends the same way:
+/// the alarm fires at the idle jump and terminates the process at the raise.
+#[test]
+fn accepttimeo_matches_native() {
+    let n = native(&["accepttimeo"]);
+    assert_eq!((n.code, String::from_utf8_lossy(&n.stdout).as_ref()), (Some(142), "setsockopt SO_RCVTIMEO rc=0\n"));
+    let (rec, trace) = record(&["accepttimeo"]);
+    assert_eq!((rec.code, String::from_utf8_lossy(&rec.stdout).as_ref()), (Some(142), "setsockopt SO_RCVTIMEO rc=0\n"), "{}", rec.stderr);
+    assert_eq!(rec.stderr, "retrace: the program was killed by SIGALRM\n", "the one line retrace says of a signal death");
+    for k in 1..=2 {
+        let rp = util::run_bounded(util::bin(), &["replay", trace.to_str().unwrap()], &[], BOUND);
+        assert_eq!((rp.code, rp.stdout.as_slice()), (Some(142), rec.stdout.as_slice()), "replay {k}: {}", rp.stderr);
+    }
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// R-T6-parklandmark: a park is a landmark, so a window ends at it. The server thread's accept parks (a `Parked`
+/// landmark carrying the guest's own num and args, no return), and the client thread then runs, building its message,
+/// inside the window that follows it.
+fn the_server_park(trace: &Path) -> usize {
+    let ev = indexed(trace);
+    let (i, thread) = ev.iter().find_map(|(i, e)| match e {
+        Event::Syscall { num: 30, thread, ret: 0, err: false, net: Some(retrace_trace::NetNote::Parked), .. } => Some((*i, *thread)),
+        _ => None,
+    }).expect("the server thread's accept parked");
+    assert_ne!(thread, 0, "the server thread parked, not main");
+    i
+}
+
+/// A position inside the window after a park: the checkpointed session stepped 10 instructions equals a cold seek
+/// there, in the thread, every register and the pc. (Before a park was a landmark that window did not exist.)
+#[test]
+fn a_position_inside_the_window_after_a_park_is_the_same_warm_and_cold() {
+    use retrace_core::ReplaySession;
+    let (_, trace) = matches_native_keep(&["blocking"]);
+    let p = the_server_park(&trace);
+    let cp = retrace_core::seek(&trace, p + 1, 0).unwrap().checkpoint();
+    let mut warm = ReplaySession::from_checkpoint(&trace, &cp).unwrap();
+    warm.step_insns(10).unwrap();
+    let w = (warm.current_thread(), warm.pc(), warm.dbg_regs());
+    drop(warm); // one VM per process
+    let cold = retrace_core::seek(&trace, p + 1, 10).unwrap();
+    assert_eq!(w.0, 0, "the client thread runs after the server parked");
+    assert_eq!(w, (cold.current_thread(), cold.pc(), cold.dbg_regs()));
+    let (moved, at0) = (cold.pc(), { drop(cold); retrace_core::seek(&trace, p + 1, 0).unwrap().pc() });
+    assert_ne!(moved, at0, "the position moved");
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// The chase Task 8 needs: the client thread stored its message after the server parked, so `last-write` on the
+/// message's first byte names that store: its thread, function, file and line.
+#[test]
+fn last_write_names_the_store_made_while_the_server_was_parked() {
+    let (_, trace) = matches_native_keep(&["blocking"]);
+    let p = the_server_park(&trace);
+    let ev = indexed(&trace);
+    let addr = ev.iter().find_map(|(i, e)| match e {
+        Event::Syscall { num: 4 | 397, thread: 0, args, net: None, .. } if *i > p && args[2] == 5 => Some(args[1]),
+        _ => None,
+    }).expect("the client's write of hello");
+    let r = util::run_bounded(util::bin(), &["debug", trace.to_str().unwrap(), "--json", "--script",
+        &format!("continue; last-write {addr:#x}")], &[], 300);
+    let out = String::from_utf8_lossy(&r.stdout).into_owned();
+    assert_eq!(r.code, Some(0), "{}\n{out}", r.stderr);
+    let o: serde_json::Value = serde_json::from_str(out.lines().last().unwrap()).unwrap_or_else(|e| panic!("{e}: {out}"));
+    assert_eq!((o["found"].clone(), o["kind"].clone(), o["thread"].clone()), (true.into(), "store".into(), 0.into()), "{o}");
+    assert_eq!(o["function"], "_mode_blocking", "{o}");
+    assert!(o["file"].as_str().unwrap().ends_with("tcp_dyn.c"), "{o}");
+    let src = std::fs::read_to_string(format!("{}/../retrace-guest/c/tcp_dyn.c", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let line = 1 + src.lines().position(|l| l.contains("blocking_msg[i] = hello[i];")).unwrap() as u64;
+    assert_eq!(o["line"].as_u64(), Some(line), "{o}");
+    assert!(o["position"][0].as_u64().unwrap() as usize > p, "the store is after the park: {o}");
     let _ = std::fs::remove_file(&trace);
 }

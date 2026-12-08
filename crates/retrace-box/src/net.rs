@@ -720,7 +720,7 @@ impl Box_ {
         for (tid, reason) in self.threads.sock_waiters() {
             use thread::BlockReason as B;
             let go = match reason {
-                B::SockAccept { fd } => self.gkq.listener_of(fd).is_none_or(|id| self.gkq.tcp_pending(id) > 0),
+                B::SockAccept { fd, .. } => self.gkq.listener_of(fd).is_none_or(|id| self.gkq.tcp_pending(id) > 0),
                 B::SockRecv { fd, .. } => self.gkq.tcp_read_waits(fd) != Some(true),
                 B::SockSend { fd, .. } => {
                     let need = self.sockpark.parked.get(&tid).map_or(0, |p| p.1);

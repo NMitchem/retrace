@@ -145,7 +145,7 @@ pub enum BlockReason {
     SigSuspend { saved_mask: u32 },
     /// M65 §3e: parked in a blocking `accept` on the TCP listener at guest descriptor `fd`, which had no
     /// connection pending. The thread's context is rewound onto its `svc` (`Box_::park_socket_call`), so it
-    /// re-issues the call when `Box_::wake_socket_waiters` wakes it. Never timed.
+    /// re-issues the call when `Box_::wake_socket_waiters` wakes it. Never timed: a listener's `SO_RCVTIMEO` does not end an accept natively (measured, `tcp_dyn accepttimeo`).
     SockAccept { fd: u64 },
     /// M65 §3e: parked in a blocking read on the in-program TCP end at `fd` with nothing to read. `deadline` is
     /// on the guest clock, from `SO_RCVTIMEO`; `Box_::sock_timed_out` answers `EAGAIN` there.

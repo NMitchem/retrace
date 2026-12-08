@@ -28,6 +28,7 @@
 //   tcp_dyn bigwrite   a blocking write of 2 * 262144 + 12345 bytes of a pattern, read in 7000-byte chunks by a thread
 //   tcp_dyn closewake  a thread parked in a blocking read returns 0 when its peer closes
 //   tcp_dyn dupclose   closing one dup of the peer's end is not end of file; the other dup's write wakes the reader
+//   tcp_dyn accepttimeo  SO_RCVTIMEO 1 s on a listener, a blocking accept with no client: native waits for the alarm (142)
 //   tcp_dyn parksig    a handled SIGUSR1 to a thread parked in recv (a wall under retrace)
 #include <arpa/inet.h>
 #include <errno.h>
@@ -621,14 +622,18 @@ static void *blocking_server(void *arg) {
     close(s);
     return 0;
 }
+char blocking_msg[16];
 static void mode_blocking(void) {
     g_l = listener(AF_INET, "127.0.0.1", &g_la, 8);
     pthread_t t;
     pthread_create(&t, 0, blocking_server, 0);
     nap(100);
+    // The message is built after the server thread parked in accept and before the connect that wakes it.
+    const char *hello = "hello";
+    for (int i = 0; i < 5; i++) blocking_msg[i] = hello[i];
     int c = socket(AF_INET, SOCK_STREAM, 0);
     if (connect(c, (struct sockaddr *)&g_la, sizeof(struct sockaddr_in)) != 0) { RC("connect", -1); exit(1); }
-    write(c, "hello", 5);
+    write(c, blocking_msg, 5);
     char b[16];
     long n = read(c, b, sizeof b);
     if (n > 0) SAY("client got %.*s", (int)n, b);
@@ -726,6 +731,17 @@ static void mode_dupclose(void) {
     close(l);
 }
 
+static void mode_accepttimeo(void) {
+    struct sockaddr_storage la;
+    int l = listener(AF_INET, "127.0.0.1", &la, 8);
+    struct timeval tv = { 1, 0 };
+    RC("setsockopt SO_RCVTIMEO", setsockopt(l, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv));
+    alarm(3);
+    // Natively SO_RCVTIMEO does not end an accept: nothing connects, and the alarm ends the process (exit 142).
+    RC("accept", accept(l, 0, 0));
+    SAY("accept returned");
+}
+
 static void on_usr1(int sig) { (void)sig; }
 static void *parked_recv(void *arg) {
     int fd = *(int *)arg;
@@ -783,6 +799,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(m, "bigwrite")) mode_bigwrite();
     else if (!strcmp(m, "closewake")) mode_closewake();
     else if (!strcmp(m, "dupclose")) mode_dupclose();
+    else if (!strcmp(m, "accepttimeo")) mode_accepttimeo();
     else if (!strcmp(m, "parksig")) mode_parksig();
     else { SAY("unknown mode %s", m); return 2; }
     return 0;

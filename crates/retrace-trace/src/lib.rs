@@ -17,6 +17,10 @@ pub enum NetNote {
     Connect(ConnectVerdict),
     /// Which kind of connection an accept took.
     Accepted(AcceptFrom),
+    /// The call parked its thread (a blocking socket call that would wait for another thread of the program). The
+    /// landmark carries the guest's own `num` and `args` and returns nothing: the call is re-issued at its wake and
+    /// completes as its own landmark.
+    Parked,
 }
 
 /// M65: the host's verdict on a `connect` to a local address.
@@ -297,6 +301,7 @@ mod tests {
             NetNote::Bound { addr: vec![16, 2, 0x1f, 0x90, 127, 0, 0, 1] },
             NetNote::Accepted(AcceptFrom::InProgram),
             NetNote::Accepted(AcceptFrom::Outside),
+            NetNote::Parked,
         ];
         let evs: Vec<Event> = notes.iter().cloned().map(|n| Event::Syscall {
             num: 30, args: [3, 0, 0, 0, 0, 0, 0, 0], ret: 0, ret1: 0, err: false, writes: vec![],

@@ -610,7 +610,7 @@ fn main() {
     let bin = format!("{out}/tcp_dyn");
     println!("cargo:rerun-if-changed={src}");
     let status = Command::new("clang")
-        .args(["-arch","arm64","-o",&bin,&src])
+        .args(["-arch","arm64","-g","-o",&bin,&src])
         .status().expect("clang tcp_dyn");
     assert!(status.success(), "tcp_dyn guest build failed");
 
