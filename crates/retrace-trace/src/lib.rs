@@ -22,7 +22,7 @@ pub enum NetNote {
 /// M65: the host's verdict on a `connect` to a local address.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConnectVerdict {
-    /// The address is a listener inside the program (its guest descriptor number).
+    /// The address is a listener inside the program (the TCP model's id for it, the same on both sides).
     InProgram { listener: u64 },
     /// Nothing listens there; the host refused the connection.
     Refused,
