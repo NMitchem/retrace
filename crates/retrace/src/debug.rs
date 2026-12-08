@@ -2154,6 +2154,16 @@ const CHASE_HOPS: usize = 8;
 /// The most instructions, counted whole for every window, the chase steps before it gives up.
 const CHASE_BUDGET: u64 = 200_000;
 
+/// What `explain` made of a left operand that may be a string.
+enum StrOp {
+    /// Not a string.
+    No,
+    /// A string whose bytes could not be followed, and why.
+    Missed(String),
+    /// A string of `len` bytes at `p`; byte `i`, `byte`, is the first that differs from the right side.
+    Found { p: u64, len: usize, i: usize, byte: u8 },
+}
+
 /// Where `explain`'s chase of a value ended.
 enum Chase {
     /// Read from `address`, whose last writer is `last_write`.
@@ -2168,7 +2178,9 @@ enum Chase {
 
 /// `via` are the connections the chase crossed to get here, oldest first: each the hop's `address`, its `load` and its
 /// `last_write` as the `received` report (without the nested search, which `last_write` carries on).
-struct Origin { address: u64, load: J, last_write: J, stopped: Option<String>, via: Vec<J> }
+/// `copies` are the program's own copies the chase went through (`explain::own_copy`), in walk order, each with how many
+/// of `via`'s crossings came before it.
+struct Origin { address: u64, load: J, last_write: J, stopped: Option<String>, via: Vec<J>, copies: Vec<(usize, J)> }
 
 /// `lw` with a `computed` field `{file, line}` from `loc`, when `loc` is in the same function as the store on another line.
 fn with_computed(lw: J, loc: Option<&J>) -> J {
@@ -2188,6 +2200,13 @@ fn with_computed(lw: J, loc: Option<&J>) -> J {
         }
     }
     J::Obj(v)
+}
+
+/// `c` at the end of `copies` after `crossings` crossings, unless the one before it is the same line on the same thread.
+fn push_copy(copies: &mut Vec<(usize, J)>, crossings: usize, c: J) {
+    let key = |j: &J| (get_of(j, "file").cloned(), get_of(j, "line").cloned(), get_of(j, "thread").cloned());
+    if copies.last().is_some_and(|(n, p)| *n == crossings && key(p) == key(&c)) { return; }
+    copies.push((crossings, c));
 }
 
 fn get_of<'a>(j: &'a J, key: &str) -> Option<&'a J> { crate::explain::get(j, key) }
@@ -2226,6 +2245,27 @@ impl Exec<'_> {
         };
         let text = format!("{}{}", String::from_utf8_lossy(&res.stdout), String::from_utf8_lossy(&res.stderr));
         crate::explain::left_type(&text).ok_or_else(|| "the debug info does not list the assert's left operand".to_string())
+    }
+
+    /// Whether the left operand at `addr` is a string and where its bytes are: its type says so, or the panic message's
+    /// left value is a quoted string when the debug info has no type. The bytes are found by matching, never by a field order.
+    fn string_operand(&mut self, n: usize, k: u64, addr: u64, ty: &Result<String, String>, message: Option<&str>) -> StrOp {
+        use crate::explain::{find_string, first_difference, is_str_type, quoted_value};
+        let left = message.and_then(|m| quoted_value(m, "left:"));
+        let typed = ty.as_ref().is_ok_and(|t| is_str_type(t));
+        if !(typed || ty.is_err() && left.is_some()) { return StrOp::No; }
+        let missed = |why: &str| StrOp::Missed(format!("the operand is a string, but {why}"));
+        let (Some(left), Some(right)) = (left, message.and_then(|m| quoted_value(m, "right:"))) else {
+            return missed("the panic message does not show both sides as strings");
+        };
+        let i = first_difference(&left, &right);
+        if i >= left.len() { return missed("the left string is a prefix of the right one, so none of its bytes differs"); }
+        if self.cmd_goto(n, k, &mut std::io::sink()).is_err() { return missed("the position could not be reached"); }
+        let sess = self.sess();
+        match find_string(&mut |va, len| sess.read_mem_prefix(va, len), addr, &left) {
+            Some(p) => StrOp::Found { p, len: left.len(), i, byte: left[i] },
+            None => missed(&format!("its {} bytes were not found at {addr:#x} or one pointer away", left.len())),
+        }
     }
 
     /// The window of up to `CHASE_WINDOW` instructions that ends at `(n, k)`, single-stepped on thread `t`: each
@@ -2334,7 +2374,10 @@ impl Exec<'_> {
                     };
                     let mut via = last.as_ref().map(|o| o.via.clone()).unwrap_or_default();
                     via.extend(crossed);
-                    last = Some(Origin { address: from, load, last_write: lw, stopped: None, via });
+                    // The writer the chase goes on from is a copy; when the program's own line made it, that line is named.
+                    let mut copies = last.as_ref().map(|o| o.copies.clone()).unwrap_or_default();
+                    if next.is_some() { if let Some(c) = crate::explain::own_copy(&lw) { push_copy(&mut copies, via.len(), c); } }
+                    last = Some(Origin { address: from, load, last_write: lw, stopped: None, via, copies });
                     match next {
                         Some(((wn, wk), wt)) => { at = (wn, wk, wt); a = src; }
                         None => return Chase::Origin(last.expect("just set")),
@@ -2447,6 +2490,7 @@ impl Exec<'_> {
                     None => Err("the panic's backtrace has no assert_failed frame".to_string()),
                 };
                 let mut op = vec![("address", hex(addr))];
+                let orig_ty = ty.clone();
                 let mut ty = ty;
                 let mut size = ty.as_ref().ok().and_then(|t| primitive_size(t));
                 // No type in the debug info (an `assert_failed` shared from the standard library has none): an integer
@@ -2462,9 +2506,32 @@ impl Exec<'_> {
                         }
                     }
                 }
+                // A string: its first byte that differs from the right side is the value followed.
+                let mut faddr = addr;
+                let mut string: Option<(u64, usize, usize, u8)> = None;
+                let mut string_note: Option<String> = None;
+                if size.is_none() {
+                    match self.string_operand(n as usize, k, addr, &orig_ty, messages.get(pi).and_then(Option::as_ref).map(String::as_str)) {
+                        StrOp::Found { p, len, i, byte } => {
+                            string = Some((p, len, i, byte));
+                            faddr = p + i as u64;
+                            size = Some(1);
+                            ty = Ok("u8".to_string());
+                        }
+                        StrOp::Missed(why) => string_note = Some(why),
+                        StrOp::No => {}
+                    }
+                }
+                if let Some(why) = string_note { notes.push(why); }
                 match (&ty, size) {
                     (Ok(t), Some(size)) => {
-                        if let Some(v) = &from_value {
+                        if let Some((p, len, i, byte)) = string {
+                            let shown = if byte.is_ascii() { format!("{:?}", byte as char) } else { format!("{byte:#04x}") };
+                            op.push(("type", match &orig_ty { Ok(t) => J::Str(t.clone()), Err(_) => J::Null }));
+                            op.push(("size", J::UInt(1)));
+                            op.push(("string", J::Obj(vec![("address", hex(addr)), ("len", J::UInt(len as u64)), ("byte_index", J::UInt(i as u64)), ("byte_address", hex(p + i as u64))])));
+                            line(out, format_args!("retrace:   left is a string of {len} bytes at {p:#x}; following byte {i} ({shown}), the first that differs from right"))?;
+                        } else if let Some(v) = &from_value {
                             op.push(("type", J::Null));
                             op.push(("size", J::UInt(size)));
                             op.push(("size_from", J::Str("value".into())));
@@ -2475,7 +2542,7 @@ impl Exec<'_> {
                             line(out, format_args!("retrace:   left is a value of type {t} at {addr:#x} ({size} bytes)"))?;
                         }
                         let found = self.cmd_goto(n as usize, k, &mut std::io::sink())
-                            .and_then(|()| self.cmd_last_write(&Operand::Addr(addr), Some(size), &mut std::io::sink()));
+                            .and_then(|()| self.cmd_last_write(&Operand::Addr(faddr), Some(size), &mut std::io::sink()));
                         match found {
                             Ok(extra) => {
                                 let lw = J::Obj(overlay(self.state_fields(), extra));
@@ -2485,7 +2552,7 @@ impl Exec<'_> {
                                 let (sn, sk) = pos_of(&lw);
                                 let stored = get(&lw, "found") == Some(&J::Bool(true)) && get_str(&lw, "kind") == Some("store");
                                 // A store's value is followed back to the memory it was copied or read from.
-                                let mut chase = if stored { Some(self.chase_value(sn as usize, sk, get_u64(&lw, "thread").unwrap_or(0) as u32, addr, size, 0)) } else { None };
+                                let mut chase = if stored { Some(self.chase_value(sn as usize, sk, get_u64(&lw, "thread").unwrap_or(0) as u32, faddr, size, 0)) } else { None };
                                 // The operand is itself in a receive buffer: the chase starts at the sender's store, as it
                                 // does after a client-side copy, and the read is its first crossing (one hop).
                                 if !stored && get_str(&lw, "kind") == Some("received") {
@@ -2495,11 +2562,17 @@ impl Exec<'_> {
                                     if let (Some(sl), Some(src)) = (sl, src) {
                                         if get_str(&sl, "kind") == Some("store") {
                                             let (p, th) = (pos_of(&sl), get_u64(&sl, "thread").unwrap_or(0) as u32);
-                                            let entry = J::Obj(vec![("address", hex(addr)), ("load", J::Null), ("last_write", without(&lw, "sender_last_write"))]);
+                                            let entry = J::Obj(vec![("address", hex(faddr)), ("load", J::Null), ("last_write", without(&lw, "sender_last_write"))]);
+                                            let sender_copy = crate::explain::own_copy(&sl);
                                             chase = Some(match self.chase_value(p.0 as usize, p.1, th, src, size, 1) {
-                                                Chase::Origin(mut o) => { o.via.insert(0, entry); Chase::Origin(o) }
-                                                Chase::Computed { loc, .. } => Chase::Origin(Origin { address: src, load: J::Null, last_write: with_computed(sl, Some(&loc)), stopped: None, via: vec![entry] }),
-                                                Chase::Stuck(why) => Chase::Origin(Origin { address: addr, load: J::Null, last_write: lw.clone(), stopped: Some(why), via: vec![] }),
+                                                Chase::Origin(mut o) => {
+                                                    o.via.insert(0, entry);
+                                                    for c in &mut o.copies { c.0 += 1; }
+                                                    if let Some(c) = sender_copy { o.copies.insert(0, (1, c)); }
+                                                    Chase::Origin(o)
+                                                }
+                                                Chase::Computed { loc, .. } => Chase::Origin(Origin { address: src, load: J::Null, last_write: with_computed(sl, Some(&loc)), stopped: None, via: vec![entry], copies: vec![] }),
+                                                Chase::Stuck(why) => Chase::Origin(Origin { address: faddr, load: J::Null, last_write: lw.clone(), stopped: Some(why), via: vec![], copies: vec![] }),
                                                 bug @ Chase::Bug(_) => bug,
                                             });
                                         }
@@ -2515,16 +2588,29 @@ impl Exec<'_> {
                                         let first = o.via.first();
                                         let at = first.and_then(|v| get(v, "address")).and_then(|a| match a { J::Str(s) => u64::from_str_radix(s.trim_start_matches("0x"), 16).ok(), _ => None }).unwrap_or(o.address);
                                         let load_shown = first.and_then(|v| get(v, "load")).unwrap_or(&o.load).clone();
-                                        // A copy made by the program's own code on another line is its line to keep.
-                                        if !temporary && get(&lw, "file").is_some_and(|f| *f != J::Null) && crate::explain::is_own_frame(&lw)
-                                            && get_str(&lw, "file").is_some_and(|f| !f.contains("/rustc/") && !f.contains("/rustlib/")) {
-                                            let th = get_u64(&lw, "thread").unwrap_or(0);
-                                            line(out, format_args!("retrace:   copied by {} on thread {th}, ({sn}, {sk})", loc_text(&lw)))?;
-                                        }
+                                        // Every copy the program's own code made, from the operand back: the operand's own first.
+                                        let mut copies: Vec<(usize, J)> = Vec::new();
+                                        if !temporary { if let Some(c) = crate::explain::own_copy(&lw) { copies.push((0, c)); } }
+                                        let last_pos = get(&o.last_write, "position").cloned();
+                                        let last_found = get(&o.last_write, "found") == Some(&J::Bool(true));
+                                        // The origin's own writer is the `last write:` line below, not a copy.
+                                        copies.extend(o.copies.iter().filter(|(_, c)| !(last_found && get(c, "position") == last_pos.as_ref())).cloned());
+                                        let print_copy = |out: &mut W, c: &J| -> Result<(), String> {
+                                            let th = get_u64(c, "thread").unwrap_or(0);
+                                            let (cn, ck) = pos_of(c);
+                                            line(out, format_args!("retrace:   copied by {} on thread {th}, ({cn}, {ck})", loc_text(c)))
+                                        };
+                                        let own_first = copies.first().is_some_and(|(n0, c)| *n0 == 0 && get(c, "position") == get(&lw, "position"));
+                                        if own_first { print_copy(out, &copies[0].1)?; }
                                         if load_shown == J::Null { line(out, format_args!("retrace:   left came from {at:#x}"))?; }
                                         else { line(out, format_args!("retrace:   left came from {at:#x} (read in {})", loc_text(&load_shown)))?; }
                                         let (wn, wk) = pos_of(&o.last_write);
-                                        for v in &o.via { if let Some(r) = get(v, "last_write") { print_received(out, r)?; } }
+                                        // The crossings and the copies, in the order the chase met them.
+                                        let rest = &copies[usize::from(own_first)..];
+                                        for j in 0..=o.via.len() {
+                                            for (_, c) in rest.iter().filter(|(b, _)| *b == j) { print_copy(out, c)?; }
+                                            if let Some(r) = o.via.get(j).and_then(|v| get(v, "last_write")) { print_received(out, r)?; }
+                                        }
                                         if get(&o.last_write, "found") == Some(&J::Bool(true)) {
                                             print_writer(out, &o.last_write, tyname, (wn, wk))?;
                                             children_after_read(out, &o.last_write, &children, &threads, &trace, &mut children_listed)?;
@@ -2538,6 +2624,7 @@ impl Exec<'_> {
                                         op.push(("temporary", J::Bool(temporary)));
                                         let mut origin = vec![("address", hex(at)), ("load", o.load), ("last_write", o.last_write.clone())];
                                         if !o.via.is_empty() { origin.push(("via", J::Arr(o.via))); }
+                                        if !copies.is_empty() { origin.push(("copies", J::Arr(copies.into_iter().map(|(_, c)| c).collect()))); }
                                         if let Some(why) = o.stopped { origin.push(("stopped", J::Str(why))); }
                                         op.push(("origin", J::Obj(origin)));
                                         op.push(("last_write", lw));

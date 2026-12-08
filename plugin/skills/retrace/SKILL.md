@@ -120,7 +120,7 @@ stdout (last 20 lines):
   panics aren't listed.
 
 `retrace debug <trace> --script explain` does the next step for a failing test in one command: the panic, the
-program's own frame, and for an `assert_eq!` on a primitive value the last write to the left operand, plus an
+program's own frame, and for an `assert_eq!` on a primitive value or a string (its first differing byte) the last write to the left operand, the program's own copies on the way, plus an
 `ask:` command to go further.
 
 ### Who wrote this value

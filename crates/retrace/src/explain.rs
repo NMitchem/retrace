@@ -61,6 +61,8 @@ const RUNTIME: [&str; 8] = ["std::", "core::", "alloc::", "__rustc::", "rust_pan
 /// system library image (those frames carry `library`), and is not the Rust runtime or the test harness.
 pub fn is_own_frame(frame: &J) -> bool {
     if get(frame, "library").is_some_and(|l| !matches!(l, J::Null)) { return false; }
+    // A dependency fetched by cargo is not the program: its source sits under cargo's registry or git checkouts.
+    if get_str(frame, "file").is_some_and(|f| f.contains("/.cargo/registry/") || f.contains("/.cargo/git/")) { return false; }
     let Some(name) = get_str(frame, "function") else { return false };
     // A name may print with a leading `<`, as in `<std::...>::f`, and a C symbol with one more underscore.
     // `<X as Y>::f` is the runtime's when either X or Y is.
@@ -70,6 +72,69 @@ pub fn is_own_frame(frame: &J) -> bool {
         let bare = name.strip_prefix('_').unwrap_or(name);
         RUNTIME.iter().any(|p| name.starts_with(p) || bare.starts_with(p))
     })
+}
+
+/// The program's own line that made the copy a found store `lw` is: the store's own function when that is the program's
+/// code with a line, else the first frame of its backtrace that is (a `memmove` called from `push_str`, say). Code in
+/// the Rust distribution and in a dependency is never the program's. `{function, file, line, thread, position}`.
+pub fn own_copy(lw: &J) -> Option<J> {
+    if get(lw, "found") != Some(&J::Bool(true)) || get_str(lw, "kind") != Some("store") { return None; }
+    let ok = |f: &J| is_own_frame(f) && get_u64(f, "line").is_some()
+        && get_str(f, "file").is_some_and(|p| !p.contains("/rustc/") && !p.contains("/rustlib/"));
+    let hit = if ok(lw) { Some(lw.clone()) } else { match get(lw, "frames") { Some(J::Arr(fs)) => fs.iter().find(|f| ok(f)).cloned(), _ => None } }?;
+    let field = |k: &str| get(&hit, k).cloned().unwrap_or(J::Null);
+    Some(J::Obj(vec![("function", field("function")), ("file", field("file")), ("line", field("line")),
+        ("thread", get(lw, "thread").cloned().unwrap_or(J::Null)), ("position", get(lw, "position").cloned().unwrap_or(J::Null))]))
+}
+
+/// Whether a type from the debug info is a string: `str`, `String`, or a box or `Cow` of `str`, behind any references.
+pub fn is_str_type(t: &str) -> bool {
+    let mut t = t.trim();
+    while let Some(r) = t.strip_prefix('&') { t = r.trim_start().strip_prefix("mut ").unwrap_or(r.trim_start()); }
+    matches!(t, "str" | "String" | "alloc::string::String")
+        || ["Box<str", "alloc::boxed::Box<str", "Cow<str", "alloc::borrow::Cow<str"].iter().any(|p| t.starts_with(p))
+}
+
+/// The string in the panic message's `left:` or `right:` line (`key` includes the colon), when it is a quoted Rust
+/// string as `Debug` prints it, unescaped.
+pub fn quoted_value(message: &str, key: &str) -> Option<Vec<u8>> {
+    let v = message.lines().find_map(|l| l.trim().strip_prefix(key))?.trim();
+    let inner = v.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::new();
+    let mut it = inner.chars();
+    while let Some(c) = it.next() {
+        if c != '\\' { out.push(c); continue; }
+        match it.next()? {
+            'n' => out.push('\n'), 'r' => out.push('\r'), 't' => out.push('\t'), '0' => out.push('\0'),
+            '"' => out.push('"'), '\'' => out.push('\''), '\\' => out.push('\\'),
+            'u' => {
+                if it.next()? != '{' { return None; }
+                let hex: String = it.by_ref().take_while(|&c| c != '}').collect();
+                out.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?);
+            }
+            _ => return None,
+        }
+    }
+    Some(out.into_bytes())
+}
+
+/// Where a string's bytes `want` are, given its address `addr`: a word among the first three there that points at
+/// memory holding exactly `want`, else the same of the three words each of those points at. `read(va, len)` is
+/// the readable prefix. No field order is assumed.
+pub fn find_string(read: &mut dyn FnMut(u64, usize) -> Vec<u8>, addr: u64, want: &[u8]) -> Option<u64> {
+    let words = |bytes: &[u8]| -> Vec<u64> { bytes.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().expect("8 bytes"))).collect() };
+    let holds = |read: &mut dyn FnMut(u64, usize) -> Vec<u8>, p: u64| p != 0 && read(p, want.len()) == want;
+    let first = words(&read(addr, 24));
+    for &p in &first { if holds(read, p) { return Some(p); } }
+    for w in first.into_iter().filter(|&w| w != 0) {
+        for p in words(&read(w, 24)) { if holds(read, p) { return Some(p); } }
+    }
+    None
+}
+
+/// The index of the first byte at which `left` and `right` differ, or the shorter length when one is a prefix of the other.
+pub fn first_difference(left: &[u8], right: &[u8]) -> usize {
+    left.iter().zip(right).position(|(a, b)| a != b).unwrap_or(left.len().min(right.len()))
 }
 
 /// The index of the first frame of the program's own code.
@@ -358,6 +423,34 @@ pub fn walk(steps: &[Step], s: usize, a0: u64, size: u64) -> Result<Walk, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_quoted_value_is_unescaped_and_a_number_is_not_a_string() {
+        let m = "assertion failed\nleft: \"a\\\"b\\n\\u{e9}\"\nright: 7";
+        assert_eq!(quoted_value(m, "left:"), Some("a\"b\n\u{e9}".as_bytes().to_vec()));
+        assert_eq!(quoted_value(m, "right:"), None);
+    }
+
+    #[test]
+    fn a_string_is_found_by_its_bytes_whatever_the_field_order() {
+        let mem = |va: u64, len: usize| -> Vec<u8> {
+            // 0x100: (cap, ptr 0x200, len); 0x300: a pointer to 0x100's kind of triple at 0x100; 0x200: "hello"
+            let mut m = vec![0u8; 0x400];
+            m[0x100..0x108].copy_from_slice(&5u64.to_le_bytes());
+            m[0x108..0x110].copy_from_slice(&0x200u64.to_le_bytes());
+            m[0x110..0x118].copy_from_slice(&5u64.to_le_bytes());
+            m[0x200..0x205].copy_from_slice(b"hello");
+            m[0x300..0x308].copy_from_slice(&0x100u64.to_le_bytes());
+            let va = va as usize;
+            m[va.min(0x400)..(va + len).min(0x400)].to_vec()
+        };
+        assert_eq!(find_string(&mut { mem }, 0x100, b"hello"), Some(0x200));
+        assert_eq!(find_string(&mut { mem }, 0x300, b"hello"), Some(0x200), "one level of indirection");
+        assert_eq!(find_string(&mut { mem }, 0x100, b"world"), None);
+        assert_eq!(first_difference(b"abcX", b"abcxyz"), 3);
+        assert_eq!(first_difference(b"ab", b"abc"), 2);
+        assert!(is_str_type("&&str") && is_str_type("alloc::string::String") && !is_str_type("&[u8]"));
+    }
 
     fn frame(function: &str, library: Option<&str>) -> J {
         let mut v = vec![("function", J::Str(function.into())), ("file", J::Str("src/lib.rs".into())), ("line", J::UInt(7))];

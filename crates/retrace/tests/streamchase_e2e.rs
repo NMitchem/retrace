@@ -304,3 +304,38 @@ fn explain_crosses_a_relay_to_the_store() {
     assert_eq!(text.matches("retrace:   received from sendto (133)").count(), 2, "{text}");
     let _ = std::fs::remove_file(&trace);
 }
+
+/// A string operand (an HTTP body asserted as a `&str`): `explain` follows its first differing byte across the
+/// connection, and names the server's line that copied the wrong separator.
+#[test]
+fn explain_follows_a_string_to_the_line_that_copied_it() {
+    let Some((trace, o, text)) = chase("strcopy") else { return };
+    let op = &o["panics"][0]["operand"];
+    assert_eq!(op["size"], 1, "{o}");
+    assert_eq!(op["string"]["byte_index"], 2, "{o}");
+    assert!(op["string"]["len"].as_u64().is_some() && op["string"]["address"].is_string() && op["string"]["byte_address"].is_string(), "{o}");
+    assert!(op["origin"]["via"].as_array().is_some_and(|v| !v.is_empty()), "no received hop: {o}");
+    let join = source_line("rs/tcpchase.rs", "// JOIN");
+    let copies = op["origin"]["copies"].as_array().unwrap_or_else(|| panic!("no copies: {o}"));
+    assert!(copies.iter().any(|c| c["line"].as_u64() == Some(join) && c["file"].as_str().is_some_and(|f| f.ends_with("tcpchase.rs"))), "the JOIN line {join}: {o}");
+    assert_eq!(op["origin"]["last_write"]["found"], false, "the literal: {o}");
+    let at = |p: &str| text.lines().position(|l| l.contains(p)).unwrap_or_else(|| panic!("no {p:?}:\n{text}"));
+    let (s, r) = (at("left is a string"), at("received from"));
+    let join_at = text.lines().position(|l| l.contains("retrace:   copied by") && l.contains(&format!("tcpchase.rs:{join}"))).unwrap_or_else(|| panic!("no copied by JOIN:\n{text}"));
+    assert!(s < r && r < join_at, "order {s} {r} {join_at}:\n{text}");
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// The same for a body the standard library computed: the chase crosses the connection and ends at the digit store.
+#[test]
+fn explain_follows_a_string_to_where_it_was_computed() {
+    let Some((trace, o, text)) = chase("strcomputed") else { return };
+    let op = &o["panics"][0]["operand"];
+    assert_eq!(op["string"]["byte_index"], 0, "{o}");
+    assert!(op["origin"]["via"].as_array().is_some_and(|v| !v.is_empty()), "no received hop: {o}");
+    let lw = &op["origin"]["last_write"];
+    assert!(lw["function"].as_str().is_some_and(|f| f.starts_with("core::num::flt2dec")), "{o}");
+    assert!(lw["frames"].as_array().is_some_and(|fs| fs.iter().any(|f| f["function"].as_str().is_some_and(|n| n.contains("core::fmt")))), "{o}");
+    assert!(text.lines().any(|l| l.starts_with("retrace:   received from sendto (133) on thread 1, (")), "{text}");
+    let _ = std::fs::remove_file(&trace);
+}

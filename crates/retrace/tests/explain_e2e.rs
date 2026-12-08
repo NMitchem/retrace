@@ -284,3 +284,18 @@ fn explain_does_not_skip_an_atomic_write() {
     assert!(!out.contains(&format!("lib.rs:{new}")) || out.contains("last write"), "must not name the constructor as the origin:\n{out}");
     assert!(out.contains(&format!("counter.rs:{bump}")), "the fetch_add line {bump}:\n{out}");
 }
+
+/// A `String` operand with no sockets: its first differing byte is followed to the `push_str` of the wrong literal.
+#[test]
+fn explain_follows_a_string_operand() {
+    if !lldb_runs() { util::announce("SKIPPED explain_follows_a_string_operand: lldb did not run. This gate did NOT run."); return; }
+    let (rec, trace) = util::record_dynamic_args(retrace_guest::TCPCHASE, &["plain"]);
+    assert_eq!(rec.code, 101, "record: {}", rec.stderr);
+    let (code, out, err) = debug(trace.to_str().unwrap(), &["--script", "explain"]);
+    assert_eq!(code, 0, "{err}");
+    let src = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../retrace-guest/rs/tcpchase.rs")).unwrap();
+    let wrong = 1 + src.lines().position(|l| l.contains("// WRONG")).unwrap();
+    assert!(out.lines().any(|l| l.starts_with("retrace:   left is a string of 6 bytes at ") && l.contains("following byte 3 ('X')")), "the string line:\n{out}");
+    assert!(out.contains(&format!("tcpchase.rs:{wrong}")), "the marked line {wrong}:\n{out}");
+    let _ = std::fs::remove_file(&trace);
+}

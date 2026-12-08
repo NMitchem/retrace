@@ -10,6 +10,10 @@
 //   tcpchase computed   the server formats 7.0 with `format!`: the chase crosses the connection and ends at the digit store
 //                       in core::num::flt2dec, which computed the byte (an integer's digits are looked up in a table
 //                       instead, and the chase then ends at that read of the table)
+//   tcpchase strcopy    a client asserts on a response body as a string; the server joins two header values into it,
+//                       copying the separator at the line marked JOIN, and that line copies the wrong literal
+//   tcpchase strcomputed  as strcopy, but the body is `format!("{}", 7.0)`, computed by the standard library
+//   tcpchase plain      no sockets: a String built by push_str of a wrong literal, then an assert on it
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 
@@ -46,17 +50,51 @@ fn serve_table(l: TcpListener) {
     s.write_all(text.as_bytes()).unwrap(); // SEND
 }
 
+fn body_of(response: &str) -> &str {
+    response.split("\r\n\r\n").nth(1).unwrap()
+}
+
+// The server of a response body: it reads the request, slices out the two values of `X` without copying and joins them.
+fn serve_strcopy(l: TcpListener, computed: bool) {
+    let (mut s, _) = l.accept().unwrap();
+    let mut req = [0u8; 64];
+    let n = s.read(&mut req).unwrap();
+    let text = std::str::from_utf8(&req[..n]).unwrap();
+    let mut values = text.lines().filter_map(|l| l.strip_prefix("X: "));
+    let (a, b) = (values.next().unwrap(), values.next().unwrap());
+    let body = if computed {
+        format!("{}", std::hint::black_box(7.0f64))
+    } else {
+        let mut joined = String::new();
+        joined.push_str(a);
+        joined.push_str(std::hint::black_box("; ")); // JOIN
+        joined.push_str(b);
+        format!("\"{}\"", joined)
+    };
+    let response = format!("HTTP/1.1 200 OK\r\n\r\n{}", body);
+    s.write_all(response.as_bytes()).unwrap(); // SEND
+}
+
 #[repr(align(8))]
 struct Aligned([u8; 8]);
 
 fn main() {
     let mode = std::env::args().nth(1).unwrap_or_else(|| "copy".into());
+    if mode == "plain" {
+        let mut built = String::new();
+        built.push_str("abc");
+        built.push_str(std::hint::black_box("XYZ")); // WRONG
+        assert_eq!(built, "abcxyz", "the built string");
+        return;
+    }
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let upstream = l.local_addr().unwrap().port();
     let mut port = upstream;
     let server = match mode.as_str() {
         "computed" => std::thread::spawn(move || serve_computed(l)),
         "table" => std::thread::spawn(move || serve_table(l)),
+        "strcopy" => std::thread::spawn(move || serve_strcopy(l, false)),
+        "strcomputed" => std::thread::spawn(move || serve_strcopy(l, true)),
         "relay" => {
             let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
             port = l2.local_addr().unwrap().port();
@@ -67,7 +105,13 @@ fn main() {
         _ => std::thread::spawn(move || serve_copy(l)),
     };
     let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    if mode == "direct" {
+    if mode == "strcopy" || mode == "strcomputed" {
+        c.write_all(b"GET / HTTP/1.1\r\nX: a\r\nX: b\r\n\r\n").unwrap(); // REQUEST
+        let mut resp = String::new();
+        c.read_to_string(&mut resp).unwrap(); // RECV
+        let want = if mode == "strcopy" { "\"a, b\"" } else { "3" };
+        assert_eq!(body_of(&resp), want, "the response body");
+    } else if mode == "direct" {
         // The assert reads the receive buffer itself: its operand is a reference into the buffer, with no copy first.
         let mut buf = Aligned([0u8; 8]);
         c.read_exact(&mut buf.0).unwrap(); // RECV
