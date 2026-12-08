@@ -1063,6 +1063,26 @@ impl GuestKqueues {
     pub fn tcp_reset(&self, fd: u64) -> bool {
         self.socks.fds.get(&fd).is_some_and(|e| { let e = &self.socks.ends[e]; e.tcp && e.reset })
     }
+    /// M65 §3e: would a blocking read of at least one byte on in-program TCP end `fd` wait for its peer? Nothing is
+    /// unread, the peer is open and has not shut its write side, the end is not reset (its read answers the reset),
+    /// holds no error and has not shut its own read side (its read is 0). `None` for any other descriptor, and for an
+    /// end whose count the model lost.
+    pub fn tcp_read_waits(&self, fd: u64) -> Option<bool> {
+        let e = &self.socks.ends[self.socks.fds.get(&fd)?];
+        if !e.tcp { return None; }
+        let p = &self.socks.ends[&e.peer];
+        let unread = e.unread?;
+        Some(unread == 0 && (p.open > 0 || p.pending) && !p.shut_wr && !e.reset && e.error.is_none() && !e.shut_rd)
+    }
+
+    /// M65 §3e: can a write on in-program TCP end `fd` still wait for room, rather than fail? The end is not reset
+    /// and has not shut its write side, and its peer is open. `false` for any other descriptor.
+    pub fn tcp_write_waits(&self, fd: u64) -> bool {
+        let Some(e) = self.socks.fds.get(&fd).map(|e| &self.socks.ends[e]) else { return false };
+        let p = &self.socks.ends[&e.peer];
+        e.tcp && !e.reset && !e.shut_wr && (p.open > 0 || p.pending)
+    }
+
     /// M65: does listener `id` still exist (some descriptor of it is open)?
     pub fn listener_exists(&self, id: u64) -> bool { self.tcp.listeners.contains_key(&id) }
     /// M65: the pending server ends of listener `id`, oldest first.

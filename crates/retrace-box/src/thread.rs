@@ -143,6 +143,16 @@ pub enum BlockReason {
     /// Woken only by a signal the argument mask lets through (`ThreadTable::interrupt`), which runs
     /// its handler and returns `EINTR`. With no signal source left it is the deadlock wall (D1).
     SigSuspend { saved_mask: u32 },
+    /// M65 §3e: parked in a blocking `accept` on the TCP listener at guest descriptor `fd`, which had no
+    /// connection pending. The thread's context is rewound onto its `svc` (`Box_::park_socket_call`), so it
+    /// re-issues the call when `Box_::wake_socket_waiters` wakes it. Never timed.
+    SockAccept { fd: u64 },
+    /// M65 §3e: parked in a blocking read on the in-program TCP end at `fd` with nothing to read. `deadline` is
+    /// on the guest clock, from `SO_RCVTIMEO`; `Box_::sock_timed_out` answers `EAGAIN` there.
+    SockRecv { fd: u64, deadline: Option<u64> },
+    /// M65 §3e: parked in a blocking write on the in-program TCP end at `fd` that its peer's buffer cannot take.
+    /// `deadline` is from `SO_SNDTIMEO`; `Box_::sock_timed_out` answers the bytes already written, or `EAGAIN`.
+    SockSend { fd: u64, deadline: Option<u64> },
 }
 
 impl BlockReason {
@@ -152,10 +162,11 @@ impl BlockReason {
     pub fn deadline(&self) -> Option<u64> {
         match *self {
             BlockReason::Kevent { deadline, .. } | BlockReason::Cv { deadline, .. }
-            | BlockReason::Sem { deadline, .. } | BlockReason::Poll { deadline } => deadline,
+            | BlockReason::Sem { deadline, .. } | BlockReason::Poll { deadline }
+            | BlockReason::SockRecv { deadline, .. } | BlockReason::SockSend { deadline, .. } => deadline,
             BlockReason::Sleep { deadline } => Some(deadline),
             BlockReason::Join { .. } | BlockReason::Wait { .. } | BlockReason::Parked | BlockReason::Yield
-            | BlockReason::Mutex { .. } | BlockReason::SigSuspend { .. } => None,
+            | BlockReason::Mutex { .. } | BlockReason::SigSuspend { .. } | BlockReason::SockAccept { .. } => None,
         }
     }
 }
@@ -590,6 +601,14 @@ impl ThreadTable {
             .collect()
     }
 
+    /// M65 §3e: every thread parked in a socket call, with its reason, in table order. Pure.
+    pub fn sock_waiters(&self) -> Vec<(usize, BlockReason)> {
+        self.threads.iter().enumerate().filter_map(|(tid, t)| match t.state {
+            ThreadState::Blocked(r @ (BlockReason::SockAccept { .. } | BlockReason::SockRecv { .. } | BlockReason::SockSend { .. })) => Some((tid, r)),
+            _ => None,
+        }).collect()
+    }
+
     /// M48 §3c–§3d: make `tid`, blocked in a timed-wait primitive, runnable. Its caller writes the
     /// reply (`Box_::deliver_wake`).
     ///
@@ -607,8 +626,11 @@ impl ThreadTable {
         // M55 §3h: the same holds for a semaphore or `kevent` waiter, because a signal that is
         // deliverable interrupts it at the raise; only a masked one can be pending here, and it rides
         // through the wake until the unmask (M16).
+        // M65 §3e: a parked socket call is the same: a deliverable signal is refused at the raise, so only a masked
+        // one can be pending, and it stays so across the wake.
         let pending = if matches!(self.threads[tid].state,
-            ThreadState::Blocked(BlockReason::Sleep { .. } | BlockReason::Sem { .. } | BlockReason::Kevent { .. })) {
+            ThreadState::Blocked(BlockReason::Sleep { .. } | BlockReason::Sem { .. } | BlockReason::Kevent { .. }
+                | BlockReason::SockAccept { .. } | BlockReason::SockRecv { .. } | BlockReason::SockSend { .. })) {
             self.threads[tid].pending & !self.threads[tid].mask
         } else {
             self.threads[tid].pending
@@ -621,8 +643,9 @@ impl ThreadTable {
         }
         assert!(matches!(self.threads[tid].state,
                 ThreadState::Blocked(BlockReason::Kevent { .. } | BlockReason::Cv { .. } | BlockReason::Sleep { .. }
-                    | BlockReason::Sem { .. } | BlockReason::Mutex { .. } | BlockReason::Poll { .. })),
-            "wake of thread {tid}, which is {:?}, not blocked in a psynch, kevent, poll, sleep or semaphore wait",
+                    | BlockReason::Sem { .. } | BlockReason::Mutex { .. } | BlockReason::Poll { .. }
+                    | BlockReason::SockAccept { .. } | BlockReason::SockRecv { .. } | BlockReason::SockSend { .. })),
+            "wake of thread {tid}, which is {:?}, not blocked in a psynch, kevent, poll, sleep, semaphore or socket wait",
             self.threads[tid].state);
         self.threads[tid].state = ThreadState::Runnable;
         Ok(())

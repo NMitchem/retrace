@@ -795,6 +795,8 @@ impl Box_ {
         let caller = self.threads.current();
         let ctx = self.save_ctx();
         let id = self.threads.reset_for_exec(caller, ctx, ignored);
+        // M65 §3e: no other thread survives an exec, so none is parked, and no write is half done.
+        self.sockpark = net::SockPark::default();
         // SETSIGMASK replaces the caller's mask (which `reset_for_exec` kept); `sigcantmask` bits never hold.
         if let Some(m) = img.spawn.as_ref().and_then(|p| p.sigmask) {
             self.threads.set_mask_of(0, retrace_arch::SIG_SETMASK, m & !Self::SIG_CANT_MASK);

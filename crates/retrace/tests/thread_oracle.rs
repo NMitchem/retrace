@@ -482,3 +482,12 @@ fn a_wrong_thread_on_an_exec_landmark_is_a_divergence() {
     assert_eq!(rep.code, 3, "CLI exit 3 is the Divergence convention; stderr:\n{}", rep.stderr);
     assert!(rep.stderr.contains("schedule diverged"), "the detail names the schedule; stderr:\n{}", rep.stderr);
 }
+
+/// M65 Task 6: a blocking `accept` parks its thread and is re-issued after the wake, so its landmark carries the
+/// thread that made it, and the schedule that decides which thread that is is not recorded. `tcp_dyn blocking`'s
+/// server thread accepts while main sleeps; its landmark (30) retagged to main must diverge as the schedule.
+#[test]
+fn a_retagged_tcp_accept_diverges() {
+    retag_fixture_where_and_expect_divergence(retrace_guest::TCP_DYN, &["blocking"], "accept (30)",
+        |num, _| num == 30);
+}

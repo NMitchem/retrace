@@ -596,6 +596,14 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
             }
         }
         match stop {
+            // M65 §3e: a blocking socket call that would wait for another thread of the program parks its thread: it
+            // blocks, its pc is rewound onto the `svc`, and it is resumed on that `svc` with its own `x0`. No landmark
+            // is appended, so replay decides the same from the model (see `ReplaySession::advance`). This arm is the
+            // first of the match, ahead of the iovec arm, the generic arm and `would_block`.
+            Stop::Syscall { num, args } if b.park_socket_call(num, args).map_err(wall_or_bug)? => {
+                b.set_x0_err_and_return(args[0], false);
+                continue;
+            }
             Stop::Syscall { num, args } if num == SYS_EXIT => {
                 let final_snap = b.snapshot();          // final-memory landmark
                 // M17: the clean-exit path only — see `assert_no_stranded_signals`. The crash path
@@ -1798,8 +1806,8 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 // M65 5b: a writev on an in-program TCP end is answered by the model's room, never the host's.
                 let (ret, err, writes, console_write) = match b.tcp_write_plan(num, args)? {
                     retrace_box::TcpWrite::Answer(r, e) => (r, e, Vec::new(), None),
-                    retrace_box::TcpWrite::Clip(n) => b.guest_iovec(num, args, Some(n)).map_err(wall_or_bug)?,
-                    retrace_box::TcpWrite::Plain => b.guest_iovec(num, args, None).map_err(wall_or_bug)?,
+                    retrace_box::TcpWrite::Clip(n) => b.guest_iovec(num, args, b.send_skip(), Some(n)).map_err(wall_or_bug)?,
+                    retrace_box::TcpWrite::Plain => b.guest_iovec(num, args, b.send_skip(), None).map_err(wall_or_bug)?,
                 };
                 if let Some((stream, bytes)) = console_write { console.write(stream, &bytes); }
                 w.append(&Event::Syscall { num, args, ret, ret1: 0, err, writes, thread, clock: b.take_host_clock(), net: None })
@@ -2873,6 +2881,12 @@ impl ReplaySession {
         loop {
             match self.b.run() {
                 Stop::Syscall { num, args } => {
+                    // M65 §3e: the mirror of record's first arm. The same call with the same arguments decides from the
+                    // model alone, so a call record parked is parked here, and no event is consumed for it.
+                    if self.b.park_socket_call(num, args).map_err(|m| Divergence { landmark: self.idx, pc: self.b.position(), detail: m })? {
+                        self.b.set_x0_err_and_return(args[0], false);
+                        continue;
+                    }
                     let pc = self.b.position();
                     if num == SYS_EXIT {
                         // Verify Exit, then the final-memory landmark.

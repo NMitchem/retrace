@@ -304,3 +304,126 @@ fn a_tampered_clipped_write_return_diverges() {
     let _ = std::fs::remove_file(&t);
     let _ = std::fs::remove_file(&trace);
 }
+
+// ---- M65 task 6: a blocking call that waits for another thread of the program parks its thread ----
+
+// A server thread's blocking accept waits for the client thread's connect; hello goes over and its echo back.
+row!(blocking_matches_native, "blocking");
+
+// A blocking write of 2 * TCP_CAPACITY + 12345 bytes moves in pieces while a thread reads it in 7000-byte chunks.
+row!(bigwrite_matches_native, "bigwrite");
+
+/// SO_RCVTIMEO and SO_SNDTIMEO (T0-timeo): the recv with nothing sent is EAGAIN after the timeout, and the send with
+/// no reader moves bytes before it times out.
+#[test]
+fn timeo_matches_native() {
+    let out = matches_native(&["timeo"]);
+    assert!(out.contains("recv rc=-1 errno=EAGAIN\nrecv waited the timeout: yes\n"), "{out}");
+}
+
+/// The wait is on the synthetic clock: a 25 s timeout is recorded in well under 20 s of host time. Were the recorder to
+/// sleep for it, the bounded run would be killed.
+#[test]
+fn a_timeout_is_not_waited_for_on_the_host() {
+    let trace = trace_path();
+    let rec = util::run_bounded(util::bin(), &["record", "-o", trace.to_str().unwrap(), retrace_guest::TCP_DYN, "timeo", "25"], &[], 20);
+    let out = String::from_utf8_lossy(&rec.stdout).into_owned();
+    assert_eq!(rec.code, Some(0), "the recording ended inside its bound. stdout:\n{out}\nstderr:\n{}", rec.stderr);
+    assert!(out.contains("recv rc=-1 errno=EAGAIN\nrecv waited the timeout: yes\n"), "{out}");
+    let rp = util::run_bounded(util::bin(), &["replay", trace.to_str().unwrap()], &[], 20);
+    assert_eq!((rp.code, rp.stdout.as_slice()), (Some(0), rec.stdout.as_slice()), "replay: {}", rp.stderr);
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// Review Focus 1: a reader parked in a blocking read wakes when its peer closes, and reads end of file.
+#[test]
+fn a_parked_reader_wakes_at_its_peers_close() {
+    let out = matches_native(&["closewake"]);
+    assert_eq!(out, "read 0\n");
+}
+
+/// Review Focus 2: closing one dup of an end is not end of file, so the reader stays parked until the other copy writes.
+#[test]
+fn closing_one_dup_is_not_end_of_file() {
+    let out = matches_native(&["dupclose"]);
+    assert_eq!(out, "one copy closed\nread 1\n");
+}
+
+/// A handled signal to a thread parked in a socket call is a wall: whether the call is interrupted or restarted is
+/// not modelled. The signal is raised after the thread parked, by main.
+#[test]
+fn a_handled_signal_to_a_parked_socket_call_is_a_wall() {
+    assert_wall("parksig", "before the signal\n", "a handled signal (SIGUSR1) to thread ",
+        ", blocked in recvfrom on a socket: whether the call is interrupted or restarted is not modelled", "signals");
+}
+
+/// Every event of `trace` with its landmark index (the replay session's `idx`).
+fn indexed(trace: &Path) -> Vec<(usize, Event)> { retrace_trace::Reader::open(trace).unwrap().into_iter().enumerate().collect() }
+
+/// A checkpoint at `(from, 0)`, continued to `to`, must equal a cold seek to `(to, 0)`: the thread, the registers, the
+/// parked thread's saved context, the box state (the guest sockets and what the parked calls remember) and memory.
+fn warm_matches_cold(trace: &Path, from: usize, to: usize) -> String {
+    use retrace_core::ReplaySession;
+    let cp = retrace_core::seek(trace, from, 0).unwrap().checkpoint();
+    let warm = {
+        let mut s = ReplaySession::from_checkpoint(trace, &cp).unwrap();
+        s.advance_to_landmark(to).unwrap_or_else(|d| panic!("warm: diverged at {}: {}", d.landmark, d.detail));
+        (s.current_thread(), s.dbg_regs(), s.dbg_regs_of(0), s.dbg_regs_of(1), s.dbg_fp_regs(), s.dbg_internal_state(), s.snapshot().1)
+    };
+    let cold = retrace_core::seek(trace, to, 0).unwrap();
+    assert_eq!(warm.0, cold.current_thread(), "thread: checkpointed vs cold");
+    assert_eq!(warm.1, cold.dbg_regs(), "registers: checkpointed vs cold");
+    assert_eq!((warm.2, warm.3), (cold.dbg_regs_of(0), cold.dbg_regs_of(1)), "the saved contexts: checkpointed vs cold");
+    assert_eq!(warm.4, cold.dbg_fp_regs(), "FP/SIMD: checkpointed vs cold");
+    assert_eq!(warm.5, cold.dbg_internal_state(), "box state, the sockets and the parked calls included: checkpointed vs cold");
+    assert!(cold.diff_memory(&warm.6).is_none(), "memory: checkpointed vs cold");
+    warm.5
+}
+
+/// Restore parity: main's `read` of the echo parks (no landmark), the server thread runs, and a checkpoint taken just
+/// after the server's read holds main parked. Continued to the landmark after the server's write, which wakes main, it
+/// equals a cold seek there, and main has re-issued nothing yet: the wake is box state both runs rebuild alike.
+#[test]
+fn a_seek_into_a_parked_read_equals_a_cold_one() {
+    let (_, trace) = matches_native_keep(&["blocking"]);
+    let ev = indexed(&trace);
+    let server_read = ev.iter().find_map(|(i, e)| match e {
+        Event::Syscall { num: 3 | 396, thread, ret: 5, err: false, .. } if *thread != 0 => Some(*i),
+        _ => None,
+    }).expect("the server thread's read of hello");
+    let echo = ev.iter().find_map(|(i, e)| match e {
+        Event::Syscall { num: 4 | 397, thread, args, err: false, .. } if *thread != 0 && *i > server_read && args[2] == 5 => Some(*i),
+        _ => None,
+    }).expect("the server thread's echo");
+    let parked = retrace_core::seek(&trace, server_read + 1, 0).unwrap().dbg_internal_state();
+    assert!(parked.contains("parked: {0: ("), "main is parked in its read at the checkpoint:\n{parked}");
+    let woken = warm_matches_cold(&trace, server_read + 1, echo + 1);
+    assert!(woken.contains("parked: {}"), "the echo woke main:\n{woken}");
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// The same for a parked write: a checkpoint taken after the server's first read holds main parked in its
+/// `write` with its first piece (TCP_CAPACITY bytes) already moved. Continued to the write's own landmark, which
+/// answers the whole length and counts only the rest, it equals a cold seek there; a restore that forgot the
+/// piece would count it twice.
+#[test]
+fn a_seek_into_a_parked_write_equals_a_cold_one() {
+    let (_, trace) = matches_native_keep(&["bigwrite"]);
+    let ev = indexed(&trace);
+    let first_read = ev.iter().find_map(|(i, e)| match e {
+        Event::Syscall { num: 3 | 396, thread, ret: 7000, err: false, .. } if *thread != 0 => Some(*i),
+        _ => None,
+    }).expect("the server thread's first read");
+    let write = ev.iter().find_map(|(i, e)| match e {
+        Event::Syscall { num: 4 | 397, thread: 0, ret, args, err: false, .. } if args[2] == 2 * 262144 + 12345 => {
+            assert_eq!(*ret, 2 * 262144 + 12345, "the write answers its whole length");
+            Some(*i)
+        }
+        _ => None,
+    }).expect("main's write of the whole buffer");
+    let parked = retrace_core::seek(&trace, first_read + 1, 0).unwrap().dbg_internal_state();
+    assert!(parked.contains("send_done: {0: 262144}"), "main is parked with its first piece moved:\n{parked}");
+    let done = warm_matches_cold(&trace, first_read + 1, write + 1);
+    assert!(done.contains("send_done: {}") && done.contains("parked: {}"), "the write finished:\n{done}");
+    let _ = std::fs::remove_file(&trace);
+}

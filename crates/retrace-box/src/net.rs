@@ -35,6 +35,20 @@ pub(crate) struct Held {
     staged: Option<i32>,
 }
 
+/// M65 §3e: what the parked socket calls remember. Box state (`BoxState.sockpark`), rebuilt on both sides from
+/// the guest's own calls, so nothing about parking is recorded.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SockPark {
+    /// Bytes of a blocking write already moved to the peer while its thread was parked, by thread. Set when a piece
+    /// is written, and cleared by the call's own landmark (`note_fd_effects`) or by its timeout.
+    pub send_done: BTreeMap<usize, u64>,
+    /// The thread a connection from outside the program is granted to (a later task's idle point hands one over). An
+    /// accept by that thread does not park. Always `None` until then.
+    pub accept_from_host: Option<usize>,
+    /// Per parked thread: the syscall number it re-issues, and for a send the room that wakes it.
+    parked: BTreeMap<usize, (u64, u64)>,
+}
+
 /// M65 5b: the model's answer for a write on an in-program TCP end (`Box_::tcp_write_plan`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TcpWrite {
@@ -330,12 +344,8 @@ impl Box_ {
                 .ok_or_else(|| format!("accept on guest fd {lfd}: the model has a pending connection (end {end}) that record holds no host descriptor for"))?;
             (fd, AcceptFrom::InProgram)
         } else {
-            let blocking = self.gkq.listener_nonblock(id) == Some(false);
-            let readable = self.fds.host(lfd).is_some_and(|h| host_poll(h, libc::POLLIN, 0) & libc::POLLIN != 0);
-            if blocking && !readable {
-                return Err(retrace_arch::wall(retrace_arch::WallCategory::Threads, format!(
-                    "accept on fd {lfd} would wait for a connection; waiting is not modelled yet")));
-            }
+            // Nothing held. A blocking accept with nothing pending in the model was parked before it got here
+            // (`park_socket_call`), so this is a non-blocking one, or one the host was granted: the host answers it.
             return Ok(None);
         };
         // The accepted socket inherits the listener's O_NONBLOCK as of this call (T0-accept).
@@ -375,25 +385,35 @@ impl Box_ {
     /// Both sides, from `note_fd_effects` before its early return on an error: the recording's answer to a write on
     /// an in-program TCP end must be the model's (R-T5b-exact). `Clip(n)` returns exactly `n`; `Answer` is `EAGAIN`;
     /// `Plain` is forwarded, so only the safe bound `ret <= len` holds.
-    pub(crate) fn check_tcp_write(&self, num: u64, args: [u64; 8], ret: u64, err: bool) -> Result<(), String> {
+    /// `done` is what a parked write had already moved (its call's `ret` counts it).
+    pub(crate) fn check_tcp_write(&self, num: u64, args: [u64; 8], ret: u64, err: bool, done: u64) -> Result<(), String> {
         let Some((len, _)) = self.tcp_write_len(num, args) else { return Ok(()) };
         if !self.gkq.io_end(args[0]).is_some_and(|e| e.tcp) { return Ok(()); }
         let bad = |want: String| Err(format!("write on TCP fd {}: the recording answers ret={ret:#x} err={err}, the model answers {want}", args[0]));
-        match self.tcp_write_plan(num, args)? {
-            TcpWrite::Clip(n) if err || ret != n => bad(format!("exactly {n} bytes")),
+        match self.tcp_write_plan_after(num, args, done)? {
+            TcpWrite::Clip(n) if err || ret != done + n => bad(format!("exactly {} bytes", done + n)),
             TcpWrite::Answer(r, e) if err != e || ret != r => bad(format!("errno {r}")),
             TcpWrite::Plain if !err && ret > len => bad(format!("at most {len} bytes")),
             _ => Ok(()),
         }
     }
 
+    /// Bytes of the current thread's blocking write already moved while it was parked (0 for any other call).
+    pub fn send_skip(&self) -> u64 { self.sockpark.send_done.get(&self.threads.current()).copied().unwrap_or(0) }
+
     pub fn tcp_write_plan(&self, num: u64, args: [u64; 8]) -> Result<TcpWrite, String> {
+        self.tcp_write_plan_after(num, args, self.send_skip())
+    }
+
+    /// `tcp_write_plan` for a call whose first `skip` bytes a parked write already moved.
+    fn tcp_write_plan_after(&self, num: u64, args: [u64; 8], skip: u64) -> Result<TcpWrite, String> {
         let Some((len, flags)) = self.tcp_write_len(num, args) else { return Ok(TcpWrite::Plain) };
+        let len = len.saturating_sub(skip);
         let Some(e) = self.gkq.io_end(args[0]).filter(|e| e.tcp) else { return Ok(TcpWrite::Plain) };
         if self.gkq.tcp_reset(args[0]) { return Ok(TcpWrite::Plain); }
         let Some(held) = e.held else { return Ok(TcpWrite::Plain) };
         let room = gkq::TCP_CAPACITY.saturating_sub(held);
-        // A blocking call longer than the room is `would_block`'s wall, which ran first.
+        // A blocking call longer than the room parks (`park_socket_call`) and is `Plain` once it fits.
         if len <= room || !(e.nonblock || flags & MSG_DONTWAIT != 0) { return Ok(TcpWrite::Plain); }
         Ok(if room >= gkq::TCP_LOWAT { TcpWrite::Clip(room) } else { TcpWrite::Answer(retrace_arch::EWOULDBLOCK, true) })
     }
@@ -409,16 +429,38 @@ impl Box_ {
         if self.stall.is_none() || !matches!(num, retrace_arch::SYS_WRITE | retrace_arch::SYS_WRITE_NOCANCEL | retrace_arch::SYS_SENDTO | 413) {
             return Ok(None);
         }
+        let skip = self.send_skip();
         let n = match self.tcp_write_plan(num, args)? {
-            TcpWrite::Plain => return Ok(None),
+            TcpWrite::Plain if skip == 0 => return Ok(None),
+            // The last call of a write that was parked: the host takes what is left after the pieces it already took,
+            // and the answer counts them. An error (the peer closed meanwhile) is the host's own.
+            TcpWrite::Plain => {
+                let mut host = args;
+                host[1] = args[1] + skip;
+                host[2] = args[2] - skip;
+                let (ret, _ret1, err, _writes) = self.forward_and_diff(num, host);
+                return Ok(Some((if err { ret } else { ret + skip }, err)));
+            }
             TcpWrite::Answer(ret, err) => return Ok(Some((ret, err))),
             TcpWrite::Clip(n) => n,
         };
+        self.host_write_exact(num, args, skip, n)?;
+        Ok(Some((skip + n, false)))
+    }
+
+    /// Record-only: write exactly `n` bytes of the call's buffer, from offset `skip`, to the host; between short host
+    /// writes it polls `POLLOUT`, bounded by `CATCH_UP_SECS`. A host error is a bug: the model said the host would
+    /// take them. The pieces of a parked write and a clipped non-blocking write both come here.
+    fn host_write_exact(&mut self, num: u64, args: [u64; 8], skip: u64, n: u64) -> Result<(), String> {
         let fd = args[0];
+        if matches!(num, SYS_WRITEV | SYS_WRITEV_NOCANCEL) {
+            let (ret, err, _, _) = self.guest_iovec(num, args, skip, Some(n))?;
+            return if err || ret != n { Err(format!("writev of {n} bytes on guest fd {fd}: the host answered ret={ret} err={err}")) } else { Ok(()) };
+        }
         let mut done = 0u64;
         while done < n {
             let mut host = args;
-            host[1] = args[1] + done;
+            host[1] = args[1] + skip + done;
             host[2] = n - done;
             // A write call's kernel writes into guest memory are none, so the diff's `writes` are ignored.
             let (ret, _ret1, err, _writes) = self.forward_and_diff(num, host);
@@ -431,7 +473,7 @@ impl Box_ {
                 self.wait_host(fd, h, libc::POLLOUT, "room for the rest of a clipped write", |r| r & libc::POLLOUT != 0)?;
             }
         }
-        Ok(Some((n, false)))
+        Ok(())
     }
 
     /// Record-only, before a read: wait until the host holds what the model says the read will see, so the forwarded
@@ -573,5 +615,157 @@ impl Box_ {
             }
             _ => Ok(false),
         }
+    }
+}
+
+/// How a blocking call of a parkable family reads its length.
+enum ParkLen { Direct(u64), Iov(u64, u64) }
+
+impl Box_ {
+    /// M65 §3e: a blocking socket call on an in-program TCP end, or on a guest listener, that would wait for another
+    /// thread of the program parks its thread instead of being forwarded (or refused): the thread blocks as
+    /// `SockAccept`, `SockRecv` or `SockSend`, its `ELR_EL1` is rewound onto the `svc`, and `Ok(true)` tells the
+    /// caller to resume it (`set_x0_err_and_return(args[0], false)`), which leaves it on its own `svc` with its own
+    /// `x0`. It re-issues the call when `wake_socket_waiters` wakes it; the call then runs the same rules again, on
+    /// whatever the model holds by then. Nothing is recorded: record and replay call this first for every syscall
+    /// and decide from the model alone, so the schedule stays a pure function of the program's own calls.
+    ///
+    /// Returns `Ok(false)` unless every condition holds: the call is one `is_socket_wait` lists (not `recvmsg` or
+    /// `sendmsg`, which keep their refusals), the descriptor is an in-program TCP end or a guest listener (never an
+    /// outside end, a pipe or a socket pair), the call is blocking (neither the end's `O_NONBLOCK` nor
+    /// `MSG_DONTWAIT`), and it would wait:
+    /// - accept: no connection is pending, and the host has not granted this thread one. Record's `outside_held` is
+    ///   never consulted, because replay's model cannot see it: the decision must be the same on both sides;
+    /// - read family: a length over 0 and `gkq::tcp_read_waits`;
+    /// - write family: `remaining = len - send_done` is over the room `TCP_CAPACITY - peer_unread`, on an end that
+    ///   can still wait (`tcp_write_waits`). With room of `TCP_LOWAT` or more, a piece of `room` bytes is written
+    ///   first (the host's write on record, `note_write` on both) and counted in `send_done`.
+    pub fn park_socket_call(&mut self, num: u64, args: [u64; 8]) -> Result<bool, String> {
+        if !retrace_arch::is_socket_wait(num) || matches!(num, 27 | 401 | 28 | 402) { return Ok(false); }
+        let (tid, fd) = (self.threads.current(), args[0]);
+        if matches!(num, retrace_arch::SYS_ACCEPT | retrace_arch::SYS_ACCEPT_NOCANCEL) {
+            let Some(id) = self.gkq.listener_of(fd) else { return Ok(false) };
+            if self.gkq.listener_nonblock(id) != Some(false) || self.gkq.tcp_pending(id) > 0
+                || self.sockpark.accept_from_host == Some(tid) { return Ok(false); }
+            self.park(thread::BlockReason::SockAccept { fd }, num, 0);
+            return Ok(true);
+        }
+        let read = matches!(num, retrace_arch::SYS_READ | retrace_arch::SYS_READ_NOCANCEL | retrace_arch::SYS_RECVFROM
+            | retrace_arch::SYS_RECVFROM_NOCANCEL | SYS_READV | SYS_READV_NOCANCEL);
+        let (flags, len) = match num {
+            retrace_arch::SYS_READ | retrace_arch::SYS_READ_NOCANCEL | retrace_arch::SYS_WRITE | retrace_arch::SYS_WRITE_NOCANCEL =>
+                (0, ParkLen::Direct(args[2])),
+            retrace_arch::SYS_RECVFROM | retrace_arch::SYS_RECVFROM_NOCANCEL | retrace_arch::SYS_SENDTO | 413 =>
+                (args[3], ParkLen::Direct(args[2])),
+            _ => (0, ParkLen::Iov(args[1], args[2])),
+        };
+        let Some(e) = self.gkq.io_end(fd).filter(|e| e.tcp && !e.external) else { return Ok(false) };
+        if e.nonblock || flags & MSG_DONTWAIT != 0 { return Ok(false); }
+        let len = match len {
+            ParkLen::Direct(n) => n,
+            ParkLen::Iov(va, cnt) => match self.iov_total(va, cnt) { Some(n) => n, None => return Ok(false) },
+        };
+        if len == 0 { return Ok(false); }
+        if read {
+            if self.gkq.tcp_read_waits(fd) != Some(true) { return Ok(false); }
+            let deadline = e.rcvtimeo.map(|t| self.now_guest().saturating_add(t));
+            self.park(thread::BlockReason::SockRecv { fd, deadline }, num, 0);
+            return Ok(true);
+        }
+        // The write family.
+        if !self.gkq.tcp_write_waits(fd) { return Ok(false); }
+        let Some(held) = e.held else { return Ok(false) };
+        let done = self.send_skip();
+        let remaining = len.checked_sub(done).ok_or_else(|| format!(
+            "a parked write on guest fd {fd} has moved {done} bytes of a call of {len}"))?;
+        let room = gkq::TCP_CAPACITY.saturating_sub(held);
+        if remaining <= room { return Ok(false); }
+        // The call must be one the box could forward: its buffer reachable, its entries too.
+        if matches!(num, SYS_WRITEV | SYS_WRITEV_NOCANCEL) {
+            if !matches!(self.iovec_prepare(num, args)?, IovPrep::Forward { partial: false, reader: false, .. }) { return Ok(false); }
+        } else if self.prepare_forward_pointers(num, &args).is_err() {
+            return Ok(false);
+        }
+        let need = if room >= gkq::TCP_LOWAT {
+            // A piece now, then wait for the reader. The piece activates the peer's knotes as a write of that size does.
+            if self.stall.is_some() { self.host_write_exact(num, args, done, room)?; }
+            self.gkq.note_write(fd, room)?;
+            self.sockpark.send_done.insert(tid, done + room);
+            self.wake_kevent_waiters()?;
+            self.wake_poll_waiters()?;
+            self.wake_socket_waiters()?;
+            (remaining - room).min(gkq::TCP_LOWAT)
+        } else {
+            remaining.min(gkq::TCP_LOWAT)
+        };
+        let deadline = e.sndtimeo.map(|t| self.now_guest().saturating_add(t));
+        self.park(thread::BlockReason::SockSend { fd, deadline }, num, need);
+        Ok(true)
+    }
+
+    /// Block the current thread as `reason` and rewind its `ELR_EL1` onto the `svc` (`park_on_svc`'s two moves).
+    fn park(&mut self, reason: thread::BlockReason, num: u64, need: u64) {
+        self.sockpark.parked.insert(self.threads.current(), (num, need));
+        self.park_on_svc_as(reason);
+    }
+
+    /// M65 §3e: wake every thread parked in a socket call whose condition the model now meets, in thread order. It
+    /// runs at the end of `note_fd_effects` on both sides, and after a parked write's piece. The woken thread is
+    /// only made runnable: it is still on its `svc` and issues the call again.
+    /// - `SockAccept`: a connection is pending, or the listener is gone (the call then answers its own error);
+    /// - `SockRecv`: unread bytes, the peer closed or shut its write side, an error, or the end is gone;
+    /// - `SockSend`: the room is what the write needs (the lower of what is left and `TCP_LOWAT`), or the end can no
+    ///   longer wait (the peer closed or reset it), where the call goes to the host and records its answer.
+    pub(crate) fn wake_socket_waiters(&mut self) -> Result<(), String> {
+        for (tid, reason) in self.threads.sock_waiters() {
+            use thread::BlockReason as B;
+            let go = match reason {
+                B::SockAccept { fd } => self.gkq.listener_of(fd).is_none_or(|id| self.gkq.tcp_pending(id) > 0),
+                B::SockRecv { fd, .. } => self.gkq.tcp_read_waits(fd) != Some(true),
+                B::SockSend { fd, .. } => {
+                    let need = self.sockpark.parked.get(&tid).map_or(0, |p| p.1);
+                    !self.gkq.tcp_write_waits(fd)
+                        || self.gkq.io_end(fd).and_then(|e| e.held).is_none_or(|h| gkq::TCP_CAPACITY.saturating_sub(h) >= need)
+                }
+                _ => unreachable!("sock_waiters lists only socket reasons"),
+            };
+            if go {
+                self.sockpark.parked.remove(&tid);
+                self.threads.wake(tid)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// M65 §3e (T0-timeo): `tid`'s parked socket call reached its deadline. The thread leaves the call: its pc moves
+    /// past the `svc` (undoing the rewind) and the answer is native's: `EAGAIN` for a read, and for a write the bytes
+    /// it already moved, or `EAGAIN` if none. Below the trace, so a refusal panics with its text on both sides.
+    pub(crate) fn sock_timed_out(&mut self, tid: usize) {
+        let send = matches!(self.threads.state_of(tid), thread::ThreadState::Blocked(thread::BlockReason::SockSend { .. }));
+        self.sockpark.parked.remove(&tid);
+        let done = self.sockpark.send_done.remove(&tid).unwrap_or(0);
+        let (ret, err) = if send && done > 0 { (done, false) } else { (retrace_arch::EWOULDBLOCK, true) };
+        self.deliver_wake(tid, ret, err, &[]).unwrap_or_else(|m| panic!("{m}"));
+        if tid == self.threads.current() {
+            let pc = self.vcpu.get_reg(reg::PC).unwrap();
+            self.vcpu.set_reg(reg::PC, pc + 4).unwrap();
+            let elr = self.vcpu.get_sys(sysreg::ELR_EL1).unwrap();
+            self.vcpu.set_sys(sysreg::ELR_EL1, elr + 4).unwrap();
+        } else {
+            let ctx = self.threads.ctx_mut(tid);
+            ctx.regs.pc += 4;
+            ctx.elr += 4;
+        }
+    }
+
+    /// The syscall number a thread parked in a socket call re-issues, for the raise's refusal text.
+    pub(crate) fn parked_call(&self, tid: usize) -> Option<u64> { self.sockpark.parked.get(&tid).map(|p| p.0) }
+
+    /// M65 §3e: the write the current thread's landmark finishes had `done` bytes moved while it was parked.
+    /// Cleared here, so a call that failed, or a thread that never parked, leaves nothing behind.
+    pub(crate) fn take_send_done(&mut self, num: u64) -> u64 {
+        if !matches!(num, retrace_arch::SYS_WRITE | retrace_arch::SYS_WRITE_NOCANCEL | SYS_WRITEV | SYS_WRITEV_NOCANCEL
+            | retrace_arch::SYS_SENDTO | 413) { return 0; }
+        self.sockpark.send_done.remove(&self.threads.current()).unwrap_or(0)
     }
 }

@@ -23,16 +23,25 @@
 //   tcp_dyn backlog    listen(1), two connects: the second finds the queue full (a wall under retrace)
 //   tcp_dyn udpbind    bind of a datagram socket (a wall under retrace)
 //   tcp_dyn unixbind   bind of a Unix-domain socket path (a wall under retrace)
+//   tcp_dyn blocking   a server thread's blocking accept waits for the client thread's connect; hello and its echo
+//   tcp_dyn timeo      SO_RCVTIMEO and SO_SNDTIMEO (argv[2] seconds, default 1): a recv with nothing sent, a send with no reader
+//   tcp_dyn bigwrite   a blocking write of 2 * 262144 + 12345 bytes of a pattern, read in 7000-byte chunks by a thread
+//   tcp_dyn closewake  a thread parked in a blocking read returns 0 when its peer closes
+//   tcp_dyn dupclose   closing one dup of the peer's end is not end of file; the other dup's write wakes the reader
+//   tcp_dyn parksig    a handled SIGUSR1 to a thread parked in recv (a wall under retrace)
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/event.h>
+#include <time.h>
+#include <mach/mach_time.h>
 #include <sys/ioctl.h>
 #include <sys/uio.h>
 #include <sys/socket.h>
@@ -578,6 +587,171 @@ static void mode_kqreset(void) {
     close(l);
 }
 
+/// A connected pair over a 127.0.0.1 listener with BLOCKING ends: the connect completes without an accept.
+static int bpair(int *c, int *s) {
+    struct sockaddr_storage la;
+    int l = listener(AF_INET, "127.0.0.1", &la, 8);
+    *c = socket(AF_INET, SOCK_STREAM, 0);
+    if (connect(*c, (struct sockaddr *)&la, sizeof(struct sockaddr_in)) != 0) { RC("connect", -1); exit(1); }
+    *s = accept(l, 0, 0);
+    if (*s < 0) { RC("accept", -1); exit(1); }
+    return l;
+}
+
+static void nap(int ms) { struct timespec t = { ms / 1000, (ms % 1000) * 1000000L }; nanosleep(&t, 0); }
+
+static long now_ms(void) {
+    mach_timebase_info_data_t tb;
+    mach_timebase_info(&tb);
+    return (long)(mach_absolute_time() * tb.numer / tb.denom / 1000000);
+}
+
+// blocking: the server thread's accept comes first and waits; the client thread connects, writes and reads the echo.
+static int g_l;
+static struct sockaddr_storage g_la;
+static void *blocking_server(void *arg) {
+    (void)arg;
+    int s = accept(g_l, 0, 0);
+    if (s < 0) { RC("accept", s); return 0; }
+    char b[16];
+    long n = read(s, b, sizeof b);
+    if (n > 0) SAY("server got %.*s", (int)n, b);
+    else RC("server read", n);
+    write(s, b, n > 0 ? n : 0);
+    close(s);
+    return 0;
+}
+static void mode_blocking(void) {
+    g_l = listener(AF_INET, "127.0.0.1", &g_la, 8);
+    pthread_t t;
+    pthread_create(&t, 0, blocking_server, 0);
+    nap(100);
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    if (connect(c, (struct sockaddr *)&g_la, sizeof(struct sockaddr_in)) != 0) { RC("connect", -1); exit(1); }
+    write(c, "hello", 5);
+    char b[16];
+    long n = read(c, b, sizeof b);
+    if (n > 0) SAY("client got %.*s", (int)n, b);
+    else RC("client read", n);
+    pthread_join(t, 0);
+    close(c);
+    close(g_l);
+}
+
+static void mode_timeo(int secs) {
+    int c, s;
+    int l = bpair(&c, &s);
+    struct timeval tv = { secs, 0 };
+    RC("setsockopt SO_RCVTIMEO", setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv));
+    char b[16];
+    long t0 = now_ms();
+    RC("recv", recv(s, b, sizeof b, 0));
+    long dt = now_ms() - t0;
+    SAY("recv waited the timeout: %s", dt >= secs * 1000 - 100 && dt < secs * 1000 + 2000 ? "yes" : "no");
+    RC("setsockopt SO_SNDTIMEO", setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv));
+    static char big[1 << 20];
+    t0 = now_ms();
+    long n = write(c, big, sizeof big);
+    dt = now_ms() - t0;
+    SAY("send moved some bytes: %s", n > 0 && n <= (long)sizeof big ? "yes" : "no");
+    SAY("send ended by the timeout or by room: %s", n == (long)sizeof big || (dt >= secs * 1000 - 100 && dt < secs * 1000 + 2000) ? "yes" : "no");
+    close(c);
+    close(s);
+    close(l);
+}
+
+#define BIGLEN (2 * 262144 + 12345)
+static unsigned char bigpat(long i) { return (unsigned char)((i * 7 + 3) % 251); }
+static void *bigreader(void *arg) {
+    int s = *(int *)arg;
+    static unsigned char buf[7000];
+    long total = 0;
+    int ok = 1;
+    for (;;) {
+        long n = read(s, buf, sizeof buf);
+        if (n <= 0) break;
+        for (long i = 0; i < n; i++) if (buf[i] != bigpat(total + i)) ok = 0;
+        total += n;
+    }
+    SAY("server read %ld bytes, pattern ok: %s", total, ok ? "yes" : "no");
+    return 0;
+}
+static void mode_bigwrite(void) {
+    int c, s;
+    int l = bpair(&c, &s);
+    pthread_t t;
+    pthread_create(&t, 0, bigreader, &s);
+    static unsigned char out[BIGLEN];
+    for (long i = 0; i < BIGLEN; i++) out[i] = bigpat(i);
+    long n = write(c, out, BIGLEN);
+    close(c);
+    pthread_join(t, 0);
+    SAY("client wrote %ld bytes", n);
+    close(s);
+    close(l);
+}
+
+static void *reader_of(void *arg) {
+    int fd = *(int *)arg;
+    char b[8];
+    long n = read(fd, b, sizeof b);
+    SAY("read %ld", n);
+    return 0;
+}
+static void mode_closewake(void) {
+    int c, s;
+    int l = bpair(&c, &s);
+    pthread_t t;
+    pthread_create(&t, 0, reader_of, &c);
+    nap(100);
+    close(s);
+    pthread_join(t, 0);
+    close(c);
+    close(l);
+}
+static void mode_dupclose(void) {
+    int c, s;
+    int l = bpair(&c, &s);
+    int d = dup(s);
+    pthread_t t;
+    pthread_create(&t, 0, reader_of, &c);
+    nap(100);
+    close(s);
+    nap(100);
+    SAY("one copy closed");
+    write(d, "x", 1);
+    pthread_join(t, 0);
+    close(d);
+    close(c);
+    close(l);
+}
+
+static void on_usr1(int sig) { (void)sig; }
+static void *parked_recv(void *arg) {
+    int fd = *(int *)arg;
+    char b[8];
+    long n = recv(fd, b, sizeof b, 0);
+    SAY("recv rc=%ld errno=%s", n, en(errno));
+    return 0;
+}
+static void mode_parksig(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_usr1;
+    sigaction(SIGUSR1, &sa, 0);
+    int c, s;
+    int l = bpair(&c, &s);
+    pthread_t t;
+    pthread_create(&t, 0, parked_recv, &c);
+    nap(100);
+    SAY("before the signal");
+    pthread_kill(t, SIGUSR1);
+    pthread_join(t, 0);
+    close(c);
+    close(s);
+    close(l);
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IONBF, 0);
     signal(SIGPIPE, SIG_IGN);
@@ -604,6 +778,12 @@ int main(int argc, char **argv) {
     else if (!strcmp(m, "backlog")) mode_backlog();
     else if (!strcmp(m, "udpbind")) mode_udpbind();
     else if (!strcmp(m, "unixbind")) mode_unixbind();
+    else if (!strcmp(m, "blocking")) mode_blocking();
+    else if (!strcmp(m, "timeo")) mode_timeo(argc > 2 ? atoi(argv[2]) : 1);
+    else if (!strcmp(m, "bigwrite")) mode_bigwrite();
+    else if (!strcmp(m, "closewake")) mode_closewake();
+    else if (!strcmp(m, "dupclose")) mode_dupclose();
+    else if (!strcmp(m, "parksig")) mode_parksig();
     else { SAY("unknown mode %s", m); return 2; }
     return 0;
 }
