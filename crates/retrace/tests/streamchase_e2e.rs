@@ -214,3 +214,37 @@ fn explain_stops_at_computed_bytes_and_says_so() {
     assert!(text.contains("last write: core::num::flt2dec"), "{text}");
     let _ = std::fs::remove_file(&trace);
 }
+
+/// The assert reads the receive buffer directly, with no copy first: `explain` still crosses the connection and
+/// follows the sender's copy of the field back to the line that set it.
+#[test]
+fn explain_follows_the_senders_copies_when_the_assert_reads_the_receive_buffer() {
+    let Some((trace, o, text)) = chase("direct") else { return };
+    let op = &o["panics"][0]["operand"];
+    let via = op["origin"]["via"].as_array().unwrap_or_else(|| panic!("no received hop: {o}"));
+    assert_eq!(via[0]["last_write"]["kind"], "received", "{o}");
+    assert_eq!(via[0]["last_write"]["sent"]["thread"], 1, "{o}");
+    let field = source_line("rs/tcpchase.rs", "// FIELD");
+    let lw = &op["origin"]["last_write"];
+    assert_eq!(lw["kind"], "store", "{o}");
+    assert_eq!(lw["thread"], 1, "{o}");
+    assert_eq!(lw["computed"]["line"].as_u64(), Some(field), "the marked field line: {o}");
+    assert!(text.lines().any(|l| l.starts_with("retrace:   received from sendto (133) on thread 1, (")), "{text}");
+    assert!(text.contains(&format!("tcpchase.rs:{field}")), "{text}");
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// An integer's digits are looked up in a table in the standard library: the chase crosses the connection and ends at
+/// that read, which nothing wrote.
+#[test]
+fn explain_stops_at_a_formatting_table_and_says_so() {
+    let Some((trace, o, text)) = chase("table") else { return };
+    let op = &o["panics"][0]["operand"];
+    assert!(op["origin"]["via"].as_array().is_some_and(|v| !v.is_empty()), "no received hop: {o}");
+    let load = op["origin"]["load"]["function"].as_str().unwrap_or("");
+    assert!(load.contains("core::fmt"), "the final read is in the formatting: {o}");
+    assert_eq!(op["origin"]["last_write"]["found"], false, "{o}");
+    assert!(text.contains("no earlier write to it: it holds what it held when the program started"), "{text}");
+    assert!(text.lines().any(|l| l.starts_with("retrace:   received from sendto (133) on thread 1, (")), "{text}");
+    let _ = std::fs::remove_file(&trace);
+}

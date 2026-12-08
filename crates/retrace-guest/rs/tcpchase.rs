@@ -4,6 +4,8 @@
 //
 //   tcpchase copy       the server copies a u64 it set at the line marked FIELD into its reply: the chase from the client's
 //                       operand crosses the connection and ends at that line
+//   tcpchase direct     as copy, but the client's assert reads its receive buffer itself, with no copy first
+//   tcpchase table      the server formats an integer with `format!("{}")`: the digit is looked up in a table in core::fmt
 //   tcpchase computed   the server formats 7.0 with `format!`: the chase crosses the connection and ends at the digit store
 //                       in core::num::flt2dec, which computed the byte (an integer's digits are looked up in a table
 //                       instead, and the chase then ends at that read of the table)
@@ -27,13 +29,33 @@ fn serve_computed(l: TcpListener) {
     s.write_all(text.as_bytes()).unwrap(); // SEND
 }
 
+fn serve_table(l: TcpListener) {
+    let (mut s, _) = l.accept().unwrap();
+    let n = std::hint::black_box(7u32);
+    let text = format!("{}", n); // FORMAT
+    s.write_all(text.as_bytes()).unwrap(); // SEND
+}
+
+#[repr(align(8))]
+struct Aligned([u8; 8]);
+
 fn main() {
     let mode = std::env::args().nth(1).unwrap_or_else(|| "copy".into());
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
-    let server = if mode == "computed" { std::thread::spawn(move || serve_computed(l)) } else { std::thread::spawn(move || serve_copy(l)) };
+    let server = match mode.as_str() {
+        "computed" => std::thread::spawn(move || serve_computed(l)),
+        "table" => std::thread::spawn(move || serve_table(l)),
+        _ => std::thread::spawn(move || serve_copy(l)),
+    };
     let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    if mode == "computed" {
+    if mode == "direct" {
+        // The assert reads the receive buffer itself: its operand is a reference into the buffer, with no copy first.
+        let mut buf = Aligned([0u8; 8]);
+        c.read_exact(&mut buf.0).unwrap(); // RECV
+        let got: &u64 = unsafe { &*(buf.0.as_ptr() as *const u64) };
+        assert_eq!(*got, 0x1122_3344_5566_7799, "the server's field");
+    } else if mode == "computed" || mode == "table" {
         let mut buf = [0u8; 1];
         c.read_exact(&mut buf).unwrap(); // RECV
         let got = buf[0];

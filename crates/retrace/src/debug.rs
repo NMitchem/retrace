@@ -2263,11 +2263,11 @@ impl Exec<'_> {
     /// memory it was read from, through registers, spills, copies and `memcpy`, and name that memory's writer; and
     /// again from that writer if it too only copied the value, up to `CHASE_HOPS` times. Leaves the cursor at the
     /// last writer it found.
-    fn chase_value(&mut self, n: usize, k: u64, t: u32, addr: u64, size: u64) -> Chase {
+    fn chase_value(&mut self, n: usize, k: u64, t: u32, addr: u64, size: u64, hop0: usize) -> Chase {
         let (mut at, mut a) = ((n, k, t), addr);
         let mut spent = 0u64;
         let mut last: Option<Origin> = None;
-        for hop in 0..=CHASE_HOPS {
+        for hop in hop0..=CHASE_HOPS {
             let stuck = |last: Option<Origin>, why: String| match last {
                 Some(o) => Chase::Origin(Origin { stopped: Some(why), ..o }),
                 None => Chase::Stuck(why),
@@ -2479,7 +2479,25 @@ impl Exec<'_> {
                                 let (sn, sk) = pos_of(&lw);
                                 let stored = get(&lw, "found") == Some(&J::Bool(true)) && get_str(&lw, "kind") == Some("store");
                                 // A store's value is followed back to the memory it was copied or read from.
-                                let chase = if stored { Some(self.chase_value(sn as usize, sk, get_u64(&lw, "thread").unwrap_or(0) as u32, addr, size)) } else { None };
+                                let mut chase = if stored { Some(self.chase_value(sn as usize, sk, get_u64(&lw, "thread").unwrap_or(0) as u32, addr, size, 0)) } else { None };
+                                // The operand is itself in a receive buffer: the chase starts at the sender's store, as it
+                                // does after a client-side copy, and the read is its first crossing (one hop).
+                                if !stored && get_str(&lw, "kind") == Some("received") {
+                                    let sl = get(&lw, "sender_last_write").cloned();
+                                    let src = get(&lw, "sent").and_then(|s| get_str(s, "source_address"))
+                                        .and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok());
+                                    if let (Some(sl), Some(src)) = (sl, src) {
+                                        if get_str(&sl, "kind") == Some("store") {
+                                            let (p, th) = (pos_of(&sl), get_u64(&sl, "thread").unwrap_or(0) as u32);
+                                            let entry = J::Obj(vec![("address", hex(addr)), ("load", J::Null), ("last_write", without(&lw, "sender_last_write"))]);
+                                            chase = Some(match self.chase_value(p.0 as usize, p.1, th, src, size, 1) {
+                                                Chase::Origin(mut o) => { o.via.insert(0, entry); Chase::Origin(o) }
+                                                Chase::Computed { loc, .. } => Chase::Origin(Origin { address: src, load: J::Null, last_write: with_computed(sl, Some(&loc)), stopped: None, via: vec![entry] }),
+                                                Chase::Stuck(why) => Chase::Origin(Origin { address: addr, load: J::Null, last_write: lw.clone(), stopped: Some(why), via: vec![] }),
+                                            });
+                                        }
+                                    }
+                                }
                                 let tyname = ty.as_ref().map(String::as_str).unwrap_or("");
                                 let no_source = |w: &J| get(w, "file").is_none_or(|f| *f == J::Null);
                                 match chase {
@@ -2495,10 +2513,11 @@ impl Exec<'_> {
                                             let th = get_u64(&lw, "thread").unwrap_or(0);
                                             line(out, format_args!("retrace:   copied by {} on thread {th}, ({sn}, {sk})", loc_text(&lw)))?;
                                         }
-                                        line(out, format_args!("retrace:   left came from {at:#x} (read in {})", loc_text(&load_shown)))?;
+                                        if load_shown == J::Null { line(out, format_args!("retrace:   left came from {at:#x}"))?; }
+                                        else { line(out, format_args!("retrace:   left came from {at:#x} (read in {})", loc_text(&load_shown)))?; }
                                         let (wn, wk) = pos_of(&o.last_write);
+                                        for v in &o.via { if let Some(r) = get(v, "last_write") { print_received(out, r)?; } }
                                         if get(&o.last_write, "found") == Some(&J::Bool(true)) {
-                                            for v in &o.via { if let Some(r) = get(v, "last_write") { print_received(out, r)?; } }
                                             print_writer(out, &o.last_write, tyname, (wn, wk))?;
                                             children_after_read(out, &o.last_write, &children, &threads, &trace, &mut children_listed)?;
                                             if pi == 0 { ask = ask_of(wn, wk); }
