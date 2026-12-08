@@ -74,6 +74,18 @@ pub fn is_own_frame(frame: &J) -> bool {
     })
 }
 
+/// Whether a frame is the Rust runtime or a system library image: what a copy's backtrace may pass on its way up.
+pub fn is_runtime_frame(frame: &J) -> bool {
+    if get(frame, "library").is_some_and(|l| !matches!(l, J::Null)) { return true; }
+    let Some(name) = get_str(frame, "function") else { return false };
+    let inner = name.trim_start_matches('<');
+    let parts: Vec<&str> = match inner.split_once(" as ") { Some((x, y)) => vec![x, y], None => vec![inner] };
+    parts.iter().any(|name| {
+        let bare = name.strip_prefix('_').unwrap_or(name);
+        RUNTIME.iter().any(|p| name.starts_with(p) || bare.starts_with(p))
+    })
+}
+
 /// The program's own line that made the copy a found store `lw` is: the store's own function when that is the program's
 /// code with a line, else the first frame of its backtrace that is (a `memmove` called from `push_str`, say). Code in
 /// the Rust distribution and in a dependency is never the program's. `{function, file, line, thread, position}`.
@@ -81,7 +93,14 @@ pub fn own_copy(lw: &J) -> Option<J> {
     if get(lw, "found") != Some(&J::Bool(true)) || get_str(lw, "kind") != Some("store") { return None; }
     let ok = |f: &J| is_own_frame(f) && get_u64(f, "line").is_some()
         && get_str(f, "file").is_some_and(|p| !p.contains("/rustc/") && !p.contains("/rustlib/"));
-    let hit = if ok(lw) { Some(lw.clone()) } else { match get(lw, "frames") { Some(J::Arr(fs)) => fs.iter().find(|f| ok(f)).cloned(), _ => None } }?;
+    // Walking up from the store may pass only Rust's runtime and system libraries (a `memmove` under `push_str`). The first
+    // other frame decides: the program's own line is the copy, a dependency's or anything else is not.
+    let hit = if ok(lw) { Some(lw.clone()) } else {
+        match get(lw, "frames") {
+            Some(J::Arr(fs)) => fs.iter().find(|f| !is_runtime_frame(f)).filter(|f| ok(f)).cloned(),
+            _ => None,
+        }
+    }?;
     let field = |k: &str| get(&hit, k).cloned().unwrap_or(J::Null);
     Some(J::Obj(vec![("function", field("function")), ("file", field("file")), ("line", field("line")),
         ("thread", get(lw, "thread").cloned().unwrap_or(J::Null)), ("position", get(lw, "position").cloned().unwrap_or(J::Null))]))
@@ -429,6 +448,33 @@ mod tests {
         let m = "assertion failed\nleft: \"a\\\"b\\n\\u{e9}\"\nright: 7";
         assert_eq!(quoted_value(m, "left:"), Some("a\"b\n\u{e9}".as_bytes().to_vec()));
         assert_eq!(quoted_value(m, "right:"), None);
+    }
+
+    fn frame_at(function: &str, file: Option<&str>, line: u64, library: Option<&str>) -> J {
+        let s = |v: Option<&str>| v.map_or(J::Null, |v| J::Str(v.to_string()));
+        J::Obj(vec![("function", J::Str(function.into())), ("file", s(file)), ("line", if file.is_some() { J::UInt(line) } else { J::Null }), ("library", s(library))])
+    }
+    fn store(frames: Vec<J>) -> J {
+        J::Obj(vec![("found", J::Bool(true)), ("kind", J::Str("store".into())), ("function", J::Str("_platform_memmove".into())),
+            ("file", J::Null), ("library", J::Str("libsystem_platform.dylib".into())), ("thread", J::UInt(1)), ("position", J::Arr(vec![J::UInt(3), J::UInt(4)])), ("frames", J::Arr(frames))])
+    }
+
+    #[test]
+    fn a_copy_is_the_programs_only_when_the_runtime_alone_lies_between() {
+        let own = frame_at("app::join", Some("/w/app/src/main.rs"), 72, None);
+        let memmove = frame_at("_platform_memmove", None, 0, Some("libsystem_platform.dylib"));
+        let push = frame_at("alloc::string::String::push_str", Some("/rustc/x/library/alloc/src/string.rs"), 1, None);
+        let dep = frame_at("hyper::proto::h1::encode", Some("/home/u/.cargo/registry/src/x/hyper-1.0/src/e.rs"), 9, None);
+        let c = own_copy(&store(vec![memmove.clone(), push.clone(), own.clone()])).expect("runtime frames are skipped");
+        assert_eq!(get_u64(&c, "line"), Some(72));
+        assert!(own_copy(&store(vec![memmove, dep, own])).is_none(), "a dependency's frame in between: nothing listed");
+    }
+
+    #[test]
+    fn equal_strings_and_a_true_prefix_differ_at_the_shorter_length() {
+        assert_eq!(first_difference(b"same", b"same"), 4);
+        assert_eq!(first_difference(b"sa", b"same"), 2);
+        assert_eq!(first_difference(b"", b""), 0);
     }
 
     #[test]

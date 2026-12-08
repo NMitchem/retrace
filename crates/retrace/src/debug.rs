@@ -2161,7 +2161,7 @@ enum StrOp {
     /// A string whose bytes could not be followed, and why.
     Missed(String),
     /// A string of `len` bytes at `p`; byte `i`, `byte`, is the first that differs from the right side.
-    Found { p: u64, len: usize, i: usize, byte: u8 },
+    Found { p: u64, len: usize, i: usize, byte: u8, equal: bool },
 }
 
 /// Where `explain`'s chase of a value ended.
@@ -2258,12 +2258,15 @@ impl Exec<'_> {
         let (Some(left), Some(right)) = (left, message.and_then(|m| quoted_value(m, "right:"))) else {
             return missed("the panic message does not show both sides as strings");
         };
-        let i = first_difference(&left, &right);
+        // Under `assert_ne!` the two sides are equal: byte 0 is followed, and the line says so.
+        let equal = left == right && !left.is_empty();
+        let i = if equal { 0 } else { first_difference(&left, &right) };
+        if left.is_empty() { return missed("the left string is empty"); }
         if i >= left.len() { return missed("the left string is a prefix of the right one, so none of its bytes differs"); }
         if self.cmd_goto(n, k, &mut std::io::sink()).is_err() { return missed("the position could not be reached"); }
         let sess = self.sess();
         match find_string(&mut |va, len| sess.read_mem_prefix(va, len), addr, &left) {
-            Some(p) => StrOp::Found { p, len: left.len(), i, byte: left[i] },
+            Some(p) => StrOp::Found { p, len: left.len(), i, byte: left[i], equal },
             None => missed(&format!("its {} bytes were not found at {addr:#x} or one pointer away", left.len())),
         }
     }
@@ -2508,12 +2511,12 @@ impl Exec<'_> {
                 }
                 // A string: its first byte that differs from the right side is the value followed.
                 let mut faddr = addr;
-                let mut string: Option<(u64, usize, usize, u8)> = None;
+                let mut string: Option<(u64, usize, usize, u8, bool)> = None;
                 let mut string_note: Option<String> = None;
                 if size.is_none() {
                     match self.string_operand(n as usize, k, addr, &orig_ty, messages.get(pi).and_then(Option::as_ref).map(String::as_str)) {
-                        StrOp::Found { p, len, i, byte } => {
-                            string = Some((p, len, i, byte));
+                        StrOp::Found { p, len, i, byte, equal } => {
+                            string = Some((p, len, i, byte, equal));
                             faddr = p + i as u64;
                             size = Some(1);
                             ty = Ok("u8".to_string());
@@ -2525,12 +2528,12 @@ impl Exec<'_> {
                 if let Some(why) = string_note { notes.push(why); }
                 match (&ty, size) {
                     (Ok(t), Some(size)) => {
-                        if let Some((p, len, i, byte)) = string {
+                        if let Some((p, len, i, byte, equal)) = string {
                             let shown = if byte.is_ascii() { format!("{:?}", byte as char) } else { format!("{byte:#04x}") };
                             op.push(("type", match &orig_ty { Ok(t) => J::Str(t.clone()), Err(_) => J::Null }));
                             op.push(("size", J::UInt(1)));
                             op.push(("string", J::Obj(vec![("address", hex(addr)), ("len", J::UInt(len as u64)), ("byte_index", J::UInt(i as u64)), ("byte_address", hex(p + i as u64))])));
-                            line(out, format_args!("retrace:   left is a string of {len} bytes at {p:#x}; following byte {i} ({shown}), the first that differs from right"))?;
+                            line(out, format_args!("retrace:   left is a string of {len} bytes at {p:#x}; following byte {i} ({shown}), {}", if equal { "the strings are equal" } else { "the first that differs from right" }))?;
                         } else if let Some(v) = &from_value {
                             op.push(("type", J::Null));
                             op.push(("size", J::UInt(size)));
