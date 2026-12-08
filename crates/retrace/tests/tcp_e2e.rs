@@ -71,6 +71,13 @@ row!(wildcard4_matches_native, "wildcard4");
 row!(wildcard6_matches_native, "wildcard6");
 row!(v6_matches_native, "v6");
 row!(peek_matches_native, "peek");
+// Final review: a blocking read after the peer's `shutdown(SHUT_WR)` returns 0 at once (it was a false wall), a
+// reader parked before the shutdown is woken by it, an end's own `shutdown(SHUT_RD)` makes its reads 0, and a
+// timeout set before `connect` applies to the connected end. Each matches native, whose lines are the assertion.
+row!(shutrd_matches_native, "shutrd");
+row!(shutwake_matches_native, "shutwake");
+row!(ownshutrd_matches_native, "ownshutrd");
+row!(pretimeo_matches_native, "pretimeo");
 
 /// Review Focus 3: closing an end that holds unread bytes resets the peer, so its read is the kernel's
 /// ECONNRESET and not a timing-dependent 0. The literal is native's.
@@ -395,7 +402,7 @@ fn warm_matches_cold(trace: &Path, from: usize, to: usize) -> String {
     warm.5
 }
 
-/// Restore parity: main's `read` of the echo parks (no landmark), the server thread runs, and a checkpoint taken just
+/// Restore parity: main's `read` of the echo parks (a `Parked` landmark), the server thread runs, and a checkpoint taken just
 /// after the server's read holds main parked. Continued to the landmark after the server's write, which wakes main, it
 /// equals a cold seek there, and main has re-issued nothing yet: the wake is box state both runs rebuild alike.
 #[test]

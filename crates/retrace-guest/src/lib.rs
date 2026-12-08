@@ -361,11 +361,17 @@ pub const SIGBLOCKED_DYN: &str = concat!(env!("OUT_DIR"), "/sigblocked_dyn");
 /// `dup2console`, `execeof`, `shapes`, `dgram`, `refusals <which>`, `worker` (see the source's header).
 pub const SOCKPAIR_DYN: &str = concat!(env!("OUT_DIR"), "/sockpair_dyn");
 /// M65: loopback TCP by mode: `selfpair`, `kq1`, `refused`, `addrinuse`, `wildcard4`, `wildcard6`, `v6`, `rst`,
-/// `dropped`, `peek`, `udpbind`, `unixbind` (see the source's header).
+/// `dropped`, `peek`, `sigpipe`, `sigpipe_nosig`, `writev`, `fill`, `fillv`, `setbuf`, `kqreset`, `backlog`, `udpbind`,
+/// `unixbind`, `blocking`, `timeo`, `bigwrite`, `bigwritev`, `closemid`, `closewake`, `dupclose`, `accepttimeo`,
+/// `parksig`, `shutrd`, `shutwake`, `ownshutrd`, `pretimeo`, and, with a peer program's path as the next argument,
+/// `child`, `childspin`, `childtimer`, `kqout`, `kqwait`, `pollwait`, `ctimeout`; `twoaccept` and `handoff` take none
+/// (see the source's header).
 pub const TCP_DYN: &str = concat!(env!("OUT_DIR"), "/tcp_dyn");
-/// M65 D9: bytes across a stream inside the program, or from outside it, for the debugger to follow.
+/// M65 D9: bytes across a stream inside the program, or from outside it, for the debugger to follow: modes `tcp`,
+/// `pair`, `pipe`, `bigtcp`, `relay` and `outside <peer>`.
 pub const STREAM_DYN: &str = concat!(env!("OUT_DIR"), "/stream_dyn");
-/// M65 D9: a Rust client asserting on bytes a server thread sent over TCP (`copy` and `computed` modes).
+/// M65 D9: a Rust client asserting on bytes a server thread sent over TCP: modes `copy`, `computed`, `direct`,
+/// `relay`, `table`, `strcopy` and `strcomputed` (see the source's header).
 pub const TCPCHASE: &str = concat!(env!("OUT_DIR"), "/tcpchase");
 /// M65: the process outside the program for `tcp_dyn`'s child modes.
 pub const TCP_PEER_DYN: &str = concat!(env!("OUT_DIR"), "/tcp_peer_dyn");

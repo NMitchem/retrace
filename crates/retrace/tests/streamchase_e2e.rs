@@ -3,9 +3,19 @@
 //! send that wrote it, with the sender's file and line, and goes on to the store that filled the send buffer. A byte
 //! from a peer outside the program says so and stops. `explain` crosses the connection as a hop, and stops where the
 //! sent bytes were computed. The fixtures are `stream_dyn` (C) and `tcpchase` (Rust); each row finds the lines it
-//! asserts on by their marker text in the fixture's source. Every run is bounded, so a regression fails, not hangs.
+//! asserts on by their marker text in the fixture's source. Every run, recordings included, is bounded, so a regression fails, not hangs.
 mod util;
 use std::path::Path;
+
+/// `record -o <fresh trace> <guest> <args>`, killed after 300 s, so a parking regression fails instead of hanging the gate.
+fn record_b(guest: &str, args: &[&str]) -> (util::Bounded, std::path::PathBuf) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let trace = std::env::temp_dir().join(format!("retrace-chase-{}-{}.bin", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let mut argv = vec!["record", "-o", trace.to_str().unwrap(), guest];
+    argv.extend_from_slice(args);
+    (util::run_bounded(util::bin(), &argv, &[], 300), trace)
+}
 
 fn json_lines(s: &str) -> Vec<serde_json::Value> {
     s.lines().map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("not JSON ({e}): {l}"))).collect()
@@ -37,8 +47,8 @@ fn source_line(file: &str, marker: &str) -> u64 {
 
 /// Record `stream_dyn <args>` and return its trace and the buffer address its reader printed.
 fn stream(args: &[&str]) -> (std::path::PathBuf, u64) {
-    let (rec, trace) = util::record_dynamic_args(retrace_guest::STREAM_DYN, args);
-    assert_eq!(rec.code, 0, "record {args:?}: {}\n{}", rec.stderr, String::from_utf8_lossy(&rec.stdout));
+    let (rec, trace) = record_b(retrace_guest::STREAM_DYN, args);
+    assert_eq!(rec.code, Some(0), "record {args:?}: {}\n{}", rec.stderr, String::from_utf8_lossy(&rec.stdout));
     let out = String::from_utf8_lossy(&rec.stdout).into_owned();
     let hex = out.lines().find_map(|l| l.strip_prefix("buf=0x")).unwrap_or_else(|| panic!("no buf= line:\n{out}"));
     (trace, u64::from_str_radix(hex.trim(), 16).unwrap())
@@ -78,6 +88,21 @@ fn crosses(args: &[&str], send_marker: &str, send_name: &str) {
 
 #[test]
 fn a_byte_from_a_tcp_peer_names_the_send_and_the_store() { crosses(&["tcp"], "/* SEND */", "sendto"); }
+
+/// The guide says the cursor moves to the write, so a second `last-write` finds the one before. For a received byte
+/// the write is the read's: `where` shows the JSON's `position` and the reading thread, not wherever the search
+/// for the sender's store left the cursor.
+#[test]
+fn a_received_last_write_leaves_the_cursor_at_the_read() {
+    let (trace, buf) = stream(&["tcp"]);
+    let (text, w) = script(&trace, &format!("last-write {:#x} 1; where", buf + 4), true);
+    let rows = json_lines(&text);
+    let lw = &rows[rows.len() - 2];
+    assert_eq!(lw["kind"], "received", "{text}");
+    assert_eq!(w["position"], lw["position"], "where after last-write:\n{text}");
+    assert_eq!(w["thread"], lw["thread"], "where after last-write:\n{text}");
+    let _ = std::fs::remove_file(&trace);
+}
 
 #[test]
 fn a_socket_pair_does_the_same() { crosses(&["pair"], "/* SEND */", "sendto"); }
@@ -176,8 +201,8 @@ fn the_sent_position_is_the_send() {
 #[test]
 fn last_write_on_a_file_read_is_unchanged() {
     let out = Path::new(retrace_guest::BIGREAD);
-    let (rec, trace) = util::record(out.to_str().unwrap());
-    assert_eq!(rec.code, 0, "{}", rec.stderr);
+    let (rec, trace) = record_b(out.to_str().unwrap(), &[]);
+    assert_eq!(rec.code, Some(0), "{}", rec.stderr);
     let nm = std::process::Command::new("/usr/bin/nm").arg(retrace_guest::BIGREAD).output().expect("nm");
     let s = String::from_utf8_lossy(&nm.stdout).into_owned();
     let a = s.lines().find_map(|l| { let mut w = l.split_whitespace(); let a = w.next()?; (w.last() == Some("buf")).then(|| a.to_string()) })
@@ -201,8 +226,8 @@ fn chase(mode: &str) -> Option<(std::path::PathBuf, serde_json::Value, String)> 
         util::announce(&format!("SKIPPED tcpchase {mode}: lldb did not run. This gate did NOT run."));
         return None;
     }
-    let (rec, trace) = util::record_dynamic_args(retrace_guest::TCPCHASE, &[mode]);
-    assert_eq!(rec.code, 101, "record: {}\n{}", rec.stderr, String::from_utf8_lossy(&rec.stdout));
+    let (rec, trace) = record_b(retrace_guest::TCPCHASE, &[mode]);
+    assert_eq!(rec.code, Some(101), "record: {}\n{}", rec.stderr, String::from_utf8_lossy(&rec.stdout));
     let (_, o) = script(&trace, "explain", true);
     let (text, _) = script(&trace, "explain", false);
     Some((trace, o, text))

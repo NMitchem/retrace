@@ -1127,8 +1127,10 @@ impl<'a> Exec<'a> {
     /// program itself wrote to. When the read is a read-family call on a stream end (the model at the read says so), the
     /// stream index names the send that wrote the byte, and `last-write` continues from the bytes in the sender's buffer
     /// before that send. `f` holds the syscall outcome and gains `received` for an outside end, or becomes
-    /// `kind: "received"` with `sent` and `sender_last_write`. An answer the index lacks leaves today's output. The
-    /// cursor stays at the read, except when the sender-side search runs: it is left where that search leaves it.
+    /// `kind: "received"` with `sent` and `sender_last_write`. An answer the index lacks (`Unknown`) leaves today's
+    /// output; a failed index pass is an error, never a silent fallback, because it means replay went wrong. The
+    /// cursor ends at the read `(n, 0)` as a plain syscall outcome leaves it, so `explain` and `relay` (which read
+    /// positions from the JSON) and a repeated `last-write` agree with it.
     fn follow_received<W: Write>(&mut self, n: usize, addr: u64, len: u64, f: &mut Vec<(&'static str, J)>, out: &mut W)
         -> Result<(), String> {
         use crate::streams::{Received, StreamIndex};
@@ -1194,6 +1196,10 @@ impl<'a> Exec<'a> {
                 f.push(("position", J::Arr(vec![J::UInt(n as u64), J::UInt(0)])));
                 f.push(("sent", J::Obj(sent_json)));
                 if !was { f.push(("sender_last_write", J::Obj(overlay(self.state_fields(), inner)))); }
+                // Back to the read, where a plain syscall outcome leaves the cursor and where the JSON's `position` says
+                // it is, so that another `last-write` on the address finds the write before the read.
+                self.reseek(n, 0)?;
+                self.phase = Phase::Sys;
                 Ok(())
             }
         }

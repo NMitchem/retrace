@@ -138,10 +138,15 @@ impl Box_ {
 
     /// M63 final I2, record only: after a forwarded call that can wait on a child (`wait4`, a call on a pipe end a
     /// child holds), restart the stall watch, so the host time spent waiting for the child is not a thread
-    /// "running" without blocking.
+    /// "running" without blocking. Final review: the same for a forwarded call on a connection to a program outside
+    /// this one, or on a listener (an `accept` that waits on the host for one), which block on the host as a
+    /// child's pipe does.
     pub fn note_child_wait(&mut self, num: u64, args: &[u64; 8]) {
         let wait4 = num == retrace_arch::SYS_WAIT4 || num == retrace_arch::SYS_WAIT4_NOCANCEL;
-        if wait4 || (self.has_live_child() && self.gkq.is_external(args[0] as u32 as u64)) { self.stall_switched_in(); }
+        let fd = args[0] as u32 as u64;
+        if wait4 || (self.has_live_child() && self.gkq.is_external(fd)) || self.gkq.is_outside(fd) || self.gkq.listener_of(fd).is_some() {
+            self.stall_switched_in();
+        }
     }
 
     /// Restart the stall watch after `forward_poll_external` (final I2).
@@ -523,10 +528,12 @@ impl Box_ {
             // M65: a connection to a peer outside the program joins the external set, which is one forwarded poll; a
             // listener or an end of a connection inside the program is the model's, so a set holding both is the
             // mixed-set wall.
-            if self.gkq.listener_of(fd).is_some() || self.gkq.io_end(fd).is_some_and(|e| e.tcp && !e.external) {
+            let what = if self.gkq.listener_of(fd).is_some() { Some("a listening socket of the program's") }
+                else if self.gkq.io_end(fd).is_some_and(|e| e.tcp && !e.external) { Some("a socket whose peer is in the program") }
+                else { None };
+            if let Some(what) = what {
                 return Err(wall(format!("with fd {fd} in a set that holds an end of a pipe a child holds or a connection to a \
-                                         peer outside the program: {fd} is a socket whose peer is in the program, so \
-                                         the set cannot be one host call")));
+                                         peer outside the program: {fd} is {what}, so the set cannot be one host call")));
             }
             if matches!(self.gkq.kind_of(fd), gkq::FdKind::Kqueue) {
                 return Err(wall(format!("with fd {fd} in a set that holds an end of a pipe a child holds: {fd} is a \

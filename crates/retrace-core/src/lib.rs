@@ -599,9 +599,9 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
         }
         match stop {
             // M65 §3e: a blocking socket call that would wait for another thread of the program parks its thread: it
-            // blocks, its pc is rewound onto the `svc`, and it is resumed on that `svc` with its own `x0`. No landmark
-            // is appended, so replay decides the same from the model (see `ReplaySession::advance`). This arm is the
-            // first of the match, ahead of the iovec arm, the generic arm and `would_block`.
+            // blocks, its pc is rewound onto the `svc`, and it is resumed on that `svc` with its own `x0`. Replay decides
+            // the same from the model (see `ReplaySession::advance`). This arm is the first of the match, ahead of
+            // the iovec arm, the generic arm and `would_block`.
             //
             // R-T6-parklandmark: the park IS a landmark, as the workq park is. It carries the guest's own `num` and
             // `args`, returns nothing, and is marked `NetNote::Parked`; a piece of a write the park moved belongs to

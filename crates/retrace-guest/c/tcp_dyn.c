@@ -29,6 +29,10 @@
 //   tcp_dyn closewake  a thread parked in a blocking read returns 0 when its peer closes
 //   tcp_dyn dupclose   closing one dup of the peer's end is not end of file; the other dup's write wakes the reader
 //   tcp_dyn accepttimeo  SO_RCVTIMEO 1 s on a listener, a blocking accept with no client: native waits for the alarm (142)
+//   tcp_dyn shutrd     the client writes 5 bytes and shuts its write side; the server thread's blocking reads see 5, then 0
+//   tcp_dyn shutwake   a server thread parked in a blocking read is woken by the client's shutdown(SHUT_WR): 0
+//   tcp_dyn ownshutrd  a blocking read on an end after its own shutdown(SHUT_RD), with nothing sent and with bytes sent
+//   tcp_dyn pretimeo   SO_RCVTIMEO set before connect applies to the connected end: recv is EAGAIN after the timeout
 //   tcp_dyn parksig    a handled SIGUSR1 to a thread parked in recv (a wall under retrace)
 // Modes with a peer outside the program take the path of tcp_peer_dyn as argv[2]; none of them sets `alarm`, which
 // would be a deadline (the peer exits on its own timeout, and every run is bounded by its test):
@@ -791,6 +795,78 @@ static void mode_dupclose(void) {
     close(l);
 }
 
+static void *shut_server(void *arg) {
+    int s = *(int *)arg;
+    char b[64];
+    long n, total = 0;
+    while ((n = read(s, b, sizeof b)) > 0) total += n;
+    SAY("server read %ld then %ld", total, n);
+    write(s, "ok", 2);
+    close(s);
+    return 0;
+}
+static void mode_shutrd(void) {
+    int c, s;
+    int l = bpair(&c, &s);
+    pthread_t t;
+    pthread_create(&t, 0, shut_server, &s);
+    RC("write", write(c, "hello", 5));
+    RC("shutdown SHUT_WR", shutdown(c, SHUT_WR));
+    char b[8] = {0};
+    long n = read(c, b, sizeof b);
+    SAY("client read %ld %.*s", n, (int)(n > 0 ? n : 0), b);
+    pthread_join(t, 0);
+    close(c);
+    close(l);
+}
+static void mode_shutwake(void) {
+    int c, s;
+    int l = bpair(&c, &s);
+    pthread_t t;
+    pthread_create(&t, 0, shut_server, &s);
+    nap(100);
+    SAY("shutting down");
+    RC("shutdown SHUT_WR", shutdown(c, SHUT_WR));
+    char b[8] = {0};
+    long n = read(c, b, sizeof b);
+    SAY("client read %ld %.*s", n, (int)(n > 0 ? n : 0), b);
+    n = read(c, b, sizeof b);
+    SAY("client read again %ld", n);
+    pthread_join(t, 0);
+    close(c);
+    close(l);
+}
+static void mode_ownshutrd(void) {
+    int c, s;
+    int l = bpair(&c, &s);
+    RC("shutdown SHUT_RD", shutdown(s, SHUT_RD));
+    char b[8];
+    RC("read after own SHUT_RD", read(s, b, sizeof b));
+    RC("write from the peer", write(c, "abc", 3));
+    RC("read after bytes", read(s, b, sizeof b));
+    RC("recv MSG_WAITALL", recv(s, b, sizeof b, MSG_WAITALL));
+    close(c);
+    close(s);
+    close(l);
+}
+static void mode_pretimeo(void) {
+    struct sockaddr_storage la;
+    int l = listener(AF_INET, "127.0.0.1", &la, 8);
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    struct timeval tv = { 0, 300000 };
+    RC("setsockopt SO_RCVTIMEO", setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv));
+    if (connect(c, (struct sockaddr *)&la, sizeof(struct sockaddr_in)) != 0) { RC("connect", -1); exit(1); }
+    int s = accept(l, 0, 0);
+    char b[4];
+    long t0 = now_ms();
+    RC("recv", recv(c, b, sizeof b, 0));
+    long dt = now_ms() - t0;
+    SAY("recv waited the timeout: %s", dt >= 200 && dt < 2000 ? "yes" : "no");
+    close(c);
+    close(s);
+    close(l);
+}
+
 static void mode_accepttimeo(void) {
     struct sockaddr_storage la;
     int l = listener(AF_INET, "127.0.0.1", &la, 8);
@@ -1027,6 +1103,10 @@ int main(int argc, char **argv) {
     else if (!strcmp(m, "closemid")) mode_closemid();
     else if (!strcmp(m, "closewake")) mode_closewake();
     else if (!strcmp(m, "dupclose")) mode_dupclose();
+    else if (!strcmp(m, "shutrd")) mode_shutrd();
+    else if (!strcmp(m, "shutwake")) mode_shutwake();
+    else if (!strcmp(m, "ownshutrd")) mode_ownshutrd();
+    else if (!strcmp(m, "pretimeo")) mode_pretimeo();
     else if (!strcmp(m, "accepttimeo")) mode_accepttimeo();
     else if (!strcmp(m, "parksig")) mode_parksig();
     else if (!strcmp(m, "child")) mode_child(peer);

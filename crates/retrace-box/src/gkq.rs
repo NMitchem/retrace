@@ -67,9 +67,14 @@ pub struct IoEnd {
     /// in guest-clock ticks.
     pub tcp: bool,
     pub peer_shut_wr: bool,
+    /// The end's own `shutdown(SHUT_RD)`: its reads are end-of-file.
+    pub shut_rd: bool,
     pub rcvtimeo: Option<u64>,
     pub sndtimeo: Option<u64>,
 }
+
+/// `(nonblock, nosigpipe, rcvtimeo, sndtimeo)` of a socket not yet bound to a model object.
+type PlainFlags = (bool, bool, Option<u64>, Option<u64>);
 
 /// M65 D9: which byte stream a read or write call is on. A read's key is its peer's writer key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -569,8 +574,9 @@ pub struct GuestKqueues {
     /// M65: TCP listeners and outside connections.
     tcp: Tcp,
     /// M65: `O_NONBLOCK` and `SO_NOSIGPIPE` set on a socket the program made but not yet bound to a model
-    /// object (before `listen` or `connect`), by guest fd, `(nonblock, nosigpipe)`. A later bind takes them.
-    sock_flags: BTreeMap<u64, (bool, bool)>,
+    /// object (before `listen` or `connect`), by guest fd, `(nonblock, nosigpipe, rcvtimeo, sndtimeo)`. A later bind
+    /// takes them; a listener drops the timeouts (an accepted end does not inherit them, measured).
+    sock_flags: BTreeMap<u64, PlainFlags>,
     /// M65: the `(family, type)` each socket descriptor was created with, by guest fd. Kept through `dup`,
     /// dropped by `close` (which exec's close-on-exec closes reach too).
     sock_types: BTreeMap<u64, (u32, u32)>,
@@ -699,6 +705,7 @@ impl GuestKqueues {
                                 capacity: if tcp { TCP_CAPACITY } else { SOCK_CAPACITY }, other_open: st.peer_open,
                                 nonblock: st.nonblock, nosigpipe: st.nosigpipe, external: false, tcp,
                                 peer_shut_wr: tcp && self.socks.ends[&self.socks.ends[&e].peer].shut_wr,
+                                shut_rd: tcp && self.socks.ends[&e].shut_rd,
                                 rcvtimeo: self.socks.ends[&e].rcvtimeo, sndtimeo: self.socks.ends[&e].sndtimeo });
         }
         let &(id, w) = self.pipes.ends.get(&fd)?;
@@ -706,7 +713,7 @@ impl GuestKqueues {
         Some(IoEnd { socket: false, writable: w, readable: !w, unread: p.count, held: p.count, capacity: PIPE_WRITE_CAPACITY,
                      other_open: if w { p.readers > 0 } else { p.writers > 0 },
                      nonblock: p.nonblock[w as usize], nosigpipe: p.nosigpipe[w as usize], external: p.external,
-                     tcp: false, peer_shut_wr: false, rcvtimeo: None, sndtimeo: None })
+                     tcp: false, peer_shut_wr: false, shut_rd: false, rcvtimeo: None, sndtimeo: None })
     }
 
     /// M63: a child process now holds guest descriptor `fd` (a spawn's file actions or an inherited standard
@@ -854,8 +861,10 @@ impl GuestKqueues {
     pub fn note_write(&mut self, fd: u64, n: u64) -> Result<(), String> {
         if let Some(&end) = self.socks.fds.get(&fd) {
             let peer = self.socks.ends[&end].peer;
+            let tcp_to_shut_rd = self.socks.ends[&end].tcp && self.socks.ends[&peer].shut_rd;
             let p = self.socks.ends.get_mut(&peer).expect("a connected end's peer exists");
-            p.unread = p.unread.map(|c| c + n);
+            // Final review (measured): bytes sent to a TCP end that shut its read side are discarded; its reads stay 0.
+            if !tcp_to_shut_rd { p.unread = p.unread.map(|c| c + n); }
             let peer_gone = p.open == 0 && !p.pending;
             let e = self.socks.ends.get_mut(&end).expect("a bound descriptor's end exists");
             let mut reset_now = false;
@@ -933,12 +942,12 @@ impl GuestKqueues {
     }
 
     /// `fd` must be a socket the model holds no object for yet; its pre-bind flags come back and are consumed.
-    fn take_plain(&mut self, fd: u64, what: &str) -> Result<(bool, bool), String> {
+    fn take_plain(&mut self, fd: u64, what: &str) -> Result<PlainFlags, String> {
         let k = self.kind_of(fd);
         if k != FdKind::Other {
             return Err(format!("{what}: fd {fd} is held as {k:?} by the model"));
         }
-        Ok(self.sock_flags.remove(&fd).unwrap_or((false, false)))
+        Ok(self.sock_flags.remove(&fd).unwrap_or_default())
     }
 
     fn tcp_end_mut(&mut self, fd: u64, what: &str) -> Result<&mut SockEnd, String> {
@@ -958,7 +967,7 @@ impl GuestKqueues {
             l.backlog = backlog;
             return Ok(id);
         }
-        let (nonblock, nosigpipe) = self.take_plain(fd, "listen")?;
+        let (nonblock, nosigpipe, ..) = self.take_plain(fd, "listen")?;
         let id = self.tcp.next;
         self.tcp.next += 1;
         self.tcp.listeners.insert(id, Listener { addr, backlog, open: 0, pending: VecDeque::new(), nonblock, nosigpipe });
@@ -973,13 +982,15 @@ impl GuestKqueues {
     pub fn tcp_backlog(&self, id: u64) -> Option<u64> { self.tcp.listeners.get(&id).map(|l| l.backlog) }
     /// Connections queued on listener `id` and not yet accepted (0 for an unknown id).
     pub fn tcp_pending(&self, id: u64) -> usize { self.tcp.listeners.get(&id).map_or(0, |l| l.pending.len()) }
+    /// A socket the program made and the model holds no object for yet (before `listen` or `connect`).
+    pub fn is_plain_socket(&self, fd: u64) -> bool { self.sock_types.contains_key(&fd) && self.kind_of(fd) == FdKind::Other }
     pub fn is_outside(&self, fd: u64) -> bool { matches!(self.tcp.kind_of(fd), Some(FdKind::Outside(_))) }
 
-    fn new_tcp_end(&mut self, fd: u64, flags: (bool, bool), peer_open: bool) -> (u64, u64) {
+    fn new_tcp_end(&mut self, fd: u64, flags: PlainFlags, peer_open: bool) -> (u64, u64) {
         let (c, s) = (self.socks.next, self.socks.next + 1);
         self.socks.next += 2;
         let mut ce = SockEnd::new(s, true);
-        (ce.nonblock, ce.nosigpipe) = flags;
+        (ce.nonblock, ce.nosigpipe, ce.rcvtimeo, ce.sndtimeo) = flags;
         let mut se = SockEnd::new(c, true);
         se.pending = peer_open;
         self.socks.ends.insert(c, ce);
@@ -1012,7 +1023,7 @@ impl GuestKqueues {
 
     /// `fd` connected to a program outside this one: it becomes `FdKind::Outside`.
     pub fn tcp_outside(&mut self, fd: u64) -> Result<(), String> {
-        let (nonblock, nosigpipe) = self.take_plain(fd, "connect")?;
+        let (nonblock, nosigpipe, ..) = self.take_plain(fd, "connect")?;
         let id = self.tcp.next;
         self.tcp.next += 1;
         self.tcp.outside.insert(id, OutFile { open: 0, nonblock, nosigpipe });
@@ -1071,7 +1082,11 @@ impl GuestKqueues {
 
     /// `SO_RCVTIMEO` (or `SO_SNDTIMEO` with `send`) on a TCP end, in guest-clock ticks; `None` is off.
     pub fn set_timeo(&mut self, fd: u64, send: bool, ticks: Option<u64>) {
-        if let Ok(e) = self.tcp_end_mut(fd, "setsockopt") {
+        if self.sock_types.contains_key(&fd) && self.kind_of(fd) == FdKind::Other {
+            // Final review (measured): a timeout set before `connect` applies to the connected end.
+            let f = self.sock_flags.entry(fd).or_default();
+            if send { f.3 = ticks } else { f.2 = ticks }
+        } else if let Ok(e) = self.tcp_end_mut(fd, "setsockopt") {
             if send { e.sndtimeo = ticks } else { e.rcvtimeo = ticks }
         }
     }

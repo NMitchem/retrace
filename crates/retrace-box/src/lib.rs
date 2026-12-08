@@ -7802,11 +7802,15 @@ impl Box_ {
         let fd = args[0];
         if read {
             let unread = e.unread.ok_or_else(|| gkq::lost_count(fd, e.socket))?;
-            if unread == 0 {
+            // Final review: a read on an in-program TCP end that has to wait was parked before it got here, so one that
+            // reaches this point returns at once: data, end-of-file after the peer's `SHUT_WR`, or the end's own `SHUT_RD`.
+            if unread == 0 && !e.tcp {
                 return Err(wall(&format!("read on guest {what} fd {fd} would wait for another thread to write")));
             }
-            // F-3: MSG_WAITALL (0x40) on a recv waits natively until `len` bytes arrive.
-            if matches!(num, 29 | 403) && flags & 0x40 != 0 && len > unread {
+            // F-3: MSG_WAITALL (0x40) on a recv waits natively until `len` bytes arrive. A TCP end whose peer shut its
+            // write side, or that shut its own read side, gets end-of-file instead.
+            let eof = e.tcp && (e.peer_shut_wr || e.shut_rd);
+            if matches!(num, 29 | 403) && flags & 0x40 != 0 && len > unread && !eof {
                 return Err(wall(&format!("read on guest {what} fd {fd} with MSG_WAITALL would wait for {} more bytes from another thread", len - unread)));
             }
         } else if !e.tcp {

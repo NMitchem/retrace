@@ -20,9 +20,12 @@ And when not to:
   rerun.
 - A Python or JavaScript bug. retrace records the interpreter, so you'd be debugging its machine code, not your
   script.
-- A program that waits on a network peer outside it while a timer runs. A bug inside a child process the program starts, when the child isn't one of the
-  program's own binaries: only those are recorded, and only under `retrace record --children`, or under `retrace
-  test`, which runs a failing test again to record them.
+- A program that waits for another program's connection through `kevent`, `poll` or `select`, or while a timer
+  runs (a tokio or mio server waiting for outside clients), and a program that calls `curl` or looks up a host
+  name (`getaddrinfo`). These stop at a [wall](walls.md#threads).
+- A bug inside a child process the program starts, when the child isn't one of the program's own binaries: only
+  those are recorded, and only under `retrace record --children`, or under `retrace test`, which runs a failing
+  test again to record them.
 
 ## What it runs, and where it stops
 

@@ -36,7 +36,7 @@ pub(crate) struct Held {
 }
 
 /// M65 §3e: what the parked socket calls remember. Box state (`BoxState.sockpark`), rebuilt on both sides from
-/// the guest's own calls, so nothing about parking is recorded.
+/// the guest's own calls. The only record of a park is its `NetNote::Parked` landmark, which carries no return.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SockPark {
     /// Bytes of a blocking write already moved to the peer while its thread was parked, by thread. Set when a piece
@@ -598,7 +598,7 @@ impl Box_ {
                 Ok(true)
             }
             SYS_SETSOCKOPT if args[1] == SOL_SOCKET && matches!(args[2], SO_RCVTIMEO | SO_SNDTIMEO)
-                && self.gkq.io_end(fd).is_some_and(|e| e.tcp) => {
+                && (self.gkq.io_end(fd).is_some_and(|e| e.tcp) || self.gkq.is_plain_socket(fd)) => {
                 let tv = self.read_va_checked(args[3], 16)
                     .ok_or_else(|| format!("setsockopt on fd {fd}: the timeval at {:#x} is not readable after the call", args[3]))?;
                 let (sec, usec) = (i64::from_le_bytes(tv[..8].try_into().unwrap()), i32::from_le_bytes(tv[8..12].try_into().unwrap()));
@@ -627,8 +627,9 @@ impl Box_ {
     /// `SockAccept`, `SockRecv` or `SockSend`, its `ELR_EL1` is rewound onto the `svc`, and `Ok(true)` tells the
     /// caller to resume it (`set_x0_err_and_return(args[0], false)`), which leaves it on its own `svc` with its own
     /// `x0`. It re-issues the call when `wake_socket_waiters` wakes it; the call then runs the same rules again, on
-    /// whatever the model holds by then. Nothing is recorded: record and replay call this first for every syscall
-    /// and decide from the model alone, so the schedule stays a pure function of the program's own calls.
+    /// whatever the model holds by then. Record appends a `NetNote::Parked` landmark (no return, no writes) and replay
+    /// consumes it; both call this first for every syscall and decide from the model alone, so the schedule stays a
+    /// pure function of the program's own calls.
     ///
     /// Returns `Ok(false)` unless every condition holds: the call is one `is_socket_wait` lists (not `recvmsg` or
     /// `sendmsg`, which keep their refusals), the descriptor is an in-program TCP end or a guest listener (never an

@@ -115,9 +115,10 @@ pub fn is_str_type(t: &str) -> bool {
 }
 
 /// The string in the panic message's `left:` or `right:` line (`key` includes the colon), when it is a quoted Rust
-/// string as `Debug` prints it, unescaped.
+/// string as `Debug` prints it, unescaped. The last such line: a custom assert message comes before the real one and
+/// may hold a `left:` line of its own.
 pub fn quoted_value(message: &str, key: &str) -> Option<Vec<u8>> {
-    let v = message.lines().find_map(|l| l.trim().strip_prefix(key))?.trim();
+    let v = message.lines().rev().find_map(|l| l.trim().strip_prefix(key))?.trim();
     let inner = v.strip_prefix('"')?.strip_suffix('"')?;
     let mut out = String::new();
     let mut it = inner.chars();
@@ -448,6 +449,13 @@ mod tests {
         let m = "assertion failed\nleft: \"a\\\"b\\n\\u{e9}\"\nright: 7";
         assert_eq!(quoted_value(m, "left:"), Some("a\"b\n\u{e9}".as_bytes().to_vec()));
         assert_eq!(quoted_value(m, "right:"), None);
+    }
+
+    #[test]
+    fn a_custom_message_holding_a_left_line_does_not_hide_the_real_one() {
+        let m = "assertion `left == right` failed: the custom text\nleft: \"decoy\"\nmore text\n  left: \"real\"\n right: \"rea1\"";
+        assert_eq!(quoted_value(m, "left:"), Some(b"real".to_vec()));
+        assert_eq!(quoted_value(m, "right:"), Some(b"rea1".to_vec()));
     }
 
     fn frame_at(function: &str, file: Option<&str>, line: u64, library: Option<&str>) -> J {
