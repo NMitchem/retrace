@@ -783,7 +783,7 @@ impl Box_ {
             thread::BlockReason::SockAccept { fd } => Some((t, fd)),
             _ => None,
         }).collect();
-        watch.extend(self.gkq.listener_waiters());
+        watch.extend(self.gkq.listener_waiters().into_iter().map(|(t, fd, _)| (t, fd)));
         watch.sort_unstable();
         watch.dedup();
         watch.into_iter().filter_map(|(t, fd)| Some((t, fd, self.gkq.listener_of(fd)?, self.fds.host(fd)?))).collect()
@@ -817,37 +817,34 @@ impl Box_ {
     }
 
     /// Both sides, from `schedule_after_block` when nothing is runnable and no deadline is left. Decided from the model
-    /// alone (and, on record, a look at the host that can only end the recording):
-    /// - one thread waits for a connection (a blocked accept, nothing else on a listener): it is granted its accept,
-    ///   `Ok(Some(tid))`, already woken;
-    /// - two or more wait: which connection arrives first would need that order recorded, a wall;
+    /// alone, in this order (nothing here looks at the host, so one program ends the same way every run):
+    /// - a thread blocked in `kevent`, `poll`, `select` or `pselect` on a guest listener: a wall (waking it would need
+    ///   the arrival recorded), naming the lowest such thread and the lowest listener fd it watches;
+    /// - two or more threads blocked in `accept`: a wall (which connection arrives first would need an order);
+    /// - exactly one: it is granted its accept, `Ok(Some(tid))`, already woken;
     /// - none: `Ok(None)`, the deadlock wall's.
-    ///
-    /// Record first looks at the host for a connection that has arrived while a thread waits that the grant cannot
-    /// serve alone (`outside_wait_wall`, no wait).
     pub(crate) fn grant_outside_accept(&mut self) -> Result<Option<usize>, Unsupported> {
+        // R-T7-nonearm (a)
+        // `listener_waiters` is sorted: the first is the lowest thread and, for it, the lowest fd.
+        if let Some(&(t, fd, call)) = self.gkq.listener_waiters().first() {
+            return Err(Unsupported::new(WallCategory::Threads, format!(
+                "thread {t} waits in {call} for a connection from outside the program on fd {fd}: waking it would need \
+                 that arrival recorded, which retrace does not do")));
+        }
         let accept: Vec<usize> = self.threads.sock_waiters().into_iter()
             .filter(|(_, r)| matches!(r, thread::BlockReason::SockAccept { .. })).map(|(t, _)| t).collect();
-        let mut waiting = accept.clone();
-        waiting.extend(self.gkq.listener_waiters().into_iter().map(|(t, _)| t));
-        waiting.sort_unstable();
-        waiting.dedup();
-        let lone = accept.len() == 1 && waiting.len() == 1;
-        if !lone {
-            if let Some(w) = self.outside_wait_wall(0) { return Err(w); }
-        }
-        match (waiting.len(), lone) {
-            (_, true) => {
+        match accept.len() {
+            0 => Ok(None),
+            1 => {
                 let t = accept[0];
                 self.sockpark.accept_from_host = Some(t);
                 self.sockpark.parked.remove(&t);
                 self.threads.wake(t).unwrap_or_else(|m| panic!("{m}"));
                 Ok(Some(t))
             }
-            (0 | 1, false) => Ok(None),
             _ => Err(Unsupported::new(WallCategory::Threads, format!(
                 "threads {} and {} wait for connections from outside the program: which arrives first would need that \
-                 order recorded, which retrace does not do", waiting[0], waiting[1]))),
+                 order recorded, which retrace does not do", accept[0], accept[1]))),
         }
     }
 }

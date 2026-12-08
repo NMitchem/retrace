@@ -255,6 +255,10 @@ connection. Three walls surround that:
   `accept` (or a `kevent` or `poll` over a listener) while a timer, a sleeping thread or a timed wait is pending,
   and the connection arrives. Which of the two comes first would have to be recorded. Run the program natively,
   or give the wait no competitor; `retrace test` already runs the test natively when a recording ends here.
+- `thread N waits in kevent for a connection from outside the program on fd M: waking it would need that arrival
+  recorded, which retrace does not do` (also `poll`, `select`, `pselect`): a thread waits with no timer on a
+  listener through a kqueue or a poll set, the shape of mio and tokio. Which connection wakes it would have to be
+  recorded. Wait in a blocking `accept` instead, or poll with a timeout and a non-blocking `accept`.
 - `threads N and M wait for connections from outside the program: which arrives first would need that order
   recorded, which retrace does not do`: two threads wait for connections with nothing else to run. Accept on
   one thread, or poll both listeners from one.

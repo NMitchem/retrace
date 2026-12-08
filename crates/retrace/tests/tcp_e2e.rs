@@ -595,3 +595,21 @@ fn connect_timeout_to_an_outside_server_records() {
     let out = matches_native(&["ctimeout", PEER]);
     assert_eq!(out, "the peer serves\nconnect rc=-1 errno=EINPROGRESS\npoll out=1\nSO_ERROR=0\nwrite rc=5\npoll in=1\nread rc=5 data=ping\nwaitpid ok exit=0\n");
 }
+
+/// One thread blocked with no deadline in `kevent` (the mio and tokio shape) or `poll` on a listener, while a peer
+/// outside the program connects: natively it wakes, and retrace cannot wait for that arrival. The wall is decided
+/// from the model alone, so it does not depend on whether the connection has arrived yet.
+fn listener_alone_wall(mode: &str, call: &str, out: &str) {
+    for _ in 0..5 {
+        let line = assert_wall_args(&[mode, PEER], 30, out, "thread 0 waits in ",
+            &format!("thread 0 waits in {call} for a connection from outside the program on fd "), "threads");
+        assert!(line.ends_with(&format!(": waking it would need that arrival recorded, which retrace does not do - see {WALLS}#threads")), "{line}");
+        assert!(!line.contains("DEADLOCK"), "{line}");
+    }
+}
+
+#[test]
+fn kevent_waiting_on_a_listener_alone_is_a_wall() { listener_alone_wall("kqwait", "kevent", "before the wait\nkevent add rc=0\n"); }
+
+#[test]
+fn poll_waiting_on_a_listener_alone_is_a_wall() { listener_alone_wall("pollwait", "poll", "before the wait\n"); }

@@ -164,7 +164,7 @@ pub enum PollWait {
     Poll { va: u64, raw: Vec<u8> },
     /// `select` and `pselect`: the guest VAs of the three sets (0 for a NULL set), `nfds`, and the
     /// read and write sets as passed (`ceil(nfds / 32) * 4` bytes each).
-    Select { nfds: usize, vas: [u64; 3], rset: Vec<u8>, wset: Vec<u8> },
+    Select { nfds: usize, vas: [u64; 3], rset: Vec<u8>, wset: Vec<u8>, pselect: bool },
 }
 
 impl PollWait {
@@ -1093,16 +1093,17 @@ impl GuestKqueues {
     /// blocked in `kevent` on a kqueue with a knote on the listener, or in `poll` or `select` with it in its set.
     /// Pure, in thread order. A connection from outside the program lands in the host's queue, which these waits
     /// cannot see.
-    pub fn listener_waiters(&self) -> Vec<(usize, u64)> {
+    pub fn listener_waiters(&self) -> Vec<(usize, u64, &'static str)> {
         let mut out = Vec::new();
         for k in self.kqs.values() {
             let Some(w) = k.waiter else { continue };
             for (&(ident, _), n) in &k.knotes {
-                if matches!(n.watch, Some(FdKind::Listener(_))) { out.push((w.tid, ident)); }
+                if matches!(n.watch, Some(FdKind::Listener(_))) { out.push((w.tid, ident, "kevent")); }
             }
         }
         for (&tid, w) in &self.poll_waiters {
-            for (fd, _) in self.listeners() { if w.watches(fd) { out.push((tid, fd)); } }
+            let call = match w { PollWait::Poll { .. } => "poll", PollWait::Select { pselect: true, .. } => "pselect", PollWait::Select { .. } => "select" };
+            for (fd, _) in self.listeners() { if w.watches(fd) { out.push((tid, fd, call)); } }
         }
         out.sort_unstable();
         out.dedup();

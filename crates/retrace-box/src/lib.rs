@@ -7119,7 +7119,7 @@ impl Box_ {
                 if Self::set_has(&sets[2], fd) && !self.fds.is_open(fd as u64) { return Ok((EBADF, true)); }
             }
             let [rset, wset, _] = sets;
-            (gkq::PollWait::Select { nfds, vas: [args[1], args[2], args[3]], rset, wset }, timeout_ns)
+            (gkq::PollWait::Select { nfds, vas: [args[1], args[2], args[3]], rset, wset, pselect: is_pselect }, timeout_ns)
         };
         // 2. The answers.
         let (rc, err, writes) = self.poll_answer(&name, &spec)?;
@@ -7164,7 +7164,7 @@ impl Box_ {
                 }
                 Ok((count, false, if raw.is_empty() { vec![] } else { vec![(*va, out)] }))
             }
-            gkq::PollWait::Select { nfds, vas, rset, wset } => {
+            gkq::PollWait::Select { nfds, vas, rset, wset, .. } => {
                 let len = nfds.div_ceil(32) * 4;
                 let mut rout = vec![0u8; len];
                 let mut wout = vec![0u8; len];

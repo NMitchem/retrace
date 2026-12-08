@@ -38,6 +38,8 @@
 //   tcp_dyn twoaccept         two threads blocked in accept on two listeners, no peer (a wall under retrace)
 //   tcp_dyn handoff           a listener passed to a child by a file action (a wall under retrace)
 //   tcp_dyn kqout <peer>      kevent on the accepted connection from the peer (a wall under retrace)
+//   tcp_dyn kqwait <peer>     a lone kevent with no timeout on a kqueue holding the listener, a peer connecting (a wall under retrace)
+//   tcp_dyn pollwait <peer>   the same with poll(POLLIN) on the listener and timeout -1 (a wall under retrace)
 //   tcp_dyn ctimeout <peer>   the peer serves; a non-blocking connect, poll(POLLOUT) for 5 s, a line out and back, waitpid
 #include <arpa/inet.h>
 #include <errno.h>
@@ -926,6 +928,26 @@ static void mode_handoff(void) {
     reap(pid);
 }
 
+static void mode_listener_wait(const char *peer, int use_poll) {
+    struct sockaddr_storage la;
+    int l = listener(AF_INET, "127.0.0.1", &la, 8);
+    pid_t pid = spawn_peer_connect(peer, ntohs(portof(&la)));
+    SAY("before the wait");
+    if (use_poll) {
+        struct pollfd p = { l, POLLIN, 0 };
+        RC("poll", poll(&p, 1, -1));
+    } else {
+        int kq = kqueue();
+        struct kevent ev, out;
+        EV_SET(&ev, l, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, 0);
+        RC("kevent add", kevent(kq, &ev, 1, 0, 0, 0));
+        RC("kevent wait", kevent(kq, 0, 0, &out, 1, 0));
+    }
+    int c = accept(l, 0, 0);
+    RC("accept", c);
+    reap(pid);
+}
+
 static void mode_ctimeout(const char *peer) {
     int pfd[2];
     if (pipe(pfd) != 0) { RC("pipe", -1); exit(1); }
@@ -973,7 +995,7 @@ int main(int argc, char **argv) {
     if (argc < 2) { SAY("usage: tcp_dyn <mode>"); return 2; }
     const char *m = argv[1];
     // A mode that waits on a peer outside the program must have no timer (see the header), so no alarm.
-    static const char *const quiet[] = { "child", "childspin", "twoaccept", "kqout", "ctimeout" };
+    static const char *const quiet[] = { "child", "childspin", "twoaccept", "kqout", "ctimeout", "kqwait", "pollwait" };
     int alarmed = 1;
     for (unsigned i = 0; i < sizeof quiet / sizeof *quiet; i++) if (!strcmp(m, quiet[i])) alarmed = 0;
     if (alarmed) alarm(60);
@@ -1014,6 +1036,8 @@ int main(int argc, char **argv) {
     else if (!strcmp(m, "handoff")) mode_handoff();
     else if (!strcmp(m, "kqout")) mode_kqout(peer);
     else if (!strcmp(m, "ctimeout")) mode_ctimeout(peer);
+    else if (!strcmp(m, "kqwait")) mode_listener_wait(peer, 0);
+    else if (!strcmp(m, "pollwait")) mode_listener_wait(peer, 1);
     else { SAY("unknown mode %s", m); return 2; }
     return 0;
 }
