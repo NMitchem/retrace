@@ -2249,6 +2249,8 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 if let Some(m) = b.socket_refusal(num, args) { return Err(m); }
                 // M55 §3g: a blocking call that would wait for another thread is a wall, before any forward.
                 b.would_block(num, args)?;
+                // M65 (T0-backlog): a connect to a listener of the program whose accept queue is full is a wall, on both sides.
+                b.backlog_wall(num, args)?;
                 if let Some(u) = retrace_arch::refusal_before_forward(num) { return Err(u.marked()); }
                 // M52 §3c (T2-pidinfo): a thread looked up by id names an id the host never issued.
                 if let Some(u) = retrace_arch::proc_info_refusal(num, &args) { return Err(u.marked()); }
@@ -2270,6 +2272,21 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                     append_refused(&mut w, &mut b, &mut count, num, args, e, true, thread)?;
                     continue;
                 }
+                // M65: before a read, the host must hold what the model says the read will see (record-only).
+                b.catch_up(num, args)?;
+                // M65: an accept on a guest listener is answered from the connections record already holds, appended
+                // here as the flock arm appends its own. Replay's generic tail finishes it (its `allocates_fd`
+                // compare covers the new descriptor), with the note the landmark carries.
+                if matches!(num, retrace_arch::SYS_ACCEPT | retrace_arch::SYS_ACCEPT_NOCANCEL) {
+                    if let Some((ret, err, writes, note)) = b.accept_held(num, args)? {
+                        w.append(&Event::Syscall { num, args, ret, ret1: 0, err, writes, thread, clock: b.take_host_clock(),
+                                                   net: Some(note.clone()) })
+                            .map_err(|e| format!("append accept: {e}"))?; count += 1;
+                        b.set_x0_err_and_return(ret, err);
+                        b.note_fd_effects(num, args, ret, 0, err, Some(&note)).map_err(wall_or_bug)?;
+                        continue;
+                    }
+                }
                 // M10: `ret` is already a GUEST descriptor when this syscall produced one, and a
                 // successful close has already retired its slot — forward_and_diff owns both halves
                 // of the fd contract so no caller has to remember the second one.
@@ -2287,12 +2304,18 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 if num == retrace_arch::SYS_GETTIMEOFDAY && args[2] != 0 && !err {
                     writes.push(b.synthesize_mach_time_out(args[2]));
                 }
-                w.append(&Event::Syscall { num, args, ret, ret1, err, writes, thread, clock: b.take_host_clock(), net: None }).map_err(|e| format!("append syscall: {e}"))?; count += 1;
+                // M65: what the host says about a socket call that replay cannot recompute (a listener's address, a
+                // connect's verdict, an accept that reached the host).
+                let net = b.net_note(num, args, ret, err)?;
+                w.append(&Event::Syscall { num, args, ret, ret1, err, writes, thread, clock: b.take_host_clock(), net: net.clone() }).map_err(|e| format!("append syscall: {e}"))?; count += 1;
                 b.set_x0_err_and_return(ret, err);
                 // M48 §3c: what the call did to the guest's kqueues and pipes (Box_::note_fd_effects),
                 // after its return is set, as replay's generic mirror does. A refusal stops the
                 // recorder after this landmark: the forward has already happened.
-                b.note_fd_effects(num, args, ret, ret1, err, None).map_err(wall_or_bug)?;
+                b.note_fd_effects(num, args, ret, ret1, err, net.as_ref()).map_err(wall_or_bug)?;
+                // M65: the host descriptors record holds for the model's pending ends follow the model (record-only).
+                b.net_after(net.as_ref());
+                if retrace_arch::is_close_syscall(num) || num == retrace_arch::SYS_DUP2 { b.reap_held(); }
                 // M55 §3f: an EPIPE on a guest end raises SIGPIPE, after the write's own landmark.
                 if let Some(o) = record_sigpipe(&mut w, &mut b, &mut count, thread, num, args, ret, err)? { outcome = o; break; }
             }
@@ -4335,6 +4358,12 @@ impl ReplaySession {
                                 if let Err(m) = self.b.would_block(num, args) {
                                     return Err(Divergence { landmark: self.idx, pc, detail: format!(
                                         "syscall {num} would block on replay, though the recording accepted it \
+                                         — replay diverged before this landmark: {m}") });
+                                }
+                                // M65: record's backlog wall, at the point it made it.
+                                if let Err(m) = self.b.backlog_wall(num, args) {
+                                    return Err(Divergence { landmark: self.idx, pc, detail: format!(
+                                        "syscall {num} hits a full listener backlog on replay, though the recording accepted it \
                                          — replay diverged before this landmark: {m}") });
                                 }
                                 // Final review part 2, I1: a failed exec is this landmark; record made the

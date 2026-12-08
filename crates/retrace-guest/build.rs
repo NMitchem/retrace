@@ -605,6 +605,15 @@ fn main() {
         .status().expect("clang sockpair_dyn");
     assert!(status.success(), "sockpair_dyn guest build failed");
 
+    // tcp_dyn: the M65 fixture, loopback TCP by mode. Same recipe as sockpair_dyn.
+    let src = format!("{}/c/tcp_dyn.c", env!("CARGO_MANIFEST_DIR"));
+    let bin = format!("{out}/tcp_dyn");
+    println!("cargo:rerun-if-changed={src}");
+    let status = Command::new("clang")
+        .args(["-arch","arm64","-o",&bin,&src])
+        .status().expect("clang tcp_dyn");
+    assert!(status.success(), "tcp_dyn guest build failed");
+
     // blockio_dyn: the M55 t4 fixture, a blocking read or write on a guest pipe or socket that would wait
     // for another thread. Same recipe as alarm_dyn.
     let src = format!("{}/c/blockio_dyn.c", env!("CARGO_MANIFEST_DIR"));

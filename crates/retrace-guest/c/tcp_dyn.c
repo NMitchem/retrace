@@ -1,0 +1,469 @@
+// M65 fixture: loopback TCP, one thread, by mode. Each mode prints one line per step with the call's return
+// and errno name, never an address, a port or an absolute descriptor (ports differ per run, and a guest under
+// retrace holds one more descriptor than native). Every blocking wait has a timeout, and `alarm` ends a run
+// that stalls, so a regression fails rather than hangs.
+//
+//   tcp_dyn selfpair   listen on 127.0.0.1:0, a non-blocking connect, accept, "ping", read, shutdown, EOF
+//   tcp_dyn kq1        one kqueue, EV_CLEAR|EV_RECEIPT on the listener and both ends: each event
+//   tcp_dyn refused    a closed port: non-blocking connect, kevent (both filters EV_EOF), SO_ERROR; blocking connect
+//   tcp_dyn addrinuse  two binds to one address: the second is EADDRINUSE
+//   tcp_dyn wildcard4  a 0.0.0.0 listener: connects to 127.0.0.1, 0.0.0.0, [::] and [::ffff:127.0.0.1]
+//   tcp_dyn wildcard6  a [::] listener: the same four, and ::1
+//   tcp_dyn v6         a [::1] listener: connects to ::1, [::] and 127.0.0.1
+//   tcp_dyn rst        close an end holding 4 unread bytes: the peer's read is ECONNRESET, then 0, then EPIPE
+//   tcp_dyn dropped    connect, then close the listener without accepting: what the client reads
+//   tcp_dyn peek       MSG_PEEK, a plain recv, a zero-length recv
+//   tcp_dyn backlog    listen(1), two connects: the second finds the queue full (a wall under retrace)
+//   tcp_dyn udpbind    bind of a datagram socket (a wall under retrace)
+//   tcp_dyn unixbind   bind of a Unix-domain socket path (a wall under retrace)
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/event.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+static const char *en(int e) {
+    switch (e) {
+    case 0: return "0";
+    case EAGAIN: return "EAGAIN";
+    case EINPROGRESS: return "EINPROGRESS";
+    case ECONNRESET: return "ECONNRESET";
+    case ECONNREFUSED: return "ECONNREFUSED";
+    case EISCONN: return "EISCONN";
+    case EPIPE: return "EPIPE";
+    case EADDRINUSE: return "EADDRINUSE";
+    case ENOTCONN: return "ENOTCONN";
+    case EALREADY: return "EALREADY";
+    case EINVAL: return "EINVAL";
+    case EADDRNOTAVAIL: return "EADDRNOTAVAIL";
+    case ETIMEDOUT: return "ETIMEDOUT";
+    default: { static char b[8][16]; static int n; char *s = b[n++ & 7]; snprintf(s, 16, "E%d", e); return s; }
+    }
+}
+#define SAY(...) do { printf(__VA_ARGS__); printf("\n"); } while (0)
+#define RC(label, rc) do { long r_ = (long)(rc); int e_ = errno; \
+    if (r_ < 0) printf("%s rc=-1 errno=%s\n", label, en(e_)); else printf("%s rc=%ld\n", label, r_); } while (0)
+
+static void nb(int fd) { fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK); }
+
+static int wait_for(int fd, short ev, int ms) {
+    struct pollfd p = { fd, ev, 0 };
+    int n = poll(&p, 1, ms);
+    return n > 0 ? p.revents : 0;
+}
+
+static void v4(struct sockaddr_in *a, const char *ip, int port) {
+    memset(a, 0, sizeof *a);
+    a->sin_len = sizeof *a;
+    a->sin_family = AF_INET;
+    a->sin_port = htons(port);
+    inet_pton(AF_INET, ip, &a->sin_addr);
+}
+static void v6(struct sockaddr_in6 *a, const char *ip, int port) {
+    memset(a, 0, sizeof *a);
+    a->sin6_len = sizeof *a;
+    a->sin6_family = AF_INET6;
+    a->sin6_port = htons(port);
+    inet_pton(AF_INET6, ip, &a->sin6_addr);
+}
+
+/// A listening socket on `ip:0` of `family`; its bound address (with the real port) goes to `*out`.
+static int listener(int family, const char *ip, struct sockaddr_storage *out, int backlog) {
+    int l = socket(family, SOCK_STREAM, 0);
+    struct sockaddr_storage ss;
+    socklen_t len;
+    if (family == AF_INET) { v4((struct sockaddr_in *)&ss, ip, 0); len = sizeof(struct sockaddr_in); }
+    else { v6((struct sockaddr_in6 *)&ss, ip, 0); len = sizeof(struct sockaddr_in6); }
+    if (bind(l, (struct sockaddr *)&ss, len) != 0) { RC("bind", -1); exit(1); }
+    len = sizeof *out;
+    if (getsockname(l, (struct sockaddr *)out, &len) != 0) { RC("getsockname", -1); exit(1); }
+    if (listen(l, backlog) != 0) { RC("listen", -1); exit(1); }
+    return l;
+}
+
+static void setport(struct sockaddr_storage *a, int port) {
+    if (a->ss_family == AF_INET) ((struct sockaddr_in *)a)->sin_port = port;
+    else ((struct sockaddr_in6 *)a)->sin6_port = port;
+}
+static int portof(const struct sockaddr_storage *a) {
+    return a->ss_family == AF_INET ? ((const struct sockaddr_in *)a)->sin_port : ((const struct sockaddr_in6 *)a)->sin6_port;
+}
+static const char *fam(const struct sockaddr_storage *a) { return a->ss_family == AF_INET ? "inet" : a->ss_family == AF_INET6 ? "inet6" : "?"; }
+
+static const char *cls(const struct sockaddr_storage *a) {
+    if (a->ss_family == AF_INET) {
+        unsigned x = ntohl(((const struct sockaddr_in *)a)->sin_addr.s_addr);
+        return x == 0x7f000001 ? "127.0.0.1" : x == 0 ? "0.0.0.0" : "other4";
+    }
+    const unsigned char *b = ((const struct sockaddr_in6 *)a)->sin6_addr.s6_addr;
+    static const unsigned char lo[16] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    static const unsigned char mapped[16] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1 };
+    static const unsigned char any[16] = { 0 };
+    if (!memcmp(b, lo, 16)) return "::1";
+    if (!memcmp(b, mapped, 16)) return "::ffff:127.0.0.1";
+    if (!memcmp(b, any, 16)) return "::";
+    return "other6";
+}
+
+/// A connected pair over a 127.0.0.1 listener: `*c` the client, `*s` the accepted end, both non-blocking.
+static int pair(int *c, int *s) {
+    struct sockaddr_storage la;
+    int l = listener(AF_INET, "127.0.0.1", &la, 8);
+    *c = socket(AF_INET, SOCK_STREAM, 0);
+    nb(*c);
+    int rc = connect(*c, (struct sockaddr *)&la, sizeof(struct sockaddr_in));
+    RC("connect", rc);
+    if (!(wait_for(l, POLLIN, 3000) & POLLIN)) { SAY("no connection pending"); exit(1); }
+    *s = accept(l, 0, 0);
+    if (*s < 0) { RC("accept", *s); exit(1); }
+    SAY("accept ok");
+    nb(*s);
+    return l;
+}
+
+static void mode_selfpair(void) {
+    int c, s;
+    int l = pair(&c, &s);
+    int rev = wait_for(c, POLLOUT, 3000);
+    SAY("client poll out=%d", (rev & POLLOUT) != 0);
+    RC("write", write(c, "ping", 4));
+    rev = wait_for(s, POLLIN, 3000);
+    SAY("server poll in=%d", (rev & POLLIN) != 0);
+    char b[16] = { 0 };
+    long n = read(s, b, sizeof b);
+    SAY("read rc=%ld data=%.*s", n, (int)(n > 0 ? n : 0), b);
+    RC("shutdown wr", shutdown(c, SHUT_WR));
+    rev = wait_for(s, POLLIN, 3000);
+    SAY("server poll in=%d hup=%d", (rev & POLLIN) != 0, (rev & POLLHUP) != 0);
+    RC("read after fin", read(s, b, sizeof b));
+    RC("client read", read(c, b, sizeof b));
+    RC("close client", close(c));
+    RC("close server", close(s));
+    RC("close listener", close(l));
+}
+
+/// What kevent returns until it has been quiet for a while, as `[who filter eof data]`: the set of distinct events,
+/// sorted, because native re-reports an edge when the peer's ACK frees buffer space and how many times depends on
+/// timing. A write event's data prints >.
+static int ids[3];
+static const char *idn[3] = { "L", "C", "S" };
+static void drain(int kq, int expect, const char *label) {
+    struct kevent ev[8];
+    struct { int who, filter, eof; long data; } got[32];
+    int total = 0;
+    for (int round = 0;; round++) {
+        struct timespec ts = { 0, 150 * 1000 * 1000 };
+        if (round == 0 && expect > 0) { ts.tv_sec = 3; ts.tv_nsec = 0; }
+        int n = kevent(kq, 0, 0, ev, 8, &ts);
+        if (n <= 0) break;
+        for (int i = 0; i < n; i++) {
+            int who = 0;
+            for (int k = 0; k < 3; k++) if ((int)ev[i].ident == ids[k]) who = k;
+            int eof = (ev[i].flags & EV_EOF) != 0;
+            long data = ev[i].filter == EVFILT_WRITE ? (ev[i].data > 0) : (long)ev[i].data;
+            int dup = 0;
+            for (int j = 0; j < total; j++)
+                if (got[j].who == who && got[j].filter == ev[i].filter && got[j].eof == eof && got[j].data == data) dup = 1;
+            if (!dup && total < 32) { got[total].who = who; got[total].filter = ev[i].filter; got[total].eof = eof; got[total].data = data; total++; }
+        }
+    }
+    for (int i = 0; i < total; i++) for (int j = i + 1; j < total; j++)
+        if (got[j].who * 4 + (got[j].filter == EVFILT_READ ? 0 : 1) < got[i].who * 4 + (got[i].filter == EVFILT_READ ? 0 : 1)) {
+            __typeof__(got[0]) t = got[i]; got[i] = got[j]; got[j] = t;
+        }
+    printf("%s: n=%d", label, total);
+    for (int i = 0; i < total; i++)
+        printf(" [%s %s eof=%d data=%s%ld]", idn[got[i].who], got[i].filter == EVFILT_READ ? "read" : "write",
+               got[i].eof, got[i].filter == EVFILT_WRITE ? ">" : "", got[i].data);
+    printf("\n");
+}
+
+static void reg(int kq, int fd, int filter, const char *label) {
+    struct kevent ch, out[2];
+    EV_SET(&ch, fd, filter, EV_ADD | EV_CLEAR | EV_RECEIPT, 0, 0, 0);
+    int n = kevent(kq, &ch, 1, out, 2, 0);
+    SAY("register %s: n=%d err=%ld", label, n, n > 0 ? (long)out[0].data : -1L);
+}
+
+static void mode_kq1(void) {
+    int kq = kqueue();
+    struct sockaddr_storage la;
+    int l = listener(AF_INET, "127.0.0.1", &la, 8);
+    ids[0] = l;
+    reg(kq, l, EVFILT_READ, "L read");
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    ids[1] = c;
+    nb(c);
+    RC("connect", connect(c, (struct sockaddr *)&la, sizeof(struct sockaddr_in)));
+    wait_for(c, POLLOUT, 3000);
+    reg(kq, c, EVFILT_READ, "C read");
+    reg(kq, c, EVFILT_WRITE, "C write");
+    drain(kq, 2, "after connect");
+    int s = accept(l, 0, 0);
+    ids[2] = s;
+    SAY("accept ok=%d", s >= 0);
+    nb(s);
+    reg(kq, s, EVFILT_READ, "S read");
+    reg(kq, s, EVFILT_WRITE, "S write");
+    drain(kq, 1, "after accept");
+    RC("write", write(c, "hi", 2));
+    drain(kq, 1, "after write");
+    char b[8];
+    RC("read", read(s, b, sizeof b));
+    RC("shutdown wr", shutdown(c, SHUT_WR));
+    drain(kq, 2, "after shutdown");
+    RC("close client", close(c));
+    drain(kq, 0, "after close");
+}
+
+static void mode_refused(void) {
+    struct sockaddr_storage la;
+    int l = listener(AF_INET, "127.0.0.1", &la, 1);
+    close(l);
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    nb(c);
+    RC("connect", connect(c, (struct sockaddr *)&la, sizeof(struct sockaddr_in)));
+    int kq = kqueue();
+    struct kevent ch[2], ev[4];
+    EV_SET(&ch[0], c, EVFILT_READ, EV_ADD, 0, 0, 0);
+    EV_SET(&ch[1], c, EVFILT_WRITE, EV_ADD, 0, 0, 0);
+    kevent(kq, ch, 2, 0, 0, 0);
+    wait_for(c, POLLOUT, 3000);
+    struct timespec ts = { 3, 0 };
+    int n = kevent(kq, 0, 0, ev, 4, &ts);
+    // Both filters, read then write.
+    for (int i = 0; i < n; i++) for (int j = i + 1; j < n; j++)
+        if (ev[j].filter > ev[i].filter) { struct kevent t = ev[i]; ev[i] = ev[j]; ev[j] = t; }
+    SAY("kevent n=%d", n);
+    for (int i = 0; i < n; i++)
+        SAY("  %s eof=%d fflags=%s data=%ld", ev[i].filter == EVFILT_READ ? "read" : "write", (ev[i].flags & EV_EOF) != 0,
+            en(ev[i].fflags), (long)ev[i].data);
+    int err = -1;
+    socklen_t el = sizeof err;
+    getsockopt(c, SOL_SOCKET, SO_ERROR, &err, &el);
+    SAY("SO_ERROR=%s", en(err));
+    err = -1;
+    el = sizeof err;
+    getsockopt(c, SOL_SOCKET, SO_ERROR, &err, &el);
+    SAY("SO_ERROR again=%s", en(err));
+    char b[4];
+    RC("read", read(c, b, sizeof b));
+    RC("write", write(c, "x", 1));
+    RC("connect again", connect(c, (struct sockaddr *)&la, sizeof(struct sockaddr_in)));
+    close(c);
+    int c2 = socket(AF_INET, SOCK_STREAM, 0);
+    RC("blocking connect", connect(c2, (struct sockaddr *)&la, sizeof(struct sockaddr_in)));
+    RC("write", write(c2, "x", 1));
+}
+
+static void mode_addrinuse(void) {
+    struct sockaddr_storage la;
+    int l = listener(AF_INET, "127.0.0.1", &la, 4);
+    int b = socket(AF_INET, SOCK_STREAM, 0);
+    RC("bind second", bind(b, (struct sockaddr *)&la, sizeof(struct sockaddr_in)));
+    RC("close second", close(b));
+    RC("close first", close(l));
+    int d = socket(AF_INET, SOCK_STREAM, 0);
+    RC("bind after close", bind(d, (struct sockaddr *)&la, sizeof(struct sockaddr_in)));
+}
+
+/// Connect a fresh `cf` socket to `ip` on the listener's port, non-blocking, settle, accept if it arrived.
+static void try_connect(int l, const struct sockaddr_storage *la, int cf, const char *ip, const char *name) {
+    struct sockaddr_storage t;
+    socklen_t tl;
+    if (cf == AF_INET) { v4((struct sockaddr_in *)&t, ip, 0); tl = sizeof(struct sockaddr_in); }
+    else { v6((struct sockaddr_in6 *)&t, ip, 0); tl = sizeof(struct sockaddr_in6); }
+    setport(&t, portof(la));
+    int c = socket(cf, SOCK_STREAM, 0);
+    nb(c);
+    int rc = connect(c, (struct sockaddr *)&t, tl);
+    printf("%s: connect rc=%d errno=%s", name, rc, en(rc < 0 ? errno : 0));
+    wait_for(c, POLLOUT, 3000);
+    int err = -1;
+    socklen_t el = sizeof err;
+    getsockopt(c, SOL_SOCKET, SO_ERROR, &err, &el);
+    printf(" so_error=%s", en(err));
+    if (err != 0) {
+        struct sockaddr_storage pn;
+        socklen_t pl = sizeof pn;
+        int pr = getpeername(c, (struct sockaddr *)&pn, &pl);
+        printf(" peername=%s\n", pr == 0 ? "ok" : en(errno));
+        close(c);
+        return;
+    }
+    struct sockaddr_storage cn, pn, an;
+    socklen_t cl = sizeof cn, pl = sizeof pn, al = sizeof an;
+    getsockname(c, (struct sockaddr *)&cn, &cl);
+    getpeername(c, (struct sockaddr *)&pn, &pl);
+    printf(" client %s/%s peer %s/%s", fam(&cn), cls(&cn), fam(&pn), cls(&pn));
+    if (!(wait_for(l, POLLIN, 3000) & POLLIN)) { printf(" no connection pending\n"); close(c); return; }
+    int s = accept(l, (struct sockaddr *)&an, &al);
+    struct sockaddr_storage sn, sp;
+    socklen_t sl = sizeof sn, spl = sizeof sp;
+    getsockname(s, (struct sockaddr *)&sn, &sl);
+    getpeername(s, (struct sockaddr *)&sp, &spl);
+    printf(" accepted %s/%s name %s/%s peer %s/%s same_port=%d same_peer=%d\n", fam(&an), cls(&an), fam(&sn), cls(&sn),
+           fam(&sp), cls(&sp), portof(&sp) == portof(&cn), portof(&an) == portof(&cn));
+    close(s);
+    close(c);
+}
+
+static void mode_wildcard4(void) {
+    struct sockaddr_storage la;
+    int l = listener(AF_INET, "0.0.0.0", &la, 8);
+    try_connect(l, &la, AF_INET, "127.0.0.1", "v4 to 127.0.0.1");
+    try_connect(l, &la, AF_INET, "0.0.0.0", "v4 to 0.0.0.0");
+    try_connect(l, &la, AF_INET6, "::", "v6 to ::");
+    try_connect(l, &la, AF_INET6, "::ffff:127.0.0.1", "v6 to mapped");
+}
+static void mode_wildcard6(void) {
+    struct sockaddr_storage la;
+    int l = listener(AF_INET6, "::", &la, 8);
+    try_connect(l, &la, AF_INET, "127.0.0.1", "v4 to 127.0.0.1");
+    try_connect(l, &la, AF_INET, "0.0.0.0", "v4 to 0.0.0.0");
+    try_connect(l, &la, AF_INET6, "::1", "v6 to ::1");
+    try_connect(l, &la, AF_INET6, "::", "v6 to ::");
+    try_connect(l, &la, AF_INET6, "::ffff:127.0.0.1", "v6 to mapped");
+}
+static void mode_v6(void) {
+    struct sockaddr_storage la;
+    int l = listener(AF_INET6, "::1", &la, 8);
+    try_connect(l, &la, AF_INET6, "::1", "v6 to ::1");
+    try_connect(l, &la, AF_INET6, "::", "v6 to ::");
+    try_connect(l, &la, AF_INET, "127.0.0.1", "v4 to 127.0.0.1");
+}
+
+static void mode_rst(void) {
+    int c, s;
+    int l = pair(&c, &s);
+    RC("write", write(c, "abcd", 4));
+    wait_for(s, POLLIN, 3000);
+    // `s` holds 4 unread bytes: closing it resets the peer.
+    RC("close server", close(s));
+    int rev = wait_for(c, POLLIN, 3000);
+    SAY("client poll in=%d hup=%d", (rev & POLLIN) != 0, (rev & POLLHUP) != 0);
+    char b[8];
+    RC("read", read(c, b, sizeof b));
+    RC("read again", read(c, b, sizeof b));
+    RC("write", write(c, "x", 1));
+    int err = -1;
+    socklen_t el = sizeof err;
+    getsockopt(c, SOL_SOCKET, SO_ERROR, &err, &el);
+    SAY("SO_ERROR=%s", en(err));
+    close(c);
+    close(l);
+}
+
+static void mode_dropped(void) {
+    struct sockaddr_storage la;
+    int l = listener(AF_INET, "127.0.0.1", &la, 8);
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    nb(c);
+    RC("connect", connect(c, (struct sockaddr *)&la, sizeof(struct sockaddr_in)));
+    wait_for(c, POLLOUT, 3000);
+    RC("close listener", close(l));
+    int rev = wait_for(c, POLLIN, 3000);
+    SAY("client poll in=%d hup=%d", (rev & POLLIN) != 0, (rev & POLLHUP) != 0);
+    char b[8];
+    RC("read", read(c, b, sizeof b));
+    RC("read again", read(c, b, sizeof b));
+    RC("write", write(c, "x", 1));
+    int err = -1;
+    socklen_t el = sizeof err;
+    getsockopt(c, SOL_SOCKET, SO_ERROR, &err, &el);
+    SAY("SO_ERROR=%s", en(err));
+    close(c);
+}
+
+/// Static buffers: what the first receive wrote is still in memory at exit, where replay compares it.
+static char peekbuf[16], peekbuf2[16], recvbuf[16];
+
+static void mode_peek(void) {
+    int c, s;
+    int l = pair(&c, &s);
+    RC("write", write(c, "hello", 5));
+    wait_for(s, POLLIN, 3000);
+    long n = recv(s, peekbuf, 3, MSG_PEEK);
+    SAY("peek 3: rc=%ld data=%.*s", n, (int)(n > 0 ? n : 0), peekbuf);
+    int avail = -1;
+    ioctl(s, FIONREAD, &avail);
+    SAY("fionread=%d", avail);
+    n = recv(s, peekbuf2, 10, MSG_PEEK);
+    SAY("peek 10: rc=%ld data=%.*s", n, (int)(n > 0 ? n : 0), peekbuf2);
+    RC("recv zero", recv(s, recvbuf, 0, 0));
+    n = recv(s, recvbuf, 16, 0);
+    SAY("recv 16: rc=%ld data=%.*s", n, (int)(n > 0 ? n : 0), recvbuf);
+    RC("peek empty", recv(s, recvbuf, 4, MSG_PEEK));
+    RC("recv empty", recv(s, recvbuf, 4, 0));
+    RC("recv zero empty", recv(s, recvbuf, 0, 0));
+    close(c);
+    close(s);
+    close(l);
+}
+
+static void mode_backlog(void) {
+    struct sockaddr_storage la;
+    listener(AF_INET, "127.0.0.1", &la, 1);
+    int c1 = socket(AF_INET, SOCK_STREAM, 0), c2 = socket(AF_INET, SOCK_STREAM, 0);
+    nb(c1);
+    nb(c2);
+    SAY("first connect");
+    RC("connect", connect(c1, (struct sockaddr *)&la, sizeof(struct sockaddr_in)));
+    SAY("second connect");
+    RC("connect", connect(c2, (struct sockaddr *)&la, sizeof(struct sockaddr_in)));
+    SAY("after the second connect");
+}
+
+static void mode_udpbind(void) {
+    int u = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in a;
+    v4(&a, "127.0.0.1", 0);
+    SAY("before the bind");
+    RC("bind", bind(u, (struct sockaddr *)&a, sizeof a));
+    SAY("after the bind");
+}
+
+static void mode_unixbind(void) {
+    int u = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un a;
+    memset(&a, 0, sizeof a);
+    a.sun_family = AF_UNIX;
+    snprintf(a.sun_path, sizeof a.sun_path, "/tmp/tcp_dyn_unixbind_%d", (int)getpid());
+    a.sun_len = sizeof a;
+    SAY("before the bind");
+    RC("bind", bind(u, (struct sockaddr *)&a, sizeof a));
+    unlink(a.sun_path);
+    SAY("after the bind");
+}
+
+int main(int argc, char **argv) {
+    setvbuf(stdout, 0, _IONBF, 0);
+    signal(SIGPIPE, SIG_IGN);
+    alarm(60);
+    if (argc < 2) { SAY("usage: tcp_dyn <mode>"); return 2; }
+    const char *m = argv[1];
+    if (!strcmp(m, "selfpair")) mode_selfpair();
+    else if (!strcmp(m, "kq1")) mode_kq1();
+    else if (!strcmp(m, "refused")) mode_refused();
+    else if (!strcmp(m, "addrinuse")) mode_addrinuse();
+    else if (!strcmp(m, "wildcard4")) mode_wildcard4();
+    else if (!strcmp(m, "wildcard6")) mode_wildcard6();
+    else if (!strcmp(m, "v6")) mode_v6();
+    else if (!strcmp(m, "rst")) mode_rst();
+    else if (!strcmp(m, "dropped")) mode_dropped();
+    else if (!strcmp(m, "peek")) mode_peek();
+    else if (!strcmp(m, "backlog")) mode_backlog();
+    else if (!strcmp(m, "udpbind")) mode_udpbind();
+    else if (!strcmp(m, "unixbind")) mode_unixbind();
+    else { SAY("unknown mode %s", m); return 2; }
+    return 0;
+}

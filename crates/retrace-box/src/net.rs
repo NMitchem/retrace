@@ -1,0 +1,475 @@
+//! M65 task 5a: loopback TCP, the record side. A program that is both the server and the client of a TCP
+//! connection is modelled by `gkq`'s TCP model, which both sides keep from the calls' returns and the `NetNote`s
+//! on their landmarks. This file is what only record can do, because only record has a host: it learns what
+//! replay cannot recompute (a listener's address, a connect's verdict, which connection an accept took) and makes
+//! the host agree with the model before a read. Everything here is record-only and guarded by `self.stall` (the
+//! guard `sleep_for_child` uses); replay never touches a host descriptor.
+//!
+//! - `net_note`: after a forwarded `listen`, `connect` or host `accept`, the note for the landmark;
+//! - `accept_held`: an accept on a guest listener answered from the connections record already holds;
+//! - `catch_up`: before a read, wait until the host holds what the model says the read will see;
+//! - `backlog_wall`: a connect to a listener whose queue is full (both sides, a pure function of the model);
+//! - `reap_held` / `net_after`: the record-only host descriptors follow the model's pending ends.
+use super::*;
+use retrace_trace::{AcceptFrom, ConnectVerdict, NetNote};
+use std::collections::{BTreeMap, VecDeque};
+
+/// How long a catch-up waits for the host to show what the model says is there before it calls it a bug.
+pub const CATCH_UP_SECS: u64 = 10;
+const PASS_MS: i32 = 10;
+const AF_INET: u8 = 2;
+const AF_INET6: u8 = 30;
+const SOL_SOCKET: u64 = 0xffff;
+const SO_RCVTIMEO: u64 = 0x1006;
+const SO_SNDTIMEO: u64 = 0x1005;
+const SO_ERROR: u64 = 0x1007;
+
+/// Record-only: the host descriptors of connections record accepted ahead of the guest.
+#[derive(Debug, Default)]
+pub(crate) struct Held {
+    /// Server end id (a pending end of the model) -> the host descriptor of its connection.
+    held: BTreeMap<u64, i32>,
+    /// Listener id -> connections taken from its host queue that belong to no in-program client.
+    outside_held: BTreeMap<u64, VecDeque<i32>>,
+    /// The connection `net_note` just matched, until `net_after` learns the server end the model made for it.
+    staged: Option<i32>,
+}
+
+/// What `accept_held` answers an accept with: `(ret, err, writes, note)`.
+pub type HeldAccept = (u64, bool, Vec<Region>, NetNote);
+
+/// A decoded sockaddr: port, address in IPv6 form (an IPv4 address is v4-mapped), and whether it was `AF_INET6`.
+type Canon = (u16, [u8; 16], bool);
+
+fn canon(sa: &[u8]) -> Option<Canon> {
+    match *sa.get(1)? {
+        AF_INET if sa.len() >= 8 => {
+            let mut a = [0u8; 16];
+            a[10] = 0xff;
+            a[11] = 0xff;
+            a[12..].copy_from_slice(&sa[4..8]);
+            Some((u16::from_be_bytes([sa[2], sa[3]]), a, false))
+        }
+        AF_INET6 if sa.len() >= 24 => Some((u16::from_be_bytes([sa[2], sa[3]]), sa[8..24].try_into().ok()?, true)),
+        _ => None,
+    }
+}
+
+fn v4_of(a: &[u8; 16]) -> Option<[u8; 4]> {
+    (a[..10] == [0u8; 10] && a[10] == 0xff && a[11] == 0xff).then(|| [a[12], a[13], a[14], a[15]])
+}
+
+/// A connect to a wildcard reaches loopback (T0-connect): `0.0.0.0` becomes `127.0.0.1` and `::` becomes `::1`.
+fn reached(a: [u8; 16]) -> [u8; 16] {
+    if a == [0u8; 16] { let mut l = [0u8; 16]; l[15] = 1; return l; }
+    if v4_of(&a) == Some([0; 4]) { let mut l = a; l[12..].copy_from_slice(&[127, 0, 0, 1]); return l; }
+    a
+}
+
+/// Loopback or a wildcard (which reaches loopback): decided from the address bytes alone.
+fn static_local(a: [u8; 16]) -> bool {
+    let a = reached(a);
+    a == { let mut l = [0u8; 16]; l[15] = 1; l } || v4_of(&a).is_some_and(|v| v[0] == 127)
+}
+
+/// Can a connect to `target` (already `reached`) land on a listener bound to `listener`? The listener's bound
+/// address is its family's wildcard or equals the target (T0-connect, and Task 5's brief).
+fn compatible(listener: &Canon, target: [u8; 16]) -> bool {
+    let (_, la, v6) = *listener;
+    if !v6 { return if v4_of(&la) == Some([0; 4]) { v4_of(&target).is_some() } else { la == target }; }
+    la == [0u8; 16] || la == target
+}
+
+/// Every address `getifaddrs` reports on this host, in IPv6 form.
+fn host_addresses() -> Vec<[u8; 16]> {
+    let mut out = vec![];
+    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut head) } != 0 { return out; }
+    let mut p = head;
+    while !p.is_null() {
+        let ifa = unsafe { &*p };
+        if !ifa.ifa_addr.is_null() {
+            let sa = unsafe { &*ifa.ifa_addr };
+            let len = sa.sa_len as usize;
+            let bytes = unsafe { std::slice::from_raw_parts(ifa.ifa_addr as *const u8, len) };
+            if let Some((_, a, _)) = canon(bytes) { out.push(a); }
+        }
+        p = ifa.ifa_next;
+    }
+    unsafe { libc::freeifaddrs(head) };
+    out
+}
+
+fn host_name(fd: i32, peer: bool) -> Option<Vec<u8>> {
+    let mut ss: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    let p = &mut ss as *mut _ as *mut libc::sockaddr;
+    let rc = unsafe { if peer { libc::getpeername(fd, p, &mut len) } else { libc::getsockname(fd, p, &mut len) } };
+    if rc != 0 { return None; }
+    let sa_len = (ss.ss_len as usize).min(len as usize).min(std::mem::size_of_val(&ss));
+    Some(unsafe { std::slice::from_raw_parts(&ss as *const _ as *const u8, sa_len) }.to_vec())
+}
+
+fn host_poll(fd: i32, events: i16, ms: i32) -> i16 {
+    let mut p = libc::pollfd { fd, events, revents: 0 };
+    if unsafe { libc::poll(&mut p, 1, ms) } > 0 { p.revents } else { 0 }
+}
+
+/// Close a host connection the way a reset is made: no linger, so the peer reads `ECONNRESET`.
+fn close_with_reset(fd: i32) {
+    let l = libc::linger { l_onoff: 1, l_linger: 0 };
+    unsafe {
+        libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_LINGER, &l as *const _ as *const libc::c_void,
+                         std::mem::size_of::<libc::linger>() as libc::socklen_t);
+        libc::close(fd);
+    }
+}
+
+fn set_host_nonblock(fd: i32, on: bool) {
+    unsafe {
+        let fl = libc::fcntl(fd, libc::F_GETFL);
+        if fl >= 0 { libc::fcntl(fd, libc::F_SETFL, if on { fl | libc::O_NONBLOCK } else { fl & !libc::O_NONBLOCK }); }
+    }
+}
+
+/// A TCP socket the model can hold: an IPv4 or IPv6 stream.
+fn is_tcp_socket(b: &Box_, fd: u64) -> bool { matches!(b.gkq.socket_type(fd), Some((2 | 30, 1))) }
+
+impl Box_ {
+    /// Wait, in 10 ms passes, until `ok(revents)` holds for `events` on host descriptor `h`; a host that never shows
+    /// it within `CATCH_UP_SECS` is a bug (a plain `Err`), naming the guest descriptor and what was awaited.
+    fn wait_host(&self, fd: u64, h: i32, events: i16, what: &str, ok: impl Fn(i16) -> bool) -> Result<i16, String> {
+        let start = host_ticks();
+        loop {
+            let r = host_poll(h, events, PASS_MS);
+            if ok(r) { return Ok(r); }
+            if host_ticks().wrapping_sub(start) > CATCH_UP_SECS * stall::TICKS_PER_SEC {
+                return Err(format!("catch-up: waited {CATCH_UP_SECS} s on guest fd {fd} (host fd {h}) for {what}; the host never showed it"));
+            }
+        }
+    }
+
+    /// The guest listeners bound to `port`: `(listener id, a guest descriptor of it with a host descriptor, bound
+    /// address)`. A pure function of the model, except the host descriptor (record only).
+    fn listeners_on(&self, port: u16) -> Vec<(u64, u64, Canon)> {
+        let mut out: Vec<(u64, u64, Canon)> = vec![];
+        for (fd, id) in self.gkq.listeners() {
+            if out.iter().any(|(i, ..)| *i == id) { continue; }
+            if let Some(c) = self.gkq.listener_addr(id).and_then(canon).filter(|c| c.0 == port) { out.push((id, fd, c)); }
+        }
+        out
+    }
+
+    /// The target of a `connect(args)` on a TCP socket the model has no object for yet, decoded; `None` for any other
+    /// call or an address this model does not take.
+    fn connect_target(&self, num: u64, args: &[u64; 8]) -> Option<Canon> {
+        if !matches!(num, retrace_arch::SYS_CONNECT | retrace_arch::SYS_CONNECT_NOCANCEL) { return None; }
+        if self.gkq.kind_of(args[0]) != gkq::FdKind::Other || !is_tcp_socket(self, args[0]) { return None; }
+        let sa = self.read_va_checked(args[1], (args[2] as usize).clamp(2, 255))?;
+        canon(&sa)
+    }
+
+    /// D11 (T0-backlog), both sides: a connect whose target is a guest listener with a full accept queue ends at a
+    /// wall before anything is forwarded, since native's reset of the overflow is racy. A pure function of guest
+    /// memory and the model, called by record and by replay's mirror of it (symmetry rule 1).
+    pub fn backlog_wall(&self, num: u64, args: [u64; 8]) -> Result<(), String> {
+        let Some((port, addr, _)) = self.connect_target(num, &args) else { return Ok(()) };
+        let target = reached(addr);
+        for (id, _, c) in self.listeners_on(port) {
+            if compatible(&c, target) && self.gkq.tcp_backlog(id).is_some_and(|b| self.gkq.tcp_pending(id) as u64 >= b) {
+                return Err(Self::backlog_full(args[0]));
+            }
+        }
+        Ok(())
+    }
+
+    fn backlog_full(fd: u64) -> String {
+        retrace_arch::wall(retrace_arch::WallCategory::Threads, format!(
+            "connect on fd {fd}: the listener's backlog is full; waiting for a slot is not modelled"))
+    }
+
+    /// Is `a` an address of this machine? Loopback and the wildcards by their bytes, anything else by `getifaddrs`.
+    fn is_this_machine(a: [u8; 16]) -> bool {
+        static_local(a) || { let t = reached(a); host_addresses().contains(&t) }
+    }
+
+    /// Record-only: the note for a forwarded socket call, from the host. `None` for a call with nothing to learn.
+    /// - `listen`: `Bound`, the host's `getsockname` of the listener (an ephemeral port is the host's choice);
+    /// - `connect` on a TCP socket: the verdict (see `connect_note`);
+    /// - `accept` on a guest listener that reached the host (no connection was held): `Accepted(Outside)`.
+    pub fn net_note(&mut self, num: u64, args: [u64; 8], ret: u64, err: bool) -> Result<Option<NetNote>, String> {
+        if self.stall.is_none() { return Ok(None); }
+        match num {
+            retrace_arch::SYS_LISTEN if !err && is_tcp_socket(self, args[0]) => {
+                let Some(h) = self.fds.host(args[0]) else { return Ok(None) };
+                let addr = host_name(h, false).ok_or_else(|| format!("listen: the host's getsockname of guest fd {} failed", args[0]))?;
+                Ok(Some(NetNote::Bound { addr }))
+            }
+            retrace_arch::SYS_CONNECT | retrace_arch::SYS_CONNECT_NOCANCEL => self.connect_note(num, args, ret, err),
+            retrace_arch::SYS_ACCEPT | retrace_arch::SYS_ACCEPT_NOCANCEL if !err && self.gkq.listener_of(args[0]).is_some() =>
+                Ok(Some(NetNote::Accepted(AcceptFrom::Outside))),
+            _ => Ok(None),
+        }
+    }
+
+    /// A connect's verdict (T0-connect, T0-events). It never reads `SO_ERROR`: that consumes the error the program
+    /// reads next. A non-blocking loopback connect is always `EINPROGRESS`, so record waits for the host with
+    /// `poll(POLLOUT)`: `POLLHUP` is a refusal, `POLLOUT` a connection.
+    fn connect_note(&mut self, num: u64, args: [u64; 8], ret: u64, err: bool) -> Result<Option<NetNote>, String> {
+        const EINPROGRESS: u64 = 36;
+        const ECONNREFUSED: u64 = 61;
+        let Some((port, addr, _)) = self.connect_target(num, &args) else { return Ok(None) };
+        let fd = args[0];
+        if err && ret == ECONNREFUSED { return Ok(Some(NetNote::Connect(ConnectVerdict::Refused))); }
+        if err && ret != EINPROGRESS { return Ok(None); }
+        let Some(h) = self.fds.host(fd) else { return Ok(None) };
+        let target = reached(addr);
+        if !Self::is_this_machine(addr) { return Ok(Some(NetNote::Connect(ConnectVerdict::Outside))); }
+        if err {
+            let r = self.wait_host(fd, h, libc::POLLOUT, "the connect's verdict (POLLOUT or POLLHUP)",
+                                   |r| r & (libc::POLLOUT | libc::POLLHUP) != 0)?;
+            if r & libc::POLLHUP != 0 {
+                // A reset by a listener of the program is its accept queue overflowing, which the model's own count
+                // missed (D11's backstop); any other is a refusal.
+                if self.listeners_on(port).iter().any(|(_, _, c)| compatible(c, target)) { return Err(Self::backlog_full(fd)); }
+                return Ok(Some(NetNote::Connect(ConnectVerdict::Refused)));
+            }
+        }
+        // Connected. Which connection on which guest listener is ours?
+        let me = host_name(h, false).ok_or_else(|| format!("connect: the host's getsockname of guest fd {fd} failed"))?;
+        let Some((mp, ma, _)) = canon(&me) else { return Ok(Some(NetNote::Connect(ConnectVerdict::Outside))) };
+        match self.take_ours(port, target, (mp, ma))? {
+            Some((id, hfd)) => {
+                self.net_held.staged = Some(hfd);
+                Ok(Some(NetNote::Connect(ConnectVerdict::InProgram { listener: id })))
+            }
+            None => Ok(Some(NetNote::Connect(ConnectVerdict::Outside))),
+        }
+    }
+
+    /// Accept from the guest listeners on `port` until the connection whose peer is `(mp, ma)`, our own socket's
+    /// name, is held (a `[::]` listener reports the v4-mapped form, which `canon` has made one). A listener the
+    /// target can reach must hold it, so waiting for it is bounded by `CATCH_UP_SECS` and a miss is a bug; any other
+    /// listener of that port is looked at once. Connections taken on the way belong to someone else: outside.
+    fn take_ours(&mut self, port: u16, target: [u8; 16], me: (u16, [u8; 16])) -> Result<Option<(u64, i32)>, String> {
+        let cands: Vec<(u64, u64, bool)> = self.listeners_on(port).into_iter()
+            .map(|(id, fd, c)| (id, fd, compatible(&c, target))).collect();
+        if cands.is_empty() { return Ok(None); }
+        let start = host_ticks();
+        loop {
+            for &(id, lfd, _) in &cands {
+                let Some(lh) = self.fds.host(lfd) else { continue };
+                while host_poll(lh, libc::POLLIN, 0) & libc::POLLIN != 0 {
+                    let hfd = unsafe { libc::accept(lh, std::ptr::null_mut(), std::ptr::null_mut()) };
+                    if hfd < 0 { break; }
+                    match host_name(hfd, true).and_then(|p| canon(&p)) {
+                        Some((pp, pa, _)) if (pp, pa) == me => return Ok(Some((id, hfd))),
+                        _ => self.net_held.outside_held.entry(id).or_default().push_back(hfd),
+                    }
+                }
+            }
+            if !cands.iter().any(|c| c.2) { return Ok(None); }
+            if host_ticks().wrapping_sub(start) > CATCH_UP_SECS * stall::TICKS_PER_SEC {
+                return Err(format!("catch-up: waited {CATCH_UP_SECS} s for the connection from our own socket to appear on a \
+                                    guest listener of port {port}; the host never showed it"));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// Record-only, after `note_fd_effects`: the connection `connect_note` matched is held under the server end the
+    /// model made for it.
+    pub fn net_after(&mut self, net: Option<&NetNote>) {
+        let Some(fd) = self.net_held.staged.take() else { return };
+        if let Some(NetNote::Connect(ConnectVerdict::InProgram { listener })) = net {
+            if let Some(&end) = self.gkq.pending_ends(*listener).last() {
+                self.net_held.held.insert(end, fd);
+                return;
+            }
+        }
+        unsafe { libc::close(fd); }
+    }
+
+    /// Record-only, after a close: a pending end its listener dropped, and every connection held for a listener that
+    /// closed, are reset, as the kernel resets what its closed listener never accepted (`dropped` in tcp_e2e).
+    pub fn reap_held(&mut self) {
+        if self.stall.is_none() { return; }
+        let gone: Vec<u64> = self.net_held.held.keys().copied().filter(|&e| !self.gkq.is_pending_end(e)).collect();
+        for e in gone { if let Some(fd) = self.net_held.held.remove(&e) { close_with_reset(fd); } }
+        let dead: Vec<u64> = self.net_held.outside_held.keys().copied().filter(|&id| !self.gkq.listener_exists(id)).collect();
+        for id in dead { for fd in self.net_held.outside_held.remove(&id).unwrap_or_default() { close_with_reset(fd); } }
+    }
+
+    /// Record-only, instead of the forward: an accept on a guest listener answered from the connections record already
+    /// holds. `(ret, err, writes, note)`; the new descriptor is bound and the peer address written, as a forwarded
+    /// accept's diff would. `Ok(None)` means the host must be asked (the generic forward runs), unless a blocking
+    /// listener would wait for a connection, which is a wall until a parked accept exists.
+    pub fn accept_held(&mut self, num: u64, args: [u64; 8]) -> Result<Option<HeldAccept>, String> {
+        if self.stall.is_none() { return Ok(None); }
+        let lfd = args[0];
+        let Some(id) = self.gkq.listener_of(lfd) else { return Ok(None) };
+        let (hfd, from) = if let Some(fd) = self.net_held.outside_held.get_mut(&id).and_then(VecDeque::pop_front) {
+            (fd, AcceptFrom::Outside)
+        } else if let Some(&end) = self.gkq.pending_ends(id).first() {
+            let fd = self.net_held.held.remove(&end)
+                .ok_or_else(|| format!("accept on guest fd {lfd}: the model has a pending connection (end {end}) that record holds no host descriptor for"))?;
+            (fd, AcceptFrom::InProgram)
+        } else {
+            let blocking = self.gkq.listener_nonblock(id) == Some(false);
+            let readable = self.fds.host(lfd).is_some_and(|h| host_poll(h, libc::POLLIN, 0) & libc::POLLIN != 0);
+            if blocking && !readable {
+                return Err(retrace_arch::wall(retrace_arch::WallCategory::Threads, format!(
+                    "accept on fd {lfd} would wait for a connection; waiting is not modelled yet")));
+            }
+            return Ok(None);
+        };
+        // The accepted socket inherits the listener's O_NONBLOCK as of this call (T0-accept).
+        set_host_nonblock(hfd, self.gkq.listener_nonblock(id) == Some(true));
+        let peer = host_name(hfd, true).unwrap_or_default();
+        let mut writes = vec![];
+        if args[1] != 0 && args[2] != 0 {
+            let want = self.read_va_checked(args[2], 4).map(|b| u32::from_le_bytes(b[..4].try_into().unwrap()) as usize).unwrap_or(0);
+            let n = want.min(peer.len());
+            if self.prepare_reply(args[2], 4) && (n == 0 || self.prepare_reply(args[1], n)) {
+                if n > 0 {
+                    self.write_va_committing(args[1], &peer[..n]).map_err(|e| format!("accept: the peer address: {e}"))?;
+                    writes.push(Region { ipa: args[1], bytes: peer[..n].to_vec() });
+                }
+                let len = (n as u32).to_le_bytes();
+                self.write_va_committing(args[2], &len).map_err(|e| format!("accept: the address length: {e}"))?;
+                writes.push(Region { ipa: args[2], bytes: len.to_vec() });
+            }
+        }
+        let ret = self.bind_returned_fd(num, hfd as u64);
+        Ok(Some((ret, false, writes, NetNote::Accepted(from))))
+    }
+
+    /// Record-only, before a read: wait until the host holds what the model says the read will see, so the forwarded
+    /// call returns what a replay of the model returns. A zero length never waits.
+    /// - unread bytes (`u > 0`): the host's `FIONREAD` is at least `min(len, u)`;
+    /// - none, and the end was reset: the reset has landed (a `POLLOUT`-only poll shows `POLLHUP`, T0-events);
+    /// - none, and the peer closed or shut its write side: the host reports the end readable.
+    pub fn catch_up(&mut self, num: u64, args: [u64; 8]) -> Result<(), String> {
+        if self.stall.is_none() { return Ok(()); }
+        let len = match num {
+            retrace_arch::SYS_READ | retrace_arch::SYS_READ_NOCANCEL | retrace_arch::SYS_RECVFROM | retrace_arch::SYS_RECVFROM_NOCANCEL => args[2],
+            _ => return Ok(()),
+        };
+        let fd = args[0];
+        let Some(e) = self.gkq.io_end(fd).filter(|e| e.tcp) else { return Ok(()) };
+        let Some(h) = self.fds.host(fd) else { return Ok(()) };
+        if len == 0 { return Ok(()); }
+        let Some(u) = e.unread else { return Ok(()) };
+        if u > 0 {
+            let need = len.min(u);
+            let start = host_ticks();
+            loop {
+                let mut have: libc::c_int = 0;
+                unsafe { libc::ioctl(h, libc::FIONREAD, &mut have) };
+                if have as u64 >= need { return Ok(()); }
+                if host_ticks().wrapping_sub(start) > CATCH_UP_SECS * stall::TICKS_PER_SEC {
+                    return Err(format!("catch-up: waited {CATCH_UP_SECS} s on guest fd {fd} (host fd {h}) for {need} unread bytes; the host holds {have}"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        } else if self.gkq.tcp_reset(fd) {
+            self.wait_host(fd, h, libc::POLLOUT, "the reset (POLLHUP on POLLOUT)", |r| r & libc::POLLHUP != 0)?;
+        } else if !e.other_open || e.peer_shut_wr {
+            self.wait_host(fd, h, libc::POLLIN, "the end readable (the peer's close or shutdown)", |r| r & (libc::POLLIN | libc::POLLHUP) != 0)?;
+        }
+        Ok(())
+    }
+
+    /// Both sides: the descriptors whose `O_NONBLOCK`, `SO_NOSIGPIPE` and timeouts the TCP model keeps. A TCP socket
+    /// before `listen` or `connect`, a listener, an end, or an outside connection.
+    pub(crate) fn holds_socket_flags(&self, fd: u64) -> bool {
+        self.gkq.io_end(fd).is_some() || self.gkq.listener_of(fd).is_some() || self.gkq.is_outside(fd) || is_tcp_socket(self, fd)
+    }
+
+    /// Both sides, the TCP half of `note_fd_effects`. `err` calls come here too: a connect's verdict applies to
+    /// `EINPROGRESS` and `ECONNREFUSED`, and a read that returned `ECONNRESET` takes the end's error. `Ok(true)` means
+    /// the call was a TCP one and is fully handled (the caller still wakes waiters).
+    pub(crate) fn note_tcp(&mut self, num: u64, args: [u64; 8], ret: u64, err: bool, net: Option<&NetNote>) -> Result<bool, String> {
+        use retrace_arch::*;
+        let fd = args[0];
+        match num {
+            SYS_SOCKET | SYS_CONNECT | SYS_CONNECT_NOCANCEL | SYS_LISTEN | SYS_ACCEPT | SYS_ACCEPT_NOCANCEL | SYS_SHUTDOWN
+            | SYS_SETSOCKOPT | SYS_GETSOCKOPT | SYS_READ | SYS_READ_NOCANCEL | SYS_RECVFROM | SYS_RECVFROM_NOCANCEL => {}
+            _ => return Ok(false),
+        }
+        match num {
+            SYS_CONNECT | SYS_CONNECT_NOCANCEL => {
+                let eligible = self.gkq.kind_of(fd) == gkq::FdKind::Other && is_tcp_socket(self, fd) && (!err || ret == 36 || ret == 61);
+                match net {
+                    Some(NetNote::Connect(v)) => {
+                        let res = match v {
+                            ConnectVerdict::InProgram { listener } => self.gkq.tcp_connect_in(fd, *listener),
+                            ConnectVerdict::Refused => self.gkq.tcp_refused(fd),
+                            ConnectVerdict::Outside => self.gkq.tcp_outside(fd),
+                        };
+                        res?;
+                        // A blocking connect's refusal was delivered by the return itself (T0-reads).
+                        if err && ret == 61 { self.gkq.take_error(fd); }
+                    }
+                    Some(other) => return Err(format!("connect: the landmark carries {other:?}, not a connect verdict")),
+                    None if eligible => return Err(format!("connect on fd {fd}: the landmark carries no verdict")),
+                    None => {}
+                }
+                Ok(true)
+            }
+            SYS_READ | SYS_READ_NOCANCEL | SYS_RECVFROM | SYS_RECVFROM_NOCANCEL => {
+                // A read that answers the reset takes the error (the next read is 0); the byte count is `note_read`'s.
+                if err && ret == 54 && self.gkq.io_end(fd).is_some_and(|e| e.tcp) { self.gkq.take_error(fd); return Ok(true); }
+                Ok(false)
+            }
+            _ if err => Ok(false),
+            SYS_SOCKET => Ok(false),
+            SYS_LISTEN => {
+                match net {
+                    Some(NetNote::Bound { addr }) => {
+                        let n = args[1] as i32;
+                        let backlog = if (1..=128).contains(&n) { n as u64 } else { 128 };
+                        self.gkq.tcp_listen(fd, addr.clone(), backlog)?;
+                    }
+                    Some(other) => return Err(format!("listen: the landmark carries {other:?}, not a bound address")),
+                    None if is_tcp_socket(self, fd) => return Err(format!("listen on fd {fd}: the landmark carries no bound address")),
+                    None => {}
+                }
+                Ok(true)
+            }
+            SYS_ACCEPT | SYS_ACCEPT_NOCANCEL => {
+                let Some(id) = self.gkq.listener_of(fd) else { return Ok(false) };
+                let _ = id;
+                match net {
+                    Some(NetNote::Accepted(AcceptFrom::InProgram)) => { self.gkq.tcp_accept_in(fd, ret)?; }
+                    Some(NetNote::Accepted(AcceptFrom::Outside)) => self.gkq.tcp_accept_outside(fd, ret)?,
+                    Some(other) => return Err(format!("accept: the landmark carries {other:?}, not an accept")),
+                    None => return Err(format!("accept on fd {fd}: the landmark carries no note")),
+                }
+                if let Some((f, t)) = self.gkq.socket_type(fd) { self.gkq.note_socket(ret, f, t); }
+                Ok(true)
+            }
+            SYS_SHUTDOWN => {
+                if self.gkq.io_end(fd).is_some_and(|e| e.tcp) || self.gkq.is_outside(fd) { self.gkq.note_shutdown(fd, args[1])?; }
+                Ok(true)
+            }
+            SYS_SETSOCKOPT if args[1] == SOL_SOCKET && matches!(args[2], SO_RCVTIMEO | SO_SNDTIMEO)
+                && self.gkq.io_end(fd).is_some_and(|e| e.tcp) => {
+                let tv = self.read_va_checked(args[3], 16)
+                    .ok_or_else(|| format!("setsockopt on fd {fd}: the timeval at {:#x} is not readable after the call", args[3]))?;
+                let (sec, usec) = (i64::from_le_bytes(tv[..8].try_into().unwrap()), i32::from_le_bytes(tv[8..12].try_into().unwrap()));
+                let ticks = (sec > 0 || usec > 0).then(|| {
+                    let ns = (sec.max(0) as u64).saturating_mul(1_000_000_000).saturating_add(usec.max(0) as u64 * 1_000);
+                    sleep::ns_to_ticks(ns)
+                });
+                self.gkq.set_timeo(fd, args[2] == SO_SNDTIMEO, ticks);
+                Ok(true)
+            }
+            SYS_GETSOCKOPT if args[1] == SOL_SOCKET && args[2] == SO_ERROR && self.gkq.io_end(fd).is_some_and(|e| e.tcp) => {
+                self.gkq.take_error(fd);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+}

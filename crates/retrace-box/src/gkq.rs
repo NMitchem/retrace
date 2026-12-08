@@ -371,11 +371,17 @@ impl Socks {
         }
     }
 
-    /// A server end its listener dropped unaccepted: closed like any end. Returns its peer, if that survives.
+    /// A server end its listener dropped unaccepted: closed like any end, except that the kernel resets the
+    /// connection whether or not the end held bytes (measured, `dropped` in tcp_e2e: the client's read is
+    /// `ECONNRESET`, then 0). Returns its peer, if that survives.
     fn drop_pending(&mut self, end: u64) -> Option<u64> {
         let peer = self.ends[&end].peer;
         self.ends.get_mut(&end).expect("a pending end exists").pending = false;
         self.close_tcp(end);
+        if let Some(p) = self.ends.get_mut(&peer) {
+            p.reset = true;
+            p.error = Some(54);
+        }
         self.gc(end);
         self.ends.contains_key(&peer).then_some(peer)
     }
@@ -747,6 +753,7 @@ impl GuestKqueues {
         self.sock_types.remove(&fd);
         self.sock_flags.remove(&fd);
         let sock = self.socks.fds.get(&fd).map(|&e| (e, self.socks.ends[&e].peer));
+        let closer = sock.map(|(e, _)| { let x = &self.socks.ends[&e]; (x.tcp, x.shut_wr) });
         let pipe = self.pipes.ends.get(&fd).copied();
         // M65: the last descriptor of a listener drops its pending ends; each one's client sees a closed peer.
         let dropped = self.tcp.unbind(fd);
@@ -758,7 +765,17 @@ impl GuestKqueues {
         if dropped.is_some() | self.pipes.unbind(fd) | self.socks.unbind(fd) {
             // M55: the last descriptor of an end gone, its peer's `EV_CLEAR` knotes are told (§3d).
             if let Some((_, peer)) = sock.filter(|(e, _)| self.socks.ends.get(e).is_none_or(|x| x.open == 0)) {
-                self.activate_where(|w, _| w == FdKind::Sock(peer))?;
+                match closer {
+                    // Measured (tcp_e2e kq1): a TCP close queues the peer's READ edge (the FIN), and its WRITE edge too
+                    // when the close reset it; after a `shutdown(SHUT_WR)` the FIN was already sent and nothing is new.
+                    Some((true, shut_wr)) => {
+                        let reset = self.socks.ends.get(&peer).is_some_and(|p| p.reset);
+                        if !shut_wr || reset {
+                            self.activate_where(|w, f| w == FdKind::Sock(peer) && (f == EVFILT_READ || reset))?;
+                        }
+                    }
+                    _ => self.activate_where(|w, _| w == FdKind::Sock(peer))?,
+                }
             }
             if let Some((id, write)) = pipe {
                 if self.pipes.pipes.get(&id).is_some_and(|p| if write { p.writers == 0 } else { p.readers == 0 }) {
@@ -794,7 +811,8 @@ impl GuestKqueues {
             let e = self.socks.ends.get_mut(&end).expect("a bound descriptor's end exists");
             e.unread = e.unread.and_then(|c| c.checked_sub(n));
             if e.tcp { e.recvd += n; }
-            if n > 0 { self.activate(fd, Activation::PeerRead)?; }
+            // M65 (kq1, measured): a TCP read frees no edge for the peer; only a pair's read does (M55).
+            if n > 0 && !e.tcp { self.activate(fd, Activation::PeerRead)?; }
             return self.refresh();
         }
         let Some(&(id, false)) = self.pipes.ends.get(&fd) else { return Ok(()) };
@@ -820,6 +838,11 @@ impl GuestKqueues {
                 if n > 0 && peer_gone && !e.reset { e.reset = true; e.error = Some(54); }
             }
             if n > 0 { self.activate(fd, Activation::PeerWrote)?; }
+            // M65 (kq1, measured): the peer's ACK frees the writer's own send buffer, so a TCP write also queues the
+            // writer's WRITE edge.
+            if n > 0 && self.is_tcp_end(fd) {
+                self.activate_where(|w, f| w == FdKind::Sock(end) && f == EVFILT_WRITE)?;
+            }
             return self.refresh();
         }
         let Some(&(id, true)) = self.pipes.ends.get(&fd) else { return Ok(()) };
@@ -1008,7 +1031,9 @@ impl GuestKqueues {
         if how != 1 { e.shut_rd = true; }
         if how != 0 { e.shut_wr = true; }
         let (end, peer) = (self.socks.fds[&fd], self.socks.ends[&self.socks.fds[&fd]].peer);
-        self.activate_where(|w, _| w == FdKind::Sock(end) || w == FdKind::Sock(peer))?;
+        // Measured (tcp_e2e kq1): SHUT_WR queues the end's WRITE edge and the peer's READ edge; SHUT_RD the end's READ.
+        self.activate_where(|w, f| (how != 1 && w == FdKind::Sock(end) && f == EVFILT_READ)
+            || (how != 0 && ((w == FdKind::Sock(end) && f == EVFILT_WRITE) || (w == FdKind::Sock(peer) && f == EVFILT_READ))))?;
         self.refresh()
     }
 
@@ -1025,6 +1050,24 @@ impl GuestKqueues {
         self.tcp_end_mut(fd, "take_error").ok().and_then(|e| e.error.take())
     }
 
+    /// M65, record-only host bookkeeping: is server end `end` still queued on some listener, unaccepted?
+    pub fn is_pending_end(&self, end: u64) -> bool { self.socks.ends.get(&end).is_some_and(|e| e.pending) }
+    /// M65: listener `id`'s `O_NONBLOCK`.
+    pub fn listener_nonblock(&self, id: u64) -> Option<bool> { self.tcp.listeners.get(&id).map(|l| l.nonblock) }
+    /// M65: is TCP end `fd` in the reset state (a read returns `ECONNRESET` once, then 0)?
+    pub fn tcp_reset(&self, fd: u64) -> bool {
+        self.socks.fds.get(&fd).is_some_and(|e| { let e = &self.socks.ends[e]; e.tcp && e.reset })
+    }
+    /// M65: does listener `id` still exist (some descriptor of it is open)?
+    pub fn listener_exists(&self, id: u64) -> bool { self.tcp.listeners.contains_key(&id) }
+    /// M65: the pending server ends of listener `id`, oldest first.
+    pub fn pending_ends(&self, id: u64) -> Vec<u64> {
+        self.tcp.listeners.get(&id).map_or_else(Vec::new, |l| l.pending.iter().copied().collect())
+    }
+    /// M65: every guest descriptor that is a listener, with its id.
+    pub fn listeners(&self) -> Vec<(u64, u64)> {
+        self.tcp.fds.iter().filter_map(|(&fd, k)| match k { FdKind::Listener(id) => Some((fd, *id)), _ => None }).collect()
+    }
     /// The id of the end `fd` is, for a socket-pair or TCP end.
     pub fn end_id(&self, fd: u64) -> Option<u64> { self.socks.fds.get(&fd).copied() }
     pub fn peer_end(&self, end: u64) -> Option<u64> { self.socks.ends.get(&end).map(|e| e.peer) }
@@ -2014,7 +2057,7 @@ mod tests {
         g.close(L).unwrap();
         assert_eq!(g.listener_of(L), None);
         assert_eq!(rd(&g, 4), Some((EV_EOF, 0)));
-        assert_eq!(g.take_error(4), None);
+        assert_eq!(g.take_error(4), Some(54), "the kernel resets a connection its listener never accepted");
         g.close(4).unwrap();
         assert!(g.socks.ends.is_empty());
         // A client that wrote before the drop is reset.
