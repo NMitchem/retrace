@@ -329,7 +329,7 @@ Recordings go to `$RETRACE_DIR`, else `<target>/retrace/` beside cargo's profile
 each with its child processes' traces, total more than 4 GiB. Nothing under 10 minutes old is deleted, and
 neither is the recording just kept.
 
-Some programs can't be recorded: ones that use network sockets or a GUI, a thread that
+Some programs can't be recorded: ones that look up host names, wait on connections from other programs, or need a GUI, a thread that
 spins while others wait (it ends the recording once retrace can see the loop never ends, checked from 20 s on), a run past `RETRACE_TEST_BUDGET` (300 s by
 default), or a disk with under 2 GiB free. Each runs natively after one line,
 `retrace: not recorded (<reason>)…`. A test that was part-way through runs again natively, so anything it
@@ -505,7 +505,7 @@ For an `AGENTS.md` or `CLAUDE.md`, these lines tell an agent that retrace is the
 
 ```markdown
 retrace records a failing Rust, C or C++ program or test on an Apple Silicon Mac, once, and replays it exactly, so you can ask the recording which instruction last wrote a value, from which line and on which thread.
-Reach for it when a value is wrong and the code that set it isn't obvious, or a crash happens long after its cause. Skip it for logic errors a rerun will solve, Python or JavaScript bugs, a bug inside a child process that isn't one of the program's own binaries (only those are recorded, and only under `retrace record --children`, or under `retrace test`, which runs a failing test again to record them), and programs that use the network or a GUI.
+Reach for it when a value is wrong and the code that set it isn't obvious, or a crash happens long after its cause. Skip it for logic errors a rerun will solve, Python or JavaScript bugs, a bug inside a child process that isn't one of the program's own binaries (only those are recorded, and only under `retrace record --children`, or under `retrace test`, which runs a failing test again to record them), and programs that look up host names, wait on connections from other programs, or need a GUI.
 Record: `CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER="retrace record" RETRACE_DIR="$PWD/target/retrace" cargo test --no-fail-fast`, or `retrace record ./prog`. Then `retrace debug <trace>` says how the run ended, with each panic's backtrace, and `retrace debug <trace> --script 'goto <n> <k>; last-write <address> 8'` finds the last write to a value. Add `--json` for JSON.
 The full recipe is the retrace skill (`claude plugin install retrace@retrace`), also installed at `$(brew --prefix)/share/retrace/skills/retrace/SKILL.md`.
 ```

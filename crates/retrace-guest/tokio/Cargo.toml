@@ -38,3 +38,9 @@ path = "src/bin/tk_fs.rs"
 [[bin]]
 name = "tk_select"
 path = "src/bin/tk_select.rs"
+[[bin]]
+name = "tk_tcp_echo"
+path = "src/bin/tk_tcp_echo.rs"
+[[bin]]
+name = "std_tcp_threads"
+path = "src/bin/std_tcp_threads.rs"

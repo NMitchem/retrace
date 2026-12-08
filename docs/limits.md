@@ -27,7 +27,7 @@ And when not to:
 ## What it runs, and where it stops
 
 Besides programs you build yourself, retrace runs Homebrew's `jq`, the CPython interpreter, Homebrew's `node`
-with its JIT on, tokio programs that open no network sockets, Xcode's `git` for local work, and most of `/bin`
+with its JIT on, tokio programs, a server and client in one program included, Xcode's `git` for local work, and most of `/bin`
 and `/usr/bin`. These are the limits you'll hit first.
 
 **macOS 26 or 27 on Apple Silicon only.** retrace depends on measured behaviour of macOS internals (dyld,
@@ -53,7 +53,7 @@ thread that runs 20 seconds without blocking while others wait ends the recordin
 to the same registers and memory with nothing in between (a loop it cannot leave). A loop that changes something
 each pass runs on to the time budget, then natively.
 
-**A test run under `retrace test` can run twice.** When retrace can't record a test binary (network sockets, a GUI, a thread that spins while others wait, a `fork`, a run past the time budget, low disk space), it
+**A test run under `retrace test` can run twice.** When retrace can't record a test binary (a wait on another program's connection, a host-name lookup, a GUI, a thread that spins while others wait, a `fork`, a run past the time budget, low disk space), it
 runs the binary natively after 1 `retrace: not recorded` line. If the recording had started, the test runs
 again from the beginning, so its side effects, such as files it writes, happen twice. A failing test that started one of the program's own binaries runs a third time, recorded with its
 children, before the native run, so its side effects happen three times; if that run fails differently (because of
@@ -103,9 +103,10 @@ inherited descriptor is refused. A server and a client in the same program recor
 loopback (a thread's blocking `accept`, `read` and `write` wait for the other thread). A connection from or to another
 program (a child the program starts, a server it connects to) works while the program does not wait on it as its clock
 runs: a non-blocking `accept` or `recv` spin, a lone blocking `accept`, `poll` with a timeout. `kevent` on such a
-connection, and waiting for one while a timer runs, stop at a [wall](walls.md#threads). UDP, Unix-domain listeners
+connection, waiting for one while a timer runs, and a lone `kevent`, `poll` or `select` on a listener with no
+deadline, stop at a [wall](walls.md#threads). UDP, Unix-domain listeners
 (`bind`) and name lookup are unchanged: a program that looks up a host name with `getaddrinfo` stops at a wall, and so
-does `curl`. A blocking read or write that has to wait for another thread to feed or drain a pipe or socket stops at
+does `curl`. A blocking read or write that has to wait for another thread to feed or drain a pipe or socket pair stops at
 a wall, and so does a handled signal sent to a thread blocked in a condition variable or mutex.
 
 **A system call or Mach message retrace has no model for stops the recording at a wall.** In the latest sweep, 46
