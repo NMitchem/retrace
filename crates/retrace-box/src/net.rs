@@ -362,13 +362,33 @@ impl Box_ {
 
     /// M65 5b: what the model says a write on an in-program TCP end does, from `room = TCP_CAPACITY - peer_unread`
     /// (T0-lowat). A pure function of the model; the callers are record's.
+    /// The length and flags of a write-family call the plan covers (`write`, `sendto`, `writev`), or `None`.
+    fn tcp_write_len(&self, num: u64, args: [u64; 8]) -> Option<(u64, u64)> {
+        match num {
+            retrace_arch::SYS_WRITE | retrace_arch::SYS_WRITE_NOCANCEL => Some((args[2], 0)),
+            retrace_arch::SYS_SENDTO | 413 => Some((args[2], args[3])),
+            SYS_WRITEV | SYS_WRITEV_NOCANCEL => self.iov_total(args[1], args[2]).map(|n| (n, 0)),
+            _ => None,
+        }
+    }
+
+    /// Both sides, from `note_fd_effects` before its early return on an error: the recording's answer to a write on
+    /// an in-program TCP end must be the model's (R-T5b-exact). `Clip(n)` returns exactly `n`; `Answer` is `EAGAIN`;
+    /// `Plain` is forwarded, so only the safe bound `ret <= len` holds.
+    pub(crate) fn check_tcp_write(&self, num: u64, args: [u64; 8], ret: u64, err: bool) -> Result<(), String> {
+        let Some((len, _)) = self.tcp_write_len(num, args) else { return Ok(()) };
+        if !self.gkq.io_end(args[0]).is_some_and(|e| e.tcp) { return Ok(()); }
+        let bad = |want: String| Err(format!("write on TCP fd {}: the recording answers ret={ret:#x} err={err}, the model answers {want}", args[0]));
+        match self.tcp_write_plan(num, args)? {
+            TcpWrite::Clip(n) if err || ret != n => bad(format!("exactly {n} bytes")),
+            TcpWrite::Answer(r, e) if err != e || ret != r => bad(format!("errno {r}")),
+            TcpWrite::Plain if !err && ret > len => bad(format!("at most {len} bytes")),
+            _ => Ok(()),
+        }
+    }
+
     pub fn tcp_write_plan(&self, num: u64, args: [u64; 8]) -> Result<TcpWrite, String> {
-        let (len, flags) = match num {
-            retrace_arch::SYS_WRITE | retrace_arch::SYS_WRITE_NOCANCEL => (args[2], 0),
-            retrace_arch::SYS_SENDTO | 413 => (args[2], args[3]),
-            SYS_WRITEV | SYS_WRITEV_NOCANCEL => match self.iov_total(args[1], args[2]) { Some(n) => (n, 0), None => return Ok(TcpWrite::Plain) },
-            _ => return Ok(TcpWrite::Plain),
-        };
+        let Some((len, flags)) = self.tcp_write_len(num, args) else { return Ok(TcpWrite::Plain) };
         let Some(e) = self.gkq.io_end(args[0]).filter(|e| e.tcp) else { return Ok(TcpWrite::Plain) };
         if self.gkq.tcp_reset(args[0]) { return Ok(TcpWrite::Plain); }
         let Some(held) = e.held else { return Ok(TcpWrite::Plain) };
@@ -400,6 +420,7 @@ impl Box_ {
             let mut host = args;
             host[1] = args[1] + done;
             host[2] = n - done;
+            // A write call's kernel writes into guest memory are none, so the diff's `writes` are ignored.
             let (ret, _ret1, err, _writes) = self.forward_and_diff(num, host);
             if err && ret != retrace_arch::EWOULDBLOCK {
                 return Err(format!("write of {} bytes on guest fd {fd}: the model said the host would take them, but it answered errno {ret}", n - done));

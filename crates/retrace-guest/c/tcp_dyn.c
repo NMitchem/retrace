@@ -17,6 +17,7 @@
 //   tcp_dyn sigpipe_nosig  the same with SO_NOSIGPIPE: the second write is EPIPE and the exit is 0
 //   tcp_dyn writev     writev with 1, 2 and 3 entries on one end, readv back on the other
 //   tcp_dyn fill       a non-blocking end: one 1 MiB write (short), then writes until EAGAIN
+//   tcp_dyn fillv      the same with one 3-span writev (300000 bytes of a pattern) cut inside its last span, read back and checked
 //   tcp_dyn setbuf     setsockopt(SO_SNDBUF) on an in-program end (a wall under retrace)
 //   tcp_dyn kqreset    EV_CLEAR knotes on an end whose peer closed, then a write that resets it: each event
 //   tcp_dyn backlog    listen(1), two connects: the second finds the queue full (a wall under retrace)
@@ -518,6 +519,34 @@ static void mode_fill(void) {
     close(l);
 }
 
+static unsigned char pat[300000], back[300000];
+static void mode_fillv(void) {
+    int c, s;
+    int l = pair(&c, &s);
+    for (int i = 0; i < (int)sizeof pat; i++) pat[i] = (unsigned char)(i % 251);
+    struct iovec v[3] = { { pat, 100000 }, { pat + 100000, 100000 }, { pat + 200000, 100000 } };
+    long n = writev(c, v, 3);
+    SAY("first writev wrote: %s", n > 200000 ? "yes" : "no");
+    long got = 0;
+    for (int i = 0; i < 2000 && got < n; i++) {
+        wait_for(s, POLLIN, 100);
+        long r = read(s, back + got, sizeof back - got);
+        if (r > 0) got += r;
+    }
+    int ok = got == n && memcmp(back, pat, n) == 0;
+    SAY("pattern ok: %s", ok ? "yes" : "no");
+    int ended = 0;
+    for (int i = 0; i < 2000000; i++) {
+        long m = writev(c, v, 2);
+        if (m < 0) { ended = errno == EAGAIN; break; }
+        if (m == 0) break;
+    }
+    SAY("ends in EAGAIN: %s", ended ? "yes" : "no");
+    close(c);
+    close(s);
+    close(l);
+}
+
 static void mode_setbuf(void) {
     int c, s;
     int l = pair(&c, &s);
@@ -569,6 +598,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(m, "sigpipe_nosig")) mode_sigpipe_nosig();
     else if (!strcmp(m, "writev")) mode_writev();
     else if (!strcmp(m, "fill")) mode_fill();
+    else if (!strcmp(m, "fillv")) mode_fillv();
     else if (!strcmp(m, "setbuf")) mode_setbuf();
     else if (!strcmp(m, "kqreset")) mode_kqreset();
     else if (!strcmp(m, "backlog")) mode_backlog();

@@ -6882,6 +6882,8 @@ impl Box_ {
             self.wake_kevent_waiters().map_err(fail)?;
             return self.wake_poll_waiters().map_err(fail);
         }
+        // M65 5b (R-T5b-exact): replay compares the model's answer to a TCP write, including its EAGAIN.
+        self.check_tcp_write(num, args, ret, err).map_err(fail)?;
         if err { return Ok(()); }
         // A `match` at statement start ends at its brace, so its result is bound before `map_err`.
         let effect = match num {
@@ -6934,16 +6936,6 @@ impl Box_ {
             n if retrace_arch::is_write_syscall(n) || n == SYS_WRITEV || n == SYS_WRITEV_NOCANCEL
                 || matches!(n, retrace_arch::SYS_SENDTO | 413 | 28 | 402) =>
                 {
-                    // M65 5b: a TCP end's write can return no more than the model's room. Record makes the host agree
-                    // and replay applies the recording, so a larger return is a recording the model cannot have made.
-                    if let Some(e) = self.gkq.io_end(args[0]).filter(|e| e.tcp && e.other_open) {
-                        if let Some(held) = e.held {
-                            if ret > gkq::TCP_CAPACITY.saturating_sub(held) {
-                                return Err(format!("write on TCP fd {} returned {ret} bytes, but the model holds room for only {}",
-                                    args[0], gkq::TCP_CAPACITY.saturating_sub(held)));
-                            }
-                        }
-                    }
                     self.gkq.note_write(args[0], ret)
                 }
             // M55 §3g, §3f: `O_NONBLOCK` and the no-SIGPIPE bit belong to a guest end's open file (T0-nonblock,

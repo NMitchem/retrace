@@ -269,3 +269,38 @@ fn a_buffer_option_on_a_tcp_end_is_a_wall() {
         "setsockopt SO_SNDBUF on a TCP connection inside the program (fd ",
         "): the model's buffer sizes would no longer match the host's", "syscalls");
 }
+
+/// The clipped writev: three spans of a pattern over the model's capacity, cut inside the last span. The guest reads
+/// the bytes back and checks the pattern across the span boundaries (a wrong skip or cut writes the wrong bytes);
+/// the recording must hold exactly TCP_CAPACITY, and a recorded EAGAIN must follow.
+#[test]
+fn a_clipped_writev_is_exact_and_reads_back_whole() {
+    let (out, trace) = matches_native_keep(&["fillv"]);
+    assert!(out.contains("first writev wrote: yes\npattern ok: yes\nends in EAGAIN: yes\n"), "{out}");
+    let writes: Vec<(u64, bool)> = retrace_trace::Reader::open(&trace).unwrap().into_iter().filter_map(|e| match e {
+        Event::Syscall { num: 121 | 412, ret, err, .. } => Some((ret, err)),
+        _ => None,
+    }).collect();
+    assert_eq!(writes[0], (262144, false), "{:?}", &writes[..2.min(writes.len())]);
+    assert!(writes.last().is_some_and(|w| w.1 && w.0 == 35), "a recorded EAGAIN ends the run: {:?}", writes.last());
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// R-T5b-exact: replay compares the model's answer. The first write's recorded return is 262143, not the
+/// model's 262144, so replay stops as a divergence.
+#[test]
+fn a_tampered_clipped_write_return_diverges() {
+    let (_, trace) = matches_native_keep(&["fill"]);
+    let t = tamper(&trace, "clip", |e| match e {
+        Event::Syscall { num: 4 | 397, ret, err: false, args, .. } if args[2] == 1 << 20 && *ret == 262144 => {
+            *ret = 262143;
+            true
+        }
+        _ => false,
+    });
+    let rp = util::run_bounded(util::bin(), &["replay", t.to_str().unwrap()], &[], BOUND);
+    assert_eq!(rp.code, Some(3), "a tampered clipped return must be a divergence: {}", rp.stderr);
+    assert!(rp.stderr.contains("DIVERGENCE"), "{}", rp.stderr);
+    let _ = std::fs::remove_file(&t);
+    let _ = std::fs::remove_file(&trace);
+}
