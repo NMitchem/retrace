@@ -690,6 +690,8 @@ impl Box_ {
         let need = if room >= gkq::TCP_LOWAT {
             // A piece now, then wait for the reader. The piece activates the peer's knotes as a write of that size does.
             if self.stall.is_some() { self.host_write_exact(num, args, done, room)?; }
+            // M65 D9: the piece is a write of its own on the stream, at the offset the end has reached.
+            self.log_stream_op(num, args, done, room);
             self.gkq.note_write(fd, room)?;
             self.sockpark.send_done.insert(tid, done + room);
             self.wake_kevent_waiters()?;
@@ -846,5 +848,63 @@ impl Box_ {
                 "threads {} and {} wait for connections from outside the program: which arrives first would need that \
                  order recorded, which retrace does not do", accept[0], accept[1]))),
         }
+    }
+}
+
+// M65 D9: the debugger's stream log. `stream_log` is `None` unless a debugger pass enabled it, which only replay does;
+// nothing here changes the model, and nothing reads the log to decide an answer, a schedule or a comparison.
+impl Box_ {
+    /// The guest buffers of a read- or write-family call as `(address, length)` pairs in order, the first `skip` bytes
+    /// left out and no more than `take` kept. `None` when an iovec array or a message header cannot be read.
+    fn stream_spans(&self, num: u64, args: [u64; 8], skip: u64, take: u64) -> Option<Vec<(u64, u64)>> {
+        use retrace_arch::*;
+        let entries: Vec<(u64, u64)> = match num {
+            SYS_READ | SYS_READ_NOCANCEL | SYS_WRITE | SYS_WRITE_NOCANCEL | SYS_RECVFROM | SYS_RECVFROM_NOCANCEL | SYS_SENDTO
+                | 413 => vec![(args[1], args[2])],
+            SYS_READV | SYS_READV_NOCANCEL | SYS_WRITEV | SYS_WRITEV_NOCANCEL => self.stream_iov(args[1], args[2])?,
+            // sendmsg: `msg_iov` at +16 and `msg_iovlen` (an int) at +24 of the message header.
+            28 | 402 => {
+                let hdr = self.read_va_checked(args[1], 32)?;
+                self.stream_iov(u64::from_le_bytes(hdr[16..24].try_into().unwrap()),
+                                u64::from(u32::from_le_bytes(hdr[24..28].try_into().unwrap())))?
+            }
+            _ => return None,
+        };
+        let (mut skip, mut left) = (skip, take);
+        let mut out = Vec::new();
+        for (base, len) in entries {
+            let cut = skip.min(len);
+            skip -= cut;
+            let n = (len - cut).min(left);
+            if n > 0 { out.push((base + cut, n)); left -= n; }
+        }
+        Some(out)
+    }
+
+    fn stream_iov(&self, va: u64, cnt: u64) -> Option<Vec<(u64, u64)>> {
+        let cnt = cnt as i32;
+        if cnt <= 0 || cnt as u64 > retrace_arch::IOV_MAX { return None; }
+        Some(iov::decode(&self.read_va_checked(va, cnt as usize * 16)?))
+    }
+
+    /// M65 D9: whether guest descriptor `fd` is a stream end in the model (see `GuestKqueues::is_stream_fd`).
+    pub fn is_stream_fd(&self, fd: u64) -> bool { self.gkq.is_stream_fd(fd) }
+
+    /// Append an op for the call `num` on `args[0]` to the stream log, when it is on and the descriptor is a stream: the
+    /// offset is the end's own counter now, so it must run before the call is counted. `skip` is what an earlier piece
+    /// of a parked write already logged, and `n` how many bytes this op covers.
+    pub(crate) fn log_stream_op(&mut self, num: u64, args: [u64; 8], skip: u64, n: u64) {
+        if self.stream_log.is_none() { return; }
+        let fd = args[0];
+        if !self.gkq.is_stream_fd(fd) { return; }
+        let write = retrace_arch::is_write_syscall(num) || matches!(num, SYS_WRITEV | SYS_WRITEV_NOCANCEL | retrace_arch::SYS_SENDTO | 413 | 28 | 402);
+        let op = gkq::StreamOp {
+            key: self.gkq.stream_key(fd, write),
+            write,
+            offset: self.gkq.stream_offset(fd, write),
+            spans: self.stream_spans(num, args, skip, n).unwrap_or_default(),
+            thread: self.threads.current(),
+        };
+        self.stream_log.as_mut().expect("checked above").push(op);
     }
 }

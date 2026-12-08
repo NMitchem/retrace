@@ -363,6 +363,10 @@ pub const SOCKPAIR_DYN: &str = concat!(env!("OUT_DIR"), "/sockpair_dyn");
 /// M65: loopback TCP by mode: `selfpair`, `kq1`, `refused`, `addrinuse`, `wildcard4`, `wildcard6`, `v6`, `rst`,
 /// `dropped`, `peek`, `udpbind`, `unixbind` (see the source's header).
 pub const TCP_DYN: &str = concat!(env!("OUT_DIR"), "/tcp_dyn");
+/// M65 D9: bytes across a stream inside the program, or from outside it, for the debugger to follow.
+pub const STREAM_DYN: &str = concat!(env!("OUT_DIR"), "/stream_dyn");
+/// M65 D9: a Rust client asserting on bytes a server thread sent over TCP (`copy` and `computed` modes).
+pub const TCPCHASE: &str = concat!(env!("OUT_DIR"), "/tcpchase");
 /// M65: the process outside the program for `tcp_dyn`'s child modes.
 pub const TCP_PEER_DYN: &str = concat!(env!("OUT_DIR"), "/tcp_peer_dyn");
 /// M55 t4: a blocking read or write on a guest pipe or socket that would wait for another thread, by mode:

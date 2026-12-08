@@ -787,6 +787,9 @@ pub struct Box_ {
     /// M52 §3i: the stall watch. Control-plane and record-only, so it is in no `BoxState`: only
     /// `watch_for_stalls` sets it, and replay never calls that.
     stall: Option<stall::StallWatch>,
+    /// M65 D9: the debugger's stream log. Not in `BoxState`: it is `None` unless the debugger's index pass enables it,
+    /// and nothing that decides an answer, a schedule or a comparison reads it.
+    pub stream_log: Option<Vec<gkq::StreamOp>>,
     /// M65: the host descriptors of connections record accepted ahead of the guest. Record-only, like `stall`: in
     /// no `BoxState`, and replay holds none.
     net_held: net::Held,
@@ -2097,7 +2100,7 @@ impl Box_ {
         vcpu.set_sys(sysreg::SP_EL0, STACK_TOP_IPA).unwrap();
         vcpu.set_reg(reg::CPSR, 0x0).unwrap();                  // EL0t
         vcpu.set_reg(reg::PC, loaded.entry).unwrap();
-        Box_ { vm, vcpu, backings, reservations: Vec::new(), noaccess: Vec::new(), mmap_next: MMAP_BASE, bootstrap_port: None, l2_host, next_l3, last_far: 0, synthetic_tsc: SYNTH_TSC_START, cache_refault_ipa: 0, cache_refault_count: 0, cache: None, bps_armed: false, wps_armed: false, watch_ranges: Vec::new(), syscall_watch_hit: None, pac_enabled: pac, stack_top: STACK_TOP_IPA, stack_size: GRANULE as u64, tlbi_stub_ready: false, fds: FdTable::new(), sigtable: SigTable::default(), threads: thread::ThreadTable::new(thread::ThreadCtx::zeroed()), thread_start_pc: None, wq_thread_pc: None, pthread_size: None, fall_throughs: 0, window_cap: PTR_WINDOW_CAP, canary_disturbances: 0, kq: kq::WorkqKqueue::default(), excl: None, gkq: gkq::GuestKqueues::default(), psynch: psynch::Psynch::default(), jit: jit::JitSet::default(), sleep: sleep::SleepModel::default(), sems: sema::Semaphores::default(), itimer: timer::RealTimer::default(), sockpark: net::SockPark::default(), children: children::Children::default(), child_rec: record_children::ChildRec::default(), stall: None, net_held: net::Held::default(), host_clock: 0, clock_owed: 0, reclaim: None, shared_region_end: SHARED_REGION_END_MIN }
+        Box_ { vm, vcpu, backings, reservations: Vec::new(), noaccess: Vec::new(), mmap_next: MMAP_BASE, bootstrap_port: None, l2_host, next_l3, last_far: 0, synthetic_tsc: SYNTH_TSC_START, cache_refault_ipa: 0, cache_refault_count: 0, cache: None, bps_armed: false, wps_armed: false, watch_ranges: Vec::new(), syscall_watch_hit: None, pac_enabled: pac, stack_top: STACK_TOP_IPA, stack_size: GRANULE as u64, tlbi_stub_ready: false, fds: FdTable::new(), sigtable: SigTable::default(), threads: thread::ThreadTable::new(thread::ThreadCtx::zeroed()), thread_start_pc: None, wq_thread_pc: None, pthread_size: None, fall_throughs: 0, window_cap: PTR_WINDOW_CAP, canary_disturbances: 0, kq: kq::WorkqKqueue::default(), excl: None, gkq: gkq::GuestKqueues::default(), psynch: psynch::Psynch::default(), jit: jit::JitSet::default(), sleep: sleep::SleepModel::default(), sems: sema::Semaphores::default(), itimer: timer::RealTimer::default(), sockpark: net::SockPark::default(), children: children::Children::default(), child_rec: record_children::ChildRec::default(), stall: None, stream_log: None, net_held: net::Held::default(), host_clock: 0, clock_owed: 0, reclaim: None, shared_region_end: SHARED_REGION_END_MIN }
     }
 
     pub fn sp(&self) -> u64 { self.vcpu.get_sys(sysreg::SP_EL0).unwrap() }
@@ -2840,7 +2843,7 @@ impl Box_ {
         Self::start_sysregs(&vcpu, &st);
         let StagedImage { l2_host, next_l3, pac, cache: cache_meta, .. } = st;
         let shared_region_end = { let (base, size) = cache_meta.window(); shared_region_end_for(base, size) };
-        let mut b = Box_ { vm, vcpu, backings, reservations: Vec::new(), noaccess: Vec::new(), mmap_next: MMAP_BASE, bootstrap_port: None, l2_host, next_l3, last_far: 0, synthetic_tsc: SYNTH_TSC_START, cache_refault_ipa: 0, cache_refault_count: 0, cache: Some(cache_meta), bps_armed: false, wps_armed: false, watch_ranges: Vec::new(), syscall_watch_hit: None, pac_enabled: pac, stack_top: DYN_STACK_TOP, stack_size: DYN_STACK_SIZE, tlbi_stub_ready: false, fds: FdTable::new(), sigtable: SigTable::default(), threads: thread::ThreadTable::new(thread::ThreadCtx::zeroed()), thread_start_pc: None, wq_thread_pc: None, pthread_size: None, fall_throughs: 0, window_cap: PTR_WINDOW_CAP, canary_disturbances: 0, kq: kq::WorkqKqueue::default(), excl: None, gkq: gkq::GuestKqueues::default(), psynch: psynch::Psynch::default(), jit: jit::JitSet::default(), sleep: sleep::SleepModel::default(), sems: sema::Semaphores::default(), itimer: timer::RealTimer::default(), sockpark: net::SockPark::default(), children: children::Children::default(), child_rec: record_children::ChildRec::default(), stall: None, net_held: net::Held::default(), host_clock: 0, clock_owed: 0, reclaim: None, shared_region_end };
+        let mut b = Box_ { vm, vcpu, backings, reservations: Vec::new(), noaccess: Vec::new(), mmap_next: MMAP_BASE, bootstrap_port: None, l2_host, next_l3, last_far: 0, synthetic_tsc: SYNTH_TSC_START, cache_refault_ipa: 0, cache_refault_count: 0, cache: Some(cache_meta), bps_armed: false, wps_armed: false, watch_ranges: Vec::new(), syscall_watch_hit: None, pac_enabled: pac, stack_top: DYN_STACK_TOP, stack_size: DYN_STACK_SIZE, tlbi_stub_ready: false, fds: FdTable::new(), sigtable: SigTable::default(), threads: thread::ThreadTable::new(thread::ThreadCtx::zeroed()), thread_start_pc: None, wq_thread_pc: None, pthread_size: None, fall_throughs: 0, window_cap: PTR_WINDOW_CAP, canary_disturbances: 0, kq: kq::WorkqKqueue::default(), excl: None, gkq: gkq::GuestKqueues::default(), psynch: psynch::Psynch::default(), jit: jit::JitSet::default(), sleep: sleep::SleepModel::default(), sems: sema::Semaphores::default(), itimer: timer::RealTimer::default(), sockpark: net::SockPark::default(), children: children::Children::default(), child_rec: record_children::ChildRec::default(), stall: None, stream_log: None, net_held: net::Held::default(), host_clock: 0, clock_owed: 0, reclaim: None, shared_region_end };
         b.reserve_believed_stack();
         // M14: thread 0's context was zeroed above (the table exists before the vCPU does); overwrite
         // it with the real startup state just written to the vCPU so it reflects reality from the
@@ -4533,7 +4536,7 @@ impl Box_ {
             let h = host_cache_header();
             shared_region_end_for(h.base, h.size)
         } else { SHARED_REGION_END_MIN };
-        let mut b = Box_ { vm, vcpu, backings, reservations: Vec::new(), noaccess: Vec::new(), mmap_next: MMAP_BASE, bootstrap_port: None, l2_host, next_l3, last_far: 0, synthetic_tsc: SYNTH_TSC_START, cache_refault_ipa: 0, cache_refault_count: 0, cache: None, bps_armed: false, wps_armed: false, watch_ranges: Vec::new(), syscall_watch_hit: None, pac_enabled: pac, stack_top, stack_size, tlbi_stub_ready: false, fds: FdTable::new(), sigtable: SigTable::default(), threads: thread::ThreadTable::new(thread::ThreadCtx::zeroed()), thread_start_pc: None, wq_thread_pc: None, pthread_size: None, fall_throughs: 0, window_cap: PTR_WINDOW_CAP, canary_disturbances: 0, kq: kq::WorkqKqueue::default(), excl: None, gkq: gkq::GuestKqueues::default(), psynch: psynch::Psynch::default(), jit: jit::JitSet::default(), sleep: sleep::SleepModel::default(), sems: sema::Semaphores::default(), itimer: timer::RealTimer::default(), sockpark: net::SockPark::default(), children: children::Children::default(), child_rec: record_children::ChildRec::default(), stall: None, net_held: net::Held::default(), host_clock: 0, clock_owed: 0, reclaim: None, shared_region_end };
+        let mut b = Box_ { vm, vcpu, backings, reservations: Vec::new(), noaccess: Vec::new(), mmap_next: MMAP_BASE, bootstrap_port: None, l2_host, next_l3, last_far: 0, synthetic_tsc: SYNTH_TSC_START, cache_refault_ipa: 0, cache_refault_count: 0, cache: None, bps_armed: false, wps_armed: false, watch_ranges: Vec::new(), syscall_watch_hit: None, pac_enabled: pac, stack_top, stack_size, tlbi_stub_ready: false, fds: FdTable::new(), sigtable: SigTable::default(), threads: thread::ThreadTable::new(thread::ThreadCtx::zeroed()), thread_start_pc: None, wq_thread_pc: None, pthread_size: None, fall_throughs: 0, window_cap: PTR_WINDOW_CAP, canary_disturbances: 0, kq: kq::WorkqKqueue::default(), excl: None, gkq: gkq::GuestKqueues::default(), psynch: psynch::Psynch::default(), jit: jit::JitSet::default(), sleep: sleep::SleepModel::default(), sems: sema::Semaphores::default(), itimer: timer::RealTimer::default(), sockpark: net::SockPark::default(), children: children::Children::default(), child_rec: record_children::ChildRec::default(), stall: None, stream_log: None, net_held: net::Held::default(), host_clock: 0, clock_owed: 0, reclaim: None, shared_region_end };
         // M21 task 2.5: replay never runs `load_dynamic`, so the believed-stack reservation it makes
         // would not exist here and the first stack-growth fault would go unserviced and report as a
         // divergence — M21 would be record-only. Re-establish it, gated on the DYNAMIC geometry so a
@@ -6900,6 +6903,16 @@ impl Box_ {
         // M65 5b (R-T5b-exact): replay compares the model's answer to a TCP write, including its EAGAIN.
         self.check_tcp_write(num, args, ret, err, done).map_err(fail)?;
         if err { return self.wake_socket_waiters().map_err(fail); }
+        // M65 D9: the debugger's stream log hears of the call before its bytes are counted. A pieced write's earlier
+        // pieces were logged when they were written; this op is the rest.
+        if self.stream_log.is_some() {
+            let (read, write) = (
+                matches!(num, retrace_arch::SYS_READ | retrace_arch::SYS_READ_NOCANCEL | SYS_READV | SYS_READV_NOCANCEL)
+                    || (matches!(num, retrace_arch::SYS_RECVFROM | retrace_arch::SYS_RECVFROM_NOCANCEL)),
+                retrace_arch::is_write_syscall(num) || matches!(num, SYS_WRITEV | SYS_WRITEV_NOCANCEL | retrace_arch::SYS_SENDTO | 413 | 28 | 402));
+            if read { self.log_stream_op(num, args, 0, ret); }
+            else if write { if let Some(rest) = ret.checked_sub(done) { self.log_stream_op(num, args, done, rest); } }
+        }
         // A `match` at statement start ends at its brace, so its result is bound before `map_err`.
         let effect = match num {
             SYS_KQUEUE => self.gkq.create(ret),
@@ -10112,7 +10125,7 @@ impl Box_ {
             // M42: RESTORED from the capture, never reset (spec §3f); see the `BoxState` field.
             kq: state.kq.clone(),
             excl: state.excl.clone(),
-            child_rec: record_children::ChildRec::default(), stall: None, net_held: net::Held::default(), host_clock: 0, clock_owed: 0,
+            child_rec: record_children::ChildRec::default(), stall: None, stream_log: None, net_held: net::Held::default(), host_clock: 0, clock_owed: 0,
             shared_region_end: state.shared_region_end,
             gkq: state.gkq.clone(),
             psynch: state.psynch.clone(),

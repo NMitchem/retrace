@@ -3,6 +3,7 @@
 // `alarm` ends it, so a stalled parent never leaves it behind.
 //
 //   tcp_peer_dyn connect <port>   connect to 127.0.0.1:<port>, send "hello\n", read the reply line, exit 0 if it is "hi\n"
+//   tcp_peer_dyn send <port>      connect to 127.0.0.1:<port>, send the 16 bytes "0123456789abcdef", exit 0 (stream_dyn's `outside` mode)
 //   tcp_peer_dyn serve            listen on 127.0.0.1:0, print the port and a newline, accept one, echo one line, exit 0
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -39,6 +40,17 @@ int main(int argc, char **argv) {
         char buf[64];
         readline(s, buf, sizeof buf);
         return strcmp(buf, "hi\n") ? 4 : 0;
+    }
+    if (argc >= 3 && !strcmp(argv[1], "send")) {
+        struct sockaddr_in a;
+        memset(&a, 0, sizeof a);
+        a.sin_len = sizeof a;
+        a.sin_family = AF_INET;
+        a.sin_port = htons(atoi(argv[2]));
+        inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+        int s = socket(AF_INET, SOCK_STREAM, 0);
+        if (connect(s, (struct sockaddr *)&a, sizeof a) != 0) return 2;
+        return write(s, "0123456789abcdef", 16) == 16 ? 0 : 3;
     }
     if (argc >= 2 && !strcmp(argv[1], "serve")) {
         struct sockaddr_in a;

@@ -2,6 +2,8 @@ pub mod machmsg;
 pub mod symbols;
 mod exec;
 
+/// M65 D9: the stream log's types, for the debugger's index pass.
+pub use retrace_box::gkq::{StreamKey, StreamOp};
 use std::path::Path;
 use retrace_box::{ExecRefusal, SpawnFail};
 use std::rc::Rc;
@@ -4771,6 +4773,19 @@ impl ReplaySession {
                  session is now at {}", self.idx) });
         }
         Ok(())
+    }
+
+    /// M65 D9: turn on the box's stream log, which `take_stream_ops` drains. Only the debugger's index pass does; the log
+    /// is not part of any checkpoint and nothing reads it to decide an answer.
+    pub fn enable_stream_log(&mut self) { self.b.stream_log = Some(Vec::new()); }
+
+    /// M65 D9: whether guest descriptor `fd` is, in the model now, a stream end (a pipe, a socket pair or TCP end,
+    /// or a connection to a peer outside the program) and so has bytes `last-write` can follow.
+    pub fn is_stream_fd(&self, fd: u64) -> bool { self.b.is_stream_fd(fd) }
+
+    /// M65 D9: the stream ops the calls since the last drain made, in order.
+    pub fn take_stream_ops(&mut self) -> Vec<StreamOp> {
+        self.b.stream_log.as_mut().map(std::mem::take).unwrap_or_default()
     }
 
     /// The current landmark index (how many trace events have been consumed).

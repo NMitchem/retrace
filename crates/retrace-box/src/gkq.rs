@@ -71,6 +71,28 @@ pub struct IoEnd {
     pub sndtimeo: Option<u64>,
 }
 
+/// M65 D9: which byte stream a read or write call is on. A read's key is its peer's writer key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum StreamKey {
+    /// The direction a socket end (by id) writes.
+    Sock(u64),
+    /// A guest pipe (by id).
+    Pipe(u64),
+}
+
+/// M65 D9: one read or write call (or one piece of a parked write) on a stream, as the debugger's index pass sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamOp {
+    /// `None`: the other end is outside the program (an outside connection, or a pipe a child holds).
+    pub key: Option<StreamKey>,
+    pub write: bool,
+    /// The stream position before the call.
+    pub offset: u64,
+    /// The call's buffers in order, trimmed to what it moved: guest address and length.
+    pub spans: Vec<(u64, u64)>,
+    pub thread: usize,
+}
+
 /// The refusal for a guest end whose byte count the model lost (the pipe and socket spellings).
 pub fn lost_count(fd: u64, socket: bool) -> String {
     if socket { sock_lost(fd) } else {
@@ -215,6 +237,9 @@ struct Pipe {
     /// M63: a child holds an end (set by `mark_external`, both sides, from the spawn's plan). Never cleared: the
     /// child's copy is not counted in `readers` or `writers`, so nothing says when it has gone.
     external: bool,
+    /// M65 D9: the cumulative bytes written to and read from this pipe, the stream offsets `StreamOp`s carry.
+    written: u64,
+    read: u64,
 }
 
 /// The guest's pipes, by descriptor (R4). The counts move only by the calls' own returns:
@@ -605,7 +630,7 @@ impl GuestKqueues {
         }
         let id = self.pipes.next;
         self.pipes.next += 1;
-        self.pipes.pipes.insert(id, Pipe { count: Some(0), size: PIPE_SIZE, readers: 0, writers: 0, nonblock: [false; 2], nosigpipe: [false; 2], external: false });
+        self.pipes.pipes.insert(id, Pipe { count: Some(0), size: PIPE_SIZE, readers: 0, writers: 0, nonblock: [false; 2], nosigpipe: [false; 2], external: false, written: 0, read: 0 });
         self.pipes.bind(r, id, false);
         self.pipes.bind(w, id, true);
         Ok(())
@@ -810,7 +835,7 @@ impl GuestKqueues {
         if let Some(&end) = self.socks.fds.get(&fd) {
             let e = self.socks.ends.get_mut(&end).expect("a bound descriptor's end exists");
             e.unread = e.unread.and_then(|c| c.checked_sub(n));
-            if e.tcp { e.recvd += n; }
+            e.recvd += n;
             // M65 (kq1, measured): a TCP read frees no edge for the peer; only a pair's read does (M55).
             if n > 0 && !e.tcp { self.activate(fd, Activation::PeerRead)?; }
             return self.refresh();
@@ -819,6 +844,7 @@ impl GuestKqueues {
         let p = self.pipes.pipes.get_mut(&id).expect("a bound end's pipe exists");
         if p.external { return Ok(()); }
         p.count = p.count.and_then(|c| c.checked_sub(n));
+        p.read += n;
         if n > 0 { self.activate(fd, Activation::PipeIo)?; }
         self.refresh()
     }
@@ -833,8 +859,8 @@ impl GuestKqueues {
             let peer_gone = p.open == 0 && !p.pending;
             let e = self.socks.ends.get_mut(&end).expect("a bound descriptor's end exists");
             let mut reset_now = false;
+            e.sent += n;
             if e.tcp {
-                e.sent += n;
                 // T0-reads: a write the kernel accepted for a peer that closed is answered with a reset.
                 if n > 0 && peer_gone && !e.reset { e.reset = true; e.error = Some(54); reset_now = true; }
             }
@@ -854,6 +880,7 @@ impl GuestKqueues {
         let p = self.pipes.pipes.get_mut(&id).expect("a bound end's pipe exists");
         if p.external { return Ok(()); }
         p.count = p.count.map(|c| c + n);
+        p.written += n;
         if p.count.is_some_and(|c| c > PIPE_SIZE) { p.size = PIPE_SIZE_GROWN; }
         if n > 0 { self.activate(fd, Activation::PipeIo)?; }
         self.refresh()
@@ -1116,9 +1143,39 @@ impl GuestKqueues {
     /// The id of the end `fd` is, for a socket-pair or TCP end.
     pub fn end_id(&self, fd: u64) -> Option<u64> { self.socks.fds.get(&fd).copied() }
     pub fn peer_end(&self, end: u64) -> Option<u64> { self.socks.ends.get(&end).map(|e| e.peer) }
-    /// `(sent, recvd)`: the cumulative bytes a TCP end's calls moved, the stream index.
+    /// `(sent, recvd)`: the cumulative bytes a socket end's calls moved, the stream index.
     pub fn stream_pos(&self, end: u64) -> Option<(u64, u64)> {
-        self.socks.ends.get(&end).filter(|e| e.tcp).map(|e| (e.sent, e.recvd))
+        self.socks.ends.get(&end).map(|e| (e.sent, e.recvd))
+    }
+
+    /// M65 D9: is `fd` a descriptor whose bytes `StreamOp`s describe: a socket-pair or TCP end inside the program, a
+    /// guest pipe end (internal or shared with a child), or a connection to a peer outside the program?
+    pub fn is_stream_fd(&self, fd: u64) -> bool {
+        self.socks.fds.contains_key(&fd) || self.pipes.ends.contains_key(&fd) || self.is_outside(fd)
+    }
+
+    /// M65 D9: the stream a call on `fd` reads (`write` false) or writes. A read's key is its peer's writer key, so
+    /// both sides of one direction share it. `None` for an end whose peer is not the program: an outside TCP end, a
+    /// pipe a child process holds, and a descriptor that is not a stream at all (`is_stream_fd` tells them apart).
+    pub fn stream_key(&self, fd: u64, write: bool) -> Option<StreamKey> {
+        if let Some(&end) = self.socks.fds.get(&fd) {
+            return Some(StreamKey::Sock(if write { end } else { self.socks.ends[&end].peer }));
+        }
+        let &(id, _) = self.pipes.ends.get(&fd)?;
+        (!self.pipes.pipes[&id].external).then_some(StreamKey::Pipe(id))
+    }
+
+    /// M65 D9: the offset a call on `fd` starts at in its stream: the bytes this end has sent (`write`) or received,
+    /// or the pipe's cumulative written/read. 0 for a descriptor with no count.
+    pub fn stream_offset(&self, fd: u64, write: bool) -> u64 {
+        if let Some(&end) = self.socks.fds.get(&fd) {
+            let e = &self.socks.ends[&end];
+            return if write { e.sent } else { e.recvd };
+        }
+        match self.pipes.ends.get(&fd) {
+            Some(&(id, _)) => { let p = &self.pipes.pipes[&id]; if write { p.written } else { p.read } }
+            None => 0,
+        }
     }
 
     pub fn pipe_count(&self, fd: u64) -> Option<u64> {
@@ -2111,6 +2168,33 @@ mod tests {
         g.note_write(4, 3).unwrap();
         g.close(L).unwrap();
         assert_eq!(g.take_error(4), Some(54), "the client wrote and the server end held it: reset");
+    }
+
+    #[test]
+    fn a_stream_has_a_key_and_an_offset_for_each_kind_of_end() {
+        let mut g = GuestKqueues::default();
+        // A pipe: both ends are the one stream, and its offsets are what was written and read.
+        g.pipe(3, 4).unwrap();
+        g.note_write(4, 5).unwrap();
+        g.note_read(3, 2).unwrap();
+        let pipe = g.stream_key(4, true).unwrap();
+        assert!(matches!(pipe, StreamKey::Pipe(_)));
+        assert_eq!(g.stream_key(3, false), Some(pipe));
+        assert_eq!((g.stream_offset(4, true), g.stream_offset(3, false)), (5, 2));
+        // A socket pair: a read's key is its peer's writer key, and each direction counts on its own.
+        g.socket_pair(5, 6).unwrap();
+        g.note_write(5, 3).unwrap();
+        g.note_write(6, 7).unwrap();
+        g.note_read(6, 3).unwrap();
+        let (a, b) = (g.stream_key(5, true).unwrap(), g.stream_key(6, true).unwrap());
+        assert_ne!(a, b);
+        assert_eq!((g.stream_key(6, false), g.stream_key(5, false)), (Some(a), Some(b)));
+        assert_eq!((g.stream_offset(5, true), g.stream_offset(6, false), g.stream_offset(6, true), g.stream_offset(5, false)), (3, 3, 7, 0));
+        // A descriptor that is no stream has no key and no op; a pipe a child holds is a stream with no key.
+        assert!(!g.is_stream_fd(9) && g.stream_key(9, true).is_none());
+        assert!(g.is_stream_fd(3));
+        g.mark_external(3).unwrap();
+        assert!(g.is_stream_fd(3) && g.stream_key(3, false).is_none() && g.stream_key(4, true).is_none());
     }
 
     #[test]

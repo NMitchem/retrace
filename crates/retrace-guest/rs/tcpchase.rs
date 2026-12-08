@@ -1,0 +1,48 @@
+// M65 D9 fixture: a failure that shows on the client and is caused on the server, across a TCP connection inside the
+// program. A server thread sends bytes, the client (main) reads them, copies them into an integer and asserts on it
+// against a wrong expected value, so the program panics. Nothing computes on the received bytes before the assert.
+//
+//   tcpchase copy       the server copies a u64 it set at the line marked FIELD into its reply: the chase from the client's
+//                       operand crosses the connection and ends at that line
+//   tcpchase computed   the server formats 7.0 with `format!`: the chase crosses the connection and ends at the digit store
+//                       in core::num::flt2dec, which computed the byte (an integer's digits are looked up in a table
+//                       instead, and the chase then ends at that read of the table)
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+
+struct Reply { field: u64 }
+
+fn serve_copy(l: TcpListener) {
+    let (mut s, _) = l.accept().unwrap();
+    let mut reply = Reply { field: 0 };
+    reply.field = 0x1122_3344_5566_7788; // FIELD
+    let bytes = reply.field.to_le_bytes();
+    s.write_all(&bytes).unwrap(); // SEND
+}
+
+fn serve_computed(l: TcpListener) {
+    let (mut s, _) = l.accept().unwrap();
+    let digit = std::hint::black_box(7.0f64);
+    let text = format!("{}", digit); // FORMAT
+    s.write_all(text.as_bytes()).unwrap(); // SEND
+}
+
+fn main() {
+    let mode = std::env::args().nth(1).unwrap_or_else(|| "copy".into());
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let server = if mode == "computed" { std::thread::spawn(move || serve_computed(l)) } else { std::thread::spawn(move || serve_copy(l)) };
+    let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    if mode == "computed" {
+        let mut buf = [0u8; 1];
+        c.read_exact(&mut buf).unwrap(); // RECV
+        let got = buf[0];
+        assert_eq!(got, b'3', "the server's digit");
+    } else {
+        let mut buf = [0u8; 8];
+        c.read_exact(&mut buf).unwrap(); // RECV
+        let got = u64::from_le_bytes(buf);
+        assert_eq!(got, 0x1122_3344_5566_7799, "the server's field");
+    }
+    server.join().unwrap();
+}

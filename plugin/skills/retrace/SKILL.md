@@ -173,8 +173,8 @@ readable name alone), `offset` (into the function), `file` and `line`. Beyond th
   `fault_address`, and its `frames`); `panics` (each with `position`, `thread`, `frames` and, for an `assert_eq!`,
   `assert` with `left` and `right`); `threads`; `stdout_tail`; `stderr_tail`; `children` when child processes were
   recorded (each with `pid`, `thread`, the parent's thread that started it or null, `trace`, `ended` and `panics`).
-- `last-write`: `found`. When true, `kind` (`store` or `syscall`), `value_before`, `value_after`, and `frames` for a
-  store or `syscall` (`number`, `name`) for a kernel write. When false, `reason` (`start` or `exec`).
+- `last-write`: `found`. When true, `kind` (`store`, `syscall` or `received`), `value_before`, `value_after`, and `frames` for a
+  store, `syscall` (`number`, `name`) for a kernel write, and for `received` (bytes sent over a pipe, socket pair or TCP connection inside the program) `sent` and `sender_last_write`. When false, `reason` (`start` or `exec`).
 - `bt`: `frames`, each with `index`, `pc`, `function`, `offset`, `file` and `line`.
 - `value_before` and `value_after` are the bytes in memory order, in hex. Apple Silicon is little-endian, so
   `f401000000000000` is 500.
