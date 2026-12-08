@@ -164,8 +164,12 @@ last write to 0x61504 (1 bytes): store at 0x100000d90 in _writer+0x188 at /Users
 ```
 
 The second line is the send, with the line of the sender's call, and the third is the sender's own last write,
-found as `last-write` finds any: here the line that put the byte in the buffer. `goto 430 0` puts the cursor
-just after the send, on the sender's thread. If the bytes asked for came from more than one send, the first
+found as `last-write` finds any: here the line that put the byte in the buffer. `sent.position` is the position
+after the send call, and `goto` it shows the sender's thread just after the call returned, with the sender's line
+in `bt`. A send larger than the connection holds moves in pieces and waits for the reader between them. A byte
+in one of the earlier pieces reports the position of the wait: `goto` there shows the sender blocked in the send
+(`threads` lists it as `Blocked(SockSend ...)`) and another thread running, and `bt <thread>` still names the
+sender's line. If the bytes asked for came from more than one send, the first
 byte is the one followed, and the output says so. A byte that came from another program, a connection the
 program accepted from a process it started, or a pipe a child holds, stops at the read and says so:
 `it came from outside the program (fd 5)`. A byte retrace has no send for, such as a file's, is named by its
@@ -180,9 +184,10 @@ outside the program keeps `kind` `syscall` and gains `received` (`outside`, `fd`
 `explain` crosses the connection as one more step. The `retrace:` lines name the read, then `received from
 sendto (133) on thread 1`, then the sender's lines: the store that copied the bytes into the send buffer, and
 where the value was made if it was copied on from somewhere. Where the sent bytes were computed, `explain`
-stops at the instruction that computed them and says so: a status line built from a table or a number
-formatted by the standard library ends at the store in the formatting code, in `core::fmt` and what it calls.
-In `--json` the crossings are `origin.via`, one entry for each connection, and `origin.last_write` is the
+stops where they were made and says so. An integer's digits are looked up in a table in the standard library, so
+the chase ends at that read, in `core::fmt`, and says `no earlier write to it: it holds what it held when the
+program started`. A float's digits, or any value made by arithmetic, are computed: the chase ends at the store
+of the computed byte (for a float, in `core::num::flt2dec`, called from `core::fmt`). In `--json` the crossings are `origin.via`, one entry for each connection, and `origin.last_write` is the
 last writer found beyond them.
 
 The length is the size of the left side's type, which the assert line or the field's declaration

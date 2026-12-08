@@ -2162,6 +2162,8 @@ enum Chase {
     Computed { pos: (u64, u64), loc: J },
     /// The chase could not start or go on, and why.
     Stuck(String),
+    /// A search the chase relies on failed: retrace's own error, which `explain` returns.
+    Bug(String),
 }
 
 /// `via` are the connections the chase crossed to get here, oldest first: each the hop's `address`, its `load` and its
@@ -2313,7 +2315,11 @@ impl Exec<'_> {
                             (Some(J::Str(k)), _) if k == "received" && hop + relays < CHASE_HOPS => {
                                 relays += 1;
                                 crossed.push(entry(&lw));
-                                match self.relay(&sl, size) { Ok(next) => lw = next, Err(_) => { lw = sl; break; } }
+                                match self.relay(&sl, size) {
+                                    Ok(next) => lw = next,
+                                    // A relay search that fails is a bug to report, not a place to stop quietly.
+                                    Err(e) => return Chase::Bug(format!("following a relayed send: {e}")),
+                                }
                             }
                             _ => break,
                         }
@@ -2494,10 +2500,12 @@ impl Exec<'_> {
                                                 Chase::Origin(mut o) => { o.via.insert(0, entry); Chase::Origin(o) }
                                                 Chase::Computed { loc, .. } => Chase::Origin(Origin { address: src, load: J::Null, last_write: with_computed(sl, Some(&loc)), stopped: None, via: vec![entry] }),
                                                 Chase::Stuck(why) => Chase::Origin(Origin { address: addr, load: J::Null, last_write: lw.clone(), stopped: Some(why), via: vec![] }),
+                                                bug @ Chase::Bug(_) => bug,
                                             });
                                         }
                                     }
                                 }
+                                if let Some(Chase::Bug(e)) = &chase { return Err(e.clone()); }
                                 let tyname = ty.as_ref().map(String::as_str).unwrap_or("");
                                 let no_source = |w: &J| get(w, "file").is_none_or(|f| *f == J::Null);
                                 match chase {

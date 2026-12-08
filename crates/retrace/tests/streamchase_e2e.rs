@@ -117,6 +117,44 @@ fn a_byte_written_in_pieces_names_its_send() {
     let _ = std::fs::remove_file(&trace);
 }
 
+/// Bytes relayed by a thread that received them and sent the same buffer on: the report names the relay's send and,
+/// one level down, the first send. The nested report is the relay read's own (its thread and position), and has no
+/// `sender_last_write` of its own: following further is `explain`'s.
+#[test]
+fn a_relayed_byte_names_both_sends() {
+    let (trace, buf) = stream(&["relay"]);
+    let (_, o) = script(&trace, &format!("last-write {:#x} 1", buf + 4), true);
+    assert_eq!(o["kind"], "received", "{o}");
+    assert_eq!(o["sent"]["line"].as_u64(), Some(source_line(SRC, "/* SENDR */")), "B's send: {o}");
+    let nested = &o["sender_last_write"];
+    assert_eq!(nested["kind"], "received", "{o}");
+    assert_eq!(nested["sent"]["line"].as_u64(), Some(source_line(SRC, "/* SEND */")), "A's send: {o}");
+    assert!(nested.get("sender_last_write").is_none(), "one level only: {o}");
+    // The nested report is the relay read's: B's thread, a position at that read, before B's send.
+    assert_eq!(nested["thread"], o["sent"]["thread"], "{o}");
+    assert_ne!(nested["thread"], nested["sent"]["thread"], "not A's: {o}");
+    assert!(nested["position"][0].as_u64().unwrap() < o["sent"]["position"][0].as_u64().unwrap(), "{o}");
+    assert_eq!(nested["position"][1], 0, "{o}");
+    assert_eq!(nested["syscall"]["number"], 3, "the relay's read: {o}");
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// A byte in a piece written before the sender waited reports the position of that wait: there the sender is
+/// blocked in its send, another thread is current, and the sender's backtrace still names the send's line.
+#[test]
+fn a_piece_s_position_is_the_wait() {
+    let (trace, buf) = stream(&["bigtcp"]);
+    let (_, o) = script(&trace, &format!("last-write {:#x} 1", buf + 100000), true);
+    let n = o["sent"]["position"][0].as_u64().unwrap();
+    let (text, _) = script(&trace, &format!("goto {n} 0; threads"), false);
+    assert!(text.contains("thread 1: Blocked(SockSend"), "{text}");
+    assert!(text.lines().any(|l| l.starts_with("* thread 0")), "{text}");
+    let (out, _) = script(&trace, &format!("goto {n} 0; bt 1"), true);
+    let frames = &json_lines(&out)[1]["frames"];
+    assert_eq!(frames[1]["line"].as_u64(), Some(source_line(SRC, "/* SENDB */")), "{frames}");
+    let _ = std::fs::remove_file(&trace);
+}
+
 /// What `goto` shows at a reported `sent.position`: the sender's thread, just after its send returned. Its frame 0
 /// is the send's stub and its caller's frame is the line `sent.line` names.
 #[test]
@@ -246,5 +284,23 @@ fn explain_stops_at_a_formatting_table_and_says_so() {
     assert_eq!(op["origin"]["last_write"]["found"], false, "{o}");
     assert!(text.contains("no earlier write to it: it holds what it held when the program started"), "{text}");
     assert!(text.lines().any(|l| l.starts_with("retrace:   received from sendto (133) on thread 1, (")), "{text}");
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// Two connections: the client's bytes were received by a relay thread and sent on from the same buffer. `explain` crosses
+/// both (two `received` hops) and ends at the line that set the field on the first server, as in `copy`.
+#[test]
+fn explain_crosses_a_relay_to_the_store() {
+    let Some((trace, o, text)) = chase("relay") else { return };
+    let op = &o["panics"][0]["operand"];
+    let via = op["origin"]["via"].as_array().unwrap_or_else(|| panic!("no received hops: {o}"));
+    assert_eq!(via.len(), 2, "{o}");
+    assert!(via.iter().all(|v| v["last_write"]["kind"] == "received"), "{o}");
+    assert_ne!(via[0]["last_write"]["sent"]["thread"], via[1]["last_write"]["sent"]["thread"], "{o}");
+    let field = source_line("rs/tcpchase.rs", "// FIELD");
+    let lw = &op["origin"]["last_write"];
+    assert_eq!(lw["kind"], "store", "{o}");
+    assert_eq!(lw["computed"]["line"].as_u64(), Some(field), "the marked field line: {o}");
+    assert_eq!(text.matches("retrace:   received from sendto (133)").count(), 2, "{text}");
     let _ = std::fs::remove_file(&trace);
 }

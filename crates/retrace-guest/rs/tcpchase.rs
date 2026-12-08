@@ -5,6 +5,7 @@
 //   tcpchase copy       the server copies a u64 it set at the line marked FIELD into its reply: the chase from the client's
 //                       operand crosses the connection and ends at that line
 //   tcpchase direct     as copy, but the client's assert reads its receive buffer itself, with no copy first
+//   tcpchase relay      as copy, through a relay thread that receives the bytes and sends the same buffer on
 //   tcpchase table      the server formats an integer with `format!("{}")`: the digit is looked up in a table in core::fmt
 //   tcpchase computed   the server formats 7.0 with `format!`: the chase crosses the connection and ends at the digit store
 //                       in core::num::flt2dec, which computed the byte (an integer's digits are looked up in a table
@@ -29,6 +30,15 @@ fn serve_computed(l: TcpListener) {
     s.write_all(text.as_bytes()).unwrap(); // SEND
 }
 
+// The middle of a relay: it takes the server's bytes from one connection and sends the same buffer on to the client.
+fn serve_relay(l: TcpListener, upstream: u16) {
+    let (mut down, _) = l.accept().unwrap();
+    let mut up = TcpStream::connect(("127.0.0.1", upstream)).unwrap();
+    let mut buf = [0u8; 8];
+    up.read_exact(&mut buf).unwrap();
+    down.write_all(&buf).unwrap(); // RELAYSEND
+}
+
 fn serve_table(l: TcpListener) {
     let (mut s, _) = l.accept().unwrap();
     let n = std::hint::black_box(7u32);
@@ -42,10 +52,18 @@ struct Aligned([u8; 8]);
 fn main() {
     let mode = std::env::args().nth(1).unwrap_or_else(|| "copy".into());
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = l.local_addr().unwrap().port();
+    let upstream = l.local_addr().unwrap().port();
+    let mut port = upstream;
     let server = match mode.as_str() {
         "computed" => std::thread::spawn(move || serve_computed(l)),
         "table" => std::thread::spawn(move || serve_table(l)),
+        "relay" => {
+            let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+            port = l2.local_addr().unwrap().port();
+            let up = std::thread::spawn(move || serve_copy(l));
+            let mid = std::thread::spawn(move || serve_relay(l2, upstream));
+            std::thread::spawn(move || { up.join().unwrap(); mid.join().unwrap(); })
+        }
         _ => std::thread::spawn(move || serve_copy(l)),
     };
     let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();

@@ -8,6 +8,8 @@
 //   stream_dyn pair                a socketpair: the writer sends 16 bytes
 //   stream_dyn pipe                a pipe: the writer writes 16 bytes
 //   stream_dyn outside <peer>      the program listens, starts <peer> (tcp_peer_dyn) to connect and send 16 bytes, reads them
+//   stream_dyn relay               thread A sends 16 bytes on one connection, thread B receives them and sends the same
+//                                  buffer on a second, and main reads them (SENDR is B's send)
 //   stream_dyn bigtcp              the writer sends 300000 bytes in one blocking send, more than the connection holds, so
 //                                  it parks and moves in pieces; the reader reads it all
 #include <arpa/inet.h>
@@ -26,11 +28,14 @@ extern char **environ;
 
 #define BIG 300000
 
-static int g_mode;      // 0 tcp, 1 pair, 2 pipe, 3 bigtcp
+static int g_mode;      // 0 tcp, 1 pair, 2 pipe, 3 bigtcp, 4 relay
 static int g_port;
+static int g_port2;     // relay: the second connection's listener
+static int g_l1;        // relay: the first connection's listener
 static int g_wfd;       // the writer's descriptor for pair and pipe
 // The reader's buffer is a global, so its bytes are still there (and nothing else reuses them) when the run ends.
 static unsigned char g_buf[64];
+static unsigned char g_relay[64];   // relay: the middle thread's buffer, received into and sent from
 
 static unsigned char pick(int i) {
     static const unsigned char table[16] = { 0x41, 0x52, 0x63, 0x74, 0x85, 0x96, 0xa7, 0xb8, 0xc9, 0xda, 0xeb, 0xfc, 0x0d, 0x1e, 0x2f, 0x30 };
@@ -48,7 +53,7 @@ static void addr(struct sockaddr_in *a, int port) {
 static void *writer(void *arg) {
     (void)arg;
     int fd = g_wfd;
-    if (g_mode == 0 || g_mode == 3) {
+    if (g_mode == 0 || g_mode == 3 || g_mode == 4) {
         struct sockaddr_in a;
         addr(&a, g_port);
         fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -94,6 +99,22 @@ static void readn(int fd, unsigned char *buf, long want) {
     }
 }
 
+// relay: receives what the writer sent on connection 1 into its own buffer, then sends that same buffer, with no copy,
+// on connection 2 to main.
+static void *relay(void *arg) {
+    (void)arg;
+    int c = accept(g_l1, 0, 0);
+    memset(g_relay, 0, sizeof g_relay);
+    readn(c, g_relay, 16);
+    struct sockaddr_in a;
+    addr(&a, g_port2);
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (connect(fd, (struct sockaddr *)&a, sizeof a) != 0) { printf("relay connect failed\n"); exit(1); }
+    long n = send(fd, g_relay, 16, 0);   /* SENDR */
+    if (n != 16) printf("short relay send %ld\n", n);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *m = argc > 1 ? argv[1] : "tcp";
     // A timer is a deadline, and would end `outside`'s wait for the other process at a wall; the peer ends itself.
@@ -104,6 +125,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(m, "pair")) g_mode = 1;
     else if (!strcmp(m, "pipe")) g_mode = 2;
     else if (!strcmp(m, "bigtcp")) g_mode = 3;
+    else if (!strcmp(m, "relay")) g_mode = 4;
     else if (!strcmp(m, "outside") && argc > 2) {
         int port;
         int l = listener(&port);
@@ -124,6 +146,22 @@ int main(int argc, char **argv) {
         return 0;
     } else { printf("usage: stream_dyn tcp|pair|pipe|bigtcp|outside <peer>\n"); return 64; }
 
+    if (g_mode == 4) {
+        pthread_t tb;
+        g_l1 = listener(&g_port);
+        int l2 = listener(&g_port2);
+        pthread_create(&tb, 0, relay, 0);
+        pthread_create(&t, 0, writer, 0);
+        rfd = accept(l2, 0, 0);
+        close(l2);
+        memset(g_buf, 0, sizeof g_buf);
+        readn(rfd, g_buf, 16);
+        printf("buf=%p\ngot %d\n", (void *)g_buf, g_buf[4]);
+        fflush(stdout);
+        pthread_join(t, 0);
+        pthread_join(tb, 0);
+        return 0;
+    }
     if (g_mode == 0 || g_mode == 3) {
         int l = listener(&g_port);
         pthread_create(&t, 0, writer, 0);
