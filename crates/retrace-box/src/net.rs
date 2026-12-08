@@ -455,7 +455,7 @@ impl Box_ {
         let fd = args[0];
         if matches!(num, SYS_WRITEV | SYS_WRITEV_NOCANCEL) {
             let (ret, err, _, _) = self.guest_iovec(num, args, skip, Some(n))?;
-            return if err || ret != n { Err(format!("writev of {n} bytes on guest fd {fd}: the host answered ret={ret} err={err}")) } else { Ok(()) };
+            return if err || ret != skip + n { Err(format!("writev of {n} bytes (after {skip}) on guest fd {fd}: the host answered ret={ret} err={err}")) } else { Ok(()) };
         }
         let mut done = 0u64;
         while done < n {

@@ -696,6 +696,53 @@ static void mode_bigwrite(void) {
     close(l);
 }
 
+// bigwritev: the same bytes as bigwrite through one writev of three entries, so the pieces cut inside entries.
+static void mode_bigwritev(void) {
+    int c, s;
+    int l = bpair(&c, &s);
+    pthread_t t;
+    pthread_create(&t, 0, bigreader, &s);
+    static unsigned char out[BIGLEN];
+    for (long i = 0; i < BIGLEN; i++) out[i] = bigpat(i);
+    struct iovec v[3] = { { out, 200000 }, { out + 200000, 200000 }, { out + 400000, BIGLEN - 400000 } };
+    long n = writev(c, v, 3);
+    close(c);
+    pthread_join(t, 0);
+    SAY("client wrote %ld bytes", n);
+    close(s);
+    close(l);
+}
+
+// closemid: the reader takes a little of a blocking write and closes with the rest unread.
+static void *closing_reader(void *arg) {
+    int s = *(int *)arg;
+    char b[7000];
+    nap(100);
+    long n = read(s, b, sizeof b);
+    SAY("reader read some: %s", n > 0 ? "yes" : "no");
+    close(s);
+    return 0;
+}
+static void mode_closemid(void) {
+    int c, s;
+    int l = bpair(&c, &s);
+    pthread_t t;
+    pthread_create(&t, 0, closing_reader, &s);
+    static unsigned char out[16 << 20];
+    for (long i = 0; i < (long)sizeof out; i++) out[i] = bigpat(i);
+    // Larger than any buffer native grows (measured up to about 5 MB), so the write waits for its reader on both.
+    long n = write(c, out, sizeof out);
+    int e = errno;
+    RC("write", n < 0 ? n : 0);
+    SAY("write moved everything: %s", n == (long)sizeof out ? "yes" : "no");
+    (void)e;
+    pthread_join(t, 0);
+    long m = write(c, "x", 1);
+    RC("write after", m);
+    close(c);
+    close(l);
+}
+
 static void *reader_of(void *arg) {
     int fd = *(int *)arg;
     char b[8];
@@ -797,6 +844,8 @@ int main(int argc, char **argv) {
     else if (!strcmp(m, "blocking")) mode_blocking();
     else if (!strcmp(m, "timeo")) mode_timeo(argc > 2 ? atoi(argv[2]) : 1);
     else if (!strcmp(m, "bigwrite")) mode_bigwrite();
+    else if (!strcmp(m, "bigwritev")) mode_bigwritev();
+    else if (!strcmp(m, "closemid")) mode_closemid();
     else if (!strcmp(m, "closewake")) mode_closewake();
     else if (!strcmp(m, "dupclose")) mode_dupclose();
     else if (!strcmp(m, "accepttimeo")) mode_accepttimeo();

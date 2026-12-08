@@ -313,6 +313,10 @@ row!(blocking_matches_native, "blocking");
 // A blocking write of 2 * TCP_CAPACITY + 12345 bytes moves in pieces while a thread reads it in 7000-byte chunks.
 row!(bigwrite_matches_native, "bigwrite");
 
+// The same bytes through one writev of three entries (200000, 200000, 136633): the pieces of 262144 cut inside the
+// second and third entries, and the reader checks the pattern across the cuts.
+row!(bigwritev_matches_native, "bigwritev");
+
 /// SO_RCVTIMEO and SO_SNDTIMEO (T0-timeo): the recv with nothing sent is EAGAIN after the timeout, and the send with
 /// no reader moves bytes before it times out.
 #[test]
@@ -502,4 +506,13 @@ fn last_write_names_the_store_made_while_the_server_was_parked() {
     assert_eq!(o["line"].as_u64(), Some(line), "{o}");
     assert!(o["position"][0].as_u64().unwrap() as usize > p, "the store is after the park: {o}");
     let _ = std::fs::remove_file(&trace);
+}
+
+/// The peer closes while the writer is parked mid-write (the reader takes 7000 bytes of a 16 MiB write and closes with
+/// the rest unread): natively the write answers -1 EPIPE, however many bytes it had moved, and the next write is EPIPE
+/// too. The parked write wakes at the reset, goes to the host, and records that answer.
+#[test]
+fn a_peer_closing_during_a_parked_write_matches_native() {
+    let out = matches_native(&["closemid"]);
+    assert!(out.contains("write rc=-1 errno=EPIPE\nwrite moved everything: no\nwrite after rc=-1 errno=EPIPE\n"), "{out}");
 }
