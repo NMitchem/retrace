@@ -6868,12 +6868,20 @@ impl Box_ {
     /// that shape. Only the console write is in the fd set, and replay's call site skips it with the
     /// predicate that gates record's arm (`is_console_write`). Every other such landmark reaches this
     /// hook on replay alone and changes nothing.
-    pub fn note_fd_effects(&mut self, num: u64, args: [u64; 8], ret: u64, ret1: u64, err: bool) -> Result<(), String> {
+    pub fn note_fd_effects(&mut self, num: u64, args: [u64; 8], ret: u64, ret1: u64, err: bool,
+                           net: Option<&retrace_trace::NetNote>) -> Result<(), String> {
+        // M65: the call's socket note; the TCP model reads it in the tasks that build it.
+        let _ = net;
         if err { return Ok(()); }
         let fail = |why: String| format!("{why}. syscall {num} args=[{}] ret={ret:#x}", Self::fmt_args(args));
         // A `match` at statement start ends at its brace, so its result is bound before `map_err`.
         let effect = match num {
             SYS_KQUEUE => self.gkq.create(ret),
+            // M65: `socket` returned guest fd `ret`; its family and type are what `bind` and later calls key on.
+            retrace_arch::SYS_SOCKET => {
+                self.gkq.note_socket(ret, args[0] as u32, (args[1] & 0xffff) as u32);
+                Ok(())
+            }
             n if retrace_arch::returns_fd_pair(n) => self.gkq.pipe(ret, ret1),
             // M55: `socketpair` wrote its two guest descriptors through `sv`, which both sides read back
             // (record rewrote them, replay applied the recorded rewrite), so one call serves both.
@@ -7633,10 +7641,23 @@ impl Box_ {
     ///   `SO_SNDLOWAT` or `SO_RCVLOWAT`, because the model's constants would go stale.
     pub fn socket_refusal(&self, num: u64, args: [u64; 8]) -> Option<String> {
         const SOL_SOCKET: u64 = 0xffff;
+        const AF_UNIX: u8 = 1;
+        const SOCK_DGRAM: u32 = 2;
         let wall = |why: String| retrace_arch::wall(retrace_arch::WallCategory::Syscalls, format!(
             "{why}. syscall {num} args=[{}]", Self::fmt_args(args)));
         if num == retrace_arch::SYS_SOCKETPAIR && args[0] == 1 && args[1] == 2 {
             return Some(wall("socketpair of SOCK_DGRAM: only a stream pair is modelled".to_string()));
+        }
+        // M65: a `bind` is the first call on a fresh socket, so these apply to any descriptor. A Unix-domain
+        // path would be a host path, and a datagram socket has no model.
+        if num == retrace_arch::SYS_BIND {
+            if self.read_va_checked(args[1], 2).is_some_and(|sa| sa[1] == AF_UNIX) {
+                return Some(wall("bind of a Unix-domain socket path: a listener is modelled for TCP over IPv4 and IPv6 only".to_string()));
+            }
+            if self.gkq.socket_type(args[0]).is_some_and(|(_, t)| t == SOCK_DGRAM) {
+                return Some(wall(format!("bind of a datagram socket (fd {}): only stream sockets are modelled", args[0])));
+            }
+            return None;
         }
         if !matches!(num, 134 | 481 | 28 | 402 | retrace_arch::SYS_SETSOCKOPT) { return None; }
         if !matches!(self.gkq.kind_of(args[0]), gkq::FdKind::Sock(_)) { return None; }

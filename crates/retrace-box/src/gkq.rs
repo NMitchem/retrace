@@ -367,6 +367,9 @@ pub struct GuestKqueues {
     pipes: Pipes,
     /// The guest's socket pairs (M55).
     socks: Socks,
+    /// M65: the `(family, type)` each socket descriptor was created with, by guest fd. Kept through `dup`,
+    /// dropped by `close` (which exec's close-on-exec closes reach too).
+    sock_types: BTreeMap<u64, (u32, u32)>,
     /// Threads blocked in `poll` or `select`, by thread (M53 §3e).
     poll_waiters: BTreeMap<usize, PollWait>,
     /// The activation counter, one for every kqueue, so the order is total.
@@ -388,6 +391,15 @@ impl GuestKqueues {
             self.pipes.kind_of(fd).or_else(|| self.socks.kind_of(fd)).unwrap_or(FdKind::Other)
         }
     }
+
+    /// M65: a successful `socket(family, type, _)` returned guest fd `fd`. A stale entry for a reused number
+    /// is replaced.
+    pub fn note_socket(&mut self, fd: u64, family: u32, stype: u32) {
+        self.sock_types.insert(fd, (family, stype));
+    }
+
+    /// M65: the `(family, type)` `fd` was made with, if it is a socket the program created.
+    pub fn socket_type(&self, fd: u64) -> Option<(u32, u32)> { self.sock_types.get(&fd).copied() }
 
     /// A forwarded `kqueue()` returned guest fd `fd`: an empty table for it (M48 §3c).
     pub fn create(&mut self, fd: u64) -> Result<(), String> {
@@ -542,6 +554,7 @@ impl GuestKqueues {
         for k in self.kqs.values_mut() {
             k.knotes.retain(|&(ident, filter), _| !(ident == fd && matches!(filter, EVFILT_READ | EVFILT_WRITE)));
         }
+        self.sock_types.remove(&fd);
         let sock = self.socks.fds.get(&fd).map(|&e| (e, self.socks.ends[&e].peer));
         let pipe = self.pipes.ends.get(&fd).copied();
         if self.pipes.unbind(fd) | self.socks.unbind(fd) {
@@ -566,7 +579,9 @@ impl GuestKqueues {
     pub fn dup(&mut self, old: u64, new: u64) -> Result<(), String> {
         if old == new { return Ok(()); }
         let id = self.fd_kq.get(&old).copied();
+        let ty = self.sock_types.get(&old).copied();
         self.close(new)?;
+        if let Some(t) = ty { self.sock_types.insert(new, t); }
         if let Some(id) = id { self.fd_kq.insert(new, id); }
         if let Some(&(id, write)) = self.pipes.ends.get(&old) { self.pipes.bind(new, id, write); }
         if let Some(&end) = self.socks.fds.get(&old) { self.socks.bind(new, end); }
@@ -977,6 +992,18 @@ mod tests {
         let mut g = GuestKqueues::default();
         g.create(KQ).unwrap();
         g
+    }
+
+    /// M65: a socket's family and type follow `dup` and end at the last `close` of that descriptor number.
+    #[test]
+    fn socket_types_follow_dup_and_close() {
+        let mut g = GuestKqueues::default();
+        g.note_socket(5, 2, 1);
+        assert_eq!(g.socket_type(5), Some((2, 1)));
+        g.dup(5, 6).unwrap();
+        g.close(5).unwrap();
+        assert_eq!(g.socket_type(6), Some((2, 1)));
+        assert_eq!(g.socket_type(5), None);
     }
 
     /// M55 spec 2b: read is ready from one unread byte (`data` the count); write is ready while at least

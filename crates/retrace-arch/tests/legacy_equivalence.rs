@@ -206,6 +206,16 @@ pub const EXPECTED_DIFFS: &[(u64, View, &str)] = &[
     (343, View::DestBuffer, "fstat64_extended's xsecurity is a Dest whose length is the size_t behind x3 (measured, t6) — M53 t6; unexercised"),
     (283, View::FdOperands, "fchmod_extended(fd, uid, gid, mode, xsecurity): fd is a descriptor — M64; unexercised by the census, measured through quarantine_e2e's copy rows"),
     (245, View::FdOperands, "ffsctl(fd, cmd, data, options): fd is a descriptor — M64; unexercised by the census, measured through quarantine_e2e's copy rows"),
+    (30, View::FdOperands, "accept(s, addr, addrlen): s is a descriptor — M65; unexercised"),
+    (30, View::AllocatesFd, "accept returns a NEW descriptor — M65; unexercised"),
+    (31, View::FdOperands, "getpeername(s, name, namelen): s is a descriptor — M65; unexercised"),
+    (32, View::FdOperands, "getsockname(s, name, namelen): s is a descriptor — M65; unexercised"),
+    (104, View::FdOperands, "bind(s, name, namelen): s is a descriptor — M65; unexercised"),
+    (106, View::FdOperands, "listen(s, backlog): s is a descriptor — M65; unexercised"),
+    (118, View::FdOperands, "getsockopt(s, level, name, val, avalsize): s is a descriptor — M65; unexercised"),
+    (134, View::FdOperands, "shutdown(s, how): s is a descriptor — M65; unexercised"),
+    (404, View::FdOperands, "accept_nocancel: the twin of accept — M65; unexercised"),
+    (404, View::AllocatesFd, "accept_nocancel returns a NEW descriptor — M65; unexercised"),
 ];
 
 /// The BSD numbers, the mach traps (negative, as the two's-complement `u64` the trap carries), and

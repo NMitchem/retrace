@@ -85,6 +85,15 @@ pub const SYS_CONNECT: u64 = 98;
 /// the twin rule tables it (`tests/nocancel.rs`).
 pub const SYS_CONNECT_NOCANCEL: u64 = 409;
 pub const SYS_SENDTO: u64 = 133;
+/// M65: the TCP socket calls (SDK `sys/syscall.h`). Each has a row in `arg_kinds`.
+pub const SYS_ACCEPT: u64 = 30;
+pub const SYS_GETPEERNAME: u64 = 31;
+pub const SYS_GETSOCKNAME: u64 = 32;
+pub const SYS_BIND: u64 = 104;
+pub const SYS_LISTEN: u64 = 106;
+pub const SYS_GETSOCKOPT: u64 = 118;
+pub const SYS_SHUTDOWN: u64 = 134;
+pub const SYS_ACCEPT_NOCANCEL: u64 = 404;
 pub const SYS_FGETATTRLIST: u64 = 228;
 pub const SYS_SHM_OPEN: u64 = 266;
 pub const SYS_FSTAT64: u64 = 339;
@@ -460,6 +469,22 @@ pub fn arg_kinds(num: u64) -> Option<&'static Shape> {
         // connect(int s, const struct sockaddr *name, socklen_t namelen) / connect_nocancel:
         // namelen > SOCK_MAXADDRLEN (255) is rejected — the cited bound. M44: the twin joins.
         SYS_CONNECT | SYS_CONNECT_NOCANCEL => row!(P, [Fd, Ptr, Scalar]),
+        // M65: bind(int s, const struct sockaddr *name, socklen_t namelen): the kernel rejects namelen >
+        // SOCK_MAXADDRLEN (255, sys/socket.h), the cited bound for the address.
+        SYS_BIND => row!(P, [Fd, Ptr, Scalar]),
+        // listen(int s, int backlog).
+        SYS_LISTEN => row!(P, [Fd, Scalar]),
+        // accept(int s, struct sockaddr *addr, socklen_t *addrlen) -> a NEW descriptor. The address is
+        // written up to SOCK_MAXADDRLEN (255) and `*addrlen` is 4 bytes in-out.
+        SYS_ACCEPT | SYS_ACCEPT_NOCANCEL => row!(F, [Fd, Ptr, Ptr]),
+        // getsockname and getpeername(int s, struct sockaddr *name, socklen_t *namelen): the same bound,
+        // SOCK_MAXADDRLEN (255), and the 4-byte in-out length.
+        SYS_GETSOCKNAME | SYS_GETPEERNAME => row!(P, [Fd, Ptr, Ptr]),
+        // getsockopt(int s, int level, int name, void *val, socklen_t *avalsize): `val` is written up to
+        // the option's size (an int, a struct linger or a struct timeval: at most 16 bytes), `*avalsize` is 4.
+        SYS_GETSOCKOPT => row!(P, [Fd, Scalar, Scalar, Ptr, Ptr]),
+        // shutdown(int s, int how).
+        SYS_SHUTDOWN => row!(P, [Fd, Scalar]),
         // socket(int domain, int type, int protocol) → a NEW descriptor: guest fds are not
         // files-only.
         SYS_SOCKET => row!(F, [Scalar, Scalar, Scalar]),
@@ -1460,7 +1485,7 @@ pub fn ptr_use(num: u64, i: usize) -> Option<PtrUse> {
         // sigaltstack `nss`; bsdthread_register `pthread_init_data`; kevent_qos and kevent `changelist`;
         // kevent `timeout`; sysctl and sysctlbyname `name` and `newp`; (f)getattrlist `alist`;
         // getattrlistbulk `alist`; fsgetpath `fsid`.
-        (SYS_SENDTO | 413, 4) | (SYS_CONNECT | SYS_CONNECT_NOCANCEL, 1) | (195, 1) | (138, 1)
+        (SYS_SENDTO | 413, 4) | (SYS_BIND, 1) | (SYS_CONNECT | SYS_CONNECT_NOCANCEL, 1) | (195, 1) | (138, 1)
         | (SYS_MAP_WITH_LINKING_NP, 0) | (170, 4) | (SYS_SIGACTION, 1)
         | (SYS_SIGPROCMASK | SYS_PTHREAD_SIGMASK, 1) | (SYS_SIGALTSTACK, 0) | (SYS_BSDTHREAD_REGISTER, 3)
         | (SYS_KEVENT_QOS, 1) | (SYS_KEVENT, 1 | 5) | (SYS_SYSCTL | SYS_SYSCTLBYNAME, 0 | 4)
@@ -1495,6 +1520,9 @@ pub fn ptr_use(num: u64, i: usize) -> Option<PtrUse> {
         | (539, 2) | (244, 0)
         // M55: socketpair `sv` (two ints out, bsd/kern/uipc_syscalls.c).
         | (SYS_SOCKETPAIR, 3)
+        // M65: accept `addr` and `addrlen`; getsockname and getpeername `name` and `namelen`; getsockopt
+        // `val` and `avalsize`.
+        | (SYS_ACCEPT | SYS_ACCEPT_NOCANCEL | SYS_GETSOCKNAME | SYS_GETPEERNAME, 1 | 2) | (SYS_GETSOCKOPT, 3 | 4)
         // The mach traps: vm_allocate and vm_map `address`, port_construct and host_create_mach_voucher
         // `name` and `voucher`, mach_timebase_info `info`.
         | (MACH_VM_ALLOCATE_TRAP, 1) | (MACH_VM_MAP_TRAP, 1) | (MACH_PORT_CONSTRUCT_TRAP, 3)
@@ -2629,6 +2657,13 @@ pub const SYS_PSELECT: u64 = 394;
 pub const SYS_PSELECT_NOCANCEL: u64 = 395;
 pub fn is_poll_family(num: u64) -> bool {
     matches!(num, SYS_POLL | SYS_POLL_NOCANCEL | SYS_SELECT | SYS_SELECT_NOCANCEL | SYS_PSELECT | SYS_PSELECT_NOCANCEL)
+}
+/// M65: a call that can wait on a socket: `accept` and the read and write families `Box_::would_block` lists
+/// (`read`, `readv`, `recvfrom`, `recvmsg`, `write`, `writev`, `sendto`, `sendmsg`, with their `_nocancel` twins).
+pub fn is_socket_wait(num: u64) -> bool {
+    matches!(num, SYS_ACCEPT | SYS_ACCEPT_NOCANCEL | SYS_READ | SYS_READ_NOCANCEL | SYS_RECVFROM | SYS_RECVFROM_NOCANCEL
+        | 27 | 401 | SYS_WRITE | SYS_WRITE_NOCANCEL | SYS_SENDTO | 413 | 28 | 402)
+        || matches!(num, 120 | 411 | 121 | 412)
 }
 /// The SDK's `poll.h` event bits (`POLLWRNORM` is `POLLOUT`).
 pub const POLLIN: u16 = 0x0001;
@@ -3813,5 +3848,29 @@ mod tests {
         // reaches them. They are pinned here before they have ever fired, so the number is right
         // the first time one does.
         assert_eq!((SYS_WORKQ_OPEN, SYS_WORKQ_KERNRETURN), (367, 368));
+    }
+
+    // M65: the socket calls' rows, exactly, and the calls that can wait on a socket.
+    #[test]
+    fn socket_calls_have_rows() {
+        let row = |n: u64| arg_kinds(n).unwrap_or_else(|| panic!("syscall {n} has no row"));
+        let kinds = |n: u64, want: &[ArgKind], fd: bool| {
+            let r = row(n);
+            assert_eq!(r.args, want, "syscall {n}");
+            assert_eq!(matches!(r.ret, Ret::Fd), fd, "syscall {n}");
+        };
+        use ArgKind::*;
+        kinds(SYS_BIND, &[Fd, Ptr, Scalar], false);
+        kinds(SYS_LISTEN, &[Fd, Scalar], false);
+        kinds(SYS_ACCEPT, &[Fd, Ptr, Ptr], true);
+        kinds(SYS_ACCEPT_NOCANCEL, &[Fd, Ptr, Ptr], true);
+        kinds(SYS_GETSOCKNAME, &[Fd, Ptr, Ptr], false);
+        kinds(SYS_GETPEERNAME, &[Fd, Ptr, Ptr], false);
+        kinds(SYS_GETSOCKOPT, &[Fd, Scalar, Scalar, Ptr, Ptr], false);
+        kinds(SYS_SHUTDOWN, &[Fd, Scalar], false);
+        assert_eq!((SYS_ACCEPT, SYS_GETPEERNAME, SYS_GETSOCKNAME, SYS_BIND), (30, 31, 32, 104));
+        assert_eq!((SYS_LISTEN, SYS_GETSOCKOPT, SYS_SHUTDOWN, SYS_ACCEPT_NOCANCEL), (106, 118, 134, 404));
+        for n in [30, 404, 3, 396, 29, 403, 4, 397] { assert!(is_socket_wait(n), "{n}"); }
+        for n in [98, 104, 398] { assert!(!is_socket_wait(n), "{n}"); }
     }
 }

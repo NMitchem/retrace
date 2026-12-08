@@ -711,7 +711,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 // with the same arguments on both sides (symmetry rule 1). The other hook-less arms
                 // whose landmarks replay finishes there are outside the fd set, where the hook does
                 // nothing by construction (Box_::note_fd_effects).
-                b.note_fd_effects(num, args, 0, 0, false).map_err(wall_or_bug)?;
+                b.note_fd_effects(num, args, 0, 0, false, None).map_err(wall_or_bug)?;
             }
             // mmap is special-cased: it creates guest memory the program then writes with plain
             // stores (no syscall), so it cannot go through forward_and_diff. guest_mmap maps a
@@ -1798,7 +1798,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 w.append(&Event::Syscall { num, args, ret, ret1: 0, err, writes, thread, clock: b.take_host_clock(), net: None })
                     .map_err(|e| format!("append iovec: {e}"))?; count += 1;
                 b.set_x0_err_and_return(ret, err);
-                b.note_fd_effects(num, args, ret, 0, err).map_err(wall_or_bug)?;
+                b.note_fd_effects(num, args, ret, 0, err, None).map_err(wall_or_bug)?;
                 if let Some(o) = record_sigpipe(&mut w, &mut b, &mut count, thread, num, args, ret, err)? { outcome = o; break; }
             }
             // M48 §3e: every SDK psynch number is EMULATED, never forwarded (see Box_::guest_psynch).
@@ -2010,7 +2010,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                                            clock: b.take_host_clock(), net: None })
                     .map_err(|e| format!("append child spawn: {e}"))?; count += 1;
                 b.set_x0_err_and_return(out.ret, out.err);
-                b.note_fd_effects(num, args, out.ret, 0, out.err).map_err(wall_or_bug)?;
+                b.note_fd_effects(num, args, out.ret, 0, out.err, None).map_err(wall_or_bug)?;
             }
 
             // M54 t3: exec in place, never forwarded (a forwarded exec would replace retrace's own process;
@@ -2292,7 +2292,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 // M48 §3c: what the call did to the guest's kqueues and pipes (Box_::note_fd_effects),
                 // after its return is set, as replay's generic mirror does. A refusal stops the
                 // recorder after this landmark: the forward has already happened.
-                b.note_fd_effects(num, args, ret, ret1, err).map_err(wall_or_bug)?;
+                b.note_fd_effects(num, args, ret, ret1, err, None).map_err(wall_or_bug)?;
                 // M55 §3f: an EPIPE on a guest end raises SIGPIPE, after the write's own landmark.
                 if let Some(o) = record_sigpipe(&mut w, &mut b, &mut count, thread, num, args, ret, err)? { outcome = o; break; }
             }
@@ -3078,7 +3078,7 @@ impl ReplaySession {
                         };
                     }
                     match self.events.get(self.idx) {
-                        Some(Event::Syscall { num: rn, args: ra, ret, ret1, err, writes, thread: rthread, clock: _, net: _ }) => {
+                        Some(Event::Syscall { num: rn, args: ra, ret, ret1, err, writes, thread: rthread, clock: _, net }) => {
                             if num != *rn || args != *ra {
                                 return Err(Divergence { landmark: self.idx, pc,
                                     detail: format!("syscall mismatch: live (num={num}, args={args:?}) != recorded (num={rn}, args={ra:?})") });
@@ -4494,7 +4494,7 @@ impl ReplaySession {
                             // Replay reaches a refusal only after an earlier divergence, so it is
                             // reported as one.
                             if !self.b.is_console_write(num, args[0]) {
-                                if let Err(m) = self.b.note_fd_effects(num, args, *ret, *ret1, *err) {
+                                if let Err(m) = self.b.note_fd_effects(num, args, *ret, *ret1, *err, net.as_ref()) {
                                     return Err(Divergence { landmark: self.idx, pc, detail: if retrace_arch::Unsupported::from_marked(&m).is_some() { m } else { format!(
                                         "syscall {num} refused on replay, though the recording accepted it \
                                          — replay diverged before this landmark: {m}") } });
