@@ -1793,7 +1793,14 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
             // Replay's mirror calls the same Box_::iovec_prepare with the same arguments.
             Stop::Syscall { num, args } if retrace_arch::is_iovec(num) => {
                 b.would_block(num, args)?;
-                let (ret, err, writes, console_write) = b.guest_iovec(num, args).map_err(wall_or_bug)?;
+                // M65 5b: a reset end's write waits for the reset to land, a readv for what the model says it holds.
+                b.catch_up(num, args)?;
+                // M65 5b: a writev on an in-program TCP end is answered by the model's room, never the host's.
+                let (ret, err, writes, console_write) = match b.tcp_write_plan(num, args)? {
+                    retrace_box::TcpWrite::Answer(r, e) => (r, e, Vec::new(), None),
+                    retrace_box::TcpWrite::Clip(n) => b.guest_iovec(num, args, Some(n)).map_err(wall_or_bug)?,
+                    retrace_box::TcpWrite::Plain => b.guest_iovec(num, args, None).map_err(wall_or_bug)?,
+                };
                 if let Some((stream, bytes)) = console_write { console.write(stream, &bytes); }
                 w.append(&Event::Syscall { num, args, ret, ret1: 0, err, writes, thread, clock: b.take_host_clock(), net: None })
                     .map_err(|e| format!("append iovec: {e}"))?; count += 1;
@@ -2286,6 +2293,16 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                         b.note_fd_effects(num, args, ret, 0, err, Some(&note)).map_err(wall_or_bug)?;
                         continue;
                     }
+                }
+                // M65 5b: a write on an in-program TCP end answers by the model's room (record-only; replay applies
+                // the recorded answer). Appended as the accept arm appends its own.
+                if let Some((ret, err)) = b.forward_tcp_write(num, args)? {
+                    w.append(&Event::Syscall { num, args, ret, ret1: 0, err, writes: vec![], thread, clock: b.take_host_clock(), net: None })
+                        .map_err(|e| format!("append tcp write: {e}"))?; count += 1;
+                    b.set_x0_err_and_return(ret, err);
+                    b.note_fd_effects(num, args, ret, 0, err, None).map_err(wall_or_bug)?;
+                    if let Some(o) = record_sigpipe(&mut w, &mut b, &mut count, thread, num, args, ret, err)? { outcome = o; break; }
+                    continue;
                 }
                 // M10: `ret` is already a GUEST descriptor when this syscall produced one, and a
                 // successful close has already retired its slot — forward_and_diff owns both halves

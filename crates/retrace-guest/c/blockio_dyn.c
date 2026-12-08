@@ -8,6 +8,7 @@
 //   nonblock   the read of `pipe` with O_NONBLOCK set (F_SETFL): EAGAIN; FIONBIO clears and sets it again
 //   cleared    O_NONBLOCK set, then cleared by F_SETFL 0: the read blocks again, so it is a wall
 //   dontwait   recv(MSG_DONTWAIT) on an empty socket: EAGAIN
+//   nocancelfull  a full pipe, then one blocking __write_nocancel (397): a wall, not a hang
 //   fitswrite  main writes 65536 to an empty pipe and 8192 to an empty socket: both complete at once
 #include <errno.h>
 #include <fcntl.h>
@@ -18,6 +19,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+extern ssize_t __write_nocancel(int, const void *, size_t);
 static int wfd, rfd;
 static char big[70000];
 
@@ -125,6 +127,19 @@ static int mode_fitswrite(void) {
     return 0;
 }
 
+/* nocancelfull: the pipe holds its 65536; a one-byte write through libc's `__write_nocancel` (trap 397; `syscall(2)` would arrive as the indirect number 0)
+ * would wait for a reader that never comes. The wall check lists the call by name, so it is a wall, not a hang. */
+static int mode_nocancelfull(void) {
+    int p[2];
+    pipe(p);
+    memset(big, 'z', sizeof big);
+    write(p[1], big, 65536);
+    printf("start\n"); fflush(stdout);
+    long r = __write_nocancel(p[1], big, 1);
+    printf("nocancel write r=%ld\n", r);
+    return 0;
+}
+
 /* waitall: 10 bytes unread, recv of 100 with MSG_WAITALL on a blocking end with the peer open: natively it
  * waits for the other 90 (the review's probe ended it with an alarm), so it is a wall. waitallfits asks for
  * exactly the 10 held: it completes at once. */
@@ -150,6 +165,7 @@ int main(int argc, char **argv) {
     if (!strcmp(m, "dontwait")) return mode_dontwait();
     if (!strcmp(m, "waitall")) return mode_waitall(100);
     if (!strcmp(m, "waitallfits")) return mode_waitall(10);
+    if (!strcmp(m, "nocancelfull")) return mode_nocancelfull();
     if (!strcmp(m, "fitswrite")) return mode_fitswrite();
     puts("unknown mode");
     return 2;

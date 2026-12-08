@@ -35,6 +35,17 @@ pub(crate) struct Held {
     staged: Option<i32>,
 }
 
+/// M65 5b: the model's answer for a write on an in-program TCP end (`Box_::tcp_write_plan`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TcpWrite {
+    /// Forward the call as it is.
+    Plain,
+    /// Answer `(ret, err)` without forwarding: `EAGAIN`.
+    Answer(u64, bool),
+    /// Write exactly this many bytes to the host: a short write by the model's room.
+    Clip(u64),
+}
+
 /// What `accept_held` answers an accept with: `(ret, err, writes, note)`.
 pub type HeldAccept = (u64, bool, Vec<Region>, NetNote);
 
@@ -138,7 +149,7 @@ fn is_tcp_socket(b: &Box_, fd: u64) -> bool { matches!(b.gkq.socket_type(fd), So
 impl Box_ {
     /// Wait, in 10 ms passes, until `ok(revents)` holds for `events` on host descriptor `h`; a host that never shows
     /// it within `CATCH_UP_SECS` is a bug (a plain `Err`), naming the guest descriptor and what was awaited.
-    fn wait_host(&self, fd: u64, h: i32, events: i16, what: &str, ok: impl Fn(i16) -> bool) -> Result<i16, String> {
+    pub(crate) fn wait_host(&self, fd: u64, h: i32, events: i16, what: &str, ok: impl Fn(i16) -> bool) -> Result<i16, String> {
         let start = host_ticks();
         loop {
             let r = host_poll(h, events, PASS_MS);
@@ -260,7 +271,11 @@ impl Box_ {
             for &(id, lfd, _) in &cands {
                 let Some(lh) = self.fds.host(lfd) else { continue };
                 while host_poll(lh, libc::POLLIN, 0) & libc::POLLIN != 0 {
+                    // The poll said a connection was waiting, but it may reset before this accept: never block here.
+                    let flags = unsafe { libc::fcntl(lh, libc::F_GETFL) };
+                    unsafe { libc::fcntl(lh, libc::F_SETFL, flags | libc::O_NONBLOCK) };
                     let hfd = unsafe { libc::accept(lh, std::ptr::null_mut(), std::ptr::null_mut()) };
+                    unsafe { libc::fcntl(lh, libc::F_SETFL, flags) };
                     if hfd < 0 { break; }
                     match host_name(hfd, true).and_then(|p| canon(&p)) {
                         Some((pp, pa, _)) if (pp, pa) == me => return Ok(Some((id, hfd))),
@@ -325,7 +340,7 @@ impl Box_ {
         };
         // The accepted socket inherits the listener's O_NONBLOCK as of this call (T0-accept).
         set_host_nonblock(hfd, self.gkq.listener_nonblock(id) == Some(true));
-        let peer = host_name(hfd, true).unwrap_or_default();
+        let peer = host_name(hfd, true).ok_or_else(|| format!("accept on guest fd {lfd}: the host has no peer address for the accepted connection (host fd {hfd})"))?;
         let mut writes = vec![];
         if args[1] != 0 && args[2] != 0 {
             let want = self.read_va_checked(args[2], 4).map(|b| u32::from_le_bytes(b[..4].try_into().unwrap()) as usize).unwrap_or(0);
@@ -335,13 +350,67 @@ impl Box_ {
                     self.write_va_committing(args[1], &peer[..n]).map_err(|e| format!("accept: the peer address: {e}"))?;
                     writes.push(Region { ipa: args[1], bytes: peer[..n].to_vec() });
                 }
-                let len = (n as u32).to_le_bytes();
+                // A forwarded accept writes the FULL length of the peer address and copies only what fits.
+                let len = (peer.len() as u32).to_le_bytes();
                 self.write_va_committing(args[2], &len).map_err(|e| format!("accept: the address length: {e}"))?;
                 writes.push(Region { ipa: args[2], bytes: len.to_vec() });
             }
         }
         let ret = self.bind_returned_fd(num, hfd as u64);
         Ok(Some((ret, false, writes, NetNote::Accepted(from))))
+    }
+
+    /// M65 5b: what the model says a write on an in-program TCP end does, from `room = TCP_CAPACITY - peer_unread`
+    /// (T0-lowat). A pure function of the model; the callers are record's.
+    pub fn tcp_write_plan(&self, num: u64, args: [u64; 8]) -> Result<TcpWrite, String> {
+        let (len, flags) = match num {
+            retrace_arch::SYS_WRITE | retrace_arch::SYS_WRITE_NOCANCEL => (args[2], 0),
+            retrace_arch::SYS_SENDTO | 413 => (args[2], args[3]),
+            SYS_WRITEV | SYS_WRITEV_NOCANCEL => match self.iov_total(args[1], args[2]) { Some(n) => (n, 0), None => return Ok(TcpWrite::Plain) },
+            _ => return Ok(TcpWrite::Plain),
+        };
+        let Some(e) = self.gkq.io_end(args[0]).filter(|e| e.tcp) else { return Ok(TcpWrite::Plain) };
+        if self.gkq.tcp_reset(args[0]) { return Ok(TcpWrite::Plain); }
+        let Some(held) = e.held else { return Ok(TcpWrite::Plain) };
+        let room = gkq::TCP_CAPACITY.saturating_sub(held);
+        // A blocking call longer than the room is `would_block`'s wall, which ran first.
+        if len <= room || !(e.nonblock || flags & MSG_DONTWAIT != 0) { return Ok(TcpWrite::Plain); }
+        Ok(if room >= gkq::TCP_LOWAT { TcpWrite::Clip(room) } else { TcpWrite::Answer(retrace_arch::EWOULDBLOCK, true) })
+    }
+
+    /// Record-only: a `write` or `sendto` on an in-program TCP end whose model holds less than the call's length.
+    /// The host's buffer is larger than the model's, so forwarding the call whole would take bytes the model says
+    /// are not there. This answers as the model does: `EAGAIN` without forwarding when the room is under
+    /// `TCP_LOWAT`, else exactly `room` bytes, written to the host until it has taken them all (between short host
+    /// writes it polls `POLLOUT`, bounded by `CATCH_UP_SECS`). A host error the model did not predict is a plain
+    /// `Err` (a bug). `None` means the call is not one of these and goes the generic way. `writev` goes through
+    /// `guest_iovec`'s `host_cap` instead, from the same `tcp_write_plan`.
+    pub fn forward_tcp_write(&mut self, num: u64, args: [u64; 8]) -> Result<Option<(u64, bool)>, String> {
+        if self.stall.is_none() || !matches!(num, retrace_arch::SYS_WRITE | retrace_arch::SYS_WRITE_NOCANCEL | retrace_arch::SYS_SENDTO | 413) {
+            return Ok(None);
+        }
+        let n = match self.tcp_write_plan(num, args)? {
+            TcpWrite::Plain => return Ok(None),
+            TcpWrite::Answer(ret, err) => return Ok(Some((ret, err))),
+            TcpWrite::Clip(n) => n,
+        };
+        let fd = args[0];
+        let mut done = 0u64;
+        while done < n {
+            let mut host = args;
+            host[1] = args[1] + done;
+            host[2] = n - done;
+            let (ret, _ret1, err, _writes) = self.forward_and_diff(num, host);
+            if err && ret != retrace_arch::EWOULDBLOCK {
+                return Err(format!("write of {} bytes on guest fd {fd}: the model said the host would take them, but it answered errno {ret}", n - done));
+            }
+            if !err { done += ret; }
+            if done < n {
+                let h = self.fds.host(fd).ok_or_else(|| format!("write on guest fd {fd}: no host descriptor"))?;
+                self.wait_host(fd, h, libc::POLLOUT, "room for the rest of a clipped write", |r| r & libc::POLLOUT != 0)?;
+            }
+        }
+        Ok(Some((n, false)))
     }
 
     /// Record-only, before a read: wait until the host holds what the model says the read will see, so the forwarded
@@ -351,8 +420,21 @@ impl Box_ {
     /// - none, and the peer closed or shut its write side: the host reports the end readable.
     pub fn catch_up(&mut self, num: u64, args: [u64; 8]) -> Result<(), String> {
         if self.stall.is_none() { return Ok(()); }
+        // M65 5b: a write on an end the model holds in the reset state waits for the reset to land, so the host
+        // answers the `EPIPE` the model predicts (R-T1-reset, applied to writes).
+        let writer = matches!(num, retrace_arch::SYS_WRITE | retrace_arch::SYS_WRITE_NOCANCEL | retrace_arch::SYS_SENDTO | 413
+            | SYS_WRITEV | SYS_WRITEV_NOCANCEL);
+        if writer {
+            if self.gkq.tcp_reset(args[0]) {
+                if let Some(h) = self.fds.host(args[0]) {
+                    self.wait_host(args[0], h, libc::POLLOUT, "the reset (POLLHUP on POLLOUT) before a write", |r| r & libc::POLLHUP != 0)?;
+                }
+            }
+            return Ok(());
+        }
         let len = match num {
             retrace_arch::SYS_READ | retrace_arch::SYS_READ_NOCANCEL | retrace_arch::SYS_RECVFROM | retrace_arch::SYS_RECVFROM_NOCANCEL => args[2],
+            SYS_READV | SYS_READV_NOCANCEL => match self.iov_total(args[1], args[2]) { Some(n) => n, None => return Ok(()) },
             _ => return Ok(()),
         };
         let fd = args[0];
@@ -438,8 +520,7 @@ impl Box_ {
                 Ok(true)
             }
             SYS_ACCEPT | SYS_ACCEPT_NOCANCEL => {
-                let Some(id) = self.gkq.listener_of(fd) else { return Ok(false) };
-                let _ = id;
+                if self.gkq.listener_of(fd).is_none() { return Ok(false); }
                 match net {
                     Some(NetNote::Accepted(AcceptFrom::InProgram)) => { self.gkq.tcp_accept_in(fd, ret)?; }
                     Some(NetNote::Accepted(AcceptFrom::Outside)) => self.gkq.tcp_accept_outside(fd, ret)?,

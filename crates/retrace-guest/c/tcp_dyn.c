@@ -13,6 +13,12 @@
 //   tcp_dyn rst        close an end holding 4 unread bytes: the peer's read is ECONNRESET, then 0, then EPIPE
 //   tcp_dyn dropped    connect, then close the listener without accepting: what the client reads
 //   tcp_dyn peek       MSG_PEEK, a plain recv, a zero-length recv
+//   tcp_dyn sigpipe    write after the peer closed, SIGPIPE at its default: the second write ends the process (141)
+//   tcp_dyn sigpipe_nosig  the same with SO_NOSIGPIPE: the second write is EPIPE and the exit is 0
+//   tcp_dyn writev     writev with 1, 2 and 3 entries on one end, readv back on the other
+//   tcp_dyn fill       a non-blocking end: one 1 MiB write (short), then writes until EAGAIN
+//   tcp_dyn setbuf     setsockopt(SO_SNDBUF) on an in-program end (a wall under retrace)
+//   tcp_dyn kqreset    EV_CLEAR knotes on an end whose peer closed, then a write that resets it: each event
 //   tcp_dyn backlog    listen(1), two connects: the second finds the queue full (a wall under retrace)
 //   tcp_dyn udpbind    bind of a datagram socket (a wall under retrace)
 //   tcp_dyn unixbind   bind of a Unix-domain socket path (a wall under retrace)
@@ -27,6 +33,7 @@
 #include <string.h>
 #include <sys/event.h>
 #include <sys/ioctl.h>
+#include <sys/uio.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -445,6 +452,103 @@ static void mode_unixbind(void) {
     SAY("after the bind");
 }
 
+/// Close the peer, write once (accepted: the peer is gone with nothing unread, so the kernel resets), wait until
+/// the reset has landed (POLLHUP), then write again.
+static void write_after_close(int nosig) {
+    int c, s;
+    int l = pair(&c, &s);
+    signal(SIGPIPE, SIG_DFL);
+    if (nosig) { int on = 1; RC("SO_NOSIGPIPE", setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on)); }
+    RC("close server", close(s));
+    wait_for(c, POLLIN, 3000);
+    RC("first write", write(c, "a", 1));
+    for (int i = 0; i < 300; i++) { if (wait_for(c, POLLOUT, 10) & POLLHUP) break; }
+    RC("second write", write(c, "b", 1));
+    RC("third write", write(c, "c", 1));
+    close(c);
+    close(l);
+}
+static void mode_sigpipe(void) { write_after_close(0); }
+static void mode_sigpipe_nosig(void) { write_after_close(1); }
+
+static char wbuf[64], rbuf[64], rbuf2[64];
+static void mode_writev(void) {
+    int c, s;
+    int l = pair(&c, &s);
+    struct iovec v[3] = { { "alpha", 5 }, { "-beta", 5 }, { "-gamma", 6 } };
+    for (int cnt = 1; cnt <= 3; cnt++) {
+        long n = writev(c, v, cnt);
+        SAY("writev %d rc=%ld", cnt, n);
+        wait_for(s, POLLIN, 3000);
+        usleep(20000);
+        memset(wbuf, 0, sizeof wbuf);
+        long r = read(s, wbuf, sizeof wbuf);
+        SAY("read rc=%ld data=%.*s", r, (int)(r > 0 ? r : 0), wbuf);
+    }
+    long n = writev(c, v, 3);
+    SAY("writev 3 rc=%ld", n);
+    wait_for(s, POLLIN, 3000);
+    usleep(20000);
+    struct iovec rv[2] = { { rbuf, 7 }, { rbuf2, 32 } };
+    long r = readv(s, rv, 2);
+    SAY("readv rc=%ld a=%.7s b=%.*s", r, rbuf, (int)(r > 7 ? r - 7 : 0), rbuf2);
+    RC("readv empty", readv(s, rv, 2));
+    close(c);
+    close(s);
+    close(l);
+}
+
+static char big[1 << 20];
+static void mode_fill(void) {
+    int c, s;
+    int l = pair(&c, &s);
+    memset(big, 'f', sizeof big);
+    long n = write(c, big, sizeof big);
+    SAY("first write short: %s", n > 0 && n < (long)sizeof big ? "yes" : "no");
+    int again = 0, ended = 0;
+    for (int i = 0; i < 2000000; i++) {
+        long m = write(c, big, 1000);
+        if (m < 0) { ended = errno == EAGAIN; break; }
+        if (m == 0) break;
+        again++;
+    }
+    SAY("ends in EAGAIN: %s", ended ? "yes" : "no");
+    close(c);
+    close(s);
+    close(l);
+}
+
+static void mode_setbuf(void) {
+    int c, s;
+    int l = pair(&c, &s);
+    int sz = 65536;
+    SAY("before the setsockopt");
+    RC("setsockopt SO_SNDBUF", setsockopt(c, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz));
+    SAY("after the setsockopt");
+    (void)l;
+}
+
+static void mode_kqreset(void) {
+    int kq = kqueue();
+    int c, s;
+    int l = pair(&c, &s);
+    ids[0] = l; ids[1] = c; ids[2] = s;
+    reg(kq, c, EVFILT_READ, "C read");
+    reg(kq, c, EVFILT_WRITE, "C write");
+    drain(kq, 1, "registered");
+    RC("close server", close(s));
+    drain(kq, 1, "after close");
+    RC("write", write(c, "a", 1));
+    for (int i = 0; i < 300; i++) { if (wait_for(c, POLLOUT, 10) & POLLHUP) break; }
+    drain(kq, 0, "after write");
+    char b[4];
+    RC("read", read(c, b, sizeof b));
+    RC("read again", read(c, b, sizeof b));
+    drain(kq, 0, "after reads");
+    close(c);
+    close(l);
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IONBF, 0);
     signal(SIGPIPE, SIG_IGN);
@@ -461,6 +565,12 @@ int main(int argc, char **argv) {
     else if (!strcmp(m, "rst")) mode_rst();
     else if (!strcmp(m, "dropped")) mode_dropped();
     else if (!strcmp(m, "peek")) mode_peek();
+    else if (!strcmp(m, "sigpipe")) mode_sigpipe();
+    else if (!strcmp(m, "sigpipe_nosig")) mode_sigpipe_nosig();
+    else if (!strcmp(m, "writev")) mode_writev();
+    else if (!strcmp(m, "fill")) mode_fill();
+    else if (!strcmp(m, "setbuf")) mode_setbuf();
+    else if (!strcmp(m, "kqreset")) mode_kqreset();
     else if (!strcmp(m, "backlog")) mode_backlog();
     else if (!strcmp(m, "udpbind")) mode_udpbind();
     else if (!strcmp(m, "unixbind")) mode_unixbind();

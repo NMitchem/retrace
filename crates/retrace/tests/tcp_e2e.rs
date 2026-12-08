@@ -27,9 +27,16 @@ fn record(args: &[&str]) -> (util::Bounded, PathBuf) {
     (util::run_bounded(util::bin(), &argv, &[], BOUND), trace)
 }
 
+/// `matches_native_keep`, then the recording is deleted (TMPDIR fills during the gate). Returns the output.
+fn matches_native(args: &[&str]) -> String {
+    let (out, trace) = matches_native_keep(args);
+    let _ = std::fs::remove_file(&trace);
+    out
+}
+
 /// Native, then record and two replays: stdout, stderr and the exit code agree in all four, and nothing stops
-/// at a wall. Returns the output and the recording's path.
-fn matches_native(args: &[&str]) -> (String, PathBuf) {
+/// at a wall. Returns the output and the recording's path, which the caller deletes.
+fn matches_native_keep(args: &[&str]) -> (String, PathBuf) {
     let mode = args.join(" ");
     let n = native(args);
     assert!(n.code.is_some(), "{mode}: native hung");
@@ -67,7 +74,7 @@ row!(peek_matches_native, "peek");
 /// ECONNRESET and not a timing-dependent 0. The literal is native's.
 #[test]
 fn rst_matches_native() {
-    let (out, _) = matches_native(&["rst"]);
+    let out = matches_native(&["rst"]);
     assert!(out.contains("client poll in=1 hup=1\nread rc=-1 errno=ECONNRESET\nread again rc=0\nwrite rc=-1 errno=EPIPE\nSO_ERROR=0\n"), "{out}");
 }
 
@@ -75,7 +82,7 @@ fn rst_matches_native() {
 /// ECONNRESET, then 0.
 #[test]
 fn dropped_matches_native() {
-    let (out, _) = matches_native(&["dropped"]);
+    let out = matches_native(&["dropped"]);
     assert!(out.contains("client poll in=1 hup=1\nread rc=-1 errno=ECONNRESET\nread again rc=0\nwrite rc=-1 errno=EPIPE\nSO_ERROR=0\n"), "{out}");
 }
 
@@ -90,11 +97,12 @@ fn tamper(trace: &Path, tag: &str, mut edit: impl FnMut(&mut Event) -> bool) -> 
     out
 }
 
-/// One byte of the first `recvfrom`'s write moved: the guest prints what it read, so replay's console write
-/// no longer matches the recording and it stops as a divergence.
+/// One byte of the first `recvfrom`'s write moved. The guest keeps what it read in a static buffer, and replay
+/// compares guest memory with the recording's at exit, so that final memory compare is what reports the
+/// divergence; the console bytes the guest printed are not what catches it.
 #[test]
 fn a_tampered_recv_diverges() {
-    let (_, trace) = matches_native(&["peek"]);
+    let (_, trace) = matches_native_keep(&["peek"]);
     let t = tamper(&trace, "recv", |e| match e {
         Event::Syscall { num, err, writes, .. } if matches!(*num, 29 | 403) && !*err && !writes.is_empty() => {
             writes[0].bytes[0] ^= 1;
@@ -105,6 +113,8 @@ fn a_tampered_recv_diverges() {
     let rp = util::run_bounded(util::bin(), &["replay", t.to_str().unwrap()], &[], BOUND);
     assert_eq!(rp.code, Some(3), "a tampered recvfrom write must be a divergence: {}", rp.stderr);
     assert!(rp.stderr.contains("DIVERGENCE"), "{}", rp.stderr);
+    let _ = std::fs::remove_file(&t);
+    let _ = std::fs::remove_file(&trace);
 }
 
 /// The socket calls and the I/O around them, as `(num, ret, err)`. Process start-up carries values that differ
@@ -121,17 +131,18 @@ fn returns(trace: &Path) -> Vec<(u64, u64, bool)> {
 /// Ports and the kernel's timing differ between two recordings; what the program was answered does not.
 #[test]
 fn two_recordings_have_the_same_returns() {
-    let (_, a) = matches_native(&["selfpair"]);
-    let (_, b) = matches_native(&["selfpair"]);
+    let (_, a) = matches_native_keep(&["selfpair"]);
+    let (_, b) = matches_native_keep(&["selfpair"]);
     let (ra, rb) = (returns(&a), returns(&b));
     assert!(ra.iter().any(|c| c.0 == 98) && ra.iter().any(|c| c.0 == 30) && ra.len() > 20, "a real recording: {ra:?}");
     assert_eq!(ra, rb);
+    let _ = (std::fs::remove_file(&a), std::fs::remove_file(&b));
 }
 
 /// The record must have kept the listener's host address: the note is on the `listen` landmark.
 #[test]
 fn the_listen_landmark_carries_the_bound_address() {
-    let (_, trace) = matches_native(&["selfpair"]);
+    let (_, trace) = matches_native_keep(&["selfpair"]);
     let notes: Vec<_> = retrace_trace::Reader::open(&trace).unwrap().into_iter().filter_map(|e| match e {
         Event::Syscall { num, net: Some(n), .. } => Some((num, n)),
         _ => None,
@@ -141,6 +152,7 @@ fn the_listen_landmark_carries_the_bound_address() {
     assert!(matches!(&notes[0].1, retrace_trace::NetNote::Bound { addr } if addr.len() >= 16 && addr[1] == 2), "{:?}", notes[0]);
     assert!(matches!(&notes[1].1, retrace_trace::NetNote::Connect(retrace_trace::ConnectVerdict::InProgram { .. })), "{:?}", notes[1]);
     assert!(matches!(&notes[2].1, retrace_trace::NetNote::Accepted(retrace_trace::AcceptFrom::InProgram)), "{:?}", notes[2]);
+    let _ = std::fs::remove_file(&trace);
 }
 
 fn retrace_lines(stderr: &str) -> Vec<&str> { stderr.lines().filter(|l| l.starts_with("retrace:")).collect() }
@@ -186,4 +198,74 @@ fn unix_bind_is_a_wall() {
 fn a_full_backlog_is_a_wall() {
     assert_wall("backlog", "first connect\nconnect rc=-1 errno=EINPROGRESS\nsecond connect\n", "connect on fd ",
         ": the listener's backlog is full; waiting for a slot is not modelled", "threads");
+}
+
+row!(writev_matches_native, "writev");
+row!(sigpipe_nosig_matches_native, "sigpipe_nosig");
+
+/// M65 (T0-census): hyper writes with `writev`, one to three entries. Each call's recorded return is the whole
+/// total, and the bytes come back through `readv`.
+#[test]
+fn writev_returns_the_totals() {
+    let (_, trace) = matches_native_keep(&["writev"]);
+    let rets: Vec<u64> = retrace_trace::Reader::open(&trace).unwrap().into_iter().filter_map(|e| match e {
+        Event::Syscall { num: 121 | 412, ret, err: false, .. } => Some(ret),
+        _ => None,
+    }).collect();
+    assert_eq!(rets, [5, 10, 16, 16], "the writev returns");
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// M55's SIGPIPE precedent on a TCP end: with the default disposition the second write ends the process with 141
+/// as native does, the output flushed before it, and the recording ends at a terminal SIGPIPE.
+#[test]
+fn the_default_sigpipe_on_a_tcp_end_ends_the_process_with_141() {
+    let n = native(&["sigpipe"]);
+    assert_eq!(n.code, Some(141), "native dies of SIGPIPE");
+    let (rec, trace) = record(&["sigpipe"]);
+    assert_eq!((rec.code, rec.stdout.as_slice()), (Some(141), n.stdout.as_slice()), "stderr:\n{}", rec.stderr);
+    assert!(String::from_utf8_lossy(&n.stdout).ends_with("first write rc=1\n"), "{}", String::from_utf8_lossy(&n.stdout));
+    for k in 1..=2 {
+        let rp = util::run_bounded(util::bin(), &["replay", trace.to_str().unwrap()], &[], BOUND);
+        assert_eq!((rp.code, rp.stdout.as_slice()), (Some(141), rec.stdout.as_slice()), "replay {k}: {}", rp.stderr);
+    }
+    let ev = retrace_trace::Reader::open(&trace).unwrap();
+    let last = ev.iter().rev().find(|e| !matches!(e, Event::Snapshot { .. })).unwrap();
+    assert!(matches!(last, Event::Signal { sig: 13, .. }), "the terminal is SIGPIPE: {last:?}");
+    let writes: Vec<(u64, bool)> = ev.iter().filter_map(|e| match e {
+        Event::Syscall { num: 4 | 397, ret, err, args, .. } if args[2] == 1 => Some((*ret, *err)),
+        _ => None,
+    }).collect();
+    assert_eq!(writes[writes.len() - 2..], [(1, false), (32, true)], "the first write is accepted, the second is EPIPE: {writes:?}");
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// Task 4's minor: the write that resets an end gives its own EV_CLEAR knotes the edges native gives them.
+#[test]
+fn kqreset_matches_native() {
+    let out = matches_native(&["kqreset"]);
+    assert!(out.contains("after write: n=2 [C read eof=1 data=0] [C write eof=1 data=>1]\n"), "{out}");
+}
+
+/// The model's buffer holds TCP_CAPACITY bytes, and the host's is larger: a 1 MiB write on a non-blocking end is
+/// short by the model's count, and the writes after it are EAGAIN without reaching the host. The guest prints only
+/// what native prints too; the exact numbers are in the recording.
+#[test]
+fn a_write_past_the_model_buffer_is_short_by_the_model_and_ends_in_eagain() {
+    let (out, trace) = matches_native_keep(&["fill"]);
+    assert!(out.contains("first write short: yes\nends in EAGAIN: yes\n"), "{out}");
+    let writes: Vec<(u64, bool, u64)> = retrace_trace::Reader::open(&trace).unwrap().into_iter().filter_map(|e| match e {
+        Event::Syscall { num: 4 | 397, ret, err, args, .. } if args[2] >= 1000 => Some((ret, err, args[2])),
+        _ => None,
+    }).collect();
+    assert_eq!(writes[0], (262144, false, 1 << 20), "the first write: the model's capacity, not the host's: {:?}", &writes[..2.min(writes.len())]);
+    assert!(writes.last().is_some_and(|w| w.1 && w.0 == 35), "a recorded EAGAIN ends the run: {:?}", writes.last());
+    let _ = std::fs::remove_file(&trace);
+}
+
+#[test]
+fn a_buffer_option_on_a_tcp_end_is_a_wall() {
+    assert_wall("setbuf", "connect rc=-1 errno=EINPROGRESS\naccept ok\nbefore the setsockopt\n",
+        "setsockopt SO_SNDBUF on a TCP connection inside the program (fd ",
+        "): the model's buffer sizes would no longer match the host's", "syscalls");
 }

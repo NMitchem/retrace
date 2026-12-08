@@ -20,6 +20,7 @@ pub mod kq;
 pub mod jit;
 pub mod gkq;
 mod net;
+pub use net::TcpWrite;
 pub mod iov;
 pub mod psynch;
 pub mod sleep;
@@ -6932,7 +6933,19 @@ impl Box_ {
                 if args[3] & 0x2 != 0 { Ok(()) } else { self.gkq.note_read(args[0], ret) },
             n if retrace_arch::is_write_syscall(n) || n == SYS_WRITEV || n == SYS_WRITEV_NOCANCEL
                 || matches!(n, retrace_arch::SYS_SENDTO | 413 | 28 | 402) =>
-                self.gkq.note_write(args[0], ret),
+                {
+                    // M65 5b: a TCP end's write can return no more than the model's room. Record makes the host agree
+                    // and replay applies the recording, so a larger return is a recording the model cannot have made.
+                    if let Some(e) = self.gkq.io_end(args[0]).filter(|e| e.tcp && e.other_open) {
+                        if let Some(held) = e.held {
+                            if ret > gkq::TCP_CAPACITY.saturating_sub(held) {
+                                return Err(format!("write on TCP fd {} returned {ret} bytes, but the model holds room for only {}",
+                                    args[0], gkq::TCP_CAPACITY.saturating_sub(held)));
+                            }
+                        }
+                    }
+                    self.gkq.note_write(args[0], ret)
+                }
             // M55 §3g, §3f: `O_NONBLOCK` and the no-SIGPIPE bit belong to a guest end's open file (T0-nonblock,
             // T0-nosigpipe). A call that failed never reaches here, so each is read from a call that succeeded.
             retrace_arch::SYS_FCNTL | retrace_arch::SYS_FCNTL_NOCANCEL
@@ -7689,6 +7702,11 @@ impl Box_ {
                     (SOL_SOCKET, 0x1004) => "SO_RCVLOWAT",
                     _ => return None,
                 };
+                // M65: a TCP end's buffer sizes are the model's constants, so changing the host's would desynchronise them.
+                if self.gkq.io_end(args[0]).is_some_and(|e| e.tcp) {
+                    return Some(wall(format!("setsockopt {name} on a TCP connection inside the program (fd {}): \
+                        the model's buffer sizes would no longer match the host's", args[0])));
+                }
                 format!("setsockopt {name}")
             }
         };
@@ -7718,11 +7736,12 @@ impl Box_ {
     pub fn would_block(&self, num: u64, args: [u64; 8]) -> Result<(), String> {
         enum Len { Direct(u64), Iov(u64, u64), Msg(u64) }
         let (read, flags, len) = match num {
-            3 | 396 => (true, 0, Len::Direct(args[2])),
+            retrace_arch::SYS_READ | retrace_arch::SYS_READ_NOCANCEL => (true, 0, Len::Direct(args[2])),
             SYS_READV | SYS_READV_NOCANCEL => (true, 0, Len::Iov(args[1], args[2])),
             29 | 403 => (true, args[3], Len::Direct(args[2])),
             27 | 401 => (true, args[2], Len::Msg(args[1])),
-            4 | 398 => (false, 0, Len::Direct(args[2])),
+            // M65 (R-T3-398): the pair is by name; 398 is `open_nocancel`, and 397 is `write_nocancel`.
+            retrace_arch::SYS_WRITE | retrace_arch::SYS_WRITE_NOCANCEL => (false, 0, Len::Direct(args[2])),
             SYS_WRITEV | SYS_WRITEV_NOCANCEL => (false, 0, Len::Iov(args[1], args[2])),
             133 | 413 => (false, args[3], Len::Direct(args[2])),
             28 | 402 => (false, args[2], Len::Msg(args[1])),
@@ -7775,7 +7794,7 @@ impl Box_ {
         // F-1: `MSG_NOSIGNAL` (0x80000) suppresses it: `sendto` carries flags in args[3], `sendmsg` in args[2].
         let nosignal = match num { 133 | 413 => args[3], 28 | 402 => args[2], _ => 0 } & 0x80000 != 0;
         err && ret == EPIPE && !nosignal
-            && matches!(num, 4 | 398 | SYS_WRITEV | SYS_WRITEV_NOCANCEL | 133 | 413 | 28 | 402)
+            && matches!(num, retrace_arch::SYS_WRITE | retrace_arch::SYS_WRITE_NOCANCEL | SYS_WRITEV | SYS_WRITEV_NOCANCEL | 133 | 413 | 28 | 402)
             && self.gkq.io_end(args[0]).is_some_and(|e| e.writable && !e.nosigpipe)
     }
 
@@ -7895,38 +7914,71 @@ impl Box_ {
     /// writes are each span's `changed_span` against its pre-image, so an entry of any size is covered
     /// whole: the array bounds the kernel, so no window, clamp or guard band is needed. The descriptor
     /// is translated as every forwarded call's is.
-    pub fn guest_iovec(&mut self, num: u64, args: [u64; 8])
+    ///
+    /// M65: `host_cap` (a `writev` on an in-program TCP end whose model holds less than the call's total) clips
+    /// the host's iovec array to that many bytes and writes them all: a short host write is followed by a
+    /// `POLLOUT` wait and the rest, so the answer is the clip exactly, never what the larger host buffer took.
+    pub fn guest_iovec(&mut self, num: u64, args: [u64; 8], host_cap: Option<u64>)
         -> Result<IovDone, String> {
         match self.iovec_prepare(num, args)? {
             IovPrep::Answer(e) => Ok((e, true, Vec::new(), None)),
             IovPrep::Console { stream, bytes, ret, err } => Ok((ret, err, Vec::new(), Some((stream, bytes)))),
-            IovPrep::Forward { spans, partial, total, reader } => {
+            IovPrep::Forward { mut spans, partial, total, reader } => {
                 let mut host = args;
                 if let Err(e) = self.translate_fds(num, &mut host) { return Ok((e, true, Vec::new(), None)); }
+                if let Some(cap) = host_cap {
+                    let mut left = cap;
+                    spans.retain_mut(|s| { let keep = left > 0; s.1 = s.1.min(left as usize); left -= s.1 as u64; keep });
+                }
                 // Every entry zero-length: forward one zero-length entry (a valid host base) so the
                 // host applies its descriptor and offset checks (preadv on a pipe is ESPIPE) (T2-m1).
                 let dummy = 0u8;
-                let mut array = Vec::with_capacity(spans.len() * 16);
                 let mut pres: Vec<Vec<u8>> = Vec::new();
-                for &(ipa, len) in &spans {
-                    let (hp, avail) = self.host_span(ipa).expect("iov_span made this span present");
-                    assert!(avail >= len, "iov_span returned a span longer than its backing");
-                    array.extend_from_slice(&(hp as u64).to_le_bytes());
-                    array.extend_from_slice(&(len as u64).to_le_bytes());
-                    if reader { pres.push(unsafe { std::slice::from_raw_parts(hp, len) }.to_vec()); }
+                if reader {
+                    for &(ipa, len) in &spans {
+                        let (hp, _) = self.host_span(ipa).expect("iov_span made this span present");
+                        pres.push(unsafe { std::slice::from_raw_parts(hp, len) }.to_vec());
+                    }
                 }
-                if spans.is_empty() {
-                    array.extend_from_slice(&(&dummy as *const u8 as u64).to_le_bytes());
-                    array.extend_from_slice(&0u64.to_le_bytes());
+                let want: u64 = spans.iter().map(|s| s.1 as u64).sum();
+                let mut done = 0u64;
+                let (mut ret, mut err);
+                loop {
+                    // The array for what is left: `done` bytes of the leading spans are already written.
+                    let mut array = Vec::with_capacity(spans.len() * 16);
+                    let (mut skip, mut n) = (done, 0usize);
+                    for &(ipa, len) in &spans {
+                        let (hp, avail) = self.host_span(ipa).expect("iov_span made this span present");
+                        assert!(avail >= len, "iov_span returned a span longer than its backing");
+                        let cut = skip.min(len as u64) as usize;
+                        skip -= cut as u64;
+                        if cut == len { continue; }
+                        array.extend_from_slice(&(unsafe { hp.add(cut) } as u64).to_le_bytes());
+                        array.extend_from_slice(&((len - cut) as u64).to_le_bytes());
+                        n += 1;
+                    }
+                    if n == 0 {
+                        array.extend_from_slice(&(&dummy as *const u8 as u64).to_le_bytes());
+                        array.extend_from_slice(&0u64.to_le_bytes());
+                    }
+                    let mut sa = [0u64; 8];
+                    sa[0] = host[0];
+                    sa[1] = array.as_ptr() as u64;
+                    sa[2] = n.max(1) as u64;
+                    if matches!(num, 540..=543) { sa[3] = args[3]; }
+                    let t0 = host_ticks();
+                    (ret, _, err) = unsafe { host_svc(num, sa) };
+                    self.host_clock = self.host_clock.wrapping_add(host_ticks().wrapping_sub(t0));
+                    if host_cap.is_none() { break; }
+                    // M65: the clip is written whole. A host that took less waits for room; one that fails is a bug.
+                    if err && ret != retrace_arch::EWOULDBLOCK {
+                        return Err(format!("writev of {want} bytes on guest fd {} (host fd {}): the model said the host would take them, \
+                            but it answered errno {ret}", args[0], host[0]));
+                    }
+                    if !err { done += ret; }
+                    if done >= want { (ret, err) = (want, false); break; }
+                    self.wait_host(args[0], host[0] as i32, libc::POLLOUT, "room for the rest of a clipped write", |r| r & libc::POLLOUT != 0)?;
                 }
-                let mut sa = [0u64; 8];
-                sa[0] = host[0];
-                sa[1] = array.as_ptr() as u64;
-                sa[2] = spans.len().max(1) as u64;
-                if matches!(num, 540..=543) { sa[3] = args[3]; }
-                let t0 = host_ticks();
-                let (mut ret, _ret1, mut err) = unsafe { host_svc(num, sa) };
-                self.host_clock = self.host_clock.wrapping_add(host_ticks().wrapping_sub(t0));
                 let mut writes = Vec::new();
                 if reader {
                     for (&(ipa, len), pre) in spans.iter().zip(&pres) {

@@ -832,16 +832,21 @@ impl GuestKqueues {
             p.unread = p.unread.map(|c| c + n);
             let peer_gone = p.open == 0 && !p.pending;
             let e = self.socks.ends.get_mut(&end).expect("a bound descriptor's end exists");
+            let mut reset_now = false;
             if e.tcp {
                 e.sent += n;
                 // T0-reads: a write the kernel accepted for a peer that closed is answered with a reset.
-                if n > 0 && peer_gone && !e.reset { e.reset = true; e.error = Some(54); }
+                if n > 0 && peer_gone && !e.reset { e.reset = true; e.error = Some(54); reset_now = true; }
             }
             if n > 0 { self.activate(fd, Activation::PeerWrote)?; }
             // M65 (kq1, measured): the peer's ACK frees the writer's own send buffer, so a TCP write also queues the
             // writer's WRITE edge.
             if n > 0 && self.is_tcp_end(fd) {
                 self.activate_where(|w, f| w == FdKind::Sock(end) && f == EVFILT_WRITE)?;
+            }
+            // M65 5b (kqreset, measured): the reset the write brings back wakes the writer's own READ knote too.
+            if reset_now {
+                self.activate_where(|w, f| w == FdKind::Sock(end) && f == EVFILT_READ)?;
             }
             return self.refresh();
         }
