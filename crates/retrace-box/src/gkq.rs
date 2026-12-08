@@ -1089,6 +1089,25 @@ impl GuestKqueues {
     pub fn pending_ends(&self, id: u64) -> Vec<u64> {
         self.tcp.listeners.get(&id).map_or_else(Vec::new, |l| l.pending.iter().copied().collect())
     }
+    /// M65: the guest listeners something waits on besides a blocked accept: `(thread, listener fd)` for each thread
+    /// blocked in `kevent` on a kqueue with a knote on the listener, or in `poll` or `select` with it in its set.
+    /// Pure, in thread order. A connection from outside the program lands in the host's queue, which these waits
+    /// cannot see.
+    pub fn listener_waiters(&self) -> Vec<(usize, u64)> {
+        let mut out = Vec::new();
+        for k in self.kqs.values() {
+            let Some(w) = k.waiter else { continue };
+            for (&(ident, _), n) in &k.knotes {
+                if matches!(n.watch, Some(FdKind::Listener(_))) { out.push((w.tid, ident)); }
+            }
+        }
+        for (&tid, w) in &self.poll_waiters {
+            for (fd, _) in self.listeners() { if w.watches(fd) { out.push((tid, fd)); } }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
     /// M65: every guest descriptor that is a listener, with its id.
     pub fn listeners(&self) -> Vec<(u64, u64)> {
         self.tcp.fds.iter().filter_map(|(&fd, k)| match k { FdKind::Listener(id) => Some((fd, *id)), _ => None }).collect()

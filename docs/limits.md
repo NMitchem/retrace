@@ -20,7 +20,7 @@ And when not to:
   rerun.
 - A Python or JavaScript bug. retrace records the interpreter, so you'd be debugging its machine code, not your
   script.
-- Anything that needs the network. A bug inside a child process the program starts, when the child isn't one of the
+- A program that waits on a network peer outside it while a timer runs. A bug inside a child process the program starts, when the child isn't one of the
   program's own binaries: only those are recorded, and only under `retrace record --children`, or under `retrace
   test`, which runs a failing test again to record them.
 
@@ -98,12 +98,15 @@ so a timeout around a child sees time pass as it does natively; a replay never s
 wall (a `SIGCHLD` handler, `waitid`, a `kevent` on a child's pipe): see [walls](walls.md#process-creation).
 
 **Command-line programs only.** XPC service lookups, I/O Kit and GUI frameworks aren't modelled. kqueue, `poll`
-and `select` readiness cover only a program's own pipes and `socketpair`s, so waiting on a terminal, an inherited
-descriptor or a network socket is refused. A network client that connects to a numeric address and uses
-blocking reads and writes records and replays (measured against a server on 127.0.0.1). One that looks up a
-host name with `getaddrinfo` stops at a wall, and so does `curl`. A tokio program that listens stops at `bind`.
-A blocking read or write that has to wait for another thread to feed or drain a pipe or socket stops at a wall,
-and so does a handled signal sent to a thread blocked in a condition variable or mutex.
+and `select` readiness cover a program's own pipes, `socketpair`s and TCP connections, so waiting on a terminal or an
+inherited descriptor is refused. A server and a client in the same program record and replay, over IPv4 or IPv6
+loopback (a thread's blocking `accept`, `read` and `write` wait for the other thread). A connection from or to another
+program (a child the program starts, a server it connects to) works while the program does not wait on it as its clock
+runs: a non-blocking `accept` or `recv` spin, a lone blocking `accept`, `poll` with a timeout. `kevent` on such a
+connection, and waiting for one while a timer runs, stop at a [wall](walls.md#threads). UDP, Unix-domain listeners
+(`bind`) and name lookup are unchanged: a program that looks up a host name with `getaddrinfo` stops at a wall, and so
+does `curl`. A blocking read or write that has to wait for another thread to feed or drain a pipe or socket stops at
+a wall, and so does a handled signal sent to a thread blocked in a condition variable or mutex.
 
 **A system call or Mach message retrace has no model for stops the recording at a wall.** In the latest sweep, 46
 of the 54 Apple binaries in the committed sample recorded and replayed with native's stdout and exit status, and

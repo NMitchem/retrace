@@ -363,6 +363,8 @@ pub const SOCKPAIR_DYN: &str = concat!(env!("OUT_DIR"), "/sockpair_dyn");
 /// M65: loopback TCP by mode: `selfpair`, `kq1`, `refused`, `addrinuse`, `wildcard4`, `wildcard6`, `v6`, `rst`,
 /// `dropped`, `peek`, `udpbind`, `unixbind` (see the source's header).
 pub const TCP_DYN: &str = concat!(env!("OUT_DIR"), "/tcp_dyn");
+/// M65: the process outside the program for `tcp_dyn`'s child modes.
+pub const TCP_PEER_DYN: &str = concat!(env!("OUT_DIR"), "/tcp_peer_dyn");
 /// M55 t4: a blocking read or write on a guest pipe or socket that would wait for another thread, by mode:
 /// `pipe`, `sock`, `pipewrite`, `sockwrite`, `nonblock`, `dontwait`, `fitswrite` (see the source's header).
 pub const BLOCKIO_DYN: &str = concat!(env!("OUT_DIR"), "/blockio_dyn");

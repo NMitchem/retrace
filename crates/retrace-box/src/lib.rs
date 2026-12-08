@@ -9529,7 +9529,14 @@ impl Box_ {
             let Some(deadline) = earliest else { break };
             let before = self.synthetic_tsc;
             self.synthetic_tsc = kq::tsc_for_deadline(self.synthetic_tsc, self.timebase_offset(), deadline);
-            self.sleep_for_child(self.synthetic_tsc.wrapping_sub(before));
+            // M65 task 7 (record only): while a listener is waited on, the host wait for the jumped time is a look at
+            // that listener, and a connection that arrives is a wall; otherwise it is M63's sleep for a live child.
+            let jump = self.synthetic_tsc.wrapping_sub(before);
+            if self.watching_listeners() {
+                if let Some(w) = self.outside_wait_wall(if self.has_live_child() { jump } else { 0 }) { return Err(w); }
+            } else {
+                self.sleep_for_child(jump);
+            }
             self.fire_due_timers();
             self.fire_itimer();
             if self.itimer.has_terminal() { return Ok(()); }
@@ -9538,6 +9545,14 @@ impl Box_ {
         }
         match next {
             Some(tid) => { self.switch_to_thread(tid); self.stall_switched_in(); Ok(()) }
+            // M65 task 7: nothing runnable and no deadline left. A lone accept waiting for a connection is granted a
+            // real accept; two waiters are a wall; none is the deadlock below.
+            None if self.grant_outside_accept()?.is_some() => {
+                let tid = self.threads.pick_next().expect("the granted thread was just woken");
+                self.switch_to_thread(tid);
+                self.stall_switched_in();
+                Ok(())
+            }
             // M50 D1: a wall, not a panic. Both causes are possible (a real deadlock in the guest, or
             // a wake retrace does not model), so the line names both.
             None => Err(Unsupported::new(WallCategory::Threads, format!(

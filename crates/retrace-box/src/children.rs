@@ -187,6 +187,19 @@ impl Box_ {
         // anything is started (a wall after the host spawn would leave the child running).
         for fd in held_fds(&self.fds, &plan) {
             let fd = u64::from(fd);
+            // M65: a listener or an end of a TCP connection inside the program is the model's, and what the child
+            // does with it (accept, read, write, close) would never reach the model. An end connected to a program
+            // outside this one is not (the model keeps nothing for it), so it passes. Before the socket-pair check:
+            // an in-program TCP end is a socket end too.
+            if self.gkq.listener_of(fd).is_some() {
+                return Err(wall(format!("posix_spawn of a child process that receives descriptor {fd}, a listening socket: \
+                                         the connections the child accepts from it would not reach the model (syscall 244)")));
+            }
+            if self.gkq.io_end(fd).is_some_and(|e| e.tcp && !e.external) {
+                return Err(wall(format!("posix_spawn of a child process that receives descriptor {fd}, an end of a TCP connection \
+                                         inside the program: what the child reads or writes on it would not reach the model's \
+                                         byte count (syscall 244)")));
+            }
             if self.gkq.sock_state(fd).is_some() {
                 return Err(wall(format!("posix_spawn of a child process that receives descriptor {fd}, an end of a socket pair: \
                                          what the child writes to it would not reach the model's byte count (syscall 244)")));
@@ -466,7 +479,7 @@ impl Box_ {
             let raw = if len == 0 { vec![] } else { match self.read_va_checked(va, len) { Some(b) => b, None => return Ok(None) } };
             if !raw.chunks_exact(8).any(|e| {
                 let fd = i32::from_le_bytes(e[..4].try_into().unwrap());
-                fd >= 0 && self.gkq.is_external(fd as u64)
+                fd >= 0 && (self.gkq.is_external(fd as u64) || self.gkq.is_outside(fd as u64))
             }) { return Ok(None); }
             if len > 0 && !self.prepare_reply(va, len) { return Ok(None); }
             ExtCall::Poll { va, raw, timeout_ms: ms }
@@ -481,7 +494,7 @@ impl Box_ {
                 *set = match self.read_va_checked(args[1 + i], len) { Some(b) => b, None => return Ok(None) };
             }
             let in_set = |fd: usize| Self::set_has(&sets[0], fd) || Self::set_has(&sets[1], fd);
-            if !(0..nfds).any(|fd| in_set(fd) && self.gkq.is_external(fd as u64)) { return Ok(None); }
+            if !(0..nfds).any(|fd| in_set(fd) && (self.gkq.is_external(fd as u64) || self.gkq.is_outside(fd as u64))) { return Ok(None); }
             let timeout = if args[4] == 0 { None } else {
                 match self.read_va_checked(args[4], 16) { Some(t) => Some(<[u8; 16]>::try_from(&t[..]).unwrap()), None => return Ok(None) }
             };
@@ -507,6 +520,14 @@ impl Box_ {
             if !self.fds.is_open(fd) { continue; }
             // Decided from the model alone, so replay decides alike (it has no host descriptors); a descriptor the
             // model does not know that has no host one either is refused by `forward_poll_external`, record only.
+            // M65: a connection to a peer outside the program joins the external set, which is one forwarded poll; a
+            // listener or an end of a connection inside the program is the model's, so a set holding both is the
+            // mixed-set wall.
+            if self.gkq.listener_of(fd).is_some() || self.gkq.io_end(fd).is_some_and(|e| e.tcp && !e.external) {
+                return Err(wall(format!("with fd {fd} in a set that holds an end of a pipe a child holds or a connection to a \
+                                         peer outside the program: {fd} is a socket whose peer is in the program, so \
+                                         the set cannot be one host call")));
+            }
             if matches!(self.gkq.kind_of(fd), gkq::FdKind::Kqueue) {
                 return Err(wall(format!("with fd {fd} in a set that holds an end of a pipe a child holds: {fd} is a \
                                          guest kqueue, which has no host descriptor, so the set cannot be one host call")));

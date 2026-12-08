@@ -20,11 +20,13 @@ fn trace_path() -> PathBuf {
     std::env::temp_dir().join(format!("retrace-tcp-{}-{}.bin", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)))
 }
 
-fn record(args: &[&str]) -> (util::Bounded, PathBuf) {
+fn record(args: &[&str]) -> (util::Bounded, PathBuf) { record_bounded(args, BOUND) }
+
+fn record_bounded(args: &[&str], secs: u64) -> (util::Bounded, PathBuf) {
     let trace = trace_path();
     let mut argv = vec!["record", "-o", trace.to_str().unwrap(), retrace_guest::TCP_DYN];
     argv.extend_from_slice(args);
-    (util::run_bounded(util::bin(), &argv, &[], BOUND), trace)
+    (util::run_bounded(util::bin(), &argv, &[], secs), trace)
 }
 
 /// `matches_native_keep`, then the recording is deleted (TMPDIR fills during the gate). Returns the output.
@@ -160,7 +162,15 @@ fn retrace_lines(stderr: &str) -> Vec<&str> { stderr.lines().filter(|l| l.starts
 /// cleanfail_e2e's guest-wall checks: the output before the wall, one `retrace: unsupported:` line ending in
 /// the anchor, exit 4, and a replay ending at the incomplete-recording line.
 fn assert_wall(mode: &str, stdout: &str, starts: &str, contains: &str, anchor: &str) {
-    let (rec, trace) = record(&[mode]);
+    assert_wall_args(&[mode], BOUND, stdout, starts, contains, anchor);
+}
+
+/// `assert_wall` for a mode with arguments, and with its own bound on the recording (a wall that is reached by a
+/// wait must be reached in far less than the program's own timer, or a regression takes that long).
+fn assert_wall_args(args: &[&str], bound: u64, stdout: &str, starts: &str, contains: &str, anchor: &str) -> String {
+    let mode = args[0];
+    let (rec, trace) = record_bounded(args, bound);
+    assert!(rec.code.is_some(), "{mode}: the recording did not end within {bound} s. stderr:\n{}", rec.stderr);
     assert_eq!(String::from_utf8_lossy(&rec.stdout), stdout, "{mode}: the output before the wall is printed first");
     let lines = retrace_lines(&rec.stderr);
     assert_eq!(lines.len(), 1, "{mode}: exactly one retrace: line. stderr:\n{}", rec.stderr);
@@ -179,6 +189,7 @@ fn assert_wall(mode: &str, stdout: &str, starts: &str, contains: &str, anchor: &
     assert!(!rp.stderr.contains("DIVERGENCE"), "the end of a walled recording is not a divergence");
     assert_eq!(rp.code, Some(4), "{mode}: replay of a walled recording exits 4. stderr:\n{}", rp.stderr);
     let _ = std::fs::remove_file(&trace);
+    line.to_string()
 }
 
 #[test]
@@ -515,4 +526,72 @@ fn last_write_names_the_store_made_while_the_server_was_parked() {
 fn a_peer_closing_during_a_parked_write_matches_native() {
     let out = matches_native(&["closemid"]);
     assert!(out.contains("write rc=-1 errno=EPIPE\nwrite moved everything: no\nwrite after rc=-1 errno=EPIPE\n"), "{out}");
+}
+
+// ---- M65 task 7: a peer outside the program ----
+// The peer is `tcp_peer_dyn`, a separate process the program starts. A connection to or from it is the host's, which
+// is safe while the program does not wait on it as its own clock runs.
+
+const PEER: &str = retrace_guest::TCP_PEER_DYN;
+const CHILD_LINES: &str = "accept ok\nread 6 bytes: hello\nwrite rc=3\nwaitpid ok exit=0\nclose rc=0\nclose listener rc=0\n";
+
+/// A blocking accept with no other thread and no timer waits for the peer on the host: nothing else can run and no
+/// deadline exists, so both sides grant that one accept a real wait, and the recording carries what it returned.
+#[test]
+fn child_with_no_timer_accepts_from_the_host() {
+    let (out, trace) = matches_native_keep(&["child", PEER]);
+    assert_eq!(out, CHILD_LINES);
+    let accepted: Vec<_> = retrace_trace::Reader::open(&trace).unwrap().into_iter().filter_map(|e| match e {
+        Event::Syscall { num: 30, net: Some(n), .. } => Some(n), _ => None }).collect();
+    assert_eq!(accepted, [retrace_trace::NetNote::Parked, retrace_trace::NetNote::Accepted(retrace_trace::AcceptFrom::Outside)],
+        "the accept parks, then is granted and lands as an accept from outside");
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// A test harness's driver (`ctl`'s `drive`): a non-blocking accept spin and a non-blocking read spin with no sleep,
+/// every call forwarded and recorded.
+#[test]
+fn a_spin_like_ctls_records() {
+    assert_eq!(matches_native(&["childspin", PEER]), CHILD_LINES);
+}
+
+/// The same program with another thread asleep: the accept waits while a timer runs, and which comes first (the
+/// connection or the timer) would need an order recorded. One wall line, exit 4, reached long before the sleep ends.
+#[test]
+fn an_outside_connection_while_a_timer_runs_is_a_wall() {
+    let line = assert_wall_args(&["childtimer", PEER], 20, "", "thread ",
+        "while its clock runs: deciding whether the connection or a timer comes first would need that order recorded, which retrace does not do",
+        "threads");
+    assert!(line.contains(" waits for a connection from outside the program on fd "), "{line}");
+}
+
+/// Two threads blocked in accept on two listeners, with nothing else to run: which listener a connection from outside
+/// arrives on first would need that order recorded.
+#[test]
+fn two_threads_accepting_from_outside_is_a_wall() {
+    assert_wall_args(&["twoaccept"], 20, "before the accepts\n",
+        "threads 0 and 1 wait for connections from outside the program: which arrives first would need that order recorded, which retrace does not do",
+        "", "threads");
+}
+
+/// A listener handed to a child by a file action: what the child does with it would not reach the model.
+#[test]
+fn a_listener_handed_to_a_child_is_a_wall() {
+    assert_wall_args(&["handoff"], 20, "before the spawn\n",
+        "posix_spawn of a child process that receives descriptor ", ", a listening socket: ", "process-creation");
+}
+
+/// Readiness of a connection to a peer outside the program is not modelled.
+#[test]
+fn kevent_on_an_outside_connection_is_a_wall() {
+    assert_wall_args(&["kqout", PEER], 30, "accept ok\nbefore the kevent\n",
+        "kevent on fd ", ": a socket connected to a peer outside the program; waiting for its readiness is not modelled", "threads");
+}
+
+/// std's `connect_timeout`: a non-blocking connect to a server in another process, `poll(POLLOUT)` for 5 s, a line out
+/// and the echo back.
+#[test]
+fn connect_timeout_to_an_outside_server_records() {
+    let out = matches_native(&["ctimeout", PEER]);
+    assert_eq!(out, "the peer serves\nconnect rc=-1 errno=EINPROGRESS\npoll out=1\nSO_ERROR=0\nwrite rc=5\npoll in=1\nread rc=5 data=ping\nwaitpid ok exit=0\n");
 }

@@ -84,12 +84,14 @@ it. What still stops here, each line naming the call and its descriptor:
   because the model's buffer constants would go stale (`… on guest socket fd N is not modelled`).
 - `fcntl(F_SETFL)` on a guest pipe or socket end with a status flag beyond `O_NONBLOCK`, `O_APPEND` and
   `O_ASYNC` (`fcntl(F_SETFL, 0x…) on guest fd N: a status flag … is not modelled`).
-- `bind`, `listen` and `accept`, which have no row (`bind (syscall 104)`). `socket` and `connect` are forwarded, but a
-  descriptor they make isn't a guest end, so waiting on it stops under [Threads](#threads). tokio's TCP and Unix
-  listener tests stop at `bind`.
+- `bind` of a datagram socket, or of a Unix-domain socket path: a listener is modelled for TCP over IPv4 and IPv6
+  only (`bind of a datagram socket (fd N): only stream sockets are modelled`). Serve over TCP, or run the
+  program natively.
+- On a TCP connection inside the program, `setsockopt` of `SO_SNDBUF`, `SO_RCVBUF`, `SO_SNDLOWAT` or
+  `SO_RCVLOWAT`, and a `sendmsg` with control data: the model's buffer sizes would no longer match the host's.
 
-A client that connects to a numeric address and uses blocking reads and writes records and replays.
-Waiting on a network socket, serving, and datagram pairs aren't modelled yet.
+A client that connects to a numeric address and a server and client in the same program record and replay. A
+datagram pair isn't modelled.
 
 ## Mach messages
 
@@ -128,8 +130,11 @@ recording and isn't in the recording. These shapes stop here, each naming itself
   a call of the program's, so the model can't tell when the end is ready. `poll`, `select` and `pselect` over such a
   pipe are fine (retrace makes the one call on the host and records the answer), unless the set also holds a guest
   kqueue, or `pselect` carries a signal mask.
-- A spawn that gives the child an end of a socket pair, or a pipe a kqueue already watches: refused before the
-  child starts.
+- A spawn that gives the child an end of a socket pair, a listening socket, an end of a TCP connection whose
+  other end is in the program, or a pipe a kqueue already watches: refused before the child starts
+  (`posix_spawn of a child process that receives descriptor N, a listening socket: …`). What the child did with
+  the descriptor would not reach retrace's model of it. Don't hand it over: let the child connect to the listener's port.
+  An end connected to a program outside this one may be handed over.
 - A blocking read or poll on a child's pipe holds every other thread of the program until the child acts, so a
   program whose own other thread must act first waits until the child exits or the call's timeout.
 - A `fork` under `retrace test`: `fork (syscall 2): a child that is a copy of this program`. Rust's `Command`
@@ -239,6 +244,23 @@ and mio do) avoids it. Two more walls land here: a blocking `recv` with `MSG_WAI
 guest socket end whose peer is open (`… with MSG_WAITALL would wait for N more bytes …`), and a guest end whose byte count
 the model lost, for example after a read that returned more than it counted (`socket N: the byte count is unknown`). Lifting this needs a block-and-retry model, which would make the
 blocked thread runnable when the call can complete.
+
+A connection to or from a program outside this one (another process, such as a child the program starts) goes to
+the host, and works while the program doesn't wait on it as its own clock runs: a non-blocking `accept` or `recv`
+spin, a lone blocking `accept` with no other thread able to run and no timer, a `poll` with a timeout on the
+connection. Three walls surround that:
+
+- `thread N waits for a connection from outside the program on fd M while its clock runs: deciding whether the
+  connection or a timer comes first would need that order recorded, which retrace does not do`: a thread waits in
+  `accept` (or a `kevent` or `poll` over a listener) while a timer, a sleeping thread or a timed wait is pending,
+  and the connection arrives. Which of the two comes first would have to be recorded. Run the program natively,
+  or give the wait no competitor; `retrace test` already runs the test natively when a recording ends here.
+- `threads N and M wait for connections from outside the program: which arrives first would need that order
+  recorded, which retrace does not do`: two threads wait for connections with nothing else to run. Accept on
+  one thread, or poll both listeners from one.
+- `kevent on fd N: a socket connected to a peer outside the program; waiting for its readiness is not
+  modelled`: the readiness of such a connection comes from the host. Use `poll` with a timeout, or a
+  non-blocking read.
 
 A handled signal that arrives while a thread waits in `poll`, a condition variable or a mutex stops the
 recording here too (see [Signals](#signals)). A signal that ends a `sleep`, a `sigsuspend`, a semaphore wait

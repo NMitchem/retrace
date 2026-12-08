@@ -1,0 +1,64 @@
+// M65 fixture: the peer program of `tcp_dyn`'s child modes, a process outside the program under test. It prints
+// nothing unless it fails, so a parent's stdout is the same however the two interleave; its exit code is the result.
+// `alarm` ends it, so a stalled parent never leaves it behind.
+//
+//   tcp_peer_dyn connect <port>   connect to 127.0.0.1:<port>, send "hello\n", read the reply line, exit 0 if it is "hi\n"
+//   tcp_peer_dyn serve            listen on 127.0.0.1:0, print the port and a newline, accept one, echo one line, exit 0
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+static int readline(int fd, char *buf, int cap) {
+    int n = 0;
+    while (n < cap - 1) {
+        char c;
+        if (read(fd, &c, 1) != 1) break;
+        buf[n++] = c;
+        if (c == '\n') break;
+    }
+    buf[n] = 0;
+    return n;
+}
+
+int main(int argc, char **argv) {
+    alarm(30);
+    if (argc >= 3 && !strcmp(argv[1], "connect")) {
+        struct sockaddr_in a;
+        memset(&a, 0, sizeof a);
+        a.sin_len = sizeof a;
+        a.sin_family = AF_INET;
+        a.sin_port = htons(atoi(argv[2]));
+        inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+        int s = socket(AF_INET, SOCK_STREAM, 0);
+        if (connect(s, (struct sockaddr *)&a, sizeof a) != 0) return 2;
+        if (write(s, "hello\n", 6) != 6) return 3;
+        char buf[64];
+        readline(s, buf, sizeof buf);
+        return strcmp(buf, "hi\n") ? 4 : 0;
+    }
+    if (argc >= 2 && !strcmp(argv[1], "serve")) {
+        struct sockaddr_in a;
+        memset(&a, 0, sizeof a);
+        a.sin_len = sizeof a;
+        a.sin_family = AF_INET;
+        inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+        int l = socket(AF_INET, SOCK_STREAM, 0);
+        if (bind(l, (struct sockaddr *)&a, sizeof a) != 0) return 2;
+        socklen_t len = sizeof a;
+        getsockname(l, (struct sockaddr *)&a, &len);
+        if (listen(l, 4) != 0) return 3;
+        printf("%d\n", ntohs(a.sin_port));
+        fflush(stdout);
+        int c = accept(l, 0, 0);
+        if (c < 0) return 4;
+        char buf[64];
+        int n = readline(c, buf, sizeof buf);
+        if (write(c, buf, n) != n) return 5;
+        return 0;
+    }
+    return 64;
+}

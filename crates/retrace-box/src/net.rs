@@ -42,8 +42,8 @@ pub struct SockPark {
     /// Bytes of a blocking write already moved to the peer while its thread was parked, by thread. Set when a piece
     /// is written, and cleared by the call's own landmark (`note_fd_effects`) or by its timeout.
     pub send_done: BTreeMap<usize, u64>,
-    /// The thread a connection from outside the program is granted to (a later task's idle point hands one over). An
-    /// accept by that thread does not park. Always `None` until then.
+    /// The thread a connection from outside the program is granted to (`grant_outside_accept`, at the idle point). Its
+    /// next accept does not park and goes to the host, once. Cleared by that accept.
     pub accept_from_host: Option<usize>,
     /// Per parked thread: the syscall number it re-issues, and for a send the room that wakes it.
     parked: BTreeMap<usize, (u64, u64)>,
@@ -645,8 +645,9 @@ impl Box_ {
         let (tid, fd) = (self.threads.current(), args[0]);
         if matches!(num, retrace_arch::SYS_ACCEPT | retrace_arch::SYS_ACCEPT_NOCANCEL) {
             let Some(id) = self.gkq.listener_of(fd) else { return Ok(false) };
-            if self.gkq.listener_nonblock(id) != Some(false) || self.gkq.tcp_pending(id) > 0
-                || self.sockpark.accept_from_host == Some(tid) { return Ok(false); }
+            // M65 task 7: the grant is one accept's. It lets this call through whatever the model says, and is spent.
+            if self.sockpark.accept_from_host == Some(tid) { self.sockpark.accept_from_host = None; return Ok(false); }
+            if self.gkq.listener_nonblock(id) != Some(false) || self.gkq.tcp_pending(id) > 0 { return Ok(false); }
             self.park(thread::BlockReason::SockAccept { fd }, num, 0);
             return Ok(true);
         }
@@ -767,5 +768,86 @@ impl Box_ {
         if !matches!(num, retrace_arch::SYS_WRITE | retrace_arch::SYS_WRITE_NOCANCEL | SYS_WRITEV | SYS_WRITEV_NOCANCEL
             | retrace_arch::SYS_SENDTO | 413) { return 0; }
         self.sockpark.send_done.remove(&self.threads.current()).unwrap_or(0)
+    }
+}
+
+// M65 task 7: a peer outside the program. Its connections wait in the host's queue, which the model cannot see, so
+// the program may not wait on one while its own clock runs: which of the connection and a timer comes first would
+// need an order recorded. With nothing else able to run and no deadline, one waiting accept is granted a real host
+// accept instead (both sides decide that from the model alone).
+impl Box_ {
+    /// Every guest listener something waits on, as `(thread, guest fd, listener id, host fd)`, in thread order:
+    /// a thread blocked in accept, in a kqueue's `kevent` over it, or in `poll`/`select` with it in the set.
+    fn listener_targets(&self) -> Vec<(usize, u64, u64, i32)> {
+        let mut watch: Vec<(usize, u64)> = self.threads.sock_waiters().into_iter().filter_map(|(t, r)| match r {
+            thread::BlockReason::SockAccept { fd } => Some((t, fd)),
+            _ => None,
+        }).collect();
+        watch.extend(self.gkq.listener_waiters());
+        watch.sort_unstable();
+        watch.dedup();
+        watch.into_iter().filter_map(|(t, fd)| Some((t, fd, self.gkq.listener_of(fd)?, self.fds.host(fd)?))).collect()
+    }
+
+    /// Whether a thread waits on a guest listener that `outside_wait_wall` watches.
+    pub(crate) fn watching_listeners(&self) -> bool { self.stall.is_some() && !self.listener_targets().is_empty() }
+
+    /// Record only. Wait up to `wait_ticks` of the synthetic clock, in real time, for a connection from outside the
+    /// program on a listener that a thread waits on, and answer the wall the moment one is there: the wait is
+    /// happening while the program's clock runs (an idle jump to a deadline), so what comes first would need an order
+    /// recorded. `None` once the time is up, or at once when nothing is watched. A zero wait only looks.
+    pub(crate) fn outside_wait_wall(&self, wait_ticks: u64) -> Option<Unsupported> {
+        self.stall.as_ref()?;
+        let targets = self.listener_targets();
+        if targets.is_empty() { return None; }
+        let wall = |t: usize, fd: u64| Unsupported::new(WallCategory::Threads, format!(
+            "thread {t} waits for a connection from outside the program on fd {fd} while its clock runs: deciding whether \
+             the connection or a timer comes first would need that order recorded, which retrace does not do"));
+        for &(t, fd, id, _) in &targets {
+            if self.net_held.outside_held.get(&id).is_some_and(|q| !q.is_empty()) { return Some(wall(t, fd)); }
+        }
+        // A wrapped (huge) difference is not a jump; the clock never moves backwards.
+        let ms = if wait_ticks == 0 || wait_ticks > (1 << 62) { 0 } else {
+            (u128::from(wait_ticks) * 1000).div_ceil(u128::from(stall::TICKS_PER_SEC)).min(i32::MAX as u128) as i32
+        };
+        let mut pf: Vec<libc::pollfd> = targets.iter().map(|&(.., h)| libc::pollfd { fd: h, events: libc::POLLIN, revents: 0 }).collect();
+        // SAFETY: `pf` is retrace's own array of `pf.len()` pollfds, alive for the call.
+        if unsafe { libc::poll(pf.as_mut_ptr(), pf.len() as libc::nfds_t, ms) } <= 0 { return None; }
+        targets.iter().zip(&pf).find(|(_, p)| p.revents & libc::POLLIN != 0).map(|(&(t, fd, ..), _)| wall(t, fd))
+    }
+
+    /// Both sides, from `schedule_after_block` when nothing is runnable and no deadline is left. Decided from the model
+    /// alone (and, on record, a look at the host that can only end the recording):
+    /// - one thread waits for a connection (a blocked accept, nothing else on a listener): it is granted its accept,
+    ///   `Ok(Some(tid))`, already woken;
+    /// - two or more wait: which connection arrives first would need that order recorded, a wall;
+    /// - none: `Ok(None)`, the deadlock wall's.
+    ///
+    /// Record first looks at the host for a connection that has arrived while a thread waits that the grant cannot
+    /// serve alone (`outside_wait_wall`, no wait).
+    pub(crate) fn grant_outside_accept(&mut self) -> Result<Option<usize>, Unsupported> {
+        let accept: Vec<usize> = self.threads.sock_waiters().into_iter()
+            .filter(|(_, r)| matches!(r, thread::BlockReason::SockAccept { .. })).map(|(t, _)| t).collect();
+        let mut waiting = accept.clone();
+        waiting.extend(self.gkq.listener_waiters().into_iter().map(|(t, _)| t));
+        waiting.sort_unstable();
+        waiting.dedup();
+        let lone = accept.len() == 1 && waiting.len() == 1;
+        if !lone {
+            if let Some(w) = self.outside_wait_wall(0) { return Err(w); }
+        }
+        match (waiting.len(), lone) {
+            (_, true) => {
+                let t = accept[0];
+                self.sockpark.accept_from_host = Some(t);
+                self.sockpark.parked.remove(&t);
+                self.threads.wake(t).unwrap_or_else(|m| panic!("{m}"));
+                Ok(Some(t))
+            }
+            (0 | 1, false) => Ok(None),
+            _ => Err(Unsupported::new(WallCategory::Threads, format!(
+                "threads {} and {} wait for connections from outside the program: which arrives first would need that \
+                 order recorded, which retrace does not do", waiting[0], waiting[1]))),
+        }
     }
 }

@@ -614,6 +614,15 @@ fn main() {
         .status().expect("clang tcp_dyn");
     assert!(status.success(), "tcp_dyn guest build failed");
 
+    // tcp_peer_dyn: the process outside the program for tcp_dyn's child modes (M65).
+    let src = format!("{}/c/tcp_peer_dyn.c", env!("CARGO_MANIFEST_DIR"));
+    let bin = format!("{out}/tcp_peer_dyn");
+    println!("cargo:rerun-if-changed={src}");
+    let status = Command::new("clang")
+        .args(["-arch","arm64","-o",&bin,&src])
+        .status().expect("clang tcp_peer_dyn");
+    assert!(status.success(), "tcp_peer_dyn guest build failed");
+
     // blockio_dyn: the M55 t4 fixture, a blocking read or write on a guest pipe or socket that would wait
     // for another thread. Same recipe as alarm_dyn.
     let src = format!("{}/c/blockio_dyn.c", env!("CARGO_MANIFEST_DIR"));

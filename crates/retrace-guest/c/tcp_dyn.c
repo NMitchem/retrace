@@ -30,11 +30,22 @@
 //   tcp_dyn dupclose   closing one dup of the peer's end is not end of file; the other dup's write wakes the reader
 //   tcp_dyn accepttimeo  SO_RCVTIMEO 1 s on a listener, a blocking accept with no client: native waits for the alarm (142)
 //   tcp_dyn parksig    a handled SIGUSR1 to a thread parked in recv (a wall under retrace)
+// Modes with a peer outside the program take the path of tcp_peer_dyn as argv[2]; none of them sets `alarm`, which
+// would be a deadline (the peer exits on its own timeout, and every run is bounded by its test):
+//   tcp_dyn child <peer>      a blocking accept of the peer's connection with no other thread and no timer, a line each way, waitpid
+//   tcp_dyn childspin <peer>  the same with a non-blocking accept spin and a non-blocking read spin, as a test harness's driver
+//   tcp_dyn childtimer <peer> the same while another thread sleeps 60 s (a wall under retrace: the clock runs while it waits)
+//   tcp_dyn twoaccept         two threads blocked in accept on two listeners, no peer (a wall under retrace)
+//   tcp_dyn handoff           a listener passed to a child by a file action (a wall under retrace)
+//   tcp_dyn kqout <peer>      kevent on the accepted connection from the peer (a wall under retrace)
+//   tcp_dyn ctimeout <peer>   the peer serves; a non-blocking connect, poll(POLLOUT) for 5 s, a line out and back, waitpid
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <spawn.h>
+#include <sys/wait.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -815,12 +826,158 @@ static void mode_parksig(void) {
     close(l);
 }
 
+
+// ---- M65 task 7: a peer outside the program ----
+
+extern char **environ;
+
+/// Start `argv[0]` with `argv` and no descriptor but the standard three (plus what `fa` adds); its pid.
+static pid_t spawn_with(char *const argv[], posix_spawn_file_actions_t *fa) {
+    pid_t pid = 0;
+    int rc = posix_spawn(&pid, argv[0], fa, 0, argv, environ);
+    if (rc != 0) { SAY("posix_spawn rc=%d", rc); exit(1); }
+    return pid;
+}
+static pid_t spawn_peer_connect(const char *peer, int port) {
+    char p[16];
+    snprintf(p, sizeof p, "%d", port);
+    char *const av[] = { (char *)peer, "connect", p, 0 };
+    return spawn_with(av, 0);
+}
+
+static void reap(pid_t pid) {
+    int st = 0;
+    pid_t r = waitpid(pid, &st, 0);
+    SAY("waitpid %s exit=%d", r == pid ? "ok" : "failed", WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+}
+
+/// `spin` selects a non-blocking accept and read loop (no sleep) over the blocking calls.
+static void *sleeper(void *arg) { (void)arg; sleep(60); return 0; }
+
+static void outside_server(int spin, int timer, const char *peer, int stop_before_read) {
+    struct sockaddr_storage la;
+    int l = listener(AF_INET, "127.0.0.1", &la, 8);
+    pthread_t t;
+    if (timer) { pthread_create(&t, 0, sleeper, 0); pthread_detach(t); }
+    if (spin) nb(l);
+    pid_t pid = spawn_peer_connect(peer, ntohs(portof(&la)));
+    int c = -1;
+    if (spin) {
+        for (long i = 0; i < 20000000 && c < 0; i++) c = accept(l, 0, 0);
+    } else {
+        c = accept(l, 0, 0);
+    }
+    if (c < 0) { RC("accept", c); exit(1); }
+    SAY("accept ok");
+    if (stop_before_read) {
+        int kq = kqueue();
+        struct kevent ev;
+        EV_SET(&ev, c, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, 0);
+        SAY("before the kevent");
+        RC("kevent", kevent(kq, &ev, 1, 0, 0, 0));
+        exit(1);
+    }
+    if (spin) nb(c);
+    char b[32];
+    int n = 0;
+    for (long i = 0; i < 20000000 && n < 6; i++) {
+        long r = read(c, b + n, sizeof b - n);
+        if (r > 0) n += r;
+        else if (r == 0 || (errno != EAGAIN)) break;
+    }
+    SAY("read %d bytes: %.*s", n, n > 0 ? n - 1 : 0, b);
+    RC("write", write(c, "hi\n", 3));
+    reap(pid);
+    RC("close", close(c));
+    RC("close listener", close(l));
+}
+
+static void mode_child(const char *peer) { outside_server(0, 0, peer, 0); }
+static void mode_childspin(const char *peer) { outside_server(1, 0, peer, 0); }
+static void mode_childtimer(const char *peer) { outside_server(0, 1, peer, 0); }
+static void mode_kqout(const char *peer) { outside_server(0, 0, peer, 1); }
+
+static void *accepter(void *arg) {
+    int l = *(int *)arg;
+    int c = accept(l, 0, 0);
+    RC("thread accept", c);
+    return 0;
+}
+static void mode_twoaccept(void) {
+    struct sockaddr_storage a1, a2;
+    int l1 = listener(AF_INET, "127.0.0.1", &a1, 8);
+    int l2 = listener(AF_INET, "127.0.0.1", &a2, 8);
+    pthread_t t;
+    pthread_create(&t, 0, accepter, &l2);
+    SAY("before the accepts");
+    int c = accept(l1, 0, 0);
+    RC("main accept", c);
+}
+
+static void mode_handoff(void) {
+    struct sockaddr_storage la;
+    int l = listener(AF_INET, "127.0.0.1", &la, 8);
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, l, 7);
+    char *const av[] = { "/usr/bin/true", 0 };
+    SAY("before the spawn");
+    pid_t pid = spawn_with(av, &fa);
+    reap(pid);
+}
+
+static void mode_ctimeout(const char *peer) {
+    int pfd[2];
+    if (pipe(pfd) != 0) { RC("pipe", -1); exit(1); }
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, pfd[1], 1);
+    posix_spawn_file_actions_addclose(&fa, pfd[0]);
+    posix_spawn_file_actions_addclose(&fa, pfd[1]);
+    char *const av[] = { (char *)peer, "serve", 0 };
+    pid_t pid = spawn_with(av, &fa);
+    close(pfd[1]);
+    char line[16];
+    int n = 0;
+    while (n < 15) {
+        char ch;
+        if (read(pfd[0], &ch, 1) != 1 || ch == '\n') break;
+        line[n++] = ch;
+    }
+    line[n] = 0;
+    SAY("the peer serves");
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    nb(c);
+    struct sockaddr_in a;
+    v4(&a, "127.0.0.1", atoi(line));
+    RC("connect", connect(c, (struct sockaddr *)&a, sizeof a));
+    int rev = wait_for(c, POLLOUT, 5000);
+    SAY("poll out=%d", (rev & POLLOUT) != 0);
+    int err = -1;
+    socklen_t el = sizeof err;
+    getsockopt(c, SOL_SOCKET, SO_ERROR, &err, &el);
+    SAY("SO_ERROR=%d", err);
+    RC("write", write(c, "ping\n", 5));
+    rev = wait_for(c, POLLIN, 5000);
+    SAY("poll in=%d", (rev & POLLIN) != 0);
+    char b[16] = { 0 };
+    long r = read(c, b, sizeof b);
+    SAY("read rc=%ld data=%.*s", r, (int)(r > 1 ? r - 1 : 0), b);
+    reap(pid);
+    close(c);
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IONBF, 0);
     signal(SIGPIPE, SIG_IGN);
-    alarm(60);
     if (argc < 2) { SAY("usage: tcp_dyn <mode>"); return 2; }
     const char *m = argv[1];
+    // A mode that waits on a peer outside the program must have no timer (see the header), so no alarm.
+    static const char *const quiet[] = { "child", "childspin", "twoaccept", "kqout", "ctimeout" };
+    int alarmed = 1;
+    for (unsigned i = 0; i < sizeof quiet / sizeof *quiet; i++) if (!strcmp(m, quiet[i])) alarmed = 0;
+    if (alarmed) alarm(60);
+    const char *peer = argc > 2 ? argv[2] : "";
     if (!strcmp(m, "selfpair")) mode_selfpair();
     else if (!strcmp(m, "kq1")) mode_kq1();
     else if (!strcmp(m, "refused")) mode_refused();
@@ -850,6 +1007,13 @@ int main(int argc, char **argv) {
     else if (!strcmp(m, "dupclose")) mode_dupclose();
     else if (!strcmp(m, "accepttimeo")) mode_accepttimeo();
     else if (!strcmp(m, "parksig")) mode_parksig();
+    else if (!strcmp(m, "child")) mode_child(peer);
+    else if (!strcmp(m, "childspin")) mode_childspin(peer);
+    else if (!strcmp(m, "childtimer")) mode_childtimer(peer);
+    else if (!strcmp(m, "twoaccept")) mode_twoaccept();
+    else if (!strcmp(m, "handoff")) mode_handoff();
+    else if (!strcmp(m, "kqout")) mode_kqout(peer);
+    else if (!strcmp(m, "ctimeout")) mode_ctimeout(peer);
     else { SAY("unknown mode %s", m); return 2; }
     return 0;
 }
