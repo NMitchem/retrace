@@ -8,7 +8,7 @@
 //! any returns them without scanning, and one with none scans exactly when it has an event list (F7).
 //! A shape the model does not know is still refused by value, naming its index and fields (R5).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use retrace_arch::{Kevent, EVFILT_READ, EVFILT_USER, EVFILT_WRITE, EV_ADD, EV_CLEAR, EV_DELETE,
                    EV_ENABLE, EV_EOF, EV_ERROR, EV_ONESHOT, EV_RECEIPT, EV_SYSFLAGS, NOTE_FFAND, NOTE_FFCOPY,
@@ -30,6 +30,10 @@ pub const PIPE_BUF: u64 = 512;
 pub const SOCK_CAPACITY: u64 = 8192;
 /// `SO_SNDLOWAT` (M55): a write end is ready while at least this much room is free.
 pub const SOCK_LOWAT: u64 = 2048;
+/// M65 (T0-cap): what a loopback TCP end accepts with no reader, the model's own number (native's autotunes).
+pub const TCP_CAPACITY: u64 = 262144;
+/// M65 (T0-lowat): a TCP end's write is ready while at least this much room is free.
+pub const TCP_LOWAT: u64 = 2048;
 /// The bits of a knote's creating flags a delivery hands back (t0 M3, `read on the write end,
 /// reader closed`, whose knote was added `EV_ADD|EV_ENABLE`). Every measured delivery returns the
 /// add's flags verbatim (`detect`: `0x21`).
@@ -59,6 +63,12 @@ pub struct IoEnd {
     /// M63: a child process holds an end of this pipe, so its bytes follow from the child and not from the
     /// guest's own calls: its calls are forwarded and replayed like a file's, and the byte count is not kept.
     pub external: bool,
+    /// M65: a TCP end inside the program, whether the peer shut its write side, and the end's socket timeouts
+    /// in guest-clock ticks.
+    pub tcp: bool,
+    pub peer_shut_wr: bool,
+    pub rcvtimeo: Option<u64>,
+    pub sndtimeo: Option<u64>,
 }
 
 /// The refusal for a guest end whose byte count the model lost (the pipe and socket spellings).
@@ -81,6 +91,10 @@ pub enum FdKind {
     PipeWrite(u64),
     /// End `id` of a guest Unix stream socket pair (M55). An end is an open file shared by its dups.
     Sock(u64),
+    /// M65: a TCP listener (open file `id`).
+    Listener(u64),
+    /// M65: a TCP connection whose peer is a program outside this one (open file `id`).
+    Outside(u64),
     /// Anything else: a file, a socket, a tty, or a descriptor the guest inherited (its 0, 1, 2).
     Other,
 }
@@ -283,6 +297,29 @@ struct SockEnd {
     open: u32,
     nonblock: bool,
     nosigpipe: bool,
+    // M65: TCP ends. A pair's end leaves these at their defaults.
+    tcp: bool,
+    /// A server end queued on a listener, not yet accepted: its peer still sees it open.
+    pending: bool,
+    shut_wr: bool,
+    shut_rd: bool,
+    /// The end received a reset (or was refused): reads end, writes fail, and WRITE reports `EV_EOF`.
+    reset: bool,
+    refused: bool,
+    /// The errno `fflags` carries beside `EV_EOF` until a read, `recv` or `SO_ERROR` takes it.
+    error: Option<u32>,
+    rcvtimeo: Option<u64>,
+    sndtimeo: Option<u64>,
+    sent: u64,
+    recvd: u64,
+}
+
+impl SockEnd {
+    fn new(peer: u64, tcp: bool) -> Self {
+        SockEnd { peer, unread: Some(0), open: 0, nonblock: false, nosigpipe: false, tcp, pending: false,
+                  shut_wr: false, shut_rd: false, reset: false, refused: false, error: None,
+                  rcvtimeo: None, sndtimeo: None, sent: 0, recvd: 0 }
+    }
 }
 
 /// The guest's socket pairs (M55 3c). Like `Pipes`, the counts move only by the calls' own returns:
@@ -308,15 +345,45 @@ impl Socks {
         let Some(end) = self.fds.remove(&fd) else { return false };
         let e = self.ends.get_mut(&end).expect("a bound descriptor's end exists");
         e.open -= 1;
-        let peer = e.peer;
-        if e.open == 0 && self.ends[&peer].open == 0 { self.ends.remove(&end); self.ends.remove(&peer); }
+        if e.open == 0 && e.tcp { self.close_tcp(end); }
+        self.gc(end);
         true
+    }
+
+    /// An end with no descriptor and not queued on a listener, whose peer is the same, goes with it.
+    fn gc(&mut self, end: u64) {
+        let Some(e) = self.ends.get(&end) else { return };
+        let peer = e.peer;
+        let gone = |x: &SockEnd| x.open == 0 && !x.pending;
+        if gone(e) && gone(&self.ends[&peer]) { self.ends.remove(&end); self.ends.remove(&peer); }
+    }
+
+    /// TCP end `end` lost its last descriptor (T0-reads): with bytes it never read the kernel answers its peer's
+    /// next call with a reset, and with none it is a FIN. Either way the bytes it held are gone.
+    fn close_tcp(&mut self, end: u64) {
+        let e = self.ends.get_mut(&end).expect("a closing end exists");
+        let (peer, unread) = (e.peer, e.unread.unwrap_or(0));
+        e.unread = Some(0);
+        if unread > 0 {
+            let p = self.ends.get_mut(&peer).expect("a connected end's peer exists");
+            p.reset = true;
+            p.error = Some(54);
+        }
+    }
+
+    /// A server end its listener dropped unaccepted: closed like any end. Returns its peer, if that survives.
+    fn drop_pending(&mut self, end: u64) -> Option<u64> {
+        let peer = self.ends[&end].peer;
+        self.ends.get_mut(&end).expect("a pending end exists").pending = false;
+        self.close_tcp(end);
+        self.gc(end);
+        self.ends.contains_key(&peer).then_some(peer)
     }
 
     fn state(&self, end: u64) -> SockState {
         let e = self.ends[&end];
         let p = self.ends[&e.peer];
-        SockState { unread: e.unread, peer_unread: p.unread, peer_open: p.open > 0, nonblock: e.nonblock, nosigpipe: e.nosigpipe }
+        SockState { unread: e.unread, peer_unread: p.unread, peer_open: p.open > 0 || p.pending, nonblock: e.nonblock, nosigpipe: e.nosigpipe }
     }
 
     /// Is `filter` on descriptor `fd`, an end of the pair, ready, and with what `EV_EOF` bit and `data`
@@ -324,6 +391,7 @@ impl Socks {
     /// while `SOCK_CAPACITY - peer_unread >= SOCK_LOWAT` with `data` that free space, or a closed peer
     /// (`EV_EOF`, `data` 8192).
     pub fn ready(&self, fd: u64, end: u64, filter: i16) -> Result<Option<(u16, i64)>, String> {
+        if self.ends[&end].tcp { return self.tcp_ready(fd, end, filter); }
         let st = self.state(end);
         match filter {
             EVFILT_READ => {
@@ -338,6 +406,101 @@ impl Socks {
             f => unreachable!("apply admits no filter {f} on a socket"),
         }
     }
+
+    /// The errno a TCP end's `EV_EOF` events carry as `fflags`, 0 once taken (or for any other end).
+    fn error_of(&self, kind: FdKind) -> u32 {
+        match kind {
+            FdKind::Sock(end) => self.ends[&end].error.unwrap_or(0),
+            _ => 0,
+        }
+    }
+
+    /// A TCP end's filters (T0-events and its Ruling). READ: from one unread byte, or at end of file (the peer
+    /// closed or shut its write side, or this end shut its read side or was reset) with `data` the unread
+    /// count. WRITE: while `TCP_CAPACITY - peer_unread >= TCP_LOWAT` with `data` that free space; `EV_EOF` once
+    /// this end was reset or shut its write side (a peer that merely closed leaves it plain), and a refused end
+    /// reports `TCP_LOWAT`.
+    fn tcp_ready(&self, fd: u64, end: u64, filter: i16) -> Result<Option<(u16, i64)>, String> {
+        let e = &self.ends[&end];
+        let p = &self.ends[&e.peer];
+        match filter {
+            EVFILT_READ => {
+                let unread = e.unread.ok_or_else(|| sock_lost(fd))?;
+                let eof = (p.open == 0 && !p.pending) || p.shut_wr || e.shut_rd || e.reset;
+                Ok((unread >= 1 || eof).then_some((if eof { EV_EOF } else { 0 }, unread as i64)))
+            }
+            EVFILT_WRITE => {
+                if e.refused { return Ok(Some((EV_EOF, TCP_LOWAT as i64))); }
+                let free = TCP_CAPACITY.checked_sub(p.unread.ok_or_else(|| sock_lost(fd))?).ok_or_else(|| sock_lost(fd))?;
+                if e.reset || e.shut_wr { return Ok(Some((EV_EOF, free as i64))); }
+                Ok((free >= TCP_LOWAT).then_some((0, free as i64)))
+            }
+            f => unreachable!("apply admits no filter {f} on a socket"),
+        }
+    }
+}
+
+/// M65: a TCP listener (an open file shared by its dups).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Listener {
+    addr: Vec<u8>,
+    backlog: u64,
+    open: u32,
+    /// Server ends (ids in `Socks::ends`) connected and not yet accepted, oldest first.
+    pending: VecDeque<u64>,
+    nonblock: bool,
+    nosigpipe: bool,
+}
+
+/// M65: a connection to a program outside this one (an open file shared by its dups).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OutFile {
+    open: u32,
+    nonblock: bool,
+    nosigpipe: bool,
+}
+
+/// M65: the guest's TCP listeners and outside connections. In-program connection ends are `Socks` ends.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Tcp {
+    /// Guest fd -> `Listener(id)` or `Outside(id)`.
+    fds: BTreeMap<u64, FdKind>,
+    listeners: BTreeMap<u64, Listener>,
+    outside: BTreeMap<u64, OutFile>,
+    next: u64,
+}
+
+impl Tcp {
+    fn kind_of(&self, fd: u64) -> Option<FdKind> { self.fds.get(&fd).copied() }
+
+    fn bind(&mut self, fd: u64, k: FdKind) {
+        self.fds.insert(fd, k);
+        match k {
+            FdKind::Listener(id) => self.listeners.get_mut(&id).expect("a bound listener exists").open += 1,
+            FdKind::Outside(id) => self.outside.get_mut(&id).expect("a bound outside file exists").open += 1,
+            k => unreachable!("Tcp binds no {k:?}"),
+        }
+    }
+
+    /// Forget `fd`. `None` if it was neither; else the pending server ends a closed listener drops.
+    fn unbind(&mut self, fd: u64) -> Option<Vec<u64>> {
+        let k = self.fds.remove(&fd)?;
+        match k {
+            FdKind::Listener(id) => {
+                let l = self.listeners.get_mut(&id).expect("a bound listener exists");
+                l.open -= 1;
+                if l.open > 0 { return Some(vec![]); }
+                Some(self.listeners.remove(&id).expect("just seen").pending.into())
+            }
+            FdKind::Outside(id) => {
+                let o = self.outside.get_mut(&id).expect("a bound outside file exists");
+                o.open -= 1;
+                if o.open == 0 { self.outside.remove(&id); }
+                Some(vec![])
+            }
+            k => unreachable!("Tcp binds no {k:?}"),
+        }
+    }
 }
 
 /// The refusal for a socket whose byte count the model lost.
@@ -349,9 +512,14 @@ fn sock_lost(fd: u64) -> String {
 
 /// Is `filter` on descriptor `fd`, which `watch` describes, ready? One answer over the pipe and socket
 /// models; a descriptor that is neither is never ready (K3, libuv's probe).
-fn ready_of(pipes: &Pipes, socks: &Socks, fd: u64, watch: FdKind, filter: i16) -> Result<Option<(u16, i64)>, String> {
+fn ready_of(pipes: &Pipes, socks: &Socks, tcp: &Tcp, fd: u64, watch: FdKind, filter: i16) -> Result<Option<(u16, i64)>, String> {
     match watch {
         FdKind::Sock(end) => socks.ready(fd, end, filter),
+        // M65: a listener's read fires with its pending count (not clamped to the backlog); its write never.
+        FdKind::Listener(id) => Ok(match filter {
+            EVFILT_READ => Some(tcp.listeners[&id].pending.len()).filter(|&n| n > 0).map(|n| (0, n as i64)),
+            _ => None,
+        }),
         w => pipes.ready(fd, w, filter),
     }
 }
@@ -367,6 +535,11 @@ pub struct GuestKqueues {
     pipes: Pipes,
     /// The guest's socket pairs (M55).
     socks: Socks,
+    /// M65: TCP listeners and outside connections.
+    tcp: Tcp,
+    /// M65: `O_NONBLOCK` and `SO_NOSIGPIPE` set on a socket the program made but not yet bound to a model
+    /// object (before `listen` or `connect`), by guest fd, `(nonblock, nosigpipe)`. A later bind takes them.
+    sock_flags: BTreeMap<u64, (bool, bool)>,
     /// M65: the `(family, type)` each socket descriptor was created with, by guest fd. Kept through `dup`,
     /// dropped by `close` (which exec's close-on-exec closes reach too).
     sock_types: BTreeMap<u64, (u32, u32)>,
@@ -388,7 +561,7 @@ impl GuestKqueues {
 
     pub fn kind_of(&self, fd: u64) -> FdKind {
         if self.is_kqueue(fd) { FdKind::Kqueue } else {
-            self.pipes.kind_of(fd).or_else(|| self.socks.kind_of(fd)).unwrap_or(FdKind::Other)
+            self.pipes.kind_of(fd).or_else(|| self.socks.kind_of(fd)).or_else(|| self.tcp.kind_of(fd)).unwrap_or(FdKind::Other)
         }
     }
 
@@ -445,7 +618,7 @@ impl GuestKqueues {
         let (a, b) = (self.socks.next, self.socks.next + 1);
         self.socks.next += 2;
         for (id, peer) in [(a, b), (b, a)] {
-            self.socks.ends.insert(id, SockEnd { peer, unread: Some(0), open: 0, nonblock: false, nosigpipe: false });
+            self.socks.ends.insert(id, SockEnd::new(peer, false));
         }
         self.socks.bind(g0, a);
         self.socks.bind(g1, b);
@@ -459,6 +632,12 @@ impl GuestKqueues {
 
     /// `O_NONBLOCK` is a bit of the open file, shared by every dup of the end (M55 3g).
     pub fn set_nonblock(&mut self, fd: u64, on: bool) {
+        match self.tcp.kind_of(fd) {
+            Some(FdKind::Listener(id)) => self.tcp.listeners.get_mut(&id).expect("a bound listener exists").nonblock = on,
+            Some(FdKind::Outside(id)) => self.tcp.outside.get_mut(&id).expect("a bound outside file exists").nonblock = on,
+            _ => {}
+        }
+        if self.sock_types.contains_key(&fd) && self.kind_of(fd) == FdKind::Other { self.sock_flags.entry(fd).or_default().0 = on; }
         if let Some(&e) = self.socks.fds.get(&fd) { self.socks.ends.get_mut(&e).expect("a bound end exists").nonblock = on; }
         if let Some(&(id, w)) = self.pipes.ends.get(&fd) {
             self.pipes.pipes.get_mut(&id).expect("a bound end's pipe exists").nonblock[w as usize] = on;
@@ -468,6 +647,12 @@ impl GuestKqueues {
     /// The no-SIGPIPE bit of the end's open file: `SO_NOSIGPIPE` on a socket end, `F_SETNOSIGPIPE` on a pipe
     /// end (M55 3f, T0-nosigpipe).
     pub fn set_nosigpipe(&mut self, fd: u64, on: bool) {
+        match self.tcp.kind_of(fd) {
+            Some(FdKind::Listener(id)) => self.tcp.listeners.get_mut(&id).expect("a bound listener exists").nosigpipe = on,
+            Some(FdKind::Outside(id)) => self.tcp.outside.get_mut(&id).expect("a bound outside file exists").nosigpipe = on,
+            _ => {}
+        }
+        if self.sock_types.contains_key(&fd) && self.kind_of(fd) == FdKind::Other { self.sock_flags.entry(fd).or_default().1 = on; }
         if let Some(&e) = self.socks.fds.get(&fd) { self.socks.ends.get_mut(&e).expect("a bound end exists").nosigpipe = on; }
         if let Some(&(id, w)) = self.pipes.ends.get(&fd) {
             self.pipes.pipes.get_mut(&id).expect("a bound end's pipe exists").nosigpipe[w as usize] = on;
@@ -478,14 +663,19 @@ impl GuestKqueues {
     pub fn io_end(&self, fd: u64) -> Option<IoEnd> {
         if let Some(&e) = self.socks.fds.get(&fd) {
             let st = self.socks.state(e);
+            let tcp = self.socks.ends[&e].tcp;
             return Some(IoEnd { socket: true, writable: true, readable: true, unread: st.unread, held: st.peer_unread,
-                                capacity: SOCK_CAPACITY, other_open: st.peer_open, nonblock: st.nonblock, nosigpipe: st.nosigpipe, external: false });
+                                capacity: if tcp { TCP_CAPACITY } else { SOCK_CAPACITY }, other_open: st.peer_open,
+                                nonblock: st.nonblock, nosigpipe: st.nosigpipe, external: false, tcp,
+                                peer_shut_wr: tcp && self.socks.ends[&self.socks.ends[&e].peer].shut_wr,
+                                rcvtimeo: self.socks.ends[&e].rcvtimeo, sndtimeo: self.socks.ends[&e].sndtimeo });
         }
         let &(id, w) = self.pipes.ends.get(&fd)?;
         let p = self.pipes.pipes[&id];
         Some(IoEnd { socket: false, writable: w, readable: !w, unread: p.count, held: p.count, capacity: PIPE_WRITE_CAPACITY,
                      other_open: if w { p.readers > 0 } else { p.writers > 0 },
-                     nonblock: p.nonblock[w as usize], nosigpipe: p.nosigpipe[w as usize], external: p.external })
+                     nonblock: p.nonblock[w as usize], nosigpipe: p.nosigpipe[w as usize], external: p.external,
+                     tcp: false, peer_shut_wr: false, rcvtimeo: None, sndtimeo: None })
     }
 
     /// M63: a child process now holds guest descriptor `fd` (a spawn's file actions or an inherited standard
@@ -555,9 +745,17 @@ impl GuestKqueues {
             k.knotes.retain(|&(ident, filter), _| !(ident == fd && matches!(filter, EVFILT_READ | EVFILT_WRITE)));
         }
         self.sock_types.remove(&fd);
+        self.sock_flags.remove(&fd);
         let sock = self.socks.fds.get(&fd).map(|&e| (e, self.socks.ends[&e].peer));
         let pipe = self.pipes.ends.get(&fd).copied();
-        if self.pipes.unbind(fd) | self.socks.unbind(fd) {
+        // M65: the last descriptor of a listener drops its pending ends; each one's client sees a closed peer.
+        let dropped = self.tcp.unbind(fd);
+        let mut told = vec![];
+        for &end in dropped.iter().flatten() {
+            if let Some(peer) = self.socks.drop_pending(end) { told.push(peer); }
+        }
+        if !told.is_empty() { self.activate_where(|w, _| matches!(w, FdKind::Sock(e) if told.contains(&e)))?; }
+        if dropped.is_some() | self.pipes.unbind(fd) | self.socks.unbind(fd) {
             // M55: the last descriptor of an end gone, its peer's `EV_CLEAR` knotes are told (§3d).
             if let Some((_, peer)) = sock.filter(|(e, _)| self.socks.ends.get(e).is_none_or(|x| x.open == 0)) {
                 self.activate_where(|w, _| w == FdKind::Sock(peer))?;
@@ -585,6 +783,8 @@ impl GuestKqueues {
         if let Some(id) = id { self.fd_kq.insert(new, id); }
         if let Some(&(id, write)) = self.pipes.ends.get(&old) { self.pipes.bind(new, id, write); }
         if let Some(&end) = self.socks.fds.get(&old) { self.socks.bind(new, end); }
+        if let Some(k) = self.tcp.kind_of(old) { self.tcp.bind(new, k); }
+        if let Some(&f) = self.sock_flags.get(&old) { self.sock_flags.insert(new, f); }
         Ok(())
     }
 
@@ -593,6 +793,7 @@ impl GuestKqueues {
         if let Some(&end) = self.socks.fds.get(&fd) {
             let e = self.socks.ends.get_mut(&end).expect("a bound descriptor's end exists");
             e.unread = e.unread.and_then(|c| c.checked_sub(n));
+            if e.tcp { e.recvd += n; }
             if n > 0 { self.activate(fd, Activation::PeerRead)?; }
             return self.refresh();
         }
@@ -611,6 +812,13 @@ impl GuestKqueues {
             let peer = self.socks.ends[&end].peer;
             let p = self.socks.ends.get_mut(&peer).expect("a connected end's peer exists");
             p.unread = p.unread.map(|c| c + n);
+            let peer_gone = p.open == 0 && !p.pending;
+            let e = self.socks.ends.get_mut(&end).expect("a bound descriptor's end exists");
+            if e.tcp {
+                e.sent += n;
+                // T0-reads: a write the kernel accepted for a peer that closed is answered with a reset.
+                if n > 0 && peer_gone && !e.reset { e.reset = true; e.error = Some(54); }
+            }
             if n > 0 { self.activate(fd, Activation::PeerWrote)?; }
             return self.refresh();
         }
@@ -646,7 +854,7 @@ impl GuestKqueues {
     /// filters, then by ident (the measured order: a socket's close and a pipe's I/O both delivered write
     /// first, `sockprobe.txt`). One whose filter does not hold is left alone.
     fn activate_where(&mut self, hit: impl Fn(FdKind, i16) -> bool) -> Result<(), String> {
-        let Self { kqs, pipes, socks, seq, .. } = self;
+        let Self { kqs, pipes, socks, tcp, seq, .. } = self;
         for k in kqs.values_mut() {
             let mut keys: Vec<(i16, u64)> = k.knotes.iter()
                 .filter(|(&(_, f), n)| n.flags & EV_CLEAR != 0 && n.watch.is_some_and(|w| hit(w, f)))
@@ -654,13 +862,175 @@ impl GuestKqueues {
             keys.sort_unstable();
             for (f, i) in keys {
                 let n = k.knotes.get_mut(&(i, f)).expect("collected from this table just above");
-                if n.active.is_none() && ready_of(pipes, socks, i, n.watch.expect("selected for its watch"), f)?.is_some() {
+                if n.active.is_none() && ready_of(pipes, socks, tcp, i, n.watch.expect("selected for its watch"), f)?.is_some() {
                     *seq += 1;
                     n.active = Some(*seq);
                 }
             }
         }
         Ok(())
+    }
+
+    // ---- M65: TCP ----
+
+    fn is_tcp_end(&self, fd: u64) -> bool {
+        self.socks.fds.get(&fd).is_some_and(|e| self.socks.ends[e].tcp)
+    }
+
+    /// `fd` must be a socket the model holds no object for yet; its pre-bind flags come back and are consumed.
+    fn take_plain(&mut self, fd: u64, what: &str) -> Result<(bool, bool), String> {
+        let k = self.kind_of(fd);
+        if k != FdKind::Other {
+            return Err(format!("{what}: fd {fd} is held as {k:?} by the model"));
+        }
+        Ok(self.sock_flags.remove(&fd).unwrap_or((false, false)))
+    }
+
+    fn tcp_end_mut(&mut self, fd: u64, what: &str) -> Result<&mut SockEnd, String> {
+        let end = *self.socks.fds.get(&fd).ok_or_else(|| format!("{what}: fd {fd} is not a socket end"))?;
+        let e = self.socks.ends.get_mut(&end).expect("a bound descriptor's end exists");
+        if !e.tcp { return Err(format!("{what}: fd {fd} is not a TCP end")); }
+        Ok(e)
+    }
+
+    /// `listen` on `fd` (called at `listen` only; `bind` makes no listener). `addr` is `listen`'s recorded
+    /// address and `backlog` the effective backlog. Returns the listener's id; a second call on the same
+    /// listener keeps the id and updates both.
+    pub fn tcp_listen(&mut self, fd: u64, addr: Vec<u8>, backlog: u64) -> Result<u64, String> {
+        if let Some(FdKind::Listener(id)) = self.tcp.kind_of(fd) {
+            let l = self.tcp.listeners.get_mut(&id).expect("a bound listener exists");
+            l.addr = addr;
+            l.backlog = backlog;
+            return Ok(id);
+        }
+        let (nonblock, nosigpipe) = self.take_plain(fd, "listen")?;
+        let id = self.tcp.next;
+        self.tcp.next += 1;
+        self.tcp.listeners.insert(id, Listener { addr, backlog, open: 0, pending: VecDeque::new(), nonblock, nosigpipe });
+        self.tcp.bind(fd, FdKind::Listener(id));
+        Ok(id)
+    }
+
+    pub fn listener_of(&self, fd: u64) -> Option<u64> {
+        match self.tcp.kind_of(fd) { Some(FdKind::Listener(id)) => Some(id), _ => None }
+    }
+    pub fn listener_addr(&self, id: u64) -> Option<&[u8]> { self.tcp.listeners.get(&id).map(|l| l.addr.as_slice()) }
+    pub fn tcp_backlog(&self, id: u64) -> Option<u64> { self.tcp.listeners.get(&id).map(|l| l.backlog) }
+    /// Connections queued on listener `id` and not yet accepted (0 for an unknown id).
+    pub fn tcp_pending(&self, id: u64) -> usize { self.tcp.listeners.get(&id).map_or(0, |l| l.pending.len()) }
+    pub fn is_outside(&self, fd: u64) -> bool { matches!(self.tcp.kind_of(fd), Some(FdKind::Outside(_))) }
+
+    fn new_tcp_end(&mut self, fd: u64, flags: (bool, bool), peer_open: bool) -> (u64, u64) {
+        let (c, s) = (self.socks.next, self.socks.next + 1);
+        self.socks.next += 2;
+        let mut ce = SockEnd::new(s, true);
+        (ce.nonblock, ce.nosigpipe) = flags;
+        let mut se = SockEnd::new(c, true);
+        se.pending = peer_open;
+        self.socks.ends.insert(c, ce);
+        self.socks.ends.insert(s, se);
+        self.socks.bind(fd, c);
+        (c, s)
+    }
+
+    /// `fd` connected to listener `listener` inside the program: it becomes a connected client end, and a new
+    /// server end is queued on the listener (the peer sees it open before it is accepted).
+    pub fn tcp_connect_in(&mut self, fd: u64, listener: u64) -> Result<(), String> {
+        if !self.tcp.listeners.contains_key(&listener) { return Err(format!("connect: no listener {listener}")); }
+        let flags = self.take_plain(fd, "connect")?;
+        let (_, s) = self.new_tcp_end(fd, flags, true);
+        self.tcp.listeners.get_mut(&listener).expect("checked above").pending.push_back(s);
+        self.activate_where(|w, _| w == FdKind::Listener(listener))?;
+        self.refresh()
+    }
+
+    /// `fd` was refused: it becomes an end whose peer is already closed, in error 61 (T0-reads, T0-events e).
+    pub fn tcp_refused(&mut self, fd: u64) -> Result<(), String> {
+        let flags = self.take_plain(fd, "connect")?;
+        let (c, _) = self.new_tcp_end(fd, flags, false);
+        let e = self.socks.ends.get_mut(&c).expect("just made");
+        e.reset = true;
+        e.refused = true;
+        e.error = Some(61);
+        self.refresh()
+    }
+
+    /// `fd` connected to a program outside this one: it becomes `FdKind::Outside`.
+    pub fn tcp_outside(&mut self, fd: u64) -> Result<(), String> {
+        let (nonblock, nosigpipe) = self.take_plain(fd, "connect")?;
+        let id = self.tcp.next;
+        self.tcp.next += 1;
+        self.tcp.outside.insert(id, OutFile { open: 0, nonblock, nosigpipe });
+        self.tcp.bind(fd, FdKind::Outside(id));
+        Ok(())
+    }
+
+    fn listener_mut(&mut self, lfd: u64, what: &str) -> Result<&mut Listener, String> {
+        let id = self.listener_of(lfd).ok_or_else(|| format!("{what}: fd {lfd} is not a listener"))?;
+        Ok(self.tcp.listeners.get_mut(&id).expect("a bound listener exists"))
+    }
+
+    /// `accept` on listener `lfd` returned `new_fd` for the oldest pending end, which it binds and returns the
+    /// id of. The end copies the listener's `O_NONBLOCK` and `SO_NOSIGPIPE` (T0-accept).
+    pub fn tcp_accept_in(&mut self, lfd: u64, new_fd: u64) -> Result<u64, String> {
+        let k = self.kind_of(new_fd);
+        if k != FdKind::Other { return Err(format!("accept: fd {new_fd} is held as {k:?} by the model")); }
+        let l = self.listener_mut(lfd, "accept")?;
+        let (nonblock, nosigpipe) = (l.nonblock, l.nosigpipe);
+        let end = l.pending.pop_front().ok_or_else(|| format!("accept on fd {lfd}: no connection is pending"))?;
+        let e = self.socks.ends.get_mut(&end).expect("a pending end exists");
+        e.pending = false;
+        e.nonblock = nonblock;
+        e.nosigpipe = nosigpipe;
+        self.socks.bind(new_fd, end);
+        self.refresh()?;
+        Ok(end)
+    }
+
+    /// `accept` on listener `lfd` returned `new_fd` for a connection from outside the program.
+    pub fn tcp_accept_outside(&mut self, lfd: u64, new_fd: u64) -> Result<(), String> {
+        let k = self.kind_of(new_fd);
+        if k != FdKind::Other { return Err(format!("accept: fd {new_fd} is held as {k:?} by the model")); }
+        let l = self.listener_mut(lfd, "accept")?;
+        let (nonblock, nosigpipe) = (l.nonblock, l.nosigpipe);
+        let id = self.tcp.next;
+        self.tcp.next += 1;
+        self.tcp.outside.insert(id, OutFile { open: 0, nonblock, nosigpipe });
+        self.tcp.bind(new_fd, FdKind::Outside(id));
+        Ok(())
+    }
+
+    /// `shutdown(fd, how)` succeeded: `SHUT_RD` 0, `SHUT_WR` 1, `SHUT_RDWR` 2. An outside connection keeps no state.
+    pub fn note_shutdown(&mut self, fd: u64, how: u64) -> Result<(), String> {
+        if self.is_outside(fd) { return Ok(()); }
+        if how > 2 { return Err(format!("shutdown: how {how} is not SHUT_RD, SHUT_WR or SHUT_RDWR")); }
+        let e = self.tcp_end_mut(fd, "shutdown")?;
+        if how != 1 { e.shut_rd = true; }
+        if how != 0 { e.shut_wr = true; }
+        let (end, peer) = (self.socks.fds[&fd], self.socks.ends[&self.socks.fds[&fd]].peer);
+        self.activate_where(|w, _| w == FdKind::Sock(end) || w == FdKind::Sock(peer))?;
+        self.refresh()
+    }
+
+    /// `SO_RCVTIMEO` (or `SO_SNDTIMEO` with `send`) on a TCP end, in guest-clock ticks; `None` is off.
+    pub fn set_timeo(&mut self, fd: u64, send: bool, ticks: Option<u64>) {
+        if let Ok(e) = self.tcp_end_mut(fd, "setsockopt") {
+            if send { e.sndtimeo = ticks } else { e.rcvtimeo = ticks }
+        }
+    }
+
+    /// Take the errno (54 reset, 61 refused) the end's `EV_EOF` events carry as `fflags`: after a read or `recv`
+    /// returned it, or `SO_ERROR` did. The end stays at end of file.
+    pub fn take_error(&mut self, fd: u64) -> Option<u32> {
+        self.tcp_end_mut(fd, "take_error").ok().and_then(|e| e.error.take())
+    }
+
+    /// The id of the end `fd` is, for a socket-pair or TCP end.
+    pub fn end_id(&self, fd: u64) -> Option<u64> { self.socks.fds.get(&fd).copied() }
+    pub fn peer_end(&self, end: u64) -> Option<u64> { self.socks.ends.get(&end).map(|e| e.peer) }
+    /// `(sent, recvd)`: the cumulative bytes a TCP end's calls moved, the stream index.
+    pub fn stream_pos(&self, end: u64) -> Option<(u64, u64)> {
+        self.socks.ends.get(&end).filter(|e| e.tcp).map(|e| (e.sent, e.recvd))
     }
 
     pub fn pipe_count(&self, fd: u64) -> Option<u64> {
@@ -670,13 +1040,13 @@ impl GuestKqueues {
     /// Re-evaluate every pipe knote: one that became ready joins the activation order at its tail,
     /// and one that stopped being ready leaves it (level-triggered).
     fn refresh(&mut self) -> Result<(), String> {
-        let Self { kqs, pipes, socks, seq, .. } = self;
+        let Self { kqs, pipes, socks, tcp, seq, .. } = self;
         for k in kqs.values_mut() {
             for (&(ident, filter), n) in k.knotes.iter_mut() {
                 let Some(watch) = n.watch else { continue };
                 // M55: an `EV_CLEAR` knote is queued by `activate` and cleared by delivery, never re-evaluated.
                 if n.flags & EV_CLEAR != 0 { continue; }
-                match ready_of(pipes, socks, ident, watch, filter)? {
+                match ready_of(pipes, socks, tcp, ident, watch, filter)? {
                     Some(_) if n.active.is_none() => { *seq += 1; n.active = Some(*seq); }
                     Some(_) => {}
                     None => n.active = None,
@@ -763,7 +1133,10 @@ impl GuestKqueues {
                 }
                 match (watch, c.filter) {
                     (FdKind::PipeRead(_), EVFILT_READ) | (FdKind::PipeWrite(_), EVFILT_READ | EVFILT_WRITE) => {}
-                    (FdKind::Sock(_), EVFILT_READ | EVFILT_WRITE) => {}
+                    (FdKind::Sock(_) | FdKind::Listener(_), EVFILT_READ | EVFILT_WRITE) => {}
+                    (FdKind::Outside(_), _) => return Err(retrace_arch::wall(retrace_arch::WallCategory::Threads, format!(
+                        "kevent on fd {}: a socket connected to a peer outside the program; waiting for its \
+                         readiness is not modelled", c.ident))),
                     (FdKind::Other, EVFILT_READ) if flags == EV_ADD | EV_ENABLE => {}
                     (FdKind::Other, f) => return Err(retrace_arch::wall(retrace_arch::WallCategory::Threads, format!(
                         "kevent on fd {}: change {i}'s filter {f} with flags {flags:#x} asks about a \
@@ -779,7 +1152,7 @@ impl GuestKqueues {
                     return Err(retrace_arch::wall(retrace_arch::WallCategory::Threads, format!("{at}: EV_ONESHOT on a pipe or socket filter is not modelled \
                                         (only EV_CLEAR|EV_ONESHOT on a socket's read filter)")));
                 }
-                n.active = match ready_of(&self.pipes, &self.socks, c.ident, watch, c.filter)? {
+                n.active = match ready_of(&self.pipes, &self.socks, &self.tcp, c.ident, watch, c.filter)? {
                     Some(_) => { *seq += 1; Some(*seq) }
                     None => None,
                 };
@@ -840,7 +1213,7 @@ impl GuestKqueues {
     /// (`kern_event.c:kqueue_process`, F8): `EV_ONESHOT` drops a knote, `EV_CLEAR` deactivates it,
     /// and any other is re-activated at the tail. A pipe knote's `data` and `EV_EOF` are read now.
     pub fn take_events(&mut self, kq: u64, max: usize) -> Result<Vec<Kevent>, String> {
-        let Self { kqs, fd_kq, pipes, socks, seq, .. } = self;
+        let Self { kqs, fd_kq, pipes, socks, tcp, seq, .. } = self;
         let id = fd_kq.get(&kq).expect("take_events on a guest kqueue");
         let k = kqs.get_mut(id).expect("a mapped kqueue id is live");
         let mut due: Vec<((u64, i16), u64)> = k.knotes.iter()
@@ -855,8 +1228,8 @@ impl GuestKqueues {
                 None => (0, n.sdata, n.sfflags),
                 // A queued `EV_CLEAR` knote whose filter stopped holding before the scan is dropped
                 // unreported (`filt_proc` re-evaluates); a level one is kept in step by `refresh`.
-                Some(w) => match ready_of(pipes, socks, key.0, w, key.1)? {
-                    Some((eof, data)) => (eof, data, 0),
+                Some(w) => match ready_of(pipes, socks, tcp, key.0, w, key.1)? {
+                    Some((eof, data)) => (eof, data, if eof != 0 { socks.error_of(w) } else { 0 }),
                     None if n.flags & EV_CLEAR != 0 => { n.active = None; continue; }
                     None => unreachable!("refresh keeps a level knote's activation in step with its filter"),
                 },
@@ -902,6 +1275,18 @@ impl GuestKqueues {
             }
             // M55: `readable` is `unread >= 1` alone and `writable` the peer-open free-space rule; a closed
             // peer is `other_closed`, which `poll_ready` and `select` each turn into their own answer.
+            // M65: a TCP end or listener is what its READ and WRITE filters say (select's sets are those filters
+            // firing), so `other_closed` stays false and a closed peer shows through `readable` alone.
+            FdKind::Sock(end) if self.socks.ends[&end].tcp => {
+                let r = self.ready_filter(fd, EVFILT_READ)?.is_some();
+                let w = self.ready_filter(fd, EVFILT_WRITE)?.is_some();
+                Ok(PipeState { socket: true, write_end: false, readable: r, writable: w, other_closed: false })
+            }
+            FdKind::Listener(_) => {
+                let r = self.ready_filter(fd, EVFILT_READ)?.is_some();
+                Ok(PipeState { socket: true, write_end: false, readable: r, writable: false, other_closed: false })
+            }
+            FdKind::Outside(_) => Err("a socket connected to a peer outside the program".to_string()),
             FdKind::Sock(end) => {
                 let st = self.socks.state(end);
                 let unread = st.unread.ok_or_else(|| sock_lost(fd))?;
@@ -914,6 +1299,11 @@ impl GuestKqueues {
         }
     }
 
+    /// Is `filter` on `fd` ready, by the model's own rules (`ready_of`)? A descriptor that is no socket is not.
+    fn ready_filter(&self, fd: u64, filter: i16) -> Result<Option<(u16, i64)>, String> {
+        ready_of(&self.pipes, &self.socks, &self.tcp, fd, self.kind_of(fd), filter)
+    }
+
     /// `poll`'s `revents` for descriptor `fd` asked about `events` (t0 M7, Ruling T0-M7: computed from
     /// the requested bits and the pipe's state, never a fixed pair). A requested read-ish bit reports
     /// itself when the pipe is readable or its other end is closed; a requested write-ish bit reports
@@ -923,6 +1313,28 @@ impl GuestKqueues {
     pub fn poll_ready(&self, fd: u64, events: u16) -> Result<u16, String> {
         use retrace_arch::{POLLERR, POLLHUP, POLLIN, POLLOUT, POLLPRI, POLLRDBAND, POLLRDNORM, POLLWRBAND, POLLWRNORM};
         let st = self.pipe_state(fd)?;
+        // M65 (R-T4-poll): a TCP end or listener answers as xnu's poll does, from its filters. A requested read
+        // bit reports itself when READ fires, `POLLOUT` when WRITE fires, `POLLHUP` when a requested filter
+        // fires with `EV_EOF`, and `POLLOUT` is cleared whenever `POLLHUP` is set.
+        if matches!(self.kind_of(fd), FdKind::Listener(_)) || self.is_tcp_end(fd) {
+            let mut r = 0;
+            let mut hup = false;
+            if events & (POLLIN | POLLRDNORM) != 0 {
+                if let Some((eof, _)) = self.ready_filter(fd, EVFILT_READ)? {
+                    r |= events & (POLLIN | POLLRDNORM);
+                    hup |= eof != 0;
+                }
+            }
+            if events & (POLLOUT | POLLWRNORM | POLLWRBAND) != 0 {
+                if let Some((eof, _)) = self.ready_filter(fd, EVFILT_WRITE)? {
+                    if events & (POLLOUT | POLLWRNORM) != 0 { r |= POLLOUT; }
+                    if events & POLLWRBAND != 0 { r |= POLLWRBAND; }
+                    hup |= eof != 0;
+                }
+            }
+            if hup { r = (r & !POLLOUT) | POLLHUP; }
+            return Ok(r);
+        }
         let mut r = 0;
         for bit in [POLLIN, POLLPRI, POLLRDNORM, POLLRDBAND] {
             // T0-poll: an open socket end never answers POLLPRI or POLLRDBAND, a closed peer answers every
@@ -1480,5 +1892,284 @@ mod tests {
         assert!(g.clone().is_external(6), "a checkpoint keeps the mark");
         assert_eq!(g, g.clone());
         g.mark_external(100).unwrap();
+    }
+
+    // ---- M65: the TCP model ----
+
+    use retrace_arch::{POLLHUP, POLLIN, POLLOUT};
+
+    const L: u64 = 3;
+
+    /// Listener on fd 3, client 4 connected, server 6 accepted.
+    fn conn() -> GuestKqueues {
+        let mut g = GuestKqueues::default();
+        let l = g.tcp_listen(L, vec![1, 2, 3], 128).unwrap();
+        g.tcp_connect_in(4, l).unwrap();
+        g.tcp_accept_in(L, 6).unwrap();
+        g
+    }
+    fn rd(g: &GuestKqueues, fd: u64) -> Option<(u16, i64)> { g.ready_filter(fd, EVFILT_READ).unwrap() }
+    fn wr(g: &GuestKqueues, fd: u64) -> Option<(u16, i64)> { g.ready_filter(fd, EVFILT_WRITE).unwrap() }
+    fn poll(g: &GuestKqueues, fd: u64) -> [u16; 3] {
+        [POLLIN | POLLOUT, POLLIN, POLLOUT].map(|ev| g.poll_ready(fd, ev).unwrap())
+    }
+
+    #[test]
+    fn a_connect_queues_a_pending_end_and_accept_takes_it_in_order() {
+        let mut g = GuestKqueues::default();
+        let l = g.tcp_listen(L, vec![], 5).unwrap();
+        assert_eq!(g.listener_of(L), Some(l));
+        g.tcp_connect_in(4, l).unwrap();
+        g.tcp_connect_in(5, l).unwrap();
+        assert_eq!(g.tcp_pending(l), 2);
+        let end = g.tcp_accept_in(L, 6).unwrap();
+        assert_eq!(g.tcp_pending(l), 1);
+        assert_eq!(g.end_id(6), Some(end));
+        g.note_write(4, 7).unwrap();
+        assert_eq!(g.io_end(6).unwrap().unread, Some(7));
+        assert_eq!(g.io_end(6).unwrap().capacity, TCP_CAPACITY);
+        // The second accept is the end paired with fd 5.
+        g.tcp_accept_in(L, 7).unwrap();
+        g.note_write(5, 2).unwrap();
+        assert_eq!(g.io_end(7).unwrap().unread, Some(2));
+        assert!(g.tcp_accept_in(L, 8).is_err());
+        // A second listen keeps the id and updates the address and backlog.
+        assert_eq!(g.tcp_listen(L, vec![9], 3).unwrap(), l);
+        assert_eq!((g.listener_addr(l), g.tcp_backlog(l)), (Some(&[9u8][..]), Some(3)));
+        // Wrong kinds are errors, not panics.
+        assert!(g.tcp_listen(6, vec![], 1).is_err());
+        assert!(g.tcp_accept_in(6, 9).is_err());
+    }
+
+    #[test]
+    fn a_listener_is_read_ready_with_its_pending_count() {
+        let mut g = GuestKqueues::default();
+        let l = g.tcp_listen(L, vec![], 128).unwrap();
+        assert_eq!(rd(&g, L), None);
+        g.tcp_connect_in(4, l).unwrap();
+        g.tcp_connect_in(5, l).unwrap();
+        assert_eq!(rd(&g, L), Some((0, 2)));
+        assert_eq!(wr(&g, L), None);
+        g.tcp_accept_in(L, 6).unwrap();
+        assert_eq!(rd(&g, L), Some((0, 1)));
+        // Admitted to a kqueue for both filters; READ becomes active.
+        g.create(20).unwrap();
+        g.apply(20, &[ch(L, EVFILT_READ, EV_ADD, 0, 0, 0), ch(L, EVFILT_WRITE, EV_ADD, 0, 0, 0)]).unwrap();
+        let ev = g.take_events(20, 8).unwrap();
+        assert_eq!(ev.len(), 1);
+        assert_eq!((ev[0].filter, ev[0].flags, ev[0].data), (EVFILT_READ, EV_ADD, 1));
+        // An outside connection is not admitted.
+        g.tcp_accept_outside(L, 9).unwrap();
+        assert!(g.is_outside(9));
+        assert!(g.apply(20, &[ch(9, EVFILT_READ, EV_ADD, 0, 0, 0)]).is_err());
+    }
+
+    #[test]
+    fn shutdown_wr_gives_the_peer_end_of_file() {
+        let mut g = conn();
+        g.note_shutdown(4, 1).unwrap();
+        assert_eq!(rd(&g, 6), Some((EV_EOF, 0)));
+        assert_eq!(wr(&g, 6).map(|x| x.0), Some(0));
+        // The shut end itself: WRITE with EOF, READ not ready, and it can still read what 6 writes.
+        assert_eq!(wr(&g, 4).map(|x| x.0), Some(EV_EOF));
+        assert_eq!(rd(&g, 4), None);
+        g.note_write(6, 4).unwrap();
+        assert_eq!(rd(&g, 4), Some((0, 4)));
+        g.note_read(4, 4).unwrap();
+        assert_eq!(rd(&g, 4), None);
+    }
+
+    #[test]
+    fn a_refused_end_is_ready_both_ways_with_eof() {
+        let mut g = GuestKqueues::default();
+        g.tcp_refused(4).unwrap();
+        assert_eq!(rd(&g, 4), Some((EV_EOF, 0)));
+        assert_eq!(wr(&g, 4), Some((EV_EOF, TCP_LOWAT as i64)));
+        assert_eq!(g.take_error(4), Some(61));
+        assert_eq!(g.take_error(4), None);
+        // End of file stays after the error is taken.
+        assert_eq!(rd(&g, 4), Some((EV_EOF, 0)));
+        g.close(4).unwrap();
+        assert_eq!(g.sock_state(4), None);
+        assert!(g.socks.ends.is_empty());
+    }
+
+    #[test]
+    fn tcp_capacity_and_lowat_gate_write_readiness() {
+        let mut g = conn();
+        assert_eq!(wr(&g, 4), Some((0, TCP_CAPACITY as i64)));
+        g.note_write(4, TCP_CAPACITY - TCP_LOWAT + 1).unwrap();
+        assert_eq!(wr(&g, 4), None);
+        assert_eq!(poll(&g, 4), [0, 0, 0]);
+        g.note_read(6, 1).unwrap();
+        assert_eq!(wr(&g, 4), Some((0, TCP_LOWAT as i64)));
+    }
+
+    #[test]
+    fn closing_a_listener_drops_its_pending_ends() {
+        let mut g = GuestKqueues::default();
+        let l = g.tcp_listen(L, vec![], 128).unwrap();
+        g.tcp_connect_in(4, l).unwrap();
+        assert_eq!(rd(&g, 4), None);
+        g.close(L).unwrap();
+        assert_eq!(g.listener_of(L), None);
+        assert_eq!(rd(&g, 4), Some((EV_EOF, 0)));
+        assert_eq!(g.take_error(4), None);
+        g.close(4).unwrap();
+        assert!(g.socks.ends.is_empty());
+        // A client that wrote before the drop is reset.
+        let l = g.tcp_listen(L, vec![], 128).unwrap();
+        g.tcp_connect_in(4, l).unwrap();
+        g.note_write(4, 3).unwrap();
+        g.close(L).unwrap();
+        assert_eq!(g.take_error(4), Some(54), "the client wrote and the server end held it: reset");
+    }
+
+    #[test]
+    fn sent_and_recvd_follow_returns() {
+        let mut g = conn();
+        g.note_write(4, 3).unwrap();
+        g.note_write(4, 5).unwrap();
+        g.note_read(6, 6).unwrap();
+        let (c, s) = (g.end_id(4).unwrap(), g.end_id(6).unwrap());
+        assert_eq!(g.stream_pos(c).unwrap().0, 8);
+        assert_eq!(g.stream_pos(s).unwrap().1, 6);
+        assert_eq!(g.peer_end(c), Some(s));
+    }
+
+    #[test]
+    fn a_listener_keeps_its_flags_and_accept_copies_them() {
+        let mut g = GuestKqueues::default();
+        g.note_socket(L, 2, 1);
+        g.set_nonblock(L, true);
+        g.set_nosigpipe(L, true);
+        let l = g.tcp_listen(L, vec![], 128).unwrap();
+        g.tcp_connect_in(4, l).unwrap();
+        g.tcp_accept_in(L, 6).unwrap();
+        let e = g.io_end(6).unwrap();
+        assert!(e.nonblock && e.nosigpipe && e.tcp);
+        let c = g.io_end(4).unwrap();
+        assert!(!c.nonblock && !c.nosigpipe, "the connecting end is unaffected");
+        g.set_nonblock(L, false);
+        g.tcp_accept_outside(L, 7).unwrap();
+        assert!(g.is_outside(7));
+        g.dup(L, 8).unwrap();
+        g.close(L).unwrap();
+        assert_eq!(g.listener_of(8), Some(l));
+        g.close(8).unwrap();
+        assert_eq!(g.listener_of(8), None);
+    }
+
+    #[test]
+    fn a_close_with_unread_data_resets_and_without_is_a_fin() {
+        // FIN: nothing unread at the closer.
+        let mut g = conn();
+        g.close(4).unwrap();
+        assert_eq!(rd(&g, 6), Some((EV_EOF, 0)));
+        assert_eq!(g.take_error(6), None);
+        // The survivor's write is answered with a reset: error 54, WRITE with EOF.
+        g.note_write(6, 5).unwrap();
+        assert_eq!(wr(&g, 6), Some((EV_EOF, TCP_CAPACITY as i64 - 5)));
+        assert_eq!(g.take_error(6), Some(54));
+        assert_eq!(g.take_error(6), None);
+        assert_eq!(rd(&g, 6), Some((EV_EOF, 0)));
+        // RST: the closer held unread bytes.
+        let mut g = conn();
+        g.note_write(6, 5).unwrap();
+        g.close(4).unwrap();
+        assert_eq!(g.take_error(6), Some(54));
+        assert_eq!(wr(&g, 6), Some((EV_EOF, TCP_CAPACITY as i64)));
+        // The error shows as fflags on both filters with EOF, once.
+        let mut g = conn();
+        g.note_write(6, 5).unwrap();
+        g.close(4).unwrap();
+        g.create(20).unwrap();
+        g.apply(20, &[ch(6, EVFILT_READ, EV_ADD, 0, 0, 0), ch(6, EVFILT_WRITE, EV_ADD, 0, 0, 0)]).unwrap();
+        let ev = g.take_events(20, 8).unwrap();
+        assert_eq!(ev.iter().map(|e| (e.filter, e.flags, e.fflags)).collect::<Vec<_>>(),
+                   vec![(EVFILT_READ, EV_ADD | EV_EOF, 54), (EVFILT_WRITE, EV_ADD | EV_EOF, 54)]);
+        assert_eq!(g.take_error(6), Some(54));
+        let ev = g.take_events(20, 8).unwrap();
+        assert!(ev.iter().all(|e| e.fflags == 0 && e.flags & EV_EOF != 0));
+    }
+
+    /// R-T4-poll: T0-events' TCP rows, `[IN|OUT, IN, OUT]`.
+    #[test]
+    fn tcp_poll_follows_the_events_table() {
+        const I: u16 = POLLIN;
+        const O: u16 = POLLOUT;
+        const H: u16 = POLLHUP;
+        // fresh, either end
+        let g = conn();
+        assert_eq!(poll(&g, 4), [O, 0, O]);
+        assert_eq!(poll(&g, 6), [O, 0, O]);
+        // unread
+        let mut g = conn();
+        g.note_write(4, 5).unwrap();
+        assert_eq!(poll(&g, 6), [I | O, I, O]);
+        assert_eq!(poll(&g, 4), [O, 0, O]);
+        // peer SHUT_WR, survivor; own SHUT_WR
+        let mut g = conn();
+        g.note_shutdown(4, 1).unwrap();
+        assert_eq!(poll(&g, 6), [I | H, I | H, O]);
+        assert_eq!(poll(&g, 4), [H, 0, H]);
+        // own SHUT_RD
+        let mut g = conn();
+        g.note_shutdown(6, 0).unwrap();
+        assert_eq!(poll(&g, 6), [I | H, I | H, O]);
+        // peer closed, nothing unread; peer wrote 5 then closed
+        let mut g = conn();
+        g.note_write(4, 5).unwrap();
+        g.close(4).unwrap();
+        assert_eq!(poll(&g, 6), [I | H, I | H, O]);
+        // RST
+        let mut g = conn();
+        g.note_write(6, 1).unwrap();
+        g.close(4).unwrap();
+        assert_eq!(poll(&g, 6), [I | H, I | H, H]);
+        assert_eq!(g.take_error(6), Some(54));
+        assert_eq!(poll(&g, 6), [I | H, I | H, H]);
+        // the survivor writes to a FIN-closed peer
+        let mut g = conn();
+        g.close(4).unwrap();
+        g.note_write(6, 5).unwrap();
+        assert_eq!(poll(&g, 6), [I | H, I | H, H]);
+        // refused
+        let mut g = GuestKqueues::default();
+        g.tcp_refused(4).unwrap();
+        assert_eq!(poll(&g, 4), [I | H, I | H, H]);
+        g.take_error(4);
+        assert_eq!(poll(&g, 4), [I | H, I | H, H]);
+        // listener with 0, 1 and 2 pending
+        let mut g = GuestKqueues::default();
+        let l = g.tcp_listen(L, vec![], 128).unwrap();
+        assert_eq!(poll(&g, L), [0, 0, 0]);
+        g.tcp_connect_in(4, l).unwrap();
+        assert_eq!(poll(&g, L), [I, I, 0]);
+        g.tcp_connect_in(5, l).unwrap();
+        assert_eq!(poll(&g, L), [I, I, 0]);
+        // select's sets are the filters firing.
+        let st = g.pipe_state(L).unwrap();
+        assert!(st.readable && !st.writable);
+        let g = conn();
+        let st = g.pipe_state(4).unwrap();
+        assert!(!st.readable && st.writable && !st.other_closed);
+    }
+
+    #[test]
+    fn a_connection_outside_the_program_is_not_a_pipe() {
+        let mut g = GuestKqueues::default();
+        g.tcp_outside(5).unwrap();
+        assert!(g.is_outside(5));
+        assert_eq!(g.kind_of(5), FdKind::Outside(0));
+        assert!(g.io_end(5).is_none());
+        assert!(g.pipe_state(5).is_err());
+        assert!(g.tcp_outside(5).is_err());
+        g.dup(5, 6).unwrap();
+        g.close(5).unwrap();
+        assert!(g.is_outside(6));
+        g.close(6).unwrap();
+        assert!(!g.is_outside(6));
+        assert!(g.note_shutdown(6, 1).is_err() || !g.is_outside(6));
     }
 }
