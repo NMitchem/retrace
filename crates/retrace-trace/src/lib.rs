@@ -8,6 +8,37 @@ pub struct Regs { pub x: [u64;31], pub pc: u64, pub sp_el0: u64, pub cpsr: u64 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Region { pub ipa: u64, pub bytes: Vec<u8> }
 
+/// M65: what record learned from the host about a socket call, which replay (executing no syscall) cannot ask.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NetNote {
+    /// A listener's bound address, as the host's `getsockname` bytes (an ephemeral port is the host's choice).
+    Bound { addr: Vec<u8> },
+    /// A local connect's verdict.
+    Connect(ConnectVerdict),
+    /// Which kind of connection an accept took.
+    Accepted(AcceptFrom),
+}
+
+/// M65: the host's verdict on a `connect` to a local address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConnectVerdict {
+    /// The address is a listener inside the program (its guest descriptor number).
+    InProgram { listener: u64 },
+    /// Nothing listens there; the host refused the connection.
+    Refused,
+    /// The host accepted it: a peer outside the program.
+    Outside,
+}
+
+/// M65: where an accepted connection came from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AcceptFrom {
+    /// A client inside the program.
+    InProgram,
+    /// A peer outside the program, accepted by the host.
+    Outside,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 // exact shape is a cross-crate contract; boxing a variant would change the trace format
 #[allow(clippy::large_enum_variant)]
@@ -15,7 +46,9 @@ pub enum Event {
     Snapshot { regs: Regs, mem: Vec<Region> },
     // M38: the field order is the wire order; `ret1` (x1, the second return register — `pipe`'s
     // write end) sits beside `ret`. Zero on every row but a `returns_fd_pair` one.
-    Syscall { num: u64, args: [u64;8], ret: u64, ret1: u64, err: bool, writes: Vec<Region>, thread: u32, clock: u64 },
+    Syscall { num: u64, args: [u64;8], ret: u64, ret1: u64, err: bool, writes: Vec<Region>, thread: u32, clock: u64,
+        /// M65: what record learned from the host about a socket that replay cannot ask. `None` on every other call.
+        net: Option<NetNote> },
     /// M16: `thread` is the thread that called `exit`/`exit_group` — always the current thread;
     /// permanent, not a placeholder (`record_box`'s `SYS_EXIT` arm `break`s the record loop right
     /// after appending this event, so at most one `Event::Exit` can ever exist in a trace and its
@@ -90,7 +123,7 @@ pub enum Event {
     },
 }
 
-pub const TRACE_MAGIC: [u8;4] = *b"RT\x00\x16"; // "RT" + format version 0x0016. M64 bumped it for two reasons. Every snapshot's EL1 vector table (and the TLBI stub) now ends in `hvc #2` instead of `hvc #0`, and restore asserts the table equals this build's, so a 0x0015 recording is refused by name rather than at that assert. And an event record's length is a `u64`, so a snapshot over 4 GiB keeps its length (charpente_sim's final snapshot is about 4.8 GB). 0x0015 was M63's: M63 bumped it because a recording may now hold a successful child spawn, a `wait4` of it and a `kill` of it, and a pre-M63 retrace would replay those landmarks into a false divergence (its box has no child to reap or signal, and its pipe model counts a child's bytes as lost). It also changed what a recorded `args` means: a descriptor operand (and dup2's target and F_DUPFD's minimum) is now normalised to its low 32 bits before the landmark is built, so a pre-M63 recording of a call with garbage in the upper half holds the 64-bit value. 0x0014 was M62's: M62 bumped it because `Event::Syscall` gained `clock`, the host ticks the call took, which advances the guest's synthetic clock on record and replay, so a pre-M62 recording replays with a clock it never had. 0x0013 was M59's: M59 bumped it because xzone malloc's deferred-reclamation ring (MIG 4822) is now granted where every earlier retrace refused it, so a pre-M59 recording's 4822 landmark holds a refusal this retrace recomputes as a ring, and replay would diverge at the first malloc instead of being refused by name. 0x0012 was M57's: M57 bumped it for two reasons. The header now carries a host record (the macOS product, build and shared-cache UUID) after the magic, which changes its layout, so a recording replays only on the macOS build that made it. And the guest address space is 40 bits, which moved retrace's L2 page-table array from IPA 0x8000 to `PT_L2_IPA`, so a snapshot's page-table bytes mean something different and a pre-M57 snapshot restored under the new layout would be wrong. 0x0011 was M55's: M55 bumped it because a write that returns `EPIPE` on a guest pipe or socket end raises SIGPIPE, so a pre-M55 recording's `EPIPE` would replay with a signal its recording never took. 0x0010 was M54's: M54 bumped it because a successful exec is an `Event::Exec` carrying the new image, and a pre-M54 recording's exec landmark is the M38 refusal. 0x000f was M53's: M53 bumped it because `readv`, `writev`, `preadv` and `pwritev` are translated (a console `writev` is a console write; a forwarded iovec lands as per-entry writes), so a pre-M53 recording of one holds an EFAULT or a wall where this retrace records the transfer. 0x000e was M52's: M52 bumped it because the synthetic clock moves 5 ticks per timebase read, not 0x2400, so a pre-M52 recording carries a clock whose meaning differs (the clock is regenerated, not recorded, but every recorded timeout, sleep deadline and `gettimeofday` out-parameter was computed against it). 0x000d was M51's: M51 bumped it because `Event::Crash` gained `sig` and J1 changes the ESR a recorded instruction abort carries, so a pre-M51 recording is refused whole. 0x000c was M49's: a translation fault's SignalDelivery frame carries SEGV_ACCERR and the store-exclusive rewrite changes the code bytes a snapshot holds, so a pre-M49 recording would replay into a false divergence. 0x000b was M47's, for `mach_vm_map`'s mask.
+pub const TRACE_MAGIC: [u8;4] = *b"RT\x00\x17"; // "RT" + format version 0x0017. M65 bumped it because a recording now carries what replay cannot ask the host about a socket (bound addresses, connect verdicts, accept kinds), in `Event::Syscall`'s new `net`, so a pre-M65 recording would replay without them. 0x0016 was M64's: M64 bumped it for two reasons. Every snapshot's EL1 vector table (and the TLBI stub) now ends in `hvc #2` instead of `hvc #0`, and restore asserts the table equals this build's, so a 0x0015 recording is refused by name rather than at that assert. And an event record's length is a `u64`, so a snapshot over 4 GiB keeps its length (charpente_sim's final snapshot is about 4.8 GB). 0x0015 was M63's: M63 bumped it because a recording may now hold a successful child spawn, a `wait4` of it and a `kill` of it, and a pre-M63 retrace would replay those landmarks into a false divergence (its box has no child to reap or signal, and its pipe model counts a child's bytes as lost). It also changed what a recorded `args` means: a descriptor operand (and dup2's target and F_DUPFD's minimum) is now normalised to its low 32 bits before the landmark is built, so a pre-M63 recording of a call with garbage in the upper half holds the 64-bit value. 0x0014 was M62's: M62 bumped it because `Event::Syscall` gained `clock`, the host ticks the call took, which advances the guest's synthetic clock on record and replay, so a pre-M62 recording replays with a clock it never had. 0x0013 was M59's: M59 bumped it because xzone malloc's deferred-reclamation ring (MIG 4822) is now granted where every earlier retrace refused it, so a pre-M59 recording's 4822 landmark holds a refusal this retrace recomputes as a ring, and replay would diverge at the first malloc instead of being refused by name. 0x0012 was M57's: M57 bumped it for two reasons. The header now carries a host record (the macOS product, build and shared-cache UUID) after the magic, which changes its layout, so a recording replays only on the macOS build that made it. And the guest address space is 40 bits, which moved retrace's L2 page-table array from IPA 0x8000 to `PT_L2_IPA`, so a snapshot's page-table bytes mean something different and a pre-M57 snapshot restored under the new layout would be wrong. 0x0011 was M55's: M55 bumped it because a write that returns `EPIPE` on a guest pipe or socket end raises SIGPIPE, so a pre-M55 recording's `EPIPE` would replay with a signal its recording never took. 0x0010 was M54's: M54 bumped it because a successful exec is an `Event::Exec` carrying the new image, and a pre-M54 recording's exec landmark is the M38 refusal. 0x000f was M53's: M53 bumped it because `readv`, `writev`, `preadv` and `pwritev` are translated (a console `writev` is a console write; a forwarded iovec lands as per-entry writes), so a pre-M53 recording of one holds an EFAULT or a wall where this retrace records the transfer. 0x000e was M52's: M52 bumped it because the synthetic clock moves 5 ticks per timebase read, not 0x2400, so a pre-M52 recording carries a clock whose meaning differs (the clock is regenerated, not recorded, but every recorded timeout, sleep deadline and `gettimeofday` out-parameter was computed against it). 0x000d was M51's: M51 bumped it because `Event::Crash` gained `sig` and J1 changes the ESR a recorded instruction abort carries, so a pre-M51 recording is refused whole. 0x000c was M49's: a translation fault's SignalDelivery frame carries SEGV_ACCERR and the store-exclusive rewrite changes the code bytes a snapshot holds, so a pre-M49 recording would replay into a false divergence. 0x000b was M47's, for `mach_vm_map`'s mask.
 
 // Minimal in-tree CRC32 (IEEE) — no external checksum dependency.
 fn crc32(data: &[u8]) -> u32 {
@@ -251,9 +284,28 @@ mod tests {
                               mem: vec![Region{ ipa:0x100000000, bytes: vec![1,2,3,4] }] },
             Event::Syscall { num:3, args:[5,0x100000100,6,0,0,0,0,0], ret:6, ret1: 0, err:false,
                              writes: vec![Region{ ipa:0x100000100, bytes: vec![9,9,9,9,9,9] }],
-                             thread: 0, clock: 0x1234 },
+                             thread: 0, clock: 0x1234, net: None },
             Event::Exit { code:0, thread: 0 },
         ]
+    }
+    #[test]
+    fn a_syscall_with_a_net_note_round_trips() {
+        let notes = [
+            NetNote::Connect(ConnectVerdict::InProgram { listener: 3 }),
+            NetNote::Connect(ConnectVerdict::Refused),
+            NetNote::Connect(ConnectVerdict::Outside),
+            NetNote::Bound { addr: vec![16, 2, 0x1f, 0x90, 127, 0, 0, 1] },
+            NetNote::Accepted(AcceptFrom::InProgram),
+            NetNote::Accepted(AcceptFrom::Outside),
+        ];
+        let evs: Vec<Event> = notes.iter().cloned().map(|n| Event::Syscall {
+            num: 30, args: [3, 0, 0, 0, 0, 0, 0, 0], ret: 0, ret1: 0, err: false, writes: vec![],
+            thread: 0, clock: 0, net: Some(n) }).collect();
+        let f = tempfile();
+        let mut w = Writer::create(&f).unwrap();
+        for e in &evs { w.append(e).unwrap(); }
+        drop(w);
+        assert_eq!(Reader::open(&f).unwrap(), evs);
     }
     #[test]
     fn wrong_version_is_rejected() {
@@ -443,7 +495,7 @@ mod tests {
     }
 
     #[test]
-    fn magic_bumped_for_m51s_crash_signal() {
+    fn the_magic_is_0x17() {
         // M24: the trampoline page's vector padding changed from `UDF #0` to `hvc #1` (M23),
         // which is snapshot *content*, not `Event` shape — a pre-M24 snapshot is not merely
         // older, it means something different at the bytes `Box_::restore` re-applies. Two
@@ -467,7 +519,8 @@ mod tests {
         // M59: the deferred-reclamation ring is granted, so a pre-M59 4822 landmark would diverge.
         // M63: a recording may hold a child spawn, its wait4 and its kill, which a pre-M63 retrace would replay into a false divergence.
         // M64: every snapshot's vector table ends in `hvc #2`, so a 0x0015 recording is refused by name.
-        assert_eq!(TRACE_MAGIC, *b"RT\x00\x16");
+        // M65: a recording carries socket notes (bound addresses, connect verdicts, accept kinds).
+        assert_eq!(TRACE_MAGIC, *b"RT\x00\x17");
     }
 
     fn host() -> Host { Host { product: "27.2".into(), build: "26B123".into(), cache_uuid: Some([0x11; 16]) } }
@@ -482,7 +535,7 @@ mod tests {
         body.extend_from_slice(&6u64.to_le_bytes()); body.extend_from_slice(b"26B123");
         body.push(1); body.extend_from_slice(&[0x11; 16]);
         assert_eq!(body.len(), 43);
-        let mut want = b"RT\x00\x16".to_vec();
+        let mut want = b"RT\x00\x17".to_vec();
         want.extend_from_slice(&43u32.to_le_bytes());
         want.extend_from_slice(&crc32(&body).to_le_bytes());
         want.extend_from_slice(&body);
@@ -525,7 +578,7 @@ mod tests {
         let f = named_tempfile("prem57");
         std::fs::write(&f, b"RT\x00\x11rest-of-a-pre-M57-trace").unwrap();
         let msg = Reader::format_skew(&f).unwrap().expect("skew");
-        assert!(msg.contains(r"RT\x00\x11") && msg.contains(r"RT\x00\x16"), "{msg}");
+        assert!(msg.contains(r"RT\x00\x11") && msg.contains(r"RT\x00\x17"), "{msg}");
         assert_eq!(Reader::host(&f).unwrap(), None);
         std::fs::remove_file(&f).ok();
     }

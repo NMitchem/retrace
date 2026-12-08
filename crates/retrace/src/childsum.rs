@@ -209,7 +209,7 @@ mod tests {
     fn spawn_threads_reads_each_pid_before_the_first_exec() {
         use retrace_trace::{Event, Region};
         let spawn = |thread: u32, err: bool, writes: Vec<Region>| Event::Syscall { num: retrace_arch::SYS_POSIX_SPAWN,
-            args: [0x1000, 0, 0, 0, 0, 0, 0, 0], ret: u64::from(err), ret1: 0, err, writes, thread, clock: 0 };
+            args: [0x1000, 0, 0, 0, 0, 0, 0, 0], ret: u64::from(err), ret1: 0, err, writes, thread, clock: 0, net: None };
         let pid = |p: u32| vec![Region { ipa: 0x4000, bytes: p.to_le_bytes().to_vec() }];
         let split = |p: u32| { let b = p.to_le_bytes(); vec![Region { ipa: 0x7ffe, bytes: b[..2].to_vec() }, Region { ipa: 0x8000, bytes: b[2..].to_vec() }] };
         let exec = Event::Exec { num: 59, args: [0; 8], path: vec![], image: vec![], script: vec![], dylinker: vec![], closed: vec![], thread: 1 };

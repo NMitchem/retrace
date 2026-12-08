@@ -329,7 +329,7 @@ fn flush_console() {
 #[allow(clippy::too_many_arguments)]
 fn append_refused(w: &mut Writer, b: &mut Box_, count: &mut usize, num: u64, args: [u64; 8], ret: u64, err: bool,
                   thread: u32) -> Result<(), String> {
-    w.append(&Event::Syscall { num, args, ret, ret1: 0, err, writes: vec![], thread, clock: b.take_host_clock() })
+    w.append(&Event::Syscall { num, args, ret, ret1: 0, err, writes: vec![], thread, clock: b.take_host_clock(), net: None })
         .map_err(|e| format!("append refused pointer: {e}"))?;
     *count += 1;
     b.set_x0_err_and_return(ret, err);
@@ -439,7 +439,7 @@ fn record_raise(w: &mut Writer, b: &mut Box_, count: &mut usize, r: &RecordRaise
     let RecordRaise { num, args, thread, sig, target, kind, si_code, ret, err, landmark, kernel } = *r;
     let landmark_event = |w: &mut Writer, b: &mut Box_, count: &mut usize, what: &str| -> Result<(), String> {
         if landmark {
-            w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock() })
+            w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock(), net: None })
                 .map_err(|e| format!("append {what}: {e}"))?;
             *count += 1;
         }
@@ -679,7 +679,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 };
                 console.write(stream, &bytes);
                 let ret = args[2];
-                w.append(&Event::Syscall { num, args, ret, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock() }).map_err(|e| format!("append write: {e}"))?; count += 1;
+                w.append(&Event::Syscall { num, args, ret, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock(), net: None }).map_err(|e| format!("append write: {e}"))?; count += 1;
                 b.set_x0_err_and_return(ret, false);
             }
             // A guest close of its identity console slot (0/1/2 while still the console) has its
@@ -703,7 +703,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
             // table-driven, whereupon a write after `close(1)` was mirrored on record and not on
             // replay — two stdouts, rc 0 on both, no divergence (closewrite_e2e is the control).
             Stop::Syscall { num, args } if b.is_console_close(num, args[0]) => {
-                w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock() }).map_err(|e| format!("append close: {e}"))?; count += 1;
+                w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock(), net: None }).map_err(|e| format!("append close: {e}"))?; count += 1;
                 b.fds_mut().close(args[0]);
                 b.set_x0_err_and_return(0, false);
                 // M48 K6: replay finishes this landmark through the generic mirror, which calls the
@@ -737,7 +737,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                     Ok(ipa) => (ipa, false),
                     Err(errno) => (errno, true),
                 };
-                w.append(&Event::Syscall { num, args, ret, ret1: 0, err, writes: vec![], thread, clock: b.take_host_clock() }).map_err(|e| format!("append mmap: {e}"))?; count += 1;
+                w.append(&Event::Syscall { num, args, ret, ret1: 0, err, writes: vec![], thread, clock: b.take_host_clock(), net: None }).map_err(|e| format!("append mmap: {e}"))?; count += 1;
                 b.set_x0_err_and_return(ret, err);
             }
             Stop::Syscall { num, args } if num == retrace_arch::SYS_MMAP => {
@@ -754,7 +754,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                     }
                     Err(errno) => (errno, true, vec![]),
                 };
-                w.append(&Event::Syscall { num, args, ret, ret1: 0, err, writes, thread, clock: b.take_host_clock() }).map_err(|e| format!("append mmap_file: {e}"))?; count += 1;
+                w.append(&Event::Syscall { num, args, ret, ret1: 0, err, writes, thread, clock: b.take_host_clock(), net: None }).map_err(|e| format!("append mmap_file: {e}"))?; count += 1;
                 b.set_x0_err_and_return(ret, err);
             }
             // munmap/mprotect (debt #2): honor them for real — drop + hv_vm_unmap the backing on
@@ -763,12 +763,12 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
             // do), so they're recorded like mmap: ret=0, no writes, reproduced by re-execution.
             Stop::Syscall { num, args } if num == retrace_arch::SYS_MUNMAP => {
                 b.guest_munmap(args[0], args[1]);
-                w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock() }).map_err(|e| format!("append munmap: {e}"))?; count += 1;
+                w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock(), net: None }).map_err(|e| format!("append munmap: {e}"))?; count += 1;
                 b.set_x0_err_and_return(0, false);
             }
             Stop::Syscall { num, args } if num == retrace_arch::SYS_MPROTECT => {
                 b.guest_mprotect(args[0], args[1], args[2]);
-                w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock() }).map_err(|e| format!("append mprotect: {e}"))?; count += 1;
+                w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock(), net: None }).map_err(|e| format!("append mprotect: {e}"))?; count += 1;
                 b.set_x0_err_and_return(0, false);
             }
             // sysctl({CTL_KERN, KERN_USRSTACK64}): answer from the guest's OWN stack top (M8-stack).
@@ -787,7 +787,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                     append_refused(&mut w, &mut b, &mut count, num, args, retrace_arch::EFAULT, true, thread)?;
                     continue;
                 }
-                w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: writes.clone(), thread, clock: b.take_host_clock() })
+                w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: writes.clone(), thread, clock: b.take_host_clock(), net: None })
                     .map_err(|e| format!("append sysctl usrstack64: {e}"))?; count += 1;
                 b.apply_and_return(0, false, &writes);
             }
@@ -805,7 +805,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                     append_refused(&mut w, &mut b, &mut count, num, args, retrace_arch::EFAULT, true, thread)?;
                     continue;
                 }
-                w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: writes.clone(), thread, clock: b.take_host_clock() })
+                w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: writes.clone(), thread, clock: b.take_host_clock(), net: None })
                     .map_err(|e| format!("append getrlimit stack: {e}"))?; count += 1;
                 b.apply_and_return(0, false, &writes);
             }
@@ -822,14 +822,14 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 b.install_cache_pager();
                 if b.is_mapped(args[0]) {
                     let writes = vec![Region { ipa: args[0], bytes: retrace_box::SHARED_REGION_START.to_le_bytes().to_vec() }];
-                    w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: writes.clone(), thread, clock: b.take_host_clock() }).map_err(|e| format!("append shared_region_check: {e}"))?; count += 1;
+                    w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: writes.clone(), thread, clock: b.take_host_clock(), net: None }).map_err(|e| format!("append shared_region_check: {e}"))?; count += 1;
                     b.apply_and_return(0, false, &writes);
                 } else {
                     // dyld's deliberate error path (e.g. `shared_region_check_np((void*)-1)` to
                     // return a failure code): the kernel's copyout to the bad pointer yields EFAULT.
                     // Reproduce it deterministically — carry set, x0 = EFAULT, no writes.
                     const EFAULT: u64 = 14;
-                    w.append(&Event::Syscall { num, args, ret: EFAULT, ret1: 0, err: true, writes: vec![], thread, clock: b.take_host_clock() }).map_err(|e| format!("append shared_region_check(bad ptr): {e}"))?; count += 1;
+                    w.append(&Event::Syscall { num, args, ret: EFAULT, ret1: 0, err: true, writes: vec![], thread, clock: b.take_host_clock(), net: None }).map_err(|e| format!("append shared_region_check(bad ptr): {e}"))?; count += 1;
                     b.set_x0_err_and_return(EFAULT, true);
                 }
             }
@@ -839,7 +839,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
             // identical bytes; no cache bytes are ever written to the trace.
             Stop::Syscall { num, args } if num == retrace_arch::SYS_SHARED_REGION_MAP_AND_SLIDE_2_NP => {
                 b.install_cache_pager();
-                w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock() }).map_err(|e| format!("append shared_region_map: {e}"))?; count += 1;
+                w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock(), net: None }).map_err(|e| format!("append shared_region_map: {e}"))?; count += 1;
                 b.set_x0_err_and_return(0, false);
             }
             // dyld's inline __mac_syscall sandbox check (x16 = MAC_SYSCALL_MAGIC): cannot be
@@ -855,7 +855,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 let writes = if args[2] != 0 && b.is_mapped(args[2]) {
                     vec![Region { ipa: args[2], bytes: vec![0u8; 8] }]
                 } else { vec![] };
-                w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: writes.clone(), thread, clock: b.take_host_clock() }).map_err(|e| format!("append mac_syscall: {e}"))?; count += 1;
+                w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: writes.clone(), thread, clock: b.take_host_clock(), net: None }).map_err(|e| format!("append mac_syscall: {e}"))?; count += 1;
                 b.apply_and_return(0, false, &writes);
             }
             // mach_vm_allocate / mach_vm_map: allocate anonymous GUEST memory (never forward). The
@@ -892,13 +892,13 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                     Err(kr) => { append_refused(&mut w, &mut b, &mut count, num, args, kr, false, thread)?; continue; }
                 };
                 let writes = vec![Region { ipa: addr_ptr, bytes: ipa.to_le_bytes().to_vec() }];
-                w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: writes.clone(), thread, clock: b.take_host_clock() }).map_err(|e| format!("append mach_vm_map: {e}"))?; count += 1;
+                w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: writes.clone(), thread, clock: b.take_host_clock(), net: None }).map_err(|e| format!("append mach_vm_map: {e}"))?; count += 1;
                 b.apply_and_return(0, false, &writes);
             }
             // mach_vm_deallocate: free guest memory (drop the backing + stage-2 unmap).
             Stop::Syscall { num, args } if num == MACH_VM_DEALLOCATE => {
                 b.guest_munmap(args[1], args[2]);
-                w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock() }).map_err(|e| format!("append mach_vm_dealloc: {e}"))?; count += 1;
+                w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock(), net: None }).map_err(|e| format!("append mach_vm_dealloc: {e}"))?; count += 1;
                 b.set_x0_err_and_return(0, false);
             }
             // mach_vm_protect: M13 routes it into the box like mprotect(74), through the SAME
@@ -909,7 +909,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
             // protection only. Writes nothing itself, so it records like mprotect.
             Stop::Syscall { num, args } if num == MACH_VM_PROTECT => {
                 b.guest_mprotect(args[1], args[2], args[4]);
-                w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock() }).map_err(|e| format!("append mach_vm_protect: {e}"))?; count += 1;
+                w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock(), net: None }).map_err(|e| format!("append mach_vm_protect: {e}"))?; count += 1;
                 b.set_x0_err_and_return(0, false);
             }
             // mach_msg2 (−47): MIG kernel RPCs. Address-space ops are serviced against GUEST
@@ -951,7 +951,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                         };
                         let writes = vec![Region { ipa: m.data, bytes: reply }];
                         w.append(&Event::Syscall { num, args, ret: machmsg::MACH_MSG_SUCCESS, ret1: 0,
-                            err: false, writes: writes.clone(), thread, clock: b.take_host_clock() })
+                            err: false, writes: writes.clone(), thread, clock: b.take_host_clock(), net: None })
                             .map_err(|e| format!("append mach_msg2 vm_map: {e}"))?; count += 1;
                         b.apply_and_return(machmsg::MACH_MSG_SUCCESS, false, &writes);
                     }
@@ -965,7 +965,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                         let writes = vec![Region { ipa: m.data,
                             bytes: machmsg::encode_mig_error(m.msgh_id, m.reply_port, kr as i32) }];
                         w.append(&Event::Syscall { num, args, ret: machmsg::MACH_MSG_SUCCESS, ret1: 0,
-                            err: false, writes: writes.clone(), thread, clock: b.take_host_clock() })
+                            err: false, writes: writes.clone(), thread, clock: b.take_host_clock(), net: None })
                             .map_err(|e| format!("append mach_msg2 vm_copy: {e}"))?; count += 1;
                         b.apply_and_return(machmsg::MACH_MSG_SUCCESS, false, &writes);
                     }
@@ -980,7 +980,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                         };
                         let writes = vec![Region { ipa: m.data, bytes }];
                         w.append(&Event::Syscall { num, args, ret: machmsg::MACH_MSG_SUCCESS, ret1: 0,
-                            err: false, writes: writes.clone(), thread, clock: b.take_host_clock() })
+                            err: false, writes: writes.clone(), thread, clock: b.take_host_clock(), net: None })
                             .map_err(|e| format!("append mach_msg2 vm_reallocate: {e}"))?; count += 1;
                         b.apply_and_return(machmsg::MACH_MSG_SUCCESS, false, &writes);
                     }
@@ -1020,7 +1020,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                         };
                         let writes = vec![Region { ipa: m.data, bytes: reply }];
                         w.append(&Event::Syscall { num, args, ret: machmsg::MACH_MSG_SUCCESS, ret1: 0,
-                            err: false, writes: writes.clone(), thread, clock: b.take_host_clock() })
+                            err: false, writes: writes.clone(), thread, clock: b.take_host_clock(), net: None })
                             .map_err(|e| format!("append mach_msg2 vm_remap: {e}"))?; count += 1;
                         b.apply_and_return(machmsg::MACH_MSG_SUCCESS, false, &writes);
                     }
@@ -1051,7 +1051,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                         let writes = vec![Region { ipa: m.data,
                             bytes: machmsg::encode_get_special_port_reply(m.reply_port, name) }];
                         w.append(&Event::Syscall { num, args, ret: machmsg::MACH_MSG_SUCCESS, ret1: 0,
-                            err: false, writes: writes.clone(), thread, clock: b.take_host_clock() })
+                            err: false, writes: writes.clone(), thread, clock: b.take_host_clock(), net: None })
                             .map_err(|e| format!("append mach_msg2 get_special_port: {e}"))?; count += 1;
                         b.apply_and_return(machmsg::MACH_MSG_SUCCESS, false, &writes);
                     }
@@ -1071,7 +1071,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                         let writes = vec![Region { ipa: m.data,
                             bytes: machmsg::encode_mig_error(m.msgh_id, m.reply_port, machmsg::KERN_SUCCESS) }];
                         w.append(&Event::Syscall { num, args, ret: machmsg::MACH_MSG_SUCCESS, ret1: 0,
-                            err: false, writes: writes.clone(), thread, clock: b.take_host_clock() })
+                            err: false, writes: writes.clone(), thread, clock: b.take_host_clock(), net: None })
                             .map_err(|e| format!("append mach_msg2 set_special_port: {e}"))?; count += 1;
                         b.apply_and_return(machmsg::MACH_MSG_SUCCESS, false, &writes);
                     }
@@ -1088,7 +1088,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                         let writes = vec![Region { ipa: m.data,
                             bytes: machmsg::encode_mig_error(m.msgh_id, m.reply_port, machmsg::KERN_SUCCESS) }];
                         w.append(&Event::Syscall { num, args, ret: machmsg::MACH_MSG_SUCCESS, ret1: 0,
-                            err: false, writes: writes.clone(), thread, clock: b.take_host_clock() })
+                            err: false, writes: writes.clone(), thread, clock: b.take_host_clock(), net: None })
                             .map_err(|e| format!("append mach_msg2 ports_register: {e}"))?; count += 1;
                         b.apply_and_return(machmsg::MACH_MSG_SUCCESS, false, &writes);
                     }
@@ -1102,7 +1102,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                             .map_err(|e| wall_or_bug(retrace_arch::in_context(&format!("reclaim ring ({})", m.msgh_id), e)))?;
                         let writes = vec![Region { ipa: m.data, bytes }];
                         w.append(&Event::Syscall { num, args, ret: machmsg::MACH_MSG_SUCCESS, ret1: 0,
-                            err: false, writes: writes.clone(), thread, clock: b.take_host_clock() })
+                            err: false, writes: writes.clone(), thread, clock: b.take_host_clock(), net: None })
                             .map_err(|e| format!("append mach_msg2 reclaim: {e}"))?; count += 1;
                         b.apply_and_return(machmsg::MACH_MSG_SUCCESS, false, &writes);
                     }
@@ -1114,7 +1114,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                         let writes = vec![Region { ipa: m.data,
                             bytes: machmsg::encode_mig_error(m.msgh_id, m.reply_port, retcode) }];
                         w.append(&Event::Syscall { num, args, ret: machmsg::MACH_MSG_SUCCESS, ret1: 0,
-                            err: false, writes: writes.clone(), thread, clock: b.take_host_clock() })
+                            err: false, writes: writes.clone(), thread, clock: b.take_host_clock(), net: None })
                             .map_err(|e| format!("append mach_msg2 stub: {e}"))?; count += 1;
                         b.apply_and_return(machmsg::MACH_MSG_SUCCESS, false, &writes);
                     }
@@ -1140,7 +1140,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                                 "MACH_SEND_INVALID_DEST"));
                         }
                         w.append(&Event::Syscall { num, args, ret: machmsg::MACH_SEND_INVALID_DEST, ret1: 0,
-                            err: false, writes: vec![], thread, clock: b.take_host_clock() })
+                            err: false, writes: vec![], thread, clock: b.take_host_clock(), net: None })
                             .map_err(|e| format!("append mach_msg2 mq refusal: {e}"))?; count += 1;
                         b.apply_and_return(machmsg::MACH_SEND_INVALID_DEST, false, &[]);
                     }
@@ -1161,7 +1161,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                                 "MACH_RCV_INVALID_NAME"));
                         }
                         w.append(&Event::Syscall { num, args, ret: machmsg::MACH_RCV_REFUSAL, ret1: 0,
-                            err: false, writes: vec![], thread, clock: b.take_host_clock() })
+                            err: false, writes: vec![], thread, clock: b.take_host_clock(), net: None })
                             .map_err(|e| format!("append mach_msg2 mq receive refusal: {e}"))?; count += 1;
                         b.apply_and_return(machmsg::MACH_RCV_REFUSAL, false, &[]);
                     }
@@ -1175,7 +1175,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                         let writes = vec![Region { ipa: m.data,
                             bytes: machmsg::encode_clock_get_time_reply(m.reply_port, sec, nsec) }];
                         w.append(&Event::Syscall { num, args, ret: machmsg::MACH_MSG_SUCCESS, ret1: 0,
-                            err: false, writes: writes.clone(), thread, clock: b.take_host_clock() })
+                            err: false, writes: writes.clone(), thread, clock: b.take_host_clock(), net: None })
                             .map_err(|e| format!("append mach_msg2 clock_get_time: {e}"))?; count += 1;
                         b.apply_and_return(machmsg::MACH_MSG_SUCCESS, false, &writes);
                     }
@@ -1212,7 +1212,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                                 }
                             }
                         }
-                        w.append(&Event::Syscall { num, args, ret, ret1: 0, err, writes, thread, clock: b.take_host_clock() })
+                        w.append(&Event::Syscall { num, args, ret, ret1: 0, err, writes, thread, clock: b.take_host_clock(), net: None })
                             .map_err(|e| format!("append mach_msg2 fwd: {e}"))?; count += 1;
                         b.set_x0_err_and_return(ret, err);
                     }
@@ -1247,7 +1247,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
             // unserviced and must keep reaching it.
             Stop::Syscall { num, args } if num == retrace_arch::MACH_SEMAPHORE_WAIT => {
                 let rc = b.guest_sem_wait(args);
-                w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock() })
+                w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock(), net: None })
                     .map_err(|e| format!("append sem_wait: {e}"))?; count += 1;
                 b.set_x0_err_and_return(rc, false);
             }
@@ -1258,7 +1258,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
             // context both sides rebuild. A refusal ends the recording at a wall before the append.
             Stop::Syscall { num, args } if num == retrace_arch::MACH_SEMAPHORE_TIMEDWAIT => {
                 let rc = b.guest_sem_timedwait(args).map_err(wall_or_bug)?;
-                w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock() })
+                w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock(), net: None })
                     .map_err(|e| format!("append sem_timedwait: {e}"))?; count += 1;
                 b.set_x0_err_and_return(rc, false);
             }
@@ -1268,7 +1268,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
             // switch is the settle's, below the trace. A refusal ends the recording before the append.
             Stop::Syscall { num, args } if num == retrace_arch::MACH_SWTCH_PRI || num == retrace_arch::MACH_THREAD_SWITCH => {
                 let rc = b.guest_yield(num, args).map_err(wall_or_bug)?;
-                w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock() })
+                w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock(), net: None })
                     .map_err(|e| format!("append yield: {e}"))?; count += 1;
                 b.set_x0_err_and_return(rc, false);
             }
@@ -1279,7 +1279,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
             // compared on replay; `guest_reclaim_accounting` checks both pointers with `prepare_reply`.
             Stop::Syscall { num, args } if num == retrace_arch::MACH_VM_RECLAIM_ACCOUNTING => {
                 let (rc, writes) = b.guest_reclaim_accounting(args[1], args[2]);
-                w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err: false, writes: writes.clone(), thread, clock: b.take_host_clock() })
+                w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err: false, writes: writes.clone(), thread, clock: b.take_host_clock(), net: None })
                     .map_err(|e| format!("append reclaim accounting: {e}"))?; count += 1;
                 b.apply_and_return(rc, false, &writes);
             }
@@ -1307,7 +1307,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                      thread was parked reaches this wake, and delivering it there is not \
                      modelled.")));
                 }
-                w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock() })
+                w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock(), net: None })
                     .map_err(|e| format!("append sem_signal: {e}"))?; count += 1;
                 b.set_x0_err_and_return(rc, false);
             }
@@ -1347,7 +1347,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 // Learn the guest's task-port name from task_self_trap (−28) so machmsg routing can
                 // recognize task-destined kernel RPCs. Mirrored on replay from the recorded result.
                 if num == MACH_TASK_SELF && !err { guest_task_port = Some(ret); }
-                w.append(&Event::Syscall { num, args, ret, ret1: 0, err, writes, thread, clock: b.take_host_clock() }).map_err(|e| format!("append mach-trap: {e}"))?; count += 1;
+                w.append(&Event::Syscall { num, args, ret, ret1: 0, err, writes, thread, clock: b.take_host_clock(), net: None }).map_err(|e| format!("append mach-trap: {e}"))?; count += 1;
                 b.set_x0_err_and_return(ret, err);
             }
             // ---- M11-signals ---------------------------------------------------------------
@@ -1385,7 +1385,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 let writes = if args[2] != 0 {
                     vec![Region { ipa: args[2], bytes: retrace_box::encode_oldact(old).to_vec() }]
                 } else { vec![] };
-                w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: writes.clone(), thread, clock: b.take_host_clock() })
+                w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: writes.clone(), thread, clock: b.take_host_clock(), net: None })
                     .map_err(|e| format!("append sigaction: {e}"))?; count += 1;
                 b.apply_and_return(0, false, &writes);
             }
@@ -1409,7 +1409,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 let writes = if args[2] != 0 && b.prepare_reply(args[2], 4) {
                     vec![Region { ipa: args[2], bytes: old.to_le_bytes().to_vec() }]
                 } else { vec![] };
-                w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: writes.clone(), thread, clock: b.take_host_clock() })
+                w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: writes.clone(), thread, clock: b.take_host_clock(), net: None })
                     .map_err(|e| format!("append sigprocmask: {e}"))?; count += 1;
                 b.apply_and_return(0, false, &writes);
                 // M16 Task 9: THE ANCHOR, and the design's load-bearing choice. A signal raised
@@ -1467,7 +1467,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                     let pending = b.threads().pending_of(thread as usize);
                     vec![Region { ipa: args[0], bytes: pending.to_le_bytes().to_vec() }]
                 } else { vec![] };
-                w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: writes.clone(), thread, clock: b.take_host_clock() })
+                w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: writes.clone(), thread, clock: b.take_host_clock(), net: None })
                     .map_err(|e| format!("append sigpending: {e}"))?; count += 1;
                 b.apply_and_return(0, false, &writes);
             }
@@ -1495,7 +1495,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                         bytes: retrace_box::encode_oldstack(retrace_box::oldstack_answer(old, on_alt)).to_vec(),
                     }]
                 } else { vec![] };
-                w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: writes.clone(), thread, clock: b.take_host_clock() })
+                w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: writes.clone(), thread, clock: b.take_host_clock(), net: None })
                     .map_err(|e| format!("append sigaltstack: {e}"))?; count += 1;
                 b.apply_and_return(0, false, &writes);
             }
@@ -1517,7 +1517,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                     let (ret, err) = b.thread_probe(args[0] as u32);
                     (ret, err, vec![])
                 };
-                w.append(&Event::Syscall { num, args, ret, ret1: 0, err, writes, thread, clock: b.take_host_clock() })
+                w.append(&Event::Syscall { num, args, ret, ret1: 0, err, writes, thread, clock: b.take_host_clock(), net: None })
                     .map_err(|e| format!("append signal 0: {e}"))?; count += 1;
                 b.set_x0_err_and_return(ret, err);
             }
@@ -1526,7 +1526,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
             // target is looked at. One landmark, no delivery. Replay's mirror asks the same function.
             Stop::Syscall { num, args }
                 if (num == retrace_arch::SYS_KILL || num == retrace_arch::SYS_PTHREAD_KILL) && Box_::invalid_signal(args[1]) => {
-                w.append(&Event::Syscall { num, args, ret: retrace_arch::EINVAL, ret1: 0, err: true, writes: vec![], thread, clock: b.take_host_clock() })
+                w.append(&Event::Syscall { num, args, ret: retrace_arch::EINVAL, ret1: 0, err: true, writes: vec![], thread, clock: b.take_host_clock(), net: None })
                     .map_err(|e| format!("append bad signal: {e}"))?; count += 1;
                 b.set_x0_err_and_return(retrace_arch::EINVAL, true);
             }
@@ -1538,7 +1538,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
             Stop::Syscall { num, args } if num == retrace_arch::SYS_KILL && b.live_child(args[0]) => {
                 let (ret, _, err, writes) = b.forward_and_diff(num, args);
                 if !err { b.note_child_kill(args[0], args[1]); }
-                w.append(&Event::Syscall { num, args, ret, ret1: 0, err, writes, thread, clock: b.take_host_clock() })
+                w.append(&Event::Syscall { num, args, ret, ret1: 0, err, writes, thread, clock: b.take_host_clock(), net: None })
                     .map_err(|e| format!("append kill of a child: {e}"))?; count += 1;
                 b.set_x0_err_and_return(ret, err);
             }
@@ -1616,7 +1616,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
             // Deliberately NOT followed by set_x0_err_and_return: sigreturn returns no value, and
             // that call would overwrite the x0 and pc just restored from the frame.
             Stop::Syscall { num, args } if num == retrace_arch::SYS_SIGRETURN => {
-                w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock() })
+                w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock(), net: None })
                     .map_err(|e| format!("append sigreturn: {e}"))?; count += 1;
                 if retrace_arch::is_sigreturn_altstack_flag(&args) { b.sigreturn_altstack_flag(); }
                 else { b.sigreturn_restore(args[0], args[2]); }
@@ -1652,7 +1652,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
             // The byte-compare there IS the oracle (symmetry rule 1).
             Stop::Syscall { num, args } if num == retrace_arch::SYS_BSDTHREAD_REGISTER => {
                 let rc = b.guest_bsdthread_register(args);
-                w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock() })
+                w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock(), net: None })
                     .map_err(|e| format!("append bsdthread_register: {e}"))?; count += 1;
                 b.set_x0_err_and_return(rc, false);
             }
@@ -1666,7 +1666,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
             // there IS the oracle (symmetry rule 1).
             Stop::Syscall { num, args } if num == retrace_arch::SYS_WORKQ_OPEN => {
                 let rc = b.guest_workq_open(args);
-                w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock() })
+                w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock(), net: None })
                     .map_err(|e| format!("append workq_open: {e}"))?; count += 1;
                 b.set_x0_err_and_return(rc, false);
             }
@@ -1682,7 +1682,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
             Stop::Syscall { num, args } if num == retrace_arch::SYS_WORKQ_KERNRETURN => {
                 // M46: the Result form both arms share; a refusal still stops the recorder here.
                 let rc = b.try_workq_kernreturn(args).map_err(wall_or_bug)?;
-                w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock() })
+                w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock(), net: None })
                     .map_err(|e| format!("append workq_kernreturn: {e}"))?; count += 1;
                 b.set_x0_err_and_return(rc, false);
             }
@@ -1697,7 +1697,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
             // one this call records.
             Stop::Syscall { num, args } if num == retrace_arch::SYS_KEVENT_QOS => {
                 let rc = b.guest_kevent_qos(args).map_err(wall_or_bug)?;
-                w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock() })
+                w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock(), net: None })
                     .map_err(|e| format!("append kevent_qos: {e}"))?; count += 1;
                 b.set_x0_err_and_return(rc, false);
             }
@@ -1711,7 +1711,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
             // box state. The exit-time full-memory comparison still covers every byte of it.
             Stop::Syscall { num, args } if num == retrace_arch::SYS_KEVENT => {
                 let (rc, err) = b.guest_kevent(args).map_err(wall_or_bug)?;
-                w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err, writes: vec![], thread, clock: b.take_host_clock() })
+                w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err, writes: vec![], thread, clock: b.take_host_clock(), net: None })
                     .map_err(|e| format!("append kevent: {e}"))?; count += 1;
                 b.set_x0_err_and_return(rc, err);
             }
@@ -1722,7 +1722,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
             Stop::Syscall { num, args } if num == retrace_arch::SYS_SETITIMER || num == retrace_arch::SYS_GETITIMER => {
                 let (rc, err) = if num == retrace_arch::SYS_SETITIMER { b.guest_setitimer(args) } else { b.guest_getitimer(args) }
                     .map_err(wall_or_bug)?;
-                w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err, writes: vec![], thread, clock: b.take_host_clock() })
+                w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err, writes: vec![], thread, clock: b.take_host_clock(), net: None })
                     .map_err(|e| format!("append itimer: {e}"))?; count += 1;
                 b.set_x0_err_and_return(rc, err);
             }
@@ -1735,7 +1735,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 if num == retrace_arch::SYS_SIGSUSPEND || num == retrace_arch::SYS_SIGSUSPEND_NOCANCEL => {
                 b.guest_sigsuspend(args).map_err(wall_or_bug)?;
                 if let Some((psig, handler)) = take_pending_delivery(&mut b, thread as usize) {
-                    w.append(&Event::Syscall { num, args, ret: retrace_arch::EINTR, ret1: 0, err: true, writes: vec![], thread, clock: b.take_host_clock() })
+                    w.append(&Event::Syscall { num, args, ret: retrace_arch::EINTR, ret1: 0, err: true, writes: vec![], thread, clock: b.take_host_clock(), net: None })
                         .map_err(|e| format!("append sigsuspend: {e}"))?; count += 1;
                     b.complete_syscall_before_delivery(retrace_arch::EINTR, true);
                     let (dwrites, resume_pc) =
@@ -1746,7 +1746,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                         .map_err(|e| format!("append sigsuspend delivery: {e}"))?; count += 1;
                 } else {
                     b.sigsuspend_block();
-                    w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock() })
+                    w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock(), net: None })
                         .map_err(|e| format!("append sigsuspend: {e}"))?; count += 1;
                     b.set_x0_err_and_return(0, false);
                 }
@@ -1760,13 +1760,13 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 // M63 §6b: a set that holds an end of a pipe a child holds is forwarded as one host call, and its
                 // answer recorded as writes; replay applies them. Any other set is M53's model, below.
                 if let Some((rc, err, writes)) = b.forward_poll_external(num, &args).map_err(wall_or_bug)? {
-                    w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err, writes, thread, clock: b.take_host_clock() })
+                    w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err, writes, thread, clock: b.take_host_clock(), net: None })
                         .map_err(|e| format!("append poll: {e}"))?; count += 1;
                     b.set_x0_err_and_return(rc, err);
                     b.note_child_poll();
                 } else {
                     let (rc, err) = b.guest_poll(num, args).map_err(wall_or_bug)?;
-                    w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err, writes: vec![], thread, clock: b.take_host_clock() })
+                    w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err, writes: vec![], thread, clock: b.take_host_clock(), net: None })
                         .map_err(|e| format!("append poll: {e}"))?; count += 1;
                     b.set_x0_err_and_return(rc, err);
                 }
@@ -1780,7 +1780,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                     continue;
                 }
                 let (ret, err) = b.forward_flock(args).map_err(wall_or_bug)?;
-                w.append(&Event::Syscall { num, args, ret, ret1: 0, err, writes: vec![], thread, clock: b.take_host_clock() })
+                w.append(&Event::Syscall { num, args, ret, ret1: 0, err, writes: vec![], thread, clock: b.take_host_clock(), net: None })
                     .map_err(|e| format!("append flock: {e}"))?; count += 1;
                 b.set_x0_err_and_return(ret, err);
             }
@@ -1795,7 +1795,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 b.would_block(num, args)?;
                 let (ret, err, writes, console_write) = b.guest_iovec(num, args).map_err(wall_or_bug)?;
                 if let Some((stream, bytes)) = console_write { console.write(stream, &bytes); }
-                w.append(&Event::Syscall { num, args, ret, ret1: 0, err, writes, thread, clock: b.take_host_clock() })
+                w.append(&Event::Syscall { num, args, ret, ret1: 0, err, writes, thread, clock: b.take_host_clock(), net: None })
                     .map_err(|e| format!("append iovec: {e}"))?; count += 1;
                 b.set_x0_err_and_return(ret, err);
                 b.note_fd_effects(num, args, ret, 0, err).map_err(wall_or_bug)?;
@@ -1813,7 +1813,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
             // gets its real answer at the wake (Global Constraints).
             Stop::Syscall { num, args } if retrace_arch::is_psynch(num) => {
                 let rc = b.guest_psynch(num, args).map_err(wall_or_bug)?;
-                w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock() })
+                w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock(), net: None })
                     .map_err(|e| format!("append psynch: {e}"))?; count += 1;
                 b.set_x0_err_and_return(rc, false);
             }
@@ -1828,7 +1828,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
             // call, and its real answer comes at the wake into a context both sides rebuild.
             Stop::Syscall { num, args } if retrace_arch::is_semwait(num) => {
                 let rc = b.guest_semwait_signal(num, args).map_err(wall_or_bug)?;
-                w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock() })
+                w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock(), net: None })
                     .map_err(|e| format!("append __semwait_signal: {e}"))?; count += 1;
                 b.set_x0_err_and_return(rc, false);
             }
@@ -1846,7 +1846,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
             // comparison still covers it, which is what keeps this honest rather than merely quiet.
             Stop::Syscall { num, args } if num == retrace_arch::SYS_BSDTHREAD_CREATE => {
                 let rc = b.guest_bsdthread_create(args);
-                w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock() })
+                w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock(), net: None })
                     .map_err(|e| format!("append bsdthread_create: {e}"))?; count += 1;
                 b.set_x0_err_and_return(rc, false);
             }
@@ -1857,7 +1857,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
             // divergence oracle, and a hardcoded `ret: 0` would leave it permanently vacuous.
             Stop::Syscall { num, args } if num == retrace_arch::SYS_BSDTHREAD_TERMINATE => {
                 let rc = b.guest_bsdthread_terminate(args);
-                w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock() })
+                w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock(), net: None })
                     .map_err(|e| format!("append bsdthread_terminate: {e}"))?; count += 1;
                 // Task 8 fix round 1, M-4 panicked here because "no scheduler exists yet to switch
                 // the vCPU away from it". M14 TASK 9 IS THAT SCHEDULER, so the panic is now
@@ -1887,7 +1887,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
             // no `Err` variant left for this arm to turn into `err: true`.
             Stop::Syscall { num, args } if num == retrace_arch::SYS_ULOCK_WAIT => {
                 let rc = b.guest_ulock_wait(args);
-                w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock() })
+                w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock(), net: None })
                     .map_err(|e| format!("append ulock_wait: {e}"))?; count += 1;
                 b.set_x0_err_and_return(rc, false);
             }
@@ -1941,7 +1941,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                              modelled.")));
                     }
                 }
-                w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock() })
+                w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock(), net: None })
                     .map_err(|e| format!("append ulock_wake: {e}"))?; count += 1;
                 b.set_x0_err_and_return(rc, false);
                 if let Some(&wtid) = deliver_to.first() {
@@ -2007,7 +2007,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 flush_console();
                 let out = b.spawn_child(&args).map_err(|u| u.marked())?;
                 w.append(&Event::Syscall { num, args, ret: out.ret, ret1: 0, err: out.err, writes: out.writes, thread,
-                                           clock: b.take_host_clock() })
+                                           clock: b.take_host_clock(), net: None })
                     .map_err(|e| format!("append child spawn: {e}"))?; count += 1;
                 b.set_x0_err_and_return(out.ret, out.err);
                 b.note_fd_effects(num, args, out.ret, 0, out.err).map_err(wall_or_bug)?;
@@ -2110,7 +2110,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 if std::env::var_os("RETRACE_CHILD_QUIET").is_none() {
                     say_err(&retrace_arch::refused_line(&retrace_arch::syscall_display(num), "EAGAIN"));
                 }
-                w.append(&Event::Syscall { num, args, ret: e, ret1: 0, err: true, writes: vec![], thread, clock: b.take_host_clock() })
+                w.append(&Event::Syscall { num, args, ret: e, ret1: 0, err: true, writes: vec![], thread, clock: b.take_host_clock(), net: None })
                     .map_err(|e| format!("append fork refusal: {e}"))?; count += 1;
                 b.apply_and_return(e, true, &[]);
             }
@@ -2120,7 +2120,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
             // the event carries no writes. A refusal panics before anything is appended (R5).
             Stop::Syscall { num, args } if num == retrace_arch::SYS_MADVISE => {
                 let zeros = b.guest_madvise(args).map_err(wall_or_bug)?;
-                w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock() })
+                w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock(), net: None })
                     .map_err(|e| format!("append madvise: {e}"))?; count += 1;
                 b.apply_and_return(0, false, &zeros);
             }
@@ -2130,7 +2130,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
             // thread table, so nothing is recorded but the return (the replay mirror recomputes it).
             Stop::Syscall { num, args } if num == retrace_arch::SYS_THREAD_SELFID => {
                 let id = b.guest_thread_selfid();
-                w.append(&Event::Syscall { num, args, ret: id, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock() })
+                w.append(&Event::Syscall { num, args, ret: id, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock(), net: None })
                     .map_err(|e| format!("append thread_selfid: {e}"))?; count += 1;
                 b.set_x0_err_and_return(id, false);
             }
@@ -2160,7 +2160,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                         | retrace_box::MacSyscall::QuarantineSetinfoFd { .. }
                         | retrace_box::MacSyscall::QuarantineAnswer { .. }) => b.host_quarantine(c),
                 };
-                w.append(&Event::Syscall { num, args, ret, ret1: 0, err, writes: writes.clone(), thread, clock: b.take_host_clock() })
+                w.append(&Event::Syscall { num, args, ret, ret1: 0, err, writes: writes.clone(), thread, clock: b.take_host_clock(), net: None })
                     .map_err(|e| format!("append __mac_syscall: {e}"))?; count += 1;
                 b.apply_and_return(ret, err, &writes);
             }
@@ -2287,7 +2287,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 if num == retrace_arch::SYS_GETTIMEOFDAY && args[2] != 0 && !err {
                     writes.push(b.synthesize_mach_time_out(args[2]));
                 }
-                w.append(&Event::Syscall { num, args, ret, ret1, err, writes, thread, clock: b.take_host_clock() }).map_err(|e| format!("append syscall: {e}"))?; count += 1;
+                w.append(&Event::Syscall { num, args, ret, ret1, err, writes, thread, clock: b.take_host_clock(), net: None }).map_err(|e| format!("append syscall: {e}"))?; count += 1;
                 b.set_x0_err_and_return(ret, err);
                 // M48 §3c: what the call did to the guest's kqueues and pipes (Box_::note_fd_effects),
                 // after its return is set, as replay's generic mirror does. A refusal stops the
@@ -2991,7 +2991,7 @@ impl ReplaySession {
                         || num == retrace_arch::SYS_PTHREAD_SIGMASK {
                         let (rret, rerr, rwrites) = match self.events.get(self.idx) {
                             Some(Event::Syscall { num: rn, args: ra, ret, ret1: _, err, writes,
-                                                  thread: rthread, clock: _ }) if *rn == num && *ra == args => {
+                                                  thread: rthread, clock: _, net: _ }) if *rn == num && *ra == args => {
                                 // This arm consumes a recorded Event::Syscall landmark and RETURNS
                                 // before ever reaching the generic dispatch, so — exactly like the
                                 // caught-raise and sigreturn mirrors above — it needs its own call
@@ -3078,7 +3078,7 @@ impl ReplaySession {
                         };
                     }
                     match self.events.get(self.idx) {
-                        Some(Event::Syscall { num: rn, args: ra, ret, ret1, err, writes, thread: rthread, clock: _ }) => {
+                        Some(Event::Syscall { num: rn, args: ra, ret, ret1, err, writes, thread: rthread, clock: _, net: _ }) => {
                             if num != *rn || args != *ra {
                                 return Err(Divergence { landmark: self.idx, pc,
                                     detail: format!("syscall mismatch: live (num={num}, args={args:?}) != recorded (num={rn}, args={ra:?})") });
