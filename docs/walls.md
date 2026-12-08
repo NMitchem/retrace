@@ -255,7 +255,7 @@ blocked thread runnable when the call can complete.
 A connection to or from a program outside this one (another process, such as a child the program starts) goes to
 the host, and works while the program doesn't wait on it as its own clock runs: a non-blocking `accept` or `recv`
 spin, a lone blocking `accept` with no other thread able to run and no timer, a `poll` with a timeout on the
-connection. Three walls surround that:
+connection. Four walls surround that:
 
 - `thread N waits for a connection from outside the program on fd M while its clock runs: deciding whether the
   connection or a timer comes first would need that order recorded, which retrace does not do`: a thread waits in
@@ -266,16 +266,17 @@ connection. Three walls surround that:
   recorded, which retrace does not do` (also `poll`, `select`, `pselect`): a thread waits with no timer on a
   listener through a kqueue or a poll set, the shape of mio and tokio. Which connection wakes it would have to be
   recorded. Wait in a blocking `accept` instead, or poll with a timeout and a non-blocking `accept`.
-- `connect on fd N: the listener's backlog is full; waiting for a slot is not modelled`: a connection inside the
-  program found the listener's queue full (a `listen` backlog the program set, with more connections than that
-  waiting for `accept`). Natively the connect waits for the server to accept one. Accept sooner, or raise the
-  backlog.
 - `threads N and M wait for connections from outside the program: which arrives first would need that order
   recorded, which retrace does not do`: two threads wait for connections with nothing else to run. Accept on
   one thread, or poll both listeners from one.
 - `kevent on fd N: a socket connected to a peer outside the program; waiting for its readiness is not
   modelled`: the readiness of such a connection comes from the host. Use `poll` with a timeout, or a
   non-blocking read.
+
+A connection inside the program can stop at its listener's queue: `connect on fd N: the listener's backlog is
+full; waiting for a slot is not modelled` (a `listen` backlog the program set, with more connections than that
+waiting for `accept`). Natively the connect waits for the server to accept one. Accept sooner, or raise the
+backlog.
 
 A handled signal that arrives while a thread waits in `poll`, a condition variable or a mutex stops the
 recording here too (see [Signals](#signals)). A signal that ends a `sleep`, a `sigsuspend`, a semaphore wait
