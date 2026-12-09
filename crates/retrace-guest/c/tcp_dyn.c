@@ -38,6 +38,8 @@
 //   tcp_dyn shutrdlate    a write that reaches an end which shut its read side (still open) resets the writer: ECONNRESET, 0, EPIPE
 //   tcp_dyn shutclosewake a thread parked in a blocking read returns 0 when its peer shuts down both ways and closes with bytes held
 //   tcp_dyn shutrdbig  a blocking write of 1 MiB to an end whose peer shut its read side, SIGPIPE ignored: its return and errno
+//   tcp_dyn shutrdreply  the end that shut its read side writes back to the writer it reset: what each call answers
+//   tcp_dyn shutrdinflight  262144 bytes written, then the receiver shuts its read side before the host has delivered them all
 //   tcp_dyn parksig    a handled SIGUSR1 to a thread parked in recv (a wall under retrace)
 // Modes with a peer outside the program take the path of tcp_peer_dyn as argv[2]; none of them sets `alarm`, which
 // would be a deadline (the peer exits on its own timeout, and every run is bounded by its test):
@@ -52,6 +54,14 @@
 //   tcp_dyn childreadbefore <peer> the same with a 3 s sleeper: the peer's bytes come before its deadline, so the read goes on
 //   tcp_dyn childreadvrun <peer>   childreadrun with readv (a wall under retrace)
 //   tcp_dyn childwriterun <peer>   a full send buffer to a peer that never reads, a runnable worker, then a blocking write (a wall under retrace)
+//   tcp_dyn childreadclock <peer>  the same as childreadbefore, printing whether the clock moved at least 1 s across the read (it does)
+//   tcp_dyn childreadvbefore <peer> childreadbefore with readv (the peer answers before the sleeper's deadline)
+//   tcp_dyn childwaitall <peer>    the peer `twosend`s "lat", then "e\n" 1.5 s later; a thread prints `timer` at 300 ms while main's
+//                             recv(MSG_WAITALL) of 5 bytes waits for all of them (a wall under retrace: the clock runs)
+//   tcp_dyn childwaiteof <peer>    the peer `slowsend`s "late\n" and exits; a 3 s sleeper; recv(MSG_WAITALL) of 10 bytes returns the 5 at the peer's close
+//   tcp_dyn childacceptread <peer> a thread waits in accept on a listener, main reads from the first peer's connection (bytes at 1.5 s), and a
+//                             second peer connects to the listener at 0.5 s: natively the accept returns first (a wall under retrace)
+//   tcp_dyn childacceptreadtimed <peer> the same with a 3 s sleeper, so a timer exists (a wall under retrace)
 //   tcp_dyn twoaccept         two threads blocked in accept on two listeners, no peer (a wall under retrace)
 //   tcp_dyn handoff           a listener passed to a child by a file action (a wall under retrace)
 //   tcp_dyn kqout <peer>      kevent on the accepted connection from the peer (a wall under retrace)
@@ -1286,6 +1296,155 @@ static void mode_shutrdbig(void) {
     close(l);
 }
 
+// Task 10e (measured: the review's probe). The end that shut its read side (`s`) resets the writer (`c`) when `c`'s bytes
+// reach it; then `s` writes back to `c`, and `c` reads.
+static void mode_shutrdreply(void) {
+    int c, s;
+    int l = bpair(&c, &s);
+    RC("shutdown SHUT_RD", shutdown(s, SHUT_RD));
+    RC("write", write(c, "hello", 5));
+    char b[8];
+    RC("client read", read(c, b, sizeof b));
+    RC("client read again", read(c, b, sizeof b));
+    RC("server write", write(s, "reply", 5));
+    RC("client read after", read(c, b, sizeof b));
+    close(c);
+    close(s);
+    close(l);
+}
+
+// 262144 bytes (the model's whole capacity) are written and the receiver shuts its read side at once, while the host still holds
+// part of them in the writer's buffer. The model says they had all arrived and were discarded, so the writer is not reset by them;
+// the recorder waits for them before it forwards the shutdown. Natively this races (the late bytes reset the writer after the
+// shutdown), so the row pins retrace's lines and is not compared with native. An unreaped child makes the nap real host time under
+// retrace, so bytes that were still on their way would have landed by the send.
+static void mode_shutrdinflight(void) {
+    int c, s;
+    int l = bpair(&c, &s);
+    static char big[262144];
+    memset(big, 'x', sizeof big);
+    char *const av[] = { "/usr/bin/true", 0 };
+    spawn_with(av, 0);
+    RC("write", write(c, big, sizeof big));
+    RC("shutdown SHUT_RD", shutdown(s, SHUT_RD));
+    nap(300);
+    RC("client send", send(c, "x", 1, MSG_NOSIGNAL));
+    char b[8];
+    RC("client read", read(c, b, sizeof b));
+    RC("client read again", read(c, b, sizeof b));
+    close(c);
+    close(s);
+    close(l);
+}
+
+// ---- M65 task 10e: the outside read's wait is on the program's clock, and a listener's thread is not forgotten ----
+
+// The same as childreadbefore, with the clock read around the read: the peer's 1.5 s of waiting is time the program lived through.
+static void mode_childreadclock(const char *peer) {
+    pid_t pid;
+    int c = slow_peer(peer, &pid);
+    pthread_t t;
+    pthread_create(&t, 0, long_sleeper, 0);
+    nap(10);
+    long t0 = now_ms();
+    late_read(c);
+    long dt = now_ms() - t0;
+    SAY("the clock moved at least 1 s across the read: %s", dt >= 1000 ? "yes" : "no");
+    pthread_join(t, 0);
+    reap(pid);
+}
+// childreadbefore with readv, whose record arm is not the generic one. The stall watch (RETRACE_STALL_SECS=1 in the test) must
+// treat the host wait as blocking in both.
+static void mode_childreadvbefore(const char *peer) {
+    pid_t pid;
+    int c = slow_peer(peer, &pid);
+    pthread_t t;
+    pthread_create(&t, 0, long_sleeper, 0);
+    nap(10);
+    char b[32];
+    struct iovec v = { b, sizeof b };
+    long n = readv(c, &v, 1);
+    if (n > 0) SAY("readv %ld bytes: %.*s", n, (int)n - 1, b);
+    else RC("readv", n);
+    pthread_join(t, 0);
+    reap(pid);
+}
+// `recv(MSG_WAITALL)` of `want` bytes: what it returns, as `late_read` prints it.
+static void waitall_read(int c, int want) {
+    char b[32];
+    long n = recv(c, b, want, MSG_WAITALL);
+    if (n > 0) SAY("recv %ld bytes: %.*s", n, (int)n - 1, b);
+    else RC("recv", n);
+}
+// 3 of the 5 bytes are there when main reads, the rest 1.5 s later, and a timer is due at 300 ms. Natively `timer` prints first.
+static void mode_childwaitall(const char *peer) {
+    pid_t pid;
+    struct sockaddr_storage la;
+    int l = listener(AF_INET, "127.0.0.1", &la, 8);
+    char p[16];
+    snprintf(p, sizeof p, "%d", ntohs(portof(&la)));
+    char *const av[] = { (char *)peer, "twosend", p, 0 };
+    pid = spawn_with(av, 0);
+    int c = accept(l, 0, 0);
+    if (c < 0) { RC("accept", c); exit(1); }
+    SAY("accept ok");
+    pthread_t t;
+    pthread_create(&t, 0, timer_thread, 0);
+    nap(10);
+    SAY("before the read");
+    waitall_read(c, 5);
+    pthread_join(t, 0);
+    reap(pid);
+}
+// The peer sends 5 bytes and exits: a recv(MSG_WAITALL) of 10 returns the 5 at its close, not at a length it will never reach.
+static void mode_childwaiteof(const char *peer) {
+    pid_t pid;
+    int c = slow_peer(peer, &pid);
+    pthread_t t;
+    pthread_create(&t, 0, long_sleeper, 0);
+    nap(10);
+    waitall_read(c, 10);
+    pthread_join(t, 0);
+    reap(pid);
+}
+
+// A thread waits in accept on `g_lo`, and a second peer connects to it at 0.5 s; main reads from the first peer's connection,
+// whose bytes come at 1.5 s. Natively the accept returns first, then the read.
+static int g_lo;
+static void *accept_thread(void *arg) {
+    (void)arg;
+    int c = accept(g_lo, 0, 0);
+    if (c < 0) { RC("thread accept", c); return 0; }
+    SAY("thread accept ok");
+    close(c);
+    return 0;
+}
+static void accept_beside_read(const char *peer, int timed) {
+    struct sockaddr_storage la;
+    g_lo = listener(AF_INET, "127.0.0.1", &la, 8);
+    char p[16];
+    snprintf(p, sizeof p, "%d", ntohs(portof(&la)));
+    char *const first[] = { (char *)peer, "slowsend", p, 0 };
+    pid_t a = spawn_with(first, 0);
+    int c = accept(g_lo, 0, 0);
+    if (c < 0) { RC("accept", c); exit(1); }
+    SAY("accept ok");
+    char *const second[] = { (char *)peer, "holdconnect", p, 0 };
+    pid_t b = spawn_with(second, 0);
+    pthread_t t, sleeper;
+    pthread_create(&t, 0, accept_thread, 0);
+    if (timed) pthread_create(&sleeper, 0, long_sleeper, 0);
+    nap(10);
+    SAY("before the read");
+    late_read(c);
+    pthread_join(t, 0);
+    if (timed) pthread_join(sleeper, 0);
+    reap(a);
+    reap(b);
+}
+static void mode_childacceptread(const char *peer) { accept_beside_read(peer, 0); }
+static void mode_childacceptreadtimed(const char *peer) { accept_beside_read(peer, 1); }
+
 int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IONBF, 0);
     signal(SIGPIPE, SIG_IGN);
@@ -1294,7 +1453,8 @@ int main(int argc, char **argv) {
     // A mode that waits on a peer outside the program must have no timer (see the header), so no alarm.
     static const char *const quiet[] = { "child", "childspin", "twoaccept", "kqout", "ctimeout", "kqwait", "pollwait",
         "childreadtimer", "childreadrun", "childreadtimeo", "childread", "childreadbefore", "childreadvrun",
-        "childwriterun" };
+        "childwriterun", "childreadclock", "childreadvbefore", "childwaitall", "childwaiteof", "childacceptread",
+        "childacceptreadtimed" };
     int alarmed = 1;
     for (unsigned i = 0; i < sizeof quiet / sizeof *quiet; i++) if (!strcmp(m, quiet[i])) alarmed = 0;
     if (alarmed) alarm(60);
@@ -1347,6 +1507,14 @@ int main(int argc, char **argv) {
     else if (!strcmp(m, "childreadvrun")) mode_childreadvrun(peer);
     else if (!strcmp(m, "childwriterun")) mode_childwriterun(peer);
     else if (!strcmp(m, "shutrdbig")) mode_shutrdbig();
+    else if (!strcmp(m, "shutrdreply")) mode_shutrdreply();
+    else if (!strcmp(m, "shutrdinflight")) mode_shutrdinflight();
+    else if (!strcmp(m, "childreadclock")) mode_childreadclock(peer);
+    else if (!strcmp(m, "childreadvbefore")) mode_childreadvbefore(peer);
+    else if (!strcmp(m, "childwaitall")) mode_childwaitall(peer);
+    else if (!strcmp(m, "childwaiteof")) mode_childwaiteof(peer);
+    else if (!strcmp(m, "childacceptread")) mode_childacceptread(peer);
+    else if (!strcmp(m, "childacceptreadtimed")) mode_childacceptreadtimed(peer);
     else if (!strcmp(m, "twoaccept")) mode_twoaccept();
     else if (!strcmp(m, "handoff")) mode_handoff();
     else if (!strcmp(m, "kqout")) mode_kqout(peer);

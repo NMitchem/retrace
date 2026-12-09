@@ -1822,6 +1822,9 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                     retrace_box::TcpWrite::Clip(n) => b.guest_iovec(num, args, b.send_skip(), Some(n)).map_err(wall_or_bug)?,
                     retrace_box::TcpWrite::Plain => b.guest_iovec(num, args, b.send_skip(), None).map_err(wall_or_bug)?,
                 };
+                // M65 10e: a readv or writev on a connection to a program outside this one waits on the host as the generic arm's
+                // calls do: the stall watch restarts after it, or its wait would print a false "has run 20 s without blocking".
+                b.note_child_wait(num, &args);
                 if let Some((stream, bytes)) = console_write { console.write(stream, &bytes); }
                 w.append(&Event::Syscall { num, args, ret, ret1: 0, err, writes, thread, clock: b.take_host_clock(), net: None })
                     .map_err(|e| format!("append iovec: {e}"))?; count += 1;
