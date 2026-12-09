@@ -629,16 +629,21 @@ fn kevent_waiting_on_a_listener_alone_is_a_wall() { listener_alone_wall("kqwait"
 fn poll_waiting_on_a_listener_alone_is_a_wall() { listener_alone_wall("pollwait", "poll", "before the wait\n"); }
 
 // ---- M65 task 10d: a blocking read on a connection from a peer outside the program ----
-// The peer here is `tcp_peer_dyn slowsend`: it connects at once and sends "late\n" 1.5 s later. Before this task a
-// blocking read on such a connection was forwarded as a real host wait, during which no other thread ran and the
-// program's clock stood still. Natively another thread runs, or a timer fires, while the read waits; a recording that
-// froze both could never come to the program's next step (charpente's proxy test hung for good this way).
+// The peer here is `tcp_peer_dyn slowsend`: it connects at once and sends "late\n" 1.5 s after the program's go, a byte the
+// program writes on a pipe at the call under test (see `tcp_dyn.c`: from the thread that natively runs during the wait where
+// a wall row has one, else from main just before the call). Counted from the peer's own start instead, a row's outcome
+// depended on how long the program took to reach the call: under a loaded machine it arrived after the peer had answered.
+// Before this task a blocking read on such a connection was forwarded as a real host wait, during which no other thread ran
+// and the program's clock stood still. Natively another thread runs, or a timer fires, while the read waits; a recording
+// that froze both could never come to the program's next step (charpente's proxy test hung for good this way).
 
 /// The one wall line of a blocking call on an outside connection, with `<call>` and `<fd>` taken from it: the text before and
 /// after them is asserted by value. `calls` are the names the guest's libc may reach the call by (the plain and the
 /// `_nocancel` twin), and `tail` is everything after `fd <fd>`.
-fn outside_wait_wall(mode: &str, stdout: &str, calls: &[&str], tail: &str) {
-    let line = assert_wall_args(&[mode, PEER], 20, stdout, "thread 0 waits in ", tail, "threads");
+fn outside_wait_wall(mode: &str, stdout: &str, calls: &[&str], tail: &str) { outside_wait_wall_args(&[mode, PEER], stdout, calls, tail) }
+
+fn outside_wait_wall_args(args: &[&str], stdout: &str, calls: &[&str], tail: &str) {
+    let line = assert_wall_args(args, 20, stdout, "thread 0 waits in ", tail, "threads");
     let rest = line.strip_prefix("retrace: unsupported: thread 0 waits in ").unwrap();
     let (call, rest) = rest.split_once(" on fd ").unwrap_or_else(|| panic!("{line}"));
     assert!(calls.contains(&call), "the call is named as {calls:?}: {line}");
@@ -673,8 +678,8 @@ fn a_readv_on_an_outside_connection_while_another_thread_could_run_is_a_wall() {
     outside_wait_wall("childreadvrun", "accept ok\n", &["readv", "readv_nocancel"], COULD_RUN);
 }
 
-/// The write side: the peer never reads, so non-blocking writes fill the send buffer, and a blocking `write` that
-/// would wait for room, with a thread that could run, is the same wall.
+/// The write side: the peer does not read, so non-blocking writes fill the send buffer (until it is steady: the first
+/// EAGAIN is not a full buffer), and a blocking `write` that would wait for room, with a thread that could run, is the same wall.
 #[test]
 fn a_write_on_an_outside_connection_while_another_thread_could_run_is_a_wall() {
     outside_wait_wall("childwriterun", "accept ok\nsend buffer full: yes\n", &["write", "write_nocancel"], COULD_RUN);
@@ -702,6 +707,42 @@ fn a_read_the_peer_answers_before_the_timer_matches_native() {
 fn a_read_on_an_outside_connection_with_nothing_else_to_run_matches_native() {
     let out = matches_native(&["childread", PEER]);
     assert_eq!(out, "accept ok\nread 5 bytes: late\nwaitpid ok exit=0\n");
+}
+
+/// Task 10f: the peer's delay counts from the program's go, so a program slow to reach the call (`lag`: 2 s after the accept,
+/// longer than the peer's 1.5 s) meets the same walls. Counted from the peer's own start, each of these failed (no wall, or
+/// the wrong output), as the final gate's `childwriterun` did under load: by the call the host showed the peer's answer and
+/// the call was forwarded.
+#[test]
+fn a_write_wall_holds_for_a_program_slow_to_reach_the_call() {
+    outside_wait_wall_args(&["childwriterun", PEER, "lag"], "accept ok\nsend buffer full: yes\n", &["write", "write_nocancel"], COULD_RUN);
+}
+
+#[test]
+fn a_read_wall_for_a_runnable_thread_holds_for_a_program_slow_to_reach_the_call() {
+    outside_wait_wall_args(&["childreadrun", PEER, "lag"], "accept ok\n", &READ_CALLS, COULD_RUN);
+}
+
+#[test]
+fn a_read_wall_for_a_timer_holds_for_a_program_slow_to_reach_the_call() {
+    outside_wait_wall_args(&["childreadtimer", PEER, "lag"], "accept ok\nbefore the read\n", &READ_CALLS,
+        ", connected to a program outside this one, while its clock runs: deciding whether the peer or a timer comes first \
+         would need that order recorded, which retrace does not do");
+}
+
+#[test]
+fn an_accept_wall_beside_a_read_holds_for_a_program_slow_to_reach_the_call() {
+    accept_beside_read_wall_args(&["childacceptread", PEER, "lag"]);
+}
+
+/// The two rows that compare with native and depend on the wait's length: the read's own 200 ms timeout comes before the peer's
+/// bytes, and the clock moves by the peer's 1.5 s across the read.
+#[test]
+fn a_read_timeout_and_a_clock_wait_hold_for_a_program_slow_to_reach_the_call() {
+    let out = matches_native(&["childreadtimeo", PEER, "lag"]);
+    assert_eq!(out, "accept ok\nsetsockopt SO_RCVTIMEO rc=0\nread rc=-1 errno=EAGAIN\nwaitpid ok exit=0\n");
+    let out = matches_native(&["childreadclock", PEER, "lag"]);
+    assert_eq!(out, "accept ok\nread 5 bytes: late\nthe clock moved at least 1 s across the read: yes\nwaitpid ok exit=0\n");
 }
 
 /// A blocking write larger than the buffers to an in-program end whose peer shut its read side. Natively the peer discards
@@ -800,12 +841,14 @@ fn a_waitall_recv_the_peers_close_ends_matches_native() {
 /// The tail of the new wall's line, after `fd <l> while thread 0 waits in <call> on fd <fd>`.
 const ACCEPT_BESIDE_READ: &str = ", connected to a program outside this one: which comes first would need that order recorded, which retrace does not do";
 
-/// A thread waits in `accept` on a listener, and main blocks in a `read` on a connection to the first peer (bytes at 1.5 s)
-/// while a second peer connects to the listener at 0.5 s: natively the accept returns first. The read waits on the host with
+/// A thread waits in `accept` on a listener, and main blocks in a `read` on a connection to the first peer (bytes 1.5 s after
+/// its go) while a second peer connects to the listener 0.5 s after its own go: natively the accept returns first. The read waits on the host with
 /// no deadline in the program, and the accept thread, which is not runnable, never gets the connection: it is a wall that names
 /// both calls. (Before the fix: no wall, and `read 5 bytes` printed before `thread accept ok`.)
-fn accept_beside_read_wall(mode: &str) {
-    let line = assert_wall_args(&[mode, PEER], 20, "accept ok\nbefore the read\n", "thread 1 waits for a connection from outside the program on fd ",
+fn accept_beside_read_wall(mode: &str) { accept_beside_read_wall_args(&[mode, PEER]) }
+
+fn accept_beside_read_wall_args(args: &[&str]) {
+    let line = assert_wall_args(args, 20, "accept ok\nbefore the read\n", "thread 1 waits for a connection from outside the program on fd ",
         ACCEPT_BESIDE_READ, "threads");
     let rest = line.strip_prefix("retrace: unsupported: thread 1 waits for a connection from outside the program on fd ").unwrap();
     let (l, rest) = rest.split_once(" while thread 0 waits in ").unwrap_or_else(|| panic!("{line}"));

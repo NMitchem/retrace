@@ -42,26 +42,37 @@
 //   tcp_dyn shutrdinflight  262144 bytes written, then the receiver shuts its read side before the host has delivered them all
 //   tcp_dyn parksig    a handled SIGUSR1 to a thread parked in recv (a wall under retrace)
 // Modes with a peer outside the program take the path of tcp_peer_dyn as argv[2]; none of them sets `alarm`, which
-// would be a deadline (the peer exits on its own timeout, and every run is bounded by its test):
+// would be a deadline (the peer exits on its own timeout, and every run is bounded by its test). A timed peer counts its delay
+// from the program's go, one byte on a pipe that is the peer's stdin, so that how long the program took to reach the call under test
+// changes nothing (a loaded machine used to arrive after the peer had answered). Who sends the go:
+//   - a row that ends at a wall decided before anything is waited for, or by a timer, has a thread that natively runs during the wait
+//     (`worker_thread`, `timer_thread`): that thread sends it, after its line. Under retrace the thread never runs, no go is ever
+//     sent, and the wall cannot be raced, however slowly the program arrives;
+//   - every other row sends it from main just before the call, so the peer's delay counts from there.
 //   tcp_dyn child <peer>      a blocking accept of the peer's connection with no other thread and no timer, a line each way, waitpid
 //   tcp_dyn childspin <peer>  the same with a non-blocking accept spin and a non-blocking read spin, as a test harness's driver
 //   tcp_dyn childtimer <peer> the same while another thread sleeps 60 s (a wall under retrace: the clock runs while it waits)
-//   tcp_dyn childreadtimer <peer>  the peer `slowsend`s "late" after 1.5 s; a thread sleeps 300 ms then prints `timer` while main reads (a wall
-//                             under retrace: the clock runs while main waits on the peer)
+//   tcp_dyn childreadtimer <peer>  the peer `slowsend`s "late" 1.5 s after the go; a thread sleeps 300 ms then prints `timer` while main reads
+//                             (a wall under retrace: the clock runs while main waits on the peer)
 //   tcp_dyn childreadrun <peer>    the same with a thread that prints `worker`, runnable when main reads (a wall under retrace: it could run)
 //   tcp_dyn childreadtimeo <peer>  the same with a 3 s sleeper and SO_RCVTIMEO 200 ms on main's read: EAGAIN, as natively
 //   tcp_dyn childread <peer>       the same with no other thread: main's blocking read gets "late" after the peer's wait
 //   tcp_dyn childreadbefore <peer> the same with a 3 s sleeper: the peer's bytes come before its deadline, so the read goes on
 //   tcp_dyn childreadvrun <peer>   childreadrun with readv (a wall under retrace)
-//   tcp_dyn childwriterun <peer>   a full send buffer to a peer that never reads, a runnable worker, then a blocking write (a wall under retrace)
+//   tcp_dyn childwriterun <peer>   a full send buffer to a peer that does not read until 1.5 s after the go, a runnable worker, then a
+//                             blocking write (a wall under retrace); the go is on the pipe, as the peer must not read the connection
 //   tcp_dyn childreadclock <peer>  the same as childreadbefore, printing whether the clock moved at least 1 s across the read (it does)
 //   tcp_dyn childreadvbefore <peer> childreadbefore with readv (the peer answers before the sleeper's deadline)
-//   tcp_dyn childwaitall <peer>    the peer `twosend`s "lat", then "e\n" 1.5 s later; a thread prints `timer` at 300 ms while main's
+//   tcp_dyn childwaitall <peer>    the peer `twosend`s "lat", then "e\n" 1.5 s after the go; a thread prints `timer` at 300 ms while main's
 //                             recv(MSG_WAITALL) of 5 bytes waits for all of them (a wall under retrace: the clock runs)
 //   tcp_dyn childwaiteof <peer>    the peer `slowsend`s "late\n" and exits; a 3 s sleeper; recv(MSG_WAITALL) of 10 bytes returns the 5 at the peer's close
-//   tcp_dyn childacceptread <peer> a thread waits in accept on a listener, main reads from the first peer's connection (bytes at 1.5 s), and a
-//                             second peer connects to the listener at 0.5 s: natively the accept returns first (a wall under retrace)
+//   tcp_dyn childacceptread <peer> a thread waits in accept on a listener, main reads from the first peer's connection (bytes 1.5 s after the
+//                             go), and a second peer connects to the listener 0.5 s after its go: natively the accept returns first (a wall
+//                             under retrace)
 //   tcp_dyn childacceptreadtimed <peer> the same with a 3 s sleeper, so a timer exists (a wall under retrace)
+// The modes from childreadtimer to childacceptreadtimed also take `lag` as a third argument: the program then waits 2 s after it has
+// accepted the peer's connection and before anything else, as a program slow to reach the call under test would. Nothing it prints
+// changes.
 //   tcp_dyn twoaccept         two threads blocked in accept on two listeners, no peer (a wall under retrace)
 //   tcp_dyn handoff           a listener passed to a child by a file action (a wall under retrace)
 //   tcp_dyn kqout <peer>      kevent on the accepted connection from the peer (a wall under retrace)
@@ -1028,6 +1039,33 @@ static void reap(pid_t pid) {
     SAY("waitpid %s exit=%d", r == pid ? "ok" : "failed", WIFEXITED(st) ? WEXITSTATUS(st) : -1);
 }
 
+// M65 task 10f: a timed peer counts its delay from the program's go. `spawn_go_peer` starts `peer <mode> <port>` with the read end of
+// a new pipe as its stdin and gives the write end back in `*go`; `go_now(*go)` is the one byte, written at the call under test (see
+// "Who sends the go" in the header). The pipe, not the connection, carries it so that a peer which must not read the connection
+// (`childwriterun`'s) is started the same way as the rest.
+static pid_t spawn_go_peer(const char *peer, const char *mode, int port, int *go) {
+    int pfd[2];
+    if (pipe(pfd) != 0) { RC("pipe", -1); exit(1); }
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, pfd[0], 0);
+    posix_spawn_file_actions_addclose(&fa, pfd[0]);
+    posix_spawn_file_actions_addclose(&fa, pfd[1]);
+    char p[16];
+    snprintf(p, sizeof p, "%d", port);
+    char *const av[] = { (char *)peer, (char *)mode, p, 0 };
+    pid_t pid = spawn_with(av, &fa);
+    close(pfd[0]);
+    *go = pfd[1];
+    return pid;
+}
+static void go_now(int go) {
+    if (write(go, "g", 1) != 1) SAY("go write failed");
+}
+// The `lag` argument: a program that takes longer than the peer's 1.5 s to get from the accept to the call under test.
+static int g_lag;
+static void lag_here(void) { if (g_lag) nap(2000); }
+
 /// `spin` selects a non-blocking accept and read loop (no sleep) over the blocking calls.
 static void *sleeper(void *arg) { (void)arg; sleep(60); return 0; }
 
@@ -1166,39 +1204,41 @@ static void mode_ctimeout(const char *peer) {
 
 
 // ---- M65 task 10d: a blocking read on a connection from a peer outside the program ----
-// The peer is `tcp_peer_dyn slowsend`: it connects at once and sends "late\n" 1.5 s later. Every mode here is quiet
-// (no `alarm`): an alarm is a guest deadline, and these modes are about which deadlines exist.
+// The peer is `tcp_peer_dyn slowsend`: it connects at once and sends "late\n" 1.5 s after the program's go (see `spawn_go_peer`).
+// Every mode here is quiet (no `alarm`): an alarm is a guest deadline, and these modes are about which deadlines exist.
 
-/// A listener, the peer, and the accepted connection from it; the peer's pid goes to `*pid`.
-static int slow_peer(const char *peer, pid_t *pid) {
+/// A listener, the peer started as `mode`, and the accepted connection from it; the peer's pid goes to `*pid` and its go pipe's
+/// write end to `*go`.
+static int slow_peer_as(const char *peer, const char *mode, pid_t *pid, int *go) {
     struct sockaddr_storage la;
     int l = listener(AF_INET, "127.0.0.1", &la, 8);
-    char p[16];
-    snprintf(p, sizeof p, "%d", ntohs(portof(&la)));
-    char *const av[] = { (char *)peer, "slowsend", p, 0 };
-    *pid = spawn_with(av, 0);
+    *pid = spawn_go_peer(peer, mode, ntohs(portof(&la)), go);
     int c = accept(l, 0, 0);
     if (c < 0) { RC("accept", c); exit(1); }
     SAY("accept ok");
+    lag_here();
     return c;
 }
+static int slow_peer(const char *peer, pid_t *pid, int *go) { return slow_peer_as(peer, "slowsend", pid, go); }
 static void late_read(int c) {
     char b[32];
     long n = read(c, b, sizeof b);
     if (n > 0) SAY("read %ld bytes: %.*s", n, (int)n - 1, b);
     else RC("read", n);
 }
-static void *timer_thread(void *arg) { (void)arg; nap(300); SAY("timer"); return 0; }
-static void *worker_thread(void *arg) { (void)arg; SAY("worker"); return 0; }
+// These two threads send the peer's go (`arg` is the go pipe's write end) after printing: see "Who sends the go" above.
+static void *timer_thread(void *arg) { nap(300); SAY("timer"); go_now(*(int *)arg); return 0; }
+static void *worker_thread(void *arg) { SAY("worker"); go_now(*(int *)arg); return 0; }
 static void *long_sleeper(void *arg) { (void)arg; nap(3000); return 0; }
 
 // Another thread's timer is due 300 ms from now, the peer's bytes 1.5 s: natively `timer` prints first. The sleeper is
 // asleep with its deadline (main's 10 ms nap lets it block) when main reads, so it is the clock that runs.
 static void mode_childreadtimer(const char *peer) {
     pid_t pid;
-    int c = slow_peer(peer, &pid);
+    int go;
+    int c = slow_peer(peer, &pid, &go);
     pthread_t t;
-    pthread_create(&t, 0, timer_thread, 0);
+    pthread_create(&t, 0, timer_thread, &go);
     nap(10);
     SAY("before the read");
     late_read(c);
@@ -1208,9 +1248,10 @@ static void mode_childreadtimer(const char *peer) {
 // A thread that has not run yet when main reads: natively it prints first, while main waits.
 static void mode_childreadrun(const char *peer) {
     pid_t pid;
-    int c = slow_peer(peer, &pid);
+    int go;
+    int c = slow_peer(peer, &pid, &go);
     pthread_t t;
-    pthread_create(&t, 0, worker_thread, 0);
+    pthread_create(&t, 0, worker_thread, &go);
     late_read(c);
     pthread_join(t, 0);
     reap(pid);
@@ -1218,12 +1259,14 @@ static void mode_childreadrun(const char *peer) {
 // The read's own timeout (200 ms) comes before the sleeper's 3 s and before the peer's bytes: EAGAIN, natively.
 static void mode_childreadtimeo(const char *peer) {
     pid_t pid;
-    int c = slow_peer(peer, &pid);
+    int go;
+    int c = slow_peer(peer, &pid, &go);
     pthread_t t;
     pthread_create(&t, 0, long_sleeper, 0);
     nap(10);
     struct timeval tv = { 0, 200000 };
     RC("setsockopt SO_RCVTIMEO", setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv));
+    go_now(go);
     late_read(c);
     pthread_join(t, 0);
     reap(pid);
@@ -1231,7 +1274,9 @@ static void mode_childreadtimeo(const char *peer) {
 // Nothing else runs and no timer exists: only the peer ends the wait.
 static void mode_childread(const char *peer) {
     pid_t pid;
-    int c = slow_peer(peer, &pid);
+    int go;
+    int c = slow_peer(peer, &pid, &go);
+    go_now(go);
     late_read(c);
     reap(pid);
 }
@@ -1239,10 +1284,12 @@ static void mode_childread(const char *peer) {
 // The peer's bytes (1.5 s) come before the sleeper's deadline (3 s): the read's wait on the host ends first, so it goes on as natively.
 static void mode_childreadbefore(const char *peer) {
     pid_t pid;
-    int c = slow_peer(peer, &pid);
+    int go;
+    int c = slow_peer(peer, &pid, &go);
     pthread_t t;
     pthread_create(&t, 0, long_sleeper, 0);
     nap(10);
+    go_now(go);
     late_read(c);
     pthread_join(t, 0);
     reap(pid);
@@ -1250,9 +1297,10 @@ static void mode_childreadbefore(const char *peer) {
 // childreadrun with `readv`, which record handles in the iovec arm.
 static void mode_childreadvrun(const char *peer) {
     pid_t pid;
-    int c = slow_peer(peer, &pid);
+    int go;
+    int c = slow_peer(peer, &pid, &go);
     pthread_t t;
-    pthread_create(&t, 0, worker_thread, 0);
+    pthread_create(&t, 0, worker_thread, &go);
     char b[32];
     struct iovec v = { b, sizeof b };
     long n = readv(c, &v, 1);
@@ -1261,21 +1309,35 @@ static void mode_childreadvrun(const char *peer) {
     pthread_join(t, 0);
     reap(pid);
 }
-// The write side: the peer never reads, so non-blocking writes fill the buffer and a blocking write waits for room.
+// The write side: the peer never reads, so non-blocking writes fill the buffer and a blocking write waits for room. The go is on
+// the pipe because the peer must not read the connection; the worker sends it, so the peer starts reading (`slowdrain`, which
+// frees the room the write waits for) only after the wait has begun. The program closes its end so that the peer's drain ends.
 static void mode_childwriterun(const char *peer) {
     pid_t pid;
-    int c = slow_peer(peer, &pid);
+    int go;
+    int c = slow_peer_as(peer, "slowdrain", &pid, &go);
     static char big[65536];
     long r;
     int on = 1, off = 0;
     ioctl(c, FIONBIO, &on);
-    while ((r = write(c, big, sizeof big)) > 0) {}
-    SAY("send buffer full: %s", r < 0 && errno == EAGAIN ? "yes" : "no");
+    // The first EAGAIN is not a full buffer: the host's send buffer makes room again as the bytes in it reach the peer's, and grows
+    // while it does. The writes go on, 20 ms apart, until two rounds in a row take nothing; the state is then steady, so the blocking
+    // write meets a full buffer however long the program takes to get there.
+    int full = 0, quiet = 0;
+    while (quiet < 2) {
+        long moved = 0;
+        while ((r = write(c, big, sizeof big)) > 0) moved += r;
+        full = r < 0 && errno == EAGAIN;
+        quiet = moved ? 0 : quiet + 1;
+        nap(20);
+    }
+    SAY("send buffer full: %s", full ? "yes" : "no");
     ioctl(c, FIONBIO, &off);
     pthread_t t;
-    pthread_create(&t, 0, worker_thread, 0);
+    pthread_create(&t, 0, worker_thread, &go);
     RC("write", write(c, big, sizeof big));
     pthread_join(t, 0);
+    close(c);
     reap(pid);
 }
 
@@ -1342,11 +1404,13 @@ static void mode_shutrdinflight(void) {
 // The same as childreadbefore, with the clock read around the read: the peer's 1.5 s of waiting is time the program lived through.
 static void mode_childreadclock(const char *peer) {
     pid_t pid;
-    int c = slow_peer(peer, &pid);
+    int go;
+    int c = slow_peer(peer, &pid, &go);
     pthread_t t;
     pthread_create(&t, 0, long_sleeper, 0);
     nap(10);
     long t0 = now_ms();
+    go_now(go);
     late_read(c);
     long dt = now_ms() - t0;
     SAY("the clock moved at least 1 s across the read: %s", dt >= 1000 ? "yes" : "no");
@@ -1357,12 +1421,14 @@ static void mode_childreadclock(const char *peer) {
 // treat the host wait as blocking in both.
 static void mode_childreadvbefore(const char *peer) {
     pid_t pid;
-    int c = slow_peer(peer, &pid);
+    int go;
+    int c = slow_peer(peer, &pid, &go);
     pthread_t t;
     pthread_create(&t, 0, long_sleeper, 0);
     nap(10);
     char b[32];
     struct iovec v = { b, sizeof b };
+    go_now(go);
     long n = readv(c, &v, 1);
     if (n > 0) SAY("readv %ld bytes: %.*s", n, (int)n - 1, b);
     else RC("readv", n);
@@ -1376,20 +1442,20 @@ static void waitall_read(int c, int want) {
     if (n > 0) SAY("recv %ld bytes: %.*s", n, (int)n - 1, b);
     else RC("recv", n);
 }
-// 3 of the 5 bytes are there when main reads, the rest 1.5 s later, and a timer is due at 300 ms. Natively `timer` prints first.
+// 3 of the 5 bytes are there when main reads, the rest 1.5 s after the go (the timer thread's), and a timer is due at 300 ms.
+// Natively `timer` prints first.
 static void mode_childwaitall(const char *peer) {
     pid_t pid;
+    int go;
     struct sockaddr_storage la;
     int l = listener(AF_INET, "127.0.0.1", &la, 8);
-    char p[16];
-    snprintf(p, sizeof p, "%d", ntohs(portof(&la)));
-    char *const av[] = { (char *)peer, "twosend", p, 0 };
-    pid = spawn_with(av, 0);
+    pid = spawn_go_peer(peer, "twosend", ntohs(portof(&la)), &go);
     int c = accept(l, 0, 0);
     if (c < 0) { RC("accept", c); exit(1); }
     SAY("accept ok");
+    lag_here();
     pthread_t t;
-    pthread_create(&t, 0, timer_thread, 0);
+    pthread_create(&t, 0, timer_thread, &go);
     nap(10);
     SAY("before the read");
     waitall_read(c, 5);
@@ -1399,17 +1465,20 @@ static void mode_childwaitall(const char *peer) {
 // The peer sends 5 bytes and exits: a recv(MSG_WAITALL) of 10 returns the 5 at its close, not at a length it will never reach.
 static void mode_childwaiteof(const char *peer) {
     pid_t pid;
-    int c = slow_peer(peer, &pid);
+    int go;
+    int c = slow_peer(peer, &pid, &go);
     pthread_t t;
     pthread_create(&t, 0, long_sleeper, 0);
     nap(10);
+    go_now(go);
     waitall_read(c, 10);
     pthread_join(t, 0);
     reap(pid);
 }
 
-// A thread waits in accept on `g_lo`, and a second peer connects to it at 0.5 s; main reads from the first peer's connection,
-// whose bytes come at 1.5 s. Natively the accept returns first, then the read.
+// A thread waits in accept on `g_lo`, and a second peer connects to it 0.5 s after its go; main reads from the first peer's
+// connection, whose bytes come 1.5 s after its go. Both goes are written just before the read. Natively the accept returns first,
+// then the read.
 static int g_lo;
 static void *accept_thread(void *arg) {
     (void)arg;
@@ -1422,20 +1491,21 @@ static void *accept_thread(void *arg) {
 static void accept_beside_read(const char *peer, int timed) {
     struct sockaddr_storage la;
     g_lo = listener(AF_INET, "127.0.0.1", &la, 8);
-    char p[16];
-    snprintf(p, sizeof p, "%d", ntohs(portof(&la)));
-    char *const first[] = { (char *)peer, "slowsend", p, 0 };
-    pid_t a = spawn_with(first, 0);
+    int port = ntohs(portof(&la));
+    int go_a, go_b;
+    pid_t a = spawn_go_peer(peer, "slowsend", port, &go_a);
     int c = accept(g_lo, 0, 0);
     if (c < 0) { RC("accept", c); exit(1); }
     SAY("accept ok");
-    char *const second[] = { (char *)peer, "holdconnect", p, 0 };
-    pid_t b = spawn_with(second, 0);
+    lag_here();
+    pid_t b = spawn_go_peer(peer, "holdconnect", port, &go_b);
     pthread_t t, sleeper;
     pthread_create(&t, 0, accept_thread, 0);
     if (timed) pthread_create(&sleeper, 0, long_sleeper, 0);
     nap(10);
     SAY("before the read");
+    go_now(go_a);
+    go_now(go_b);
     late_read(c);
     pthread_join(t, 0);
     if (timed) pthread_join(sleeper, 0);
@@ -1459,6 +1529,7 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < sizeof quiet / sizeof *quiet; i++) if (!strcmp(m, quiet[i])) alarmed = 0;
     if (alarmed) alarm(60);
     const char *peer = argc > 2 ? argv[2] : "";
+    g_lag = argc > 3 && !strcmp(argv[3], "lag");
     if (!strcmp(m, "selfpair")) mode_selfpair();
     else if (!strcmp(m, "kq1")) mode_kq1();
     else if (!strcmp(m, "refused")) mode_refused();
