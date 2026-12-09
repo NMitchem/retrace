@@ -312,6 +312,29 @@ fn explain_stops_at_a_formatting_table_and_says_so() {
     let _ = std::fs::remove_file(&trace);
 }
 
+/// The same as that table row, for a string operand whose assert carries the whole response in its message: the message
+/// holds the blank line between the headers and the body, ahead of its `left:` and `right:` lines. Both sides must still be
+/// read from it, or the chase never starts ("does not show both sides as strings").
+#[test]
+fn explain_follows_a_string_through_a_message_with_a_blank_line() {
+    let Some((trace, o, text)) = chase("strtable") else { return };
+    let p = &o["panics"][0];
+    let op = &p["operand"];
+    assert!(!text.contains("does not show both sides as strings"), "{text}");
+    assert_eq!(op["string"]["byte_index"], 0, "{o}");
+    assert!(op["origin"]["via"].as_array().is_some_and(|v| !v.is_empty()), "no received hop: {o}");
+    let load = op["origin"]["load"]["function"].as_str().unwrap_or("");
+    assert!(load.contains("core::fmt"), "the final read is in the formatting: {o}");
+    assert_eq!(op["origin"]["last_write"]["found"], false, "{o}");
+    assert!(text.contains("no earlier write to it: it holds what it held when the program started"), "{text}");
+    let message = p["message"].as_str().unwrap_or_else(|| panic!("no message: {o}"));
+    assert!(message.contains("\n\n") && message.contains("left: \"3\"") && message.contains("right: \"2\""), "the whole message, blank line kept: {message:?}");
+    // The blank line prints as a bare `retrace:` line, and no line of the text ends in spaces.
+    assert!(text.lines().any(|l| l == "retrace:"), "{text}");
+    assert!(text.lines().all(|l| l == l.trim_end()), "{text}");
+    let _ = std::fs::remove_file(&trace);
+}
+
 /// Two connections: the client's bytes were received by a relay thread and sent on from the same buffer. `explain` crosses
 /// both (two `received` hops) and ends at the line that set the field on the first server, as in `copy`.
 #[test]

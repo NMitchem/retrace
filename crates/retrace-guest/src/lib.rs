@@ -371,7 +371,7 @@ pub const TCP_DYN: &str = concat!(env!("OUT_DIR"), "/tcp_dyn");
 /// `pair`, `pipe`, `bigtcp`, `relay` and `outside <peer>`.
 pub const STREAM_DYN: &str = concat!(env!("OUT_DIR"), "/stream_dyn");
 /// M65 D9: a Rust client asserting on bytes a server thread sent over TCP: modes `copy`, `computed`, `direct`,
-/// `relay`, `table`, `strcopy` and `strcomputed` (see the source's header).
+/// `relay`, `table`, `strcopy`, `strcomputed` and `strtable` (see the source's header).
 pub const TCPCHASE: &str = concat!(env!("OUT_DIR"), "/tcpchase");
 /// M65: the process outside the program for `tcp_dyn`'s child modes.
 pub const TCP_PEER_DYN: &str = concat!(env!("OUT_DIR"), "/tcp_peer_dyn");

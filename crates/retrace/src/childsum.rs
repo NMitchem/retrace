@@ -58,7 +58,8 @@ impl Child {
 
     /// `file:line: message` for a panic.
     pub fn panic_text(p: &ChildPanic) -> String {
-        let msg = p.message.lines().map(str::trim).collect::<Vec<_>>().join(" ");
+        // A message may hold blank lines (an assertion's custom message does): they add no word to the one line.
+        let msg = p.message.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
         if msg.is_empty() { format!("{}:{}", p.file, p.line) } else { format!("{}:{}: {msg}", p.file, p.line) }
     }
 }
@@ -260,6 +261,9 @@ mod tests {
         assert_eq!(c.panics.len(), 1);
         assert_eq!(Child::panic_text(&c.panics[0]), "/w/src/main.rs:12: clitool broke");
         assert!(c.abnormal());
+        // A blank line inside the message is not a second space in the line.
+        let blank = ChildPanic { message: "failed: HTTP/1.1 200 OK\n\n3\nleft: \"3\"".into(), file: "/w/src/main.rs".into(), line: 12 };
+        assert_eq!(Child::panic_text(&blank), "/w/src/main.rs:12: failed: HTTP/1.1 200 OK 3 left: \"3\"");
         let k = crate::json::parse(r#"{"programs":["/a/b"],"ending":{"kind":"crash","signal":"SIGSEGV"},"panics":[],"stderr_tail":"","stdout_tail":""}"#).unwrap();
         assert_eq!(from_summary(1, Path::new("t"), &k).ended, "was killed by SIGSEGV");
     }

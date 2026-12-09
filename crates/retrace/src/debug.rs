@@ -2477,7 +2477,8 @@ impl Exec<'_> {
             line(out, format_args!("retrace: panic on thread {t} at ({n}, {k})"))?;
             let mut jp = vec![("thread", J::UInt(t)), ("position", J::Arr(vec![J::UInt(n), J::UInt(k)]))];
             if let Some(m) = messages.get(pi).and_then(Option::as_ref) {
-                for l in m.lines() { line(out, format_args!("retrace:   {l}"))?; }
+                // An assertion's message may hold blank lines: one prints as a bare `retrace:`, with no trailing spaces.
+                for l in m.lines() { if l.is_empty() { line(out, format_args!("retrace:"))?; } else { line(out, format_args!("retrace:   {l}"))?; } }
                 jp.push(("message", J::Str(m.clone())));
             }
             match &own {

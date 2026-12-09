@@ -255,20 +255,39 @@ pub fn left_type(lldb_text: &str) -> Option<String> {
 
 /// The panic messages libtest printed, one block per `panicked at` line, in order: that line's `file:line` and its
 /// text after the location, and the lines that follow it up to a blank line or the next block.
+///
+/// M65: an `assert_eq!`/`assert_ne!` failure (its first line starts with "assertion `left == right` failed" or
+/// "assertion `left != right` failed") is not ended by a blank line until it has seen its `right:` line, because its
+/// custom message may hold blank lines of its own (an HTTP response's header/body separator) ahead of the `left:` and
+/// `right:` lines the chase reads. The blank lines inside such a message are kept, so the message is the program's.
+/// It still ends at `note:`, `stack backtrace`, the next `panicked at`, and a libtest section line (`---- name stdout
+/// ----`), and the blank lines left at its end are dropped. Every other message ends at its first blank line.
 pub fn panic_blocks(text: &str) -> Vec<(String, String)> {
+    /// The location, the message lines so far, and whether an assertion's `right:` line is still to come.
+    type Block<'a> = (String, Vec<&'a str>, bool);
     let mut out: Vec<(String, String)> = Vec::new();
-    let mut cur: Option<(String, Vec<&str>)> = None;
-    let flush = |out: &mut Vec<(String, String)>, c: (String, Vec<&str>)| out.push((c.0, c.1.join("\n")));
+    let mut cur: Option<Block> = None;
+    let flush = |out: &mut Vec<(String, String)>, mut c: Block| {
+        while c.1.last() == Some(&"") { c.1.pop(); }
+        out.push((c.0, c.1.join("\n")));
+    };
     for l in text.lines() {
         if let Some(i) = l.find("panicked at ") {
             if let Some(c) = cur.take() { flush(&mut out, c); }
             // `<file>:<line>:<col>:` after the marker.
             let mut parts = l[i + "panicked at ".len()..].trim().trim_end_matches(':').rsplitn(3, ':');
             let (_col, line, file) = (parts.next(), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-            cur = Some((format!("{file}:{line}"), Vec::new()));
+            cur = Some((format!("{file}:{line}"), Vec::new(), false));
         } else if let Some(c) = cur.as_mut() {
-            if l.trim().is_empty() || l.starts_with("note:") || l.starts_with("stack backtrace") { flush(&mut out, cur.take().expect("some")); }
-            else { c.1.push(l.trim()); }
+            let t = l.trim();
+            let ends = l.starts_with("note:") || l.starts_with("stack backtrace") || (t.is_empty() && !c.2) || (c.2 && l.starts_with("---- "));
+            if ends { flush(&mut out, cur.take().expect("some")); continue; }
+            if c.1.is_empty() {
+                c.2 = t.starts_with("assertion `left == right` failed") || t.starts_with("assertion `left != right` failed");
+            } else if c.2 && t.starts_with("right:") {
+                c.2 = false;
+            }
+            c.1.push(t);
         }
     }
     if let Some(c) = cur { flush(&mut out, c); }
@@ -593,6 +612,58 @@ mod tests {
         let b = panic_blocks("thread 'a' panicked at src/lib.rs:20:9:\nmsg a\n");
         assert_eq!(pair_messages(&b, &[Some(("/w/src/lib.rs".to_string(), 20))]), vec![Some("msg a".to_string())]);
     }
+
+    /// An `assert_eq!`'s custom message that holds a blank line (an HTTP response's header/body separator, printed with
+    /// real CRLFs) keeps its `left:` and `right:` lines: the block runs to the `right:` line, the blank line stays.
+    #[test]
+    fn an_assertion_message_with_a_blank_line_keeps_its_left_and_right() {
+        let t = "\n---- tests::a stdout ----\nthread 'tests::a' (1) panicked at src/lib.rs:63:9:\n\
+            assertion `left == right` failed: the response: HTTP/1.1 200 OK\r\nx: y\r\n\r\n3\n  left: \"3\"\n right: \"2\"\n\
+            note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n";
+        let b = panic_blocks(t);
+        assert_eq!(b.len(), 1, "{b:?}");
+        assert_eq!(b[0].0, "src/lib.rs:63");
+        assert_eq!(b[0].1, "assertion `left == right` failed: the response: HTTP/1.1 200 OK\nx: y\n\n3\nleft: \"3\"\nright: \"2\"");
+        assert_eq!(quoted_value(&b[0].1, "left:"), Some(b"3".to_vec()));
+        assert_eq!(quoted_value(&b[0].1, "right:"), Some(b"2".to_vec()));
+        // `assert_ne!` is the same.
+        let t = "thread 'm' panicked at src/lib.rs:5:9:\nassertion `left != right` failed: two\n\nlines\n  left: \"3\"\n right: \"3\"\nnote: x\n";
+        assert_eq!(panic_messages(t), vec!["assertion `left != right` failed: two\n\nlines\nleft: \"3\"\nright: \"3\"".to_string()]);
+    }
+
+    /// Past its `right:` line a blank line ends the block as for any other, so the next section is its own block; and
+    /// a block whose `right:` line never came (a cut-off tail) ends at the next libtest section or `panicked at`
+    /// instead of running over it.
+    #[test]
+    fn an_assertion_block_does_not_swallow_the_next_one() {
+        let first = "thread 'a' panicked at src/lib.rs:63:9:\nassertion `left == right` failed: r: HTTP/1.1 200 OK\r\n\r\n3\n  left: \"3\"\n right: \"2\"\n";
+        let t = format!("{first}\n---- other stdout ----\nthread 'other' panicked at src/lib.rs:70:9:\nmsg other\n\n");
+        let b = panic_blocks(&t);
+        assert_eq!(b.len(), 2, "{b:?}");
+        assert!(b[0].1.ends_with("right: \"2\""), "{b:?}");
+        assert_eq!((b[1].0.as_str(), b[1].1.as_str()), ("src/lib.rs:70", "msg other"));
+        // No `right:` line: the section line ends it, and the blank lines before it are not part of the message.
+        let cut = "thread 'a' panicked at src/lib.rs:63:9:\nassertion `left == right` failed: r: HTTP/1.1 200 OK\r\n\r\n3\n  left: \"3\"\n\n\n---- other stdout ----\nthread 'other' panicked at src/lib.rs:70:9:\nmsg other\n";
+        let b = panic_blocks(cut);
+        assert_eq!(b.len(), 2, "{b:?}");
+        assert_eq!(b[0].1, "assertion `left == right` failed: r: HTTP/1.1 200 OK\n\n3\nleft: \"3\"");
+        assert_eq!(b[1].1, "msg other");
+        // And at the next `panicked at` with no section line between.
+        let b = panic_blocks("thread 'a' panicked at src/lib.rs:1:1:\nassertion `left == right` failed: m\n\nx\nthread 'b' panicked at src/lib.rs:2:1:\nmsg b\n");
+        assert_eq!(b.iter().map(|b| b.0.as_str()).collect::<Vec<_>>(), ["src/lib.rs:1", "src/lib.rs:2"]);
+        assert_eq!(b[0].1, "assertion `left == right` failed: m\n\nx");
+    }
+
+    /// Any other panic message still ends at the first blank line, whatever follows.
+    #[test]
+    fn a_plain_panic_message_still_ends_at_a_blank_line() {
+        let t = "thread 'a' panicked at src/lib.rs:9:9:\nboom: HTTP/1.1 200 OK\n\nleft: \"3\"\n right: \"2\"\n";
+        assert_eq!(panic_messages(t), vec!["boom: HTTP/1.1 200 OK".to_string()]);
+        // An assertion with no message of its own, and an `assert!`, are not held open either.
+        let t = "thread 'a' panicked at src/lib.rs:9:9:\nassertion failed: x == 1\n\n---- b stdout ----\n";
+        assert_eq!(panic_messages(t), vec!["assertion failed: x == 1".to_string()]);
+    }
+
     fn steps(words: &[u32], set: impl Fn(usize, &mut [u64; 32])) -> Vec<Step> {
         words.iter().enumerate().map(|(i, &w)| {
             let mut x = [0u64; 32];
