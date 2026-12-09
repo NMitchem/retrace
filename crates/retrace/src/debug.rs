@@ -484,6 +484,11 @@ pub(crate) struct Exec<'a> {
     start_cands: Vec<String>,
     /// M63b: the recording's recorded children (direct ones), read on the first `summary` or `explain` and kept.
     children: Option<Vec<crate::childsum::Child>>,
+    /// M65 D9: the stream index, built by one replay pass at the first read that needs it and kept.
+    streams: Option<crate::streams::StreamIndex>,
+    /// M65 D9: set while a `last-write` runs as the sender-side half of another, which then follows no further
+    /// connection: a relay reports its own `received` and `sent` and nests no deeper.
+    nested: bool,
 }
 
 impl<'a> Exec<'a> {
@@ -523,7 +528,7 @@ impl<'a> Exec<'a> {
         Ok(Exec {
             trace, session: Some(session), n: 1, k: 0,
             breakpoints: Vec::new(), watches: Vec::new(), phase: Phase::Bp, cache, readables, epochs,
-            sources, start_cands, children: None,
+            sources, start_cands, children: None, streams: None, nested: false,
         })
     }
 
@@ -645,6 +650,20 @@ impl<'a> Exec<'a> {
 
     /// M43 §3c: set the cursor's phase without moving (a reverse store watch becomes `Bp`).
     pub(crate) fn set_phase(&mut self, phase: Phase) { self.phase = phase; }
+
+    /// M65 D9: a fresh session at the recording's start, for the stream index's pass. The live session is dropped
+    /// first (one VM per process), so the caller puts the cursor back with `recover`.
+    pub(crate) fn fresh_session(&mut self) -> Result<ReplaySession, String> {
+        self.session = None;
+        let t = self.cache.decoded(self.trace)?;
+        ReplaySession::open_decoded(&t)
+    }
+
+    /// M65 D9: the system call event at index `idx` of the recording: its number and arguments.
+    fn syscall_event(&mut self, idx: usize) -> Option<(u64, [u64; 8])> {
+        let t = self.cache.decoded(self.trace).ok()?;
+        match t.events().get(idx)? { retrace_trace::Event::Syscall { num, args, .. } => Some((*num, *args)), _ => None }
+    }
 
     /// M43 §3c: park just before the event that ends window `n − 1`, at its trap, which is where a
     /// reverse syscall-watch stop belongs: before the write. `n ≥ 2` always (landmark 1's write
@@ -1097,10 +1116,93 @@ impl<'a> Exec<'a> {
                 f.push(("syscall", J::Obj(vec![("number", J::UInt(num)), ("name", J::Str(name))])));
                 f.push(("value_before", J::Null));
                 f.push(("value_after", hex_of(after)));
+                self.follow_received(n, addr, len, &mut f, out)?;
             }
             h => return Err(format!("last-write: unexpected stop {h:?}")),
         }
         Ok(f)
+    }
+
+    /// M65 D9: a byte a read call wrote, at the cursor `(n, 0)` after that read, may have come through a stream the
+    /// program itself wrote to. When the read is a read-family call on a stream end (the model at the read says so), the
+    /// stream index names the send that wrote the byte, and `last-write` continues from the bytes in the sender's buffer
+    /// before that send. `f` holds the syscall outcome and gains `received` for an outside end, or becomes
+    /// `kind: "received"` with `sent` and `sender_last_write`. An answer the index lacks (`Unknown`) leaves today's
+    /// output; a failed index pass is an error, never a silent fallback, because it means replay went wrong. The
+    /// cursor ends at the read `(n, 0)` as a plain syscall outcome leaves it, so `explain` and `relay` (which read
+    /// positions from the JSON) and a repeated `last-write` agree with it.
+    fn follow_received<W: Write>(&mut self, n: usize, addr: u64, len: u64, f: &mut Vec<(&'static str, J)>, out: &mut W)
+        -> Result<(), String> {
+        use crate::streams::{Received, StreamIndex};
+        let Some((rnum, rargs)) = self.syscall_event(n - 1) else { return Ok(()) };
+        let read_family = matches!(rnum, 3 | 396 | 120 | 411 | 29 | 403);
+        // Ask the model at the read, never the index: a file or tty read builds nothing.
+        if !read_family || !self.sess().is_stream_fd(rargs[0]) { return Ok(()); }
+        let fd = rargs[0];
+        if self.streams.is_none() { self.streams = Some(StreamIndex::build(self)?); }
+        let found = self.streams.as_ref().expect("built just above").sender_of(n as u64, addr, len);
+        match found {
+            Received::Unknown => Ok(()),
+            Received::Outside => {
+                line(out, format_args!("it came from outside the program (fd {fd})"))?;
+                f.push(("received", J::Obj(vec![("outside", J::Bool(true)), ("fd", J::UInt(fd))])));
+                Ok(())
+            }
+            Received::Sent(sent) => {
+                let nw = sent.landmark as usize;
+                let (snum, _) = self.syscall_event(nw - 1).ok_or_else(|| format!("last-write: landmark {nw} is not the send the stream index names"))?;
+                let sname = retrace_arch::syscall_name(snum).map_or_else(|| format!("syscall{snum}"), str::to_string);
+                // The sender at its send: parked before the call, where its frames show the line that sent.
+                self.park_before_event(nw)?;
+                let tid = sent.thread as u32;
+                let frames = self.cmd_bt(Some(tid), &mut std::io::sink())?.into_iter().find(|(k, _)| *k == "frames")
+                    .map_or(J::Null, |(_, v)| v);
+                let at = match &frames {
+                    // The send's own line: the first frame of the program's code that has one, else any frame that has.
+                    J::Arr(fs) => {
+                        let lined = |fr: &&J| get_of(fr, "line").is_some_and(|l| *l != J::Null);
+                        fs.iter().find(|fr| lined(fr) && crate::explain::is_own_frame(fr)).or_else(|| fs.iter().find(lined)).or(fs.first()).cloned()
+                    }
+                    _ => None,
+                };
+                let field = |k: &str| at.as_ref().and_then(|a| get_of(a, k)).cloned().unwrap_or(J::Null);
+                let mut text = format!("received from {sname} ({snum}) on thread {}, ({nw}, 0): sent from {:#x}", sent.thread, sent.source);
+                if let (Some(J::Str(file)), Some(J::UInt(l))) = (at.as_ref().and_then(|a| get_of(a, "file")), at.as_ref().and_then(|a| get_of(a, "line"))) {
+                    text += &format!(" at {file}:{l}");
+                }
+                line(out, format_args!("{text}"))?;
+                // Asked bytes that are not one run of one send: the first byte is the one followed.
+                let mut follow = len;
+                if !sent.whole {
+                    line(out, format_args!("(the {len} bytes came from more than one send; following the first byte)"))?;
+                    follow = 1;
+                }
+                if check_watch_len(follow).is_err() || check_watch_align(sent.source, follow).is_err() { follow = 1; }
+                let mut sent_json = vec![
+                    ("syscall", J::Obj(vec![("number", J::UInt(snum)), ("name", J::Str(sname))])),
+                    ("thread", J::UInt(u64::from(tid))),
+                    ("position", J::Arr(vec![J::UInt(nw as u64), J::UInt(0)])),
+                    ("function", field("function")), ("file", field("file")), ("line", field("line")),
+                    ("source_address", hex(sent.source)),
+                ];
+                if !sent.whole { sent_json.push(("whole", J::Bool(false))); }
+                // The search from before the send, for the bytes where the sender had them. One level: a relay's
+                // own sender is the next `explain` hop's to find.
+                let was = std::mem::replace(&mut self.nested, true);
+                let inner = if was { Ok(Vec::new()) } else { self.cmd_last_write(&Operand::Addr(sent.source), Some(follow), out) };
+                self.nested = was;
+                let inner = inner?;
+                f.iter_mut().for_each(|(k, v)| if *k == "kind" { *v = J::Str("received".into()); });
+                f.push(("position", J::Arr(vec![J::UInt(n as u64), J::UInt(0)])));
+                f.push(("sent", J::Obj(sent_json)));
+                if !was { f.push(("sender_last_write", J::Obj(overlay(self.state_fields(), inner)))); }
+                // Back to the read, where a plain syscall outcome leaves the cursor and where the JSON's `position` says
+                // it is, so that another `last-write` on the address finds the write before the read.
+                self.reseek(n, 0)?;
+                self.phase = Phase::Sys;
+                Ok(())
+            }
+        }
     }
 
     fn cmd_where<W: Write>(&mut self, out: &mut W) -> Result<(), String> {
@@ -2058,6 +2160,16 @@ const CHASE_HOPS: usize = 8;
 /// The most instructions, counted whole for every window, the chase steps before it gives up.
 const CHASE_BUDGET: u64 = 200_000;
 
+/// What `explain` made of a left operand that may be a string.
+enum StrOp {
+    /// Not a string.
+    No,
+    /// A string whose bytes could not be followed, and why.
+    Missed(String),
+    /// A string of `len` bytes at `p`; byte `i`, `byte`, is the first that differs from the right side.
+    Found { p: u64, len: usize, i: usize, byte: u8, equal: bool },
+}
+
 /// Where `explain`'s chase of a value ended.
 enum Chase {
     /// Read from `address`, whose last writer is `last_write`.
@@ -2066,9 +2178,15 @@ enum Chase {
     Computed { pos: (u64, u64), loc: J },
     /// The chase could not start or go on, and why.
     Stuck(String),
+    /// A search the chase relies on failed: retrace's own error, which `explain` returns.
+    Bug(String),
 }
 
-struct Origin { address: u64, load: J, last_write: J, stopped: Option<String> }
+/// `via` are the connections the chase crossed to get here, oldest first: each the hop's `address`, its `load` and its
+/// `last_write` as the `received` report (without the nested search, which `last_write` carries on).
+/// `copies` are the program's own copies the chase went through (`explain::own_copy`), in walk order, each with how many
+/// of `via`'s crossings came before it.
+struct Origin { address: u64, load: J, last_write: J, stopped: Option<String>, via: Vec<J>, copies: Vec<(usize, J)> }
 
 /// `lw` with a `computed` field `{file, line}` from `loc`, when `loc` is in the same function as the store on another line.
 fn with_computed(lw: J, loc: Option<&J>) -> J {
@@ -2090,7 +2208,19 @@ fn with_computed(lw: J, loc: Option<&J>) -> J {
     J::Obj(v)
 }
 
+/// `c` at the end of `copies` after `crossings` crossings, unless the one before it is the same line on the same thread.
+fn push_copy(copies: &mut Vec<(usize, J)>, crossings: usize, c: J) {
+    let key = |j: &J| (get_of(j, "file").cloned(), get_of(j, "line").cloned(), get_of(j, "thread").cloned());
+    if copies.last().is_some_and(|(n, p)| *n == crossings && key(p) == key(&c)) { return; }
+    copies.push((crossings, c));
+}
+
 fn get_of<'a>(j: &'a J, key: &str) -> Option<&'a J> { crate::explain::get(j, key) }
+
+/// `j`, an object, without its field `key`.
+fn without(j: &J, key: &str) -> J {
+    match j { J::Obj(v) => J::Obj(v.iter().filter(|(k, _)| *k != key).cloned().collect()), other => other.clone() }
+}
 
 const EXPLAIN_PANIC_CAP: usize = 3;
 /// The most caller frames `explain` prints under a store.
@@ -2121,6 +2251,30 @@ impl Exec<'_> {
         };
         let text = format!("{}{}", String::from_utf8_lossy(&res.stdout), String::from_utf8_lossy(&res.stderr));
         crate::explain::left_type(&text).ok_or_else(|| "the debug info does not list the assert's left operand".to_string())
+    }
+
+    /// Whether the left operand at `addr` is a string and where its bytes are: its type says so, or the panic message's
+    /// left value is a quoted string when the debug info has no type. The bytes are found by matching, never by a field order.
+    fn string_operand(&mut self, n: usize, k: u64, addr: u64, ty: &Result<String, String>, message: Option<&str>) -> StrOp {
+        use crate::explain::{find_string, first_difference, is_str_type, quoted_value};
+        let left = message.and_then(|m| quoted_value(m, "left:"));
+        let typed = ty.as_ref().is_ok_and(|t| is_str_type(t));
+        if !(typed || ty.is_err() && left.is_some()) { return StrOp::No; }
+        let missed = |why: &str| StrOp::Missed(format!("the operand is a string, but {why}"));
+        let (Some(left), Some(right)) = (left, message.and_then(|m| quoted_value(m, "right:"))) else {
+            return missed("the panic message does not show both sides as strings");
+        };
+        // Under `assert_ne!` the two sides are equal: byte 0 is followed, and the line says so.
+        let equal = left == right && !left.is_empty();
+        let i = if equal { 0 } else { first_difference(&left, &right) };
+        if left.is_empty() { return missed("the left string is empty"); }
+        if i >= left.len() { return missed("the left string is a prefix of the right one, so none of its bytes differs"); }
+        if self.cmd_goto(n, k, &mut std::io::sink()).is_err() { return missed("the position could not be reached"); }
+        let sess = self.sess();
+        match find_string(&mut |va, len| sess.read_mem_prefix(va, len), addr, &left) {
+            Some(p) => StrOp::Found { p, len: left.len(), i, byte: left[i], equal },
+            None => missed(&format!("its {} bytes were not found at {addr:#x} or one pointer away", left.len())),
+        }
     }
 
     /// The window of up to `CHASE_WINDOW` instructions that ends at `(n, k)`, single-stepped on thread `t`: each
@@ -2160,11 +2314,11 @@ impl Exec<'_> {
     /// memory it was read from, through registers, spills, copies and `memcpy`, and name that memory's writer; and
     /// again from that writer if it too only copied the value, up to `CHASE_HOPS` times. Leaves the cursor at the
     /// last writer it found.
-    fn chase_value(&mut self, n: usize, k: u64, t: u32, addr: u64, size: u64) -> Chase {
+    fn chase_value(&mut self, n: usize, k: u64, t: u32, addr: u64, size: u64, hop0: usize) -> Chase {
         let (mut at, mut a) = ((n, k, t), addr);
         let mut spent = 0u64;
         let mut last: Option<Origin> = None;
-        for hop in 0..=CHASE_HOPS {
+        for hop in hop0..=CHASE_HOPS {
             let stuck = |last: Option<Origin>, why: String| match last {
                 Some(o) => Chase::Origin(Origin { stopped: Some(why), ..o }),
                 None => Chase::Stuck(why),
@@ -2193,7 +2347,32 @@ impl Exec<'_> {
                         .and_then(|()| { let load = self.chase_loc(steps[i].pc);
                                          self.cmd_last_write(&Operand::Addr(from), Some(size), &mut std::io::sink()).map(|e| (load, e)) });
                     let (load, extra) = match moved { Ok(r) => r, Err(e) => return stuck(last, e) };
-                    let lw = J::Obj(overlay(self.state_fields(), extra));
+                    let mut lw = J::Obj(overlay(self.state_fields(), extra));
+                    // M65 D9: a byte a read took from a stream the program wrote is followed across to the send's buffer: the
+                    // chase goes on from the store that filled it, as one more hop. A relay (the sender's own bytes were
+                    // received) is crossed too, each crossing counted against the hop limit.
+                    let mut crossed: Vec<J> = Vec::new();
+                    let mut src = from;
+                    let mut relays = 0;
+                    while get_of(&lw, "kind") == Some(&J::Str("received".into())) {
+                        let Some(sl) = get_of(&lw, "sender_last_write").cloned() else { break };
+                        let entry = |lw: &J| J::Obj(vec![("address", hex(from)), ("load", load.clone()), ("last_write", without(lw, "sender_last_write"))]);
+                        let source = get_of(&lw, "sent").and_then(|s| crate::explain::get_str(s, "source_address"))
+                            .and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok());
+                        match (get_of(&sl, "kind"), source) {
+                            (Some(J::Str(k)), Some(source)) if k == "store" => { crossed.push(entry(&lw)); src = source; lw = sl; break; }
+                            (Some(J::Str(k)), _) if k == "received" && hop + relays < CHASE_HOPS => {
+                                relays += 1;
+                                crossed.push(entry(&lw));
+                                match self.relay(&sl, size) {
+                                    Ok(next) => lw = next,
+                                    // A relay search that fails is a bug to report, not a place to stop quietly.
+                                    Err(e) => return Chase::Bug(format!("following a relayed send: {e}")),
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
                     let next = match (get_of(&lw, "found"), get_of(&lw, "kind")) {
                         (Some(J::Bool(true)), Some(J::Str(k))) if k == "store" => {
                             let pos = match get_of(&lw, "position") { Some(J::Arr(p)) => match p[..] { [J::UInt(n), J::UInt(k)] => Some((n as usize, k)), _ => None }, _ => None };
@@ -2202,15 +2381,37 @@ impl Exec<'_> {
                         }
                         _ => None,
                     };
-                    last = Some(Origin { address: from, load, last_write: lw, stopped: None });
+                    let mut via = last.as_ref().map(|o| o.via.clone()).unwrap_or_default();
+                    via.extend(crossed);
+                    // The writer the chase goes on from is a copy; when the program's own line made it, that line is named.
+                    let mut copies = last.as_ref().map(|o| o.copies.clone()).unwrap_or_default();
+                    if next.is_some() { if let Some(c) = crate::explain::own_copy(&lw) { push_copy(&mut copies, via.len(), c); } }
+                    last = Some(Origin { address: from, load, last_write: lw, stopped: None, via, copies });
                     match next {
-                        Some(((wn, wk), wt)) => { at = (wn, wk, wt); a = from; }
+                        Some(((wn, wk), wt)) => { at = (wn, wk, wt); a = src; }
                         None => return Chase::Origin(last.expect("just set")),
                     }
                 }
             }
         }
         Chase::Stuck("the hop limit".into())
+    }
+
+    /// M65 D9: the sender-side half of a relay: `rl` is a `received` report that has `sent` but no `sender_last_write`
+    /// (its search was the nested one). Search back from before its send for the bytes where the sender had them, and
+    /// return `rl` with the answer in `sender_last_write`. Leaves the cursor where the search left it.
+    fn relay(&mut self, rl: &J, size: u64) -> Result<J, String> {
+        let sent = get_of(rl, "sent").ok_or("a received report without its send")?;
+        let nw = match get_of(sent, "position") { Some(J::Arr(p)) => match p[..] { [J::UInt(n), _] => n as usize, _ => 0 }, _ => 0 };
+        let source = crate::explain::get_str(sent, "source_address").and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok())
+            .ok_or("a send without its source address")?;
+        let size = if check_watch_len(size).is_ok() && check_watch_align(source, size).is_ok() { size } else { 1 };
+        self.park_before_event(nw)?;
+        let was = std::mem::replace(&mut self.nested, true);
+        let found = self.cmd_last_write(&Operand::Addr(source), Some(size), &mut std::io::sink());
+        self.nested = was;
+        let sender = J::Obj(overlay(self.state_fields(), found?));
+        Ok(J::Obj(overlay(match rl { J::Obj(v) => v.clone(), _ => Vec::new() }, vec![("sender_last_write", sender)])))
     }
 
     /// M62 T3: how the run ended, and for each of its first 3 panics the program's own frame, the left operand of a
@@ -2276,7 +2477,8 @@ impl Exec<'_> {
             line(out, format_args!("retrace: panic on thread {t} at ({n}, {k})"))?;
             let mut jp = vec![("thread", J::UInt(t)), ("position", J::Arr(vec![J::UInt(n), J::UInt(k)]))];
             if let Some(m) = messages.get(pi).and_then(Option::as_ref) {
-                for l in m.lines() { line(out, format_args!("retrace:   {l}"))?; }
+                // An assertion's message may hold blank lines: one prints as a bare `retrace:`, with no trailing spaces.
+                for l in m.lines() { if l.is_empty() { line(out, format_args!("retrace:"))?; } else { line(out, format_args!("retrace:   {l}"))?; } }
                 jp.push(("message", J::Str(m.clone())));
             }
             match &own {
@@ -2298,6 +2500,7 @@ impl Exec<'_> {
                     None => Err("the panic's backtrace has no assert_failed frame".to_string()),
                 };
                 let mut op = vec![("address", hex(addr))];
+                let orig_ty = ty.clone();
                 let mut ty = ty;
                 let mut size = ty.as_ref().ok().and_then(|t| primitive_size(t));
                 // No type in the debug info (an `assert_failed` shared from the standard library has none): an integer
@@ -2313,9 +2516,32 @@ impl Exec<'_> {
                         }
                     }
                 }
+                // A string: its first byte that differs from the right side is the value followed.
+                let mut faddr = addr;
+                let mut string: Option<(u64, usize, usize, u8, bool)> = None;
+                let mut string_note: Option<String> = None;
+                if size.is_none() {
+                    match self.string_operand(n as usize, k, addr, &orig_ty, messages.get(pi).and_then(Option::as_ref).map(String::as_str)) {
+                        StrOp::Found { p, len, i, byte, equal } => {
+                            string = Some((p, len, i, byte, equal));
+                            faddr = p + i as u64;
+                            size = Some(1);
+                            ty = Ok("u8".to_string());
+                        }
+                        StrOp::Missed(why) => string_note = Some(why),
+                        StrOp::No => {}
+                    }
+                }
+                if let Some(why) = string_note { notes.push(why); }
                 match (&ty, size) {
                     (Ok(t), Some(size)) => {
-                        if let Some(v) = &from_value {
+                        if let Some((p, len, i, byte, equal)) = string {
+                            let shown = if byte.is_ascii() { format!("{:?}", byte as char) } else { format!("{byte:#04x}") };
+                            op.push(("type", match &orig_ty { Ok(t) => J::Str(t.clone()), Err(_) => J::Null }));
+                            op.push(("size", J::UInt(1)));
+                            op.push(("string", J::Obj(vec![("address", hex(addr)), ("len", J::UInt(len as u64)), ("byte_index", J::UInt(i as u64)), ("byte_address", hex(p + i as u64))])));
+                            line(out, format_args!("retrace:   left is a string of {len} bytes at {p:#x}; following byte {i} ({shown}), {}", if equal { "the strings are equal" } else { "the first that differs from right" }))?;
+                        } else if let Some(v) = &from_value {
                             op.push(("type", J::Null));
                             op.push(("size", J::UInt(size)));
                             op.push(("size_from", J::Str("value".into())));
@@ -2326,7 +2552,7 @@ impl Exec<'_> {
                             line(out, format_args!("retrace:   left is a value of type {t} at {addr:#x} ({size} bytes)"))?;
                         }
                         let found = self.cmd_goto(n as usize, k, &mut std::io::sink())
-                            .and_then(|()| self.cmd_last_write(&Operand::Addr(addr), Some(size), &mut std::io::sink()));
+                            .and_then(|()| self.cmd_last_write(&Operand::Addr(faddr), Some(size), &mut std::io::sink()));
                         match found {
                             Ok(extra) => {
                                 let lw = J::Obj(overlay(self.state_fields(), extra));
@@ -2336,20 +2562,65 @@ impl Exec<'_> {
                                 let (sn, sk) = pos_of(&lw);
                                 let stored = get(&lw, "found") == Some(&J::Bool(true)) && get_str(&lw, "kind") == Some("store");
                                 // A store's value is followed back to the memory it was copied or read from.
-                                let chase = if stored { Some(self.chase_value(sn as usize, sk, get_u64(&lw, "thread").unwrap_or(0) as u32, addr, size)) } else { None };
+                                let mut chase = if stored { Some(self.chase_value(sn as usize, sk, get_u64(&lw, "thread").unwrap_or(0) as u32, faddr, size, 0)) } else { None };
+                                // The operand is itself in a receive buffer: the chase starts at the sender's store, as it
+                                // does after a client-side copy, and the read is its first crossing (one hop).
+                                if !stored && get_str(&lw, "kind") == Some("received") {
+                                    let sl = get(&lw, "sender_last_write").cloned();
+                                    let src = get(&lw, "sent").and_then(|s| get_str(s, "source_address"))
+                                        .and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok());
+                                    if let (Some(sl), Some(src)) = (sl, src) {
+                                        if get_str(&sl, "kind") == Some("store") {
+                                            let (p, th) = (pos_of(&sl), get_u64(&sl, "thread").unwrap_or(0) as u32);
+                                            let entry = J::Obj(vec![("address", hex(faddr)), ("load", J::Null), ("last_write", without(&lw, "sender_last_write"))]);
+                                            let sender_copy = crate::explain::own_copy(&sl);
+                                            chase = Some(match self.chase_value(p.0 as usize, p.1, th, src, size, 1) {
+                                                Chase::Origin(mut o) => {
+                                                    o.via.insert(0, entry);
+                                                    for c in &mut o.copies { c.0 += 1; }
+                                                    if let Some(c) = sender_copy { o.copies.insert(0, (1, c)); }
+                                                    Chase::Origin(o)
+                                                }
+                                                Chase::Computed { loc, .. } => Chase::Origin(Origin { address: src, load: J::Null, last_write: with_computed(sl, Some(&loc)), stopped: None, via: vec![entry], copies: vec![] }),
+                                                Chase::Stuck(why) => Chase::Origin(Origin { address: faddr, load: J::Null, last_write: lw.clone(), stopped: Some(why), via: vec![], copies: vec![] }),
+                                                bug @ Chase::Bug(_) => bug,
+                                            });
+                                        }
+                                    }
+                                }
+                                if let Some(Chase::Bug(e)) = &chase { return Err(e.clone()); }
                                 let tyname = ty.as_ref().map(String::as_str).unwrap_or("");
                                 let no_source = |w: &J| get(w, "file").is_none_or(|f| *f == J::Null);
                                 match chase {
                                     Some(Chase::Origin(o)) => {
-                                        let at = o.address;
-                                        // A copy made by the program's own code on another line is its line to keep.
-                                        if !temporary && get(&lw, "file").is_some_and(|f| *f != J::Null) && crate::explain::is_own_frame(&lw)
-                                            && get_str(&lw, "file").is_some_and(|f| !f.contains("/rustc/") && !f.contains("/rustlib/")) {
-                                            let th = get_u64(&lw, "thread").unwrap_or(0);
-                                            line(out, format_args!("retrace:   copied by {} on thread {th}, ({sn}, {sk})", loc_text(&lw)))?;
-                                        }
-                                        line(out, format_args!("retrace:   left came from {at:#x} (read in {})", loc_text(&o.load)))?;
+                                        // Across a connection the read that took the bytes is the program's own: it is named first, the
+                                        // sender's side after the `received from` line.
+                                        let first = o.via.first();
+                                        let at = first.and_then(|v| get(v, "address")).and_then(|a| match a { J::Str(s) => u64::from_str_radix(s.trim_start_matches("0x"), 16).ok(), _ => None }).unwrap_or(o.address);
+                                        let load_shown = first.and_then(|v| get(v, "load")).unwrap_or(&o.load).clone();
+                                        // Every copy the program's own code made, from the operand back: the operand's own first.
+                                        let mut copies: Vec<(usize, J)> = Vec::new();
+                                        if !temporary { if let Some(c) = crate::explain::own_copy(&lw) { copies.push((0, c)); } }
+                                        let last_pos = get(&o.last_write, "position").cloned();
+                                        let last_found = get(&o.last_write, "found") == Some(&J::Bool(true));
+                                        // The origin's own writer is the `last write:` line below, not a copy.
+                                        copies.extend(o.copies.iter().filter(|(_, c)| !(last_found && get(c, "position") == last_pos.as_ref())).cloned());
+                                        let print_copy = |out: &mut W, c: &J| -> Result<(), String> {
+                                            let th = get_u64(c, "thread").unwrap_or(0);
+                                            let (cn, ck) = pos_of(c);
+                                            line(out, format_args!("retrace:   copied by {} on thread {th}, ({cn}, {ck})", loc_text(c)))
+                                        };
+                                        let own_first = copies.first().is_some_and(|(n0, c)| *n0 == 0 && get(c, "position") == get(&lw, "position"));
+                                        if own_first { print_copy(out, &copies[0].1)?; }
+                                        if load_shown == J::Null { line(out, format_args!("retrace:   left came from {at:#x}"))?; }
+                                        else { line(out, format_args!("retrace:   left came from {at:#x} (read in {})", loc_text(&load_shown)))?; }
                                         let (wn, wk) = pos_of(&o.last_write);
+                                        // The crossings and the copies, in the order the chase met them.
+                                        let rest = &copies[usize::from(own_first)..];
+                                        for j in 0..=o.via.len() {
+                                            for (_, c) in rest.iter().filter(|(b, _)| *b == j) { print_copy(out, c)?; }
+                                            if let Some(r) = o.via.get(j).and_then(|v| get(v, "last_write")) { print_received(out, r)?; }
+                                        }
                                         if get(&o.last_write, "found") == Some(&J::Bool(true)) {
                                             print_writer(out, &o.last_write, tyname, (wn, wk))?;
                                             children_after_read(out, &o.last_write, &children, &threads, &trace, &mut children_listed)?;
@@ -2362,6 +2633,8 @@ impl Exec<'_> {
                                         }
                                         op.push(("temporary", J::Bool(temporary)));
                                         let mut origin = vec![("address", hex(at)), ("load", o.load), ("last_write", o.last_write.clone())];
+                                        if !o.via.is_empty() { origin.push(("via", J::Arr(o.via))); }
+                                        if !copies.is_empty() { origin.push(("copies", J::Arr(copies.into_iter().map(|(_, c)| c).collect()))); }
                                         if let Some(why) = o.stopped { origin.push(("stopped", J::Str(why))); }
                                         op.push(("origin", J::Obj(origin)));
                                         op.push(("last_write", lw));
@@ -2493,6 +2766,17 @@ fn loc_text(j: &J) -> String {
     }
 }
 
+/// M65 D9: the line saying a `received` last write's bytes came through a send inside the program.
+fn print_received<W: Write>(out: &mut W, lw: &J) -> Result<(), String> {
+    use crate::explain::{get, get_str, get_u64};
+    let Some(sent) = get(lw, "sent") else { return Ok(()) };
+    let call = get(sent, "syscall");
+    let name = call.and_then(|s| get_str(s, "name")).unwrap_or("a send");
+    let num = call.and_then(|s| get_u64(s, "number")).map_or(String::new(), |n| format!(" ({n})"));
+    let pos = match get(sent, "position") { Some(J::Arr(p)) => match p[..] { [J::UInt(n), J::UInt(k)] => (n, k), _ => (0, 0) }, _ => (0, 0) };
+    line(out, format_args!("retrace:   received from {name}{num} on thread {}, ({}, {})", get_u64(sent, "thread").unwrap_or(0), pos.0, pos.1))
+}
+
 /// `explain`'s lines for a found last write `lw`, at `(n, k)`: a store with its value and callers, or a system call.
 fn print_writer<W: Write>(out: &mut W, lw: &J, ty: &str, (sn, sk): (u64, u64)) -> Result<(), String> {
     use crate::explain::{bytes_of_hex, callers, decode_value, frame_text, get, get_str, get_u64};
@@ -2521,6 +2805,18 @@ fn print_writer<W: Write>(out: &mut W, lw: &J, ty: &str, (sn, sk): (u64, u64)) -
             }
             let fr = get(lw, "frames").cloned().unwrap_or(J::Null);
             for c in callers(&fr, EXPLAIN_CALLERS) { line(out, format_args!("retrace:     called from {c}"))?; }
+        }
+        // M65 D9: the bytes came through a stream the program wrote: the send, then the sender's own last write.
+        Some("received") => {
+            print_received(out, lw)?;
+            match get(lw, "sender_last_write") {
+                Some(sl) if get(sl, "found") == Some(&J::Bool(true)) => {
+                    let pos = match get(sl, "position") { Some(J::Arr(p)) => match p[..] { [J::UInt(n), J::UInt(k)] => (n, k), _ => (sn, sk) }, _ => (sn, sk) };
+                    print_writer(out, sl, ty, pos)?;
+                }
+                Some(_) => line(out, format_args!("retrace:   no earlier write to the sent bytes: they held what they held when the program started"))?,
+                None => {}
+            }
         }
         _ => {
             let name = get(lw, "syscall").and_then(|s| get_str(s, "name")).unwrap_or("a system call");

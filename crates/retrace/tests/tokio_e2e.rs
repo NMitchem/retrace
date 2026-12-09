@@ -83,6 +83,11 @@ fn record(exe: &str, args: &[&str]) -> (util::Bounded, PathBuf) {
 /// Native, then record and two replays. Record's exit code and stdout agree with native (through `view`),
 /// both replays agree with record byte for byte, and nothing stops at a wall.
 fn records_as_native(exe: &str, args: &[&str], view: impl Fn(&str) -> String) -> String {
+    records_as_native_keep(exe, args, view).0
+}
+
+/// As `records_as_native`, and the recording is kept for the caller to read.
+fn records_as_native_keep(exe: &str, args: &[&str], view: impl Fn(&str) -> String) -> (String, PathBuf) {
     let n = util::run_bounded(exe, args, &[], BOUND);
     let ncode = n.code.unwrap_or_else(|| panic!("{exe}: native hung"));
     let (rec, trace) = record(exe, args);
@@ -93,7 +98,20 @@ fn records_as_native(exe: &str, args: &[&str], view: impl Fn(&str) -> String) ->
         let rp = util::run_bounded(util::bin(), &["replay", trace.to_str().unwrap()], &[], BOUND);
         assert_eq!((rp.code, rp.stdout.as_slice()), (rec.code, rec.stdout.as_slice()), "{exe}: replay {k}: {}", rp.stderr);
     }
-    rout
+    (rout, trace)
+}
+
+/// The recording's connect and accept landmarks both say the connection was modelled inside the program: native
+/// output alone would also match if the connection had been treated as an outside peer.
+fn assert_in_program(trace: &PathBuf) {
+    use retrace_trace::{AcceptFrom, ConnectVerdict, Event, NetNote};
+    let notes: Vec<NetNote> = retrace_trace::Reader::open(trace).unwrap().into_iter().filter_map(|e| match e {
+        Event::Syscall { net: Some(n), .. } => Some(n),
+        _ => None,
+    }).collect();
+    assert!(notes.iter().any(|n| matches!(n, NetNote::Connect(ConnectVerdict::InProgram { .. }))), "connect in-program: {notes:?}");
+    assert!(notes.iter().any(|n| matches!(n, NetNote::Accepted(AcceptFrom::InProgram))), "accept in-program: {notes:?}");
+    let _ = std::fs::remove_file(trace);
 }
 
 fn whole(s: &str) -> String { s.to_string() }
@@ -146,4 +164,22 @@ fn tk_kill_mt_is_refused_at_the_raise_by_value() {
         "the refusal names the signal and the call. stderr:\n{}", rec.stderr);
     assert_eq!(rec.code, Some(4), "a wall exits 4. stderr:\n{}", rec.stderr);
     assert!(!rec.stderr.contains("DEADLOCK"), "not the deadlock wall. stderr:\n{}", rec.stderr);
+}
+
+const ECHO_LINES: &str = "echo: alpha\necho: beta\necho: gamma\n";
+
+#[test]
+fn tcp_echo_matches_native() {
+    let Some(exe) = prog("tk_tcp_echo") else { return };
+    let (out, trace) = records_as_native_keep(&exe, &[], whole);
+    assert_eq!(out, ECHO_LINES);
+    assert_in_program(&trace);
+}
+
+#[test]
+fn std_tcp_threads_matches_native() {
+    let Some(exe) = prog("std_tcp_threads") else { return };
+    let (out, trace) = records_as_native_keep(&exe, &[], whole);
+    assert_eq!(out, ECHO_LINES);
+    assert_in_program(&trace);
 }

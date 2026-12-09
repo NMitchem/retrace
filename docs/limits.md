@@ -20,14 +20,19 @@ And when not to:
   rerun.
 - A Python or JavaScript bug. retrace records the interpreter, so you'd be debugging its machine code, not your
   script.
-- Anything that needs the network. A bug inside a child process the program starts, when the child isn't one of the
-  program's own binaries: only those are recorded, and only under `retrace record --children`, or under `retrace
-  test`, which runs a failing test again to record them.
+- A program that waits for another program's connection through `kevent`, `poll` or `select`, or while a timer
+  runs (a tokio or mio server waiting for outside clients), and a program that calls `curl` or looks up a host
+  name (`getaddrinfo`). These stop at a [wall](walls.md#threads). So does a blocking `read` or `write` on a
+  connection to another program when another thread could run, a timer is due, or another thread waits to accept a
+  connection first.
+- A bug inside a child process the program starts, when the child isn't one of the program's own binaries: only
+  those are recorded, and only under `retrace record --children`, or under `retrace test`, which runs a failing
+  test again to record them.
 
 ## What it runs, and where it stops
 
 Besides programs you build yourself, retrace runs Homebrew's `jq`, the CPython interpreter, Homebrew's `node`
-with its JIT on, tokio programs that open no network sockets, Xcode's `git` for local work, and most of `/bin`
+with its JIT on, tokio programs, a server and client in one program included, Xcode's `git` for local work, and most of `/bin`
 and `/usr/bin`. These are the limits you'll hit first.
 
 **macOS 26 or 27 on Apple Silicon only.** retrace depends on measured behaviour of macOS internals (dyld,
@@ -53,7 +58,7 @@ thread that runs 20 seconds without blocking while others wait ends the recordin
 to the same registers and memory with nothing in between (a loop it cannot leave). A loop that changes something
 each pass runs on to the time budget, then natively.
 
-**A test run under `retrace test` can run twice.** When retrace can't record a test binary (network sockets, a GUI, a thread that spins while others wait, a `fork`, a run past the time budget, low disk space), it
+**A test run under `retrace test` can run twice.** When retrace can't record a test binary (a wait on another program's connection, a host-name lookup, a GUI, a thread that spins while others wait, a `fork`, a run past the time budget, low disk space), it
 runs the binary natively after 1 `retrace: not recorded` line. If the recording had started, the test runs
 again from the beginning, so its side effects, such as files it writes, happen twice. A failing test that started one of the program's own binaries runs a third time, recorded with its
 children, before the native run, so its side effects happen three times; if that run fails differently (because of
@@ -98,12 +103,17 @@ so a timeout around a child sees time pass as it does natively; a replay never s
 wall (a `SIGCHLD` handler, `waitid`, a `kevent` on a child's pipe): see [walls](walls.md#process-creation).
 
 **Command-line programs only.** XPC service lookups, I/O Kit and GUI frameworks aren't modelled. kqueue, `poll`
-and `select` readiness cover only a program's own pipes and `socketpair`s, so waiting on a terminal, an inherited
-descriptor or a network socket is refused. A network client that connects to a numeric address and uses
-blocking reads and writes records and replays (measured against a server on 127.0.0.1). One that looks up a
-host name with `getaddrinfo` stops at a wall, and so does `curl`. A tokio program that listens stops at `bind`.
-A blocking read or write that has to wait for another thread to feed or drain a pipe or socket stops at a wall,
-and so does a handled signal sent to a thread blocked in a condition variable or mutex.
+and `select` readiness cover a program's own pipes, `socketpair`s and TCP connections, so waiting on a terminal or an
+inherited descriptor is refused. A server and a client in the same program record and replay, over IPv4 or IPv6
+loopback (a thread's blocking `accept`, `read` and `write` wait for the other thread). A connection from or to another
+program (a child the program starts, a server it connects to) works while the program does not wait on it as its clock
+runs: a non-blocking `accept` or `recv` spin, a lone blocking `accept`, `poll` with a timeout. `kevent` on such a
+connection, waiting for one while a timer runs, a lone `kevent`, `poll` or `select` on a listener with no
+deadline, and a blocking `read` or `write` on such a connection when another thread could run, a timer is due, or
+another thread waits to accept a connection first, stop at a [wall](walls.md#threads). UDP, Unix-domain listeners
+(`bind`) and name lookup are unchanged: a program that looks up a host name with `getaddrinfo` stops at a wall, and so
+does `curl`. A blocking read or write that has to wait for another thread to feed or drain a pipe or socket pair stops at
+a wall, and so does a handled signal sent to a thread blocked in a condition variable or mutex.
 
 **A system call or Mach message retrace has no model for stops the recording at a wall.** In the latest sweep, 46
 of the 54 Apple binaries in the committed sample recorded and replayed with native's stdout and exit status, and

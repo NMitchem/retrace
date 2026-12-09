@@ -148,6 +148,48 @@ settlements up to and including 400 are free. The fix is `amount <= FREE_LIMIT`.
 script finds the write before that one, the `deposit(500)`. When the kernel wrote the memory (a `read`
 into a buffer, say), `last-write` names the system call instead of a store.
 
+### A byte that came across a connection
+
+A failure at the edge usually shows on one side and is caused on the other: a client asserts on bytes a server
+sent. When the bytes a `read`, `recv` or `readv` wrote came from a pipe, a socket pair or a TCP connection whose
+other end is inside the program, `last-write` doesn't stop at the read. It names the send that wrote the byte and
+carries on from the bytes in the sender's buffer, to the store that filled them:
+
+```
+> last-write 0x100008008 1
+last write to 0x100008008: syscall read (3) on thread 0, (435, 0)
+received from sendto (133) on thread 1, (430, 0): sent from 0x61504 at /Users/you/stream.c:72
+last write to 0x61504 (1 bytes): store at 0x100000d90 in _writer+0x188 at /Users/you/stream.c:68 on thread 1, (429, 1103)
+#0 0x100000d90 in _writer+0x188 at /Users/you/stream.c:68
+```
+
+The second line is the send, with the line of the sender's call, and the third is the sender's own last write,
+found as `last-write` finds any: here the line that put the byte in the buffer. `sent.position` is the position
+after the send call, and `goto` it shows the sender's thread just after the call returned, with the sender's line
+in `bt`. A send larger than the connection holds moves in pieces and waits for the reader between them. A byte
+in one of the earlier pieces reports the position of the wait: `goto` there shows the sender blocked in the send
+(`threads` lists it as `Blocked(SockSend ...)`) and another thread running, and `bt <thread>` still names the
+sender's line. If the bytes asked for came from more than one send, the first
+byte is the one followed, and the output says so. A byte that came from another program, a connection the
+program accepted from a process it started, or a pipe a child holds, stops at the read and says so:
+`it came from outside the program (fd 5)`. A byte retrace has no send for, such as a file's, is named by its
+system call, as before.
+
+With `--json` the object's `kind` is `received`. Its `syscall` is still the read, and `position` is the
+read's. `sent` holds the send: `syscall` (`number`, `name`), `thread`, `position`, `function`, `file`, `line`
+and `source_address`, and `whole` is `false` if only the first byte was followed. `sender_last_write` is the
+whole object an ordinary `last-write` makes for the sender's buffer, `kind` and `frames` included. A byte from
+outside the program keeps `kind` `syscall` and gains `received` (`outside`, `fd`).
+
+`explain` crosses the connection as one more step. The `retrace:` lines name the read, then `received from
+sendto (133) on thread 1`, then the sender's lines: the store that copied the bytes into the send buffer, and
+where the value was made if it was copied on from somewhere. Where the sent bytes were computed, `explain`
+stops where they were made and says so. An integer's digits are looked up in a table in the standard library, so
+the chase ends at that read, in `core::fmt`, and says `no earlier write to it: it holds what it held when the
+program started`. A float's digits, or any value made by arithmetic, are computed: the chase ends at the store
+of the computed byte (for a float, in `core::num::flt2dec`, called from `core::fmt`). In `--json` the crossings are `origin.via`, one entry for each connection, and `origin.last_write` is the
+last writer found beyond them.
+
 The length is the size of the left side's type, which the assert line or the field's declaration
 gives: 1 for `u8`, `i8` or `bool`, 2 for `u16` or `i16`, 4 for `u32`, `i32`, `f32` or `char`, and 8 for
 `u64`, `i64`, `usize`, `isize`, `f64`, a reference or a pointer. retrace refuses a length other than 1,
@@ -179,7 +221,8 @@ From the summary's object and from `last-write`'s (excerpts):
 ```
 
 `function` is the readable name alone, and `offset` is how far into it the instruction is (the text's
-`+0x78`). `kind` is `store` for an instruction and `syscall` for a kernel write. `value_before` and
+`+0x78`). `kind` is `store` for an instruction and `syscall` for a kernel write, and `received` for a read of bytes
+that came across a connection inside the program (below). `value_before` and
 `value_after` are the watched bytes in memory order, in hex. Apple Silicon is little-endian, so
 `f401000000000000` is 500 and `6300000000000000` is 99. A command that fails prints
 `{"command":…,"ok":false,"error":"…"}` and retrace exits 5.
@@ -245,7 +288,11 @@ failure: the panic, the program's own frame with its file and line, and for an `
 value the last write to the left operand, with its function, file and line, thread, the value after the write
 and its callers. An `ask:` line gives the command to go further, and names the recording. If the left operand
 is a getter's result or was moved, explain follows it to the field or the copy's source and names the store that
-wrote that. Where the value was computed instead (arithmetic in the assert's own function, say), the output says
+wrote that. If the operand is a string (a response body asserted as a `&str` or `String`), explain follows its
+first byte that differs from the other side, and names that byte's index in a `left is a string` line. Every copy
+the program's own code made along the way is listed as `copied by`, in the order the chase met them, with the
+connections it crossed; a dependency's copies are not. In `--json` they are `origin.copies` and the byte is
+`string` in the operand. Where the value was computed instead (arithmetic in the assert's own function, say), the output says
 where, and the `ask:` command goes further.
 
 Then retrace runs the binary again natively and prints one of two lines. `retrace: a native run fails too
@@ -286,9 +333,10 @@ Recordings go to `$RETRACE_DIR`, else `<target>/retrace/` beside cargo's profile
 each with its child processes' traces, total more than 4 GiB. Nothing under 10 minutes old is deleted, and
 neither is the recording just kept.
 
-Some programs can't be recorded: ones that use network sockets or a GUI, a thread that
-spins while others wait (it ends the recording once retrace can see the loop never ends, checked from 20 s on), a run past `RETRACE_TEST_BUDGET` (300 s by
-default), or a disk with under 2 GiB free. Each runs natively after one line,
+Some programs can't be recorded. These are the ones that look up host names, the ones that wait on connections from
+other programs, the ones that need a GUI, a thread that spins while others wait (it ends the recording once retrace
+can see the loop never ends, checked from 20 s on), a run past `RETRACE_TEST_BUDGET` (300 s by default), and a disk
+with under 2 GiB free. Each runs natively after one line,
 `retrace: not recorded (<reason>)…`. A test that was part-way through runs again natively, so anything it
 writes to disk happens twice. A project's own cargo runner is honoured: `retrace test` runs the binary through
 it, unrecorded, and says so in one line.
@@ -400,7 +448,7 @@ The debugger's commands, for `--script`:
 | Command | What it does |
 |---|---|
 | `summary` | what `retrace debug <trace>` prints. It leaves the cursor at the end of the recording |
-| `last-write <addr> [<len>]` | from the cursor, run back to the last write to `len` bytes at `addr` (1, 2, 4 or 8, and 8 if omitted) and print the writer: a store with its function, file and line, thread, position and backtrace, or the system call that wrote it. The cursor moves to the write, so another `last-write` finds the one before. If nothing wrote it since the program started or since an exec, it says so and the cursor stays. At the start of the recording it searches back from the end. In a C or C++ program built with `-g`, `addr` can be a global variable or a field or element of one (`app.insert`, `table[3]`), and its size is the length |
+| `last-write <addr> [<len>]` | from the cursor, run back to the last write to `len` bytes at `addr` (1, 2, 4 or 8, and 8 if omitted) and print the writer: a store with its function, file and line, thread, position and backtrace, or the system call that wrote it. The cursor moves to the write, so another `last-write` finds the one before. When the bytes came through a pipe, socket pair or TCP connection inside the program, it also names the send and the sender's last write (see "A byte that came across a connection"). If nothing wrote it since the program started or since an exec, it says so and the cursor stays. At the start of the recording it searches back from the end. In a C or C++ program built with `-g`, `addr` can be a global variable or a field or element of one (`app.insert`, `table[3]`), and its size is the length |
 | `bt [<thread>]` | the backtrace of the current thread or of another, a blocked one included, with file and line where the debug info has them |
 | `goto <n> <k>` | move to position `(n, k)`, as `summary`, `where` and `last-write` print it |
 | `where` | the cursor's position, pc, thread and function |
@@ -462,7 +510,7 @@ For an `AGENTS.md` or `CLAUDE.md`, these lines tell an agent that retrace is the
 
 ```markdown
 retrace records a failing Rust, C or C++ program or test on an Apple Silicon Mac, once, and replays it exactly, so you can ask the recording which instruction last wrote a value, from which line and on which thread.
-Reach for it when a value is wrong and the code that set it isn't obvious, or a crash happens long after its cause. Skip it for logic errors a rerun will solve, Python or JavaScript bugs, a bug inside a child process that isn't one of the program's own binaries (only those are recorded, and only under `retrace record --children`, or under `retrace test`, which runs a failing test again to record them), and programs that use the network or a GUI.
+Reach for it when a value is wrong and the code that set it isn't obvious, or a crash happens long after its cause. Skip it for logic errors a rerun will solve, Python or JavaScript bugs, a bug inside a child process that isn't one of the program's own binaries (only those are recorded, and only under `retrace record --children`, or under `retrace test`, which runs a failing test again to record them), and programs that look up host names, wait on connections from other programs, or need a GUI.
 Record: `CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER="retrace record" RETRACE_DIR="$PWD/target/retrace" cargo test --no-fail-fast`, or `retrace record ./prog`. Then `retrace debug <trace>` says how the run ended, with each panic's backtrace, and `retrace debug <trace> --script 'goto <n> <k>; last-write <address> 8'` finds the last write to a value. Add `--json` for JSON.
 The full recipe is the retrace skill (`claude plugin install retrace@retrace`), also installed at `$(brew --prefix)/share/retrace/skills/retrace/SKILL.md`.
 ```

@@ -234,6 +234,83 @@ fn a_oneshot_knote_is_delivered_once_then_nothing() {
     assert_eq!(kevents(&trace).iter().map(|k| k.3).collect::<Vec<_>>(), vec![1, 0]);
 }
 
+/// The second thread's `kevent` in `wakereceipt` and `registerreceipt`: made beside a blocked waiter, so
+/// it must come after main's blocking `kevent`. One change, one event slot, the same buffer as both
+/// lists (mio's `kevent_register`), and one receipt back.
+fn receipt_call_beside_the_waiter(trace: &Path) -> (Kev, Kev) {
+    let ks = kevents(trace);
+    let wait = main_wait(&ks);
+    let call = *ks.iter().find(|k| k.1 != 0).expect("the second thread's kevent");
+    assert_eq!(wait.3, 0, "main's wait blocked: a blocking landmark records 0");
+    assert!(wait.0 < call.0 && next_on(trace, 0, wait.0) > call.0,
+        "main blocks, and only then does the second thread call: wait {}, call {}", wait.0, call.0);
+    assert_eq!((call.2[2], call.2[4], call.2[1] == call.2[3], call.2[5], call.3), (1, 1, true, 0, 1),
+        "one change, one event slot, one buffer as both lists, no timeout, one receipt back");
+    (wait, call)
+}
+
+/// mio's `Waker::wake`: an `EVFILT_USER` add with `NOTE_TRIGGER` and `EV_RECEIPT`, its change list the event
+/// list, made while another thread is blocked on the same kqueue. Native answers the call with its receipt and
+/// wakes the waiter with the trigger; before this the recorder stopped at the call, asking which thread takes
+/// an event, though the call takes none.
+#[test]
+fn a_receipt_only_kevent_beside_a_blocked_waiter_wakes_it_and_returns_its_receipt() {
+    let (rec, trace) = records_as_native(&["wakereceipt"]);
+    let out = String::from_utf8_lossy(&rec.stdout);
+    assert!(out.starts_with("receipt start\nwake n=1 [ident=0x7 filter=-10 flags=0x21 fflags=0 data=0 udata=0x1234]\n")
+            && out.ends_with("receipt n=1 [ident=0x7 filter=-10 flags=0x4041 fflags=0x1000000 data=0 udata=0x1234]\n"), "{out:?}");
+    let (_, call) = receipt_call_beside_the_waiter(&trace);
+    let regs = retrace_core::seek(&trace, call.0 + 1, 0).unwrap().dbg_regs_of(0).unwrap();
+    assert!(regs.contains("x0 =0x0000000000000001"),
+        "the call's own landmark woke main with the trigger, though the call took no event:\n{regs}");
+}
+
+/// mio's register: `EV_ADD | EV_CLEAR | EV_RECEIPT` on a pipe's read end, one buffer as both lists, made while
+/// main is blocked on a kqueue that holds nothing. The receipt comes back at once, the knote is registered, and
+/// the pipe write that follows wakes main with the read event (a count of 5).
+#[test]
+fn a_receipt_registration_beside_a_blocked_waiter_registers_and_a_write_wakes_it() {
+    let (rec, trace) = records_as_native(&["registerreceipt"]);
+    let out = String::from_utf8_lossy(&rec.stdout);
+    assert!(out.starts_with("readable n=1 [ident=0x1 filter=-1 flags=0x61 fflags=0 data=0x5 udata=0xabc]\n")
+            && out.ends_with("receipt n=1 [ident=0x1 filter=-1 flags=0x4061 fflags=0 data=0 udata=0xabc]\n"), "{out:?}");
+    let (wait, call) = receipt_call_beside_the_waiter(&trace);
+    let write = events(&trace).into_iter().find_map(|(i, e)| match e {
+        Event::Syscall { num, ret: 5, thread, .. } if num == retrace_arch::SYS_WRITE && thread == call.1 => Some(i),
+        _ => None,
+    }).expect("the second thread's 5-byte write");
+    assert!(call.0 < write && next_on(&trace, 0, wait.0) > write, "the receipt, then the write, then main runs");
+    let before = retrace_core::seek(&trace, call.0 + 1, 0).unwrap().dbg_regs_of(0).unwrap();
+    assert!(before.contains("x0 =0x0000000000000000"), "the receipt call readied nothing: main still waits:\n{before}");
+    let after = retrace_core::seek(&trace, write + 1, 0).unwrap().dbg_regs_of(0).unwrap();
+    assert!(after.contains("x0 =0x0000000000000001"), "the write woke main with one event:\n{after}");
+}
+
+/// A call that looks for events beside a blocked waiter (no `EV_RECEIPT`, a `{0, 0}` timeout) is the case the
+/// model cannot answer: natively which thread takes the event varies. The recorder stops at it with one wall
+/// line, nothing after it runs, the refused call appends no landmark, and its replay ends at the
+/// incomplete-recording line, not at a divergence.
+#[test]
+fn a_kevent_that_looks_for_events_beside_a_blocked_waiter_is_one_wall_line() {
+    let (rec, trace) = util::record_dynamic_args(retrace_guest::KQ_DYN, &["scanwhileblocked"]);
+    assert_eq!(rec.code, 4, "the recorder must stop at the wall. stderr:\n{}", rec.stderr);
+    let lines: Vec<&str> = rec.stderr.lines().filter(|l| l.starts_with("retrace: unsupported: ")).collect();
+    assert_eq!(lines.len(), 1, "exactly one wall line. stderr:\n{}", rec.stderr);
+    assert!(lines[0].starts_with("retrace: unsupported: kevent on kq "), "{}", lines[0]);
+    assert!(lines[0].contains(": thread 1 looks for events while thread 0 is blocked on it; \
+                              which thread takes an event is not modelled"), "{}", lines[0]);
+    assert!(lines[0].ends_with("docs/walls.md#threads"), "{}", lines[0]);
+    assert_eq!(rec.stdout, b"scan start\n", "main blocked, the call was refused, and nothing after it ran");
+    let ks = kevents(&trace);
+    assert!(ks.iter().all(|k| k.1 == 0), "the refused call appends no landmark: {ks:?}");
+    assert!(ks.iter().any(|k| k.1 == 0 && k.2[2] == 0 && k.2[4] == 1), "main's blocking kevent is the last landmark: {ks:?}");
+    let rp = util::replay(&trace);
+    assert_eq!(rp.code, 4, "replay of a walled recording exits 4: {}", rp.stderr);
+    assert!(rp.stderr.lines().any(|l| l.starts_with("retrace: incomplete recording: it ends at ")), "{}", rp.stderr);
+    assert!(!rp.stderr.contains("DIVERGENCE"), "the end of a walled recording is not a divergence: {}", rp.stderr);
+    assert_eq!(rp.stdout, rec.stdout, "replay prints what the recording printed");
+}
+
 /// Record a `bad` mode: the recorder must stop at the refusal, naming it, with the guest's kqueue()
 /// landmark readable before it (so the empty-kevent check below is not vacuous).
 fn refused(what: &str, why: &str) {

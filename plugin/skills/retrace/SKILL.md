@@ -1,6 +1,6 @@
 ---
 name: retrace
-description: Use when a Rust, C or C++ test or program on an Apple Silicon Mac crashes or fails because a value is wrong, and you need to know what set that value, from which line and on which thread, or a crash happens far from its cause, or a failure is rare and you want to keep the one run that showed it. retrace records the run once and replays it identically every time. retrace debug then says how the run ended and finds the last write to a value, with its function, file and line, thread and backtrace, as text or JSON. If the source shows the bug at a glance, read the source instead. retrace pays off when the value was written out of sight of the failing assert (in another module, on another thread, by one of many writers, or long before the check), when the failure doesn't reproduce on demand, or for a crash. Don't use it for Python or JavaScript bugs, for a bug in a child process other than the program's own binaries (those run unrecorded), or for programs that serve or wait on network sockets or need a GUI.
+description: Use when a Rust, C or C++ test or program on an Apple Silicon Mac crashes or fails because a value is wrong, and you need to know what set that value, from which line and on which thread, or a crash happens far from its cause, or a failure is rare and you want to keep the one run that showed it. retrace records the run once and replays it identically every time. retrace debug then says how the run ended and finds the last write to a value, with its function, file and line, thread and backtrace, as text or JSON. If the source shows the bug at a glance, read the source instead. retrace pays off when the value was written out of sight of the failing assert (in another module, on another thread, by one of many writers, or long before the check), when the failure doesn't reproduce on demand, or for a crash. Don't use it for Python or JavaScript bugs, for a bug in a child process other than the program's own binaries (those run unrecorded), or for programs that look up host names, wait on connections from other programs, or need a GUI.
 ---
 
 # Debugging a recorded run with retrace
@@ -26,10 +26,12 @@ sight of the assert that caught it.
 
 - A bug the source shows at a glance, or a logic error one rerun will solve: recording costs more.
 - Python or JavaScript bugs: retrace records the interpreter, so you would debug its machine code.
-- Network servers. `bind`, `listen` and `accept` are walls (see "Read the result"), and tokio's TCP and Unix listener
-  tests stop at `bind`. A client that connects to a numeric address and uses blocking reads and writes records and
-  replays, but looking up a host name (`getaddrinfo`) stops at a wall, and waiting on a socket through kqueue, `poll`
-  or `select` is refused.
+- Programs that wait on other programs' connections. A server and client in one program record and replay, tokio
+  and threads included. A connection to or from another program works unless the program waits on it while a timer
+  runs, or through `kevent`, or with a lone `kevent`, `poll` or `select` on a listener and no deadline, or in a
+  blocking `read` or `write` while another thread could run, a timer is due, or another thread waits to accept a
+  connection first. Those stop at a wall (see "Read the result"), and so do host-name lookups (`getaddrinfo`), UDP
+  and Unix-domain `bind`.
 - Bugs inside a child process that isn't one of the program's own binaries. A program may start one
   (`posix_spawn`, `system()`, `popen()`, Rust's `Command`), but it runs natively and isn't recorded, and its output
   to the terminal is absent on replay. Under `retrace record --children`, and under `retrace test` when a failing
@@ -120,7 +122,7 @@ stdout (last 20 lines):
   panics aren't listed.
 
 `retrace debug <trace> --script explain` does the next step for a failing test in one command: the panic, the
-program's own frame, and for an `assert_eq!` on a primitive value the last write to the left operand, plus an
+program's own frame, and for an `assert_eq!` on a primitive value or a string (its first differing byte) the last write to the left operand, the program's own copies on the way, plus an
 `ask:` command to go further.
 
 ### Who wrote this value
@@ -173,8 +175,8 @@ readable name alone), `offset` (into the function), `file` and `line`. Beyond th
   `fault_address`, and its `frames`); `panics` (each with `position`, `thread`, `frames` and, for an `assert_eq!`,
   `assert` with `left` and `right`); `threads`; `stdout_tail`; `stderr_tail`; `children` when child processes were
   recorded (each with `pid`, `thread`, the parent's thread that started it or null, `trace`, `ended` and `panics`).
-- `last-write`: `found`. When true, `kind` (`store` or `syscall`), `value_before`, `value_after`, and `frames` for a
-  store or `syscall` (`number`, `name`) for a kernel write. When false, `reason` (`start` or `exec`).
+- `last-write`: `found`. When true, `kind` (`store`, `syscall` or `received`), `value_before`, `value_after`, and `frames` for a
+  store, `syscall` (`number`, `name`) for a kernel write, and for `received` (bytes sent over a pipe, socket pair or TCP connection inside the program) `sent` and `sender_last_write`. When false, `reason` (`start` or `exec`).
 - `bt`: `frames`, each with `index`, `pc`, `function`, `offset`, `file` and `line`.
 - `value_before` and `value_after` are the bytes in memory order, in hex. Apple Silicon is little-endian, so
   `f401000000000000` is 500.

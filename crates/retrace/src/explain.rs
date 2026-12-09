@@ -61,6 +61,8 @@ const RUNTIME: [&str; 8] = ["std::", "core::", "alloc::", "__rustc::", "rust_pan
 /// system library image (those frames carry `library`), and is not the Rust runtime or the test harness.
 pub fn is_own_frame(frame: &J) -> bool {
     if get(frame, "library").is_some_and(|l| !matches!(l, J::Null)) { return false; }
+    // A dependency fetched by cargo is not the program: its source sits under cargo's registry or git checkouts.
+    if get_str(frame, "file").is_some_and(|f| f.contains("/.cargo/registry/") || f.contains("/.cargo/git/")) { return false; }
     let Some(name) = get_str(frame, "function") else { return false };
     // A name may print with a leading `<`, as in `<std::...>::f`, and a C symbol with one more underscore.
     // `<X as Y>::f` is the runtime's when either X or Y is.
@@ -70,6 +72,89 @@ pub fn is_own_frame(frame: &J) -> bool {
         let bare = name.strip_prefix('_').unwrap_or(name);
         RUNTIME.iter().any(|p| name.starts_with(p) || bare.starts_with(p))
     })
+}
+
+/// Whether a frame is the Rust runtime or a system library image: what a copy's backtrace may pass on its way up.
+pub fn is_runtime_frame(frame: &J) -> bool {
+    if get(frame, "library").is_some_and(|l| !matches!(l, J::Null)) { return true; }
+    let Some(name) = get_str(frame, "function") else { return false };
+    let inner = name.trim_start_matches('<');
+    let parts: Vec<&str> = match inner.split_once(" as ") { Some((x, y)) => vec![x, y], None => vec![inner] };
+    parts.iter().any(|name| {
+        let bare = name.strip_prefix('_').unwrap_or(name);
+        RUNTIME.iter().any(|p| name.starts_with(p) || bare.starts_with(p))
+    })
+}
+
+/// The program's own line that made the copy a found store `lw` is: the store's own function when that is the program's
+/// code with a line, else the first frame of its backtrace that is (a `memmove` called from `push_str`, say). Code in
+/// the Rust distribution and in a dependency is never the program's. `{function, file, line, thread, position}`.
+pub fn own_copy(lw: &J) -> Option<J> {
+    if get(lw, "found") != Some(&J::Bool(true)) || get_str(lw, "kind") != Some("store") { return None; }
+    let ok = |f: &J| is_own_frame(f) && get_u64(f, "line").is_some()
+        && get_str(f, "file").is_some_and(|p| !p.contains("/rustc/") && !p.contains("/rustlib/"));
+    // Walking up from the store may pass only Rust's runtime and system libraries (a `memmove` under `push_str`). The first
+    // other frame decides: the program's own line is the copy, a dependency's or anything else is not.
+    let hit = if ok(lw) { Some(lw.clone()) } else {
+        match get(lw, "frames") {
+            Some(J::Arr(fs)) => fs.iter().find(|f| !is_runtime_frame(f)).filter(|f| ok(f)).cloned(),
+            _ => None,
+        }
+    }?;
+    let field = |k: &str| get(&hit, k).cloned().unwrap_or(J::Null);
+    Some(J::Obj(vec![("function", field("function")), ("file", field("file")), ("line", field("line")),
+        ("thread", get(lw, "thread").cloned().unwrap_or(J::Null)), ("position", get(lw, "position").cloned().unwrap_or(J::Null))]))
+}
+
+/// Whether a type from the debug info is a string: `str`, `String`, or a box or `Cow` of `str`, behind any references.
+pub fn is_str_type(t: &str) -> bool {
+    let mut t = t.trim();
+    while let Some(r) = t.strip_prefix('&') { t = r.trim_start().strip_prefix("mut ").unwrap_or(r.trim_start()); }
+    matches!(t, "str" | "String" | "alloc::string::String")
+        || ["Box<str", "alloc::boxed::Box<str", "Cow<str", "alloc::borrow::Cow<str"].iter().any(|p| t.starts_with(p))
+}
+
+/// The string in the panic message's `left:` or `right:` line (`key` includes the colon), when it is a quoted Rust
+/// string as `Debug` prints it, unescaped. The last such line: a custom assert message comes before the real one and
+/// may hold a `left:` line of its own.
+pub fn quoted_value(message: &str, key: &str) -> Option<Vec<u8>> {
+    let v = message.lines().rev().find_map(|l| l.trim().strip_prefix(key))?.trim();
+    let inner = v.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::new();
+    let mut it = inner.chars();
+    while let Some(c) = it.next() {
+        if c != '\\' { out.push(c); continue; }
+        match it.next()? {
+            'n' => out.push('\n'), 'r' => out.push('\r'), 't' => out.push('\t'), '0' => out.push('\0'),
+            '"' => out.push('"'), '\'' => out.push('\''), '\\' => out.push('\\'),
+            'u' => {
+                if it.next()? != '{' { return None; }
+                let hex: String = it.by_ref().take_while(|&c| c != '}').collect();
+                out.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?);
+            }
+            _ => return None,
+        }
+    }
+    Some(out.into_bytes())
+}
+
+/// Where a string's bytes `want` are, given its address `addr`: a word among the first three there that points at
+/// memory holding exactly `want`, else the same of the three words each of those points at. `read(va, len)` is
+/// the readable prefix. No field order is assumed.
+pub fn find_string(read: &mut dyn FnMut(u64, usize) -> Vec<u8>, addr: u64, want: &[u8]) -> Option<u64> {
+    let words = |bytes: &[u8]| -> Vec<u64> { bytes.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().expect("8 bytes"))).collect() };
+    let holds = |read: &mut dyn FnMut(u64, usize) -> Vec<u8>, p: u64| p != 0 && read(p, want.len()) == want;
+    let first = words(&read(addr, 24));
+    for &p in &first { if holds(read, p) { return Some(p); } }
+    for w in first.into_iter().filter(|&w| w != 0) {
+        for p in words(&read(w, 24)) { if holds(read, p) { return Some(p); } }
+    }
+    None
+}
+
+/// The index of the first byte at which `left` and `right` differ, or the shorter length when one is a prefix of the other.
+pub fn first_difference(left: &[u8], right: &[u8]) -> usize {
+    left.iter().zip(right).position(|(a, b)| a != b).unwrap_or(left.len().min(right.len()))
 }
 
 /// The index of the first frame of the program's own code.
@@ -170,20 +255,39 @@ pub fn left_type(lldb_text: &str) -> Option<String> {
 
 /// The panic messages libtest printed, one block per `panicked at` line, in order: that line's `file:line` and its
 /// text after the location, and the lines that follow it up to a blank line or the next block.
+///
+/// M65: an `assert_eq!`/`assert_ne!` failure (its first line starts with "assertion `left == right` failed" or
+/// "assertion `left != right` failed") is not ended by a blank line until it has seen its `right:` line, because its
+/// custom message may hold blank lines of its own (an HTTP response's header/body separator) ahead of the `left:` and
+/// `right:` lines the chase reads. The blank lines inside such a message are kept, so the message is the program's.
+/// It still ends at `note:`, `stack backtrace`, the next `panicked at`, and a libtest section line (`---- name stdout
+/// ----`), and the blank lines left at its end are dropped. Every other message ends at its first blank line.
 pub fn panic_blocks(text: &str) -> Vec<(String, String)> {
+    /// The location, the message lines so far, and whether an assertion's `right:` line is still to come.
+    type Block<'a> = (String, Vec<&'a str>, bool);
     let mut out: Vec<(String, String)> = Vec::new();
-    let mut cur: Option<(String, Vec<&str>)> = None;
-    let flush = |out: &mut Vec<(String, String)>, c: (String, Vec<&str>)| out.push((c.0, c.1.join("\n")));
+    let mut cur: Option<Block> = None;
+    let flush = |out: &mut Vec<(String, String)>, mut c: Block| {
+        while c.1.last() == Some(&"") { c.1.pop(); }
+        out.push((c.0, c.1.join("\n")));
+    };
     for l in text.lines() {
         if let Some(i) = l.find("panicked at ") {
             if let Some(c) = cur.take() { flush(&mut out, c); }
             // `<file>:<line>:<col>:` after the marker.
             let mut parts = l[i + "panicked at ".len()..].trim().trim_end_matches(':').rsplitn(3, ':');
             let (_col, line, file) = (parts.next(), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-            cur = Some((format!("{file}:{line}"), Vec::new()));
+            cur = Some((format!("{file}:{line}"), Vec::new(), false));
         } else if let Some(c) = cur.as_mut() {
-            if l.trim().is_empty() || l.starts_with("note:") || l.starts_with("stack backtrace") { flush(&mut out, cur.take().expect("some")); }
-            else { c.1.push(l.trim()); }
+            let t = l.trim();
+            let ends = l.starts_with("note:") || l.starts_with("stack backtrace") || (t.is_empty() && !c.2) || (c.2 && l.starts_with("---- "));
+            if ends { flush(&mut out, cur.take().expect("some")); continue; }
+            if c.1.is_empty() {
+                c.2 = t.starts_with("assertion `left == right` failed") || t.starts_with("assertion `left != right` failed");
+            } else if c.2 && t.starts_with("right:") {
+                c.2 = false;
+            }
+            c.1.push(t);
         }
     }
     if let Some(c) = cur { flush(&mut out, c); }
@@ -359,6 +463,68 @@ pub fn walk(steps: &[Step], s: usize, a0: u64, size: u64) -> Result<Walk, String
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_quoted_value_is_unescaped_and_a_number_is_not_a_string() {
+        let m = "assertion failed\nleft: \"a\\\"b\\n\\u{e9}\"\nright: 7";
+        assert_eq!(quoted_value(m, "left:"), Some("a\"b\n\u{e9}".as_bytes().to_vec()));
+        assert_eq!(quoted_value(m, "right:"), None);
+    }
+
+    #[test]
+    fn a_custom_message_holding_a_left_line_does_not_hide_the_real_one() {
+        let m = "assertion `left == right` failed: the custom text\nleft: \"decoy\"\nmore text\n  left: \"real\"\n right: \"rea1\"";
+        assert_eq!(quoted_value(m, "left:"), Some(b"real".to_vec()));
+        assert_eq!(quoted_value(m, "right:"), Some(b"rea1".to_vec()));
+    }
+
+    fn frame_at(function: &str, file: Option<&str>, line: u64, library: Option<&str>) -> J {
+        let s = |v: Option<&str>| v.map_or(J::Null, |v| J::Str(v.to_string()));
+        J::Obj(vec![("function", J::Str(function.into())), ("file", s(file)), ("line", if file.is_some() { J::UInt(line) } else { J::Null }), ("library", s(library))])
+    }
+    fn store(frames: Vec<J>) -> J {
+        J::Obj(vec![("found", J::Bool(true)), ("kind", J::Str("store".into())), ("function", J::Str("_platform_memmove".into())),
+            ("file", J::Null), ("library", J::Str("libsystem_platform.dylib".into())), ("thread", J::UInt(1)), ("position", J::Arr(vec![J::UInt(3), J::UInt(4)])), ("frames", J::Arr(frames))])
+    }
+
+    #[test]
+    fn a_copy_is_the_programs_only_when_the_runtime_alone_lies_between() {
+        let own = frame_at("app::join", Some("/w/app/src/main.rs"), 72, None);
+        let memmove = frame_at("_platform_memmove", None, 0, Some("libsystem_platform.dylib"));
+        let push = frame_at("alloc::string::String::push_str", Some("/rustc/x/library/alloc/src/string.rs"), 1, None);
+        let dep = frame_at("hyper::proto::h1::encode", Some("/home/u/.cargo/registry/src/x/hyper-1.0/src/e.rs"), 9, None);
+        let c = own_copy(&store(vec![memmove.clone(), push.clone(), own.clone()])).expect("runtime frames are skipped");
+        assert_eq!(get_u64(&c, "line"), Some(72));
+        assert!(own_copy(&store(vec![memmove, dep, own])).is_none(), "a dependency's frame in between: nothing listed");
+    }
+
+    #[test]
+    fn equal_strings_and_a_true_prefix_differ_at_the_shorter_length() {
+        assert_eq!(first_difference(b"same", b"same"), 4);
+        assert_eq!(first_difference(b"sa", b"same"), 2);
+        assert_eq!(first_difference(b"", b""), 0);
+    }
+
+    #[test]
+    fn a_string_is_found_by_its_bytes_whatever_the_field_order() {
+        let mem = |va: u64, len: usize| -> Vec<u8> {
+            // 0x100: (cap, ptr 0x200, len); 0x300: a pointer to 0x100's kind of triple at 0x100; 0x200: "hello"
+            let mut m = vec![0u8; 0x400];
+            m[0x100..0x108].copy_from_slice(&5u64.to_le_bytes());
+            m[0x108..0x110].copy_from_slice(&0x200u64.to_le_bytes());
+            m[0x110..0x118].copy_from_slice(&5u64.to_le_bytes());
+            m[0x200..0x205].copy_from_slice(b"hello");
+            m[0x300..0x308].copy_from_slice(&0x100u64.to_le_bytes());
+            let va = va as usize;
+            m[va.min(0x400)..(va + len).min(0x400)].to_vec()
+        };
+        assert_eq!(find_string(&mut { mem }, 0x100, b"hello"), Some(0x200));
+        assert_eq!(find_string(&mut { mem }, 0x300, b"hello"), Some(0x200), "one level of indirection");
+        assert_eq!(find_string(&mut { mem }, 0x100, b"world"), None);
+        assert_eq!(first_difference(b"abcX", b"abcxyz"), 3);
+        assert_eq!(first_difference(b"ab", b"abc"), 2);
+        assert!(is_str_type("&&str") && is_str_type("alloc::string::String") && !is_str_type("&[u8]"));
+    }
+
     fn frame(function: &str, library: Option<&str>) -> J {
         let mut v = vec![("function", J::Str(function.into())), ("file", J::Str("src/lib.rs".into())), ("line", J::UInt(7))];
         if let Some(l) = library { v.push(("library", J::Str(l.into()))); }
@@ -446,6 +612,72 @@ mod tests {
         let b = panic_blocks("thread 'a' panicked at src/lib.rs:20:9:\nmsg a\n");
         assert_eq!(pair_messages(&b, &[Some(("/w/src/lib.rs".to_string(), 20))]), vec![Some("msg a".to_string())]);
     }
+
+    /// An `assert_eq!`'s custom message that holds a blank line (an HTTP response's header/body separator, printed with
+    /// real CRLFs) keeps its `left:` and `right:` lines: the block runs to the `right:` line, the blank line stays.
+    #[test]
+    fn an_assertion_message_with_a_blank_line_keeps_its_left_and_right() {
+        let t = "\n---- tests::a stdout ----\nthread 'tests::a' (1) panicked at src/lib.rs:63:9:\n\
+            assertion `left == right` failed: the response: HTTP/1.1 200 OK\r\nx: y\r\n\r\n3\n  left: \"3\"\n right: \"2\"\n\
+            note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n";
+        let b = panic_blocks(t);
+        assert_eq!(b.len(), 1, "{b:?}");
+        assert_eq!(b[0].0, "src/lib.rs:63");
+        assert_eq!(b[0].1, "assertion `left == right` failed: the response: HTTP/1.1 200 OK\nx: y\n\n3\nleft: \"3\"\nright: \"2\"");
+        assert_eq!(quoted_value(&b[0].1, "left:"), Some(b"3".to_vec()));
+        assert_eq!(quoted_value(&b[0].1, "right:"), Some(b"2".to_vec()));
+        // `assert_ne!` is the same.
+        let t = "thread 'm' panicked at src/lib.rs:5:9:\nassertion `left != right` failed: two\n\nlines\n  left: \"3\"\n right: \"3\"\nnote: x\n";
+        assert_eq!(panic_messages(t), vec!["assertion `left != right` failed: two\n\nlines\nleft: \"3\"\nright: \"3\"".to_string()]);
+    }
+
+    /// The next section is its own block, and a block whose `right:` line never came (a cut-off tail) ends at the next
+    /// libtest section or `panicked at` instead of running over it. (That a blank line after a complete block ends it is
+    /// pinned by `an_assertion_block_ends_at_the_blank_line_after_its_right`: the section line here would end it anyway.)
+    #[test]
+    fn an_assertion_block_does_not_swallow_the_next_one() {
+        let first = "thread 'a' panicked at src/lib.rs:63:9:\nassertion `left == right` failed: r: HTTP/1.1 200 OK\r\n\r\n3\n  left: \"3\"\n right: \"2\"\n";
+        let t = format!("{first}\n---- other stdout ----\nthread 'other' panicked at src/lib.rs:70:9:\nmsg other\n\n");
+        let b = panic_blocks(&t);
+        assert_eq!(b.len(), 2, "{b:?}");
+        assert!(b[0].1.ends_with("right: \"2\""), "{b:?}");
+        assert_eq!((b[1].0.as_str(), b[1].1.as_str()), ("src/lib.rs:70", "msg other"));
+        // No `right:` line: the section line ends it, and the blank lines before it are not part of the message.
+        let cut = "thread 'a' panicked at src/lib.rs:63:9:\nassertion `left == right` failed: r: HTTP/1.1 200 OK\r\n\r\n3\n  left: \"3\"\n\n\n---- other stdout ----\nthread 'other' panicked at src/lib.rs:70:9:\nmsg other\n";
+        let b = panic_blocks(cut);
+        assert_eq!(b.len(), 2, "{b:?}");
+        assert_eq!(b[0].1, "assertion `left == right` failed: r: HTTP/1.1 200 OK\n\n3\nleft: \"3\"");
+        assert_eq!(b[1].1, "msg other");
+        // And at the next `panicked at` with no section line between.
+        let b = panic_blocks("thread 'a' panicked at src/lib.rs:1:1:\nassertion `left == right` failed: m\n\nx\nthread 'b' panicked at src/lib.rs:2:1:\nmsg b\n");
+        assert_eq!(b.iter().map(|b| b.0.as_str()).collect::<Vec<_>>(), ["src/lib.rs:1", "src/lib.rs:2"]);
+        assert_eq!(b[0].1, "assertion `left == right` failed: m\n\nx");
+    }
+
+    /// Once its `right:` line is seen, an assertion block is an ordinary one: the blank line after it ends it, and
+    /// libtest's closing section (`failures:`, the test names, `test result:`), which no `panicked at`, `note:` or `---- `
+    /// line precedes for the last failing test, is not part of the message.
+    #[test]
+    fn an_assertion_block_ends_at_the_blank_line_after_its_right() {
+        let t = "\nfailures:\n\n---- tests::a stdout ----\nthread 'tests::a' (1) panicked at src/lib.rs:63:9:\n\
+            assertion `left == right` failed: the response: HTTP/1.1 200 OK\r\n\r\n3\n  left: \"3\"\n right: \"2\"\n\
+            \n\nfailures:\n    tests::a\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n";
+        let b = panic_blocks(t);
+        assert_eq!(b.len(), 1, "{b:?}");
+        assert_eq!(b[0].1, "assertion `left == right` failed: the response: HTTP/1.1 200 OK\n\n3\nleft: \"3\"\nright: \"2\"");
+        assert!(!b[0].1.contains("failures:") && !b[0].1.contains("test result"), "{b:?}");
+    }
+
+    /// Any other panic message still ends at the first blank line, whatever follows.
+    #[test]
+    fn a_plain_panic_message_still_ends_at_a_blank_line() {
+        let t = "thread 'a' panicked at src/lib.rs:9:9:\nboom: HTTP/1.1 200 OK\n\nleft: \"3\"\n right: \"2\"\n";
+        assert_eq!(panic_messages(t), vec!["boom: HTTP/1.1 200 OK".to_string()]);
+        // An assertion with no message of its own, and an `assert!`, are not held open either.
+        let t = "thread 'a' panicked at src/lib.rs:9:9:\nassertion failed: x == 1\n\n---- b stdout ----\n";
+        assert_eq!(panic_messages(t), vec!["assertion failed: x == 1".to_string()]);
+    }
+
     fn steps(words: &[u32], set: impl Fn(usize, &mut [u64; 32])) -> Vec<Step> {
         words.iter().enumerate().map(|(i, &w)| {
             let mut x = [0u64; 32];

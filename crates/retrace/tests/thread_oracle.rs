@@ -482,3 +482,41 @@ fn a_wrong_thread_on_an_exec_landmark_is_a_divergence() {
     assert_eq!(rep.code, 3, "CLI exit 3 is the Divergence convention; stderr:\n{}", rep.stderr);
     assert!(rep.stderr.contains("schedule diverged"), "the detail names the schedule; stderr:\n{}", rep.stderr);
 }
+
+/// M65 Task 6: a blocking `accept` parks its thread and is re-issued after the wake, so its landmark carries the
+/// thread that made it, and the schedule that decides which thread that is is not recorded. `tcp_dyn blocking`'s
+/// server thread accepts while main sleeps; its landmark (30) retagged to main must diverge as the schedule.
+#[test]
+fn a_retagged_tcp_accept_diverges() {
+    let (rec, trace) = util::record_dynamic_args(retrace_guest::TCP_DYN, &["blocking"]);
+    assert_eq!(rec.code, 0, "clean exit; stderr:\n{}", rec.stderr);
+    let mut events = retrace_trace::Reader::open(&trace).unwrap();
+    // The re-issued accept's own landmark, not the park's (`a_retagged_tcp_park_diverges` has that).
+    let i = events.iter().position(|e| matches!(e, Event::Syscall { num: 30, net, .. } if *net != Some(retrace_trace::NetNote::Parked)))
+        .expect("tcp_dyn blocking records the accept that completed");
+    if let Event::Syscall { thread, .. } = &mut events[i] { *thread = if *thread == 0 { 1 } else { 0 }; }
+    let mut w = retrace_trace::Writer::create(&trace).unwrap();
+    for e in &events { w.append(e).unwrap(); }
+    drop(w);
+    let rep = util::replay(&trace);
+    assert_eq!(rep.code, 3, "CLI exit 3 is the Divergence convention; stderr:\n{}", rep.stderr);
+    assert!(rep.stderr.contains("the schedule diverged"), "must be the thread oracle's; stderr:\n{}", rep.stderr);
+}
+
+/// R-T6-parklandmark: a park is a landmark with a mirror of its own (the ninth `verify_thread`). `tcp_dyn blocking`'s
+/// server thread parks in accept while main sleeps; that `Parked` landmark retagged to main must diverge as the schedule.
+#[test]
+fn a_retagged_tcp_park_diverges() {
+    let (rec, trace) = util::record_dynamic_args(retrace_guest::TCP_DYN, &["blocking"]);
+    assert_eq!(rec.code, 0, "clean exit; stderr:\n{}", rec.stderr);
+    let mut events = retrace_trace::Reader::open(&trace).unwrap();
+    let i = events.iter().position(|e| matches!(e, Event::Syscall { net: Some(retrace_trace::NetNote::Parked), .. }))
+        .expect("tcp_dyn blocking records a Parked landmark");
+    if let Event::Syscall { thread, .. } = &mut events[i] { *thread = if *thread == 0 { 1 } else { 0 }; }
+    let mut w = retrace_trace::Writer::create(&trace).unwrap();
+    for e in &events { w.append(e).unwrap(); }
+    drop(w);
+    let rep = util::replay(&trace);
+    assert_eq!(rep.code, 3, "CLI exit 3 is the Divergence convention; stderr:\n{}", rep.stderr);
+    assert!(rep.stderr.contains("the schedule diverged"), "must be the thread oracle's; stderr:\n{}", rep.stderr);
+}

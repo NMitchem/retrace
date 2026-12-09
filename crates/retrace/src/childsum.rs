@@ -58,7 +58,8 @@ impl Child {
 
     /// `file:line: message` for a panic.
     pub fn panic_text(p: &ChildPanic) -> String {
-        let msg = p.message.lines().map(str::trim).collect::<Vec<_>>().join(" ");
+        // A message may hold blank lines (an assertion's custom message does): they add no word to the one line.
+        let msg = p.message.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
         if msg.is_empty() { format!("{}:{}", p.file, p.line) } else { format!("{}:{}: {msg}", p.file, p.line) }
     }
 }
@@ -209,7 +210,7 @@ mod tests {
     fn spawn_threads_reads_each_pid_before_the_first_exec() {
         use retrace_trace::{Event, Region};
         let spawn = |thread: u32, err: bool, writes: Vec<Region>| Event::Syscall { num: retrace_arch::SYS_POSIX_SPAWN,
-            args: [0x1000, 0, 0, 0, 0, 0, 0, 0], ret: u64::from(err), ret1: 0, err, writes, thread, clock: 0 };
+            args: [0x1000, 0, 0, 0, 0, 0, 0, 0], ret: u64::from(err), ret1: 0, err, writes, thread, clock: 0, net: None };
         let pid = |p: u32| vec![Region { ipa: 0x4000, bytes: p.to_le_bytes().to_vec() }];
         let split = |p: u32| { let b = p.to_le_bytes(); vec![Region { ipa: 0x7ffe, bytes: b[..2].to_vec() }, Region { ipa: 0x8000, bytes: b[2..].to_vec() }] };
         let exec = Event::Exec { num: 59, args: [0; 8], path: vec![], image: vec![], script: vec![], dylinker: vec![], closed: vec![], thread: 1 };
@@ -260,6 +261,9 @@ mod tests {
         assert_eq!(c.panics.len(), 1);
         assert_eq!(Child::panic_text(&c.panics[0]), "/w/src/main.rs:12: clitool broke");
         assert!(c.abnormal());
+        // A blank line inside the message is not a second space in the line.
+        let blank = ChildPanic { message: "failed: HTTP/1.1 200 OK\n\n3\nleft: \"3\"".into(), file: "/w/src/main.rs".into(), line: 12 };
+        assert_eq!(Child::panic_text(&blank), "/w/src/main.rs:12: failed: HTTP/1.1 200 OK 3 left: \"3\"");
         let k = crate::json::parse(r#"{"programs":["/a/b"],"ending":{"kind":"crash","signal":"SIGSEGV"},"panics":[],"stderr_tail":"","stdout_tail":""}"#).unwrap();
         assert_eq!(from_summary(1, Path::new("t"), &k).ended, "was killed by SIGSEGV");
     }

@@ -605,6 +605,33 @@ fn main() {
         .status().expect("clang sockpair_dyn");
     assert!(status.success(), "sockpair_dyn guest build failed");
 
+    // tcp_dyn: the M65 fixture, loopback TCP by mode. Same recipe as sockpair_dyn.
+    let src = format!("{}/c/tcp_dyn.c", env!("CARGO_MANIFEST_DIR"));
+    let bin = format!("{out}/tcp_dyn");
+    println!("cargo:rerun-if-changed={src}");
+    let status = Command::new("clang")
+        .args(["-arch","arm64","-g","-o",&bin,&src])
+        .status().expect("clang tcp_dyn");
+    assert!(status.success(), "tcp_dyn guest build failed");
+
+    // stream_dyn: the M65 D9 fixture, bytes across a stream inside the program or from outside it. `-g`, as tcp_dyn.
+    let src = format!("{}/c/stream_dyn.c", env!("CARGO_MANIFEST_DIR"));
+    let bin = format!("{out}/stream_dyn");
+    println!("cargo:rerun-if-changed={src}");
+    let status = Command::new("clang")
+        .args(["-arch","arm64","-g","-o",&bin,&src])
+        .status().expect("clang stream_dyn");
+    assert!(status.success(), "stream_dyn guest build failed");
+
+    // tcp_peer_dyn: the process outside the program for tcp_dyn's child modes (M65).
+    let src = format!("{}/c/tcp_peer_dyn.c", env!("CARGO_MANIFEST_DIR"));
+    let bin = format!("{out}/tcp_peer_dyn");
+    println!("cargo:rerun-if-changed={src}");
+    let status = Command::new("clang")
+        .args(["-arch","arm64","-o",&bin,&src])
+        .status().expect("clang tcp_peer_dyn");
+    assert!(status.success(), "tcp_peer_dyn guest build failed");
+
     // blockio_dyn: the M55 t4 fixture, a blocking read or write on a guest pipe or socket that would wait
     // for another thread. Same recipe as alarm_dyn.
     let src = format!("{}/c/blockio_dyn.c", env!("CARGO_MANIFEST_DIR"));
@@ -880,6 +907,16 @@ fn main() {
         .args(["--target", "aarch64-apple-darwin", "-o", &bin, &src])
         .status().expect("rustc fscopy");
     assert!(status.success(), "fscopy guest build failed");
+
+    // tcpchase: M65 D9 — a client that asserts on bytes a server thread sent over TCP. `-g` for file and line.
+    let src = format!("{}/rs/tcpchase.rs", env!("CARGO_MANIFEST_DIR"));
+    let bin = format!("{out}/tcpchase");
+    println!("cargo:rerun-if-changed={src}");
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+    let status = Command::new(rustc)
+        .args(["--target", "aarch64-apple-darwin", "-g", "-o", &bin, &src])
+        .status().expect("rustc tcpchase");
+    assert!(status.success(), "tcpchase guest build failed");
 
     // clockreads: M52 §3h — a full-std Rust binary that reads Instant::now() 4 000 000 times and
     // prints whether its own first and last readings are under one second apart. Same rustc recipe

@@ -112,8 +112,10 @@ retrace is a technical preview. These are the limits you'll hit first:
 
 - It runs command-line programs and test suites in C, C++, Rust and Swift. GUI apps don't run, and Swift
   programs can't use Dispatch queues or async/await.
-- Network support is minimal. `curl` stops, and so does any program that looks up a host name (`getaddrinfo`)
-  or serves (`bind`, `listen`, `accept`). A client that connects to a numeric address records and replays.
+- A server and client inside one program record and replay. A program that waits for another program's
+  connection through kqueue, `poll` or a timer stops. So does a blocking read or write on a connection to another
+  program when another thread could run, a timer is due, or another thread waits for a connection first. `curl` and
+  host-name lookups (`getaddrinfo`) stop too.
 - A recording covers a process and its own child binaries. A program can replace itself with `exec` or start child
   processes. Under `retrace record --children`, a child that is one of the program's own binaries (in a cargo
   project, anything in the same target directory) is recorded too, beside the parent's recording, and `retrace

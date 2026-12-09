@@ -73,6 +73,13 @@ fn a_blocking_write_that_cannot_complete_is_a_wall() {
     is_a_wall("sockwrite", "write of 10000 bytes on guest socket fd", "start\n");
 }
 
+/// The write wall listed `open_nocancel` (398) where `write_nocancel` is 397, so libc's cancellation-free write
+/// was forwarded and the recorder hung. The fixture issues it through libc's `__write_nocancel` (`syscall(2)` would arrive as the indirect number 0).
+#[test]
+fn a_blocking_write_nocancel_into_a_full_pipe_is_a_wall_not_a_hang() {
+    is_a_wall("nocancelfull", "write of 1 bytes on guest pipe fd", "start\n");
+}
+
 #[test]
 fn clearing_o_nonblock_makes_the_read_a_wall_again() {
     is_a_wall("cleared", "read on guest pipe fd", "start\n");

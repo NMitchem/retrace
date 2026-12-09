@@ -1,0 +1,143 @@
+// M65 D9 fixture: a failure that shows on the client and is caused on the server, across a TCP connection inside the
+// program. A server thread sends bytes, the client (main) reads them, copies them into an integer and asserts on it
+// against a wrong expected value, so the program panics. Nothing computes on the received bytes before the assert.
+//
+//   tcpchase copy       the server copies a u64 it set at the line marked FIELD into its reply: the chase from the client's
+//                       operand crosses the connection and ends at that line
+//   tcpchase direct     as copy, but the client's assert reads its receive buffer itself, with no copy first
+//   tcpchase relay      as copy, through a relay thread that receives the bytes and sends the same buffer on
+//   tcpchase table      the server formats an integer with `format!("{}")`: the digit is looked up in a table in core::fmt
+//   tcpchase computed   the server formats 7.0 with `format!`: the chase crosses the connection and ends at the digit store
+//                       in core::num::flt2dec, which computed the byte (an integer's digits are looked up in a table
+//                       instead, and the chase then ends at that read of the table)
+//   tcpchase strcopy    a client asserts on a response body as a string; the server joins two header values into it,
+//                       copying the separator at the line marked JOIN, and that line copies the wrong literal
+//   tcpchase strcomputed  as strcopy, but the body is `format!("{}", 7.0)`, computed by the standard library
+//   tcpchase strtable   as strcomputed, but the body is an integer, `format!("{}", 3u64)`, whose digit is looked up in a
+//                       table in core::fmt; and the client's assert carries the whole response in its message, so the
+//                       message holds the header/body blank line before its `left:` and `right:` lines
+//   tcpchase plain      no sockets: a String built by push_str of a wrong literal, then an assert on it
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+
+struct Reply { field: u64 }
+
+fn serve_copy(l: TcpListener) {
+    let (mut s, _) = l.accept().unwrap();
+    let mut reply = Reply { field: 0 };
+    reply.field = 0x1122_3344_5566_7788; // FIELD
+    let bytes = reply.field.to_le_bytes();
+    s.write_all(&bytes).unwrap(); // SEND
+}
+
+fn serve_computed(l: TcpListener) {
+    let (mut s, _) = l.accept().unwrap();
+    let digit = std::hint::black_box(7.0f64);
+    let text = format!("{}", digit); // FORMAT
+    s.write_all(text.as_bytes()).unwrap(); // SEND
+}
+
+// The middle of a relay: it takes the server's bytes from one connection and sends the same buffer on to the client.
+fn serve_relay(l: TcpListener, upstream: u16) {
+    let (mut down, _) = l.accept().unwrap();
+    let mut up = TcpStream::connect(("127.0.0.1", upstream)).unwrap();
+    let mut buf = [0u8; 8];
+    up.read_exact(&mut buf).unwrap();
+    down.write_all(&buf).unwrap(); // RELAYSEND
+}
+
+fn serve_table(l: TcpListener) {
+    let (mut s, _) = l.accept().unwrap();
+    let n = std::hint::black_box(7u32);
+    let text = format!("{}", n); // FORMAT
+    s.write_all(text.as_bytes()).unwrap(); // SEND
+}
+
+fn body_of(response: &str) -> &str {
+    response.split("\r\n\r\n").nth(1).unwrap()
+}
+
+// The server of a response body: it reads the request, slices out the two values of `X` without copying and joins them.
+fn serve_strcopy(l: TcpListener, mode: &str) {
+    let (mut s, _) = l.accept().unwrap();
+    let mut req = [0u8; 64];
+    let n = s.read(&mut req).unwrap();
+    let text = std::str::from_utf8(&req[..n]).unwrap();
+    let mut values = text.lines().filter_map(|l| l.strip_prefix("X: "));
+    let (a, b) = (values.next().unwrap(), values.next().unwrap());
+    let body = if mode == "strtable" {
+        format!("{}", std::hint::black_box(3u64))
+    } else if mode == "strcomputed" {
+        format!("{}", std::hint::black_box(7.0f64))
+    } else {
+        let mut joined = String::new();
+        joined.push_str(a);
+        joined.push_str(std::hint::black_box("; ")); // JOIN
+        joined.push_str(b);
+        format!("\"{}\"", joined)
+    };
+    let response = format!("HTTP/1.1 200 OK\r\n\r\n{}", body);
+    s.write_all(response.as_bytes()).unwrap(); // SEND
+}
+
+#[repr(align(8))]
+struct Aligned([u8; 8]);
+
+fn main() {
+    let mode = std::env::args().nth(1).unwrap_or_else(|| "copy".into());
+    if mode == "plain" {
+        let mut built = String::new();
+        built.push_str("abc");
+        built.push_str(std::hint::black_box("XYZ")); // WRONG
+        assert_eq!(built, "abcxyz", "the built string");
+        return;
+    }
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let upstream = l.local_addr().unwrap().port();
+    let mut port = upstream;
+    let server = match mode.as_str() {
+        "computed" => std::thread::spawn(move || serve_computed(l)),
+        "table" => std::thread::spawn(move || serve_table(l)),
+        "strcopy" => std::thread::spawn(move || serve_strcopy(l, "strcopy")),
+        "strcomputed" => std::thread::spawn(move || serve_strcopy(l, "strcomputed")),
+        "strtable" => std::thread::spawn(move || serve_strcopy(l, "strtable")),
+        "relay" => {
+            let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+            port = l2.local_addr().unwrap().port();
+            let up = std::thread::spawn(move || serve_copy(l));
+            let mid = std::thread::spawn(move || serve_relay(l2, upstream));
+            std::thread::spawn(move || { up.join().unwrap(); mid.join().unwrap(); })
+        }
+        _ => std::thread::spawn(move || serve_copy(l)),
+    };
+    let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    if mode == "strcopy" || mode == "strcomputed" || mode == "strtable" {
+        c.write_all(b"GET / HTTP/1.1\r\nX: a\r\nX: b\r\n\r\n").unwrap(); // REQUEST
+        let mut resp = String::new();
+        c.read_to_string(&mut resp).unwrap(); // RECV
+        if mode == "strtable" {
+            // The message holds the response, so it holds the blank line between the headers and the body.
+            assert_eq!(body_of(&resp), "2", "the response: {resp}");
+        } else {
+            let want = if mode == "strcopy" { "\"a, b\"" } else { "3" };
+            assert_eq!(body_of(&resp), want, "the response body");
+        }
+    } else if mode == "direct" {
+        // The assert reads the receive buffer itself: its operand is a reference into the buffer, with no copy first.
+        let mut buf = Aligned([0u8; 8]);
+        c.read_exact(&mut buf.0).unwrap(); // RECV
+        let got: &u64 = unsafe { &*(buf.0.as_ptr() as *const u64) };
+        assert_eq!(*got, 0x1122_3344_5566_7799, "the server's field");
+    } else if mode == "computed" || mode == "table" {
+        let mut buf = [0u8; 1];
+        c.read_exact(&mut buf).unwrap(); // RECV
+        let got = buf[0];
+        assert_eq!(got, b'3', "the server's digit");
+    } else {
+        let mut buf = [0u8; 8];
+        c.read_exact(&mut buf).unwrap(); // RECV
+        let got = u64::from_le_bytes(buf);
+        assert_eq!(got, 0x1122_3344_5566_7799, "the server's field");
+    }
+    server.join().unwrap();
+}

@@ -1,1 +1,4 @@
 /target
+
+# A native cargo test inside an agent fixture crate builds here.
+crates/retrace-guest/agent/*/target/

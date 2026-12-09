@@ -37,7 +37,7 @@ fn dynbox() -> Box_ {
 fn setup(b: &mut Box_) -> u64 {
     let base = b.guest_mmap(0, 0x4000, RW, ANON).unwrap();
     assert_eq!(b.fds_mut().alloc(), KQ);
-    b.note_fd_effects(SYS_KQUEUE, [0; 8], KQ, 0, false).unwrap();
+    b.note_fd_effects(SYS_KQUEUE, [0; 8], KQ, 0, false, None).unwrap();
     base
 }
 
@@ -247,7 +247,7 @@ fn the_idle_jump_lands_on_the_earliest_thread_deadline_before_a_later_timer() {
     let mut b = dynbox();
     let base = setup(&mut b);
     assert_eq!(b.fds_mut().alloc(), KQ + 1);
-    b.note_fd_effects(SYS_KQUEUE, [0; 8], KQ + 1, 0, false).unwrap();
+    b.note_fd_effects(SYS_KQUEUE, [0; 8], KQ + 1, 0, false, None).unwrap();
     let t1 = spawn(&mut b);
     let ms1 = timespec(&mut b, base + 0x200, 0, 1_000_000);
     assert_eq!(kevent(&mut b, base, &[], 1, ms1), Ok((0, false)));
@@ -280,19 +280,19 @@ fn a_pipe_write_wakes_a_reader_blocked_on_its_read_end() {
     let base = setup(&mut b);
     let t1 = spawn(&mut b);
     let (r, w) = (b.fds_mut().alloc(), b.fds_mut().alloc());
-    b.note_fd_effects(SYS_PIPE, [0; 8], r, w, false).unwrap();
+    b.note_fd_effects(SYS_PIPE, [0; 8], r, w, false, None).unwrap();
     assert_eq!(kevent(&mut b, base, &[kev(r, EVFILT_READ, EV_ADD, 0, 0, 0xabc)], 0, 0), Ok((0, false)));
     assert_eq!(kevent(&mut b, base, &[], 1, 0), Ok((0, false)), "an empty pipe: it blocks");
     b.set_x0_err_and_return(0, false);
     b.schedule_after_block().unwrap();
     assert_eq!(b.threads().current(), t1);
-    b.note_fd_effects(SYS_WRITE, [w, base + 0x800, 5, 0, 0, 0, 0, 0], 5, 0, false).unwrap();
+    b.note_fd_effects(SYS_WRITE, [w, base + 0x800, 5, 0, 0, 0, 0, 0], 5, 0, false, None).unwrap();
     assert_eq!(b.threads().state_of(0), ThreadState::Runnable);
     assert_eq!(b.threads().ctx_of(0).regs.x[0], 1);
     assert_eq!(b.read_bytes_for_test(base + 0x100, 32), kev(r, EVFILT_READ, EV_ADD, 0, 5, 0xabc).to_bytes());
-    b.note_fd_effects(SYS_READ, [r, base + 0x800, 64, 0, 0, 0, 0, 0], 5, 0, false).unwrap();
+    b.note_fd_effects(SYS_READ, [r, base + 0x800, 64, 0, 0, 0, 0, 0], 5, 0, false, None).unwrap();
     assert_eq!(b.dbg_gkq().pipe_count(r), Some(0));
-    let e = b.note_fd_effects(SYS_READ, [r, base + 0x800, 64, 0, 0, 0, 0, 0], 1, 0, false).unwrap_err().unmark();
+    let e = b.note_fd_effects(SYS_READ, [r, base + 0x800, 64, 0, 0, 0, 0, 0], 1, 0, false, None).unwrap_err().unmark();
     assert!(e.starts_with(&format!("pipe {r}: the byte count is unknown")), "{e}");
 }
 

@@ -19,6 +19,8 @@ pub mod thread;
 pub mod kq;
 pub mod jit;
 pub mod gkq;
+mod net;
+pub use net::TcpWrite;
 pub mod iov;
 pub mod psynch;
 pub mod sleep;
@@ -785,6 +787,12 @@ pub struct Box_ {
     /// M52 §3i: the stall watch. Control-plane and record-only, so it is in no `BoxState`: only
     /// `watch_for_stalls` sets it, and replay never calls that.
     stall: Option<stall::StallWatch>,
+    /// M65 D9: the debugger's stream log. Not in `BoxState`: it is `None` unless the debugger's index pass enables it,
+    /// and nothing that decides an answer, a schedule or a comparison reads it.
+    pub stream_log: Option<Vec<gkq::StreamOp>>,
+    /// M65: the host descriptors of connections record accepted ahead of the guest. Record-only, like `stall`: in
+    /// no `BoxState`, and replay holds none.
+    net_held: net::Held,
     /// M57 §3b: the shared-region window's end. A plain field, not derived from `self.cache`: replay's
     /// `restore` starts with `cache: None`, so a derived value would differ between record and replay
     /// before the pager is installed. Set at load from the `CacheMeta`, at restore from the host
@@ -821,6 +829,10 @@ pub struct Box_ {
     /// both sides from the guest's own `setitimer` calls and carried through every rebuild path
     /// (`BoxState`).
     itimer: timer::RealTimer,
+    /// M65 §3e: what the parked socket calls remember (`net.rs`): a blocking write's progress, and which threads
+    /// wait for what. Box state, rebuilt on both sides from the guest's own calls and carried through every
+    /// rebuild path (`BoxState`).
+    sockpark: net::SockPark,
     /// M63: the children the program started (`children.rs`). Box state, rebuilt on both sides from the
     /// guest's own spawn and wait calls and carried through every rebuild path (`BoxState`).
     children: children::Children,
@@ -1433,6 +1445,10 @@ pub struct BoxState {
     // the checkpoint. Dropped, a seek past an `alarm` would restore a guest whose pause waits for a
     // signal nothing sends (alarm_e2e's seek test).
     pub itimer: timer::RealTimer,
+    // M65 §3e: carried because a mid-run capture cannot re-derive it: a thread parked in a socket call, and the
+    // bytes of a write it already moved, are behind the checkpoint. Dropped, a seek into a parked write would
+    // wake into a write that starts again from its first byte.
+    pub sockpark: net::SockPark,
     // M63: carried because a mid-run capture cannot re-derive it: the spawn happened behind the checkpoint.
     // Dropped, a seek past a spawn would leave `kill` of the child a wall and its reaping unknown.
     pub children: children::Children,
@@ -2084,7 +2100,7 @@ impl Box_ {
         vcpu.set_sys(sysreg::SP_EL0, STACK_TOP_IPA).unwrap();
         vcpu.set_reg(reg::CPSR, 0x0).unwrap();                  // EL0t
         vcpu.set_reg(reg::PC, loaded.entry).unwrap();
-        Box_ { vm, vcpu, backings, reservations: Vec::new(), noaccess: Vec::new(), mmap_next: MMAP_BASE, bootstrap_port: None, l2_host, next_l3, last_far: 0, synthetic_tsc: SYNTH_TSC_START, cache_refault_ipa: 0, cache_refault_count: 0, cache: None, bps_armed: false, wps_armed: false, watch_ranges: Vec::new(), syscall_watch_hit: None, pac_enabled: pac, stack_top: STACK_TOP_IPA, stack_size: GRANULE as u64, tlbi_stub_ready: false, fds: FdTable::new(), sigtable: SigTable::default(), threads: thread::ThreadTable::new(thread::ThreadCtx::zeroed()), thread_start_pc: None, wq_thread_pc: None, pthread_size: None, fall_throughs: 0, window_cap: PTR_WINDOW_CAP, canary_disturbances: 0, kq: kq::WorkqKqueue::default(), excl: None, gkq: gkq::GuestKqueues::default(), psynch: psynch::Psynch::default(), jit: jit::JitSet::default(), sleep: sleep::SleepModel::default(), sems: sema::Semaphores::default(), itimer: timer::RealTimer::default(), children: children::Children::default(), child_rec: record_children::ChildRec::default(), stall: None, host_clock: 0, clock_owed: 0, reclaim: None, shared_region_end: SHARED_REGION_END_MIN }
+        Box_ { vm, vcpu, backings, reservations: Vec::new(), noaccess: Vec::new(), mmap_next: MMAP_BASE, bootstrap_port: None, l2_host, next_l3, last_far: 0, synthetic_tsc: SYNTH_TSC_START, cache_refault_ipa: 0, cache_refault_count: 0, cache: None, bps_armed: false, wps_armed: false, watch_ranges: Vec::new(), syscall_watch_hit: None, pac_enabled: pac, stack_top: STACK_TOP_IPA, stack_size: GRANULE as u64, tlbi_stub_ready: false, fds: FdTable::new(), sigtable: SigTable::default(), threads: thread::ThreadTable::new(thread::ThreadCtx::zeroed()), thread_start_pc: None, wq_thread_pc: None, pthread_size: None, fall_throughs: 0, window_cap: PTR_WINDOW_CAP, canary_disturbances: 0, kq: kq::WorkqKqueue::default(), excl: None, gkq: gkq::GuestKqueues::default(), psynch: psynch::Psynch::default(), jit: jit::JitSet::default(), sleep: sleep::SleepModel::default(), sems: sema::Semaphores::default(), itimer: timer::RealTimer::default(), sockpark: net::SockPark::default(), children: children::Children::default(), child_rec: record_children::ChildRec::default(), stall: None, stream_log: None, net_held: net::Held::default(), host_clock: 0, clock_owed: 0, reclaim: None, shared_region_end: SHARED_REGION_END_MIN }
     }
 
     pub fn sp(&self) -> u64 { self.vcpu.get_sys(sysreg::SP_EL0).unwrap() }
@@ -2827,7 +2843,7 @@ impl Box_ {
         Self::start_sysregs(&vcpu, &st);
         let StagedImage { l2_host, next_l3, pac, cache: cache_meta, .. } = st;
         let shared_region_end = { let (base, size) = cache_meta.window(); shared_region_end_for(base, size) };
-        let mut b = Box_ { vm, vcpu, backings, reservations: Vec::new(), noaccess: Vec::new(), mmap_next: MMAP_BASE, bootstrap_port: None, l2_host, next_l3, last_far: 0, synthetic_tsc: SYNTH_TSC_START, cache_refault_ipa: 0, cache_refault_count: 0, cache: Some(cache_meta), bps_armed: false, wps_armed: false, watch_ranges: Vec::new(), syscall_watch_hit: None, pac_enabled: pac, stack_top: DYN_STACK_TOP, stack_size: DYN_STACK_SIZE, tlbi_stub_ready: false, fds: FdTable::new(), sigtable: SigTable::default(), threads: thread::ThreadTable::new(thread::ThreadCtx::zeroed()), thread_start_pc: None, wq_thread_pc: None, pthread_size: None, fall_throughs: 0, window_cap: PTR_WINDOW_CAP, canary_disturbances: 0, kq: kq::WorkqKqueue::default(), excl: None, gkq: gkq::GuestKqueues::default(), psynch: psynch::Psynch::default(), jit: jit::JitSet::default(), sleep: sleep::SleepModel::default(), sems: sema::Semaphores::default(), itimer: timer::RealTimer::default(), children: children::Children::default(), child_rec: record_children::ChildRec::default(), stall: None, host_clock: 0, clock_owed: 0, reclaim: None, shared_region_end };
+        let mut b = Box_ { vm, vcpu, backings, reservations: Vec::new(), noaccess: Vec::new(), mmap_next: MMAP_BASE, bootstrap_port: None, l2_host, next_l3, last_far: 0, synthetic_tsc: SYNTH_TSC_START, cache_refault_ipa: 0, cache_refault_count: 0, cache: Some(cache_meta), bps_armed: false, wps_armed: false, watch_ranges: Vec::new(), syscall_watch_hit: None, pac_enabled: pac, stack_top: DYN_STACK_TOP, stack_size: DYN_STACK_SIZE, tlbi_stub_ready: false, fds: FdTable::new(), sigtable: SigTable::default(), threads: thread::ThreadTable::new(thread::ThreadCtx::zeroed()), thread_start_pc: None, wq_thread_pc: None, pthread_size: None, fall_throughs: 0, window_cap: PTR_WINDOW_CAP, canary_disturbances: 0, kq: kq::WorkqKqueue::default(), excl: None, gkq: gkq::GuestKqueues::default(), psynch: psynch::Psynch::default(), jit: jit::JitSet::default(), sleep: sleep::SleepModel::default(), sems: sema::Semaphores::default(), itimer: timer::RealTimer::default(), sockpark: net::SockPark::default(), children: children::Children::default(), child_rec: record_children::ChildRec::default(), stall: None, stream_log: None, net_held: net::Held::default(), host_clock: 0, clock_owed: 0, reclaim: None, shared_region_end };
         b.reserve_believed_stack();
         // M14: thread 0's context was zeroed above (the table exists before the vCPU does); overwrite
         // it with the real startup state just written to the vCPU so it reflects reality from the
@@ -4520,7 +4536,7 @@ impl Box_ {
             let h = host_cache_header();
             shared_region_end_for(h.base, h.size)
         } else { SHARED_REGION_END_MIN };
-        let mut b = Box_ { vm, vcpu, backings, reservations: Vec::new(), noaccess: Vec::new(), mmap_next: MMAP_BASE, bootstrap_port: None, l2_host, next_l3, last_far: 0, synthetic_tsc: SYNTH_TSC_START, cache_refault_ipa: 0, cache_refault_count: 0, cache: None, bps_armed: false, wps_armed: false, watch_ranges: Vec::new(), syscall_watch_hit: None, pac_enabled: pac, stack_top, stack_size, tlbi_stub_ready: false, fds: FdTable::new(), sigtable: SigTable::default(), threads: thread::ThreadTable::new(thread::ThreadCtx::zeroed()), thread_start_pc: None, wq_thread_pc: None, pthread_size: None, fall_throughs: 0, window_cap: PTR_WINDOW_CAP, canary_disturbances: 0, kq: kq::WorkqKqueue::default(), excl: None, gkq: gkq::GuestKqueues::default(), psynch: psynch::Psynch::default(), jit: jit::JitSet::default(), sleep: sleep::SleepModel::default(), sems: sema::Semaphores::default(), itimer: timer::RealTimer::default(), children: children::Children::default(), child_rec: record_children::ChildRec::default(), stall: None, host_clock: 0, clock_owed: 0, reclaim: None, shared_region_end };
+        let mut b = Box_ { vm, vcpu, backings, reservations: Vec::new(), noaccess: Vec::new(), mmap_next: MMAP_BASE, bootstrap_port: None, l2_host, next_l3, last_far: 0, synthetic_tsc: SYNTH_TSC_START, cache_refault_ipa: 0, cache_refault_count: 0, cache: None, bps_armed: false, wps_armed: false, watch_ranges: Vec::new(), syscall_watch_hit: None, pac_enabled: pac, stack_top, stack_size, tlbi_stub_ready: false, fds: FdTable::new(), sigtable: SigTable::default(), threads: thread::ThreadTable::new(thread::ThreadCtx::zeroed()), thread_start_pc: None, wq_thread_pc: None, pthread_size: None, fall_throughs: 0, window_cap: PTR_WINDOW_CAP, canary_disturbances: 0, kq: kq::WorkqKqueue::default(), excl: None, gkq: gkq::GuestKqueues::default(), psynch: psynch::Psynch::default(), jit: jit::JitSet::default(), sleep: sleep::SleepModel::default(), sems: sema::Semaphores::default(), itimer: timer::RealTimer::default(), sockpark: net::SockPark::default(), children: children::Children::default(), child_rec: record_children::ChildRec::default(), stall: None, stream_log: None, net_held: net::Held::default(), host_clock: 0, clock_owed: 0, reclaim: None, shared_region_end };
         // M21 task 2.5: replay never runs `load_dynamic`, so the believed-stack reservation it makes
         // would not exist here and the first stack-growth fault would go unserviced and report as a
         // divergence — M21 would be record-only. Re-establish it, gated on the DYNAMIC geometry so a
@@ -6545,8 +6561,11 @@ impl Box_ {
     /// holds the address of the one AFTER the `svc`. `wrapping_sub`, because an ELR this low is a
     /// broken box, not a case for this helper to police. Shared by a worker's THREAD_RETURN and the
     /// manager's empty KEVENT_RETURN (M46).
-    fn park_on_svc(&mut self) {
-        self.threads.block(thread::BlockReason::Parked);
+    fn park_on_svc(&mut self) { self.park_on_svc_as(thread::BlockReason::Parked); }
+
+    /// `park_on_svc`'s two moves for any reason (M65 §3e: a parked socket call is rewound the same way).
+    fn park_on_svc_as(&mut self, reason: thread::BlockReason) {
+        self.threads.block(reason);
         let elr = self.vcpu.get_sys(sysreg::ELR_EL1).unwrap();
         self.vcpu.set_sys(sysreg::ELR_EL1, elr.wrapping_sub(4)).unwrap();
     }
@@ -6729,10 +6748,14 @@ impl Box_ {
     /// 1. The timeout is copied in before the kqueue is looked up (K5).
     /// 2. The kqueue, the counts and the lists are checked. Every change is read before any event
     ///    is written (Review Focus 1: libuv's runtime detection passes one buffer as both lists).
-    /// 3. The changes are applied in order (`GuestKqueues::apply_room`). A waiter whose kqueue
-    ///    now holds an event is woken, with its reply written at the wake (`deliver_wake`). Since M55 a
-    ///    receipt or error event ends the call here with those events, no scan and no block; a failing
-    ///    change with no room left for its event returns -1 and its errno (T0-receipt).
+    /// 3. The changes are applied in order (`GuestKqueues::apply_room`). A call that will look for
+    ///    events (an event list, and no receipt or error event or errno from its changes) while another
+    ///    thread is blocked on the kqueue is refused here, as a wall: which thread takes an event is
+    ///    not modelled (K2). The waiter judged is the one present when the call began. Then a waiter
+    ///    whose kqueue now holds an event is woken, with its reply written at the wake
+    ///    (`deliver_wake`). Since M55 a receipt or error event ends the call here with those events,
+    ///    no scan and no block; a failing change with no room left for its event returns -1 and its
+    ///    errno (T0-receipt). Such an answer is exempt from K2: the call takes no event.
     /// 4. With no event list, it returns 0, whatever the timeout (F7).
     /// 5. Otherwise it writes the events it finds and returns their count.
     /// 6. With none found, a zero timeout returns 0, and anything else blocks the caller. A NULL
@@ -6793,12 +6816,22 @@ impl Box_ {
                                      is not modelled (K5)"))));
         }
         let cur = self.threads.current();
-        if let Some(w) = self.gkq.waiter(kq).filter(|_| nevents > 0) {
-            return Err(fail(retrace_arch::wall(retrace_arch::WallCategory::Threads, format!("kevent on kq {kq}: thread {cur} scans it while thread {} is \
-                                     blocked on it; which thread takes an event is unmeasured (K2)", w.tid))));
-        }
+        // The waiter this call found blocked on the kqueue, taken before its changes can wake it: a change that
+        // readies the waiter's event while this call scans is the race natively between the two threads, and
+        // the model's own wake must not settle it by letting the waiter win.
+        let blocked = self.gkq.waiter(kq);
         // 3. The changes, then any waiter they readied.
         let applied = self.gkq.apply_room(kq, &changes, &open, nevents).map_err(fail)?;
+        // K2 (M48), narrowed by M65: a call that will look for events beside a blocked waiter is refused, because
+        // which thread takes an event is unmeasured. A call answered by its receipts or its errno never looks
+        // (3b below), so it takes no event and the question does not arise: it is mio's register and wake
+        // beside a thread parked in `kevent`. Deciding needs `apply_room`'s answer, so the refusal comes after
+        // the changes are applied. That is sound only because a wall ends the run at this call, with the same
+        // state on record and on replay, and nothing else runs on that state.
+        if let Some(w) = blocked.filter(|_| nevents > 0 && applied.events.is_empty() && applied.errno.is_none()) {
+            return Err(fail(retrace_arch::wall(retrace_arch::WallCategory::Threads, format!("kevent on kq {kq}: thread {cur} looks for events while thread {} is \
+                                     blocked on it; which thread takes an event is not modelled", w.tid))));
+        }
         self.wake_kevent_waiters().map_err(fail)?;
         // 3b. M55: a receipt or an error event is the call's whole answer. It scans nothing and blocks
         // nowhere, and a failing change with no room left for its event ends the call with its errno,
@@ -6868,12 +6901,40 @@ impl Box_ {
     /// that shape. Only the console write is in the fd set, and replay's call site skips it with the
     /// predicate that gates record's arm (`is_console_write`). Every other such landmark reaches this
     /// hook on replay alone and changes nothing.
-    pub fn note_fd_effects(&mut self, num: u64, args: [u64; 8], ret: u64, ret1: u64, err: bool) -> Result<(), String> {
-        if err { return Ok(()); }
+    pub fn note_fd_effects(&mut self, num: u64, args: [u64; 8], ret: u64, ret1: u64, err: bool,
+                           net: Option<&retrace_trace::NetNote>) -> Result<(), String> {
         let fail = |why: String| format!("{why}. syscall {num} args=[{}] ret={ret:#x}", Self::fmt_args(args));
+        // M65 §3e: a write that was parked moved `done` bytes before this call, which its landmark answers whole. Taken
+        // first, whatever the answer: a call that failed leaves nothing behind.
+        let done = self.take_send_done(num);
+        // M65: the TCP calls, which the model hears of even when they failed (a connect's `EINPROGRESS` and
+        // `ECONNREFUSED` carry a verdict, a read's `ECONNRESET` takes the end's error), with the note record learned.
+        if self.note_tcp(num, args, ret, err, net).map_err(fail)? {
+            self.wake_kevent_waiters().map_err(fail)?;
+            self.wake_poll_waiters().map_err(fail)?;
+            return self.wake_socket_waiters().map_err(fail);
+        }
+        // M65 5b (R-T5b-exact): replay compares the model's answer to a TCP write, including its EAGAIN.
+        self.check_tcp_write(num, args, ret, err, done).map_err(fail)?;
+        if err { return self.wake_socket_waiters().map_err(fail); }
+        // M65 D9: the debugger's stream log hears of the call before its bytes are counted. A pieced write's earlier
+        // pieces were logged when they were written; this op is the rest.
+        if self.stream_log.is_some() {
+            let (read, write) = (
+                matches!(num, retrace_arch::SYS_READ | retrace_arch::SYS_READ_NOCANCEL | SYS_READV | SYS_READV_NOCANCEL)
+                    || (matches!(num, retrace_arch::SYS_RECVFROM | retrace_arch::SYS_RECVFROM_NOCANCEL)),
+                retrace_arch::is_write_syscall(num) || matches!(num, SYS_WRITEV | SYS_WRITEV_NOCANCEL | retrace_arch::SYS_SENDTO | 413 | 28 | 402));
+            if read { self.log_stream_op(num, args, 0, ret); }
+            else if write { if let Some(rest) = ret.checked_sub(done) { self.log_stream_op(num, args, done, rest); } }
+        }
         // A `match` at statement start ends at its brace, so its result is bound before `map_err`.
         let effect = match num {
             SYS_KQUEUE => self.gkq.create(ret),
+            // M65: `socket` returned guest fd `ret`; its family and type are what `bind` and later calls key on.
+            retrace_arch::SYS_SOCKET => {
+                self.gkq.note_socket(ret, args[0] as u32, (args[1] & 0xffff) as u32);
+                Ok(())
+            }
             n if retrace_arch::returns_fd_pair(n) => self.gkq.pipe(ret, ret1),
             // M55: `socketpair` wrote its two guest descriptors through `sv`, which both sides read back
             // (record rewrote them, replay applied the recorded rewrite), so one call serves both.
@@ -6916,11 +6977,17 @@ impl Box_ {
                 if args[3] & 0x2 != 0 { Ok(()) } else { self.gkq.note_read(args[0], ret) },
             n if retrace_arch::is_write_syscall(n) || n == SYS_WRITEV || n == SYS_WRITEV_NOCANCEL
                 || matches!(n, retrace_arch::SYS_SENDTO | 413 | 28 | 402) =>
-                self.gkq.note_write(args[0], ret),
+                {
+                    // The pieces the thread wrote while parked were counted when they were written.
+                    match ret.checked_sub(done) {
+                        Some(rest) => self.gkq.note_write(args[0], rest),
+                        None => Err(format!("a write answered {ret} bytes, though {done} were moved while it was parked")),
+                    }
+                }
             // M55 §3g, §3f: `O_NONBLOCK` and the no-SIGPIPE bit belong to a guest end's open file (T0-nonblock,
             // T0-nosigpipe). A call that failed never reaches here, so each is read from a call that succeeded.
             retrace_arch::SYS_FCNTL | retrace_arch::SYS_FCNTL_NOCANCEL
-                if (args[1] == F_SETFL || args[1] == F_SETNOSIGPIPE) && self.gkq.io_end(args[0]).is_some() => {
+                if (args[1] == F_SETFL || args[1] == F_SETNOSIGPIPE) && self.holds_socket_flags(args[0]) => {
                 if args[1] == F_SETNOSIGPIPE {
                     self.gkq.set_nosigpipe(args[0], args[2] as u32 != 0);
                     Ok(())
@@ -6935,7 +7002,7 @@ impl Box_ {
                     Ok(())
                 }
             }
-            retrace_arch::SYS_IOCTL if args[1] as u32 == FIONBIO && self.gkq.io_end(args[0]).is_some() =>
+            retrace_arch::SYS_IOCTL if args[1] as u32 == FIONBIO && self.holds_socket_flags(args[0]) =>
                 match self.read_va_checked(args[2], 4) {
                     Some(raw) => {
                         self.gkq.set_nonblock(args[0], u32::from_le_bytes(raw[..4].try_into().unwrap()) != 0);
@@ -6943,7 +7010,7 @@ impl Box_ {
                     }
                     None => Err(format!("ioctl(FIONBIO) on guest fd {}: the int at {:#x} is not readable after the call", args[0], args[2])),
                 },
-            retrace_arch::SYS_SETSOCKOPT if args[1] == 0xffff && args[2] == SO_NOSIGPIPE && self.gkq.io_end(args[0]).is_some() =>
+            retrace_arch::SYS_SETSOCKOPT if args[1] == 0xffff && args[2] == SO_NOSIGPIPE && self.holds_socket_flags(args[0]) =>
                 match self.read_va_checked(args[3], 4) {
                     Some(raw) if args[4] as u32 >= 4 => {
                         self.gkq.set_nosigpipe(args[0], u32::from_le_bytes(raw[..4].try_into().unwrap()) != 0);
@@ -6956,7 +7023,8 @@ impl Box_ {
         };
         effect.map_err(fail)?;
         self.wake_kevent_waiters().map_err(fail)?;
-        self.wake_poll_waiters().map_err(fail)
+        self.wake_poll_waiters().map_err(fail)?;
+        self.wake_socket_waiters().map_err(fail)
     }
 
     /// M48 (header, "Delivery happens at the wake"; §11a item 6): make `tid`, blocked in a timed-wait
@@ -7078,7 +7146,7 @@ impl Box_ {
                 if Self::set_has(&sets[2], fd) && !self.fds.is_open(fd as u64) { return Ok((EBADF, true)); }
             }
             let [rset, wset, _] = sets;
-            (gkq::PollWait::Select { nfds, vas: [args[1], args[2], args[3]], rset, wset }, timeout_ns)
+            (gkq::PollWait::Select { nfds, vas: [args[1], args[2], args[3]], rset, wset, pselect: is_pselect }, timeout_ns)
         };
         // 2. The answers.
         let (rc, err, writes) = self.poll_answer(&name, &spec)?;
@@ -7123,7 +7191,7 @@ impl Box_ {
                 }
                 Ok((count, false, if raw.is_empty() { vec![] } else { vec![(*va, out)] }))
             }
-            gkq::PollWait::Select { nfds, vas, rset, wset } => {
+            gkq::PollWait::Select { nfds, vas, rset, wset, .. } => {
                 let len = nfds.div_ceil(32) * 4;
                 let mut rout = vec![0u8; len];
                 let mut wout = vec![0u8; len];
@@ -7405,7 +7473,7 @@ impl Box_ {
     ///    either (M55 t0 `pipethread term`);
     /// 3. a handler by state: a sleep, `sigsuspend`, semaphore wait or `kevent` is ended by it
     ///    (`Interrupt`); `Join`, `Wait` and `Yield` pend until their wake (M17); `Cv`, `Mutex`,
-    ///    `Poll` and `Parked` are refused (`Refuse`); a runnable thread takes it (`Deliver`).
+    ///    `Poll`, `Parked` and the three socket waits are refused (`Refuse`); a runnable thread takes it (`Deliver`).
     pub fn classify_raise(&self, tid: usize, sig: u64) -> RaiseKind {
         if self.threads.is_blocked_for(tid, sig) { return RaiseKind::Pend; }
         match self.sigtable.action(sig).disp {
@@ -7420,7 +7488,8 @@ impl Box_ {
         match self.threads.state_of(tid) {
             thread::ThreadState::Blocked(B::Sleep { .. } | B::SigSuspend { .. } | B::Sem { .. } | B::Kevent { .. }) =>
                 RaiseKind::Interrupt,
-            thread::ThreadState::Blocked(B::Cv { .. } | B::Mutex { .. } | B::Poll { .. } | B::Parked) => RaiseKind::Refuse,
+            thread::ThreadState::Blocked(B::Cv { .. } | B::Mutex { .. } | B::Poll { .. } | B::Parked
+                | B::SockAccept { .. } | B::SockRecv { .. } | B::SockSend { .. }) => RaiseKind::Refuse,
             thread::ThreadState::Blocked(_) => RaiseKind::Pend,
             _ => RaiseKind::Deliver,
         }
@@ -7430,6 +7499,12 @@ impl Box_ {
     /// the same words (the arms as `wall`, the timer through `refuse!`).
     pub fn refuse_raise_text(&self, tid: usize, sig: u64) -> String {
         use thread::BlockReason as B;
+        // M65 §3e: a socket call's interruption or restart is a different gap from the others' return words.
+        if matches!(self.threads.state_of(tid), thread::ThreadState::Blocked(B::SockAccept { .. } | B::SockRecv { .. } | B::SockSend { .. })) {
+            let call = self.parked_call(tid).and_then(retrace_arch::syscall_name).unwrap_or("a socket call");
+            return format!("a handled signal ({}) to thread {tid}, blocked in {call} on a socket: whether the call is \
+                interrupted or restarted is not modelled", retrace_arch::signal_name(sig));
+        }
         let call = match self.threads.state_of(tid) {
             thread::ThreadState::Blocked(B::Cv { .. }) => "psynch_cvwait",
             thread::ThreadState::Blocked(B::Mutex { .. }) => "psynch_mutexwait",
@@ -7633,13 +7708,28 @@ impl Box_ {
     ///   `SO_SNDLOWAT` or `SO_RCVLOWAT`, because the model's constants would go stale.
     pub fn socket_refusal(&self, num: u64, args: [u64; 8]) -> Option<String> {
         const SOL_SOCKET: u64 = 0xffff;
+        const AF_UNIX: u8 = 1;
+        const SOCK_DGRAM: u32 = 2;
         let wall = |why: String| retrace_arch::wall(retrace_arch::WallCategory::Syscalls, format!(
             "{why}. syscall {num} args=[{}]", Self::fmt_args(args)));
         if num == retrace_arch::SYS_SOCKETPAIR && args[0] == 1 && args[1] == 2 {
             return Some(wall("socketpair of SOCK_DGRAM: only a stream pair is modelled".to_string()));
         }
+        // M65: a `bind` is the first call on a fresh socket, so these apply to any descriptor. A Unix-domain
+        // path would be a host path, and a datagram socket has no model.
+        if num == retrace_arch::SYS_BIND {
+            if self.read_va_checked(args[1], 2).is_some_and(|sa| sa[1] == AF_UNIX) {
+                return Some(wall("bind of a Unix-domain socket path: a listener is modelled for TCP over IPv4 and IPv6 only".to_string()));
+            }
+            if self.gkq.socket_type(args[0]).is_some_and(|(_, t)| t == SOCK_DGRAM) {
+                return Some(wall(format!("bind of a datagram socket (fd {}): only stream sockets are modelled", args[0])));
+            }
+            return None;
+        }
         if !matches!(num, 134 | 481 | 28 | 402 | retrace_arch::SYS_SETSOCKOPT) { return None; }
         if !matches!(self.gkq.kind_of(args[0]), gkq::FdKind::Sock(_)) { return None; }
+        // M65 (R-T3-shutdown): the model keeps `shutdown` for a TCP end; a socket-pair end still refuses it.
+        if num == 134 && self.gkq.io_end(args[0]).is_some_and(|e| e.tcp) { return None; }
         let call = match num {
             134 => "shutdown".to_string(),
             481 => "sendmsg_x".to_string(),
@@ -7658,6 +7748,11 @@ impl Box_ {
                     (SOL_SOCKET, 0x1004) => "SO_RCVLOWAT",
                     _ => return None,
                 };
+                // M65: a TCP end's buffer sizes are the model's constants, so changing the host's would desynchronise them.
+                if self.gkq.io_end(args[0]).is_some_and(|e| e.tcp) {
+                    return Some(wall(format!("setsockopt {name} on a TCP connection inside the program (fd {}): \
+                        the model's buffer sizes would no longer match the host's", args[0])));
+                }
                 format!("setsockopt {name}")
             }
         };
@@ -7687,11 +7782,12 @@ impl Box_ {
     pub fn would_block(&self, num: u64, args: [u64; 8]) -> Result<(), String> {
         enum Len { Direct(u64), Iov(u64, u64), Msg(u64) }
         let (read, flags, len) = match num {
-            3 | 396 => (true, 0, Len::Direct(args[2])),
+            retrace_arch::SYS_READ | retrace_arch::SYS_READ_NOCANCEL => (true, 0, Len::Direct(args[2])),
             SYS_READV | SYS_READV_NOCANCEL => (true, 0, Len::Iov(args[1], args[2])),
             29 | 403 => (true, args[3], Len::Direct(args[2])),
             27 | 401 => (true, args[2], Len::Msg(args[1])),
-            4 | 398 => (false, 0, Len::Direct(args[2])),
+            // M65 (R-T3-398): the pair is by name; 398 is `open_nocancel`, and 397 is `write_nocancel`.
+            retrace_arch::SYS_WRITE | retrace_arch::SYS_WRITE_NOCANCEL => (false, 0, Len::Direct(args[2])),
             SYS_WRITEV | SYS_WRITEV_NOCANCEL => (false, 0, Len::Iov(args[1], args[2])),
             133 | 413 => (false, args[3], Len::Direct(args[2])),
             28 | 402 => (false, args[2], Len::Msg(args[1])),
@@ -7720,14 +7816,19 @@ impl Box_ {
         let fd = args[0];
         if read {
             let unread = e.unread.ok_or_else(|| gkq::lost_count(fd, e.socket))?;
-            if unread == 0 {
+            // Final review: a read on an in-program TCP end that has to wait was parked before it got here, so one that
+            // reaches this point returns at once: data, end-of-file after the peer's `SHUT_WR`, or the end's own `SHUT_RD`.
+            if unread == 0 && !e.tcp {
                 return Err(wall(&format!("read on guest {what} fd {fd} would wait for another thread to write")));
             }
-            // F-3: MSG_WAITALL (0x40) on a recv waits natively until `len` bytes arrive.
-            if matches!(num, 29 | 403) && flags & 0x40 != 0 && len > unread {
+            // F-3: MSG_WAITALL (0x40) on a recv waits natively until `len` bytes arrive. A TCP end whose peer shut its
+            // write side, or that shut its own read side, gets end-of-file instead.
+            let eof = e.tcp && (e.peer_shut_wr || e.shut_rd);
+            if matches!(num, 29 | 403) && flags & 0x40 != 0 && len > unread && !eof {
                 return Err(wall(&format!("read on guest {what} fd {fd} with MSG_WAITALL would wait for {} more bytes from another thread", len - unread)));
             }
-        } else {
+        } else if !e.tcp {
+            // M65 §3e: a write on an in-program TCP end that has to wait was parked before it got here.
             let held = e.held.ok_or_else(|| gkq::lost_count(fd, e.socket))?;
             if len > e.capacity.saturating_sub(held) {
                 return Err(wall(&format!("write of {len} bytes on guest {what} fd {fd} would wait for another thread to read")));
@@ -7744,7 +7845,7 @@ impl Box_ {
         // F-1: `MSG_NOSIGNAL` (0x80000) suppresses it: `sendto` carries flags in args[3], `sendmsg` in args[2].
         let nosignal = match num { 133 | 413 => args[3], 28 | 402 => args[2], _ => 0 } & 0x80000 != 0;
         err && ret == EPIPE && !nosignal
-            && matches!(num, 4 | 398 | SYS_WRITEV | SYS_WRITEV_NOCANCEL | 133 | 413 | 28 | 402)
+            && matches!(num, retrace_arch::SYS_WRITE | retrace_arch::SYS_WRITE_NOCANCEL | SYS_WRITEV | SYS_WRITEV_NOCANCEL | 133 | 413 | 28 | 402)
             && self.gkq.io_end(args[0]).is_some_and(|e| e.writable && !e.nosigpipe)
     }
 
@@ -7864,38 +7965,82 @@ impl Box_ {
     /// writes are each span's `changed_span` against its pre-image, so an entry of any size is covered
     /// whole: the array bounds the kernel, so no window, clamp or guard band is needed. The descriptor
     /// is translated as every forwarded call's is.
-    pub fn guest_iovec(&mut self, num: u64, args: [u64; 8])
+    ///
+    /// M65: `host_cap` (a `writev` on an in-program TCP end whose model holds less than the call's total) clips
+    /// the host's iovec array to that many bytes and writes them all: a short host write is followed by a
+    /// `POLLOUT` wait and the rest, so the answer is the clip exactly, never what the larger host buffer took.
+    ///
+    /// M65 §3e: `host_skip` is what a parked write already moved: the host's array starts that many bytes in, and the
+    /// answer counts them.
+    pub fn guest_iovec(&mut self, num: u64, args: [u64; 8], host_skip: u64, host_cap: Option<u64>)
         -> Result<IovDone, String> {
         match self.iovec_prepare(num, args)? {
             IovPrep::Answer(e) => Ok((e, true, Vec::new(), None)),
             IovPrep::Console { stream, bytes, ret, err } => Ok((ret, err, Vec::new(), Some((stream, bytes)))),
-            IovPrep::Forward { spans, partial, total, reader } => {
+            IovPrep::Forward { mut spans, partial, total, reader } => {
                 let mut host = args;
                 if let Err(e) = self.translate_fds(num, &mut host) { return Ok((e, true, Vec::new(), None)); }
+                if host_skip > 0 {
+                    let mut skip = host_skip;
+                    spans = spans.into_iter().filter_map(|(ipa, len)| {
+                        let cut = skip.min(len as u64) as usize;
+                        skip -= cut as u64;
+                        (cut < len).then_some((ipa + cut as u64, len - cut))
+                    }).collect();
+                }
+                if let Some(cap) = host_cap {
+                    let mut left = cap;
+                    spans.retain_mut(|s| { let keep = left > 0; s.1 = s.1.min(left as usize); left -= s.1 as u64; keep });
+                }
                 // Every entry zero-length: forward one zero-length entry (a valid host base) so the
                 // host applies its descriptor and offset checks (preadv on a pipe is ESPIPE) (T2-m1).
                 let dummy = 0u8;
-                let mut array = Vec::with_capacity(spans.len() * 16);
                 let mut pres: Vec<Vec<u8>> = Vec::new();
-                for &(ipa, len) in &spans {
-                    let (hp, avail) = self.host_span(ipa).expect("iov_span made this span present");
-                    assert!(avail >= len, "iov_span returned a span longer than its backing");
-                    array.extend_from_slice(&(hp as u64).to_le_bytes());
-                    array.extend_from_slice(&(len as u64).to_le_bytes());
-                    if reader { pres.push(unsafe { std::slice::from_raw_parts(hp, len) }.to_vec()); }
+                if reader {
+                    for &(ipa, len) in &spans {
+                        let (hp, _) = self.host_span(ipa).expect("iov_span made this span present");
+                        pres.push(unsafe { std::slice::from_raw_parts(hp, len) }.to_vec());
+                    }
                 }
-                if spans.is_empty() {
-                    array.extend_from_slice(&(&dummy as *const u8 as u64).to_le_bytes());
-                    array.extend_from_slice(&0u64.to_le_bytes());
+                let want: u64 = spans.iter().map(|s| s.1 as u64).sum();
+                let mut done = 0u64;
+                let (mut ret, mut err);
+                loop {
+                    // The array for what is left: `done` bytes of the leading spans are already written.
+                    let mut array = Vec::with_capacity(spans.len() * 16);
+                    let (mut skip, mut n) = (done, 0usize);
+                    for &(ipa, len) in &spans {
+                        let (hp, avail) = self.host_span(ipa).expect("iov_span made this span present");
+                        assert!(avail >= len, "iov_span returned a span longer than its backing");
+                        let cut = skip.min(len as u64) as usize;
+                        skip -= cut as u64;
+                        if cut == len { continue; }
+                        array.extend_from_slice(&(unsafe { hp.add(cut) } as u64).to_le_bytes());
+                        array.extend_from_slice(&((len - cut) as u64).to_le_bytes());
+                        n += 1;
+                    }
+                    if n == 0 {
+                        array.extend_from_slice(&(&dummy as *const u8 as u64).to_le_bytes());
+                        array.extend_from_slice(&0u64.to_le_bytes());
+                    }
+                    let mut sa = [0u64; 8];
+                    sa[0] = host[0];
+                    sa[1] = array.as_ptr() as u64;
+                    sa[2] = n.max(1) as u64;
+                    if matches!(num, 540..=543) { sa[3] = args[3]; }
+                    let t0 = host_ticks();
+                    (ret, _, err) = unsafe { host_svc(num, sa) };
+                    self.host_clock = self.host_clock.wrapping_add(host_ticks().wrapping_sub(t0));
+                    if host_cap.is_none() { break; }
+                    // M65: the clip is written whole. A host that took less waits for room; one that fails is a bug.
+                    if err && ret != retrace_arch::EWOULDBLOCK {
+                        return Err(format!("writev of {want} bytes on guest fd {} (host fd {}): the model said the host would take them, \
+                            but it answered errno {ret}", args[0], host[0]));
+                    }
+                    if !err { done += ret; }
+                    if done >= want { (ret, err) = (want, false); break; }
+                    self.wait_host(args[0], host[0] as i32, libc::POLLOUT, "room for the rest of a clipped write", |r| r & libc::POLLOUT != 0)?;
                 }
-                let mut sa = [0u64; 8];
-                sa[0] = host[0];
-                sa[1] = array.as_ptr() as u64;
-                sa[2] = spans.len().max(1) as u64;
-                if matches!(num, 540..=543) { sa[3] = args[3]; }
-                let t0 = host_ticks();
-                let (mut ret, _ret1, mut err) = unsafe { host_svc(num, sa) };
-                self.host_clock = self.host_clock.wrapping_add(host_ticks().wrapping_sub(t0));
                 let mut writes = Vec::new();
                 if reader {
                     for (&(ipa, len), pre) in spans.iter().zip(&pres) {
@@ -7906,6 +8051,7 @@ impl Box_ {
                         }
                     }
                 }
+                if !err { ret += host_skip; }
                 if partial && !err && ret == total {
                     ret = retrace_arch::EFAULT;
                     err = true;
@@ -8549,6 +8695,8 @@ impl Box_ {
                 thread::ThreadState::Blocked(thread::BlockReason::Sleep { .. }) => self.sleep_timed_out(tid),
                 thread::ThreadState::Blocked(thread::BlockReason::Sem { .. }) => self.sem_timed_out(tid),
                 thread::ThreadState::Blocked(thread::BlockReason::Poll { .. }) => self.poll_timed_out(tid),
+                thread::ThreadState::Blocked(thread::BlockReason::SockRecv { .. } | thread::BlockReason::SockSend { .. }) =>
+                    self.sock_timed_out(tid),
                 s => unreachable!("due_waiters returned thread {tid} in {s:?}, which has no deadline"),
             }
         }
@@ -9412,7 +9560,14 @@ impl Box_ {
             let Some(deadline) = earliest else { break };
             let before = self.synthetic_tsc;
             self.synthetic_tsc = kq::tsc_for_deadline(self.synthetic_tsc, self.timebase_offset(), deadline);
-            self.sleep_for_child(self.synthetic_tsc.wrapping_sub(before));
+            // M65 task 7 (record only): while a listener is waited on, the host wait for the jumped time is a look at
+            // that listener, and a connection that arrives is a wall; otherwise it is M63's sleep for a live child.
+            let jump = self.synthetic_tsc.wrapping_sub(before);
+            if self.watching_listeners() {
+                if let Some(w) = self.outside_wait_wall(if self.has_live_child() { jump } else { 0 }) { return Err(w); }
+            } else {
+                self.sleep_for_child(jump);
+            }
             self.fire_due_timers();
             self.fire_itimer();
             if self.itimer.has_terminal() { return Ok(()); }
@@ -9421,6 +9576,14 @@ impl Box_ {
         }
         match next {
             Some(tid) => { self.switch_to_thread(tid); self.stall_switched_in(); Ok(()) }
+            // M65 task 7: nothing runnable and no deadline left. A lone accept waiting for a connection is granted a
+            // real accept; two waiters are a wall; none is the deadlock below.
+            None if self.grant_outside_accept()?.is_some() => {
+                let tid = self.threads.pick_next().expect("the granted thread was just woken");
+                self.switch_to_thread(tid);
+                self.stall_switched_in();
+                Ok(())
+            }
             // M50 D1: a wall, not a panic. Both causes are possible (a real deadlock in the guest, or
             // a wake retrace does not model), so the line names both.
             None => Err(Unsupported::new(WallCategory::Threads, format!(
@@ -9852,6 +10015,7 @@ impl Box_ {
             sems: self.sems.clone(),
             reclaim: self.reclaim,
             itimer: self.itimer.clone(),
+            sockpark: self.sockpark.clone(),
             children: self.children.clone(),
         }
     }
@@ -9979,7 +10143,7 @@ impl Box_ {
             // M42: RESTORED from the capture, never reset (spec §3f); see the `BoxState` field.
             kq: state.kq.clone(),
             excl: state.excl.clone(),
-            child_rec: record_children::ChildRec::default(), stall: None, host_clock: 0, clock_owed: 0,
+            child_rec: record_children::ChildRec::default(), stall: None, stream_log: None, net_held: net::Held::default(), host_clock: 0, clock_owed: 0,
             shared_region_end: state.shared_region_end,
             gkq: state.gkq.clone(),
             psynch: state.psynch.clone(),
@@ -9988,6 +10152,7 @@ impl Box_ {
             sems: state.sems.clone(),
             reclaim: state.reclaim,
             itimer: state.itimer.clone(),
+            sockpark: state.sockpark.clone(),
             children: state.children.clone(),
         };
         if state.cache_installed { b.install_cache_pager(); }
@@ -10016,10 +10181,10 @@ impl Box_ {
     /// round-trip that have no other observable accessor. Never used by production code.
     #[doc(hidden)]
     pub fn dbg_internal_state(&self) -> String {
-        format!("reservations={:?} mmap_next={:#x} bootstrap_port={:?} cache_installed={} last_far={:#x} synthetic_tsc={:#x} cache_refault_ipa={:#x} cache_refault_count={} pac_enabled={} kq={:?} gkq={:?} psynch={:?} jit={:?} sleep={:?} sems={:?} reclaim={:?} itimer={:?} children={:?} shared_region_end={:#x}",
+        format!("reservations={:?} mmap_next={:#x} bootstrap_port={:?} cache_installed={} last_far={:#x} synthetic_tsc={:#x} cache_refault_ipa={:#x} cache_refault_count={} pac_enabled={} kq={:?} gkq={:?} psynch={:?} jit={:?} sleep={:?} sems={:?} reclaim={:?} itimer={:?} sockpark={:?} children={:?} shared_region_end={:#x}",
             self.reservations, self.mmap_next, self.bootstrap_port, self.cache.is_some(),
             self.last_far, self.synthetic_tsc, self.cache_refault_ipa, self.cache_refault_count,
-            self.pac_enabled, self.kq, self.gkq, self.psynch, self.jit, self.sleep, self.sems, self.reclaim, self.itimer, self.children, self.shared_region_end)
+            self.pac_enabled, self.kq, self.gkq, self.psynch, self.jit, self.sleep, self.sems, self.reclaim, self.itimer, self.sockpark, self.children, self.shared_region_end)
     }
 
     /// Test-only (M46): the workqueue kqueue, for `checkpointparity.rs` and the box-level manager

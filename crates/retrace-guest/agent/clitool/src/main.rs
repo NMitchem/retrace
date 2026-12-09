@@ -34,8 +34,9 @@ fn main() {
             let o = Command::new(me).arg("bind").output().expect("run clitool bind");
             print!("nested: {}", String::from_utf8_lossy(&o.stdout));
         }
+        // M65: a TCP bind records now, so the call that walls is a datagram bind, which stays a wall.
         "bind" => {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let l = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
             println!("bound {}", l.local_addr().map(|a| a.ip().to_string()).unwrap_or_default());
         }
         // A child that stays alive in real time: CLITOOL_SPINS (default 1000) `stat` calls. Under recording a
