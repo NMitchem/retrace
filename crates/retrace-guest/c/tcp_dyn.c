@@ -945,8 +945,13 @@ static void mode_shutclosewake(void) {
     if (connect(c, (struct sockaddr *)&g_la, sizeof(struct sockaddr_in)) != 0) { RC("connect", -1); exit(1); }
     RC("write", write(c, "hello", 5));
     char b[8];
-    RC("read", read(c, b, sizeof b));
+    // The woken read's line is printed after the join: main wakes at the acceptor's shutdown and would otherwise print
+    // from another core while the acceptor prints its two lines, so native's order was a race. Its errno goes with it.
+    long n = read(c, b, sizeof b);
+    int e = errno;
     pthread_join(t, 0);
+    errno = e;
+    RC("read", n);
     close(c);
     close(g_l);
 }
