@@ -256,8 +256,8 @@ blocked thread runnable when the call can complete.
 
 A connection to or from a program outside this one (another process, such as a child the program starts) goes to
 the host, and works while the program doesn't wait on it as its own clock runs: a non-blocking `accept` or `recv`
-spin, a lone blocking `accept` with no other thread able to run and no timer, a `poll` with a timeout on the
-connection. Four walls surround that:
+spin, a lone blocking `accept` or a blocking `read` or `write` with no other thread able to run and no timer, a
+`poll` with a timeout on the connection. Six walls surround that:
 
 - `thread N waits for a connection from outside the program on fd M while its clock runs: deciding whether the
   connection or a timer comes first would need that order recorded, which retrace does not do`: a thread waits in
@@ -274,6 +274,17 @@ connection. Four walls surround that:
 - `kevent on fd N: a socket connected to a peer outside the program; waiting for its readiness is not
   modelled`: the readiness of such a connection comes from the host. Use `poll` with a timeout, or a
   non-blocking read.
+- `thread N waits in read on fd M, connected to a program outside this one, while thread K could run: what runs
+  during the wait would need that order recorded, which retrace does not do` (also `readv`, `recvfrom`, `write`,
+  `writev`, `sendto`): a thread makes a blocking read or write on a connection to another process that isn't ready,
+  and another thread of the program is ready to run. Natively that thread runs while the call waits. Read or write
+  once `poll` says the connection is ready, or use a non-blocking descriptor.
+- `thread N waits in read on fd M, connected to a program outside this one, while its clock runs: deciding whether
+  the peer or a timer comes first would need that order recorded, which retrace does not do`: the same calls with
+  no other thread ready to run, but a timer, a sleeping thread or a timed wait pending, and the peer has not
+  answered by the time the earliest of them is due. A call whose own `SO_RCVTIMEO` or `SO_SNDTIMEO` is no longer
+  than that deadline doesn't stop, and neither does one the peer answers in time. Give the wait a timeout of its
+  own, or `poll` with one.
 
 A connection inside the program can stop at its listener's queue: `connect on fd N: the listener's backlog is
 full; waiting for a slot is not modelled` (a `listen` backlog the program set, with more connections than that

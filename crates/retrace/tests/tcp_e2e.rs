@@ -627,3 +627,104 @@ fn kevent_waiting_on_a_listener_alone_is_a_wall() { listener_alone_wall("kqwait"
 
 #[test]
 fn poll_waiting_on_a_listener_alone_is_a_wall() { listener_alone_wall("pollwait", "poll", "before the wait\n"); }
+
+// ---- M65 task 10d: a blocking read on a connection from a peer outside the program ----
+// The peer here is `tcp_peer_dyn slowsend`: it connects at once and sends "late\n" 1.5 s later. Before this task a
+// blocking read on such a connection was forwarded as a real host wait, during which no other thread ran and the
+// program's clock stood still. Natively another thread runs, or a timer fires, while the read waits; a recording that
+// froze both could never come to the program's next step (charpente's proxy test hung for good this way).
+
+/// The one wall line of a blocking call on an outside connection, with `<call>` and `<fd>` taken from it: the text before and
+/// after them is asserted by value. `calls` are the names the guest's libc may reach the call by (the plain and the
+/// `_nocancel` twin), and `tail` is everything after `fd <fd>`.
+fn outside_wait_wall(mode: &str, stdout: &str, calls: &[&str], tail: &str) {
+    let line = assert_wall_args(&[mode, PEER], 20, stdout, "thread 0 waits in ", tail, "threads");
+    let rest = line.strip_prefix("retrace: unsupported: thread 0 waits in ").unwrap();
+    let (call, rest) = rest.split_once(" on fd ").unwrap_or_else(|| panic!("{line}"));
+    assert!(calls.contains(&call), "the call is named as {calls:?}: {line}");
+    let (fd, _) = rest.split_once(", connected to a program outside this one, ").unwrap_or_else(|| panic!("{line}"));
+    assert!(!fd.is_empty() && fd.bytes().all(|b| b.is_ascii_digit()), "the fd is a number: {line}");
+}
+
+const READ_CALLS: [&str; 2] = ["read", "read_nocancel"];
+const COULD_RUN: &str = ", connected to a program outside this one, while thread 1 could run: what runs during the wait would need that \
+    order recorded, which retrace does not do";
+
+/// A thread sleeps 300 ms while main reads from a peer that answers after 1.5 s: natively `timer` prints first. Which of
+/// the timer and the peer comes first would need that order recorded, so the recording ends at once, before the sleep
+/// is over and with `timer` unprinted.
+#[test]
+fn a_read_on_an_outside_connection_while_a_timer_runs_is_a_wall() {
+    outside_wait_wall("childreadtimer", "accept ok\nbefore the read\n", &READ_CALLS,
+        ", connected to a program outside this one, while its clock runs: deciding whether the peer or a timer comes first \
+         would need that order recorded, which retrace does not do");
+}
+
+/// A thread that has not run yet when main reads: natively it prints `worker` while main waits. What runs during the
+/// wait would need that order recorded; the wall names the thread that could run.
+#[test]
+fn a_read_on_an_outside_connection_while_another_thread_could_run_is_a_wall() {
+    outside_wait_wall("childreadrun", "accept ok\n", &READ_CALLS, COULD_RUN);
+}
+
+/// The same through `readv`, which record's iovec arm handles on its own.
+#[test]
+fn a_readv_on_an_outside_connection_while_another_thread_could_run_is_a_wall() {
+    outside_wait_wall("childreadvrun", "accept ok\n", &["readv", "readv_nocancel"], COULD_RUN);
+}
+
+/// The write side: the peer never reads, so non-blocking writes fill the send buffer, and a blocking `write` that
+/// would wait for room, with a thread that could run, is the same wall.
+#[test]
+fn a_write_on_an_outside_connection_while_another_thread_could_run_is_a_wall() {
+    outside_wait_wall("childwriterun", "accept ok\nsend buffer full: yes\n", &["write", "write_nocancel"], COULD_RUN);
+}
+
+/// The read's own `SO_RCVTIMEO` (200 ms) ends the wait before the sleeper's 3 s and before the peer's bytes, so the host
+/// decides alone: native's `EAGAIN` is recorded and both replays repeat it.
+#[test]
+fn a_read_whose_own_timeout_comes_first_matches_native() {
+    let out = matches_native(&["childreadtimeo", PEER]);
+    assert_eq!(out, "accept ok\nsetsockopt SO_RCVTIMEO rc=0\nread rc=-1 errno=EAGAIN\nwaitpid ok exit=0\n");
+}
+
+/// The peer's bytes (1.5 s) come before the sleeper's deadline (3 s): the host wait for readiness ends first, so the read is
+/// forwarded and the program goes on as natively.
+#[test]
+fn a_read_the_peer_answers_before_the_timer_matches_native() {
+    let out = matches_native(&["childreadbefore", PEER]);
+    assert_eq!(out, "accept ok\nread 5 bytes: late\nwaitpid ok exit=0\n");
+}
+
+/// Nothing else runs and no timer exists, so only the peer can end the wait: the read is forwarded, gets "late", and
+/// replays.
+#[test]
+fn a_read_on_an_outside_connection_with_nothing_else_to_run_matches_native() {
+    let out = matches_native(&["childread", PEER]);
+    assert_eq!(out, "accept ok\nread 5 bytes: late\nwaitpid ok exit=0\n");
+}
+
+/// A blocking write larger than the buffers to an in-program end whose peer shut its read side. Natively the peer discards
+/// what arrives and resets the writer, so the write answers -1 however many bytes it moved, the next write is EPIPE, and
+/// the writer's read is ECONNRESET. The first answer is a race inside the kernel between the reset reaching the writer
+/// mid-write (ECONNRESET: 39 of 40 runs, macOS 27.2) and the writer finding the end already closed (EPIPE: 1 of 40, and
+/// 5 of 5 in an earlier batch), so native's own lines are not a fixed assertion and either is allowed. What is pinned: the
+/// recording ends as one of them does, never parks for good (before 10d it waited for a wake nothing could make until the
+/// program's `alarm` killed it), and both replays repeat it.
+#[test]
+fn a_big_write_to_an_end_that_shut_its_read_side_ends_as_native_does() {
+    let lines = |first: &str| format!("shutdown SHUT_RD rc=0\nwrite rc=-1 errno={first}\nwrite again rc=-1 errno=EPIPE\nclient read rc=-1 errno=ECONNRESET\n");
+    let allowed = |out: &str| out == lines("EPIPE") || out == lines("ECONNRESET");
+    let n = native(&["shutrdbig"]);
+    assert_eq!(n.code, Some(0));
+    assert!(allowed(&String::from_utf8_lossy(&n.stdout)), "native: {}", String::from_utf8_lossy(&n.stdout));
+    let (rec, trace) = record(&["shutrdbig"]);
+    let out = String::from_utf8_lossy(&rec.stdout).into_owned();
+    assert_eq!((rec.code, rec.stderr.as_str()), (Some(0), ""), "record: {out}");
+    assert!(allowed(&out), "record: {out}");
+    for k in 1..=2 {
+        let rp = util::run_bounded(util::bin(), &["replay", trace.to_str().unwrap()], &[], BOUND);
+        assert_eq!((rp.code, rp.stdout.as_slice(), rp.stderr.as_str()), (Some(0), rec.stdout.as_slice(), ""), "replay {k}");
+    }
+    let _ = std::fs::remove_file(&trace);
+}

@@ -4,6 +4,7 @@
 //
 //   tcp_peer_dyn connect <port>   connect to 127.0.0.1:<port>, send "hello\n", read the reply line, exit 0 if it is "hi\n"
 //   tcp_peer_dyn send <port>      connect to 127.0.0.1:<port>, send the 16 bytes "0123456789abcdef", exit 0 (stream_dyn's `outside` mode)
+//   tcp_peer_dyn slowsend <port>  connect to 127.0.0.1:<port>, sleep 1.5 s, send "late\n", exit 0 (tcp_dyn's `childread*` modes)
 //   tcp_peer_dyn serve            listen on 127.0.0.1:0, print the port and a newline, accept one, echo one line, exit 0
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -11,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 static int readline(int fd, char *buf, int cap) {
@@ -51,6 +53,19 @@ int main(int argc, char **argv) {
         int s = socket(AF_INET, SOCK_STREAM, 0);
         if (connect(s, (struct sockaddr *)&a, sizeof a) != 0) return 2;
         return write(s, "0123456789abcdef", 16) == 16 ? 0 : 3;
+    }
+    if (argc >= 3 && !strcmp(argv[1], "slowsend")) {
+        struct sockaddr_in a;
+        memset(&a, 0, sizeof a);
+        a.sin_len = sizeof a;
+        a.sin_family = AF_INET;
+        a.sin_port = htons(atoi(argv[2]));
+        inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+        int s = socket(AF_INET, SOCK_STREAM, 0);
+        if (connect(s, (struct sockaddr *)&a, sizeof a) != 0) return 2;
+        struct timespec t = { 1, 500000000L };
+        nanosleep(&t, 0);
+        return write(s, "late\n", 5) == 5 ? 0 : 3;
     }
     if (argc >= 2 && !strcmp(argv[1], "serve")) {
         struct sockaddr_in a;

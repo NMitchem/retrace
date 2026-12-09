@@ -1813,6 +1813,9 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 // M65 5b: a reset end's write waits for the reset to land, a readv for what the model says it holds.
                 // M65 10c: a wait the host never answers is the model disagreeing with the host, a bug (exit 70), never bad input.
                 b.catch_up(num, args).map_err(wall_or_bug)?;
+                // M65 10d: a blocking readv or writev on a connection to a program outside this one is a real host wait while
+                // other threads could run or a timer is due: a wall, before anything is appended.
+                b.outside_io_wall(num, args)?;
                 // M65 5b: a writev on an in-program TCP end is answered by the model's room, never the host's.
                 let (ret, err, writes, console_write) = match b.tcp_write_plan(num, args)? {
                     retrace_box::TcpWrite::Answer(r, e) => (r, e, Vec::new(), None),
@@ -2300,11 +2303,14 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 // M65: before a read, the host must hold what the model says the read will see (record-only).
                 // M65 10c: a wait the host never answers is the model disagreeing with the host, a bug (exit 70), never bad input.
                 b.catch_up(num, args).map_err(wall_or_bug)?;
+                // M65 10d: the same for `read`, `recvfrom`, `write`, `sendto` (and `sendmsg`) on a connection to a program outside
+                // this one: forwarded, the wait would freeze every other thread and the program's clock.
+                b.outside_io_wall(num, args)?;
                 // M65: an accept on a guest listener is answered from the connections record already holds, appended
                 // here as the flock arm appends its own. Replay's generic tail finishes it (its `allocates_fd`
                 // compare covers the new descriptor), with the note the landmark carries.
                 if matches!(num, retrace_arch::SYS_ACCEPT | retrace_arch::SYS_ACCEPT_NOCANCEL) {
-                    if let Some((ret, err, writes, note)) = b.accept_held(num, args)? {
+                    if let Some((ret, err, writes, note)) = b.accept_held(num, args).map_err(wall_or_bug)? {
                         w.append(&Event::Syscall { num, args, ret, ret1: 0, err, writes, thread, clock: b.take_host_clock(),
                                                    net: Some(note.clone()) })
                             .map_err(|e| format!("append accept: {e}"))?; count += 1;

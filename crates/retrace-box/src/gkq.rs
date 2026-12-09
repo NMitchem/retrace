@@ -2375,7 +2375,11 @@ mod tests {
         };
         let (shut, closed) = (events(false), events(true));
         assert!(shut.iter().any(|e| e.filter == EVFILT_READ && e.flags & EV_EOF != 0 && e.fflags == 54), "{shut:?}");
-        // The same events (a WRITE's `data` differs: the closed peer kept the bytes, the one that shut did not).
+        // The same events, compared by ident, filter, flags and fflags. Their `data` is not compared: natively the writer's
+        // WRITE `data` falls by the bytes written in both cases (146988 -> 146983, a kevent probe on macOS 27.2), while this
+        // model charges the late write to a closed peer's unread count (262144 -> 262139) and discards it for a peer that
+        // shut its read side (262144 stays). The model's capacity is its own, so native's absolute numbers differ anyway;
+        // only a WRITE `data` read on a reset writer shows the difference, and the model is left as it is.
         let shape = |v: &[Kevent]| v.iter().map(|e| (e.ident, e.filter, e.flags, e.fflags)).collect::<Vec<_>>();
         assert_eq!(shape(&shut), shape(&closed));
     }

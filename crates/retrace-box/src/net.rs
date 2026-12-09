@@ -135,9 +135,29 @@ fn host_name(fd: i32, peer: bool) -> Option<Vec<u8>> {
     Some(unsafe { std::slice::from_raw_parts(&ss as *const _ as *const u8, sa_len) }.to_vec())
 }
 
+/// Host milliseconds, rounded up, for `ticks` of the synthetic clock (`stall::TICKS_PER_SEC`), at most `i32::MAX` (`poll`'s
+/// limit). Zero is zero: a deadline already past is only looked at.
+fn ticks_to_ms(ticks: u64) -> i32 {
+    (u128::from(ticks) * 1000).div_ceil(u128::from(stall::TICKS_PER_SEC)).min(i32::MAX as u128) as i32
+}
+
 fn host_poll(fd: i32, events: i16, ms: i32) -> i16 {
     let mut p = libc::pollfd { fd, events, revents: 0 };
     if unsafe { libc::poll(&mut p, 1, ms) } > 0 { p.revents } else { 0 }
+}
+
+/// The timeout the host holds on socket `fd` for reads (`SO_RCVTIMEO`) or writes (`SO_SNDTIMEO`), in synthetic ticks, or
+/// `None` when it is unset (a zero `timeval`) or the host cannot say.
+fn host_timeo(fd: i32, send: bool) -> Option<u64> {
+    let mut tv = libc::timeval { tv_sec: 0, tv_usec: 0 };
+    let mut len = std::mem::size_of::<libc::timeval>() as libc::socklen_t;
+    let opt = if send { libc::SO_SNDTIMEO } else { libc::SO_RCVTIMEO };
+    // SAFETY: `tv` is retrace's own `timeval` and `len` its size, both alive for the call.
+    if unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, opt, &mut tv as *mut _ as *mut libc::c_void, &mut len) } != 0 { return None; }
+    if tv.tv_sec <= 0 && tv.tv_usec <= 0 { return None; }
+    let ticks = (tv.tv_sec.max(0) as u128 * u128::from(stall::TICKS_PER_SEC))
+        + (tv.tv_usec.max(0) as u128 * u128::from(stall::TICKS_PER_SEC)).div_ceil(1_000_000);
+    Some(ticks.min(u128::from(u64::MAX)) as u64)
 }
 
 /// Close a host connection the way a reset is made: no linger, so the peer reads `ECONNRESET`.
@@ -698,6 +718,11 @@ impl Box_ {
             self.wake_kevent_waiters()?;
             self.wake_poll_waiters()?;
             self.wake_socket_waiters()?;
+            // M65 10d (measured, shutrdbig): a piece to an end that shut its read side resets the writer (`note_write`), so
+            // there is no room to wait for: no reader will ever make it. Parking here would wait for a wake nothing can
+            // make (the alarm ended the run). The call goes on to the host, which answers `EPIPE` as natively, exactly as
+            // a write woken by its peer's close does.
+            if !self.gkq.tcp_write_waits(fd) { return Ok(false); }
             (remaining - room).min(gkq::TCP_LOWAT)
         } else {
             remaining.min(gkq::TCP_LOWAT)
@@ -810,9 +835,7 @@ impl Box_ {
             if self.net_held.outside_held.get(&id).is_some_and(|q| !q.is_empty()) { return Some(wall(t, fd)); }
         }
         // A wrapped (huge) difference is not a jump; the clock never moves backwards.
-        let ms = if wait_ticks == 0 || wait_ticks > (1 << 62) { 0 } else {
-            (u128::from(wait_ticks) * 1000).div_ceil(u128::from(stall::TICKS_PER_SEC)).min(i32::MAX as u128) as i32
-        };
+        let ms = if wait_ticks > (1 << 62) { 0 } else { ticks_to_ms(wait_ticks) };
         let mut pf: Vec<libc::pollfd> = targets.iter().map(|&(.., h)| libc::pollfd { fd: h, events: libc::POLLIN, revents: 0 }).collect();
         // SAFETY: `pf` is retrace's own array of `pf.len()` pollfds, alive for the call.
         if unsafe { libc::poll(pf.as_mut_ptr(), pf.len() as libc::nfds_t, ms) } <= 0 { return None; }
@@ -849,6 +872,86 @@ impl Box_ {
                 "threads {} and {} wait for connections from outside the program: which arrives first would need that \
                  order recorded, which retrace does not do", accept[0], accept[1]))),
         }
+    }
+}
+
+// M65 task 10d: a blocking read or write on a connection to a program outside this one. Forwarded, it is a real host wait,
+// during which no guest thread runs and the program's clock stands still: a thread that natively runs (or a timer that
+// fires) while the call waits never does, and the peer may be waiting for exactly that thread. Decided on record only;
+// replay never reaches a wait, because the recording ends at the wall.
+impl Box_ {
+    /// Record only, before a blocking read or write on an outside end (`gkq.is_outside`) is forwarded, in this order:
+    /// 1. not a wait: a zero length, `MSG_DONTWAIT`, an `O_NONBLOCK` host descriptor, or the host ready now (`POLLIN` for a
+    ///    read, `POLLOUT` for a write; `POLLHUP`, `POLLERR` and `POLLNVAL` count): forwarded as it is;
+    /// 2. another guest thread is runnable: a wall naming the lowest, because what it does during the wait would need that
+    ///    order recorded;
+    /// 3. a guest deadline exists (the three sources `schedule_after_block` jumps to: a workqueue timer, a timed wait, the
+    ///    interval timer): none means only the peer can end the wait and it is forwarded (as `grant_outside_accept` does
+    ///    for an accept). The call's own timeout (`SO_RCVTIMEO` or `SO_SNDTIMEO`, read from the host) no longer than the
+    ///    deadline means the host ends the wait first: forwarded. Otherwise the host is waited on for the deadline's length
+    ///    in real time: ready in time is forwarded, and not is a wall, because which comes first (the peer or the timer)
+    ///    would need that order recorded.
+    ///
+    /// A connection to or from a program outside this one is `FdKind::Outside`. M63's pipe ends a child holds are not (they
+    /// are `external` ends of the pipe model), and are forwarded and replayed as before. A `Err` is always a marked wall.
+    pub fn outside_io_wall(&self, num: u64, args: [u64; 8]) -> Result<(), String> {
+        use retrace_arch::*;
+        if self.stall.is_none() || !self.gkq.is_outside(args[0]) { return Ok(()); }
+        // The calls `would_block` lists. `recvmsg` never reaches this point (its msghdr holds a nested destination, refused before
+        // the forward), so `sendmsg` is the one `Msg` that does.
+        enum Len { Direct(u64), Iov(u64, u64), Msg(u64) }
+        let (read, flags, len) = match num {
+            SYS_READ | SYS_READ_NOCANCEL => (true, 0, Len::Direct(args[2])),
+            SYS_READV | SYS_READV_NOCANCEL => (true, 0, Len::Iov(args[1], args[2])),
+            SYS_RECVFROM | SYS_RECVFROM_NOCANCEL => (true, args[3], Len::Direct(args[2])),
+            27 | 401 => (true, args[2], Len::Msg(args[1])),
+            SYS_WRITE | SYS_WRITE_NOCANCEL => (false, 0, Len::Direct(args[2])),
+            SYS_WRITEV | SYS_WRITEV_NOCANCEL => (false, 0, Len::Iov(args[1], args[2])),
+            SYS_SENDTO | 413 => (false, args[3], Len::Direct(args[2])),
+            28 | 402 => (false, args[2], Len::Msg(args[1])),
+            _ => return Ok(()),
+        };
+        // A length that cannot be read is a call that answers its own error, not a wait.
+        let len = match len {
+            Len::Direct(n) => n,
+            Len::Iov(va, cnt) => match self.iov_total(va, cnt) { Some(n) => n, None => return Ok(()) },
+            Len::Msg(va) => {
+                let Some(h) = self.read_va_checked(va, 48) else { return Ok(()) };
+                let iov = u64::from_le_bytes(h[16..24].try_into().unwrap());
+                let cnt = u64::from(u32::from_le_bytes(h[24..28].try_into().unwrap()));
+                match self.iov_total(iov, cnt) { Some(n) => n, None => return Ok(()) }
+            }
+        };
+        let Some(h) = self.fds.host(args[0]) else { return Ok(()) };
+        // 1. not a wait.
+        // SAFETY: `fcntl(F_GETFL)` reads a descriptor flag word and touches no memory.
+        let nonblock = unsafe { libc::fcntl(h, libc::F_GETFL) } & libc::O_NONBLOCK != 0;
+        if len == 0 || flags & MSG_DONTWAIT != 0 || nonblock { return Ok(()); }
+        let events = if read { libc::POLLIN } else { libc::POLLOUT };
+        if host_poll(h, events, 0) != 0 { return Ok(()); }
+        let (t, fd) = (self.threads.current(), args[0]);
+        let call = syscall_name(num).unwrap_or("a socket call");
+        let wall = |why: String| retrace_arch::wall(WallCategory::Threads, format!(
+            "thread {t} waits in {call} on fd {fd}, connected to a program outside this one, {why}"));
+        // 2. another thread could run.
+        if let Some(&u) = self.threads.runnable_except(t).first() {
+            return Err(wall(format!("while thread {u} could run: what runs during the wait would need that order recorded, \
+                which retrace does not do")));
+        }
+        // 3. the clock runs.
+        let Some(deadline) = [self.kq.earliest_deadline(), self.threads.earliest_deadline(), self.itimer.deadline()]
+            .into_iter().flatten().min() else { return Ok(()) };
+        let ticks = kq::tsc_for_deadline(self.synthetic_tsc, self.timebase_offset(), deadline).wrapping_sub(self.synthetic_tsc);
+        if host_timeo(h, !read).is_some_and(|own| own <= ticks) { return Ok(()); }
+        // The wait is real time for the deadline's length. It ends the moment the host is ready.
+        let end = host_ticks().saturating_add(ticks);
+        loop {
+            if host_poll(h, events, ticks_to_ms(end.saturating_sub(host_ticks()))) != 0 { return Ok(()); }
+            // `poll` can return early (a signal); the time is up only when the host's clock says so.
+            if host_ticks() >= end { break; }
+        }
+        Err(wall("while its clock runs: deciding whether the peer or a timer comes first would need that order recorded, \
+            which retrace does not do".to_string()))
     }
 }
 
@@ -907,5 +1010,41 @@ impl Box_ {
             thread: self.threads.current(),
         };
         self.stream_log.as_mut().expect("checked above").push(op);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ticks_become_host_milliseconds_rounded_up_and_capped() {
+        let tps = stall::TICKS_PER_SEC;
+        assert_eq!(ticks_to_ms(0), 0, "a deadline already past is only looked at");
+        assert_eq!(ticks_to_ms(1), 1);
+        assert_eq!(ticks_to_ms(tps / 1000), 1);
+        assert_eq!(ticks_to_ms(tps / 1000 + 1), 2);
+        assert_eq!(ticks_to_ms(tps), 1000);
+        assert_eq!(ticks_to_ms(u64::MAX), i32::MAX, "poll's limit");
+    }
+
+    /// The call's own timeout is read from the host: the unset `timeval` is none, and a set one is in synthetic ticks.
+    #[test]
+    fn host_timeo_reads_each_direction_from_the_socket() {
+        let mut fds = [0i32; 2];
+        // SAFETY: `fds` is retrace's own two-int array.
+        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) }, 0);
+        let fd = fds[0];
+        assert_eq!((host_timeo(fd, false), host_timeo(fd, true)), (None, None));
+        let tv = libc::timeval { tv_sec: 1, tv_usec: 500_000 };
+        // SAFETY: `tv` is a live `timeval` of the size passed.
+        let rc = unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVTIMEO, &tv as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t) };
+        assert_eq!(rc, 0);
+        assert_eq!(host_timeo(fd, false), Some(stall::TICKS_PER_SEC * 3 / 2));
+        assert_eq!(host_timeo(fd, true), None, "SO_SNDTIMEO is its own");
+        assert_eq!(host_timeo(-1, false), None, "a host that cannot say is none");
+        // SAFETY: both descriptors were opened above and are closed once.
+        unsafe { libc::close(fds[0]); libc::close(fds[1]); }
     }
 }
