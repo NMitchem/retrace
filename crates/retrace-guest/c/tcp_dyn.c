@@ -33,6 +33,10 @@
 //   tcp_dyn shutwake   a server thread parked in a blocking read is woken by the client's shutdown(SHUT_WR): 0
 //   tcp_dyn ownshutrd  a blocking read on an end after its own shutdown(SHUT_RD), with nothing sent and with bytes sent
 //   tcp_dyn pretimeo   SO_RCVTIMEO set before connect applies to the connected end: recv is EAGAIN after the timeout
+//   tcp_dyn shutrdclose   an end holding 5 unread bytes shuts its read side and closes: the bytes are discarded, so its peer sees a FIN, not a reset
+//   tcp_dyn shutrdwrclose the same with SHUT_RDWR (the shape of a proxy's refusal)
+//   tcp_dyn shutrdlate    a write that reaches an end which shut its read side (still open) resets the writer: ECONNRESET, 0, EPIPE
+//   tcp_dyn shutclosewake a thread parked in a blocking read returns 0 when its peer shuts down both ways and closes with bytes held
 //   tcp_dyn parksig    a handled SIGUSR1 to a thread parked in recv (a wall under retrace)
 // Modes with a peer outside the program take the path of tcp_peer_dyn as argv[2]; none of them sets `alarm`, which
 // would be a deadline (the peer exits on its own timeout, and every run is bounded by its test):
@@ -867,6 +871,77 @@ static void mode_pretimeo(void) {
     close(l);
 }
 
+// An end holding bytes it never read discards them at its own shutdown of the read side, so the close that follows
+// is a FIN and not a reset (measured on macOS 27.2). `how` is SHUT_RD or SHUT_RDWR.
+static void shut_then_close(int how) {
+    int c, s;
+    int l = bpair(&c, &s);
+    RC("write", write(c, "hello", 5));
+    SAY("server readable: %d", (wait_for(s, POLLIN, 3000) & POLLIN) != 0);
+    RC("shutdown", shutdown(s, how));
+    int n = -1;
+    ioctl(s, FIONREAD, &n);
+    SAY("server FIONREAD %d", n);
+    char b[8];
+    RC("server read", read(s, b, sizeof b));
+    RC("close server", close(s));
+    // The FIN has landed once the client is readable; only then does a POLLOUT-only poll answer without a race.
+    SAY("client readable: %d", (wait_for(c, POLLIN, 3000) & POLLIN) != 0);
+    struct pollfd p = { c, POLLOUT, 0 };
+    poll(&p, 1, 0);
+    SAY("client POLLOUT-only hup=%d", (p.revents & POLLHUP) != 0);
+    RC("client read", read(c, b, sizeof b));
+    RC("client read again", read(c, b, sizeof b));
+    close(c);
+    close(l);
+}
+static void mode_shutrdclose(void) { shut_then_close(SHUT_RD); }
+static void mode_shutrdwrclose(void) { shut_then_close(SHUT_RDWR); }
+
+// A write that reaches an end which shut its read side resets the writer, though that end is still open: the
+// write returns its count, then the writer reads ECONNRESET once and 0, and its next write is EPIPE (measured).
+static void mode_shutrdlate(void) {
+    int c, s;
+    int l = bpair(&c, &s);
+    RC("shutdown SHUT_RD", shutdown(s, SHUT_RD));
+    RC("write", write(c, "again", 5));
+    char b[8];
+    RC("client read", read(c, b, sizeof b));
+    RC("client read again", read(c, b, sizeof b));
+    RC("client send", send(c, "x", 1, MSG_NOSIGNAL));
+    RC("server read", read(s, b, sizeof b));
+    close(c);
+    close(s);
+    close(l);
+}
+
+// The accepting thread waits for the bytes, then shuts the accepted end both ways and closes it while the main
+// thread is parked in its read: the wake is a FIN (0), as natively.
+static void *shut_acceptor(void *arg) {
+    (void)arg;
+    int s = accept(g_l, 0, 0);
+    if (s < 0) { RC("accept", s); return 0; }
+    wait_for(s, POLLIN, 3000);
+    nap(100);
+    RC("shutdown SHUT_RDWR", shutdown(s, SHUT_RDWR));
+    RC("close accepted", close(s));
+    return 0;
+}
+static void mode_shutclosewake(void) {
+    g_l = listener(AF_INET, "127.0.0.1", &g_la, 8);
+    pthread_t t;
+    pthread_create(&t, 0, shut_acceptor, 0);
+    nap(100);
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    if (connect(c, (struct sockaddr *)&g_la, sizeof(struct sockaddr_in)) != 0) { RC("connect", -1); exit(1); }
+    RC("write", write(c, "hello", 5));
+    char b[8];
+    RC("read", read(c, b, sizeof b));
+    pthread_join(t, 0);
+    close(c);
+    close(g_l);
+}
+
 static void mode_accepttimeo(void) {
     struct sockaddr_storage la;
     int l = listener(AF_INET, "127.0.0.1", &la, 8);
@@ -1107,6 +1182,10 @@ int main(int argc, char **argv) {
     else if (!strcmp(m, "shutwake")) mode_shutwake();
     else if (!strcmp(m, "ownshutrd")) mode_ownshutrd();
     else if (!strcmp(m, "pretimeo")) mode_pretimeo();
+    else if (!strcmp(m, "shutrdclose")) mode_shutrdclose();
+    else if (!strcmp(m, "shutrdwrclose")) mode_shutrdwrclose();
+    else if (!strcmp(m, "shutrdlate")) mode_shutrdlate();
+    else if (!strcmp(m, "shutclosewake")) mode_shutclosewake();
     else if (!strcmp(m, "accepttimeo")) mode_accepttimeo();
     else if (!strcmp(m, "parksig")) mode_parksig();
     else if (!strcmp(m, "child")) mode_child(peer);

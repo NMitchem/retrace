@@ -78,6 +78,13 @@ row!(shutrd_matches_native, "shutrd");
 row!(shutwake_matches_native, "shutwake");
 row!(ownshutrd_matches_native, "ownshutrd");
 row!(pretimeo_matches_native, "pretimeo");
+// Task 10c, measured on macOS 27.2: an end discards the bytes it held at its own `shutdown(SHUT_RD)`, so its close is
+// a FIN and the peer is not reset; a write that reaches an end which shut its read side (still open) resets the
+// writer; and the proxy's shape, a thread parked in a read whose peer shuts down and closes, wakes with 0.
+row!(shutrdclose_matches_native, "shutrdclose");
+row!(shutrdwrclose_matches_native, "shutrdwrclose");
+row!(shutrdlate_matches_native, "shutrdlate");
+row!(shutclosewake_matches_native, "shutclosewake");
 
 /// Review Focus 3: closing an end that holds unread bytes resets the peer, so its read is the kernel's
 /// ECONNRESET and not a timing-dependent 0. The literal is native's.

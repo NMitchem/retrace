@@ -864,14 +864,16 @@ impl GuestKqueues {
             let tcp_to_shut_rd = self.socks.ends[&end].tcp && self.socks.ends[&peer].shut_rd;
             let p = self.socks.ends.get_mut(&peer).expect("a connected end's peer exists");
             // Final review (measured): bytes sent to a TCP end that shut its read side are discarded; its reads stay 0.
+            // Task 10c (measured, shutrd3): the kernel answers them with a reset, open end or not (below).
             if !tcp_to_shut_rd { p.unread = p.unread.map(|c| c + n); }
             let peer_gone = p.open == 0 && !p.pending;
             let e = self.socks.ends.get_mut(&end).expect("a bound descriptor's end exists");
             let mut reset_now = false;
             e.sent += n;
             if e.tcp {
-                // T0-reads: a write the kernel accepted for a peer that closed is answered with a reset.
-                if n > 0 && peer_gone && !e.reset { e.reset = true; e.error = Some(54); reset_now = true; }
+                // T0-reads: a write the kernel accepted for a peer that closed is answered with a reset. So is one for a
+                // peer that shut its read side (Task 10c), whether or not it is still open; the write itself returns its count.
+                if n > 0 && (peer_gone || tcp_to_shut_rd) && !e.reset { e.reset = true; e.error = Some(54); reset_now = true; }
             }
             if n > 0 { self.activate(fd, Activation::PeerWrote)?; }
             // M65 (kq1, measured): the peer's ACK frees the writer's own send buffer, so a TCP write also queues the
@@ -1071,7 +1073,12 @@ impl GuestKqueues {
         if self.is_outside(fd) { return Ok(()); }
         if how > 2 { return Err(format!("shutdown: how {how} is not SHUT_RD, SHUT_WR or SHUT_RDWR")); }
         let e = self.tcp_end_mut(fd, "shutdown")?;
-        if how != 1 { e.shut_rd = true; }
+        if how != 1 {
+            e.shut_rd = true;
+            // Task 10c (measured, macOS 27.2): the end's own SHUT_RD discards the bytes it held, so its later close is a
+            // FIN, not a reset. A count the model lost stays lost.
+            e.unread = e.unread.map(|_| 0);
+        }
         if how != 0 { e.shut_wr = true; }
         let (end, peer) = (self.socks.fds[&fd], self.socks.ends[&self.socks.fds[&fd]].peer);
         // Measured (tcp_e2e kq1): SHUT_WR queues the end's WRITE edge and the peer's READ edge; SHUT_RD the end's READ.
@@ -2294,6 +2301,83 @@ mod tests {
         assert_eq!(g.take_error(6), Some(54));
         let ev = g.take_events(20, 8).unwrap();
         assert!(ev.iter().all(|e| e.fflags == 0 && e.flags & EV_EOF != 0));
+    }
+
+    /// Task 10c (measured, macOS 27.2): an end discards the bytes it held at its own `shutdown(SHUT_RD)` or
+    /// `SHUT_RDWR`, so it closes with a FIN and its peer is not reset. `SHUT_WR` discards nothing.
+    #[test]
+    fn an_end_that_shuts_its_read_side_discards_what_it_held_and_closes_with_a_fin() {
+        for how in [0, 2] {
+            let mut g = conn();
+            g.note_write(4, 5).unwrap();
+            assert_eq!(g.io_end(6).unwrap().unread, Some(5));
+            g.note_shutdown(6, how).unwrap();
+            assert_eq!(g.io_end(6).unwrap().unread, Some(0), "how {how}: the held bytes are gone");
+            // Native (kqshut probe): its READ filter reports EV_EOF with data 0, and a POLLIN poll IN|HUP.
+            assert_eq!(rd(&g, 6), Some((EV_EOF, 0)), "how {how}");
+            assert_eq!(g.poll_ready(6, POLLIN).unwrap(), POLLIN | POLLHUP, "how {how}");
+            g.close(6).unwrap();
+            assert!(!g.tcp_reset(4), "how {how}: a FIN, not a reset");
+            assert_eq!(g.take_error(4), None);
+            assert_eq!(rd(&g, 4), Some((EV_EOF, 0)));
+            // The survivor's POLLOUT-only poll shows no hang-up.
+            assert_eq!(poll(&g, 4)[2], POLLOUT, "how {how}");
+        }
+        // SHUT_WR keeps what the end held: closing it afterwards is the reset.
+        let mut g = conn();
+        g.note_write(4, 5).unwrap();
+        g.note_shutdown(6, 1).unwrap();
+        assert_eq!(g.io_end(6).unwrap().unread, Some(5));
+        g.close(6).unwrap();
+        assert!(g.tcp_reset(4));
+        // A count the model lost stays lost.
+        let mut g = conn();
+        g.note_write(4, 5).unwrap();
+        g.note_read(6, 9).unwrap();
+        assert_eq!(g.io_end(6).unwrap().unread, None);
+        g.note_shutdown(6, 0).unwrap();
+        assert_eq!(g.io_end(6).unwrap().unread, None);
+    }
+
+    /// Task 10c (measured, `shutrd3.c`): a write that reaches an end which shut its read side, still open,
+    /// resets the writer (its read is `ECONNRESET` once, its write `EPIPE`) exactly as a write to a closed peer
+    /// does, with the same knote activations. The write counts, and the peer keeps nothing and stays open.
+    #[test]
+    fn a_write_to_an_end_that_shut_its_read_side_resets_the_writer_while_it_stays_open() {
+        for held in [0, 5] {
+            let mut g = conn();
+            if held > 0 { g.note_write(4, held).unwrap(); }
+            g.note_shutdown(6, 0).unwrap();
+            g.note_write(4, 5).unwrap();
+            assert!(g.tcp_reset(4), "held {held}");
+            assert_eq!(poll(&g, 4), [POLLIN | POLLHUP, POLLIN | POLLHUP, POLLHUP], "held {held}");
+            assert_eq!(g.take_error(4), Some(54));
+            assert_eq!(g.take_error(4), None);
+            assert_eq!(g.io_end(6).unwrap().unread, Some(0), "the bytes are discarded");
+            assert!(g.sock_state(6).is_some_and(|st| st.peer_open), "the end that shut its read side is still open");
+            assert_eq!(g.io_end(4).unwrap().held, Some(0));
+        }
+        // A write of no bytes resets nothing.
+        let mut g = conn();
+        g.note_shutdown(6, 0).unwrap();
+        g.note_write(4, 0).unwrap();
+        assert!(!g.tcp_reset(4));
+        // The writer's knotes are queued as for a write to a closed peer.
+        let events = |closed: bool| {
+            let mut g = conn();
+            g.create(20).unwrap();
+            g.apply(20, &[ch(4, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, 0), ch(4, EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, 0, 0)]).unwrap();
+            g.take_events(20, 8).unwrap();
+            if closed { g.close(6).unwrap() } else { g.note_shutdown(6, 0).unwrap() }
+            g.take_events(20, 8).unwrap();
+            g.note_write(4, 5).unwrap();
+            g.take_events(20, 8).unwrap()
+        };
+        let (shut, closed) = (events(false), events(true));
+        assert!(shut.iter().any(|e| e.filter == EVFILT_READ && e.flags & EV_EOF != 0 && e.fflags == 54), "{shut:?}");
+        // The same events (a WRITE's `data` differs: the closed peer kept the bytes, the one that shut did not).
+        let shape = |v: &[Kevent]| v.iter().map(|e| (e.ident, e.filter, e.flags, e.fflags)).collect::<Vec<_>>();
+        assert_eq!(shape(&shut), shape(&closed));
     }
 
     /// R-T4-poll: T0-events' TCP rows, `[IN|OUT, IN, OUT]`.
