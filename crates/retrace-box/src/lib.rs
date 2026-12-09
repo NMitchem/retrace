@@ -6748,10 +6748,14 @@ impl Box_ {
     /// 1. The timeout is copied in before the kqueue is looked up (K5).
     /// 2. The kqueue, the counts and the lists are checked. Every change is read before any event
     ///    is written (Review Focus 1: libuv's runtime detection passes one buffer as both lists).
-    /// 3. The changes are applied in order (`GuestKqueues::apply_room`). A waiter whose kqueue
-    ///    now holds an event is woken, with its reply written at the wake (`deliver_wake`). Since M55 a
-    ///    receipt or error event ends the call here with those events, no scan and no block; a failing
-    ///    change with no room left for its event returns -1 and its errno (T0-receipt).
+    /// 3. The changes are applied in order (`GuestKqueues::apply_room`). A call that will look for
+    ///    events (an event list, and no receipt or error event or errno from its changes) while another
+    ///    thread is blocked on the kqueue is refused here, as a wall: which thread takes an event is
+    ///    not modelled (K2). The waiter judged is the one present when the call began. Then a waiter
+    ///    whose kqueue now holds an event is woken, with its reply written at the wake
+    ///    (`deliver_wake`). Since M55 a receipt or error event ends the call here with those events,
+    ///    no scan and no block; a failing change with no room left for its event returns -1 and its
+    ///    errno (T0-receipt). Such an answer is exempt from K2: the call takes no event.
     /// 4. With no event list, it returns 0, whatever the timeout (F7).
     /// 5. Otherwise it writes the events it finds and returns their count.
     /// 6. With none found, a zero timeout returns 0, and anything else blocks the caller. A NULL
@@ -6812,12 +6816,22 @@ impl Box_ {
                                      is not modelled (K5)"))));
         }
         let cur = self.threads.current();
-        if let Some(w) = self.gkq.waiter(kq).filter(|_| nevents > 0) {
-            return Err(fail(retrace_arch::wall(retrace_arch::WallCategory::Threads, format!("kevent on kq {kq}: thread {cur} scans it while thread {} is \
-                                     blocked on it; which thread takes an event is unmeasured (K2)", w.tid))));
-        }
+        // The waiter this call found blocked on the kqueue, taken before its changes can wake it: a change that
+        // readies the waiter's event while this call scans is the race natively between the two threads, and
+        // the model's own wake must not settle it by letting the waiter win.
+        let blocked = self.gkq.waiter(kq);
         // 3. The changes, then any waiter they readied.
         let applied = self.gkq.apply_room(kq, &changes, &open, nevents).map_err(fail)?;
+        // K2 (M48), narrowed by M65: a call that will look for events beside a blocked waiter is refused, because
+        // which thread takes an event is unmeasured. A call answered by its receipts or its errno never looks
+        // (3b below), so it takes no event and the question does not arise: it is mio's register and wake
+        // beside a thread parked in `kevent`. Deciding needs `apply_room`'s answer, so the refusal comes after
+        // the changes are applied. That is sound only because a wall ends the run at this call, with the same
+        // state on record and on replay, and nothing else runs on that state.
+        if let Some(w) = blocked.filter(|_| nevents > 0 && applied.events.is_empty() && applied.errno.is_none()) {
+            return Err(fail(retrace_arch::wall(retrace_arch::WallCategory::Threads, format!("kevent on kq {kq}: thread {cur} looks for events while thread {} is \
+                                     blocked on it; which thread takes an event is not modelled", w.tid))));
+        }
         self.wake_kevent_waiters().map_err(fail)?;
         // 3b. M55: a receipt or an error event is the call's whole answer. It scans nothing and blocks
         // nowhere, and a failing change with no room left for its event ends the call with its errno,

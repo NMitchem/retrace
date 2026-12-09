@@ -18,6 +18,18 @@
 //   pipe       main waits on a pipe's read end, and a second thread writes 5 bytes. Then the write
 //              end's room, and EOF once the write end is closed.
 //   oneshot    an EV_ONESHOT knote is delivered once, and a second poll finds nothing.
+//   wakereceipt  mio's Waker::wake. Main blocks in kevent on an EVFILT_USER knote; a second thread
+//              triggers it with the change list as its own event list and EV_RECEIPT set
+//              (`kevent(kq, &t, 1, &t, 1, NULL)`). The call is made beside a blocked waiter and is
+//              answered by its receipt alone: it scans nothing and takes no event.
+//   registerreceipt  mio's register. Main blocks on a kqueue that holds nothing; a second thread
+//              registers a pipe's read end with EV_ADD|EV_CLEAR|EV_RECEIPT through one buffer as both
+//              lists, then writes 5 bytes, which wakes main with the read event.
+//   scanwhileblocked  wakereceipt's setup, but the second thread's call carries no EV_RECEIPT and a
+//              {0, 0} timeout: it looks for events while main is blocked on the kqueue. Which thread
+//              takes the event is not something retrace models, so this mode is never compared with
+//              native: retrace refuses it. (Natively the scanner took it every time measured, and
+//              main's 2 s wait is there so a native run ends.)
 //   bad filter an EVFILT_TIMER change on a guest kqueue: retrace refuses it by value.
 //   bad notkq  kevent on fd 1, which is not a kqueue: retrace refuses it by value.
 #include <mach/mach_time.h>
@@ -60,6 +72,40 @@ static void *busy(void *arg) {
 static void *writer(void *arg) {
     (void)arg;
     write(p[1], "hello", 5);
+    return NULL;
+}
+
+// What the second thread's own call returned. Under retrace a new thread runs only once main blocks,
+// so main is always blocked in kevent when the call is made; the thread stores its answer here and
+// main prints it after pthread_join, so the output is the same natively, where the order can vary.
+static int rc_n;
+static struct kevent rc_ev;
+
+static void *wake_receipt(void *arg) {
+    (void)arg;
+    struct kevent t;
+    EV_SET(&t, 7, EVFILT_USER, EV_ADD | EV_RECEIPT, NOTE_TRIGGER, 0, (void *)0x1234);
+    rc_n = kevent(kq, &t, 1, &t, 1, NULL);
+    rc_ev = t;
+    return NULL;
+}
+
+static void *register_then_write(void *arg) {
+    (void)arg;
+    struct kevent c;
+    EV_SET(&c, p[0], EVFILT_READ, EV_ADD | EV_CLEAR | EV_RECEIPT, 0, 0, (void *)0xabc);
+    rc_n = kevent(kq, &c, 1, &c, 1, NULL);
+    rc_ev = c;
+    write(p[1], "hello", 5);
+    return NULL;
+}
+
+static void *scan_for_events(void *arg) {
+    (void)arg;
+    struct kevent t;
+    EV_SET(&t, 7, EVFILT_USER, 0, NOTE_TRIGGER, 0, (void *)0x1234);
+    rc_n = kevent(kq, &t, 1, &t, 1, &(struct timespec){0, 0});
+    rc_ev = t;
     return NULL;
 }
 
@@ -158,6 +204,45 @@ static int mode_oneshot(void) {
     return 0;
 }
 
+// Main registers an EVFILT_USER knote and blocks on it (for `wait`, or with no timeout if it is NULL), and
+// the second thread runs `second`.
+static int user_knote_blocked(void *(*second)(void *), const char *then, const struct timespec *wait) {
+    kq = kqueue();
+    struct kevent ev;
+    EV_SET(&ev, 7, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, (void *)0x1234);
+    kevent(kq, &ev, 1, NULL, 0, NULL);
+    printf("%s start\n", then);
+    pthread_t t;
+    pthread_create(&t, NULL, second, NULL);
+    int n = kevent(kq, NULL, 0, &ev, 1, wait);
+    show("wake", n, &ev);
+    pthread_join(t, NULL);
+    show(then, rc_n, &rc_ev);
+    return 0;
+}
+
+static int mode_wakereceipt(void) { return user_knote_blocked(wake_receipt, "receipt", NULL); }
+
+// Natively the second thread's own scan takes the trigger and main would wait for ever, so main's wait ends.
+static int mode_scanwhileblocked(void) {
+    return user_knote_blocked(scan_for_events, "scan", &(struct timespec){2, 0});
+}
+
+static int mode_registerreceipt(void) {
+    pipe(p);
+    kq = kqueue();
+    pthread_t t;
+    pthread_create(&t, NULL, register_then_write, NULL);
+    struct kevent ev;
+    int n = kevent(kq, NULL, 0, &ev, 1, NULL);
+    ev.ident = ev.ident == (uintptr_t)p[0]; // an fd number is the host's choice; which end it is is not
+    show("readable", n, &ev);
+    pthread_join(t, NULL);
+    rc_ev.ident = rc_ev.ident == (uintptr_t)p[0];
+    show("receipt", rc_n, &rc_ev);
+    return 0;
+}
+
 static int mode_bad(const char *what) {
     kq = kqueue();
     struct kevent ev;
@@ -181,6 +266,9 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "tryselect")) return mode_tryselect();
     if (!strcmp(mode, "pipe")) return mode_pipe();
     if (!strcmp(mode, "oneshot")) return mode_oneshot();
+    if (!strcmp(mode, "wakereceipt")) return mode_wakereceipt();
+    if (!strcmp(mode, "registerreceipt")) return mode_registerreceipt();
+    if (!strcmp(mode, "scanwhileblocked")) return mode_scanwhileblocked();
     if (!strcmp(mode, "bad")) return mode_bad(argc > 2 ? argv[2] : "filter");
     fprintf(stderr, "kq_dyn: unknown mode %s\n", mode);
     return 2;

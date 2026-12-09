@@ -236,7 +236,9 @@ A duplicated kqueue is one kqueue, and `poll`, `select` and `pselect` over a pro
 pairs are modelled. What stops here: `poll`, `select` or `pselect` on a
 descriptor that isn't a guest pipe or socket end (a file, a terminal), `pselect` with a signal mask, a write end in a `select` read set or a read end in a write
 set, a `poll` over 4096 entries, closing a descriptor a blocked `poll` or `select` watches, closing the kqueue
-descriptor a `kevent` waiter blocks on, and an `EVFILT_USER` add that carries both `EV_DISABLE` and
+descriptor a `kevent` waiter blocks on, a `kevent` with an event list on a kqueue another thread is blocked on
+(a call whose own changes answer it with receipts or errors, as mio's register and wake do, takes no event and
+doesn't stop), and an `EVFILT_USER` add that carries both `EV_DISABLE` and
 `NOTE_TRIGGER`. Each line names the call and its descriptor. A `bind` of a datagram or Unix-domain socket, or
 a socket pair of another type, stops under [Syscalls](#syscalls).
 
