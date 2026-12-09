@@ -108,8 +108,9 @@ inherited descriptor is refused. A server and a client in the same program recor
 loopback (a thread's blocking `accept`, `read` and `write` wait for the other thread). A connection from or to another
 program (a child the program starts, a server it connects to) works while the program does not wait on it as its clock
 runs: a non-blocking `accept` or `recv` spin, a lone blocking `accept`, `poll` with a timeout. `kevent` on such a
-connection, waiting for one while a timer runs, and a lone `kevent`, `poll` or `select` on a listener with no
-deadline, stop at a [wall](walls.md#threads). UDP, Unix-domain listeners
+connection, waiting for one while a timer runs, a lone `kevent`, `poll` or `select` on a listener with no
+deadline, and a blocking `read` or `write` on such a connection when another thread could run, a timer is due, or
+another thread waits to accept a connection first, stop at a [wall](walls.md#threads). UDP, Unix-domain listeners
 (`bind`) and name lookup are unchanged: a program that looks up a host name with `getaddrinfo` stops at a wall, and so
 does `curl`. A blocking read or write that has to wait for another thread to feed or drain a pipe or socket pair stops at
 a wall, and so does a handled signal sent to a thread blocked in a condition variable or mutex.
