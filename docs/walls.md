@@ -256,8 +256,8 @@ blocked thread runnable when the call can complete.
 
 A connection to or from a program outside this one (another process, such as a child the program starts) goes to
 the host, and works while the program doesn't wait on it as its own clock runs: a non-blocking `accept` or `recv`
-spin, a lone blocking `accept` or a blocking `read` or `write` with no other thread able to run and no timer, a
-`poll` with a timeout on the connection. Six walls surround that:
+spin, a lone blocking `accept`, a blocking `read` or `write` with no other thread able to run, no timer and no thread
+waiting to accept a connection, a `poll` with a timeout on the connection. Seven walls surround that:
 
 - `thread N waits for a connection from outside the program on fd M while its clock runs: deciding whether the
   connection or a timer comes first would need that order recorded, which retrace does not do`: a thread waits in
@@ -284,7 +284,15 @@ spin, a lone blocking `accept` or a blocking `read` or `write` with no other thr
   no other thread ready to run, but a timer, a sleeping thread or a timed wait pending, and the peer has not
   answered by the time the earliest of them is due. A call whose own `SO_RCVTIMEO` or `SO_SNDTIMEO` is no longer
   than that deadline doesn't stop, and neither does one the peer answers in time. Give the wait a timeout of its
-  own, or `poll` with one.
+  own (`SO_RCVTIMEO` or `SO_SNDTIMEO`). A `poll` on such a connection doesn't stop here, but it holds every other
+  thread and every timer until it returns, for its whole timeout, so it is no way around this wall.
+- `thread U waits for a connection from outside the program on fd L while thread N waits in read on fd M, connected
+  to a program outside this one: which comes first would need that order recorded, which retrace does not do`
+  (also `readv`, `recvfrom`, `write`, `writev`, `sendto`): a thread makes a blocking read or write on a connection to
+  another process that isn't ready, another thread waits in `accept` (or a `kevent`, `poll` or `select` over a
+  listener), and a connection arrives on that listener before the call's own connection is ready. Natively the
+  accept returns while the call waits. Accept on the thread that reads, or read once `poll` says the connection is
+  ready.
 
 A connection inside the program can stop at its listener's queue: `connect on fd N: the listener's backlog is
 full; waiting for a slot is not modelled` (a `listen` backlog the program set, with more connections than that

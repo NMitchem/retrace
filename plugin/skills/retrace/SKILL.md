@@ -28,8 +28,10 @@ sight of the assert that caught it.
 - Python or JavaScript bugs: retrace records the interpreter, so you would debug its machine code.
 - Programs that wait on other programs' connections. A server and client in one program record and replay, tokio
   and threads included. A connection to or from another program works unless the program waits on it while a timer
-  runs, or through `kevent`, or with a lone `kevent`, `poll` or `select` on a listener and no deadline. Those stop at
-  a wall (see "Read the result"), and so do host-name lookups (`getaddrinfo`), UDP and Unix-domain `bind`.
+  runs, or through `kevent`, or with a lone `kevent`, `poll` or `select` on a listener and no deadline, or in a
+  blocking `read` or `write` while another thread could run, a timer is due, or another thread waits to accept a
+  connection first. Those stop at a wall (see "Read the result"), and so do host-name lookups (`getaddrinfo`), UDP
+  and Unix-domain `bind`.
 - Bugs inside a child process that isn't one of the program's own binaries. A program may start one
   (`posix_spawn`, `system()`, `popen()`, Rust's `Command`), but it runs natively and isn't recorded, and its output
   to the terminal is absent on replay. Under `retrace record --children`, and under `retrace test` when a failing

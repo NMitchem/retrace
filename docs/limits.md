@@ -22,7 +22,9 @@ And when not to:
   script.
 - A program that waits for another program's connection through `kevent`, `poll` or `select`, or while a timer
   runs (a tokio or mio server waiting for outside clients), and a program that calls `curl` or looks up a host
-  name (`getaddrinfo`). These stop at a [wall](walls.md#threads).
+  name (`getaddrinfo`). These stop at a [wall](walls.md#threads). So does a blocking `read` or `write` on a
+  connection to another program when another thread could run, a timer is due, or another thread waits to accept a
+  connection first.
 - A bug inside a child process the program starts, when the child isn't one of the program's own binaries: only
   those are recorded, and only under `retrace record --children`, or under `retrace test`, which runs a failing
   test again to record them.
