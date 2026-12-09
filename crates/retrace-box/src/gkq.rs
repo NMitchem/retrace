@@ -1237,7 +1237,7 @@ impl GuestKqueues {
         let mut out = Applied::default();
         for (i, c) in changes.iter().enumerate() {
             let flags = c.flags & !EV_SYSFLAGS;
-            let ev = |errno: u64| Kevent { ident: c.ident, filter: c.filter, flags: flags | EV_ERROR, fflags: 0,
+            let ev = |errno: u64| Kevent { ident: c.ident, filter: c.filter, flags: flags | EV_ERROR, fflags: c.fflags,
                                            data: errno as i64, udata: c.udata };
             match self.apply_one(&mut k, &mut seq, i, c, open.get(i).copied().unwrap_or(true))? {
                 Step::Done if flags & EV_RECEIPT != 0 => if out.events.len() < room { out.events.push(ev(0)); },
@@ -1657,18 +1657,34 @@ mod tests {
 
     /// K4, M55 (T0-receipt): the kernel answers a change to an unregistered knote with an ENOENT `EV_ERROR`
     /// event, which the model now makes: the change is not applied, the earlier ones are, and the call goes on
-    /// while the event list has room. Its event echoes the change's flags with `EV_ERROR` set.
+    /// while the event list has room. Its event echoes the change's flags with `EV_ERROR` set, and its `fflags`
+    /// (measured natively: a `NOTE_TRIGGER` change comes back with `fflags` 0x1000000, a receipt or an error alike).
     #[test]
     fn a_change_to_an_unregistered_knote_is_an_enoent_error_event_and_the_call_goes_on() {
         let mut g = kq();
         let a = g.apply(KQ, &[user(0, NOTE_TRIGGER)]).unwrap();
-        assert_eq!((a.errno, a.events), (None, vec![ch(ID, EVFILT_USER, EV_ERROR, 0, 2, 0)]));
+        assert_eq!((a.errno, a.events), (None, vec![ch(ID, EVFILT_USER, EV_ERROR, NOTE_TRIGGER, 2, 0)]));
         let a = g.apply(KQ, &[user(EV_DELETE, 0)]).unwrap();
         assert_eq!(a.events, vec![ch(ID, EVFILT_USER, EV_DELETE | EV_ERROR, 0, 2, 0)]);
         let a = g.apply(KQ, &[user(EV_ADD, 0), ch(9, EVFILT_USER, 0, NOTE_TRIGGER, 0, 0), user(EV_DELETE | EV_RECEIPT, 0)]).unwrap();
-        assert_eq!(a.events, vec![ch(9, EVFILT_USER, EV_ERROR, 0, 2, 0), ch(ID, EVFILT_USER, EV_DELETE | EV_RECEIPT | EV_ERROR, 0, 0, 0)],
+        assert_eq!(a.events, vec![ch(9, EVFILT_USER, EV_ERROR, NOTE_TRIGGER, 2, 0), ch(ID, EVFILT_USER, EV_DELETE | EV_RECEIPT | EV_ERROR, 0, 0, 0)],
             "the error, then the delete's receipt");
         assert!(g.knote(KQ, ID, EVFILT_USER).is_none(), "the add applied, then the delete removed it");
+    }
+
+    /// A receipt for a change that succeeded echoes its `fflags` too, `NOTE_TRIGGER` and the `NOTE_FF*` control
+    /// bits included, and its `data` is 0, not the change's (measured natively: a trigger change with `fflags`
+    /// `NOTE_TRIGGER | NOTE_FFOR | 0x30` and `data` 9 comes back `fflags` 0x81000030, `data` 0). mio's
+    /// `Waker::wake` reads this event.
+    #[test]
+    fn a_receipt_echoes_the_changes_fflags_and_not_its_data() {
+        let mut g = kq();
+        let add = Kevent { ident: ID, filter: EVFILT_USER, flags: EV_ADD | EV_RECEIPT, fflags: 0, data: 9, udata: 0x11 };
+        let a = g.apply(KQ, &[add]).unwrap();
+        assert_eq!(a.events, vec![ch(ID, EVFILT_USER, EV_ADD | EV_RECEIPT | EV_ERROR, 0, 0, 0x11)]);
+        let trig = Kevent { flags: EV_RECEIPT, fflags: NOTE_TRIGGER | NOTE_FFOR | 0x30, udata: 0x22, ..add };
+        let a = g.apply(KQ, &[trig]).unwrap();
+        assert_eq!(a.events, vec![ch(ID, EVFILT_USER, EV_RECEIPT | EV_ERROR, NOTE_TRIGGER | NOTE_FFOR | 0x30, 0, 0x22)]);
     }
 
     /// T0-receipt: a receipt with no room is dropped, a failing change with no room ends the call with its
