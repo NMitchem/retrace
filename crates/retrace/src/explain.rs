@@ -631,9 +631,9 @@ mod tests {
         assert_eq!(panic_messages(t), vec!["assertion `left != right` failed: two\n\nlines\nleft: \"3\"\nright: \"3\"".to_string()]);
     }
 
-    /// Past its `right:` line a blank line ends the block as for any other, so the next section is its own block; and
-    /// a block whose `right:` line never came (a cut-off tail) ends at the next libtest section or `panicked at`
-    /// instead of running over it.
+    /// The next section is its own block, and a block whose `right:` line never came (a cut-off tail) ends at the next
+    /// libtest section or `panicked at` instead of running over it. (That a blank line after a complete block ends it is
+    /// pinned by `an_assertion_block_ends_at_the_blank_line_after_its_right`: the section line here would end it anyway.)
     #[test]
     fn an_assertion_block_does_not_swallow_the_next_one() {
         let first = "thread 'a' panicked at src/lib.rs:63:9:\nassertion `left == right` failed: r: HTTP/1.1 200 OK\r\n\r\n3\n  left: \"3\"\n right: \"2\"\n";
@@ -652,6 +652,20 @@ mod tests {
         let b = panic_blocks("thread 'a' panicked at src/lib.rs:1:1:\nassertion `left == right` failed: m\n\nx\nthread 'b' panicked at src/lib.rs:2:1:\nmsg b\n");
         assert_eq!(b.iter().map(|b| b.0.as_str()).collect::<Vec<_>>(), ["src/lib.rs:1", "src/lib.rs:2"]);
         assert_eq!(b[0].1, "assertion `left == right` failed: m\n\nx");
+    }
+
+    /// Once its `right:` line is seen, an assertion block is an ordinary one: the blank line after it ends it, and
+    /// libtest's closing section (`failures:`, the test names, `test result:`), which no `panicked at`, `note:` or `---- `
+    /// line precedes for the last failing test, is not part of the message.
+    #[test]
+    fn an_assertion_block_ends_at_the_blank_line_after_its_right() {
+        let t = "\nfailures:\n\n---- tests::a stdout ----\nthread 'tests::a' (1) panicked at src/lib.rs:63:9:\n\
+            assertion `left == right` failed: the response: HTTP/1.1 200 OK\r\n\r\n3\n  left: \"3\"\n right: \"2\"\n\
+            \n\nfailures:\n    tests::a\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n";
+        let b = panic_blocks(t);
+        assert_eq!(b.len(), 1, "{b:?}");
+        assert_eq!(b[0].1, "assertion `left == right` failed: the response: HTTP/1.1 200 OK\n\n3\nleft: \"3\"\nright: \"2\"");
+        assert!(!b[0].1.contains("failures:") && !b[0].1.contains("test result"), "{b:?}");
     }
 
     /// Any other panic message still ends at the first blank line, whatever follows.
