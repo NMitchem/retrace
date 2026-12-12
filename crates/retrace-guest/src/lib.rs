@@ -375,6 +375,9 @@ pub const STREAM_DYN: &str = concat!(env!("OUT_DIR"), "/stream_dyn");
 pub const TCPCHASE: &str = concat!(env!("OUT_DIR"), "/tcpchase");
 /// M65: the process outside the program for `tcp_dyn`'s child modes.
 pub const TCP_PEER_DYN: &str = concat!(env!("OUT_DIR"), "/tcp_peer_dyn");
+/// M66: a program that waits on another program (`TCP_PEER_DYN`, its path the next argument), by mode: `ctlshape`, `pumpread`,
+/// `fullwrite`, `twoaccept`, `rcvtimeo`, `timeobefore`, `peerclose`, `exitparked`, `sigparked`, `sendmsgfull` (see the source's header).
+pub const OUTSIDE_DYN: &str = concat!(env!("OUT_DIR"), "/outside_dyn");
 /// M55 t4: a blocking read or write on a guest pipe or socket that would wait for another thread, by mode:
 /// `pipe`, `sock`, `pipewrite`, `sockwrite`, `nonblock`, `dontwait`, `fitswrite` (see the source's header).
 pub const BLOCKIO_DYN: &str = concat!(env!("OUT_DIR"), "/blockio_dyn");

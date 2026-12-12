@@ -1,7 +1,7 @@
 use hv_sys::{Vm, Vcpu, reg, sysreg, simd, MemFlags, EXIT_EXCEPTION, EXIT_VTIMER};
 use retrace_arch::{decode_excl, ec_of, Ec, ExclInsn, SprrAccess, Unsupported, WallCategory};
 use retrace_guest::Loaded;
-use retrace_trace::{Regs, Region};
+use retrace_trace::{Regs, Region, WakeAt};
 
 mod backings;
 use backings::Backings;
@@ -20,7 +20,8 @@ pub mod kq;
 pub mod jit;
 pub mod gkq;
 mod net;
-pub use net::TcpWrite;
+mod outside;
+pub use net::{Park, ParkVerdict, TcpWrite};
 pub mod iov;
 pub mod psynch;
 pub mod sleep;
@@ -9535,6 +9536,9 @@ impl Box_ {
             thread::ThreadState::Blocked(r) => { timed = r.deadline().is_some(); due_poll = timed; }
             _ => {}
         }
+        // M66 (D3): another program's answer, looked at without waiting, before anything else is decided: a thread parked on an
+        // outside connection or listener wakes here when the host is ready for it. At most one wake per call.
+        let mut woke = self.outside_look(WakeAt::Entry, Some(0))?;
         self.fire_due_timers();
         self.fire_itimer();
         if self.itimer.has_terminal() { return Ok(()); }
@@ -9553,19 +9557,32 @@ impl Box_ {
         // is runnable and a deadline remains. Each pass moves the clock to a strictly later deadline.
         // The pass count is capped, so an interval timer whose signal nothing takes ends at D1 rather
         // than spinning the recorder for ever (natively that program hangs).
-        for _ in 0..IDLE_JUMPS_MAX {
+        //
+        // M66 (D4): the idle point is also where record waits on the host, in real time, for another program to answer: for up to
+        // the length of the jump when a deadline is left (the other program answering first is a wake and the clock does not jump,
+        // the deadline coming first is today's jump), without bound when none is. `idle_pass` is the pass that found no deadline.
+        let mut idle_pass = None;
+        for pass in 0..IDLE_JUMPS_MAX as u32 {
             if next.is_some() { break; }
             let earliest = [self.kq.earliest_deadline(), self.threads.earliest_deadline(), self.itimer.deadline()]
                 .into_iter().flatten().min();
-            let Some(deadline) = earliest else { break };
-            let before = self.synthetic_tsc;
-            self.synthetic_tsc = kq::tsc_for_deadline(self.synthetic_tsc, self.timebase_offset(), deadline);
-            // M65 task 7 (record only): while a listener is waited on, the host wait for the jumped time is a look at
-            // that listener, and a connection that arrives is a wall; otherwise it is M63's sleep for a live child.
-            let jump = self.synthetic_tsc.wrapping_sub(before);
+            let Some(deadline) = earliest else { idle_pass = Some(pass); break };
+            let target = kq::tsc_for_deadline(self.synthetic_tsc, self.timebase_offset(), deadline);
+            let jump = target.wrapping_sub(self.synthetic_tsc);
+            // Record waits the whole jump on the host when something is parked on another program.
+            let waited = !woke && self.stall.is_some() && !self.watched().is_empty();
+            if !woke && self.outside_look(WakeAt::Idle { pass }, Some(jump))? {
+                woke = true;
+                next = self.threads.pick_next();
+                break;
+            }
+            self.synthetic_tsc = target;
+            // M65 task 7 (record only): while a thread waits in `kevent`, `poll` or `select` on a listener, the host wait for the
+            // jumped time is a look at that listener, and a connection that arrives is a wall; otherwise it is M63's sleep for a
+            // live child. A wait the look above already made is not made twice.
             if self.watching_listeners() {
-                if let Some(w) = self.outside_wait_wall(if self.has_live_child() { jump } else { 0 }) { return Err(w); }
-            } else {
+                if let Some(w) = self.outside_wait_wall(if self.has_live_child() && !waited { jump } else { 0 }) { return Err(w); }
+            } else if !waited {
                 self.sleep_for_child(jump);
             }
             self.fire_due_timers();
@@ -9574,28 +9591,30 @@ impl Box_ {
             self.wake_due_threads();
             next = self.threads.pick_next();
         }
+        // M66 (D4): nothing runnable and no deadline: only another program can end the wait.
+        if next.is_none() && !woke {
+            if let Some(pass) = idle_pass {
+                if self.outside_look(WakeAt::Idle { pass }, None)? { next = self.threads.pick_next(); }
+            }
+        }
         match next {
             Some(tid) => { self.switch_to_thread(tid); self.stall_switched_in(); Ok(()) }
-            // M65 task 7: nothing runnable and no deadline left. A lone accept waiting for a connection is granted a
-            // real accept; two waiters are a wall; none is the deadlock below.
-            None if self.grant_outside_accept()?.is_some() => {
-                let tid = self.threads.pick_next().expect("the granted thread was just woken");
-                self.switch_to_thread(tid);
-                self.stall_switched_in();
-                Ok(())
-            }
             // M50 D1: a wall, not a panic. Both causes are possible (a real deadlock in the guest, or
-            // a wake retrace does not model), so the line names both.
-            None => Err(Unsupported::new(WallCategory::Threads, format!(
-                "DEADLOCK - every thread is blocked and nothing is left to wake one ({} live of {} \
-                 total; states {:?}). Natively this program would hang here; if it does not, this is a \
-                 bug in retrace: please report it. Knotes: {:?}. Guest kqueues: {:?}",
-                self.threads.live(),
-                self.threads.len(),
-                (0..self.threads.len()).map(|i| self.threads.state_of(i)).collect::<Vec<_>>(),
-                self.kq,
-                self.gkq
-            ) + &self.sigsuspend_clause())),
+            // a wake retrace does not model), so the line names both. M65: a thread in `kevent`, `poll` or `select` on a
+            // listener is a wall of its own first.
+            None => {
+                self.grant_outside_accept()?;
+                Err(Unsupported::new(WallCategory::Threads, format!(
+                    "DEADLOCK - every thread is blocked and nothing is left to wake one ({} live of {} \
+                     total; states {:?}). Natively this program would hang here; if it does not, this is a \
+                     bug in retrace: please report it. Knotes: {:?}. Guest kqueues: {:?}",
+                    self.threads.live(),
+                    self.threads.len(),
+                    (0..self.threads.len()).map(|i| self.threads.state_of(i)).collect::<Vec<_>>(),
+                    self.kq,
+                    self.gkq
+                ) + &self.sigsuspend_clause()))
+            }
         }
     }
 

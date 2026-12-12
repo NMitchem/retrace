@@ -492,7 +492,8 @@ fn a_retagged_tcp_accept_diverges() {
     assert_eq!(rec.code, 0, "clean exit; stderr:\n{}", rec.stderr);
     let mut events = retrace_trace::Reader::open(&trace).unwrap();
     // The re-issued accept's own landmark, not the park's (`a_retagged_tcp_park_diverges` has that).
-    let i = events.iter().position(|e| matches!(e, Event::Syscall { num: 30, net, .. } if *net != Some(retrace_trace::NetNote::Parked)))
+    let i = events.iter().position(|e| matches!(e, Event::Syscall { num: 30, net, .. }
+            if !matches!(net, Some(retrace_trace::NetNote::Parked | retrace_trace::NetNote::OutsideParked { .. }))))
         .expect("tcp_dyn blocking records the accept that completed");
     if let Event::Syscall { thread, .. } = &mut events[i] { *thread = if *thread == 0 { 1 } else { 0 }; }
     let mut w = retrace_trace::Writer::create(&trace).unwrap();
@@ -512,6 +513,25 @@ fn a_retagged_tcp_park_diverges() {
     let mut events = retrace_trace::Reader::open(&trace).unwrap();
     let i = events.iter().position(|e| matches!(e, Event::Syscall { net: Some(retrace_trace::NetNote::Parked), .. }))
         .expect("tcp_dyn blocking records a Parked landmark");
+    if let Event::Syscall { thread, .. } = &mut events[i] { *thread = if *thread == 0 { 1 } else { 0 }; }
+    let mut w = retrace_trace::Writer::create(&trace).unwrap();
+    for e in &events { w.append(e).unwrap(); }
+    drop(w);
+    let rep = util::replay(&trace);
+    assert_eq!(rep.code, 3, "CLI exit 3 is the Divergence convention; stderr:\n{}", rep.stderr);
+    assert!(rep.stderr.contains("the schedule diverged"), "must be the thread oracle's; stderr:\n{}", rep.stderr);
+}
+
+/// M66: the park of a call that waits on another program (`OutsideParked`) is a landmark with its own mirror, the same ninth
+/// `verify_thread`. `tcp_dyn blocking`'s server thread parks in accept on a listener with nothing pending, which is the outside
+/// kind (the host may hold a connection the model does not); retagged to main it must diverge as the schedule.
+#[test]
+fn a_retagged_outside_park_diverges() {
+    let (rec, trace) = util::record_dynamic_args(retrace_guest::TCP_DYN, &["blocking"]);
+    assert_eq!(rec.code, 0, "clean exit; stderr:\n{}", rec.stderr);
+    let mut events = retrace_trace::Reader::open(&trace).unwrap();
+    let i = events.iter().position(|e| matches!(e, Event::Syscall { net: Some(retrace_trace::NetNote::OutsideParked { .. }), .. }))
+        .expect("tcp_dyn blocking records an OutsideParked landmark");
     if let Event::Syscall { thread, .. } = &mut events[i] { *thread = if *thread == 0 { 1 } else { 0 }; }
     let mut w = retrace_trace::Writer::create(&trace).unwrap();
     for e in &events { w.append(e).unwrap(); }

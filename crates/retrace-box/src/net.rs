@@ -35,6 +35,13 @@ pub(crate) struct Held {
     outside_held: BTreeMap<u64, VecDeque<HeldOutside>>,
     /// The connection `net_note` just matched, until `net_after` learns the server end the model made for it.
     staged: Option<i32>,
+    /// M66: the wake slots and what a park decision leaves for the arm that finishes the call (`outside.rs`).
+    pub(crate) slots: outside::Slots,
+}
+
+impl Held {
+    /// Does listener `id` hold a connection record took off its host queue for no in-program client?
+    pub(crate) fn outside_held_for(&self, id: u64) -> bool { self.outside_held.get(&id).is_some_and(|q| !q.is_empty()) }
 }
 
 /// M66: a connection record took from a guest listener's host queue that belongs to no in-program client, named when it was taken.
@@ -55,11 +62,13 @@ pub struct SockPark {
     /// Bytes of a blocking write already moved to the peer while its thread was parked, by thread. Set when a piece
     /// is written, and cleared by the call's own landmark (`note_fd_effects`) or by its timeout.
     pub send_done: BTreeMap<usize, u64>,
-    /// The thread a connection from outside the program is granted to (`grant_outside_accept`, at the idle point). Its
-    /// next accept does not park and goes to the host, once. Cleared by that accept.
-    pub accept_from_host: Option<usize>,
     /// Per parked thread: the syscall number it re-issues, and for a send the room that wakes it.
     parked: BTreeMap<usize, (u64, u64)>,
+}
+
+impl SockPark {
+    /// `tid`'s park is over (a wake made it runnable).
+    pub(crate) fn forget(&mut self, tid: usize) { self.parked.remove(&tid); }
 }
 
 /// M65 5b: the model's answer for a write on an in-program TCP end (`Box_::tcp_write_plan`).
@@ -178,7 +187,7 @@ fn conn_addrs(h: i32, what: &str) -> Result<ConnAddrs, String> {
 
 /// Host milliseconds, rounded up, for `ticks` of the synthetic clock (`stall::TICKS_PER_SEC`), at most `i32::MAX` (`poll`'s
 /// limit). Zero is zero: a deadline already past is only looked at.
-fn ticks_to_ms(ticks: u64) -> i32 {
+pub(crate) fn ticks_to_ms(ticks: u64) -> i32 {
     (u128::from(ticks) * 1000).div_ceil(u128::from(stall::TICKS_PER_SEC)).min(i32::MAX as u128) as i32
 }
 
@@ -205,7 +214,7 @@ fn poll_for(pf: &mut [libc::pollfd], ticks: Option<u64>) -> bool {
 /// too: the call then answers at once). A `recv(MSG_WAITALL)` of `waitall` bytes waits for all of them, so `POLLIN` with
 /// fewer is not ready, unless the peer has closed (the host's `POLLHUP`, which it reports with the bytes still unread: the
 /// call returns what is there).
-fn host_ready(h: i32, events: i16, waitall: Option<u64>) -> bool {
+pub(crate) fn host_ready(h: i32, events: i16, waitall: Option<u64>) -> bool {
     let r = host_poll(h, events, 0);
     if r == 0 { return false; }
     let Some(len) = waitall else { return true };
@@ -214,20 +223,6 @@ fn host_ready(h: i32, events: i16, waitall: Option<u64>) -> bool {
     // SAFETY: `FIONREAD` stores one `c_int` through the pointer, which is retrace's own local.
     unsafe { libc::ioctl(h, libc::FIONREAD, &mut have) };
     have as u64 >= len
-}
-
-/// The timeout the host holds on socket `fd` for reads (`SO_RCVTIMEO`) or writes (`SO_SNDTIMEO`), in synthetic ticks, or
-/// `None` when it is unset (a zero `timeval`) or the host cannot say.
-fn host_timeo(fd: i32, send: bool) -> Option<u64> {
-    let mut tv = libc::timeval { tv_sec: 0, tv_usec: 0 };
-    let mut len = std::mem::size_of::<libc::timeval>() as libc::socklen_t;
-    let opt = if send { libc::SO_SNDTIMEO } else { libc::SO_RCVTIMEO };
-    // SAFETY: `tv` is retrace's own `timeval` and `len` its size, both alive for the call.
-    if unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, opt, &mut tv as *mut _ as *mut libc::c_void, &mut len) } != 0 { return None; }
-    if tv.tv_sec <= 0 && tv.tv_usec <= 0 { return None; }
-    let ticks = (tv.tv_sec.max(0) as u128 * u128::from(stall::TICKS_PER_SEC))
-        + (tv.tv_usec.max(0) as u128 * u128::from(stall::TICKS_PER_SEC)).div_ceil(1_000_000);
-    Some(ticks.min(u128::from(u64::MAX)) as u64)
 }
 
 /// Close a host connection the way a reset is made: no linger, so the peer reads `ECONNRESET`.
@@ -550,6 +545,8 @@ impl Box_ {
     /// `Err` (a bug). `None` means the call is not one of these and goes the generic way. `writev` goes through
     /// `guest_iovec`'s `host_cap` instead, from the same `tcp_write_plan`.
     pub fn forward_tcp_write(&mut self, num: u64, args: [u64; 8]) -> Result<Option<(u64, bool)>, String> {
+        // M66: a write (or `sendmsg`) on another program's connection that the park decision already tried on the host and finished.
+        if let Some(a) = self.take_outside_answer() { return Ok(Some(a)); }
         if self.stall.is_none() || !matches!(num, retrace_arch::SYS_WRITE | retrace_arch::SYS_WRITE_NOCANCEL | retrace_arch::SYS_SENDTO | 413) {
             return Ok(None);
         }
@@ -742,7 +739,7 @@ impl Box_ {
                 Ok(true)
             }
             SYS_SETSOCKOPT if args[1] == SOL_SOCKET && matches!(args[2], SO_RCVTIMEO | SO_SNDTIMEO)
-                && (self.gkq.io_end(fd).is_some_and(|e| e.tcp) || self.gkq.is_plain_socket(fd)) => {
+                && (self.gkq.io_end(fd).is_some_and(|e| e.tcp) || self.gkq.is_plain_socket(fd) || self.gkq.is_outside(fd)) => {
                 let tv = self.read_va_checked(args[3], 16)
                     .ok_or_else(|| format!("setsockopt on fd {fd}: the timeval at {:#x} is not readable after the call", args[3]))?;
                 let (sec, usec) = (i64::from_le_bytes(tv[..8].try_into().unwrap()), i32::from_le_bytes(tv[8..12].try_into().unwrap()));
@@ -765,39 +762,286 @@ impl Box_ {
 /// How a blocking call of a parkable family reads its length.
 enum ParkLen { Direct(u64), Iov(u64, u64) }
 
+/// M66: what a replay hands `park_socket_call` for a call whose answer depends on the host, which replay cannot ask.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParkVerdict {
+    /// Record: ask the host.
+    Decide,
+    /// Replay: the recording's answer. `Some(sent)`: the recording parked this call after `sent` bytes went in a non-blocking piece
+    /// (0 for an accept or a read). `None`: it did not park.
+    Recorded(Option<u64>),
+}
+
+/// M66: what `park_socket_call` did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Park {
+    /// The call does not park.
+    No,
+    /// The thread parked on another thread of the program (an in-program end), decided from the model. Its landmark is `NetNote::Parked`.
+    InProgram,
+    /// The thread parked on another program's connection or listener, after `sent` bytes went in a piece. Its landmark is
+    /// `NetNote::OutsideParked { sent }`.
+    Outside { sent: u64 },
+}
+
+/// M66: a blocking call on another program's connection or listener, as the model sees it (a pure function of the model and the
+/// call's own arguments, so record and replay agree on it).
+#[derive(Clone, Copy, Debug)]
+enum OutCall {
+    /// `accept` on listener `id` with no in-program connection pending.
+    Accept { id: u64 },
+    /// A read family call; with `MSG_WAITALL`, the length it waits for.
+    Read { waitall: Option<u64> },
+    /// A write family call of `len` bytes.
+    Write { len: u64 },
+    /// `sendmsg` of `len` bytes in its iovec.
+    Msg { len: u64 },
+}
+
 impl Box_ {
-    /// M65 §3e: a blocking socket call on an in-program TCP end, or on a guest listener, that would wait for another
-    /// thread of the program parks its thread instead of being forwarded (or refused): the thread blocks as
-    /// `SockAccept`, `SockRecv` or `SockSend`, its `ELR_EL1` is rewound onto the `svc`, and `Ok(true)` tells the
-    /// caller to resume it (`set_x0_err_and_return(args[0], false)`), which leaves it on its own `svc` with its own
-    /// `x0`. It re-issues the call when `wake_socket_waiters` wakes it; the call then runs the same rules again, on
-    /// whatever the model holds by then. Record appends a `NetNote::Parked` landmark (no return, no writes) and replay
-    /// consumes it; both call this first for every syscall and decide from the model alone, so the schedule stays a
-    /// pure function of the program's own calls.
+    /// The blocking call `num(args)` as a call on another program's connection or listener, or `None` when it is not one: not a
+    /// socket wait (`recvmsg` keeps its refusal), a guest-non-blocking call, `MSG_DONTWAIT`, a length of 0, an accept with an
+    /// in-program connection pending, or a descriptor that is neither an outside end nor a listener.
+    fn outside_call(&self, num: u64, args: [u64; 8]) -> Option<OutCall> {
+        use retrace_arch::*;
+        if !is_socket_wait(num) || matches!(num, 27 | 401) { return None; }
+        let fd = args[0];
+        if matches!(num, SYS_ACCEPT | SYS_ACCEPT_NOCANCEL) {
+            let id = self.gkq.listener_of(fd)?;
+            return (self.gkq.listener_nonblock(id) == Some(false) && self.gkq.tcp_pending(id) == 0).then_some(OutCall::Accept { id });
+        }
+        if self.gkq.outside_nonblock(fd) != Some(false) { return None; }
+        let read = matches!(num, SYS_READ | SYS_READ_NOCANCEL | SYS_RECVFROM | SYS_RECVFROM_NOCANCEL | SYS_READV | SYS_READV_NOCANCEL);
+        let (flags, len, msg) = match num {
+            SYS_READ | SYS_READ_NOCANCEL | SYS_WRITE | SYS_WRITE_NOCANCEL => (0, args[2], false),
+            SYS_RECVFROM | SYS_RECVFROM_NOCANCEL | SYS_SENDTO | 413 => (args[3], args[2], false),
+            SYS_READV | SYS_READV_NOCANCEL | SYS_WRITEV | SYS_WRITEV_NOCANCEL => (0, self.iov_total(args[1], args[2])?, false),
+            28 | 402 => {
+                let h = self.read_va_checked(args[1], 48)?;
+                let cnt = u64::from(u32::from_le_bytes(h[24..28].try_into().unwrap()));
+                (args[2], self.iov_total(u64::from_le_bytes(h[16..24].try_into().unwrap()), cnt)?, true)
+            }
+            _ => return None,
+        };
+        if flags & MSG_DONTWAIT != 0 || len == 0 { return None; }
+        Some(if read { OutCall::Read { waitall: (flags & MSG_WAITALL != 0).then_some(len) } }
+             else if msg { OutCall::Msg { len } } else { OutCall::Write { len } })
+    }
+
+    /// M66, both sides: does whether this call parks depend on the host? Decided from the model, so replay knows to read the
+    /// recording for it (`ParkVerdict::Recorded`). True for a blocking accept with no in-program connection pending, and for a
+    /// blocking read or write family call on an outside connection.
+    pub fn park_needs_recording(&self, num: u64, args: [u64; 8]) -> bool { self.outside_call(num, args).is_some() }
+
+    /// M65 §3e, M66: a blocking socket call that would wait parks its thread instead of being forwarded (or refused): the thread
+    /// blocks as `SockAccept`, `SockRecv` or `SockSend`, its `ELR_EL1` is rewound onto the `svc`, and a result other than `Park::No`
+    /// tells the caller to resume it (`set_x0_err_and_return(args[0], false)`), which leaves it on its own `svc` with its own
+    /// `x0`. It re-issues the call when it is woken; the call then runs the same rules again, on whatever the model, and on record the
+    /// host, holds by then. Record appends a landmark (`NetNote::Parked` or `OutsideParked`; no return, no writes) and replay
+    /// consumes it; both call this first for every syscall.
+    ///
+    /// - **An in-program end** decides from the model, whatever the verdict (`park_in_program`): the answer is a pure function of
+    ///   the program's own calls, and replay compares it with the recording.
+    /// - **Another program's connection, or a listener with no in-program connection pending** (`outside_call`): whether it waits
+    ///   depends on the host. With `Decide` (record) the host is asked without waiting; `Recorded` (replay) is the recording's answer.
+    ///   The call parks when the host has nothing for it: an accept with nothing queued (`outside_held` and the host's queue), a
+    ///   read with no byte (a `MSG_WAITALL` read, fewer than its length held), a write that fit part of its bytes or none (the part
+    ///   went in a non-blocking piece, counted in `send_done` as M65's pieces are). A write that fit whole is answered by the
+    ///   decision itself, which leaves the answer for the write arm (`slots.answer`) and returns `Park::No`.
+    /// - `sendmsg` parks whole; one the host took part of is a wall by value, because its message's buffers are not translated.
+    pub fn park_socket_call(&mut self, num: u64, args: [u64; 8], verdict: ParkVerdict) -> Result<Park, String> {
+        // A park decision's answer belongs to the call it was made for (record: the arm that follows takes it at once).
+        self.net_held.slots.answer = None;
+        if !retrace_arch::is_socket_wait(num) || matches!(num, 27 | 401) { return Ok(Park::No); }
+        if let Some(kind) = self.outside_call(num, args) { return self.park_outside(num, args, kind, verdict); }
+        Ok(if self.park_in_program(num, args)? { Park::InProgram } else { Park::No })
+    }
+
+    /// The decision of `park_socket_call` for another program's connection or listener.
+    fn park_outside(&mut self, num: u64, args: [u64; 8], kind: OutCall, verdict: ParkVerdict) -> Result<Park, String> {
+        let (tid, fd) = (self.threads.current(), args[0]);
+        let sent = match verdict {
+            ParkVerdict::Recorded(None) => return Ok(Park::No),
+            ParkVerdict::Recorded(Some(sent)) => sent,
+            ParkVerdict::Decide => {
+                if self.stall.is_none() { return Err(format!("syscall {num} on fd {fd} waits on another program, and only record can ask the host")); }
+                match self.outside_decide(num, args, kind)? { Some(sent) => sent, None => return Ok(Park::No) }
+            }
+        };
+        match kind {
+            OutCall::Accept { .. } | OutCall::Read { .. } | OutCall::Msg { .. } if sent != 0 =>
+                return Err(format!("the recording parked syscall {num} on fd {fd} after {sent} bytes, but this call has no piece to send")),
+            OutCall::Write { len } if self.send_skip() + sent >= len =>
+                return Err(format!("the recording parked a write of {len} bytes on fd {fd} after {} bytes, which is all of it", self.send_skip() + sent)),
+            _ => {}
+        }
+        match kind {
+            OutCall::Accept { .. } => self.park(thread::BlockReason::SockAccept { fd }, num, 0),
+            OutCall::Read { .. } => {
+                let deadline = self.gkq.outside_timeo(fd, false).map(|t| self.now_guest().saturating_add(t));
+                self.park(thread::BlockReason::SockRecv { fd, deadline }, num, 0);
+            }
+            OutCall::Write { .. } | OutCall::Msg { .. } => {
+                if sent > 0 {
+                    // The piece is a write of its own on the stream, at the offset the end has reached (M65 D9), and part of the call.
+                    let done = self.send_skip();
+                    self.log_stream_op(num, args, done, sent);
+                    self.sockpark.send_done.insert(tid, done + sent);
+                }
+                let deadline = self.gkq.outside_timeo(fd, true).map(|t| self.now_guest().saturating_add(t));
+                self.park(thread::BlockReason::SockSend { fd, deadline }, num, 0);
+            }
+        }
+        Ok(Park::Outside { sent })
+    }
+
+    /// Record only: ask the host whether the call waits. `Some(sent)`: it does, after `sent` bytes went in a piece. `None`: it does
+    /// not, and whatever the host held for it, the forward that follows takes (a read, an accept) or the decision already took
+    /// (a write that fit whole, a `sendmsg`: its answer is in `slots.answer`).
+    fn outside_decide(&mut self, num: u64, args: [u64; 8], kind: OutCall) -> Result<Option<u64>, String> {
+        let (tid, fd) = (self.threads.current(), args[0]);
+        let Some(h) = self.fds.host(fd) else { return Ok(None) };
+        match kind {
+            OutCall::Accept { id } => {
+                if self.net_held.outside_held_for(id) { return Ok(None); }
+                Ok((!host_ready(h, libc::POLLIN, None)).then_some(0))
+            }
+            OutCall::Read { waitall } => {
+                match waitall { Some(len) => { self.net_held.slots.waitall.insert(tid, len); } None => { self.net_held.slots.waitall.remove(&tid); } }
+                Ok((!host_ready(h, libc::POLLIN, waitall)).then_some(0))
+            }
+            OutCall::Write { len } => self.outside_write_piece(num, args, h, len),
+            OutCall::Msg { len } => self.outside_sendmsg(num, args, h, len),
+        }
+    }
+
+    /// Record only: a blocking write on another program's connection, tried once on the host without waiting. The calls the box
+    /// could not forward (a bad buffer, an entry it cannot translate) are not tried: the arm that follows answers them.
+    fn outside_write_piece(&mut self, num: u64, args: [u64; 8], h: i32, len: u64) -> Result<Option<u64>, String> {
+        let done = self.send_skip();
+        let remaining = len.checked_sub(done).ok_or_else(|| format!(
+            "a parked write on guest fd {} has moved {done} bytes of a call of {len}", args[0]))?;
+        let writev = matches!(num, SYS_WRITEV | SYS_WRITEV_NOCANCEL);
+        if writev {
+            if !matches!(self.iovec_prepare(num, args)?, IovPrep::Forward { partial: false, reader: false, .. }) { return Ok(None); }
+        } else if self.prepare_forward_pointers(num, &args).is_err() {
+            return Ok(None);
+        }
+        set_host_nonblock(h, true);
+        let tried = if writev {
+            self.guest_iovec(num, args, done, None).map(|(ret, err, ..)| (ret, err))
+        } else {
+            let mut host = args;
+            host[1] = args[1] + done;
+            host[2] = remaining;
+            let (ret, _ret1, err, _writes) = self.forward_and_diff(num, host);
+            Ok((if err { ret } else { ret + done }, err))
+        };
+        set_host_nonblock(h, false);
+        let (ret, err) = tried?;
+        if err && ret == retrace_arch::EWOULDBLOCK { return Ok(Some(0)); }
+        if err || ret >= len {
+            // The host's own answer: the whole write, or an error (the peer closed meanwhile).
+            self.net_held.slots.answer = Some((ret, err));
+            return Ok(None);
+        }
+        Ok(Some(ret - done))
+    }
+
+    /// Record only: a blocking `sendmsg` on another program's connection, tried once on the host without waiting, as a plain `send` of
+    /// the bytes its iovec names. One that carries a name or control data is the old forward's. One the host took part of cannot go in
+    /// pieces (its message's buffers are not translated), so it is a wall.
+    fn outside_sendmsg(&mut self, num: u64, args: [u64; 8], h: i32, len: u64) -> Result<Option<u64>, String> {
+        let fd = args[0];
+        if self.prepare_forward_pointers(num, &args).is_err() { return Ok(None); }
+        let Some(hdr) = self.read_va_checked(args[1], 48) else { return Ok(None) };
+        let (name, control) = (u64::from_le_bytes(hdr[0..8].try_into().unwrap()), u64::from_le_bytes(hdr[32..40].try_into().unwrap()));
+        if name != 0 || control != 0 { return Ok(None); }
+        let Some(spans) = self.stream_spans(num, args, 0, len) else { return Ok(None) };
+        let mut buf = Vec::with_capacity(len as usize);
+        for (va, n) in spans {
+            let Some(b) = self.read_va_checked(va, n as usize) else { return Ok(None) };
+            buf.extend_from_slice(&b);
+        }
+        let t0 = host_ticks();
+        // The descriptor is made non-blocking for the call: xnu's `MSG_DONTWAIT` does not keep a large `send` on a blocking socket
+        // from waiting (measured: a 4 MiB send to a peer that does not read blocks).
+        set_host_nonblock(h, true);
+        // SAFETY: `buf` is retrace's own buffer of `buf.len()` bytes, alive for the call; `h` is a connected socket.
+        let n = unsafe { libc::send(h, buf.as_ptr() as *const libc::c_void, buf.len(), (args[2] as i32) | libc::MSG_DONTWAIT) };
+        let errno = if n < 0 { std::io::Error::last_os_error().raw_os_error().unwrap_or(0) as u64 } else { 0 };
+        set_host_nonblock(h, false);
+        self.host_clock = self.host_clock.wrapping_add(host_ticks().wrapping_sub(t0));
+        if n < 0 {
+            if errno == retrace_arch::EWOULDBLOCK { return Ok(Some(0)); }
+            self.net_held.slots.answer = Some((errno, true));
+            return Ok(None);
+        }
+        if (n as u64) < len {
+            return Err(retrace_arch::wall(retrace_arch::WallCategory::Syscalls, format!(
+                "sendmsg on fd {fd}, connected to a program outside this one, would have to go in pieces: its message's buffers are not translated")));
+        }
+        self.net_held.slots.answer = Some((n as u64, false));
+        Ok(None)
+    }
+
+    /// Record only: the answer a park decision left for the write that follows it (see `outside_write_piece`), taken.
+    pub fn take_outside_answer(&mut self) -> Option<(u64, bool)> { self.net_held.slots.answer.take() }
+
+    /// Record only: before a guest-blocking call on another program's connection or listener is forwarded, its host descriptor is
+    /// made non-blocking, so a host that changed its mind since the look (a connection reset before the `accept`) answers `EAGAIN`
+    /// where it would wait. Returns the descriptor to hand `outside_forward_end`, or `None` when the call is no such call.
+    pub fn outside_forward_begin(&self, num: u64, args: [u64; 8]) -> Option<i32> {
+        self.stall.as_ref()?;
+        self.outside_call(num, args)?;
+        let h = self.fds.host(args[0])?;
+        set_host_nonblock(h, true);
+        Some(h)
+    }
+
+    /// Record only: the host descriptor `outside_forward_begin` made non-blocking is blocking again, as the guest left it. An `accept`
+    /// that returned a connection made it while the listener was non-blocking, and the new socket inherits that (T0-accept), so it is
+    /// made blocking too: the program's listener was blocking.
+    pub fn outside_forward_end(&self, h: Option<i32>, num: u64, ret: u64, err: bool) {
+        let Some(h) = h else { return };
+        set_host_nonblock(h, false);
+        if !err && matches!(num, retrace_arch::SYS_ACCEPT | retrace_arch::SYS_ACCEPT_NOCANCEL) {
+            if let Some(n) = self.fds.host(ret) { set_host_nonblock(n, false); }
+        }
+    }
+
+    /// Record only, after a forward made non-blocking: the host answered `EAGAIN` to a call the guest made blocking, which means its
+    /// readiness went away between the look and the call. The thread parks again (a second `OutsideParked` landmark) rather than
+    /// answering the guest an error it never had. `true` means the thread parked and the caller appends that landmark.
+    pub fn outside_reparks(&mut self, num: u64, args: [u64; 8], ret: u64, err: bool) -> Result<bool, String> {
+        if !err || ret != retrace_arch::EWOULDBLOCK || self.stall.is_none() { return Ok(false); }
+        let Some(kind) = self.outside_call(num, args) else { return Ok(false) };
+        if matches!(kind, OutCall::Write { .. } | OutCall::Msg { .. }) { return Ok(false); }
+        if let OutCall::Read { waitall } = kind {
+            match waitall { Some(len) => { self.net_held.slots.waitall.insert(self.threads.current(), len); } None => { self.net_held.slots.waitall.remove(&self.threads.current()); } }
+        }
+        self.park_outside(num, args, kind, ParkVerdict::Recorded(Some(0)))?;
+        Ok(true)
+    }
+
+    /// M65 §3e: a blocking call on an in-program TCP end, or on a guest listener an in-program connection is pending on, that
+    /// would wait for another thread of the program parks its thread. Decided from the model alone.
     ///
     /// Returns `Ok(false)` unless every condition holds: the call is one `is_socket_wait` lists (not `recvmsg` or
-    /// `sendmsg`, which keep their refusals), the descriptor is an in-program TCP end or a guest listener (never an
+    /// `sendmsg`, which keep their refusals), the descriptor is an in-program TCP end (never an
     /// outside end, a pipe or a socket pair), the call is blocking (neither the end's `O_NONBLOCK` nor
     /// `MSG_DONTWAIT`), and it would wait:
-    /// - accept: no connection is pending, and the host has not granted this thread one. Record's `outside_held` is
-    ///   never consulted, because replay's model cannot see it: the decision must be the same on both sides;
     /// - read family: a length over 0 and `gkq::tcp_read_waits`;
     /// - write family: `remaining = len - send_done` is over the room `TCP_CAPACITY - peer_unread`, on an end that
     ///   can still wait (`tcp_write_waits`). With room of `TCP_LOWAT` or more, a piece of `room` bytes is written
     ///   first (the host's write on record, `note_write` on both) and counted in `send_done`. A piece that resets the
     ///   writer (its peer shut its read side) leaves nothing to wait for: the call returns `Ok(false)` at once, after the
     ///   piece, and goes on to the host, which answers `EPIPE` as it does a write woken by its peer's close.
-    pub fn park_socket_call(&mut self, num: u64, args: [u64; 8]) -> Result<bool, String> {
+    fn park_in_program(&mut self, num: u64, args: [u64; 8]) -> Result<bool, String> {
         if !retrace_arch::is_socket_wait(num) || matches!(num, 27 | 401 | 28 | 402) { return Ok(false); }
         let (tid, fd) = (self.threads.current(), args[0]);
-        if matches!(num, retrace_arch::SYS_ACCEPT | retrace_arch::SYS_ACCEPT_NOCANCEL) {
-            let Some(id) = self.gkq.listener_of(fd) else { return Ok(false) };
-            // M65 task 7: the grant is one accept's. It lets this call through whatever the model says, and is spent.
-            if self.sockpark.accept_from_host == Some(tid) { self.sockpark.accept_from_host = None; return Ok(false); }
-            if self.gkq.listener_nonblock(id) != Some(false) || self.gkq.tcp_pending(id) > 0 { return Ok(false); }
-            self.park(thread::BlockReason::SockAccept { fd }, num, 0);
-            return Ok(true);
-        }
+        // An accept parks only on another program (`outside_call`); with an in-program connection pending it does not.
+        if matches!(num, retrace_arch::SYS_ACCEPT | retrace_arch::SYS_ACCEPT_NOCANCEL) { return Ok(false); }
         let read = matches!(num, retrace_arch::SYS_READ | retrace_arch::SYS_READ_NOCANCEL | retrace_arch::SYS_RECVFROM
             | retrace_arch::SYS_RECVFROM_NOCANCEL | SYS_READV | SYS_READV_NOCANCEL);
         let (flags, len) = match num {
@@ -876,6 +1120,8 @@ impl Box_ {
             use thread::BlockReason as B;
             let go = match reason {
                 B::SockAccept { fd, .. } => self.gkq.listener_of(fd).is_none_or(|id| self.gkq.tcp_pending(id) > 0),
+                // M66: a wait on another program's connection ends at an outside wake (or its deadline), never by what the model holds.
+                B::SockRecv { fd, .. } | B::SockSend { fd, .. } if self.gkq.is_outside(fd) => false,
                 B::SockRecv { fd, .. } => self.gkq.tcp_read_waits(fd) != Some(true),
                 B::SockSend { fd, .. } => {
                     let need = self.sockpark.parked.get(&tid).map_or(0, |p| p.1);
@@ -925,19 +1171,14 @@ impl Box_ {
     }
 }
 
-// M65 task 7: a peer outside the program. Its connections wait in the host's queue, which the model cannot see, so
-// the program may not wait on one while its own clock runs: which of the connection and a timer comes first would
-// need an order recorded. With nothing else able to run and no deadline, one waiting accept is granted a real host
-// accept instead (both sides decide that from the model alone).
+// M65 task 7: a peer outside the program. M66 parks a thread that waits on one (`outside.rs`); what stays here is a thread
+// blocked in `kevent`, `poll` or `select` over a guest listener, which waits for a connection the model cannot see. Its wake would
+// need that arrival recorded (a later change), so such a wait is still a wall.
 impl Box_ {
-    /// Every guest listener something waits on, as `(thread, guest fd, listener id, host fd)`, in thread order:
-    /// a thread blocked in accept, in a kqueue's `kevent` over it, or in `poll`/`select` with it in the set.
+    /// Every guest listener a thread waits on in a kqueue's `kevent` over it, or in `poll` or `select` with it in the set, as
+    /// `(thread, guest fd, listener id, host fd)`, in thread order.
     fn listener_targets(&self) -> Vec<(usize, u64, u64, i32)> {
-        let mut watch: Vec<(usize, u64)> = self.threads.sock_waiters().into_iter().filter_map(|(t, r)| match r {
-            thread::BlockReason::SockAccept { fd } => Some((t, fd)),
-            _ => None,
-        }).collect();
-        watch.extend(self.gkq.listener_waiters().into_iter().map(|(t, fd, _)| (t, fd)));
+        let mut watch: Vec<(usize, u64)> = self.gkq.listener_waiters().into_iter().map(|(t, fd, _)| (t, fd)).collect();
         watch.sort_unstable();
         watch.dedup();
         watch.into_iter().filter_map(|(t, fd)| Some((t, fd, self.gkq.listener_of(fd)?, self.fds.host(fd)?))).collect()
@@ -947,8 +1188,8 @@ impl Box_ {
     pub(crate) fn watching_listeners(&self) -> bool { self.stall.is_some() && !self.listener_targets().is_empty() }
 
     /// Record only. Wait up to `wait_ticks` of the synthetic clock, in real time, for a connection from outside the
-    /// program on a listener that a thread waits on, and answer the wall the moment one is there: the wait is
-    /// happening while the program's clock runs (an idle jump to a deadline), so what comes first would need an order
+    /// program on a listener that a thread waits on in `kevent`, `poll` or `select`, and answer the wall the moment one is there: the
+    /// wait is happening while the program's clock runs (an idle jump to a deadline), so what comes first would need an order
     /// recorded. `None` once the time is up, or at once when nothing is watched. A zero wait only looks.
     pub(crate) fn outside_wait_wall(&self, wait_ticks: u64) -> Option<Unsupported> {
         self.stall.as_ref()?;
@@ -958,7 +1199,7 @@ impl Box_ {
             "thread {t} waits for a connection from outside the program on fd {fd} while its clock runs: deciding whether \
              the connection or a timer comes first would need that order recorded, which retrace does not do"));
         for &(t, fd, id, _) in &targets {
-            if self.net_held.outside_held.get(&id).is_some_and(|q| !q.is_empty()) { return Some(wall(t, fd)); }
+            if self.net_held.outside_held_for(id) { return Some(wall(t, fd)); }
         }
         // A wrapped (huge) difference is not a jump; the clock never moves backwards.
         let ticks = if wait_ticks > (1 << 62) { 0 } else { wait_ticks };
@@ -967,13 +1208,10 @@ impl Box_ {
         targets.iter().zip(&pf).find(|(_, p)| p.revents & libc::POLLIN != 0).map(|(&(t, fd, ..), _)| wall(t, fd))
     }
 
-    /// Both sides, from `schedule_after_block` when nothing is runnable and no deadline is left. Decided from the model
-    /// alone, in this order (nothing here looks at the host, so one program ends the same way every run):
-    /// - a thread blocked in `kevent`, `poll`, `select` or `pselect` on a guest listener: a wall (waking it would need
-    ///   the arrival recorded), naming the lowest such thread and the lowest listener fd it watches;
-    /// - two or more threads blocked in `accept`: a wall (which connection arrives first would need an order);
-    /// - exactly one: it is granted its accept, `Ok(Some(tid))`, already woken;
-    /// - none: `Ok(None)`, the deadlock wall's.
+    /// Both sides, from `schedule_after_block` when nothing is runnable, no deadline is left and no outside wake applies. Decided
+    /// from the model alone (nothing here looks at the host, so one program ends the same way every run): a thread blocked in
+    /// `kevent`, `poll`, `select` or `pselect` on a guest listener is a wall (waking it would need the arrival recorded), naming
+    /// the lowest such thread and the lowest listener fd it watches. Otherwise `Ok(None)`, the deadlock wall's turn.
     pub(crate) fn grant_outside_accept(&mut self) -> Result<Option<usize>, Unsupported> {
         // R-T7-nonearm (a)
         // `listener_waiters` is sorted: the first is the lowest thread and, for it, the lowest fd.
@@ -982,146 +1220,7 @@ impl Box_ {
                 "thread {t} waits in {call} for a connection from outside the program on fd {fd}: waking it would need \
                  that arrival recorded, which retrace does not do")));
         }
-        let accept: Vec<usize> = self.threads.sock_waiters().into_iter()
-            .filter(|(_, r)| matches!(r, thread::BlockReason::SockAccept { .. })).map(|(t, _)| t).collect();
-        match accept.len() {
-            0 => Ok(None),
-            1 => {
-                let t = accept[0];
-                self.sockpark.accept_from_host = Some(t);
-                self.sockpark.parked.remove(&t);
-                self.threads.wake(t).unwrap_or_else(|m| panic!("{m}"));
-                Ok(Some(t))
-            }
-            _ => Err(Unsupported::new(WallCategory::Threads, format!(
-                "threads {} and {} wait for connections from outside the program: which arrives first would need that \
-                 order recorded, which retrace does not do", accept[0], accept[1]))),
-        }
-    }
-}
-
-// M65 task 10d: a blocking read or write on a connection to a program outside this one. Forwarded, it is a real host wait,
-// during which no guest thread runs and the program's clock stands still: a thread that natively runs (or a timer that
-// fires) while the call waits never does, and the peer may be waiting for exactly that thread. Decided on record only;
-// replay never reaches a wait, because the recording ends at the wall.
-
-/// What ended `Box_::wait_outside`: the call's own end is ready, a connection arrived on a listener some other thread waits
-/// on (that thread and its descriptor), or the time was up.
-enum Waited { Own, Listener(usize, u64), TimedOut }
-
-impl Box_ {
-    /// Record only, before a blocking read or write on an outside end (`gkq.is_outside`) is forwarded, in this order:
-    /// 1. not a wait: a zero length, `MSG_DONTWAIT`, an `O_NONBLOCK` host descriptor, or the host ready now (`host_ready`:
-    ///    `POLLIN` for a read, `POLLOUT` for a write, `POLLHUP`, `POLLERR` and `POLLNVAL` too; a `recv(MSG_WAITALL)` only with
-    ///    its whole length held, or the peer closed): forwarded as it is;
-    /// 2. another guest thread is runnable: a wall naming the lowest, because what it does during the wait would need that
-    ///    order recorded;
-    /// 3. a guest deadline exists (the three sources `schedule_after_block` jumps to: a workqueue timer, a timed wait, the
-    ///    interval timer), or another thread waits on a guest listener (`listener_targets`, a thread in accept, or in a
-    ///    `kevent`, `poll` or `select` over one). With neither, only the peer can end the wait and it is forwarded (as
-    ///    `grant_outside_accept` does for an accept). The call's own timeout (`SO_RCVTIMEO` or `SO_SNDTIMEO`, read from the
-    ///    host) no longer than the deadline, or with no deadline at all, means the host ends the wait first: forwarded.
-    ///    Otherwise the host is waited on, in real time and for the deadline's length (without bound when there is none),
-    ///    for the call's own end and for each such listener: ready first is forwarded; a connection on a listener first is a
-    ///    wall (what the accepting thread would do with it would need that order recorded); the deadline first is a wall
-    ///    too, because which comes first (the peer or the timer) would need that order recorded.
-    ///
-    /// The wait is time the program lived through, as a forwarded call's would be: its host ticks are added to `host_clock`
-    /// before the call is forwarded, so they reach the event's recorded `clock`.
-    ///
-    /// A connection to or from a program outside this one is `FdKind::Outside`. M63's pipe ends a child holds are not (they
-    /// are `external` ends of the pipe model), and are forwarded and replayed as before. A `Err` is always a marked wall.
-    pub fn outside_io_wall(&mut self, num: u64, args: [u64; 8]) -> Result<(), String> {
-        use retrace_arch::*;
-        if self.stall.is_none() || !self.gkq.is_outside(args[0]) { return Ok(()); }
-        // The calls `would_block` lists. `recvmsg` never reaches this point (its msghdr holds a nested destination, refused before
-        // the forward), so `sendmsg` is the one `Msg` that does.
-        enum Len { Direct(u64), Iov(u64, u64), Msg(u64) }
-        let (read, flags, len) = match num {
-            SYS_READ | SYS_READ_NOCANCEL => (true, 0, Len::Direct(args[2])),
-            SYS_READV | SYS_READV_NOCANCEL => (true, 0, Len::Iov(args[1], args[2])),
-            SYS_RECVFROM | SYS_RECVFROM_NOCANCEL => (true, args[3], Len::Direct(args[2])),
-            27 | 401 => (true, args[2], Len::Msg(args[1])),
-            SYS_WRITE | SYS_WRITE_NOCANCEL => (false, 0, Len::Direct(args[2])),
-            SYS_WRITEV | SYS_WRITEV_NOCANCEL => (false, 0, Len::Iov(args[1], args[2])),
-            SYS_SENDTO | 413 => (false, args[3], Len::Direct(args[2])),
-            28 | 402 => (false, args[2], Len::Msg(args[1])),
-            _ => return Ok(()),
-        };
-        // A length that cannot be read is a call that answers its own error, not a wait.
-        let len = match len {
-            Len::Direct(n) => n,
-            Len::Iov(va, cnt) => match self.iov_total(va, cnt) { Some(n) => n, None => return Ok(()) },
-            Len::Msg(va) => {
-                let Some(h) = self.read_va_checked(va, 48) else { return Ok(()) };
-                let iov = u64::from_le_bytes(h[16..24].try_into().unwrap());
-                let cnt = u64::from(u32::from_le_bytes(h[24..28].try_into().unwrap()));
-                match self.iov_total(iov, cnt) { Some(n) => n, None => return Ok(()) }
-            }
-        };
-        let Some(h) = self.fds.host(args[0]) else { return Ok(()) };
-        // 1. not a wait.
-        // SAFETY: `fcntl(F_GETFL)` reads a descriptor flag word and touches no memory.
-        let nonblock = unsafe { libc::fcntl(h, libc::F_GETFL) } & libc::O_NONBLOCK != 0;
-        if len == 0 || flags & MSG_DONTWAIT != 0 || nonblock { return Ok(()); }
-        let events = if read { libc::POLLIN } else { libc::POLLOUT };
-        let waitall = (read && flags & MSG_WAITALL != 0).then_some(len);
-        if host_ready(h, events, waitall) { return Ok(()); }
-        let (t, fd) = (self.threads.current(), args[0]);
-        let call = syscall_name(num).unwrap_or("a socket call");
-        let wall = |why: String| retrace_arch::wall(WallCategory::Threads, format!(
-            "thread {t} waits in {call} on fd {fd}, connected to a program outside this one, {why}"));
-        // 2. another thread could run.
-        if let Some(&u) = self.threads.runnable_except(t).first() {
-            return Err(wall(format!("while thread {u} could run: what runs during the wait would need that order recorded, \
-                which retrace does not do")));
-        }
-        // 3. the clock runs, or another thread waits for a connection.
-        let deadline = [self.kq.earliest_deadline(), self.threads.earliest_deadline(), self.itimer.deadline()].into_iter().flatten().min();
-        let listeners: Vec<(usize, u64, u64, i32)> = self.listener_targets().into_iter().filter(|l| l.0 != t).collect();
-        if deadline.is_none() && listeners.is_empty() { return Ok(()); }
-        let ticks = deadline.map(|d| kq::tsc_for_deadline(self.synthetic_tsc, self.timebase_offset(), d).wrapping_sub(self.synthetic_tsc));
-        if let Some(own) = host_timeo(h, !read) {
-            if ticks.is_none_or(|k| own <= k) { return Ok(()); }
-        }
-        let accept_wall = |u: usize, l: u64| retrace_arch::wall(WallCategory::Threads, format!(
-            "thread {u} waits for a connection from outside the program on fd {l} while thread {t} waits in {call} on fd {fd}, \
-             connected to a program outside this one: which comes first would need that order recorded, which retrace does not do"));
-        // A connection already taken from a listener's host queue has arrived.
-        if let Some(&(u, l, ..)) = listeners.iter().find(|&&(_, _, id, _)| self.net_held.outside_held.get(&id).is_some_and(|q| !q.is_empty())) {
-            return Err(accept_wall(u, l));
-        }
-        let t0 = host_ticks();
-        let waited = self.wait_outside(h, events, waitall, &listeners, ticks);
-        // The program lived through the wait: it is on the clock the recorded `clock` moves.
-        self.host_clock = self.host_clock.wrapping_add(host_ticks().wrapping_sub(t0));
-        match waited {
-            Waited::Own => Ok(()),
-            Waited::Listener(u, l) => Err(accept_wall(u, l)),
-            Waited::TimedOut => Err(wall("while its clock runs: deciding whether the peer or a timer comes first would need that order \
-                recorded, which retrace does not do".to_string())),
-        }
-    }
-
-    /// Record only: wait in real time, for `ticks` of host time (`None`: without bound), for host descriptor `h` to be ready
-    /// for `events` (`host_ready`) or for a connection on one of `listeners`. The call's own end is looked at first when both
-    /// are ready. A `recv(MSG_WAITALL)` with some of its bytes already there would make `poll` answer at once, so its
-    /// descriptor is left out of the set and looked at every millisecond.
-    fn wait_outside(&self, h: i32, events: i16, waitall: Option<u64>, listeners: &[(usize, u64, u64, i32)], ticks: Option<u64>) -> Waited {
-        let end = ticks.map(|k| host_ticks().saturating_add(k));
-        let ms_ticks = stall::TICKS_PER_SEC / 1000;
-        loop {
-            let partial = waitall.is_some() && host_poll(h, events, 0) != 0;
-            let mut pf: Vec<libc::pollfd> = Vec::with_capacity(1 + listeners.len());
-            if !partial { pf.push(libc::pollfd { fd: h, events, revents: 0 }); }
-            let first = pf.len();
-            pf.extend(listeners.iter().map(|l| libc::pollfd { fd: l.3, events: libc::POLLIN, revents: 0 }));
-            let left = end.map(|e| e.saturating_sub(host_ticks()));
-            poll_for(&mut pf, if partial { Some(left.map_or(ms_ticks, |l| l.min(ms_ticks))) } else { left });
-            if host_ready(h, events, waitall) { return Waited::Own; }
-            if let Some(i) = pf[first..].iter().position(|p| p.revents & libc::POLLIN != 0) { return Waited::Listener(listeners[i].0, listeners[i].1); }
-            if end.is_some_and(|e| host_ticks() >= e) { return Waited::TimedOut; }
-        }
+        Ok(None)
     }
 }
 
@@ -1196,26 +1295,6 @@ mod tests {
         assert_eq!(ticks_to_ms(tps / 1000 + 1), 2);
         assert_eq!(ticks_to_ms(tps), 1000);
         assert_eq!(ticks_to_ms(u64::MAX), i32::MAX, "poll's limit");
-    }
-
-    /// The call's own timeout is read from the host: the unset `timeval` is none, and a set one is in synthetic ticks.
-    #[test]
-    fn host_timeo_reads_each_direction_from_the_socket() {
-        let mut fds = [0i32; 2];
-        // SAFETY: `fds` is retrace's own two-int array.
-        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) }, 0);
-        let fd = fds[0];
-        assert_eq!((host_timeo(fd, false), host_timeo(fd, true)), (None, None));
-        let tv = libc::timeval { tv_sec: 1, tv_usec: 500_000 };
-        // SAFETY: `tv` is a live `timeval` of the size passed.
-        let rc = unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVTIMEO, &tv as *const _ as *const libc::c_void,
-            std::mem::size_of::<libc::timeval>() as libc::socklen_t) };
-        assert_eq!(rc, 0);
-        assert_eq!(host_timeo(fd, false), Some(stall::TICKS_PER_SEC * 3 / 2));
-        assert_eq!(host_timeo(fd, true), None, "SO_SNDTIMEO is its own");
-        assert_eq!(host_timeo(-1, false), None, "a host that cannot say is none");
-        // SAFETY: both descriptors were opened above and are closed once.
-        unsafe { libc::close(fds[0]); libc::close(fds[1]); }
     }
 
     /// A connected loopback TCP pair: `(a, b)`, `b` the end the tests look at.

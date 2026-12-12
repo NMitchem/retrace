@@ -494,6 +494,10 @@ struct OutFile {
     open: u32,
     nonblock: bool,
     nosigpipe: bool,
+    /// M66: `SO_RCVTIMEO` and `SO_SNDTIMEO` in guest-clock ticks, as an in-program end keeps them. A connection made after the
+    /// program set them on its socket carries them (`tcp_outside`); an accepted one starts with none (T0-accept, measured).
+    rcvtimeo: Option<u64>,
+    sndtimeo: Option<u64>,
 }
 
 /// M65: the guest's TCP listeners and outside connections. In-program connection ends are `Socks` ends.
@@ -1025,10 +1029,10 @@ impl GuestKqueues {
 
     /// `fd` connected to a program outside this one: it becomes `FdKind::Outside`.
     pub fn tcp_outside(&mut self, fd: u64) -> Result<(), String> {
-        let (nonblock, nosigpipe, ..) = self.take_plain(fd, "connect")?;
+        let (nonblock, nosigpipe, rcvtimeo, sndtimeo) = self.take_plain(fd, "connect")?;
         let id = self.tcp.next;
         self.tcp.next += 1;
-        self.tcp.outside.insert(id, OutFile { open: 0, nonblock, nosigpipe });
+        self.tcp.outside.insert(id, OutFile { open: 0, nonblock, nosigpipe, rcvtimeo, sndtimeo });
         self.tcp.bind(fd, FdKind::Outside(id));
         Ok(())
     }
@@ -1063,7 +1067,7 @@ impl GuestKqueues {
         let (nonblock, nosigpipe) = (l.nonblock, l.nosigpipe);
         let id = self.tcp.next;
         self.tcp.next += 1;
-        self.tcp.outside.insert(id, OutFile { open: 0, nonblock, nosigpipe });
+        self.tcp.outside.insert(id, OutFile { open: 0, nonblock, nosigpipe, rcvtimeo: None, sndtimeo: None });
         self.tcp.bind(new_fd, FdKind::Outside(id));
         Ok(())
     }
@@ -1093,9 +1097,27 @@ impl GuestKqueues {
             // Final review (measured): a timeout set before `connect` applies to the connected end.
             let f = self.sock_flags.entry(fd).or_default();
             if send { f.3 = ticks } else { f.2 = ticks }
+        } else if let Some(FdKind::Outside(id)) = self.tcp.kind_of(fd) {
+            // M66: a connection to another program keeps them too, so a parked call on it has a deadline both sides know.
+            let o = self.tcp.outside.get_mut(&id).expect("a bound outside file exists");
+            if send { o.sndtimeo = ticks } else { o.rcvtimeo = ticks }
         } else if let Ok(e) = self.tcp_end_mut(fd, "setsockopt") {
             if send { e.sndtimeo = ticks } else { e.rcvtimeo = ticks }
         }
+    }
+
+    /// M66: the `SO_RCVTIMEO` (or, with `send`, `SO_SNDTIMEO`) of outside connection `fd`, in guest-clock ticks; `None` when unset
+    /// or when `fd` is no outside connection.
+    pub fn outside_timeo(&self, fd: u64, send: bool) -> Option<u64> {
+        let Some(FdKind::Outside(id)) = self.tcp.kind_of(fd) else { return None };
+        let o = &self.tcp.outside[&id];
+        if send { o.sndtimeo } else { o.rcvtimeo }
+    }
+
+    /// M66: outside connection `fd`'s `O_NONBLOCK` (open file state, shared by its dups); `None` for any other descriptor.
+    pub fn outside_nonblock(&self, fd: u64) -> Option<bool> {
+        let Some(FdKind::Outside(id)) = self.tcp.kind_of(fd) else { return None };
+        Some(self.tcp.outside[&id].nonblock)
     }
 
     /// Take the errno (54 reset, 61 refused) the end's `EV_EOF` events carry as `fflags`: after a read or `recv`

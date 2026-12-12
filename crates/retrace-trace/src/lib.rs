@@ -52,7 +52,10 @@ pub enum WakeAt {
 /// M66: what became ready at an outside wake.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WakeReady {
-    /// A guest descriptor a parked accept, read or write waits on, with the host's `revents` for it.
+    /// A guest descriptor a parked accept, read or write waits on, with the host's `revents` for it. Two things differ from what the
+    /// host's `poll` said: a listener that holds a connection record already took off its queue reports `POLLIN` too (the host cannot
+    /// see it), and a `MSG_WAITALL` read whose bytes are not all there has `POLLIN` taken off, so `revents` is what the waits on the
+    /// descriptor are judged by on both sides.
     Fd { fd: u64, revents: i16 },
     /// The events the host reported for guest kqueue `kq`'s outside members.
     Kqueue { kq: u64, events: Vec<HostKevent> },

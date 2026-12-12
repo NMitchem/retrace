@@ -73,7 +73,7 @@
 // The modes from childreadtimer to childacceptreadtimed also take `lag` as a third argument: the program then waits 2 s after it has
 // accepted the peer's connection and before anything else, as a program slow to reach the call under test would. Nothing it prints
 // changes.
-//   tcp_dyn twoaccept         two threads blocked in accept on two listeners, no peer (a wall under retrace)
+//   tcp_dyn twoaccept         two threads blocked in accept on two listeners, no peer (waits for ever, natively and recorded)
 //   tcp_dyn handoff           a listener passed to a child by a file action (a wall under retrace)
 //   tcp_dyn kqout <peer>      kevent on the accepted connection from the peer (a wall under retrace)
 //   tcp_dyn kqwait <peer>     a lone kevent with no timeout on a kqueue holding the listener, a peer connecting (a wall under retrace)
