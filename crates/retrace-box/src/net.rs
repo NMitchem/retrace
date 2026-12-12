@@ -256,6 +256,12 @@ pub(crate) fn shrink_host_sndbuf(h: i32) {
 #[cfg(not(debug_assertions))]
 pub(crate) fn shrink_host_sndbuf(_h: i32) {}
 
+/// The errnos a host write answers when the reset the model predicts for it landed first: `EPIPE` (the end was already closed)
+/// and `ECONNRESET` (the reset arrived while the write was in progress). Which of the two a write meets is the race itself, so
+/// both are the model's own prediction (`write_hit_reset`); any other errno is not. A pure function, pinned by a unit test: the
+/// seam's rows always meet `EPIPE`, so only this test holds `ECONNRESET` (the errno of the original report).
+fn is_reset_errno(errno: u64) -> bool { matches!(errno as i32, libc::EPIPE | libc::ECONNRESET) }
+
 /// A TCP socket the model can hold: an IPv4 or IPv6 stream.
 fn is_tcp_socket(b: &Box_, fd: u64) -> bool { matches!(b.gkq.socket_type(fd), Some((2 | 30, 1))) }
 
@@ -631,7 +637,7 @@ impl Box_ {
     /// (the reset arrived while the write was in progress) are both that; both were measured on the same program, in the
     /// same state. Any other errno, or either one where the model predicts no reset, is not.
     pub(crate) fn write_hit_reset(&self, fd: u64, errno: u64) -> bool {
-        matches!(errno as i32, libc::EPIPE | libc::ECONNRESET) && self.gkq.tcp_write_resets(fd)
+        is_reset_errno(errno) && self.gkq.tcp_write_resets(fd)
     }
 
     /// Record-only, before a read: wait until the host holds what the model says the read will see, so the forwarded
@@ -1326,6 +1332,19 @@ impl Box_ {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// M66 (R-T3b-a): the two errnos of a write that met the reset the model predicts, and none other. `tcp_e2e`'s seam rows meet
+    /// `EPIPE` every time, so this is the test that holds `ECONNRESET`, the errno the original banner reported ("answered errno 54").
+    #[test]
+    fn a_write_meets_the_predicted_reset_as_epipe_or_econnreset_and_no_other_errno() {
+        assert!(is_reset_errno(libc::EPIPE as u64), "EPIPE: the end was already closed");
+        assert!(is_reset_errno(libc::ECONNRESET as u64), "ECONNRESET: the reset landed mid-write");
+        for (name, errno) in [("EAGAIN", libc::EAGAIN), ("EBADF", libc::EBADF), ("EINTR", libc::EINTR), ("ECONNREFUSED", libc::ECONNREFUSED),
+                              ("ETIMEDOUT", libc::ETIMEDOUT), ("ENOTCONN", libc::ENOTCONN), ("EFAULT", libc::EFAULT)] {
+            assert!(!is_reset_errno(errno as u64), "{name} is no reset");
+        }
+        assert!(!is_reset_errno(0), "no error is no reset");
+    }
 
     #[test]
     fn ticks_become_host_milliseconds_rounded_up_and_capped() {
