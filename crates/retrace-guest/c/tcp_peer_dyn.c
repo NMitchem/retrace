@@ -1,5 +1,6 @@
 // M65 fixture: the peer program of `tcp_dyn`'s child modes, a process outside the program under test. It prints
-// nothing unless it fails, so a parent's stdout is the same however the two interleave; its exit code is the result.
+// nothing unless it fails (`serve` prints its port and `rstconnect` prints `done`, each on a pipe the program reads), so a parent's
+// stdout is the same however the two interleave; its exit code is the result.
 // `alarm` ends it, so a stalled parent never leaves it behind.
 //
 // The timed modes (`slowsend`, `slowdrain`, `twosend`, `holdconnect`) count their delay from the program's go: one byte on stdin, which the
@@ -15,6 +16,8 @@
 //   tcp_peer_dyn holdconnect <port>  read the go, sleep 0.5 s, connect to 127.0.0.1:<port>, read until the other end closes, exit 0
 //                                 (tcp_dyn's `childacceptread*`)
 //   tcp_peer_dyn serve            listen on 127.0.0.1:0, print the port and a newline, accept one, echo one line, exit 0
+//   tcp_peer_dyn rstconnect <port> connect to 127.0.0.1:<port> and close at once with SO_LINGER 0, which resets the connection; wait 300 ms
+//                                 for the reset to reach the listener's side, print "done\n", exit 0 (tcp_dyn's `rstqueued` and `rstheld`)
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <stdio.h>
@@ -128,6 +131,24 @@ int main(int argc, char **argv) {
         if (connect(s, (struct sockaddr *)&a, sizeof a) != 0) return 2;
         char c;
         while (read(s, &c, 1) > 0) {}
+        return 0;
+    }
+    if (argc >= 3 && !strcmp(argv[1], "rstconnect")) {
+        struct sockaddr_in a;
+        memset(&a, 0, sizeof a);
+        a.sin_len = sizeof a;
+        a.sin_family = AF_INET;
+        a.sin_port = htons(atoi(argv[2]));
+        inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+        int s = socket(AF_INET, SOCK_STREAM, 0);
+        if (connect(s, (struct sockaddr *)&a, sizeof a) != 0) return 2;
+        struct linger lg = { 1, 0 };
+        if (setsockopt(s, SOL_SOCKET, SO_LINGER, &lg, sizeof lg) != 0) return 3;
+        close(s);
+        struct timespec t = { 0, 300000000L };
+        nanosleep(&t, 0);
+        printf("done\n");
+        fflush(stdout);
         return 0;
     }
     if (argc >= 2 && !strcmp(argv[1], "serve")) {

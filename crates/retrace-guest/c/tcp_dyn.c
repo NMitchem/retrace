@@ -79,6 +79,10 @@
 //   tcp_dyn kqwait <peer>     a lone kevent with no timeout on a kqueue holding the listener, a peer connecting (a wall under retrace)
 //   tcp_dyn pollwait <peer>   the same with poll(POLLIN) on the listener and timeout -1 (a wall under retrace)
 //   tcp_dyn ctimeout <peer>   the peer serves; a non-blocking connect, poll(POLLOUT) for 5 s, a line out and back, waitpid
+//   tcp_dyn rstqueued <peer>  the peer connects and resets before the program accepts: the accept's address, then a read (ECONNRESET)
+//   tcp_dyn rstheld <peer>    the same, but the program's own connect to its listener comes first, so retrace takes the reset connection
+//                             off the listener's queue before the program's two accepts (the reset one first, then its own)
+//   tcp_dyn nolen             a non-blocking connect to 192.0.2.1 (another machine) whose sockaddr has sin_len 0, as Rust's std leaves it
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -1161,6 +1165,88 @@ static void mode_listener_wait(const char *peer, int use_poll) {
     reap(pid);
 }
 
+/// Start `peer rstconnect <port>` with its stdout on a pipe; `*rfd` is the read end. The peer prints `done` once it has reset its connection and waited
+/// for the reset to reach the listener's side, and the program's blocking read of it is how the program waits for that on the host.
+static pid_t spawn_rst_peer(const char *peer, int port, int *rfd) {
+    int pfd[2];
+    if (pipe(pfd) != 0) { RC("pipe", -1); exit(1); }
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, pfd[1], 1);
+    posix_spawn_file_actions_addclose(&fa, pfd[0]);
+    posix_spawn_file_actions_addclose(&fa, pfd[1]);
+    char p[16];
+    snprintf(p, sizeof p, "%d", port);
+    char *const av[] = { (char *)peer, "rstconnect", p, 0 };
+    pid_t pid = spawn_with(av, &fa);
+    close(pfd[1]);
+    *rfd = pfd[0];
+    return pid;
+}
+static void wait_peer_done(int rfd) {
+    char b[8] = { 0 };
+    long n = read(rfd, b, 5);
+    SAY("the peer is done: %s", n == 5 && !memcmp(b, "done\n", 5) ? "yes" : "no");
+}
+/// An accept with an address buffer: its line carries the address's length, family and class, never the port.
+static int accept_say(const char *label, int l) {
+    struct sockaddr_storage pa;
+    socklen_t pl = sizeof pa;
+    memset(&pa, 0, sizeof pa);
+    int c = accept(l, (struct sockaddr *)&pa, &pl);
+    if (c < 0) { RC(label, c); exit(1); }
+    SAY("%s ok len=%d fam=%s ip=%s", label, (int)pl, fam(&pa), cls(&pa));
+    return c;
+}
+
+/// M66: a connection from a program outside this one that was reset before the program accepted it. The host still queues it, and
+/// natively the accept returns it with the peer's address, `getpeername` of it fails with EINVAL, and a read is ECONNRESET.
+static void mode_rstqueued(const char *peer) {
+    struct sockaddr_storage la;
+    int l = listener(AF_INET, "127.0.0.1", &la, 8);
+    int rfd;
+    pid_t pid = spawn_rst_peer(peer, ntohs(portof(&la)), &rfd);
+    wait_peer_done(rfd);
+    int c = accept_say("accept", l);
+    char b[8];
+    RC("read", read(c, b, sizeof b));
+    reap(pid);
+    close(c);
+    close(l);
+}
+
+/// M66: the same, but the program connects to its own listener first. That connect is where retrace takes the reset connection off the
+/// listener's queue (to find the program's own), so it is named there; the program's first accept then returns the reset one.
+static void mode_rstheld(const char *peer) {
+    struct sockaddr_storage la;
+    int l = listener(AF_INET, "127.0.0.1", &la, 8);
+    int rfd;
+    pid_t pid = spawn_rst_peer(peer, ntohs(portof(&la)), &rfd);
+    wait_peer_done(rfd);
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    nb(c);
+    RC("connect", connect(c, (struct sockaddr *)&la, sizeof(struct sockaddr_in)));
+    int a1 = accept_say("accept 1", l);
+    int a2 = accept_say("accept 2", l);
+    reap(pid);
+    close(a1);
+    close(a2);
+    close(c);
+    close(l);
+}
+
+/// M66: a non-blocking connect to another machine (TEST-NET-1) with `sin_len` 0, which is how Rust's std builds the address. The connect is
+/// in progress when it returns, and the host cannot name its peer yet, so retrace takes the peer from the address the program passed.
+static void mode_nolen(void) {
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    nb(c);
+    struct sockaddr_in a;
+    v4(&a, "192.0.2.1", 9);
+    a.sin_len = 0;
+    RC("connect", connect(c, (struct sockaddr *)&a, sizeof a));
+    close(c);
+}
+
 static void mode_ctimeout(const char *peer) {
     int pfd[2];
     if (pipe(pfd) != 0) { RC("pipe", -1); exit(1); }
@@ -1524,7 +1610,7 @@ int main(int argc, char **argv) {
     static const char *const quiet[] = { "child", "childspin", "twoaccept", "kqout", "ctimeout", "kqwait", "pollwait",
         "childreadtimer", "childreadrun", "childreadtimeo", "childread", "childreadbefore", "childreadvrun",
         "childwriterun", "childreadclock", "childreadvbefore", "childwaitall", "childwaiteof", "childacceptread",
-        "childacceptreadtimed" };
+        "childacceptreadtimed", "rstqueued", "rstheld" };
     int alarmed = 1;
     for (unsigned i = 0; i < sizeof quiet / sizeof *quiet; i++) if (!strcmp(m, quiet[i])) alarmed = 0;
     if (alarmed) alarm(60);
@@ -1590,6 +1676,9 @@ int main(int argc, char **argv) {
     else if (!strcmp(m, "handoff")) mode_handoff();
     else if (!strcmp(m, "kqout")) mode_kqout(peer);
     else if (!strcmp(m, "ctimeout")) mode_ctimeout(peer);
+    else if (!strcmp(m, "rstqueued")) mode_rstqueued(peer);
+    else if (!strcmp(m, "rstheld")) mode_rstheld(peer);
+    else if (!strcmp(m, "nolen")) mode_nolen();
     else if (!strcmp(m, "kqwait")) mode_listener_wait(peer, 0);
     else if (!strcmp(m, "pollwait")) mode_listener_wait(peer, 1);
     else { SAY("unknown mode %s", m); return 2; }

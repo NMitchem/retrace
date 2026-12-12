@@ -667,6 +667,79 @@ fn printed_port(events: &[Event]) -> u64 {
     text.parse().unwrap_or_else(|_| panic!("the child's line is not a number: {text:?}"))
 }
 
+/// Every note a recording carries, with the call it is on.
+fn net_notes(trace: &Path) -> Vec<(u64, retrace_trace::NetNote)> {
+    retrace_trace::Reader::open(trace).unwrap().into_iter().filter_map(|e| match e {
+        Event::Syscall { num, net: Some(n), .. } => Some((num, n)), _ => None }).collect()
+}
+
+/// M66 review I2: the host stops naming a peer once it resets (`getpeername` fails with EINVAL, measured on macOS 27.2, while `getsockname`
+/// still works), and a peer that reset before the program's accept is the program's own affair, not a failure of record. The peer connects
+/// and closes with SO_LINGER 0, so the connection is queued and reset when the program accepts it: natively the accept still returns it
+/// with the peer's address, and its read is ECONNRESET. Record carries on and the note's `peer` is empty. The peer waits 300 ms after its
+/// close and then prints `done` on a pipe the program reads, so the reset has reached the listener's side before the accept.
+#[test]
+fn a_peer_that_resets_before_the_accept_is_recorded_with_an_empty_peer() {
+    let (out, trace) = matches_native_keep(&["rstqueued", PEER]);
+    assert_eq!(out, "the peer is done: yes\naccept ok len=16 fam=inet ip=127.0.0.1\nread rc=-1 errno=ECONNRESET\nwaitpid ok exit=0\n");
+    let notes = net_notes(&trace);
+    let bound = notes.iter().find_map(|(_, n)| match n { retrace_trace::NetNote::Bound { addr } => Some(addr.clone()), _ => None }).expect("Bound");
+    let conns: Vec<_> = notes.iter().filter_map(|(num, n)| match n {
+        retrace_trace::NetNote::Accepted(retrace_trace::AcceptFrom::Outside { conn }) if *num == 30 => Some(conn.clone()), _ => None }).collect();
+    assert_eq!(conns.len(), 1, "one accept from outside: {notes:?}");
+    assert!(conns[0].peer.is_empty(), "the reset peer has no name: {:?}", conns[0]);
+    assert_eq!(conns[0].local, bound, "the local end is still named: {:?}", conns[0]);
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// The same reset peer, taken off the listener's queue by the program's own connect (record looks for the program's connection among the
+/// queued ones, and holds the others for the program's accept). It is named when it is taken, with an empty `peer`, and the program's
+/// first accept returns it with the address the host's own accept gave, as natively; the second is the program's own connection.
+#[test]
+fn a_reset_connection_taken_off_the_queue_by_the_programs_own_connect_is_recorded_with_an_empty_peer() {
+    let (out, trace) = matches_native_keep(&["rstheld", PEER]);
+    assert_eq!(out, "the peer is done: yes\nconnect rc=-1 errno=EINPROGRESS\naccept 1 ok len=16 fam=inet ip=127.0.0.1\n\
+                     accept 2 ok len=16 fam=inet ip=127.0.0.1\nwaitpid ok exit=0\n");
+    let notes = net_notes(&trace);
+    let bound = notes.iter().find_map(|(_, n)| match n { retrace_trace::NetNote::Bound { addr } => Some(addr.clone()), _ => None }).expect("Bound");
+    let kinds: Vec<_> = notes.iter().filter(|(num, _)| *num == 30).map(|(_, n)| n.clone()).collect();
+    assert_eq!(kinds.len(), 2, "two accepts: {notes:?}");
+    match &kinds[0] {
+        retrace_trace::NetNote::Accepted(retrace_trace::AcceptFrom::Outside { conn }) => {
+            assert!(conn.peer.is_empty(), "the reset peer has no name: {conn:?}");
+            assert_eq!(conn.local, bound, "the local end is still named: {conn:?}");
+        }
+        other => panic!("the first accept is the reset connection from outside: {other:?}"),
+    }
+    assert_eq!(kinds[1], retrace_trace::NetNote::Accepted(retrace_trace::AcceptFrom::InProgram));
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// M66 review I1: a connect to another machine that is still in progress has no peer for the host to name, so record takes the peer from
+/// the address the program passed. Rust's std leaves `sin_len` 0 in it, so the length is the call's own (`args[2]`), not that byte: the
+/// peer is the whole `sockaddr_in` with its port and address, not two bytes. Needs a route to 192.0.2.1 (TEST-NET-1) that leaves the connect in
+/// progress; without one the connect fails at once and there is nothing to record.
+#[test]
+fn an_in_progress_connect_to_another_machine_with_no_sa_len_records_its_peer() {
+    let n = native(&["nolen"]);
+    if n.stdout != b"connect rc=-1 errno=EINPROGRESS\n" {
+        util::announce(&format!("SKIPPED an_in_progress_connect_to_another_machine_with_no_sa_len_records_its_peer: no route to 192.0.2.1 here, so the connect is not left in progress ({:?})",
+                                String::from_utf8_lossy(&n.stdout)));
+        return;
+    }
+    let (out, trace) = matches_native_keep(&["nolen"]);
+    assert_eq!(out, "connect rc=-1 errno=EINPROGRESS\n");
+    let notes = net_notes(&trace);
+    let conn = notes.iter().find_map(|(num, n)| match n {
+        retrace_trace::NetNote::Connect(retrace_trace::ConnectVerdict::Outside { conn }) if *num == 98 => Some(conn.clone()), _ => None })
+        .expect("the connect's Outside note");
+    assert_eq!(conn.peer[..8], [16, 2, 0, 9, 192, 0, 2, 1], "sa_len 16, AF_INET, port 9, 192.0.2.1: {conn:?}");
+    assert_eq!(conn.peer.len(), 16, "{conn:?}");
+    assert_eq!(conn.local[1], 2, "the local end is the host's own: {conn:?}");
+    assert_ne!(sockaddr_port(&conn.local), 0, "{conn:?}");
+    let _ = std::fs::remove_file(&trace);
+}
+
 /// One thread blocked with no deadline in `kevent` (the mio and tokio shape) or `poll` on a listener, while a peer
 /// outside the program connects: natively it wakes, and retrace cannot wait for that arrival. The wall is decided
 /// from the model alone, so it does not depend on whether the connection has arrived yet.

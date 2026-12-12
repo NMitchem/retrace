@@ -32,9 +32,20 @@ pub(crate) struct Held {
     /// Server end id (a pending end of the model) -> the host descriptor of its connection.
     held: BTreeMap<u64, i32>,
     /// Listener id -> connections taken from its host queue that belong to no in-program client.
-    outside_held: BTreeMap<u64, VecDeque<i32>>,
+    outside_held: BTreeMap<u64, VecDeque<HeldOutside>>,
     /// The connection `net_note` just matched, until `net_after` learns the server end the model made for it.
     staged: Option<i32>,
+}
+
+/// M66: a connection record took from a guest listener's host queue that belongs to no in-program client, named when it was taken.
+#[derive(Debug)]
+pub(crate) struct HeldOutside {
+    fd: i32,
+    /// Its two addresses, as `conn_addrs` names them at that point (an empty `peer` if the peer had already reset).
+    conn: ConnAddrs,
+    /// The peer address the host's own `accept` returned for it, which a reset peer does not take away. It is what the guest's accept
+    /// of this connection writes into its address buffer, as the kernel would.
+    accepted: Vec<u8>,
 }
 
 /// M65 §3e: what the parked socket calls remember. Box state (`BoxState.sockpark`), rebuilt on both sides from
@@ -127,21 +138,41 @@ fn host_addresses() -> Vec<[u8; 16]> {
     out
 }
 
-fn host_name(fd: i32, peer: bool) -> Option<Vec<u8>> {
+/// The bytes of a `sockaddr_storage` the host filled in, `len` being what it reported.
+fn sockaddr_bytes(ss: &libc::sockaddr_storage, len: libc::socklen_t) -> Vec<u8> {
+    let sa_len = (ss.ss_len as usize).min(len as usize).min(std::mem::size_of_val(ss));
+    // SAFETY: `ss` is a live `sockaddr_storage`, and `sa_len` is at most its size.
+    unsafe { std::slice::from_raw_parts(ss as *const _ as *const u8, sa_len) }.to_vec()
+}
+
+/// The host's `getsockname` (or, with `peer`, `getpeername`) of `fd` as `sockaddr` bytes, or the errno it failed with.
+fn host_name_errno(fd: i32, peer: bool) -> Result<Vec<u8>, i32> {
     let mut ss: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
     let p = &mut ss as *mut _ as *mut libc::sockaddr;
     let rc = unsafe { if peer { libc::getpeername(fd, p, &mut len) } else { libc::getsockname(fd, p, &mut len) } };
-    if rc != 0 { return None; }
-    let sa_len = (ss.ss_len as usize).min(len as usize).min(std::mem::size_of_val(&ss));
-    Some(unsafe { std::slice::from_raw_parts(&ss as *const _ as *const u8, sa_len) }.to_vec())
+    if rc != 0 { return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0)); }
+    Ok(sockaddr_bytes(&ss, len))
 }
 
+fn host_name(fd: i32, peer: bool) -> Option<Vec<u8>> { host_name_errno(fd, peer).ok() }
+
 /// M66 (D7), record-only: the two addresses of the outside connection host descriptor `h` holds, as the host's `getsockname` and
-/// `getpeername` give them. A host that cannot name a connection it has just made is a bug (`what` names the call).
+/// `getpeername` give them. `what` names the call.
+///
+/// A connection is named at the earliest point record has it (a forwarded accept or connect straight after the call, a connection
+/// taken from a listener's queue as it is taken), because the host stops naming the peer once it resets: `getpeername` then fails
+/// with EINVAL (measured on macOS 27.2, for accepted and queued sockets alike), and ENOTCONN and ECONNRESET are the same fact. That
+/// is the program's peer having gone, not a failure of record, so the connection is recorded with an empty `peer`. `getsockname` keeps
+/// answering, and any other error from either call is a bug.
 fn conn_addrs(h: i32, what: &str) -> Result<ConnAddrs, String> {
-    let local = host_name(h, false).ok_or_else(|| format!("{what}: the host's getsockname of the outside connection (host fd {h}) failed"))?;
-    let peer = host_name(h, true).ok_or_else(|| format!("{what}: the host's getpeername of the outside connection (host fd {h}) failed"))?;
+    let local = host_name_errno(h, false)
+        .map_err(|e| format!("{what}: the host's getsockname of the outside connection (host fd {h}) failed with errno {e}"))?;
+    let peer = match host_name_errno(h, true) {
+        Ok(p) => p,
+        Err(libc::EINVAL | libc::ENOTCONN | libc::ECONNRESET) => Vec::new(),
+        Err(e) => return Err(format!("{what}: the host's getpeername of the outside connection (host fd {h}) failed with errno {e}")),
+    };
     Ok(ConnAddrs { local, peer })
 }
 
@@ -244,13 +275,22 @@ impl Box_ {
         out
     }
 
+    /// The sockaddr a `connect(args)` names: `args[2]` bytes at `args[1]` (at least 2, at most 255), with byte 0, `sa_len`, set to that
+    /// length. The program's own `sa_len` is not trusted, because the kernel does not need it and some programs leave it 0 (Rust's std
+    /// does), where the host would report the length of what it holds.
+    fn guest_sockaddr(&self, args: &[u64; 8]) -> Option<Vec<u8>> {
+        let n = (args[2] as usize).clamp(2, 255);
+        let mut sa = self.read_va_checked(args[1], n)?;
+        sa[0] = n as u8;
+        Some(sa)
+    }
+
     /// The target of a `connect(args)` on a TCP socket the model has no object for yet, decoded; `None` for any other
     /// call or an address this model does not take.
     fn connect_target(&self, num: u64, args: &[u64; 8]) -> Option<Canon> {
         if !matches!(num, retrace_arch::SYS_CONNECT | retrace_arch::SYS_CONNECT_NOCANCEL) { return None; }
         if self.gkq.kind_of(args[0]) != gkq::FdKind::Other || !is_tcp_socket(self, args[0]) { return None; }
-        let sa = self.read_va_checked(args[1], (args[2] as usize).clamp(2, 255))?;
-        canon(&sa)
+        canon(&self.guest_sockaddr(args)?)
     }
 
     /// D11 (T0-backlog), both sides: a connect whose target is a guest listener with a full accept queue ends at a
@@ -313,22 +353,15 @@ impl Box_ {
         let Some(h) = self.fds.host(fd) else { return Ok(None) };
         let target = reached(addr);
         if !Self::is_this_machine(addr) {
-            // Another machine. A connect still in progress has no peer for `getpeername` yet (ENOTCONN), so its peer is the
-            // address the program passed; a connect that completed is named by the host like any other.
+            // Another machine. A connect still in progress has no peer for the host to name yet (`getpeername` says ENOTCONN, which
+            // `conn_addrs` records as an empty peer), so its peer is the address the program passed; a connect that completed is
+            // named by the host like any other.
             let what = format!("connect on guest fd {fd}");
-            let conn = if err {
-                let local = host_name(h, false).ok_or_else(|| format!("{what}: the host's getsockname failed (host fd {h})"))?;
-                let peer = match host_name(h, true) {
-                    Some(p) => p,
-                    None => {
-                        let sa = self.read_va_checked(args[1], (args[2] as usize).clamp(2, 255))
-                            .ok_or_else(|| format!("{what}: the address at {:#x} is not readable after the call", args[1]))?;
-                        let n = (sa[0] as usize).clamp(2, sa.len());
-                        sa[..n].to_vec()
-                    }
-                };
-                ConnAddrs { local, peer }
-            } else { conn_addrs(h, &what)? };
+            let mut conn = conn_addrs(h, &what)?;
+            if err && conn.peer.is_empty() {
+                conn.peer = self.guest_sockaddr(&args)
+                    .ok_or_else(|| format!("{what}: the address at {:#x} is not readable after the call", args[1]))?;
+            }
             return Ok(Some(NetNote::Connect(ConnectVerdict::Outside { conn })));
         }
         if err {
@@ -372,12 +405,18 @@ impl Box_ {
                     // The poll said a connection was waiting, but it may reset before this accept: never block here.
                     let flags = unsafe { libc::fcntl(lh, libc::F_GETFL) };
                     unsafe { libc::fcntl(lh, libc::F_SETFL, flags | libc::O_NONBLOCK) };
-                    let hfd = unsafe { libc::accept(lh, std::ptr::null_mut(), std::ptr::null_mut()) };
+                    let mut ss: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+                    let mut sl = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+                    let hfd = unsafe { libc::accept(lh, &mut ss as *mut _ as *mut libc::sockaddr, &mut sl) };
                     unsafe { libc::fcntl(lh, libc::F_SETFL, flags) };
                     if hfd < 0 { break; }
                     match host_name(hfd, true).and_then(|p| canon(&p)) {
                         Some((pp, pa, _)) if (pp, pa) == me => return Ok(Some((id, hfd))),
-                        _ => self.net_held.outside_held.entry(id).or_default().push_back(hfd),
+                        _ => {
+                            // M66 (D7): someone else's connection, named now, while the host still can (see `conn_addrs`).
+                            let conn = conn_addrs(hfd, &format!("a connection taken from a guest listener of port {port}"))?;
+                            self.net_held.outside_held.entry(id).or_default().push_back(HeldOutside { fd: hfd, conn, accepted: sockaddr_bytes(&ss, sl) });
+                        }
                     }
                 }
             }
@@ -410,7 +449,7 @@ impl Box_ {
         let gone: Vec<u64> = self.net_held.held.keys().copied().filter(|&e| !self.gkq.is_pending_end(e)).collect();
         for e in gone { if let Some(fd) = self.net_held.held.remove(&e) { close_with_reset(fd); } }
         let dead: Vec<u64> = self.net_held.outside_held.keys().copied().filter(|&id| !self.gkq.listener_exists(id)).collect();
-        for id in dead { for fd in self.net_held.outside_held.remove(&id).unwrap_or_default() { close_with_reset(fd); } }
+        for id in dead { for h in self.net_held.outside_held.remove(&id).unwrap_or_default() { close_with_reset(h.fd); } }
     }
 
     /// Record-only, instead of the forward: an accept on a guest listener answered from the connections record already
@@ -421,13 +460,14 @@ impl Box_ {
         if self.stall.is_none() { return Ok(None); }
         let lfd = args[0];
         let Some(id) = self.gkq.listener_of(lfd) else { return Ok(None) };
-        let (hfd, from) = if let Some(fd) = self.net_held.outside_held.get_mut(&id).and_then(VecDeque::pop_front) {
-            // M66 (D7): the connection's two addresses, as the host names them.
-            (fd, AcceptFrom::Outside { conn: conn_addrs(fd, &format!("accept on guest fd {lfd}"))? })
+        let (hfd, from, peer) = if let Some(h) = self.net_held.outside_held.get_mut(&id).and_then(VecDeque::pop_front) {
+            // M66 (D7): the two addresses it was named with when record took it, and the peer address the host's accept gave then.
+            (h.fd, AcceptFrom::Outside { conn: h.conn }, h.accepted)
         } else if let Some(&end) = self.gkq.pending_ends(id).first() {
             let fd = self.net_held.held.remove(&end)
                 .ok_or_else(|| format!("accept on guest fd {lfd}: the model has a pending connection (end {end}) that record holds no host descriptor for"))?;
-            (fd, AcceptFrom::InProgram)
+            let peer = host_name(fd, true).ok_or_else(|| format!("accept on guest fd {lfd}: the host has no peer address for the accepted connection (host fd {fd})"))?;
+            (fd, AcceptFrom::InProgram, peer)
         } else {
             // Nothing held. A blocking accept with nothing pending in the model was parked before it got here
             // (`park_socket_call`), so this is a non-blocking one, or one the host was granted: the host answers it.
@@ -435,7 +475,6 @@ impl Box_ {
         };
         // The accepted socket inherits the listener's O_NONBLOCK as of this call (T0-accept).
         set_host_nonblock(hfd, self.gkq.listener_nonblock(id) == Some(true));
-        let peer = host_name(hfd, true).ok_or_else(|| format!("accept on guest fd {lfd}: the host has no peer address for the accepted connection (host fd {hfd})"))?;
         let mut writes = vec![];
         if args[1] != 0 && args[2] != 0 {
             let want = self.read_va_checked(args[2], 4).map(|b| u32::from_le_bytes(b[..4].try_into().unwrap()) as usize).unwrap_or(0);
