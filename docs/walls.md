@@ -408,6 +408,11 @@ the summary has an `ended` object in place of `ending`:
   `{"kind": "stopped", "landmark": <n>}`. A recorder that stopped of its own bug, or at a wall replay does not meet (such
   as `chroot`), cannot be told from one killed by a program outside the run, so this form covers them.
 
+A kill the parent's recording shows is what ended the process, and the first form is the answer even when replay also
+meets a wall at the end: a process killed while it waited in a call nothing would wake (a `pause`, say) ends at the
+deadlock wall in replay. A signal counts as a kill when its default action ends the process, SIGKILL included; a
+SIGSTOP, SIGTSTP, SIGCONT, SIGTTIN or SIGTTOU the parent sent does not.
+
 Positions run to the last record. A command that needs a position past it (`continue`, a step into it, a `goto` beyond
 it) stops at the last record and prints `the recording ends here: <how>`, with the same text, and `gdbserver` answers
 the same words as an exception stop on thread 1 and keeps the session, so lldb can still go backward.

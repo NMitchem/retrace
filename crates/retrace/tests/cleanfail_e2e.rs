@@ -332,6 +332,59 @@ fn debug_and_gdbserver_open_a_walled_recording_and_say_the_wall() {
     let _ = std::fs::remove_file(&t);
 }
 
+/// Task 8's review, I1: a process its parent killed while it sat in a call nothing would wake ends, in replay, at a wall
+/// (the `pause` deadlock wall, raised in code record and replay share). What ended it was the kill, and `debug`'s summary
+/// and `continue`, the gdbserver's stop and `replay`'s line must all say so, with the same parent and landmark. The wall
+/// recording is placed beside a parent recording whose own landmarks hold a SIGSTOP and a SIGCONT of the child's pid
+/// (neither is a kill) and then its SIGKILL.
+#[test]
+fn a_walled_recording_its_parent_killed_says_killed_in_debug_gdbserver_and_replay() {
+    use retrace_trace::{Event, Reader, Writer};
+    let dir = scratch("killed-wall");
+    std::fs::create_dir_all(&dir).unwrap();
+    let whole = dir.join("pause.bin");
+    let rec = cli(&["record", "-o", whole.to_str().unwrap(), retrace_guest::CF_WALLS, "pause"]);
+    assert_eq!(rec.code, Some(4), "{}", rec.stderr);
+    let pid = 4242u64;
+    let child = dir.join(format!("p.bin.child-{pid}.retrace"));
+    std::fs::rename(&whole, &child).unwrap();
+    let (events, _) = Reader::open_checked(&child).unwrap();
+    let kill = |sig: u64| {
+        let mut args = [0u64; 8];
+        (args[0], args[1]) = (pid, sig);
+        Event::Syscall { num: 37, args, ret: 0, ret1: 0, err: false, writes: vec![], thread: 0, clock: 0, net: None }
+    };
+    let mut w = Writer::create_with_host(dir.join("p.bin"), &Reader::host(&child).unwrap().unwrap_or_default()).unwrap();
+    for e in [events[0].clone(), kill(17), kill(19), kill(9)] { w.append(&e).unwrap(); }
+    drop(w);
+    let (c, how_at) = (child.to_str().unwrap(), 3usize);
+    let how = format!("killed by the program that started it (p.bin at landmark {how_at})");
+
+    let v = summary_of(c);
+    assert_eq!(v["ended"]["kind"], "killed", "{v}");
+    assert_eq!((v["ended"]["parent"].as_str(), v["ended"]["at"].as_u64()), (Some("p.bin"), Some(how_at as u64)), "the SIGKILL's landmark: {v}");
+    assert_eq!(v["ended"]["landmark"], events.len(), "{v}");
+    assert!(v.get("ending").is_none(), "{v}");
+
+    let r = util::run_bounded(util::bin(), &["debug", c, "--script", "continue"], &[], 120);
+    assert_no_panic(&r, "continue");
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    let out = String::from_utf8_lossy(&r.stdout).into_owned();
+    assert!(out.lines().any(|l| l == format!("the recording ends here: {how}")), "{out}");
+    assert!(!out.contains("DEADLOCK"), "the wall is not what ended it: {out}");
+
+    let mut g = util::rsp::Rsp::spawn(&child, &[]);
+    assert_dead_stop(&g.send("c"), &how);
+    let (_, code) = g.kill();
+    assert_eq!(code, 0);
+
+    let rp = cli(&["replay", c]);
+    assert_eq!(rp.code, Some(4), "{}", rp.stderr);
+    let want = format!("retrace: incomplete recording: it ends at landmark {}, where its process was killed by the program that started it (p.bin at landmark {how_at}) - see ", events.len());
+    assert!(rp.stderr.lines().any(|l| l.starts_with(&want)), "{}", rp.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// D4, narrowed by M51 (R6): an Apple implementation-defined instruction (AMX) native runs is still
 /// a wall in `exceptions`. The line names the instruction and its pc. The `brk` this row pinned until
 /// M51 is now the crash native reports (traps_e2e).

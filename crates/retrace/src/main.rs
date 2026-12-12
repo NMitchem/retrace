@@ -604,8 +604,9 @@ fn replay(a: &[String]) -> i32 {
     match retrace_core::replay_opts(Path::new(trace), Some(Box::new(LiveOutput::default()))) {
         Ok(mut r) => {
             // M66 (D9): the incomplete line of a process its parent killed says so, in place of `landmark <n> (pc <hex>)`.
-            if let retrace_core::Outcome::Incomplete(at) = &mut r.outcome {
-                if let Some(killed) = ending::killed_at(Path::new(trace)) { *at = killed; }
+            // `ending::ended_with` decides, as it does for `debug` and the gdbserver.
+            if let Some(killed) = ending::replay_killed_at(Path::new(trace), &r.outcome) {
+                r.outcome = retrace_core::Outcome::Incomplete(killed);
             }
             finish(r.fall_throughs, &r.outcome, false)
         }

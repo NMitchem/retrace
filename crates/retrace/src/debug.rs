@@ -619,21 +619,22 @@ impl<'a> Exec<'a> {
 
     pub(crate) fn sess(&self) -> &ReplaySession { self.session.as_ref().expect("live session") }
 
-    /// M66 (D9): how the recording ends when `outcome` is where it stops without an ending, at landmark count
-    /// `landmark`; `None` for an exit, a crash or a fatal signal.
-    pub(crate) fn ended_of(&mut self, outcome: &Outcome, landmark: usize) -> Option<crate::ending::Ended> {
+    /// M66 (D9): how the recording ends when `outcome` is where it stops without an ending; `None` for an exit, a crash
+    /// or a fatal signal. The landmark it names is the recording's own count, the one `replay`'s line names. The
+    /// decision is `ending::ended_with`'s, which `replay` and the gdbserver use too.
+    pub(crate) fn ended_of(&mut self, outcome: &Outcome) -> Option<crate::ending::Ended> {
         if matches!(outcome, Outcome::Exit { .. } | Outcome::Crash { .. } | Outcome::Signal { .. }) { return None; }
+        let own = self.cache.decoded(self.trace).ok()?;
         // The parent's recording is read once per session, not at every stop at the end.
         if self.killed.is_none() {
-            let own = self.cache.decoded(self.trace).ok()?;
             self.killed = Some(crate::ending::killed_given(self.trace, &own));
         }
-        crate::ending::ended_with(outcome, self.killed.clone().flatten(), landmark)
+        crate::ending::ended_with(outcome, self.killed.clone().flatten(), own.events().len())
     }
 
-    /// M66 (D9): `ended_of` at the cursor, for the gdb-remote server's stop at a terminal it has just parked on.
+    /// M66 (D9): `ended_of`'s text, for the gdb-remote server's stop at a terminal it has just parked on.
     pub(crate) fn ended_text(&mut self, outcome: &Outcome) -> Option<String> {
-        self.ended_of(outcome, self.n).map(|e| e.how())
+        self.ended_of(outcome).map(|e| e.how())
     }
     /// M43: the cursor `(n, k, phase)` (M41 §3b), for the gdb-remote server.
     pub(crate) fn cursor(&self) -> (usize, u64, Phase) { (self.n, self.k, self.phase) }
@@ -964,7 +965,7 @@ impl<'a> Exec<'a> {
         let (bps, ws) = (std::mem::take(&mut self.breakpoints), std::mem::take(&mut self.watches));
         let r = self.cmd_continue(&mut std::io::sink());
         let pos = (self.n, self.k);
-        let ended = match &r { Ok(Halt::Terminal(t)) => self.ended_of(&t.outcome, pos.0), _ => None };
+        let ended = match &r { Ok(Halt::Terminal(t)) => self.ended_of(&t.outcome), _ => None };
         self.breakpoints = bps;
         self.watches = ws;
         self.recover(at)?;
@@ -1358,7 +1359,7 @@ impl<'a> Exec<'a> {
             Outcome::Signal { sig } => line(out, format_args!("guest terminated by signal {sig}"))?,
             // M66 (D9): a recording without an ending ends at its last record, parked as a terminal is, and says how.
             Outcome::Refused(_) | Outcome::Incomplete(_) => {
-                let how = self.ended_of(&report.outcome, self.sess().landmark()).map(|e| e.how()).unwrap_or_default();
+                let how = self.ended_of(&report.outcome).map(|e| e.how()).unwrap_or_default();
                 line(out, format_args!("the recording ends here: {how}"))?
             }
         }
@@ -2078,7 +2079,7 @@ impl Exec<'_> {
 
         // The cursor is at the terminal. M66 (D9): or at the last record of a recording without an ending, which
         // `ended` describes in place of `ending`, and whose end has no crash to show a backtrace of.
-        let no_ending = self.ended_of(&report.outcome, self.n);
+        let no_ending = self.ended_of(&report.outcome);
         let mut bt = Vec::new();
         let frames = if no_ending.is_some() { J::Arr(Vec::new()) } else {
             self.cmd_bt(None, &mut bt)?.into_iter().find(|(k, _)| *k == "frames").map_or(J::Arr(Vec::new()), |(_, v)| v)
