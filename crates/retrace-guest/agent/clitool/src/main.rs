@@ -1,6 +1,6 @@
 // A command-line tool with one behaviour per mode (argv[1]), the binary a test starts as a child process:
 // `Command::new(env!("CARGO_BIN_EXE_clitool"))`. `tests/cli.rs` runs each mode and asserts its native outcome.
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::process::Command;
 
 fn main() {
@@ -64,6 +64,25 @@ fn main() {
             c.kill().expect("kill the child");
             let _ = c.wait();
             println!("killed");
+        }
+        // M66: a child that says it has started, then stays alive in real time as `sleep` does.
+        "spin" => {
+            let n: u64 = std::env::var("CLITOOL_SPINS").ok().and_then(|v| v.parse().ok()).unwrap_or(1000);
+            println!("spinning");
+            for _ in 0..n { let _ = std::fs::metadata("/"); }
+            println!("spun");
+        }
+        // M66: starts `clitool spin`, waits for its first line, then kills it and waits for it: a child its parent
+        // ends after the child has recorded something, so its recording is whole up to the signal.
+        "killedlate" => {
+            let me = std::env::current_exe().expect("current_exe");
+            let mut c = Command::new(me).arg("spin").env("CLITOOL_SPINS", "3000000").stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped()).spawn().expect("spawn clitool spin");
+            let mut first = String::new();
+            std::io::BufReader::new(c.stdout.take().expect("the child's stdout")).read_line(&mut first).expect("read the child's line");
+            c.kill().expect("kill the child");
+            let _ = c.wait();
+            print!("killedlate: {first}");
         }
         "argv0" => println!("{}", std::env::args().next().unwrap_or_default()),
         "env" => println!("{}", std::env::var("CLITOOL_X").unwrap_or_default()),

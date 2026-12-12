@@ -28,7 +28,7 @@ Please report it at https://github.com/NMitchem/retrace/issues, with the line it
 | 2 | retrace couldn't start: a bad argument, a file it can't read or write, a file that isn't an arm64 Mach-O program, or a missing hypervisor entitlement. |
 | 3 | `replay` found the program behaving differently from its recording. |
 | 4 | A wall, on `record`. On `replay`: the end of a recording that stopped at a wall. |
-| 5 | `debug` or `gdbserver` couldn't run, including on an incomplete recording. |
+| 5 | `debug` or `gdbserver` couldn't run. |
 | 70 | A bug in retrace. |
 
 Some calls retrace answers with an error the program can handle, instead of stopping at a wall. For those it
@@ -385,5 +385,43 @@ A recording whose tail was torn, because the recorder was killed in the middle o
 disk filled up, is the same case: retrace drops the torn tail, the recording then has no terminal
 event, and replay ends at its last whole landmark with this line.
 
-`retrace debug` and `retrace gdbserver` refuse an incomplete recording before they start, with
-exit status 5. Debugging up to a wall isn't supported yet.
+A child process the program killed (`kill` with SIGKILL, or with a signal that ends a process by default) leaves a
+recording of this kind too, because the signal ended its recorder. Under `record --children` that recording is kept with
+the other children's, under its final name `<parent>.child-<pid>.retrace`, and replays to its last record. When the parent's recording shows the kill, the line
+says so:
+
+    retrace: incomplete recording: it ends at landmark 422, where its process was killed by the program that started it (t.bin.child-60062.retrace at landmark 433) - see https://github.com/NMitchem/retrace/blob/main/docs/walls.md#incomplete-recordings
+
+The first landmark is where the child's own recording ends, and the one in parentheses is where the parent's recording
+has its `kill`. A recording moved away from its parent's, or one the parent's recording shows no kill for, gets the first
+form.
+
+`retrace debug` and `retrace gdbserver` open every incomplete recording whose records are intact, walled, killed or
+stopped, and say how it ends. In `retrace debug`'s summary the line `ended: ...` has one of three forms, and in JSON
+the summary has an `ended` object in place of `ending`:
+
+- `killed by the program that started it (<parent> at landmark <m>)`, in JSON `{"kind": "killed", "parent": "...",
+  "at": <m>, "landmark": <n>}`;
+- `stopped at a wall: <the wall>`, in JSON `{"kind": "wall", "line": "..."}`, when replay meets the wall itself, as in
+  the second line above;
+- `it stops without an ending: its process was killed, or its recorder stopped`, in JSON
+  `{"kind": "stopped", "landmark": <n>}`. A recorder that stopped of its own bug, or at a wall replay does not meet (such
+  as `chroot`), cannot be told from one killed by a program outside the run, so this form covers them.
+
+A kill the parent's recording shows is what ended the process, and the first form is the answer even when replay also
+meets a wall at the end: a process killed while it waited in a call nothing would wake (a `pause`, say) ends at the
+deadlock wall in replay. A signal counts as a kill when its default action ends the process, SIGKILL included; a
+SIGSTOP, SIGTSTP, SIGCONT, SIGTTIN or SIGTTOU the parent sent does not.
+
+Positions run to the last record. A command that needs a position past it (`continue`, a step into it, a `goto` beyond
+it) stops at the last record and prints `the recording ends here: <how>`, with the same text, and `gdbserver` answers
+the same words as an exception stop on thread 1 and keeps the session, so lldb can still go backward.
+
+A recording without an ending has no final snapshot, so replay's comparison of the program's memory at the end does not
+happen for it. Every recorded event is still checked as it is replayed.
+
+What a killed recording can lack is the call its process was in when its recorder died. Each record is written to the
+file before the program goes on, so every call that returned is there. A send is the exception in one narrow place:
+the host takes the bytes, and the record is written a moment later. Between the two, a kill loses the record of a send
+the other program has already read. That gap is short: over 22 sends to programs outside the run, in an unoptimised build, it
+ran from 11 to 84 microseconds, with a median of 28.

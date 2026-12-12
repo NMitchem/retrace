@@ -383,8 +383,10 @@ fn json_mode_escapes_program_text() {
     assert!(text.contains("stderr (last") && text.contains(want), "{text}");
 }
 
+/// M66 (D9), withdrawing M50's door refusal (exit 5): a recording cut before its terminal event opens, every command
+/// answers as it does for any recording, and its summary says it stops without an ending in `ended`, never `ending`.
 #[test]
-fn json_mode_incomplete_recording_is_a_json_line_and_exit_5() {
+fn json_mode_an_incomplete_recording_opens_and_its_summary_says_how_it_ends() {
     let (rec, trace) = util::record_dynamic(retrace_guest::CRASHY);
     assert_eq!(rec.code, 139, "record: {}", rec.stderr);
     // The same recording without its terminal event: incomplete.
@@ -396,14 +398,16 @@ fn json_mode_incomplete_recording_is_a_json_line_and_exit_5() {
     for e in &ev { w.append(e).unwrap(); }
     drop(w);
     let out = std::process::Command::new(util::bin())
-        .args(["debug", cut.to_str().unwrap(), "--json", "--script", "where"]).output().expect("spawn");
-    assert_eq!(out.status.code(), Some(5), "{}", String::from_utf8_lossy(&out.stderr));
+        .args(["debug", cut.to_str().unwrap(), "--json", "--script", "where; summary"]).output().expect("spawn");
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
     let objs = json_lines(&String::from_utf8(out.stdout).unwrap());
-    assert_eq!(objs.len(), 1);
-    assert_eq!(objs[0]["ok"], false);
-    assert!(objs[0]["command"].is_null());
-    assert!(objs[0]["error"].as_str().unwrap().contains("incomplete recording"), "{}", objs[0]);
-    assert!(String::from_utf8_lossy(&out.stderr).contains("DEBUG ERROR:"));
+    assert_eq!(objs.len(), 2, "{objs:?}");
+    assert_eq!(objs[0]["ok"], true);
+    assert_eq!(objs[0]["position"], serde_json::json!([1, 0]));
+    assert_eq!(objs[1]["ok"], true);
+    assert_eq!(objs[1]["ended"], serde_json::json!({"kind": "stopped", "landmark": ev.len()}), "{}", objs[1]);
+    assert!(objs[1].get("ending").is_none(), "{}", objs[1]);
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("DEBUG ERROR:"));
 }
 
 /// M58 B2: a Rust name breaks by its readable form, without its hash, and prints readable.

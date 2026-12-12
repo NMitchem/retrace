@@ -251,7 +251,7 @@ A passing binary leaves nothing. The rest is in
 | 2 | Bad input to retrace: a missing file, a file that isn't an arm64 program or not a recording, a missing entitlement. | Read the line retrace printed. |
 | 3 | The replay didn't match its recording. | A retrace bug. Report it with the trace. |
 | 4 | A wall: the program did something retrace can't run yet. | See below. |
-| 5 | A debugger error: a `retrace debug` command that failed (`DEBUG ERROR: …`, or the `"ok":false` line), a `gdbserver` error, or an incomplete recording. | Read the line retrace printed. |
+| 5 | A debugger error: a `retrace debug` command that failed (`DEBUG ERROR: …`, or the `"ok":false` line) or a `gdbserver` error. | Read the line retrace printed. |
 | 70 | An internal error in retrace. | A retrace bug. Report it. |
 
 `retrace lldb` exits with lldb's own status once lldb has started: under `--batch`, 0 even after a crash stop.

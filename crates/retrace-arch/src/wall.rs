@@ -149,7 +149,7 @@ pub fn verbose() -> bool {
 /// `s` as one ASCII line (R1): each run of whitespace becomes one space, an en or em dash becomes
 /// `-`, and any other non-ASCII or control character becomes `?`, so a plain `grep` and a terminal
 /// both show the line whole.
-fn one_line(s: &str) -> String {
+pub fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ").chars()
         .map(|c| match c {
             '\u{2013}' | '\u{2014}' => '-',

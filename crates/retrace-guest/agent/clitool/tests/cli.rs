@@ -121,6 +121,14 @@ fn killed() {
     assert_eq!(String::from_utf8_lossy(&o.stdout), "killed\n");
 }
 
+/// The test starts a child that has begun to run, kills it and waits for it: a child its parent ends mid-run.
+#[test]
+fn killedlate() {
+    let o = tool().arg("killedlate").output().unwrap();
+    assert!(o.status.success());
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "killedlate: spinning\n");
+}
+
 /// The test changes directory, then runs `clitool ok` by its absolute path (cargo's `CARGO_BIN_EXE_` is absolute).
 #[test]
 fn cdok() {

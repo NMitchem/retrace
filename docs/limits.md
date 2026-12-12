@@ -82,8 +82,9 @@ recording if they fail again. `RETRACE_CHILDREN=1` records children in every run
 `RETRACE_CHILDREN=0` never. A test that fails only after other tests have run passes when run alone by name, so its
 recording is kept without its children. When the second run's recording is kept, failing tests beyond three are in
 no kept recording. Any other child runs natively and isn't recorded, so `retrace debug` sees
-the parent only. A child the program kills (a signal sent to it while it runs) is not kept: its recording ends with
-the signal, and `retrace test` still records the program. A recorded child that closes its stdout gives its parent
+the parent only. A child the program kills (a signal sent to it while it runs) is kept with the others, and its recording ends
+with the signal: `replay` runs it to its last record, and `debug` opens it and says which program killed it
+([incomplete recordings](walls.md#incomplete-recordings)). A recorded child that closes its stdout gives its parent
 end-of-file only when it exits, and its writes to a pipe whose reader has closed don't fail with `EPIPE` or
 `SIGPIPE`: it runs on. Under plain `retrace record --children`, a child still running when the parent ends leaves
 its status file behind and its recording unrenamed. A recorded child's own children, recorded or not, write no

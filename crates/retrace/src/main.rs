@@ -7,6 +7,7 @@ mod childrec;
 mod childsum;
 mod debug;
 mod demangle;
+mod ending;
 mod explain;
 mod json;
 mod rsp;
@@ -601,7 +602,14 @@ fn replay(a: &[String]) -> i32 {
     if let Err(code) = vm_preflight() { return code; }
     if let Err(code) = host_pin(trace) { return code; }
     match retrace_core::replay_opts(Path::new(trace), Some(Box::new(LiveOutput::default()))) {
-        Ok(r) => finish(r.fall_throughs, &r.outcome, false),
+        Ok(mut r) => {
+            // M66 (D9): the incomplete line of a process its parent killed says so, in place of `landmark <n> (pc <hex>)`.
+            // `ending::ended_with` decides, as it does for `debug` and the gdbserver.
+            if let Some(killed) = ending::replay_killed_at(Path::new(trace), &r.outcome) {
+                r.outcome = retrace_core::Outcome::Incomplete(killed);
+            }
+            finish(r.fall_throughs, &r.outcome, false)
+        }
         Err(d) => {
             say(&format!("DIVERGENCE at landmark {} pc=0x{:x}: {}", d.landmark, d.pc, d.detail));
             say(&format!("repro: retrace replay {trace}"));

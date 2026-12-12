@@ -469,7 +469,7 @@ the remaining `-o` commands.
 | 2 | bad input: arguments, an unreadable or unwritable file, not an arm64 Mach-O or not a recording, no hypervisor entitlement |
 | 3 | the replay diverged from its recording, which is a bug in retrace |
 | 4 | a wall: `retrace: unsupported: …` on `record`, or `retrace: incomplete recording: …` on `replay` |
-| 5 | a debugger error: a `debug` command that failed (`DEBUG ERROR: …`), a `gdbserver` error, or an incomplete recording, which `debug`, `gdbserver` and `lldb` refuse |
+| 5 | a debugger error: a `debug` command that failed (`DEBUG ERROR: …`) or a `gdbserver` error |
 | 70 | a bug in retrace: the `retrace: internal error` banner |
 
 The line retrace prints decides which, never the status alone, since a program may exit 4 on its own.

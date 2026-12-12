@@ -441,6 +441,13 @@ impl<'a> Server<'a> {
 
     /// §3c's terminal list (t0 L4d, L4e), on the current thread.
     fn terminal(&mut self, o: &Outcome) -> String {
+        // M66 (D9): the last record of a recording without an ending is the end of the run, said in the one stop that
+        // needs no register of a thread (`dead_stop`), and the session stays alive, so lldb may still go backward.
+        if let Some(how) = self.ex.ended_text(o) {
+            let r = dead_stop(&format!("the recording ends here: {how}"));
+            self.last_stop = r.clone();
+            return r;
+        }
         // M51 §3b (T0-k): a misaligned SP's stop shows the SP, which only the thread's context has.
         let t = self.ex.sess().current_thread();
         let sp = self.ex.sess().thread_ctx(t as usize).expect("a stop names a thread in the table").regs.sp_el0;
