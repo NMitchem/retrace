@@ -38,6 +38,9 @@
 //   tcp_dyn shutrdlate    a write that reaches an end which shut its read side (still open) resets the writer: ECONNRESET, 0, EPIPE
 //   tcp_dyn shutclosewake a thread parked in a blocking read returns 0 when its peer shuts down both ways and closes with bytes held
 //   tcp_dyn shutrdbig  a blocking write of 1 MiB to an end whose peer shut its read side, SIGPIPE ignored: its return and errno
+//   tcp_dyn shutrdbigv the same through one writev of three entries
+//   tcp_dyn shutrdbignb  a non-blocking write of 1 MiB to such an end: what the model takes (not compared with native)
+//   tcp_dyn shutrdbignbv the same through one writev of three entries
 //   tcp_dyn shutrdreply  the end that shut its read side writes back to the writer it reset: what each call answers
 //   tcp_dyn shutrdinflight  262144 bytes written, then the receiver shuts its read side before the host has delivered them all
 //   tcp_dyn parksig    a handled SIGUSR1 to a thread parked in recv (a wall under retrace)
@@ -1444,6 +1447,65 @@ static void mode_shutrdbig(void) {
     close(l);
 }
 
+// M66 (R-BW1): shutrdbig through one writev of three entries, so the piece the recorder writes first cuts inside an entry.
+static void mode_shutrdbigv(void) {
+    int c, s;
+    int l = bpair(&c, &s);
+    RC("shutdown SHUT_RD", shutdown(s, SHUT_RD));
+    static char big[1 << 20];
+    memset(big, 'x', sizeof big);
+    struct iovec v[3] = { { big, 300000 }, { big + 300000, 300000 }, { big + 600000, sizeof big - 600000 } };
+    RC("writev", writev(c, v, 3));
+    RC("write again", write(c, "x", 1));
+    char b[8];
+    RC("client read", read(c, b, sizeof b));
+    close(c);
+    close(s);
+    close(l);
+}
+
+// M66 (R-BW1): a non-blocking write of 1 MiB to an end whose peer shut its read side. The model takes its 262144 bytes of room and
+// resets the writer; natively the count is whatever the host's buffer took, so this row is pinned by value and not compared with native.
+static void mode_shutrdbignb(void) {
+    int c, s;
+    int l = bpair(&c, &s);
+    RC("shutdown SHUT_RD", shutdown(s, SHUT_RD));
+    int on = 1;
+    ioctl(c, FIONBIO, &on);
+    static char big[1 << 20];
+    memset(big, 'x', sizeof big);
+    long n = write(c, big, sizeof big);
+    SAY("write took bytes: %s", n > 0 ? "yes" : "no");
+    nap(50);
+    RC("write again", write(c, "x", 1));
+    char b[8];
+    RC("client read", read(c, b, sizeof b));
+    close(c);
+    close(s);
+    close(l);
+}
+
+// M66 (R-BW1): the same through one writev of three entries.
+static void mode_shutrdbignbv(void) {
+    int c, s;
+    int l = bpair(&c, &s);
+    RC("shutdown SHUT_RD", shutdown(s, SHUT_RD));
+    int on = 1;
+    ioctl(c, FIONBIO, &on);
+    static char big[1 << 20];
+    memset(big, 'x', sizeof big);
+    struct iovec v[3] = { { big, 300000 }, { big + 300000, 300000 }, { big + 600000, sizeof big - 600000 } };
+    long n = writev(c, v, 3);
+    SAY("writev took bytes: %s", n > 0 ? "yes" : "no");
+    nap(50);
+    RC("write again", write(c, "x", 1));
+    char b[8];
+    RC("client read", read(c, b, sizeof b));
+    close(c);
+    close(s);
+    close(l);
+}
+
 // Task 10e (measured: the review's probe). The end that shut its read side (`s`) resets the writer (`c`) when `c`'s bytes
 // reach it; then `s` writes back to `c`, and `c` reads.
 static void mode_shutrdreply(void) {
@@ -1664,6 +1726,9 @@ int main(int argc, char **argv) {
     else if (!strcmp(m, "childreadvrun")) mode_childreadvrun(peer);
     else if (!strcmp(m, "childwriterun")) mode_childwriterun(peer);
     else if (!strcmp(m, "shutrdbig")) mode_shutrdbig();
+    else if (!strcmp(m, "shutrdbigv")) mode_shutrdbigv();
+    else if (!strcmp(m, "shutrdbignb")) mode_shutrdbignb();
+    else if (!strcmp(m, "shutrdbignbv")) mode_shutrdbignbv();
     else if (!strcmp(m, "shutrdreply")) mode_shutrdreply();
     else if (!strcmp(m, "shutrdinflight")) mode_shutrdinflight();
     else if (!strcmp(m, "childreadclock")) mode_childreadclock(peer);

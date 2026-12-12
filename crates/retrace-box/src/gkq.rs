@@ -866,19 +866,18 @@ impl GuestKqueues {
         if let Some(&end) = self.socks.fds.get(&fd) {
             let peer = self.socks.ends[&end].peer;
             let tcp_to_shut_rd = self.socks.ends[&end].tcp && self.socks.ends[&peer].shut_rd;
+            // The reset this write brings is `end_write_resets`'s rule, asked before anything changes, as `tcp_write_resets` asks it.
+            let resets = n > 0 && self.end_write_resets(end);
             let p = self.socks.ends.get_mut(&peer).expect("a connected end's peer exists");
             // Final review (measured): bytes sent to a TCP end that shut its read side are discarded; its reads stay 0.
             // Task 10c (measured, shutrd3): the kernel answers them with a reset, open end or not (below).
             if !tcp_to_shut_rd { p.unread = p.unread.map(|c| c + n); }
-            let peer_gone = p.open == 0 && !p.pending;
             let e = self.socks.ends.get_mut(&end).expect("a bound descriptor's end exists");
             let mut reset_now = false;
             e.sent += n;
-            if e.tcp {
-                // T0-reads: a write the kernel accepted for a peer that closed is answered with a reset. So is one for a
-                // peer that shut its read side (Task 10c), whether or not it is still open; the write itself returns its count.
-                if n > 0 && (peer_gone || tcp_to_shut_rd) && !e.reset { e.reset = true; e.error = Some(54); reset_now = true; }
-            }
+            // T0-reads: a write the kernel accepted for a peer that closed is answered with a reset. So is one for a
+            // peer that shut its read side (Task 10c), whether or not it is still open; the write itself returns its count.
+            if resets { e.reset = true; e.error = Some(54); reset_now = true; }
             if n > 0 { self.activate(fd, Activation::PeerWrote)?; }
             // M65 (kq1, measured): the peer's ACK frees the writer's own send buffer, so a TCP write also queues the
             // writer's WRITE edge.
@@ -1152,6 +1151,23 @@ impl GuestKqueues {
         let Some(e) = self.socks.fds.get(&fd).map(|e| &self.socks.ends[e]) else { return false };
         let p = &self.socks.ends[&e.peer];
         e.tcp && !e.reset && !e.shut_wr && (p.open > 0 || p.pending)
+    }
+
+    /// M66 (Ruling R-BW1): will a write of one byte or more on in-program TCP end `fd` reset its writer? This is `note_write`'s
+    /// own rule (the one function both use): the end is a TCP end that is not reset yet, and its peer shut its read side (the
+    /// kernel discards what reaches it and answers with a reset) or is gone. The host reaches the same state, but how far into a
+    /// write the reset lands is a race inside its kernel, so a record-side host write that this holds for may fail at any byte
+    /// (`EPIPE` or `ECONNRESET`) without the model being wrong. `false` for any other descriptor.
+    pub fn tcp_write_resets(&self, fd: u64) -> bool {
+        self.socks.fds.get(&fd).is_some_and(|&end| self.end_write_resets(end))
+    }
+
+    /// `tcp_write_resets` for the end itself: a TCP end not yet reset, whose peer shut its read side or is gone (closed with
+    /// no connection still pending on it).
+    fn end_write_resets(&self, end: u64) -> bool {
+        let e = &self.socks.ends[&end];
+        let p = &self.socks.ends[&e.peer];
+        e.tcp && !e.reset && ((p.open == 0 && !p.pending) || p.shut_rd)
     }
 
     /// M65: does listener `id` still exist (some descriptor of it is open)?
@@ -2167,6 +2183,32 @@ mod tests {
         g.tcp_accept_outside(L, 9).unwrap();
         assert!(g.is_outside(9));
         assert!(g.apply(20, &[ch(9, EVFILT_READ, EV_ADD, 0, 0, 0)]).is_err());
+    }
+
+    /// M66 (Ruling R-BW1): `tcp_write_resets` is `note_write`'s own reset rule, asked before the write: the record-side host
+    /// write tolerates a host reset exactly when this holds, and `note_write` resets the writer exactly when it held.
+    #[test]
+    fn a_write_resets_its_writer_when_its_peer_shut_its_read_side_or_is_gone() {
+        let mut g = conn();
+        assert!(!g.tcp_write_resets(4), "a peer that still reads takes the bytes");
+        assert!(!g.tcp_write_resets(99), "not an end");
+        g.note_shutdown(6, 0).unwrap();
+        assert!(g.tcp_write_resets(4), "the peer shut its read side");
+        assert!(!g.tcp_write_resets(6), "the end that shut its read side is not the one a write resets");
+        g.note_write(4, 1).unwrap();
+        assert!(g.tcp_reset(4) && !g.tcp_write_resets(4), "once reset, a write has nothing left to reset");
+        let mut g = conn();
+        g.close(6).unwrap();
+        assert!(g.tcp_write_resets(4), "the peer is gone");
+        g.note_write(4, 0).unwrap();
+        assert!(!g.tcp_reset(4), "a write of no bytes resets nothing");
+        g.note_write(4, 1).unwrap();
+        assert!(g.tcp_reset(4) && !g.tcp_write_resets(4));
+        // Whatever the rule says before a write is what the write does: a peer that reads is never reset by one.
+        let mut g = conn();
+        assert!(!g.tcp_write_resets(4));
+        g.note_write(4, 5).unwrap();
+        assert!(!g.tcp_reset(4));
     }
 
     #[test]

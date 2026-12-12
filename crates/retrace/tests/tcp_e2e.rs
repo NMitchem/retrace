@@ -930,6 +930,70 @@ fn a_big_write_to_an_end_that_shut_its_read_side_ends_as_native_does() {
     let _ = std::fs::remove_file(&trace);
 }
 
+/// M66 Task 3b (Ruling R-BW1). The piece the recorder writes to the host first (the model's whole 256 KiB, `host_write_exact`)
+/// races the reset the host sends back from the end that shut its read side: natively the reset lands before the write is done
+/// about 4 times in 100 (EPIPE or ECONNRESET, from the write itself), and when the writer is descheduled mid-write far more
+/// often. The recorder treated that answer as its own bug (the banner, exit 70, "the model said the host would take them"), though the
+/// model already says this write resets its writer and the peer discards the bytes whichever the host took. `RETRACE_HOST_SNDBUF`
+/// (a debug-build seam on the record side) shrinks the host's send buffer so the write must wait for ACKs and the reset lands
+/// inside it every time. What is pinned is what the program sees: record's lines are the ones of the run where the host
+/// takes the piece whole (`a_big_write_to_an_end_that_shut_its_read_side_ends_as_native_does`), whichever way the race went,
+/// native's own are among the allowed ones, the recording ends at no bug, and both replays repeat it.
+fn a_reset_that_lands_mid_write(mode: &str, call: &str) {
+    let lines = |first: &str| format!("shutdown SHUT_RD rc=0\n{call} rc=-1 errno={first}\nwrite again rc=-1 errno=EPIPE\nclient read rc=-1 errno=ECONNRESET\n");
+    let n = native(&[mode]);
+    assert_eq!(n.code, Some(0));
+    let nout = String::from_utf8_lossy(&n.stdout).into_owned();
+    assert!(nout == lines("EPIPE") || nout == lines("ECONNRESET"), "native: {nout}");
+    let trace = trace_path();
+    let argv = ["record", "-o", trace.to_str().unwrap(), retrace_guest::TCP_DYN, mode];
+    let rec = util::run_bounded(util::bin(), &argv, &[("RETRACE_HOST_SNDBUF", "16384")], BOUND);
+    let out = String::from_utf8_lossy(&rec.stdout).into_owned();
+    assert_eq!((rec.code, rec.stderr.as_str()), (Some(0), ""), "record: {out}");
+    assert_eq!(out, lines("EPIPE"), "record");
+    for k in 1..=2 {
+        let rp = util::run_bounded(util::bin(), &["replay", trace.to_str().unwrap()], &[], BOUND);
+        assert_eq!((rp.code, rp.stdout.as_slice(), rp.stderr.as_str()), (Some(0), rec.stdout.as_slice(), ""), "replay {k}");
+    }
+    let _ = std::fs::remove_file(&trace);
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "RETRACE_HOST_SNDBUF is a debug-build seam, so without it the race is not forced")]
+fn a_reset_that_lands_mid_write_does_not_stop_the_recording() { a_reset_that_lands_mid_write("shutrdbig", "write"); }
+
+/// The same through one `writev` of three entries (`guest_iovec`'s clip loop, the second copy of the assumption).
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "RETRACE_HOST_SNDBUF is a debug-build seam, so without it the race is not forced")]
+fn a_reset_that_lands_mid_writev_does_not_stop_the_recording() { a_reset_that_lands_mid_write("shutrdbigv", "writev"); }
+
+/// A non-blocking write of 1 MiB to such an end (`write` or one `writev` of three entries): the model takes its 262144 bytes of room and
+/// resets the writer, and the program is answered that count, as it is when the host takes them whole. With the host's send buffer
+/// cut the piece is short, the rest waits for room, and the reset lands while it waits and leaves `POLLHUP` and never `POLLOUT`: that wait
+/// ends at the reset, where it used to wait out `CATCH_UP_SECS` and end the recording at a second bug (`host_write_exact`'s wait, and
+/// the same wait in `guest_iovec`'s clip loop). Native's count is whatever its buffer took, so these rows are pinned by value.
+fn a_reset_that_lands_while_a_clipped_write_waits(mode: &str, call: &str) {
+    let want = format!("shutdown SHUT_RD rc=0\n{call} took bytes: yes\nwrite again rc=-1 errno=EPIPE\nclient read rc=-1 errno=ECONNRESET\n");
+    let trace = trace_path();
+    let argv = ["record", "-o", trace.to_str().unwrap(), retrace_guest::TCP_DYN, mode];
+    let rec = util::run_bounded(util::bin(), &argv, &[("RETRACE_HOST_SNDBUF", "16384")], 60);
+    let out = String::from_utf8_lossy(&rec.stdout).into_owned();
+    assert_eq!((rec.code, rec.stderr.as_str(), out.as_str()), (Some(0), "", want.as_str()), "record");
+    for k in 1..=2 {
+        let rp = util::run_bounded(util::bin(), &["replay", trace.to_str().unwrap()], &[], BOUND);
+        assert_eq!((rp.code, rp.stdout.as_slice(), rp.stderr.as_str()), (Some(0), rec.stdout.as_slice(), ""), "replay {k}");
+    }
+    let _ = std::fs::remove_file(&trace);
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "RETRACE_HOST_SNDBUF is a debug-build seam, so without it the race is not forced")]
+fn a_reset_that_lands_while_a_clipped_write_waits_for_room_ends_the_wait() { a_reset_that_lands_while_a_clipped_write_waits("shutrdbignb", "write"); }
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "RETRACE_HOST_SNDBUF is a debug-build seam, so without it the race is not forced")]
+fn a_reset_that_lands_while_a_clipped_writev_waits_for_room_ends_the_wait() { a_reset_that_lands_while_a_clipped_write_waits("shutrdbignbv", "writev"); }
+
 // ---- M65 task 10e: the post-acceptance review's fixes ----
 
 /// Native, then a recording with `env` added to the recorder's environment: record's stdout and exit are native's, and

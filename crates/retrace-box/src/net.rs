@@ -242,6 +242,20 @@ fn set_host_nonblock(fd: i32, on: bool) {
     }
 }
 
+/// Test seam, debug builds only (as `RETRACE_DEBUG_PANIC` is): `RETRACE_HOST_SNDBUF=<bytes>` shrinks the send buffer of host
+/// descriptor `h` before a clipped write is made to it (`host_write_exact`, `guest_iovec`'s clip), so a write the model says the
+/// host takes whole must wait for ACKs and meets a reset that lands mid-write every time instead of once in a few dozen. Read on
+/// record only (both callers are record-only), never reaches the trace or the program (`RETRACE_*` is stripped from its
+/// environment), and a release build has no such variable. `tcp_e2e`'s `a_reset_that_lands_...` rows set it.
+#[cfg(debug_assertions)]
+pub(crate) fn shrink_host_sndbuf(h: i32) {
+    let Some(sz) = std::env::var("RETRACE_HOST_SNDBUF").ok().and_then(|v| v.parse::<libc::c_int>().ok()) else { return };
+    // SAFETY: `SO_SNDBUF` reads one `c_int` through the pointer, which is a local.
+    unsafe { libc::setsockopt(h, libc::SOL_SOCKET, libc::SO_SNDBUF, &sz as *const _ as *const libc::c_void, 4); }
+}
+#[cfg(not(debug_assertions))]
+pub(crate) fn shrink_host_sndbuf(_h: i32) {}
+
 /// A TCP socket the model can hold: an IPv4 or IPv6 stream.
 fn is_tcp_socket(b: &Box_, fd: u64) -> bool { matches!(b.gkq.socket_type(fd), Some((2 | 30, 1))) }
 
@@ -572,12 +586,22 @@ impl Box_ {
     /// Record-only: write exactly `n` bytes of the call's buffer, from offset `skip`, to the host; between short host
     /// writes it polls `POLLOUT`, bounded by `CATCH_UP_SECS`. A host error is a bug: the model said the host would
     /// take them. The pieces of a parked write and a clipped non-blocking write both come here.
+    ///
+    /// The one error that is not a bug (M66, Ruling R-BW1): the model resets the writer for this write
+    /// (`gkq::tcp_write_resets`: the peer shut its read side, or is gone) and the host's reset reached the writer before the
+    /// write was done (`write_hit_reset`). Whether the reset lands before, during or after a 256 KiB write is a race inside
+    /// the host's kernel (measured: about 4 in 100 natively at the model's own capacity, far more when the writer is
+    /// descheduled), and the peer discards the bytes of such a write whichever the host took, so nothing the program can see
+    /// depends on how many it took. The piece ends there and the call goes on as it does when the host took every byte: it
+    /// waits for the reset to land (`catch_up`) and the host answers `EPIPE`. The piece leaves nothing in the trace and
+    /// replay never runs it. A reset where the model predicts none stays a bug.
     fn host_write_exact(&mut self, num: u64, args: [u64; 8], skip: u64, n: u64) -> Result<(), String> {
         let fd = args[0];
         if matches!(num, SYS_WRITEV | SYS_WRITEV_NOCANCEL) {
             let (ret, err, _, _) = self.guest_iovec(num, args, skip, Some(n))?;
             return if err || ret != skip + n { Err(format!("writev of {n} bytes (after {skip}) on guest fd {fd}: the host answered ret={ret} err={err}")) } else { Ok(()) };
         }
+        if let Some(h) = self.fds.host(fd) { shrink_host_sndbuf(h); }
         let mut done = 0u64;
         while done < n {
             let mut host = args;
@@ -585,16 +609,29 @@ impl Box_ {
             host[2] = n - done;
             // A write call's kernel writes into guest memory are none, so the diff's `writes` are ignored.
             let (ret, _ret1, err, _writes) = self.forward_and_diff(num, host);
+            if err && self.write_hit_reset(fd, ret) { return Ok(()); }
             if err && ret != retrace_arch::EWOULDBLOCK {
                 return Err(format!("write of {} bytes on guest fd {fd}: the model said the host would take them, but it answered errno {ret}", n - done));
             }
             if !err { done += ret; }
             if done < n {
                 let h = self.fds.host(fd).ok_or_else(|| format!("write on guest fd {fd}: no host descriptor"))?;
-                self.wait_host(fd, h, libc::POLLOUT, "room for the rest of a clipped write", |r| r & libc::POLLOUT != 0)?;
+                // A reset that lands while the rest waits for room leaves `POLLHUP` and never `POLLOUT` (measured), so
+                // when the model predicts it, it ends the wait too: the next write then answers the reset, above.
+                let resets = self.gkq.tcp_write_resets(fd);
+                self.wait_host(fd, h, libc::POLLOUT, "room for the rest of a clipped write",
+                               |r| r & libc::POLLOUT != 0 || (resets && r & libc::POLLHUP != 0))?;
             }
         }
         Ok(())
+    }
+
+    /// Record-only: did the host answer a write of `fd`'s with `errno` because the reset the model predicts for it
+    /// (`gkq::tcp_write_resets`) landed before the write was done? `EPIPE` (the end was already closed) and `ECONNRESET`
+    /// (the reset arrived while the write was in progress) are both that; both were measured on the same program, in the
+    /// same state. Any other errno, or either one where the model predicts no reset, is not.
+    pub(crate) fn write_hit_reset(&self, fd: u64, errno: u64) -> bool {
+        matches!(errno as i32, libc::EPIPE | libc::ECONNRESET) && self.gkq.tcp_write_resets(fd)
     }
 
     /// Record-only, before a read: wait until the host holds what the model says the read will see, so the forwarded

@@ -7990,6 +7990,7 @@ impl Box_ {
                     }).collect();
                 }
                 if let Some(cap) = host_cap {
+                    net::shrink_host_sndbuf(host[0] as i32);
                     let mut left = cap;
                     spans.retain_mut(|s| { let keep = left > 0; s.1 = s.1.min(left as usize); left -= s.1 as u64; keep });
                 }
@@ -8033,14 +8034,18 @@ impl Box_ {
                     (ret, _, err) = unsafe { host_svc(num, sa) };
                     self.host_clock = self.host_clock.wrapping_add(host_ticks().wrapping_sub(t0));
                     if host_cap.is_none() { break; }
-                    // M65: the clip is written whole. A host that took less waits for room; one that fails is a bug.
+                    // M65: the clip is written whole. A host that took less waits for room; one that fails is a bug, except for the
+                    // reset the model predicts for this write (M66, `host_write_exact`): the piece ends there, answered as taken whole.
+                    if err && self.write_hit_reset(args[0], ret) { (ret, err) = (want, false); break; }
                     if err && ret != retrace_arch::EWOULDBLOCK {
                         return Err(format!("writev of {want} bytes on guest fd {} (host fd {}): the model said the host would take them, \
                             but it answered errno {ret}", args[0], host[0]));
                     }
                     if !err { done += ret; }
                     if done >= want { (ret, err) = (want, false); break; }
-                    self.wait_host(args[0], host[0] as i32, libc::POLLOUT, "room for the rest of a clipped write", |r| r & libc::POLLOUT != 0)?;
+                    let resets = self.gkq.tcp_write_resets(args[0]);
+                    self.wait_host(args[0], host[0] as i32, libc::POLLOUT, "room for the rest of a clipped write",
+                                   |r| r & libc::POLLOUT != 0 || (resets && r & libc::POLLHUP != 0))?;
                 }
                 let mut writes = Vec::new();
                 if reader {
