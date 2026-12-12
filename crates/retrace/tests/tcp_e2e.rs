@@ -557,8 +557,32 @@ fn child_with_no_timer_accepts_from_the_host() {
     assert_eq!(out, CHILD_LINES);
     let accepted: Vec<_> = retrace_trace::Reader::open(&trace).unwrap().into_iter().filter_map(|e| match e {
         Event::Syscall { num: 30, net: Some(n), .. } => Some(n), _ => None }).collect();
-    assert_eq!(accepted, [retrace_trace::NetNote::Parked, retrace_trace::NetNote::Accepted(retrace_trace::AcceptFrom::Outside)],
-        "the accept parks, then is granted and lands as an accept from outside");
+    assert_eq!(accepted.len(), 2, "{accepted:?}");
+    assert_eq!(accepted[0], retrace_trace::NetNote::Parked);
+    assert!(matches!(&accepted[1], retrace_trace::NetNote::Accepted(retrace_trace::AcceptFrom::Outside { .. })),
+        "the accept parks, then is granted and lands as an accept from outside: {accepted:?}");
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// A sockaddr's port, in host order (`sockaddr_in` and `sockaddr_in6` both carry it at bytes 2..4, big endian).
+fn sockaddr_port(sa: &[u8]) -> u16 { u16::from_be_bytes([sa[2], sa[3]]) }
+
+/// M66 (D7): an accept that reached the host carries the connection's two addresses, both as the host names them. The
+/// local one is the listener's own (its `Bound` port), and the peer is the child on loopback.
+#[test]
+fn an_outside_accept_carries_both_addresses() {
+    let (_, trace) = matches_native_keep(&["child", PEER]);
+    let notes: Vec<_> = retrace_trace::Reader::open(&trace).unwrap().into_iter().filter_map(|e| match e {
+        Event::Syscall { num, net: Some(n), .. } => Some((num, n)), _ => None }).collect();
+    let bound = notes.iter().find_map(|(num, n)| match n {
+        retrace_trace::NetNote::Bound { addr } if *num == 106 => Some(addr.clone()), _ => None }).expect("the listener's Bound note");
+    let conn = notes.iter().find_map(|(num, n)| match n {
+        retrace_trace::NetNote::Accepted(retrace_trace::AcceptFrom::Outside { conn }) if *num == 30 => Some(conn.clone()), _ => None })
+        .expect("an Accepted(Outside) note");
+    assert_eq!(sockaddr_port(&conn.local), sockaddr_port(&bound), "the accepted connection's local port is the listener's: {conn:?}");
+    assert_eq!(&conn.local[4..8], &[127u8, 0, 0, 1], "the local address is the listener's 127.0.0.1: {conn:?}");
+    assert_eq!((conn.peer[1], &conn.peer[4..8]), (2, &[127u8, 0, 0, 1][..]), "the peer is 127.0.0.1: {conn:?}");
+    assert_ne!(sockaddr_port(&conn.peer), sockaddr_port(&conn.local), "the peer's port is its own: {conn:?}");
     let _ = std::fs::remove_file(&trace);
 }
 
@@ -606,8 +630,41 @@ fn kevent_on_an_outside_connection_is_a_wall() {
 /// and the echo back.
 #[test]
 fn connect_timeout_to_an_outside_server_records() {
-    let out = matches_native(&["ctimeout", PEER]);
+    let (out, trace) = matches_native_keep(&["ctimeout", PEER]);
     assert_eq!(out, "the peer serves\nconnect rc=-1 errno=EINPROGRESS\npoll out=1\nSO_ERROR=0\nwrite rc=5\npoll in=1\nread rc=5 data=ping\nwaitpid ok exit=0\n");
+    // M66 (D7): the connect's note carries the connection's two addresses, and the peer's port is the one the child printed.
+    let events = retrace_trace::Reader::open(&trace).unwrap();
+    let conn = events.iter().find_map(|e| match e {
+        Event::Syscall { num: 98, net: Some(retrace_trace::NetNote::Connect(retrace_trace::ConnectVerdict::Outside { conn })), .. } => Some(conn.clone()),
+        _ => None,
+    }).expect("the connect's Outside note");
+    assert_eq!((conn.peer[1], &conn.peer[4..8]), (2, &[127u8, 0, 0, 1][..]), "the peer is 127.0.0.1: {conn:?}");
+    assert_eq!((conn.local[1], &conn.local[4..8]), (2, &[127u8, 0, 0, 1][..]), "the local end is 127.0.0.1: {conn:?}");
+    assert_eq!(u64::from(sockaddr_port(&conn.peer)), printed_port(&events), "the peer port is the one the child printed: {conn:?}");
+    assert_ne!(sockaddr_port(&conn.local), sockaddr_port(&conn.peer), "an ephemeral local port: {conn:?}");
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// The decimal number the child wrote to the pipe the program read before its `connect`, from the one-byte reads' recorded
+/// bytes. A read that changed nothing (the same digit twice into one buffer) leaves no write, so it repeats the last byte.
+fn printed_port(events: &[Event]) -> u64 {
+    let mut text = String::new();
+    let mut last: Option<u8> = None;
+    for e in events {
+        match e {
+            Event::Syscall { num: 98, .. } => break,
+            Event::Syscall { num: 3 | 396, args, ret: 1, err: false, writes, .. } if args[2] == 1 => {
+                let at = writes.iter().find(|w| w.ipa <= args[1] && args[1] < w.ipa + w.bytes.len() as u64)
+                    .map(|w| w.bytes[(args[1] - w.ipa) as usize]);
+                let Some(b) = at.or(last) else { panic!("a one-byte read with no recorded byte and none before it: {e:?}") };
+                last = Some(b);
+                if b == b'\n' { break; }
+                text.push(b as char);
+            }
+            _ => {}
+        }
+    }
+    text.parse().unwrap_or_else(|_| panic!("the child's line is not a number: {text:?}"))
 }
 
 /// One thread blocked with no deadline in `kevent` (the mio and tokio shape) or `poll` on a listener, while a peer

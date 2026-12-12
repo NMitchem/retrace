@@ -8,7 +8,8 @@ use std::path::Path;
 use retrace_box::{ExecRefusal, SpawnFail};
 use std::rc::Rc;
 use retrace_box::{Box_, FaultAction, Stage2, Stop};
-use retrace_trace::{Writer, Event, Region, NetNote};
+use retrace_trace::{Writer, Event, OutsideWake, Region, NetNote};
+use std::collections::BTreeMap;
 use retrace_arch::{wall, Unsupported, WallCategory, SYS_EXIT};
 pub use retrace_box::thread::{BlockReason, ThreadState, ThreadCtx};
 pub use retrace_box::{Excl, SetBy};
@@ -2465,8 +2466,11 @@ pub enum Armed {
 /// a torn tail. Cheap to clone (the events are shared), so every session a debugger opens uses ONE
 /// decode of the file. Before this, each session re-read and re-checked it (t0 M3: seconds of CPU
 /// per session on a 97.6 MB trace, 64 % of it CRC).
+///
+/// M66 (D3): `events` holds no `Event::OutsideWake`; `load` splits them out into `wakes`, keyed by the number of other
+/// events before each (see `split_wakes`), so a debugger position `(n, k)` never counts one.
 #[derive(Clone)]
-pub struct DecodedTrace { events: Rc<[Event]>, truncated: bool }
+pub struct DecodedTrace { events: Rc<[Event]>, wakes: Rc<BTreeMap<usize, OutsideWake>>, truncated: bool }
 
 /// M57 §3e (R4): why `trace` cannot replay on this Mac, or None. Only a recording carrying a cache UUID is checked;
 /// a static one, a torn header, another format and an unreadable file give None and are left to `DecodedTrace::load`.
@@ -2483,6 +2487,25 @@ pub fn host_refusal(trace: &Path) -> Option<String> {
     }
 }
 
+/// M66 (D3): take the outside wakes out of a recording's events. A wake is not a landmark, so removing it keeps every
+/// position `(n, k)` meaning what it did; each is keyed by the number of non-wake events before it in the file, the
+/// opening snapshot included, which is the `idx` a replay holds once it has consumed the landmark before the wake.
+/// Two wakes with one key (nothing between them) are an error: record appends at most one per scheduling point.
+pub fn split_wakes(events: Vec<Event>) -> Result<(Vec<Event>, BTreeMap<usize, OutsideWake>), String> {
+    let mut kept = Vec::with_capacity(events.len());
+    let mut wakes = BTreeMap::new();
+    for e in events {
+        match e {
+            Event::OutsideWake(w) => {
+                let k = kept.len();
+                if wakes.insert(k, w).is_some() { return Err(format!("two outside wakes before event {k}")); }
+            }
+            e => kept.push(e),
+        }
+    }
+    Ok((kept, wakes))
+}
+
 impl DecodedTrace {
     pub fn load(trace_path: &Path) -> Result<Self, String> {
         // M57 §3e backstop: a foreign cache is refused before anything is decoded or restored.
@@ -2496,9 +2519,14 @@ impl DecodedTrace {
             if let Some(skew) = retrace_trace::Reader::format_skew(trace_path)
                 .map_err(|e| format!("cannot open trace: {e}"))? { return Err(skew); }
         }
-        Ok(DecodedTrace { events: events.into(), truncated })
+        let (events, wakes) = split_wakes(events)?;
+        Ok(DecodedTrace { events: events.into(), wakes: Rc::new(wakes), truncated })
     }
+    /// The recording's landmarks, in order. Never an `Event::OutsideWake`: those are `wakes`.
     pub fn events(&self) -> &[Event] { &self.events }
+    /// M66 (D3): the outside wakes, by the number of events (the opening snapshot included) before each, which is
+    /// `ReplaySession::idx` once the landmark before it is consumed.
+    pub fn wakes(&self) -> &BTreeMap<usize, OutsideWake> { &self.wakes }
     /// M50 §3c (R5): whether the recording has its end. See `trace_complete`.
     pub fn is_complete(&self) -> bool { trace_complete(&self.events) }
 }
@@ -5325,5 +5353,49 @@ pub fn replay_opts(trace_path: &Path, sink: Option<Box<dyn OutputSink>>) -> Resu
         // M42 §3f: plain replay never arms a debug register either; see record_box's twin assert.
         assert!(s.dbg_excl().is_none(), "plain replay set the exclusive shadow at landmark {}", s.landmark());
         if let Advance::Exited(report) = adv { return Ok(report); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use retrace_trace::{OutsideWake, Regs, WakeAt};
+
+    fn snap() -> Event { Event::Snapshot { regs: Regs { x: [0; 31], pc: 0, sp_el0: 0, cpsr: 0 }, mem: vec![] } }
+    fn sys(num: u64) -> Event {
+        Event::Syscall { num, args: [0; 8], ret: 0, ret1: 0, err: false, writes: vec![], thread: 0, clock: 0, net: None }
+    }
+    fn wake(thread: u32) -> OutsideWake { OutsideWake { thread, clock: 7, at: WakeAt::Entry, ready: vec![] } }
+
+    #[test]
+    fn wakes_are_split_out_by_the_count_of_events_before_them() {
+        let w = wake(1);
+        let (events, wakes) = split_wakes(vec![snap(), sys(3), Event::OutsideWake(w.clone()), sys(4)]).unwrap();
+        assert_eq!(events, vec![snap(), sys(3), sys(4)]);
+        assert_eq!(wakes.len(), 1);
+        assert_eq!(wakes.get(&2), Some(&w));
+    }
+
+    #[test]
+    fn two_wakes_before_one_event_are_refused() {
+        let evs = vec![snap(), sys(3), Event::OutsideWake(wake(0)), Event::OutsideWake(wake(1)), sys(4)];
+        assert_eq!(split_wakes(evs).unwrap_err(), "two outside wakes before event 2");
+    }
+
+    #[test]
+    fn a_loaded_trace_keeps_its_wakes_apart_from_its_events() {
+        let path = std::env::temp_dir().join(format!("retrace-core-wakes-{}.bin", std::process::id()));
+        let w = wake(2);
+        {
+            let mut wr = Writer::create(&path).unwrap();
+            for e in [snap(), sys(3), Event::OutsideWake(w.clone()), sys(4)] { wr.append(&e).unwrap(); }
+        }
+        let t = DecodedTrace::load(&path);
+        let _ = std::fs::remove_file(&path);
+        let t = t.unwrap();
+        assert_eq!(t.events().len(), 3);
+        assert!(t.events().iter().all(|e| !matches!(e, Event::OutsideWake(_))), "no wake among the events");
+        assert_eq!(t.wakes().get(&2), Some(&w));
+        assert_eq!(t.wakes().len(), 1);
     }
 }

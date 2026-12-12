@@ -11,7 +11,7 @@
 //! - `backlog_wall`: a connect to a listener whose queue is full (both sides, a pure function of the model);
 //! - `reap_held` / `net_after`: the record-only host descriptors follow the model's pending ends.
 use super::*;
-use retrace_trace::{AcceptFrom, ConnectVerdict, NetNote};
+use retrace_trace::{AcceptFrom, ConnAddrs, ConnectVerdict, NetNote};
 use std::collections::{BTreeMap, VecDeque};
 
 /// How long a catch-up waits for the host to show what the model says is there before it calls it a bug.
@@ -135,6 +135,14 @@ fn host_name(fd: i32, peer: bool) -> Option<Vec<u8>> {
     if rc != 0 { return None; }
     let sa_len = (ss.ss_len as usize).min(len as usize).min(std::mem::size_of_val(&ss));
     Some(unsafe { std::slice::from_raw_parts(&ss as *const _ as *const u8, sa_len) }.to_vec())
+}
+
+/// M66 (D7), record-only: the two addresses of the outside connection host descriptor `h` holds, as the host's `getsockname` and
+/// `getpeername` give them. A host that cannot name a connection it has just made is a bug (`what` names the call).
+fn conn_addrs(h: i32, what: &str) -> Result<ConnAddrs, String> {
+    let local = host_name(h, false).ok_or_else(|| format!("{what}: the host's getsockname of the outside connection (host fd {h}) failed"))?;
+    let peer = host_name(h, true).ok_or_else(|| format!("{what}: the host's getpeername of the outside connection (host fd {h}) failed"))?;
+    Ok(ConnAddrs { local, peer })
 }
 
 /// Host milliseconds, rounded up, for `ticks` of the synthetic clock (`stall::TICKS_PER_SEC`), at most `i32::MAX` (`poll`'s
@@ -272,7 +280,8 @@ impl Box_ {
     /// Record-only: the note for a forwarded socket call, from the host. `None` for a call with nothing to learn.
     /// - `listen`: `Bound`, the host's `getsockname` of the listener (an ephemeral port is the host's choice);
     /// - `connect` on a TCP socket: the verdict (see `connect_note`);
-    /// - `accept` on a guest listener that reached the host (no connection was held): `Accepted(Outside)`.
+    /// - `accept` on a guest listener that reached the host (no connection was held): `Accepted(Outside)`, with the
+    ///   connection's two addresses (M66).
     pub fn net_note(&mut self, num: u64, args: [u64; 8], ret: u64, err: bool) -> Result<Option<NetNote>, String> {
         if self.stall.is_none() { return Ok(None); }
         match num {
@@ -282,8 +291,11 @@ impl Box_ {
                 Ok(Some(NetNote::Bound { addr }))
             }
             retrace_arch::SYS_CONNECT | retrace_arch::SYS_CONNECT_NOCANCEL => self.connect_note(num, args, ret, err),
-            retrace_arch::SYS_ACCEPT | retrace_arch::SYS_ACCEPT_NOCANCEL if !err && self.gkq.listener_of(args[0]).is_some() =>
-                Ok(Some(NetNote::Accepted(AcceptFrom::Outside))),
+            retrace_arch::SYS_ACCEPT | retrace_arch::SYS_ACCEPT_NOCANCEL if !err && self.gkq.listener_of(args[0]).is_some() => {
+                // `ret` is the new guest descriptor, bound by the forward.
+                let h = self.fds.host(ret).ok_or_else(|| format!("accept on guest fd {}: the new guest fd {ret} has no host descriptor", args[0]))?;
+                Ok(Some(NetNote::Accepted(AcceptFrom::Outside { conn: conn_addrs(h, &format!("accept on guest fd {}", args[0]))? })))
+            }
             _ => Ok(None),
         }
     }
@@ -300,7 +312,25 @@ impl Box_ {
         if err && ret != EINPROGRESS { return Ok(None); }
         let Some(h) = self.fds.host(fd) else { return Ok(None) };
         let target = reached(addr);
-        if !Self::is_this_machine(addr) { return Ok(Some(NetNote::Connect(ConnectVerdict::Outside))); }
+        if !Self::is_this_machine(addr) {
+            // Another machine. A connect still in progress has no peer for `getpeername` yet (ENOTCONN), so its peer is the
+            // address the program passed; a connect that completed is named by the host like any other.
+            let what = format!("connect on guest fd {fd}");
+            let conn = if err {
+                let local = host_name(h, false).ok_or_else(|| format!("{what}: the host's getsockname failed (host fd {h})"))?;
+                let peer = match host_name(h, true) {
+                    Some(p) => p,
+                    None => {
+                        let sa = self.read_va_checked(args[1], (args[2] as usize).clamp(2, 255))
+                            .ok_or_else(|| format!("{what}: the address at {:#x} is not readable after the call", args[1]))?;
+                        let n = (sa[0] as usize).clamp(2, sa.len());
+                        sa[..n].to_vec()
+                    }
+                };
+                ConnAddrs { local, peer }
+            } else { conn_addrs(h, &what)? };
+            return Ok(Some(NetNote::Connect(ConnectVerdict::Outside { conn })));
+        }
         if err {
             let r = self.wait_host(fd, h, libc::POLLOUT, "the connect's verdict (POLLOUT or POLLHUP)",
                                    |r| r & (libc::POLLOUT | libc::POLLHUP) != 0)?;
@@ -313,13 +343,16 @@ impl Box_ {
         }
         // Connected. Which connection on which guest listener is ours?
         let me = host_name(h, false).ok_or_else(|| format!("connect: the host's getsockname of guest fd {fd} failed"))?;
-        let Some((mp, ma, _)) = canon(&me) else { return Ok(Some(NetNote::Connect(ConnectVerdict::Outside))) };
+        let outside = || -> Result<Option<NetNote>, String> {
+            Ok(Some(NetNote::Connect(ConnectVerdict::Outside { conn: conn_addrs(h, &format!("connect on guest fd {fd}"))? })))
+        };
+        let Some((mp, ma, _)) = canon(&me) else { return outside() };
         match self.take_ours(port, target, (mp, ma))? {
             Some((id, hfd)) => {
                 self.net_held.staged = Some(hfd);
                 Ok(Some(NetNote::Connect(ConnectVerdict::InProgram { listener: id })))
             }
-            None => Ok(Some(NetNote::Connect(ConnectVerdict::Outside))),
+            None => outside(),
         }
     }
 
@@ -389,7 +422,8 @@ impl Box_ {
         let lfd = args[0];
         let Some(id) = self.gkq.listener_of(lfd) else { return Ok(None) };
         let (hfd, from) = if let Some(fd) = self.net_held.outside_held.get_mut(&id).and_then(VecDeque::pop_front) {
-            (fd, AcceptFrom::Outside)
+            // M66 (D7): the connection's two addresses, as the host names them.
+            (fd, AcceptFrom::Outside { conn: conn_addrs(fd, &format!("accept on guest fd {lfd}"))? })
         } else if let Some(&end) = self.gkq.pending_ends(id).first() {
             let fd = self.net_held.held.remove(&end)
                 .ok_or_else(|| format!("accept on guest fd {lfd}: the model has a pending connection (end {end}) that record holds no host descriptor for"))?;
@@ -621,7 +655,7 @@ impl Box_ {
                         let res = match v {
                             ConnectVerdict::InProgram { listener } => self.gkq.tcp_connect_in(fd, *listener),
                             ConnectVerdict::Refused => self.gkq.tcp_refused(fd),
-                            ConnectVerdict::Outside => self.gkq.tcp_outside(fd),
+                            ConnectVerdict::Outside { .. } => self.gkq.tcp_outside(fd),
                         };
                         res?;
                         // A blocking connect's refusal was delivered by the return itself (T0-reads).
@@ -657,7 +691,7 @@ impl Box_ {
                 if self.gkq.listener_of(fd).is_none() { return Ok(false); }
                 match net {
                     Some(NetNote::Accepted(AcceptFrom::InProgram)) => { self.gkq.tcp_accept_in(fd, ret)?; }
-                    Some(NetNote::Accepted(AcceptFrom::Outside)) => self.gkq.tcp_accept_outside(fd, ret)?,
+                    Some(NetNote::Accepted(AcceptFrom::Outside { .. })) => self.gkq.tcp_accept_outside(fd, ret)?,
                     Some(other) => return Err(format!("accept: the landmark carries {other:?}, not an accept")),
                     None => return Err(format!("accept on fd {fd}: the landmark carries no note")),
                 }
