@@ -17,13 +17,16 @@
 //                                 (tcp_dyn's `childacceptread*`)
 //   tcp_peer_dyn serve            listen on 127.0.0.1:0, print the port and a newline, accept one, echo one line, exit 0
 //   M66: the modes below start their action only after the program's go (one byte on stdin), and print on a pipe the program reads, so that
-//   what a row shows never depends on how the two programs interleave. `goconnect`, `goclose` and `goserve` act 150 ms after the go, so
-//   that a program that blocks right after sending it is already waiting when the peer answers:
+//   what a row shows never depends on how the two programs interleave. `goconnect`, `goexchange`, `goclose` and `goserve` act 250 ms after
+//   each go, so that a program that blocks right after sending it is already waiting when the peer answers (a row that counts the
+//   program's wakes sends one go per step it counts, so the count is fixed by construction):
 //   tcp_peer_dyn goconnect <port> <line>  read the go, connect to 127.0.0.1:<port>, send "<line>\n", read one line and print it, exit 0
+//   tcp_peer_dyn goexchange <port> <line>  read the go, connect to 127.0.0.1:<port>, read a second go, send "<line>\n", read one line and
+//                                 print it, exit 0 (the connect and the line are two steps the program can wait on one at a time)
 //   tcp_peer_dyn goserve          listen on 127.0.0.1:0, print the port and a newline, accept one, read the go, send "hello\n", read one line, exit 0
 //   tcp_peer_dyn godrain <port> <n>  connect to 127.0.0.1:<port>, read the go, read up to <n> bytes (until the other end closes), print
 //                                 "drained <count> bytes sum <sum>", exit 0
-//   tcp_peer_dyn goclose <port>   connect to 127.0.0.1:<port>, read the go, close, exit 0
+//   tcp_peer_dyn goclose <port>   read the go, connect to 127.0.0.1:<port>, read a second go, close, exit 0
 //   tcp_peer_dyn rstconnect <port> connect to 127.0.0.1:<port> and close at once with SO_LINGER 0, which resets the connection; wait 300 ms
 //                                 for the reset to reach the listener's side, print "done\n", exit 0 (tcp_dyn's `rstqueued` and `rstheld`)
 #include <arpa/inet.h>
@@ -55,7 +58,7 @@ static int await_go(void) {
 
 /// What a go-timed mode waits after the go before it acts (see the header).
 static void go_delay(void) {
-    struct timespec t = { 0, 150000000L };
+    struct timespec t = { 0, 250000000L };
     nanosleep(&t, 0);
 }
 
@@ -185,6 +188,28 @@ int main(int argc, char **argv) {
         fflush(stdout);
         return 0;
     }
+    if (argc >= 4 && !strcmp(argv[1], "goexchange")) {
+        if (!await_go()) return 4;
+        go_delay();
+        struct sockaddr_in a;
+        memset(&a, 0, sizeof a);
+        a.sin_len = sizeof a;
+        a.sin_family = AF_INET;
+        a.sin_port = htons(atoi(argv[2]));
+        inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+        int s = socket(AF_INET, SOCK_STREAM, 0);
+        if (connect(s, (struct sockaddr *)&a, sizeof a) != 0) return 2;
+        if (!await_go()) return 6;
+        go_delay();
+        char out[256];
+        int n = snprintf(out, sizeof out, "%s\n", argv[3]);
+        if (write(s, out, n) != n) return 3;
+        char buf[256];
+        if (readline(s, buf, sizeof buf) == 0) return 5;
+        fputs(buf, stdout);
+        fflush(stdout);
+        return 0;
+    }
     if (argc >= 4 && !strcmp(argv[1], "godrain")) {
         struct sockaddr_in a;
         memset(&a, 0, sizeof a);
@@ -216,9 +241,12 @@ int main(int argc, char **argv) {
         a.sin_family = AF_INET;
         a.sin_port = htons(atoi(argv[2]));
         inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
-        int s = socket(AF_INET, SOCK_STREAM, 0);
-        if (connect(s, (struct sockaddr *)&a, sizeof a) != 0) return 2;
+        int s;
         if (!await_go()) return 4;
+        go_delay();
+        s = socket(AF_INET, SOCK_STREAM, 0);
+        if (connect(s, (struct sockaddr *)&a, sizeof a) != 0) return 2;
+        if (!await_go()) return 6;
         go_delay();
         close(s);
         return 0;

@@ -6,15 +6,18 @@
 // how long the program took to reach the call changes nothing (M65 task 10f). The peer's own lines come back on a pipe that is its stdout,
 // and the program prints them after the peer has exited, at a fixed place.
 //
-//   outside_dyn ctlshape <peer>   thread B waits 60 s in pthread_cond_timedwait; main starts a `goconnect` peer, sends its go and blocks in
-//                                 accept, reads the peer's line, replies, signals B and joins (charpente's `ctl` shape)
+//   outside_dyn ctlshape <peer>   thread B waits 60 s in pthread_cond_timedwait; main starts a `goexchange` peer, sends its go and blocks in
+//                                 accept, sends the second go and blocks reading the peer's line, replies, signals B and joins (charpente's
+//                                 `ctl` shape): two waits on the peer, one go each, so a recording holds exactly two wakes
 //   outside_dyn pumpread <peer>   main connects to a `goserve` peer; thread A blocks reading the connection while thread B, runnable, prints
 //                                 and then sends the go that makes the peer write (realtime_resume's proxy pump)
 //   outside_dyn fullwrite <peer>  a blocking write of 4 MiB to a `godrain` peer, with the go sent first
 //   outside_dyn twoaccept <peer>  two threads blocked in accept on one listener, two `goconnect` peers; the results print sorted
 //   outside_dyn rcvtimeo <peer>   a 200 ms SO_RCVTIMEO read on a connection whose peer never sends
 //   outside_dyn timeobefore <peer> the same with the timeout set before connect, then a read that waits for the peer's "hello"
-//   outside_dyn peerclose <peer>  a parked read whose peer closes: it returns 0
+//   outside_dyn peerclose <peer>  a `goclose` peer connects at the first go and closes at the second: a parked accept, then a parked read
+//                                 that returns 0, so a recording holds exactly two wakes, the second with POLLHUP
+//   outside_dyn waitallaccept <peer> accept, a recv(MSG_WAITALL) of 6 bytes, then a second accept that must park, each with its own peer
 //   outside_dyn exitparked <peer> main exits 0 while thread A is parked reading a silent connection
 //   outside_dyn sigparked <peer>  a handled SIGUSR1 to a thread parked reading a silent connection (a wall under retrace)
 //   outside_dyn sendmsgfull <peer> a blocking sendmsg of 4 MiB to a `godrain` peer that has no go yet, so the host takes only part of it
@@ -176,11 +179,12 @@ static void mode_ctlshape(const char *peer) {
     pthread_create(&b, 0, cv_waiter, 0);
     char ps[16];
     snprintf(ps, sizeof ps, "%d", port);
-    struct peer p = spawn_peer(peer, "goconnect", ps, "ping");
+    struct peer p = spawn_peer(peer, "goexchange", ps, "ping");
     go_now(&p);
     int c = accept(l, 0, 0);
     if (c < 0) { RC("accept", c); exit(1); }
     SAY("accepted");
+    go_now(&p);
     char line[64];
     readline(c, line, sizeof line);
     SAY("read: %s", line);
@@ -359,6 +363,7 @@ static void mode_peerclose(const char *peer) {
     char ps[16];
     snprintf(ps, sizeof ps, "%d", port);
     struct peer p = spawn_peer(peer, "goclose", ps, 0);
+    go_now(&p);
     int c = accept(l, 0, 0);
     if (c < 0) { RC("accept", c); exit(1); }
     SAY("accepted");
@@ -367,6 +372,40 @@ static void mode_peerclose(const char *peer) {
     RC("read", read(c, b, sizeof b));
     reap(&p, "peer");
     close(c);
+    close(l);
+}
+
+// ---- waitallaccept ----
+// The first connection's `recv(MSG_WAITALL)` leaves nothing behind that a later accept by the same thread could be mistaken for: the
+// second accept parks (its peer connects 250 ms after its go) and is woken by that connection.
+static void mode_waitallaccept(const char *peer) {
+    int port;
+    int l = listener(&port);
+    char ps[16];
+    snprintf(ps, sizeof ps, "%d", port);
+    struct peer p1 = spawn_peer(peer, "goconnect", ps, "abcde");
+    go_now(&p1);
+    int c1 = accept(l, 0, 0);
+    if (c1 < 0) { RC("accept", c1); exit(1); }
+    SAY("accepted 1");
+    char b[16];
+    long n = recv(c1, b, 6, MSG_WAITALL);
+    if (n > 0) SAY("recv %ld bytes: %.*s", n, (int)n - 1, b);
+    else RC("recv", n);
+    RC("reply", write(c1, "ok\n", 3));
+    reap(&p1, "peer one");
+    close(c1);
+    struct peer p2 = spawn_peer(peer, "goconnect", ps, "xyz");
+    go_now(&p2);
+    int c2 = accept(l, 0, 0);
+    if (c2 < 0) { RC("accept", c2); exit(1); }
+    SAY("accepted 2");
+    char line[16];
+    readline(c2, line, sizeof line);
+    SAY("read: %s", line);
+    RC("reply", write(c2, "ok\n", 3));
+    reap(&p2, "peer two");
+    close(c2);
     close(l);
 }
 
@@ -455,6 +494,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(m, "rcvtimeo")) mode_rcvtimeo(peer);
     else if (!strcmp(m, "timeobefore")) mode_timeobefore(peer);
     else if (!strcmp(m, "peerclose")) mode_peerclose(peer);
+    else if (!strcmp(m, "waitallaccept")) mode_waitallaccept(peer);
     else if (!strcmp(m, "exitparked")) mode_exitparked(peer);
     else if (!strcmp(m, "sigparked")) mode_sigparked(peer);
     else if (!strcmp(m, "sendmsgfull")) mode_sendmsgfull(peer);

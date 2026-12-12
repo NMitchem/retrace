@@ -852,6 +852,10 @@ impl Box_ {
     pub fn park_socket_call(&mut self, num: u64, args: [u64; 8], verdict: ParkVerdict) -> Result<Park, String> {
         // A park decision's answer belongs to the call it was made for (record: the arm that follows takes it at once).
         self.net_held.slots.answer = None;
+        // A `MSG_WAITALL` length belongs to the read this thread is parked in. Any later call by the thread (the re-issued read, an
+        // accept, a write) finds it gone, so a completed or timed-out read leaves nothing behind (a wake clears it too).
+        let tid = self.threads.current();
+        self.net_held.slots.waitall.remove(&tid);
         if !retrace_arch::is_socket_wait(num) || matches!(num, 27 | 401) { return Ok(Park::No); }
         if let Some(kind) = self.outside_call(num, args) { return self.park_outside(num, args, kind, verdict); }
         Ok(if self.park_in_program(num, args)? { Park::InProgram } else { Park::No })
@@ -907,8 +911,10 @@ impl Box_ {
                 Ok((!host_ready(h, libc::POLLIN, None)).then_some(0))
             }
             OutCall::Read { waitall } => {
-                match waitall { Some(len) => { self.net_held.slots.waitall.insert(tid, len); } None => { self.net_held.slots.waitall.remove(&tid); } }
-                Ok((!host_ready(h, libc::POLLIN, waitall)).then_some(0))
+                let parks = !host_ready(h, libc::POLLIN, waitall);
+                // Only a read that parks keeps its length, for as long as it is parked (`look_host` judges the wake by it).
+                if let (true, Some(len)) = (parks, waitall) { self.net_held.slots.waitall.insert(tid, len); }
+                Ok(parks.then_some(0))
             }
             OutCall::Write { len } => self.outside_write_piece(num, args, h, len),
             OutCall::Msg { len } => self.outside_sendmsg(num, args, h, len),
@@ -1017,9 +1023,7 @@ impl Box_ {
         if !err || ret != retrace_arch::EWOULDBLOCK || self.stall.is_none() { return Ok(false); }
         let Some(kind) = self.outside_call(num, args) else { return Ok(false) };
         if matches!(kind, OutCall::Write { .. } | OutCall::Msg { .. }) { return Ok(false); }
-        if let OutCall::Read { waitall } = kind {
-            match waitall { Some(len) => { self.net_held.slots.waitall.insert(self.threads.current(), len); } None => { self.net_held.slots.waitall.remove(&self.threads.current()); } }
-        }
+        if let OutCall::Read { waitall: Some(len) } = kind { self.net_held.slots.waitall.insert(self.threads.current(), len); }
         self.park_outside(num, args, kind, ParkVerdict::Recorded(Some(0)))?;
         Ok(true)
     }

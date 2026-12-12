@@ -123,13 +123,26 @@ impl Box_ {
             events: on(fd).fold(0, |e, w| e | w.events),
             revents: 0,
         }).collect();
+        // Part of a `MSG_WAITALL` read's bytes is not what it waits for: every read parked on the descriptor is a `MSG_WAITALL` one for
+        // more bytes than the host holds (a plain read, an accept or a write on it is never partial; the peer's close is `POLLHUP`, which
+        // `host_ready` counts as enough). Such a descriptor is polled without `POLLIN` for this pass, so the wait sleeps in `poll` instead
+        // of returning at once with bytes it will not take.
+        let partial = |fd: u64, h: i32| {
+            let mut readers = on(fd).filter(|w| w.kind == WatchKind::Read).peekable();
+            readers.peek().is_some() && readers.all(|w| self.net_held.slots.waitall.get(&w.thread)
+                .is_some_and(|&len| !net::host_ready(h, libc::POLLIN, Some(len))))
+        };
         let partial_possible = watches.iter().any(|w| w.kind == WatchKind::Read && self.net_held.slots.waitall.contains_key(&w.thread));
         // A wrapped (huge) difference is not a wait; the clock never moves backwards.
         let limit = wait_ticks.map(|k| if k > (1 << 62) { 0 } else { k });
         let no_wait = matches!(at, WakeAt::Entry) || limit == Some(0);
         let start = host_ticks();
         loop {
-            for p in pf.iter_mut() { p.revents = 0; }
+            for (p, &fd) in pf.iter_mut().zip(&fds) {
+                p.revents = 0;
+                p.events = on(fd).fold(0, |e, w| e | w.events);
+                if partial(fd, p.fd) { p.events &= !libc::POLLIN; }
+            }
             let held_now = fds.iter().any(|&fd| held(fd));
             let ms = if no_wait || held_now { 0 }
                 else if partial_possible { 1 }
@@ -140,18 +153,11 @@ impl Box_ {
             for (i, &fd) in fds.iter().enumerate() {
                 let mut eff = pf[i].revents;
                 if held(fd) { eff |= libc::POLLIN; }
-                // Part of a `MSG_WAITALL` read's bytes is not what it waits for.
-                if eff & libc::POLLIN != 0 && eff & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) == 0 && !held(fd) {
-                    let readers: Vec<&Watch> = on(fd).filter(|w| w.kind != WatchKind::Write).collect();
-                    if !readers.is_empty() && readers.iter().all(|w| self.net_held.slots.waitall.get(&w.thread)
-                        .is_some_and(|&len| !net::host_ready(pf[i].fd, libc::POLLIN, Some(len)))) {
-                        eff &= !libc::POLLIN;
-                    }
-                }
                 if on(fd).any(|w| qualifies(w.kind, eff)) { ready.push(WakeReady::Fd { fd, revents: eff }); }
             }
             if !ready.is_empty() {
-                let clock = if matches!(at, WakeAt::Entry) { 0 } else { host_ticks().wrapping_sub(start) };
+                // A look that does not wait (an entry look, or an idle pass with nothing to wait out) records 0, however long its poll took.
+                let clock = if no_wait { 0 } else { host_ticks().wrapping_sub(start) };
                 return Some(OutsideWake { thread: self.threads.current() as u32, clock, at, ready });
             }
             if no_wait { return None; }
@@ -173,6 +179,8 @@ impl Box_ {
             }
             for x in on.iter().filter(|x| qualifies(x.kind, *revents)) {
                 self.sockpark.forget(x.thread);
+                // The wake ends the wait the `MSG_WAITALL` length belonged to.
+                self.net_held.slots.waitall.remove(&x.thread);
                 self.threads.wake(x.thread).map_err(|m| Unsupported::from_marked(&m).unwrap_or_else(|| Unsupported::new(WallCategory::Threads, m)))?;
             }
         }

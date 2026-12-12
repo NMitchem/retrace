@@ -64,20 +64,25 @@ fn outside_parks(trace: &Path) -> Vec<(u32, u64, u64)> {
     parks(trace).into_iter().filter_map(|(t, n, note)| match note { NetNote::OutsideParked { sent } => Some((t, n, sent)), _ => None }).collect()
 }
 
-/// charpente's `ctl` shape: thread B waits 60 s in `pthread_cond_timedwait` while main blocks in `accept` for a peer that
-/// connects 150 ms after the go. Natively B waits and main's accept returns after the peer's connect. Under M65 this was a wall
-/// (a connection from outside the program while the clock runs). The recording holds one wake, taken at the idle point, whose
-/// `clock` is the real wait for the peer, not the 60 s of B's deadline.
+/// charpente's `ctl` shape: thread B waits 60 s in `pthread_cond_timedwait` while main blocks in `accept` for a peer that connects 250 ms
+/// after its go, then (after a second go) blocks reading the peer's line, which comes 250 ms after that. Natively B waits and each
+/// of main's calls returns after the peer's step. Under M65 this was a wall (a connection from outside the program while the clock
+/// runs). The recording holds exactly two wakes, both taken at the idle point, one per wait on the peer: the count is fixed by
+/// construction, since each peer step follows its own go and nothing else the peer does can make a thread ready. The clocks are the
+/// real waits for the peer, not the 60 s of B's deadline.
 #[test]
 fn ctl_shape_records() {
     let (out, trace) = matches_native_keep("ctlshape");
     assert_eq!(out, "accepted\nread: ping\nreply rc=9\nb woke: signalled\npeer ended exit=0 said: ack ping\n");
     let w = wakes(&trace);
-    assert_eq!(w.len(), 1, "one outside wake: {w:?}");
-    assert!(matches!(w[0].at, WakeAt::Idle { .. }), "taken at the idle point: {:?}", w[0]);
-    assert!(w[0].clock > 0 && w[0].clock < 5 * TICKS_PER_SEC,
-        "the clock moved by the peer's wait ({} ticks), not by B's 60 s ({})", w[0].clock, 60 * TICKS_PER_SEC);
-    assert!(outside_parks(&trace).iter().any(|&(_, num, sent)| matches!(num, 30 | 404) && sent == 0), "the accept parked: {:?}", parks(&trace));
+    assert_eq!(w.len(), 2, "one wake for the accept and one for the read: {w:?}");
+    assert!(w.iter().all(|w| matches!(w.at, WakeAt::Idle { .. })), "both taken at the idle point: {w:?}");
+    let total: u64 = w.iter().map(|w| w.clock).sum();
+    assert!(w.iter().all(|w| w.clock > 0) && total < 5 * TICKS_PER_SEC,
+        "the clock moved by the peer's waits ({total} ticks), not by B's 60 s ({}): {w:?}", 60 * TICKS_PER_SEC);
+    let p = outside_parks(&trace);
+    assert!(p.iter().any(|&(_, num, sent)| matches!(num, 30 | 404) && sent == 0), "the accept parked: {:?}", parks(&trace));
+    assert!(p.iter().any(|&(_, num, sent)| matches!(num, 3 | 396) && sent == 0), "the read parked: {:?}", parks(&trace));
     let _ = std::fs::remove_file(&trace);
 }
 
@@ -142,9 +147,11 @@ fn a_timeout_set_before_connect_applies_to_the_outside_end() {
 fn a_peers_close_wakes_a_parked_read_with_end_of_file() {
     let (out, trace) = matches_native_keep("peerclose");
     assert_eq!(out, "accepted\nread rc=0\npeer ended exit=0 said: \n");
-    // Two wakes: the peer's connect ends the accept, and its close ends the read, with the end of the connection (`POLLHUP`).
+    // Two wakes, fixed by construction (the peer connects at the first go and closes at the second): the connect ends the accept, and
+    // the close ends the read, with the end of the connection (`POLLHUP`).
     let w = wakes(&trace);
     assert_eq!(w.len(), 2, "{w:?}");
+    assert!(w.iter().all(|w| matches!(w.at, WakeAt::Idle { .. })), "both taken at the idle point: {w:?}");
     let hup = |w: &OutsideWake| w.ready.iter().any(|r| matches!(r, retrace_trace::WakeReady::Fd { revents, .. } if revents & 0x10 != 0));
     assert!(!hup(&w[0]) && hup(&w[1]), "the read's wake reports the close: {w:?}");
     assert!(outside_parks(&trace).iter().any(|&(_, num, _)| matches!(num, 3 | 396)), "the read parked: {:?}", parks(&trace));
@@ -158,6 +165,20 @@ fn exiting_with_a_parked_thread_records() {
     let (out, trace) = matches_native_keep("exitparked");
     assert_eq!(out, "accepted\nmain exits\n");
     assert!(outside_parks(&trace).iter().any(|&(t, num, _)| t != 0 && matches!(num, 3 | 396)), "thread A's read parked: {:?}", parks(&trace));
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// A thread's `recv(MSG_WAITALL)` leaves no state behind that a later `accept` by the same thread could trip over: the second
+/// accept parks and is woken by its own connection. (A leftover `MSG_WAITALL` length made the idle look drop the listener's `POLLIN`
+/// as a read that had only part of its bytes, so the accept was never woken and the recorder waited for ever.)
+#[test]
+fn a_waitall_recv_does_not_hold_back_the_same_threads_later_accept() {
+    let (out, trace) = matches_native_keep("waitallaccept");
+    assert_eq!(out, "accepted 1\nrecv 6 bytes: abcde\nreply rc=3\npeer one ended exit=0 said: ok\naccepted 2\nread: xyz\nreply rc=3\n\
+                     peer two ended exit=0 said: ok\n");
+    let accepts = outside_parks(&trace).into_iter().filter(|&(_, num, _)| matches!(num, 30 | 404)).count();
+    assert_eq!(accepts, 2, "both accepts parked: {:?}", parks(&trace));
+    assert!(wakes(&trace).len() >= 2, "each connection woke its accept: {:?}", wakes(&trace));
     let _ = std::fs::remove_file(&trace);
 }
 
