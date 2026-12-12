@@ -55,7 +55,7 @@ impl StreamIndex {
         s.enable_stream_log();
         let mut tagged = Vec::new();
         loop {
-            let adv = s.advance().map_err(|d| format!("the stream index's replay diverged at landmark {}: {}", d.landmark, d.detail))?;
+            let adv = s.advance_or_end().map_err(|d| format!("the stream index's replay diverged at landmark {}: {}", d.landmark, d.detail))?;
             let l = s.landmark() as u64;
             tagged.extend(s.take_stream_ops().into_iter().map(|op| (l, op)));
             match adv {

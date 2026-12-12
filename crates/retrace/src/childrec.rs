@@ -157,16 +157,15 @@ impl Gap {
 
 /// At a recording's end (R2, R3): read each child's status and remove the status files; a child whose status is
 /// a wall, a stall, an incomplete recording, missing or unreadable, or that itself reports a child not fully
-/// recorded, is a `Gap`. Then, unless this recording's own trace is a `.partial` (the runner's, or a child
-/// recorder's, which leave their children's partials for whoever keeps them), each child's partial trace, and its
-/// own children's, is renamed to its final name `X.child-<pid>….retrace`.
+/// recorded, is a `Gap`. A child the program killed (M66, D9) whose recorder left no status is no gap: its recording
+/// ends where the signal tore it, and is kept like any other. Then, unless this recording's own trace is a `.partial`
+/// (the runner's, or a child recorder's, which leave their children's partials for whoever keeps them), each child's
+/// partial trace, and its own children's, is renamed to its final name `X.child-<pid>….retrace`.
 pub fn finish_children(out: &Path, children: &[retrace_core::RecordedChild]) -> Vec<Gap> {
     let mut gaps = Vec::new();
     let stem = children_stem(out);
     let (dir, name) = (stem.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf(),
         stem.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
-    // Children the program killed whose recording the signal tore: removed, not a gap (final review I3).
-    let mut torn: Vec<i32> = Vec::new();
     for c in children {
         let text = std::fs::read_to_string(&c.status).ok();
         let why = match (&text, text.as_deref().and_then(crate::runner::parse_status)) {
@@ -177,18 +176,12 @@ pub fn finish_children(out: &Path, children: &[retrace_core::RecordedChild]) -> 
             (_, Some(s)) if s.children_incomplete => Some("a child process of it was not fully recorded".to_string()),
             _ => None,
         };
-        let usable = text.as_deref().and_then(crate::runner::parse_status).is_some();
-        if c.killed && !usable {
-            torn.push(c.pid);
-        } else if let Some(reason) = why { gaps.push(Gap { pid: c.pid, program: c.program.clone(), reason }); }
+        // A child the program killed, whose recording the signal tore, is not a gap (final review I3), and since
+        // M66 (D9) its recording is kept: it is a whole run that natively ended by the signal, and `debug` opens it.
+        let torn_by_parent = c.killed && text.as_deref().and_then(crate::runner::parse_status).is_none();
+        if let (false, Some(reason)) = (torn_by_parent, why) { gaps.push(Gap { pid: c.pid, program: c.program.clone(), reason }); }
         for f in [c.status.clone(), PathBuf::from(format!("{}.tmp", c.status.display()))] {
             if let Err(e) = std::fs::remove_file(&f) { if e.kind() != std::io::ErrorKind::NotFound { note(&format!("cannot remove {}: {e}", f.display())); } }
-        }
-    }
-    for pid in &torn {
-        let prefix = format!(".{name}.child-{pid}.");
-        for e in std::fs::read_dir(&dir).into_iter().flatten().filter_map(|e| e.ok()) {
-            if e.file_name().to_string_lossy().starts_with(&prefix) { let _ = std::fs::remove_file(e.path()); }
         }
     }
     if !out.file_name().is_some_and(|n| n.to_string_lossy().ends_with(".partial")) {
@@ -290,7 +283,7 @@ mod tests {
     }
 
     #[test]
-    fn a_child_the_program_killed_is_no_gap_and_its_torn_recording_goes() {
+    fn a_child_the_program_killed_is_no_gap_and_its_torn_recording_is_kept() {
         let d = tmpdir("killed");
         let mut kids = [child(&d, 1, None), child(&d, 2, None), child(&d, 3, Some(r#"{"kind":"wall","line":"w"}"#))];
         kids[0].killed = true;
@@ -298,11 +291,12 @@ mod tests {
         std::fs::write(d.join(".t.child-1.child-5.retrace.partial"), b"x").unwrap();
         let gaps = finish_children(&d.join("t.retrace"), &kids);
         let got: Vec<(i32, &str)> = gaps.iter().map(|g| (g.pid, g.reason.as_str())).collect();
-        // The killed one with no status is torn and dropped; a killed one that still wrote a usable status is judged by it.
+        // The killed one with no status is torn and no gap; a killed one that still wrote a usable status is judged by it.
         assert_eq!(got, vec![(2, "no status was written: the child recorder did not finish"), (3, "w")]);
-        let names: Vec<String> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
-        assert!(!names.iter().any(|n| n.contains("child-1")), "{names:?}");
-        assert!(names.contains(&"t.child-2.retrace".to_string()) && names.contains(&"t.child-3.retrace".to_string()), "{names:?}");
+        // D9: the torn recording, and the one its own child left, are kept under their final names.
+        let mut names: Vec<String> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        assert_eq!(names, vec!["t.child-1.child-5.retrace", "t.child-1.retrace", "t.child-2.retrace", "t.child-3.retrace"]);
         let _ = std::fs::remove_dir_all(&d);
     }
 

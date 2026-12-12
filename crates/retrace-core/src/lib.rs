@@ -86,7 +86,8 @@ pub enum Outcome {
     /// default fatal action. Terminal in the same shape M6 gave a fault.
     Signal { sig: u64 },
     /// M50 (spec §3b, C1): the recording stopped at a wall. The trace has every landmark before it
-    /// and no terminal event; the summary carries the guest's output up to the wall. Record only.
+    /// and no terminal event; the summary carries the guest's output up to the wall. Record only, and the
+    /// debugger's `ReplaySession::advance_or_end` (M66, D9): the end of a recording that stopped at a wall.
     Refused(Unsupported),
     /// M50 (C2): replay reached the end of a recording that has no terminal event, which stopped
     /// there at a wall or because its recorder was killed. The string says where: the wall's `what`
@@ -2612,7 +2613,17 @@ impl ReplaySession {
     /// with no terminal event the recording itself stopped here, at a wall or because its recorder
     /// was killed, so replay ends here too, as `Outcome::Incomplete`. Anywhere else it is a
     /// divergence (exit 3), as it always was, with a wall's marker made readable.
-    fn end_or_diverge(&mut self, mut d: Divergence) -> Result<ReplayReport, Divergence> {
+    fn end_or_diverge(&mut self, d: Divergence) -> Result<ReplayReport, Divergence> {
+        match self.incomplete_end(d)? {
+            (Some(u), _) => Ok(replay_report(&mut self.console, &self.b, Outcome::Incomplete(u.what))),
+            (None, at) => Ok(replay_report(&mut self.console, &self.b, Outcome::Incomplete(at))),
+        }
+    }
+
+    /// Whether a stop replay cannot continue past is the end of a recording without an ending, and which end:
+    /// `(Some(wall), _)` when replay met a wall itself, `(None, at)` with the landmark and pc when the recording
+    /// simply stops. Anywhere else it is the divergence, with a wall's marker made readable.
+    fn incomplete_end(&self, mut d: Divergence) -> Result<(Option<Unsupported>, String), Divergence> {
         let wall = Unsupported::from_marked(&d.detail);
         // M50 (C2): a wall met while replaying the recording's LAST landmark is where the recording
         // stopped too. Some record arms append their landmark and refuse after it (the unmask arm's
@@ -2620,16 +2631,37 @@ impl ReplaySession {
         let at_end = self.idx >= self.events.len()
             || (wall.is_some() && self.idx + 1 == self.events.len());
         if at_end && !trace_complete(&self.events) {
-            let at = match wall {
-                Some(u) => u.what,
+            let at = match &wall {
+                Some(u) => u.what.clone(),
                 None => format!("landmark {} (pc {:#x})", d.landmark, d.pc),
             };
-            return Ok(replay_report(&mut self.console, &self.b, Outcome::Incomplete(at)));
+            return Ok((wall, at));
         }
         if let Some(u) = wall {
             d.detail = format!("refused on replay, though the recording continued past it: {}", u.what);
         }
         Err(d)
+    }
+
+    /// M66 (D9): `advance`, for a debugger, which opens a recording without an ending and goes to its end. A stop
+    /// `advance` cannot continue past at that end, which `replay` reports as `Outcome::Incomplete`, is
+    /// `Advance::Exited` here: with `Outcome::Refused` when replay met a wall itself (the wall, structured), and with
+    /// `Outcome::Incomplete` when the recording simply stops. A wall's panic in code record and replay share is
+    /// caught as `replay` catches it. Anywhere else the divergence is returned as `advance` returns it.
+    pub fn advance_or_end(&mut self) -> Result<Advance, Divergence> {
+        let d = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.advance())) {
+            Ok(Ok(adv)) => return Ok(adv),
+            Ok(Err(d)) => d,
+            Err(payload) => match Unsupported::from_panic(payload.as_ref()) {
+                Some(u) => Divergence { landmark: self.landmark(), pc: self.pc(), detail: u.marked() },
+                None => std::panic::resume_unwind(payload),
+            },
+        };
+        let outcome = match self.incomplete_end(d)? {
+            (Some(u), _) => Outcome::Refused(u),
+            (None, at) => Outcome::Incomplete(at),
+        };
+        Ok(Advance::Exited(replay_report(&mut self.console, &self.b, outcome)))
     }
 
     pub fn open(trace_path: &Path) -> Result<Self, String> {
@@ -4795,7 +4827,16 @@ impl ReplaySession {
                 detail: format!("cannot seek backward to landmark {n} (already at {})", self.idx) });
         }
         while self.idx < n {
-            if let Advance::Exited(_) = self.advance()? {
+            // M66 (D9): a seek past the end of a recording that stopped at a wall can meet the wall's panic; it is an
+            // error of the seek, as the wall's other form is, and no panic of the debugger's.
+            let adv = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.advance())) {
+                Ok(r) => r?,
+                Err(payload) => match Unsupported::from_panic(payload.as_ref()) {
+                    Some(u) => return Err(Divergence { landmark: self.idx, pc: self.position(), detail: u.marked() }),
+                    None => std::panic::resume_unwind(payload),
+                },
+            };
+            if let Advance::Exited(_) = adv {
                 return Err(Divergence { landmark: self.idx, pc: self.position(),
                     detail: format!("run exited before landmark {n}") });
             }
@@ -5089,7 +5130,8 @@ impl ReplaySession {
     pub fn step_armed(&mut self) -> Result<Armed, String> {
         loop {
             match self.b.step() {
-                Stop::Unsupported(u) => return Err(u.line()),
+                // M66 (D9): as `window_len_here`: the wall ends the window, and `advance_or_end` reports it.
+                Stop::Unsupported(_) => return Ok(Armed::AtTrap),
                 Stop::Step => return Ok(Armed::Retired),
                 Stop::Other { esr } => {
                     match retrace_arch::ec_of(esr) {
@@ -5121,7 +5163,9 @@ impl ReplaySession {
         let mut n = 0u64;
         loop {
             match self.b.step() {
-                Stop::Unsupported(u) => return Err(u.line()),
+                // M66 (D9): an instruction retrace cannot run ends the window of a recording that stopped at that
+                // wall, as a fault ends a crash's. A complete recording never reaches one: record ended at it.
+                Stop::Unsupported(_) => return Ok(n),
                 Stop::Step => n += 1,
                 Stop::Other { esr } => match self.b.resolve_stage2(esr) {
                     Stage2::Resolved { .. } => continue,
