@@ -204,6 +204,9 @@ static void mode_ctlshape(const char *peer) {
 // ---- pumpread ----
 static int g_conn;
 static struct peer *g_peer;
+// The one cell thread B writes before it sends the go (a debugger watches it: a store from before the wake that thread A's read waits for).
+// Not static, so its symbol is in the image's table.
+volatile long g_pump_cell;
 static void *pump_reader(void *arg) {
     (void)arg;
     char b[32];
@@ -214,6 +217,7 @@ static void *pump_reader(void *arg) {
 }
 static void *pump_runner(void *arg) {
     (void)arg;
+    g_pump_cell = 0x5eed;
     SAY("B ran");
     go_now(g_peer);
     return 0;

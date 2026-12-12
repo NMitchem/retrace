@@ -9,7 +9,7 @@ use retrace_box::{ExecRefusal, SpawnFail};
 use std::rc::Rc;
 use retrace_box::{Box_, FaultAction, Park, ParkVerdict, Stage2, Stop};
 use retrace_trace::{Writer, Event, OutsideWake, Region, NetNote};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use retrace_arch::{wall, Unsupported, WallCategory, SYS_EXIT};
 pub use retrace_box::thread::{BlockReason, ThreadState, ThreadCtx};
 pub use retrace_box::{Excl, SetBy};
@@ -2616,6 +2616,10 @@ pub struct ReplaySession {
     events: Rc<[Event]>,
     /// M66 (D3): the recording's outside wakes, by the number of events before each (`DecodedTrace::wakes`).
     wakes: Rc<BTreeMap<usize, OutsideWake>>,
+    /// M66: the keys of the wakes `finish_event` has handed a settle, so a plain replay can tell at its end a wake it reached from one it
+    /// never did (one after the last event, or between a landmark and the delivery recorded with it). Not part of a checkpoint: only
+    /// `replay_opts` reads it, and it starts from the opening snapshot.
+    wakes_offered: BTreeSet<usize>,
     idx: usize,
     console: Console,
     // Mirror of record's task-port learning (see record_box): learned from the RECORDED
@@ -2733,7 +2737,7 @@ impl ReplaySession {
             _ => return Err("trace missing leading Snapshot".into()),
         };
         // events[0] is the initial snapshot; the first landmark to consume is events[1].
-        Ok(ReplaySession { b, events, wakes: Rc::clone(&trace.wakes), idx: 1, console: Console::default(), guest_task_port: None,
+        Ok(ReplaySession { b, events, wakes: Rc::clone(&trace.wakes), wakes_offered: BTreeSet::new(), idx: 1, console: Console::default(), guest_task_port: None,
                            truncated: trace.truncated })
     }
 
@@ -2927,7 +2931,8 @@ impl ReplaySession {
 
     /// M15 Task 4, fix round 1: the thread comparison shared by every point in `advance` that
     /// consumes a recorded landmark and returns before reaching the generic dispatch below (itself
-    /// one of the call sites). There are NINE call sites now (the eighth is `Event::Exec`'s mirror, the ninth the park landmark's), not three — each added because a new
+    /// one of the call sites). There are TEN now (the eighth is `Event::Exec`'s mirror, the ninth the park landmark's, the tenth an outside wake's, which is not
+    /// a call of this function: see `finish_event`), not three — each added because a new
     /// mirror was found to return before ever reaching the generic dispatch, so it needed its own
     /// call:
     ///   - M15 Task 4's original three: the generic dispatch below (`Event::Syscall`), the
@@ -2951,13 +2956,20 @@ impl ReplaySession {
     /// against the recomputed target inside `mirror_delivery` instead.
     fn verify_thread(&self, rthread: u32, pc: u64) -> Result<(), Divergence> {
         if self.current_thread() != rthread {
-            return Err(Divergence { landmark: self.idx, pc, detail: format!(
-                "thread {} on replay, {} recorded — the schedule diverged. Two \
-                 threads running the same code issue identical (num, args), which \
-                 is exactly the case this check exists to catch",
-                self.current_thread(), rthread) });
+            return Err(self.thread_divergence(rthread, self.b.threads().current(), pc));
         }
         Ok(())
+    }
+
+    /// The divergence a thread tag that does not match is, in one text: `verify_thread`'s nine sites report it through
+    /// `verify_thread`, and `finish_event` reports an outside wake's through this directly (M66, the tenth site: a wake is not a
+    /// landmark, so no arm of `advance` is its own). `landmark` is `self.idx`, the event being consumed or, for a wake, the
+    /// number of events before it.
+    fn thread_divergence(&self, recorded: u32, actual: usize, pc: u64) -> Divergence {
+        Divergence { landmark: self.idx, pc, detail: format!(
+            "thread {actual} on replay, {recorded} recorded — the schedule diverged. Two \
+             threads running the same code issue identical (num, args), which \
+             is exactly the case this check exists to catch") }
     }
 
     /// M62 (§12.6): consume the event at `idx`. A `Syscall` first advances the clock by its recorded host
@@ -2981,6 +2993,16 @@ impl ReplaySession {
     /// never settling here — and each arm's `verify_thread` has already run, so the divergence
     /// oracle still compares the issuing thread. Record never calls this; its `run()` makes the
     /// same switch on entry.
+    ///
+    /// M66 (D3): the order here is the contract for an outside wake, the host's side of the schedule that record wrote beside the
+    /// landmark whose settle took it:
+    ///   1. consume the landmark (so `idx` is the number of events before the wake that follows it);
+    ///   2. remember `before`, the thread that blocked or exited, which the wake's `thread` names;
+    ///   3. hand the settle the wake recorded for this `idx` (`set_replay_wake`), and settle;
+    ///   4. a settle error is a divergence as ever, but a wake the box could not fit (a descriptor nothing waits on, a wake that wakes
+    ///      nobody) is reported first, as the recording's mismatch and not as the deadlock it leaves behind;
+    ///   5. a wake the settle took is compared with `before` (the tenth thread-identity site, after the box compared the rest);
+    ///   6. a wake the settle left is a divergence: where the recording took one, replay must have made the same decision.
     fn finish_event(&mut self) -> Result<Advance, Divergence> {
         self.consume_landmark();
         let adv = match self.b.take_syscall_watch_hit() {
@@ -2989,14 +3011,55 @@ impl ReplaySession {
         };
         // M66 (D3): the wake record took at this scheduling point, if it took one, is handed to the settle that follows the
         // landmark it came after. `wakes` is keyed by the number of events before each wake, which is `idx` now that the
-        // landmark is consumed. (Setting `None` clears a wake an earlier settle left unread.)
-        self.b.set_replay_wake(self.wakes.get(&self.idx).cloned());
+        // landmark is consumed. (Setting `None` clears a wake an earlier settle left unread.) `before` is the thread that
+        // blocked or exited, which the wake's `thread` names: the settle switches away from it.
+        let before = self.b.threads().current();
+        let wake = self.wakes.get(&self.idx).cloned();
+        let wake_thread = wake.as_ref().map(|w| w.thread);
+        if wake.is_some() { self.wakes_offered.insert(self.idx); }
+        self.b.set_replay_wake(wake);
         // M50 (B5): a deadlock after the last landmark is where an incomplete recording stopped, which
         // `replay()` reads from the marker; anywhere else it is a divergence.
-        if let Err(u) = self.b.settle_schedule() {
+        let settled = self.b.settle_schedule();
+        // M66: a wake whose descriptors nobody waits on here, or that wakes nobody, is the recording's disagreement with this replay and
+        // is reported before anything the settle made of it (a deadlock it left behind is that disagreement's consequence).
+        if let Some(why) = self.b.take_wake_mismatch() {
+            return Err(Divergence { landmark: self.idx, pc: self.b.position(), detail: why });
+        }
+        if let Err(u) = settled {
+            // A wake the settle did not take, ahead of the stop it met, is the better account of it.
+            if wake_thread.is_some() && self.b.take_replay_wake().is_some() {
+                return Err(self.wake_left_over());
+            }
             return Err(Divergence { landmark: self.idx, pc: self.b.position(), detail: u.marked() });
         }
+        if let Some(recorded) = wake_thread {
+            // M66, the tenth thread-identity site (CLAUDE.md, symmetry rule 3): a wake is consumed here and not in an arm of `advance`,
+            // after the box compared everything else about it (what it names, where it was taken). A wake the settle did not take is
+            // left over, and one it took names the thread the settle began on, or the schedule has diverged.
+            if self.b.take_replay_wake().is_some() { return Err(self.wake_left_over()); }
+            if recorded as usize != before {
+                let mut d = self.thread_divergence(recorded, before, self.b.position());
+                d.detail = format!("the outside wake after event {}: {}", self.idx, d.detail);
+                return Err(d);
+            }
+        }
         Ok(adv)
+    }
+
+    /// M66: at the end of a plain replay, a wake in the recording that no settle was ever handed, which can only be one the recording
+    /// holds where no scheduling point of this run is: after its last event, or between a landmark and the event recorded with it.
+    fn unreached_wake(&self) -> Option<Divergence> {
+        let k = *self.wakes.keys().find(|k| !self.wakes_offered.contains(k))?;
+        Some(Divergence { landmark: self.idx, pc: self.b.position(), detail: format!(
+            "the recording has an outside wake after event {k} where this replay reached no scheduling point") })
+    }
+
+    /// M66: a recorded wake that this replay's settle did not take at its point: it made no scheduling decision there (the landmark
+    /// blocked nothing), or the one it made looked elsewhere. Where the recording took a wake, replay must too.
+    fn wake_left_over(&self) -> Divergence {
+        Divergence { landmark: self.idx, pc: self.b.position(), detail: format!(
+            "the recording has an outside wake after event {} where this replay made no matching scheduling decision", self.idx) }
     }
 
     /// Consume exactly ONE trace event (returning `Advance::Event`), or drive the guest to a
@@ -5256,7 +5319,7 @@ impl ReplaySession {
     /// M40: `from_checkpoint` over an already-decoded trace.
     pub fn from_checkpoint_decoded(trace: &DecodedTrace, checkpoint: &SessionCheckpoint) -> Result<Self, String> {
         let b = Box_::from_checkpoint(&checkpoint.box_state);
-        Ok(ReplaySession { b, events: Rc::clone(&trace.events), wakes: Rc::clone(&trace.wakes), idx: checkpoint.idx, console: Console::default(),
+        Ok(ReplaySession { b, events: Rc::clone(&trace.events), wakes: Rc::clone(&trace.wakes), wakes_offered: BTreeSet::new(), idx: checkpoint.idx, console: Console::default(),
                             guest_task_port: checkpoint.guest_task_port, truncated: trace.truncated })
     }
 
@@ -5460,7 +5523,10 @@ pub fn replay_opts(trace_path: &Path, sink: Option<Box<dyn OutputSink>>) -> Resu
         };
         // M42 §3f: plain replay never arms a debug register either; see record_box's twin assert.
         assert!(s.dbg_excl().is_none(), "plain replay set the exclusive shadow at landmark {}", s.landmark());
-        if let Advance::Exited(report) = adv { return Ok(report); }
+        if let Advance::Exited(report) = adv {
+            if let Some(d) = s.unreached_wake() { return Err(d); }
+            return Ok(report);
+        }
     }
 }
 

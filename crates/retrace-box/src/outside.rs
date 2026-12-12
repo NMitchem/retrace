@@ -9,7 +9,8 @@
 //!   record-only host descriptor);
 //! - `outside_look`: the look, called by `schedule_after_block` at its entry and at each idle pass;
 //! - `take_outside_wake`: the wake record's last settle took, for the record loop to append;
-//! - `set_replay_wake` and `take_replay_wake`: the wake replay's `finish_event` hands the settle, and what no look consumed.
+//! - `set_replay_wake` and `take_replay_wake`: the wake replay's `finish_event` hands the settle, and what no look consumed;
+//! - `take_wake_mismatch`: a recorded wake that does not fit what replay has parked, which `finish_event` reports as a divergence.
 //!
 //! The slots live in `net::Held` (`slots`), which is not part of `BoxState`: a wake is applied at the settle that reads it, and
 //! what it did (the threads it woke, the clock it moved) is in the box state that follows.
@@ -41,6 +42,9 @@ pub(crate) struct Slots {
     taken: Option<OutsideWake>,
     /// Replay: the wake recorded for the settle about to run, until a look applies it.
     pending: Option<OutsideWake>,
+    /// Replay: why the wake a look met does not fit what this replay has parked. The wake is not applied and the look wakes nobody;
+    /// `finish_event` reads this after the settle and reports a divergence, which a wall would not be (the recording is what is wrong).
+    mismatch: Option<String>,
     /// Record: the `MSG_WAITALL` length of the read each thread is parked in (a read with part of its bytes is not ready).
     pub(crate) waitall: BTreeMap<usize, u64>,
     /// Record: the answer of the write (or `sendmsg`) the park decision just made on the host and finished whole. The write arm
@@ -78,11 +82,17 @@ impl Box_ {
     /// Record: the wake the last settle took, if it took one.
     pub fn take_outside_wake(&mut self) -> Option<OutsideWake> { self.net_held.slots.taken.take() }
 
-    /// Replay: the wake recorded for the settle that is about to run (`None` clears the slot).
-    pub fn set_replay_wake(&mut self, w: Option<OutsideWake>) { self.net_held.slots.pending = w; }
+    /// Replay: the wake recorded for the settle that is about to run (`None` clears the slot, and so does a mismatch an earlier settle left).
+    pub fn set_replay_wake(&mut self, w: Option<OutsideWake>) {
+        self.net_held.slots.pending = w;
+        self.net_held.slots.mismatch = None;
+    }
 
     /// Replay: the wake `set_replay_wake` handed over that no look consumed.
     pub fn take_replay_wake(&mut self) -> Option<OutsideWake> { self.net_held.slots.pending.take() }
+
+    /// Replay: why the wake the last settle met did not fit (`None` when it fitted, or no look met one).
+    pub fn take_wake_mismatch(&mut self) -> Option<String> { self.net_held.slots.mismatch.take() }
 
     /// The look at another program's answer, called by `schedule_after_block` on both sides: at its entry (`WakeAt::Entry`, `Some(0)`)
     /// and in each idle pass (`WakeAt::Idle`). Returns whether a wake was applied.
@@ -94,12 +104,20 @@ impl Box_ {
     /// - **replay** applies the recorded wake when it was taken at this point, and otherwise does nothing.
     pub(crate) fn outside_look(&mut self, at: WakeAt, wait_ticks: Option<u64>) -> Result<bool, Unsupported> {
         if self.stall.is_none() {
+            // A wake that did not fit was reported once; the settle that met it looks no further.
+            if self.net_held.slots.mismatch.is_some() { return Ok(false); }
             let Some(w) = self.net_held.slots.pending.take_if(|w| w.at == at) else { return Ok(false) };
-            self.apply_wake(&w)?;
-            return Ok(true);
+            // The recording is the host's answer here, and what it names must be what this replay has parked. If it is not, the replay
+            // found something other than what was recorded: a divergence (`finish_event` reads the slot), and nothing is woken.
+            return match self.wake_plan(&w) {
+                Ok(threads) => { self.apply_wake(&w, threads)?; Ok(true) }
+                Err(why) => { self.net_held.slots.mismatch = Some(why); Ok(false) }
+            };
         }
         let Some(w) = self.look_host(at, wait_ticks) else { return Ok(false) };
-        self.apply_wake(&w)?;
+        // Record built the wake from the watched set a moment ago, so it fits; a plan that fails here is a bug in retrace.
+        let threads = self.wake_plan(&w).unwrap_or_else(|why| panic!("record made an outside wake that does not fit its own watched set: {why}"));
+        self.apply_wake(&w, threads)?;
         assert!(self.net_held.slots.taken.replace(w).is_none(), "a settle took two outside wakes");
         Ok(true)
     }
@@ -165,24 +183,40 @@ impl Box_ {
         }
     }
 
-    /// Both sides: apply a wake. The clock moves by what the program lived through, then every thread parked on a ready descriptor
-    /// whose wait the host's `revents` satisfy is made runnable, in thread order. Each one re-issues its call.
-    fn apply_wake(&mut self, w: &OutsideWake) -> Result<(), Unsupported> {
-        self.advance_clock(w.clock);
+    /// Both sides: the threads a wake wakes, in thread order, or why it does not fit this box's state. Pure: nothing changes. Each ready
+    /// descriptor must be one some thread waits on (a wake for a descriptor nothing waits on is not a guess to make), and the whole wake
+    /// must wake somebody (record never makes one that wakes nobody).
+    fn wake_plan(&self, w: &OutsideWake) -> Result<Vec<Watch>, String> {
+        let watched = self.watched();
+        let mut woken: Vec<Watch> = Vec::new();
         for r in &w.ready {
             let WakeReady::Fd { fd, revents } = r else {
-                return Err(Unsupported::new(WallCategory::Threads, "an outside wake names a kqueue or a poll set, which no thread waits on".to_string()));
+                return Err("the recording's outside wake names a kqueue or a poll set, which no thread waits on in this replay".to_string());
             };
-            let on: Vec<Watch> = self.watched().into_iter().filter(|x| x.fd == *fd).collect();
+            let on: Vec<&Watch> = watched.iter().filter(|x| x.fd == *fd).collect();
             if on.is_empty() {
-                return Err(Unsupported::new(WallCategory::Threads, format!("an outside wake names fd {fd}, which no thread waits on")));
+                return Err(format!("the recording's outside wake names fd {fd}, which no thread waits on in this replay"));
             }
-            for x in on.iter().filter(|x| qualifies(x.kind, *revents)) {
-                self.sockpark.forget(x.thread);
-                // The wake ends the wait the `MSG_WAITALL` length belonged to.
-                self.net_held.slots.waitall.remove(&x.thread);
-                self.threads.wake(x.thread).map_err(|m| Unsupported::from_marked(&m).unwrap_or_else(|| Unsupported::new(WallCategory::Threads, m)))?;
+            for x in on.into_iter().filter(|x| qualifies(x.kind, *revents)) {
+                if !woken.iter().any(|y| y.thread == x.thread) { woken.push(x.clone()); }
             }
+        }
+        if woken.is_empty() {
+            return Err("the recording's outside wake wakes no thread: what it reports ready does not end any wait this replay has parked".to_string());
+        }
+        woken.sort_by_key(|x| x.thread);
+        Ok(woken)
+    }
+
+    /// Both sides: apply a wake. The clock moves by what the program lived through, then every thread `wake_plan` chose, parked on a
+    /// ready descriptor whose wait the host's `revents` satisfy, is made runnable, in thread order. Each one re-issues its call.
+    fn apply_wake(&mut self, w: &OutsideWake, threads: Vec<Watch>) -> Result<(), Unsupported> {
+        self.advance_clock(w.clock);
+        for x in threads {
+            self.sockpark.forget(x.thread);
+            // The wake ends the wait the `MSG_WAITALL` length belonged to.
+            self.net_held.slots.waitall.remove(&x.thread);
+            self.threads.wake(x.thread).map_err(|m| Unsupported::from_marked(&m).unwrap_or_else(|| Unsupported::new(WallCategory::Threads, m)))?;
         }
         Ok(())
     }

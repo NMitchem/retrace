@@ -21,9 +21,15 @@ pub enum NetNote {
     /// landmark carries the guest's own `num` and `args` and returns nothing: the call is re-issued at its wake and
     /// completes as its own landmark.
     Parked,
-    /// M66: the call parked on another program's connection (an accept, a read, or a write that went in pieces).
-    /// `sent` is the bytes that went in a non-blocking piece before it parked (0 for an accept or a read). Like
-    /// `Parked`, the landmark returns nothing and the call is re-issued at its wake.
+    /// M66: the call parked on a thing only another program can make ready: a blocking `accept` on a listener with no
+    /// in-program connection pending, or a blocking read or write (any of the family: `recvfrom`, `readv`, `sendto`,
+    /// `writev`, and a `sendmsg`) on a connection to a program outside this one, when the host had nothing for it. Whether
+    /// such a call waits depends on the host, so replay reads this landmark instead of deciding.
+    /// `sent` is the bytes of a write that went in a non-blocking piece before it parked, counted into the call's total (0
+    /// for an accept, a read or a `sendmsg`, which parks whole). Like `Parked`, the landmark carries the guest's own `num` and `args`
+    /// and returns nothing: the thread is woken by an `OutsideWake` that names its descriptor (or by its own `SO_RCVTIMEO` or
+    /// `SO_SNDTIMEO` deadline, on the guest clock), and re-issues the call, which completes as its own landmark. If the host's readiness went away between the wake and the re-issue, that call parks
+    /// again and leaves another `OutsideParked`.
     OutsideParked { sent: u64 },
     /// M66: the outside events one guest `kevent` call delivered, as the host's kqueue reported them.
     Kevents { events: Vec<HostKevent> },
@@ -40,32 +46,45 @@ pub struct HostKevent { pub fd: u64, pub filter: i16, pub flags: u16, pub fflags
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnAddrs { pub local: Vec<u8>, pub peer: Vec<u8> }
 
-/// M66: where in the schedule an outside wake lands.
+/// M66: where in a scheduling point an outside wake was taken. A scheduling point is the settle after a landmark that blocks or
+/// ends the running thread (`schedule_after_block`), and a wake is taken at most once in it. Replay takes the recorded wake only
+/// where it matches, so a wake that lands elsewhere is left over, which is a divergence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WakeAt {
-    /// The zero-timeout look at the entry of a scheduling point (`schedule_after_block`), when a thread blocks.
+    /// The look at the entry of the scheduling point, before anything is fired or picked: it does not wait (its `clock` is 0).
     Entry,
-    /// The idle point's wait, in pass number `pass` of the scheduler's idle-jump loop (nothing runnable).
+    /// The idle point: nothing is runnable, so record waits on the host. `pass` counts the idle jumps this scheduling point
+    /// had already made, so the wait that ends at the next guest deadline (the wake replaces that pass's jump, and the clock
+    /// moves by the time waited and not to the deadline) and the unbounded wait when no deadline is left are told apart from
+    /// the waits before them.
     Idle { pass: u32 },
 }
 
 /// M66: what became ready at an outside wake.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WakeReady {
-    /// A guest descriptor a parked accept, read or write waits on, with the host's `revents` for it. Two things differ from what the
-    /// host's `poll` said: a listener that holds a connection record already took off its queue reports `POLLIN` too (the host cannot
-    /// see it), and a `MSG_WAITALL` read whose bytes are not all there has `POLLIN` taken off, so `revents` is what the waits on the
-    /// descriptor are judged by on both sides.
+    /// A guest descriptor a parked accept, read or write waits on, with the `revents` the wait is judged by on both sides: the
+    /// wanted event (`POLLIN` for an accept or a read, `POLLOUT` for a write), or the end of the connection, an error or an invalid
+    /// descriptor (`POLLHUP`, `POLLERR`, `POLLNVAL`), which the re-issued call answers at once. They are the host's `poll`, with two
+    /// differences: a listener that holds a connection record already took off its queue reports `POLLIN` too (the host cannot see
+    /// it), and a descriptor whose parked reads are all `MSG_WAITALL` reads for more bytes than it holds was polled without `POLLIN`
+    /// (so only its end shows). Every thread parked on the descriptor whose wait `revents` ends is woken, in thread order.
     Fd { fd: u64, revents: i16 },
-    /// The events the host reported for guest kqueue `kq`'s outside members.
+    /// The events the host reported for guest kqueue `kq`'s outside members. Not made by record yet, and replay of a wake that names
+    /// one is a divergence: no thread this retrace parks waits on a kqueue.
     Kqueue { kq: u64, events: Vec<HostKevent> },
-    /// The host's `revents` for the outside members of `thread`'s blocked `poll` or `select`, by guest descriptor.
+    /// The host's `revents` for the outside members of `thread`'s blocked `poll` or `select`, by guest descriptor. As `Kqueue`: not made
+    /// by record yet.
     Poll { thread: u32, revents: Vec<(u64, i16)> },
 }
 
 /// M66: another program answered. Recorded at a scheduling point, never inside a call, so replay applies it at the
-/// same point. `thread` is the thread current at that point (the one that blocked), which replay checks; `clock` is
-/// the host ticks the program lived through in a real wait, 0 for a zero-timeout look.
+/// same point: it is in the file right after the landmark whose settle took it, and is not a landmark itself.
+/// `thread` is the thread current at that point (the one that blocked or exited), which replay checks after it has
+/// compared everything else about the wake; `clock` is the host ticks the program lived through in a real wait, 0 for a
+/// zero-timeout look, which both sides add to the synthetic clock. Replay reports as a divergence a wake that names a
+/// descriptor no thread waits on, one that wakes nobody, one the settle does not take where it was taken, and one tagged
+/// with another thread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutsideWake { pub thread: u32, pub clock: u64, pub at: WakeAt, pub ready: Vec<WakeReady> }
 
