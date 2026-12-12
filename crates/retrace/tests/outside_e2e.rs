@@ -4,6 +4,10 @@
 // The guest's own lines are the assertion: record's stdout and exit equal native's, both replays equal the recording, and the
 // recording holds the difference this milestone makes (an `OutsideWake`, an `OutsideParked`, a clock that moved by the peer's
 // wait and not by a timer's 60 s). Every run is bounded so that a regression fails rather than stalls.
+//
+// M66 task 4 adds the wake in the oracle and the debugger: a recording whose wake was removed, moved or retargeted replays to a
+// divergence and never to exit 0, and a debugger crosses a wake (a seek from a checkpoint, a reverse-continue, a gdbserver step)
+// exactly as a cold replay does.
 mod util;
 
 use retrace_trace::{Event, NetNote, OutsideWake, WakeAt};
@@ -225,4 +229,262 @@ fn a_sendmsg_that_would_go_in_pieces_is_a_wall() {
         ", connected to a program outside this one, would have to go in pieces: its message's buffers are not translated", "syscalls");
     let fd = line.strip_prefix("retrace: unsupported: sendmsg on fd ").unwrap().split(',').next().unwrap();
     assert!(!fd.is_empty() && fd.bytes().all(|b| b.is_ascii_digit()), "the fd is a number: {line}");
+}
+
+// ---- M66 task 4: the wake in the oracle ----
+
+/// A copy of `trace` whose events `edit` rewrote, by `tcp_e2e`'s `tamper` pattern: `Writer` re-frames every record, so only the content
+/// lies. The raw read keeps every `Event::OutsideWake` where the file has it, so an edit sees the file's own order.
+fn rewrite(trace: &Path, tag: &str, edit: impl FnOnce(&mut Vec<Event>)) -> PathBuf {
+    let mut ev = retrace_trace::Reader::open(trace).unwrap();
+    edit(&mut ev);
+    let out = trace.with_extension(format!("{tag}.tampered.bin"));
+    let mut w = retrace_trace::Writer::create(&out).unwrap();
+    for e in &ev { w.append(e).unwrap(); }
+    out
+}
+
+/// The raw position of the first wake in `ev`.
+fn first_wake(ev: &[Event]) -> usize {
+    ev.iter().position(|e| matches!(e, Event::OutsideWake(_))).expect("the recording holds an outside wake")
+}
+
+/// Replay `tampered` and assert it ends as a divergence (exit 3) naming `detail`, never as the clean run (exit 0) the recording made.
+fn assert_diverges(tampered: &Path, detail: &str) {
+    let rp = util::run_bounded(util::bin(), &["replay", tampered.to_str().unwrap()], &[], BOUND);
+    assert_ne!(rp.code, Some(0), "a tampered wake must never replay clean. stderr:\n{}", rp.stderr);
+    assert_eq!(rp.code, Some(3), "a tampered wake is a divergence, exit 3. stderr:\n{}", rp.stderr);
+    assert!(rp.stderr.contains("DIVERGENCE"), "{}", rp.stderr);
+    assert!(rp.stderr.contains(detail), "the divergence names `{detail}`:\n{}", rp.stderr);
+    assert!(!rp.stderr.contains("retrace: unsupported:") && !rp.stderr.contains("refused on replay"),
+        "a recording that does not match is a divergence, not a wall (replay's own wall wording is `refused on replay`):\n{}", rp.stderr);
+}
+
+/// A `ctlshape` recording, the shape with two wakes (each taken at the idle point, after a park landmark).
+fn ctlshape() -> PathBuf {
+    let (rec, trace) = record("ctlshape");
+    assert_eq!(rec.code, Some(0), "ctlshape records: {}", rec.stderr);
+    trace
+}
+
+/// A recording whose first wake is gone: the thread that waits on the peer is never woken, so replay's schedule is not the recording's.
+#[test]
+fn a_removed_wake_diverges() {
+    let trace = ctlshape();
+    let t = rewrite(&trace, "rm", |ev| { let i = first_wake(ev); ev.remove(i); });
+    assert_diverges(&t, "");
+    let _ = (std::fs::remove_file(&t), std::fs::remove_file(&trace));
+}
+
+/// A wake naming a descriptor no replayed thread waits on is a divergence naming the descriptor, and not a wall.
+#[test]
+fn a_wake_naming_another_descriptor_diverges() {
+    let trace = ctlshape();
+    let mut named = 0;
+    let t = rewrite(&trace, "fd", |ev| {
+        let i = first_wake(ev);
+        let Event::OutsideWake(w) = &mut ev[i] else { unreachable!() };
+        let retrace_trace::WakeReady::Fd { fd, .. } = &mut w.ready[0] else { panic!("the first wake names a descriptor: {w:?}") };
+        named = *fd + 1; // the connection the accept will make: no thread waits on it yet
+        *fd = named;
+    });
+    assert_diverges(&t, &format!("outside wake names fd {named}, which no thread waits on in this replay"));
+    let _ = (std::fs::remove_file(&t), std::fs::remove_file(&trace));
+}
+
+/// A wake that comes one event later than it did: where the recording took it, replay's thread is not woken.
+#[test]
+fn a_wake_moved_one_event_later_diverges() {
+    let trace = ctlshape();
+    let t = rewrite(&trace, "later", |ev| { let i = first_wake(ev); let w = ev.remove(i); ev.insert(i + 1, w); });
+    assert_diverges(&t, "");
+    let _ = (std::fs::remove_file(&t), std::fs::remove_file(&trace));
+}
+
+/// A wake that comes one event earlier than it did: replay is at a landmark that blocks nothing, so it makes no scheduling decision
+/// there, and the wake is left over. Named as such, where and by how many events it sits.
+#[test]
+fn a_wake_moved_one_event_earlier_is_left_over() {
+    let trace = ctlshape();
+    let t = rewrite(&trace, "earlier", |ev| { let i = first_wake(ev); let w = ev.remove(i); ev.insert(i - 1, w); });
+    assert_diverges(&t, "the recording has an outside wake after event ");
+    let rp = util::run_bounded(util::bin(), &["replay", t.to_str().unwrap()], &[], BOUND);
+    assert!(rp.stderr.contains("where this replay made no matching scheduling decision"), "{}", rp.stderr);
+    let _ = (std::fs::remove_file(&t), std::fs::remove_file(&trace));
+}
+
+/// A wake after the recording's last event: the run is whole and every wake it needs is where it was, so replay reaches its end clean,
+/// except that the recording holds one more answer from another program than this run ever waited for. That is not a run to call
+/// replayed.
+#[test]
+fn a_wake_after_the_last_event_diverges() {
+    let trace = ctlshape();
+    let t = rewrite(&trace, "tail", |ev| {
+        let w = ev.iter().rev().find(|e| matches!(e, Event::OutsideWake(_))).cloned().expect("a wake");
+        // The recording ends in the final snapshot (which a replay compares memory against), after the Exit: the wake goes after both.
+        assert!(matches!(ev.last(), Some(Event::Snapshot { .. })), "the recording ends in its final snapshot");
+        ev.push(w);
+    });
+    assert_diverges(&t, "the recording has an outside wake after event ");
+    let rp = util::run_bounded(util::bin(), &["replay", t.to_str().unwrap()], &[], BOUND);
+    assert!(rp.stderr.contains("where this replay reached no scheduling point"), "{}", rp.stderr);
+    // The control: the same recording unaltered replays clean, with the output the program made.
+    let ok = util::run_bounded(util::bin(), &["replay", trace.to_str().unwrap()], &[], BOUND);
+    assert_eq!(ok.code, Some(0), "{}", ok.stderr);
+    let _ = (std::fs::remove_file(&t), std::fs::remove_file(&trace));
+}
+
+// ---- M66 task 4: seeking and stepping across a wake ----
+
+/// The recording of `pumpread` and the one wake's key: the landmark index `n` at which replay has applied it, so that `(n, 0)` is the
+/// first position after the wake and `(n - 1, k)` is in the window that ends at the landmark before it.
+fn pumpread() -> (PathBuf, usize) {
+    let (rec, trace) = record("pumpread");
+    assert_eq!(rec.code, Some(0), "pumpread records: {}", rec.stderr);
+    let decoded = retrace_core::DecodedTrace::load(&trace).unwrap();
+    assert_eq!(decoded.wakes().len(), 1, "pumpread holds one wake: {:?}", decoded.wakes());
+    let n = *decoded.wakes().keys().next().unwrap();
+    // The landmark before the wake is thread B's exit, and the one after is thread A's re-issued read.
+    let landmarks = decoded.events();
+    assert!(matches!(landmarks[n - 1], Event::Syscall { num: 361, thread, .. } if thread != 0), "B's bsdthread_terminate precedes the wake: {:?}", landmarks[n - 1]);
+    assert!(matches!(landmarks[n], Event::Syscall { num: 3 | 396, net: None, .. }), "A's read follows it: {:?}", landmarks[n]);
+    (trace, n)
+}
+
+/// What a position shows: registers, the running thread, the call the next landmark will be, and every byte of memory.
+#[derive(PartialEq)]
+struct View { regs: String, thread: u32, call: Option<(u64, [u64; 8])>, mem: (retrace_trace::Regs, Vec<retrace_trace::Region>) }
+
+fn view(s: &mut retrace_core::ReplaySession) -> View {
+    View { regs: s.dbg_regs(), thread: s.current_thread(), call: s.peek_syscall(), mem: s.snapshot() }
+}
+
+fn holds(mem: &[retrace_trace::Region], needle: &[u8]) -> bool {
+    mem.iter().any(|r| r.bytes.windows(needle.len()).any(|w| w == needle))
+}
+
+/// `goto` across a wake from a checkpoint equals a cold `goto`: registers, thread, the call pending and all of memory, at the wake's
+/// own position, one landmark past it (where thread A's read has put the peer's bytes in its buffer) and inside both windows. A
+/// second leg restores a checkpoint taken BEFORE the wake and runs it across, so the session that crosses is `from_checkpoint`'s.
+#[test]
+fn a_checkpointed_seek_across_a_wake_equals_a_cold_one() {
+    let (trace, n) = pumpread();
+    // A cache that keeps every position, so the later seeks really restore one taken before the wake.
+    let mut cache = retrace_core::CheckpointCache::new(256 * 1024 * 1024, 0);
+    let mut seen = Vec::new();
+    for (pn, pk) in [(n - 1, 3u64), (n, 0), (n + 1, 0), (n + 1, 5), (n + 1, 9)] {
+        // One VM per process: each session is read and dropped before the next opens.
+        let warm = { let mut s = retrace_core::checkpointed_seek(&trace, &mut cache, pn, pk).unwrap(); view(&mut s) };
+        let cold = { let mut s = retrace_core::seek(&trace, pn, pk).unwrap(); view(&mut s) };
+        assert_eq!(warm.regs, cold.regs, "registers at ({pn}, {pk})");
+        assert_eq!((warm.thread, warm.call), (cold.thread, cold.call), "thread and pending call at ({pn}, {pk})");
+        assert!(warm.mem == cold.mem, "memory and registers at ({pn}, {pk}) match a cold seek");
+        seen.push((pn, pk, warm.thread, warm.call.map(|(num, _)| num), holds(&warm.mem.1, b"hello\n")));
+    }
+    assert!(!cache.is_empty(), "the cache held positions to restore from");
+    // The difference the wake makes: at (n, 0) thread A is running and its read is the next call (its window is the call alone), with
+    // nothing read yet, and one landmark later the peer's bytes are in A's buffer.
+    let (b_thread, a_thread) = (seen[0].2, seen[1].2);
+    assert_ne!(b_thread, a_thread, "the thread that blocked is not the one running after the wake: {seen:?}");
+    assert!(matches!(seen[1].3, Some(3 | 396)), "the woken thread's read is the next call: {seen:?}");
+    assert!(!seen[0].4 && !seen[1].4, "nothing is in A's buffer until its read lands: {seen:?}");
+    assert!(seen[2..].iter().all(|p| p.4), "A's read took the peer's bytes: {seen:?}");
+
+    // A checkpoint from before the wake, run across it.
+    let before = { let s = retrace_core::seek(&trace, n - 1, 3).unwrap(); assert_eq!(s.landmark(), n - 1); s.checkpoint() };
+    for (pn, pk) in [(n, 0u64), (n + 1, 5)] {
+        let warm = {
+            let mut s = retrace_core::ReplaySession::from_checkpoint(&trace, &before).unwrap();
+            assert_eq!(s.landmark(), n - 1, "restored before the wake");
+            s.advance_to_landmark(pn).unwrap();
+            s.step_insns(pk).unwrap();
+            view(&mut s)
+        };
+        let cold = { let mut s = retrace_core::seek(&trace, pn, pk).unwrap(); view(&mut s) };
+        assert_eq!(warm.regs, cold.regs, "registers at ({pn}, {pk}) from a pre-wake checkpoint");
+        assert_eq!((warm.thread, warm.call), (cold.thread, cold.call), "thread and pending call at ({pn}, {pk}) from a pre-wake checkpoint");
+        assert!(warm.mem == cold.mem, "memory at ({pn}, {pk}) from a pre-wake checkpoint matches a cold seek");
+    }
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// The address of `sym` in a Mach-O (`execdebug_e2e`'s `nm_addr`). The fixture is not slid: its link-time addresses are its run-time ones.
+fn nm_addr(bin: &str, sym: &str) -> u64 {
+    let b = std::fs::read(bin).unwrap_or_else(|e| panic!("read {bin}: {e}"));
+    let le32 = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as usize;
+    let mut off = 32usize;
+    for _ in 0..le32(16) {
+        let (cmd, size) = (le32(off), le32(off + 4));
+        if cmd == 0x2 { // LC_SYMTAB: symoff, nsyms, stroff, strsize
+            let (symoff, nsyms, stroff) = (le32(off + 8), le32(off + 12), le32(off + 16));
+            for i in 0..nsyms {
+                let e = symoff + i * 16; // nlist_64: n_strx(4) n_type(1) n_sect(1) n_desc(2) n_value(8)
+                let name = &b[stroff + le32(e)..];
+                let name = &name[..name.iter().position(|&c| c == 0).unwrap()];
+                if name == sym.as_bytes() && b[e + 5] != 0 { return u64::from_le_bytes(b[e + 8..e + 16].try_into().unwrap()); }
+            }
+        }
+        off += size;
+    }
+    panic!("no defined {sym} in {bin}");
+}
+
+/// A watch on the cell thread B stores before it sends the go (the go that makes the peer write, which is what A's read waits for): run to
+/// the end of the recording, which is past the wake, and `reverse-continue` crosses it back to B's store, on B. The store is where
+/// `last-write` says it is.
+#[test]
+fn reverse_continue_across_a_wake_reaches_the_store_before_it() {
+    let (trace, n) = pumpread();
+    let cell = nm_addr(retrace_guest::OUTSIDE_DYN, "_g_pump_cell");
+    let t = trace.to_str().unwrap();
+    let (code, out, err) = util::debug_bounded(t, &format!("continue; watch {cell:#x}; reverse-continue; where"), 120);
+    assert_eq!(code, Some(0), "debug ends cleanly. stdout:\n{out}\nstderr:\n{err}");
+    let hit = out.lines().find(|l| l.starts_with("hit watch ")).unwrap_or_else(|| panic!("reverse-continue hit the watch:\n{out}"));
+    assert!(hit.contains(&format!("{cell:#x}")), "{hit}");
+    let at = out.lines().rev().find(|l| l.starts_with("at (")).expect("where");
+    let landmark: usize = at.trim_start_matches("at (").split(',').next().unwrap().parse().unwrap();
+    assert!(landmark < n, "the store is before the wake ({n}): {at}");
+    assert!(at.contains("thread=2") && at.contains("_pump_runner"), "thread B stores, in its function: {at}");
+    // `last-write` is the other route to the same store, and the two agree on where it is.
+    let pos = at.strip_prefix("at ").and_then(|r| r.split(" pc=").next()).unwrap_or_else(|| panic!("{at}"));
+    let (code, lw, err) = util::debug_bounded(t, "continue; last-write g_pump_cell", 120);
+    assert_eq!(code, Some(0), "stdout:\n{lw}\nstderr:\n{err}");
+    assert!(lw.contains(&format!("on thread 2, {pos}")), "last-write names {pos} on thread 2:\n{lw}");
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// The `(n, k)` and the thread of a gdbserver `where` line (`at (n, k) phase=… pc=0x… thread=t`, `t` being the gdb thread id: retrace's plus one).
+fn where_at(w: &str) -> (usize, u64, u32) {
+    let pos = w.strip_prefix("at (").and_then(|r| r.split_once(')')).unwrap_or_else(|| panic!("a where line: {w}")).0;
+    let (n, k) = pos.split_once(", ").unwrap_or_else(|| panic!("{w}"));
+    let t = w.split("thread=").nth(1).and_then(|r| r.split_whitespace().next()).unwrap_or_else(|| panic!("{w}"));
+    (n.parse().unwrap(), k.parse().unwrap(), t.parse().unwrap())
+}
+
+/// The gdbserver steps across a wake one instruction at a time, from the trap that ends the window before it to well inside the window
+/// after it, and every reply is a stop. The first step past the trap lands at the wake's own position, on the thread the wake made
+/// runnable, which is not the thread that was stepped.
+#[test]
+fn a_gdbserver_step_across_a_wake() {
+    use util::rsp::{self as r, Rsp};
+    let (trace, n) = pumpread();
+    let svc = r::trap_pc(&trace, n - 1);
+    let mut c = Rsp::spawn(&trace, &[]);
+    assert_eq!(c.send(&format!("Z0,{svc:x},4")), "OK");
+    r::continue_to_window(&mut c, n - 1);
+    assert_eq!(c.send(&format!("z0,{svc:x},4")), "OK");
+    let mut at = where_at(&c.where_());
+    assert_eq!(at.0, n - 1, "parked in the window before the wake: {at:?}");
+    let mut seen = vec![at];
+    for _ in 0..12 {
+        let s = c.send(&format!("vCont;s:{:x}", at.2));
+        assert!(s.starts_with('T') || s.starts_with('S'), "a step across a wake replies with a stop, never an error: {s}");
+        at = where_at(&c.where_());
+        seen.push(at);
+    }
+    let after = seen.iter().position(|p| p.0 == n && p.1 == 0).unwrap_or_else(|| panic!("a step landed at the wake's position ({n}, 0): {seen:?}"));
+    assert_ne!(seen[after].2, seen[0].2, "the wake made another thread run, A: {seen:?}");
+    assert!(seen[after..].iter().all(|p| p.0 == n || p.0 == n + 1), "the steps go on in the windows after the wake: {seen:?}");
+    assert!(seen.last().unwrap().1 > 0 || seen.last().unwrap().0 > n, "the last step is past the wake's position: {seen:?}");
+    let _ = std::fs::remove_file(&trace);
 }
