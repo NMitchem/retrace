@@ -253,7 +253,8 @@ fn first_wake(ev: &[Event]) -> usize {
 }
 
 /// Replay `tampered` and assert it ends as a divergence (exit 3) naming `detail`, never as the clean run (exit 0) the recording made.
-fn assert_diverges(tampered: &Path, detail: &str) {
+/// Returns replay's stderr, for a row that asserts more of what it says.
+fn assert_diverges(tampered: &Path, detail: &str) -> String {
     let rp = util::run_bounded(util::bin(), &["replay", tampered.to_str().unwrap()], &[], BOUND);
     assert_ne!(rp.code, Some(0), "a tampered wake must never replay clean. stderr:\n{}", rp.stderr);
     assert_eq!(rp.code, Some(3), "a tampered wake is a divergence, exit 3. stderr:\n{}", rp.stderr);
@@ -261,6 +262,7 @@ fn assert_diverges(tampered: &Path, detail: &str) {
     assert!(rp.stderr.contains(detail), "the divergence names `{detail}`:\n{}", rp.stderr);
     assert!(!rp.stderr.contains("retrace: unsupported:") && !rp.stderr.contains("refused on replay"),
         "a recording that does not match is a divergence, not a wall (replay's own wall wording is `refused on replay`):\n{}", rp.stderr);
+    rp.stderr
 }
 
 /// A `ctlshape` recording, the shape with two wakes (each taken at the idle point, after a park landmark).
@@ -748,6 +750,21 @@ fn a_select_over_an_outside_end_and_a_pipe_records() {
     let _ = std::fs::remove_file(&trace);
 }
 
+/// Review of task 6, finding I1: a `select` that fails (`EBADF` for a descriptor that is not open) after record has looked at the host for a
+/// listener beside it. The landmark must still carry the host's note, because replay recomputes that the set holds a descriptor the host
+/// answers and demands one. Without it a valid recording replayed to a divergence ("gives no answer for fd N").
+#[test]
+fn a_select_that_fails_on_a_closed_descriptor_beside_a_listener_replays() {
+    let (out, trace) = matches_native_keep("selectbad");
+    assert_eq!(out, "select: n=-1 errno=9\n");
+    let calls = poll_calls(&trace);
+    assert_eq!(calls.len(), 1, "one select: {:?}", calls.iter().map(|c| (c.num, c.ret)).collect::<Vec<_>>());
+    assert_eq!(calls[0].ret, 9, "it failed with EBADF");
+    let note = calls[0].note.as_ref().expect("the failed call still notes what the host answered for the listener");
+    assert!(note.len() == 1 && note[0].1 == 0, "the listener's host revents, none: {note:?}");
+    let _ = std::fs::remove_file(&trace);
+}
+
 /// R-T6: a recorded poll wake for a thread that is not blocked in `poll` or `select` is a divergence (exit 3, `DIVERGENCE`), never a wall and
 /// never a guess, and it names the thread. The unaltered recording replays clean.
 #[test]
@@ -789,9 +806,10 @@ fn a_poll_wake_or_note_naming_a_descriptor_the_call_does_not_hold_diverges() {
             if let Event::Syscall { num: 230 | 417, net: Some(NetNote::Polled { revents }), .. } = e { revents[1].0 = named; }
         }
     });
-    let rp = util::run_bounded(util::bin(), &["replay", n.to_str().unwrap()], &[], BOUND);
-    assert_eq!(rp.code, Some(3), "a poll note that does not fit is a divergence, exit 3. stderr:\n{}", rp.stderr);
-    assert!(rp.stderr.contains("DIVERGENCE") && rp.stderr.contains(&format!("fd {named}")), "{}", rp.stderr);
-    assert!(!rp.stderr.contains("retrace: unsupported:"), "a note that does not fit is not a wall:\n{}", rp.stderr);
+    // Its own wording: the recording's note is what does not fit, and the call is not "refused" (`assert_diverges` forbids that wording).
+    let err = assert_diverges(&n, "the recording's note does not fit this call, so replay cannot take the host's answer from it");
+    assert!(err.contains(&format!("names fd {named}, which is not one of its descriptors the host answers")), "the note's fd is named:\n{err}");
+    let ok = util::run_bounded(util::bin(), &["replay", trace.to_str().unwrap()], &[], BOUND);
+    assert_eq!(ok.code, Some(0), "the unaltered recording replays clean: {}", ok.stderr);
     let _ = (std::fs::remove_file(&t), std::fs::remove_file(&n), std::fs::remove_file(&trace));
 }

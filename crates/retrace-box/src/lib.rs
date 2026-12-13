@@ -1139,6 +1139,12 @@ pub enum HostRevents {
 /// descriptor the host answers (`None` otherwise).
 pub type PolledCall = (u64, bool, Option<Vec<(u64, i16)>>);
 
+/// The start of the text of the one refusal `Box_::guest_poll` makes when the recording's own note (`HostRevents::Recorded`) does not fit
+/// the call replay made: a note that names a descriptor the call does not hold, names one twice, leaves one out or gives a bit the call
+/// never asked for. Decided at the site that checks it, and read back by replay's arm, which reports it as a divergence of the recording
+/// instead of the refusal of a call the recording accepted. Nothing else starts with it.
+pub const POLL_NOTE_MISFIT: &str = "[retrace-note-misfit] ";
+
 /// M53 §3c: what `Box_::iovec_prepare` decided for an iovec call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IovPrep {
@@ -7142,9 +7148,12 @@ impl Box_ {
     /// `revents` come from: record asks the host once, without waiting (`HostRevents::Look`), replay is handed what the recording's `Polled`
     /// note holds (`HostRevents::Recorded`, checked against the call's own members before anything changes). A call that finds nothing
     /// and has a timeout blocks as `BlockReason::Poll`, and those members join the watched set (`outside.rs`), so another program's answer
-    /// is a wake that carries the host's `revents`. `note` is `Some` exactly when the call holds such a member: the host's answer, which
-    /// replay compares with its own; the rest is nothing recorded (R3): the answers are functions of guest memory, the guest clock, box
-    /// state and that note.
+    /// is a wake that carries the host's `revents`. `note` is `Some` exactly when the call holds such a member and its arguments are valid
+    /// enough for the host to have been asked: the host's answer, which replay compares with its own. A call that then fails (`select`'s
+    /// `EBADF` for a descriptor that is not open) still carries it, on both sides, so a recording of it replays; a call that fails before
+    /// the look (a bad length, a pointer that cannot be read) carries none. The rest is nothing recorded (R3): the answers are functions of
+    /// guest memory, the guest clock, box state and that note. A note that does not fit the call replay made is refused with
+    /// `POLL_NOTE_MISFIT` in front.
     pub fn guest_poll(&mut self, num: u64, args: [u64; 8], host: HostRevents) -> Result<PolledCall, String> {
         const EBADF: u64 = 9;
         const EFAULT: u64 = 14;
@@ -7220,14 +7229,17 @@ impl Box_ {
         let answered: Vec<(u64, i16)> = match host {
             HostRevents::Look => self.poll_host_look(&members).map_err(fail)?,
             HostRevents::Recorded(v) => {
-                outside::plan_polled(&members, &v, &format!("the recording's note for this {name}")).map_err(fail)?;
+                outside::plan_polled(&members, &v, &format!("the recording's note for this {name}"))
+                    .map_err(|m| format!("{POLL_NOTE_MISFIT}{}", fail(m)))?;
                 v
             }
         };
         let note = (!members.is_empty()).then(|| answered.clone());
         // 2. The answers.
         let (rc, err, writes) = self.poll_answer(&name, &spec, &answered)?;
-        if err { return Ok((rc, true, None)); }
+        // A call that fails here (`select`'s `EBADF` for a descriptor that is not open) still carries the note: record has looked at the host
+        // by now, and replay's note must fit the call's members whether or not it then fails, or a recording that is valid would not replay.
+        if err { return Ok((rc, true, note)); }
         // 3. Ready, or a poll that does not wait.
         if rc > 0 || timeout_ns == Some(0) {
             for (va, bytes) in &writes {
@@ -7290,12 +7302,12 @@ impl Box_ {
                     let (inr, inw) = (Self::set_has(rset, fd), Self::set_has(wset, fd));
                     if !inr && !inw { continue; }
                     if !self.fds.is_open(fd as u64) { return Ok((9, true, vec![])); }
-                    let h = host_of(fd as u64);
-                    // M66: a connection to another program or a pipe a child holds has nothing in the model: the host's answer is all.
+                    // M66: what the host says of this member (nothing for one it does not answer), by the one rule the look wakes by.
+                    let (hr, hw) = outside::select_host_ready(host_of(fd as u64), inr, inw);
+                    // A connection to another program or a pipe a child holds has nothing in the model: the host's answer is all.
                     if self.gkq.is_host_only(fd as u64) {
-                        let end = h & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0;
-                        if inr && (h & libc::POLLIN != 0 || end) { rout[fd / 8] |= 1 << (fd % 8); count += 1; }
-                        if inw && (h & libc::POLLOUT != 0 || end) { wout[fd / 8] |= 1 << (fd % 8); count += 1; }
+                        if hr { rout[fd / 8] |= 1 << (fd % 8); count += 1; }
+                        if hw { wout[fd / 8] |= 1 << (fd % 8); count += 1; }
                         continue;
                     }
                     let st = self.gkq.pipe_state(fd as u64).map_err(|t| not_pipe(fd as u64, t))?;
@@ -7304,9 +7316,8 @@ impl Box_ {
                             return Err(not_pipe(fd as u64, "a write end in the read set: not modelled".to_string()));
                         }
                         // T0-select: a socket end's read set is also ready on a closed peer. A listener is also ready for a connection
-                        // the host holds (M66, R-T6a).
-                        let from_host = self.gkq.listener_of(fd as u64).is_some() && h & libc::POLLIN != 0;
-                        if st.readable || (st.socket && st.other_closed) || from_host { rout[fd / 8] |= 1 << (fd % 8); count += 1; }
+                        // the host holds (M66, R-T6a), and for the end of it the host reports.
+                        if st.readable || (st.socket && st.other_closed) || hr { rout[fd / 8] |= 1 << (fd % 8); count += 1; }
                     }
                     if inw {
                         if !st.write_end && !st.socket {
@@ -7314,7 +7325,7 @@ impl Box_ {
                         }
                         // Unlike poll, a write end whose reader closed is writable (t0 M7), and so is a
                         // socket end whose peer closed (T0-select).
-                        if st.writable || st.other_closed { wout[fd / 8] |= 1 << (fd % 8); count += 1; }
+                        if st.writable || st.other_closed || hw { wout[fd / 8] |= 1 << (fd % 8); count += 1; }
                     }
                 }
                 let mut writes = vec![];

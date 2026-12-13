@@ -464,13 +464,13 @@ const FD_SETSIZE: usize = 1024;
 
 impl Box_ {
     /// M63 §6b: is this `poll`, `select` or `pselect` one whose set holds an end of a pipe a child holds and **no socket**? Both
-    /// sides ask it with the call's `(num, args)` and the box state they share, so they agree; a call whose
-    /// arguments cannot be read, or whose set has no external end, is M53's (`guest_poll` answers it, EFAULT
-    /// and all). M66: so is a set that holds a socket (`GuestKqueues::is_socket`: a connection to another program, a listener, an
-    /// end of a pair inside the program), a child's pipe ends in it included: `guest_poll` asks the host for those, without waiting, and
-    /// the call parks as any other when nothing is ready, where this forward would freeze every other thread for its wait.
-    /// Makes the reply's pages present on the way (`prepare_reply`), as record and replay both need
-    /// before the reply is written. A mixed set the host cannot answer is a wall by value.
+    /// sides ask it with the call's `(num, args)` and the box state they share, so they agree; a call whose arguments cannot be read, or
+    /// whose set has no such end, is not external, and neither is one whose set holds a socket (`GuestKqueues::is_socket`: a connection
+    /// to another program, a listener, an end of a pair inside the program), a child's pipe ends in it included (M66). `guest_poll`
+    /// answers those, EFAULT and all: it asks the host, without waiting, for the descriptors only the host can answer, and parks the call
+    /// as any other when nothing is ready, where forwarding it whole would freeze every other thread for its wait. Makes the reply's
+    /// pages present on the way (`prepare_reply`), as record and replay both need before the reply is written. A set that mixes a child's
+    /// pipe end with a guest kqueue, which has no host descriptor, is a wall by value.
     pub fn poll_is_external(&mut self, num: u64, args: &[u64; 8]) -> Result<bool, String> {
         Ok(self.parse_external_poll(num, args)?.is_some())
     }

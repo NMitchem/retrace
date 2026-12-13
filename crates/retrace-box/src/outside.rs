@@ -82,6 +82,15 @@ pub(crate) fn poll_member_revents(host_revents: i16, events: i16, held: bool) ->
     rv
 }
 
+/// What a `select` takes of a member the host answers (`h`: its `revents` from `poll_member_revents`) when the call has it in its read
+/// set (`inr`) and its write set (`inw`): ready to read for `POLLIN`, ready to write for `POLLOUT`, and either for the end of the
+/// connection (`POLLHUP`), an error or an invalid descriptor. The one rule for every member the host answers, a listener as much as a
+/// connection to another program: the look wakes a thread on any non-zero `revents`, so what the call counts must be exactly that.
+pub(crate) fn select_host_ready(h: i16, inr: bool, inw: bool) -> (bool, bool) {
+    let end = h & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0;
+    (inr && (h & libc::POLLIN != 0 || end), inw && (h & libc::POLLOUT != 0 || end))
+}
+
 /// Does `recorded` answer the descriptors `members` of one `poll` or `select` call (`GuestKqueues::poll_host_members`) and no others?
 /// Each member exactly once, each with only the bits its entry asked for or the kernel always reports. Pure. `what` begins the text of the
 /// refusal, which replay reports as a divergence: the recording is what does not fit.
@@ -102,6 +111,13 @@ pub(crate) fn plan_polled(members: &[(u64, i16)], recorded: &[(u64, i16)], what:
 }
 
 impl Box_ {
+    /// Is `fd` a listener that holds a connection record took off the host's queue while catching up an in-program connect? The host cannot
+    /// see it (R-T1b), so a read the listener is asked for is ready without a host event. The one statement of it: the call's own look
+    /// (`poll_host_look`) and the wait's (`look_host`) both ask it.
+    pub(crate) fn listener_held(&self, fd: u64) -> bool {
+        self.gkq.listener_of(fd).is_some_and(|id| self.net_held.outside_held_for(id))
+    }
+
     /// Every thread waiting on a descriptor another program can make ready, in thread order: an accept on a listener, a read or a
     /// write on an outside connection, a `kevent` on a kqueue that mirrors such a descriptor, a `poll` or `select` that names one (one
     /// watch for each). A pure function of the model; `host` is filled on record only.
@@ -153,8 +169,7 @@ impl Box_ {
             if e.raw_os_error() != Some(libc::EINTR) { return Err(format!("the host's poll over {} descriptors of a guest poll or select failed: {e}", pf.len())); }
         }
         Ok(members.iter().zip(&pf).map(|(&(fd, events), p)| {
-            let held = self.gkq.listener_of(fd).is_some_and(|id| self.net_held.outside_held_for(id));
-            (fd, poll_member_revents(p.revents, events, held))
+            (fd, poll_member_revents(p.revents, events, self.listener_held(fd)))
         }).collect())
     }
 
@@ -251,7 +266,7 @@ impl Box_ {
                 // the listener is ready for a parked accept, and for a kqueue's knote on it, without a host event.
                 // A poll that asks a listener for a read is ready for it too; one that asks for nothing a connection would make ready is not,
                 // or the wait would not sleep (the look would be ready and wake nobody).
-                let held_for = |w: &Watch| this.gkq.listener_of(w.fd).is_some_and(|id| this.net_held.outside_held_for(id));
+                let held_for = |w: &Watch| this.listener_held(w.fd);
                 let held = |fd: u64| on(fd).any(|w| match w.kind {
                     WatchKind::Accept => held_for(w),
                     WatchKind::Poll => w.events & (libc::POLLIN | libc::POLLRDNORM) != 0 && held_for(w),
@@ -458,5 +473,24 @@ mod tests {
         assert_eq!(fits(&[(9, 0), (4, libc::POLLOUT)]).unwrap_err(), "the note gives fd 4 the revents 0x4, which its call did not ask for (it asked 0x1)");
         assert_eq!(plan_polled(&[], &[], "the note"), Ok(()), "a call with no such descriptor has no answer");
         assert!(plan_polled(&[], &[(3, 0)], "the note").is_err(), "and a note for one is not its own");
+    }
+
+    /// One rule for the look and the call (review of task 6, M1): the look wakes a `poll` or `select` thread when any of its members'
+    /// `revents` is non-zero, so every non-zero `revents` the host can give a member must be a descriptor the call counts ready, or the wake
+    /// would not fit the call it wakes. A `select` counts a member from `select_host_ready`, a listener's included.
+    #[test]
+    fn a_member_the_look_calls_ready_is_one_the_select_counts() {
+        let bits = [libc::POLLIN, libc::POLLOUT, libc::POLLERR, libc::POLLHUP, libc::POLLNVAL];
+        for (inr, inw) in [(true, false), (false, true), (true, true)] {
+            let events = if inr { libc::POLLIN } else { 0 } | if inw { libc::POLLOUT } else { 0 };
+            for mask in 0..1 << bits.len() {
+                let host = bits.iter().enumerate().filter(|(i, _)| mask >> i & 1 != 0).fold(0, |a, (_, b)| a | b);
+                for held in [false, true] {
+                    let rv = poll_member_revents(host, events, held);
+                    let (r, w) = select_host_ready(rv, inr, inw);
+                    assert_eq!(rv != 0, r || w, "host revents {host:#x}, held {held}, asked read {inr} write {inw}: the look sees {rv:#x}, the select counts ({r}, {w})");
+                }
+            }
+        }
     }
 }

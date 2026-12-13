@@ -36,7 +36,8 @@ pub enum NetNote {
     /// M66: the host's `revents` for the descriptors of a `poll` or `select` call that only it answers (a connection to another program,
     /// a pipe a child holds in a set that holds a socket, a listener's connections from outside), by guest descriptor, each once. The call's
     /// other descriptors are the model's, so are in no note. A call with none of these carries no note, and one that does carries it
-    /// whether it returns at once or blocks (its wake then carries the host's answer).
+    /// whether it returns at once, blocks (its wake then carries the host's answer) or fails with `EBADF` for a descriptor that is not
+    /// open (a `select`'s, after the host was asked). A call that fails before the host is asked carries none.
     Polled { revents: Vec<(u64, i16)> },
 }
 

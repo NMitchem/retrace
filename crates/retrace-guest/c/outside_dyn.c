@@ -48,6 +48,8 @@
 //   outside_dyn pollchild <peer>  the `goserve` peer's stdout pipe (a pipe a child holds) and the connection in one poll set with no
 //                                 timeout, while thread B, which prints and then sends the go the peer waits for, is the only thread that can run
 //   outside_dyn selectmixed <peer> pollmixed's steps through select, and a write set
+//   outside_dyn selectbad <peer>  select over a listener and a descriptor that is not open (EBADF), the listener being a descriptor the host
+//                                 answers: the call fails after record has looked at the host
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -963,6 +965,22 @@ static void mode_selectmixed(const char *peer) {
     polled_finish(&s);
 }
 
+// ---- selectbad ----
+static void mode_selectbad(const char *peer) {
+    (void)peer;
+    int port;
+    int l = listener(&port);
+    fd_set r;
+    FD_ZERO(&r);
+    FD_SET(l, &r);
+    FD_SET(l + 5, &r);
+    struct timeval tv = { 0, 0 };
+    errno = 0;
+    int n = select(l + 6, &r, 0, 0, &tv);
+    SAY("select: n=%d errno=%d", n, n < 0 ? errno : 0);
+    close(l);
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     if (argc < 3) { SAY("usage: outside_dyn <mode> <peer>"); return 2; }
@@ -991,6 +1009,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(m, "pollmixed")) mode_pollmixed(peer);
     else if (!strcmp(m, "pollchild")) mode_pollchild(peer);
     else if (!strcmp(m, "selectmixed")) mode_selectmixed(peer);
+    else if (!strcmp(m, "selectbad")) mode_selectbad(peer);
     else { SAY("unknown mode %s", m); return 2; }
     return 0;
 }
