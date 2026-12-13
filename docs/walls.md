@@ -409,7 +409,7 @@ SIGSTOP, SIGTSTP, SIGCONT, SIGTTIN or SIGTTOU the parent sent does not.
 
 Positions run to the last record. A command that needs a position past it (`continue`, a step into it, a `goto` beyond
 it) stops at the last record and prints `the recording ends here: <how>`, with the same text, and `gdbserver` answers
-the same words as an exception stop on thread 1 and keeps the session, so lldb can still go backward.
+the same words as an exception stop on the thread that made the last record, with its registers and its stack, and keeps the session, so lldb can still go backward.
 
 A recording without an ending has no final snapshot, so replay's comparison of the program's memory at the end does not
 happen for it. Every recorded event is still checked as it is replayed.

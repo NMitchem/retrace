@@ -1091,6 +1091,15 @@ impl Box_ {
     /// Bytes of the current thread's blocking `recv(MSG_WAITALL)` already taken while it was parked (0 for any other call).
     pub fn recv_skip(&self) -> u64 { self.sockpark.recv_done.get(&self.threads.current()).copied().unwrap_or(0) }
 
+    /// Replay: where the buffer of the parked `recv(MSG_WAITALL)` piece of `sent` bytes (already counted in `recv_skip`) lies, as the guest
+    /// addresses `[lo, hi)` from the piece's first byte to the end of the call's buffer. `None` for a call whose park records no bytes of its
+    /// own. The one definition of that window, for the check of a park landmark's writes (`park_writes_fit` in `retrace-core`).
+    pub fn park_piece_window(&self, num: u64, args: [u64; 8], sent: u64) -> Option<(u64, u64)> {
+        let OutCall::Read { waitall: Some(len), peek: false } = self.outside_call(num, args)? else { return None };
+        let lo = args[1].checked_add(self.recv_skip().checked_sub(sent)?)?;
+        Some((lo, args[1].checked_add(len)?))
+    }
+
     /// Record only: the answer the park decision made for a `recv(MSG_WAITALL)` it finished, taken: `(ret, err, writes)`.
     pub fn take_outside_read_answer(&mut self) -> Option<(u64, bool, Vec<Region>)> { self.net_held.slots.read_answer.take() }
 

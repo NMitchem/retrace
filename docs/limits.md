@@ -101,9 +101,13 @@ so a timeout around a child sees time pass as it does natively; a replay never s
 wall (a `SIGCHLD` handler, `waitid`, a `kevent` on a child's pipe): see [walls](walls.md#process-creation).
 
 **Command-line programs only.** XPC service lookups, I/O Kit and GUI frameworks aren't modelled. kqueue, `poll`
-and `select` readiness cover a program's own pipes, `socketpair`s and TCP connections, so waiting on a terminal or an
-inherited descriptor is refused. A server and a client in the same program record and replay, over IPv4 or IPv6
-loopback (a thread's blocking `accept`, `read` and `write` wait for the other thread).
+and `select` readiness cover a program's own pipes, `socketpair`s and TCP connections. A `poll`, `select` or `pselect`
+whose set also holds a listener, a connection to another program or a pipe a child holds may hold a terminal, a
+file, `/dev/null` or an inherited descriptor too: the host answers those, so a client that waits on its standard input
+and a socket runs. Waiting on such a descriptor in a set with none of those still stops at a [wall](walls.md#threads),
+and so does a kqueue that watches one (libuv's one probe is the exception). A server and a client in the same program
+record and replay, over IPv4 or IPv6 loopback (a thread's blocking `accept`, `read` and `write` wait for the other
+thread).
 
 A program may also wait on another program's connection (a child it starts, a server it connects to, a client that
 connects to it) while its threads and timers run. A blocking `accept`, `read` or `write`, a `kevent`, a `poll` and
@@ -112,10 +116,12 @@ timers go on, and the thread wakes when the other program answers. The recording
 connection's two addresses, so a replay needs no other program, and `last-write` at a read of its bytes names
 the other program's recording when that program was recorded. When nothing in the program can run, the recorder waits in real time, as the program
 would natively, and the program's clock moves by the time waited. retrace notices the answer when a thread blocks,
-so a thread that computes without blocking delays it. Two things differ from native. A `kevent`, `poll` or
+so a thread that computes without blocking delays it. Three things differ from native. A `kevent`, `poll` or
 `select` that wakes because of something inside the program reports what is ready inside the program, so a
 connection from another program that is ready at the same moment shows up on the next call, where natively both
-could be in the same answer. And a kqueue `EV_ONESHOT` filter on a connection to another program that has fired on
+could be in the same answer. In one `kevent` return that holds events from inside the program and events from
+another program's connections, the events from inside the program come first, where natively the order is the
+kernel's. And a kqueue `EV_ONESHOT` filter on a connection to another program that has fired on
 the host but has not been delivered yet, and that the program then deletes, stops at the [wall](walls.md#threads)
 about the host refusing to watch the connection, where natively the delete fails with `ENOENT`.
 

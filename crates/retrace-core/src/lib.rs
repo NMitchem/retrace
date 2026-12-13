@@ -2555,15 +2555,28 @@ pub fn host_refusal(trace: &Path) -> Option<String> {
     }
 }
 
+/// Whether a park landmark's recorded `writes` fit the piece the call took (`sent` bytes). The one decision site for that check: replay's park
+/// arm asks it, and no other code compares a park landmark's writes with its piece.
+///
+/// `window` is where the piece's own buffer lies, `[lo, hi)` (`Box_::park_piece_window`: from the piece's first byte to the end of the call's
+/// buffer), and `None` for a park that has no buffer of its own, whose landmark carries no writes. A region that overlaps the window is the
+/// buffer's: the recorder keeps the span one call changed from the window's start to its last changed byte rounded up to an 8-byte word
+/// (`Box_::changed_span`), so it ends at most `sent` rounded up to 8 bytes from `lo` (and never past `hi`). A region that ends further on is
+/// not a piece's capture. A region that lies wholly outside the window belongs to another argument of the call (`recvfrom`'s address length,
+/// which the kernel writes in a window of its own), and replay applies it as it does any recorded write: it is not judged here.
+fn park_writes_fit(writes: &[Region], window: Option<(u64, u64)>, sent: u64) -> bool {
+    let Some((lo, hi)) = window else { return writes.is_empty() };
+    let limit = lo.saturating_add(sent.next_multiple_of(8)).min(hi);
+    writes.iter().all(|r| {
+        let end = r.ipa.saturating_add(r.bytes.len() as u64);
+        !(r.ipa < hi && end > lo) || end <= limit
+    })
+}
+
 /// M66 (D3): take the outside wakes out of a recording's events. A wake is not a landmark, so removing it keeps every
 /// position `(n, k)` meaning what it did; each is keyed by the number of non-wake events before it in the file, the
 /// opening snapshot included, which is the `idx` a replay holds once it has consumed the landmark before the wake.
 /// Two wakes with one key (nothing between them) are an error: record appends at most one per scheduling point.
-/// Whether `held` bytes of a park landmark's writes can be the capture of a piece of `sent` bytes. The recorder keeps the span one call
-/// changed from the window's start to its last changed byte rounded up to an 8-byte word (`Box_::changed_span`), so the capture runs up to 7
-/// unchanged bytes past the piece, which replay's apply leaves as they are. Anything longer is not a piece's capture.
-fn park_writes_fit(held: u64, sent: u64) -> bool { held <= sent.next_multiple_of(8) }
-
 pub fn split_wakes(events: Vec<Event>) -> Result<(Vec<Event>, BTreeMap<usize, OutsideWake>), String> {
     let mut kept = Vec::with_capacity(events.len());
     let mut wakes = BTreeMap::new();
@@ -3132,12 +3145,15 @@ impl ReplaySession {
                                 if *rn == num && *ra == args && *rnote == want => {
                                 // The ninth `verify_thread` site: this arm consumes a landmark and returns.
                                 self.verify_thread(*rthread, pc)?;
-                                // M66: the bytes of a `recv(MSG_WAITALL)` piece: the piece, and at most the rest of its last word (`park_writes_fit`).
-                                let held: u64 = writes.iter().map(|r| r.bytes.len() as u64).sum();
+                                // M66: the bytes of a `recv(MSG_WAITALL)` piece are judged against the piece's own buffer (`park_writes_fit`); the
+                                // call's other writes, such as `recvfrom`'s address length, are applied as recorded.
                                 let sent = if let Park::Outside { sent } = parks { sent } else { 0 };
-                                if !park_writes_fit(held, sent) {
+                                let window = self.b.park_piece_window(num, args, sent);
+                                if !park_writes_fit(writes, window, sent) {
+                                    let held: u64 = writes.iter().map(|r| r.bytes.len() as u64).sum();
                                     return Err(Divergence { landmark: self.idx, pc, detail: format!(
-                                        "the recording's park landmark for syscall {num} carries {held} bytes of writes, but the call took {sent} in a piece") });
+                                        "the recording's park landmark for syscall {num} carries {held} bytes of writes ({} regions), which do not fit the {sent} bytes \
+                                         the call took in a piece into {window:?}", writes.len()) });
                                 }
                                 writes.clone()
                             }
@@ -5610,18 +5626,40 @@ mod tests {
     }
     fn wake(thread: u32) -> OutsideWake { OutsideWake { thread, clock: 7, at: WakeAt::Entry, ready: vec![] } }
 
-    /// A park landmark's writes are the bytes of the piece the call took, as the recorder's changed-span capture holds them: from the
-    /// window's start to the last changed byte rounded up to an 8-byte word, so up to 7 unchanged bytes past the piece. More than that is
-    /// not a piece's capture. (A piece of 16540 bytes was recorded with 16544, and a stricter rule called its replay a divergence.)
+    fn region(ipa: u64, n: usize) -> Region { Region { ipa, bytes: vec![0; n] } }
+
+    /// A park landmark's writes are judged against the piece's own buffer, `[lo, hi)`. The piece's regions may run to the next word past its
+    /// bytes and no further (a piece of 16540 bytes was recorded with 16544, and a stricter rule called its replay a divergence), and a write
+    /// that starts outside the buffer (`recvfrom`'s address length: 8 bytes beside a 65536-byte piece called a divergence of 65544 against
+    /// 65536) is another argument's and is not judged.
     #[test]
-    fn a_park_landmarks_writes_may_run_to_the_next_word_past_the_piece_and_no_further() {
-        assert!(park_writes_fit(0, 0) && park_writes_fit(8, 8) && park_writes_fit(65536, 65536));
-        assert!(park_writes_fit(16544, 16540), "the capture's word padding past the piece");
-        assert!(park_writes_fit(16544, 16537) && park_writes_fit(16544, 16543), "any piece in its word");
-        assert!(!park_writes_fit(16545, 16540), "past the word");
-        assert!(!park_writes_fit(16537, 16536), "a whole word's worth and one more byte");
-        assert!(!park_writes_fit(1, 0), "a park that took nothing holds no bytes");
-        assert!(park_writes_fit(10, 10) && park_writes_fit(16, 10) && !park_writes_fit(17, 10));
+    fn a_park_landmarks_writes_are_judged_by_the_pieces_own_buffer() {
+        let (lo, hi) = (0x1000_0000u64, 0x1040_0000u64);
+        let w = Some((lo, hi));
+        assert!(park_writes_fit(&[], w, 0) && park_writes_fit(&[], None, 0), "nothing recorded fits anything");
+        assert!(park_writes_fit(&[region(lo, 65536)], w, 65536) && park_writes_fit(&[region(lo, 8)], w, 8));
+        assert!(park_writes_fit(&[region(lo, 16544)], w, 16540), "the capture's word padding past the piece");
+        assert!(park_writes_fit(&[region(lo, 16544)], w, 16537) && park_writes_fit(&[region(lo, 16544)], w, 16543), "any piece in its word");
+        assert!(!park_writes_fit(&[region(lo, 16545)], w, 16540) && !park_writes_fit(&[region(lo, 16537)], w, 16536),
+            "past the word is not a piece's capture");
+        assert!(!park_writes_fit(&[region(lo, 1)], w, 0), "a park that took nothing holds no bytes of its buffer");
+        // Another argument's window: the address length, 8 bytes, beside a whole piece.
+        let fromlen = region(0x2000_0000, 8);
+        assert!(park_writes_fit(&[region(lo, 65536), fromlen.clone()], w, 65536), "a write outside the buffer is not the piece's");
+        assert!(park_writes_fit(std::slice::from_ref(&fromlen), w, 0), "even on a park with no piece");
+        // The buffer's own check still binds beside it.
+        assert!(!park_writes_fit(&[region(lo, 65544), fromlen.clone()], w, 65536), "the piece's own regions are not loosened");
+        // The buffer's end: a capture's word never runs past it, and a region that leaves it is not a piece's.
+        let end = Some((lo, lo + 60));
+        assert!(park_writes_fit(&[region(lo, 60)], end, 60) && park_writes_fit(&[region(lo, 60)], end, 57));
+        assert!(!park_writes_fit(&[region(lo, 64)], end, 60) && !park_writes_fit(&[region(lo, 64)], end, 57), "past the buffer's end");
+        // Another window of the call that overlaps the buffer (a stale register pointing into it) is judged by where it ends, and one that
+        // starts before the buffer and runs past the piece is not the piece's capture either.
+        assert!(park_writes_fit(&[region(lo, 65536), region(lo + 8, 64)], w, 65536));
+        assert!(park_writes_fit(&[region(lo - 3, 3 + 16)], w, 16) && !park_writes_fit(&[region(lo - 3, 3 + 17 + 8)], w, 16));
+        assert!(park_writes_fit(&[region(lo - 8, 8)], w, 0) && park_writes_fit(&[region(hi, 8)], w, 0), "adjacent is not overlapping");
+        // A park with no buffer of its own (an in-program park, an accept, a write) records no writes.
+        assert!(!park_writes_fit(&[fromlen], None, 0));
     }
 
     #[test]

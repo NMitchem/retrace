@@ -290,6 +290,42 @@ fn another_thread_runs_while_a_waitall_read_is_parked() {
     let _ = std::fs::remove_file(&trace);
 }
 
+/// The same 4 MiB `MSG_WAITALL` read through `recvfrom` with an address and its length. The kernel writes the length (0 on a stream
+/// socket) in a window of its own, so the first piece's park landmark holds that write beside the bytes of the piece, and replay applies it
+/// without calling it part of the piece. Recorded and replayed twice, as native runs it.
+#[test]
+fn a_waitall_recvfrom_with_an_address_goes_in_pieces_and_replays() {
+    let (out, trace) = matches_native_keep("waitallfrom");
+    assert_eq!(out, "accepted\nrecvfrom rc=4194304\nsalen=0\nthe 4194304 bytes follow the peer's pattern: yes\nthen recv rc=0\n\
+                     peer ended exit=0 said: sent 4194304 bytes\n");
+    let (sum, n) = pieces(&trace);
+    assert!(n >= 2 && sum > 0 && sum < 4 << 20, "the read parked after taking pieces ({n} of them, {sum} bytes): {:?}", recvs(&trace));
+    // The address length rides in the landmark beside the piece, and is not part of what the piece is checked by: the recording holds a region
+    // that is not the buffer's.
+    let ev = retrace_trace::Reader::open(&trace).unwrap();
+    let beside = ev.iter().filter_map(|e| match e {
+        Event::Syscall { net: Some(NetNote::OutsideParked { sent }), writes, .. } if *sent > 0 =>
+            Some(writes.iter().filter(|r| r.bytes.len() < 64).count()),
+        _ => None,
+    }).collect::<Vec<_>>();
+    // (Only the first piece changes it: the kernel writes 0 to a length that is 0 already.)
+    assert_eq!(beside.first(), Some(&1), "the first piece's landmark holds the address length's region: {beside:?}");
+    // The buffer's own check is not loosened: a region of the buffer that runs past the piece's word is still a divergence.
+    let t = rewrite(&trace, "longer", |ev| {
+        let w = ev.iter_mut().find_map(|e| match e {
+            Event::Syscall { net: Some(NetNote::OutsideParked { sent }), writes, .. } if *sent > 0 => Some((*sent, writes)),
+            _ => None,
+        }).expect("a park landmark with a piece");
+        let (sent, writes) = w;
+        let r = writes.iter_mut().find(|r| r.bytes.len() as u64 >= sent).expect("the buffer's region");
+        r.bytes.extend_from_slice(&[0u8; 16]);
+    });
+    let err = assert_diverges(&t, "do not fit the");
+    assert!(err.contains("syscall 29"), "{err}");
+    let _ = std::fs::remove_file(&t);
+    let _ = std::fs::remove_file(&trace);
+}
+
 /// `SO_RCVTIMEO` runs out after part of a length the buffer cannot hold: natively the bytes copied so far are the answer, with no
 /// error, and the next read waits out the timeout again (the peer holds the connection).
 #[test]

@@ -31,7 +31,8 @@
 //                                 a 700 ms SO_RCVTIMEO, and the peer sends 1 MiB and holds; `waitallsmall` asks for 4096 bytes (a length the buffer
 //                                 holds), the peer sends 100 and holds, and the 700 ms timeout leaves the 100 bytes in the socket;
 //                                 `waitallreset` asks for 4 MiB and the peer sends 1 MiB and then resets the connection: the call returns the
-//                                 bytes it had, and the next read is the reset's ECONNRESET
+//                                 bytes it had, and the next read is the reset's ECONNRESET; `waitallfrom` is `waitall4m` through
+//                                 `recvfrom` with an address and its length, which the kernel writes in windows of their own
 //   outside_dyn writevbad <peer>  a blocking writev on a full connection whose second entry is unreachable; a thread sends the peer's go
 //                                 300 ms into the wait. `writevbadroom` is the same on a connection with room
 //   outside_dyn entrywake <peer> thread A parks reading a connection while main computes without blocking and the peer answers meanwhile;
@@ -548,7 +549,7 @@ static int pattern_ok(const unsigned char *b, long n) {
     }
     return 1;
 }
-static void waitall_run(const char *peer, long want, long send, const char *tail, int timeo_ms, int ticker, int small_after) {
+static void waitall_run(const char *peer, long want, long send, const char *tail, int timeo_ms, int ticker, int small_after, int from) {
     int port;
     int l = listener(&port);
     char ps[16], ns[16];
@@ -562,8 +563,19 @@ static void waitall_run(const char *peer, long want, long send, const char *tail
     pthread_t b;
     if (ticker) pthread_create(&b, 0, wa_ticker, 0);
     go_now(&p);
-    long n = recv(c, g_wa, (size_t)want, MSG_WAITALL);
-    RC("recv", n);
+    long n;
+    if (from) {
+        // `recvfrom` with an address: the kernel also writes the length (0 on a connected stream socket), in a window of its own.
+        struct sockaddr_storage sa;
+        socklen_t salen = sizeof sa;
+        memset(&sa, 0xa5, sizeof sa);
+        n = recvfrom(c, g_wa, (size_t)want, MSG_WAITALL, (struct sockaddr *)&sa, &salen);
+        RC("recvfrom", n);
+        SAY("salen=%u", (unsigned)salen);
+    } else {
+        n = recv(c, g_wa, (size_t)want, MSG_WAITALL);
+        RC("recv", n);
+    }
     if (ticker) {
         g_wa_stop = 1;
         pthread_join(b, 0);
@@ -584,13 +596,14 @@ static void waitall_run(const char *peer, long want, long send, const char *tail
     reap(&p, "peer");
     close(l);
 }
-static void mode_waitall4m(const char *peer) { waitall_run(peer, 4 << 20, 4 << 20, "close", 0, 0, 0); }
-static void mode_waitall8m(const char *peer) { waitall_run(peer, 8 << 20, 8 << 20, "close", 0, 0, 0); }
-static void mode_waitallshort(const char *peer) { waitall_run(peer, 4 << 20, 1 << 20, "close", 0, 0, 0); }
-static void mode_waitallthread(const char *peer) { waitall_run(peer, 4 << 20, 4 << 20, "close", 0, 1, 0); }
-static void mode_waitalltimeo(const char *peer) { waitall_run(peer, 4 << 20, 1 << 20, "hold", 700, 0, 0); }
-static void mode_waitallsmall(const char *peer) { waitall_run(peer, 4096, 100, "hold", 700, 0, 1); }
-static void mode_waitallreset(const char *peer) { waitall_run(peer, 4 << 20, 1 << 20, "reset", 0, 0, 0); }
+static void mode_waitall4m(const char *peer) { waitall_run(peer, 4 << 20, 4 << 20, "close", 0, 0, 0, 0); }
+static void mode_waitall8m(const char *peer) { waitall_run(peer, 8 << 20, 8 << 20, "close", 0, 0, 0, 0); }
+static void mode_waitallshort(const char *peer) { waitall_run(peer, 4 << 20, 1 << 20, "close", 0, 0, 0, 0); }
+static void mode_waitallthread(const char *peer) { waitall_run(peer, 4 << 20, 4 << 20, "close", 0, 1, 0, 0); }
+static void mode_waitalltimeo(const char *peer) { waitall_run(peer, 4 << 20, 1 << 20, "hold", 700, 0, 0, 0); }
+static void mode_waitallsmall(const char *peer) { waitall_run(peer, 4096, 100, "hold", 700, 0, 1, 0); }
+static void mode_waitallreset(const char *peer) { waitall_run(peer, 4 << 20, 1 << 20, "reset", 0, 0, 0, 0); }
+static void mode_waitallfrom(const char *peer) { waitall_run(peer, 4 << 20, 4 << 20, "close", 0, 0, 0, 1); }
 
 // ---- writevbad, writevbadroom ----
 // A blocking `writev` whose second entry is an unreachable pointer, on a connection whose socket is full (`writevbad`) or has room
@@ -1221,6 +1234,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(m, "peerclose")) mode_peerclose(peer);
     else if (!strcmp(m, "waitallaccept")) mode_waitallaccept(peer);
     else if (!strcmp(m, "waitall4m")) mode_waitall4m(peer);
+    else if (!strcmp(m, "waitallfrom")) mode_waitallfrom(peer);
     else if (!strcmp(m, "waitall8m")) mode_waitall8m(peer);
     else if (!strcmp(m, "waitallshort")) mode_waitallshort(peer);
     else if (!strcmp(m, "waitallthread")) mode_waitallthread(peer);
