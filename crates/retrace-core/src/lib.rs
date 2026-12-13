@@ -634,10 +634,22 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 Park::Outside { sent } => Some(NetNote::OutsideParked { sent }),
             };
             if let Some(note) = note {
-                w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock(),
+                // M66: a `recv(MSG_WAITALL)` that took a piece before it parked carries the bytes as the landmark's writes, which replay
+                // applies (every other park carries none).
+                w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: b.take_park_writes(), thread, clock: b.take_host_clock(),
                                            net: Some(note) })
                     .map_err(|e| format!("append park: {e}"))?; count += 1;
                 b.set_x0_err_and_return(args[0], false);
+                continue;
+            }
+            // M66: a `recv(MSG_WAITALL)` on another program's connection that the park decision finished on the host (the whole length,
+            // or what the call had at the end of the connection) is answered here, with the bytes of its last piece. Replay's generic
+            // tail applies it (the decision is the recording's: no park landmark came before this one).
+            if let Some((ret, err, writes)) = b.take_outside_read_answer() {
+                w.append(&Event::Syscall { num, args, ret, ret1: 0, err, writes, thread, clock: b.take_host_clock(), net: None })
+                    .map_err(|e| format!("append waitall read: {e}"))?; count += 1;
+                b.set_x0_err_and_return(ret, err);
+                b.note_fd_effects(num, args, ret, 0, err, None).map_err(wall_or_bug)?;
                 continue;
             }
         }
@@ -3110,16 +3122,24 @@ impl ReplaySession {
                     let recorded_park = matches!(recorded, Some(Event::Syscall { net: Some(NetNote::Parked | NetNote::OutsideParked { .. }), .. }));
                     if parks != Park::No {
                         let want = match parks { Park::Outside { sent } => NetNote::OutsideParked { sent }, _ => NetNote::Parked };
-                        match recorded {
-                            Some(Event::Syscall { num: rn, args: ra, thread: rthread, net: Some(rnote), .. })
+                        let taken: Vec<Region> = match recorded {
+                            Some(Event::Syscall { num: rn, args: ra, thread: rthread, net: Some(rnote), writes, .. })
                                 if *rn == num && *ra == args && *rnote == want => {
                                 // The ninth `verify_thread` site: this arm consumes a landmark and returns.
                                 self.verify_thread(*rthread, pc)?;
+                                // M66: the bytes of a `recv(MSG_WAITALL)` piece (never more than the park says it took).
+                                let held: u64 = writes.iter().map(|r| r.bytes.len() as u64).sum();
+                                let sent = if let Park::Outside { sent } = parks { sent } else { 0 };
+                                if held > sent {
+                                    return Err(Divergence { landmark: self.idx, pc, detail: format!(
+                                        "the recording's park landmark for syscall {num} carries {held} bytes of writes, but the call took {sent} in a piece") });
+                                }
+                                writes.clone()
                             }
                             other => return Err(Divergence { landmark: self.idx, pc, detail: format!(
                                 "this call parks its thread on replay (num={num}, args={args:?}, {want:?}), but the recording has {other:?}") }),
-                        }
-                        self.b.set_x0_err_and_return(args[0], false);
+                        };
+                        self.b.apply_and_return(args[0], false, &taken);
                         return self.finish_event();
                     }
                     if recorded_park {

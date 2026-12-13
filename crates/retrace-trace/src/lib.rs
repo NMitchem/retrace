@@ -25,8 +25,10 @@ pub enum NetNote {
     /// in-program connection pending, or a blocking read or write (any of the family: `recvfrom`, `readv`, `sendto`,
     /// `writev`, and a `sendmsg`) on a connection to a program outside this one, when the host had nothing for it. Whether
     /// such a call waits depends on the host, so replay reads this landmark instead of deciding.
-    /// `sent` is the bytes of a write that went in a non-blocking piece before it parked, counted into the call's total (0
-    /// for an accept, a read or a `sendmsg`, which parks whole). Like `Parked`, the landmark carries the guest's own `num` and `args`
+    /// `sent` is the bytes of a write that went in a non-blocking piece before it parked, counted into the call's total, or the bytes
+    /// of a `recv(MSG_WAITALL)` that were taken in a piece before it parked for the rest (the landmark's `writes` are those bytes, which
+    /// replay puts in the program's buffer, and the call's own landmark answers the total); 0 for an accept, any other read, or a
+    /// `sendmsg`, which parks whole. Like `Parked`, the landmark carries the guest's own `num` and `args`
     /// and returns nothing: the thread is woken by an `OutsideWake` that names its descriptor (or by its own `SO_RCVTIMEO` or
     /// `SO_SNDTIMEO` deadline, on the guest clock), and re-issues the call, which completes as its own landmark. If the host's readiness went away between the wake and the re-issue, that call parks
     /// again and leaves another `OutsideParked`.

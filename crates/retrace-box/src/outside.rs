@@ -50,11 +50,20 @@ pub(crate) struct Slots {
     /// Replay: why the wake a look met does not fit what this replay has parked. The wake is not applied and the look wakes nobody;
     /// `finish_event` reads this after the settle and reports a divergence, which a wall would not be (the recording is what is wrong).
     mismatch: Option<String>,
-    /// Record: the `MSG_WAITALL` length of the read each thread is parked in (a read with part of its bytes is not ready).
+    /// Record: the `MSG_WAITALL` length of the read each thread is parked in when it waits for the whole length (a `MSG_PEEK` read, or one
+    /// for a length the host's receive buffer can hold, which the kernel does not start to copy until it is all there). A read with part
+    /// of its bytes is not ready.
     pub(crate) waitall: BTreeMap<usize, u64>,
     /// Record: the answer of the write (or `sendmsg`) the park decision just made on the host and finished whole. The write arm
     /// answers the guest with it instead of forwarding again.
     pub(crate) answer: Option<(u64, bool)>,
+    /// Record: the answer of a `recv(MSG_WAITALL)` the park decision finished on the host (the whole length, or the bytes it had at the
+    /// peer's end or an error), with the bytes of the last piece it took (`ret`, `err`, `writes`). The record loop appends it as the
+    /// call's landmark instead of forwarding again.
+    pub(crate) read_answer: Option<(u64, bool, Vec<Region>)>,
+    /// Record: the bytes the park decision just took in a piece of a `recv(MSG_WAITALL)` before it parked, which the park landmark carries
+    /// as its writes (the kernel wrote them into the guest's buffer, as a forwarded read's).
+    pub(crate) park_writes: Vec<Region>,
 }
 
 /// Does a wake that reports `revents` end a wait of `kind`? The wanted event, or the end of the connection (`POLLHUP`), an error or

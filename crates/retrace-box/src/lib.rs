@@ -6972,6 +6972,8 @@ impl Box_ {
         // M65 §3e: a write that was parked moved `done` bytes before this call, which its landmark answers whole. Taken
         // first, whatever the answer: a call that failed leaves nothing behind.
         let done = self.take_send_done(num);
+        // M66: a `recv(MSG_WAITALL)` that was parked took `taken` bytes before this call, which its landmark answers whole (pieces counted when taken).
+        let taken = self.take_recv_done(num);
         // M65: the TCP calls, which the model hears of even when they failed (a connect's `EINPROGRESS` and
         // `ECONNREFUSED` carry a verdict, a read's `ECONNRESET` takes the end's error), with the note record learned.
         if self.note_tcp(num, args, ret, err, net).map_err(fail)? {
@@ -6989,7 +6991,7 @@ impl Box_ {
                 matches!(num, retrace_arch::SYS_READ | retrace_arch::SYS_READ_NOCANCEL | SYS_READV | SYS_READV_NOCANCEL)
                     || (matches!(num, retrace_arch::SYS_RECVFROM | retrace_arch::SYS_RECVFROM_NOCANCEL)),
                 retrace_arch::is_write_syscall(num) || matches!(num, SYS_WRITEV | SYS_WRITEV_NOCANCEL | retrace_arch::SYS_SENDTO | 413 | 28 | 402));
-            if read { self.log_stream_op(num, args, 0, ret); }
+            if read { if let Some(rest) = ret.checked_sub(taken) { self.log_stream_op(num, args, taken, rest); } }
             else if write { if let Some(rest) = ret.checked_sub(done) { self.log_stream_op(num, args, done, rest); } }
         }
         // A `match` at statement start ends at its brace, so its result is bound before `map_err`.
@@ -7037,9 +7039,15 @@ impl Box_ {
                 self.gkq.dup(args[0], ret),
             retrace_arch::SYS_READ | retrace_arch::SYS_READ_NOCANCEL | SYS_READV | SYS_READV_NOCANCEL =>
                 self.gkq.note_read(args[0], ret),
-            // M55: `recvfrom` (29, 403) reads a socket end; MSG_PEEK (0x2) returns bytes it leaves unread.
+            // M55: `recvfrom` (29, 403) reads a socket end; MSG_PEEK (0x2) returns bytes it leaves unread. The pieces a parked
+            // `MSG_WAITALL` read took were counted when they were taken (M66).
             retrace_arch::SYS_RECVFROM | retrace_arch::SYS_RECVFROM_NOCANCEL =>
-                if args[3] & 0x2 != 0 { Ok(()) } else { self.gkq.note_read(args[0], ret) },
+                if args[3] & 0x2 != 0 { Ok(()) } else {
+                    match ret.checked_sub(taken) {
+                        Some(rest) => self.gkq.note_read(args[0], rest),
+                        None => Err(format!("a read answered {ret} bytes, though {taken} were taken while it was parked")),
+                    }
+                },
             n if retrace_arch::is_write_syscall(n) || n == SYS_WRITEV || n == SYS_WRITEV_NOCANCEL
                 || matches!(n, retrace_arch::SYS_SENDTO | 413 | 28 | 402) =>
                 {

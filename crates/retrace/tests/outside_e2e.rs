@@ -21,6 +21,7 @@ const BOUND: u64 = 30;
 const PEER: &str = retrace_guest::TCP_PEER_DYN;
 const WALLS: &str = "https://github.com/NMitchem/retrace/blob/main/docs/walls.md";
 const TICKS_PER_SEC: u64 = retrace_box::stall::TICKS_PER_SEC;
+const ECONNRESET: u64 = 54;
 
 fn native(mode: &str) -> util::Bounded { util::run_bounded(retrace_guest::OUTSIDE_DYN, &[mode, PEER], &[], BOUND) }
 
@@ -186,6 +187,105 @@ fn a_waitall_recv_does_not_hold_back_the_same_threads_later_accept() {
     let accepts = outside_parks(&trace).into_iter().filter(|&(_, num, _)| matches!(num, 30 | 404)).count();
     assert_eq!(accepts, 2, "both accepts parked: {:?}", parks(&trace));
     assert!(wakes(&trace).len() >= 2, "each connection woke its accept: {:?}", wakes(&trace));
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// Every landmark of a `recvfrom` (`recv`) in the recording as `(ret, err, net)`, in order: the pieces a parked `MSG_WAITALL` read took
+/// (a park landmark carries its bytes' count in `sent`), and the call's own landmark.
+fn recvs(trace: &Path) -> Vec<(u64, bool, Option<NetNote>)> {
+    retrace_trace::Reader::open(trace).unwrap().into_iter().filter_map(|e| match e {
+        Event::Syscall { num: 29 | 403, ret, err, net, .. } => Some((ret, err, net)),
+        _ => None,
+    }).collect()
+}
+
+/// The bytes a `MSG_WAITALL` read took in pieces while it was parked, and how many pieces: the sum of `sent` over its park landmarks.
+fn pieces(trace: &Path) -> (u64, usize) {
+    let p: Vec<u64> = recvs(trace).into_iter().filter_map(|(_, _, n)| match n { Some(NetNote::OutsideParked { sent }) if sent > 0 => Some(sent), _ => None }).collect();
+    (p.iter().sum(), p.len())
+}
+
+/// A `recv(MSG_WAITALL)` of 4 MiB on an outside connection, more than the host's receive buffer holds: natively it copies as the peer's
+/// bytes arrive and returns the whole length. The call is read in pieces (each park carries the bytes it took) and returns the total.
+/// Before the pieces, record waited for the host to hold all 4 MiB at once, which a full buffer never lets it, and hung.
+#[test]
+fn a_waitall_read_of_4_mib_goes_in_pieces() {
+    let (out, trace) = matches_native_keep("waitall4m");
+    assert_eq!(out, "accepted\nrecv rc=4194304\nthe 4194304 bytes follow the peer's pattern: yes\nthen recv rc=0\n\
+                     peer ended exit=0 said: sent 4194304 bytes\n");
+    let (sum, n) = pieces(&trace);
+    assert!(n >= 2 && sum > 0 && sum < 4 << 20, "the read parked after taking pieces ({n} of them, {sum} bytes): {:?}", recvs(&trace));
+    let own: Vec<(u64, bool)> = recvs(&trace).into_iter().filter(|(_, _, n)| n.is_none()).map(|(r, e, _)| (r, e)).collect();
+    assert_eq!(own, vec![(4 << 20, false), (0, false)], "the call's own landmark answers the whole length, and the read after it end-of-file");
+    assert!(!wakes(&trace).is_empty(), "the peer's bytes woke the reader");
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// The same with 8 MiB.
+#[test]
+fn a_waitall_read_of_8_mib_goes_in_pieces() {
+    let (out, trace) = matches_native_keep("waitall8m");
+    assert_eq!(out, "accepted\nrecv rc=8388608\nthe 8388608 bytes follow the peer's pattern: yes\nthen recv rc=0\n\
+                     peer ended exit=0 said: sent 8388608 bytes\n");
+    assert!(pieces(&trace).1 >= 2, "{:?}", recvs(&trace));
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// The peer closes after part of the length: natively the call returns the bytes it had, with no error, and the next read is 0. The
+/// pieces taken before the close are the program's, and the call ends with them at the close.
+#[test]
+fn a_waitall_read_ends_with_the_bytes_it_had_when_the_peer_closes() {
+    let (out, trace) = matches_native_keep("waitallshort");
+    assert_eq!(out, "accepted\nrecv rc=1048576\nthe 1048576 bytes follow the peer's pattern: yes\nthen recv rc=0\n\
+                     peer ended exit=0 said: sent 1048576 bytes\n");
+    let own: Vec<(u64, bool)> = recvs(&trace).into_iter().filter(|(_, _, n)| n.is_none()).map(|(r, e, _)| (r, e)).collect();
+    assert_eq!(own, vec![(1 << 20, false), (0, false)], "the call answers the bytes it had, and the read after it end-of-file");
+    assert!(pieces(&trace).1 >= 1, "{:?}", recvs(&trace));
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// A second thread keeps running while the reader is parked between pieces: it ticks every 20 ms throughout the peer's 4 MiB, which
+/// it could not do if a piece, or the wait for the next, held the recorder in the host (as the blocking forward M65 made did).
+#[test]
+fn another_thread_runs_while_a_waitall_read_is_parked() {
+    let (out, trace) = matches_native_keep("waitallthread");
+    assert_eq!(out, "accepted\nrecv rc=4194304\nthe other thread ticked at least 3 times while the read waited: yes\n\
+                     the 4194304 bytes follow the peer's pattern: yes\nthen recv rc=0\npeer ended exit=0 said: sent 4194304 bytes\n");
+    assert!(pieces(&trace).1 >= 2, "{:?}", recvs(&trace));
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// `SO_RCVTIMEO` runs out after part of a length the buffer cannot hold: natively the bytes copied so far are the answer, with no
+/// error, and the next read waits out the timeout again (the peer holds the connection).
+#[test]
+fn a_timeout_after_part_of_a_waitall_read_returns_the_bytes_it_had() {
+    let (out, trace) = matches_native_keep("waitalltimeo");
+    assert_eq!(out, "accepted\nsetsockopt SO_RCVTIMEO rc=0\nrecv rc=1048576\nthe 1048576 bytes follow the peer's pattern: yes\n\
+                     then recv rc=-1 errno=EAGAIN\npeer ended exit=0 said: sent 1048576 bytes\n");
+    assert!(pieces(&trace).1 >= 1, "{:?}", recvs(&trace));
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// The peer resets the connection after part of the length: natively the call returns the bytes it had, with no error, and the reset is the
+/// next read's `ECONNRESET`. The call ends with its pieces and leaves the reset for that read to meet.
+#[test]
+fn a_reset_after_part_of_a_waitall_read_returns_the_bytes_it_had() {
+    let (out, trace) = matches_native_keep("waitallreset");
+    assert_eq!(out, "accepted\nrecv rc=1048576\nthe 1048576 bytes follow the peer's pattern: yes\nthen recv rc=-1 errno=ECONNRESET\n\
+                     peer ended exit=0 said: sent 1048576 bytes\n");
+    let own: Vec<(u64, bool)> = recvs(&trace).into_iter().filter(|(_, _, n)| n.is_none()).map(|(r, e, _)| (r, e)).collect();
+    assert_eq!(own, vec![(1 << 20, false), (ECONNRESET, true)], "the call answers the bytes it had, and the read after it the reset");
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// A `MSG_WAITALL` for a length the receive buffer can hold takes nothing until the whole length is there. A timeout with 100 of 4096
+/// bytes held is EAGAIN, and the 100 bytes are still in the socket for the next read (measured natively: it answered 16 of them).
+#[test]
+fn a_timeout_on_a_waitall_read_the_buffer_can_hold_leaves_the_bytes() {
+    let (out, trace) = matches_native_keep("waitallsmall");
+    assert_eq!(out, "accepted\nsetsockopt SO_RCVTIMEO rc=0\nrecv rc=-1 errno=EAGAIN\nthen recv rc=16\n\
+                     the 16 bytes follow the peer's pattern: yes\npeer ended exit=0 said: sent 100 bytes\n");
+    assert_eq!(pieces(&trace), (0, 0), "nothing was taken in a piece: {:?}", recvs(&trace));
     let _ = std::fs::remove_file(&trace);
 }
 

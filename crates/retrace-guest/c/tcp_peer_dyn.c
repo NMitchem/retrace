@@ -26,6 +26,9 @@
 //   tcp_peer_dyn goserve          listen on 127.0.0.1:0, print the port and a newline, accept one, read the go, send "hello\n", read one line, exit 0
 //   tcp_peer_dyn godrain <port> <n>  connect to 127.0.0.1:<port>, read the go, read up to <n> bytes (until the other end closes), print
 //                                 "drained <count> bytes sum <sum>", exit 0
+//   tcp_peer_dyn gosend <port> <n> <tail>  connect to 127.0.0.1:<port>, read the go, send <n> bytes (byte i is (i * 31 + 7) & 255) 250 ms
+//                                 after it, then <tail>: "close" closes at once, "hold" reads until the program closes, "reset" waits 300 ms and
+//                                 resets the connection (SO_LINGER 0); print "sent <n> bytes", exit 0
 //   tcp_peer_dyn goclose <port>   read the go, connect to 127.0.0.1:<port>, read a second go, close, exit 0
 //   tcp_peer_dyn goheld <port> <line>  read the go, connect to 127.0.0.1:<port>, send "<line>\n", print "connected" (so the program knows the
 //                                 connection is queued on its listener), then read until the program closes it, exit 0
@@ -234,6 +237,47 @@ int main(int argc, char **argv) {
         }
         printf("drained %ld bytes sum %lu\n", count, sum);
         fflush(stdout);
+        return 0;
+    }
+    if (argc >= 5 && !strcmp(argv[1], "gosend")) {
+        struct sockaddr_in a;
+        memset(&a, 0, sizeof a);
+        a.sin_len = sizeof a;
+        a.sin_family = AF_INET;
+        a.sin_port = htons(atoi(argv[2]));
+        inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+        long want = atol(argv[3]);
+        int s = socket(AF_INET, SOCK_STREAM, 0);
+        if (connect(s, (struct sockaddr *)&a, sizeof a) != 0) return 2;
+        if (!await_go()) return 4;
+        go_delay();
+        static unsigned char buf[65536];
+        long sent = 0;
+        while (sent < want) {
+            long chunk = sizeof buf < (unsigned long)(want - sent) ? (long)sizeof buf : want - sent;
+            for (long i = 0; i < chunk; i++) buf[i] = (unsigned char)((sent + i) * 31 + 7);
+            long n = write(s, buf, chunk);
+            if (n <= 0) return 3;
+            // A short write is the rest of this chunk, sent from where it ended.
+            long done = n;
+            while (done < chunk) {
+                n = write(s, buf + done, chunk - done);
+                if (n <= 0) return 3;
+                done += n;
+            }
+            sent += chunk;
+        }
+        printf("sent %ld bytes\n", sent);
+        fflush(stdout);
+        if (!strcmp(argv[4], "hold")) {
+            char sink[64];
+            while (read(s, sink, sizeof sink) > 0) {}
+        } else if (!strcmp(argv[4], "reset")) {
+            struct timespec t = { 0, 300000000L };
+            nanosleep(&t, 0);
+            struct linger lg = { 1, 0 };
+            setsockopt(s, SOL_SOCKET, SO_LINGER, &lg, sizeof lg);
+        }
         return 0;
     }
     if (argc >= 4 && !strcmp(argv[1], "goheld")) {

@@ -25,6 +25,13 @@
 //   outside_dyn peerclose <peer>  a `goclose` peer connects at the first go and closes at the second: a parked accept, then a parked read
 //                                 that returns 0, so a recording holds exactly two wakes, the second with POLLHUP
 //   outside_dyn waitallaccept <peer> accept, a recv(MSG_WAITALL) of 6 bytes, then a second accept that must park, each with its own peer
+//   outside_dyn waitall4m <peer>  a recv(MSG_WAITALL) of 4 MiB (more than the host's receive buffer) from a `gosend` peer that sends 4 MiB and closes;
+//                                 `waitall8m` the same with 8 MiB; `waitallshort` asks for 4 MiB and the peer closes after 1 MiB; `waitallthread` is
+//                                 `waitall4m` with a second thread that ticks every 20 ms while the read waits; `waitalltimeo` asks for 4 MiB with
+//                                 a 700 ms SO_RCVTIMEO, and the peer sends 1 MiB and holds; `waitallsmall` asks for 4096 bytes (a length the buffer
+//                                 holds), the peer sends 100 and holds, and the 700 ms timeout leaves the 100 bytes in the socket;
+//                                 `waitallreset` asks for 4 MiB and the peer sends 1 MiB and then resets the connection: the call returns the
+//                                 bytes it had, and the next read is the reset's ECONNRESET
 //   outside_dyn exitparked <peer> main exits 0 while thread A is parked reading a silent connection
 //   outside_dyn sigparked <peer>  a handled SIGUSR1 to a thread parked reading a silent connection (a wall under retrace)
 //   outside_dyn sendmsgfull <peer> a blocking sendmsg of 4 MiB to a `godrain` peer that has no go yet, so the host takes only part of it
@@ -113,8 +120,8 @@ static int listener(int *port) {
 /// A peer the program started: its pid, the write end of the pipe that is its stdin (the go), and the read end of the one that is its stdout.
 struct peer { pid_t pid; int go; int out; };
 
-/// Start `path mode arg1 [arg2]`. The peer's stdin is a new pipe (the go) and its stdout another (what it prints).
-static struct peer spawn_peer(const char *path, const char *mode, const char *arg1, const char *arg2) {
+/// Start `path mode arg1 [arg2 [arg3]]`. The peer's stdin is a new pipe (the go) and its stdout another (what it prints).
+static struct peer spawn_peer3(const char *path, const char *mode, const char *arg1, const char *arg2, const char *arg3) {
     int gofd[2], outfd[2];
     if (pipe(gofd) != 0 || pipe(outfd) != 0) { RC("pipe", -1); exit(1); }
     posix_spawn_file_actions_t fa;
@@ -125,7 +132,7 @@ static struct peer spawn_peer(const char *path, const char *mode, const char *ar
     posix_spawn_file_actions_addclose(&fa, gofd[1]);
     posix_spawn_file_actions_addclose(&fa, outfd[0]);
     posix_spawn_file_actions_addclose(&fa, outfd[1]);
-    char *av[5] = { (char *)path, (char *)mode, (char *)arg1, (char *)arg2, 0 };
+    char *av[6] = { (char *)path, (char *)mode, (char *)arg1, (char *)arg2, (char *)arg3, 0 };
     pid_t pid = 0;
     int rc = posix_spawn(&pid, path, &fa, 0, av, environ);
     if (rc != 0) { SAY("posix_spawn rc=%d", rc); exit(1); }
@@ -133,6 +140,9 @@ static struct peer spawn_peer(const char *path, const char *mode, const char *ar
     close(outfd[1]);
     struct peer p = { pid, gofd[1], outfd[0] };
     return p;
+}
+static struct peer spawn_peer(const char *path, const char *mode, const char *arg1, const char *arg2) {
+    return spawn_peer3(path, mode, arg1, arg2, 0);
 }
 static void go_now(struct peer *p) {
     if (write(p->go, "g", 1) != 1) SAY("go write failed");
@@ -506,6 +516,73 @@ static void mode_waitallaccept(const char *peer) {
     close(c2);
     close(l);
 }
+
+// ---- waitall*: a recv(MSG_WAITALL) for more bytes than the host's receive buffer holds ----
+// A `gosend` peer sends `send` bytes 250 ms after the go and then closes (`close`) or holds the connection (`hold`). The program asks for
+// `want` bytes with MSG_WAITALL on an accepted connection. Natively (measured, macOS 27.2): for a length above the receive buffer the call copies
+// bytes as they come and returns the whole length, or the count so far when the peer closes or `SO_RCVTIMEO` runs out; for a length the buffer
+// can hold it takes nothing until the whole length is there, so a timeout is EAGAIN and the bytes stay for the next read.
+static volatile int g_wa_stop;
+static volatile long g_wa_ticks;
+static void *wa_ticker(void *arg) {
+    (void)arg;
+    while (!g_wa_stop) { nap(20); g_wa_ticks++; }
+    return 0;
+}
+static unsigned char g_wa[8 << 20];
+/// Do the first `n` bytes of `b` follow the peer's pattern (byte i is (i * 31 + 7) & 255, period 256)?
+static int pattern_ok(const unsigned char *b, long n) {
+    unsigned char pat[256];
+    for (int i = 0; i < 256; i++) pat[i] = (unsigned char)(i * 31 + 7);
+    for (long i = 0; i < n; i += 256) {
+        long k = n - i < 256 ? n - i : 256;
+        if (memcmp(b + i, pat, (size_t)k) != 0) return 0;
+    }
+    return 1;
+}
+static void waitall_run(const char *peer, long want, long send, const char *tail, int timeo_ms, int ticker, int small_after) {
+    int port;
+    int l = listener(&port);
+    char ps[16], ns[16];
+    snprintf(ps, sizeof ps, "%d", port);
+    snprintf(ns, sizeof ns, "%ld", send);
+    struct peer p = spawn_peer3(peer, "gosend", ps, ns, tail);
+    int c = accept(l, 0, 0);
+    if (c < 0) { RC("accept", c); exit(1); }
+    SAY("accepted");
+    if (timeo_ms) rcv_timeout(c, timeo_ms);
+    pthread_t b;
+    if (ticker) pthread_create(&b, 0, wa_ticker, 0);
+    go_now(&p);
+    long n = recv(c, g_wa, (size_t)want, MSG_WAITALL);
+    RC("recv", n);
+    if (ticker) {
+        g_wa_stop = 1;
+        pthread_join(b, 0);
+        SAY("the other thread ticked at least 3 times while the read waited: %s", g_wa_ticks >= 3 ? "yes" : "no");
+    }
+    if (n > 0) SAY("the %ld bytes follow the peer's pattern: %s", n, pattern_ok(g_wa, n) ? "yes" : "no");
+    if (small_after) {
+        // A length the receive buffer can hold takes nothing until it is all there: the bytes the timeout left are still in the socket.
+        memset(g_wa, 0, 16);
+        long m = recv(c, g_wa, 16, 0);
+        RC("then recv", m);
+        if (m > 0) SAY("the %ld bytes follow the peer's pattern: %s", m, pattern_ok(g_wa, m) ? "yes" : "no");
+    } else {
+        // The peer closed: end-of-file. The peer holds: this read waits out the timeout again.
+        RC("then recv", recv(c, g_wa, 16, 0));
+    }
+    close(c);
+    reap(&p, "peer");
+    close(l);
+}
+static void mode_waitall4m(const char *peer) { waitall_run(peer, 4 << 20, 4 << 20, "close", 0, 0, 0); }
+static void mode_waitall8m(const char *peer) { waitall_run(peer, 8 << 20, 8 << 20, "close", 0, 0, 0); }
+static void mode_waitallshort(const char *peer) { waitall_run(peer, 4 << 20, 1 << 20, "close", 0, 0, 0); }
+static void mode_waitallthread(const char *peer) { waitall_run(peer, 4 << 20, 4 << 20, "close", 0, 1, 0); }
+static void mode_waitalltimeo(const char *peer) { waitall_run(peer, 4 << 20, 1 << 20, "hold", 700, 0, 0); }
+static void mode_waitallsmall(const char *peer) { waitall_run(peer, 4096, 100, "hold", 700, 0, 1); }
+static void mode_waitallreset(const char *peer) { waitall_run(peer, 4 << 20, 1 << 20, "reset", 0, 0, 0); }
 
 // ---- exitparked, sigparked ----
 static int g_silent;
@@ -997,6 +1074,13 @@ int main(int argc, char **argv) {
     else if (!strcmp(m, "timeobefore")) mode_timeobefore(peer);
     else if (!strcmp(m, "peerclose")) mode_peerclose(peer);
     else if (!strcmp(m, "waitallaccept")) mode_waitallaccept(peer);
+    else if (!strcmp(m, "waitall4m")) mode_waitall4m(peer);
+    else if (!strcmp(m, "waitall8m")) mode_waitall8m(peer);
+    else if (!strcmp(m, "waitallshort")) mode_waitallshort(peer);
+    else if (!strcmp(m, "waitallthread")) mode_waitallthread(peer);
+    else if (!strcmp(m, "waitalltimeo")) mode_waitalltimeo(peer);
+    else if (!strcmp(m, "waitallsmall")) mode_waitallsmall(peer);
+    else if (!strcmp(m, "waitallreset")) mode_waitallreset(peer);
     else if (!strcmp(m, "exitparked")) mode_exitparked(peer);
     else if (!strcmp(m, "sigparked")) mode_sigparked(peer);
     else if (!strcmp(m, "sendmsgfull")) mode_sendmsgfull(peer);

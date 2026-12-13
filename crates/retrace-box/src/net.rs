@@ -25,6 +25,8 @@ const SO_SNDTIMEO: u64 = 0x1005;
 const SO_ERROR: u64 = 0x1007;
 /// `recv`'s `MSG_WAITALL`: wait for the whole length, or for the peer's close.
 const MSG_WAITALL: u64 = 0x40;
+/// `recv`'s `MSG_PEEK`: return the bytes without taking them.
+const MSG_PEEK: u64 = 0x2;
 
 /// Record-only: the host descriptors of connections record accepted ahead of the guest.
 #[derive(Debug, Default)]
@@ -66,6 +68,10 @@ pub struct SockPark {
     /// Bytes of a blocking write already moved to the peer while its thread was parked, by thread. Set when a piece
     /// is written, and cleared by the call's own landmark (`note_fd_effects`) or by its timeout.
     pub send_done: BTreeMap<usize, u64>,
+    /// M66: bytes of a blocking `recv(MSG_WAITALL)` on another program's connection already taken while its thread was parked, by thread.
+    /// Set when a piece is taken, and cleared by the call's own landmark (`note_fd_effects`) or by its timeout. The bytes are in the guest's
+    /// buffer, put there by the park landmark that took them.
+    pub recv_done: BTreeMap<usize, u64>,
     /// Per parked thread: the syscall number it re-issues, and for a send the room that wakes it.
     parked: BTreeMap<usize, (u64, u64)>,
 }
@@ -218,6 +224,23 @@ pub(crate) fn host_ready(h: i32, events: i16, waitall: Option<u64>) -> bool {
     // SAFETY: `FIONREAD` stores one `c_int` through the pointer, which is retrace's own local.
     unsafe { libc::ioctl(h, libc::FIONREAD, &mut have) };
     have as u64 >= len
+}
+
+/// The bytes the host holds unread on `h` (`FIONREAD`).
+fn host_unread(h: i32) -> u64 {
+    let mut have: libc::c_int = 0;
+    // SAFETY: `FIONREAD` stores one `c_int` through the pointer, which is retrace's own local.
+    unsafe { libc::ioctl(h, libc::FIONREAD, &mut have) };
+    have.max(0) as u64
+}
+
+/// The size of the host socket's receive buffer (`SO_RCVBUF`, which is the kernel's `sb_hiwat` for it).
+fn host_rcvbuf(h: i32) -> u64 {
+    let mut v: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `SO_RCVBUF` stores one `c_int` through the pointer and its length through the other, both retrace's own locals.
+    unsafe { libc::getsockopt(h, libc::SOL_SOCKET, libc::SO_RCVBUF, &mut v as *mut _ as *mut libc::c_void, &mut len) };
+    v.max(0) as u64
 }
 
 /// Close a host connection the way a reset is made: no linger, so the peer reads `ECONNRESET`.
@@ -830,8 +853,9 @@ pub enum Park {
 enum OutCall {
     /// `accept` on listener `id` with no in-program connection pending.
     Accept { id: u64 },
-    /// A read family call; with `MSG_WAITALL`, the length it waits for.
-    Read { waitall: Option<u64> },
+    /// A read family call; with `MSG_WAITALL`, the length it waits for. `peek` is `MSG_PEEK`: the bytes stay in the socket, so the call cannot
+    /// go in pieces and waits for the whole length at once.
+    Read { waitall: Option<u64>, peek: bool },
     /// A write family call of `len` bytes.
     Write { len: u64 },
     /// `sendmsg` of `len` bytes in its iovec.
@@ -864,7 +888,7 @@ impl Box_ {
             _ => return None,
         };
         if flags & MSG_DONTWAIT != 0 || len == 0 { return None; }
-        Some(if read { OutCall::Read { waitall: (flags & MSG_WAITALL != 0).then_some(len) } }
+        Some(if read { OutCall::Read { waitall: (flags & MSG_WAITALL != 0).then_some(len), peek: flags & MSG_PEEK != 0 } }
              else if msg { OutCall::Msg { len } } else { OutCall::Write { len } })
     }
 
@@ -885,13 +909,16 @@ impl Box_ {
     /// - **Another program's connection, or a listener with no in-program connection pending** (`outside_call`): whether it waits
     ///   depends on the host. With `Decide` (record) the host is asked without waiting; `Recorded` (replay) is the recording's answer.
     ///   The call parks when the host has nothing for it: an accept with nothing queued (`outside_held` and the host's queue), a
-    ///   read with no byte (a `MSG_WAITALL` read, fewer than its length held), a write that fit part of its bytes or none (the part
+    ///   read with no byte, a `MSG_WAITALL` read the host holds less for than the kernel would copy (`outside_waitall_piece`: it goes in
+    ///   pieces, each taken without waiting and counted in `recv_done`), a write that fit part of its bytes or none (the part
     ///   went in a non-blocking piece, counted in `send_done` as M65's pieces are). A write that fit whole is answered by the
     ///   decision itself, which leaves the answer for the write arm (`slots.answer`) and returns `Park::No`.
     /// - `sendmsg` parks whole; one the host took part of is a wall by value, because its message's buffers are not translated.
     pub fn park_socket_call(&mut self, num: u64, args: [u64; 8], verdict: ParkVerdict) -> Result<Park, String> {
         // A park decision's answer belongs to the call it was made for (record: the arm that follows takes it at once).
         self.net_held.slots.answer = None;
+        self.net_held.slots.read_answer = None;
+        self.net_held.slots.park_writes.clear();
         // A `MSG_WAITALL` length belongs to the read this thread is parked in. Any later call by the thread (the re-issued read, an
         // accept, a write) finds it gone, so a completed or timed-out read leaves nothing behind (a wake clears it too).
         let tid = self.threads.current();
@@ -913,15 +940,24 @@ impl Box_ {
             }
         };
         match kind {
-            OutCall::Accept { .. } | OutCall::Read { .. } | OutCall::Msg { .. } if sent != 0 =>
+            OutCall::Accept { .. } | OutCall::Msg { .. } | OutCall::Read { waitall: None, .. } | OutCall::Read { peek: true, .. } if sent != 0 =>
                 return Err(format!("the recording parked syscall {num} on fd {fd} after {sent} bytes, but this call has no piece to send")),
             OutCall::Write { len } if self.send_skip() + sent >= len =>
                 return Err(format!("the recording parked a write of {len} bytes on fd {fd} after {} bytes, which is all of it", self.send_skip() + sent)),
+            OutCall::Read { waitall: Some(len), .. } if self.recv_skip() + sent >= len =>
+                return Err(format!("the recording parked a read of {len} bytes on fd {fd} after {} bytes, which is all of it", self.recv_skip() + sent)),
             _ => {}
         }
         match kind {
             OutCall::Accept { .. } => self.park(thread::BlockReason::SockAccept { fd }, num, 0),
             OutCall::Read { .. } => {
+                if sent > 0 {
+                    // The piece is a read of its own on the stream, at the offset the end has reached, and part of the call (as a write's).
+                    let done = self.recv_skip();
+                    self.log_stream_op(num, args, done, sent);
+                    self.gkq.note_read(fd, sent)?;
+                    self.sockpark.recv_done.insert(tid, done + sent);
+                }
                 let deadline = self.gkq.outside_timeo(fd, false).map(|t| self.now_guest().saturating_add(t));
                 self.park(thread::BlockReason::SockRecv { fd, deadline }, num, 0);
             }
@@ -952,7 +988,9 @@ impl Box_ {
                 if self.net_held.outside_held_for(id) { return Ok(None); }
                 Ok((!host_ready(h, libc::POLLIN, None)).then_some(0))
             }
-            OutCall::Read { waitall } => {
+            // A `MSG_WAITALL` read goes in pieces, as the kernel does it for a length the receive buffer cannot hold.
+            OutCall::Read { waitall: Some(len), peek: false } => self.outside_waitall_piece(num, args, h, len),
+            OutCall::Read { waitall, .. } => {
                 let parks = !host_ready(h, libc::POLLIN, waitall);
                 // Only a read that parks keeps its length, for as long as it is parked (`look_host` judges the wake by it).
                 if let (true, Some(len)) = (parks, waitall) { self.net_held.slots.waitall.insert(tid, len); }
@@ -995,6 +1033,69 @@ impl Box_ {
         }
         Ok(Some(ret - done))
     }
+
+    /// Record only: a blocking `recv(MSG_WAITALL)` of `len` bytes on another program's connection (the call as the guest wrote it, so after
+    /// `recv_skip` bytes of it went into the guest's buffer in earlier pieces), decided on the host without waiting.
+    ///
+    /// Measured natively (macOS 27.2, `waitall.c` in the final fix report): for a length above the socket's receive buffer the kernel copies
+    /// bytes as they arrive and returns the whole length, or the count it had when the peer closes or `SO_RCVTIMEO` runs out (EAGAIN when it
+    /// had none); for a length the buffer can hold it copies nothing until the whole length is there, so a timeout is EAGAIN with the bytes
+    /// still in the socket, and the peer's close returns what is there. Waiting for the whole length at once, as this did before, is
+    /// right for the second and a deadlock for the first (the peer cannot finish, and so cannot close, until the reader drains the buffer).
+    ///
+    /// So a call that has taken a piece, or asks for more than the buffer holds, is **ready at the first byte** (or the end of the
+    /// connection), and a piece is every byte the host holds, taken with a non-blocking `recv` into the buffer after the bytes already
+    /// taken. A piece that fills the length, or that leaves the peer's end with nothing more to come, answers the call (`read_answer`,
+    /// `Ok(None)`); any other piece parks the thread for the rest (`Ok(Some(taken))`, the bytes in `park_writes`), and the re-issued call
+    /// starts here again. A call that waits for the whole length parks without taking anything (and keeps its length in `waitall`).
+    /// A call that has taken a piece and finds the host with nothing more and the connection at its end answers with what it took, and
+    /// leaves the end (a reset's `ECONNRESET`) for the next call to meet, as the kernel does.
+    fn outside_waitall_piece(&mut self, num: u64, args: [u64; 8], h: i32, len: u64) -> Result<Option<u64>, String> {
+        let (tid, fd) = (self.threads.current(), args[0]);
+        let done = self.recv_skip();
+        let remaining = len.checked_sub(done).ok_or_else(|| format!(
+            "a parked read on guest fd {fd} has taken {done} bytes of a call of {len}"))?;
+        if self.prepare_forward_pointers(num, &args).is_err() { return Ok(None); }
+        let streaming = done > 0 || remaining > host_rcvbuf(h);
+        let have = host_unread(h);
+        let ended = host_poll(h, libc::POLLIN, 0) & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0;
+        let finish = |this: &mut Self, ret: u64, err: bool, writes: Vec<Region>| { this.net_held.slots.read_answer = Some((ret, err, writes)); Ok(None) };
+        if done > 0 && have == 0 && ended { return finish(self, done, false, Vec::new()); }
+        if !(ended || have > 0 && (streaming || have >= remaining)) {
+            if !streaming { self.net_held.slots.waitall.insert(tid, len); }
+            return Ok(Some(0));
+        }
+        // Take what the host holds, never more than the call still wants and never waiting. `MSG_WAITALL` is left off: the descriptor does not wait.
+        let mut host = args;
+        host[1] = args[1] + done;
+        host[2] = remaining.min(have.max(1));
+        host[3] = args[3] & !MSG_WAITALL;
+        set_host_nonblock(h, true);
+        let (ret, _ret1, err, writes) = self.forward_and_diff(num, host);
+        set_host_nonblock(h, false);
+        if err && ret == retrace_arch::EWOULDBLOCK {
+            if !streaming { self.net_held.slots.waitall.insert(tid, len); }
+            return Ok(Some(0));
+        }
+        // The host's own error answers a call that took nothing; one that took a piece is answered with the piece, as the kernel does.
+        if err { return if done > 0 { finish(self, done, false, Vec::new()) } else { finish(self, ret, true, Vec::new()) }; }
+        if ret == 0 || ret >= remaining { return finish(self, done + ret, false, writes); }
+        // A piece short of the length: the peer's end is the end of the call, and anything else parks for the rest.
+        if host_unread(h) == 0 && host_poll(h, libc::POLLIN, 0) & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+            return finish(self, done + ret, false, writes);
+        }
+        self.net_held.slots.park_writes = writes;
+        Ok(Some(ret))
+    }
+
+    /// Bytes of the current thread's blocking `recv(MSG_WAITALL)` already taken while it was parked (0 for any other call).
+    pub fn recv_skip(&self) -> u64 { self.sockpark.recv_done.get(&self.threads.current()).copied().unwrap_or(0) }
+
+    /// Record only: the answer the park decision made for a `recv(MSG_WAITALL)` it finished, taken: `(ret, err, writes)`.
+    pub fn take_outside_read_answer(&mut self) -> Option<(u64, bool, Vec<Region>)> { self.net_held.slots.read_answer.take() }
+
+    /// Record only: the bytes the park decision took in a piece before it parked, taken, for the park landmark's writes.
+    pub fn take_park_writes(&mut self) -> Vec<Region> { std::mem::take(&mut self.net_held.slots.park_writes) }
 
     /// Record only: a blocking `sendmsg` on another program's connection, tried once on the host without waiting, as a plain `send` of
     /// the bytes its iovec names. One that carries a name or control data is the old forward's. One the host took part of cannot go in
@@ -1065,7 +1166,7 @@ impl Box_ {
         if !err || ret != retrace_arch::EWOULDBLOCK || self.stall.is_none() { return Ok(false); }
         let Some(kind) = self.outside_call(num, args) else { return Ok(false) };
         if matches!(kind, OutCall::Write { .. } | OutCall::Msg { .. }) { return Ok(false); }
-        if let OutCall::Read { waitall: Some(len) } = kind { self.net_held.slots.waitall.insert(self.threads.current(), len); }
+        if let OutCall::Read { waitall: Some(len), peek: true } = kind { self.net_held.slots.waitall.insert(self.threads.current(), len); }
         self.park_outside(num, args, kind, ParkVerdict::Recorded(Some(0)))?;
         Ok(true)
     }
@@ -1191,7 +1292,9 @@ impl Box_ {
         let send = matches!(self.threads.state_of(tid), thread::ThreadState::Blocked(thread::BlockReason::SockSend { .. }));
         self.sockpark.parked.remove(&tid);
         let done = self.sockpark.send_done.remove(&tid).unwrap_or(0);
-        let (ret, err) = if send && done > 0 { (done, false) } else { (retrace_arch::EWOULDBLOCK, true) };
+        // M66: a `recv(MSG_WAITALL)` that took pieces answers them at its timeout, as the kernel does (EAGAIN when it took none).
+        let taken = self.sockpark.recv_done.remove(&tid).unwrap_or(0);
+        let (ret, err) = if send && done > 0 { (done, false) } else if !send && taken > 0 { (taken, false) } else { (retrace_arch::EWOULDBLOCK, true) };
         self.deliver_wake(tid, ret, err, &[]).unwrap_or_else(|m| panic!("{m}"));
         if tid == self.threads.current() {
             let pc = self.vcpu.get_reg(reg::PC).unwrap();
@@ -1207,6 +1310,13 @@ impl Box_ {
 
     /// The syscall number a thread parked in a socket call re-issues, for the raise's refusal text.
     pub(crate) fn parked_call(&self, tid: usize) -> Option<u64> { self.sockpark.parked.get(&tid).map(|p| p.0) }
+
+    /// M66: the `recv(MSG_WAITALL)` the current thread's landmark finishes had `done` bytes taken while it was parked, counted into its
+    /// return. Cleared here, as `take_send_done` clears a write's.
+    pub(crate) fn take_recv_done(&mut self, num: u64) -> u64 {
+        if !matches!(num, retrace_arch::SYS_RECVFROM | retrace_arch::SYS_RECVFROM_NOCANCEL) { return 0; }
+        self.sockpark.recv_done.remove(&self.threads.current()).unwrap_or(0)
+    }
 
     /// M65 §3e: the write the current thread's landmark finishes had `done` bytes moved while it was parked.
     /// Cleared here, so a call that failed, or a thread that never parked, leaves nothing behind.
@@ -1311,6 +1421,24 @@ mod tests {
         let a = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
         let (b, _) = l.accept().unwrap();
         (a, b)
+    }
+
+    /// The host's unread count and receive buffer size, which a `recv(MSG_WAITALL)`'s decision reads (`outside_waitall_piece`): the count
+    /// follows the bytes written and read, and the buffer is a size no length below it fits in pieces.
+    #[test]
+    fn the_hosts_unread_count_follows_the_bytes_and_its_receive_buffer_is_a_size() {
+        use std::io::{Read, Write};
+        use std::os::fd::AsRawFd;
+        let (mut a, mut b) = tcp_pair();
+        let h = b.as_raw_fd();
+        assert_eq!(host_unread(h), 0);
+        a.write_all(&[7u8; 1000]).unwrap();
+        let start = host_ticks();
+        while host_unread(h) < 1000 { assert!(host_ticks() - start < 5 * stall::TICKS_PER_SEC, "1000 bytes never arrived"); }
+        let mut got = [0u8; 400];
+        b.read_exact(&mut got).unwrap();
+        assert_eq!(host_unread(h), 600);
+        assert!(host_rcvbuf(h) >= 1024, "a socket's receive buffer is a real size: {}", host_rcvbuf(h));
     }
 
     /// A `recv(MSG_WAITALL)` is ready with its whole length held, or once the peer has closed (the host's `POLLHUP`, with the
