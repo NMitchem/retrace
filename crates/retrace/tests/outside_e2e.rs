@@ -366,6 +366,11 @@ fn first_wake(ev: &[Event]) -> usize {
     ev.iter().position(|e| matches!(e, Event::OutsideWake(_))).expect("the recording holds an outside wake")
 }
 
+/// The raw position of the wake taken at the entry of a scheduling decision.
+fn entry_wake(ev: &[Event]) -> usize {
+    ev.iter().position(|e| matches!(e, Event::OutsideWake(OutsideWake { at: WakeAt::Entry, .. }))).expect("the recording holds an Entry wake")
+}
+
 /// Replay `tampered` and assert it ends as a divergence (exit 3) naming `detail`, never as the clean run (exit 0) the recording made.
 /// Returns replay's stderr, for a row that asserts more of what it says.
 fn assert_diverges(tampered: &Path, detail: &str) -> String {
@@ -391,7 +396,78 @@ fn ctlshape() -> PathBuf {
 fn a_removed_wake_diverges() {
     let trace = ctlshape();
     let t = rewrite(&trace, "rm", |ev| { let i = first_wake(ev); ev.remove(i); });
-    assert_diverges(&t, "");
+    let err = assert_diverges(&t, "syscall mismatch: live (num=339");
+    // The recording's next landmark is the accept (30) on the listener the wake would have ended, which this replay never re-issues.
+    assert!(err.contains("!= recorded (num=30, args=[3, "), "{err}");
+    let _ = (std::fs::remove_file(&t), std::fs::remove_file(&trace));
+}
+
+/// The shape the Entry-wake tamper rows use: thread A parked reading a connection, main computing without blocking while the
+/// peer answers, then blocking in a join with a third thread runnable. The wake is taken at the entry of that scheduling decision.
+fn entrywake() -> PathBuf {
+    let (rec, trace) = record("entrywake");
+    assert_eq!(rec.code, Some(0), "entrywake records: {}", rec.stderr);
+    trace
+}
+
+/// The control of an Entry tamper row: the recording as it was made replays clean, with the output the program printed.
+fn assert_replays_clean(trace: &Path) {
+    let ok = util::run_bounded(util::bin(), &["replay", trace.to_str().unwrap()], &[], BOUND);
+    assert_eq!(ok.code, Some(0), "the unaltered recording replays: {}", ok.stderr);
+    assert!(ok.stdout.ends_with(b"peer ended exit=0 said: sent 6 bytes\n"), "{}", String::from_utf8_lossy(&ok.stdout));
+}
+
+/// The wake a multi-threaded runtime takes most: a worker parked on an outside read while another thread computes without blocking, the
+/// peer answering during the compute. The thread that computes then blocks, and the wake is taken at the entry of that scheduling
+/// decision, before any idle wait, so it moves the clock by nothing. Natively the worker reads the moment the peer writes. A third thread
+/// that has never run is runnable at that point; where the wake is taken decides who runs next.
+#[test]
+fn a_wake_taken_while_another_thread_computes_is_an_entry_wake() {
+    let (out, trace) = matches_native_keep("entrywake");
+    assert_eq!(out, "accepted\nA read 6 bytes\nA waited less than 2 s: yes\npeer ended exit=0 said: sent 6 bytes\n");
+    // Two wakes: the accept that waited for the peer's connect (an idle pass, with nothing else able to run), and the read.
+    let w = wakes(&trace);
+    assert_eq!(w.len(), 2, "the accept and the read: {w:?}");
+    assert!(matches!(w[0].at, WakeAt::Idle { .. }) && w[0].clock > 0, "the accept waited at the idle point: {w:?}");
+    assert!(matches!(w[1].at, WakeAt::Entry), "the read was taken at the entry of main's block, not at an idle pass: {w:?}");
+    assert_eq!(w[1].clock, 0, "a look that waits for nothing moves the clock by nothing: {w:?}");
+    assert!(w[1].ready.iter().any(|r| matches!(r, WakeReady::Fd { revents, .. } if revents & POLLIN != 0)), "the connection is readable: {w:?}");
+    assert!(outside_parks(&trace).iter().any(|&(t, num, _)| t != 0 && matches!(num, 3 | 396)), "thread A's read parked: {:?}", parks(&trace));
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// The wake retagged from the entry of main's block to an idle pass: the recording says the wake comes with nothing else able to run, but
+/// the third thread is runnable at that block, so this replay makes no idle decision there and the wake is left over. (With an unaltered
+/// recording the same replay is clean: the control.)
+#[test]
+fn an_entry_wake_retagged_as_an_idle_wake_diverges() {
+    let trace = entrywake();
+    assert_replays_clean(&trace);
+    let t = rewrite(&trace, "entry-idle", |ev| {
+        let i = entry_wake(ev);
+        let Event::OutsideWake(w) = &mut ev[i] else { unreachable!() };
+        assert!(matches!(w.at, WakeAt::Entry), "the wake under test is an Entry wake: {w:?}");
+        w.at = WakeAt::Idle { pass: 0 };
+    });
+    let err = assert_diverges(&t, "the recording has an outside wake after event ");
+    assert!(err.contains("where this replay made no matching scheduling decision"), "{err}");
+    let _ = (std::fs::remove_file(&t), std::fs::remove_file(&trace));
+}
+
+/// The wake's clock changed: the wake moves the program's clock by what it says, and the worker measures how long its read took, so a
+/// clock of 5 s in a wake that took none makes the program print another line than the one it printed. (With an unaltered recording the
+/// same replay is clean: the control.)
+#[test]
+fn an_entry_wake_with_another_clock_diverges() {
+    let trace = entrywake();
+    assert_replays_clean(&trace);
+    let t = rewrite(&trace, "entry-clock", |ev| {
+        let i = entry_wake(ev);
+        let Event::OutsideWake(w) = &mut ev[i] else { unreachable!() };
+        assert_eq!(w.clock, 0, "an entry wake took no time: {w:?}");
+        w.clock = 5 * TICKS_PER_SEC;
+    });
+    assert_diverges(&t, "syscall mismatch: live (num=397");
     let _ = (std::fs::remove_file(&t), std::fs::remove_file(&trace));
 }
 
@@ -416,7 +492,9 @@ fn a_wake_naming_another_descriptor_diverges() {
 fn a_wake_moved_one_event_later_diverges() {
     let trace = ctlshape();
     let t = rewrite(&trace, "later", |ev| { let i = first_wake(ev); let w = ev.remove(i); ev.insert(i + 1, w); });
-    assert_diverges(&t, "");
+    let err = assert_diverges(&t, "syscall mismatch: live (num=339");
+    // The accept the wake ends is not re-issued where the recording has it (30, on the listener).
+    assert!(err.contains("!= recorded (num=30, args=[3, "), "{err}");
     let _ = (std::fs::remove_file(&t), std::fs::remove_file(&trace));
 }
 

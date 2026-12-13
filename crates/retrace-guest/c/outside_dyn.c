@@ -32,6 +32,9 @@
 //                                 holds), the peer sends 100 and holds, and the 700 ms timeout leaves the 100 bytes in the socket;
 //                                 `waitallreset` asks for 4 MiB and the peer sends 1 MiB and then resets the connection: the call returns the
 //                                 bytes it had, and the next read is the reset's ECONNRESET
+//   outside_dyn entrywake <peer> thread A parks reading a connection while main computes without blocking and the peer answers meanwhile;
+//                                 main then blocks in a join, where the wake is taken at the entry of the scheduling decision, with a third
+//                                 thread runnable
 //   outside_dyn exitparked <peer> main exits 0 while thread A is parked reading a silent connection
 //   outside_dyn sigparked <peer>  a handled SIGUSR1 to a thread parked reading a silent connection (a wall under retrace)
 //   outside_dyn sendmsgfull <peer> a blocking sendmsg of 4 MiB to a `godrain` peer that has no go yet, so the host takes only part of it
@@ -587,6 +590,58 @@ static void mode_waitalltimeo(const char *peer) { waitall_run(peer, 4 << 20, 1 <
 static void mode_waitallsmall(const char *peer) { waitall_run(peer, 4096, 100, "hold", 700, 0, 1); }
 static void mode_waitallreset(const char *peer) { waitall_run(peer, 4 << 20, 1 << 20, "reset", 0, 0, 0); }
 
+// ---- entrywake ----
+// The wake a multi-threaded runtime takes most: thread A parks reading a connection while main computes without blocking, and the peer
+// answers during the compute. Main sends the go, computes in chunks until the peer has said it wrote (its stdout, a pipe a child holds,
+// polled without waiting), and only then blocks, in `pthread_join` of A. Natively A reads the moment the peer writes. Under retrace the
+// answer is looked at when a thread blocks, which is main's join, before any idle wait: the wake is taken at the entry of that scheduling
+// decision (`WakeAt::Entry`) and costs the program no time. A third thread that has never run is runnable at that moment, so where the wake
+// is taken decides who runs next.
+static volatile unsigned long g_sink;
+static void compute_chunk(void) {
+    unsigned long x = g_sink;
+    for (long i = 0; i < 200000; i++) x = x * 6364136223846793005UL + 1442695040888963407UL;
+    g_sink = x;
+}
+static long g_a_read, g_a_ms;
+static char g_a_buf[16];
+static void *entry_reader(void *arg) {
+    (void)arg;
+    long t0 = now_ms();
+    g_a_read = read(g_conn, g_a_buf, sizeof g_a_buf);
+    g_a_ms = now_ms() - t0;
+    return 0;
+}
+static void *entry_noop(void *arg) { (void)arg; return 0; }
+static void mode_entrywake(const char *peer) {
+    int port;
+    int l = listener(&port);
+    char ps[16];
+    snprintf(ps, sizeof ps, "%d", port);
+    struct peer p = spawn_peer3(peer, "gosend", ps, "6", "hold");
+    g_conn = accept(l, 0, 0);
+    if (g_conn < 0) { RC("accept", g_conn); exit(1); }
+    SAY("accepted");
+    pthread_t a, c;
+    pthread_create(&a, 0, entry_reader, 0);
+    nap(100);
+    go_now(&p);
+    pthread_create(&c, 0, entry_noop, 0);
+    for (int spins = 0;; spins++) {
+        compute_chunk();
+        struct pollfd pf = { p.out, POLLIN, 0 };
+        if (poll(&pf, 1, 0) > 0) break;
+        if (spins > 200000) { SAY("the peer never wrote"); exit(1); }
+    }
+    pthread_join(a, 0);
+    pthread_join(c, 0);
+    SAY("A read %ld bytes", g_a_read);
+    SAY("A waited less than 2 s: %s", g_a_ms < 2000 ? "yes" : "no");
+    close(g_conn);
+    reap(&p, "peer");
+    close(l);
+}
+
 // ---- exitparked, sigparked ----
 static int g_silent;
 static void *silent_reader(void *arg) {
@@ -1117,6 +1172,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(m, "waitalltimeo")) mode_waitalltimeo(peer);
     else if (!strcmp(m, "waitallsmall")) mode_waitallsmall(peer);
     else if (!strcmp(m, "waitallreset")) mode_waitallreset(peer);
+    else if (!strcmp(m, "entrywake")) mode_entrywake(peer);
     else if (!strcmp(m, "exitparked")) mode_exitparked(peer);
     else if (!strcmp(m, "sigparked")) mode_sigparked(peer);
     else if (!strcmp(m, "sendmsgfull")) mode_sendmsgfull(peer);
