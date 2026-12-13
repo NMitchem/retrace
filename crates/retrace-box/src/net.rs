@@ -102,6 +102,11 @@ fn canon(sa: &[u8]) -> Option<Canon> {
     }
 }
 
+/// M66 (D8): a `sockaddr`'s port and address in IPv6 form, an IPv4 address v4-mapped, so that an address a dual-stack listener reports
+/// (`::ffff:127.0.0.1`) and the one its client sees (`127.0.0.1`) compare equal. `None` for bytes that are no `AF_INET` or `AF_INET6` address
+/// (an empty one included).
+pub fn canon_addr(addr: &[u8]) -> Option<(u16, [u8; 16])> { canon(addr).map(|(port, a, _)| (port, a)) }
+
 fn v4_of(a: &[u8; 16]) -> Option<[u8; 4]> {
     (a[..10] == [0u8; 10] && a[10] == 0xff && a[11] == 0xff).then(|| [a[12], a[13], a[14], a[15]])
 }
@@ -734,7 +739,7 @@ impl Box_ {
                         let res = match v {
                             ConnectVerdict::InProgram { listener } => self.gkq.tcp_connect_in(fd, *listener),
                             ConnectVerdict::Refused => self.gkq.tcp_refused(fd),
-                            ConnectVerdict::Outside { .. } => self.gkq.tcp_outside(fd),
+                            ConnectVerdict::Outside { conn } => self.gkq.tcp_outside(fd, conn),
                         };
                         res?;
                         // A blocking connect's refusal was delivered by the return itself (T0-reads).
@@ -770,7 +775,7 @@ impl Box_ {
                 if self.gkq.listener_of(fd).is_none() { return Ok(false); }
                 match net {
                     Some(NetNote::Accepted(AcceptFrom::InProgram)) => { self.gkq.tcp_accept_in(fd, ret)?; }
-                    Some(NetNote::Accepted(AcceptFrom::Outside { .. })) => self.gkq.tcp_accept_outside(fd, ret)?,
+                    Some(NetNote::Accepted(AcceptFrom::Outside { conn })) => self.gkq.tcp_accept_outside(fd, ret, conn)?,
                     Some(other) => return Err(format!("accept: the landmark carries {other:?}, not an accept")),
                     None => return Err(format!("accept on fd {fd}: the landmark carries no note")),
                 }
@@ -933,6 +938,8 @@ impl Box_ {
                     // The piece is a write of its own on the stream, at the offset the end has reached (M65 D9), and part of the call.
                     let done = self.send_skip();
                     self.log_stream_op(num, args, done, sent);
+                    // M66: counted now, as an in-program end's piece is, so the call's own landmark counts the rest and the offsets add up.
+                    self.gkq.note_write(fd, sent)?;
                     self.sockpark.send_done.insert(tid, done + sent);
                 }
                 let deadline = self.gkq.outside_timeo(fd, true).map(|t| self.now_guest().saturating_add(t));
@@ -1324,6 +1331,8 @@ impl Box_ {
             offset: self.gkq.stream_offset(fd, write),
             spans: self.stream_spans(num, args, skip, n).unwrap_or_default(),
             thread: self.threads.current(),
+            fd,
+            conn: self.gkq.outside_conn(fd).cloned(),
         };
         self.stream_log.as_mut().expect("checked above").push(op);
     }

@@ -11,6 +11,8 @@ pub mod hits;
 pub mod rsp;
 /// M58: `cargo test` of a fixture crate through the runner hook (see `cargo.rs`).
 pub mod cargo;
+/// M66: the connections to another program a recording holds, read from its landmarks (see `conns.rs`).
+pub mod conns;
 
 // `.cargo/config.toml`'s `runner` ad-hoc codesigns the binary cargo invokes
 // directly (the test harness) with the hypervisor entitlement, but CARGO_BIN_EXE_retrace

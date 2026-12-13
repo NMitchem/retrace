@@ -22,6 +22,7 @@ pub mod gkq;
 mod net;
 mod outside;
 pub use net::{Park, ParkVerdict, TcpWrite};
+pub use net::canon_addr;
 pub mod iov;
 pub mod psynch;
 pub mod sleep;

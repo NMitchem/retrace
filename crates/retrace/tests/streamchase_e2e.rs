@@ -4,8 +4,13 @@
 //! from a peer outside the program says so and stops. `explain` crosses the connection as a hop, and stops where the
 //! sent bytes were computed. The fixtures are `stream_dyn` (C) and `tcpchase` (Rust); each row finds the lines it
 //! asserts on by their marker text in the fixture's source. Every run, recordings included, is bounded, so a regression fails, not hangs.
+//! M66: a byte that came from another program says over which connection, at which offset of what that program sent, and in which recording
+//! (`outside_dyn`, whose peers are `tcp_peer_dyn`, run under `--children` so the peer is recorded as a program of its own): the root's or a
+//! child's, a sibling's, none when the peer was not recorded, and both when a connection's recording is held twice. The oracle is the recording's
+//! own landmarks (`util::conns`): the addresses the recorder noted and the sum of the reads' returns, never the debugger's answer.
 mod util;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use util::conns::{connections, show, Conn, ConnRead};
 
 /// `record -o <fresh trace> <guest> <args>`, killed after 300 s, so a parking regression fails instead of hanging the gate.
 fn record_b(guest: &str, args: &[&str]) -> (util::Bounded, std::path::PathBuf) {
@@ -110,20 +115,28 @@ fn a_socket_pair_does_the_same() { crosses(&["pair"], "/* SEND */", "sendto"); }
 #[test]
 fn a_pipe_does_the_same() { crosses(&["pipe"], "/* SENDP */", "write"); }
 
-/// A byte read from a connection the program accepted from another process stops at the read, as before, and says
-/// where it came from: `kind` stays `syscall`.
+/// A byte read from a connection the program accepted from another process stops at the read, and says where it came from: `kind` stays
+/// `syscall`, and the other program, which this run did not record, is named as not recorded. The connection and the offset are the
+/// recording's own (`util::conns`), so the row asserts what they are, not that they are there.
 #[test]
 fn a_byte_from_outside_says_so() {
     let (trace, buf) = stream(&["outside", retrace_guest::TCP_PEER_DYN]);
+    let c = &connections(&trace)[0];
     let ask = format!("last-write {:#x} 1", buf + 4);
     let (_, o) = script(&trace, &ask, true);
     assert_eq!(o["found"], true, "{o}");
     assert_eq!(o["kind"], "syscall", "{o}");
-    assert_eq!(o["received"]["outside"], true, "{o}");
-    assert!(o["received"]["fd"].as_u64().is_some(), "{o}");
+    let r = &o["received"];
+    assert_eq!(r["outside"], true, "{o}");
+    assert_eq!(r["fd"], c.fd, "{o}");
+    assert_eq!(r["conn"]["local"], show(&c.conn.local), "{o}");
+    assert_eq!(r["conn"]["peer"], show(&c.conn.peer), "{o}");
+    assert_eq!(r["offset"], 4, "the byte at buf+4 is the fifth the peer sent: {o}");
+    assert!(r["recording"].is_null() && r.get("candidates").is_none(), "{o}");
     assert!(o.get("sent").is_none() && o.get("sender_last_write").is_none(), "{o}");
     let (text, _) = script(&trace, &ask, false);
-    assert!(text.contains("it came from outside the program (fd "), "{text}");
+    assert!(text.lines().any(|l| l == format!("it came from another program over {} <-> {}, byte 4 of what it sent; that program was not recorded",
+        show(&c.conn.local), show(&c.conn.peer))), "{text}");
     let _ = std::fs::remove_file(&trace);
 }
 
@@ -386,4 +399,217 @@ fn explain_follows_a_string_to_where_it_was_computed() {
     assert!(lw["frames"].as_array().is_some_and(|fs| fs.iter().any(|f| f["function"].as_str().is_some_and(|n| n.contains("core::fmt")))), "{o}");
     assert!(text.lines().any(|l| l.starts_with("retrace:   received from sendto (133) on thread 1, (")), "{text}");
     let _ = std::fs::remove_file(&trace);
+}
+
+// ---- M66: a byte that came from another program ----
+
+fn fresh_dir(tag: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let d = std::env::temp_dir().join(format!("retrace-chase-{}-{}-{tag}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// `record --children -o <fresh dir>/t.bin outside_dyn <mode> tcp_peer_dyn`: the program is the root recording, and each peer it starts (a
+/// program of its own in the same directory) is `t.bin.child-<pid>.retrace` beside it. Returns the directory, the root and the children.
+fn record_with_peers(mode: &str, tag: &str) -> (PathBuf, PathBuf, Vec<PathBuf>) {
+    let dir = fresh_dir(tag);
+    let trace = dir.join("t.bin");
+    let r = util::run_bounded(util::bin(), &["record", "--children", "-o", trace.to_str().unwrap(), retrace_guest::OUTSIDE_DYN, mode, retrace_guest::TCP_PEER_DYN], &[], 300);
+    assert_eq!(r.code, Some(0), "record {mode}: {}\n{}", r.stderr, String::from_utf8_lossy(&r.stdout));
+    (dir.clone(), trace, children_of(&dir))
+}
+
+/// The children's recordings in `dir`, sorted by name.
+fn children_of(dir: &Path) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path())
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains(".child-") && n.ends_with(".retrace"))).collect();
+    v.sort();
+    v
+}
+
+/// The one outside connection of `trace`.
+fn only_connection(trace: &Path) -> Conn {
+    let mut cs = connections(trace);
+    assert_eq!(cs.len(), 1, "{trace:?} holds {} connections to another program", cs.len());
+    cs.remove(0)
+}
+
+/// The sentence a read of `c` at byte `offset` is told in, without its ending.
+fn came_from(c: &Conn, offset: u64) -> String {
+    format!("it came from another program over {} <-> {}, byte {offset} of what it sent", show(&c.conn.local), show(&c.conn.peer))
+}
+
+/// `last-write` on the byte `r` read, in JSON and in text. Returns `received` and the text.
+fn ask_read(trace: &Path, r: &ConnRead) -> (serde_json::Value, String) {
+    let go = format!("goto {} 0; last-write {:#x} 1", r.landmark, r.buf);
+    let (_, o) = script(trace, &go, true);
+    assert_eq!(o["found"], true, "{o}");
+    assert_eq!(o["kind"], "syscall", "a byte another program sent is where the read ends the chase: {o}");
+    let (text, _) = script(trace, &go, false);
+    (o["received"].clone(), text)
+}
+
+/// What every row asserts of a read from another program: the descriptor, the connection as the recorder noted it, the offset the sum of
+/// the earlier reads gives, and (for `recording`) the file the answer names; then the same sentence in text.
+fn assert_names(trace: &Path, c: &Conn, r: &ConnRead, tail: &str, recording: Option<&Path>) {
+    let (rv, text) = ask_read(trace, r);
+    assert_eq!(rv["outside"], true, "{rv}");
+    assert_eq!(rv["fd"], c.fd, "{rv}");
+    assert_eq!(rv["conn"]["local"], show(&c.conn.local), "{rv}");
+    assert_eq!(rv["conn"]["peer"], show(&c.conn.peer), "{rv}");
+    assert_eq!(rv["offset"], r.offset, "{rv}");
+    match recording {
+        Some(p) => {
+            assert_eq!(rv["recording"], p.to_str().unwrap(), "{rv}");
+            assert!(p.is_file(), "the recording it names exists: {p:?}");
+        }
+        None => assert!(rv["recording"].is_null(), "{rv}"),
+    }
+    let want = format!("{}{tail}", came_from(c, r.offset));
+    assert!(text.lines().any(|l| l == want), "want {want:?} in:\n{text}");
+}
+
+/// The parent reads the line its child sent: the answer names the child's recording, the connection (the parent's own addresses, so the
+/// local one is the listener's) and the byte's offset in what the child sent, in text and in JSON. The child's recording is a file that
+/// exists, beside the parent's, and holds the other end of the same connection.
+#[test]
+fn a_byte_from_a_recorded_child_names_its_recording() {
+    let (dir, root, kids) = record_with_peers("exchange", "child");
+    assert_eq!(kids.len(), 1, "{kids:?}");
+    let (parent, child) = (only_connection(&root), only_connection(&kids[0]));
+    assert_eq!((&parent.conn.local, &parent.conn.peer), (&child.conn.peer, &child.conn.local), "the two ends of one connection");
+    // "ping\n" went one byte at a time: the third read is offset 2.
+    let r = &parent.reads[2];
+    assert_eq!(r.offset, 2);
+    assert_names(&root, &parent, r, &format!("; its recording is {}", kids[0].display()), Some(&kids[0]));
+    // The first byte, and the last: the offset is the byte's own.
+    assert_eq!(parent.reads[0].offset, 0);
+    assert_names(&root, &parent, &parent.reads[0], &format!("; its recording is {}", kids[0].display()), Some(&kids[0]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The child reads the parent's reply: the answer names the parent's recording, which is the run's root.
+#[test]
+fn a_byte_from_the_parent_names_the_parents_recording() {
+    let (dir, root, kids) = record_with_peers("exchange", "parent");
+    let (parent, child) = (only_connection(&root), only_connection(&kids[0]));
+    assert_eq!(child.reads.iter().map(|r| r.ret).sum::<u64>(), 9, "\"ack ping\\n\"");
+    let r = child.reads.last().unwrap();
+    assert_eq!(r.offset, 8);
+    assert_names(&kids[0], &child, r, &format!("; its recording is {}", root.display()), Some(&root));
+    let _ = parent;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two children that talk to each other, and a parent that only starts them: each one's chase names its sibling's recording, and not the
+/// parent's, which holds no connection.
+#[test]
+fn a_sibling_is_found() {
+    let (dir, root, kids) = record_with_peers("siblings", "siblings");
+    assert_eq!(kids.len(), 2, "{kids:?}");
+    assert!(connections(&root).is_empty(), "the parent holds no connection to another program");
+    let held: Vec<(PathBuf, Conn)> = kids.iter().map(|k| (k.clone(), only_connection(k))).collect();
+    // The client connected (its local address is not the listener's): the server is the one that accepted.
+    let ((s_path, server), (c_path, client)) = {
+        let accepted = |p: &PathBuf| {
+            let (events, _) = retrace_trace::Reader::open_checked(p).unwrap();
+            events.iter().any(|e| matches!(e, retrace_trace::Event::Syscall { net: Some(retrace_trace::NetNote::Accepted(_)), .. }))
+        };
+        let (a, b) = (held[0].clone(), held[1].clone());
+        if accepted(&a.0) { (a, b) } else { (b, a) }
+    };
+    assert_eq!((&server.conn.local, &server.conn.peer), (&client.conn.peer, &client.conn.local));
+    // The client read "hello\n" the server sent; the server read "ping\n" the client sent.
+    let hello = client.reads.last().unwrap();
+    assert_eq!((client.reads.iter().map(|r| r.ret).sum::<u64>(), hello.offset), (6, 5));
+    assert_names(&c_path, &client, hello, &format!("; its recording is {}", s_path.display()), Some(&s_path));
+    let ping = server.reads.last().unwrap();
+    assert_eq!((server.reads.iter().map(|r| r.ret).sum::<u64>(), ping.offset), (5, 4));
+    assert_names(&s_path, &server, ping, &format!("; its recording is {}", c_path.display()), Some(&c_path));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same run without `--children`: the peer is a program that ran natively, so nothing holds its end, and the answer says that rather
+/// than naming a file.
+#[test]
+fn an_unrecorded_peer_is_named_as_not_recorded() {
+    let dir = fresh_dir("unrecorded");
+    let trace = dir.join("t.bin");
+    let r = util::run_bounded(util::bin(), &["record", "-o", trace.to_str().unwrap(), retrace_guest::OUTSIDE_DYN, "exchange", retrace_guest::TCP_PEER_DYN], &[], 300);
+    assert_eq!(r.code, Some(0), "{}\n{}", r.stderr, String::from_utf8_lossy(&r.stdout));
+    assert!(children_of(&dir).is_empty());
+    let c = only_connection(&trace);
+    assert_names(&trace, &c, &c.reads[3], "; that program was not recorded", None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A connection's recording that exists twice (a port reused within one run leaves two recordings with the same pair of addresses): the
+/// answer does not pick one. Both are named, in order, in text and in `candidates`, and `recording` is null.
+#[test]
+fn a_reused_connection_names_both_candidates() {
+    let (dir, root, kids) = record_with_peers("exchange", "reused");
+    let c = only_connection(&root);
+    let twin = dir.join("t.bin.child-99999.retrace");
+    std::fs::copy(&kids[0], &twin).unwrap();
+    let mut both = [kids[0].clone(), twin.clone()];
+    both.sort();
+    let r = &c.reads[1];
+    let (rv, text) = ask_read(&root, r);
+    assert_eq!(rv["outside"], true, "{rv}");
+    assert!(rv["recording"].is_null(), "{rv}");
+    let listed: Vec<&str> = rv["candidates"].as_array().unwrap_or_else(|| panic!("no candidates: {rv}")).iter().map(|v| v.as_str().unwrap()).collect();
+    assert_eq!(listed, both.iter().map(|p| p.to_str().unwrap()).collect::<Vec<_>>(), "{rv}");
+    let want = format!("{}; more than one recording holds that connection: {}, {}", came_from(&c, 1), both[0].display(), both[1].display());
+    assert!(text.lines().any(|l| l == want), "want {want:?} in:\n{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What the replay of `trace` logged as stream ops, each with the landmark it ended at and, for a write, the bytes it sent as the guest held
+/// them right after the call.
+fn stream_ops(trace: &Path) -> Vec<(u64, retrace_core::StreamOp, Vec<u8>)> {
+    let t = retrace_core::DecodedTrace::load(trace).unwrap_or_else(|e| panic!("{trace:?}: {e}"));
+    let mut s = retrace_core::ReplaySession::open_decoded(&t).unwrap();
+    s.enable_stream_log();
+    let mut out = Vec::new();
+    loop {
+        let adv = s.advance_or_end().unwrap_or_else(|d| panic!("{trace:?} diverged at landmark {}: {}", d.landmark, d.detail));
+        let at = s.landmark() as u64;
+        for op in s.take_stream_ops() {
+            let sent = if op.write { op.spans.iter().flat_map(|&(va, n)| s.read_mem(va, n as usize).unwrap_or_default()).collect() } else { vec![] };
+            out.push((at, op, sent));
+        }
+        match adv {
+            retrace_core::Advance::Event => {}
+            retrace_core::Advance::Exited(_) => return out,
+            _ => panic!("the replay of {trace:?} stopped at a breakpoint it never armed"),
+        }
+    }
+}
+
+/// A child its program killed right after it sent: its recording is kept, its stream index holds the send at offset 0 with the bytes the
+/// parent read, on the connection the parent holds the other end of, and the parent's chase at the first byte it read names that recording.
+#[test]
+fn a_killed_childs_send_is_found_in_its_recording() {
+    let (dir, root, kids) = record_with_peers("killchild", "killed");
+    assert_eq!(kids.len(), 1, "the killed child's recording is kept: {kids:?}");
+    let (parent, child) = (only_connection(&root), only_connection(&kids[0]));
+    let heard = parent.reads.iter().map(|r| r.ret).sum::<u64>();
+    assert_eq!(heard, 6, "\"alive\\n\"");
+    // The child's stream index: one send, at offset 0, of the bytes the parent read, on the connection the parent holds the other end of.
+    let sends: Vec<_> = stream_ops(&kids[0]).into_iter().filter(|(_, op, _)| op.write && matches!(op.key, Some(retrace_core::StreamKey::Outside { write: true, .. }))).collect();
+    assert_eq!(sends.len(), 1, "{sends:?}");
+    let (_, op, bytes) = &sends[0];
+    assert_eq!(op.offset, 0);
+    assert_eq!(bytes, b"alive\n");
+    assert_eq!(op.spans.iter().map(|s| s.1).sum::<u64>(), heard);
+    assert_eq!(op.conn.as_ref(), Some(&child.conn));
+    assert_eq!((&child.conn.local, &child.conn.peer), (&parent.conn.peer, &parent.conn.local));
+    // The parent's chase at the first byte it read.
+    let first = &parent.reads[0];
+    assert_eq!(first.offset, 0);
+    assert_names(&root, &parent, first, &format!("; its recording is {}", kids[0].display()), Some(&kids[0]));
+    let _ = std::fs::remove_dir_all(&dir);
 }

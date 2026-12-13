@@ -10,6 +10,7 @@ mod demangle;
 mod ending;
 mod explain;
 mod json;
+mod peers;
 mod rsp;
 mod gdbserver;
 mod image;

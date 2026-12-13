@@ -4,6 +4,7 @@ mod exec;
 
 /// M65 D9: the stream log's types, for the debugger's index pass.
 pub use retrace_box::gkq::{StreamKey, StreamOp};
+pub use retrace_box::canon_addr;
 use std::path::Path;
 use retrace_box::{ExecRefusal, SpawnFail};
 use std::rc::Rc;

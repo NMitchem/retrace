@@ -373,6 +373,50 @@ fn a_child_recording_alone_says_it_stops_without_an_ending() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Review Focus 5, at an outside read: a child's recording moved away from its parent's. `debug` on it alone, at a byte it read from the
+/// parent, says that program was not recorded: its `recording` is null, nothing crashes, and no path of the directory it came from is named.
+/// (The other end's recording is the parent's, one directory away; a stale path there would be a lie about where the recording is.)
+#[test]
+fn a_child_recording_moved_alone_says_its_peer_was_not_recorded() {
+    let dir = fresh_dir("peer-from");
+    let trace = dir.join("t.bin");
+    let rec = util::run_bounded(util::bin(), &["record", "--children", "-o", trace.to_str().unwrap(), retrace_guest::OUTSIDE_DYN, "exchange", retrace_guest::TCP_PEER_DYN], &[], BOUND);
+    assert_eq!(rec.code, Some(0), "{}\n{}", rec.stderr, String::from_utf8_lossy(&rec.stdout));
+    let names = child_traces(&dir);
+    assert_eq!(names.len(), 1, "{names:?}");
+    let alone = fresh_dir("peer-alone");
+    let moved = alone.join(&names[0]);
+    std::fs::copy(dir.join(&names[0]), &moved).unwrap();
+    // The byte the child read last: the parent's "ack ping\n" ends at offset 8.
+    let conns = util::conns::connections(&moved);
+    assert_eq!(conns.len(), 1);
+    let (c, r) = (&conns[0], conns[0].reads.last().unwrap());
+    let go = format!("goto {} 0; last-write {:#x} 1", r.landmark, r.buf);
+    let said = |json: bool| {
+        let mut args = vec!["debug", moved.to_str().unwrap()];
+        if json { args.push("--json"); }
+        args.extend(["--script", &go]);
+        let d = util::run_bounded(util::bin(), &args, &[], BOUND);
+        assert_eq!(d.code, Some(0), "{}", d.stderr);
+        (String::from_utf8_lossy(&d.stdout).into_owned(), d.stderr.clone())
+    };
+    let (out, err) = said(true);
+    let last: serde_json::Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
+    let rv = &last["received"];
+    assert_eq!(rv["outside"], true, "{last}");
+    assert_eq!(rv["offset"], 8, "{last}");
+    assert!(rv["recording"].is_null() && rv.get("candidates").is_none(), "{last}");
+    let (text, err2) = said(false);
+    let want = format!("it came from another program over {} <-> {}, byte 8 of what it sent; that program was not recorded",
+        util::conns::show(&c.conn.local), util::conns::show(&c.conn.peer));
+    assert!(text.lines().any(|l| l == want), "want {want:?} in:\n{text}");
+    for said in [&out, &err, &text, &err2] {
+        assert!(!said.contains(dir.to_str().unwrap()), "no path of the parent's directory in: {said}");
+    }
+    let _ = std::fs::remove_dir_all(&alone);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Final review M1: a program that changes directory (the test binary's own `chdir /`) must not move where its children are kept: with a relative `-o`
 /// the child's partial is still renamed to its final name.
 #[test]

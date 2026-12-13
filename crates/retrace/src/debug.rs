@@ -1147,10 +1147,21 @@ impl<'a> Exec<'a> {
         Ok(f)
     }
 
+    /// M66: the recording of this run that holds the other end of `conn`, which this recording's read took the byte at `offset` from. Looking
+    /// at other recordings may replay them (a connection two recordings hold is told apart by what each carried), and a process holds one
+    /// VM, so the live session is released first and the cursor put back, as the stream index's pass does.
+    fn find_peer_recording(&mut self, conn: &retrace_trace::ConnAddrs, offset: u64) -> Result<crate::peers::PeerLookup, String> {
+        let at = self.cursor();
+        self.session = None;
+        let found = crate::peers::find_peer(self.trace, conn, offset, true);
+        self.recover(at)?;
+        found
+    }
+
     /// M65 D9: a byte a read call wrote, at the cursor `(n, 0)` after that read, may have come through a stream the
     /// program itself wrote to. When the read is a read-family call on a stream end (the model at the read says so), the
     /// stream index names the send that wrote the byte, and `last-write` continues from the bytes in the sender's buffer
-    /// before that send. `f` holds the syscall outcome and gains `received` for an outside end, or becomes
+    /// before that send. `f` holds the syscall outcome and gains `received` (see `outside_json`) for an outside end, or becomes
     /// `kind: "received"` with `sent` and `sender_last_write`. An answer the index lacks (`Unknown`) leaves today's
     /// output; a failed index pass is an error, never a silent fallback, because it means replay went wrong. The
     /// cursor ends at the read `(n, 0)` as a plain syscall outcome leaves it, so `explain` and `relay` (which read
@@ -1162,14 +1173,19 @@ impl<'a> Exec<'a> {
         let read_family = matches!(rnum, 3 | 396 | 120 | 411 | 29 | 403);
         // Ask the model at the read, never the index: a file or tty read builds nothing.
         if !read_family || !self.sess().is_stream_fd(rargs[0]) { return Ok(()); }
-        let fd = rargs[0];
         if self.streams.is_none() { self.streams = Some(StreamIndex::build(self)?); }
         let found = self.streams.as_ref().expect("built just above").sender_of(n as u64, addr, len);
         match found {
             Received::Unknown => Ok(()),
-            Received::Outside => {
-                line(out, format_args!("it came from outside the program (fd {fd})"))?;
-                f.push(("received", J::Obj(vec![("outside", J::Bool(true)), ("fd", J::UInt(fd))])));
+            Received::Outside { fd, conn, offset } => {
+                // The other program's recording, when the run holds one. A pipe a child holds names no connection, so no recording.
+                let lookup = match &conn {
+                    Some(c) => Some(self.find_peer_recording(c, offset)?),
+                    None => None,
+                };
+                let r = outside_json(fd, conn.as_ref(), offset, lookup.as_ref());
+                line(out, format_args!("{}", outside_line(&r)))?;
+                f.push(("received", r));
                 Ok(())
             }
             Received::Sent(sent) => {
@@ -2773,7 +2789,9 @@ fn children_after_read<W: Write>(out: &mut W, lw: &J, children: &[crate::childsu
     use crate::explain::{get, get_str};
     let name = get(lw, "syscall").and_then(|s| get_str(s, "name")).unwrap_or("");
     let read = matches!(name.strip_suffix("_nocancel").unwrap_or(name), "read" | "readv" | "pread" | "preadv");
-    if get_str(lw, "kind") != Some("syscall") || !read || children.is_empty() || *listed { return Ok(()); }
+    // A read from a connection to another program was named by its connection and recording (`outside_line`), not a file or a pipe.
+    let connection = get(lw, "received").and_then(|r| get(r, "conn")).is_some_and(|c| *c != J::Null);
+    if get_str(lw, "kind") != Some("syscall") || !read || children.is_empty() || *listed || connection { return Ok(()); }
     *listed = true;
     line(out, format_args!("retrace:   it was read from a file or pipe; this run's recorded children:"))?;
     let (all, others) = crate::childsum::for_panics(children, threads, false);
@@ -2811,6 +2829,43 @@ fn loc_text(j: &J) -> String {
         (Some(file), Some(l)) => format!("{f} at {file}:{l}"),
         _ => f.to_string(),
     }
+}
+
+/// M66 (D8): the `received` object of a byte another program sent: the descriptor read, the connection (`null` for a pipe a child holds), the
+/// byte's offset in what that program sent and its recording. `recording` is the one recording that holds the other end, and `null` when none
+/// does or more than one does; then `candidates` lists them. With no connection there is nothing to look for, so it is `null`.
+fn outside_json(fd: u64, conn: Option<&retrace_trace::ConnAddrs>, offset: u64, peer: Option<&crate::peers::PeerLookup>) -> J {
+    use crate::peers::{addr_text, PeerLookup};
+    let path = |p: &std::path::Path| J::Str(p.to_string_lossy().into_owned());
+    let mut v = vec![
+        ("outside", J::Bool(true)),
+        ("fd", J::UInt(fd)),
+        ("conn", conn.map_or(J::Null, |c| J::Obj(vec![("local", J::Str(addr_text(&c.local))), ("peer", J::Str(addr_text(&c.peer)))]))),
+        ("offset", J::UInt(offset)),
+        ("recording", match peer { Some(PeerLookup::Found(p)) => path(p), _ => J::Null }),
+    ];
+    if let Some(PeerLookup::Many(ps)) = peer { v.push(("candidates", J::Arr(ps.iter().map(|p| path(p)).collect()))); }
+    J::Obj(v)
+}
+
+/// M66 (D8): the sentence for a `received` object `outside_json` made, in `last-write`'s text and `explain`'s. A pipe a child holds names no
+/// connection, so it keeps the older words.
+fn outside_line(r: &J) -> String {
+    use crate::explain::{get, get_str, get_u64};
+    let Some(conn) = get(r, "conn").filter(|c| **c != J::Null) else {
+        return format!("it came from outside the program (fd {})", get_u64(r, "fd").unwrap_or(0));
+    };
+    let mut text = format!("it came from another program over {} <-> {}, byte {} of what it sent",
+        get_str(conn, "local").unwrap_or("unknown"), get_str(conn, "peer").unwrap_or("unknown"), get_u64(r, "offset").unwrap_or(0));
+    match (get_str(r, "recording"), get(r, "candidates")) {
+        (Some(p), _) => text += &format!("; its recording is {p}"),
+        (None, Some(J::Arr(ps))) => {
+            let all: Vec<&str> = ps.iter().filter_map(|p| match p { J::Str(s) => Some(s.as_str()), _ => None }).collect();
+            text += &format!("; more than one recording holds that connection: {}", all.join(", "));
+        }
+        (None, _) => text += "; that program was not recorded",
+    }
+    text
 }
 
 /// M65 D9: the line saying a `received` last write's bytes came through a send inside the program.
@@ -2868,6 +2923,10 @@ fn print_writer<W: Write>(out: &mut W, lw: &J, ty: &str, (sn, sk): (u64, u64)) -
         _ => {
             let name = get(lw, "syscall").and_then(|s| get_str(s, "name")).unwrap_or("a system call");
             line(out, format_args!("retrace:   last write: syscall {name} on thread {thread}, ({sn}, {sk})"))?;
+            // M66: a read of another program's bytes says over which connection, at which offset, and in whose recording.
+            if let Some(r) = get(lw, "received").filter(|r| get(r, "outside") == Some(&J::Bool(true))) {
+                line(out, format_args!("retrace:   {}", outside_line(r)))?;
+            }
         }
     }
     Ok(())
@@ -3384,5 +3443,56 @@ mod tests {
         let h = ex.step_thread(0, &mut sink).unwrap();
         assert!(matches!(h, Halt::WatchStepped { watched } if watched == buf0), "{h:?}");
         assert_eq!(ex.cursor(), (1, 9, Phase::Bp));
+    }
+
+    // ---- M66 (D8): the words and the object for a byte another program sent ----
+
+    fn conn_of(local_port: u16, peer_port: u16) -> retrace_trace::ConnAddrs {
+        let sa = |p: u16| { let mut v = vec![16, 2, (p >> 8) as u8, p as u8, 127, 0, 0, 1]; v.resize(16, 0); v };
+        retrace_trace::ConnAddrs { local: sa(local_port), peer: sa(peer_port) }
+    }
+
+    #[test]
+    fn a_byte_from_another_program_is_told_with_its_connection_offset_and_recording() {
+        use crate::peers::PeerLookup;
+        let c = conn_of(5000, 50321);
+        let said = |peer: Option<PeerLookup>| { let j = outside_json(7, Some(&c), 41, peer.as_ref()); (outside_line(&j), j.render()) };
+        let (text, json) = said(Some(PeerLookup::Found("/d/t.bin.child-9.retrace".into())));
+        assert_eq!(text, "it came from another program over 127.0.0.1:5000 <-> 127.0.0.1:50321, byte 41 of what it sent; its recording is /d/t.bin.child-9.retrace");
+        assert_eq!(json, r#"{"outside":true,"fd":7,"conn":{"local":"127.0.0.1:5000","peer":"127.0.0.1:50321"},"offset":41,"recording":"/d/t.bin.child-9.retrace"}"#);
+        let (text, json) = said(Some(PeerLookup::NotRecorded));
+        assert_eq!(text, "it came from another program over 127.0.0.1:5000 <-> 127.0.0.1:50321, byte 41 of what it sent; that program was not recorded");
+        assert!(json.ends_with(r#""offset":41,"recording":null}"#), "{json}");
+        let (text, json) = said(Some(PeerLookup::Many(vec!["/d/a.retrace".into(), "/d/b.retrace".into()])));
+        assert_eq!(text, "it came from another program over 127.0.0.1:5000 <-> 127.0.0.1:50321, byte 41 of what it sent; more than one recording holds that connection: /d/a.retrace, /d/b.retrace");
+        assert!(json.ends_with(r#""recording":null,"candidates":["/d/a.retrace","/d/b.retrace"]}"#), "{json}");
+    }
+
+    /// A pipe a child holds has no connection: `conn` is null, there is no recording to look for, and the words are the older ones.
+    #[test]
+    fn a_byte_from_a_childs_pipe_names_no_connection() {
+        let j = outside_json(4, None, 13, None);
+        assert_eq!(j.render(), r#"{"outside":true,"fd":4,"conn":null,"offset":13,"recording":null}"#);
+        assert_eq!(outside_line(&j), "it came from outside the program (fd 4)");
+    }
+
+    /// `explain` says it where it names the read as the last write of the value: one line under it, in `explain`'s own prefix.
+    #[test]
+    fn explain_names_the_other_program_under_the_read_that_took_the_byte() {
+        use crate::peers::PeerLookup;
+        let r = outside_json(7, Some(&conn_of(5000, 50321)), 2, Some(&PeerLookup::NotRecorded));
+        let lw = J::Obj(vec![("found", J::Bool(true)), ("kind", J::Str("syscall".into())), ("thread", J::UInt(0)),
+            ("syscall", J::Obj(vec![("number", J::UInt(3)), ("name", J::Str("read".into()))])), ("received", r)]);
+        let mut out = Vec::new();
+        print_writer(&mut out, &lw, "u8", (428, 0)).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text, "retrace:   last write: syscall read on thread 0, (428, 0)\n\
+            retrace:   it came from another program over 127.0.0.1:5000 <-> 127.0.0.1:50321, byte 2 of what it sent; that program was not recorded\n");
+        // A read of a file keeps the one line.
+        let plain = J::Obj(vec![("found", J::Bool(true)), ("kind", J::Str("syscall".into())), ("thread", J::UInt(0)),
+            ("syscall", J::Obj(vec![("number", J::UInt(3)), ("name", J::Str("read".into()))]))]);
+        let mut out = Vec::new();
+        print_writer(&mut out, &plain, "u8", (428, 0)).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "retrace:   last write: syscall read on thread 0, (428, 0)\n");
     }
 }

@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, VecDeque};
 use retrace_arch::{Kevent, EVFILT_READ, EVFILT_USER, EVFILT_WRITE, EV_ADD, EV_CLEAR, EV_DELETE,
                    EV_ENABLE, EV_EOF, EV_ERROR, EV_ONESHOT, EV_RECEIPT, EV_SYSFLAGS, NOTE_FFAND, NOTE_FFCOPY,
                    NOTE_FFCTRLMASK, NOTE_FFLAGSMASK, NOTE_FFOR, NOTE_TRIGGER};
+use retrace_trace::ConnAddrs;
 
 /// `EV_DISABLE` (SDK `sys/event.h`). Task 2's constants stop short of it.
 pub const EV_DISABLE: u16 = 0x0008;
@@ -83,6 +84,9 @@ pub enum StreamKey {
     Sock(u64),
     /// A guest pipe (by id).
     Pipe(u64),
+    /// M66: the direction an outside connection (by its open file's id) carries: `write` is what the program sent, otherwise what it
+    /// received. Its other end is another program, so no write of this recording matches a read's key.
+    Outside { id: u64, write: bool },
 }
 
 /// M65 D9: one read or write call (or one piece of a parked write) on a stream, as the debugger's index pass sees it.
@@ -96,6 +100,10 @@ pub struct StreamOp {
     /// The call's buffers in order, trimmed to what it moved: guest address and length.
     pub spans: Vec<(u64, u64)>,
     pub thread: usize,
+    /// M66: the guest descriptor the call was made on.
+    pub fd: u64,
+    /// M66: for a call on a connection to another program, the connection's two addresses as the recorder noted them.
+    pub conn: Option<ConnAddrs>,
 }
 
 /// The refusal for a guest end whose byte count the model lost (the pipe and socket spellings).
@@ -489,11 +497,17 @@ struct Listener {
 }
 
 /// M65: a connection to a program outside this one (an open file shared by its dups).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct OutFile {
     open: u32,
     nonblock: bool,
     nosigpipe: bool,
+    /// M66: the connection's two addresses as record learned them from the host, bound from the landmark's note on both sides.
+    conn: ConnAddrs,
+    /// M66: the bytes this program sent and received on it, each counted from its call's own recorded return (a piece of a write that
+    /// parked is counted when it was written). They are the offsets of the next call in each direction.
+    sent: u64,
+    recvd: u64,
     /// M66: `SO_RCVTIMEO` and `SO_SNDTIMEO` in guest-clock ticks, as an in-program end keeps them. A connection made after the
     /// program set them on its socket carries them (`tcp_outside`); an accepted one starts with none (T0-accept, measured).
     rcvtimeo: Option<u64>,
@@ -841,8 +855,13 @@ impl GuestKqueues {
         Ok(())
     }
 
-    /// A read from `fd` returned `n` bytes. A pipe's read end counts, and a socket end's own unread bytes.
+    /// A read from `fd` returned `n` bytes. A pipe's read end counts, and a socket end's own unread bytes. A connection to another
+    /// program counts what it received (M66: its offsets, not a state: the other program's bytes are not in the model).
     pub fn note_read(&mut self, fd: u64, n: u64) -> Result<(), String> {
+        if let Some(FdKind::Outside(id)) = self.tcp.kind_of(fd) {
+            self.tcp.outside.get_mut(&id).expect("a bound outside file exists").recvd += n;
+            return Ok(());
+        }
         if let Some(&end) = self.socks.fds.get(&fd) {
             let e = self.socks.ends.get_mut(&end).expect("a bound descriptor's end exists");
             e.unread = e.unread.and_then(|c| c.checked_sub(n));
@@ -853,7 +872,9 @@ impl GuestKqueues {
         }
         let Some(&(id, false)) = self.pipes.ends.get(&fd) else { return Ok(()) };
         let p = self.pipes.pipes.get_mut(&id).expect("a bound end's pipe exists");
-        if p.external { return Ok(()); }
+        // M66: what a read took from a pipe a child holds is counted, though what the pipe holds is not (a child writes it): the byte offset of
+        // what the program has received from its child.
+        if p.external { p.read += n; return Ok(()); }
         p.count = p.count.and_then(|c| c.checked_sub(n));
         p.read += n;
         if n > 0 { self.activate(fd, Activation::PipeIo)?; }
@@ -861,8 +882,12 @@ impl GuestKqueues {
     }
 
     /// A write to `fd` returned `n` bytes. A pipe's write end counts, and a socket end's write adds to its
-    /// peer's unread bytes.
+    /// peer's unread bytes. A connection to another program counts what it sent (M66).
     pub fn note_write(&mut self, fd: u64, n: u64) -> Result<(), String> {
+        if let Some(FdKind::Outside(id)) = self.tcp.kind_of(fd) {
+            self.tcp.outside.get_mut(&id).expect("a bound outside file exists").sent += n;
+            return Ok(());
+        }
         if let Some(&end) = self.socks.fds.get(&fd) {
             let peer = self.socks.ends[&end].peer;
             let tcp_to_shut_rd = self.socks.ends[&end].tcp && self.socks.ends[&peer].shut_rd;
@@ -1026,12 +1051,12 @@ impl GuestKqueues {
         self.refresh()
     }
 
-    /// `fd` connected to a program outside this one: it becomes `FdKind::Outside`.
-    pub fn tcp_outside(&mut self, fd: u64) -> Result<(), String> {
+    /// `fd` connected to a program outside this one: it becomes `FdKind::Outside`, holding the connection's addresses `conn`.
+    pub fn tcp_outside(&mut self, fd: u64, conn: &ConnAddrs) -> Result<(), String> {
         let (nonblock, nosigpipe, rcvtimeo, sndtimeo) = self.take_plain(fd, "connect")?;
         let id = self.tcp.next;
         self.tcp.next += 1;
-        self.tcp.outside.insert(id, OutFile { open: 0, nonblock, nosigpipe, rcvtimeo, sndtimeo });
+        self.tcp.outside.insert(id, OutFile { open: 0, nonblock, nosigpipe, conn: conn.clone(), sent: 0, recvd: 0, rcvtimeo, sndtimeo });
         self.tcp.bind(fd, FdKind::Outside(id));
         Ok(())
     }
@@ -1058,15 +1083,15 @@ impl GuestKqueues {
         Ok(end)
     }
 
-    /// `accept` on listener `lfd` returned `new_fd` for a connection from outside the program.
-    pub fn tcp_accept_outside(&mut self, lfd: u64, new_fd: u64) -> Result<(), String> {
+    /// `accept` on listener `lfd` returned `new_fd` for a connection from outside the program, whose addresses are `conn`.
+    pub fn tcp_accept_outside(&mut self, lfd: u64, new_fd: u64, conn: &ConnAddrs) -> Result<(), String> {
         let k = self.kind_of(new_fd);
         if k != FdKind::Other { return Err(format!("accept: fd {new_fd} is held as {k:?} by the model")); }
         let l = self.listener_mut(lfd, "accept")?;
         let (nonblock, nosigpipe) = (l.nonblock, l.nosigpipe);
         let id = self.tcp.next;
         self.tcp.next += 1;
-        self.tcp.outside.insert(id, OutFile { open: 0, nonblock, nosigpipe, rcvtimeo: None, sndtimeo: None });
+        self.tcp.outside.insert(id, OutFile { open: 0, nonblock, nosigpipe, conn: conn.clone(), sent: 0, recvd: 0, rcvtimeo: None, sndtimeo: None });
         self.tcp.bind(new_fd, FdKind::Outside(id));
         Ok(())
     }
@@ -1111,6 +1136,12 @@ impl GuestKqueues {
         let Some(FdKind::Outside(id)) = self.tcp.kind_of(fd) else { return None };
         let o = &self.tcp.outside[&id];
         if send { o.sndtimeo } else { o.rcvtimeo }
+    }
+
+    /// M66: the addresses of outside connection `fd`, as its landmark's note gave them; `None` for any other descriptor.
+    pub fn outside_conn(&self, fd: u64) -> Option<&ConnAddrs> {
+        let Some(FdKind::Outside(id)) = self.tcp.kind_of(fd) else { return None };
+        Some(&self.tcp.outside[&id].conn)
     }
 
     /// M66: outside connection `fd`'s `O_NONBLOCK` (open file state, shared by its dups); `None` for any other descriptor.
@@ -1215,9 +1246,12 @@ impl GuestKqueues {
     }
 
     /// M65 D9: the stream a call on `fd` reads (`write` false) or writes. A read's key is its peer's writer key, so
-    /// both sides of one direction share it. `None` for an end whose peer is not the program: an outside TCP end, a
-    /// pipe a child process holds, and a descriptor that is not a stream at all (`is_stream_fd` tells them apart).
+    /// both sides of one direction share it. `None` for an end whose peer is not a recorded one: a pipe a child
+    /// process holds, and a descriptor that is not a stream at all (`is_stream_fd` tells them apart).
     pub fn stream_key(&self, fd: u64, write: bool) -> Option<StreamKey> {
+        // M66: a connection to another program is keyed by its open file and the direction: no write of this recording is the other
+        // direction's, so a read's key never finds a send, and the debugger names the other program instead.
+        if let Some(FdKind::Outside(id)) = self.tcp.kind_of(fd) { return Some(StreamKey::Outside { id, write }); }
         if let Some(&end) = self.socks.fds.get(&fd) {
             return Some(StreamKey::Sock(if write { end } else { self.socks.ends[&end].peer }));
         }
@@ -1228,6 +1262,10 @@ impl GuestKqueues {
     /// M65 D9: the offset a call on `fd` starts at in its stream: the bytes this end has sent (`write`) or received,
     /// or the pipe's cumulative written/read. 0 for a descriptor with no count.
     pub fn stream_offset(&self, fd: u64, write: bool) -> u64 {
+        if let Some(FdKind::Outside(id)) = self.tcp.kind_of(fd) {
+            let o = &self.tcp.outside[&id];
+            return if write { o.sent } else { o.recvd };
+        }
         if let Some(&end) = self.socks.fds.get(&fd) {
             let e = &self.socks.ends[&end];
             return if write { e.sent } else { e.recvd };
@@ -2121,6 +2159,12 @@ mod tests {
 
     const L: u64 = 3;
 
+    /// Two `sockaddr_in`s, as the host names a loopback connection's ends.
+    fn addrs() -> ConnAddrs {
+        let sa = |port: u16| { let mut v = vec![16, 2, (port >> 8) as u8, port as u8, 127, 0, 0, 1]; v.resize(16, 0); v };
+        ConnAddrs { local: sa(5000), peer: sa(50321) }
+    }
+
     /// Listener on fd 3, client 4 connected, server 6 accepted.
     fn conn() -> GuestKqueues {
         let mut g = GuestKqueues::default();
@@ -2180,7 +2224,7 @@ mod tests {
         assert_eq!(ev.len(), 1);
         assert_eq!((ev[0].filter, ev[0].flags, ev[0].data), (EVFILT_READ, EV_ADD, 1));
         // An outside connection is not admitted.
-        g.tcp_accept_outside(L, 9).unwrap();
+        g.tcp_accept_outside(L, 9, &addrs()).unwrap();
         assert!(g.is_outside(9));
         assert!(g.apply(20, &[ch(9, EVFILT_READ, EV_ADD, 0, 0, 0)]).is_err());
     }
@@ -2325,7 +2369,7 @@ mod tests {
         let c = g.io_end(4).unwrap();
         assert!(!c.nonblock && !c.nosigpipe, "the connecting end is unaffected");
         g.set_nonblock(L, false);
-        g.tcp_accept_outside(L, 7).unwrap();
+        g.tcp_accept_outside(L, 7, &addrs()).unwrap();
         assert!(g.is_outside(7));
         g.dup(L, 8).unwrap();
         g.close(L).unwrap();
@@ -2511,15 +2555,72 @@ mod tests {
         assert!(!st.readable && st.writable && !st.other_closed);
     }
 
+    /// M66: an end that is another program's keeps its addresses and counts each direction from the returns of its calls, so a read's
+    /// key and offset name where in what the other program sent its first byte is, and a send's name where it began.
+    #[test]
+    fn an_outside_connection_holds_its_addresses_and_counts_each_direction() {
+        let mut g = GuestKqueues::default();
+        g.note_socket(5, 2, 1);
+        let c = addrs();
+        g.tcp_outside(5, &c).unwrap();
+        assert_eq!(g.outside_conn(5), Some(&c));
+        assert_eq!(g.outside_conn(6), None, "no other descriptor has one");
+        let (r, w) = (g.stream_key(5, false).unwrap(), g.stream_key(5, true).unwrap());
+        let StreamKey::Outside { id, write: false } = r else { panic!("{r:?}") };
+        assert_eq!(w, StreamKey::Outside { id, write: true }, "one connection, two directions");
+        assert!(g.is_stream_fd(5));
+        assert_eq!((g.stream_offset(5, false), g.stream_offset(5, true)), (0, 0));
+        g.note_read(5, 3).unwrap();
+        g.note_read(5, 4).unwrap();
+        g.note_write(5, 9).unwrap();
+        assert_eq!((g.stream_offset(5, false), g.stream_offset(5, true)), (7, 9));
+        // A dup is the same open file, so its calls move the same counts; another connection counts for itself.
+        g.dup(5, 6).unwrap();
+        g.note_read(6, 1).unwrap();
+        assert_eq!((g.stream_offset(5, false), g.stream_offset(6, false)), (8, 8));
+        assert_eq!(g.outside_conn(6), Some(&c));
+        assert_eq!(g.stream_key(6, true), Some(w));
+        g.note_socket(7, 2, 1);
+        g.tcp_outside(7, &addrs()).unwrap();
+        g.note_read(7, 2).unwrap();
+        assert_eq!((g.stream_offset(7, false), g.stream_offset(5, false)), (2, 8));
+        assert_ne!(g.stream_key(7, false), Some(r), "another open file, another key");
+        // An accepted connection holds its note's addresses too.
+        g.tcp_listen(L, vec![], 128).unwrap();
+        let accepted = ConnAddrs { local: addrs().peer, peer: addrs().local };
+        g.tcp_accept_outside(L, 8, &accepted).unwrap();
+        assert_eq!(g.outside_conn(8), Some(&accepted));
+        // Counts go with the file: closed every descriptor, it is gone, and a new connection on the number starts at 0.
+        g.close(5).unwrap();
+        g.close(6).unwrap();
+        assert_eq!(g.outside_conn(5), None);
+        g.note_socket(5, 2, 1);
+        g.tcp_outside(5, &c).unwrap();
+        assert_eq!(g.stream_offset(5, false), 0);
+    }
+
+    /// M66: what the program read from a pipe a child holds is counted too, so the offset a read reports is the byte's place in what the
+    /// child wrote; the unread count is not kept, as a child writes it.
+    #[test]
+    fn a_pipe_a_child_holds_counts_what_the_program_read() {
+        let mut g = GuestKqueues::default();
+        g.pipe(3, 4).unwrap();
+        g.note_read(3, 2).unwrap();
+        g.mark_external(3).unwrap();
+        assert_eq!(g.stream_key(3, false), None);
+        g.note_read(3, 5).unwrap();
+        assert_eq!(g.stream_offset(3, false), 7, "the read before the child and the one after");
+    }
+
     #[test]
     fn a_connection_outside_the_program_is_not_a_pipe() {
         let mut g = GuestKqueues::default();
-        g.tcp_outside(5).unwrap();
+        g.tcp_outside(5, &addrs()).unwrap();
         assert!(g.is_outside(5));
         assert_eq!(g.kind_of(5), FdKind::Outside(0));
         assert!(g.io_end(5).is_none());
         assert!(g.pipe_state(5).is_err());
-        assert!(g.tcp_outside(5).is_err());
+        assert!(g.tcp_outside(5, &addrs()).is_err());
         g.dup(5, 6).unwrap();
         g.close(5).unwrap();
         assert!(g.is_outside(6));

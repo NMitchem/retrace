@@ -170,16 +170,26 @@ in `bt`. A send larger than the connection holds moves in pieces and waits for t
 in one of the earlier pieces reports the position of the wait: `goto` there shows the sender blocked in the send
 (`threads` lists it as `Blocked(SockSend ...)`) and another thread running, and `bt <thread>` still names the
 sender's line. If the bytes asked for came from more than one send, the first
-byte is the one followed, and the output says so. A byte that came from another program, a connection the
-program accepted from a process it started, or a pipe a child holds, stops at the read and says so:
-`it came from outside the program (fd 5)`. A byte retrace has no send for, such as a file's, is named by its
+byte is the one followed, and the output says so. A byte that came from another program stops at the read and
+names the connection, the byte's offset in what that program sent, and that program's recording:
+`it came from another program over 127.0.0.1:5000 <-> 127.0.0.1:50321, byte 4 of what it sent; its recording is
+/tmp/t.bin.child-4172.retrace`. The recording is looked for among the run's own: the root's (`X.retrace`) and
+every child's beside it (`X.child-<pid>.retrace`, a child's children included), so a program that talks to one of
+its siblings finds the sibling's. The line ends `; that program was not recorded` when no recording of the run
+holds the other end (the program ran without `--children`, or its recording is not beside this one), and
+`; more than one recording holds that connection: <path>, <path>` when a port was reused within the run and two
+recordings carried the byte; retrace names them all and picks none. A pipe a child holds has no connection, so it
+says `it came from outside the program (fd 5)`. A byte retrace has no send for, such as a file's, is named by its
 system call, as before.
 
 With `--json` the object's `kind` is `received`. Its `syscall` is still the read, and `position` is the
 read's. `sent` holds the send: `syscall` (`number`, `name`), `thread`, `position`, `function`, `file`, `line`
 and `source_address`, and `whole` is `false` if only the first byte was followed. `sender_last_write` is the
 whole object an ordinary `last-write` makes for the sender's buffer, `kind` and `frames` included. A byte from
-outside the program keeps `kind` `syscall` and gains `received` (`outside`, `fd`).
+another program keeps `kind` `syscall` and gains `received`: `outside` (true), `fd`, `conn` (`local` and `peer`,
+as `127.0.0.1:5000` or `[::1]:5000`; null for a pipe a child holds), `offset` and `recording`, the path of the
+one recording that holds the other end, or null when there is none or more than one. With more than one,
+`candidates` lists their paths. `explain` prints the same sentence under the read it names.
 
 `explain` crosses the connection as one more step. The `retrace:` lines name the read, then `received from
 sendto (133) on thread 1`, then the sender's lines: the store that copied the bytes into the send buffer, and

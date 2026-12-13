@@ -9,6 +9,10 @@
 //   outside_dyn ctlshape <peer>   thread B waits 60 s in pthread_cond_timedwait; main starts a `goexchange` peer, sends its go and blocks in
 //                                 accept, sends the second go and blocks reading the peer's line, replies, signals B and joins (charpente's
 //                                 `ctl` shape): two waits on the peer, one go each, so a recording holds exactly two wakes
+//   outside_dyn exchange <peer>   a line each way with a `goexchange` peer: main accepts, reads "ping" and replies "ack ping"
+//   outside_dyn killchild <peer>  main accepts a `goconnect` peer's line, reads it, then kills the peer with SIGKILL and reaps it
+//   outside_dyn siblings <peer>   two peers that talk to each other, a `goserve` and a `goconnect`; main only starts them and reaps
+//                                 (these three leave SIGPIPE at its default, so `record --children` records the peers it starts)
 //   outside_dyn pumpread <peer>   main connects to a `goserve` peer; thread A blocks reading the connection while thread B, runnable, prints
 //                                 and then sends the go that makes the peer write (realtime_resume's proxy pump)
 //   outside_dyn fullwrite <peer>  a blocking write of 4 MiB to a `godrain` peer, with the go sent first
@@ -154,6 +158,61 @@ static int readline(int fd, char *buf, int cap) {
     }
     buf[n] = 0;
     return n;
+}
+
+// ---- exchange, killchild, siblings: the debugger's rows (a recorded peer is a program of its own, and one that inherits an ignored signal is not recorded) ----
+static void mode_exchange(const char *peer) {
+    signal(SIGPIPE, SIG_DFL);
+    int port;
+    int l = listener(&port);
+    char ps[16];
+    snprintf(ps, sizeof ps, "%d", port);
+    struct peer p = spawn_peer(peer, "goexchange", ps, "ping");
+    go_now(&p);
+    int c = accept(l, 0, 0);
+    if (c < 0) { RC("accept", c); exit(1); }
+    go_now(&p);
+    char line[64];
+    readline(c, line, sizeof line);
+    SAY("read: %s", line);
+    char reply[96];
+    int n = snprintf(reply, sizeof reply, "ack %s\n", line);
+    RC("reply", write(c, reply, n));
+    reap(&p, "peer");
+    close(c);
+    close(l);
+}
+static void mode_killchild(const char *peer) {
+    signal(SIGPIPE, SIG_DFL);
+    int port;
+    int l = listener(&port);
+    char ps[16];
+    snprintf(ps, sizeof ps, "%d", port);
+    struct peer p = spawn_peer(peer, "goconnect", ps, "alive");
+    go_now(&p);
+    int c = accept(l, 0, 0);
+    if (c < 0) { RC("accept", c); exit(1); }
+    char line[64];
+    readline(c, line, sizeof line);
+    SAY("read: %s", line);
+    RC("kill", kill(p.pid, SIGKILL));
+    int st = 0;
+    pid_t r = waitpid(p.pid, &st, 0);
+    SAY("peer %s signal=%d", r == p.pid ? "ended" : "lost", WIFSIGNALED(st) ? WTERMSIG(st) : 0);
+    close(c);
+    close(l);
+}
+static void mode_siblings(const char *peer) {
+    signal(SIGPIPE, SIG_DFL);
+    struct peer server = spawn_peer(peer, "goserve", 0, 0);
+    int port = peer_port(&server);
+    char ps[16];
+    snprintf(ps, sizeof ps, "%d", port);
+    struct peer client = spawn_peer(peer, "goconnect", ps, "ping");
+    go_now(&server);
+    go_now(&client);
+    reap(&client, "client");
+    reap(&server, "server");
 }
 
 // ---- ctlshape ----
@@ -492,6 +551,9 @@ int main(int argc, char **argv) {
     if (argc < 3) { SAY("usage: outside_dyn <mode> <peer>"); return 2; }
     const char *m = argv[1], *peer = argv[2];
     if (!strcmp(m, "ctlshape")) mode_ctlshape(peer);
+    else if (!strcmp(m, "exchange")) mode_exchange(peer);
+    else if (!strcmp(m, "killchild")) mode_killchild(peer);
+    else if (!strcmp(m, "siblings")) mode_siblings(peer);
     else if (!strcmp(m, "pumpread")) mode_pumpread(peer);
     else if (!strcmp(m, "fullwrite")) mode_fullwrite(peer);
     else if (!strcmp(m, "twoaccept")) mode_twoaccept(peer);
