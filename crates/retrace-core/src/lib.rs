@@ -2559,6 +2559,11 @@ pub fn host_refusal(trace: &Path) -> Option<String> {
 /// position `(n, k)` meaning what it did; each is keyed by the number of non-wake events before it in the file, the
 /// opening snapshot included, which is the `idx` a replay holds once it has consumed the landmark before the wake.
 /// Two wakes with one key (nothing between them) are an error: record appends at most one per scheduling point.
+/// Whether `held` bytes of a park landmark's writes can be the capture of a piece of `sent` bytes. The recorder keeps the span one call
+/// changed from the window's start to its last changed byte rounded up to an 8-byte word (`Box_::changed_span`), so the capture runs up to 7
+/// unchanged bytes past the piece, which replay's apply leaves as they are. Anything longer is not a piece's capture.
+fn park_writes_fit(held: u64, sent: u64) -> bool { held <= sent.next_multiple_of(8) }
+
 pub fn split_wakes(events: Vec<Event>) -> Result<(Vec<Event>, BTreeMap<usize, OutsideWake>), String> {
     let mut kept = Vec::with_capacity(events.len());
     let mut wakes = BTreeMap::new();
@@ -3127,10 +3132,10 @@ impl ReplaySession {
                                 if *rn == num && *ra == args && *rnote == want => {
                                 // The ninth `verify_thread` site: this arm consumes a landmark and returns.
                                 self.verify_thread(*rthread, pc)?;
-                                // M66: the bytes of a `recv(MSG_WAITALL)` piece (never more than the park says it took).
+                                // M66: the bytes of a `recv(MSG_WAITALL)` piece: the piece, and at most the rest of its last word (`park_writes_fit`).
                                 let held: u64 = writes.iter().map(|r| r.bytes.len() as u64).sum();
                                 let sent = if let Park::Outside { sent } = parks { sent } else { 0 };
-                                if held > sent {
+                                if !park_writes_fit(held, sent) {
                                     return Err(Divergence { landmark: self.idx, pc, detail: format!(
                                         "the recording's park landmark for syscall {num} carries {held} bytes of writes, but the call took {sent} in a piece") });
                                 }
@@ -5604,6 +5609,20 @@ mod tests {
         Event::Syscall { num, args: [0; 8], ret: 0, ret1: 0, err: false, writes: vec![], thread: 0, clock: 0, net: None }
     }
     fn wake(thread: u32) -> OutsideWake { OutsideWake { thread, clock: 7, at: WakeAt::Entry, ready: vec![] } }
+
+    /// A park landmark's writes are the bytes of the piece the call took, as the recorder's changed-span capture holds them: from the
+    /// window's start to the last changed byte rounded up to an 8-byte word, so up to 7 unchanged bytes past the piece. More than that is
+    /// not a piece's capture. (A piece of 16540 bytes was recorded with 16544, and a stricter rule called its replay a divergence.)
+    #[test]
+    fn a_park_landmarks_writes_may_run_to_the_next_word_past_the_piece_and_no_further() {
+        assert!(park_writes_fit(0, 0) && park_writes_fit(8, 8) && park_writes_fit(65536, 65536));
+        assert!(park_writes_fit(16544, 16540), "the capture's word padding past the piece");
+        assert!(park_writes_fit(16544, 16537) && park_writes_fit(16544, 16543), "any piece in its word");
+        assert!(!park_writes_fit(16545, 16540), "past the word");
+        assert!(!park_writes_fit(16537, 16536), "a whole word's worth and one more byte");
+        assert!(!park_writes_fit(1, 0), "a park that took nothing holds no bytes");
+        assert!(park_writes_fit(10, 10) && park_writes_fit(16, 10) && !park_writes_fit(17, 10));
+    }
 
     #[test]
     fn wakes_are_split_out_by_the_count_of_events_before_them() {
