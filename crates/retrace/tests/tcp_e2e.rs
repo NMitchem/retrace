@@ -155,7 +155,9 @@ fn two_recordings_have_the_same_returns() {
     let _ = (std::fs::remove_file(&a), std::fs::remove_file(&b));
 }
 
-/// The record must have kept the listener's host address: the note is on the `listen` landmark.
+/// The record must have kept the listener's host address: the note is on the `listen` landmark. M66: the program's `poll` over its own
+/// listener carries a note too, since a listener is a descriptor the host answers beside the model (a connection from outside is
+/// the host's): the host's `revents` for it, here 0, because the program's own client was taken off the host's queue and is the model's.
 #[test]
 fn the_listen_landmark_carries_the_bound_address() {
     let (_, trace) = matches_native_keep(&["selfpair"]);
@@ -164,10 +166,11 @@ fn the_listen_landmark_carries_the_bound_address() {
         _ => None,
     }).collect();
     let nums: Vec<u64> = notes.iter().map(|(n, _)| *n).collect();
-    assert_eq!(nums, [106, 98, 30], "listen, connect, accept carry a note: {notes:?}");
+    assert_eq!(nums, [106, 98, 230, 30], "listen, connect, the poll over the listener, accept carry a note: {notes:?}");
     assert!(matches!(&notes[0].1, retrace_trace::NetNote::Bound { addr } if addr.len() >= 16 && addr[1] == 2), "{:?}", notes[0]);
     assert!(matches!(&notes[1].1, retrace_trace::NetNote::Connect(retrace_trace::ConnectVerdict::InProgram { .. })), "{:?}", notes[1]);
-    assert!(matches!(&notes[2].1, retrace_trace::NetNote::Accepted(retrace_trace::AcceptFrom::InProgram)), "{:?}", notes[2]);
+    assert!(matches!(&notes[2].1, retrace_trace::NetNote::Polled { revents } if revents.len() == 1 && revents[0].1 == 0), "{:?}", notes[2]);
+    assert!(matches!(&notes[3].1, retrace_trace::NetNote::Accepted(retrace_trace::AcceptFrom::InProgram)), "{:?}", notes[3]);
     let _ = std::fs::remove_file(&trace);
 }
 
@@ -792,18 +795,6 @@ fn an_in_progress_connect_to_another_machine_with_no_sa_len_records_its_peer() {
     let _ = std::fs::remove_file(&trace);
 }
 
-/// One thread blocked with no deadline in `poll` on a listener, while a peer outside the program connects: natively it wakes, and
-/// retrace cannot wait for that arrival (a later change moves `poll` onto the look). The wall is decided from the model alone, so it
-/// does not depend on whether the connection has arrived yet.
-fn listener_alone_wall(mode: &str, call: &str, out: &str) {
-    for _ in 0..5 {
-        let line = assert_wall_args(&[mode, PEER], 30, out, "thread 0 waits in ",
-            &format!("thread 0 waits in {call} for a connection from outside the program on fd "), "threads");
-        assert!(line.ends_with(&format!(": waking it would need that arrival recorded, which retrace does not do - see {WALLS}#threads")), "{line}");
-        assert!(!line.contains("DEADLOCK"), "{line}");
-    }
-}
-
 /// The mio and tokio shape: one thread blocked with no deadline in `kevent` on a kqueue holding a listener, while a peer outside the program
 /// connects. Natively it wakes with one pending connection. Before M66 this was a wall (waking it would need the arrival recorded); now the
 /// arrival is the wake the peer's connect made, and the event is the host's.
@@ -819,8 +810,35 @@ fn kevent_waiting_on_a_listener_alone_matches_native() {
     let _ = std::fs::remove_file(&trace);
 }
 
+/// The same wait through `poll`: one thread blocked with no deadline in `poll(POLLIN)` on a listener while a peer outside the program connects.
+/// Before M66 this was a wall (waking it would need the arrival recorded); now the call blocks on the host's answer, and the recording holds
+/// it: the call's note names the listener with nothing ready, and the wake the peer's connect made carries its `POLLIN`.
 #[test]
-fn poll_waiting_on_a_listener_alone_is_a_wall() { listener_alone_wall("pollwait", "poll", "before the wait\n"); }
+fn poll_waiting_on_a_listener_alone_matches_native() {
+    let (out, trace) = matches_native_keep(&["pollwait", PEER]);
+    assert_eq!(out, "before the wait\npoll rc=1\naccept ok\nread 6 bytes\nwrite rc=3\nwaitpid ok exit=0\n");
+    let calls: Vec<Option<Vec<(u64, i16)>>> = retrace_trace::Reader::open(&trace).unwrap().into_iter().filter_map(|e| match e {
+        Event::Syscall { num: 230 | 417, net, .. } => Some(match net {
+            Some(retrace_trace::NetNote::Polled { revents }) => Some(revents),
+            None => None,
+            other => panic!("a poll landmark carries a Polled note or none: {other:?}"),
+        }),
+        _ => None,
+    }).collect();
+    assert_eq!(calls.len(), 1, "one poll call: {calls:?}");
+    let note = calls[0].as_ref().expect("a poll over a listener notes the host's answer for it");
+    assert_eq!(note.len(), 1, "the listener is the only member the host answers: {note:?}");
+    // The peer starts connecting as it is spawned, so the connection may be queued before the call (its own look finds it) or arrive while
+    // it waits (a wake): either way the listener's `POLLIN` is in the recording.
+    let woken: Vec<(u64, i16)> = retrace_trace::Reader::open(&trace).unwrap().into_iter().filter_map(|e| match e {
+        Event::OutsideWake(w) => Some(w.ready), _ => None,
+    }).flatten().filter_map(|r| match r {
+        retrace_trace::WakeReady::Poll { revents, .. } => Some(revents), _ => None,
+    }).flatten().collect();
+    assert!(note[0].1 & 1 != 0 || woken.iter().any(|&(fd, rv)| fd == note[0].0 && rv & 1 != 0),
+        "the listener's POLLIN reaches the trace, in the call's note or in a wake: {note:?} {woken:?}");
+    let _ = std::fs::remove_file(&trace);
+}
 
 // ---- M65 task 10d: a blocking read on a connection from a peer outside the program ----
 // The peer here is `tcp_peer_dyn slowsend`: it connects at once and sends "late\n" 1.5 s after the program's go, a byte the

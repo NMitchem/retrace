@@ -5,9 +5,10 @@
 //! apply a wake with the one method, `apply_wake`, so a wake means the same on each (symmetry rule 1), and replay never touches a
 //! host descriptor.
 //!
-//! - `watched`: every thread parked on an outside end or a listener, and every thread blocked in `kevent` on a kqueue that mirrors a
-//!   knote on such a descriptor, in thread order (a pure function of the model; `host` is the record-only host descriptor, and for a
-//!   kqueue the host kqueue itself, which `hostkq.rs` keeps in step);
+//! - `watched`: every thread parked on an outside end or a listener, every thread blocked in `kevent` on a kqueue that mirrors a
+//!   knote on such a descriptor, and every descriptor of a blocked `poll` or `select` that the host answers, in thread order (a pure
+//!   function of the model; `host` is the record-only host descriptor, and for a kqueue the host kqueue itself, which `hostkq.rs` keeps
+//!   in step);
 //! - `outside_look`: the look, called by `schedule_after_block` at its entry and at each idle pass;
 //! - `take_outside_wake`: the wake record's last settle took, for the record loop to append;
 //! - `set_replay_wake` and `take_replay_wake`: the wake replay's `finish_event` hands the settle, and what no look consumed;
@@ -20,9 +21,11 @@ use retrace_trace::{HostKevent, OutsideWake, WakeAt, WakeReady};
 use std::collections::BTreeMap;
 
 /// What a watched thread waits for. The first three map to `BlockReason::SockAccept`, `SockRecv` and `SockSend`; `Kqueue` is a thread
-/// blocked in `BlockReason::Kevent` on a guest kqueue that mirrors a knote on another program's connection or listener (M66, D5).
+/// blocked in `BlockReason::Kevent` on a guest kqueue that mirrors a knote on another program's connection or listener, and `Poll` one
+/// blocked in `poll` or `select` on a descriptor the host answers (an outside end, a pipe a child holds, a listener) (M66, D5). A
+/// thread blocked in a poll has one `Poll` watch per such descriptor, in the order the call names them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WatchKind { Accept, Read, Write, Kqueue }
+pub(crate) enum WatchKind { Accept, Read, Write, Kqueue, Poll }
 
 /// One thread parked on one guest descriptor that another program can make ready.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,21 +58,53 @@ pub(crate) struct Slots {
 }
 
 /// Does a wake that reports `revents` end a wait of `kind`? The wanted event, or the end of the connection (`POLLHUP`), an error or
-/// an invalid descriptor, which the re-issued call answers at once. A kqueue waiter is not judged by `revents` (a `WakeReady::Fd` never
-/// names one): its wake carries the events themselves.
+/// an invalid descriptor, which the re-issued call answers at once. A kqueue or poll waiter is not judged by `revents` (a
+/// `WakeReady::Fd` never names one): its wake carries the events themselves.
 pub(crate) fn qualifies(kind: WatchKind, revents: i16) -> bool {
-    if kind == WatchKind::Kqueue { return false; }
+    if matches!(kind, WatchKind::Kqueue | WatchKind::Poll) { return false; }
     if revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 { return true; }
     match kind {
         WatchKind::Accept | WatchKind::Read => revents & libc::POLLIN != 0,
         WatchKind::Write => revents & libc::POLLOUT != 0,
-        WatchKind::Kqueue => unreachable!("returned above"),
+        WatchKind::Kqueue | WatchKind::Poll => unreachable!("returned above"),
+    }
+}
+
+/// The bits a `poll` entry that asked for `events` can come back with: what it asked for, and the three the kernel always reports.
+pub(crate) fn poll_reply_mask(events: i16) -> i16 { events | libc::POLLERR | libc::POLLHUP | libc::POLLNVAL }
+
+/// The `revents` of one descriptor of a `poll` or `select` call that asked for `events`, from what the host's `poll` reported for it
+/// (`host_revents`) and whether it is a listener that holds a connection record took off the host's queue (`held`: the host cannot see
+/// it, R-T1b, so a read bit the call asked for is set for it). The one rule for the answer at the call and the answer at the look.
+pub(crate) fn poll_member_revents(host_revents: i16, events: i16, held: bool) -> i16 {
+    let mut rv = host_revents & poll_reply_mask(events);
+    if held { rv |= events & (libc::POLLIN | libc::POLLRDNORM); }
+    rv
+}
+
+/// Does `recorded` answer the descriptors `members` of one `poll` or `select` call (`GuestKqueues::poll_host_members`) and no others?
+/// Each member exactly once, each with only the bits its entry asked for or the kernel always reports. Pure. `what` begins the text of the
+/// refusal, which replay reports as a divergence: the recording is what does not fit.
+pub(crate) fn plan_polled(members: &[(u64, i16)], recorded: &[(u64, i16)], what: &str) -> Result<(), String> {
+    for (i, &(fd, rv)) in recorded.iter().enumerate() {
+        let Some(&(_, events)) = members.iter().find(|m| m.0 == fd) else {
+            return Err(format!("{what} names fd {fd}, which is not one of its descriptors the host answers"));
+        };
+        if recorded[..i].iter().any(|r| r.0 == fd) { return Err(format!("{what} names fd {fd} twice")); }
+        if rv & !poll_reply_mask(events) != 0 {
+            return Err(format!("{what} gives fd {fd} the revents {rv:#x}, which its call did not ask for (it asked {events:#x})"));
+        }
+    }
+    match members.iter().find(|m| !recorded.iter().any(|r| r.0 == m.0)) {
+        Some(&(fd, _)) => Err(format!("{what} gives no answer for fd {fd}, which the host answers in its call")),
+        None => Ok(()),
     }
 }
 
 impl Box_ {
-    /// Every thread parked on a descriptor another program can make ready, in thread order: an accept on a listener, a read or a
-    /// write on an outside connection. A pure function of the model; `host` is filled on record only.
+    /// Every thread waiting on a descriptor another program can make ready, in thread order: an accept on a listener, a read or a
+    /// write on an outside connection, a `kevent` on a kqueue that mirrors such a descriptor, a `poll` or `select` that names one (one
+    /// watch for each). A pure function of the model; `host` is filled on record only.
     pub(crate) fn watched(&self) -> Vec<Watch> {
         use thread::BlockReason as B;
         let host = |fd: u64| if self.stall.is_some() { self.fds.host(fd) } else { None };
@@ -86,8 +121,52 @@ impl Box_ {
         // is readable when the host has an event for one of them. A kqueue with no such knote waits on the program alone.
         out.extend(self.threads.kevent_waiters().into_iter().filter(|&(_, kq)| self.gkq.has_mirrored(kq)).map(|(thread, kq)|
             Watch { thread, fd: kq, host: host(kq), events: libc::POLLIN, kind: WatchKind::Kqueue }));
+        // A thread blocked in `poll` or `select` on descriptors the host answers: one watch for each, in the order its call names them.
+        for (thread, spec) in self.gkq.poll_waiters() {
+            for (fd, events) in self.gkq.poll_host_members(&spec) {
+                out.push(Watch { thread, fd, host: host(fd), events, kind: WatchKind::Poll });
+            }
+        }
+        // Stable, so a poll thread's watches keep the order its call names them in.
         out.sort_by_key(|w| w.thread);
         out
+    }
+
+    /// Record only: the host's answer for the descriptors of a `poll` or `select` call that it answers (`members`, from
+    /// `GuestKqueues::poll_host_members`): one `poll` of their host descriptors that does not wait, each member's `revents` by guest
+    /// descriptor (`poll_member_revents`). A listener that holds a connection record took off the host's queue is ready for a read
+    /// the call asked for, which the host cannot say (R-T1b). A host `poll` that fails is a bug in retrace, not a wall.
+    pub(crate) fn poll_host_look(&self, members: &[(u64, i16)]) -> Result<Vec<(u64, i16)>, String> {
+        assert!(self.stall.is_some(), "a look at the host's descriptors on a box that is not recording");
+        let mut pf: Vec<libc::pollfd> = Vec::with_capacity(members.len());
+        for &(fd, events) in members {
+            let Some(h) = self.fds.host(fd) else {
+                return Err(format!("poll or select on fd {fd}: a descriptor the host answers has no host descriptor to ask"));
+            };
+            pf.push(libc::pollfd { fd: h, events, revents: 0 });
+        }
+        loop {
+            // SAFETY: `pf` is retrace's own array of `pf.len()` pollfds, alive for the call; a zero timeout does not wait.
+            let n = unsafe { libc::poll(pf.as_mut_ptr(), pf.len() as libc::nfds_t, 0) };
+            if n >= 0 { break; }
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() != Some(libc::EINTR) { return Err(format!("the host's poll over {} descriptors of a guest poll or select failed: {e}", pf.len())); }
+        }
+        Ok(members.iter().zip(&pf).map(|(&(fd, events), p)| {
+            let held = self.gkq.listener_of(fd).is_some_and(|id| self.net_held.outside_held_for(id));
+            (fd, poll_member_revents(p.revents, events, held))
+        }).collect())
+    }
+
+    /// Both sides: the wake of the thread `tid` blocked in `poll` or `select` is its reply, written at the wake (`deliver_wake`): the
+    /// model's answer for the descriptors it holds as they are now, and the host's for the others, which the wake carries
+    /// (`poll_answer`). The wait ends here, so the thread's waiter goes with it.
+    pub(crate) fn deliver_poll_host(&mut self, tid: usize, revents: &[(u64, i16)]) -> Result<(), String> {
+        let spec = self.gkq.poll_waiters().into_iter().find(|(t, _)| *t == tid).map(|(_, s)| s)
+            .ok_or_else(|| format!("thread {tid} is woken from a poll or select it is not blocked in"))?;
+        let (rc, err, writes) = self.poll_answer("poll or select", &spec, revents)?;
+        self.gkq.take_poll_waiter(tid);
+        self.deliver_wake(tid, rc, err, &writes)
     }
 
     /// Record: the wake the last settle took, if it took one.
@@ -170,14 +249,19 @@ impl Box_ {
                 let this = &*self;
                 // A connection record took off a listener's queue while catching up an in-program connect is invisible to the host (R-T1b):
                 // the listener is ready for a parked accept, and for a kqueue's knote on it, without a host event.
+                // A poll that asks a listener for a read is ready for it too; one that asks for nothing a connection would make ready is not,
+                // or the wait would not sleep (the look would be ready and wake nobody).
+                let held_for = |w: &Watch| this.gkq.listener_of(w.fd).is_some_and(|id| this.net_held.outside_held_for(id));
                 let held = |fd: u64| on(fd).any(|w| match w.kind {
-                    WatchKind::Accept => this.gkq.listener_of(fd).is_some_and(|id| this.net_held.outside_held_for(id)),
+                    WatchKind::Accept => held_for(w),
+                    WatchKind::Poll => w.events & (libc::POLLIN | libc::POLLRDNORM) != 0 && held_for(w),
                     WatchKind::Kqueue => this.hostkq_fresh(fd),
                     _ => false,
                 });
+                // A poll thread on the descriptor wants the bytes there are, whole or not.
                 let partial = |fd: u64, h: i32| {
                     let mut readers = on(fd).filter(|w| w.kind == WatchKind::Read).peekable();
-                    readers.peek().is_some() && readers.all(|w| this.net_held.slots.waitall.get(&w.thread)
+                    readers.peek().is_some() && !on(fd).any(|w| w.kind == WatchKind::Poll) && readers.all(|w| this.net_held.slots.waitall.get(&w.thread)
                         .is_some_and(|&len| !net::host_ready(h, libc::POLLIN, Some(len))))
                 };
                 for (p, &fd) in pf.iter_mut().zip(&fds) {
@@ -200,6 +284,17 @@ impl Box_ {
                     if held(fd) { eff |= libc::POLLIN; }
                     if on(fd).any(|w| qualifies(w.kind, eff)) { ready.push(WakeReady::Fd { fd, revents: eff }); }
                 }
+                // A thread blocked in `poll` or `select` wakes when the host has anything for one of its descriptors, and the wake carries
+                // the host's answer for every one of them (the thread's reply is made from it). The same rule as the call's own look.
+                let mut polled: Vec<usize> = watches.iter().filter(|w| w.kind == WatchKind::Poll).map(|w| w.thread).collect();
+                polled.dedup();
+                for t in polled {
+                    let revents: Vec<(u64, i16)> = watches.iter().filter(|w| w.kind == WatchKind::Poll && w.thread == t).map(|w| {
+                        let i = fds.iter().position(|&f| f == w.fd).expect("the fd list holds every watch's descriptor");
+                        (w.fd, poll_member_revents(pf[i].revents, w.events, held_for(w)))
+                    }).collect();
+                    if revents.iter().any(|r| r.1 != 0) { ready.push(WakeReady::Poll { thread: t as u32, revents }); }
+                }
             }
             for fd in kqueues {
                 let events = self.hostkq_wake_events(fd);
@@ -220,15 +315,17 @@ impl Box_ {
     /// must wake somebody (record never makes one that wakes nobody).
     ///
     /// A kqueue's part (M66) must name a kqueue some thread is blocked in `kevent` on, that holds a mirrored knote, and give it events that
-    /// name its mirrored, enabled knotes and fit the room the waiter's call left (`GuestKqueues::plan_host`).
+    /// name its mirrored, enabled knotes and fit the room the waiter's call left (`GuestKqueues::plan_host`). A poll's part must name a
+    /// thread blocked in `poll` or `select` whose call holds descriptors the host answers, give each exactly one `revents` of bits its entry
+    /// could come back with (`plan_polled`), report something ready, and leave the call with an answer (not the timeout's).
     fn wake_plan(&self, w: &OutsideWake) -> Result<Vec<Watch>, String> {
         let watched = self.watched();
         let mut woken: Vec<Watch> = Vec::new();
         for r in &w.ready {
             match r {
                 WakeReady::Fd { fd, revents } => {
-                    // A kqueue's waiter is woken by its own part of the wake, never by a descriptor's `revents`.
-                    let on: Vec<&Watch> = watched.iter().filter(|x| x.fd == *fd && x.kind != WatchKind::Kqueue).collect();
+                    // A kqueue's or a poll's waiter is woken by its own part of the wake, never by a descriptor's `revents`.
+                    let on: Vec<&Watch> = watched.iter().filter(|x| x.fd == *fd && !matches!(x.kind, WatchKind::Kqueue | WatchKind::Poll)).collect();
                     if on.is_empty() {
                         return Err(format!("the recording's outside wake names fd {fd}, which no thread waits on in this replay"));
                     }
@@ -256,8 +353,29 @@ impl Box_ {
                     }
                     woken.push(Watch { thread, fd: *kq, host: None, events: libc::POLLIN, kind: WatchKind::Kqueue });
                 }
-                WakeReady::Poll { .. } => {
-                    return Err("the recording's outside wake names a poll set, which no thread waits on in this replay".to_string());
+                WakeReady::Poll { thread, revents } => {
+                    let t = *thread as usize;
+                    let Some(spec) = self.gkq.poll_waiters().into_iter().find(|(x, _)| *x == t).map(|(_, s)| s) else {
+                        return Err(format!("the recording's outside wake names the poll or select of thread {t}, which that thread is not blocked in in this replay"));
+                    };
+                    let what = format!("the recording's outside wake for the poll or select of thread {t}");
+                    let members = self.gkq.poll_host_members(&spec);
+                    if members.is_empty() {
+                        return Err(format!("{what} names a call that holds no descriptor the host answers"));
+                    }
+                    plan_polled(&members, revents, &what)?;
+                    // It must end the wait: the host reports something, and the reply made from it is not the call's own timeout.
+                    if revents.iter().all(|r| r.1 == 0) {
+                        return Err(format!("{what} reports nothing ready for any of its descriptors"));
+                    }
+                    let (rc, err, _) = self.poll_answer("poll or select", &spec, revents).map_err(|m| format!("{what}: {m}"))?;
+                    if rc == 0 && !err {
+                        return Err(format!("{what} leaves the call with nothing ready: what it reports does not answer what the call asked"));
+                    }
+                    if woken.iter().any(|y| y.thread == t) {
+                        return Err(format!("the recording's outside wake wakes thread {t} twice"));
+                    }
+                    woken.push(Watch { thread: t, fd: members[0].0, host: None, events: members[0].1, kind: WatchKind::Poll });
                 }
             }
         }
@@ -271,11 +389,20 @@ impl Box_ {
     /// Both sides: apply a wake. The clock moves by what the program lived through, then every thread `wake_plan` chose, parked on a
     /// ready descriptor whose wait the host's `revents` satisfy, is made runnable, in thread order. Each one re-issues its call. A thread
     /// blocked in `kevent` is given its reply here instead: the model's own ready events, then the host's (`merge_host`), written to its
-    /// event list as its wake (`deliver_wake`).
+    /// event list as its wake (`deliver_wake`). So is a thread blocked in `poll` or `select`: the model's answer as it is now, with the
+    /// host's `revents` the wake carries (`deliver_poll_host`).
     fn apply_wake(&mut self, w: &OutsideWake, threads: Vec<Watch>) -> Result<(), Unsupported> {
         self.advance_clock(w.clock);
         let wall = |m: String| Unsupported::from_marked(&m).unwrap_or_else(|| Unsupported::new(WallCategory::Threads, m));
         for x in threads {
+            if x.kind == WatchKind::Poll {
+                let revents: &[(u64, i16)] = w.ready.iter().find_map(|r| match r {
+                    WakeReady::Poll { thread, revents } if *thread as usize == x.thread => Some(revents.as_slice()),
+                    _ => None,
+                }).expect("wake_plan chose this thread from the wake's own parts");
+                self.deliver_poll_host(x.thread, revents).map_err(wall)?;
+                continue;
+            }
             if x.kind == WatchKind::Kqueue {
                 let events: &[HostKevent] = w.ready.iter().find_map(|r| match r {
                     WakeReady::Kqueue { kq, events } if *kq == x.fd => Some(events.as_slice()),
@@ -290,5 +417,46 @@ impl Box_ {
             self.threads.wake(x.thread).map_err(wall)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A poll thread's wait is never ended by a descriptor's `revents`: its wake carries the events (`WakeReady::Poll`).
+    #[test]
+    fn a_poll_watch_is_not_woken_by_a_descriptors_revents() {
+        assert!(!qualifies(WatchKind::Poll, libc::POLLIN | libc::POLLHUP | libc::POLLERR));
+        assert!(qualifies(WatchKind::Read, libc::POLLHUP) && qualifies(WatchKind::Accept, libc::POLLIN) && !qualifies(WatchKind::Write, libc::POLLIN));
+    }
+
+    /// One descriptor's `revents` are the host's bits for what its entry asked and the three the kernel always reports, and a listener
+    /// that holds a connection record took off the host's queue (which the host cannot see) is ready for a read the entry asked for.
+    #[test]
+    fn a_members_revents_are_what_it_asked_for_and_what_is_always_reported() {
+        let (i, o) = (libc::POLLIN, libc::POLLOUT);
+        assert_eq!(poll_member_revents(i | o, i, false), i, "a bit it did not ask for is the other call's");
+        assert_eq!(poll_member_revents(libc::POLLHUP | i, o, false), libc::POLLHUP, "the end of a connection is always reported");
+        assert_eq!(poll_member_revents(0, i, true), i, "a held connection is a read");
+        assert_eq!(poll_member_revents(0, libc::POLLRDNORM, true), libc::POLLRDNORM, "as the bit it asked for");
+        assert_eq!(poll_member_revents(0, o, true), 0, "and nothing for a call that asks only to write");
+        assert_eq!(poll_member_revents(0, i, false), 0);
+    }
+
+    /// A recorded answer fits a call exactly when it names each descriptor the host answers once and no other, with only bits that entry could
+    /// come back with.
+    #[test]
+    fn a_recorded_poll_answer_must_name_the_calls_descriptors_exactly() {
+        let members = [(9, libc::POLLIN | libc::POLLOUT), (4, libc::POLLIN)];
+        let fits = |r: &[(u64, i16)]| plan_polled(&members, r, "the note");
+        assert_eq!(fits(&[(9, libc::POLLIN), (4, 0)]), Ok(()));
+        assert_eq!(fits(&[(4, libc::POLLHUP), (9, libc::POLLOUT | libc::POLLERR)]), Ok(()), "any order, and the always-reported bits");
+        assert_eq!(fits(&[(9, 0), (5, 0)]).unwrap_err(), "the note names fd 5, which is not one of its descriptors the host answers");
+        assert_eq!(fits(&[(9, 0), (9, 0), (4, 0)]).unwrap_err(), "the note names fd 9 twice");
+        assert_eq!(fits(&[(9, 0)]).unwrap_err(), "the note gives no answer for fd 4, which the host answers in its call");
+        assert_eq!(fits(&[(9, 0), (4, libc::POLLOUT)]).unwrap_err(), "the note gives fd 4 the revents 0x4, which its call did not ask for (it asked 0x1)");
+        assert_eq!(plan_polled(&[], &[], "the note"), Ok(()), "a call with no such descriptor has no answer");
+        assert!(plan_polled(&[], &[(3, 0)], "the note").is_err(), "and a note for one is not its own");
     }
 }

@@ -645,3 +645,153 @@ fn a_kqueue_wake_for_a_kqueue_nobody_waits_on_diverges() {
     assert_eq!(ok.code, Some(0), "the unaltered recording replays clean: {}", ok.stderr);
     let _ = (std::fs::remove_file(&t), std::fs::remove_file(&trace));
 }
+
+// ---- M66 task 6: poll and select over outside ends ----
+
+const POLLIN: i16 = 0x1;
+const POLLOUT: i16 = 0x4;
+
+/// One poll-family landmark (`poll` 230 and 417, `select` 93 and 407): the call, what it returned, and the host's `revents` its note carries
+/// by guest descriptor (`None`: no note).
+struct PollCall { num: u64, ret: u64, note: Option<Vec<(u64, i16)>> }
+
+fn poll_calls(trace: &Path) -> Vec<PollCall> {
+    retrace_trace::Reader::open(trace).unwrap().into_iter().filter_map(|e| match e {
+        Event::Syscall { num: num @ (230 | 417 | 93 | 407), ret, net, .. } => Some(PollCall { num, ret, note: match net {
+            Some(NetNote::Polled { revents }) => Some(revents),
+            None => None,
+            other => panic!("a poll landmark carries a Polled note or none: {other:?}"),
+        } }),
+        _ => None,
+    }).collect()
+}
+
+/// One `Poll` part of a wake: the wake, the thread whose call the part answers, and the host's `revents` for it.
+type PollPart = (OutsideWake, u32, Vec<(u64, i16)>);
+
+/// The `Poll` parts of the recording's wakes.
+fn poll_wakes(trace: &Path) -> Vec<PollPart> {
+    wakes(trace).into_iter().flat_map(|w| {
+        let parts: Vec<_> = w.ready.iter().filter_map(|r| match r { WakeReady::Poll { thread, revents } => Some((*thread, revents.clone())), _ => None }).collect();
+        parts.into_iter().map(move |(t, r)| (w.clone(), t, r))
+    }).collect()
+}
+
+/// A poll over a connection to another program and an in-program pipe, a `select` likewise. The program's output is native's, and the
+/// recording shows what moved: only the member the host answers is in a call's note (the pipe is the model's, so it is in none), and the
+/// peer's write is one wake, taken at the idle point after a real wait. The pipe's wait, ended by a thread's write, is the model's and
+/// records no wake.
+#[test]
+fn a_poll_over_an_outside_end_and_a_pipe_records() {
+    let (out, trace) = matches_native_keep("pollmixed");
+    assert_eq!(out, "connected\npoll: n=1 conn=0x1 pipe=0\nread: hello\npoll with no wait: n=0\npoll: n=1 conn=0 pipe=0x1\n\
+                     poll on the connection alone: n=0, waited at least 150 ms: yes\nbye rc=4\npeer ended exit=0 said: \n");
+    let calls = poll_calls(&trace);
+    assert_eq!(calls.len(), 4, "four polls: {:?}", calls.iter().map(|c| (c.num, c.ret)).collect::<Vec<_>>());
+    let conn: Vec<u64> = calls[0].note.as_ref().expect("a poll over an outside end notes the host's answer").iter().map(|r| r.0).collect();
+    assert_eq!(conn.len(), 1, "one descriptor the host answers, the connection, and not the pipe beside it: {conn:?}");
+    assert!(calls.iter().all(|c| c.note.as_ref().is_some_and(|n| n.iter().map(|r| r.0).collect::<Vec<_>>() == conn)),
+        "every poll's note names the connection and nothing else: {:?}", calls.iter().map(|c| &c.note).collect::<Vec<_>>());
+    // The first call found nothing and blocked (the peer answers 250 ms after its go): its note says so, and the wake that ended it is
+    // the recording's only one. A blocked call's landmark returns 0, and its real reply is written at the wake.
+    assert_eq!((calls[0].ret, calls[0].note.as_deref()), (0, Some(&[(conn[0], 0)][..])), "the first poll blocks with the host not ready");
+    let pw = poll_wakes(&trace);
+    assert_eq!(pw.len(), 1, "the peer's write is one poll wake: {pw:?}");
+    let (w, thread, revents) = &pw[0];
+    assert_eq!((*thread, revents.as_slice()), (0, &[(conn[0], POLLIN)][..]), "main's poll, the connection readable: {w:?}");
+    assert!(matches!(w.at, WakeAt::Idle { .. }) && w.clock > 0 && w.clock < 5 * TICKS_PER_SEC, "after a real wait for the peer, not the 5 s timeout: {w:?}");
+    assert_eq!(wakes(&trace).len(), 1, "the pipe's wait and the timeout record no wake: {:?}", wakes(&trace));
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// A set of a child's pipe and an outside end, with another thread runnable: natively the worker prints while main waits, and its go is
+/// what makes the peer write. Before M66 this set was one forwarded host wait that froze the other thread, so the go was never sent.
+/// Now both are members the host answers (a pipe a child holds counts when the set holds a socket), and the one wake the peer's line made
+/// names both, with only the connection ready.
+#[test]
+fn a_poll_over_a_childs_pipe_and_an_outside_end_lets_another_thread_run() {
+    let (out, trace) = matches_native_keep("pollchild");
+    assert_eq!(out, "connected\nworker\npoll: n=1 the child's pipe: not ready, the connection: ready\nread: hello\nbye rc=4\npeer ended exit=0 said: \n");
+    let calls = poll_calls(&trace);
+    assert_eq!(calls.len(), 1, "one poll: {:?}", calls.iter().map(|c| (c.num, c.ret)).collect::<Vec<_>>());
+    let note = calls[0].note.as_ref().expect("the host answers this set");
+    assert_eq!((calls[0].ret, note.len(), note.iter().all(|r| r.1 == 0)), (0, 2, true),
+        "main blocks, and the host had neither the child's pipe nor the connection ready: {note:?}");
+    let pw = poll_wakes(&trace);
+    assert_eq!(pw.len(), 1, "one wake: {pw:?}");
+    let (w, thread, revents) = &pw[0];
+    assert_eq!(*thread, 0, "main's poll is woken: {w:?}");
+    assert!(w.thread != 0, "taken when the worker ended, since main was blocked: {w:?}");
+    assert_eq!(revents.iter().map(|r| r.0).collect::<Vec<_>>(), note.iter().map(|r| r.0).collect::<Vec<_>>(), "the call's two members, in its order: {revents:?}");
+    assert_eq!((revents[0].1, revents[1].1 & POLLIN != 0), (0, true), "the connection is readable and the child's pipe is not: {revents:?}");
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// `select` over the same two kinds: the answers are native's, the host's `revents` are what a call's note holds for the connection (a
+/// write set's `POLLOUT` included), and the wake for the peer's write is the only one.
+#[test]
+fn a_select_over_an_outside_end_and_a_pipe_records() {
+    let (out, trace) = matches_native_keep("selectmixed");
+    assert_eq!(out, "connected\nselect: n=1 conn=1 pipe=0\nread: hello\nselect with no wait: n=0\nselect: n=1 conn=0 pipe=1\n\
+                     select for writing: n=1 conn=1\nselect on the connection alone: n=0, waited at least 150 ms: yes\nbye rc=4\npeer ended exit=0 said: \n");
+    let calls = poll_calls(&trace);
+    assert_eq!(calls.len(), 5, "five selects: {:?}", calls.iter().map(|c| (c.num, c.ret)).collect::<Vec<_>>());
+    assert!(calls.iter().all(|c| matches!(c.num, 93 | 407)), "{:?}", calls.iter().map(|c| c.num).collect::<Vec<_>>());
+    let conn = calls[0].note.as_ref().expect("a select over an outside end notes the host's answer")[0].0;
+    assert!(calls.iter().all(|c| c.note.as_ref().is_some_and(|n| n.len() == 1 && n[0].0 == conn)), "the connection is the one member the host answers: {:?}",
+            calls.iter().map(|c| &c.note).collect::<Vec<_>>());
+    // The write-set call is answered at once from the host's `POLLOUT`, which the note carries.
+    assert_eq!((calls[3].ret, calls[3].note.as_deref()), (1, Some(&[(conn, POLLOUT)][..])), "select for writing: {:?}", calls[3].note);
+    let pw = poll_wakes(&trace);
+    assert_eq!(pw.len(), 1, "the peer's write is one poll wake: {pw:?}");
+    assert_eq!((pw[0].1, pw[0].2.as_slice()), (0, &[(conn, POLLIN)][..]), "{pw:?}");
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// R-T6: a recorded poll wake for a thread that is not blocked in `poll` or `select` is a divergence (exit 3, `DIVERGENCE`), never a wall and
+/// never a guess, and it names the thread. The unaltered recording replays clean.
+#[test]
+fn a_poll_wake_for_a_thread_not_in_poll_diverges() {
+    let (rec, trace) = record("pollchild");
+    assert_eq!(rec.code, Some(0), "pollchild records: {}", rec.stderr);
+    let mut named = 0;
+    let t = rewrite(&trace, "poll", |ev| {
+        let i = ev.iter().position(|e| matches!(e, Event::OutsideWake(w) if w.ready.iter().any(|r| matches!(r, WakeReady::Poll { .. })))).expect("a poll wake");
+        let Event::OutsideWake(w) = &mut ev[i] else { unreachable!() };
+        let thread = w.ready.iter_mut().find_map(|r| match r { WakeReady::Poll { thread, .. } => Some(thread), _ => None }).unwrap();
+        named = *thread + 1; // the worker: it exists, and it is not blocked in poll
+        *thread = named;
+    });
+    assert_diverges(&t, &format!("outside wake names the poll or select of thread {named}, which that thread is not blocked in in this replay"));
+    let ok = util::run_bounded(util::bin(), &["replay", trace.to_str().unwrap()], &[], BOUND);
+    assert_eq!(ok.code, Some(0), "the unaltered recording replays clean: {}", ok.stderr);
+    let _ = (std::fs::remove_file(&t), std::fs::remove_file(&trace));
+}
+
+/// A recorded poll wake whose `revents` name a descriptor that is not one of the call's host members is a divergence with its own
+/// detail, and so is a call's note that names one: each is checked against the model before anything changes.
+#[test]
+fn a_poll_wake_or_note_naming_a_descriptor_the_call_does_not_hold_diverges() {
+    let (rec, trace) = record("pollchild");
+    assert_eq!(rec.code, Some(0), "pollchild records: {}", rec.stderr);
+    let mut named = 0;
+    let t = rewrite(&trace, "pollfd", |ev| {
+        let i = ev.iter().position(|e| matches!(e, Event::OutsideWake(w) if w.ready.iter().any(|r| matches!(r, WakeReady::Poll { .. })))).expect("a poll wake");
+        let Event::OutsideWake(w) = &mut ev[i] else { unreachable!() };
+        let revents = w.ready.iter_mut().find_map(|r| match r { WakeReady::Poll { revents, .. } => Some(revents), _ => None }).unwrap();
+        named = revents.iter().map(|r| r.0).max().unwrap() + 1; // an open-or-not descriptor that is not in the set
+        revents[1].0 = named;
+    });
+    assert_diverges(&t, &format!("outside wake for the poll or select of thread 0 names fd {named}, which is not one of its descriptors the host answers"));
+    // The call's note: the same descriptor in the landmark's own `Polled`.
+    let n = rewrite(&trace, "pollnote", |ev| {
+        for e in ev.iter_mut() {
+            if let Event::Syscall { num: 230 | 417, net: Some(NetNote::Polled { revents }), .. } = e { revents[1].0 = named; }
+        }
+    });
+    let rp = util::run_bounded(util::bin(), &["replay", n.to_str().unwrap()], &[], BOUND);
+    assert_eq!(rp.code, Some(3), "a poll note that does not fit is a divergence, exit 3. stderr:\n{}", rp.stderr);
+    assert!(rp.stderr.contains("DIVERGENCE") && rp.stderr.contains(&format!("fd {named}")), "{}", rp.stderr);
+    assert!(!rp.stderr.contains("retrace: unsupported:"), "a note that does not fit is not a wall:\n{}", rp.stderr);
+    let _ = (std::fs::remove_file(&t), std::fs::remove_file(&n), std::fs::remove_file(&trace));
+}

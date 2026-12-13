@@ -82,7 +82,7 @@
 //                             sends its line: the event, the read, the reply
 //   tcp_dyn kqwait <peer>     a lone kevent with no timeout on a kqueue holding the listener, a peer connecting: the event, then the
 //                             accept, the peer's line and the reply
-//   tcp_dyn pollwait <peer>   the same with poll(POLLIN) on the listener and timeout -1 (a wall under retrace)
+//   tcp_dyn pollwait <peer>   the same with poll(POLLIN) on the listener and timeout -1
 //   tcp_dyn ctimeout <peer>   the peer serves; a non-blocking connect, poll(POLLOUT) for 5 s, a line out and back, waitpid
 //   tcp_dyn rstqueued <peer>  the peer connects and resets before the program accepts: the accept's address, then a read (ECONNRESET)
 //   tcp_dyn rstheld <peer>    the same, but the program's own connect to its listener comes first, so retrace takes the reset connection
@@ -1170,16 +1170,12 @@ static void mode_listener_wait(const char *peer, int use_poll) {
         SAY("event: READ eof=%d data=%ld", (out.flags & EV_EOF) != 0, (long)out.data);
     }
     int c = accept(l, 0, 0);
-    if (use_poll) {
-        RC("accept", c);
-    } else {
-        // The peer sends "hello\n" and waits for a line back.
-        SAY("accept %s", c >= 0 ? "ok" : "failed");
-        char b[32];
-        long n = read(c, b, sizeof b);
-        SAY("read %ld bytes", n);
-        RC("write", write(c, "hi\n", 3));
-    }
+    // The peer sends "hello\n" and waits for a line back.
+    SAY("accept %s", c >= 0 ? "ok" : "failed");
+    char b[32];
+    long n = read(c, b, sizeof b);
+    SAY("read %ld bytes", n);
+    RC("write", write(c, "hi\n", 3));
     reap(pid);
 }
 

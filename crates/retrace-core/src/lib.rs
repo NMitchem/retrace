@@ -8,7 +8,7 @@ pub use retrace_box::canon_addr;
 use std::path::Path;
 use retrace_box::{ExecRefusal, SpawnFail};
 use std::rc::Rc;
-use retrace_box::{Box_, FaultAction, HostEvents, Park, ParkVerdict, Stage2, Stop};
+use retrace_box::{Box_, FaultAction, HostEvents, HostRevents, Park, ParkVerdict, Stage2, Stop};
 use retrace_trace::{Writer, Event, OutsideWake, Region, NetNote};
 use std::collections::{BTreeMap, BTreeSet};
 use retrace_arch::{wall, Unsupported, WallCategory, SYS_EXIT};
@@ -1816,8 +1816,11 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                     b.set_x0_err_and_return(rc, err);
                     b.note_child_poll();
                 } else {
-                    let (rc, err) = b.guest_poll(num, args).map_err(wall_or_bug)?;
-                    w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err, writes: vec![], thread, clock: b.take_host_clock(), net: None })
+                    // M66 (D5): a set with a descriptor only the host can answer (an outside end, a listener, a child's pipe end beside a
+                    // socket) asks the host without waiting, and the landmark carries the answer in its note, which replay is handed instead.
+                    let (rc, err, note) = b.guest_poll(num, args, HostRevents::Look).map_err(wall_or_bug)?;
+                    w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err, writes: vec![], thread, clock: b.take_host_clock(),
+                                               net: note.map(|revents| NetNote::Polled { revents }) })
                         .map_err(|e| format!("append poll: {e}"))?; count += 1;
                     b.set_x0_err_and_return(rc, err);
                 }
@@ -4185,7 +4188,15 @@ impl ReplaySession {
                                         "{name} refused on replay, though the recording accepted it \
                                          — replay diverged before this landmark: {m}") }),
                                 }
-                                let (rc, e) = match self.b.guest_poll(num, args) {
+                                // M66: the host's answer the recording noted is what the call is handed (the same method, the recording's
+                                // answer in place of the host's). A note that is not a `Polled` one is not one record writes on this call.
+                                let recorded: Option<Vec<(u64, i16)>> = match net {
+                                    Some(NetNote::Polled { revents }) => Some(revents.clone()),
+                                    None => None,
+                                    Some(other) => return Err(Divergence { landmark: self.idx, pc, detail: format!(
+                                        "{name} recorded with the note {other:?}, which is not one this call makes") }),
+                                };
+                                let (rc, e, note) = match self.b.guest_poll(num, args, HostRevents::Recorded(recorded.clone().unwrap_or_default())) {
                                     Ok(r) => r,
                                     Err(m) => return Err(Divergence { landmark: self.idx, pc, detail: format!(
                                         "{name} refused on replay, though the recording accepted it \
@@ -4194,6 +4205,11 @@ impl ReplaySession {
                                 if (rc, e) != (*ret, *err) {
                                     return Err(Divergence { landmark: self.idx, pc, detail: format!(
                                         "{name} rc mismatch: replay {rc:#x} (err={e}) != recorded {ret:#x} (err={err})") });
+                                }
+                                // Whether the set holds a descriptor the host answers is the model's, so the note is there on both sides or neither.
+                                if note != recorded {
+                                    return Err(Divergence { landmark: self.idx, pc, detail: format!(
+                                        "{name} note mismatch: replay {note:?} != recorded {recorded:?}") });
                                 }
                                 if *ret1 != 0 || !writes.is_empty() {
                                     return Err(Divergence { landmark: self.idx, pc, detail: format!(

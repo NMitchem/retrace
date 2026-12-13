@@ -33,7 +33,10 @@ pub enum NetNote {
     OutsideParked { sent: u64 },
     /// M66: the outside events one guest `kevent` call delivered, as the host's kqueue reported them.
     Kevents { events: Vec<HostKevent> },
-    /// M66: the host's `revents` for a `poll` or `select` call's outside members, by guest descriptor.
+    /// M66: the host's `revents` for the descriptors of a `poll` or `select` call that only it answers (a connection to another program,
+    /// a pipe a child holds in a set that holds a socket, a listener's connections from outside), by guest descriptor, each once. The call's
+    /// other descriptors are the model's, so are in no note. A call with none of these carries no note, and one that does carries it
+    /// whether it returns at once or blocks (its wake then carries the host's answer).
     Polled { revents: Vec<(u64, i16)> },
 }
 
@@ -70,11 +73,13 @@ pub enum WakeReady {
     /// it), and a descriptor whose parked reads are all `MSG_WAITALL` reads for more bytes than it holds was polled without `POLLIN`
     /// (so only its end shows). Every thread parked on the descriptor whose wait `revents` ends is woken, in thread order.
     Fd { fd: u64, revents: i16 },
-    /// The events the host reported for guest kqueue `kq`'s outside members. Not made by record yet, and replay of a wake that names
-    /// one is a divergence: no thread this retrace parks waits on a kqueue.
+    /// The events the host reported for guest kqueue `kq`'s outside members, delivered to the thread blocked in `kevent` on it (a
+    /// divergence on replay if no thread is, or the events do not fit its knotes and the room its call left).
     Kqueue { kq: u64, events: Vec<HostKevent> },
-    /// The host's `revents` for the outside members of `thread`'s blocked `poll` or `select`, by guest descriptor. As `Kqueue`: not made
-    /// by record yet.
+    /// The host's `revents` for the descriptors it answers in `thread`'s blocked `poll` or `select` (an outside end, a pipe a child holds,
+    /// a listener), by guest descriptor: each once, with only bits its entry asked for and the three the kernel always reports. The
+    /// thread's reply is made from them and the model's answer for the rest of its set. A divergence on replay if the thread is not
+    /// blocked in a call that holds those descriptors, or what is reported leaves it nothing ready.
     Poll { thread: u32, revents: Vec<(u64, i16)> },
 }
 

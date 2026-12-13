@@ -205,20 +205,6 @@ fn host_poll(fd: i32, events: i16, ms: i32) -> i16 {
     if unsafe { libc::poll(&mut p, 1, ms) } > 0 { p.revents } else { 0 }
 }
 
-/// Poll `pf` for `ticks` of host time (`None`: until one reports), and whether one did. A `poll` that returns early (a
-/// signal) does not end the wait: it ends when a descriptor reports or the host clock says the time is up. `revents` are
-/// those of the last `poll`. An empty `pf` is a sleep.
-fn poll_for(pf: &mut [libc::pollfd], ticks: Option<u64>) -> bool {
-    let end = ticks.map(|k| host_ticks().saturating_add(k));
-    loop {
-        for p in pf.iter_mut() { p.revents = 0; }
-        let ms = end.map_or(1000, |e| ticks_to_ms(e.saturating_sub(host_ticks())));
-        // SAFETY: `pf` is retrace's own array of `pf.len()` pollfds, alive for the call.
-        if unsafe { libc::poll(pf.as_mut_ptr(), pf.len() as libc::nfds_t, ms) } > 0 { return true; }
-        if end.is_some_and(|e| host_ticks() >= e) { return false; }
-    }
-}
-
 /// Is host descriptor `h` ready for a call that waits for `events`? Any report counts (`POLLHUP`, `POLLERR` and `POLLNVAL`
 /// too: the call then answers at once). A `recv(MSG_WAITALL)` of `waitall` bytes waits for all of them, so `POLLIN` with
 /// fewer is not ready, unless the peer has closed (the host's `POLLHUP`, which it reports with the bytes still unread: the
@@ -1231,59 +1217,6 @@ impl Box_ {
     }
 }
 
-// M65 task 7: a peer outside the program. M66 parks a thread that waits on one (`outside.rs`); what stays here is a thread
-// blocked in `kevent`, `poll` or `select` over a guest listener, which waits for a connection the model cannot see. Its wake would
-// need that arrival recorded (a later change), so such a wait is still a wall.
-impl Box_ {
-    /// Every guest listener a thread waits on in a kqueue's `kevent` over it, or in `poll` or `select` with it in the set, as
-    /// `(thread, guest fd, listener id, host fd)`, in thread order.
-    fn listener_targets(&self) -> Vec<(usize, u64, u64, i32)> {
-        let mut watch: Vec<(usize, u64)> = self.gkq.listener_waiters().into_iter().map(|(t, fd, _)| (t, fd)).collect();
-        watch.sort_unstable();
-        watch.dedup();
-        watch.into_iter().filter_map(|(t, fd)| Some((t, fd, self.gkq.listener_of(fd)?, self.fds.host(fd)?))).collect()
-    }
-
-    /// Whether a thread waits on a guest listener that `outside_wait_wall` watches.
-    pub(crate) fn watching_listeners(&self) -> bool { self.stall.is_some() && !self.listener_targets().is_empty() }
-
-    /// Record only. Wait up to `wait_ticks` of the synthetic clock, in real time, for a connection from outside the
-    /// program on a listener that a thread waits on in `kevent`, `poll` or `select`, and answer the wall the moment one is there: the
-    /// wait is happening while the program's clock runs (an idle jump to a deadline), so what comes first would need an order
-    /// recorded. `None` once the time is up, or at once when nothing is watched. A zero wait only looks.
-    pub(crate) fn outside_wait_wall(&self, wait_ticks: u64) -> Option<Unsupported> {
-        self.stall.as_ref()?;
-        let targets = self.listener_targets();
-        if targets.is_empty() { return None; }
-        let wall = |t: usize, fd: u64| Unsupported::new(WallCategory::Threads, format!(
-            "thread {t} waits for a connection from outside the program on fd {fd} while its clock runs: deciding whether \
-             the connection or a timer comes first would need that order recorded, which retrace does not do"));
-        for &(t, fd, id, _) in &targets {
-            if self.net_held.outside_held_for(id) { return Some(wall(t, fd)); }
-        }
-        // A wrapped (huge) difference is not a jump; the clock never moves backwards.
-        let ticks = if wait_ticks > (1 << 62) { 0 } else { wait_ticks };
-        let mut pf: Vec<libc::pollfd> = targets.iter().map(|&(.., h)| libc::pollfd { fd: h, events: libc::POLLIN, revents: 0 }).collect();
-        if !poll_for(&mut pf, Some(ticks)) { return None; }
-        targets.iter().zip(&pf).find(|(_, p)| p.revents & libc::POLLIN != 0).map(|(&(t, fd, ..), _)| wall(t, fd))
-    }
-
-    /// Both sides, from `schedule_after_block` when nothing is runnable, no deadline is left and no outside wake applies. Decided
-    /// from the model alone (nothing here looks at the host, so one program ends the same way every run): a thread blocked in
-    /// `kevent`, `poll`, `select` or `pselect` on a guest listener is a wall (waking it would need the arrival recorded), naming
-    /// the lowest such thread and the lowest listener fd it watches. Otherwise `Ok(None)`, the deadlock wall's turn.
-    pub(crate) fn grant_outside_accept(&mut self) -> Result<Option<usize>, Unsupported> {
-        // R-T7-nonearm (a)
-        // `listener_waiters` is sorted: the first is the lowest thread and, for it, the lowest fd.
-        if let Some(&(t, fd, call)) = self.gkq.listener_waiters().first() {
-            return Err(Unsupported::new(WallCategory::Threads, format!(
-                "thread {t} waits in {call} for a connection from outside the program on fd {fd}: waking it would need \
-                 that arrival recorded, which retrace does not do")));
-        }
-        Ok(None)
-    }
-}
-
 // M65 D9: the debugger's stream log. `stream_log` is `None` unless a debugger pass enabled it, which only replay does;
 // nothing here changes the model, and nothing reads the log to decide an answer, a schedule or a comparison.
 impl Box_ {
@@ -1399,55 +1332,5 @@ mod tests {
         let start = host_ticks();
         while !host_ready(h, libc::POLLIN, Some(5)) { assert!(host_ticks() - start < 5 * stall::TICKS_PER_SEC, "the close never showed"); }
         assert!(host_ready(h, libc::POLLOUT, None), "a write is ready while the end has room");
-    }
-
-    /// Minor 8 of the post-acceptance review: a signal that interrupts `poll` (`EINTR`) does not end the wait. A bare `poll` is
-    /// ended early by it, which is how `outside_wait_wall` used to return before its time was up.
-    #[test]
-    fn poll_for_is_not_ended_early_by_a_signal() {
-        use std::os::fd::AsRawFd;
-        extern "C" fn noop(_: libc::c_int) {}
-        let (_a, b) = tcp_pair();
-        let mut pf = [libc::pollfd { fd: b.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
-        // SAFETY: a handler that does nothing, installed without `SA_RESTART`, so a delivery ends `poll` with `EINTR`.
-        unsafe {
-            let mut sa: libc::sigaction = std::mem::zeroed();
-            sa.sa_sigaction = noop as extern "C" fn(libc::c_int) as usize;
-            libc::sigaction(libc::SIGUSR1, &sa, std::ptr::null_mut());
-        }
-        let me = unsafe { libc::pthread_self() } as usize;
-        let kick = || std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            // SAFETY: `me` is this test's own thread, which is parked in `poll` until the call returns.
-            unsafe { libc::pthread_kill(me as libc::pthread_t, libc::SIGUSR1) };
-        });
-        let t0 = host_ticks();
-        let k = kick();
-        let rc = unsafe { libc::poll(pf.as_mut_ptr(), 1, 400) };
-        k.join().unwrap();
-        assert_eq!(rc, -1, "a bare poll is interrupted");
-        assert!(host_ticks() - t0 < stall::TICKS_PER_SEC / 4, "and early");
-        let t0 = host_ticks();
-        let k = kick();
-        assert!(!poll_for(&mut pf, Some(stall::TICKS_PER_SEC / 5)), "nothing to report");
-        k.join().unwrap();
-        assert!(host_ticks() - t0 >= stall::TICKS_PER_SEC / 5, "the whole 200 ms passed in spite of the signal");
-    }
-
-    /// `poll_for` returns the moment a descriptor reports, and otherwise only when the time is up, never before.
-    #[test]
-    fn poll_for_waits_the_whole_time_for_nothing_and_ends_at_once_for_something() {
-        use std::io::Write;
-        use std::os::fd::AsRawFd;
-        let (mut a, b) = tcp_pair();
-        let mut pf = [libc::pollfd { fd: b.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
-        let t0 = host_ticks();
-        assert!(!poll_for(&mut pf, Some(stall::TICKS_PER_SEC / 5)), "nothing to report");
-        assert!(host_ticks() - t0 >= stall::TICKS_PER_SEC / 5, "the whole 200 ms passed");
-        a.write_all(b"x").unwrap();
-        let t0 = host_ticks();
-        assert!(poll_for(&mut pf, None), "a byte reports, with no time bound");
-        assert!(pf[0].revents & libc::POLLIN != 0 && host_ticks() - t0 < stall::TICKS_PER_SEC, "and at once");
-        assert!(!poll_for(&mut [], Some(0)), "an empty set with no time left reports nothing");
     }
 }

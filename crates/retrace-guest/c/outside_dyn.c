@@ -42,11 +42,18 @@
 //                                 drained by record and not delivered; closing that connection and accepting a new one that takes its
 //                                 number, registered for READ, must show none of the old connection's event (a held event of a closed end)
 //   outside_dyn kqoneshot <peer>  EV_ONESHOT on a listener whose only client is in the program (a wall under retrace)
+//   outside_dyn pollmixed <peer>  a connection to a `goserve` peer and an in-program pipe in one poll set: a 5 s wait that the peer's write
+//                                 ends, a poll that waits nothing, a 5 s wait that a thread's write to the pipe ends (the connection is
+//                                 not ready), and a 200 ms timeout
+//   outside_dyn pollchild <peer>  the `goserve` peer's stdout pipe (a pipe a child holds) and the connection in one poll set with no
+//                                 timeout, while thread B, which prints and then sends the go the peer waits for, is the only thread that can run
+//   outside_dyn selectmixed <peer> pollmixed's steps through select, and a write set
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <mach/mach_time.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <sys/event.h>
@@ -851,6 +858,111 @@ static void mode_kqoneshot(const char *peer) {
     close(l);
 }
 
+// ---- pollmixed, pollchild, selectmixed ----
+static int g_wpipe;
+/// After 100 ms, one byte into the in-program pipe: what ends a wait on the pipe while the connection beside it is silent.
+static void *pipe_writer(void *arg) {
+    (void)arg;
+    nap(100);
+    if (write(g_wpipe, "x", 1) != 1) SAY("pipe write failed");
+    return 0;
+}
+static const char *yes_no(int v) { return v ? "yes" : "no"; }
+/// A connection to a `goserve` peer, an in-program pipe, and the peer's line "hello" waiting for the go.
+struct polled { struct peer p; int c; int q[2]; };
+static struct polled polled_start(const char *peer) {
+    struct polled s;
+    s.p = spawn_peer(peer, "goserve", 0, 0);
+    s.c = connect_to(peer_port(&s.p));
+    if (pipe(s.q) != 0) { RC("pipe", -1); exit(1); }
+    SAY("connected");
+    return s;
+}
+static void polled_finish(struct polled *s) {
+    RC("bye", write(s->c, "bye\n", 4));
+    reap(&s->p, "peer");
+    close(s->c);
+}
+static void mode_pollmixed(const char *peer) {
+    struct polled s = polled_start(peer);
+    go_now(&s.p);
+    struct pollfd pf[2] = { { s.c, POLLIN, 0 }, { s.q[0], POLLIN, 0 } };
+    int n = poll(pf, 2, 5000);
+    SAY("poll: n=%d conn=%#x pipe=%#x", n, pf[0].revents, pf[1].revents);
+    char line[32];
+    readline(s.c, line, sizeof line);
+    SAY("read: %s", line);
+    n = poll(pf, 2, 0);
+    SAY("poll with no wait: n=%d", n);
+    g_wpipe = s.q[1];
+    pthread_t t;
+    pthread_create(&t, 0, pipe_writer, 0);
+    n = poll(pf, 2, 5000);
+    SAY("poll: n=%d conn=%#x pipe=%#x", n, pf[0].revents, pf[1].revents);
+    pthread_join(t, 0);
+    long t0 = now_ms();
+    n = poll(pf, 1, 200);
+    SAY("poll on the connection alone: n=%d, waited at least 150 ms: %s", n, yes_no(now_ms() - t0 >= 150));
+    polled_finish(&s);
+}
+static struct peer *g_cpeer;
+/// The one thread that can run while main waits in poll: it prints, then sends the go the peer's line waits for.
+static void *child_worker(void *arg) {
+    (void)arg;
+    SAY("worker");
+    go_now(g_cpeer);
+    return 0;
+}
+static void mode_pollchild(const char *peer) {
+    struct polled s = polled_start(peer);
+    g_cpeer = &s.p;
+    pthread_t t;
+    pthread_create(&t, 0, child_worker, 0);
+    struct pollfd pf[2] = { { s.p.out, POLLIN, 0 }, { s.c, POLLIN, 0 } };
+    int n = poll(pf, 2, -1);
+    SAY("poll: n=%d the child's pipe: %s, the connection: %s", n, pf[0].revents ? "ready" : "not ready", pf[1].revents ? "ready" : "not ready");
+    pthread_join(t, 0);
+    char line[32];
+    readline(s.c, line, sizeof line);
+    SAY("read: %s", line);
+    polled_finish(&s);
+}
+static void mode_selectmixed(const char *peer) {
+    struct polled s = polled_start(peer);
+    go_now(&s.p);
+    int nfds = (s.c > s.q[0] ? s.c : s.q[0]) + 1;
+    fd_set r, w;
+    FD_ZERO(&r); FD_SET(s.c, &r); FD_SET(s.q[0], &r);
+    struct timeval tv = { 5, 0 };
+    int n = select(nfds, &r, 0, 0, &tv);
+    SAY("select: n=%d conn=%d pipe=%d", n, FD_ISSET(s.c, &r) != 0, FD_ISSET(s.q[0], &r) != 0);
+    char line[32];
+    readline(s.c, line, sizeof line);
+    SAY("read: %s", line);
+    FD_ZERO(&r); FD_SET(s.c, &r); FD_SET(s.q[0], &r);
+    tv.tv_sec = 0; tv.tv_usec = 0;
+    n = select(nfds, &r, 0, 0, &tv);
+    SAY("select with no wait: n=%d", n);
+    g_wpipe = s.q[1];
+    pthread_t t;
+    pthread_create(&t, 0, pipe_writer, 0);
+    FD_ZERO(&r); FD_SET(s.c, &r); FD_SET(s.q[0], &r);
+    tv.tv_sec = 5; tv.tv_usec = 0;
+    n = select(nfds, &r, 0, 0, &tv);
+    SAY("select: n=%d conn=%d pipe=%d", n, FD_ISSET(s.c, &r) != 0, FD_ISSET(s.q[0], &r) != 0);
+    pthread_join(t, 0);
+    FD_ZERO(&w); FD_SET(s.c, &w);
+    tv.tv_sec = 0; tv.tv_usec = 0;
+    n = select(s.c + 1, 0, &w, 0, &tv);
+    SAY("select for writing: n=%d conn=%d", n, FD_ISSET(s.c, &w) != 0);
+    FD_ZERO(&r); FD_SET(s.c, &r);
+    tv.tv_sec = 0; tv.tv_usec = 200000;
+    long t0 = now_ms();
+    n = select(s.c + 1, &r, 0, 0, &tv);
+    SAY("select on the connection alone: n=%d, waited at least 150 ms: %s", n, yes_no(now_ms() - t0 >= 150));
+    polled_finish(&s);
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     if (argc < 3) { SAY("usage: outside_dyn <mode> <peer>"); return 2; }
@@ -876,6 +988,9 @@ int main(int argc, char **argv) {
     else if (!strcmp(m, "kqmixed2")) mode_kqmixed2(peer);
     else if (!strcmp(m, "kqreuse")) mode_kqreuse(peer);
     else if (!strcmp(m, "kqoneshot")) mode_kqoneshot(peer);
+    else if (!strcmp(m, "pollmixed")) mode_pollmixed(peer);
+    else if (!strcmp(m, "pollchild")) mode_pollchild(peer);
+    else if (!strcmp(m, "selectmixed")) mode_selectmixed(peer);
     else { SAY("unknown mode %s", m); return 2; }
     return 0;
 }

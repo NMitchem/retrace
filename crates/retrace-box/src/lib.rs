@@ -1125,6 +1125,20 @@ pub enum HostEvents {
     Recorded(Vec<HostKevent>),
 }
 
+/// M66 (D5): where a guest `poll` or `select` gets the host's `revents` for the descriptors only the host can answer (an outside end, a
+/// pipe a child holds, a listener's connections from outside): record asks the host (one `poll` that does not wait), replay is given what
+/// the recording noted on the landmark, `(guest descriptor, revents)` for each such descriptor of the call. Replay never asks a host
+/// descriptor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostRevents {
+    Look,
+    Recorded(Vec<(u64, i16)>),
+}
+
+/// What `Box_::guest_poll` answers: `(ret, err, note)`, the note being the host's `revents` by guest descriptor when the set holds a
+/// descriptor the host answers (`None` otherwise).
+pub type PolledCall = (u64, bool, Option<Vec<(u64, i16)>>);
+
 /// M53 §3c: what `Box_::iovec_prepare` decided for an iovec call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IovPrep {
@@ -7120,10 +7134,18 @@ impl Box_ {
     ///    `poll_timed_out` at the deadline, which answers 0 and clears every `revents` or set.
     ///
     /// `pselect` with a signal mask is refused until the mask swap is modelled (§3e). Returns
-    /// `(ret, err)`. Both dispatch arms call this with the same `(num, args)` (symmetry rule 1) and
-    /// nothing is recorded (R3): the answers are functions of guest memory, the guest clock and box
-    /// state.
-    pub fn guest_poll(&mut self, num: u64, args: [u64; 8]) -> Result<(u64, bool), String> {
+    /// `(ret, err, note)`. Both dispatch arms call this with the same `(num, args)` (symmetry rule 1).
+    ///
+    /// **M66 (D5).** A set may also hold descriptors only the host can answer: a connection to another program, an end of a pipe a child
+    /// holds (when the set holds a socket, or `forward_poll_external` has it whole), and a listener, whose in-program clients are the
+    /// model's and whose connections from outside are the host's (R-T6a). The model answers its own members; `host` says where the others'
+    /// `revents` come from: record asks the host once, without waiting (`HostRevents::Look`), replay is handed what the recording's `Polled`
+    /// note holds (`HostRevents::Recorded`, checked against the call's own members before anything changes). A call that finds nothing
+    /// and has a timeout blocks as `BlockReason::Poll`, and those members join the watched set (`outside.rs`), so another program's answer
+    /// is a wake that carries the host's `revents`. `note` is `Some` exactly when the call holds such a member: the host's answer, which
+    /// replay compares with its own; the rest is nothing recorded (R3): the answers are functions of guest memory, the guest clock, box
+    /// state and that note.
+    pub fn guest_poll(&mut self, num: u64, args: [u64; 8], host: HostRevents) -> Result<PolledCall, String> {
         const EBADF: u64 = 9;
         const EFAULT: u64 = 14;
         const EINVAL: u64 = 22;
@@ -7138,16 +7160,16 @@ impl Box_ {
         // 1. The arguments, and the timeout in nanoseconds (None: infinite).
         let (spec, timeout_ns) = if is_poll {
             let (va, nfds, ms) = (args[0], args[1] as u32, args[2] as u32 as i32);
-            if nfds > i32::MAX as u32 { return Ok((EINVAL, true)); }
+            if nfds > i32::MAX as u32 { return Ok((EINVAL, true, None)); }
             if nfds > MAX_POLL_FDS {
                 return Err(fail(wall(format!("with nfds {nfds}: a longer array than the {MAX_POLL_FDS} entries \
                                               measured is not modelled"))));
             }
             let len = nfds as usize * 8;
             let raw = if len == 0 { vec![] } else {
-                match self.read_va_checked(va, len) { Some(b) => b, None => return Ok((EFAULT, true)) }
+                match self.read_va_checked(va, len) { Some(b) => b, None => return Ok((EFAULT, true, None)) }
             };
-            if len > 0 && !self.prepare_reply(va, len) { return Ok((EFAULT, true)); }
+            if len > 0 && !self.prepare_reply(va, len) { return Ok((EFAULT, true, None)); }
             // Any negative timeout is infinite (t0 M7).
             (gkq::PollWait::Poll { va, raw }, (ms >= 0).then(|| ms as u64 * 1_000_000))
         } else {
@@ -7157,9 +7179,9 @@ impl Box_ {
                 return Err(fail(wall(format!("with a signal mask at {:#x}: swapping the mask for the wait is not \
                                               modelled", args[5]))));
             }
-            if !(0..=FD_SETSIZE).contains(&nfds) { return Ok((EINVAL, true)); }
+            if !(0..=FD_SETSIZE).contains(&nfds) { return Ok((EINVAL, true, None)); }
             let timeout_ns: Option<u64> = if args[4] == 0 { None } else {
-                let Some(t) = self.read_va_checked(args[4], 16) else { return Ok((EFAULT, true)) };
+                let Some(t) = self.read_va_checked(args[4], 16) else { return Ok((EFAULT, true, None)) };
                 let sec = i64::from_le_bytes(t[..8].try_into().unwrap());
                 // A timeval's microseconds are 32 bits wide, a timespec's nanoseconds 64.
                 // Ruling T4-timeout (pselbound.c, seltimeoutprobe.c): the kernel's own bounds. A
@@ -7170,7 +7192,7 @@ impl Box_ {
                 } else {
                     (i32::from_le_bytes(t[8..12].try_into().unwrap()) as i64, 1_000, 100_000_000, 999_999)
                 };
-                if !(0..=max_sec).contains(&sec) || !(0..=max_sub).contains(&sub) { return Ok((EINVAL, true)); }
+                if !(0..=max_sec).contains(&sec) || !(0..=max_sub).contains(&sub) { return Ok((EINVAL, true, None)); }
                 (sec as u64).checked_mul(1_000_000_000).and_then(|n| n.checked_add(sub as u64 * unit))
                     .ok_or_else(|| fail(wall("with a timeout that overflows nanoseconds".to_string())))
                     .map(Some)?
@@ -7181,33 +7203,43 @@ impl Box_ {
             for (i, set) in sets.iter_mut().enumerate() {
                 let va = args[1 + i];
                 if va == 0 { continue; }
-                *set = match self.read_va_checked(va, len) { Some(b) => b, None => return Ok((EFAULT, true)) };
+                *set = match self.read_va_checked(va, len) { Some(b) => b, None => return Ok((EFAULT, true, None)) };
             }
             for i in 0..3 {
-                if args[1 + i] != 0 && len > 0 && !self.prepare_reply(args[1 + i], len) { return Ok((EFAULT, true)); }
+                if args[1 + i] != 0 && len > 0 && !self.prepare_reply(args[1 + i], len) { return Ok((EFAULT, true, None)); }
             }
             // The except set is never reported, but its descriptors must be valid (EBADF, sets untouched).
             for fd in 0..nfds {
-                if Self::set_has(&sets[2], fd) && !self.fds.is_open(fd as u64) { return Ok((EBADF, true)); }
+                if Self::set_has(&sets[2], fd) && !self.fds.is_open(fd as u64) { return Ok((EBADF, true, None)); }
             }
             let [rset, wset, _] = sets;
             (gkq::PollWait::Select { nfds, vas: [args[1], args[2], args[3]], rset, wset, pselect: is_pselect }, timeout_ns)
         };
+        // 1b. M66: the descriptors only the host answers. Record asks for them now; replay checks what the recording noted fits them.
+        let members = self.gkq.poll_host_members(&spec);
+        let answered: Vec<(u64, i16)> = match host {
+            HostRevents::Look => self.poll_host_look(&members).map_err(fail)?,
+            HostRevents::Recorded(v) => {
+                outside::plan_polled(&members, &v, &format!("the recording's note for this {name}")).map_err(fail)?;
+                v
+            }
+        };
+        let note = (!members.is_empty()).then(|| answered.clone());
         // 2. The answers.
-        let (rc, err, writes) = self.poll_answer(&name, &spec)?;
-        if err { return Ok((rc, true)); }
+        let (rc, err, writes) = self.poll_answer(&name, &spec, &answered)?;
+        if err { return Ok((rc, true, None)); }
         // 3. Ready, or a poll that does not wait.
         if rc > 0 || timeout_ns == Some(0) {
             for (va, bytes) in &writes {
                 self.write_va_committing(*va, bytes).map_err(|m| fail(format!("{name}: reply at {va:#x}: {m}")))?;
             }
-            return Ok((rc, false));
+            return Ok((rc, false, note));
         }
         // 4. Block. 24 MHz, so ns * 3 / 125 ticks (F6).
         let deadline = timeout_ns.map(|ns| self.now_guest().saturating_add(sleep::ns_to_ticks(ns)));
         self.gkq.set_poll_waiter(self.threads.current(), spec);
         self.threads.block(thread::BlockReason::Poll { deadline });
-        Ok((0, false))
+        Ok((0, false, note))
     }
 
     /// Is bit `fd` of the little-endian `fd_set` bytes `set` on? An empty (NULL) set has none.
@@ -7217,9 +7249,17 @@ impl Box_ {
     /// for the array or sets. `err` is `select`'s `EBADF` for a closed descriptor, with no writes (the
     /// sets stay as passed). `Err` is the refusal of a descriptor that is not a guest pipe end, or of a
     /// `select` set that asks a pipe end for the other direction. Pure: it changes nothing.
-    fn poll_answer(&self, name: &str, spec: &gkq::PollWait) -> Result<PollAnswer, String> {
+    ///
+    /// M66 (D5): `host` is the host's `revents` for the descriptors of `spec` only it answers
+    /// (`GuestKqueues::poll_host_members`), as `(guest descriptor, revents)`; a descriptor it names no answer for reads as nothing ready.
+    /// A connection to another program or a pipe a child holds is answered by it alone; a listener by the model's pending in-program
+    /// clients and the host's part together (R-T6a). A `poll` entry takes the host's bits it asked for and the three the kernel always
+    /// reports; a `select` takes a read for `POLLIN` and a write for `POLLOUT`, either for the end of the connection (`POLLHUP`), an error
+    /// or an invalid descriptor, so that any `revents` the host reports for what a call asked is a descriptor it answers ready.
+    fn poll_answer(&self, name: &str, spec: &gkq::PollWait, host: &[(u64, i16)]) -> Result<PollAnswer, String> {
         let not_pipe = |fd: u64, tail: String| retrace_arch::wall(retrace_arch::WallCategory::Threads, format!(
             "{name} on fd {fd}, {tail}"));
+        let host_of = |fd: u64| host.iter().find(|h| h.0 == fd).map_or(0, |h| h.1);
         match spec {
             gkq::PollWait::Poll { va, raw } => {
                 let mut out = raw.clone();
@@ -7229,7 +7269,12 @@ impl Box_ {
                     let events = u16::from_le_bytes(e[4..6].try_into().unwrap());
                     // A negative descriptor is skipped, and its revents rewritten to 0 (t0 M7).
                     let revents = if fd < 0 { 0 } else if !self.fds.is_open(fd as u64) { retrace_arch::POLLNVAL } else {
-                        self.gkq.poll_ready(fd as u64, events).map_err(|t| not_pipe(fd as u64, t))?
+                        let fd = fd as u64;
+                        // The host's bits for this entry: what it asked for and the three always reported (`poll_reply_mask`).
+                        let from_host = (host_of(fd) & outside::poll_reply_mask(events as i16)) as u16;
+                        if self.gkq.is_host_only(fd) { from_host } else {
+                            self.gkq.poll_ready(fd, events).map_err(|t| not_pipe(fd, t))? | from_host
+                        }
                     };
                     if revents != 0 { count += 1; }
                     out[i * 8 + 6..i * 8 + 8].copy_from_slice(&revents.to_le_bytes());
@@ -7245,13 +7290,23 @@ impl Box_ {
                     let (inr, inw) = (Self::set_has(rset, fd), Self::set_has(wset, fd));
                     if !inr && !inw { continue; }
                     if !self.fds.is_open(fd as u64) { return Ok((9, true, vec![])); }
+                    let h = host_of(fd as u64);
+                    // M66: a connection to another program or a pipe a child holds has nothing in the model: the host's answer is all.
+                    if self.gkq.is_host_only(fd as u64) {
+                        let end = h & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0;
+                        if inr && (h & libc::POLLIN != 0 || end) { rout[fd / 8] |= 1 << (fd % 8); count += 1; }
+                        if inw && (h & libc::POLLOUT != 0 || end) { wout[fd / 8] |= 1 << (fd % 8); count += 1; }
+                        continue;
+                    }
                     let st = self.gkq.pipe_state(fd as u64).map_err(|t| not_pipe(fd as u64, t))?;
                     if inr {
                         if st.write_end {
                             return Err(not_pipe(fd as u64, "a write end in the read set: not modelled".to_string()));
                         }
-                        // T0-select: a socket end's read set is also ready on a closed peer.
-                        if st.readable || (st.socket && st.other_closed) { rout[fd / 8] |= 1 << (fd % 8); count += 1; }
+                        // T0-select: a socket end's read set is also ready on a closed peer. A listener is also ready for a connection
+                        // the host holds (M66, R-T6a).
+                        let from_host = self.gkq.listener_of(fd as u64).is_some() && h & libc::POLLIN != 0;
+                        if st.readable || (st.socket && st.other_closed) || from_host { rout[fd / 8] |= 1 << (fd % 8); count += 1; }
                     }
                     if inw {
                         if !st.write_end && !st.socket {
@@ -7276,7 +7331,8 @@ impl Box_ {
     /// models. A descriptor closed under a `select` wakes it with `EBADF`.
     fn wake_poll_waiters(&mut self) -> Result<(), String> {
         for (tid, spec) in self.gkq.poll_waiters() {
-            let (rc, err, writes) = self.poll_answer("poll or select", &spec)?;
+            // The model's members only: what the host holds for the others is not known here, and a wake of the host's own carries it.
+            let (rc, err, writes) = self.poll_answer("poll or select", &spec, &[])?;
             if rc == 0 && !err { continue; }
             self.gkq.take_poll_waiter(tid);
             self.deliver_wake(tid, rc, err, &writes)?;
@@ -9638,14 +9694,8 @@ impl Box_ {
                 break;
             }
             self.synthetic_tsc = target;
-            // M65 task 7 (record only): while a thread waits in `kevent`, `poll` or `select` on a listener, the host wait for the
-            // jumped time is a look at that listener, and a connection that arrives is a wall; otherwise it is M63's sleep for a
-            // live child. A wait the look above already made is not made twice.
-            if self.watching_listeners() {
-                if let Some(w) = self.outside_wait_wall(if self.has_live_child() && !waited { jump } else { 0 }) { return Err(w); }
-            } else if !waited {
-                self.sleep_for_child(jump);
-            }
+            // M63's sleep for a live child, unless the look above already waited the jump out.
+            if !waited { self.sleep_for_child(jump); }
             self.fire_due_timers();
             self.fire_itimer();
             if self.itimer.has_terminal() { return Ok(()); }
@@ -9661,10 +9711,8 @@ impl Box_ {
         match next {
             Some(tid) => { self.switch_to_thread(tid); self.stall_switched_in(); Ok(()) }
             // M50 D1: a wall, not a panic. Both causes are possible (a real deadlock in the guest, or
-            // a wake retrace does not model), so the line names both. M65: a thread in `kevent`, `poll` or `select` on a
-            // listener is a wall of its own first.
+            // a wake retrace does not model), so the line names both.
             None => {
-                self.grant_outside_accept()?;
                 Err(Unsupported::new(WallCategory::Threads, format!(
                     "DEADLOCK - every thread is blocked and nothing is left to wake one ({} live of {} \
                      total; states {:?}). Natively this program would hang here; if it does not, this is a \

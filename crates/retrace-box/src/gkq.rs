@@ -221,6 +221,29 @@ impl PollWait {
                 && [rset, wset].iter().any(|s| s.get(fd as usize / 8).is_some_and(|b| b >> (fd % 8) & 1 != 0)),
         }
     }
+
+    /// The descriptors this wait names that `keep` accepts, with the events it asks of each, each descriptor once and in the order the
+    /// call names it. A poll array's entries for one descriptor add their events (a negative descriptor names none); a select asks
+    /// `POLLIN` of a descriptor in its read set and `POLLOUT` of one in its write set.
+    fn members(&self, keep: impl Fn(u64) -> bool) -> Vec<(u64, i16)> {
+        let mut out: Vec<(u64, i16)> = Vec::new();
+        let mut add = |fd: u64, events: i16| {
+            if !keep(fd) { return; }
+            match out.iter_mut().find(|m| m.0 == fd) { Some(m) => m.1 |= events, None => out.push((fd, events)) }
+        };
+        match self {
+            PollWait::Poll { raw, .. } => for e in raw.chunks_exact(8) {
+                let fd = i32::from_le_bytes(e[..4].try_into().unwrap());
+                if fd >= 0 { add(fd as u64, i16::from_le_bytes(e[4..6].try_into().unwrap())); }
+            },
+            PollWait::Select { nfds, rset, wset, .. } => for fd in 0..*nfds {
+                let bit = |s: &Vec<u8>| s.get(fd / 8).is_some_and(|b| b >> (fd % 8) & 1 != 0);
+                let events = if bit(rset) { retrace_arch::POLLIN as i16 } else { 0 } | if bit(wset) { retrace_arch::POLLOUT as i16 } else { 0 };
+                if events != 0 { add(fd as u64, events); }
+            },
+        }
+        out
+    }
 }
 
 /// What a pipe end is to a poller: whether it has anything to read, room to write, and whether the
@@ -775,6 +798,22 @@ impl GuestKqueues {
         self.pipes.ends.get(&fd).is_some_and(|&(id, _)| self.pipes.pipes[&id].external)
     }
 
+    /// M66 (D5): is `fd` a socket of the model's: an end of a socket pair or a TCP connection inside the program, a listener, or a
+    /// connection to another program? A `poll` or `select` set that holds one is answered by `Box_::guest_poll`, whatever else is in it.
+    pub fn is_socket(&self, fd: u64) -> bool {
+        matches!(self.kind_of(fd), FdKind::Sock(_) | FdKind::Listener(_) | FdKind::Outside(_))
+    }
+
+    /// M66 (D5): is `fd` a descriptor of a `poll` or `select` set that only the host can answer: a connection to another program, or
+    /// an end of a pipe a child holds? The model holds nothing for it. (A listener is the host's too, beside the model's pending count.)
+    pub fn is_host_only(&self, fd: u64) -> bool { self.is_outside(fd) || self.is_external(fd) }
+
+    /// M66 (D5): the descriptors of `w` the host answers, `(guest descriptor, events asked)`, each once in the order the call names it:
+    /// the host-only ones (`is_host_only`) and the listeners. A call with none has no host answer and carries no note.
+    pub fn poll_host_members(&self, w: &PollWait) -> Vec<(u64, i16)> {
+        w.members(|fd| self.is_host_only(fd) || self.listener_of(fd).is_some())
+    }
+
     /// M54 t3 (spec 2b, measured): exec closes every kqueue descriptor, and the threads that waited on
     /// anything are gone with their image. Every kqueue (its knotes and its waiter) and every poll waiter is
     /// dropped, and the descriptors that named a kqueue come back so the caller closes their slots. The
@@ -1218,20 +1257,6 @@ impl GuestKqueues {
     /// M65: the pending server ends of listener `id`, oldest first.
     pub fn pending_ends(&self, id: u64) -> Vec<u64> {
         self.tcp.listeners.get(&id).map_or_else(Vec::new, |l| l.pending.iter().copied().collect())
-    }
-    /// M65: the guest listeners something waits on besides a blocked accept: `(thread, listener fd)` for each thread
-    /// blocked in `poll` or `select` with it in its set. Pure, in thread order. A connection from outside the program lands in the
-    /// host's queue, which these waits cannot see. M66: a thread blocked in `kevent` on a kqueue with a knote on the listener is not
-    /// here: that knote is mirrored in a host kqueue, and the wait is a look at it (`outside.rs`).
-    pub fn listener_waiters(&self) -> Vec<(usize, u64, &'static str)> {
-        let mut out = Vec::new();
-        for (&tid, w) in &self.poll_waiters {
-            let call = match w { PollWait::Poll { .. } => "poll", PollWait::Select { pselect: true, .. } => "pselect", PollWait::Select { .. } => "select" };
-            for (fd, _) in self.listeners() { if w.watches(fd) { out.push((tid, fd, call)); } }
-        }
-        out.sort_unstable();
-        out.dedup();
-        out
     }
     /// M65: every guest descriptor that is a listener, with its id.
     pub fn listeners(&self) -> Vec<(u64, u64)> {
@@ -2778,5 +2803,29 @@ mod tests {
         g.close(6).unwrap();
         assert!(!g.is_outside(6));
         assert!(g.note_shutdown(6, 1).is_err() || !g.is_outside(6));
+    }
+
+    /// M66 (D5): the descriptors of a poll or select call that the host answers are the connections to other programs, the pipe ends a
+    /// child holds and the listeners, each once, in the order the call names them, with the events asked of each (a poll array's entries
+    /// for one descriptor add theirs; a select asks `POLLIN` of its read set and `POLLOUT` of its write set). The model's own ends are not
+    /// among them, and nor is a negative or unknown descriptor.
+    #[test]
+    fn a_poll_set_names_the_descriptors_the_host_answers_once_each_in_call_order() {
+        let mut g = GuestKqueues::default();
+        g.pipe(5, 6).unwrap();
+        g.tcp_listen(L, vec![], 128).unwrap();
+        g.tcp_accept_outside(L, 9, &addrs()).unwrap();
+        g.pipe(10, 11).unwrap();
+        g.mark_external(10).unwrap();
+        let entry = |fd: i32, ev: u16| { let mut e = fd.to_le_bytes().to_vec(); e.extend(ev.to_le_bytes()); e.extend([0, 0]); e };
+        let raw = [entry(9, POLLIN), entry(5, POLLIN), entry(-1, POLLIN), entry(L as i32, POLLIN), entry(9, POLLOUT), entry(10, POLLIN), entry(77, POLLIN)].concat();
+        let w = PollWait::Poll { va: 0, raw };
+        assert_eq!(g.poll_host_members(&w), vec![(9, 0x5), (L, 0x1), (10, 0x1)], "the outside end once with both events, the listener, the child's pipe");
+        let set = |fds: &[usize]| { let mut s = vec![0u8; 4]; for &f in fds { s[f / 8] |= 1 << (f % 8); } s };
+        let sel = PollWait::Select { nfds: 12, vas: [0; 3], rset: set(&[5, 9, 10]), wset: set(&[9, 11]), pselect: false };
+        // The pipe's other end (11) is external too: it asks for a write.
+        assert_eq!(g.poll_host_members(&sel), vec![(9, 0x5), (10, 0x1), (11, 0x4)]);
+        assert!(g.is_host_only(9) && g.is_host_only(10) && !g.is_host_only(L) && !g.is_host_only(5), "a listener has a model part too");
+        assert!(g.is_socket(9) && g.is_socket(L) && !g.is_socket(10) && !g.is_socket(5), "a child's pipe end is not a socket");
     }
 }
