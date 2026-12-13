@@ -609,6 +609,14 @@ impl ThreadTable {
         }).collect()
     }
 
+    /// M66: every thread blocked in `kevent`, with the guest kqueue descriptor it blocked through, in table order. Pure.
+    pub fn kevent_waiters(&self) -> Vec<(usize, u64)> {
+        self.threads.iter().enumerate().filter_map(|(tid, t)| match t.state {
+            ThreadState::Blocked(BlockReason::Kevent { kq, .. }) => Some((tid, kq)),
+            _ => None,
+        }).collect()
+    }
+
     /// M48 §3c–§3d: make `tid`, blocked in a timed-wait primitive, runnable. Its caller writes the
     /// reply (`Box_::deliver_wake`).
     ///

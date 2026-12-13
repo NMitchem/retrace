@@ -645,11 +645,37 @@ fn a_listener_handed_to_a_child_is_a_wall() {
         "posix_spawn of a child process that receives descriptor ", ", a listening socket: ", "process-creation");
 }
 
-/// Readiness of a connection to a peer outside the program is not modelled.
+/// The `Kevents` notes a recording carries on its `kevent` (363) landmarks, in order: what each call delivered from the host's kqueue.
+fn kevent_notes(trace: &Path) -> Vec<Vec<retrace_trace::HostKevent>> {
+    retrace_trace::Reader::open(trace).unwrap().into_iter().filter_map(|e| match e {
+        Event::Syscall { num: 363, net: Some(retrace_trace::NetNote::Kevents { events }), .. } => Some(events),
+        _ => None,
+    }).collect()
+}
+
+/// The `Kqueue` parts of the recording's `OutsideWake`s, as `(kqueue, events)`.
+fn kqueue_wakes(trace: &Path) -> Vec<(u64, Vec<retrace_trace::HostKevent>)> {
+    retrace_trace::Reader::open(trace).unwrap().into_iter().filter_map(|e| match e {
+        Event::OutsideWake(w) => Some(w.ready), _ => None,
+    }).flatten().filter_map(|r| match r {
+        retrace_trace::WakeReady::Kqueue { kq, events } => Some((kq, events)), _ => None,
+    }).collect()
+}
+
+/// A lone blocking `kevent` (no timeout, no other thread, no timer) on a kqueue holding an accepted connection from a peer outside the
+/// program returns when the peer's line arrives, as natively. Before M66 this was a wall (the readiness of such a connection comes from
+/// the host); now the call blocks, the recording holds the wake the peer's line made, and the event goes back to the program under its own
+/// descriptor.
 #[test]
-fn kevent_on_an_outside_connection_is_a_wall() {
-    assert_wall_args(&["kqout", PEER], 30, "accept ok\nbefore the kevent\n",
-        "kevent on fd ", ": a socket connected to a peer outside the program; waiting for its readiness is not modelled", "threads");
+fn kevent_on_an_outside_connection_matches_native() {
+    let (out, trace) = matches_native_keep(&["kqout", PEER]);
+    assert_eq!(out, "accept ok\nbefore the kevent\nkevent rc=0\nkevent wait rc=1\nevent: READ eof=0 data=6\nread 6 bytes: hello\nwrite rc=3\n\
+                     waitpid ok exit=0\nclose rc=0\nclose listener rc=0\n");
+    // The event is the host's: one READ event for the guest's own descriptor, with the host's count, either at the call or at a wake.
+    let delivered: Vec<_> = kevent_notes(&trace).into_iter().flatten().chain(kqueue_wakes(&trace).into_iter().flat_map(|(_, e)| e)).collect();
+    assert!(delivered.iter().any(|e| e.filter == -1 && e.data == 6 && e.flags & 0x8000 == 0), "the READ event with its 6 bytes is in the recording: {delivered:?}");
+    assert!(kevent_notes(&trace).iter().any(|n| n.is_empty()), "the registering call's note is an empty list: it has a mirrored knote and delivered no host event");
+    let _ = std::fs::remove_file(&trace);
 }
 
 /// std's `connect_timeout`: a non-blocking connect to a server in another process, `poll(POLLOUT)` for 5 s, a line out
@@ -766,9 +792,9 @@ fn an_in_progress_connect_to_another_machine_with_no_sa_len_records_its_peer() {
     let _ = std::fs::remove_file(&trace);
 }
 
-/// One thread blocked with no deadline in `kevent` (the mio and tokio shape) or `poll` on a listener, while a peer
-/// outside the program connects: natively it wakes, and retrace cannot wait for that arrival. The wall is decided
-/// from the model alone, so it does not depend on whether the connection has arrived yet.
+/// One thread blocked with no deadline in `poll` on a listener, while a peer outside the program connects: natively it wakes, and
+/// retrace cannot wait for that arrival (a later change moves `poll` onto the look). The wall is decided from the model alone, so it
+/// does not depend on whether the connection has arrived yet.
 fn listener_alone_wall(mode: &str, call: &str, out: &str) {
     for _ in 0..5 {
         let line = assert_wall_args(&[mode, PEER], 30, out, "thread 0 waits in ",
@@ -778,8 +804,20 @@ fn listener_alone_wall(mode: &str, call: &str, out: &str) {
     }
 }
 
+/// The mio and tokio shape: one thread blocked with no deadline in `kevent` on a kqueue holding a listener, while a peer outside the program
+/// connects. Natively it wakes with one pending connection. Before M66 this was a wall (waking it would need the arrival recorded); now the
+/// arrival is the wake the peer's connect made, and the event is the host's.
 #[test]
-fn kevent_waiting_on_a_listener_alone_is_a_wall() { listener_alone_wall("kqwait", "kevent", "before the wait\nkevent add rc=0\n"); }
+fn kevent_waiting_on_a_listener_alone_matches_native() {
+    let (out, trace) = matches_native_keep(&["kqwait", PEER]);
+    assert_eq!(out, "before the wait\nkevent add rc=0\nkevent wait rc=1\nevent: READ eof=0 data=1\naccept ok\nread 6 bytes\nwrite rc=3\nwaitpid ok exit=0\n");
+    // The peer starts connecting as it is spawned, so the connection may arrive before the call (the call's own look finds it) or while it
+    // waits (a wake): either way the event is the host's, a READ with the one pending connection.
+    let delivered: Vec<_> = kevent_notes(&trace).into_iter().flatten().chain(kqueue_wakes(&trace).into_iter().flat_map(|(_, e)| e)).collect();
+    assert!(delivered.iter().any(|e| e.filter == -1 && e.data == 1 && e.flags & 0x8000 == 0),
+        "the READ event of one pending connection is in the recording: {delivered:?}");
+    let _ = std::fs::remove_file(&trace);
+}
 
 #[test]
 fn poll_waiting_on_a_listener_alone_is_a_wall() { listener_alone_wall("pollwait", "poll", "before the wait\n"); }

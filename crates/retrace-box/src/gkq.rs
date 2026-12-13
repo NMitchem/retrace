@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, VecDeque};
 use retrace_arch::{Kevent, EVFILT_READ, EVFILT_USER, EVFILT_WRITE, EV_ADD, EV_CLEAR, EV_DELETE,
                    EV_ENABLE, EV_EOF, EV_ERROR, EV_ONESHOT, EV_RECEIPT, EV_SYSFLAGS, NOTE_FFAND, NOTE_FFCOPY,
                    NOTE_FFCTRLMASK, NOTE_FFLAGSMASK, NOTE_FFOR, NOTE_TRIGGER};
+use retrace_trace::HostKevent;
 
 /// `EV_DISABLE` (SDK `sys/event.h`). Task 2's constants stop short of it.
 pub const EV_DISABLE: u16 = 0x0008;
@@ -147,10 +148,13 @@ pub struct Applied {
     pub events: Vec<Kevent>,
     /// `Some(errno)` when a failing change found no room left for its event: the call returns -1 with it.
     pub errno: Option<u64>,
+    /// M66: the changes that succeeded and touched a mirrored knote (one on a connection to another program or on a listener), in
+    /// change order and as the guest made them. Record repeats each on the host kqueue with the guest's own flags; replay ignores them.
+    pub mirror: Vec<Kevent>,
 }
 
-/// One change's fate in `apply_one`.
-enum Step { Done, Errno(u64) }
+/// One change's fate in `apply_one`. `Done` says whether the knote it touched is mirrored (M66).
+enum Step { Done(bool), Errno(u64) }
 
 /// One knote, keyed in its kqueue by `(ident, filter)`, the kernel's key.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -169,6 +173,12 @@ pub struct Knote {
     pub active: Option<u64>,
     /// For `EVFILT_READ`/`EVFILT_WRITE`: what the descriptor was at `EV_ADD`.
     pub watch: Option<FdKind>,
+}
+
+impl Knote {
+    /// M66: is this knote on a connection to another program, or on a listener such a program connects to? Its readiness comes from the
+    /// host, through a host kqueue that record keeps in step (`hostkq.rs`); the model adds only a listener's in-program connections.
+    pub fn mirrored(&self) -> bool { matches!(self.watch, Some(FdKind::Outside(_) | FdKind::Listener(_))) }
 }
 
 /// The thread blocked in `kevent` on a kqueue, and where its events go.
@@ -560,6 +570,9 @@ fn ready_of(pipes: &Pipes, socks: &Socks, tcp: &Tcp, fd: u64, watch: FdKind, fil
             EVFILT_READ => Some(tcp.listeners[&id].pending.len()).filter(|&n| n > 0).map(|n| (0, n as i64)),
             _ => None,
         }),
+        // M66: the readiness of a connection to another program is the host's, which record reads through a host kqueue and the
+        // trace carries (`Box_::guest_kevent`); the model never holds one ready.
+        FdKind::Outside(_) => Ok(None),
         w => pipes.ready(fd, w, filter),
     }
 }
@@ -1177,17 +1190,11 @@ impl GuestKqueues {
         self.tcp.listeners.get(&id).map_or_else(Vec::new, |l| l.pending.iter().copied().collect())
     }
     /// M65: the guest listeners something waits on besides a blocked accept: `(thread, listener fd)` for each thread
-    /// blocked in `kevent` on a kqueue with a knote on the listener, or in `poll` or `select` with it in its set.
-    /// Pure, in thread order. A connection from outside the program lands in the host's queue, which these waits
-    /// cannot see.
+    /// blocked in `poll` or `select` with it in its set. Pure, in thread order. A connection from outside the program lands in the
+    /// host's queue, which these waits cannot see. M66: a thread blocked in `kevent` on a kqueue with a knote on the listener is not
+    /// here: that knote is mirrored in a host kqueue, and the wait is a look at it (`outside.rs`).
     pub fn listener_waiters(&self) -> Vec<(usize, u64, &'static str)> {
         let mut out = Vec::new();
-        for k in self.kqs.values() {
-            let Some(w) = k.waiter else { continue };
-            for (&(ident, _), n) in &k.knotes {
-                if matches!(n.watch, Some(FdKind::Listener(_))) { out.push((w.tid, ident, "kevent")); }
-            }
-        }
         for (&tid, w) in &self.poll_waiters {
             let call = match w { PollWait::Poll { .. } => "poll", PollWait::Select { pselect: true, .. } => "pselect", PollWait::Select { .. } => "select" };
             for (fd, _) in self.listeners() { if w.watches(fd) { out.push((tid, fd, call)); } }
@@ -1284,9 +1291,11 @@ impl GuestKqueues {
             let flags = c.flags & !EV_SYSFLAGS;
             let ev = |errno: u64| Kevent { ident: c.ident, filter: c.filter, flags: flags | EV_ERROR, fflags: c.fflags,
                                            data: errno as i64, udata: c.udata };
-            match self.apply_one(&mut k, &mut seq, i, c, open.get(i).copied().unwrap_or(true))? {
-                Step::Done if flags & EV_RECEIPT != 0 => if out.events.len() < room { out.events.push(ev(0)); },
-                Step::Done => {}
+            let step = self.apply_one(&mut k, &mut seq, i, c, open.get(i).copied().unwrap_or(true))?;
+            if let Step::Done(true) = step { out.mirror.push(*c); }
+            match step {
+                Step::Done(_) if flags & EV_RECEIPT != 0 => if out.events.len() < room { out.events.push(ev(0)); },
+                Step::Done(_) => {}
                 Step::Errno(e) if out.events.len() < room => out.events.push(ev(e)),
                 Step::Errno(e) => { out.errno = Some(e); break; }
             }
@@ -1318,7 +1327,7 @@ impl GuestKqueues {
         let key = (c.ident, c.filter);
         if flags & EV_DELETE != 0 {
             // An unregistered knote is ENOENT, even for a descriptor that is not open (T0-receipt).
-            return Ok(match k.knotes.remove(&key) { Some(_) => Step::Done, None => Step::Errno(ENOENT) });
+            return Ok(match k.knotes.remove(&key) { Some(n) => Step::Done(n.mirrored()), None => Step::Errno(ENOENT) });
         }
         let fd_filter = c.filter != EVFILT_USER;
         if fd_filter && (c.fflags != 0 || c.data != 0) {
@@ -1339,9 +1348,8 @@ impl GuestKqueues {
                 match (watch, c.filter) {
                     (FdKind::PipeRead(_), EVFILT_READ) | (FdKind::PipeWrite(_), EVFILT_READ | EVFILT_WRITE) => {}
                     (FdKind::Sock(_) | FdKind::Listener(_), EVFILT_READ | EVFILT_WRITE) => {}
-                    (FdKind::Outside(_), _) => return Err(retrace_arch::wall(retrace_arch::WallCategory::Threads, format!(
-                        "kevent on fd {}: a socket connected to a peer outside the program; waiting for its \
-                         readiness is not modelled", c.ident))),
+                    // M66: a connection to another program is watched through the host's own kqueue (mirrored on record).
+                    (FdKind::Outside(_), EVFILT_READ | EVFILT_WRITE) => {}
                     (FdKind::Other, EVFILT_READ) if flags == EV_ADD | EV_ENABLE => {}
                     (FdKind::Other, f) => return Err(retrace_arch::wall(retrace_arch::WallCategory::Threads, format!(
                         "kevent on fd {}: change {i}'s filter {f} with flags {flags:#x} asks about a \
@@ -1353,7 +1361,9 @@ impl GuestKqueues {
                 // T0-clear-oneshot: `EV_CLEAR` alone is modelled on every pipe and socket filter, and the pair
                 // only on a socket's read filter (as a one-shot); `EV_ONESHOT` alone stays unmeasured.
                 let pair_ok = flags & EV_CLEAR != 0 && c.filter == EVFILT_READ && matches!(watch, FdKind::Sock(_));
-                if flags & EV_ONESHOT != 0 && !pair_ok {
+                // M66 (R-T1d): a mirrored knote carries the guest's flags to the host, which decides what a one-shot delivers. Unmeasured.
+                let mirrored = matches!(watch, FdKind::Outside(_) | FdKind::Listener(_));
+                if flags & EV_ONESHOT != 0 && !pair_ok && !mirrored {
                     return Err(retrace_arch::wall(retrace_arch::WallCategory::Threads, format!("{at}: EV_ONESHOT on a pipe or socket filter is not modelled \
                                         (only EV_CLEAR|EV_ONESHOT on a socket's read filter)")));
                 }
@@ -1379,8 +1389,9 @@ impl GuestKqueues {
                     n.active = Some(*seq);
                 }
             }
+            let mirrored = n.mirrored();
             k.knotes.insert(key, n);
-            return Ok(Step::Done);
+            return Ok(Step::Done(mirrored));
         };
         // A touch (K9).
         let kind = flags & (EV_CLEAR | EV_ONESHOT);
@@ -1406,7 +1417,7 @@ impl GuestKqueues {
                 n.active = Some(*seq);
             }
         }
-        Ok(Step::Done)
+        Ok(Step::Done(n.mirrored()))
     }
 
     /// Does `kq` hold an event a scan would deliver?
@@ -1589,6 +1600,87 @@ impl GuestKqueues {
 
     pub fn knote(&self, kq: u64, ident: u64, filter: i16) -> Option<&Knote> {
         self.kq_of(kq).and_then(|k| k.knotes.get(&(ident, filter)))
+    }
+
+    /// M66: the knote `(ident, filter)` of the kqueue with this id, if it holds one.
+    pub fn knote_in(&self, id: u64, ident: u64, filter: i16) -> Option<&Knote> {
+        self.kqs.get(&id).and_then(|k| k.knotes.get(&(ident, filter)))
+    }
+
+    /// M66: the id of the kqueue descriptor `fd` names (a dup of a kqueue shares its table), if it names one.
+    pub fn kq_id(&self, fd: u64) -> Option<u64> { self.fd_kq.get(&fd).copied() }
+
+    /// M66: is guest kqueue `id` still held (a kqueue's id is never reused, so a `false` is final)?
+    pub fn kq_exists(&self, id: u64) -> bool { self.kqs.contains_key(&id) }
+
+    /// M66: does the kqueue `fd` names hold a mirrored knote (see `Knote::mirrored`)? Its `kevent` calls then carry a note.
+    pub fn has_mirrored(&self, fd: u64) -> bool {
+        self.kq_of(fd).is_some_and(|k| k.knotes.values().any(Knote::mirrored))
+    }
+
+    /// M66: the mirrored knotes of the kqueue `fd` names, as `(ident, filter, knote)` in key order.
+    pub fn mirrored_knotes(&self, fd: u64) -> Vec<(u64, i16, &Knote)> {
+        self.kq_of(fd).map_or_else(Vec::new, |k| k.knotes.iter().filter(|(_, n)| n.mirrored()).map(|(&(i, f), n)| (i, f, n)).collect())
+    }
+
+    /// M66: the `(ident, filter)` of the events a scan of the kqueue `fd` names would look at first, up to `max`, in activation order: its
+    /// active, enabled knotes. A pure upper bound of what `take_events` delivers (it drops a queued `EV_CLEAR` knote whose filter stopped
+    /// holding), which is what `merge_host`'s fit check and the plan of a recorded wake count against.
+    pub fn peek_events(&self, fd: u64, max: usize) -> Vec<(u64, i16)> {
+        let Some(k) = self.kq_of(fd) else { return vec![] };
+        let mut due: Vec<((u64, i16), u64)> = k.knotes.iter().filter_map(|(&key, n)| n.active.filter(|_| n.enabled).map(|s| (key, s))).collect();
+        due.sort_by_key(|&(_, s)| s);
+        due.into_iter().take(max).map(|(key, _)| key).collect()
+    }
+
+    /// M66: check the events the host reported for the kqueue `fd` names against what this model holds, and how many of the call's `nevents`
+    /// slots they take beyond `model` (the `(ident, filter)` of the model's own events, which come first). Pure.
+    ///
+    /// Each event must name a mirrored, enabled knote of that kqueue, once; a listener's event beside the model's own event for the same
+    /// listener is one event (their counts add) and takes no slot of its own. The whole must fit `nevents`. `Err` names the first misfit:
+    /// on record the events were chosen from this same state, so it is a bug there, and on replay a recording that does not match.
+    pub fn plan_host(&self, fd: u64, model: &[(u64, i16)], host: &[HostKevent], nevents: usize) -> Result<usize, String> {
+        let k = self.kq_of(fd).ok_or_else(|| format!("kevent on fd {fd}, which is not a guest kqueue"))?;
+        let mut slots = 0;
+        for (i, h) in host.iter().enumerate() {
+            let at = format!("the recording gives kqueue {fd} a host event for fd {} (filter {})", h.fd, h.filter);
+            let n = k.knotes.get(&(h.fd, h.filter)).ok_or_else(|| format!("{at}, which that kqueue holds no knote for"))?;
+            if !n.mirrored() { return Err(format!("{at}, whose knote is not on a connection to another program or a listener")); }
+            if !n.enabled { return Err(format!("{at}, whose knote is disabled")); }
+            if host[..i].iter().any(|o| (o.fd, o.filter) == (h.fd, h.filter)) { return Err(format!("{at} twice")); }
+            let merges = matches!(n.watch, Some(FdKind::Listener(_))) && model.contains(&(h.fd, h.filter));
+            if !merges { slots += 1; }
+        }
+        if model.len() + slots > nevents {
+            return Err(format!("the recording gives kqueue {fd} {} events beside the {} its own knotes hold, for room for {nevents}", host.len(), model.len()));
+        }
+        Ok(slots)
+    }
+
+    /// M66: the events a `kevent` call or a wake hands the guest: the model's own `events`, then the host's, each under the guest's own
+    /// descriptor and the udata its knote holds. A host event is the knote's flags and counts as the host reported them. A listener's
+    /// carries the host's part of its count, so its `data` is the in-program connections the model holds plus that (T0-taken), and it
+    /// joins the model's event for the same listener when there is one. A one-shot knote the host delivered is dropped, as the host's is.
+    ///
+    /// Checked first by `plan_host`, so `Err` changes nothing.
+    pub fn merge_host(&mut self, fd: u64, mut events: Vec<Kevent>, host: &[HostKevent], nevents: usize) -> Result<Vec<Kevent>, String> {
+        let model: Vec<(u64, i16)> = events.iter().map(|e| (e.ident, e.filter)).collect();
+        self.plan_host(fd, &model, host, nevents)?;
+        let id = self.fd_kq[&fd];
+        for h in host {
+            let (watch, udata, flags) = { let n = &self.kqs[&id].knotes[&(h.fd, h.filter)]; (n.watch, n.udata, n.flags) };
+            let pending = match watch {
+                Some(FdKind::Listener(l)) => self.tcp.listeners[&l].pending.len() as i64,
+                _ => 0,
+            };
+            match events.iter_mut().find(|e| (e.ident, e.filter) == (h.fd, h.filter)) {
+                // The model's event for this listener carries its in-program count; the host's part joins it.
+                Some(e) => e.data += h.data,
+                None => events.push(Kevent { ident: h.fd, filter: h.filter, flags: h.flags, fflags: h.fflags, data: pending + h.data, udata }),
+            }
+            if flags & EV_ONESHOT != 0 { self.kqs.get_mut(&id).expect("a mapped kqueue id is live").knotes.remove(&(h.fd, h.filter)); }
+        }
+        Ok(events)
     }
 }
 
@@ -2179,10 +2271,49 @@ mod tests {
         let ev = g.take_events(20, 8).unwrap();
         assert_eq!(ev.len(), 1);
         assert_eq!((ev[0].filter, ev[0].flags, ev[0].data), (EVFILT_READ, EV_ADD, 1));
-        // An outside connection is not admitted.
+        // M66: a connection to another program is admitted as a mirrored knote, and the model never holds it ready: its readiness is
+        // the host's (`Box_::guest_kevent` merges it in on both sides). Record repeats the change on the host kqueue.
         g.tcp_accept_outside(L, 9).unwrap();
         assert!(g.is_outside(9));
-        assert!(g.apply(20, &[ch(9, EVFILT_READ, EV_ADD, 0, 0, 0)]).is_err());
+        assert!(!g.has_mirrored(20) || g.mirrored_knotes(20).iter().all(|&(i, _, _)| i == L), "only the listener's knotes so far");
+        let a = g.apply_room(20, &[ch(9, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, 0x99)], &[true], 4).unwrap();
+        assert_eq!(a.mirror.len(), 1, "the change is one record repeats on the host");
+        assert_eq!((a.mirror[0].ident, a.mirror[0].filter), (9, EVFILT_READ));
+        assert!(g.knote(20, 9, EVFILT_READ).unwrap().mirrored());
+        assert!(g.take_events(20, 8).unwrap().iter().all(|e| e.ident != 9), "the model holds no event for an outside end");
+        // A WRITE knote on it is admitted too, and a one-shot one (carried to the host with the guest's flags).
+        g.apply(20, &[ch(9, EVFILT_WRITE, EV_ADD | EV_ONESHOT, 0, 0, 0)]).unwrap();
+        assert_eq!(g.mirrored_knotes(20).len(), 4, "the listener's two and the outside end's two");
+        // The listener is mirrored, so a kqueue holding it has a mirrored knote.
+        assert!(g.has_mirrored(20));
+    }
+
+    /// M66: the host's events for a kqueue's mirrored knotes are checked against the model, then merged after its own events under the
+    /// guest's own descriptor and `udata`; a listener's joins the model's event for it, and a one-shot knote is dropped on delivery.
+    #[test]
+    fn host_events_merge_after_the_models_own_and_are_checked_first() {
+        let mut g = GuestKqueues::default();
+        let l = g.tcp_listen(L, vec![], 128).unwrap();
+        g.tcp_connect_in(4, l).unwrap();
+        g.create(20).unwrap();
+        g.apply(20, &[ch(L, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, 0x11)]).unwrap();
+        g.tcp_accept_outside(L, 9).unwrap();
+        g.apply(20, &[ch(9, EVFILT_READ, EV_ADD | EV_ONESHOT, 0, 0, 0x22)]).unwrap();
+        let hk = |fd: u64, data: i64| HostKevent { fd, filter: EVFILT_READ, flags: EV_ADD, fflags: 0, data };
+        // The model's event for the listener (one in-program connection) and the host's part for it join into one event, count added.
+        let model = g.take_events(20, 8).unwrap();
+        assert_eq!(model.len(), 1);
+        let ids: Vec<(u64, i16)> = model.iter().map(|e| (e.ident, e.filter)).collect();
+        assert_eq!(g.plan_host(20, &ids, &[hk(L, 2), hk(9, 5)], 2), Ok(1), "the listener's joins, the outside end takes the second slot");
+        assert!(g.plan_host(20, &ids, &[hk(L, 2), hk(9, 5)], 1).is_err(), "one slot is not room for both");
+        assert!(g.plan_host(20, &ids, &[hk(77, 1)], 8).is_err(), "no knote for fd 77");
+        assert!(g.plan_host(20, &ids, &[hk(9, 1), hk(9, 2)], 8).is_err(), "twice");
+        let evs = g.merge_host(20, model, &[hk(L, 2), hk(9, 5)], 2).unwrap();
+        assert_eq!(evs.len(), 2);
+        assert_eq!((evs[0].ident, evs[0].data, evs[0].udata), (L, 1 + 2, 0x11), "the in-program count and the host's part");
+        assert_eq!((evs[1].ident, evs[1].data, evs[1].udata), (9, 5, 0x22), "the host's data, the knote's udata");
+        assert!(g.knote(20, 9, EVFILT_READ).is_none(), "a delivered one-shot knote is gone, as the host's is");
+        assert!(g.knote(20, L, EVFILT_READ).is_some());
     }
 
     /// M66 (Ruling R-BW1): `tcp_write_resets` is `note_write`'s own reset rule, asked before the write: the record-side host

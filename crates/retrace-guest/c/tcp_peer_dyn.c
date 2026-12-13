@@ -27,6 +27,8 @@
 //   tcp_peer_dyn godrain <port> <n>  connect to 127.0.0.1:<port>, read the go, read up to <n> bytes (until the other end closes), print
 //                                 "drained <count> bytes sum <sum>", exit 0
 //   tcp_peer_dyn goclose <port>   read the go, connect to 127.0.0.1:<port>, read a second go, close, exit 0
+//   tcp_peer_dyn goheld <port> <line>  read the go, connect to 127.0.0.1:<port>, send "<line>\n", print "connected" (so the program knows the
+//                                 connection is queued on its listener), then read until the program closes it, exit 0
 //   tcp_peer_dyn rstconnect <port> connect to 127.0.0.1:<port> and close at once with SO_LINGER 0, which resets the connection; wait 300 ms
 //                                 for the reset to reach the listener's side, print "done\n", exit 0 (tcp_dyn's `rstqueued` and `rstheld`)
 #include <arpa/inet.h>
@@ -232,6 +234,25 @@ int main(int argc, char **argv) {
         }
         printf("drained %ld bytes sum %lu\n", count, sum);
         fflush(stdout);
+        return 0;
+    }
+    if (argc >= 4 && !strcmp(argv[1], "goheld")) {
+        if (!await_go()) return 4;
+        struct sockaddr_in a;
+        memset(&a, 0, sizeof a);
+        a.sin_len = sizeof a;
+        a.sin_family = AF_INET;
+        a.sin_port = htons(atoi(argv[2]));
+        inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+        int s = socket(AF_INET, SOCK_STREAM, 0);
+        if (connect(s, (struct sockaddr *)&a, sizeof a) != 0) return 2;
+        char out[256];
+        int n = snprintf(out, sizeof out, "%s\n", argv[3]);
+        if (write(s, out, n) != n) return 3;
+        printf("connected\n");
+        fflush(stdout);
+        char buf[64];
+        while (read(s, buf, sizeof buf) > 0) {}
         return 0;
     }
     if (argc >= 3 && !strcmp(argv[1], "goclose")) {

@@ -5,12 +5,15 @@
 // recording holds the difference this milestone makes (an `OutsideWake`, an `OutsideParked`, a clock that moved by the peer's
 // wait and not by a timer's 60 s). Every run is bounded so that a regression fails rather than stalls.
 //
+// M66 task 5 adds kqueue over outside ends: a guest kqueue's knotes on another program's connections and listeners are mirrored in a host
+// kqueue on record, and what that kqueue reported goes into the trace (a `Kevents` note on the call, or a `Kqueue` part of a wake) for replay.
+//
 // M66 task 4 adds the wake in the oracle and the debugger: a recording whose wake was removed, moved or retargeted replays to a
 // divergence and never to exit 0, and a debugger crosses a wake (a seek from a checkpoint, a reverse-continue, a gdbserver step)
 // exactly as a cold replay does.
 mod util;
 
-use retrace_trace::{Event, NetNote, OutsideWake, WakeAt};
+use retrace_trace::{Event, HostKevent, NetNote, OutsideWake, WakeAt, WakeReady};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -487,4 +490,119 @@ fn a_gdbserver_step_across_a_wake() {
     assert!(seen[after..].iter().all(|p| p.0 == n || p.0 == n + 1), "the steps go on in the windows after the wake: {seen:?}");
     assert!(seen.last().unwrap().1 > 0 || seen.last().unwrap().0 > n, "the last step is past the wake's position: {seen:?}");
     let _ = std::fs::remove_file(&trace);
+}
+
+// ---- M66 task 5: kqueue over outside ends ----
+
+/// What each `kevent` (363) landmark noted, in order: `None` for a kqueue with no mirrored knote, and the host's events it delivered
+/// otherwise (an empty list when it delivered none).
+fn kevent_calls(trace: &Path) -> Vec<Option<Vec<HostKevent>>> {
+    retrace_trace::Reader::open(trace).unwrap().into_iter().filter_map(|e| match e {
+        Event::Syscall { num: 363, net, .. } => Some(match net {
+            Some(NetNote::Kevents { events }) => Some(events),
+            None => None,
+            other => panic!("a kevent landmark carries a Kevents note or none: {other:?}"),
+        }),
+        _ => None,
+    }).collect()
+}
+
+/// The `Kqueue` parts of the recording's wakes, with the wake they are in.
+fn kqueue_wakes(trace: &Path) -> Vec<(OutsideWake, u64, Vec<HostKevent>)> {
+    wakes(trace).into_iter().flat_map(|w| {
+        let parts: Vec<_> = w.ready.iter().filter_map(|r| match r { WakeReady::Kqueue { kq, events } => Some((*kq, events.clone())), _ => None }).collect();
+        parts.into_iter().map(move |(kq, ev)| (w.clone(), kq, ev))
+    }).collect()
+}
+
+/// mio's shape: EV_CLEAR|EV_RECEIPT on an outside listener and on each connection it accepts, and a blocking `kevent` for each step while
+/// another thread waits 60 s in a timed wait. Under M65 the first `kevent` was a wall (the readiness of a connection to another program is
+/// the host's). Now each wait is the wake the other program made: taken at the idle point, with the real time waited and not the 60 s.
+#[test]
+fn a_mio_shaped_kevent_over_outside_ends_records() {
+    let (out, trace) = matches_native_keep("kqmio");
+    assert_eq!(out, "register listener: 1 receipt(s), all clean: yes\nstep 1: listener READ eof=0 data=1\n\
+                     register c1: 2 receipt(s), all clean: yes\nstep 2: c1 READ eof=0 data=4\nstep 2: c1 WRITE eof=0 data>0\n\
+                     step 3: listener READ eof=0 data=1\nregister c2: 1 receipt(s), all clean: yes\nstep 4: c2 READ eof=0 data=4\n\
+                     c1 said: one\nc2 said: two\nreply 1 rc=7\nreply 2 rc=7\nstep 5: c1 READ eof=1 data=0\nstep 5: c2 READ eof=1 data=0\n\
+                     b woke: signalled\npeer one ended exit=0 said: ok one\npeer two ended exit=0 said: ok two\n");
+    let kq = kqueue_wakes(&trace);
+    // Steps 1 and 3 wait for a peer whose connect comes 250 ms after its go: a wake each, by construction. The others may find their
+    // event already there when the call looks.
+    assert!(kq.len() >= 2, "the two connects are wakes: {kq:?}");
+    assert!(kq.iter().all(|(w, _, ev)| matches!(w.at, WakeAt::Idle { .. }) && w.clock > 0 && !ev.is_empty()),
+        "each is taken at the idle point, after a real wait, and carries events: {kq:?}");
+    let total: u64 = wakes(&trace).iter().map(|w| w.clock).sum();
+    assert!(total < 5 * TICKS_PER_SEC, "the clock moved by the peers' waits ({total} ticks), not by B's 60 s ({}): {:?}", 60 * TICKS_PER_SEC, wakes(&trace));
+    let listener_reads = kq.iter().filter(|(_, _, ev)| ev.iter().any(|e| e.filter == -1 && e.data == 1 && e.flags & 0x8000 == 0)).count();
+    assert!(listener_reads >= 2, "the listener's READ event, one pending connection, woke the waiter twice: {kq:?}");
+    // Every guest `kevent` on this kqueue carried a note, since its listener's knote is mirrored from the first registration.
+    let calls = kevent_calls(&trace);
+    assert!(!calls.is_empty() && calls.iter().all(|c| c.is_some()), "every call on the kqueue notes the host's events: {calls:?}");
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// Review Focus 3: a watched outside end is closed while it is registered in a kqueue. With room for one event and two connections writable,
+/// record drains both from the host and delivers the first; the second's event waits in the held queue. Closing that connection drops its
+/// knote, the guest's and the host's (no EV_DELETE: the host drops it with the descriptor), and the held event goes with it, so a later
+/// timed `kevent` returns 0 events at its timeout, as natively.
+#[test]
+fn closing_a_watched_outside_end_drops_its_knote() {
+    let (out, trace) = matches_native_keep("kqclose");
+    assert_eq!(out, "accepted both\nregister c1 rc=0\nregister c2 rc=0\nfirst: 1 event(s): c1 WRITE eof=0 data>0\n\
+                     after closing c2: 0 event(s)\nafter closing c1: 0 event(s)\npeer one ended exit=5 said: \npeer two ended exit=5 said: \n");
+    let calls = kevent_calls(&trace);
+    assert_eq!(calls.len(), 5, "five kevent calls: {calls:?}");
+    // The two registrations and the call that delivered c1's event, then the two timed calls: c1 is still mirrored at the first, and the
+    // second has no mirrored knote left, so it carries no note at all.
+    assert_eq!((calls[0].as_ref().map(Vec::len), calls[1].as_ref().map(Vec::len)), (Some(0), Some(0)), "{calls:?}");
+    let first = calls[2].as_ref().expect("the call that delivered an event is noted");
+    assert!(first.len() == 1 && first[0].filter == -2 && first[0].data > 0 && first[0].flags & 0x8000 == 0, "c1's WRITE event only: {first:?}");
+    assert_eq!(calls[3], Some(vec![]), "closing c2 left c1's knote mirrored, and nothing to deliver: {calls:?}");
+    assert_eq!(calls[4], None, "closing c1 left no mirrored knote: {calls:?}");
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// A listener with one client in the program and one outside it, both pending: the event's `data` is 2 (the model's count of the one and
+/// the host's of the other), and the connections accept in the order they arrived. `outside_first` is the arrival order: the outside client
+/// first leaves record holding it (the host's queue was drained to find the program's own connection, so no host event names it), the
+/// in-program client first leaves it in the host's queue.
+fn mixed(mode: &str, expect: &str, held_first: bool) {
+    let (out, trace) = matches_native_keep(mode);
+    assert_eq!(out, expect);
+    let calls = kevent_calls(&trace);
+    let delivered: Vec<&HostKevent> = calls.iter().flatten().flatten().collect();
+    assert_eq!(delivered.len(), 1, "one host event, the listener's: {calls:?}");
+    // The note carries the host's part of the count only (1, the outside client); the in-program client is the model's, added on both sides.
+    assert!(delivered[0].filter == -1 && delivered[0].data == 1 && delivered[0].flags & 0x8000 == 0,
+        "{} arrangement: the host part is one connection, the model's one is not recorded: {delivered:?}", if held_first { "held" } else { "host" });
+    let _ = std::fs::remove_file(&trace);
+}
+
+#[test]
+fn a_listener_with_clients_of_both_kinds_counts_both() {
+    mixed("kqmixed", "register listener rc=0\npeer says: connected\nwrite rc=7\nevent: listener READ eof=0 data=2\naccepted: outside\n\
+                      accepted: inproc\npeer ended exit=0 said: \n", true);
+    mixed("kqmixed2", "register listener rc=0\nwrite rc=7\npeer says: connected\nevent: listener READ eof=0 data=2\naccepted: inproc\n\
+                       accepted: outside\npeer ended exit=0 said: \n", false);
+}
+
+/// R-PAR5: a recorded kqueue wake whose kqueue no thread of this replay is blocked in `kevent` on is a divergence (exit 3, `DIVERGENCE`),
+/// never a wall and never a guess, and it names the kqueue. The unaltered recording replays clean.
+#[test]
+fn a_kqueue_wake_for_a_kqueue_nobody_waits_on_diverges() {
+    let (rec, trace) = record("kqmio");
+    assert_eq!(rec.code, Some(0), "kqmio records: {}", rec.stderr);
+    let mut named = 0;
+    let t = rewrite(&trace, "kq", |ev| {
+        let i = ev.iter().position(|e| matches!(e, Event::OutsideWake(w) if w.ready.iter().any(|r| matches!(r, WakeReady::Kqueue { .. })))).expect("a kqueue wake");
+        let Event::OutsideWake(w) = &mut ev[i] else { unreachable!() };
+        let kq = w.ready.iter_mut().find_map(|r| match r { WakeReady::Kqueue { kq, .. } => Some(kq), _ => None }).unwrap();
+        named = *kq + 1; // a descriptor the program has open and that no thread waits in kevent on
+        *kq = named;
+    });
+    assert_diverges(&t, &format!("outside wake names kqueue {named}, which no thread waits on in kevent in this replay"));
+    let ok = util::run_bounded(util::bin(), &["replay", trace.to_str().unwrap()], &[], BOUND);
+    assert_eq!(ok.code, Some(0), "the unaltered recording replays clean: {}", ok.stderr);
+    let _ = (std::fs::remove_file(&t), std::fs::remove_file(&trace));
 }
