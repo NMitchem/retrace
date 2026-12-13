@@ -29,8 +29,8 @@ And when not to:
 ## What it runs, and where it stops
 
 Besides programs you build yourself, retrace runs Homebrew's `jq`, the CPython interpreter, Homebrew's `node`
-with its JIT on, tokio programs, a server and client in one program included and a server or client of another program, Xcode's `git` for local work, and most of `/bin`
-and `/usr/bin`. These are the limits you'll hit first.
+with its JIT on, tokio programs, Xcode's `git` for local work, and most of `/bin` and `/usr/bin`. A server and client in
+one program, and a server or client of another program, run too. These are the limits you'll hit first.
 
 **macOS 26 or 27 on Apple Silicon only.** retrace depends on measured behaviour of macOS internals (dyld,
 libpthread, libdispatch, the shared cache), so an OS update can break it, and another major is refused until it's
@@ -110,7 +110,7 @@ connects to it) while its threads and timers run. A blocking `accept`, `read` or
 a `select` each wait for the other program as they do natively: the thread parks, the program's other threads and
 timers go on, and the thread wakes when the other program answers. The recording keeps each answer and the
 connection's two addresses, so a replay needs no other program, and `last-write` at a read of its bytes names
-the other program's recording. When nothing in the program can run, the recorder waits in real time, as the program
+the other program's recording when that program was recorded. When nothing in the program can run, the recorder waits in real time, as the program
 would natively, and the program's clock moves by the time waited. retrace notices the answer when a thread blocks,
 so a thread that computes without blocking delays it. Two things differ from native. A `kevent`, `poll` or
 `select` that wakes because of something inside the program reports what is ready inside the program, so a

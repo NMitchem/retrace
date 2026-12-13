@@ -1,8 +1,14 @@
-// M55 t5 gate (spec §3k; t0 §T0-tokio). Nine programs built with tokio `=1.54.1`, `features = ["full"]`, from
-// the repo-owned crate `crates/retrace-guest/tokio` (its own workspace, built offline from a committed lock):
-// each is run natively, recorded and replayed twice, and its line is pinned by value. Before M55 every one
-// stopped at `socketpair (syscall 135)`, the first call of tokio's I/O driver. The crate is built once per test
-// process with the toolchain that runs the tests; if it will not build offline every test announces a skip.
+// M55 t5 gate (spec §3k; t0 §T0-tokio), widened by M65 and M66. Thirteen programs from the repo-owned crate
+// `crates/retrace-guest/tokio` (its own workspace, built offline from a committed lock): twelve built with tokio
+// `=1.54.1`, `features = ["full"]`, and `std_tcp_threads`, which uses std threads alone. Each is run natively, recorded
+// and replayed twice. The first nine (the two runtimes, a signal stream, a channel with `spawn_blocking`, `fs`, `select!`,
+// libtest's `tk_test`, and `tk_kill` and `tk_kill_mt`) are pinned by value, `tk_kill_mt` as its refusal; before M55
+// each stopped at `socketpair (syscall 135)`, the first call of tokio's I/O driver. The other four are TCP programs that
+// compare their whole output with native and assert on the recording's connection notes: an echo server and client in one
+// program (`tk_tcp_echo`, and `std_tcp_threads` with threads alone), whose connections are inside the program, and a tokio
+// server and a tokio client of another program (`tk_tcp_outside_server`, `tk_tcp_outside_client`), whose recordings hold a
+// wake. The crate is built once per test process with the toolchain that runs the tests; if it will not build offline
+// every test announces a skip.
 // `tk_test` is a libtest binary, so its output carries timing text: only its `signal_usr1` line and result
 // prefix are compared with native, and the record and both replays must still agree byte for byte.
 mod util;

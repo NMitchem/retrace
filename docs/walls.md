@@ -90,6 +90,9 @@ it. What still stops here, each line naming the call and its descriptor:
 - On a TCP connection inside the program, `setsockopt` of `SO_SNDBUF`, `SO_RCVBUF`, `SO_SNDLOWAT` or
   `SO_RCVLOWAT`, because the model's buffer sizes would no longer match the host's, and `sendmsg` and `sendmsg_x`
   (any), because a message header's iovec isn't translated. Use `send`, `sendto`, `write` or `writev`.
+- `recvmsg` and `recvmsg_x` on any socket, because they write through the message header's iovec, which retrace doesn't
+  translate (`recvmsg (syscall 27), which writes through a pointer inside a struct`). Use `recv`, `recvfrom`, `read` or
+  `readv`.
 - On a connection to a program outside this one, a `sendmsg` that the host takes only part of, because its message
   header's iovec isn't translated and a message can't go in pieces (`sendmsg on fd N, connected to a program
   outside this one, would have to go in pieces: its message's buffers are not translated`). A message the host takes

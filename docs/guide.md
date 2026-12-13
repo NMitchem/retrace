@@ -191,7 +191,9 @@ whole object an ordinary `last-write` makes for the sender's buffer, `kind` and 
 another program keeps `kind` `syscall` and gains `received`: `outside` (true), `fd`, `conn` (`local` and `peer`,
 as `127.0.0.1:5000` or `[::1]:5000`; null for a pipe a child holds), `offset` and `recording`, the path of the
 one recording that holds the other end and sent the byte, or null when there is none or more than one. With more than one,
-`candidates` lists their paths. `explain` prints the same sentence under the read it names.
+`candidates` lists their paths. `explain` prints the same sentence under the read it names. Each address is the one the program that read the byte
+saw: a server that listens on an IPv6 socket and accepts an IPv4 client sees `[::ffff:127.0.0.1]:5000`, where the
+client's recording names the same connection `127.0.0.1:5000`, and the two are still found to be one connection.
 
 `explain` crosses the connection as one more step. The `retrace:` lines name the read, then `received from
 sendto (133) on thread 1`, then the sender's lines: the store that copied the bytes into the send buffer, and
@@ -229,9 +231,10 @@ ended: it stops without an ending: its process was killed, or its recorder stopp
 ```
 
 The first is a child its program killed: under `record --children` the child's recording is kept beside the
-parent's, and the parent's summary lists the child with the same words. The second is a program that stopped at a
-wall, with the line `retrace record` printed. The third is a recorder that stopped of its own bug, or at a wall
-`retrace replay` doesn't meet itself, which can't be told from a process killed from outside. With `--json` the
+parent's, and the parent's summary lists the child in nearly the same words (the third form without its leading
+`it`). The second is a program that stopped at a wall `retrace replay` meets itself too (the deadlock wall, for
+one), with the line `retrace record` printed. The third is a recorder that stopped of its own bug, or at a wall only
+`retrace record` meets (`chroot`, for one), which can't be told from a process killed from outside. With `--json` the
 summary has an `ended` object in place of `ending`: `{"kind": "killed", "parent": …, "at": …, "landmark": …}`,
 `{"kind": "wall", "line": …}` or `{"kind": "stopped", "landmark": …}`.
 

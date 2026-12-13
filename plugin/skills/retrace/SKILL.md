@@ -42,8 +42,6 @@ sight of the assert that caught it.
 - Races that need preemption. Guest threads switch only when one blocks, so a race that depends on the scheduler
   interrupting a thread won't reproduce.
 
-Recordings are tens to hundreds of MiB. Delete them when you are done (last section).
-
 ## Record
 
 A program, static or dynamic, by path. The trace defaults to `<basename>.retrace`:
@@ -177,7 +175,9 @@ readable name alone), `offset` (into the function), `file` and `line`. Beyond th
   `right`); `threads`; `stdout_tail`; `stderr_tail`; `children` when child processes were recorded (each with `pid`,
   `thread`, the parent's thread that started it or null, `trace`, `ended` and `panics`).
 - `last-write`: `found`. When true, `kind` (`store`, `syscall` or `received`), `value_before`, `value_after`, and `frames` for a
-  store, `syscall` (`number`, `name`) for a kernel write, and for `received` (bytes sent over a pipe, socket pair or TCP connection inside the program) `sent` and `sender_last_write`. When false, `reason` (`start` or `exec`).
+  store, `syscall` (`number`, `name`) for a kernel write, and for `received` (sent inside the program) `sent` and
+  `sender_last_write`. A byte another program sent is a `syscall` with a `received` object: `outside`, `fd`, `conn`
+  (`local`, `peer`), `offset`, `recording` (null if not recorded) and `candidates`. When false, `reason` (`start`, `exec`).
 - `bt`: `frames`, each with `index`, `pc`, `function`, `offset`, `file` and `line`.
 - `value_before` and `value_after` are the bytes in memory order, in hex. Apple Silicon is little-endian, so
   `f401000000000000` is 500.
@@ -264,9 +264,9 @@ retrace: unsupported: chroot (syscall 61) - see https://github.com/NMitchem/retr
 ```
 
 The line names what the program did and links the section of `docs/walls.md` that explains it. That is retrace's
-limit, not a fault in the program: stop and debug by other means, or change the program so it doesn't do that under
-test. The recording up to the wall stays on disk: `retrace replay` runs it to the wall and exits 4, and `retrace
-debug`, `retrace gdbserver` and `retrace lldb` open it and run to its last record.
+limit, not a fault in the program. The recording up to the wall stays on disk: `retrace replay` runs it to the wall and
+exits 4, and `retrace debug`, `retrace gdbserver` and `retrace lldb` open it and run to its last record, so debug the
+run up to the wall there, or change the program so it doesn't do that under test.
 
 ## Clean up
 
