@@ -526,6 +526,9 @@ struct Listener {
     pending: VecDeque<u64>,
     nonblock: bool,
     nosigpipe: bool,
+    /// M66 (R-a3-sleep): a connection from inside the program was made to this listener, so it serves the program's own clients (a server
+    /// and a client of one program, whose waits are the program's alone) and not another program.
+    own_clients: bool,
 }
 
 /// M65: a connection to a program outside this one (an open file shared by its dups).
@@ -1072,7 +1075,7 @@ impl GuestKqueues {
         let (nonblock, nosigpipe, ..) = self.take_plain(fd, "listen")?;
         let id = self.tcp.next;
         self.tcp.next += 1;
-        self.tcp.listeners.insert(id, Listener { addr, backlog, open: 0, pending: VecDeque::new(), nonblock, nosigpipe });
+        self.tcp.listeners.insert(id, Listener { addr, backlog, open: 0, pending: VecDeque::new(), nonblock, nosigpipe, own_clients: false });
         self.tcp.bind(fd, FdKind::Listener(id));
         Ok(id)
     }
@@ -1087,6 +1090,18 @@ impl GuestKqueues {
     /// A socket the program made and the model holds no object for yet (before `listen` or `connect`).
     pub fn is_plain_socket(&self, fd: u64) -> bool { self.sock_types.contains_key(&fd) && self.kind_of(fd) == FdKind::Other }
     pub fn is_outside(&self, fd: u64) -> bool { matches!(self.tcp.kind_of(fd), Some(FdKind::Outside(_))) }
+
+    /// M66 (R-a3-sleep): does the program hold a descriptor another program can answer through: an open connection to another program, or
+    /// a listener that no connection from inside the program was made to (one that is there for a program outside to connect to; a listener
+    /// the program's own client connected to is the program's own server, and its waits are on the program's clock alone)? A pure function of
+    /// the model, built the same way on both sides.
+    pub fn holds_outside_connection(&self) -> bool {
+        self.tcp.fds.values().any(|k| match k {
+            FdKind::Outside(_) => true,
+            FdKind::Listener(id) => self.tcp.listeners.get(id).is_some_and(|l| !l.own_clients),
+            _ => false,
+        })
+    }
 
     fn new_tcp_end(&mut self, fd: u64, flags: PlainFlags, peer_open: bool) -> (u64, u64) {
         let (c, s) = (self.socks.next, self.socks.next + 1);
@@ -1107,7 +1122,9 @@ impl GuestKqueues {
         if !self.tcp.listeners.contains_key(&listener) { return Err(format!("connect: no listener {listener}")); }
         let flags = self.take_plain(fd, "connect")?;
         let (_, s) = self.new_tcp_end(fd, flags, true);
-        self.tcp.listeners.get_mut(&listener).expect("checked above").pending.push_back(s);
+        let l = self.tcp.listeners.get_mut(&listener).expect("checked above");
+        l.pending.push_back(s);
+        l.own_clients = true;
         self.activate_where(|w, _| w == FdKind::Listener(listener))?;
         self.refresh()
     }
@@ -2383,6 +2400,26 @@ mod tests {
         assert_eq!(g.mirrored_knotes(20).len(), 4, "the listener's two and the outside end's two");
         // The listener is mirrored, so a kqueue holding it has a mirrored knote.
         assert!(g.has_mirrored(20));
+    }
+
+    /// M66 (R-a3-sleep): a program holds a connection to another program from the accept (or connect) that made it until its last
+    /// descriptor for it closes, and a listener nothing in the program connected to from `listen` until its last close; a listener its own
+    /// client connected to, and an end of an in-program connection, are the program's own.
+    #[test]
+    fn a_program_holds_an_outside_connection_while_an_outside_end_or_a_listener_for_others_is_open() {
+        let mut g = GuestKqueues::default();
+        assert!(!g.holds_outside_connection(), "nothing open");
+        g.tcp_listen(L, vec![], 128).unwrap();
+        assert!(g.holds_outside_connection(), "a listener nothing in the program connected to");
+        let l = g.listener_of(L).unwrap();
+        g.tcp_connect_in(4, l).unwrap();
+        assert!(!g.holds_outside_connection(), "a listener that serves the program's own client is the program's own");
+        g.tcp_accept_outside(L, 9, &addrs()).unwrap();
+        assert!(g.holds_outside_connection(), "an end that is connected to another program");
+        g.close(L).unwrap();
+        assert!(g.holds_outside_connection(), "the listener is gone and the outside end is not");
+        g.close(9).unwrap();
+        assert!(!g.holds_outside_connection(), "an end of an in-program connection is neither");
     }
 
     /// M66: `EV_ONESHOT` is a wall on a listener's filter, whatever its clients, and still admitted on a connection to another program.

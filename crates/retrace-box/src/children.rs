@@ -123,13 +123,22 @@ impl Box_ {
         None
     }
 
-    /// M63 final I1, record only: an idle jump of the synthetic clock costs no host time, but a live child runs
-    /// in real time, so a guest timeout around it (a `WNOHANG` poll with a sleep, `wait-timeout`) would give the
-    /// child far less time than natively. While a child is unreaped, sleep the host for the jumped duration
-    /// (24 MHz ticks). The jump itself is unchanged, replay never sleeps (`stall` is set by record alone), and
-    /// the sleep is not added to `host_clock`.
-    pub(crate) fn sleep_for_child(&self, jump_ticks: u64) {
-        if self.stall.is_none() || !self.has_live_child() || jump_ticks == 0 { return; }
+    /// M66 (R-a3-sleep): does the program hold a connection to another program, or a listener one may connect to (`GuestKqueues::holds_outside_connection`)?
+    pub(crate) fn has_outside_connection(&self) -> bool { self.gkq.holds_outside_connection() }
+
+    /// M63 final I1, M66 (R-a3-sleep), record only: an idle jump of the synthetic clock costs no host time, but a live child
+    /// runs in real time, and so does a program that holds a connection to another program (or a listener one may connect to, that is, one
+    /// its own clients did not), so a
+    /// guest timeout around either (a `WNOHANG` poll with a sleep, `wait-timeout`, a non-blocking read polled between sleeps against a
+    /// budget on the program's own clock) would give the other side far less time than natively: charpente's `switchover` polled a
+    /// node that answered after the 30 s of its budget had gone by in two seconds. While a child is unreaped or such a descriptor is
+    /// open, sleep the host for the jumped duration (24 MHz ticks). The jump itself is unchanged, nothing new is recorded, replay never
+    /// sleeps (`stall` is set by record alone), and the sleep is not added to `host_clock`.
+    ///
+    /// The stall watch needs no restart for it: the sleep happens inside `schedule_after_block`, whose pick ends in
+    /// `stall_switched_in`, so the watch starts again after the host time spent here, and no thread is running while the box waits.
+    pub(crate) fn sleep_real_time_for_jump(&self, jump_ticks: u64) {
+        if self.stall.is_none() || !(self.has_live_child() || self.has_outside_connection()) || jump_ticks == 0 { return; }
         // A wrapped (huge) difference is not a jump; the clock never moves backwards.
         if jump_ticks > (1 << 62) { return; }
         let ticks = u128::from(jump_ticks) * 1_000_000_000 / u128::from(stall::TICKS_PER_SEC);

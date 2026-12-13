@@ -29,6 +29,8 @@
 //   tcp_peer_dyn gosend <port> <n> <tail>  connect to 127.0.0.1:<port>, read the go, send <n> bytes (byte i is (i * 31 + 7) & 255) 250 ms
 //                                 after it, then <tail>: "close" closes at once, "hold" reads until the program closes, "reset" waits 300 ms and
 //                                 resets the connection (SO_LINGER 0); print "sent <n> bytes", exit 0
+//   tcp_peer_dyn detach <mode> <args>...  start `<mode> <args>...` as a grandchild of the caller and exit 0 at once (the stdin and stdout pipes
+//                                 go to the grandchild): a peer the caller started and that is not its child
 //   tcp_peer_dyn goclose <port>   read the go, connect to 127.0.0.1:<port>, read a second go, close, exit 0
 //   tcp_peer_dyn goheld <port> <line>  read the go, connect to 127.0.0.1:<port>, send "<line>\n", print "connected" (so the program knows the
 //                                 connection is queued on its listener), then read until the program closes it, exit 0
@@ -68,6 +70,15 @@ static void go_delay(void) {
 }
 
 int main(int argc, char **argv) {
+    // M66: `detach <mode> <args>...` runs `<mode> <args>...` as a grandchild of whoever started it and exits at once, so the starter can reap
+    // its child and be left with a peer that is no child of its own (charpente's node is one: a program started it, not the program under test).
+    // The grandchild keeps this process's stdin and stdout, so the go and the lines go through the same pipes.
+    if (argc >= 3 && !strcmp(argv[1], "detach")) {
+        pid_t k = fork();
+        if (k < 0) return 7;
+        if (k == 0) { argv[1] = argv[0]; execv(argv[0], argv + 1); _exit(8); }
+        return 0;
+    }
     alarm(30);
     if (argc >= 3 && !strcmp(argv[1], "connect")) {
         struct sockaddr_in a;

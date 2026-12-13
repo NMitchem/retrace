@@ -290,6 +290,35 @@ fn another_thread_runs_while_a_waitall_read_is_parked() {
     let _ = std::fs::remove_file(&trace);
 }
 
+/// charpente's `switchover` wait (acceptance a3): a program that polls a connection to another program with a non-blocking read and a
+/// sleep, until a budget on its own clock runs out. Its peer is no child (a `detach`ed grandchild, the way charpente's node is no child of its
+/// CLI), so nothing is parked, nothing is watched and no child is alive at any of the idle jumps. Natively each sleep takes its real time and the
+/// peer's answer, 250 ms after the go, comes within the 3 s budget after about three sleeps. A recorder that let the clock jump to each sleep's
+/// deadline without waiting ran the 30 sleeps of the budget out in a few milliseconds, before the peer had answered, and the program printed
+/// "timeout". The line is the assertion; the sleeps counted in the recording show how many the program took.
+#[test]
+fn a_poll_loop_with_sleeps_waits_for_a_peer_that_is_no_child_in_real_time() {
+    let (out, trace) = matches_native_keep("pollsleep");
+    assert_eq!(out, "accepted\nreply: 100 bytes\npeer said: sent 100 bytes\n");
+    let sleeps = retrace_trace::Reader::open(&trace).unwrap().into_iter()
+        .filter(|e| matches!(e, Event::Syscall { num: 334 | 423, .. })).count();
+    assert!((2..=8).contains(&sleeps), "the program slept a few times for a peer 250 ms away, not the budget's 30: {sleeps}");
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// The listener's side of the same wait: a program that polls a non-blocking listener's `accept` with a sleep, for a client that is no child
+/// and connects 250 ms after the go. Until it connects, the program holds a listener and no other descriptor another program could answer
+/// through, so the listener is what makes an idle jump take its real time. The line is the assertion.
+#[test]
+fn an_accept_loop_with_sleeps_waits_for_a_client_that_is_no_child_in_real_time() {
+    let (out, trace) = matches_native_keep("pollaccept");
+    assert_eq!(out, "connected\nread: hello\nreply rc=4\npeer said: ack\n");
+    let sleeps = retrace_trace::Reader::open(&trace).unwrap().into_iter()
+        .filter(|e| matches!(e, Event::Syscall { num: 334 | 423, .. })).count();
+    assert!((2..=8).contains(&sleeps), "the program slept a few times for a client 250 ms away, not the budget's 30: {sleeps}");
+    let _ = std::fs::remove_file(&trace);
+}
+
 /// The same 4 MiB `MSG_WAITALL` read through `recvfrom` with an address and its length. The kernel writes the length (0 on a stream
 /// socket) in a window of its own, so the first piece's park landmark holds that write beside the bytes of the piece, and replay applies it
 /// without calling it part of the piece. Recorded and replayed twice, as native runs it.

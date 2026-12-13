@@ -3,7 +3,7 @@
 //! on their landmarks. This file is what only record can do, because only record has a host: it learns what
 //! replay cannot recompute (a listener's address, a connect's verdict, which connection an accept took) and makes
 //! the host agree with the model before a read. Everything here is record-only and guarded by `self.stall` (the
-//! guard `sleep_for_child` uses); replay never touches a host descriptor.
+//! guard `sleep_real_time_for_jump` uses); replay never touches a host descriptor.
 //!
 //! - `net_note`: after a forwarded `listen`, `connect` or host `accept`, the note for the landmark;
 //! - `accept_held`: an accept on a guest listener answered from the connections record already holds;

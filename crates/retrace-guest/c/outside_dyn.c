@@ -24,6 +24,12 @@
 //   outside_dyn timeobefore <peer> the same with the timeout set before connect, then a read that waits for the peer's "hello"
 //   outside_dyn peerclose <peer>  a `goclose` peer connects at the first go and closes at the second: a parked accept, then a parked read
 //                                 that returns 0, so a recording holds exactly two wakes, the second with POLLHUP
+//   outside_dyn pollsleep <peer>  charpente's `switchover` wait: a `gosend` peer that is no child of the program (started through `detach`, which is
+//                                 reaped at once) sends 100 bytes 250 ms after the go; the program polls its connection with a non-blocking read and a
+//                                 100 ms sleep, for at most 3 s on its own clock, and prints "reply: 100 bytes" or "timeout"
+//   outside_dyn pollaccept <peer> the listener's side: a non-blocking `accept` polled with 100 ms sleeps for at most 3 s on the program's own clock,
+//                                 for a `goconnect` client that is no child (started through `detach`) and connects 250 ms after the go; prints
+//                                 "connected" (then the client's line and the peer's reply) or "timeout"
 //   outside_dyn waitallaccept <peer> accept, a recv(MSG_WAITALL) of 6 bytes, then a second accept that must park, each with its own peer
 //   outside_dyn waitall4m <peer>  a recv(MSG_WAITALL) of 4 MiB (more than the host's receive buffer) from a `gosend` peer that sends 4 MiB and closes;
 //                                 `waitall8m` the same with 8 MiB; `waitallshort` asks for 4 MiB and the peer closes after 1 MiB; `waitallthread` is
@@ -130,7 +136,7 @@ static int listener(int *port) {
 struct peer { pid_t pid; int go; int out; };
 
 /// Start `path mode arg1 [arg2 [arg3]]`. The peer's stdin is a new pipe (the go) and its stdout another (what it prints).
-static struct peer spawn_peer3(const char *path, const char *mode, const char *arg1, const char *arg2, const char *arg3) {
+static struct peer spawn_peer5(const char *path, const char *mode, const char *arg1, const char *arg2, const char *arg3, const char *arg4, const char *arg5) {
     int gofd[2], outfd[2];
     if (pipe(gofd) != 0 || pipe(outfd) != 0) { RC("pipe", -1); exit(1); }
     posix_spawn_file_actions_t fa;
@@ -141,7 +147,7 @@ static struct peer spawn_peer3(const char *path, const char *mode, const char *a
     posix_spawn_file_actions_addclose(&fa, gofd[1]);
     posix_spawn_file_actions_addclose(&fa, outfd[0]);
     posix_spawn_file_actions_addclose(&fa, outfd[1]);
-    char *av[6] = { (char *)path, (char *)mode, (char *)arg1, (char *)arg2, (char *)arg3, 0 };
+    char *av[8] = { (char *)path, (char *)mode, (char *)arg1, (char *)arg2, (char *)arg3, (char *)arg4, (char *)arg5, 0 };
     pid_t pid = 0;
     int rc = posix_spawn(&pid, path, &fa, 0, av, environ);
     if (rc != 0) { SAY("posix_spawn rc=%d", rc); exit(1); }
@@ -149,6 +155,9 @@ static struct peer spawn_peer3(const char *path, const char *mode, const char *a
     close(outfd[1]);
     struct peer p = { pid, gofd[1], outfd[0] };
     return p;
+}
+static struct peer spawn_peer3(const char *path, const char *mode, const char *arg1, const char *arg2, const char *arg3) {
+    return spawn_peer5(path, mode, arg1, arg2, arg3, 0, 0);
 }
 static struct peer spawn_peer(const char *path, const char *mode, const char *arg1, const char *arg2) {
     return spawn_peer3(path, mode, arg1, arg2, 0);
@@ -1217,6 +1226,93 @@ static void mode_selectbad(const char *peer) {
     close(l);
 }
 
+/// charpente's `switchover` wait: a non-blocking read of a connection to a program that is no child of this one (the peer is started through
+/// `detach`, which exits at once and is reaped), then a sleep, again and again until a budget on the program's own clock runs out. Natively each
+/// sleep takes its real time, so the peer's answer, 250 ms after the go, comes within the budget. Sleeping 100 ms keeps the loop short enough that a
+/// recorder that let the clock jump without waiting would run the whole budget out before the peer answered.
+static void mode_pollsleep(const char *peer) {
+    int port;
+    int l = listener(&port);
+    char ps[16];
+    snprintf(ps, sizeof ps, "%d", port);
+    struct peer p = spawn_peer5(peer, "detach", "gosend", ps, "100", "close", 0);
+    int st = 0;
+    if (waitpid(p.pid, &st, 0) != p.pid || !WIFEXITED(st) || WEXITSTATUS(st) != 0) { SAY("the detaching process did not end cleanly"); exit(1); }
+    int c = accept(l, 0, 0);
+    if (c < 0) { RC("accept", c); exit(1); }
+    SAY("accepted");
+    int fl = fcntl(c, F_GETFL);
+    if (fcntl(c, F_SETFL, fl | O_NONBLOCK) != 0) { RC("F_SETFL", -1); exit(1); }
+    go_now(&p);
+    long t0 = now_ms(), n;
+    char buf[16384];
+    for (;;) {
+        n = recv(c, buf, sizeof buf, 0);
+        if (n >= 0 || errno != EAGAIN) break;
+        if (now_ms() - t0 >= 3000) break;
+        usleep(100000);
+    }
+    if (n > 0) SAY("reply: %ld bytes", n);
+    else if (n == 0) SAY("closed");
+    else if (errno == EAGAIN) SAY("timeout");
+    else SAY("error errno=%s", en(errno));
+    char said[128];
+    int k = 0;
+    ssize_t r;
+    while (k < (int)sizeof said - 1 && (r = read(p.out, said + k, sizeof said - 1 - k)) > 0) k += (int)r;
+    said[k] = 0;
+    if (k > 0 && said[k - 1] == '\n') said[k - 1] = 0;
+    SAY("peer said: %s", said);
+    close(c);
+    close(l);
+}
+
+/// The listener's side of the same wait: a server that polls a non-blocking listener with `accept` and a sleep, for at most 3 s on its own
+/// clock, for a client that is no child of the program (a `detach`ed `goconnect`, which connects 250 ms after the go). Until the client
+/// connects the program holds a listener and nothing else that another program could answer through.
+static void mode_pollaccept(const char *peer) {
+    int port;
+    int l = listener(&port);
+    char ps[16];
+    snprintf(ps, sizeof ps, "%d", port);
+    int fl = fcntl(l, F_GETFL);
+    if (fcntl(l, F_SETFL, fl | O_NONBLOCK) != 0) { RC("F_SETFL", -1); exit(1); }
+    struct peer p = spawn_peer5(peer, "detach", "goconnect", ps, "hello", 0, 0);
+    int st = 0;
+    if (waitpid(p.pid, &st, 0) != p.pid || !WIFEXITED(st) || WEXITSTATUS(st) != 0) { SAY("the detaching process did not end cleanly"); exit(1); }
+    go_now(&p);
+    long t0 = now_ms();
+    int c;
+    for (;;) {
+        c = accept(l, 0, 0);
+        if (c >= 0 || errno != EAGAIN) break;
+        if (now_ms() - t0 >= 3000) break;
+        usleep(100000);
+    }
+    if (c < 0) {
+        if (errno == EAGAIN) SAY("timeout"); else SAY("error errno=%s", en(errno));
+        close(l);
+        return;
+    }
+    SAY("connected");
+    // The accepted end copies the listener's O_NONBLOCK: read the client's line with a blocking end.
+    fl = fcntl(c, F_GETFL);
+    fcntl(c, F_SETFL, fl & ~O_NONBLOCK);
+    char line[64];
+    readline(c, line, sizeof line);
+    SAY("read: %s", line);
+    RC("reply", write(c, "ack\n", 4));
+    char said[128];
+    int k = 0;
+    ssize_t r;
+    while (k < (int)sizeof said - 1 && (r = read(p.out, said + k, sizeof said - 1 - k)) > 0) k += (int)r;
+    said[k] = 0;
+    if (k > 0 && said[k - 1] == '\n') said[k - 1] = 0;
+    SAY("peer said: %s", said);
+    close(c);
+    close(l);
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     if (argc < 3) { SAY("usage: outside_dyn <mode> <peer>"); return 2; }
@@ -1241,6 +1337,8 @@ int main(int argc, char **argv) {
     else if (!strcmp(m, "waitalltimeo")) mode_waitalltimeo(peer);
     else if (!strcmp(m, "waitallsmall")) mode_waitallsmall(peer);
     else if (!strcmp(m, "waitallreset")) mode_waitallreset(peer);
+    else if (!strcmp(m, "pollsleep")) mode_pollsleep(peer);
+    else if (!strcmp(m, "pollaccept")) mode_pollaccept(peer);
     else if (!strcmp(m, "entrywake")) mode_entrywake(peer);
     else if (!strcmp(m, "writevbad")) mode_writevbad(peer, 1);
     else if (!strcmp(m, "writevbadroom")) mode_writevbad(peer, 0);

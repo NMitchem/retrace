@@ -115,7 +115,10 @@ a `select` each wait for the other program as they do natively: the thread parks
 timers go on, and the thread wakes when the other program answers. The recording keeps each answer and the
 connection's two addresses, so a replay needs no other program, and `last-write` at a read of its bytes names
 the other program's recording when that program was recorded. When nothing in the program can run, the recorder waits in real time, as the program
-would natively, and the program's clock moves by the time waited. retrace notices the answer when a thread blocks,
+would natively, and the program's clock moves by the time waited. A sleep or timed wait takes the real time it names while
+the program holds a connection to another program or a listener that nothing in the program connected to, as it does while a child runs, so a loop that polls a
+connection with a non-blocking read and a sleep, against a budget on the program's own clock, gives the other program the
+time it has natively. retrace notices the answer when a thread blocks,
 so a thread that computes without blocking delays it. Three things differ from native. A `kevent`, `poll` or
 `select` that wakes because of something inside the program reports what is ready inside the program, so a
 connection from another program that is ready at the same moment shows up on the next call, where natively both

@@ -9719,8 +9719,9 @@ impl Box_ {
                 break;
             }
             self.synthetic_tsc = target;
-            // M63's sleep for a live child, unless the look above already waited the jump out.
-            if !waited { self.sleep_for_child(jump); }
+            // M63's sleep for a live child, and M66's for a program that holds a connection to another program, unless the look above
+            // already waited the jump out.
+            if !waited { self.sleep_real_time_for_jump(jump); }
             self.fire_due_timers();
             self.fire_itimer();
             if self.itimer.has_terminal() { return Ok(()); }
