@@ -14,11 +14,12 @@ use crate::streams::StreamIndex;
 /// The recordings of a run that hold the other end of a connection, for one byte of it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PeerLookup {
-    /// The one recording that holds it.
+    /// The one recording that holds the connection and sent the byte.
     Found(PathBuf),
-    /// No recording of the run holds it: the other program was not recorded, or its recording is not here.
+    /// No recording of the run sent it: the other program was not recorded, its recording is not here, or the only recordings that hold
+    /// the connection (by its addresses) never sent that byte on it.
     NotRecorded,
-    /// More than one recording holds a connection with these addresses that carried the byte (a port reused within one run). None is
+    /// More than one recording holds a connection with these addresses and sent the byte (a port reused within one run). None is
     /// picked; every one is named, in path order.
     Many(Vec<PathBuf>),
 }
@@ -85,29 +86,40 @@ fn run_recordings(trace: &Path) -> Vec<PathBuf> {
     all
 }
 
-/// Whether the recording at `path` noted a connection that is the other end of `ours`. A recording that cannot be read is not one.
+/// Whether `path` begins as a recording: this build's magic and a whole host record, which are the first few bytes and at most 4 KiB. A
+/// run's candidates include the bare stem of a trace named `prog.retrace`, which is `prog`: possibly the program itself, which a full load
+/// would read to its last byte before finding that it is not a recording.
+fn is_recording(path: &Path) -> bool { matches!(retrace_trace::Reader::host(path), Ok(Some(_))) }
+
+/// Whether the recording at `path` noted a connection that is the other end of `ours`. A file that is not a recording, and a recording that
+/// cannot be read, is not one.
 fn holds(path: &Path, ours: &ConnAddrs) -> bool {
+    if !is_recording(path) { return false; }
     let Ok(t) = DecodedTrace::load(path) else { return false };
     t.events().iter().any(|e| matches!(e,
         Event::Syscall { net: Some(NetNote::Accepted(AcceptFrom::Outside { conn }) | NetNote::Connect(ConnectVerdict::Outside { conn })), .. }
             if mirrors(ours, conn)))
 }
 
-/// The recording of the run that holds the other end of `conn`, which the recording at `trace` noted, for the byte at `offset` of the
-/// direction named by `dir_sent_by_peer` (true: what the other program sent, so the program `trace` holds read it; false: what it
-/// received). A connection whose addresses cannot both be read was reset before it could be named: nothing is its mirror.
+/// The recordings of the run, other than `trace` itself, that noted a connection which is the other end of `conn`: those that hold it by
+/// its addresses, whether or not they sent anything on it.
+fn holders(trace: &Path, conn: &ConnAddrs) -> Vec<PathBuf> {
+    run_recordings(trace).into_iter().filter(|p| holds(p, conn)).collect()
+}
+
+/// The recording of the run that sent the byte at `offset` of the direction named by `dir_sent_by_peer` (true: what the other program sent,
+/// so the program `trace` holds read it; false: what it received) on the connection `conn`, which the recording at `trace` noted. A
+/// connection whose addresses cannot both be read was reset before it could be named: nothing is its mirror.
 ///
-/// One recording that holds the mirror is the answer. More than one is told apart by the byte: each one's own stream index (a replay of
-/// it) keeps the recordings whose calls in that direction carried it, and one left is the answer. A caller holds no VM of its own while
-/// this runs: with several candidates it replays them, and a process holds one.
+/// A recording is the answer only if it carried the byte, however many hold the connection: the addresses alone say the connection was
+/// one of the program's, and a port reused within a run, or a recording that was copied from another run, can hold them without the byte.
+/// Each recording that holds the mirror is replayed for its own stream index, which keeps those whose calls in that direction covered the
+/// offset. None left is `NotRecorded`, one is the answer and several are all named. A caller holds no VM of its own while this runs: it
+/// replays the candidates, and a process holds one.
 pub fn find_peer(trace: &Path, conn: &ConnAddrs, offset: u64, dir_sent_by_peer: bool) -> Result<PeerLookup, String> {
     if !nameable(conn) { return Ok(PeerLookup::NotRecorded); }
-    let mut hits: Vec<PathBuf> = run_recordings(trace).into_iter().filter(|p| holds(p, conn)).collect();
-    if hits.len() <= 1 {
-        return Ok(hits.pop().map_or(PeerLookup::NotRecorded, PeerLookup::Found));
-    }
     let mut carried = Vec::new();
-    for p in hits {
+    for p in holders(trace, conn) {
         if StreamIndex::of_recording(&p)?.outside_carried(dir_sent_by_peer, offset, |theirs| mirrors(conn, theirs)) { carried.push(p); }
     }
     Ok(match carried.len() {
@@ -235,8 +247,11 @@ mod tests {
         }
     }
 
+    /// Which recordings hold the other end of a connection by its addresses: an accept or a connect noted for the mirrored pair, in any
+    /// recording of the run but the one asking. Whether a holder sent the byte is `find_peer`'s own question, answered by replaying it
+    /// (`streamchase_e2e`), which a recording written with no program behind it cannot be.
     #[test]
-    fn one_recording_that_holds_the_mirror_is_found_and_none_is_not_recorded() {
+    fn the_holders_of_a_connection_are_the_recordings_that_noted_its_mirror() {
         let d = scratch("find");
         let ours = conn(v4(5000, 1), v4(50321, 1));
         let theirs = conn(v4(50321, 1), v4(5000, 1));
@@ -244,15 +259,40 @@ mod tests {
         recording_with(&d.join("t.child-1.retrace"), vec![NetNote::Connect(ConnectVerdict::Outside { conn: theirs.clone() })]);
         recording_with(&d.join("t.child-2.retrace"), vec![NetNote::Accepted(AcceptFrom::Outside { conn: conn(v4(7000, 1), v4(7001, 1)) })]);
         let from = d.join("t.retrace");
-        assert_eq!(find_peer(&from, &ours, 0, true), Ok(PeerLookup::Found(d.join("t.child-1.retrace"))));
+        assert_eq!(holders(&from, &ours), [d.join("t.child-1.retrace")]);
         // Asked from the child that holds `theirs`, the same connection has no mirror anywhere: the root holds none, and the other child's pair is
         // another connection.
-        assert_eq!(find_peer(&d.join("t.child-1.retrace"), &theirs, 0, true), Ok(PeerLookup::NotRecorded));
-        // An accept noted for the same pair is as good as a connect: the recording that holds it is the one found, whichever direction is asked.
-        std::fs::remove_file(d.join("t.child-1.retrace")).unwrap();
-        recording_with(&d.join("t.child-2.retrace"), vec![NetNote::Accepted(AcceptFrom::Outside { conn: theirs })]);
-        assert_eq!(find_peer(&from, &ours, 7, true), Ok(PeerLookup::Found(d.join("t.child-2.retrace"))));
-        assert_eq!(find_peer(&from, &ours, 7, false), Ok(PeerLookup::Found(d.join("t.child-2.retrace"))));
+        assert_eq!(holders(&d.join("t.child-1.retrace"), &theirs), Vec::<PathBuf>::new());
+        // An accept noted for the same pair is as good as a connect.
+        recording_with(&d.join("t.child-2.retrace"), vec![NetNote::Accepted(AcceptFrom::Outside { conn: theirs.clone() })]);
+        assert_eq!(holders(&from, &ours), [d.join("t.child-1.retrace"), d.join("t.child-2.retrace")]);
+        // A connection that cannot be named has no holder, and no directory is read for it.
+        assert_eq!(find_peer(&from, &conn(v4(5000, 1), vec![]), 0, true), Ok(PeerLookup::NotRecorded));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The bare stem of `prog.retrace` is `prog`, which can be the program itself: a file that does not begin as a recording is no holder,
+    /// and costs its header, not a decode of the whole file.
+    #[test]
+    fn a_file_that_is_not_a_recording_is_skipped_without_a_load() {
+        let d = scratch("notrec");
+        let ours = conn(v4(5000, 1), v4(50321, 1));
+        let theirs = conn(v4(50321, 1), v4(5000, 1));
+        recording_with(&d.join("prog.retrace"), vec![]);
+        recording_with(&d.join("prog.child-1.retrace"), vec![NetNote::Connect(ConnectVerdict::Outside { conn: theirs })]);
+        // The program: no magic, megabytes long. And one whose magic is another build's, and an empty file.
+        std::fs::write(d.join("prog"), vec![0xcf; 8 << 20]).unwrap();
+        let mut other = retrace_trace::TRACE_MAGIC.to_vec();
+        other[3] ^= 0xff;
+        other.resize(4096, 0);
+        std::fs::write(d.join("prog.child-2.retrace"), other).unwrap();
+        std::fs::write(d.join("prog.child-3.retrace"), b"").unwrap();
+        let from = d.join("prog.retrace");
+        let decodes = retrace_trace::decode_count();
+        assert_eq!(holders(&from, &ours), [d.join("prog.child-1.retrace")]);
+        assert_eq!(retrace_trace::decode_count() - decodes, 1, "only the one recording was decoded");
+        assert!(is_recording(&d.join("prog.child-1.retrace")));
+        for not in ["prog", "prog.child-2.retrace", "prog.child-3.retrace"] { assert!(!is_recording(&d.join(not)), "{not}"); }
         let _ = std::fs::remove_dir_all(&d);
     }
 }

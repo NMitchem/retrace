@@ -2832,8 +2832,8 @@ fn loc_text(j: &J) -> String {
 }
 
 /// M66 (D8): the `received` object of a byte another program sent: the descriptor read, the connection (`null` for a pipe a child holds), the
-/// byte's offset in what that program sent and its recording. `recording` is the one recording that holds the other end, and `null` when none
-/// does or more than one does; then `candidates` lists them. With no connection there is nothing to look for, so it is `null`.
+/// byte's offset in what that program sent and its recording. `recording` is the one recording that holds the other end and sent the byte, and
+/// `null` when none does or more than one does; then `candidates` lists them. With no connection there is nothing to look for, so it is `null`.
 fn outside_json(fd: u64, conn: Option<&retrace_trace::ConnAddrs>, offset: u64, peer: Option<&crate::peers::PeerLookup>) -> J {
     use crate::peers::{addr_text, PeerLookup};
     let path = |p: &std::path::Path| J::Str(p.to_string_lossy().into_owned());

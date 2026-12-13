@@ -927,6 +927,16 @@ fn main() {
         .status().expect("rustc tcpchase");
     assert!(status.success(), "tcpchase guest build failed");
 
+    // outchase: M66 — a client that asserts on a byte another program (`tcp_peer_dyn`) sent it over TCP. `-g` for file and line.
+    let src = format!("{}/rs/outchase.rs", env!("CARGO_MANIFEST_DIR"));
+    let bin = format!("{out}/outchase");
+    println!("cargo:rerun-if-changed={src}");
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+    let status = Command::new(rustc)
+        .args(["--target", "aarch64-apple-darwin", "-g", "-o", &bin, &src])
+        .status().expect("rustc outchase");
+    assert!(status.success(), "outchase guest build failed");
+
     // clockreads: M52 §3h — a full-std Rust binary that reads Instant::now() 4 000 000 times and
     // prints whether its own first and last readings are under one second apart. Same rustc recipe
     // as yieldspin.

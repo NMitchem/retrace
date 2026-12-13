@@ -613,3 +613,129 @@ fn a_killed_childs_send_is_found_in_its_recording() {
     assert_names(&root, &parent, first, &format!("; its recording is {}", kids[0].display()), Some(&kids[0]));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A copy of the recording at `src` as `dst`, every connection to another program it noted rewritten to `conn`: the recording a program that
+/// ran on those two addresses would have made. Nothing else changes, so it replays as it did.
+fn with_connection(src: &Path, dst: &Path, conn: &retrace_trace::ConnAddrs) {
+    use retrace_trace::{AcceptFrom, ConnectVerdict, Event, NetNote, Reader, Writer};
+    let host = Reader::host(src).unwrap().expect("a host record");
+    let (events, torn) = Reader::open_checked(src).unwrap();
+    assert!(!torn, "{src:?} is whole");
+    let mut w = Writer::create_with_host(dst, &host).unwrap();
+    for mut e in events {
+        if let Event::Syscall { net: Some(NetNote::Accepted(AcceptFrom::Outside { conn: c }) | NetNote::Connect(ConnectVerdict::Outside { conn: c })), .. } = &mut e {
+            *c = conn.clone();
+        }
+        w.append(&e).unwrap();
+    }
+}
+
+/// A run whose parent read 6 bytes from its child (`killchild`), with a second recording beside the child's that holds the other end of the
+/// same connection by its addresses and sent only 5 bytes on it: the `exchange` child's recording, made in another run and rewritten to the
+/// first run's addresses. Returns the directory, the parent's recording, the real child's, the short one's and the parent's connection.
+fn run_with_a_short_peer(tag: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf, Conn) {
+    let (dir, root, kids) = record_with_peers("killchild", tag);
+    let (other, _, other_kids) = record_with_peers("exchange", &format!("{tag}-short"));
+    let (parent, child, short) = (only_connection(&root), only_connection(&kids[0]), only_connection(&other_kids[0]));
+    let (heard, sent) = (parent.reads.iter().map(|r| r.ret).sum::<u64>(), short.writes.iter().map(|w| w.2).sum::<u64>());
+    assert_eq!((heard, sent), (6, 5), "\"alive\\n\" heard, \"ping\\n\" sent");
+    let short_path = dir.join("t.bin.child-77777.retrace");
+    with_connection(&other_kids[0], &short_path, &child.conn);
+    let _ = std::fs::remove_dir_all(&other);
+    (dir, root, kids[0].clone(), short_path, parent)
+}
+
+/// A recording that holds the other end of the connection, by its addresses, but never sent the byte is not where the byte came from: the
+/// only one there is says so by its address and is still not named. Byte 5 of what the child sent was never in a recording of this run that
+/// holds the connection; byte 0 is, in the one that sent it.
+#[test]
+fn a_lone_recording_that_holds_the_connection_but_not_the_byte_is_not_the_peer() {
+    let (dir, root, kid, short, parent) = run_with_a_short_peer("lone");
+    // The child that did send the byte is not in this directory: the short one is the only recording that holds the connection.
+    let away = dir.join("away");
+    std::fs::create_dir(&away).unwrap();
+    std::fs::rename(&kid, away.join(kid.file_name().unwrap())).unwrap();
+    let last = parent.reads.last().unwrap();
+    assert_eq!(last.offset, 5);
+    assert_names(&root, &parent, last, "; that program was not recorded", None);
+    // The same recording holds byte 0, which it sent.
+    assert_names(&root, &parent, &parent.reads[0], &format!("; its recording is {}", short.display()), Some(&short));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two recordings hold the connection and one sent the byte: it alone is named, as the answer and not as one of several. For a byte both
+/// sent, both are named.
+#[test]
+fn of_two_recordings_that_hold_the_connection_the_one_that_sent_the_byte_is_named() {
+    let (dir, root, kid, short, parent) = run_with_a_short_peer("carrier");
+    let last = parent.reads.last().unwrap();
+    assert_names(&root, &parent, last, &format!("; its recording is {}", kid.display()), Some(&kid));
+    let (rv, _) = ask_read(&root, last);
+    assert!(rv.get("candidates").is_none(), "one recording is the answer, not a list: {rv}");
+    let mut both = [kid.clone(), short.clone()];
+    both.sort();
+    let (rv, text) = ask_read(&root, &parent.reads[0]);
+    assert!(rv["recording"].is_null(), "{rv}");
+    let listed: Vec<&str> = rv["candidates"].as_array().unwrap_or_else(|| panic!("no candidates: {rv}")).iter().map(|v| v.as_str().unwrap()).collect();
+    assert_eq!(listed, both.iter().map(|p| p.to_str().unwrap()).collect::<Vec<_>>(), "{rv}");
+    let want = format!("{}; more than one recording holds that connection: {}, {}", came_from(&parent, 0), both[0].display(), both[1].display());
+    assert!(text.lines().any(|l| l == want), "want {want:?} in:\n{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A blocking write of 4 MiB that the host takes in pieces: each piece is counted on the connection when it goes in, so the pieces and the
+/// rest of the call are one run of bytes from 0 to 4 MiB, and a byte the peer read from the end of the stream is one the root's recording
+/// sent. Without that count every piece after the first starts again at the offset the call began at, the sends stop short of the end and
+/// the byte is nobody's. The program stamps the first byte of each 64 KiB block with the block's number, so that the last read to change a
+/// byte is the read of that block and not an earlier one that left the same value there.
+#[test]
+fn a_byte_past_the_first_piece_of_a_parked_write_is_found_in_the_senders_recording() {
+    let (dir, root, kids) = record_with_peers("drainwrite", "pieces");
+    assert_eq!(kids.len(), 1, "the godrain peer is recorded: {kids:?}");
+    let sends: Vec<_> = stream_ops(&root).into_iter().map(|(_, op, _)| op)
+        .filter(|op| op.write && matches!(op.key, Some(retrace_core::StreamKey::Outside { write: true, .. }))).collect();
+    assert!(sends.len() >= 2, "the write went in pieces: {sends:?}");
+    let mut next = 0;
+    for op in &sends {
+        assert_eq!(op.offset, next, "each piece starts where the one before it ended: {sends:?}");
+        next += op.spans.iter().map(|s| s.1).sum::<u64>();
+    }
+    assert_eq!(next, 4 << 20, "the sends add up to the whole write");
+    // The last stamped byte (block 63) is in one of the peer's reads, wherever the reads' edges fell.
+    let (peer, stamp) = (only_connection(&kids[0]), (4u64 << 20) - 65536);
+    let r = peer.reads.iter().find(|r| (r.offset..r.offset + r.ret).contains(&stamp)).unwrap_or_else(|| panic!("no read holds byte {stamp}: {:?}", peer.reads));
+    let first_piece = sends[0].spans.iter().map(|s| s.1).sum::<u64>();
+    assert!(stamp >= first_piece, "past the first piece ({first_piece} bytes)");
+    let at = ConnRead { landmark: r.landmark, buf: r.buf + (stamp - r.offset), ret: r.ret, offset: stamp };
+    assert_names(&kids[0], &peer, &at, &format!("; its recording is {}", root.display()), Some(&root));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `explain` says where the byte came from at the read that took it, with the connection and the other program's recording, and does not
+/// list the run's children as it does for a byte read from a file or a pipe: the connection already names the one that sent it.
+#[test]
+fn explain_names_the_connection_and_the_childs_recording() {
+    if !lldb_runs() {
+        util::announce("SKIPPED explain_names_the_connection_and_the_childs_recording: lldb did not run. This gate did NOT run.");
+        return;
+    }
+    let dir = fresh_dir("explain");
+    let trace = dir.join("t.bin");
+    let r = util::run_bounded(util::bin(), &["record", "--children", "-o", trace.to_str().unwrap(), retrace_guest::OUTCHASE, retrace_guest::TCP_PEER_DYN], &[], 300);
+    assert_eq!(r.code, Some(101), "record: {}\n{}", r.stderr, String::from_utf8_lossy(&r.stdout));
+    let kids = children_of(&dir);
+    assert_eq!(kids.len(), 1, "{kids:?}");
+    let c = only_connection(&trace);
+    let (text, _) = script(&trace, "explain", false);
+    let want = format!("retrace:   {}; its recording is {}", came_from(&c, 0), kids[0].display());
+    let at = text.lines().position(|l| l == want).unwrap_or_else(|| panic!("want {want:?} in:\n{text}"));
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines[at - 1].starts_with("retrace:   last write: syscall read on thread "), "it is the line under the read that took the byte: {text}");
+    assert!(!text.contains("file or pipe"), "the byte is not from a file or a pipe: {text}");
+    assert!(!text.contains("recorded children"), "{text}");
+    let (_, o) = script(&trace, "explain", true);
+    let lw = &o["panics"][0]["operand"]["origin"]["last_write"];
+    assert_eq!(lw["received"]["recording"], kids[0].to_str().unwrap(), "{o}");
+    assert_eq!(lw["received"]["offset"], 0, "{o}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

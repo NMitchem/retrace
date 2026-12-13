@@ -175,8 +175,9 @@ names the connection, the byte's offset in what that program sent, and that prog
 `it came from another program over 127.0.0.1:5000 <-> 127.0.0.1:50321, byte 4 of what it sent; its recording is
 /tmp/t.bin.child-4172.retrace`. The recording is looked for among the run's own: the root's (`X.retrace`) and
 every child's beside it (`X.child-<pid>.retrace`, a child's children included), so a program that talks to one of
-its siblings finds the sibling's. The line ends `; that program was not recorded` when no recording of the run
-holds the other end (the program ran without `--children`, or its recording is not beside this one), and
+its siblings finds the sibling's. A recording is named only if it holds the other end of the connection and sent that
+byte on it. The line ends `; that program was not recorded` when no recording of the run does (the program ran
+without `--children`, its recording is not beside this one, or its recording does not hold that byte), and
 `; more than one recording holds that connection: <path>, <path>` when a port was reused within the run and two
 recordings carried the byte; retrace names them all and picks none. A pipe a child holds has no connection, so it
 says `it came from outside the program (fd 5)`. A byte retrace has no send for, such as a file's, is named by its
@@ -188,7 +189,7 @@ and `source_address`, and `whole` is `false` if only the first byte was followed
 whole object an ordinary `last-write` makes for the sender's buffer, `kind` and `frames` included. A byte from
 another program keeps `kind` `syscall` and gains `received`: `outside` (true), `fd`, `conn` (`local` and `peer`,
 as `127.0.0.1:5000` or `[::1]:5000`; null for a pipe a child holds), `offset` and `recording`, the path of the
-one recording that holds the other end, or null when there is none or more than one. With more than one,
+one recording that holds the other end and sent the byte, or null when there is none or more than one. With more than one,
 `candidates` lists their paths. `explain` prints the same sentence under the read it names.
 
 `explain` crosses the connection as one more step. The `retrace:` lines name the read, then `received from

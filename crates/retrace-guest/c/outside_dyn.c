@@ -16,6 +16,9 @@
 //   outside_dyn pumpread <peer>   main connects to a `goserve` peer; thread A blocks reading the connection while thread B, runnable, prints
 //                                 and then sends the go that makes the peer write (realtime_resume's proxy pump)
 //   outside_dyn fullwrite <peer>  a blocking write of 4 MiB to a `godrain` peer, with the go sent first
+//   outside_dyn drainwrite <peer> the same with SIGPIPE at its default, so `record --children` records the `godrain` peer too, and with the
+//                                 first byte of each 64 KiB block stamped with the block's number: the write goes in pieces, and the peer's
+//                                 reads are bytes of them that a `last-write` can tell apart
 //   outside_dyn twoaccept <peer>  two threads blocked in accept on one listener, two `goconnect` peers; the results print sorted
 //   outside_dyn rcvtimeo <peer>   a 200 ms SO_RCVTIMEO read on a connection whose peer never sends
 //   outside_dyn timeobefore <peer> the same with the timeout set before connect, then a read that waits for the peer's "hello"
@@ -300,11 +303,15 @@ static void mode_pumpread(const char *peer) {
 // ---- fullwrite ----
 #define BIG (4 << 20)
 static unsigned char g_big[BIG];
+static int g_stamp;
 // The pattern has period 256, so it is written once and copied by doubling: a byte loop over 4 MiB is seconds of guest time on a loaded machine,
 // and the stall line ("has run 20 s without blocking") must not be what a row measures.
 static void fill_big(void) {
     for (long i = 0; i < 256; i++) g_big[i] = (unsigned char)(i * 31 + 7);
     for (long n = 256; n < BIG; n *= 2) memcpy(g_big + n, g_big, n);
+    // `drainwrite`: the first byte of each 64 KiB block is the block's number, so no two blocks are alike at their first byte and the last
+    // read to change a byte there is the read of that block (a `last-write` skips a write that leaves the value it found).
+    if (g_stamp) for (long i = 0; i < BIG; i += 65536) g_big[i] = (unsigned char)(i / 65536 + 1);
 }
 static void mode_fullwrite(const char *peer) {
     int port;
@@ -321,6 +328,11 @@ static void mode_fullwrite(const char *peer) {
     close(c);
     reap(&p, "peer");
     close(l);
+}
+static void mode_drainwrite(const char *peer) {
+    signal(SIGPIPE, SIG_DFL);
+    g_stamp = 1;
+    mode_fullwrite(peer);
 }
 
 // ---- twoaccept ----
@@ -556,6 +568,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(m, "siblings")) mode_siblings(peer);
     else if (!strcmp(m, "pumpread")) mode_pumpread(peer);
     else if (!strcmp(m, "fullwrite")) mode_fullwrite(peer);
+    else if (!strcmp(m, "drainwrite")) mode_drainwrite(peer);
     else if (!strcmp(m, "twoaccept")) mode_twoaccept(peer);
     else if (!strcmp(m, "rcvtimeo")) mode_rcvtimeo(peer);
     else if (!strcmp(m, "timeobefore")) mode_timeobefore(peer);
