@@ -54,6 +54,9 @@
 //                                 not ready), and a 200 ms timeout
 //   outside_dyn pollchild <peer>  the `goserve` peer's stdout pipe (a pipe a child holds) and the connection in one poll set with no
 //                                 timeout, while thread B, which prints and then sends the go the peer waits for, is the only thread that can run
+//   outside_dyn pollstdin <peer>  the program's standard input and a connection to a `goserve` peer in one poll set (the run decides what stdin
+//                                 is: `/dev/null` is ready at once, a pipe nothing writes to waits for the peer's line)
+//   outside_dyn selectfile <peer> a regular file (read and write sets) and the connection in one select
 //   outside_dyn selectmixed <peer> pollmixed's steps through select, and a write set
 //   outside_dyn selectbad <peer>  select over a listener and a descriptor that is not open (EBADF), the listener being a descriptor the host
 //                                 answers: the call fails after record has looked at the host
@@ -1006,6 +1009,39 @@ static void mode_pollchild(const char *peer) {
     SAY("read: %s", line);
     polled_finish(&s);
 }
+// ---- pollstdin, selectfile: a descriptor the model holds nothing for beside a connection to another program ----
+// The program's standard input (a console, `/dev/null` or a pipe its parent never writes, whichever the run gives it) or a regular file it
+// opens, in a set with the connection, as every interactive client has. The host answers both: the connection's `goserve` peer writes 250 ms
+// after the go, so a call whose other descriptor is ready at once returns before the peer speaks, and one whose other descriptor is quiet waits
+// for it.
+static void mode_pollstdin(const char *peer) {
+    struct polled s = polled_start(peer);
+    go_now(&s.p);
+    struct pollfd pf[2] = { { 0, POLLIN, 0 }, { s.c, POLLIN, 0 } };
+    int n = poll(pf, 2, 5000);
+    SAY("poll: n=%d stdin=%#x conn=%#x", n, pf[0].revents, pf[1].revents);
+    char line[32];
+    readline(s.c, line, sizeof line);
+    SAY("read: %s", line);
+    polled_finish(&s);
+}
+static void mode_selectfile(const char *peer) {
+    struct polled s = polled_start(peer);
+    int f = open("/etc/hosts", O_RDONLY);
+    go_now(&s.p);
+    int nfds = (s.c > f ? s.c : f) + 1;
+    fd_set r, w;
+    FD_ZERO(&r); FD_ZERO(&w);
+    FD_SET(f, &r); FD_SET(s.c, &r); FD_SET(f, &w);
+    struct timeval tv = { 5, 0 };
+    int n = select(nfds, &r, &w, 0, &tv);
+    SAY("select: n=%d file read=%d write=%d conn=%d", n, FD_ISSET(f, &r) != 0, FD_ISSET(f, &w) != 0, FD_ISSET(s.c, &r) != 0);
+    char line[32];
+    readline(s.c, line, sizeof line);
+    SAY("read: %s", line);
+    close(f);
+    polled_finish(&s);
+}
 static void mode_selectmixed(const char *peer) {
     struct polled s = polled_start(peer);
     go_now(&s.p);
@@ -1092,6 +1128,8 @@ int main(int argc, char **argv) {
     else if (!strcmp(m, "kqoneshot")) mode_kqoneshot(peer);
     else if (!strcmp(m, "pollmixed")) mode_pollmixed(peer);
     else if (!strcmp(m, "pollchild")) mode_pollchild(peer);
+    else if (!strcmp(m, "pollstdin")) mode_pollstdin(peer);
+    else if (!strcmp(m, "selectfile")) mode_selectfile(peer);
     else if (!strcmp(m, "selectmixed")) mode_selectmixed(peer);
     else if (!strcmp(m, "selectbad")) mode_selectbad(peer);
     else { SAY("unknown mode %s", m); return 2; }

@@ -120,8 +120,7 @@ the host but has not been delivered yet, and that the program then deletes, stop
 about the host refusing to watch the connection, where natively the delete fails with `ENOENT`.
 
 Still stopping at a wall: a handled signal sent to a thread that waits on a connection, a `sendmsg` to another
-program that would have to go in pieces, `EV_ONESHOT` on a listening socket, and a `poll` or `select` set that
-holds a socket beside a console or a regular file's descriptor. UDP and Unix-domain listeners (`bind`) aren't
+program that would have to go in pieces, and `EV_ONESHOT` on a listening socket. UDP and Unix-domain listeners (`bind`) aren't
 modelled, and a program that looks up a host name with `getaddrinfo` stops at a wall, and so does `curl`. A
 blocking read or write that has to wait for another thread to feed or drain a pipe or socket pair stops at a wall,
 and so does a handled signal sent to a thread blocked in a condition variable or mutex.

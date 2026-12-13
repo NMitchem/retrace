@@ -808,10 +808,31 @@ impl GuestKqueues {
     /// an end of a pipe a child holds? The model holds nothing for it. (A listener is the host's too, beside the model's pending count.)
     pub fn is_host_only(&self, fd: u64) -> bool { self.is_outside(fd) || self.is_external(fd) }
 
+    /// M66 (D5, R-FR-I1): is `fd` a descriptor the model holds nothing for (a console, a file, an inherited pipe, `/dev/null`, a socket the
+    /// program has not connected or bound) that the program has open (`is_open`, the descriptor table's answer)? Open ones have a host
+    /// descriptor on record; a closed one has none and answers `POLLNVAL`, and a guest kqueue is not one.
+    fn is_unmodelled_open(&self, fd: u64, is_open: &impl Fn(u64) -> bool) -> bool {
+        is_open(fd) && matches!(self.kind_of(fd), FdKind::Other)
+    }
+
     /// M66 (D5): the descriptors of `w` the host answers, `(guest descriptor, events asked)`, each once in the order the call names it:
     /// the host-only ones (`is_host_only`) and the listeners. A call with none has no host answer and carries no note.
-    pub fn poll_host_members(&self, w: &PollWait) -> Vec<(u64, i16)> {
-        w.members(|fd| self.is_host_only(fd) || self.listener_of(fd).is_some())
+    ///
+    /// **R-FR-I1:** in a call that has one of those, an open descriptor the model holds nothing for (`is_unmodelled_open`: a console, a
+    /// regular file, an inherited pipe, `/dev/null`) is a host member too, so that a program that watches its standard input and a
+    /// connection in one set (every interactive client) is answered by the host for both. A call with none of the first kind keeps the
+    /// model's answer, and its other descriptors stay refused as before. `is_open` is the descriptor table's (the model holds no table).
+    pub fn poll_host_members(&self, w: &PollWait, is_open: impl Fn(u64) -> bool) -> Vec<(u64, i16)> {
+        let base = |fd: u64| self.is_host_only(fd) || self.listener_of(fd).is_some();
+        if w.members(base).is_empty() { return Vec::new(); }
+        w.members(|fd| base(fd) || self.is_unmodelled_open(fd, &is_open))
+    }
+
+    /// M66 (R-FR-I1): is `fd` one of the descriptors of `members` (`poll_host_members`) that the host answers alone, the model having
+    /// nothing for it: a connection to another program, a pipe a child holds, or an unmodelled open descriptor in a call that has a host
+    /// member? (A listener is the host's beside the model's pending count, so it is not.)
+    pub fn answered_by_host_alone(&self, fd: u64, members: &[(u64, i16)]) -> bool {
+        self.is_host_only(fd) || (matches!(self.kind_of(fd), FdKind::Other) && members.iter().any(|m| m.0 == fd))
     }
 
     /// M54 t3 (spec 2b, measured): exec closes every kqueue descriptor, and the threads that waited on
@@ -2820,12 +2841,41 @@ mod tests {
         let entry = |fd: i32, ev: u16| { let mut e = fd.to_le_bytes().to_vec(); e.extend(ev.to_le_bytes()); e.extend([0, 0]); e };
         let raw = [entry(9, POLLIN), entry(5, POLLIN), entry(-1, POLLIN), entry(L as i32, POLLIN), entry(9, POLLOUT), entry(10, POLLIN), entry(77, POLLIN)].concat();
         let w = PollWait::Poll { va: 0, raw };
-        assert_eq!(g.poll_host_members(&w), vec![(9, 0x5), (L, 0x1), (10, 0x1)], "the outside end once with both events, the listener, the child's pipe");
+        assert_eq!(g.poll_host_members(&w, |_| false), vec![(9, 0x5), (L, 0x1), (10, 0x1)], "the outside end once with both events, the listener, the child's pipe");
         let set = |fds: &[usize]| { let mut s = vec![0u8; 4]; for &f in fds { s[f / 8] |= 1 << (f % 8); } s };
         let sel = PollWait::Select { nfds: 12, vas: [0; 3], rset: set(&[5, 9, 10]), wset: set(&[9, 11]), pselect: false };
         // The pipe's other end (11) is external too: it asks for a write.
-        assert_eq!(g.poll_host_members(&sel), vec![(9, 0x5), (10, 0x1), (11, 0x4)]);
+        assert_eq!(g.poll_host_members(&sel, |_| false), vec![(9, 0x5), (10, 0x1), (11, 0x4)]);
         assert!(g.is_host_only(9) && g.is_host_only(10) && !g.is_host_only(L) && !g.is_host_only(5), "a listener has a model part too");
         assert!(g.is_socket(9) && g.is_socket(L) && !g.is_socket(10) && !g.is_socket(5), "a child's pipe end is not a socket");
+    }
+
+    /// M66 (R-FR-I1): an open descriptor the model holds nothing for (a console, a file, an inherited pipe) is a host member in a call that
+    /// holds another host member, in the order the call names it; in a call that holds none it is not, and the call stays the model's. A
+    /// descriptor that is not open (it answers `POLLNVAL`) and a guest kqueue are never one.
+    #[test]
+    fn an_open_descriptor_the_model_has_nothing_for_is_a_host_member_only_beside_another() {
+        let mut g = GuestKqueues::default();
+        g.pipe(5, 6).unwrap();
+        g.tcp_listen(12, vec![], 128).unwrap();
+        g.tcp_accept_outside(12, 9, &addrs()).unwrap();
+        g.create(13).unwrap();
+        // 0 is the console, 40 a file, 9 the outside end, 12 a listener, 13 the kqueue; 41 is not open.
+        let open = |fd: u64| matches!(fd, 0 | 5 | 6 | 9 | 12 | 13 | 40);
+        let entry = |fd: i32, ev: u16| { let mut e = fd.to_le_bytes().to_vec(); e.extend(ev.to_le_bytes()); e.extend([0, 0]); e };
+        let poll = |es: &[(i32, u16)]| PollWait::Poll { va: 0, raw: es.iter().flat_map(|&(f, e)| entry(f, e)).collect() };
+        assert_eq!(g.poll_host_members(&poll(&[(0, POLLIN), (9, POLLIN), (40, POLLOUT)]), open), vec![(0, 0x1), (9, 0x1), (40, 0x4)],
+            "the console and the file join the outside end, in the call's order");
+        assert_eq!(g.poll_host_members(&poll(&[(0, POLLIN), (5, POLLIN), (40, POLLIN)]), open), vec![], "a set with no host member keeps the model's answer");
+        assert_eq!(g.poll_host_members(&poll(&[(0, POLLIN), (12, POLLIN)]), open).first(), Some(&(0, 0x1)), "a listener is a host member too");
+        assert_eq!(g.poll_host_members(&poll(&[(41, POLLIN), (9, POLLIN), (13, POLLIN), (-1, POLLIN)]), open), vec![(9, 0x1)],
+            "a closed descriptor, a kqueue and a negative one are none");
+        let set = |fds: &[usize]| { let mut s = vec![0u8; 8]; for &f in fds { s[f / 8] |= 1 << (f % 8); } s };
+        let sel = PollWait::Select { nfds: 41, vas: [0; 3], rset: set(&[0, 9, 40]), wset: set(&[40]), pselect: false };
+        assert_eq!(g.poll_host_members(&sel, open), vec![(0, 0x1), (9, 0x1), (40, 0x5)]);
+        let members = g.poll_host_members(&sel, open);
+        assert!(g.answered_by_host_alone(0, &members) && g.answered_by_host_alone(40, &members) && g.answered_by_host_alone(9, &members));
+        assert!(!g.answered_by_host_alone(5, &members) && !g.answered_by_host_alone(12, &members), "a pipe and a listener have a model part");
+        assert!(!g.answered_by_host_alone(0, &[]), "a descriptor of a call with no host member is the model's to refuse");
     }
 }

@@ -7233,7 +7233,7 @@ impl Box_ {
             (gkq::PollWait::Select { nfds, vas: [args[1], args[2], args[3]], rset, wset, pselect: is_pselect }, timeout_ns)
         };
         // 1b. M66: the descriptors only the host answers. Record asks for them now; replay checks what the recording noted fits them.
-        let members = self.gkq.poll_host_members(&spec);
+        let members = self.poll_members(&spec);
         let answered: Vec<(u64, i16)> = match host {
             HostRevents::Look => self.poll_host_look(&members).map_err(fail)?,
             HostRevents::Recorded(v) => {
@@ -7280,6 +7280,8 @@ impl Box_ {
         let not_pipe = |fd: u64, tail: String| retrace_arch::wall(retrace_arch::WallCategory::Threads, format!(
             "{name} on fd {fd}, {tail}"));
         let host_of = |fd: u64| host.iter().find(|h| h.0 == fd).map_or(0, |h| h.1);
+        // The descriptors the host answers in this call, which says which ones the model has nothing for (R-FR-I1).
+        let members = self.poll_members(spec);
         match spec {
             gkq::PollWait::Poll { va, raw } => {
                 let mut out = raw.clone();
@@ -7292,7 +7294,7 @@ impl Box_ {
                         let fd = fd as u64;
                         // The host's bits for this entry: what it asked for and the three always reported (`poll_reply_mask`).
                         let from_host = (host_of(fd) & outside::poll_reply_mask(events as i16)) as u16;
-                        if self.gkq.is_host_only(fd) { from_host } else {
+                        if self.gkq.answered_by_host_alone(fd, &members) { from_host } else {
                             self.gkq.poll_ready(fd, events).map_err(|t| not_pipe(fd, t))? | from_host
                         }
                     };
@@ -7313,7 +7315,7 @@ impl Box_ {
                     // M66: what the host says of this member (nothing for one it does not answer), by the one rule the look wakes by.
                     let (hr, hw) = outside::select_host_ready(host_of(fd as u64), inr, inw);
                     // A connection to another program or a pipe a child holds has nothing in the model: the host's answer is all.
-                    if self.gkq.is_host_only(fd as u64) {
+                    if self.gkq.answered_by_host_alone(fd as u64, &members) {
                         if hr { rout[fd / 8] |= 1 << (fd % 8); count += 1; }
                         if hw { wout[fd / 8] |= 1 << (fd % 8); count += 1; }
                         continue;

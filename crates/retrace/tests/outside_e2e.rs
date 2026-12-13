@@ -23,25 +23,39 @@ const WALLS: &str = "https://github.com/NMitchem/retrace/blob/main/docs/walls.md
 const TICKS_PER_SEC: u64 = retrace_box::stall::TICKS_PER_SEC;
 const ECONNRESET: u64 = 54;
 
-fn native(mode: &str) -> util::Bounded { util::run_bounded(retrace_guest::OUTSIDE_DYN, &[mode, PEER], &[], BOUND) }
+/// Which standard input a run gives the program: `/dev/null`, or a pipe nothing writes to.
+#[derive(Clone, Copy, PartialEq)]
+enum Stdin { Null, Quiet }
+
+fn run_with(stdin: Stdin, prog: &str, args: &[&str]) -> util::Bounded {
+    match stdin {
+        Stdin::Null => util::run_bounded(prog, args, &[], BOUND),
+        Stdin::Quiet => util::run_bounded_quiet_stdin(prog, args, &[], BOUND),
+    }
+}
 
 fn trace_path() -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     std::env::temp_dir().join(format!("retrace-outside-{}-{}.bin", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)))
 }
 
-fn record(mode: &str) -> (util::Bounded, PathBuf) {
+fn record(mode: &str) -> (util::Bounded, PathBuf) { record_with(Stdin::Null, mode) }
+
+fn record_with(stdin: Stdin, mode: &str) -> (util::Bounded, PathBuf) {
     let trace = trace_path();
     let argv = ["record", "-o", trace.to_str().unwrap(), retrace_guest::OUTSIDE_DYN, mode, PEER];
-    (util::run_bounded(util::bin(), &argv, &[], BOUND), trace)
+    (run_with(stdin, util::bin(), &argv), trace)
 }
 
 /// Native, then a recording and two replays: stdout, stderr and the exit code agree in all four and nothing stops at a wall.
 /// Returns the output and the recording's path, which the caller deletes.
-fn matches_native_keep(mode: &str) -> (String, PathBuf) {
-    let n = native(mode);
+fn matches_native_keep(mode: &str) -> (String, PathBuf) { matches_native_keep_with(Stdin::Null, mode) }
+
+/// `matches_native_keep` with the program's standard input as given, to native and to the recording alike (a replay needs none).
+fn matches_native_keep_with(stdin: Stdin, mode: &str) -> (String, PathBuf) {
+    let n = run_with(stdin, retrace_guest::OUTSIDE_DYN, &[mode, PEER]);
     assert!(n.code.is_some(), "{mode}: native hung");
-    let (rec, trace) = record(mode);
+    let (rec, trace) = record_with(stdin, mode);
     assert!(rec.code.is_some(), "{mode}: the recording did not end within {BOUND} s. stderr:\n{}", rec.stderr);
     assert!(!rec.stderr.contains("retrace: unsupported:"), "{mode}: no wall. stderr:\n{}", rec.stderr);
     assert!(!rec.stderr.contains("internal error"), "{mode}: no bug banner. stderr:\n{}", rec.stderr);
@@ -803,6 +817,61 @@ fn a_poll_over_an_outside_end_and_a_pipe_records() {
     assert_eq!((*thread, revents.as_slice()), (0, &[(conn[0], POLLIN)][..]), "main's poll, the connection readable: {w:?}");
     assert!(matches!(w.at, WakeAt::Idle { .. }) && w.clock > 0 && w.clock < 5 * TICKS_PER_SEC, "after a real wait for the peer, not the 5 s timeout: {w:?}");
     assert_eq!(wakes(&trace).len(), 1, "the pipe's wait and the timeout record no wake: {:?}", wakes(&trace));
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// R-FR-I1: a program's standard input and a connection to another program in one `poll`, the shape of every interactive client. With
+/// stdin from `/dev/null` the call returns at once, and natively that is `POLLNVAL` (0x20) for stdin (measured: macOS's `poll` answers
+/// `/dev/null` so) with the connection quiet. Before M66 this was a wall (`poll (syscall 230) on fd 0, not a guest pipe end`) where the
+/// released version recorded it. The host answers both members, and the call's note names stdin beside the connection.
+#[test]
+fn a_poll_over_stdin_from_dev_null_and_an_outside_end_records() {
+    let (out, trace) = matches_native_keep("pollstdin");
+    assert_eq!(out, "connected\npoll: n=1 stdin=0x20 conn=0\nread: hello\nbye rc=4\npeer ended exit=0 said: \n");
+    let calls = poll_calls(&trace);
+    assert_eq!(calls.len(), 1, "one poll: {:?}", calls.iter().map(|c| (c.num, c.ret)).collect::<Vec<_>>());
+    let note = calls[0].note.as_ref().expect("the call's note carries the host's answer");
+    assert_eq!(note.len(), 2, "stdin and the connection, each once: {note:?}");
+    assert_eq!(note.iter().find(|r| r.0 == 0).map(|r| r.1), Some(0x20), "stdin is a member the host answers: {note:?}");
+    assert_eq!(calls[0].ret, 1, "the call returned at once with stdin");
+    assert!(poll_wakes(&trace).is_empty(), "the poll never waited (only the read after it waits for the peer): {:?}", wakes(&trace));
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// R-FR-I1: the same set with standard input a pipe nothing writes to, as from a terminal that has not been typed on. Stdin stays quiet and
+/// the call waits for the connection: it blocks with both members in the watched set, the peer's line (250 ms after the go) is the one wake,
+/// and the wake's part for the call names stdin (not ready) beside the connection (readable).
+#[test]
+fn a_poll_over_a_quiet_stdin_waits_for_the_outside_end() {
+    let (out, trace) = matches_native_keep_with(Stdin::Quiet, "pollstdin");
+    assert_eq!(out, "connected\npoll: n=1 stdin=0 conn=0x1\nread: hello\nbye rc=4\npeer ended exit=0 said: \n");
+    let calls = poll_calls(&trace);
+    assert_eq!(calls.len(), 1, "{:?}", calls.iter().map(|c| (c.num, c.ret)).collect::<Vec<_>>());
+    let note = calls[0].note.as_ref().expect("a note").clone();
+    assert_eq!(calls[0].ret, 0, "the call blocked: the host had nothing for stdin or the connection");
+    assert!(note.len() == 2 && note.iter().all(|r| r.1 == 0), "both members not ready at the call: {note:?}");
+    let pw = poll_wakes(&trace);
+    assert_eq!(pw.len(), 1, "the peer's line is one wake: {pw:?}");
+    let (w, thread, revents) = &pw[0];
+    assert_eq!(*thread, 0, "main's poll: {w:?}");
+    assert_eq!(revents.iter().find(|r| r.0 == 0).map(|r| r.1), Some(0), "stdin is named, and quiet: {revents:?}");
+    assert!(revents.iter().any(|r| r.0 != 0 && r.1 == POLLIN), "the connection is readable: {revents:?}");
+    assert!(matches!(w.at, WakeAt::Idle { .. }) && w.clock > 0 && w.clock < 5 * TICKS_PER_SEC, "after a real wait for the peer, not the 5 s timeout: {w:?}");
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// R-FR-I1: a `select` over a regular file (in the read and the write sets) and a connection. A regular file is ready for both at once,
+/// natively and from the host, and the connection is quiet, so the call counts two and the connection's bit stays clear.
+#[test]
+fn a_select_over_a_regular_file_and_an_outside_end_records() {
+    let (out, trace) = matches_native_keep("selectfile");
+    assert_eq!(out, "connected\nselect: n=2 file read=1 write=1 conn=0\nread: hello\nbye rc=4\npeer ended exit=0 said: \n");
+    let calls = poll_calls(&trace);
+    assert_eq!(calls.len(), 1);
+    assert!(matches!(calls[0].num, 93 | 407), "a select: {}", calls[0].num);
+    let note = calls[0].note.as_ref().expect("a note");
+    assert_eq!(note.len(), 2, "the file and the connection: {note:?}");
+    assert!(note.iter().any(|r| r.1 & (POLLIN | 4) == (POLLIN | 4)), "the file is ready for both: {note:?}");
     let _ = std::fs::remove_file(&trace);
 }
 

@@ -127,6 +127,12 @@ impl Box_ {
         self.gkq.listener_of(fd).is_some_and(|id| self.net_held.outside_held_for(id))
     }
 
+    /// M66 (D5, R-FR-I1): the descriptors of a `poll` or `select` call the host answers (`GuestKqueues::poll_host_members` with this
+    /// box's descriptor table). One definition for the call's own look, the watched set and the wake's plan.
+    pub(crate) fn poll_members(&self, w: &gkq::PollWait) -> Vec<(u64, i16)> {
+        self.gkq.poll_host_members(w, |fd| self.fds.is_open(fd))
+    }
+
     /// Every thread waiting on a descriptor another program can make ready, in thread order: an accept on a listener, a read or a
     /// write on an outside connection, a `kevent` on a kqueue that mirrors such a descriptor, a `poll` or `select` that names one (one
     /// watch for each). A pure function of the model; `host` is filled on record only.
@@ -148,7 +154,7 @@ impl Box_ {
             Watch { thread, fd: kq, host: host(kq), events: libc::POLLIN, kind: WatchKind::Kqueue }));
         // A thread blocked in `poll` or `select` on descriptors the host answers: one watch for each, in the order its call names them.
         for (thread, spec) in self.gkq.poll_waiters() {
-            for (fd, events) in self.gkq.poll_host_members(&spec) {
+            for (fd, events) in self.poll_members(&spec) {
                 out.push(Watch { thread, fd, host: host(fd), events, kind: WatchKind::Poll });
             }
         }
@@ -383,7 +389,7 @@ impl Box_ {
                         return Err(format!("the recording's outside wake names the poll or select of thread {t}, which that thread is not blocked in in this replay"));
                     };
                     let what = format!("the recording's outside wake for the poll or select of thread {t}");
-                    let members = self.gkq.poll_host_members(&spec);
+                    let members = self.poll_members(&spec);
                     if members.is_empty() {
                         return Err(format!("{what} names a call that holds no descriptor the host answers"));
                     }

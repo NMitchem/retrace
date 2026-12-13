@@ -239,15 +239,16 @@ here: a contended `os_unfair_lock` or any `__ulock_wait2` (544), the mach semaph
 by thread id, or a program that creates more than 65,535 threads over its run (retrace never reuses a thread id).
 
 A duplicated kqueue is one kqueue, and `poll`, `select` and `pselect` over a program's own pipes, socket pairs and
-TCP connections, and over connections to other programs, are modelled. What stops here: `poll`, `select` or `pselect` on a
-descriptor that isn't a guest pipe or socket end (a file, a terminal), `pselect` with a signal mask, a write end in a `select` read set or a read end in a write
+TCP connections, and over connections to other programs, are modelled. A set that holds a listener, a connection to another
+program or a pipe a child holds can also hold a terminal, a file, `/dev/null` or an inherited pipe: the host answers those, as it
+does the connection, so a client that waits on its standard input and a socket runs. What stops here: `poll`, `select` or
+`pselect` on a descriptor that isn't a guest pipe or socket end (a file, a terminal) when none of the set's descriptors is one of
+those, `pselect` with a signal mask, a write end in a `select` read set or a read end in a write
 set, a `poll` over 4096 entries, closing a descriptor a blocked `poll` or `select` watches, closing the kqueue
 descriptor a `kevent` waiter blocks on, a `kevent` with an event list on a kqueue another thread is blocked on
 (a call whose own changes answer it with receipts or errors, as mio's register and wake do, takes no event and
 doesn't stop), and an `EVFILT_USER` add that carries both `EV_DISABLE` and
-`NOTE_TRIGGER`. A set that holds a socket beside a console or a regular file's descriptor stops here too: retrace
-answers a set with a socket from its own model, and has no answer for the other descriptor. Each line names the
-call and its descriptor. A `bind` of a datagram or Unix-domain socket, or
+`NOTE_TRIGGER`. Each line names the call and its descriptor. A `bind` of a datagram or Unix-domain socket, or
 a socket pair of another type, stops under [Syscalls](#syscalls).
 
 A read or write on a guest pipe or socket pair that would wait for another thread stops here. (A TCP connection
