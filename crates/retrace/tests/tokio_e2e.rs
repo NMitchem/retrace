@@ -183,3 +183,50 @@ fn std_tcp_threads_matches_native() {
     assert_eq!(out, ECHO_LINES);
     assert_in_program(&trace);
 }
+
+// Another program on the other end. The two programs below are a tokio server and a tokio client whose peer is a separate process, `tcp_peer_dyn`
+// (the path is the program's one argument): the connection is not inside the program, so what a thread waits on is another program's answer, while the
+// runtime's worker threads and its 30 s timers stay live. The peer's action is timed from a go byte the program writes to its stdin, never from its
+// own start, so what the program prints cannot depend on how the two interleave.
+const PEER: &str = retrace_guest::TCP_PEER_DYN;
+
+/// Every connection note in the recording, in order.
+fn conn_notes(trace: &PathBuf) -> Vec<retrace_trace::NetNote> {
+    retrace_trace::Reader::open(trace).unwrap().into_iter().filter_map(|e| match e {
+        retrace_trace::Event::Syscall { net: Some(n), .. } => Some(n),
+        _ => None,
+    }).collect()
+}
+
+/// Native output alone would also match if the connection had been modelled as inside the program, so the recording says whose it was.
+/// Each outside accept or connect carries the connection's two addresses, and the program waited on the other program at least once.
+fn assert_outside(trace: &PathBuf, accepts: usize, connects: usize) {
+    use retrace_trace::{AcceptFrom, ConnectVerdict, NetNote};
+    let notes = conn_notes(trace);
+    let n = |f: &dyn Fn(&NetNote) -> bool| notes.iter().filter(|n| f(n)).count();
+    assert_eq!(n(&|n| matches!(n, NetNote::Accepted(AcceptFrom::Outside { .. }))), accepts, "outside accepts: {notes:?}");
+    assert_eq!(n(&|n| matches!(n, NetNote::Connect(ConnectVerdict::Outside { .. }))), connects, "outside connects: {notes:?}");
+    assert_eq!(n(&|n| matches!(n, NetNote::Accepted(AcceptFrom::InProgram) | NetNote::Connect(ConnectVerdict::InProgram { .. }))), 0,
+               "nothing inside the program: {notes:?}");
+    let waited = retrace_trace::Reader::open(trace).unwrap().into_iter().any(|e| matches!(e, retrace_trace::Event::OutsideWake(_)));
+    assert!(waited, "the program waited on the other program and was woken by its answer: {notes:?}");
+    let _ = std::fs::remove_file(trace);
+}
+
+#[test]
+fn tk_tcp_outside_server_matches_native() {
+    let Some(exe) = prog("tk_tcp_outside_server") else { return };
+    let (out, trace) = records_as_native_keep(&exe, &[PEER], whole);
+    assert_eq!(out, "served alpha: peer exited 0, said \"echo: alpha\"\n\
+                     served beta: peer exited 0, said \"echo: beta\"\n\
+                     served gamma: peer exited 0, said \"echo: gamma\"\n");
+    assert_outside(&trace, 3, 0);
+}
+
+#[test]
+fn tk_tcp_outside_client_matches_native() {
+    let Some(exe) = prog("tk_tcp_outside_client") else { return };
+    let (out, trace) = records_as_native_keep(&exe, &[PEER], whole);
+    assert_eq!(out, "client read: hello\nthen: None\npeer exited 0\n");
+    assert_outside(&trace, 0, 1);
+}

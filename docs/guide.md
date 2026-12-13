@@ -179,9 +179,10 @@ its siblings finds the sibling's. A recording is named only if it holds the othe
 byte on it. The line ends `; that program was not recorded` when no recording of the run does (the program ran
 without `--children`, its recording is not beside this one, or its recording does not hold that byte), and
 `; more than one recording holds that connection: <path>, <path>` when a port was reused within the run and two
-recordings carried the byte; retrace names them all and picks none. A pipe a child holds has no connection, so it
-says `it came from outside the program (fd 5)`. A byte retrace has no send for, such as a file's, is named by its
-system call, as before.
+recordings carried the byte; retrace names them all and picks none. Record with `retrace record --children` so that
+a program yours starts, if it is one of its own binaries, is recorded beside it. A pipe a child holds has no
+connection, so it says `it came from outside the program (fd 5)`. A byte retrace has no send for, such as a
+file's, is named by its system call, as before.
 
 With `--json` the object's `kind` is `received`. Its `syscall` is still the read, and `position` is the
 read's. `sent` holds the send: `syscall` (`number`, `name`), `thread`, `position`, `function`, `file`, `line`
@@ -214,6 +215,33 @@ fault address, and the next lines say where it stopped: the thread, the position
 `summary` leaves the cursor at the end of the recording, which for a crash is the faulting
 instruction, so a `last-write` after it in the same script starts from there.
 
+### A recording that stopped or was killed
+
+A recording has no ending when the program stopped at a wall, when its process or retrace was killed, or when the
+program that started the process killed it. `retrace debug`, `retrace gdbserver` and `retrace lldb` open it like
+any other and run it to its last record. In `summary`, the `ended:` line then has one of three forms, in place of
+`exited with <code>` and `killed by <signal>`:
+
+```
+ended: killed by the program that started it (t.bin.child-60062.retrace at landmark 433)
+ended: stopped at a wall: <the wall>
+ended: it stops without an ending: its process was killed, or its recorder stopped
+```
+
+The first is a child its program killed: under `record --children` the child's recording is kept beside the
+parent's, and the parent's summary lists the child with the same words. The second is a program that stopped at a
+wall, with the line `retrace record` printed. The third is a recorder that stopped of its own bug, or at a wall
+`retrace replay` doesn't meet itself, which can't be told from a process killed from outside. With `--json` the
+summary has an `ended` object in place of `ending`: `{"kind": "killed", "parent": …, "at": …, "landmark": …}`,
+`{"kind": "wall", "line": …}` or `{"kind": "stopped", "landmark": …}`.
+
+A position past the last record is not an error. `continue`, a step into it and a `goto` beyond it stop at the last
+record and print `the recording ends here: <how>`, with the same words as `ended:`, and under lldb the stop reason is
+the same line. Going backward from there works as in any recording. A recording with no ending has no final memory
+to compare, so `replay` checks only the events it meets. What a killed process's recording can lack is the call it
+was in when it died and, in a narrow window, a send that the other program had already read
+([Incomplete recordings](walls.md#incomplete-recordings)).
+
 ### The same answers as JSON
 
 Add `--json` and each command prints one JSON object on one line. The text is still there, in the
@@ -233,7 +261,8 @@ From the summary's object and from `last-write`'s (excerpts):
 
 `function` is the readable name alone, and `offset` is how far into it the instruction is (the text's
 `+0x78`). `kind` is `store` for an instruction and `syscall` for a kernel write, and `received` for a read of bytes
-that came across a connection inside the program (below). `value_before` and
+that came across a connection inside the program (below). Bytes from another program keep `syscall`, with
+`received` beside it. `value_before` and
 `value_after` are the watched bytes in memory order, in hex. Apple Silicon is little-endian, so
 `f401000000000000` is 500 and `6300000000000000` is 99. A command that fails prints
 `{"command":…,"ok":false,"error":"…"}` and retrace exits 5.
@@ -344,10 +373,9 @@ Recordings go to `$RETRACE_DIR`, else `<target>/retrace/` beside cargo's profile
 each with its child processes' traces, total more than 4 GiB. Nothing under 10 minutes old is deleted, and
 neither is the recording just kept.
 
-Some programs can't be recorded. These are the ones that look up host names, the ones that wait on connections from
-other programs, the ones that need a GUI, a thread that spins while others wait (it ends the recording once retrace
-can see the loop never ends, checked from 20 s on), a run past `RETRACE_TEST_BUDGET` (300 s by default), and a disk
-with under 2 GiB free. Each runs natively after one line,
+Some programs can't be recorded. These are the ones that look up host names, the ones that need a GUI, a thread
+that spins while others wait (it ends the recording once retrace can see the loop never ends, checked from 20 s
+on), a run past `RETRACE_TEST_BUDGET` (300 s by default), and a disk with under 2 GiB free. Each runs natively after one line,
 `retrace: not recorded (<reason>)…`. A test that was part-way through runs again natively, so anything it
 writes to disk happens twice. A project's own cargo runner is honoured: `retrace test` runs the binary through
 it, unrecorded, and says so in one line.
@@ -449,7 +477,7 @@ both, with `crashy.c` compiled as C and as C++.
 |---|---|
 | `retrace record [--children] [-o <trace>] <program> [<args...>]` | record a program. The trace is `-o`'s name, else `$RETRACE_DIR/<basename>.retrace` when `RETRACE_DIR` is set, else `<basename>.retrace` in the working directory. `--children` also records the program's own child binaries, each as `<trace stem>.child-<pid>.retrace` beside it |
 | `retrace replay <trace>` | replay the recording and check it against what was recorded. It exits 3 on a divergence |
-| `retrace debug <trace>` | summarise the recording: how it ended (for a crash or a signal, with the thread, position and backtrace where it stopped), each Rust panic with its position, thread and backtrace, a failing `assert_eq!`'s operand addresses, the last lines of the program's stdout and stderr, and the threads |
+| `retrace debug <trace>` | summarise the recording: how it ended (for a crash or a signal, with the thread, position and backtrace where it stopped; for a recording with no ending, how it stops), each Rust panic with its position, thread and backtrace, a failing `assert_eq!`'s operand addresses, the last lines of the program's stdout and stderr, and the threads |
 | `retrace debug <trace> [--json] --script '<cmds>'` | run the debugger commands below, separated by `;`, in order. `--json` prints one JSON object per command, one per line |
 | `retrace lldb <trace> [--exe <path>] [-- <lldb args...>]` | serve the recording and open lldb on it, with `rsi` (step back one instruction) loaded |
 | `retrace gdbserver <trace> [--port <n>] [--exe <path>]` | serve the recording to an lldb you start yourself |
@@ -459,7 +487,7 @@ The debugger's commands, for `--script`:
 | Command | What it does |
 |---|---|
 | `summary` | what `retrace debug <trace>` prints. It leaves the cursor at the end of the recording |
-| `last-write <addr> [<len>]` | from the cursor, run back to the last write to `len` bytes at `addr` (1, 2, 4 or 8, and 8 if omitted) and print the writer: a store with its function, file and line, thread, position and backtrace, or the system call that wrote it. The cursor moves to the write, so another `last-write` finds the one before. When the bytes came through a pipe, socket pair or TCP connection inside the program, it also names the send and the sender's last write (see "A byte that came across a connection"). If nothing wrote it since the program started or since an exec, it says so and the cursor stays. At the start of the recording it searches back from the end. In a C or C++ program built with `-g`, `addr` can be a global variable or a field or element of one (`app.insert`, `table[3]`), and its size is the length |
+| `last-write <addr> [<len>]` | from the cursor, run back to the last write to `len` bytes at `addr` (1, 2, 4 or 8, and 8 if omitted) and print the writer: a store with its function, file and line, thread, position and backtrace, or the system call that wrote it. The cursor moves to the write, so another `last-write` finds the one before. When the bytes came through a pipe, socket pair or TCP connection inside the program, it also names the send and the sender's last write, and when they came from another program, the connection and that program's recording (see "A byte that came across a connection"). If nothing wrote it since the program started or since an exec, it says so and the cursor stays. At the start of the recording it searches back from the end. In a C or C++ program built with `-g`, `addr` can be a global variable or a field or element of one (`app.insert`, `table[3]`), and its size is the length |
 | `bt [<thread>]` | the backtrace of the current thread or of another, a blocked one included, with file and line where the debug info has them |
 | `goto <n> <k>` | move to position `(n, k)`, as `summary`, `where` and `last-write` print it |
 | `where` | the cursor's position, pc, thread and function |
@@ -497,9 +525,10 @@ cargo's `process didn't exit successfully: … (exit status: 4)`, and the record
 call that retrace answers with an error the program can handle, such as `fork` under `retrace record`, isn't a
 wall: it prints `retrace: refused: <call>, returned <error> to the program` and the recording goes on. A message
 to a system service retrace doesn't host is refused too, with no line unless `RETRACE_VERBOSE=1` is set. A
-recording that ends at a wall replays up to the wall, but `retrace debug`, `retrace lldb` and
-`retrace gdbserver` refuse it with exit 5: debugging up to a wall isn't supported. To report a wall or
-a bug, record the program again with `RETRACE_TRACE=1` set, which logs every trap.
+recording that ends at a wall replays up to the wall, and `retrace debug`, `retrace lldb` and
+`retrace gdbserver` open it and run to its last record
+([above](#a-recording-that-stopped-or-was-killed)). To report a wall or a bug, record the program again with
+`RETRACE_TRACE=1` set, which logs every trap.
 
 
 ## Telling your agent about retrace
@@ -521,7 +550,7 @@ For an `AGENTS.md` or `CLAUDE.md`, these lines tell an agent that retrace is the
 
 ```markdown
 retrace records a failing Rust, C or C++ program or test on an Apple Silicon Mac, once, and replays it exactly, so you can ask the recording which instruction last wrote a value, from which line and on which thread.
-Reach for it when a value is wrong and the code that set it isn't obvious, or a crash happens long after its cause. Skip it for logic errors a rerun will solve, Python or JavaScript bugs, a bug inside a child process that isn't one of the program's own binaries (only those are recorded, and only under `retrace record --children`, or under `retrace test`, which runs a failing test again to record them), and programs that look up host names, wait on connections from other programs, or need a GUI.
+Reach for it when a value is wrong and the code that set it isn't obvious, or a crash happens long after its cause. Skip it for logic errors a rerun will solve, Python or JavaScript bugs, a bug inside a child process that isn't one of the program's own binaries (only those are recorded, and only under `retrace record --children`, or under `retrace test`, which runs a failing test again to record them), and programs that look up host names (`curl` included) or need a GUI.
 Record: `CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER="retrace record" RETRACE_DIR="$PWD/target/retrace" cargo test --no-fail-fast`, or `retrace record ./prog`. Then `retrace debug <trace>` says how the run ended, with each panic's backtrace, and `retrace debug <trace> --script 'goto <n> <k>; last-write <address> 8'` finds the last write to a value. Add `--json` for JSON.
 The full recipe is the retrace skill (`claude plugin install retrace@retrace`), also installed at `$(brew --prefix)/share/retrace/skills/retrace/SKILL.md`.
 ```
