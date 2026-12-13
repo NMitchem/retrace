@@ -241,10 +241,12 @@ fn replaying_a_recording_whose_recorder_was_killed_reports_it_incomplete() {
     let _ = std::fs::remove_file(&cut);
 }
 
-/// The one stop `gdbserver` answers at the end of a recording without an ending (M66, D9): `T05` on thread 1 with the
-/// description, whose hex text is the line `debug` prints.
+/// The stop `gdbserver` answers at the end of a recording without an ending (M66, D9): `T05` on the thread that made the last record
+/// (these recordings are one thread, so thread 1) with the live session's thread list and registers, and the description, whose hex
+/// text is the line `debug` prints.
 fn assert_dead_stop(stop: &str, how: &str) {
-    assert!(stop.starts_with("T05thread:1;reason:exception;description:"), "{stop}");
+    assert!(stop.starts_with("T05thread:1;threads:1;thread-pcs:"), "{stop}");
+    assert!(stop.contains(";reason:exception;description:"), "{stop}");
     assert_eq!(util::rsp::description(stop).as_deref(), Some(format!("the recording ends here: {how}").as_str()), "{stop}");
 }
 

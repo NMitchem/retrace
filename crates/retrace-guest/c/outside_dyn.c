@@ -32,6 +32,8 @@
 //                                 holds), the peer sends 100 and holds, and the 700 ms timeout leaves the 100 bytes in the socket;
 //                                 `waitallreset` asks for 4 MiB and the peer sends 1 MiB and then resets the connection: the call returns the
 //                                 bytes it had, and the next read is the reset's ECONNRESET
+//   outside_dyn writevbad <peer>  a blocking writev on a full connection whose second entry is unreachable; a thread sends the peer's go
+//                                 300 ms into the wait. `writevbadroom` is the same on a connection with room
 //   outside_dyn entrywake <peer> thread A parks reading a connection while main computes without blocking and the peer answers meanwhile;
 //                                 main then blocks in a join, where the wake is taken at the entry of the scheduling decision, with a third
 //                                 thread runnable
@@ -589,6 +591,59 @@ static void mode_waitallthread(const char *peer) { waitall_run(peer, 4 << 20, 4 
 static void mode_waitalltimeo(const char *peer) { waitall_run(peer, 4 << 20, 1 << 20, "hold", 700, 0, 0); }
 static void mode_waitallsmall(const char *peer) { waitall_run(peer, 4096, 100, "hold", 700, 0, 1); }
 static void mode_waitallreset(const char *peer) { waitall_run(peer, 4 << 20, 1 << 20, "reset", 0, 0, 0); }
+
+// ---- writevbad, writevbadroom ----
+// A blocking `writev` whose second entry is an unreachable pointer, on a connection whose socket is full (`writevbad`) or has room
+// (`writevbadroom`). Measured natively (macOS 27.2), in both: the call answers EFAULT at once, never waiting for room, and the kernel has queued
+// the first entry's 65536 bytes (a thread sends the peer's go 300 ms in, which a call that waited would be measured by).
+static struct peer *g_wv_peer;
+static void *wv_go_later(void *arg) { (void)arg; nap(300); go_now(g_wv_peer); return 0; }
+static void mode_writevbad(const char *peer, int fill) {
+    int port;
+    int l = listener(&port);
+    char ps[16], ns[16];
+    snprintf(ps, sizeof ps, "%d", port);
+    snprintf(ns, sizeof ns, "%d", 1 << 30);
+    struct peer p = spawn_peer(peer, "godrain", ps, ns);
+    int c = accept(l, 0, 0);
+    if (c < 0) { RC("accept", c); exit(1); }
+    fill_big();
+    long filled = 0;
+    if (fill) {
+        fcntl(c, F_SETFL, O_NONBLOCK);
+        // Smaller writes as the room shrinks, so that the last byte of room goes in a few calls, not thousands (each is a trap).
+        for (long sz = 65536; sz >= 1; sz /= 4) {
+            for (;;) {
+                ssize_t n = write(c, g_big, sz);
+                if (n < 0) { if (errno != EAGAIN) { RC("fill", -1); exit(1); } break; }
+                filled += n;
+                if (filled > BIG) { SAY("the socket never filled"); exit(1); }
+            }
+        }
+        fcntl(c, F_SETFL, 0);
+        SAY("the socket is full: %s", filled > 0 ? "yes" : "no");
+    }
+    g_wv_peer = &p;
+    pthread_t t;
+    pthread_create(&t, 0, wv_go_later, 0);
+    struct iovec iov[2] = { { g_big, 65536 }, { (void *)16, 4096 } };
+    long t0 = now_ms();
+    ssize_t n = writev(c, iov, 2);
+    RC("writev", n);
+    SAY("writev waited at least 200 ms: %s", now_ms() - t0 >= 200 ? "yes" : "no");
+    pthread_join(t, 0);
+    close(c);
+    char buf[128] = { 0 };
+    int got = 0;
+    ssize_t k;
+    while (got < (int)sizeof buf - 1 && (k = read(p.out, buf + got, sizeof buf - 1 - got)) > 0) got += (int)k;
+    int st = 0;
+    waitpid(p.pid, &st, 0);
+    long drained = -1;
+    sscanf(buf, "drained %ld bytes", &drained);
+    SAY("peer ended exit=%d and drained %ld bytes past the fill", WIFEXITED(st) ? WEXITSTATUS(st) : -1, drained - filled);
+    close(l);
+}
 
 // ---- entrywake ----
 // The wake a multi-threaded runtime takes most: thread A parks reading a connection while main computes without blocking, and the peer
@@ -1173,6 +1228,8 @@ int main(int argc, char **argv) {
     else if (!strcmp(m, "waitallsmall")) mode_waitallsmall(peer);
     else if (!strcmp(m, "waitallreset")) mode_waitallreset(peer);
     else if (!strcmp(m, "entrywake")) mode_entrywake(peer);
+    else if (!strcmp(m, "writevbad")) mode_writevbad(peer, 1);
+    else if (!strcmp(m, "writevbadroom")) mode_writevbad(peer, 0);
     else if (!strcmp(m, "exitparked")) mode_exitparked(peer);
     else if (!strcmp(m, "sigparked")) mode_sigparked(peer);
     else if (!strcmp(m, "sendmsgfull")) mode_sendmsgfull(peer);

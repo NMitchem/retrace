@@ -94,6 +94,12 @@ it. What still stops here, each line naming the call and its descriptor:
   header's iovec isn't translated and a message can't go in pieces (`sendmsg on fd N, connected to a program
   outside this one, would have to go in pieces: its message's buffers are not translated`). A message the host takes
   whole runs. Use `send`, `sendto`, `write` or `writev`, which go in pieces.
+- On a connection to a program outside this one, a blocking `writev` with an unreachable entry after the first, or a
+  `sendmsg` with a name or control data, that finds the other program's end full (`writev (syscall 121) on fd N,
+  connected to a program outside this one, found the other end's socket full in a call retrace cannot send in pieces
+  (an entry after the first is unreachable): natively the kernel queues the first entry's bytes and answers EFAULT at
+  once`). With room in the socket both run as natively, and a `writev` with an unreachable entry answers `EFAULT` with
+  the first entry's bytes sent. Pass `writev` only entries that are mapped, or use `write`.
 
 A client that connects to a numeric address and a server and client in the same program record and replay. A
 datagram pair isn't modelled.

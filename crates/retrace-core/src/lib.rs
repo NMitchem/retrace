@@ -4107,6 +4107,10 @@ impl ReplaySession {
                                 };
                                 let (rc, e, note) = match self.b.guest_kevent(args, HostEvents::Recorded(recorded.clone().unwrap_or_default())) {
                                     Ok(r) => r,
+                                    // The recording's note does not fit this call: it is the recording that is wrong, not a refusal of a call it accepted.
+                                    Err(m) if m.starts_with(retrace_box::POLL_NOTE_MISFIT) => return Err(Divergence { landmark: self.idx, pc, detail: format!(
+                                        "kevent: the recording's note does not fit this call, so replay cannot take the host's events from it: {}",
+                                        &m[retrace_box::POLL_NOTE_MISFIT.len()..]) }),
                                     Err(m) => return Err(Divergence { landmark: self.idx, pc, detail: format!(
                                         "kevent refused on replay, though the recording accepted it \
                                          — replay diverged before this landmark: {m}") }),

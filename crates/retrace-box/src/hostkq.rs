@@ -29,9 +29,18 @@ struct Mirror {
     told: BTreeMap<u64, usize>,
 }
 
+/// The room one drain reads the host kqueue's events into: made at the first drain and kept, since a look at the host drains every
+/// mirrored kqueue and a zeroed 32 KiB on each would be most of what a look costs.
+#[derive(Default)]
+struct DrainBuf(Vec<libc::kevent>);
+
+impl std::fmt::Debug for DrainBuf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "DrainBuf({} events)", self.0.len()) }
+}
+
 /// Record's mirrors, by guest kqueue id.
 #[derive(Debug, Default)]
-pub(crate) struct HostKq { kqs: BTreeMap<u64, Mirror> }
+pub(crate) struct HostKq { kqs: BTreeMap<u64, Mirror>, drain: DrainBuf }
 
 /// The name of the errno the host refused a registration with, as it appears in the wall line.
 fn errno_name(e: i32) -> String {
@@ -64,6 +73,7 @@ impl Box_ {
             ch.filter = c.filter;
             ch.flags = flags;
             ch.udata = c.ident as usize as *mut libc::c_void;
+            // SAFETY: a zeroed `kevent` is a valid (empty) one.
             let mut out: libc::kevent = unsafe { std::mem::zeroed() };
             let ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
             let want = usize::from(flags & EV_RECEIPT != 0);
@@ -204,7 +214,12 @@ impl Box_ {
     /// drain that was full may have left some behind, so it prunes nothing.
     fn hostkq_drain(&mut self, kq: u64, id: u64) {
         let Some(hkq) = self.fds.host(kq) else { return };
-        let mut buf: Vec<libc::kevent> = vec![unsafe { std::mem::zeroed() }; DRAIN];
+        // The one buffer, taken out so that `self` stays free while it is read, and put back below.
+        let mut buf = std::mem::take(&mut self.net_held.hostkq.drain.0);
+        if buf.is_empty() {
+            // SAFETY: a zeroed `kevent` is a valid (empty) one; the call overwrites the entries it reports and the rest are never read.
+            buf = vec![unsafe { std::mem::zeroed() }; DRAIN];
+        }
         let ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
         // SAFETY: `buf` is `DRAIN` kevents the call may fill; `hkq` is a descriptor this box holds.
         let n = loop {
@@ -217,6 +232,7 @@ impl Box_ {
             self.gkq.knote(kq, guest, e.filter).filter(|k| k.mirrored())?;
             Some(HostKevent { fd: guest, filter: e.filter, flags: e.flags, fflags: e.fflags, data: e.data as i64 })
         }).collect();
+        self.net_held.hostkq.drain.0 = buf;
         let full = n as usize == DRAIN;
         let gkq = &self.gkq;
         let m = self.net_held.hostkq.kqs.entry(id).or_default();

@@ -1139,9 +1139,10 @@ pub enum HostRevents {
 /// descriptor the host answers (`None` otherwise).
 pub type PolledCall = (u64, bool, Option<Vec<(u64, i16)>>);
 
-/// The start of the text of the one refusal `Box_::guest_poll` makes when the recording's own note (`HostRevents::Recorded`) does not fit
-/// the call replay made: a note that names a descriptor the call does not hold, names one twice, leaves one out or gives a bit the call
-/// never asked for. Decided at the site that checks it, and read back by replay's arm, which reports it as a divergence of the recording
+/// The start of the text of the refusal `Box_::guest_poll` and `Box_::guest_kevent` make when the recording's own note
+/// (`HostRevents::Recorded`, `HostEvents::Recorded`) does not fit the call replay made: a note that names a descriptor the call does not
+/// hold, names one twice, leaves one out or gives a bit the call never asked for, or events that name no knote of the call's kqueue or do
+/// not fit its room. Decided at the site that checks it, and read back by replay's arm, which reports it as a divergence of the recording
 /// instead of the refusal of a call the recording accepted. Nothing else starts with it.
 pub const POLL_NOTE_MISFIT: &str = "[retrace-note-misfit] ";
 
@@ -6900,6 +6901,9 @@ impl Box_ {
         // the room the model's events left; replay takes what the recording holds. Both put them in the list the same way.
         let model = self.gkq.take_events(kq, nevents).map_err(fail)?;
         let model_ids: Vec<(u64, i16)> = model.iter().map(|e| (e.ident, e.filter)).collect();
+        // Replay's host events are the recording's note: when they do not fit this call, it is the recording that is wrong
+        // (`POLL_NOTE_MISFIT`), not a call replay refuses that the recording accepted.
+        let misfit = { let replaying = matches!(host, HostEvents::Recorded(_)); move |m: String| if replaying { format!("{POLL_NOTE_MISFIT}{m}") } else { m } };
         let host_events: Vec<HostKevent> = match host {
             HostEvents::Look => {
                 assert!(self.stall.is_some(), "a look at the host's kqueue on a box that is not recording");
@@ -6907,14 +6911,14 @@ impl Box_ {
             }
             HostEvents::Recorded(v) => v,
         };
-        let events = self.gkq.merge_host(kq, model, &host_events, nevents).map_err(fail)?;
+        let events = self.gkq.merge_host(kq, model, &host_events, nevents).map_err(|m| misfit(fail(m)))?;
         if !events.is_empty() {
             let out: Vec<u8> = events.iter().flat_map(|e| e.to_bytes()).collect();
             self.write_va_committing(elist, &out).map_err(|m| fail(format!("kevent event list: {m}")))?;
             return Ok((events.len() as u64, false, host_events));
         }
         if !host_events.is_empty() {
-            return Err(fail("the host's events for this call were not delivered".to_string()));
+            return Err(misfit(fail("the host's events for this call were not delivered".to_string())));
         }
         // 6. None found: poll, or block.
         let deadline = match timeout {

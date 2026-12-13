@@ -399,6 +399,37 @@ fn lldb_steps_a_thread_the_recording_ends_before_without_looping() {
 }
 
 #[test]
+fn lldb_continues_to_the_end_of_a_walled_recording_and_back_without_looping() {
+    // M66 (D9): a recording a wall ended is opened by `gdbserver` up to its last record. The end is an exception stop on the thread that
+    // made that record, with the wall's text, and the session is alive, so lldb goes on to it and back from it. The row guards what a
+    // stop that lldb does not understand would do: re-send `c` for ever, or drop the connection. The session is bounded (BOUND), so
+    // a loop fails as a killed session with no END, and the packet log counts the resumes it sent.
+    if !lldb_runs() {
+        util::announce("SKIPPED lldb_continues_to_the_end_of_a_walled_recording…: `/usr/bin/lldb --version` did not run. This gate did NOT run.");
+        return;
+    }
+    let (rec, tr) = util::record_dynamic_args(retrace_guest::CF_WALLS, &["pause"]);
+    assert_eq!(rec.code, 4, "record pause ends at its wall: {}", rec.stderr);
+    let cmds = vec!["process continue".into(), "thread list".into(), "process continue -R".into(), "thread list".into()];
+    let (code, out, err, sends) = packet_logged_session(&tr, &cmds);
+    let tt = format!("exit {code:?}\n--- stdout\n{out}\n--- stderr\n{err}");
+    assert!(out.lines().any(|l| l.trim() == "END"), "the batch ran to its end, no loop: {tt}");
+    assert_eq!(code, Some(0), "{tt}");
+    assert!(!sends.is_empty(), "lldb's packet log is empty: {tt}");
+    // Measured: one forward `c` and one reverse `bc`. A loop is hundreds of either.
+    let (fwd, back) = (sends.iter().filter(|p| p.starts_with("c#")).count(), sends.iter().filter(|p| p.starts_with("bc#")).count());
+    assert_eq!((fwd, back), (1, 1), "the two continues are sent once each, and not re-sent without end: {sends:?}: {tt}");
+    // At the end lldb shows the stop with the wall's text, on the thread that made the last record and with its pc; going back it is
+    // at the start of the recording again.
+    assert!(out.contains("stop reason = the recording ends here: stopped at a wall: DEADLOCK"), "lldb shows the wall: {tt}");
+    let rows = thread_rows(&out);
+    assert_eq!(rows.len(), 2, "one thread list at the end and one at the start: {rows:?}: {tt}");
+    assert!(rows[0].0 && rows[0].1 == 1 && rows[0].3.starts_with("the recording ends here: stopped at a wall: DEADLOCK"), "{rows:?}: {tt}");
+    assert!(rows[1].0 && rows[1].3 == "start of recording" && rows[1].2 != rows[0].2, "back at the start of the recording: {rows:?}: {tt}");
+    let _ = std::fs::remove_file(&tr);
+}
+
+#[test]
 fn lldb_steps_a_thread_across_its_own_exit_without_looping() {
     // M44 B3's loop check in lldb itself (spec §3c): M43 measured lldb re-stepping forever when a
     // step was answered on another thread, and B3's stop is named on the running thread. The

@@ -1160,12 +1160,26 @@ impl Box_ {
     }
 
     /// Record only, after a forward made non-blocking: the host answered `EAGAIN` to a call the guest made blocking, which means its
-    /// readiness went away between the look and the call. The thread parks again (a second `OutsideParked` landmark) rather than
-    /// answering the guest an error it never had. `true` means the thread parked and the caller appends that landmark.
+    /// readiness went away between the look and the call. A read or accept parks again (a second `OutsideParked` landmark) rather than
+    /// answering the guest an error it never had; `true` means the thread parked and the caller appends that landmark. A write the park
+    /// decision could not try on the host is a wall (below).
     pub fn outside_reparks(&mut self, num: u64, args: [u64; 8], ret: u64, err: bool) -> Result<bool, String> {
         if !err || ret != retrace_arch::EWOULDBLOCK || self.stall.is_none() { return Ok(false); }
         let Some(kind) = self.outside_call(num, args) else { return Ok(false) };
-        if matches!(kind, OutCall::Write { .. } | OutCall::Msg { .. }) { return Ok(false); }
+        if matches!(kind, OutCall::Write { .. } | OutCall::Msg { .. }) {
+            // A blocking write the park decision could try on the host parks there when the host has no room (`outside_write_piece`), so
+            // this is a call it could not try: a `writev` whose iovec has an unreachable entry after the first, or a `sendmsg` with a
+            // name or control data. Measured natively (macOS 27.2): the first never waits, whatever the socket holds, since the kernel
+            // queues the first entry's bytes and answers EFAULT at once; parking would wait where the program does not, and answering
+            // the host's EAGAIN is not what the program gets. Neither is reproduced, and a blocking call must not see EAGAIN: a wall.
+            let what = retrace_arch::syscall_display(num);
+            return Err(retrace_arch::wall(retrace_arch::WallCategory::Syscalls, format!(
+                "{what} on fd {}, connected to a program outside this one, found the other end's socket full in a call retrace cannot send in \
+                 pieces ({}): natively {}",
+                args[0] as u32,
+                if matches!(kind, OutCall::Msg { .. }) { "its message carries a name or control data" } else { "an entry after the first is unreachable" },
+                if matches!(kind, OutCall::Msg { .. }) { "the call waits for room" } else { "the kernel queues the first entry's bytes and answers EFAULT at once" })));
+        }
         if let OutCall::Read { waitall: Some(len), peek: true } = kind { self.net_held.slots.waitall.insert(self.threads.current(), len); }
         self.park_outside(num, args, kind, ParkVerdict::Recorded(Some(0)))?;
         Ok(true)

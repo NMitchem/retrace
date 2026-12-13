@@ -169,6 +169,8 @@ impl Box_ {
     /// the call asked for, which the host cannot say (R-T1b). A host `poll` that fails is a bug in retrace, not a wall.
     pub(crate) fn poll_host_look(&self, members: &[(u64, i16)]) -> Result<Vec<(u64, i16)>, String> {
         assert!(self.stall.is_some(), "a look at the host's descriptors on a box that is not recording");
+        // A call with nothing the host answers makes no host call: most programs' polls and selects.
+        if members.is_empty() { return Ok(Vec::new()); }
         let mut pf: Vec<libc::pollfd> = Vec::with_capacity(members.len());
         for &(fd, events) in members {
             let Some(h) = self.fds.host(fd) else {
@@ -251,6 +253,9 @@ impl Box_ {
     /// wake's part for that kqueue. A host kqueue that is readable and delivers nothing (its events were for a knote that is gone, or a
     /// listener's with nothing in its host part) wakes nobody, and the look goes on waiting (M4).
     fn look_host(&mut self, at: WakeAt, wait_ticks: Option<u64>) -> Option<OutsideWake> {
+        // Every scheduling decision looks here, so a program with no thread blocked on a connection, a kqueue or a poll builds nothing:
+        // `watched` names only those threads.
+        if !self.threads.any_blocked_on_a_socket_or_kevent() && !self.gkq.has_poll_waiters() { return None; }
         let watches = self.watched();
         if watches.is_empty() { return None; }
         // Guest descriptors, once each, in watched order.

@@ -114,13 +114,18 @@ fn holders(trace: &Path, conn: &ConnAddrs) -> Vec<PathBuf> {
 /// A recording is the answer only if it carried the byte, however many hold the connection: the addresses alone say the connection was
 /// one of the program's, and a port reused within a run, or a recording that was copied from another run, can hold them without the byte.
 /// Each recording that holds the mirror is replayed for its own stream index, which keeps those whose calls in that direction covered the
-/// offset. None left is `NotRecorded`, one is the answer and several are all named. A caller holds no VM of its own while this runs: it
-/// replays the candidates, and a process holds one.
+/// offset. None left is `NotRecorded`, one is the answer and several are all named. A candidate that does not replay is named on stderr and
+/// left out. A caller holds no VM of its own while this runs: it replays the candidates, and a process holds one.
 pub fn find_peer(trace: &Path, conn: &ConnAddrs, offset: u64, dir_sent_by_peer: bool) -> Result<PeerLookup, String> {
     if !nameable(conn) { return Ok(PeerLookup::NotRecorded); }
     let mut carried = Vec::new();
     for p in holders(trace, conn) {
-        if StreamIndex::of_recording(&p)?.outside_carried(dir_sent_by_peer, offset, |theirs| mirrors(conn, theirs)) { carried.push(p); }
+        // A recording of the run that does not replay (a copy that was edited, one from another build) cannot say what it carried. The
+        // others still can, so it is named in one line and left out, not the end of the search.
+        match StreamIndex::of_recording(&p) {
+            Ok(index) => if index.outside_carried(dir_sent_by_peer, offset, |theirs| mirrors(conn, theirs)) { carried.push(p); },
+            Err(e) => eprintln!("retrace: left out of the search for the other program's recording, because it does not replay: {e}"),
+        }
     }
     Ok(match carried.len() {
         0 => PeerLookup::NotRecorded,

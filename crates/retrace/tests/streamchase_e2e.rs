@@ -567,6 +567,34 @@ fn a_reused_connection_names_both_candidates() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A recording of the run that holds the connection but does not replay (a copy of the child's whose last call was edited) cannot say what
+/// it carried. The chase names it in one line on stderr and goes on with the others: the child's own recording is still the answer.
+#[test]
+fn a_candidate_that_does_not_replay_is_named_and_left_out() {
+    let (dir, root, kids) = record_with_peers("exchange", "badcand");
+    let c = only_connection(&root);
+    let bad = dir.join("t.bin.child-99999.retrace");
+    let mut ev = retrace_trace::Reader::open(&kids[0]).unwrap();
+    let i = ev.iter().rposition(|e| matches!(e, retrace_trace::Event::Syscall { .. })).expect("the child made a call");
+    if let retrace_trace::Event::Syscall { args, .. } = &mut ev[i] { args[1] ^= 0x100; }
+    let mut w = retrace_trace::Writer::create(&bad).unwrap();
+    for e in &ev { w.append(e).unwrap(); }
+    drop(w);
+    let r = &c.reads[1];
+    let go = format!("goto {} 0; last-write {:#x} 1", r.landmark, r.buf);
+    let (code, out, err) = debug(root.to_str().unwrap(), &["--json", "--script", &go]);
+    assert_eq!(code, 0, "{err}\n{out}");
+    let last = json_lines(&out).pop().unwrap();
+    assert_eq!(last["received"]["recording"], kids[0].to_str().unwrap(), "the genuine recording is the answer: {last}");
+    assert!(last["received"].get("candidates").is_none(), "{last}");
+    let named: Vec<&str> = err.lines().filter(|l| l.contains(bad.to_str().unwrap())).collect();
+    assert_eq!(named.len(), 1, "the one that does not replay is named once: {err}");
+    assert!(named[0].starts_with("retrace: left out of the search for the other program's recording, because it does not replay: ")
+            && named[0].contains("diverged at landmark"), "{}", named[0]);
+    assert!(!err.contains(kids[0].to_str().unwrap()), "the genuine one is not named: {err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// What the replay of `trace` logged as stream ops, each with the landmark it ended at and, for a write, the bytes it sent as the guest held
 /// them right after the call.
 fn stream_ops(trace: &Path) -> Vec<(u64, retrace_core::StreamOp, Vec<u8>)> {

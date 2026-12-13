@@ -609,6 +609,13 @@ impl ThreadTable {
         }).collect()
     }
 
+    /// M66: is any thread blocked in a call that another program's answer could end (a socket call or a `kevent`)? A cheap necessary
+    /// condition for `Box_::watched` to name anything; it allocates nothing. Pure.
+    pub fn any_blocked_on_a_socket_or_kevent(&self) -> bool {
+        self.threads.iter().any(|t| matches!(t.state, ThreadState::Blocked(
+            BlockReason::SockAccept { .. } | BlockReason::SockRecv { .. } | BlockReason::SockSend { .. } | BlockReason::Kevent { .. })))
+    }
+
     /// M66: every thread blocked in `kevent`, with the guest kqueue descriptor it blocked through, in table order. Pure.
     pub fn kevent_waiters(&self) -> Vec<(usize, u64)> {
         self.threads.iter().enumerate().filter_map(|(tid, t)| match t.state {
@@ -768,6 +775,21 @@ mod tests {
         t.exit_current(0);
         let d = t.spawn(ThreadCtx::zeroed(), (0, 0));
         assert_eq!(t.id_of(d), MAIN_THREAD_ID + 4, "an exited thread's id is not reused");
+    }
+
+    /// M66: the cheap test `look_host` makes before it builds its watched set sees a thread blocked on a socket or a `kevent`, and no other.
+    #[test]
+    fn a_thread_blocked_on_a_socket_or_kevent_is_the_only_kind_that_can_be_watched() {
+        let mut t = ThreadTable::new(ThreadCtx::zeroed());
+        assert!(!t.any_blocked_on_a_socket_or_kevent(), "one running thread");
+        let b = t.spawn(ThreadCtx::zeroed(), (0, 0));
+        t.switch_to(b);
+        t.block(BlockReason::Sleep { deadline: 1 });
+        assert!(!t.any_blocked_on_a_socket_or_kevent(), "a sleeper is woken by its deadline alone");
+        let c = t.spawn(ThreadCtx::zeroed(), (0, 0));
+        t.switch_to(c);
+        t.block(BlockReason::SockRecv { fd: 9, deadline: None });
+        assert!(t.any_blocked_on_a_socket_or_kevent());
     }
 
     // M54 t3 (spec 3d): exec leaves the caller as the only thread, at index 0, with a fresh id from `next_id`.

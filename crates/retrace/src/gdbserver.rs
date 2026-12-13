@@ -441,12 +441,11 @@ impl<'a> Server<'a> {
 
     /// §3c's terminal list (t0 L4d, L4e), on the current thread.
     fn terminal(&mut self, o: &Outcome) -> String {
-        // M66 (D9): the last record of a recording without an ending is the end of the run, said in the one stop that
-        // needs no register of a thread (`dead_stop`), and the session stays alive, so lldb may still go backward.
+        // M66 (D9): the last record of a recording without an ending is the end of the run, said as an exception stop on the thread
+        // that made that record (its registers and the thread list, so `bt` shows its stack), and the session stays alive, so lldb may
+        // still go backward. `dead_stop` is for the case with no session.
         if let Some(how) = self.ex.ended_text(o) {
-            let r = dead_stop(&format!("the recording ends here: {how}"));
-            self.last_stop = r.clone();
-            return r;
+            return self.stop(StopKind::Exception { signal: 5, text: format!("the recording ends here: {how}") }, None);
         }
         // M51 §3b (T0-k): a misaligned SP's stop shows the SP, which only the thread's context has.
         let t = self.ex.sess().current_thread();
@@ -506,7 +505,7 @@ impl<'a> Server<'a> {
     }
 }
 
-/// A stop that needs no session: `T05` on RSP thread 1, with the reason.
+/// A stop for a server with no session (a failed re-seek, M66 D9): `T05` on RSP thread 1, with the reason, and no register.
 fn dead_stop(d: &str) -> String {
     format!("T05thread:1;reason:exception;description:{};", rsp::hex(d.as_bytes()))
 }

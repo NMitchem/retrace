@@ -133,6 +133,27 @@ fn full_write_records() {
     let _ = std::fs::remove_file(&trace);
 }
 
+/// A blocking `writev` with an unreachable second entry, on a connection with room: natively EFAULT at once with the first entry's bytes
+/// queued, and the same recorded and replayed. The control of the row below.
+#[test]
+fn a_blocking_writev_with_a_bad_second_entry_answers_efault_with_the_first_entrys_bytes() {
+    let (out, trace) = matches_native_keep("writevbadroom");
+    assert_eq!(out, "writev rc=-1 errno=E14\nwritev waited at least 200 ms: no\npeer ended exit=0 and drained 65536 bytes past the fill\n");
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// The same call on a full socket: natively the kernel queues the first entry's bytes past the send buffer and answers EFAULT at once,
+/// which the host cannot be asked to do for the reachable entries alone (it answers `EAGAIN` to a descriptor made non-blocking, and a
+/// blocking one would wait for a peer that starts draining only after this recorder's own thread sends its go). Parking would wait where
+/// the program does not. Neither is reproduced, and the program must not see an `EAGAIN` it never had: the recording ends at a wall.
+#[test]
+fn a_blocking_writev_with_a_bad_second_entry_on_a_full_socket_is_a_wall() {
+    let line = assert_wall("writevbad", "the socket is full: yes\n", "writev (syscall 121) on fd ",
+        ", connected to a program outside this one, found the other end's socket full in a call retrace cannot send in pieces (an entry after the first is unreachable): \
+         natively the kernel queues the first entry's bytes and answers EFAULT at once", "syscalls");
+    assert!(!line.contains("EAGAIN"), "{line}");
+}
+
 /// Two threads blocked in `accept` on one listener, two peers: natively each takes one connection. Under M65 this was a wall.
 #[test]
 fn two_accepts_record() {
@@ -153,7 +174,7 @@ fn a_read_timeout_on_an_outside_end_records() {
     let _ = std::fs::remove_file(&trace);
 }
 
-/// Review Focus 4: `SO_RCVTIMEO` set before `connect` applies to the outside end the connect makes, so a silent peer ends the
+/// `SO_RCVTIMEO` set before `connect` applies to the outside end the connect makes, so a silent peer ends the
 /// read with `EAGAIN` at the timeout. The program then clears the timeout and a second read waits for the peer's "hello".
 #[test]
 fn a_timeout_set_before_connect_applies_to_the_outside_end() {
@@ -163,7 +184,7 @@ fn a_timeout_set_before_connect_applies_to_the_outside_end() {
     let _ = std::fs::remove_file(&trace);
 }
 
-/// Review Focus 1: the other program closes while a thread is parked reading from it. The wake reports the end of the
+/// The other program closes while a thread is parked reading from it. The wake reports the end of the
 /// connection and the re-issued read returns 0; the thread does not park again for ever.
 #[test]
 fn a_peers_close_wakes_a_parked_read_with_end_of_file() {
@@ -180,7 +201,7 @@ fn a_peers_close_wakes_a_parked_read_with_end_of_file() {
     let _ = std::fs::remove_file(&trace);
 }
 
-/// Review Focus 2: the program exits with a thread still parked on an outside end. It exits as natively, with its output whole,
+/// The program exits with a thread still parked on an outside end. It exits as natively, with its output whole,
 /// and record does not wait on the watched set after the exit landmark.
 #[test]
 fn exiting_with_a_parked_thread_records() {
@@ -384,20 +405,21 @@ fn assert_diverges(tampered: &Path, detail: &str) -> String {
     rp.stderr
 }
 
-/// A `ctlshape` recording, the shape with two wakes (each taken at the idle point, after a park landmark).
+/// A `ctlshape` recording, the shape the wake tamper rows start from: two wakes, each taken at an idle pass after a park landmark.
 fn ctlshape() -> PathBuf {
     let (rec, trace) = record("ctlshape");
     assert_eq!(rec.code, Some(0), "ctlshape records: {}", rec.stderr);
     trace
 }
 
-/// A recording whose first wake is gone: the thread that waits on the peer is never woken, so replay's schedule is not the recording's.
+/// A recording whose first wake is gone: the accept that wake ended is never woken, so replay's next landmark is another call (an `fstat`,
+/// syscall 339) where the recording has the accept (30). The divergence names both calls.
 #[test]
 fn a_removed_wake_diverges() {
     let trace = ctlshape();
     let t = rewrite(&trace, "rm", |ev| { let i = first_wake(ev); ev.remove(i); });
     let err = assert_diverges(&t, "syscall mismatch: live (num=339");
-    // The recording's next landmark is the accept (30) on the listener the wake would have ended, which this replay never re-issues.
+    // The recording's next landmark is the accept (30) on the listener the wake would have ended.
     assert!(err.contains("!= recorded (num=30, args=[3, "), "{err}");
     let _ = (std::fs::remove_file(&t), std::fs::remove_file(&trace));
 }
@@ -740,7 +762,7 @@ fn a_mio_shaped_kevent_over_outside_ends_records() {
     let _ = std::fs::remove_file(&trace);
 }
 
-/// Review Focus 3: a watched outside end is closed while it is registered in a kqueue. With room for one event and two connections writable,
+/// A watched outside end is closed while it is registered in a kqueue. With room for one event and two connections writable,
 /// record drains both from the host and delivers the first; the second's event waits in the held queue. Closing that connection drops its
 /// knote, the guest's and the host's (no EV_DELETE: the host drops it with the descriptor), and the held event goes with it, so a later
 /// timed `kevent` returns 0 events at its timeout, as natively.
@@ -761,7 +783,29 @@ fn closing_a_watched_outside_end_drops_its_knote() {
     let _ = std::fs::remove_file(&trace);
 }
 
-/// Review of task 5, finding 3: T0-close's reuse variant. Two connections are registered for READ with room for one event, so record
+/// A `kevent` call's note that names a descriptor the call's kqueue holds no knote for is the recording that does not fit: a divergence in
+/// the words the poll and select rows have (the note does not fit this call), not a call replay refused that the recording accepted.
+#[test]
+fn a_kevent_note_naming_a_descriptor_with_no_knote_diverges_as_a_note_that_does_not_fit() {
+    let (rec, trace) = record("kqclose");
+    assert_eq!(rec.code, Some(0), "kqclose records: {}", rec.stderr);
+    let mut named = 0;
+    let t = rewrite(&trace, "kevnote", |ev| {
+        for e in ev.iter_mut() {
+            if let Event::Syscall { num: 363, net: Some(NetNote::Kevents { events }), .. } = e {
+                if let Some(h) = events.first_mut() { named = h.fd + 500; h.fd = named; break; }
+            }
+        }
+    });
+    assert_ne!(named, 0, "a kevent call delivered a host event");
+    let err = assert_diverges(&t, "kevent: the recording's note does not fit this call, so replay cannot take the host's events from it");
+    assert!(err.contains(&named.to_string()), "the note's fd is named:\n{err}");
+    let ok = util::run_bounded(util::bin(), &["replay", trace.to_str().unwrap()], &[], BOUND);
+    assert_eq!(ok.code, Some(0), "the unaltered recording replays clean: {}", ok.stderr);
+    let _ = (std::fs::remove_file(&t), std::fs::remove_file(&trace));
+}
+
+/// Closing a watched end whose event is held, then reusing its number (T0-close's reuse variant). Two connections are registered for READ with room for one event, so record
 /// drains both and delivers the first; the second's event waits undelivered. Closing that connection and accepting a new one, which takes
 /// its number and registers the same filter, must not hand the new connection the old one's event: the guest's next timed `kevent` ends
 /// with none (the new connection has no bytes yet), and the event it gets after its peer sends is the new connection's own, six bytes.
@@ -786,7 +830,7 @@ fn a_closed_ends_held_event_is_not_handed_to_the_end_that_reuses_its_number() {
     let _ = std::fs::remove_file(&trace);
 }
 
-/// Review of task 5, finding 2: `EV_ONESHOT` on a listener is not modelled (the model drops a one-shot knote at delivery, before the
+/// `EV_ONESHOT` on a listener is not modelled (the model drops a one-shot knote at delivery, before the
 /// host's part of the listener's count is read, and the host's knote would stay registered), as before the host mirrored kqueues, whether
 /// or not a program outside the process ever connects. A listener whose only client is in the program ends at one clean wall line.
 #[test]
@@ -997,7 +1041,7 @@ fn a_select_over_an_outside_end_and_a_pipe_records() {
     let _ = std::fs::remove_file(&trace);
 }
 
-/// Review of task 6, finding I1: a `select` that fails (`EBADF` for a descriptor that is not open) after record has looked at the host for a
+/// A `select` that fails (`EBADF` for a descriptor that is not open) after record has looked at the host for a
 /// listener beside it. The landmark must still carry the host's note, because replay recomputes that the set holds a descriptor the host
 /// answers and demands one. Without it a valid recording replayed to a divergence ("gives no answer for fd N").
 #[test]

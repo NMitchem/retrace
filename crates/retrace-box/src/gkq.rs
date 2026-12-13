@@ -1662,6 +1662,9 @@ impl GuestKqueues {
     pub fn take_poll_waiter(&mut self, tid: usize) -> Option<PollWait> { self.poll_waiters.remove(&tid) }
 
     /// The threads blocked in `poll` or `select`, with what they wait on, in thread order.
+    /// Is any thread blocked in `poll` or `select`? Allocates nothing.
+    pub fn has_poll_waiters(&self) -> bool { !self.poll_waiters.is_empty() }
+
     pub fn poll_waiters(&self) -> Vec<(usize, PollWait)> {
         self.poll_waiters.iter().map(|(&t, w)| (t, w.clone())).collect()
     }

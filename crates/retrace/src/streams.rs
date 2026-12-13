@@ -63,7 +63,7 @@ impl StreamIndex {
     pub fn of_recording(trace: &Path) -> Result<StreamIndex, String> {
         let t = DecodedTrace::load(trace).map_err(|e| format!("{}: {e}", trace.display()))?;
         let s = ReplaySession::open_decoded(&t).map_err(|e| format!("{}: {e}", trace.display()))?;
-        Ok(Self::from_ops(Self::replay(s)?))
+        Ok(Self::from_ops(Self::replay(s).map_err(|e| format!("{}: {e}", trace.display()))?))
     }
 
     fn replay(mut s: ReplaySession) -> Result<Vec<(u64, StreamOp)>, String> {

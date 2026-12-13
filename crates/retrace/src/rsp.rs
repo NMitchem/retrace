@@ -242,7 +242,7 @@ pub(crate) fn terminal_kind(o: &Outcome, sp: u64) -> StopKind {
         Outcome::Signal { sig } => StopKind::Exception { signal: sig as u8,
             text: format!("guest terminated by signal {sig}") },
         Outcome::Refused(_) | Outcome::Incomplete(_) =>
-            unreachable!("the end of a recording without an ending is the gdbserver's own dead_stop (M66), never a terminal kind"),
+            unreachable!("the end of a recording without an ending is the gdbserver's own exception stop (M66), never a terminal kind"),
     }
 }
 

@@ -340,7 +340,7 @@ fn a_child_its_program_killed_is_kept_and_opens() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Review Focus 5: a child's recording moved away from its parent's. `debug` on it alone says it stops without an ending,
+/// A child's recording moved away from its parent's. `debug` on it alone says it stops without an ending,
 /// names no parent and no stale path, and does not crash; `replay` ends at the generic incomplete line.
 #[test]
 fn a_child_recording_alone_says_it_stops_without_an_ending() {
@@ -373,7 +373,7 @@ fn a_child_recording_alone_says_it_stops_without_an_ending() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Review Focus 5, at an outside read: a child's recording moved away from its parent's. `debug` on it alone, at a byte it read from the
+/// At an outside read: a child's recording moved away from its parent's. `debug` on it alone, at a byte it read from the
 /// parent, says that program was not recorded: its `recording` is null, nothing crashes, and no path of the directory it came from is named.
 /// (The other end's recording is the parent's, one directory away; a stale path there would be a lie about where the recording is.)
 #[test]
