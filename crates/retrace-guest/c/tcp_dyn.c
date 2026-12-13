@@ -78,8 +78,10 @@
 // changes.
 //   tcp_dyn twoaccept         two threads blocked in accept on two listeners, no peer (waits for ever, natively and recorded)
 //   tcp_dyn handoff           a listener passed to a child by a file action (a wall under retrace)
-//   tcp_dyn kqout <peer>      kevent on the accepted connection from the peer (a wall under retrace)
-//   tcp_dyn kqwait <peer>     a lone kevent with no timeout on a kqueue holding the listener, a peer connecting (a wall under retrace)
+//   tcp_dyn kqout <peer>      a lone kevent with no timeout on a kqueue holding the accepted connection from the peer, which then
+//                             sends its line: the event, the read, the reply
+//   tcp_dyn kqwait <peer>     a lone kevent with no timeout on a kqueue holding the listener, a peer connecting: the event, then the
+//                             accept, the peer's line and the reply
 //   tcp_dyn pollwait <peer>   the same with poll(POLLIN) on the listener and timeout -1 (a wall under retrace)
 //   tcp_dyn ctimeout <peer>   the peer serves; a non-blocking connect, poll(POLLOUT) for 5 s, a line out and back, waitpid
 //   tcp_dyn rstqueued <peer>  the peer connects and resets before the program accepts: the accept's address, then a read (ECONNRESET)
@@ -1093,11 +1095,14 @@ static void outside_server(int spin, int timer, const char *peer, int stop_befor
     SAY("accept ok");
     if (stop_before_read) {
         int kq = kqueue();
-        struct kevent ev;
+        struct kevent ev, out;
         EV_SET(&ev, c, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, 0);
         SAY("before the kevent");
         RC("kevent", kevent(kq, &ev, 1, 0, 0, 0));
-        exit(1);
+        // The peer sends "hello\n" (6 bytes) as it connects: the wait has nothing else to run and no timer, so natively it returns
+        // when the line arrives.
+        RC("kevent wait", kevent(kq, 0, 0, &out, 1, 0));
+        SAY("event: READ eof=%d data=%ld", (out.flags & EV_EOF) != 0, (long)out.data);
     }
     if (spin) nb(c);
     char b[32];
@@ -1162,9 +1167,19 @@ static void mode_listener_wait(const char *peer, int use_poll) {
         EV_SET(&ev, l, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, 0);
         RC("kevent add", kevent(kq, &ev, 1, 0, 0, 0));
         RC("kevent wait", kevent(kq, 0, 0, &out, 1, 0));
+        SAY("event: READ eof=%d data=%ld", (out.flags & EV_EOF) != 0, (long)out.data);
     }
     int c = accept(l, 0, 0);
-    RC("accept", c);
+    if (use_poll) {
+        RC("accept", c);
+    } else {
+        // The peer sends "hello\n" and waits for a line back.
+        SAY("accept %s", c >= 0 ? "ok" : "failed");
+        char b[32];
+        long n = read(c, b, sizeof b);
+        SAY("read %ld bytes", n);
+        RC("write", write(c, "hi\n", 3));
+    }
     reap(pid);
 }
 

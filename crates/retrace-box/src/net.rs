@@ -37,11 +37,15 @@ pub(crate) struct Held {
     staged: Option<i32>,
     /// M66: the wake slots and what a park decision leaves for the arm that finishes the call (`outside.rs`).
     pub(crate) slots: outside::Slots,
+    /// M66: what record keeps for the guest kqueues' mirrored knotes (`hostkq.rs`).
+    pub(crate) hostkq: hostkq::HostKq,
 }
 
 impl Held {
     /// Does listener `id` hold a connection record took off its host queue for no in-program client?
     pub(crate) fn outside_held_for(&self, id: u64) -> bool { self.outside_held.get(&id).is_some_and(|q| !q.is_empty()) }
+    /// M66: how many connections record holds for listener `id` that no in-program client made (see `outside_held_for`).
+    pub(crate) fn outside_held_len(&self, id: u64) -> usize { self.outside_held.get(&id).map_or(0, VecDeque::len) }
 }
 
 /// M66: a connection record took from a guest listener's host queue that belongs to no in-program client, named when it was taken.
@@ -470,6 +474,8 @@ impl Box_ {
         for e in gone { if let Some(fd) = self.net_held.held.remove(&e) { close_with_reset(fd); } }
         let dead: Vec<u64> = self.net_held.outside_held.keys().copied().filter(|&id| !self.gkq.listener_exists(id)).collect();
         for id in dead { for h in self.net_held.outside_held.remove(&id).unwrap_or_default() { close_with_reset(h.fd); } }
+        // M66: a closed descriptor's mirrored knote went with it on the host, and any event it had drained is no longer the guest's.
+        self.hostkq_sweep();
     }
 
     /// Record-only, instead of the forward: an accept on a guest listener answered from the connections record already

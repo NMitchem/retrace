@@ -8,7 +8,7 @@ pub use retrace_box::canon_addr;
 use std::path::Path;
 use retrace_box::{ExecRefusal, SpawnFail};
 use std::rc::Rc;
-use retrace_box::{Box_, FaultAction, Park, ParkVerdict, Stage2, Stop};
+use retrace_box::{Box_, FaultAction, HostEvents, Park, ParkVerdict, Stage2, Stop};
 use retrace_trace::{Writer, Event, OutsideWake, Region, NetNote};
 use std::collections::{BTreeMap, BTreeSet};
 use retrace_arch::{wall, Unsupported, WallCategory, SYS_EXIT};
@@ -1755,9 +1755,14 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
             // `writes` is empty and that is deliberate (R3): the event list the call fills, now or
             // at a later wake, is box output the mirror recomputes from the same guest memory and
             // box state. The exit-time full-memory comparison still covers every byte of it.
+            //
+            // M66 (D5): a kqueue holding a knote on another program's connection or on a listener asks the host kqueue for that
+            // knote's events (a zero-timeout drain), and the landmark carries what the call delivered in its note, which replay is
+            // handed instead (`HostEvents::Recorded`). A kqueue with no such knote notes nothing, as before.
             Stop::Syscall { num, args } if num == retrace_arch::SYS_KEVENT => {
-                let (rc, err) = b.guest_kevent(args).map_err(wall_or_bug)?;
-                w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err, writes: vec![], thread, clock: b.take_host_clock(), net: None })
+                let (rc, err, note) = b.guest_kevent(args, HostEvents::Look).map_err(wall_or_bug)?;
+                w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err, writes: vec![], thread, clock: b.take_host_clock(),
+                                           net: note.map(|events| NetNote::Kevents { events }) })
                     .map_err(|e| format!("append kevent: {e}"))?; count += 1;
                 b.set_x0_err_and_return(rc, err);
             }
@@ -4068,7 +4073,16 @@ impl ReplaySession {
                             // panic: replay reaches one only after an earlier silent divergence
                             // (Review Focus 5).
                             if num == retrace_arch::SYS_KEVENT {
-                                let (rc, e) = match self.b.guest_kevent(args) {
+                                // M66: the host's events the recording noted are what the call is handed (the same method, the
+                                // recording's answer in place of the host's). A note that is not a `Kevents` one is not one record writes
+                                // on this call.
+                                let recorded: Option<Vec<retrace_trace::HostKevent>> = match net {
+                                    Some(NetNote::Kevents { events }) => Some(events.clone()),
+                                    None => None,
+                                    Some(other) => return Err(Divergence { landmark: self.idx, pc, detail: format!(
+                                        "kevent recorded with the note {other:?}, which is not one this call makes") }),
+                                };
+                                let (rc, e, note) = match self.b.guest_kevent(args, HostEvents::Recorded(recorded.clone().unwrap_or_default())) {
                                     Ok(r) => r,
                                     Err(m) => return Err(Divergence { landmark: self.idx, pc, detail: format!(
                                         "kevent refused on replay, though the recording accepted it \
@@ -4077,6 +4091,11 @@ impl ReplaySession {
                                 if (rc, e) != (*ret, *err) {
                                     return Err(Divergence { landmark: self.idx, pc, detail: format!(
                                         "kevent rc mismatch: replay {rc:#x} (err={e}) != recorded {ret:#x} (err={err})") });
+                                }
+                                // Whether the kqueue holds a mirrored knote is the model's, so the note is there on both sides or neither.
+                                if note != recorded {
+                                    return Err(Divergence { landmark: self.idx, pc, detail: format!(
+                                        "kevent note mismatch: replay {note:?} != recorded {recorded:?}") });
                                 }
                                 // Record fixes `ret1: 0, writes: []`. A recording carrying either is
                                 // not one this arm produced (M45's stance).

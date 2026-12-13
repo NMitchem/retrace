@@ -1,7 +1,7 @@
 use hv_sys::{Vm, Vcpu, reg, sysreg, simd, MemFlags, EXIT_EXCEPTION, EXIT_VTIMER};
 use retrace_arch::{decode_excl, ec_of, Ec, ExclInsn, SprrAccess, Unsupported, WallCategory};
 use retrace_guest::Loaded;
-use retrace_trace::{Regs, Region, WakeAt};
+use retrace_trace::{HostKevent, Regs, Region, WakeAt};
 
 mod backings;
 use backings::Backings;
@@ -21,6 +21,7 @@ pub mod jit;
 pub mod gkq;
 mod net;
 mod outside;
+mod hostkq;
 pub use net::{Park, ParkVerdict, TcpWrite};
 pub use net::canon_addr;
 pub mod iov;
@@ -1114,6 +1115,14 @@ pub enum FdSlot {
 pub struct FdTable {
     slots: Vec<FdSlot>,
     host: Vec<Option<i32>>,
+}
+
+/// M66 (D5): where a guest `kevent` gets the host's events for its mirrored knotes: record asks the host (a zero-timeout drain of the host
+/// kqueue), replay is given what the recording noted on the landmark. Replay never asks a host descriptor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostEvents {
+    Look,
+    Recorded(Vec<HostKevent>),
 }
 
 /// M53 §3c: what `Box_::iovec_prepare` decided for an iovec call.
@@ -6765,10 +6774,26 @@ impl Box_ {
     ///    timeout in ticks (F6). The blocking landmark returns 0, and the real answer comes at the
     ///    wake.
     ///
-    /// Returns `(ret, err)`. `Err` is a refusal by value (R5): the record arm panics with it, and
-    /// the mirror wraps it as a divergence. The inputs are `args`, guest memory, the guest clock and
-    /// box state, which record and replay hold identically, so nothing is recorded (R3).
-    pub fn guest_kevent(&mut self, args: [u64; 8]) -> Result<(u64, bool), String> {
+    /// **M66 (D5).** A knote on a connection to another program, or on a listener, is *mirrored*: record repeats each change to it on
+    /// the host kqueue the forwarded `kqueue()` made (`hostkq.rs`), and the host decides edge against level, `data`, `EV_EOF` and `fflags`
+    /// for it. The model adds only a listener's in-program connections. `host` says where the host's events come from: record asks the host
+    /// (`HostEvents::Look`, a zero-timeout drain of the host kqueue), replay is handed what the recording's `Kevents` note holds
+    /// (`HostEvents::Recorded`); either way the same `merge_host` puts them after the model's own events under the guest's descriptor and
+    /// `udata`. A call that finds none blocks as `BlockReason::Kevent`, and its host kqueue joins the watched set (`outside.rs`): the events
+    /// its wake brings are in the wake.
+    ///
+    /// Returns `(ret, err, note)`. `Err` is a refusal by value (R5): the record arm panics with it, and the mirror wraps it as a
+    /// divergence. `note` is what record writes in the landmark: the host's events the call delivered, `None` when the kqueue holds no
+    /// mirrored knote when the call ends (and the call delivered none). Replay compares its own with the recording's. The other inputs are
+    /// `args`, guest memory, the guest clock and box state, which record and replay hold identically.
+    pub fn guest_kevent(&mut self, args: [u64; 8], host: HostEvents) -> Result<(u64, bool, Option<Vec<HostKevent>>), String> {
+        let (rc, err, events) = self.guest_kevent_body(args, host)?;
+        let kq = args[0];
+        let noted = !events.is_empty() || (self.gkq.is_kqueue(kq) && self.gkq.has_mirrored(kq));
+        Ok((rc, err, noted.then_some(events)))
+    }
+
+    fn guest_kevent_body(&mut self, args: [u64; 8], host: HostEvents) -> Result<(u64, bool, Vec<HostKevent>), String> {
         const EFAULT: u64 = 14;
         // The longest list measured (P3: libuv's loop passes 1024). Longer is refused, not guessed.
         const MAX_LIST: i32 = 1024;
@@ -6778,7 +6803,7 @@ impl Box_ {
         // 1. The timeout.
         let timeout = if tspec == 0 { None } else {
             let ts = self.read_va_prefix(tspec, 16);
-            if ts.len() < 16 { return Ok((EFAULT, true)); }
+            if ts.len() < 16 { return Ok((EFAULT, true, vec![])); }
             let sec = i64::from_le_bytes(ts[..8].try_into().unwrap());
             let nsec = i64::from_le_bytes(ts[8..].try_into().unwrap());
             if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
@@ -6800,7 +6825,7 @@ impl Box_ {
         let (nchanges, nevents) = (nchanges as usize, nevents as usize);
         let need = nchanges * gkq::KEVENT_BYTES;
         let bytes = self.read_va_prefix(clist, need);
-        if nchanges > 0 && bytes.is_empty() { return Ok((EFAULT, true)); }
+        if nchanges > 0 && bytes.is_empty() { return Ok((EFAULT, true, vec![])); }
         if bytes.len() < need {
             return Err(fail(retrace_arch::wall(retrace_arch::WallCategory::Threads, format!("kevent change list maps {} of {need} bytes: the kernel applies \
                                      the mapped prefix before its EFAULT, which is not modelled (K5)", bytes.len()))));
@@ -6824,6 +6849,11 @@ impl Box_ {
         let blocked = self.gkq.waiter(kq);
         // 3. The changes, then any waiter they readied.
         let applied = self.gkq.apply_room(kq, &changes, &open, nevents).map_err(fail)?;
+        // M66: the changes that touched a mirrored knote are repeated on the host kqueue, on record. A refusal by the host ends the
+        // recording at a wall, with the call's own text.
+        if matches!(host, HostEvents::Look) && !applied.mirror.is_empty() {
+            self.hostkq_register(kq, &applied.mirror).map_err(fail)?;
+        }
         // K2 (M48), narrowed by M65: a call that will look for events beside a blocked waiter is refused, because
         // which thread takes an event is unmeasured. A call answered by its receipts or its errno never looks
         // (3b below), so it takes no event and the question does not arise: it is mio's register and wake
@@ -6842,16 +6872,29 @@ impl Box_ {
             let out: Vec<u8> = applied.events.iter().flat_map(|e| e.to_bytes()).collect();
             self.write_va_committing(elist, &out).map_err(|m| fail(format!("kevent event list: {m}")))?;
         }
-        if let Some(errno) = applied.errno { return Ok((errno, true)); }
-        if !applied.events.is_empty() { return Ok((applied.events.len() as u64, false)); }
+        if let Some(errno) = applied.errno { return Ok((errno, true, vec![])); }
+        if !applied.events.is_empty() { return Ok((applied.events.len() as u64, false, vec![])); }
         // 4. F7: no event list, no scan.
-        if nevents == 0 { return Ok((0, false)); }
-        // 5. The events found.
-        let events = self.gkq.take_events(kq, nevents).map_err(fail)?;
+        if nevents == 0 { return Ok((0, false, vec![])); }
+        // 5. The events found: the model's own, then the host's for a mirrored knote (M66), each delivered once. Record asks the host, with
+        // the room the model's events left; replay takes what the recording holds. Both put them in the list the same way.
+        let model = self.gkq.take_events(kq, nevents).map_err(fail)?;
+        let model_ids: Vec<(u64, i16)> = model.iter().map(|e| (e.ident, e.filter)).collect();
+        let host_events: Vec<HostKevent> = match host {
+            HostEvents::Look => {
+                assert!(self.stall.is_some(), "a look at the host's kqueue on a box that is not recording");
+                if self.gkq.has_mirrored(kq) && nevents > model.len() { self.hostkq_events(kq, nevents - model.len(), &model_ids) } else { vec![] }
+            }
+            HostEvents::Recorded(v) => v,
+        };
+        let events = self.gkq.merge_host(kq, model, &host_events, nevents).map_err(fail)?;
         if !events.is_empty() {
             let out: Vec<u8> = events.iter().flat_map(|e| e.to_bytes()).collect();
             self.write_va_committing(elist, &out).map_err(|m| fail(format!("kevent event list: {m}")))?;
-            return Ok((events.len() as u64, false));
+            return Ok((events.len() as u64, false, host_events));
+        }
+        if !host_events.is_empty() {
+            return Err(fail("the host's events for this call were not delivered".to_string()));
         }
         // 6. None found: poll, or block.
         let deadline = match timeout {
@@ -6861,7 +6904,7 @@ impl Box_ {
             // returns at once: its timed wake would be K8's refusal (`ThreadTable::wake`).
             // `pending` counts masked signals too, so a poller with a MASKED pending signal keeps the old
             // spin shape (reachable; a livelock beside a producer, reported in the t4 fix round).
-            Some((0, 0)) if self.threads.pending_of(self.threads.current()) != 0 => return Ok((0, false)),
+            Some((0, 0)) if self.threads.pending_of(self.threads.current()) != 0 => return Ok((0, false, vec![])),
             // Deadline 0 is due at any clock, so the poll reads no clock of its own.
             Some((0, 0)) => Some(0),
             None => None,
@@ -6874,7 +6917,7 @@ impl Box_ {
         };
         self.gkq.set_waiter(kq, gkq::Waiter { tid: cur, fd: kq, events: elist, nevents });
         self.threads.block(thread::BlockReason::Kevent { kq, deadline });
-        Ok((0, false))
+        Ok((0, false, vec![]))
     }
 
     /// M48 §3c: what a completed call did to the guest's kqueues and pipes. It is called after the
@@ -8727,6 +8770,18 @@ impl Box_ {
             self.deliver_kevent(kq, w)?;
         }
         Ok(())
+    }
+
+    /// M66: wake the waiter of `kq` with a wake's host events: up to `nevents` of them, the model's own ready events first and the host's
+    /// after (`GuestKqueues::merge_host`), written to its event list, `x0` their count, the carry clear. Both sides call it, with what record's
+    /// look took from the host and what replay's recording holds. `wake_plan` has checked the fit.
+    pub(crate) fn deliver_kevent_host(&mut self, kq: u64, host: &[HostKevent]) -> Result<(), String> {
+        let w = self.gkq.take_waiter(kq).ok_or_else(|| format!("a wake for kqueue {kq}, which has no waiter"))?;
+        let model = self.gkq.take_events(kq, w.nevents)?;
+        let events = self.gkq.merge_host(kq, model, host, w.nevents)?;
+        let out: Vec<u8> = events.iter().flat_map(|e| e.to_bytes()).collect();
+        let writes = if out.is_empty() { vec![] } else { vec![(w.events, out)] };
+        self.deliver_wake(w.tid, events.len() as u64, false, &writes)
     }
 
     /// Wake `w`, the waiter of `kq`, with up to `w.nevents` of its events: written to its event
