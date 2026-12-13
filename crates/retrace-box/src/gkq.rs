@@ -1361,9 +1361,14 @@ impl GuestKqueues {
                 // T0-clear-oneshot: `EV_CLEAR` alone is modelled on every pipe and socket filter, and the pair
                 // only on a socket's read filter (as a one-shot); `EV_ONESHOT` alone stays unmeasured.
                 let pair_ok = flags & EV_CLEAR != 0 && c.filter == EVFILT_READ && matches!(watch, FdKind::Sock(_));
-                // M66 (R-T1d): a mirrored knote carries the guest's flags to the host, which decides what a one-shot delivers. Unmeasured.
-                let mirrored = matches!(watch, FdKind::Outside(_) | FdKind::Listener(_));
-                if flags & EV_ONESHOT != 0 && !pair_ok && !mirrored {
+                // M66 (R-T1d): a knote on a connection to another program carries the guest's flags to the host, which decides what a
+                // one-shot delivers. Unmeasured. A listener's does not: the model drops its one-shot knote at delivery, before the host's part
+                // of the count (the connections record holds and the host's own) is read, and the host's knote would stay registered.
+                if flags & EV_ONESHOT != 0 && matches!(watch, FdKind::Listener(_)) {
+                    return Err(retrace_arch::wall(retrace_arch::WallCategory::Threads, format!("{at}: EV_ONESHOT on a listening socket's filter is not modelled")));
+                }
+                let outside = matches!(watch, FdKind::Outside(_));
+                if flags & EV_ONESHOT != 0 && !pair_ok && !outside {
                     return Err(retrace_arch::wall(retrace_arch::WallCategory::Threads, format!("{at}: EV_ONESHOT on a pipe or socket filter is not modelled \
                                         (only EV_CLEAR|EV_ONESHOT on a socket's read filter)")));
                 }
@@ -2286,6 +2291,22 @@ mod tests {
         assert_eq!(g.mirrored_knotes(20).len(), 4, "the listener's two and the outside end's two");
         // The listener is mirrored, so a kqueue holding it has a mirrored knote.
         assert!(g.has_mirrored(20));
+    }
+
+    /// M66: `EV_ONESHOT` is a wall on a listener's filter, whatever its clients, and still admitted on a connection to another program.
+    #[test]
+    fn a_one_shot_on_a_listener_is_refused_by_value_and_on_an_outside_end_admitted() {
+        let mut g = GuestKqueues::default();
+        g.tcp_listen(L, vec![], 128).unwrap();
+        g.create(20).unwrap();
+        for flags in [EV_ADD | EV_ONESHOT, EV_ADD | EV_CLEAR | EV_ONESHOT] {
+            let e = g.apply(20, &[ch(L, EVFILT_READ, flags, 0, 0, 0)]).unwrap_err().unmark();
+            assert!(e.ends_with("EV_ONESHOT on a listening socket's filter is not modelled"), "{e}");
+        }
+        assert!(g.knote(20, L, EVFILT_READ).is_none(), "a refused add registers nothing");
+        g.tcp_accept_outside(L, 9).unwrap();
+        g.apply(20, &[ch(9, EVFILT_READ, EV_ADD | EV_ONESHOT, 0, 0, 0)]).unwrap();
+        assert!(g.knote(20, 9, EVFILT_READ).unwrap().mirrored());
     }
 
     /// M66: the host's events for a kqueue's mirrored knotes are checked against the model, then merged after its own events under the

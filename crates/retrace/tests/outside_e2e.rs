@@ -530,8 +530,12 @@ fn a_mio_shaped_kevent_over_outside_ends_records() {
     // Steps 1 and 3 wait for a peer whose connect comes 250 ms after its go: a wake each, by construction. The others may find their
     // event already there when the call looks.
     assert!(kq.len() >= 2, "the two connects are wakes: {kq:?}");
-    assert!(kq.iter().all(|(w, _, ev)| matches!(w.at, WakeAt::Idle { .. }) && w.clock > 0 && !ev.is_empty()),
-        "each is taken at the idle point, after a real wait, and carries events: {kq:?}");
+    // A wake taken by the entry look records clock 0, and the peer's event may land between the call's own look and that one, so the
+    // rows pin what the change makes: some wake is the idle point's after a real wait, and each is one of the two looks and carries events.
+    assert!(kq.iter().all(|(w, _, ev)| matches!(w.at, WakeAt::Entry | WakeAt::Idle { .. }) && !ev.is_empty()),
+        "each is taken at the entry look or the idle point, and carries events: {kq:?}");
+    assert!(kq.iter().any(|(w, _, _)| matches!(w.at, WakeAt::Idle { .. }) && w.clock > 0),
+        "at least one is taken at the idle point, after a real wait: {kq:?}");
     let total: u64 = wakes(&trace).iter().map(|w| w.clock).sum();
     assert!(total < 5 * TICKS_PER_SEC, "the clock moved by the peers' waits ({total} ticks), not by B's 60 s ({}): {:?}", 60 * TICKS_PER_SEC, wakes(&trace));
     let listener_reads = kq.iter().filter(|(_, _, ev)| ev.iter().any(|e| e.filter == -1 && e.data == 1 && e.flags & 0x8000 == 0)).count();
@@ -561,6 +565,41 @@ fn closing_a_watched_outside_end_drops_its_knote() {
     assert_eq!(calls[3], Some(vec![]), "closing c2 left c1's knote mirrored, and nothing to deliver: {calls:?}");
     assert_eq!(calls[4], None, "closing c1 left no mirrored knote: {calls:?}");
     let _ = std::fs::remove_file(&trace);
+}
+
+/// Review of task 5, finding 3: T0-close's reuse variant. Two connections are registered for READ with room for one event, so record
+/// drains both and delivers the first; the second's event waits undelivered. Closing that connection and accepting a new one, which takes
+/// its number and registers the same filter, must not hand the new connection the old one's event: the guest's next timed `kevent` ends
+/// with none (the new connection has no bytes yet), and the event it gets after its peer sends is the new connection's own, six bytes.
+/// Closing is what drops the held event (`reap_held`): the call that looks next finds a knote for that number again.
+#[test]
+fn a_closed_ends_held_event_is_not_handed_to_the_end_that_reuses_its_number() {
+    let (out, trace) = matches_native_keep("kqreuse");
+    assert_eq!(out, "accepted both\nregister c1 rc=0\nregister c2 rc=0\nfirst: 1 event(s): c1 READ eof=0 data=4\n\
+                     closed c2 and accepted a new connection: it took the number: yes\nregister c3 rc=0\nafter the reuse: 0 event(s)\n\
+                     c3's bytes: c3 READ eof=0 data=6\nc3 said: three\nreply rc=9\npeer one ended exit=0 said: \n\
+                     peer two ended exit=0 said: \npeer three ended exit=0 said: ok three\n");
+    // The host's events the recording carries, in call notes and in wakes: c1's four bytes once and the new connection's six once. The old
+    // connection's second event is drained and then dropped, so it is in neither.
+    let calls = kevent_calls(&trace);
+    let from_calls: Vec<HostKevent> = calls.iter().flatten().flatten().cloned().collect();
+    let from_wakes: Vec<HostKevent> = kqueue_wakes(&trace).into_iter().flat_map(|(_, _, ev)| ev).collect();
+    let seen: Vec<&HostKevent> = from_calls.iter().chain(&from_wakes).collect();
+    assert!(seen.iter().all(|e| e.filter == -1 && e.flags & 0x8000 == 0), "READ events, none at end of file: {seen:?}");
+    let mut data: Vec<i64> = seen.iter().map(|e| e.data).collect();
+    data.sort_unstable();
+    assert_eq!(data, vec![4, 6], "c1's bytes, then the new connection's, and no event for the closed one: {seen:?}");
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// Review of task 5, finding 2: `EV_ONESHOT` on a listener is not modelled (the model drops a one-shot knote at delivery, before the
+/// host's part of the listener's count is read, and the host's knote would stay registered), as before the host mirrored kqueues, whether
+/// or not a program outside the process ever connects. A listener whose only client is in the program ends at one clean wall line.
+#[test]
+fn a_one_shot_on_a_listener_stops_at_one_clean_line() {
+    let line = assert_wall("kqoneshot", "the listener has an in-program client\n", "kevent change 0: (ident ",
+        ": EV_ONESHOT on a listening socket's filter is not modelled", "threads");
+    assert!(line.contains(", filter -1, flags 0x11,"), "the change is the one-shot READ add: {line}");
 }
 
 /// A listener with one client in the program and one outside it, both pending: the event's `data` is 2 (the model's count of the one and

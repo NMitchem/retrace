@@ -126,14 +126,11 @@ impl Box_ {
         let mut order: Vec<HostKevent> = self.net_held.hostkq.kqs.get(&id).map_or_else(Vec::new, |m| m.held.iter().cloned().collect());
         for &(ident, filter, flags, enabled, lid) in &knotes {
             let Some(lid) = lid.filter(|_| filter == EVFILT_READ) else { continue };
-            let held = self.net_held.outside_held_len(lid);
-            let told = self.net_held.hostkq.kqs.get(&id).and_then(|m| m.told.get(&ident)).copied().unwrap_or(0).min(held);
-            told_now.insert(ident, told);
+            told_now.insert(ident, self.listener_told(id, ident, lid));
             if !enabled { continue; }
             let raw = order.iter().any(|e| (e.fd, e.filter) == (ident, filter));
-            let fresh = if flags & EV_CLEAR != 0 { held > told } else { held > 0 };
-            let joins = model.contains(&(ident, filter)) && held > 0;
-            if !raw && (fresh || joins) {
+            let joins = model.contains(&(ident, filter)) && self.net_held.outside_held_len(lid) > 0;
+            if !raw && (self.listener_fresh(id, ident, flags, lid) || joins) {
                 // Nothing from the host, but connections record holds: the event the host cannot make. It carries the knote's flags, as
                 // an event the model makes does.
                 order.push(HostKevent { fd: ident, filter, flags, fflags: 0, data: 0 });
@@ -166,15 +163,29 @@ impl Box_ {
         out
     }
 
-    /// Record only: would a look at the kqueue `kq` names deliver an event the host does not report: connections record holds for a listener
-    /// it watches that the guest has not been told of? `look_host` takes it for a kqueue that is readable without a host event.
+    /// Record only: how many of the connections record holds for listener `lid` (`outside_held`) the guest has been told of through its
+    /// knote `ident` on the kqueue with id `id`. Never more than are held now.
+    fn listener_told(&self, id: u64, ident: u64, lid: u64) -> usize {
+        let held = self.net_held.outside_held_len(lid);
+        self.net_held.hostkq.kqs.get(&id).and_then(|m| m.told.get(&ident)).copied().unwrap_or(0).min(held)
+    }
+
+    /// Record only: does the enabled READ knote `ident` (flags `flags`) of the kqueue with id `id` on listener `lid` have an event only
+    /// record can make: connections it holds for the listener that the guest has not been told of? An `EV_CLEAR` knote reports them once, when
+    /// they arrive, and a level one while there are any. This is the one rule: `hostkq_events` synthesizes the event by it, and
+    /// `hostkq_fresh` tells the idle look the kqueue is ready by it, so a kqueue the look takes for ready always delivers.
+    fn listener_fresh(&self, id: u64, ident: u64, flags: u16, lid: u64) -> bool {
+        let held = self.net_held.outside_held_len(lid);
+        if flags & EV_CLEAR != 0 { held > self.listener_told(id, ident, lid) } else { held > 0 }
+    }
+
+    /// Record only: would a look at the kqueue `kq` names deliver an event the host does not report (`listener_fresh` for any of its
+    /// enabled listener knotes)? `look_host` takes it for a kqueue that is readable without a host event.
     pub(crate) fn hostkq_fresh(&self, kq: u64) -> bool {
         let Some(id) = self.gkq.kq_id(kq) else { return false };
         self.gkq.mirrored_knotes(kq).into_iter().any(|(ident, filter, n)| {
             let Some(lid) = self.gkq.listener_of(ident).filter(|_| filter == EVFILT_READ && n.enabled) else { return false };
-            let held = self.net_held.outside_held_len(lid);
-            let told = self.net_held.hostkq.kqs.get(&id).and_then(|m| m.told.get(&ident)).copied().unwrap_or(0).min(held);
-            if n.flags & EV_CLEAR != 0 { held > told } else { held > 0 }
+            self.listener_fresh(id, ident, n.flags, lid)
         })
     }
 

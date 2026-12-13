@@ -31,6 +31,10 @@
 //   outside_dyn kqmixed <peer>    a listener with an outside client (`goheld`) queued first and then an in-program client: the
 //                                 listener's data counts both, and both accept in arrival order
 //   outside_dyn kqmixed2 <peer>   the same with the in-program client first
+//   outside_dyn kqreuse <peer>    two accepted `goheld` connections watched for READ (EV_CLEAR), one event of room: the second's event is
+//                                 drained by record and not delivered; closing that connection and accepting a new one that takes its
+//                                 number, registered for READ, must show none of the old connection's event (a held event of a closed end)
+//   outside_dyn kqoneshot <peer>  EV_ONESHOT on a listener whose only client is in the program (a wall under retrace)
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -697,6 +701,85 @@ static void mixed(const char *peer, int outside_first) {
 static void mode_kqmixed(const char *peer) { mixed(peer, 1); }
 static void mode_kqmixed2(const char *peer) { mixed(peer, 0); }
 
+// ---- kqreuse ----
+// T0-close's reuse variant: the second connection's READ event was drained and is waiting undelivered when its end is closed. The next
+// connection takes the number and registers the same filter before any call looks again, so a held event kept by the number would be taken
+// for the new connection's. It has no bytes yet (its peer sends only at the second go), so natively its first timed wait ends with none.
+static void mode_kqreuse(const char *peer) {
+    int port;
+    int l = listener(&port);
+    char ps[16], line[32];
+    snprintf(ps, sizeof ps, "%d", port);
+    struct peer p1 = spawn_peer(peer, "goheld", ps, "one");
+    struct peer p2 = spawn_peer(peer, "goheld", ps, "two");
+    struct peer p3 = spawn_peer(peer, "goexchange", ps, "three");
+    // A `goheld` peer says "connected" once its line is written, so both connections are queued with their bytes, in this order.
+    go_now(&p1);
+    readline(p1.out, line, sizeof line);
+    go_now(&p2);
+    readline(p2.out, line, sizeof line);
+    int c1 = accept(l, 0, 0);
+    int c2 = accept(l, 0, 0);
+    if (c1 < 0 || c2 < 0) { SAY("accept failed"); exit(1); }
+    SAY("accepted both");
+    int kq = kqueue();
+    name_fd(c1, "c1");
+    name_fd(c2, "c2");
+    struct kevent ch, out[8];
+    EV_SET(&ch, c1, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, 0);
+    RC("register c1", kevent(kq, &ch, 1, 0, 0, 0));
+    EV_SET(&ch, c2, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, 0);
+    RC("register c2", kevent(kq, &ch, 1, 0, 0, 0));
+    // Both have their four bytes, and the call has room for one event: c1's, which was registered first.
+    int n = kevent(kq, 0, 0, out, 1, 0);
+    if (n == 1) describe(&out[0], line, sizeof line); else snprintf(line, sizeof line, "-");
+    SAY("first: %d event(s): %s", n, line);
+    close(c2);
+    go_now(&p3);
+    int c3 = accept(l, 0, 0);
+    if (c3 < 0) { RC("accept", c3); exit(1); }
+    SAY("closed c2 and accepted a new connection: it took the number: %s", c3 == c2 ? "yes" : "no");
+    g_nnames = 0;
+    name_fd(c1, "c1");
+    name_fd(c3, "c3");
+    EV_SET(&ch, c3, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, 0);
+    RC("register c3", kevent(kq, &ch, 1, 0, 0, 0));
+    struct timespec ts = { 0, 200000000L };
+    n = kevent(kq, 0, 0, out, 8, &ts);
+    for (int i = 0; i < n; i++) { describe(&out[i], line, sizeof line); SAY("unexpected: %s", line); }
+    SAY("after the reuse: %d event(s)", n);
+    // Now its peer sends, and the new connection's own event arrives.
+    go_now(&p3);
+    const char *c3_ev[] = { "c3 READ eof=0 data=6" };
+    ev_wait(kq, "c3's bytes", c3_ev, 1);
+    readline(c3, line, sizeof line);
+    SAY("c3 said: %s", line);
+    RC("reply", write(c3, "ok three\n", 9));
+    close(c1);
+    close(c3);
+    reap(&p1, "peer one");
+    reap(&p2, "peer two");
+    reap(&p3, "peer three");
+    close(l);
+}
+
+// ---- kqoneshot ----
+static void mode_kqoneshot(const char *peer) {
+    (void)peer;
+    int port;
+    int l = listener(&port);
+    int c = connect_to(port);
+    SAY("the listener has an in-program client");
+    int kq = kqueue();
+    struct kevent ch, out[2];
+    EV_SET(&ch, l, EVFILT_READ, EV_ADD | EV_ONESHOT, 0, 0, 0);
+    RC("register one-shot", kevent(kq, &ch, 1, 0, 0, 0));
+    int n = kevent(kq, 0, 0, out, 2, 0);
+    SAY("one-shot: %d event(s)", n);
+    close(c);
+    close(l);
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     if (argc < 3) { SAY("usage: outside_dyn <mode> <peer>"); return 2; }
@@ -716,6 +799,8 @@ int main(int argc, char **argv) {
     else if (!strcmp(m, "kqclose")) mode_kqclose(peer);
     else if (!strcmp(m, "kqmixed")) mode_kqmixed(peer);
     else if (!strcmp(m, "kqmixed2")) mode_kqmixed2(peer);
+    else if (!strcmp(m, "kqreuse")) mode_kqreuse(peer);
+    else if (!strcmp(m, "kqoneshot")) mode_kqoneshot(peer);
     else { SAY("unknown mode %s", m); return 2; }
     return 0;
 }
