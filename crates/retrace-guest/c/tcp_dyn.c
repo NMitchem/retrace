@@ -38,6 +38,9 @@
 //   tcp_dyn shutrdlate    a write that reaches an end which shut its read side (still open) resets the writer: ECONNRESET, 0, EPIPE
 //   tcp_dyn shutclosewake a thread parked in a blocking read returns 0 when its peer shuts down both ways and closes with bytes held
 //   tcp_dyn shutrdbig  a blocking write of 1 MiB to an end whose peer shut its read side, SIGPIPE ignored: its return and errno
+//   tcp_dyn shutrdbigv the same through one writev of three entries
+//   tcp_dyn shutrdbignb  a non-blocking write of 1 MiB to such an end: what the model takes (not compared with native)
+//   tcp_dyn shutrdbignbv the same through one writev of three entries
 //   tcp_dyn shutrdreply  the end that shut its read side writes back to the writer it reset: what each call answers
 //   tcp_dyn shutrdinflight  262144 bytes written, then the receiver shuts its read side before the host has delivered them all
 //   tcp_dyn parksig    a handled SIGUSR1 to a thread parked in recv (a wall under retrace)
@@ -73,12 +76,18 @@
 // The modes from childreadtimer to childacceptreadtimed also take `lag` as a third argument: the program then waits 2 s after it has
 // accepted the peer's connection and before anything else, as a program slow to reach the call under test would. Nothing it prints
 // changes.
-//   tcp_dyn twoaccept         two threads blocked in accept on two listeners, no peer (a wall under retrace)
+//   tcp_dyn twoaccept         two threads blocked in accept on two listeners, no peer (waits for ever, natively and recorded)
 //   tcp_dyn handoff           a listener passed to a child by a file action (a wall under retrace)
-//   tcp_dyn kqout <peer>      kevent on the accepted connection from the peer (a wall under retrace)
-//   tcp_dyn kqwait <peer>     a lone kevent with no timeout on a kqueue holding the listener, a peer connecting (a wall under retrace)
-//   tcp_dyn pollwait <peer>   the same with poll(POLLIN) on the listener and timeout -1 (a wall under retrace)
+//   tcp_dyn kqout <peer>      a lone kevent with no timeout on a kqueue holding the accepted connection from the peer, which then
+//                             sends its line: the event, the read, the reply
+//   tcp_dyn kqwait <peer>     a lone kevent with no timeout on a kqueue holding the listener, a peer connecting: the event, then the
+//                             accept, the peer's line and the reply
+//   tcp_dyn pollwait <peer>   the same with poll(POLLIN) on the listener and timeout -1
 //   tcp_dyn ctimeout <peer>   the peer serves; a non-blocking connect, poll(POLLOUT) for 5 s, a line out and back, waitpid
+//   tcp_dyn rstqueued <peer>  the peer connects and resets before the program accepts: the accept's address, then a read (ECONNRESET)
+//   tcp_dyn rstheld <peer>    the same, but the program's own connect to its listener comes first, so retrace takes the reset connection
+//                             off the listener's queue before the program's two accepts (the reset one first, then its own)
+//   tcp_dyn nolen             a non-blocking connect to 192.0.2.1 (another machine) whose sockaddr has sin_len 0, as Rust's std leaves it
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -1086,11 +1095,14 @@ static void outside_server(int spin, int timer, const char *peer, int stop_befor
     SAY("accept ok");
     if (stop_before_read) {
         int kq = kqueue();
-        struct kevent ev;
+        struct kevent ev, out;
         EV_SET(&ev, c, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, 0);
         SAY("before the kevent");
         RC("kevent", kevent(kq, &ev, 1, 0, 0, 0));
-        exit(1);
+        // The peer sends "hello\n" (6 bytes) as it connects: the wait has nothing else to run and no timer, so natively it returns
+        // when the line arrives.
+        RC("kevent wait", kevent(kq, 0, 0, &out, 1, 0));
+        SAY("event: READ eof=%d data=%ld", (out.flags & EV_EOF) != 0, (long)out.data);
     }
     if (spin) nb(c);
     char b[32];
@@ -1155,10 +1167,98 @@ static void mode_listener_wait(const char *peer, int use_poll) {
         EV_SET(&ev, l, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, 0);
         RC("kevent add", kevent(kq, &ev, 1, 0, 0, 0));
         RC("kevent wait", kevent(kq, 0, 0, &out, 1, 0));
+        SAY("event: READ eof=%d data=%ld", (out.flags & EV_EOF) != 0, (long)out.data);
     }
     int c = accept(l, 0, 0);
-    RC("accept", c);
+    // The peer sends "hello\n" and waits for a line back.
+    SAY("accept %s", c >= 0 ? "ok" : "failed");
+    char b[32];
+    long n = read(c, b, sizeof b);
+    SAY("read %ld bytes", n);
+    RC("write", write(c, "hi\n", 3));
     reap(pid);
+}
+
+/// Start `peer rstconnect <port>` with its stdout on a pipe; `*rfd` is the read end. The peer prints `done` once it has reset its connection and waited
+/// for the reset to reach the listener's side, and the program's blocking read of it is how the program waits for that on the host.
+static pid_t spawn_rst_peer(const char *peer, int port, int *rfd) {
+    int pfd[2];
+    if (pipe(pfd) != 0) { RC("pipe", -1); exit(1); }
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, pfd[1], 1);
+    posix_spawn_file_actions_addclose(&fa, pfd[0]);
+    posix_spawn_file_actions_addclose(&fa, pfd[1]);
+    char p[16];
+    snprintf(p, sizeof p, "%d", port);
+    char *const av[] = { (char *)peer, "rstconnect", p, 0 };
+    pid_t pid = spawn_with(av, &fa);
+    close(pfd[1]);
+    *rfd = pfd[0];
+    return pid;
+}
+static void wait_peer_done(int rfd) {
+    char b[8] = { 0 };
+    long n = read(rfd, b, 5);
+    SAY("the peer is done: %s", n == 5 && !memcmp(b, "done\n", 5) ? "yes" : "no");
+}
+/// An accept with an address buffer: its line carries the address's length, family and class, never the port.
+static int accept_say(const char *label, int l) {
+    struct sockaddr_storage pa;
+    socklen_t pl = sizeof pa;
+    memset(&pa, 0, sizeof pa);
+    int c = accept(l, (struct sockaddr *)&pa, &pl);
+    if (c < 0) { RC(label, c); exit(1); }
+    SAY("%s ok len=%d fam=%s ip=%s", label, (int)pl, fam(&pa), cls(&pa));
+    return c;
+}
+
+/// M66: a connection from a program outside this one that was reset before the program accepted it. The host still queues it, and
+/// natively the accept returns it with the peer's address, `getpeername` of it fails with EINVAL, and a read is ECONNRESET.
+static void mode_rstqueued(const char *peer) {
+    struct sockaddr_storage la;
+    int l = listener(AF_INET, "127.0.0.1", &la, 8);
+    int rfd;
+    pid_t pid = spawn_rst_peer(peer, ntohs(portof(&la)), &rfd);
+    wait_peer_done(rfd);
+    int c = accept_say("accept", l);
+    char b[8];
+    RC("read", read(c, b, sizeof b));
+    reap(pid);
+    close(c);
+    close(l);
+}
+
+/// M66: the same, but the program connects to its own listener first. That connect is where retrace takes the reset connection off the
+/// listener's queue (to find the program's own), so it is named there; the program's first accept then returns the reset one.
+static void mode_rstheld(const char *peer) {
+    struct sockaddr_storage la;
+    int l = listener(AF_INET, "127.0.0.1", &la, 8);
+    int rfd;
+    pid_t pid = spawn_rst_peer(peer, ntohs(portof(&la)), &rfd);
+    wait_peer_done(rfd);
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    nb(c);
+    RC("connect", connect(c, (struct sockaddr *)&la, sizeof(struct sockaddr_in)));
+    int a1 = accept_say("accept 1", l);
+    int a2 = accept_say("accept 2", l);
+    reap(pid);
+    close(a1);
+    close(a2);
+    close(c);
+    close(l);
+}
+
+/// M66: a non-blocking connect to another machine (TEST-NET-1) with `sin_len` 0, which is how Rust's std builds the address. The connect is
+/// in progress when it returns, and the host cannot name its peer yet, so retrace takes the peer from the address the program passed.
+static void mode_nolen(void) {
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    nb(c);
+    struct sockaddr_in a;
+    v4(&a, "192.0.2.1", 9);
+    a.sin_len = 0;
+    RC("connect", connect(c, (struct sockaddr *)&a, sizeof a));
+    close(c);
 }
 
 static void mode_ctimeout(const char *peer) {
@@ -1358,6 +1458,65 @@ static void mode_shutrdbig(void) {
     close(l);
 }
 
+// M66 (R-BW1): shutrdbig through one writev of three entries, so the piece the recorder writes first cuts inside an entry.
+static void mode_shutrdbigv(void) {
+    int c, s;
+    int l = bpair(&c, &s);
+    RC("shutdown SHUT_RD", shutdown(s, SHUT_RD));
+    static char big[1 << 20];
+    memset(big, 'x', sizeof big);
+    struct iovec v[3] = { { big, 300000 }, { big + 300000, 300000 }, { big + 600000, sizeof big - 600000 } };
+    RC("writev", writev(c, v, 3));
+    RC("write again", write(c, "x", 1));
+    char b[8];
+    RC("client read", read(c, b, sizeof b));
+    close(c);
+    close(s);
+    close(l);
+}
+
+// M66 (R-BW1): a non-blocking write of 1 MiB to an end whose peer shut its read side. The model takes its 262144 bytes of room and
+// resets the writer; natively the count is whatever the host's buffer took, so this row is pinned by value and not compared with native.
+static void mode_shutrdbignb(void) {
+    int c, s;
+    int l = bpair(&c, &s);
+    RC("shutdown SHUT_RD", shutdown(s, SHUT_RD));
+    int on = 1;
+    ioctl(c, FIONBIO, &on);
+    static char big[1 << 20];
+    memset(big, 'x', sizeof big);
+    long n = write(c, big, sizeof big);
+    SAY("write took bytes: %s", n > 0 ? "yes" : "no");
+    nap(50);
+    RC("write again", write(c, "x", 1));
+    char b[8];
+    RC("client read", read(c, b, sizeof b));
+    close(c);
+    close(s);
+    close(l);
+}
+
+// M66 (R-BW1): the same through one writev of three entries.
+static void mode_shutrdbignbv(void) {
+    int c, s;
+    int l = bpair(&c, &s);
+    RC("shutdown SHUT_RD", shutdown(s, SHUT_RD));
+    int on = 1;
+    ioctl(c, FIONBIO, &on);
+    static char big[1 << 20];
+    memset(big, 'x', sizeof big);
+    struct iovec v[3] = { { big, 300000 }, { big + 300000, 300000 }, { big + 600000, sizeof big - 600000 } };
+    long n = writev(c, v, 3);
+    SAY("writev took bytes: %s", n > 0 ? "yes" : "no");
+    nap(50);
+    RC("write again", write(c, "x", 1));
+    char b[8];
+    RC("client read", read(c, b, sizeof b));
+    close(c);
+    close(s);
+    close(l);
+}
+
 // Task 10e (measured: the review's probe). The end that shut its read side (`s`) resets the writer (`c`) when `c`'s bytes
 // reach it; then `s` writes back to `c`, and `c` reads.
 static void mode_shutrdreply(void) {
@@ -1524,7 +1683,7 @@ int main(int argc, char **argv) {
     static const char *const quiet[] = { "child", "childspin", "twoaccept", "kqout", "ctimeout", "kqwait", "pollwait",
         "childreadtimer", "childreadrun", "childreadtimeo", "childread", "childreadbefore", "childreadvrun",
         "childwriterun", "childreadclock", "childreadvbefore", "childwaitall", "childwaiteof", "childacceptread",
-        "childacceptreadtimed" };
+        "childacceptreadtimed", "rstqueued", "rstheld" };
     int alarmed = 1;
     for (unsigned i = 0; i < sizeof quiet / sizeof *quiet; i++) if (!strcmp(m, quiet[i])) alarmed = 0;
     if (alarmed) alarm(60);
@@ -1578,6 +1737,9 @@ int main(int argc, char **argv) {
     else if (!strcmp(m, "childreadvrun")) mode_childreadvrun(peer);
     else if (!strcmp(m, "childwriterun")) mode_childwriterun(peer);
     else if (!strcmp(m, "shutrdbig")) mode_shutrdbig();
+    else if (!strcmp(m, "shutrdbigv")) mode_shutrdbigv();
+    else if (!strcmp(m, "shutrdbignb")) mode_shutrdbignb();
+    else if (!strcmp(m, "shutrdbignbv")) mode_shutrdbignbv();
     else if (!strcmp(m, "shutrdreply")) mode_shutrdreply();
     else if (!strcmp(m, "shutrdinflight")) mode_shutrdinflight();
     else if (!strcmp(m, "childreadclock")) mode_childreadclock(peer);
@@ -1590,6 +1752,9 @@ int main(int argc, char **argv) {
     else if (!strcmp(m, "handoff")) mode_handoff();
     else if (!strcmp(m, "kqout")) mode_kqout(peer);
     else if (!strcmp(m, "ctimeout")) mode_ctimeout(peer);
+    else if (!strcmp(m, "rstqueued")) mode_rstqueued(peer);
+    else if (!strcmp(m, "rstheld")) mode_rstheld(peer);
+    else if (!strcmp(m, "nolen")) mode_nolen();
     else if (!strcmp(m, "kqwait")) mode_listener_wait(peer, 0);
     else if (!strcmp(m, "pollwait")) mode_listener_wait(peer, 1);
     else { SAY("unknown mode %s", m); return 2; }

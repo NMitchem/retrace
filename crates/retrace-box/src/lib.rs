@@ -1,7 +1,7 @@
 use hv_sys::{Vm, Vcpu, reg, sysreg, simd, MemFlags, EXIT_EXCEPTION, EXIT_VTIMER};
 use retrace_arch::{decode_excl, ec_of, Ec, ExclInsn, SprrAccess, Unsupported, WallCategory};
 use retrace_guest::Loaded;
-use retrace_trace::{Regs, Region};
+use retrace_trace::{HostKevent, Regs, Region, WakeAt};
 
 mod backings;
 use backings::Backings;
@@ -20,7 +20,10 @@ pub mod kq;
 pub mod jit;
 pub mod gkq;
 mod net;
-pub use net::TcpWrite;
+mod outside;
+mod hostkq;
+pub use net::{Park, ParkVerdict, TcpWrite};
+pub use net::canon_addr;
 pub mod iov;
 pub mod psynch;
 pub mod sleep;
@@ -1113,6 +1116,35 @@ pub struct FdTable {
     slots: Vec<FdSlot>,
     host: Vec<Option<i32>>,
 }
+
+/// M66 (D5): where a guest `kevent` gets the host's events for its mirrored knotes: record asks the host (a zero-timeout drain of the host
+/// kqueue), replay is given what the recording noted on the landmark. Replay never asks a host descriptor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostEvents {
+    Look,
+    Recorded(Vec<HostKevent>),
+}
+
+/// M66 (D5): where a guest `poll` or `select` gets the host's `revents` for the descriptors only the host can answer (an outside end, a
+/// pipe a child holds, a listener's connections from outside): record asks the host (one `poll` that does not wait), replay is given what
+/// the recording noted on the landmark, `(guest descriptor, revents)` for each such descriptor of the call. Replay never asks a host
+/// descriptor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostRevents {
+    Look,
+    Recorded(Vec<(u64, i16)>),
+}
+
+/// What `Box_::guest_poll` answers: `(ret, err, note)`, the note being the host's `revents` by guest descriptor when the set holds a
+/// descriptor the host answers (`None` otherwise).
+pub type PolledCall = (u64, bool, Option<Vec<(u64, i16)>>);
+
+/// The start of the text of the refusal `Box_::guest_poll` and `Box_::guest_kevent` make when the recording's own note
+/// (`HostRevents::Recorded`, `HostEvents::Recorded`) does not fit the call replay made: a note that names a descriptor the call does not
+/// hold, names one twice, leaves one out or gives a bit the call never asked for, or events that name no knote of the call's kqueue or do
+/// not fit its room. Decided at the site that checks it, and read back by replay's arm, which reports it as a divergence of the recording
+/// instead of the refusal of a call the recording accepted. Nothing else starts with it.
+pub const POLL_NOTE_MISFIT: &str = "[retrace-note-misfit] ";
 
 /// M53 §3c: what `Box_::iovec_prepare` decided for an iovec call.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -6763,10 +6795,26 @@ impl Box_ {
     ///    timeout in ticks (F6). The blocking landmark returns 0, and the real answer comes at the
     ///    wake.
     ///
-    /// Returns `(ret, err)`. `Err` is a refusal by value (R5): the record arm panics with it, and
-    /// the mirror wraps it as a divergence. The inputs are `args`, guest memory, the guest clock and
-    /// box state, which record and replay hold identically, so nothing is recorded (R3).
-    pub fn guest_kevent(&mut self, args: [u64; 8]) -> Result<(u64, bool), String> {
+    /// **M66 (D5).** A knote on a connection to another program, or on a listener, is *mirrored*: record repeats each change to it on
+    /// the host kqueue the forwarded `kqueue()` made (`hostkq.rs`), and the host decides edge against level, `data`, `EV_EOF` and `fflags`
+    /// for it. The model adds only a listener's in-program connections. `host` says where the host's events come from: record asks the host
+    /// (`HostEvents::Look`, a zero-timeout drain of the host kqueue), replay is handed what the recording's `Kevents` note holds
+    /// (`HostEvents::Recorded`); either way the same `merge_host` puts them after the model's own events under the guest's descriptor and
+    /// `udata`. A call that finds none blocks as `BlockReason::Kevent`, and its host kqueue joins the watched set (`outside.rs`): the events
+    /// its wake brings are in the wake.
+    ///
+    /// Returns `(ret, err, note)`. `Err` is a refusal by value (R5): the record arm panics with it, and the mirror wraps it as a
+    /// divergence. `note` is what record writes in the landmark: the host's events the call delivered, `None` when the kqueue holds no
+    /// mirrored knote when the call ends (and the call delivered none). Replay compares its own with the recording's. The other inputs are
+    /// `args`, guest memory, the guest clock and box state, which record and replay hold identically.
+    pub fn guest_kevent(&mut self, args: [u64; 8], host: HostEvents) -> Result<(u64, bool, Option<Vec<HostKevent>>), String> {
+        let (rc, err, events) = self.guest_kevent_body(args, host)?;
+        let kq = args[0];
+        let noted = !events.is_empty() || (self.gkq.is_kqueue(kq) && self.gkq.has_mirrored(kq));
+        Ok((rc, err, noted.then_some(events)))
+    }
+
+    fn guest_kevent_body(&mut self, args: [u64; 8], host: HostEvents) -> Result<(u64, bool, Vec<HostKevent>), String> {
         const EFAULT: u64 = 14;
         // The longest list measured (P3: libuv's loop passes 1024). Longer is refused, not guessed.
         const MAX_LIST: i32 = 1024;
@@ -6776,7 +6824,7 @@ impl Box_ {
         // 1. The timeout.
         let timeout = if tspec == 0 { None } else {
             let ts = self.read_va_prefix(tspec, 16);
-            if ts.len() < 16 { return Ok((EFAULT, true)); }
+            if ts.len() < 16 { return Ok((EFAULT, true, vec![])); }
             let sec = i64::from_le_bytes(ts[..8].try_into().unwrap());
             let nsec = i64::from_le_bytes(ts[8..].try_into().unwrap());
             if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
@@ -6798,7 +6846,7 @@ impl Box_ {
         let (nchanges, nevents) = (nchanges as usize, nevents as usize);
         let need = nchanges * gkq::KEVENT_BYTES;
         let bytes = self.read_va_prefix(clist, need);
-        if nchanges > 0 && bytes.is_empty() { return Ok((EFAULT, true)); }
+        if nchanges > 0 && bytes.is_empty() { return Ok((EFAULT, true, vec![])); }
         if bytes.len() < need {
             return Err(fail(retrace_arch::wall(retrace_arch::WallCategory::Threads, format!("kevent change list maps {} of {need} bytes: the kernel applies \
                                      the mapped prefix before its EFAULT, which is not modelled (K5)", bytes.len()))));
@@ -6822,6 +6870,11 @@ impl Box_ {
         let blocked = self.gkq.waiter(kq);
         // 3. The changes, then any waiter they readied.
         let applied = self.gkq.apply_room(kq, &changes, &open, nevents).map_err(fail)?;
+        // M66: the changes that touched a mirrored knote are repeated on the host kqueue, on record. A refusal by the host ends the
+        // recording at a wall, with the call's own text.
+        if matches!(host, HostEvents::Look) && !applied.mirror.is_empty() {
+            self.hostkq_register(kq, &applied.mirror).map_err(fail)?;
+        }
         // K2 (M48), narrowed by M65: a call that will look for events beside a blocked waiter is refused, because
         // which thread takes an event is unmeasured. A call answered by its receipts or its errno never looks
         // (3b below), so it takes no event and the question does not arise: it is mio's register and wake
@@ -6840,16 +6893,32 @@ impl Box_ {
             let out: Vec<u8> = applied.events.iter().flat_map(|e| e.to_bytes()).collect();
             self.write_va_committing(elist, &out).map_err(|m| fail(format!("kevent event list: {m}")))?;
         }
-        if let Some(errno) = applied.errno { return Ok((errno, true)); }
-        if !applied.events.is_empty() { return Ok((applied.events.len() as u64, false)); }
+        if let Some(errno) = applied.errno { return Ok((errno, true, vec![])); }
+        if !applied.events.is_empty() { return Ok((applied.events.len() as u64, false, vec![])); }
         // 4. F7: no event list, no scan.
-        if nevents == 0 { return Ok((0, false)); }
-        // 5. The events found.
-        let events = self.gkq.take_events(kq, nevents).map_err(fail)?;
+        if nevents == 0 { return Ok((0, false, vec![])); }
+        // 5. The events found: the model's own, then the host's for a mirrored knote (M66), each delivered once. Record asks the host, with
+        // the room the model's events left; replay takes what the recording holds. Both put them in the list the same way.
+        let model = self.gkq.take_events(kq, nevents).map_err(fail)?;
+        let model_ids: Vec<(u64, i16)> = model.iter().map(|e| (e.ident, e.filter)).collect();
+        // Replay's host events are the recording's note: when they do not fit this call, it is the recording that is wrong
+        // (`POLL_NOTE_MISFIT`), not a call replay refuses that the recording accepted.
+        let misfit = { let replaying = matches!(host, HostEvents::Recorded(_)); move |m: String| if replaying { format!("{POLL_NOTE_MISFIT}{m}") } else { m } };
+        let host_events: Vec<HostKevent> = match host {
+            HostEvents::Look => {
+                assert!(self.stall.is_some(), "a look at the host's kqueue on a box that is not recording");
+                if self.gkq.has_mirrored(kq) && nevents > model.len() { self.hostkq_events(kq, nevents - model.len(), &model_ids) } else { vec![] }
+            }
+            HostEvents::Recorded(v) => v,
+        };
+        let events = self.gkq.merge_host(kq, model, &host_events, nevents).map_err(|m| misfit(fail(m)))?;
         if !events.is_empty() {
             let out: Vec<u8> = events.iter().flat_map(|e| e.to_bytes()).collect();
             self.write_va_committing(elist, &out).map_err(|m| fail(format!("kevent event list: {m}")))?;
-            return Ok((events.len() as u64, false));
+            return Ok((events.len() as u64, false, host_events));
+        }
+        if !host_events.is_empty() {
+            return Err(misfit(fail("the host's events for this call were not delivered".to_string())));
         }
         // 6. None found: poll, or block.
         let deadline = match timeout {
@@ -6859,7 +6928,7 @@ impl Box_ {
             // returns at once: its timed wake would be K8's refusal (`ThreadTable::wake`).
             // `pending` counts masked signals too, so a poller with a MASKED pending signal keeps the old
             // spin shape (reachable; a livelock beside a producer, reported in the t4 fix round).
-            Some((0, 0)) if self.threads.pending_of(self.threads.current()) != 0 => return Ok((0, false)),
+            Some((0, 0)) if self.threads.pending_of(self.threads.current()) != 0 => return Ok((0, false, vec![])),
             // Deadline 0 is due at any clock, so the poll reads no clock of its own.
             Some((0, 0)) => Some(0),
             None => None,
@@ -6872,7 +6941,7 @@ impl Box_ {
         };
         self.gkq.set_waiter(kq, gkq::Waiter { tid: cur, fd: kq, events: elist, nevents });
         self.threads.block(thread::BlockReason::Kevent { kq, deadline });
-        Ok((0, false))
+        Ok((0, false, vec![]))
     }
 
     /// M48 §3c: what a completed call did to the guest's kqueues and pipes. It is called after the
@@ -6907,6 +6976,8 @@ impl Box_ {
         // M65 §3e: a write that was parked moved `done` bytes before this call, which its landmark answers whole. Taken
         // first, whatever the answer: a call that failed leaves nothing behind.
         let done = self.take_send_done(num);
+        // M66: a `recv(MSG_WAITALL)` that was parked took `taken` bytes before this call, which its landmark answers whole (pieces counted when taken).
+        let taken = self.take_recv_done(num);
         // M65: the TCP calls, which the model hears of even when they failed (a connect's `EINPROGRESS` and
         // `ECONNREFUSED` carry a verdict, a read's `ECONNRESET` takes the end's error), with the note record learned.
         if self.note_tcp(num, args, ret, err, net).map_err(fail)? {
@@ -6924,7 +6995,7 @@ impl Box_ {
                 matches!(num, retrace_arch::SYS_READ | retrace_arch::SYS_READ_NOCANCEL | SYS_READV | SYS_READV_NOCANCEL)
                     || (matches!(num, retrace_arch::SYS_RECVFROM | retrace_arch::SYS_RECVFROM_NOCANCEL)),
                 retrace_arch::is_write_syscall(num) || matches!(num, SYS_WRITEV | SYS_WRITEV_NOCANCEL | retrace_arch::SYS_SENDTO | 413 | 28 | 402));
-            if read { self.log_stream_op(num, args, 0, ret); }
+            if read { if let Some(rest) = ret.checked_sub(taken) { self.log_stream_op(num, args, taken, rest); } }
             else if write { if let Some(rest) = ret.checked_sub(done) { self.log_stream_op(num, args, done, rest); } }
         }
         // A `match` at statement start ends at its brace, so its result is bound before `map_err`.
@@ -6972,9 +7043,15 @@ impl Box_ {
                 self.gkq.dup(args[0], ret),
             retrace_arch::SYS_READ | retrace_arch::SYS_READ_NOCANCEL | SYS_READV | SYS_READV_NOCANCEL =>
                 self.gkq.note_read(args[0], ret),
-            // M55: `recvfrom` (29, 403) reads a socket end; MSG_PEEK (0x2) returns bytes it leaves unread.
+            // M55: `recvfrom` (29, 403) reads a socket end; MSG_PEEK (0x2) returns bytes it leaves unread. The pieces a parked
+            // `MSG_WAITALL` read took were counted when they were taken (M66).
             retrace_arch::SYS_RECVFROM | retrace_arch::SYS_RECVFROM_NOCANCEL =>
-                if args[3] & 0x2 != 0 { Ok(()) } else { self.gkq.note_read(args[0], ret) },
+                if args[3] & 0x2 != 0 { Ok(()) } else {
+                    match ret.checked_sub(taken) {
+                        Some(rest) => self.gkq.note_read(args[0], rest),
+                        None => Err(format!("a read answered {ret} bytes, though {taken} were taken while it was parked")),
+                    }
+                },
             n if retrace_arch::is_write_syscall(n) || n == SYS_WRITEV || n == SYS_WRITEV_NOCANCEL
                 || matches!(n, retrace_arch::SYS_SENDTO | 413 | 28 | 402) =>
                 {
@@ -7075,10 +7152,21 @@ impl Box_ {
     ///    `poll_timed_out` at the deadline, which answers 0 and clears every `revents` or set.
     ///
     /// `pselect` with a signal mask is refused until the mask swap is modelled (§3e). Returns
-    /// `(ret, err)`. Both dispatch arms call this with the same `(num, args)` (symmetry rule 1) and
-    /// nothing is recorded (R3): the answers are functions of guest memory, the guest clock and box
-    /// state.
-    pub fn guest_poll(&mut self, num: u64, args: [u64; 8]) -> Result<(u64, bool), String> {
+    /// `(ret, err, note)`. Both dispatch arms call this with the same `(num, args)` (symmetry rule 1).
+    ///
+    /// **M66 (D5).** A set may also hold descriptors only the host can answer: a connection to another program, an end of a pipe a child
+    /// holds (when the set holds a socket, or `forward_poll_external` has it whole), and a listener, whose in-program clients are the
+    /// model's and whose connections from outside are the host's (R-T6a). The model answers its own members; `host` says where the others'
+    /// `revents` come from: record asks the host once, without waiting (`HostRevents::Look`), replay is handed what the recording's `Polled`
+    /// note holds (`HostRevents::Recorded`, checked against the call's own members before anything changes). A call that finds nothing
+    /// and has a timeout blocks as `BlockReason::Poll`, and those members join the watched set (`outside.rs`), so another program's answer
+    /// is a wake that carries the host's `revents`. `note` is `Some` exactly when the call holds such a member and its arguments are valid
+    /// enough for the host to have been asked: the host's answer, which replay compares with its own. A call that then fails (`select`'s
+    /// `EBADF` for a descriptor that is not open) still carries it, on both sides, so a recording of it replays; a call that fails before
+    /// the look (a bad length, a pointer that cannot be read) carries none. The rest is nothing recorded (R3): the answers are functions of
+    /// guest memory, the guest clock, box state and that note. A note that does not fit the call replay made is refused with
+    /// `POLL_NOTE_MISFIT` in front.
+    pub fn guest_poll(&mut self, num: u64, args: [u64; 8], host: HostRevents) -> Result<PolledCall, String> {
         const EBADF: u64 = 9;
         const EFAULT: u64 = 14;
         const EINVAL: u64 = 22;
@@ -7093,16 +7181,16 @@ impl Box_ {
         // 1. The arguments, and the timeout in nanoseconds (None: infinite).
         let (spec, timeout_ns) = if is_poll {
             let (va, nfds, ms) = (args[0], args[1] as u32, args[2] as u32 as i32);
-            if nfds > i32::MAX as u32 { return Ok((EINVAL, true)); }
+            if nfds > i32::MAX as u32 { return Ok((EINVAL, true, None)); }
             if nfds > MAX_POLL_FDS {
                 return Err(fail(wall(format!("with nfds {nfds}: a longer array than the {MAX_POLL_FDS} entries \
                                               measured is not modelled"))));
             }
             let len = nfds as usize * 8;
             let raw = if len == 0 { vec![] } else {
-                match self.read_va_checked(va, len) { Some(b) => b, None => return Ok((EFAULT, true)) }
+                match self.read_va_checked(va, len) { Some(b) => b, None => return Ok((EFAULT, true, None)) }
             };
-            if len > 0 && !self.prepare_reply(va, len) { return Ok((EFAULT, true)); }
+            if len > 0 && !self.prepare_reply(va, len) { return Ok((EFAULT, true, None)); }
             // Any negative timeout is infinite (t0 M7).
             (gkq::PollWait::Poll { va, raw }, (ms >= 0).then(|| ms as u64 * 1_000_000))
         } else {
@@ -7112,9 +7200,9 @@ impl Box_ {
                 return Err(fail(wall(format!("with a signal mask at {:#x}: swapping the mask for the wait is not \
                                               modelled", args[5]))));
             }
-            if !(0..=FD_SETSIZE).contains(&nfds) { return Ok((EINVAL, true)); }
+            if !(0..=FD_SETSIZE).contains(&nfds) { return Ok((EINVAL, true, None)); }
             let timeout_ns: Option<u64> = if args[4] == 0 { None } else {
-                let Some(t) = self.read_va_checked(args[4], 16) else { return Ok((EFAULT, true)) };
+                let Some(t) = self.read_va_checked(args[4], 16) else { return Ok((EFAULT, true, None)) };
                 let sec = i64::from_le_bytes(t[..8].try_into().unwrap());
                 // A timeval's microseconds are 32 bits wide, a timespec's nanoseconds 64.
                 // Ruling T4-timeout (pselbound.c, seltimeoutprobe.c): the kernel's own bounds. A
@@ -7125,7 +7213,7 @@ impl Box_ {
                 } else {
                     (i32::from_le_bytes(t[8..12].try_into().unwrap()) as i64, 1_000, 100_000_000, 999_999)
                 };
-                if !(0..=max_sec).contains(&sec) || !(0..=max_sub).contains(&sub) { return Ok((EINVAL, true)); }
+                if !(0..=max_sec).contains(&sec) || !(0..=max_sub).contains(&sub) { return Ok((EINVAL, true, None)); }
                 (sec as u64).checked_mul(1_000_000_000).and_then(|n| n.checked_add(sub as u64 * unit))
                     .ok_or_else(|| fail(wall("with a timeout that overflows nanoseconds".to_string())))
                     .map(Some)?
@@ -7136,33 +7224,46 @@ impl Box_ {
             for (i, set) in sets.iter_mut().enumerate() {
                 let va = args[1 + i];
                 if va == 0 { continue; }
-                *set = match self.read_va_checked(va, len) { Some(b) => b, None => return Ok((EFAULT, true)) };
+                *set = match self.read_va_checked(va, len) { Some(b) => b, None => return Ok((EFAULT, true, None)) };
             }
             for i in 0..3 {
-                if args[1 + i] != 0 && len > 0 && !self.prepare_reply(args[1 + i], len) { return Ok((EFAULT, true)); }
+                if args[1 + i] != 0 && len > 0 && !self.prepare_reply(args[1 + i], len) { return Ok((EFAULT, true, None)); }
             }
             // The except set is never reported, but its descriptors must be valid (EBADF, sets untouched).
             for fd in 0..nfds {
-                if Self::set_has(&sets[2], fd) && !self.fds.is_open(fd as u64) { return Ok((EBADF, true)); }
+                if Self::set_has(&sets[2], fd) && !self.fds.is_open(fd as u64) { return Ok((EBADF, true, None)); }
             }
             let [rset, wset, _] = sets;
             (gkq::PollWait::Select { nfds, vas: [args[1], args[2], args[3]], rset, wset, pselect: is_pselect }, timeout_ns)
         };
+        // 1b. M66: the descriptors only the host answers. Record asks for them now; replay checks what the recording noted fits them.
+        let members = self.poll_members(&spec);
+        let answered: Vec<(u64, i16)> = match host {
+            HostRevents::Look => self.poll_host_look(&members).map_err(fail)?,
+            HostRevents::Recorded(v) => {
+                outside::plan_polled(&members, &v, &format!("the recording's note for this {name}"))
+                    .map_err(|m| format!("{POLL_NOTE_MISFIT}{}", fail(m)))?;
+                v
+            }
+        };
+        let note = (!members.is_empty()).then(|| answered.clone());
         // 2. The answers.
-        let (rc, err, writes) = self.poll_answer(&name, &spec)?;
-        if err { return Ok((rc, true)); }
+        let (rc, err, writes) = self.poll_answer(&name, &spec, &answered)?;
+        // A call that fails here (`select`'s `EBADF` for a descriptor that is not open) still carries the note: record has looked at the host
+        // by now, and replay's note must fit the call's members whether or not it then fails, or a recording that is valid would not replay.
+        if err { return Ok((rc, true, note)); }
         // 3. Ready, or a poll that does not wait.
         if rc > 0 || timeout_ns == Some(0) {
             for (va, bytes) in &writes {
                 self.write_va_committing(*va, bytes).map_err(|m| fail(format!("{name}: reply at {va:#x}: {m}")))?;
             }
-            return Ok((rc, false));
+            return Ok((rc, false, note));
         }
         // 4. Block. 24 MHz, so ns * 3 / 125 ticks (F6).
         let deadline = timeout_ns.map(|ns| self.now_guest().saturating_add(sleep::ns_to_ticks(ns)));
         self.gkq.set_poll_waiter(self.threads.current(), spec);
         self.threads.block(thread::BlockReason::Poll { deadline });
-        Ok((0, false))
+        Ok((0, false, note))
     }
 
     /// Is bit `fd` of the little-endian `fd_set` bytes `set` on? An empty (NULL) set has none.
@@ -7172,9 +7273,19 @@ impl Box_ {
     /// for the array or sets. `err` is `select`'s `EBADF` for a closed descriptor, with no writes (the
     /// sets stay as passed). `Err` is the refusal of a descriptor that is not a guest pipe end, or of a
     /// `select` set that asks a pipe end for the other direction. Pure: it changes nothing.
-    fn poll_answer(&self, name: &str, spec: &gkq::PollWait) -> Result<PollAnswer, String> {
+    ///
+    /// M66 (D5): `host` is the host's `revents` for the descriptors of `spec` only it answers
+    /// (`GuestKqueues::poll_host_members`), as `(guest descriptor, revents)`; a descriptor it names no answer for reads as nothing ready.
+    /// A connection to another program or a pipe a child holds is answered by it alone; a listener by the model's pending in-program
+    /// clients and the host's part together (R-T6a). A `poll` entry takes the host's bits it asked for and the three the kernel always
+    /// reports; a `select` takes a read for `POLLIN` and a write for `POLLOUT`, either for the end of the connection (`POLLHUP`), an error
+    /// or an invalid descriptor, so that any `revents` the host reports for what a call asked is a descriptor it answers ready.
+    fn poll_answer(&self, name: &str, spec: &gkq::PollWait, host: &[(u64, i16)]) -> Result<PollAnswer, String> {
         let not_pipe = |fd: u64, tail: String| retrace_arch::wall(retrace_arch::WallCategory::Threads, format!(
             "{name} on fd {fd}, {tail}"));
+        let host_of = |fd: u64| host.iter().find(|h| h.0 == fd).map_or(0, |h| h.1);
+        // The descriptors the host answers in this call, which says which ones the model has nothing for (R-FR-I1).
+        let members = self.poll_members(spec);
         match spec {
             gkq::PollWait::Poll { va, raw } => {
                 let mut out = raw.clone();
@@ -7184,7 +7295,12 @@ impl Box_ {
                     let events = u16::from_le_bytes(e[4..6].try_into().unwrap());
                     // A negative descriptor is skipped, and its revents rewritten to 0 (t0 M7).
                     let revents = if fd < 0 { 0 } else if !self.fds.is_open(fd as u64) { retrace_arch::POLLNVAL } else {
-                        self.gkq.poll_ready(fd as u64, events).map_err(|t| not_pipe(fd as u64, t))?
+                        let fd = fd as u64;
+                        // The host's bits for this entry: what it asked for and the three always reported (`poll_reply_mask`).
+                        let from_host = (host_of(fd) & outside::poll_reply_mask(events as i16)) as u16;
+                        if self.gkq.answered_by_host_alone(fd, &members) { from_host } else {
+                            self.gkq.poll_ready(fd, events).map_err(|t| not_pipe(fd, t))? | from_host
+                        }
                     };
                     if revents != 0 { count += 1; }
                     out[i * 8 + 6..i * 8 + 8].copy_from_slice(&revents.to_le_bytes());
@@ -7200,13 +7316,22 @@ impl Box_ {
                     let (inr, inw) = (Self::set_has(rset, fd), Self::set_has(wset, fd));
                     if !inr && !inw { continue; }
                     if !self.fds.is_open(fd as u64) { return Ok((9, true, vec![])); }
+                    // M66: what the host says of this member (nothing for one it does not answer), by the one rule the look wakes by.
+                    let (hr, hw) = outside::select_host_ready(host_of(fd as u64), inr, inw);
+                    // A connection to another program or a pipe a child holds has nothing in the model: the host's answer is all.
+                    if self.gkq.answered_by_host_alone(fd as u64, &members) {
+                        if hr { rout[fd / 8] |= 1 << (fd % 8); count += 1; }
+                        if hw { wout[fd / 8] |= 1 << (fd % 8); count += 1; }
+                        continue;
+                    }
                     let st = self.gkq.pipe_state(fd as u64).map_err(|t| not_pipe(fd as u64, t))?;
                     if inr {
                         if st.write_end {
                             return Err(not_pipe(fd as u64, "a write end in the read set: not modelled".to_string()));
                         }
-                        // T0-select: a socket end's read set is also ready on a closed peer.
-                        if st.readable || (st.socket && st.other_closed) { rout[fd / 8] |= 1 << (fd % 8); count += 1; }
+                        // T0-select: a socket end's read set is also ready on a closed peer. A listener is also ready for a connection
+                        // the host holds (M66, R-T6a), and for the end of it the host reports.
+                        if st.readable || (st.socket && st.other_closed) || hr { rout[fd / 8] |= 1 << (fd % 8); count += 1; }
                     }
                     if inw {
                         if !st.write_end && !st.socket {
@@ -7214,7 +7339,7 @@ impl Box_ {
                         }
                         // Unlike poll, a write end whose reader closed is writable (t0 M7), and so is a
                         // socket end whose peer closed (T0-select).
-                        if st.writable || st.other_closed { wout[fd / 8] |= 1 << (fd % 8); count += 1; }
+                        if st.writable || st.other_closed || hw { wout[fd / 8] |= 1 << (fd % 8); count += 1; }
                     }
                 }
                 let mut writes = vec![];
@@ -7231,7 +7356,8 @@ impl Box_ {
     /// models. A descriptor closed under a `select` wakes it with `EBADF`.
     fn wake_poll_waiters(&mut self) -> Result<(), String> {
         for (tid, spec) in self.gkq.poll_waiters() {
-            let (rc, err, writes) = self.poll_answer("poll or select", &spec)?;
+            // The model's members only: what the host holds for the others is not known here, and a wake of the host's own carries it.
+            let (rc, err, writes) = self.poll_answer("poll or select", &spec, &[])?;
             if rc == 0 && !err { continue; }
             self.gkq.take_poll_waiter(tid);
             self.deliver_wake(tid, rc, err, &writes)?;
@@ -7989,6 +8115,7 @@ impl Box_ {
                     }).collect();
                 }
                 if let Some(cap) = host_cap {
+                    net::shrink_host_sndbuf(host[0] as i32);
                     let mut left = cap;
                     spans.retain_mut(|s| { let keep = left > 0; s.1 = s.1.min(left as usize); left -= s.1 as u64; keep });
                 }
@@ -8032,14 +8159,18 @@ impl Box_ {
                     (ret, _, err) = unsafe { host_svc(num, sa) };
                     self.host_clock = self.host_clock.wrapping_add(host_ticks().wrapping_sub(t0));
                     if host_cap.is_none() { break; }
-                    // M65: the clip is written whole. A host that took less waits for room; one that fails is a bug.
+                    // M65: the clip is written whole. A host that took less waits for room; one that fails is a bug, except for the
+                    // reset the model predicts for this write (M66, `host_write_exact`): the piece ends there, answered as taken whole.
+                    if err && self.write_hit_reset(args[0], ret) { (ret, err) = (want, false); break; }
                     if err && ret != retrace_arch::EWOULDBLOCK {
                         return Err(format!("writev of {want} bytes on guest fd {} (host fd {}): the model said the host would take them, \
                             but it answered errno {ret}", args[0], host[0]));
                     }
                     if !err { done += ret; }
                     if done >= want { (ret, err) = (want, false); break; }
-                    self.wait_host(args[0], host[0] as i32, libc::POLLOUT, "room for the rest of a clipped write", |r| r & libc::POLLOUT != 0)?;
+                    let resets = self.gkq.tcp_write_resets(args[0]);
+                    self.wait_host(args[0], host[0] as i32, libc::POLLOUT, "room for the rest of a clipped write",
+                                   |r| r & libc::POLLOUT != 0 || (resets && r & libc::POLLHUP != 0))?;
                 }
                 let mut writes = Vec::new();
                 if reader {
@@ -8720,6 +8851,18 @@ impl Box_ {
             self.deliver_kevent(kq, w)?;
         }
         Ok(())
+    }
+
+    /// M66: wake the waiter of `kq` with a wake's host events: up to `nevents` of them, the model's own ready events first and the host's
+    /// after (`GuestKqueues::merge_host`), written to its event list, `x0` their count, the carry clear. Both sides call it, with what record's
+    /// look took from the host and what replay's recording holds. `wake_plan` has checked the fit.
+    pub(crate) fn deliver_kevent_host(&mut self, kq: u64, host: &[HostKevent]) -> Result<(), String> {
+        let w = self.gkq.take_waiter(kq).ok_or_else(|| format!("a wake for kqueue {kq}, which has no waiter"))?;
+        let model = self.gkq.take_events(kq, w.nevents)?;
+        let events = self.gkq.merge_host(kq, model, host, w.nevents)?;
+        let out: Vec<u8> = events.iter().flat_map(|e| e.to_bytes()).collect();
+        let writes = if out.is_empty() { vec![] } else { vec![(w.events, out)] };
+        self.deliver_wake(w.tid, events.len() as u64, false, &writes)
     }
 
     /// Wake `w`, the waiter of `kq`, with up to `w.nevents` of its events: written to its event
@@ -9535,6 +9678,9 @@ impl Box_ {
             thread::ThreadState::Blocked(r) => { timed = r.deadline().is_some(); due_poll = timed; }
             _ => {}
         }
+        // M66 (D3): another program's answer, looked at without waiting, before anything else is decided: a thread parked on an
+        // outside connection or listener wakes here when the host is ready for it. At most one wake per call.
+        let mut woke = self.outside_look(WakeAt::Entry, Some(0))?;
         self.fire_due_timers();
         self.fire_itimer();
         if self.itimer.has_terminal() { return Ok(()); }
@@ -9553,49 +9699,57 @@ impl Box_ {
         // is runnable and a deadline remains. Each pass moves the clock to a strictly later deadline.
         // The pass count is capped, so an interval timer whose signal nothing takes ends at D1 rather
         // than spinning the recorder for ever (natively that program hangs).
-        for _ in 0..IDLE_JUMPS_MAX {
+        //
+        // M66 (D4): the idle point is also where record waits on the host, in real time, for another program to answer: for up to
+        // the length of the jump when a deadline is left (the other program answering first is a wake and the clock does not jump,
+        // the deadline coming first is today's jump), without bound when none is. `idle_pass` is the pass that found no deadline.
+        let mut idle_pass = None;
+        for pass in 0..IDLE_JUMPS_MAX as u32 {
             if next.is_some() { break; }
             let earliest = [self.kq.earliest_deadline(), self.threads.earliest_deadline(), self.itimer.deadline()]
                 .into_iter().flatten().min();
-            let Some(deadline) = earliest else { break };
-            let before = self.synthetic_tsc;
-            self.synthetic_tsc = kq::tsc_for_deadline(self.synthetic_tsc, self.timebase_offset(), deadline);
-            // M65 task 7 (record only): while a listener is waited on, the host wait for the jumped time is a look at
-            // that listener, and a connection that arrives is a wall; otherwise it is M63's sleep for a live child.
-            let jump = self.synthetic_tsc.wrapping_sub(before);
-            if self.watching_listeners() {
-                if let Some(w) = self.outside_wait_wall(if self.has_live_child() { jump } else { 0 }) { return Err(w); }
-            } else {
-                self.sleep_for_child(jump);
+            let Some(deadline) = earliest else { idle_pass = Some(pass); break };
+            let target = kq::tsc_for_deadline(self.synthetic_tsc, self.timebase_offset(), deadline);
+            let jump = target.wrapping_sub(self.synthetic_tsc);
+            // Record waits the whole jump on the host when something is parked on another program.
+            let waited = !woke && self.stall.is_some() && !self.watched().is_empty();
+            if !woke && self.outside_look(WakeAt::Idle { pass }, Some(jump))? {
+                woke = true;
+                next = self.threads.pick_next();
+                break;
             }
+            self.synthetic_tsc = target;
+            // M63's sleep for a live child, and M66's for a program that holds a connection to another program, unless the look above
+            // already waited the jump out.
+            if !waited { self.sleep_real_time_for_jump(jump); }
             self.fire_due_timers();
             self.fire_itimer();
             if self.itimer.has_terminal() { return Ok(()); }
             self.wake_due_threads();
             next = self.threads.pick_next();
         }
+        // M66 (D4): nothing runnable and no deadline: only another program can end the wait.
+        if next.is_none() && !woke {
+            if let Some(pass) = idle_pass {
+                if self.outside_look(WakeAt::Idle { pass }, None)? { next = self.threads.pick_next(); }
+            }
+        }
         match next {
             Some(tid) => { self.switch_to_thread(tid); self.stall_switched_in(); Ok(()) }
-            // M65 task 7: nothing runnable and no deadline left. A lone accept waiting for a connection is granted a
-            // real accept; two waiters are a wall; none is the deadlock below.
-            None if self.grant_outside_accept()?.is_some() => {
-                let tid = self.threads.pick_next().expect("the granted thread was just woken");
-                self.switch_to_thread(tid);
-                self.stall_switched_in();
-                Ok(())
-            }
             // M50 D1: a wall, not a panic. Both causes are possible (a real deadlock in the guest, or
             // a wake retrace does not model), so the line names both.
-            None => Err(Unsupported::new(WallCategory::Threads, format!(
-                "DEADLOCK - every thread is blocked and nothing is left to wake one ({} live of {} \
-                 total; states {:?}). Natively this program would hang here; if it does not, this is a \
-                 bug in retrace: please report it. Knotes: {:?}. Guest kqueues: {:?}",
-                self.threads.live(),
-                self.threads.len(),
-                (0..self.threads.len()).map(|i| self.threads.state_of(i)).collect::<Vec<_>>(),
-                self.kq,
-                self.gkq
-            ) + &self.sigsuspend_clause())),
+            None => {
+                Err(Unsupported::new(WallCategory::Threads, format!(
+                    "DEADLOCK - every thread is blocked and nothing is left to wake one ({} live of {} \
+                     total; states {:?}). Natively this program would hang here; if it does not, this is a \
+                     bug in retrace: please report it. Knotes: {:?}. Guest kqueues: {:?}",
+                    self.threads.live(),
+                    self.threads.len(),
+                    (0..self.threads.len()).map(|i| self.threads.state_of(i)).collect::<Vec<_>>(),
+                    self.kq,
+                    self.gkq
+                ) + &self.sigsuspend_clause()))
+            }
         }
     }
 

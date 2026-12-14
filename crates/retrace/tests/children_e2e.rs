@@ -11,6 +11,9 @@
 // file and no partial. The C rows (`spawn_dyn`, outside cargo) cover the rule's other side: a program outside the
 // root, and a sibling given descriptor 3, run natively with their reasons. Every CLI run is bounded; each test
 // removes its own trace directory. Skips loudly without cargo.
+// M66 (D9): a child its program killed after it had recorded something keeps its recording under its final name, and
+// `debug` opens it, saying that the program that started it killed it and where (the parent's landmark), as `replay`'s
+// incomplete line does; the same recording copied away from its parent says only that it stops without an ending.
 mod util;
 
 use std::path::{Path, PathBuf};
@@ -221,8 +224,8 @@ fn a_second_recording_replaces_the_first_ones_children() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Final review I3: a child the program kills is not a gap. Under `record` no line names it and no file of it is
-/// kept; under `retrace test` the binary is recorded (no fallback line) and its result is native's.
+/// Final review I3: a child the program kills is not a gap. Under `record` no line names it; under `retrace test` the
+/// binary is recorded (no fallback line) and its result is native's. (M66: its recording is no longer removed.)
 #[test]
 fn a_child_the_program_kills_is_not_a_gap() {
     let Some(f) = have("a_child_the_program_kills_is_not_a_gap") else { return };
@@ -230,10 +233,13 @@ fn a_child_the_program_kills_is_not_a_gap() {
     assert_eq!(b.code, Some(0), "{}", b.stderr);
     let st = std::fs::read_to_string(dir.join("status")).expect("the status file");
     assert!(!st.contains("children_incomplete"), "no gap in {st}");
-    // The program's child (`clitool killed`) is kept; its own child, the one it killed, has no file.
+    // The program's child (`clitool killed`) is kept. Its own child, the one it killed at once, is kept too (M66, D9)
+    // when its recorder had made a file by then, which a kill straight after the spawn does not decide, and never as
+    // a partial: the late kill's test (`a_child_its_program_killed_is_kept_and_opens`) pins that it is kept.
     let names = child_traces(&dir);
-    assert_eq!(names.len(), 1, "{names:?}");
-    assert_eq!(names_in(&dir).iter().filter(|n| n.matches(".child-").count() > 1).count(), 0, "the killed grandchild leaves no file: {:?}", names_in(&dir));
+    assert!(names.iter().any(|n| n.matches(".child-").count() == 1), "{names:?}");
+    assert!(names.len() <= 2, "{names:?}");
+    assert_eq!(leftovers(&dir), Vec::<String>::new(), "the killed child leaves no partial or status: {:?}", names_in(&dir));
     let _ = std::fs::remove_dir_all(&dir);
 
     let dir = fresh_dir("rt-killed");
@@ -242,6 +248,172 @@ fn a_child_the_program_kills_is_not_a_gap() {
     assert!(!r.stderr.contains("not recorded"), "recorded, no fallback line: {}", r.stderr);
     assert!(String::from_utf8_lossy(&r.stdout).contains("test result: ok. 1 passed"), "{}", String::from_utf8_lossy(&r.stdout));
     assert_eq!(names_in(&dir), Vec::<String>::new());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `debug <trace> --json`'s first line, parsed. The summary's one object.
+fn summary_json(trace: &Path) -> serde_json::Value {
+    let o = util::run_bounded(util::bin(), &["debug", trace.to_str().unwrap(), "--json"], &[], BOUND);
+    assert_eq!(o.code, Some(0), "debug --json {}: {}", trace.display(), o.stderr);
+    let first = String::from_utf8_lossy(&o.stdout).lines().next().map(String::from).unwrap_or_default();
+    serde_json::from_str(&first).unwrap_or_else(|e| panic!("{e}: {first}"))
+}
+
+/// The pid in a child recording's name: the digits after its last `.child-`.
+fn pid_of(name: &str) -> u64 {
+    name.strip_suffix(".retrace").and_then(|n| n.rsplit_once(".child-")).and_then(|(_, p)| p.parse().ok()).unwrap_or_else(|| panic!("no pid in {name}"))
+}
+
+/// Records `clitool killedlate` (a program that kills its child once the child has started) and returns the directory,
+/// the killed grandchild's file name and its parent's: the two recordings of the chain, by the number of `.child-`s.
+fn record_killed_late(f: &Fixture, tag: &str) -> (PathBuf, String, String) {
+    let (rec, dir) = record_cli(f, "killedlate", false, "t.bin", tag);
+    assert_eq!(rec.code, Some(0), "{}", rec.stderr);
+    assert!(String::from_utf8_lossy(&rec.stdout).contains("test result: ok. 1 passed"), "{}", String::from_utf8_lossy(&rec.stdout));
+    assert!(!rec.stderr.contains("not fully recorded"), "a child its program killed is no gap: {}", rec.stderr);
+    let names = child_traces(&dir);
+    assert_eq!(names.len(), 2, "the child and the grandchild it killed are both kept: {names:?}");
+    assert_eq!(leftovers(&dir), Vec::<String>::new());
+    let killed = names.iter().find(|n| n.matches(".child-").count() == 2).cloned().unwrap_or_else(|| panic!("no grandchild in {names:?}"));
+    let parent = names.iter().find(|n| n.matches(".child-").count() == 1).cloned().unwrap_or_else(|| panic!("no child in {names:?}"));
+    assert!(killed.starts_with(parent.strip_suffix(".retrace").unwrap()), "{killed} follows {parent}");
+    (dir, killed, parent)
+}
+
+/// M66 (D9): the program kills a child that has run, and the child's recording, torn where the signal ended its recorder,
+/// is kept under its final name. `debug` opens it and says who killed it and at which of the parent's landmarks; its
+/// `continue` stops at the last record and says so; `replay` ends at the incomplete line naming the kill, with exit 4.
+#[test]
+fn a_child_its_program_killed_is_kept_and_opens() {
+    let Some(f) = have("a_child_its_program_killed_is_kept_and_opens") else { return };
+    let (dir, killed, parent) = record_killed_late(f, "kill-late");
+    let trace = dir.join(&killed);
+
+    // The landmark of the parent's kill, and the child's last landmark, read from the recordings themselves.
+    let (pev, _) = retrace_trace::Reader::open_checked(dir.join(&parent)).unwrap();
+    let kill = pev.iter().position(|e| matches!(e, retrace_trace::Event::Syscall { num: 37, args, err: false, .. }
+        if args[0] as u32 as u64 == pid_of(&killed) && args[1] == 9)).expect("the parent's kill of the child");
+    let (cev, _) = retrace_trace::Reader::open_checked(&trace).unwrap();
+    assert!(!cev.iter().any(|e| matches!(e, retrace_trace::Event::Exit { .. } | retrace_trace::Event::Crash { .. } | retrace_trace::Event::Signal { .. })),
+        "the killed child's recording has no ending");
+    assert!(cev.len() > 100, "it recorded its start before the kill: {} records", cev.len());
+
+    // `debug` opens it: the summary says how it ended, naming the parent recording and its landmark.
+    let v = summary_json(&trace);
+    assert_eq!(v["ended"]["kind"], "killed", "{v}");
+    assert_eq!(v["ended"]["parent"], parent.as_str(), "{v}");
+    assert_eq!(v["ended"]["at"], kill, "the parent's landmark of the kill: {v}");
+    assert_eq!(v["ended"]["landmark"], cev.len(), "{v}");
+    assert!(v.get("ending").is_none(), "a recording without an ending has no `ending`: {v}");
+    assert_eq!(v["programs"].as_array().map(Vec::len), Some(1), "{v}");
+    let how = format!("killed by the program that started it ({parent} at landmark {kill})");
+    let t = util::run_bounded(util::bin(), &["debug", trace.to_str().unwrap()], &[], BOUND);
+    assert_eq!(t.code, Some(0), "{}", t.stderr);
+    let text = String::from_utf8_lossy(&t.stdout).into_owned();
+    assert!(text.lines().any(|l| l == format!("ended: {how}")), "{text}");
+
+    // A command that runs past the last record stops there and says so, in both modes of `debug` and for `goto`.
+    let c = util::run_bounded(util::bin(), &["debug", trace.to_str().unwrap(), "--script", "continue; continue"], &[], BOUND);
+    assert_eq!(c.code, Some(0), "{}", c.stderr);
+    let out = String::from_utf8_lossy(&c.stdout).into_owned();
+    assert_eq!(out.lines().filter(|l| *l == format!("the recording ends here: {how}")).count(), 2, "{out}");
+    let g = util::run_bounded(util::bin(), &["debug", trace.to_str().unwrap(), "--script",
+        &format!("goto {} 0; goto {} 99999999", cev.len() + 7, cev.len())], &[], BOUND);
+    assert_eq!(g.code, Some(0), "goto past the last record stops at it: {}", g.stderr);
+    let out = String::from_utf8_lossy(&g.stdout).into_owned();
+    assert_eq!(out.lines().filter(|l| *l == format!("the recording ends here: {how}")).count(), 2, "{out}");
+    assert_eq!(out.lines().filter(|l| l.starts_with(&format!("at ({}, ", cev.len()))).count(), 2, "{out}");
+
+    // `replay` runs it to its last record, prints what the child had printed, and ends at the line that names the kill.
+    let r = replay(&trace);
+    assert_eq!(r.code, Some(4), "{}", r.stderr);
+    let want = format!("retrace: incomplete recording: it ends at landmark {}, where its process was killed by the program that started it ({parent} at landmark {kill}) - see https://github.com/NMitchem/retrace/blob/main/docs/walls.md#incomplete-recordings", cev.len());
+    assert_eq!(r.stderr.lines().last(), Some(want.as_str()), "{}", r.stderr);
+    assert!(!r.stderr.contains("DIVERGENCE"), "{}", r.stderr);
+    assert!(String::from_utf8_lossy(&r.stdout).contains("spinning"), "the child's own output up to the kill: {:?}", String::from_utf8_lossy(&r.stdout));
+
+    // The parent's own summary lists the child and says what happened to it.
+    let pv = summary_json(&dir.join(&parent));
+    let kids = pv["children"].as_array().unwrap_or_else(|| panic!("the child lists its own child: {pv}"));
+    assert_eq!(kids.len(), 1, "{pv}");
+    assert_eq!(kids[0]["ended"], how.as_str(), "{pv}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A child's recording moved away from its parent's. `debug` on it alone says it stops without an ending,
+/// names no parent and no stale path, and does not crash; `replay` ends at the generic incomplete line.
+#[test]
+fn a_child_recording_alone_says_it_stops_without_an_ending() {
+    let Some(f) = have("a_child_recording_alone_says_it_stops_without_an_ending") else { return };
+    let (dir, killed, parent) = record_killed_late(f, "kill-alone");
+    let alone = fresh_dir("alone");
+    let trace = alone.join(&killed);
+    std::fs::copy(dir.join(&killed), &trace).unwrap();
+    let (cev, _) = retrace_trace::Reader::open_checked(&trace).unwrap();
+
+    let v = summary_json(&trace);
+    assert_eq!(v["ended"]["kind"], "stopped", "{v}");
+    assert_eq!(v["ended"]["landmark"], cev.len(), "{v}");
+    assert!(v["ended"].get("parent").is_none() && v["ended"].get("at").is_none(), "{v}");
+    let t = util::run_bounded(util::bin(), &["debug", trace.to_str().unwrap(), "--script", "summary; continue"], &[], BOUND);
+    assert_eq!(t.code, Some(0), "{}", t.stderr);
+    let (out, err) = (String::from_utf8_lossy(&t.stdout).into_owned(), t.stderr.clone());
+    let how = "it stops without an ending: its process was killed, or its recorder stopped";
+    assert!(out.lines().any(|l| l == format!("ended: {how}")), "{out}");
+    assert!(out.lines().any(|l| l == format!("the recording ends here: {how}")), "{out}");
+    for said in [&out, &err] {
+        assert!(!said.contains(&parent) && !said.contains(dir.to_str().unwrap()), "no stale parent in: {said}");
+    }
+    let r = replay(&trace);
+    assert_eq!(r.code, Some(4), "{}", r.stderr);
+    let last = r.stderr.lines().last().unwrap_or_default().to_string();
+    assert!(last.starts_with(&format!("retrace: incomplete recording: it ends at landmark {} (pc 0x", cev.len())), "{last}");
+    assert!(!last.contains("killed"), "{last}");
+    let _ = std::fs::remove_dir_all(&alone);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// At an outside read: a child's recording moved away from its parent's. `debug` on it alone, at a byte it read from the
+/// parent, says that program was not recorded: its `recording` is null, nothing crashes, and no path of the directory it came from is named.
+/// (The other end's recording is the parent's, one directory away; a stale path there would be a lie about where the recording is.)
+#[test]
+fn a_child_recording_moved_alone_says_its_peer_was_not_recorded() {
+    let dir = fresh_dir("peer-from");
+    let trace = dir.join("t.bin");
+    let rec = util::run_bounded(util::bin(), &["record", "--children", "-o", trace.to_str().unwrap(), retrace_guest::OUTSIDE_DYN, "exchange", retrace_guest::TCP_PEER_DYN], &[], BOUND);
+    assert_eq!(rec.code, Some(0), "{}\n{}", rec.stderr, String::from_utf8_lossy(&rec.stdout));
+    let names = child_traces(&dir);
+    assert_eq!(names.len(), 1, "{names:?}");
+    let alone = fresh_dir("peer-alone");
+    let moved = alone.join(&names[0]);
+    std::fs::copy(dir.join(&names[0]), &moved).unwrap();
+    // The byte the child read last: the parent's "ack ping\n" ends at offset 8.
+    let conns = util::conns::connections(&moved);
+    assert_eq!(conns.len(), 1);
+    let (c, r) = (&conns[0], conns[0].reads.last().unwrap());
+    let go = format!("goto {} 0; last-write {:#x} 1", r.landmark, r.buf);
+    let said = |json: bool| {
+        let mut args = vec!["debug", moved.to_str().unwrap()];
+        if json { args.push("--json"); }
+        args.extend(["--script", &go]);
+        let d = util::run_bounded(util::bin(), &args, &[], BOUND);
+        assert_eq!(d.code, Some(0), "{}", d.stderr);
+        (String::from_utf8_lossy(&d.stdout).into_owned(), d.stderr.clone())
+    };
+    let (out, err) = said(true);
+    let last: serde_json::Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
+    let rv = &last["received"];
+    assert_eq!(rv["outside"], true, "{last}");
+    assert_eq!(rv["offset"], 8, "{last}");
+    assert!(rv["recording"].is_null() && rv.get("candidates").is_none(), "{last}");
+    let (text, err2) = said(false);
+    let want = format!("it came from another program over {} <-> {}, byte 8 of what it sent; that program was not recorded",
+        util::conns::show(&c.conn.local), util::conns::show(&c.conn.peer));
+    assert!(text.lines().any(|l| l == want), "want {want:?} in:\n{text}");
+    for said in [&out, &err, &text, &err2] {
+        assert!(!said.contains(dir.to_str().unwrap()), "no path of the parent's directory in: {said}");
+    }
+    let _ = std::fs::remove_dir_all(&alone);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

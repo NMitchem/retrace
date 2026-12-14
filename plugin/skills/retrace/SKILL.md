@@ -1,6 +1,6 @@
 ---
 name: retrace
-description: Use when a Rust, C or C++ test or program on an Apple Silicon Mac crashes or fails because a value is wrong, and you need to know what set that value, from which line and on which thread, or a crash happens far from its cause, or a failure is rare and you want to keep the one run that showed it. retrace records the run once and replays it identically every time. retrace debug then says how the run ended and finds the last write to a value, with its function, file and line, thread and backtrace, as text or JSON. If the source shows the bug at a glance, read the source instead. retrace pays off when the value was written out of sight of the failing assert (in another module, on another thread, by one of many writers, or long before the check), when the failure doesn't reproduce on demand, or for a crash. Don't use it for Python or JavaScript bugs, for a bug in a child process other than the program's own binaries (those run unrecorded), or for programs that look up host names, wait on connections from other programs, or need a GUI.
+description: Use when a Rust, C or C++ test or program on an Apple Silicon Mac crashes or fails because a value is wrong, and you need to know what set that value, from which line and on which thread, or a crash happens far from its cause, or a failure is rare and you want to keep the one run that showed it. retrace records the run once and replays it identically every time. retrace debug then says how the run ended and finds the last write to a value, with its function, file and line, thread and backtrace, as text or JSON. If the source shows the bug at a glance, read the source instead. retrace pays off when the value was written out of sight of the failing assert (in another module, on another thread, by one of many writers, or long before the check), when the failure doesn't reproduce on demand, or for a crash. Don't use it for Python or JavaScript bugs, for a bug in a child process other than the program's own binaries (those run unrecorded), or for programs that look up host names (`curl` included) or need a GUI.
 ---
 
 # Debugging a recorded run with retrace
@@ -26,12 +26,10 @@ sight of the assert that caught it.
 
 - A bug the source shows at a glance, or a logic error one rerun will solve: recording costs more.
 - Python or JavaScript bugs: retrace records the interpreter, so you would debug its machine code.
-- Programs that wait on other programs' connections. A server and client in one program record and replay, tokio
-  and threads included. A connection to or from another program works unless the program waits on it while a timer
-  runs, or through `kevent`, or with a lone `kevent`, `poll` or `select` on a listener and no deadline, or in a
-  blocking `read` or `write` while another thread could run, a timer is due, or another thread waits to accept a
-  connection first. Those stop at a wall (see "Read the result"), and so do host-name lookups (`getaddrinfo`), UDP
-  and Unix-domain `bind`.
+- Programs that look up host names (`getaddrinfo`) or call `curl`, and UDP and Unix-domain `bind`: they stop at a
+  wall (see "Read the result"). A server and client in one program record and replay, tokio and threads included,
+  and so does a program that waits on another program's connection (a child it starts, a server it connects to). A
+  handled signal sent to a thread that waits on such a connection stops at a wall.
 - Bugs inside a child process that isn't one of the program's own binaries. A program may start one
   (`posix_spawn`, `system()`, `popen()`, Rust's `Command`), but it runs natively and isn't recorded, and its output
   to the terminal is absent on replay. Under `retrace record --children`, and under `retrace test` when a failing
@@ -43,8 +41,6 @@ sight of the assert that caught it.
 - GUI programs, or ones that need a daemon or XPC service (`RETRACE_VERBOSE=1` shows each refused call).
 - Races that need preemption. Guest threads switch only when one blocks, so a race that depends on the scheduler
   interrupting a thread won't reproduce.
-
-Recordings are tens to hundreds of MiB. Delete them when you are done (last section).
 
 ## Record
 
@@ -103,7 +99,9 @@ stdout (last 20 lines):
   ...
 ```
 
-- `ended:` is `exited with <code>`, `killed by <signal>`, or for a crash `killed by <signal>, fault at <address>`.
+- `ended:` is `exited with <code>`, `killed by <signal>`, or for a crash `killed by <signal>, fault at <address>`. A
+  recording with no ending opens too: `stopped at a wall: <the wall>`, `killed by the program that started it
+  (<parent> at landmark <n>)`, or `it stops without an ending: its process was killed, or its recorder stopped`.
 - Each Rust panic, a caught one included and up to 16, comes with its position `(n, k)`, its thread and its backtrace.
   A frame in the program's own code has its file and line, and paths are absolute.
 - A failing `assert_eq!` adds the addresses of the two values it compared. For `assert_eq!(x.field, 100)`, `left` is
@@ -172,11 +170,14 @@ line: `command`, `ok`, `output` (the text lines), and after any motion `position
 readable name alone), `offset` (into the function), `file` and `line`. Beyond those:
 
 - `summary`: `programs`; `ending` (`kind` is `exit`, `crash` or `signal`, with `code` or `signal`, a crash's
-  `fault_address`, and its `frames`); `panics` (each with `position`, `thread`, `frames` and, for an `assert_eq!`,
-  `assert` with `left` and `right`); `threads`; `stdout_tail`; `stderr_tail`; `children` when child processes were
-  recorded (each with `pid`, `thread`, the parent's thread that started it or null, `trace`, `ended` and `panics`).
+  `fault_address`, and its `frames`), or `ended` for a recording with no ending (`kind` `killed`, `wall` or
+  `stopped`); `panics` (each with `position`, `thread`, `frames` and, for an `assert_eq!`, `assert` with `left` and
+  `right`); `threads`; `stdout_tail`; `stderr_tail`; `children` when child processes were recorded (each with `pid`,
+  `thread`, the parent's thread that started it or null, `trace`, `ended` and `panics`).
 - `last-write`: `found`. When true, `kind` (`store`, `syscall` or `received`), `value_before`, `value_after`, and `frames` for a
-  store, `syscall` (`number`, `name`) for a kernel write, and for `received` (bytes sent over a pipe, socket pair or TCP connection inside the program) `sent` and `sender_last_write`. When false, `reason` (`start` or `exec`).
+  store, `syscall` (`number`, `name`) for a kernel write, and for `received` (sent inside the program) `sent` and
+  `sender_last_write`. A byte another program sent is a `syscall` with a `received` object: `outside`, `fd`, `conn`
+  (`local`, `peer`), `offset`, `recording` (null if not recorded) and `candidates`. When false, `reason` (`start`, `exec`).
 - `bt`: `frames`, each with `index`, `pc`, `function`, `offset`, `file` and `line`.
 - `value_before` and `value_after` are the bytes in memory order, in hex. Apple Silicon is little-endian, so
   `f401000000000000` is 500.
@@ -251,7 +252,7 @@ A passing binary leaves nothing. The rest is in
 | 2 | Bad input to retrace: a missing file, a file that isn't an arm64 program or not a recording, a missing entitlement. | Read the line retrace printed. |
 | 3 | The replay didn't match its recording. | A retrace bug. Report it with the trace. |
 | 4 | A wall: the program did something retrace can't run yet. | See below. |
-| 5 | A debugger error: a `retrace debug` command that failed (`DEBUG ERROR: …`, or the `"ok":false` line), a `gdbserver` error, or an incomplete recording. | Read the line retrace printed. |
+| 5 | A debugger error: a `retrace debug` command that failed (`DEBUG ERROR: …`, or the `"ok":false` line) or a `gdbserver` error. | Read the line retrace printed. |
 | 70 | An internal error in retrace. | A retrace bug. Report it. |
 
 `retrace lldb` exits with lldb's own status once lldb has started: under `--batch`, 0 even after a crash stop.
@@ -263,10 +264,9 @@ retrace: unsupported: chroot (syscall 61) - see https://github.com/NMitchem/retr
 ```
 
 The line names what the program did and links the section of `docs/walls.md` that explains it. That is retrace's
-limit, not a fault in the program: stop and debug by other means, or change the program so it doesn't do that under
-test. The recording up to the wall stays on disk: `retrace replay` runs it to the wall and exits 4, but `retrace
-debug`, `retrace gdbserver` and `retrace lldb` refuse it with exit 5 (`retrace lldb` before it starts lldb), because
-debugging up to a wall isn't supported.
+limit, not a fault in the program. The recording up to the wall stays on disk: `retrace replay` runs it to the wall and
+exits 4, and `retrace debug`, `retrace gdbserver` and `retrace lldb` open it and run to its last record, so debug the
+run up to the wall there, or change the program so it doesn't do that under test.
 
 ## Clean up
 

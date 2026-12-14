@@ -20,11 +20,8 @@ And when not to:
   rerun.
 - A Python or JavaScript bug. retrace records the interpreter, so you'd be debugging its machine code, not your
   script.
-- A program that waits for another program's connection through `kevent`, `poll` or `select`, or while a timer
-  runs (a tokio or mio server waiting for outside clients), and a program that calls `curl` or looks up a host
-  name (`getaddrinfo`). These stop at a [wall](walls.md#threads). So does a blocking `read` or `write` on a
-  connection to another program when another thread could run, a timer is due, or another thread waits to accept a
-  connection first.
+- A program that calls `curl` or looks up a host name (`getaddrinfo`). These stop at a
+  [wall](walls.md#syscalls).
 - A bug inside a child process the program starts, when the child isn't one of the program's own binaries: only
   those are recorded, and only under `retrace record --children`, or under `retrace test`, which runs a failing
   test again to record them.
@@ -32,8 +29,8 @@ And when not to:
 ## What it runs, and where it stops
 
 Besides programs you build yourself, retrace runs Homebrew's `jq`, the CPython interpreter, Homebrew's `node`
-with its JIT on, tokio programs, a server and client in one program included, Xcode's `git` for local work, and most of `/bin`
-and `/usr/bin`. These are the limits you'll hit first.
+with its JIT on, tokio programs, Xcode's `git` for local work, and most of `/bin` and `/usr/bin`. A server and client in
+one program, and a server or client of another program, run too. These are the limits you'll hit first.
 
 **macOS 26 or 27 on Apple Silicon only.** retrace depends on measured behaviour of macOS internals (dyld,
 libpthread, libdispatch, the shared cache), so an OS update can break it, and another major is refused until it's
@@ -58,7 +55,7 @@ thread that runs 20 seconds without blocking while others wait ends the recordin
 to the same registers and memory with nothing in between (a loop it cannot leave). A loop that changes something
 each pass runs on to the time budget, then natively.
 
-**A test run under `retrace test` can run twice.** When retrace can't record a test binary (a wait on another program's connection, a host-name lookup, a GUI, a thread that spins while others wait, a `fork`, a run past the time budget, low disk space), it
+**A test run under `retrace test` can run twice.** When retrace can't record a test binary (a host-name lookup, a GUI, a thread that spins while others wait, a `fork`, a run past the time budget, low disk space), it
 runs the binary natively after 1 `retrace: not recorded` line. If the recording had started, the test runs
 again from the beginning, so its side effects, such as files it writes, happen twice. A failing test that started one of the program's own binaries runs a third time, recorded with its
 children, before the native run, so its side effects happen three times; if that run fails differently (because of
@@ -82,8 +79,9 @@ recording if they fail again. `RETRACE_CHILDREN=1` records children in every run
 `RETRACE_CHILDREN=0` never. A test that fails only after other tests have run passes when run alone by name, so its
 recording is kept without its children. When the second run's recording is kept, failing tests beyond three are in
 no kept recording. Any other child runs natively and isn't recorded, so `retrace debug` sees
-the parent only. A child the program kills (a signal sent to it while it runs) is not kept: its recording ends with
-the signal, and `retrace test` still records the program. A recorded child that closes its stdout gives its parent
+the parent only. A child the program kills (a signal sent to it while it runs) is kept with the others, and its recording ends
+with the signal: `replay` runs it to its last record, and `debug` opens it and says which program killed it
+([incomplete recordings](walls.md#incomplete-recordings)). A recorded child that closes its stdout gives its parent
 end-of-file only when it exits, and its writes to a pipe whose reader has closed don't fail with `EPIPE` or
 `SIGPIPE`: it runs on. Under plain `retrace record --children`, a child still running when the parent ends leaves
 its status file behind and its recording unrenamed. A recorded child's own children, recorded or not, write no
@@ -103,17 +101,38 @@ so a timeout around a child sees time pass as it does natively; a replay never s
 wall (a `SIGCHLD` handler, `waitid`, a `kevent` on a child's pipe): see [walls](walls.md#process-creation).
 
 **Command-line programs only.** XPC service lookups, I/O Kit and GUI frameworks aren't modelled. kqueue, `poll`
-and `select` readiness cover a program's own pipes, `socketpair`s and TCP connections, so waiting on a terminal or an
-inherited descriptor is refused. A server and a client in the same program record and replay, over IPv4 or IPv6
-loopback (a thread's blocking `accept`, `read` and `write` wait for the other thread). A connection from or to another
-program (a child the program starts, a server it connects to) works while the program does not wait on it as its clock
-runs: a non-blocking `accept` or `recv` spin, a lone blocking `accept`, `poll` with a timeout. `kevent` on such a
-connection, waiting for one while a timer runs, a lone `kevent`, `poll` or `select` on a listener with no
-deadline, and a blocking `read` or `write` on such a connection when another thread could run, a timer is due, or
-another thread waits to accept a connection first, stop at a [wall](walls.md#threads). UDP, Unix-domain listeners
-(`bind`) and name lookup are unchanged: a program that looks up a host name with `getaddrinfo` stops at a wall, and so
-does `curl`. A blocking read or write that has to wait for another thread to feed or drain a pipe or socket pair stops at
-a wall, and so does a handled signal sent to a thread blocked in a condition variable or mutex.
+and `select` readiness cover a program's own pipes, `socketpair`s and TCP connections. A `poll`, `select` or `pselect`
+whose set also holds a listener, a connection to another program or a pipe a child holds may hold a terminal, a
+file, `/dev/null` or an inherited descriptor too: the host answers those, so a client that waits on its standard input
+and a socket runs. Waiting on such a descriptor in a set with none of those still stops at a [wall](walls.md#threads),
+and so does a kqueue that watches one (libuv's one probe is the exception). A server and a client in the same program
+record and replay, over IPv4 or IPv6 loopback (a thread's blocking `accept`, `read` and `write` wait for the other
+thread).
+
+A program may also wait on another program's connection (a child it starts, a server it connects to, a client that
+connects to it) while its threads and timers run. A blocking `accept`, `read` or `write`, a `kevent`, a `poll` and
+a `select` each wait for the other program as they do natively: the thread parks, the program's other threads and
+timers go on, and the thread wakes when the other program answers. The recording keeps each answer and the
+connection's two addresses, so a replay needs no other program, and `last-write` at a read of its bytes names
+the other program's recording when that program was recorded. When nothing in the program can run, the recorder waits in real time, as the program
+would natively, and the program's clock moves by the time waited. A sleep or timed wait takes the real time it names while
+the program holds a connection to another program or a listener that nothing in the program connected to, as it does while a child runs, so a loop that polls a
+connection with a non-blocking read and a sleep, against a budget on the program's own clock, gives the other program the
+time it has natively. retrace notices the answer when a thread blocks,
+so a thread that computes without blocking delays it. Three things differ from native. A `kevent`, `poll` or
+`select` that wakes because of something inside the program reports what is ready inside the program, so a
+connection from another program that is ready at the same moment shows up on the next call, where natively both
+could be in the same answer. In one `kevent` return that holds events from inside the program and events from
+another program's connections, the events from inside the program come first, where natively the order is the
+kernel's. And a kqueue `EV_ONESHOT` filter on a connection to another program that has fired on
+the host but has not been delivered yet, and that the program then deletes, stops at the [wall](walls.md#threads)
+about the host refusing to watch the connection, where natively the delete fails with `ENOENT`.
+
+Still stopping at a wall: a handled signal sent to a thread that waits on a connection, a `sendmsg` to another
+program that would have to go in pieces, and `EV_ONESHOT` on a listening socket. UDP and Unix-domain listeners (`bind`) aren't
+modelled, and a program that looks up a host name with `getaddrinfo` stops at a wall, and so does `curl`. A
+blocking read or write that has to wait for another thread to feed or drain a pipe or socket pair stops at a wall,
+and so does a handled signal sent to a thread blocked in a condition variable or mutex.
 
 **A system call or Mach message retrace has no model for stops the recording at a wall.** In the latest sweep, 46
 of the 54 Apple binaries in the committed sample recorded and replayed with native's stdout and exit status, and

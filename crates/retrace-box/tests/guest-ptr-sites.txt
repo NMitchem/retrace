@@ -53,6 +53,7 @@ crates/retrace-core/src/lib.rs	record_box	apply_and_return	internal: fork refusa
 crates/retrace-core/src/lib.rs	record_box	apply_and_return	internal: madvise MADV_ZERO regions, which guest_madvise validated the range for before computing them
 crates/retrace-core/src/lib.rs	record_box	apply_and_return	internal: __mac_syscall out_ipa, computed and validated by guest_mac_syscall; a refusal records no write
 crates/retrace-core/src/lib.rs	advance	apply_and_return	internal: replay applies a recorded Region list (or the empty list); the regions were checked or recomputed on record
+crates/retrace-core/src/lib.rs	advance	apply_and_return	internal: replay applies the recorded park landmark's writes: the bytes of a MSG_WAITALL read's piece, which park_writes_fit checked against the piece's own buffer, and the call's other out-parameters (recvfrom's address length), which record wrote through checked pointers
 crates/retrace-core/src/lib.rs	advance	apply_and_return	internal: replay applies the recorded sigprocmask refusal, which carries no writes
 crates/retrace-core/src/lib.rs	advance	apply_and_return	internal: replay applies a recorded Region list (or the empty list); the regions were checked or recomputed on record
 crates/retrace-core/src/lib.rs	advance	apply_and_return	internal: replay applies a recorded Region list (or the empty list); the regions were checked or recomputed on record

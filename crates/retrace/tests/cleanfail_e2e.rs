@@ -241,24 +241,150 @@ fn replaying_a_recording_whose_recorder_was_killed_reports_it_incomplete() {
     let _ = std::fs::remove_file(&cut);
 }
 
-/// Review Focus 4, R5: `debug` and `gdbserver` refuse an incomplete recording at the door, with one
-/// line and exit 5, before any socket. Without the check, `gdbserver` would listen until the bound.
+/// The stop `gdbserver` answers at the end of a recording without an ending (M66, D9): `T05` on the thread that made the last record
+/// (these recordings are one thread, so thread 1) with the live session's thread list and registers, and the description, whose hex
+/// text is the line `debug` prints.
+fn assert_dead_stop(stop: &str, how: &str) {
+    assert!(stop.starts_with("T05thread:1;threads:1;thread-pcs:"), "{stop}");
+    assert!(stop.contains(";reason:exception;description:"), "{stop}");
+    assert_eq!(util::rsp::description(stop).as_deref(), Some(format!("the recording ends here: {how}").as_str()), "{stop}");
+}
+
+/// `debug <trace> --json`'s first line, parsed: exit 0 and the summary object.
+fn summary_of(trace: &str) -> serde_json::Value {
+    let r = util::run_bounded(util::bin(), &["debug", trace, "--json"], &[], 120);
+    assert_no_panic(&r, "debug");
+    assert_eq!(r.code, Some(0), "debug opens it. stderr:\n{}", r.stderr);
+    let first = String::from_utf8_lossy(&r.stdout).lines().next().unwrap_or_default().to_string();
+    serde_json::from_str(&first).unwrap_or_else(|e| panic!("{e}: {first}"))
+}
+
+/// Review Focus 4, R5, withdrawn by M66 (D9): `debug` and `gdbserver` open an incomplete recording whose records are
+/// intact. One cut before its exit (what a killed recorder leaves) has no wall and no parent that killed it: its
+/// summary says it stops without an ending, a command past its last record stops there and says so, and the gdbserver
+/// answers the one `dead_stop` there, with the session alive.
 #[test]
-fn debug_and_gdbserver_refuse_an_incomplete_recording() {
+fn debug_and_gdbserver_open_a_recording_cut_before_its_end() {
     let cut = killed_recording();
     let c = cut.to_str().unwrap();
-    for (args, prefix) in [(vec!["debug", c, "--script", "continue"], "DEBUG ERROR: "),
-                           (vec!["gdbserver", c], "GDBSERVER ERROR: ")] {
-        let r = util::run_bounded(util::bin(), &args, &[], 60);
-        assert_no_panic(&r, prefix);
-        let said: Vec<&str> = r.stderr.lines().filter(|l| l.contains("is an incomplete recording")).collect();
-        assert_eq!(said.len(), 1, "{prefix}: one line. stderr:\n{}", r.stderr);
-        assert!(said[0].starts_with(prefix) && said[0].ends_with(&format!(" - see {WALLS}#incomplete-recordings")),
-            "{}", said[0]);
-        assert!(!r.stderr.contains("listening on"), "{prefix}: refused before the socket");
-        assert_eq!(r.code, Some(5), "{prefix}: exit 5. stderr:\n{}", r.stderr);
+    let (events, _) = retrace_trace::Reader::open_checked(&cut).unwrap();
+    let how = "it stops without an ending: its process was killed, or its recorder stopped";
+
+    let v = summary_of(c);
+    assert_eq!(v["ended"]["kind"], "stopped", "{v}");
+    assert_eq!(v["ended"]["landmark"], events.len(), "its landmark count is the records it has: {v}");
+    assert!(v.get("ending").is_none(), "{v}");
+
+    for script in ["continue", "continue; continue", "goto 99999 0"] {
+        let r = util::run_bounded(util::bin(), &["debug", c, "--script", script], &[], 120);
+        assert_no_panic(&r, script);
+        assert_eq!(r.code, Some(0), "{script}: stderr:\n{}", r.stderr);
+        let out = String::from_utf8_lossy(&r.stdout).into_owned();
+        let want = format!("the recording ends here: {how}");
+        assert_eq!(out.lines().filter(|l| *l == want).count(), script.matches("continue").count().max(1), "{script}: {out}");
+        assert!(!r.stderr.contains("is an incomplete recording"), "{}", r.stderr);
     }
+
+    let mut g = util::rsp::Rsp::spawn(&cut, &[]);
+    let stop = g.send("c");
+    assert_dead_stop(&stop, how);
+    assert_eq!(g.send("?"), stop, "`?` repeats the last stop");
+    assert!(g.where_().starts_with(&format!("at ({}, ", events.len())), "parked at the last record: {}", g.where_());
+    // The session is alive: a reverse step goes back from the last record, and the end is reported again going forward.
+    assert!(g.send("bs").starts_with("T05"), "a reverse step from the end works");
+    assert_dead_stop(&g.send("c"), how);
+    let (_, code) = g.kill();
+    assert_eq!(code, 0);
     let _ = std::fs::remove_file(&cut);
+}
+
+/// M66 (D9): a recording whose end is a wall replay meets itself (`pause` with nothing to wake it: the deadlock wall,
+/// raised in code record and replay share) says `wall`, with the wall's text, in `debug`'s summary, at the end of
+/// `continue` and in the gdbserver's stop; the recording still replays to the incomplete line, exit 4.
+#[test]
+fn debug_and_gdbserver_open_a_walled_recording_and_say_the_wall() {
+    let t = scratch("pause.bin");
+    let tp = t.to_str().unwrap();
+    let rec = cli(&["record", "-o", tp, retrace_guest::CF_WALLS, "pause"]);
+    assert_eq!(rec.code, Some(4), "{}", rec.stderr);
+    let wall = retrace_lines(&rec.stderr)[0].to_string();
+    let what = wall.strip_prefix("retrace: unsupported: ").and_then(|w| w.split_once(" - see ")).map(|(w, _)| w.to_string())
+        .unwrap_or_else(|| panic!("{wall}"));
+    assert!(what.starts_with("DEADLOCK - every thread is blocked"), "{what}");
+
+    let v = summary_of(tp);
+    assert_eq!(v["ended"]["kind"], "wall", "{v}");
+    assert_eq!(v["ended"]["line"], what.as_str(), "the wall's text, as the incomplete line has it: {v}");
+    assert!(v["ended"].get("parent").is_none(), "{v}");
+
+    let how = format!("stopped at a wall: {what}");
+    let r = util::run_bounded(util::bin(), &["debug", tp, "--script", "continue"], &[], 120);
+    assert_no_panic(&r, "continue");
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert!(String::from_utf8_lossy(&r.stdout).lines().any(|l| l == format!("the recording ends here: {how}")), "{}", String::from_utf8_lossy(&r.stdout));
+
+    let mut g = util::rsp::Rsp::spawn(&t, &[]);
+    assert_dead_stop(&g.send("c"), &how);
+    let (_, code) = g.kill();
+    assert_eq!(code, 0);
+
+    let rp = cli(&["replay", tp]);
+    assert_eq!(rp.code, Some(4), "{}", rp.stderr);
+    assert!(rp.stderr.lines().any(|l| l.starts_with(&format!("retrace: incomplete recording: it ends at {}", &what[..20]))), "{}", rp.stderr);
+    let _ = std::fs::remove_file(&t);
+}
+
+/// Task 8's review, I1: a process its parent killed while it sat in a call nothing would wake ends, in replay, at a wall
+/// (the `pause` deadlock wall, raised in code record and replay share). What ended it was the kill, and `debug`'s summary
+/// and `continue`, the gdbserver's stop and `replay`'s line must all say so, with the same parent and landmark. The wall
+/// recording is placed beside a parent recording whose own landmarks hold a SIGSTOP and a SIGCONT of the child's pid
+/// (neither is a kill) and then its SIGKILL.
+#[test]
+fn a_walled_recording_its_parent_killed_says_killed_in_debug_gdbserver_and_replay() {
+    use retrace_trace::{Event, Reader, Writer};
+    let dir = scratch("killed-wall");
+    std::fs::create_dir_all(&dir).unwrap();
+    let whole = dir.join("pause.bin");
+    let rec = cli(&["record", "-o", whole.to_str().unwrap(), retrace_guest::CF_WALLS, "pause"]);
+    assert_eq!(rec.code, Some(4), "{}", rec.stderr);
+    let pid = 4242u64;
+    let child = dir.join(format!("p.bin.child-{pid}.retrace"));
+    std::fs::rename(&whole, &child).unwrap();
+    let (events, _) = Reader::open_checked(&child).unwrap();
+    let kill = |sig: u64| {
+        let mut args = [0u64; 8];
+        (args[0], args[1]) = (pid, sig);
+        Event::Syscall { num: 37, args, ret: 0, ret1: 0, err: false, writes: vec![], thread: 0, clock: 0, net: None }
+    };
+    let mut w = Writer::create_with_host(dir.join("p.bin"), &Reader::host(&child).unwrap().unwrap_or_default()).unwrap();
+    for e in [events[0].clone(), kill(17), kill(19), kill(9)] { w.append(&e).unwrap(); }
+    drop(w);
+    let (c, how_at) = (child.to_str().unwrap(), 3usize);
+    let how = format!("killed by the program that started it (p.bin at landmark {how_at})");
+
+    let v = summary_of(c);
+    assert_eq!(v["ended"]["kind"], "killed", "{v}");
+    assert_eq!((v["ended"]["parent"].as_str(), v["ended"]["at"].as_u64()), (Some("p.bin"), Some(how_at as u64)), "the SIGKILL's landmark: {v}");
+    assert_eq!(v["ended"]["landmark"], events.len(), "{v}");
+    assert!(v.get("ending").is_none(), "{v}");
+
+    let r = util::run_bounded(util::bin(), &["debug", c, "--script", "continue"], &[], 120);
+    assert_no_panic(&r, "continue");
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    let out = String::from_utf8_lossy(&r.stdout).into_owned();
+    assert!(out.lines().any(|l| l == format!("the recording ends here: {how}")), "{out}");
+    assert!(!out.contains("DEADLOCK"), "the wall is not what ended it: {out}");
+
+    let mut g = util::rsp::Rsp::spawn(&child, &[]);
+    assert_dead_stop(&g.send("c"), &how);
+    let (_, code) = g.kill();
+    assert_eq!(code, 0);
+
+    let rp = cli(&["replay", c]);
+    assert_eq!(rp.code, Some(4), "{}", rp.stderr);
+    let want = format!("retrace: incomplete recording: it ends at landmark {}, where its process was killed by the program that started it (p.bin at landmark {how_at}) - see ", events.len());
+    assert!(rp.stderr.lines().any(|l| l.starts_with(&want)), "{}", rp.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// D4, narrowed by M51 (R6): an Apple implementation-defined instruction (AMX) native runs is still

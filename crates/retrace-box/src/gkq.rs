@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, VecDeque};
 use retrace_arch::{Kevent, EVFILT_READ, EVFILT_USER, EVFILT_WRITE, EV_ADD, EV_CLEAR, EV_DELETE,
                    EV_ENABLE, EV_EOF, EV_ERROR, EV_ONESHOT, EV_RECEIPT, EV_SYSFLAGS, NOTE_FFAND, NOTE_FFCOPY,
                    NOTE_FFCTRLMASK, NOTE_FFLAGSMASK, NOTE_FFOR, NOTE_TRIGGER};
+use retrace_trace::{ConnAddrs, HostKevent};
 
 /// `EV_DISABLE` (SDK `sys/event.h`). Task 2's constants stop short of it.
 pub const EV_DISABLE: u16 = 0x0008;
@@ -83,6 +84,9 @@ pub enum StreamKey {
     Sock(u64),
     /// A guest pipe (by id).
     Pipe(u64),
+    /// M66: the direction an outside connection (by its open file's id) carries: `write` is what the program sent, otherwise what it
+    /// received. Its other end is another program, so no write of this recording matches a read's key.
+    Outside { id: u64, write: bool },
 }
 
 /// M65 D9: one read or write call (or one piece of a parked write) on a stream, as the debugger's index pass sees it.
@@ -96,6 +100,10 @@ pub struct StreamOp {
     /// The call's buffers in order, trimmed to what it moved: guest address and length.
     pub spans: Vec<(u64, u64)>,
     pub thread: usize,
+    /// M66: the guest descriptor the call was made on.
+    pub fd: u64,
+    /// M66: for a call on a connection to another program, the connection's two addresses as the recorder noted them.
+    pub conn: Option<ConnAddrs>,
 }
 
 /// The refusal for a guest end whose byte count the model lost (the pipe and socket spellings).
@@ -147,10 +155,13 @@ pub struct Applied {
     pub events: Vec<Kevent>,
     /// `Some(errno)` when a failing change found no room left for its event: the call returns -1 with it.
     pub errno: Option<u64>,
+    /// M66: the changes that succeeded and touched a mirrored knote (one on a connection to another program or on a listener), in
+    /// change order and as the guest made them. Record repeats each on the host kqueue with the guest's own flags; replay ignores them.
+    pub mirror: Vec<Kevent>,
 }
 
-/// One change's fate in `apply_one`.
-enum Step { Done, Errno(u64) }
+/// One change's fate in `apply_one`. `Done` says whether the knote it touched is mirrored (M66).
+enum Step { Done(bool), Errno(u64) }
 
 /// One knote, keyed in its kqueue by `(ident, filter)`, the kernel's key.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -169,6 +180,12 @@ pub struct Knote {
     pub active: Option<u64>,
     /// For `EVFILT_READ`/`EVFILT_WRITE`: what the descriptor was at `EV_ADD`.
     pub watch: Option<FdKind>,
+}
+
+impl Knote {
+    /// M66: is this knote on a connection to another program, or on a listener such a program connects to? Its readiness comes from the
+    /// host, through a host kqueue that record keeps in step (`hostkq.rs`); the model adds only a listener's in-program connections.
+    pub fn mirrored(&self) -> bool { matches!(self.watch, Some(FdKind::Outside(_) | FdKind::Listener(_))) }
 }
 
 /// The thread blocked in `kevent` on a kqueue, and where its events go.
@@ -203,6 +220,29 @@ impl PollWait {
             PollWait::Select { nfds, rset, wset, .. } => (fd as usize) < *nfds
                 && [rset, wset].iter().any(|s| s.get(fd as usize / 8).is_some_and(|b| b >> (fd % 8) & 1 != 0)),
         }
+    }
+
+    /// The descriptors this wait names that `keep` accepts, with the events it asks of each, each descriptor once and in the order the
+    /// call names it. A poll array's entries for one descriptor add their events (a negative descriptor names none); a select asks
+    /// `POLLIN` of a descriptor in its read set and `POLLOUT` of one in its write set.
+    fn members(&self, keep: impl Fn(u64) -> bool) -> Vec<(u64, i16)> {
+        let mut out: Vec<(u64, i16)> = Vec::new();
+        let mut add = |fd: u64, events: i16| {
+            if !keep(fd) { return; }
+            match out.iter_mut().find(|m| m.0 == fd) { Some(m) => m.1 |= events, None => out.push((fd, events)) }
+        };
+        match self {
+            PollWait::Poll { raw, .. } => for e in raw.chunks_exact(8) {
+                let fd = i32::from_le_bytes(e[..4].try_into().unwrap());
+                if fd >= 0 { add(fd as u64, i16::from_le_bytes(e[4..6].try_into().unwrap())); }
+            },
+            PollWait::Select { nfds, rset, wset, .. } => for fd in 0..*nfds {
+                let bit = |s: &Vec<u8>| s.get(fd / 8).is_some_and(|b| b >> (fd % 8) & 1 != 0);
+                let events = if bit(rset) { retrace_arch::POLLIN as i16 } else { 0 } | if bit(wset) { retrace_arch::POLLOUT as i16 } else { 0 };
+                if events != 0 { add(fd as u64, events); }
+            },
+        }
+        out
     }
 }
 
@@ -486,14 +526,27 @@ struct Listener {
     pending: VecDeque<u64>,
     nonblock: bool,
     nosigpipe: bool,
+    /// M66 (R-a3-sleep): a connection from inside the program was made to this listener, so it serves the program's own clients (a server
+    /// and a client of one program, whose waits are the program's alone) and not another program.
+    own_clients: bool,
 }
 
 /// M65: a connection to a program outside this one (an open file shared by its dups).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct OutFile {
     open: u32,
     nonblock: bool,
     nosigpipe: bool,
+    /// M66: the connection's two addresses as record learned them from the host, bound from the landmark's note on both sides.
+    conn: ConnAddrs,
+    /// M66: the bytes this program sent and received on it, each counted from its call's own recorded return (a piece of a write that
+    /// parked is counted when it was written). They are the offsets of the next call in each direction.
+    sent: u64,
+    recvd: u64,
+    /// M66: `SO_RCVTIMEO` and `SO_SNDTIMEO` in guest-clock ticks, as an in-program end keeps them. A connection made after the
+    /// program set them on its socket carries them (`tcp_outside`); an accepted one starts with none (T0-accept, measured).
+    rcvtimeo: Option<u64>,
+    sndtimeo: Option<u64>,
 }
 
 /// M65: the guest's TCP listeners and outside connections. In-program connection ends are `Socks` ends.
@@ -556,6 +609,9 @@ fn ready_of(pipes: &Pipes, socks: &Socks, tcp: &Tcp, fd: u64, watch: FdKind, fil
             EVFILT_READ => Some(tcp.listeners[&id].pending.len()).filter(|&n| n > 0).map(|n| (0, n as i64)),
             _ => None,
         }),
+        // M66: the readiness of a connection to another program is the host's, which record reads through a host kqueue and the
+        // trace carries (`Box_::guest_kevent`); the model never holds one ready.
+        FdKind::Outside(_) => Ok(None),
         w => pipes.ready(fd, w, filter),
     }
 }
@@ -745,6 +801,43 @@ impl GuestKqueues {
         self.pipes.ends.get(&fd).is_some_and(|&(id, _)| self.pipes.pipes[&id].external)
     }
 
+    /// M66 (D5): is `fd` a socket of the model's: an end of a socket pair or a TCP connection inside the program, a listener, or a
+    /// connection to another program? A `poll` or `select` set that holds one is answered by `Box_::guest_poll`, whatever else is in it.
+    pub fn is_socket(&self, fd: u64) -> bool {
+        matches!(self.kind_of(fd), FdKind::Sock(_) | FdKind::Listener(_) | FdKind::Outside(_))
+    }
+
+    /// M66 (D5): is `fd` a descriptor of a `poll` or `select` set that only the host can answer: a connection to another program, or
+    /// an end of a pipe a child holds? The model holds nothing for it. (A listener is the host's too, beside the model's pending count.)
+    pub fn is_host_only(&self, fd: u64) -> bool { self.is_outside(fd) || self.is_external(fd) }
+
+    /// M66 (D5, R-FR-I1): is `fd` a descriptor the model holds nothing for (a console, a file, an inherited pipe, `/dev/null`, a socket the
+    /// program has not connected or bound) that the program has open (`is_open`, the descriptor table's answer)? Open ones have a host
+    /// descriptor on record; a closed one has none and answers `POLLNVAL`, and a guest kqueue is not one.
+    fn is_unmodelled_open(&self, fd: u64, is_open: &impl Fn(u64) -> bool) -> bool {
+        is_open(fd) && matches!(self.kind_of(fd), FdKind::Other)
+    }
+
+    /// M66 (D5): the descriptors of `w` the host answers, `(guest descriptor, events asked)`, each once in the order the call names it:
+    /// the host-only ones (`is_host_only`) and the listeners. A call with none has no host answer and carries no note.
+    ///
+    /// **R-FR-I1:** in a call that has one of those, an open descriptor the model holds nothing for (`is_unmodelled_open`: a console, a
+    /// regular file, an inherited pipe, `/dev/null`) is a host member too, so that a program that watches its standard input and a
+    /// connection in one set (every interactive client) is answered by the host for both. A call with none of the first kind keeps the
+    /// model's answer, and its other descriptors stay refused as before. `is_open` is the descriptor table's (the model holds no table).
+    pub fn poll_host_members(&self, w: &PollWait, is_open: impl Fn(u64) -> bool) -> Vec<(u64, i16)> {
+        let base = |fd: u64| self.is_host_only(fd) || self.listener_of(fd).is_some();
+        if w.members(base).is_empty() { return Vec::new(); }
+        w.members(|fd| base(fd) || self.is_unmodelled_open(fd, &is_open))
+    }
+
+    /// M66 (R-FR-I1): is `fd` one of the descriptors of `members` (`poll_host_members`) that the host answers alone, the model having
+    /// nothing for it: a connection to another program, a pipe a child holds, or an unmodelled open descriptor in a call that has a host
+    /// member? (A listener is the host's beside the model's pending count, so it is not.)
+    pub fn answered_by_host_alone(&self, fd: u64, members: &[(u64, i16)]) -> bool {
+        self.is_host_only(fd) || (matches!(self.kind_of(fd), FdKind::Other) && members.iter().any(|m| m.0 == fd))
+    }
+
     /// M54 t3 (spec 2b, measured): exec closes every kqueue descriptor, and the threads that waited on
     /// anything are gone with their image. Every kqueue (its knotes and its waiter) and every poll waiter is
     /// dropped, and the descriptors that named a kqueue come back so the caller closes their slots. The
@@ -837,8 +930,13 @@ impl GuestKqueues {
         Ok(())
     }
 
-    /// A read from `fd` returned `n` bytes. A pipe's read end counts, and a socket end's own unread bytes.
+    /// A read from `fd` returned `n` bytes. A pipe's read end counts, and a socket end's own unread bytes. A connection to another
+    /// program counts what it received (M66: its offsets, not a state: the other program's bytes are not in the model).
     pub fn note_read(&mut self, fd: u64, n: u64) -> Result<(), String> {
+        if let Some(FdKind::Outside(id)) = self.tcp.kind_of(fd) {
+            self.tcp.outside.get_mut(&id).expect("a bound outside file exists").recvd += n;
+            return Ok(());
+        }
         if let Some(&end) = self.socks.fds.get(&fd) {
             let e = self.socks.ends.get_mut(&end).expect("a bound descriptor's end exists");
             e.unread = e.unread.and_then(|c| c.checked_sub(n));
@@ -849,7 +947,9 @@ impl GuestKqueues {
         }
         let Some(&(id, false)) = self.pipes.ends.get(&fd) else { return Ok(()) };
         let p = self.pipes.pipes.get_mut(&id).expect("a bound end's pipe exists");
-        if p.external { return Ok(()); }
+        // M66: what a read took from a pipe a child holds is counted, though what the pipe holds is not (a child writes it): the byte offset of
+        // what the program has received from its child.
+        if p.external { p.read += n; return Ok(()); }
         p.count = p.count.and_then(|c| c.checked_sub(n));
         p.read += n;
         if n > 0 { self.activate(fd, Activation::PipeIo)?; }
@@ -857,24 +957,27 @@ impl GuestKqueues {
     }
 
     /// A write to `fd` returned `n` bytes. A pipe's write end counts, and a socket end's write adds to its
-    /// peer's unread bytes.
+    /// peer's unread bytes. A connection to another program counts what it sent (M66).
     pub fn note_write(&mut self, fd: u64, n: u64) -> Result<(), String> {
+        if let Some(FdKind::Outside(id)) = self.tcp.kind_of(fd) {
+            self.tcp.outside.get_mut(&id).expect("a bound outside file exists").sent += n;
+            return Ok(());
+        }
         if let Some(&end) = self.socks.fds.get(&fd) {
             let peer = self.socks.ends[&end].peer;
             let tcp_to_shut_rd = self.socks.ends[&end].tcp && self.socks.ends[&peer].shut_rd;
+            // The reset this write brings is `end_write_resets`'s rule, asked before anything changes, as `tcp_write_resets` asks it.
+            let resets = n > 0 && self.end_write_resets(end);
             let p = self.socks.ends.get_mut(&peer).expect("a connected end's peer exists");
             // Final review (measured): bytes sent to a TCP end that shut its read side are discarded; its reads stay 0.
             // Task 10c (measured, shutrd3): the kernel answers them with a reset, open end or not (below).
             if !tcp_to_shut_rd { p.unread = p.unread.map(|c| c + n); }
-            let peer_gone = p.open == 0 && !p.pending;
             let e = self.socks.ends.get_mut(&end).expect("a bound descriptor's end exists");
             let mut reset_now = false;
             e.sent += n;
-            if e.tcp {
-                // T0-reads: a write the kernel accepted for a peer that closed is answered with a reset. So is one for a
-                // peer that shut its read side (Task 10c), whether or not it is still open; the write itself returns its count.
-                if n > 0 && (peer_gone || tcp_to_shut_rd) && !e.reset { e.reset = true; e.error = Some(54); reset_now = true; }
-            }
+            // T0-reads: a write the kernel accepted for a peer that closed is answered with a reset. So is one for a
+            // peer that shut its read side (Task 10c), whether or not it is still open; the write itself returns its count.
+            if resets { e.reset = true; e.error = Some(54); reset_now = true; }
             if n > 0 { self.activate(fd, Activation::PeerWrote)?; }
             // M65 (kq1, measured): the peer's ACK frees the writer's own send buffer, so a TCP write also queues the
             // writer's WRITE edge.
@@ -972,7 +1075,7 @@ impl GuestKqueues {
         let (nonblock, nosigpipe, ..) = self.take_plain(fd, "listen")?;
         let id = self.tcp.next;
         self.tcp.next += 1;
-        self.tcp.listeners.insert(id, Listener { addr, backlog, open: 0, pending: VecDeque::new(), nonblock, nosigpipe });
+        self.tcp.listeners.insert(id, Listener { addr, backlog, open: 0, pending: VecDeque::new(), nonblock, nosigpipe, own_clients: false });
         self.tcp.bind(fd, FdKind::Listener(id));
         Ok(id)
     }
@@ -987,6 +1090,18 @@ impl GuestKqueues {
     /// A socket the program made and the model holds no object for yet (before `listen` or `connect`).
     pub fn is_plain_socket(&self, fd: u64) -> bool { self.sock_types.contains_key(&fd) && self.kind_of(fd) == FdKind::Other }
     pub fn is_outside(&self, fd: u64) -> bool { matches!(self.tcp.kind_of(fd), Some(FdKind::Outside(_))) }
+
+    /// M66 (R-a3-sleep): does the program hold a descriptor another program can answer through: an open connection to another program, or
+    /// a listener that no connection from inside the program was made to (one that is there for a program outside to connect to; a listener
+    /// the program's own client connected to is the program's own server, and its waits are on the program's clock alone)? A pure function of
+    /// the model, built the same way on both sides.
+    pub fn holds_outside_connection(&self) -> bool {
+        self.tcp.fds.values().any(|k| match k {
+            FdKind::Outside(_) => true,
+            FdKind::Listener(id) => self.tcp.listeners.get(id).is_some_and(|l| !l.own_clients),
+            _ => false,
+        })
+    }
 
     fn new_tcp_end(&mut self, fd: u64, flags: PlainFlags, peer_open: bool) -> (u64, u64) {
         let (c, s) = (self.socks.next, self.socks.next + 1);
@@ -1007,7 +1122,9 @@ impl GuestKqueues {
         if !self.tcp.listeners.contains_key(&listener) { return Err(format!("connect: no listener {listener}")); }
         let flags = self.take_plain(fd, "connect")?;
         let (_, s) = self.new_tcp_end(fd, flags, true);
-        self.tcp.listeners.get_mut(&listener).expect("checked above").pending.push_back(s);
+        let l = self.tcp.listeners.get_mut(&listener).expect("checked above");
+        l.pending.push_back(s);
+        l.own_clients = true;
         self.activate_where(|w, _| w == FdKind::Listener(listener))?;
         self.refresh()
     }
@@ -1023,12 +1140,12 @@ impl GuestKqueues {
         self.refresh()
     }
 
-    /// `fd` connected to a program outside this one: it becomes `FdKind::Outside`.
-    pub fn tcp_outside(&mut self, fd: u64) -> Result<(), String> {
-        let (nonblock, nosigpipe, ..) = self.take_plain(fd, "connect")?;
+    /// `fd` connected to a program outside this one: it becomes `FdKind::Outside`, holding the connection's addresses `conn`.
+    pub fn tcp_outside(&mut self, fd: u64, conn: &ConnAddrs) -> Result<(), String> {
+        let (nonblock, nosigpipe, rcvtimeo, sndtimeo) = self.take_plain(fd, "connect")?;
         let id = self.tcp.next;
         self.tcp.next += 1;
-        self.tcp.outside.insert(id, OutFile { open: 0, nonblock, nosigpipe });
+        self.tcp.outside.insert(id, OutFile { open: 0, nonblock, nosigpipe, conn: conn.clone(), sent: 0, recvd: 0, rcvtimeo, sndtimeo });
         self.tcp.bind(fd, FdKind::Outside(id));
         Ok(())
     }
@@ -1055,15 +1172,15 @@ impl GuestKqueues {
         Ok(end)
     }
 
-    /// `accept` on listener `lfd` returned `new_fd` for a connection from outside the program.
-    pub fn tcp_accept_outside(&mut self, lfd: u64, new_fd: u64) -> Result<(), String> {
+    /// `accept` on listener `lfd` returned `new_fd` for a connection from outside the program, whose addresses are `conn`.
+    pub fn tcp_accept_outside(&mut self, lfd: u64, new_fd: u64, conn: &ConnAddrs) -> Result<(), String> {
         let k = self.kind_of(new_fd);
         if k != FdKind::Other { return Err(format!("accept: fd {new_fd} is held as {k:?} by the model")); }
         let l = self.listener_mut(lfd, "accept")?;
         let (nonblock, nosigpipe) = (l.nonblock, l.nosigpipe);
         let id = self.tcp.next;
         self.tcp.next += 1;
-        self.tcp.outside.insert(id, OutFile { open: 0, nonblock, nosigpipe });
+        self.tcp.outside.insert(id, OutFile { open: 0, nonblock, nosigpipe, conn: conn.clone(), sent: 0, recvd: 0, rcvtimeo: None, sndtimeo: None });
         self.tcp.bind(new_fd, FdKind::Outside(id));
         Ok(())
     }
@@ -1093,9 +1210,33 @@ impl GuestKqueues {
             // Final review (measured): a timeout set before `connect` applies to the connected end.
             let f = self.sock_flags.entry(fd).or_default();
             if send { f.3 = ticks } else { f.2 = ticks }
+        } else if let Some(FdKind::Outside(id)) = self.tcp.kind_of(fd) {
+            // M66: a connection to another program keeps them too, so a parked call on it has a deadline both sides know.
+            let o = self.tcp.outside.get_mut(&id).expect("a bound outside file exists");
+            if send { o.sndtimeo = ticks } else { o.rcvtimeo = ticks }
         } else if let Ok(e) = self.tcp_end_mut(fd, "setsockopt") {
             if send { e.sndtimeo = ticks } else { e.rcvtimeo = ticks }
         }
+    }
+
+    /// M66: the `SO_RCVTIMEO` (or, with `send`, `SO_SNDTIMEO`) of outside connection `fd`, in guest-clock ticks; `None` when unset
+    /// or when `fd` is no outside connection.
+    pub fn outside_timeo(&self, fd: u64, send: bool) -> Option<u64> {
+        let Some(FdKind::Outside(id)) = self.tcp.kind_of(fd) else { return None };
+        let o = &self.tcp.outside[&id];
+        if send { o.sndtimeo } else { o.rcvtimeo }
+    }
+
+    /// M66: the addresses of outside connection `fd`, as its landmark's note gave them; `None` for any other descriptor.
+    pub fn outside_conn(&self, fd: u64) -> Option<&ConnAddrs> {
+        let Some(FdKind::Outside(id)) = self.tcp.kind_of(fd) else { return None };
+        Some(&self.tcp.outside[&id].conn)
+    }
+
+    /// M66: outside connection `fd`'s `O_NONBLOCK` (open file state, shared by its dups); `None` for any other descriptor.
+    pub fn outside_nonblock(&self, fd: u64) -> Option<bool> {
+        let Some(FdKind::Outside(id)) = self.tcp.kind_of(fd) else { return None };
+        Some(self.tcp.outside[&id].nonblock)
     }
 
     /// Take the errno (54 reset, 61 refused) the end's `EV_EOF` events carry as `fflags`: after a read or `recv`
@@ -1132,31 +1273,28 @@ impl GuestKqueues {
         e.tcp && !e.reset && !e.shut_wr && (p.open > 0 || p.pending)
     }
 
+    /// M66 (Ruling R-BW1): will a write of one byte or more on in-program TCP end `fd` reset its writer? This is `note_write`'s
+    /// own rule (the one function both use): the end is a TCP end that is not reset yet, and its peer shut its read side (the
+    /// kernel discards what reaches it and answers with a reset) or is gone. The host reaches the same state, but how far into a
+    /// write the reset lands is a race inside its kernel, so a record-side host write that this holds for may fail at any byte
+    /// (`EPIPE` or `ECONNRESET`) without the model being wrong. `false` for any other descriptor.
+    pub fn tcp_write_resets(&self, fd: u64) -> bool {
+        self.socks.fds.get(&fd).is_some_and(|&end| self.end_write_resets(end))
+    }
+
+    /// `tcp_write_resets` for the end itself: a TCP end not yet reset, whose peer shut its read side or is gone (closed with
+    /// no connection still pending on it).
+    fn end_write_resets(&self, end: u64) -> bool {
+        let e = &self.socks.ends[&end];
+        let p = &self.socks.ends[&e.peer];
+        e.tcp && !e.reset && ((p.open == 0 && !p.pending) || p.shut_rd)
+    }
+
     /// M65: does listener `id` still exist (some descriptor of it is open)?
     pub fn listener_exists(&self, id: u64) -> bool { self.tcp.listeners.contains_key(&id) }
     /// M65: the pending server ends of listener `id`, oldest first.
     pub fn pending_ends(&self, id: u64) -> Vec<u64> {
         self.tcp.listeners.get(&id).map_or_else(Vec::new, |l| l.pending.iter().copied().collect())
-    }
-    /// M65: the guest listeners something waits on besides a blocked accept: `(thread, listener fd)` for each thread
-    /// blocked in `kevent` on a kqueue with a knote on the listener, or in `poll` or `select` with it in its set.
-    /// Pure, in thread order. A connection from outside the program lands in the host's queue, which these waits
-    /// cannot see.
-    pub fn listener_waiters(&self) -> Vec<(usize, u64, &'static str)> {
-        let mut out = Vec::new();
-        for k in self.kqs.values() {
-            let Some(w) = k.waiter else { continue };
-            for (&(ident, _), n) in &k.knotes {
-                if matches!(n.watch, Some(FdKind::Listener(_))) { out.push((w.tid, ident, "kevent")); }
-            }
-        }
-        for (&tid, w) in &self.poll_waiters {
-            let call = match w { PollWait::Poll { .. } => "poll", PollWait::Select { pselect: true, .. } => "pselect", PollWait::Select { .. } => "select" };
-            for (fd, _) in self.listeners() { if w.watches(fd) { out.push((tid, fd, call)); } }
-        }
-        out.sort_unstable();
-        out.dedup();
-        out
     }
     /// M65: every guest descriptor that is a listener, with its id.
     pub fn listeners(&self) -> Vec<(u64, u64)> {
@@ -1177,9 +1315,12 @@ impl GuestKqueues {
     }
 
     /// M65 D9: the stream a call on `fd` reads (`write` false) or writes. A read's key is its peer's writer key, so
-    /// both sides of one direction share it. `None` for an end whose peer is not the program: an outside TCP end, a
-    /// pipe a child process holds, and a descriptor that is not a stream at all (`is_stream_fd` tells them apart).
+    /// both sides of one direction share it. `None` for an end whose peer is not a recorded one: a pipe a child
+    /// process holds, and a descriptor that is not a stream at all (`is_stream_fd` tells them apart).
     pub fn stream_key(&self, fd: u64, write: bool) -> Option<StreamKey> {
+        // M66: a connection to another program is keyed by its open file and the direction: no write of this recording is the other
+        // direction's, so a read's key never finds a send, and the debugger names the other program instead.
+        if let Some(FdKind::Outside(id)) = self.tcp.kind_of(fd) { return Some(StreamKey::Outside { id, write }); }
         if let Some(&end) = self.socks.fds.get(&fd) {
             return Some(StreamKey::Sock(if write { end } else { self.socks.ends[&end].peer }));
         }
@@ -1190,6 +1331,10 @@ impl GuestKqueues {
     /// M65 D9: the offset a call on `fd` starts at in its stream: the bytes this end has sent (`write`) or received,
     /// or the pipe's cumulative written/read. 0 for a descriptor with no count.
     pub fn stream_offset(&self, fd: u64, write: bool) -> u64 {
+        if let Some(FdKind::Outside(id)) = self.tcp.kind_of(fd) {
+            let o = &self.tcp.outside[&id];
+            return if write { o.sent } else { o.recvd };
+        }
         if let Some(&end) = self.socks.fds.get(&fd) {
             let e = &self.socks.ends[&end];
             return if write { e.sent } else { e.recvd };
@@ -1246,9 +1391,11 @@ impl GuestKqueues {
             let flags = c.flags & !EV_SYSFLAGS;
             let ev = |errno: u64| Kevent { ident: c.ident, filter: c.filter, flags: flags | EV_ERROR, fflags: c.fflags,
                                            data: errno as i64, udata: c.udata };
-            match self.apply_one(&mut k, &mut seq, i, c, open.get(i).copied().unwrap_or(true))? {
-                Step::Done if flags & EV_RECEIPT != 0 => if out.events.len() < room { out.events.push(ev(0)); },
-                Step::Done => {}
+            let step = self.apply_one(&mut k, &mut seq, i, c, open.get(i).copied().unwrap_or(true))?;
+            if let Step::Done(true) = step { out.mirror.push(*c); }
+            match step {
+                Step::Done(_) if flags & EV_RECEIPT != 0 => if out.events.len() < room { out.events.push(ev(0)); },
+                Step::Done(_) => {}
                 Step::Errno(e) if out.events.len() < room => out.events.push(ev(e)),
                 Step::Errno(e) => { out.errno = Some(e); break; }
             }
@@ -1280,7 +1427,7 @@ impl GuestKqueues {
         let key = (c.ident, c.filter);
         if flags & EV_DELETE != 0 {
             // An unregistered knote is ENOENT, even for a descriptor that is not open (T0-receipt).
-            return Ok(match k.knotes.remove(&key) { Some(_) => Step::Done, None => Step::Errno(ENOENT) });
+            return Ok(match k.knotes.remove(&key) { Some(n) => Step::Done(n.mirrored()), None => Step::Errno(ENOENT) });
         }
         let fd_filter = c.filter != EVFILT_USER;
         if fd_filter && (c.fflags != 0 || c.data != 0) {
@@ -1301,9 +1448,8 @@ impl GuestKqueues {
                 match (watch, c.filter) {
                     (FdKind::PipeRead(_), EVFILT_READ) | (FdKind::PipeWrite(_), EVFILT_READ | EVFILT_WRITE) => {}
                     (FdKind::Sock(_) | FdKind::Listener(_), EVFILT_READ | EVFILT_WRITE) => {}
-                    (FdKind::Outside(_), _) => return Err(retrace_arch::wall(retrace_arch::WallCategory::Threads, format!(
-                        "kevent on fd {}: a socket connected to a peer outside the program; waiting for its \
-                         readiness is not modelled", c.ident))),
+                    // M66: a connection to another program is watched through the host's own kqueue (mirrored on record).
+                    (FdKind::Outside(_), EVFILT_READ | EVFILT_WRITE) => {}
                     (FdKind::Other, EVFILT_READ) if flags == EV_ADD | EV_ENABLE => {}
                     (FdKind::Other, f) => return Err(retrace_arch::wall(retrace_arch::WallCategory::Threads, format!(
                         "kevent on fd {}: change {i}'s filter {f} with flags {flags:#x} asks about a \
@@ -1315,7 +1461,14 @@ impl GuestKqueues {
                 // T0-clear-oneshot: `EV_CLEAR` alone is modelled on every pipe and socket filter, and the pair
                 // only on a socket's read filter (as a one-shot); `EV_ONESHOT` alone stays unmeasured.
                 let pair_ok = flags & EV_CLEAR != 0 && c.filter == EVFILT_READ && matches!(watch, FdKind::Sock(_));
-                if flags & EV_ONESHOT != 0 && !pair_ok {
+                // M66 (R-T1d): a knote on a connection to another program carries the guest's flags to the host, which decides what a
+                // one-shot delivers. Unmeasured. A listener's does not: the model drops its one-shot knote at delivery, before the host's part
+                // of the count (the connections record holds and the host's own) is read, and the host's knote would stay registered.
+                if flags & EV_ONESHOT != 0 && matches!(watch, FdKind::Listener(_)) {
+                    return Err(retrace_arch::wall(retrace_arch::WallCategory::Threads, format!("{at}: EV_ONESHOT on a listening socket's filter is not modelled")));
+                }
+                let outside = matches!(watch, FdKind::Outside(_));
+                if flags & EV_ONESHOT != 0 && !pair_ok && !outside {
                     return Err(retrace_arch::wall(retrace_arch::WallCategory::Threads, format!("{at}: EV_ONESHOT on a pipe or socket filter is not modelled \
                                         (only EV_CLEAR|EV_ONESHOT on a socket's read filter)")));
                 }
@@ -1341,8 +1494,9 @@ impl GuestKqueues {
                     n.active = Some(*seq);
                 }
             }
+            let mirrored = n.mirrored();
             k.knotes.insert(key, n);
-            return Ok(Step::Done);
+            return Ok(Step::Done(mirrored));
         };
         // A touch (K9).
         let kind = flags & (EV_CLEAR | EV_ONESHOT);
@@ -1368,7 +1522,7 @@ impl GuestKqueues {
                 n.active = Some(*seq);
             }
         }
-        Ok(Step::Done)
+        Ok(Step::Done(n.mirrored()))
     }
 
     /// Does `kq` hold an event a scan would deliver?
@@ -1525,6 +1679,9 @@ impl GuestKqueues {
     pub fn take_poll_waiter(&mut self, tid: usize) -> Option<PollWait> { self.poll_waiters.remove(&tid) }
 
     /// The threads blocked in `poll` or `select`, with what they wait on, in thread order.
+    /// Is any thread blocked in `poll` or `select`? Allocates nothing.
+    pub fn has_poll_waiters(&self) -> bool { !self.poll_waiters.is_empty() }
+
     pub fn poll_waiters(&self) -> Vec<(usize, PollWait)> {
         self.poll_waiters.iter().map(|(&t, w)| (t, w.clone())).collect()
     }
@@ -1551,6 +1708,87 @@ impl GuestKqueues {
 
     pub fn knote(&self, kq: u64, ident: u64, filter: i16) -> Option<&Knote> {
         self.kq_of(kq).and_then(|k| k.knotes.get(&(ident, filter)))
+    }
+
+    /// M66: the knote `(ident, filter)` of the kqueue with this id, if it holds one.
+    pub fn knote_in(&self, id: u64, ident: u64, filter: i16) -> Option<&Knote> {
+        self.kqs.get(&id).and_then(|k| k.knotes.get(&(ident, filter)))
+    }
+
+    /// M66: the id of the kqueue descriptor `fd` names (a dup of a kqueue shares its table), if it names one.
+    pub fn kq_id(&self, fd: u64) -> Option<u64> { self.fd_kq.get(&fd).copied() }
+
+    /// M66: is guest kqueue `id` still held (a kqueue's id is never reused, so a `false` is final)?
+    pub fn kq_exists(&self, id: u64) -> bool { self.kqs.contains_key(&id) }
+
+    /// M66: does the kqueue `fd` names hold a mirrored knote (see `Knote::mirrored`)? Its `kevent` calls then carry a note.
+    pub fn has_mirrored(&self, fd: u64) -> bool {
+        self.kq_of(fd).is_some_and(|k| k.knotes.values().any(Knote::mirrored))
+    }
+
+    /// M66: the mirrored knotes of the kqueue `fd` names, as `(ident, filter, knote)` in key order.
+    pub fn mirrored_knotes(&self, fd: u64) -> Vec<(u64, i16, &Knote)> {
+        self.kq_of(fd).map_or_else(Vec::new, |k| k.knotes.iter().filter(|(_, n)| n.mirrored()).map(|(&(i, f), n)| (i, f, n)).collect())
+    }
+
+    /// M66: the `(ident, filter)` of the events a scan of the kqueue `fd` names would look at first, up to `max`, in activation order: its
+    /// active, enabled knotes. A pure upper bound of what `take_events` delivers (it drops a queued `EV_CLEAR` knote whose filter stopped
+    /// holding), which is what `merge_host`'s fit check and the plan of a recorded wake count against.
+    pub fn peek_events(&self, fd: u64, max: usize) -> Vec<(u64, i16)> {
+        let Some(k) = self.kq_of(fd) else { return vec![] };
+        let mut due: Vec<((u64, i16), u64)> = k.knotes.iter().filter_map(|(&key, n)| n.active.filter(|_| n.enabled).map(|s| (key, s))).collect();
+        due.sort_by_key(|&(_, s)| s);
+        due.into_iter().take(max).map(|(key, _)| key).collect()
+    }
+
+    /// M66: check the events the host reported for the kqueue `fd` names against what this model holds, and how many of the call's `nevents`
+    /// slots they take beyond `model` (the `(ident, filter)` of the model's own events, which come first). Pure.
+    ///
+    /// Each event must name a mirrored, enabled knote of that kqueue, once; a listener's event beside the model's own event for the same
+    /// listener is one event (their counts add) and takes no slot of its own. The whole must fit `nevents`. `Err` names the first misfit:
+    /// on record the events were chosen from this same state, so it is a bug there, and on replay a recording that does not match.
+    pub fn plan_host(&self, fd: u64, model: &[(u64, i16)], host: &[HostKevent], nevents: usize) -> Result<usize, String> {
+        let k = self.kq_of(fd).ok_or_else(|| format!("kevent on fd {fd}, which is not a guest kqueue"))?;
+        let mut slots = 0;
+        for (i, h) in host.iter().enumerate() {
+            let at = format!("the recording gives kqueue {fd} a host event for fd {} (filter {})", h.fd, h.filter);
+            let n = k.knotes.get(&(h.fd, h.filter)).ok_or_else(|| format!("{at}, which that kqueue holds no knote for"))?;
+            if !n.mirrored() { return Err(format!("{at}, whose knote is not on a connection to another program or a listener")); }
+            if !n.enabled { return Err(format!("{at}, whose knote is disabled")); }
+            if host[..i].iter().any(|o| (o.fd, o.filter) == (h.fd, h.filter)) { return Err(format!("{at} twice")); }
+            let merges = matches!(n.watch, Some(FdKind::Listener(_))) && model.contains(&(h.fd, h.filter));
+            if !merges { slots += 1; }
+        }
+        if model.len() + slots > nevents {
+            return Err(format!("the recording gives kqueue {fd} {} events beside the {} its own knotes hold, for room for {nevents}", host.len(), model.len()));
+        }
+        Ok(slots)
+    }
+
+    /// M66: the events a `kevent` call or a wake hands the guest: the model's own `events`, then the host's, each under the guest's own
+    /// descriptor and the udata its knote holds. A host event is the knote's flags and counts as the host reported them. A listener's
+    /// carries the host's part of its count, so its `data` is the in-program connections the model holds plus that (T0-taken), and it
+    /// joins the model's event for the same listener when there is one. A one-shot knote the host delivered is dropped, as the host's is.
+    ///
+    /// Checked first by `plan_host`, so `Err` changes nothing.
+    pub fn merge_host(&mut self, fd: u64, mut events: Vec<Kevent>, host: &[HostKevent], nevents: usize) -> Result<Vec<Kevent>, String> {
+        let model: Vec<(u64, i16)> = events.iter().map(|e| (e.ident, e.filter)).collect();
+        self.plan_host(fd, &model, host, nevents)?;
+        let id = self.fd_kq[&fd];
+        for h in host {
+            let (watch, udata, flags) = { let n = &self.kqs[&id].knotes[&(h.fd, h.filter)]; (n.watch, n.udata, n.flags) };
+            let pending = match watch {
+                Some(FdKind::Listener(l)) => self.tcp.listeners[&l].pending.len() as i64,
+                _ => 0,
+            };
+            match events.iter_mut().find(|e| (e.ident, e.filter) == (h.fd, h.filter)) {
+                // The model's event for this listener carries its in-program count; the host's part joins it.
+                Some(e) => e.data += h.data,
+                None => events.push(Kevent { ident: h.fd, filter: h.filter, flags: h.flags, fflags: h.fflags, data: pending + h.data, udata }),
+            }
+            if flags & EV_ONESHOT != 0 { self.kqs.get_mut(&id).expect("a mapped kqueue id is live").knotes.remove(&(h.fd, h.filter)); }
+        }
+        Ok(events)
     }
 }
 
@@ -2083,6 +2321,12 @@ mod tests {
 
     const L: u64 = 3;
 
+    /// Two `sockaddr_in`s, as the host names a loopback connection's ends.
+    fn addrs() -> ConnAddrs {
+        let sa = |port: u16| { let mut v = vec![16, 2, (port >> 8) as u8, port as u8, 127, 0, 0, 1]; v.resize(16, 0); v };
+        ConnAddrs { local: sa(5000), peer: sa(50321) }
+    }
+
     /// Listener on fd 3, client 4 connected, server 6 accepted.
     fn conn() -> GuestKqueues {
         let mut g = GuestKqueues::default();
@@ -2141,10 +2385,111 @@ mod tests {
         let ev = g.take_events(20, 8).unwrap();
         assert_eq!(ev.len(), 1);
         assert_eq!((ev[0].filter, ev[0].flags, ev[0].data), (EVFILT_READ, EV_ADD, 1));
-        // An outside connection is not admitted.
-        g.tcp_accept_outside(L, 9).unwrap();
+        // M66: a connection to another program is admitted as a mirrored knote, and the model never holds it ready: its readiness is
+        // the host's (`Box_::guest_kevent` merges it in on both sides). Record repeats the change on the host kqueue.
+        g.tcp_accept_outside(L, 9, &addrs()).unwrap();
         assert!(g.is_outside(9));
-        assert!(g.apply(20, &[ch(9, EVFILT_READ, EV_ADD, 0, 0, 0)]).is_err());
+        assert!(!g.has_mirrored(20) || g.mirrored_knotes(20).iter().all(|&(i, _, _)| i == L), "only the listener's knotes so far");
+        let a = g.apply_room(20, &[ch(9, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, 0x99)], &[true], 4).unwrap();
+        assert_eq!(a.mirror.len(), 1, "the change is one record repeats on the host");
+        assert_eq!((a.mirror[0].ident, a.mirror[0].filter), (9, EVFILT_READ));
+        assert!(g.knote(20, 9, EVFILT_READ).unwrap().mirrored());
+        assert!(g.take_events(20, 8).unwrap().iter().all(|e| e.ident != 9), "the model holds no event for an outside end");
+        // A WRITE knote on it is admitted too, and a one-shot one (carried to the host with the guest's flags).
+        g.apply(20, &[ch(9, EVFILT_WRITE, EV_ADD | EV_ONESHOT, 0, 0, 0)]).unwrap();
+        assert_eq!(g.mirrored_knotes(20).len(), 4, "the listener's two and the outside end's two");
+        // The listener is mirrored, so a kqueue holding it has a mirrored knote.
+        assert!(g.has_mirrored(20));
+    }
+
+    /// M66 (R-a3-sleep): a program holds a connection to another program from the accept (or connect) that made it until its last
+    /// descriptor for it closes, and a listener nothing in the program connected to from `listen` until its last close; a listener its own
+    /// client connected to, and an end of an in-program connection, are the program's own.
+    #[test]
+    fn a_program_holds_an_outside_connection_while_an_outside_end_or_a_listener_for_others_is_open() {
+        let mut g = GuestKqueues::default();
+        assert!(!g.holds_outside_connection(), "nothing open");
+        g.tcp_listen(L, vec![], 128).unwrap();
+        assert!(g.holds_outside_connection(), "a listener nothing in the program connected to");
+        let l = g.listener_of(L).unwrap();
+        g.tcp_connect_in(4, l).unwrap();
+        assert!(!g.holds_outside_connection(), "a listener that serves the program's own client is the program's own");
+        g.tcp_accept_outside(L, 9, &addrs()).unwrap();
+        assert!(g.holds_outside_connection(), "an end that is connected to another program");
+        g.close(L).unwrap();
+        assert!(g.holds_outside_connection(), "the listener is gone and the outside end is not");
+        g.close(9).unwrap();
+        assert!(!g.holds_outside_connection(), "an end of an in-program connection is neither");
+    }
+
+    /// M66: `EV_ONESHOT` is a wall on a listener's filter, whatever its clients, and still admitted on a connection to another program.
+    #[test]
+    fn a_one_shot_on_a_listener_is_refused_by_value_and_on_an_outside_end_admitted() {
+        let mut g = GuestKqueues::default();
+        g.tcp_listen(L, vec![], 128).unwrap();
+        g.create(20).unwrap();
+        for flags in [EV_ADD | EV_ONESHOT, EV_ADD | EV_CLEAR | EV_ONESHOT] {
+            let e = g.apply(20, &[ch(L, EVFILT_READ, flags, 0, 0, 0)]).unwrap_err().unmark();
+            assert!(e.ends_with("EV_ONESHOT on a listening socket's filter is not modelled"), "{e}");
+        }
+        assert!(g.knote(20, L, EVFILT_READ).is_none(), "a refused add registers nothing");
+        g.tcp_accept_outside(L, 9, &addrs()).unwrap();
+        g.apply(20, &[ch(9, EVFILT_READ, EV_ADD | EV_ONESHOT, 0, 0, 0)]).unwrap();
+        assert!(g.knote(20, 9, EVFILT_READ).unwrap().mirrored());
+    }
+
+    /// M66: the host's events for a kqueue's mirrored knotes are checked against the model, then merged after its own events under the
+    /// guest's own descriptor and `udata`; a listener's joins the model's event for it, and a one-shot knote is dropped on delivery.
+    #[test]
+    fn host_events_merge_after_the_models_own_and_are_checked_first() {
+        let mut g = GuestKqueues::default();
+        let l = g.tcp_listen(L, vec![], 128).unwrap();
+        g.tcp_connect_in(4, l).unwrap();
+        g.create(20).unwrap();
+        g.apply(20, &[ch(L, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, 0x11)]).unwrap();
+        g.tcp_accept_outside(L, 9, &addrs()).unwrap();
+        g.apply(20, &[ch(9, EVFILT_READ, EV_ADD | EV_ONESHOT, 0, 0, 0x22)]).unwrap();
+        let hk = |fd: u64, data: i64| HostKevent { fd, filter: EVFILT_READ, flags: EV_ADD, fflags: 0, data };
+        // The model's event for the listener (one in-program connection) and the host's part for it join into one event, count added.
+        let model = g.take_events(20, 8).unwrap();
+        assert_eq!(model.len(), 1);
+        let ids: Vec<(u64, i16)> = model.iter().map(|e| (e.ident, e.filter)).collect();
+        assert_eq!(g.plan_host(20, &ids, &[hk(L, 2), hk(9, 5)], 2), Ok(1), "the listener's joins, the outside end takes the second slot");
+        assert!(g.plan_host(20, &ids, &[hk(L, 2), hk(9, 5)], 1).is_err(), "one slot is not room for both");
+        assert!(g.plan_host(20, &ids, &[hk(77, 1)], 8).is_err(), "no knote for fd 77");
+        assert!(g.plan_host(20, &ids, &[hk(9, 1), hk(9, 2)], 8).is_err(), "twice");
+        let evs = g.merge_host(20, model, &[hk(L, 2), hk(9, 5)], 2).unwrap();
+        assert_eq!(evs.len(), 2);
+        assert_eq!((evs[0].ident, evs[0].data, evs[0].udata), (L, 1 + 2, 0x11), "the in-program count and the host's part");
+        assert_eq!((evs[1].ident, evs[1].data, evs[1].udata), (9, 5, 0x22), "the host's data, the knote's udata");
+        assert!(g.knote(20, 9, EVFILT_READ).is_none(), "a delivered one-shot knote is gone, as the host's is");
+        assert!(g.knote(20, L, EVFILT_READ).is_some());
+    }
+
+    /// M66 (Ruling R-BW1): `tcp_write_resets` is `note_write`'s own reset rule, asked before the write: the record-side host
+    /// write tolerates a host reset exactly when this holds, and `note_write` resets the writer exactly when it held.
+    #[test]
+    fn a_write_resets_its_writer_when_its_peer_shut_its_read_side_or_is_gone() {
+        let mut g = conn();
+        assert!(!g.tcp_write_resets(4), "a peer that still reads takes the bytes");
+        assert!(!g.tcp_write_resets(99), "not an end");
+        g.note_shutdown(6, 0).unwrap();
+        assert!(g.tcp_write_resets(4), "the peer shut its read side");
+        assert!(!g.tcp_write_resets(6), "the end that shut its read side is not the one a write resets");
+        g.note_write(4, 1).unwrap();
+        assert!(g.tcp_reset(4) && !g.tcp_write_resets(4), "once reset, a write has nothing left to reset");
+        let mut g = conn();
+        g.close(6).unwrap();
+        assert!(g.tcp_write_resets(4), "the peer is gone");
+        g.note_write(4, 0).unwrap();
+        assert!(!g.tcp_reset(4), "a write of no bytes resets nothing");
+        g.note_write(4, 1).unwrap();
+        assert!(g.tcp_reset(4) && !g.tcp_write_resets(4));
+        // Whatever the rule says before a write is what the write does: a peer that reads is never reset by one.
+        let mut g = conn();
+        assert!(!g.tcp_write_resets(4));
+        g.note_write(4, 5).unwrap();
+        assert!(!g.tcp_reset(4));
     }
 
     #[test]
@@ -2261,7 +2606,7 @@ mod tests {
         let c = g.io_end(4).unwrap();
         assert!(!c.nonblock && !c.nosigpipe, "the connecting end is unaffected");
         g.set_nonblock(L, false);
-        g.tcp_accept_outside(L, 7).unwrap();
+        g.tcp_accept_outside(L, 7, &addrs()).unwrap();
         assert!(g.is_outside(7));
         g.dup(L, 8).unwrap();
         g.close(L).unwrap();
@@ -2447,20 +2792,130 @@ mod tests {
         assert!(!st.readable && st.writable && !st.other_closed);
     }
 
+    /// M66: an end that is another program's keeps its addresses and counts each direction from the returns of its calls, so a read's
+    /// key and offset name where in what the other program sent its first byte is, and a send's name where it began.
+    #[test]
+    fn an_outside_connection_holds_its_addresses_and_counts_each_direction() {
+        let mut g = GuestKqueues::default();
+        g.note_socket(5, 2, 1);
+        let c = addrs();
+        g.tcp_outside(5, &c).unwrap();
+        assert_eq!(g.outside_conn(5), Some(&c));
+        assert_eq!(g.outside_conn(6), None, "no other descriptor has one");
+        let (r, w) = (g.stream_key(5, false).unwrap(), g.stream_key(5, true).unwrap());
+        let StreamKey::Outside { id, write: false } = r else { panic!("{r:?}") };
+        assert_eq!(w, StreamKey::Outside { id, write: true }, "one connection, two directions");
+        assert!(g.is_stream_fd(5));
+        assert_eq!((g.stream_offset(5, false), g.stream_offset(5, true)), (0, 0));
+        g.note_read(5, 3).unwrap();
+        g.note_read(5, 4).unwrap();
+        g.note_write(5, 9).unwrap();
+        assert_eq!((g.stream_offset(5, false), g.stream_offset(5, true)), (7, 9));
+        // A dup is the same open file, so its calls move the same counts; another connection counts for itself.
+        g.dup(5, 6).unwrap();
+        g.note_read(6, 1).unwrap();
+        assert_eq!((g.stream_offset(5, false), g.stream_offset(6, false)), (8, 8));
+        assert_eq!(g.outside_conn(6), Some(&c));
+        assert_eq!(g.stream_key(6, true), Some(w));
+        g.note_socket(7, 2, 1);
+        g.tcp_outside(7, &addrs()).unwrap();
+        g.note_read(7, 2).unwrap();
+        assert_eq!((g.stream_offset(7, false), g.stream_offset(5, false)), (2, 8));
+        assert_ne!(g.stream_key(7, false), Some(r), "another open file, another key");
+        // An accepted connection holds its note's addresses too.
+        g.tcp_listen(L, vec![], 128).unwrap();
+        let accepted = ConnAddrs { local: addrs().peer, peer: addrs().local };
+        g.tcp_accept_outside(L, 8, &accepted).unwrap();
+        assert_eq!(g.outside_conn(8), Some(&accepted));
+        // Counts go with the file: closed every descriptor, it is gone, and a new connection on the number starts at 0.
+        g.close(5).unwrap();
+        g.close(6).unwrap();
+        assert_eq!(g.outside_conn(5), None);
+        g.note_socket(5, 2, 1);
+        g.tcp_outside(5, &c).unwrap();
+        assert_eq!(g.stream_offset(5, false), 0);
+    }
+
+    /// M66: what the program read from a pipe a child holds is counted too, so the offset a read reports is the byte's place in what the
+    /// child wrote; the unread count is not kept, as a child writes it.
+    #[test]
+    fn a_pipe_a_child_holds_counts_what_the_program_read() {
+        let mut g = GuestKqueues::default();
+        g.pipe(3, 4).unwrap();
+        g.note_read(3, 2).unwrap();
+        g.mark_external(3).unwrap();
+        assert_eq!(g.stream_key(3, false), None);
+        g.note_read(3, 5).unwrap();
+        assert_eq!(g.stream_offset(3, false), 7, "the read before the child and the one after");
+    }
+
     #[test]
     fn a_connection_outside_the_program_is_not_a_pipe() {
         let mut g = GuestKqueues::default();
-        g.tcp_outside(5).unwrap();
+        g.tcp_outside(5, &addrs()).unwrap();
         assert!(g.is_outside(5));
         assert_eq!(g.kind_of(5), FdKind::Outside(0));
         assert!(g.io_end(5).is_none());
         assert!(g.pipe_state(5).is_err());
-        assert!(g.tcp_outside(5).is_err());
+        assert!(g.tcp_outside(5, &addrs()).is_err());
         g.dup(5, 6).unwrap();
         g.close(5).unwrap();
         assert!(g.is_outside(6));
         g.close(6).unwrap();
         assert!(!g.is_outside(6));
         assert!(g.note_shutdown(6, 1).is_err() || !g.is_outside(6));
+    }
+
+    /// M66 (D5): the descriptors of a poll or select call that the host answers are the connections to other programs, the pipe ends a
+    /// child holds and the listeners, each once, in the order the call names them, with the events asked of each (a poll array's entries
+    /// for one descriptor add theirs; a select asks `POLLIN` of its read set and `POLLOUT` of its write set). The model's own ends are not
+    /// among them, and nor is a negative or unknown descriptor.
+    #[test]
+    fn a_poll_set_names_the_descriptors_the_host_answers_once_each_in_call_order() {
+        let mut g = GuestKqueues::default();
+        g.pipe(5, 6).unwrap();
+        g.tcp_listen(L, vec![], 128).unwrap();
+        g.tcp_accept_outside(L, 9, &addrs()).unwrap();
+        g.pipe(10, 11).unwrap();
+        g.mark_external(10).unwrap();
+        let entry = |fd: i32, ev: u16| { let mut e = fd.to_le_bytes().to_vec(); e.extend(ev.to_le_bytes()); e.extend([0, 0]); e };
+        let raw = [entry(9, POLLIN), entry(5, POLLIN), entry(-1, POLLIN), entry(L as i32, POLLIN), entry(9, POLLOUT), entry(10, POLLIN), entry(77, POLLIN)].concat();
+        let w = PollWait::Poll { va: 0, raw };
+        assert_eq!(g.poll_host_members(&w, |_| false), vec![(9, 0x5), (L, 0x1), (10, 0x1)], "the outside end once with both events, the listener, the child's pipe");
+        let set = |fds: &[usize]| { let mut s = vec![0u8; 4]; for &f in fds { s[f / 8] |= 1 << (f % 8); } s };
+        let sel = PollWait::Select { nfds: 12, vas: [0; 3], rset: set(&[5, 9, 10]), wset: set(&[9, 11]), pselect: false };
+        // The pipe's other end (11) is external too: it asks for a write.
+        assert_eq!(g.poll_host_members(&sel, |_| false), vec![(9, 0x5), (10, 0x1), (11, 0x4)]);
+        assert!(g.is_host_only(9) && g.is_host_only(10) && !g.is_host_only(L) && !g.is_host_only(5), "a listener has a model part too");
+        assert!(g.is_socket(9) && g.is_socket(L) && !g.is_socket(10) && !g.is_socket(5), "a child's pipe end is not a socket");
+    }
+
+    /// M66 (R-FR-I1): an open descriptor the model holds nothing for (a console, a file, an inherited pipe) is a host member in a call that
+    /// holds another host member, in the order the call names it; in a call that holds none it is not, and the call stays the model's. A
+    /// descriptor that is not open (it answers `POLLNVAL`) and a guest kqueue are never one.
+    #[test]
+    fn an_open_descriptor_the_model_has_nothing_for_is_a_host_member_only_beside_another() {
+        let mut g = GuestKqueues::default();
+        g.pipe(5, 6).unwrap();
+        g.tcp_listen(12, vec![], 128).unwrap();
+        g.tcp_accept_outside(12, 9, &addrs()).unwrap();
+        g.create(13).unwrap();
+        // 0 is the console, 40 a file, 9 the outside end, 12 a listener, 13 the kqueue; 41 is not open.
+        let open = |fd: u64| matches!(fd, 0 | 5 | 6 | 9 | 12 | 13 | 40);
+        let entry = |fd: i32, ev: u16| { let mut e = fd.to_le_bytes().to_vec(); e.extend(ev.to_le_bytes()); e.extend([0, 0]); e };
+        let poll = |es: &[(i32, u16)]| PollWait::Poll { va: 0, raw: es.iter().flat_map(|&(f, e)| entry(f, e)).collect() };
+        assert_eq!(g.poll_host_members(&poll(&[(0, POLLIN), (9, POLLIN), (40, POLLOUT)]), open), vec![(0, 0x1), (9, 0x1), (40, 0x4)],
+            "the console and the file join the outside end, in the call's order");
+        assert_eq!(g.poll_host_members(&poll(&[(0, POLLIN), (5, POLLIN), (40, POLLIN)]), open), vec![], "a set with no host member keeps the model's answer");
+        assert_eq!(g.poll_host_members(&poll(&[(0, POLLIN), (12, POLLIN)]), open).first(), Some(&(0, 0x1)), "a listener is a host member too");
+        assert_eq!(g.poll_host_members(&poll(&[(41, POLLIN), (9, POLLIN), (13, POLLIN), (-1, POLLIN)]), open), vec![(9, 0x1)],
+            "a closed descriptor, a kqueue and a negative one are none");
+        let set = |fds: &[usize]| { let mut s = vec![0u8; 8]; for &f in fds { s[f / 8] |= 1 << (f % 8); } s };
+        let sel = PollWait::Select { nfds: 41, vas: [0; 3], rset: set(&[0, 9, 40]), wset: set(&[40]), pselect: false };
+        assert_eq!(g.poll_host_members(&sel, open), vec![(0, 0x1), (9, 0x1), (40, 0x5)]);
+        let members = g.poll_host_members(&sel, open);
+        assert!(g.answered_by_host_alone(0, &members) && g.answered_by_host_alone(40, &members) && g.answered_by_host_alone(9, &members));
+        assert!(!g.answered_by_host_alone(5, &members) && !g.answered_by_host_alone(12, &members), "a pipe and a listener have a model part");
+        assert!(!g.answered_by_host_alone(0, &[]), "a descriptor of a call with no host member is the model's to refuse");
     }
 }

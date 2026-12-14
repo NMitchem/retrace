@@ -157,7 +157,7 @@ fn session_inner(trace: &str, exe: Option<&str>, lldb: &Path, lldb_args: &[Strin
     };
     let mut log = Log { path: log_path, seen: 0 };
 
-    // Wait for the port, or for the server to end (an incomplete recording ends it with its line).
+    // Wait for the port, or for the server to end (a recording it cannot open ends it with its line).
     // No time bound: a slow-opening recording must not fail; a ^C ends the wait.
     let port = loop {
         if INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst) { reap(&mut server); return 130; }

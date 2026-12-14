@@ -632,6 +632,15 @@ fn main() {
         .status().expect("clang tcp_peer_dyn");
     assert!(status.success(), "tcp_peer_dyn guest build failed");
 
+    // outside_dyn: the M66 fixture, a program that waits on another program (tcp_peer_dyn) by mode. `-g`, as tcp_dyn.
+    let src = format!("{}/c/outside_dyn.c", env!("CARGO_MANIFEST_DIR"));
+    let bin = format!("{out}/outside_dyn");
+    println!("cargo:rerun-if-changed={src}");
+    let status = Command::new("clang")
+        .args(["-arch","arm64","-g","-o",&bin,&src])
+        .status().expect("clang outside_dyn");
+    assert!(status.success(), "outside_dyn guest build failed");
+
     // blockio_dyn: the M55 t4 fixture, a blocking read or write on a guest pipe or socket that would wait
     // for another thread. Same recipe as alarm_dyn.
     let src = format!("{}/c/blockio_dyn.c", env!("CARGO_MANIFEST_DIR"));
@@ -917,6 +926,16 @@ fn main() {
         .args(["--target", "aarch64-apple-darwin", "-g", "-o", &bin, &src])
         .status().expect("rustc tcpchase");
     assert!(status.success(), "tcpchase guest build failed");
+
+    // outchase: M66 — a client that asserts on a byte another program (`tcp_peer_dyn`) sent it over TCP. `-g` for file and line.
+    let src = format!("{}/rs/outchase.rs", env!("CARGO_MANIFEST_DIR"));
+    let bin = format!("{out}/outchase");
+    println!("cargo:rerun-if-changed={src}");
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+    let status = Command::new(rustc)
+        .args(["--target", "aarch64-apple-darwin", "-g", "-o", &bin, &src])
+        .status().expect("rustc outchase");
+    assert!(status.success(), "outchase guest build failed");
 
     // clockreads: M52 §3h — a full-std Rust binary that reads Instant::now() 4 000 000 times and
     // prints whether its own first and last readings are under one second apart. Same rustc recipe

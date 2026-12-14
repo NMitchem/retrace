@@ -45,11 +45,20 @@ fn kev(ident: u64, filter: i16, flags: u16, fflags: u32, data: i64, udata: u64) 
     Kevent { ident, filter, flags, fflags, data, udata }
 }
 
+/// `guest_kevent` with no host events, as replay calls it for a kqueue none of whose knotes is on another program's connection (M66): its
+/// note is `None` here, and what is left is the `(ret, err)` these tests are about.
+fn kcall(b: &mut Box_, args: [u64; 8]) -> Result<(u64, bool), String> {
+    b.guest_kevent(args, retrace_box::HostEvents::Recorded(vec![])).map(|(r, e, note)| {
+        assert_eq!(note, None, "an in-program kqueue notes nothing");
+        (r, e)
+    })
+}
+
 /// `kevent(KQ, at, changes.len(), at + 0x100, nevents, timeout)`, the changes poked at `at`.
 fn kevent(b: &mut Box_, at: u64, changes: &[Kevent], nevents: u64, timeout: u64) -> Result<(u64, bool), String> {
     for (i, c) in changes.iter().enumerate() { b.poke_guest(at + 32 * i as u64, &c.to_bytes()); }
     let list = if changes.is_empty() { 0 } else { at };
-    b.guest_kevent([KQ, list, changes.len() as u64, at + 0x100, nevents, timeout, 0, 0])
+    kcall(b, [KQ, list, changes.len() as u64, at + 0x100, nevents, timeout, 0, 0])
 }
 
 fn spawn(b: &mut Box_) -> usize {
@@ -105,7 +114,7 @@ fn an_event_list_aliasing_the_change_list_is_read_before_it_is_written() {
     b.poke_guest(base, &add.to_bytes());
     b.poke_guest(base + 32, &trig.to_bytes());
     let zero = timespec(&mut b, base + 0x200, 0, 0);
-    assert_eq!(b.guest_kevent([KQ, base, 2, base, 1, zero, 0, 0]), Ok((1, false)), "native's one event");
+    assert_eq!(kcall(&mut b, [KQ, base, 2, base, 1, zero, 0, 0]), Ok((1, false)), "native's one event");
     assert_eq!(b.read_bytes_for_test(base, 32), add.to_bytes(),
         "slot 0 holds the event: the add's flags, kn_sfflags 0, kn_sdata 0 and the trigger's udata 0 (F8)");
     assert_eq!(b.read_bytes_for_test(base + 32, 32), trig.to_bytes(), "one event is one slot: slot 1 keeps the trigger");
@@ -195,12 +204,12 @@ fn an_event_list_reaching_into_an_untouched_reserved_page_is_accepted_and_an_unm
     for (i, c) in changes.iter().enumerate() { b.poke_guest(base + 32 * i as u64, &c.to_bytes()); }
     let zero = timespec(&mut b, base + 0x200, 0, 0);
     let list = res + 0x4000 - 32;
-    assert_eq!(b.guest_kevent([KQ, base, 4, list, 2, zero, 0, 0]), Ok((2, false)), "both events, across the page boundary");
+    assert_eq!(kcall(&mut b, [KQ, base, 4, list, 2, zero, 0, 0]), Ok((2, false)), "both events, across the page boundary");
     assert_eq!(b.read_bytes_for_test(list, 32), kev(1, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, 0x11).to_bytes());
     assert_eq!(b.read_bytes_for_test(res + 0x4000, 32), kev(2, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, 0x22).to_bytes(),
         "the second event, in the page the write committed");
     assert!(b.is_mapped(res + 0x4000), "the write committed it, as a guest store would");
-    let e = b.guest_kevent([KQ, 0, 0, WILD, 1, zero, 0, 0]).unwrap_err().unmark();
+    let e = kcall(&mut b, [KQ, 0, 0, WILD, 1, zero, 0, 0]).unwrap_err().unmark();
     assert!(e.starts_with("kevent event list at 0xb00000000 ")
             && e.contains("0xb00000000 (ipa 0xb00000000) is neither backed nor reserved"), "{e}");
 }
@@ -255,7 +264,7 @@ fn the_idle_jump_lands_on_the_earliest_thread_deadline_before_a_later_timer() {
     b.schedule_after_block().unwrap();
     assert_eq!(b.threads().current(), t1, "1 ms is not reached: thread 1 runs");
     let ms3 = timespec(&mut b, base + 0x300, 0, 3_000_000);
-    assert_eq!(b.guest_kevent([KQ + 1, 0, 0, base + 0x400, 1, ms3, 0, 0]), Ok((0, false)));
+    assert_eq!(kcall(&mut b, [KQ + 1, 0, 0, base + 0x400, 1, ms3, 0, 0]), Ok((0, false)));
     let ThreadState::Blocked(BlockReason::Kevent { deadline: Some(d1), .. }) = b.threads().state_of(t1) else {
         panic!("thread 1 blocked with a deadline: {:?}", b.threads().state_of(t1));
     };

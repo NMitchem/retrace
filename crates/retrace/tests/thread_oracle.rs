@@ -492,7 +492,8 @@ fn a_retagged_tcp_accept_diverges() {
     assert_eq!(rec.code, 0, "clean exit; stderr:\n{}", rec.stderr);
     let mut events = retrace_trace::Reader::open(&trace).unwrap();
     // The re-issued accept's own landmark, not the park's (`a_retagged_tcp_park_diverges` has that).
-    let i = events.iter().position(|e| matches!(e, Event::Syscall { num: 30, net, .. } if *net != Some(retrace_trace::NetNote::Parked)))
+    let i = events.iter().position(|e| matches!(e, Event::Syscall { num: 30, net, .. }
+            if !matches!(net, Some(retrace_trace::NetNote::Parked | retrace_trace::NetNote::OutsideParked { .. }))))
         .expect("tcp_dyn blocking records the accept that completed");
     if let Event::Syscall { thread, .. } = &mut events[i] { *thread = if *thread == 0 { 1 } else { 0 }; }
     let mut w = retrace_trace::Writer::create(&trace).unwrap();
@@ -519,4 +520,55 @@ fn a_retagged_tcp_park_diverges() {
     let rep = util::replay(&trace);
     assert_eq!(rep.code, 3, "CLI exit 3 is the Divergence convention; stderr:\n{}", rep.stderr);
     assert!(rep.stderr.contains("the schedule diverged"), "must be the thread oracle's; stderr:\n{}", rep.stderr);
+}
+
+/// M66: the park of a call that waits on another program (`OutsideParked`) is a landmark with its own mirror, the same ninth
+/// `verify_thread`. `tcp_dyn blocking`'s server thread parks in accept on a listener with nothing pending, which is the outside
+/// kind (the host may hold a connection the model does not); retagged to main it must diverge as the schedule.
+#[test]
+fn a_retagged_outside_park_diverges() {
+    let (rec, trace) = util::record_dynamic_args(retrace_guest::TCP_DYN, &["blocking"]);
+    assert_eq!(rec.code, 0, "clean exit; stderr:\n{}", rec.stderr);
+    let mut events = retrace_trace::Reader::open(&trace).unwrap();
+    let i = events.iter().position(|e| matches!(e, Event::Syscall { net: Some(retrace_trace::NetNote::OutsideParked { .. }), .. }))
+        .expect("tcp_dyn blocking records an OutsideParked landmark");
+    if let Event::Syscall { thread, .. } = &mut events[i] { *thread = if *thread == 0 { 1 } else { 0 }; }
+    let mut w = retrace_trace::Writer::create(&trace).unwrap();
+    for e in &events { w.append(e).unwrap(); }
+    drop(w);
+    let rep = util::replay(&trace);
+    assert_eq!(rep.code, 3, "CLI exit 3 is the Divergence convention; stderr:\n{}", rep.stderr);
+    assert!(rep.stderr.contains("the schedule diverged"), "must be the thread oracle's; stderr:\n{}", rep.stderr);
+}
+
+/// M66: an outside wake is not a landmark, and replay applies it in the settle of the landmark before it; the thread it names is the one
+/// that blocked at that scheduling point, which replay checks (the tenth `verify_thread` site). `ctlshape` holds two wakes, each after a
+/// park landmark of main's. Retagged to the other live thread (the cond-wait thread B), replay must call it a divergence in the schedule,
+/// naming the wake and both threads, and not run on as the recording's own run.
+///
+/// Only the wake's tag changes, as in the delivery row above: its `ready` set and `clock` are untouched, so what trips is the thread check
+/// and not a recomputation.
+#[test]
+fn a_retagged_outside_wake_diverges() {
+    let trace = std::env::temp_dir().join(format!("retrace-oracle-wake-{}.bin", std::process::id()));
+    let rec = util::run_bounded(util::bin(), &["record", "-o", trace.to_str().unwrap(), retrace_guest::OUTSIDE_DYN, "ctlshape",
+        retrace_guest::TCP_PEER_DYN], &[], 60);
+    assert_eq!(rec.code, Some(0), "clean exit; stderr:\n{}", rec.stderr);
+    let mut events = retrace_trace::Reader::open(&trace).unwrap();
+    let mut ids: Vec<u32> = events.iter().filter_map(|e| match e { Event::Syscall { thread, .. } => Some(*thread), _ => None }).collect();
+    ids.sort_unstable(); ids.dedup();
+    assert!(ids.len() >= 2, "ctlshape has a second live thread (B, in its timed wait); got {ids:?}");
+    let i = events.iter().position(|e| matches!(e, Event::OutsideWake(_))).expect("ctlshape records outside wakes");
+    let orig = match &events[i] { Event::OutsideWake(w) => w.thread, _ => unreachable!() };
+    let other = *ids.iter().find(|&&t| t != orig).expect("another live thread, not a constant");
+    if let Event::OutsideWake(w) = &mut events[i] { w.thread = other; }
+    let mut w = retrace_trace::Writer::create(&trace).unwrap();
+    for e in &events { w.append(e).unwrap(); }
+    drop(w);
+    let rep = util::replay(&trace);
+    assert_eq!(rep.code, 3, "CLI exit 3 is the Divergence convention; stderr:\n{}", rep.stderr);
+    assert!(rep.stderr.contains("the schedule diverged"), "must be the thread oracle's; stderr:\n{}", rep.stderr);
+    assert!(rep.stderr.contains("outside wake") && rep.stderr.contains(&format!("{orig} on replay, {other} recorded")),
+        "naming the wake and both threads; stderr:\n{}", rep.stderr);
+    let _ = std::fs::remove_file(&trace);
 }

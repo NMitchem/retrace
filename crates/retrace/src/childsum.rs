@@ -145,7 +145,13 @@ fn summarise_in(exe: &Path, pid: u64, trace: &Path, secs: u64, tmp: Option<&Path
 pub fn from_summary(pid: u64, trace: &Path, j: &J) -> Child {
     let ending = get(j, "ending").cloned().unwrap_or(J::Null);
     let (code, signal) = (get_u64(&ending, "code"), get_str(&ending, "signal").map(str::to_string));
+    // M66 (D9): a child whose recording has no ending says how it stops, in place of `ending`.
+    let no_ending = get(j, "ended").and_then(crate::ending::Ended::from_json).map(|e| {
+        let how = e.how();
+        how.strip_prefix("it ").map(str::to_string).unwrap_or(how)
+    });
     let ended = match (get_str(&ending, "kind"), code, &signal) {
+        _ if no_ending.is_some() => no_ending.unwrap_or_default(),
         (Some("exit"), Some(c), _) => format!("exited {c}"),
         (_, _, Some(s)) => format!("was killed by {s}"),
         _ => "ended in a way its summary does not say".to_string(),
@@ -249,6 +255,15 @@ mod tests {
         std::fs::write(d.join("u.bin.child-3.retrace"), b"x").unwrap();
         assert_eq!(direct_children(&d.join("u.bin")), vec![(3, d.join("u.bin.child-3.retrace"))]);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_summary_of_a_recording_without_an_ending_says_how_it_stops() {
+        let said = |ended: &str| from_summary(1, Path::new("t.child-1.retrace"), &crate::json::parse(&format!(
+            r#"{{"programs":["/a/b"],"ended":{ended},"panics":[],"stderr_tail":"","stdout_tail":""}}"#)).unwrap()).ended;
+        assert_eq!(said(r#"{"kind":"killed","parent":"t.bin","at":4,"landmark":9}"#), "killed by the program that started it (t.bin at landmark 4)");
+        assert_eq!(said(r#"{"kind":"wall","line":"chroot (syscall 61)"}"#), "stopped at a wall: chroot (syscall 61)");
+        assert_eq!(said(r#"{"kind":"stopped","landmark":3}"#), "stops without an ending: its process was killed, or its recorder stopped");
     }
 
     #[test]

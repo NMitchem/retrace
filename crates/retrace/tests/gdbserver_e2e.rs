@@ -493,6 +493,37 @@ fn window_thread(trace: &Path, w: usize) -> u32 {
     }
 }
 
+/// M66 (D9): a recording without an ending (its recorder was killed, or a wall ended it) stops at its last record, and the stop names the
+/// thread that made it, with that thread's registers, so that `bt` shows its stack. The threadrust recording cut right after the first
+/// landmark another thread than the one that blocked made ends on that worker, which is RSP thread 2, not the thread 1 an end with no
+/// session names.
+#[test]
+fn the_end_of_a_recording_without_an_ending_stops_on_the_thread_that_made_its_last_record() {
+    let (tr, n, t) = r::threadrust_block();
+    let events = retrace_trace::Reader::open(tr).unwrap();
+    let (last, worker) = events.iter().enumerate().skip(n + 1).find_map(|(i, e)| match e {
+        retrace_trace::Event::Syscall { thread, .. } if *thread != t => Some((i, *thread)),
+        _ => None,
+    }).expect("another thread makes a landmark after the first block");
+    assert_ne!(worker + 1, 1, "the last record is not on RSP thread 1");
+    let cut = std::env::temp_dir().join(format!("retrace-gdb-cut-{}.bin", std::process::id()));
+    {
+        let mut w = retrace_trace::Writer::create(&cut).unwrap();
+        for e in &events[..=last] { w.append(e).unwrap(); }
+    }
+    let mut c = Rsp::spawn(&cut, &[]);
+    let stop = c.send("c");
+    assert!(stop.starts_with("T05") && stop.contains("reason:exception;"), "{stop}");
+    assert_eq!(r::description(&stop).as_deref(),
+               Some("the recording ends here: it stops without an ending: its process was killed, or its recorder stopped"), "{stop}");
+    assert_eq!(r::key(&stop, "thread"), Some(format!("{:x}", worker + 1).as_str()), "on the thread that made the last record: {stop}");
+    assert!(r::key(&stop, "thread-pcs").is_some_and(|p| p.contains(',')), "with the thread list and registers of a live session: {stop}");
+    assert_eq!(c.send("?"), stop, "`?` repeats it");
+    let (_, code) = c.kill();
+    assert_eq!(code, 0);
+    let _ = std::fs::remove_file(&cut);
+}
+
 #[test]
 fn a_blocked_step_stops_at_another_threads_breakpoint_mid_window() {
     // M44 B6(a), Ruling T11-a: the row above's breakpoint sits on the other thread's first

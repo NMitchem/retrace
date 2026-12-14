@@ -7,8 +7,8 @@ program's output so far, then 1 line, and exits with status 4:
     retrace: unsupported: chroot (syscall 61) - see https://github.com/NMitchem/retrace/blob/main/docs/walls.md#syscalls
 
 The line names what the program did and links the section below that explains it. The recording up to the wall
-stays on disk, and `retrace replay` replays it to the same point (see
-[Incomplete recordings](#incomplete-recordings)). To see every call the program made before the wall, run the same
+stays on disk. `retrace replay` replays it to the same point, and `retrace debug` opens it and runs to its last record
+(see [Incomplete recordings](#incomplete-recordings)). To see every call the program made before the wall, run the same
 `record` command again with `RETRACE_TRACE=1` set. That log is the most useful thing you can attach to a report.
 
 Under `retrace test` a wall doesn't end the run. A test binary that reaches one runs again natively, after 1
@@ -28,7 +28,7 @@ Please report it at https://github.com/NMitchem/retrace/issues, with the line it
 | 2 | retrace couldn't start: a bad argument, a file it can't read or write, a file that isn't an arm64 Mach-O program, or a missing hypervisor entitlement. |
 | 3 | `replay` found the program behaving differently from its recording. |
 | 4 | A wall, on `record`. On `replay`: the end of a recording that stopped at a wall. |
-| 5 | `debug` or `gdbserver` couldn't run, including on an incomplete recording. |
+| 5 | `debug` or `gdbserver` couldn't run. |
 | 70 | A bug in retrace. |
 
 Some calls retrace answers with an error the program can handle, instead of stopping at a wall. For those it
@@ -90,6 +90,19 @@ it. What still stops here, each line naming the call and its descriptor:
 - On a TCP connection inside the program, `setsockopt` of `SO_SNDBUF`, `SO_RCVBUF`, `SO_SNDLOWAT` or
   `SO_RCVLOWAT`, because the model's buffer sizes would no longer match the host's, and `sendmsg` and `sendmsg_x`
   (any), because a message header's iovec isn't translated. Use `send`, `sendto`, `write` or `writev`.
+- `recvmsg` and `recvmsg_x` on any socket, because they write through the message header's iovec, which retrace doesn't
+  translate (`recvmsg (syscall 27), which writes through a pointer inside a struct`). Use `recv`, `recvfrom`, `read` or
+  `readv`.
+- On a connection to a program outside this one, a `sendmsg` that the host takes only part of, because its message
+  header's iovec isn't translated and a message can't go in pieces (`sendmsg on fd N, connected to a program
+  outside this one, would have to go in pieces: its message's buffers are not translated`). A message the host takes
+  whole runs. Use `send`, `sendto`, `write` or `writev`, which go in pieces.
+- On a connection to a program outside this one, a blocking `writev` with an unreachable entry after the first, or a
+  `sendmsg` with a name or control data, that finds the other program's end full (`writev (syscall 121) on fd N,
+  connected to a program outside this one, found the other end's socket full in a call retrace cannot send in pieces
+  (an entry after the first is unreachable): natively the kernel queues the first entry's bytes and answers EFAULT at
+  once`). With room in the socket both run as natively, and a `writev` with an unreachable entry answers `EFAULT` with
+  the first entry's bytes sent. Pass `writev` only entries that are mapped, or use `write`.
 
 A client that connects to a numeric address and a server and client in the same program record and replay. A
 datagram pair isn't modelled.
@@ -130,14 +143,16 @@ recording and isn't in the recording. These shapes stop here, each naming itself
 - A `kevent` on an end of a pipe a child holds (`kevent on a child's pipe`): the child's writes never pass through
   a call of the program's, so the model can't tell when the end is ready. `poll`, `select` and `pselect` over such a
   pipe are fine (retrace makes the one call on the host and records the answer), unless the set also holds a guest
-  kqueue, or `pselect` carries a signal mask.
+  kqueue, or `pselect` carries a signal mask. A set that also holds a socket is answered from retrace's model: the
+  host is asked, without waiting, about the pipe, and the call parks if nothing is ready.
 - A spawn that gives the child an end of a socket pair, a listening socket, an end of a TCP connection whose
   other end is in the program, or a pipe a kqueue already watches: refused before the child starts
   (`posix_spawn of a child process that receives descriptor N, a listening socket: …`). What the child did with
   the descriptor would not reach retrace's model of it. Don't hand it over: let the child connect to the listener's port.
   An end connected to a program outside this one may be handed over.
-- A blocking read or poll on a child's pipe holds every other thread of the program until the child acts, so a
-  program whose own other thread must act first waits until the child exits or the call's timeout.
+- A blocking read on a child's pipe, or a poll over child pipes alone, holds every other thread of the program until
+  the child acts, so a program whose own other thread must act first waits until the child exits or the call's
+  timeout.
 - A `fork` under `retrace test`: `fork (syscall 2): a child that is a copy of this program`. Rust's `Command`
   takes fork+exec when a program name has no slash and the child's environment is cleared and set, so a test that
   does that stops here and runs natively after the `not recorded` line. Plain `retrace record` answers `fork` with
@@ -195,11 +210,11 @@ The program used a signal in a way retrace doesn't model yet. These reach it tod
   delivered at once and the wait returns early. The kernel's return for a condition variable or mutex carries
   an effect on its sequence word that retrace doesn't reproduce. A multi-thread tokio program that
   signals itself while `main` waits in `block_on` reaches this: a process-directed signal goes to main first.
-- A handled signal sent to a thread blocked in `accept`, `read`, `recv`, `write` or `send` on a TCP connection
-  inside the program (`a handled signal (SIGUSR1) to thread N, blocked in recv on a socket: whether the call is
-  interrupted or restarted is not modelled`). Natively the call either returns `EINTR` or restarts, depending on
-  the handler's `SA_RESTART`, and retrace doesn't model which. Block the signal on that thread, or give the call
-  a non-blocking descriptor and `poll` it.
+- A handled signal sent to a thread blocked in `accept`, `read`, `recv`, `write` or `send` on a TCP connection,
+  whether its other end is inside the program or in another program (`a handled signal (SIGUSR1) to thread N,
+  blocked in recv on a socket: whether the call is interrupted or restarted is not modelled`). Natively the call
+  either returns `EINTR` or restarts, depending on the handler's `SA_RESTART`, and retrace doesn't model which.
+  Block the signal on that thread, or give the call a non-blocking descriptor and `poll` it.
 - A hardware fault on a thread that has its signal blocked, which the program didn't survive natively either.
 - `kill` with a signal other than 0 to another process.
 - `terminate_with_payload`, which ends a process by its pid.
@@ -232,9 +247,12 @@ here: a contended `os_unfair_lock` or any `__ulock_wait2` (544), the mach semaph
 `thread_switch` with an option other than none, depress or wait, and a `proc_pidinfo` thread lookup
 by thread id, or a program that creates more than 65,535 threads over its run (retrace never reuses a thread id).
 
-A duplicated kqueue is one kqueue, and `poll`, `select` and `pselect` over a program's own pipes and socket
-pairs are modelled. What stops here: `poll`, `select` or `pselect` on a
-descriptor that isn't a guest pipe or socket end (a file, a terminal), `pselect` with a signal mask, a write end in a `select` read set or a read end in a write
+A duplicated kqueue is one kqueue, and `poll`, `select` and `pselect` over a program's own pipes, socket pairs and
+TCP connections, and over connections to other programs, are modelled. A set that holds a listener, a connection to another
+program or a pipe a child holds can also hold a terminal, a file, `/dev/null` or an inherited pipe: the host answers those, as it
+does the connection, so a client that waits on its standard input and a socket runs. What stops here: `poll`, `select` or
+`pselect` on a descriptor that isn't a guest pipe or socket end (a file, a terminal) when none of the set's descriptors is one of
+those, `pselect` with a signal mask, a write end in a `select` read set or a read end in a write
 set, a `poll` over 4096 entries, closing a descriptor a blocked `poll` or `select` watches, closing the kqueue
 descriptor a `kevent` waiter blocks on, a `kevent` with an event list on a kqueue another thread is blocked on
 (a call whose own changes answer it with receipts or errors, as mio's register and wake do, takes no event and
@@ -243,7 +261,8 @@ doesn't stop), and an `EVFILT_USER` add that carries both `EV_DISABLE` and
 a socket pair of another type, stops under [Syscalls](#syscalls).
 
 A read or write on a guest pipe or socket pair that would wait for another thread stops here. (A TCP connection
-inside the program doesn't: a blocking call on it parks its thread until the other side acts, as natively.)
+doesn't, whether its other end is inside the program or in another program: a blocking call on it parks its thread
+until the other side acts, as natively.)
 A blocking `read` on an empty guest pipe or socket pair end whose other side is still open, and a blocking write
 larger than the free room (65536 bytes for a pipe from empty, 8192 per direction for a socket), end with
 `read on guest pipe fd N would wait for another thread to write` (or `write of N bytes on guest socket fd
@@ -255,44 +274,19 @@ the model lost, for example after a read that returned more than it counted (`so
 blocked thread runnable when the call can complete.
 
 A connection to or from a program outside this one (another process, such as a child the program starts) goes to
-the host, and works while the program doesn't wait on it as its own clock runs: a non-blocking `accept` or `recv`
-spin, a lone blocking `accept`, a blocking `read` or `write` with no other thread able to run, no timer and no thread
-waiting to accept a connection, a `poll` with a timeout on the connection. Seven walls surround that:
+the host and is waited on as natively: a blocking `accept`, `read` or `write`, a `kevent`, a `poll` and a `select`
+park the calling thread while the program's other threads and timers run, and the thread wakes when the other
+program answers. The recording keeps each answer, so a replay starts no process. Two walls stand beside that, and a
+third, a `sendmsg` that would have to go in pieces, is under [Syscalls](#syscalls):
 
-- `thread N waits for a connection from outside the program on fd M while its clock runs: deciding whether the
-  connection or a timer comes first would need that order recorded, which retrace does not do`: a thread waits in
-  `accept` (or a `kevent` or `poll` over a listener) while a timer, a sleeping thread or a timed wait is pending,
-  and the connection arrives. Which of the two comes first would have to be recorded. Run the program natively,
-  or give the wait no competitor; `retrace test` already runs the test natively when a recording ends here.
-- `thread N waits in kevent for a connection from outside the program on fd M: waking it would need that arrival
-  recorded, which retrace does not do` (also `poll`, `select`, `pselect`): a thread waits with no timer on a
-  listener through a kqueue or a poll set, the shape of mio and tokio. Which connection wakes it would have to be
-  recorded. Wait in a blocking `accept` instead, or poll with a timeout and a non-blocking `accept`.
-- `threads N and M wait for connections from outside the program: which arrives first would need that order
-  recorded, which retrace does not do`: two threads wait for connections with nothing else to run. Accept on
-  one thread, or poll both listeners from one.
-- `kevent on fd N: a socket connected to a peer outside the program; waiting for its readiness is not
-  modelled`: the readiness of such a connection comes from the host. Use `poll` with a timeout, or a
-  non-blocking read.
-- `thread N waits in read on fd M, connected to a program outside this one, while thread K could run: what runs
-  during the wait would need that order recorded, which retrace does not do` (also `readv`, `recvfrom`, `write`,
-  `writev`, `sendto`): a thread makes a blocking read or write on a connection to another process that isn't ready,
-  and another thread of the program is ready to run. Natively that thread runs while the call waits. Read or write
-  once `poll` says the connection is ready, or use a non-blocking descriptor.
-- `thread N waits in read on fd M, connected to a program outside this one, while its clock runs: deciding whether
-  the peer or a timer comes first would need that order recorded, which retrace does not do`: the same calls with
-  no other thread ready to run, but a timer, a sleeping thread or a timed wait pending, and the peer has not
-  answered by the time the earliest of them is due. A call whose own `SO_RCVTIMEO` or `SO_SNDTIMEO` is no longer
-  than that deadline doesn't stop, and neither does one the peer answers in time. Give the wait a timeout of its
-  own (`SO_RCVTIMEO` or `SO_SNDTIMEO`). A `poll` on such a connection doesn't stop here, but it holds every other
-  thread and every timer until it returns, for its whole timeout, so it is no way around this wall.
-- `thread U waits for a connection from outside the program on fd L while thread N waits in read on fd M, connected
-  to a program outside this one: which comes first would need that order recorded, which retrace does not do`
-  (also `readv`, `recvfrom`, `write`, `writev`, `sendto`): a thread makes a blocking read or write on a connection to
-  another process that isn't ready, another thread waits in `accept` (or a `kevent`, `poll` or `select` over a
-  listener), and a connection arrives on that listener before the call's own connection is ready. Natively the
-  accept returns while the call waits. Accept on the thread that reads, or read once `poll` says the connection is
-  ready.
+- `kevent on fd N: the host refused to watch this connection to another program (<errno>), so its readiness cannot
+  be recorded`: retrace mirrors a kqueue's filters on such a connection into a kqueue on the host, and the host
+  would not take a registration the program's kqueue accepted. The errno is the host's reason. A program can reach
+  it with an `EV_ONESHOT` filter that has fired on the host but has not been delivered yet, and that the program
+  then deletes: natively the delete fails with `ENOENT`.
+- `kevent change N: (ident 0x…, filter …, flags 0x…, fflags 0x…, data 0x…): EV_ONESHOT on a listening socket's
+  filter is not modelled`: a listening socket registered with `EV_ONESHOT`, whether its clients are inside the
+  program or outside it. Register it without `EV_ONESHOT`.
 
 A connection inside the program can stop at its listener's queue: `connect on fd N: the listener's backlog is
 full; waiting for a slot is not modelled` (a `listen` backlog the program set, with more connections than that
@@ -385,5 +379,43 @@ A recording whose tail was torn, because the recorder was killed in the middle o
 disk filled up, is the same case: retrace drops the torn tail, the recording then has no terminal
 event, and replay ends at its last whole landmark with this line.
 
-`retrace debug` and `retrace gdbserver` refuse an incomplete recording before they start, with
-exit status 5. Debugging up to a wall isn't supported yet.
+A child process the program killed (`kill` with SIGKILL, or with a signal that ends a process by default) leaves a
+recording of this kind too, because the signal ended its recorder. Under `record --children` that recording is kept with
+the other children's, under its final name `<parent>.child-<pid>.retrace`, and replays to its last record. When the parent's recording shows the kill, the line
+says so:
+
+    retrace: incomplete recording: it ends at landmark 422, where its process was killed by the program that started it (t.bin.child-60062.retrace at landmark 433) - see https://github.com/NMitchem/retrace/blob/main/docs/walls.md#incomplete-recordings
+
+The first landmark is where the child's own recording ends, and the one in parentheses is where the parent's recording
+has its `kill`. A recording moved away from its parent's, or one the parent's recording shows no kill for, gets the first
+form.
+
+`retrace debug` and `retrace gdbserver` open every incomplete recording whose records are intact, walled, killed or
+stopped, and say how it ends. In `retrace debug`'s summary the line `ended: ...` has one of three forms, and in JSON
+the summary has an `ended` object in place of `ending`:
+
+- `killed by the program that started it (<parent> at landmark <m>)`, in JSON `{"kind": "killed", "parent": "...",
+  "at": <m>, "landmark": <n>}`;
+- `stopped at a wall: <the wall>`, in JSON `{"kind": "wall", "line": "..."}`, when replay meets the wall itself, as in
+  the second line above;
+- `it stops without an ending: its process was killed, or its recorder stopped`, in JSON
+  `{"kind": "stopped", "landmark": <n>}`. A recorder that stopped of its own bug, or at a wall replay does not meet (such
+  as `chroot`), cannot be told from one killed by a program outside the run, so this form covers them.
+
+A kill the parent's recording shows is what ended the process, and the first form is the answer even when replay also
+meets a wall at the end: a process killed while it waited in a call nothing would wake (a `pause`, say) ends at the
+deadlock wall in replay. A signal counts as a kill when its default action ends the process, SIGKILL included; a
+SIGSTOP, SIGTSTP, SIGCONT, SIGTTIN or SIGTTOU the parent sent does not.
+
+Positions run to the last record. A command that needs a position past it (`continue`, a step into it, a `goto` beyond
+it) stops at the last record and prints `the recording ends here: <how>`, with the same text, and `gdbserver` answers
+the same words as an exception stop on the thread that made the last record, with its registers and its stack, and keeps the session, so lldb can still go backward.
+
+A recording without an ending has no final snapshot, so replay's comparison of the program's memory at the end does not
+happen for it. Every recorded event is still checked as it is replayed.
+
+What a killed recording can lack is the call its process was in when its recorder died. Each record is written to the
+file before the program goes on, so every call that returned is there. A send is the exception in one narrow place:
+the host takes the bytes, and the record is written a moment later. Between the two, a kill loses the record of a send
+the other program has already read. That gap is short: over 22 sends to programs outside the run, in an unoptimised build, it
+ran from 11 to 84 microseconds, with a median of 28.

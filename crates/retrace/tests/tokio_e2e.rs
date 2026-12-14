@@ -1,8 +1,14 @@
-// M55 t5 gate (spec §3k; t0 §T0-tokio). Nine programs built with tokio `=1.54.1`, `features = ["full"]`, from
-// the repo-owned crate `crates/retrace-guest/tokio` (its own workspace, built offline from a committed lock):
-// each is run natively, recorded and replayed twice, and its line is pinned by value. Before M55 every one
-// stopped at `socketpair (syscall 135)`, the first call of tokio's I/O driver. The crate is built once per test
-// process with the toolchain that runs the tests; if it will not build offline every test announces a skip.
+// M55 t5 gate (spec §3k; t0 §T0-tokio), widened by M65 and M66. Thirteen programs from the repo-owned crate
+// `crates/retrace-guest/tokio` (its own workspace, built offline from a committed lock): twelve built with tokio
+// `=1.54.1`, `features = ["full"]`, and `std_tcp_threads`, which uses std threads alone. Each is run natively, recorded
+// and replayed twice. The first nine (the two runtimes, a signal stream, a channel with `spawn_blocking`, `fs`, `select!`,
+// libtest's `tk_test`, and `tk_kill` and `tk_kill_mt`) are pinned by value, `tk_kill_mt` as its refusal; before M55
+// each stopped at `socketpair (syscall 135)`, the first call of tokio's I/O driver. The other four are TCP programs that
+// compare their whole output with native and assert on the recording's connection notes: an echo server and client in one
+// program (`tk_tcp_echo`, and `std_tcp_threads` with threads alone), whose connections are inside the program, and a tokio
+// server and a tokio client of another program (`tk_tcp_outside_server`, `tk_tcp_outside_client`), whose recordings hold a
+// wake. The crate is built once per test process with the toolchain that runs the tests; if it will not build offline
+// every test announces a skip.
 // `tk_test` is a libtest binary, so its output carries timing text: only its `signal_usr1` line and result
 // prefix are compared with native, and the record and both replays must still agree byte for byte.
 mod util;
@@ -182,4 +188,51 @@ fn std_tcp_threads_matches_native() {
     let (out, trace) = records_as_native_keep(&exe, &[], whole);
     assert_eq!(out, ECHO_LINES);
     assert_in_program(&trace);
+}
+
+// Another program on the other end. The two programs below are a tokio server and a tokio client whose peer is a separate process, `tcp_peer_dyn`
+// (the path is the program's one argument): the connection is not inside the program, so what a thread waits on is another program's answer, while the
+// runtime's worker threads and its 30 s timers stay live. The peer's action is timed from a go byte the program writes to its stdin, never from its
+// own start, so what the program prints cannot depend on how the two interleave.
+const PEER: &str = retrace_guest::TCP_PEER_DYN;
+
+/// Every connection note in the recording, in order.
+fn conn_notes(trace: &PathBuf) -> Vec<retrace_trace::NetNote> {
+    retrace_trace::Reader::open(trace).unwrap().into_iter().filter_map(|e| match e {
+        retrace_trace::Event::Syscall { net: Some(n), .. } => Some(n),
+        _ => None,
+    }).collect()
+}
+
+/// Native output alone would also match if the connection had been modelled as inside the program, so the recording says whose it was.
+/// Each outside accept or connect carries the connection's two addresses, and the program waited on the other program at least once.
+fn assert_outside(trace: &PathBuf, accepts: usize, connects: usize) {
+    use retrace_trace::{AcceptFrom, ConnectVerdict, NetNote};
+    let notes = conn_notes(trace);
+    let n = |f: &dyn Fn(&NetNote) -> bool| notes.iter().filter(|n| f(n)).count();
+    assert_eq!(n(&|n| matches!(n, NetNote::Accepted(AcceptFrom::Outside { .. }))), accepts, "outside accepts: {notes:?}");
+    assert_eq!(n(&|n| matches!(n, NetNote::Connect(ConnectVerdict::Outside { .. }))), connects, "outside connects: {notes:?}");
+    assert_eq!(n(&|n| matches!(n, NetNote::Accepted(AcceptFrom::InProgram) | NetNote::Connect(ConnectVerdict::InProgram { .. }))), 0,
+               "nothing inside the program: {notes:?}");
+    let waited = retrace_trace::Reader::open(trace).unwrap().into_iter().any(|e| matches!(e, retrace_trace::Event::OutsideWake(_)));
+    assert!(waited, "the program waited on the other program and was woken by its answer: {notes:?}");
+    let _ = std::fs::remove_file(trace);
+}
+
+#[test]
+fn tk_tcp_outside_server_matches_native() {
+    let Some(exe) = prog("tk_tcp_outside_server") else { return };
+    let (out, trace) = records_as_native_keep(&exe, &[PEER], whole);
+    assert_eq!(out, "served alpha: peer exited 0, said \"echo: alpha\"\n\
+                     served beta: peer exited 0, said \"echo: beta\"\n\
+                     served gamma: peer exited 0, said \"echo: gamma\"\n");
+    assert_outside(&trace, 3, 0);
+}
+
+#[test]
+fn tk_tcp_outside_client_matches_native() {
+    let Some(exe) = prog("tk_tcp_outside_client") else { return };
+    let (out, trace) = records_as_native_keep(&exe, &[PEER], whole);
+    assert_eq!(out, "client read: hello\nthen: None\npeer exited 0\n");
+    assert_outside(&trace, 0, 1);
 }

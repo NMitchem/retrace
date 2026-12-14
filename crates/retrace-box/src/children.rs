@@ -123,13 +123,22 @@ impl Box_ {
         None
     }
 
-    /// M63 final I1, record only: an idle jump of the synthetic clock costs no host time, but a live child runs
-    /// in real time, so a guest timeout around it (a `WNOHANG` poll with a sleep, `wait-timeout`) would give the
-    /// child far less time than natively. While a child is unreaped, sleep the host for the jumped duration
-    /// (24 MHz ticks). The jump itself is unchanged, replay never sleeps (`stall` is set by record alone), and
-    /// the sleep is not added to `host_clock`.
-    pub(crate) fn sleep_for_child(&self, jump_ticks: u64) {
-        if self.stall.is_none() || !self.has_live_child() || jump_ticks == 0 { return; }
+    /// M66 (R-a3-sleep): does the program hold a connection to another program, or a listener one may connect to (`GuestKqueues::holds_outside_connection`)?
+    pub(crate) fn has_outside_connection(&self) -> bool { self.gkq.holds_outside_connection() }
+
+    /// M63 final I1, M66 (R-a3-sleep), record only: an idle jump of the synthetic clock costs no host time, but a live child
+    /// runs in real time, and so does a program that holds a connection to another program (or a listener one may connect to, that is, one
+    /// its own clients did not), so a
+    /// guest timeout around either (a `WNOHANG` poll with a sleep, `wait-timeout`, a non-blocking read polled between sleeps against a
+    /// budget on the program's own clock) would give the other side far less time than natively: charpente's `switchover` polled a
+    /// node that answered after the 30 s of its budget had gone by in two seconds. While a child is unreaped or such a descriptor is
+    /// open, sleep the host for the jumped duration (24 MHz ticks). The jump itself is unchanged, nothing new is recorded, replay never
+    /// sleeps (`stall` is set by record alone), and the sleep is not added to `host_clock`.
+    ///
+    /// The stall watch needs no restart for it: the sleep happens inside `schedule_after_block`, whose pick ends in
+    /// `stall_switched_in`, so the watch starts again after the host time spent here, and no thread is running while the box waits.
+    pub(crate) fn sleep_real_time_for_jump(&self, jump_ticks: u64) {
+        if self.stall.is_none() || !(self.has_live_child() || self.has_outside_connection()) || jump_ticks == 0 { return; }
         // A wrapped (huge) difference is not a jump; the clock never moves backwards.
         if jump_ticks > (1 << 62) { return; }
         let ticks = u128::from(jump_ticks) * 1_000_000_000 / u128::from(stall::TICKS_PER_SEC);
@@ -463,11 +472,14 @@ const NO_SUCH_HOST_FD: i32 = 1 << 20;
 const FD_SETSIZE: usize = 1024;
 
 impl Box_ {
-    /// M63 §6b: is this `poll`, `select` or `pselect` one whose set holds an end of a pipe a child holds? Both
-    /// sides ask it with the call's `(num, args)` and the box state they share, so they agree; a call whose
-    /// arguments cannot be read, or whose set has no external end, is M53's (`guest_poll` answers it, EFAULT
-    /// and all). Makes the reply's pages present on the way (`prepare_reply`), as record and replay both need
-    /// before the reply is written. A mixed set the host cannot answer is a wall by value.
+    /// M63 §6b: is this `poll`, `select` or `pselect` one whose set holds an end of a pipe a child holds and **no socket**? Both
+    /// sides ask it with the call's `(num, args)` and the box state they share, so they agree; a call whose arguments cannot be read, or
+    /// whose set has no such end, is not external, and neither is one whose set holds a socket (`GuestKqueues::is_socket`: a connection
+    /// to another program, a listener, an end of a pair inside the program), a child's pipe ends in it included (M66). `guest_poll`
+    /// answers those, EFAULT and all: it asks the host, without waiting, for the descriptors only the host can answer, and parks the call
+    /// as any other when nothing is ready, where forwarding it whole would freeze every other thread for its wait. Makes the reply's
+    /// pages present on the way (`prepare_reply`), as record and replay both need before the reply is written. A set that mixes a child's
+    /// pipe end with a guest kqueue, which has no host descriptor, is a wall by value.
     pub fn poll_is_external(&mut self, num: u64, args: &[u64; 8]) -> Result<bool, String> {
         Ok(self.parse_external_poll(num, args)?.is_some())
     }
@@ -482,10 +494,11 @@ impl Box_ {
             if nfds > 4096 { return Ok(None); }
             let len = nfds as usize * 8;
             let raw = if len == 0 { vec![] } else { match self.read_va_checked(va, len) { Some(b) => b, None => return Ok(None) } };
-            if !raw.chunks_exact(8).any(|e| {
+            let named = |p: &dyn Fn(u64) -> bool| raw.chunks_exact(8).any(|e| {
                 let fd = i32::from_le_bytes(e[..4].try_into().unwrap());
-                fd >= 0 && (self.gkq.is_external(fd as u64) || self.gkq.is_outside(fd as u64))
-            }) { return Ok(None); }
+                fd >= 0 && p(fd as u64)
+            });
+            if !named(&|fd| self.gkq.is_external(fd)) || named(&|fd| self.gkq.is_socket(fd)) { return Ok(None); }
             if len > 0 && !self.prepare_reply(va, len) { return Ok(None); }
             ExtCall::Poll { va, raw, timeout_ms: ms }
         } else {
@@ -499,7 +512,8 @@ impl Box_ {
                 *set = match self.read_va_checked(args[1 + i], len) { Some(b) => b, None => return Ok(None) };
             }
             let in_set = |fd: usize| Self::set_has(&sets[0], fd) || Self::set_has(&sets[1], fd);
-            if !(0..nfds).any(|fd| in_set(fd) && (self.gkq.is_external(fd as u64) || self.gkq.is_outside(fd as u64))) { return Ok(None); }
+            if !(0..nfds).any(|fd| in_set(fd) && self.gkq.is_external(fd as u64))
+                || (0..nfds).any(|fd| in_set(fd) && self.gkq.is_socket(fd as u64)) { return Ok(None); }
             let timeout = if args[4] == 0 { None } else {
                 match self.read_va_checked(args[4], 16) { Some(t) => Some(<[u8; 16]>::try_from(&t[..]).unwrap()), None => return Ok(None) }
             };
@@ -525,16 +539,7 @@ impl Box_ {
             if !self.fds.is_open(fd) { continue; }
             // Decided from the model alone, so replay decides alike (it has no host descriptors); a descriptor the
             // model does not know that has no host one either is refused by `forward_poll_external`, record only.
-            // M65: a connection to a peer outside the program joins the external set, which is one forwarded poll; a
-            // listener or an end of a connection inside the program is the model's, so a set holding both is the
-            // mixed-set wall.
-            let what = if self.gkq.listener_of(fd).is_some() { Some("a listening socket of the program's") }
-                else if self.gkq.io_end(fd).is_some_and(|e| e.tcp && !e.external) { Some("a socket whose peer is in the program") }
-                else { None };
-            if let Some(what) = what {
-                return Err(wall(format!("with fd {fd} in a set that holds an end of a pipe a child holds or a connection to a \
-                                         peer outside the program: {fd} is {what}, so the set cannot be one host call")));
-            }
+            // M66: a set with a socket in it is not forwarded, so none is here.
             if matches!(self.gkq.kind_of(fd), gkq::FdKind::Kqueue) {
                 return Err(wall(format!("with fd {fd} in a set that holds an end of a pipe a child holds: {fd} is a \
                                          guest kqueue, which has no host descriptor, so the set cannot be one host call")));

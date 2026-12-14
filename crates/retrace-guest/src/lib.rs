@@ -373,8 +373,14 @@ pub const STREAM_DYN: &str = concat!(env!("OUT_DIR"), "/stream_dyn");
 /// M65 D9: a Rust client asserting on bytes a server thread sent over TCP: modes `copy`, `computed`, `direct`,
 /// `relay`, `table`, `strcopy`, `strcomputed` and `strtable` (see the source's header).
 pub const TCPCHASE: &str = concat!(env!("OUT_DIR"), "/tcpchase");
+/// M66: a Rust client asserting on a byte that `TCP_PEER_DYN` (its path the next argument) sent it, read with `read(2)`, so that `explain`
+/// meets a read from another program's connection when the peer is a recorded child.
+pub const OUTCHASE: &str = concat!(env!("OUT_DIR"), "/outchase");
 /// M65: the process outside the program for `tcp_dyn`'s child modes.
 pub const TCP_PEER_DYN: &str = concat!(env!("OUT_DIR"), "/tcp_peer_dyn");
+/// M66: a program that waits on another program (`TCP_PEER_DYN`, its path the next argument), by mode: `ctlshape`, `pumpread`,
+/// `fullwrite`, `twoaccept`, `rcvtimeo`, `timeobefore`, `peerclose`, `exitparked`, `sigparked`, `sendmsgfull` (see the source's header).
+pub const OUTSIDE_DYN: &str = concat!(env!("OUT_DIR"), "/outside_dyn");
 /// M55 t4: a blocking read or write on a guest pipe or socket that would wait for another thread, by mode:
 /// `pipe`, `sock`, `pipewrite`, `sockwrite`, `nonblock`, `dontwait`, `fitswrite` (see the source's header).
 pub const BLOCKIO_DYN: &str = concat!(env!("OUT_DIR"), "/blockio_dyn");

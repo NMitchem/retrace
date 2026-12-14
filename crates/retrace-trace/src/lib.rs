@@ -21,7 +21,80 @@ pub enum NetNote {
     /// landmark carries the guest's own `num` and `args` and returns nothing: the call is re-issued at its wake and
     /// completes as its own landmark.
     Parked,
+    /// M66: the call parked on a thing only another program can make ready: a blocking `accept` on a listener with no
+    /// in-program connection pending, or a blocking read or write (any of the family: `recvfrom`, `readv`, `sendto`,
+    /// `writev`, and a `sendmsg`) on a connection to a program outside this one, when the host had nothing for it. Whether
+    /// such a call waits depends on the host, so replay reads this landmark instead of deciding.
+    /// `sent` is the bytes of a write that went in a non-blocking piece before it parked, counted into the call's total, or the bytes
+    /// of a `recv(MSG_WAITALL)` that were taken in a piece before it parked for the rest (the landmark's `writes` are those bytes, which
+    /// replay puts in the program's buffer, and the call's own landmark answers the total); 0 for an accept, any other read, or a
+    /// `sendmsg`, which parks whole. Like `Parked`, the landmark carries the guest's own `num` and `args`
+    /// and returns nothing: the thread is woken by an `OutsideWake` that names its descriptor (or by its own `SO_RCVTIMEO` or
+    /// `SO_SNDTIMEO` deadline, on the guest clock), and re-issues the call, which completes as its own landmark. If the host's readiness went away between the wake and the re-issue, that call parks
+    /// again and leaves another `OutsideParked`.
+    OutsideParked { sent: u64 },
+    /// M66: the outside events one guest `kevent` call delivered, as the host's kqueue reported them.
+    Kevents { events: Vec<HostKevent> },
+    /// M66: the host's `revents` for the descriptors of a `poll` or `select` call that only it answers (a connection to another program,
+    /// a pipe a child holds in a set that holds a socket, a listener's connections from outside), by guest descriptor, each once. The call's
+    /// other descriptors are the model's, so are in no note. A call with none of these carries no note, and one that does carries it
+    /// whether it returns at once, blocks (its wake then carries the host's answer) or fails with `EBADF` for a descriptor that is not
+    /// open (a `select`'s, after the host was asked). A call that fails before the host is asked carries none.
+    Polled { revents: Vec<(u64, i16)> },
 }
+
+/// M66: one event the host's kqueue reported for a connection to another program. `fd` is the guest descriptor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostKevent { pub fd: u64, pub filter: i16, pub flags: u16, pub fflags: u32, pub data: i64 }
+
+/// M66: an outside connection's two addresses, as the host's `getsockname` and `getpeername` return them (the
+/// `sockaddr` bytes). Replay cannot ask the host, so a recording carries them; replay never recomputes one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnAddrs { pub local: Vec<u8>, pub peer: Vec<u8> }
+
+/// M66: where in a scheduling point an outside wake was taken. A scheduling point is the settle after a landmark that blocks or
+/// ends the running thread (`schedule_after_block`), and a wake is taken at most once in it. Replay takes the recorded wake only
+/// where it matches, so a wake that lands elsewhere is left over, which is a divergence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WakeAt {
+    /// The look at the entry of the scheduling point, before anything is fired or picked: it does not wait (its `clock` is 0).
+    Entry,
+    /// The idle point: nothing is runnable, so record waits on the host. `pass` counts the idle jumps this scheduling point
+    /// had already made, so the wait that ends at the next guest deadline (the wake replaces that pass's jump, and the clock
+    /// moves by the time waited and not to the deadline) and the unbounded wait when no deadline is left are told apart from
+    /// the waits before them.
+    Idle { pass: u32 },
+}
+
+/// M66: what became ready at an outside wake.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WakeReady {
+    /// A guest descriptor a parked accept, read or write waits on, with the `revents` the wait is judged by on both sides: the
+    /// wanted event (`POLLIN` for an accept or a read, `POLLOUT` for a write), or the end of the connection, an error or an invalid
+    /// descriptor (`POLLHUP`, `POLLERR`, `POLLNVAL`), which the re-issued call answers at once. They are the host's `poll`, with two
+    /// differences: a listener that holds a connection record already took off its queue reports `POLLIN` too (the host cannot see
+    /// it), and a descriptor whose parked reads are all `MSG_WAITALL` reads for more bytes than it holds was polled without `POLLIN`
+    /// (so only its end shows). Every thread parked on the descriptor whose wait `revents` ends is woken, in thread order.
+    Fd { fd: u64, revents: i16 },
+    /// The events the host reported for guest kqueue `kq`'s outside members, delivered to the thread blocked in `kevent` on it (a
+    /// divergence on replay if no thread is, or the events do not fit its knotes and the room its call left).
+    Kqueue { kq: u64, events: Vec<HostKevent> },
+    /// The host's `revents` for the descriptors it answers in `thread`'s blocked `poll` or `select` (an outside end, a pipe a child holds,
+    /// a listener), by guest descriptor: each once, with only bits its entry asked for and the three the kernel always reports. The
+    /// thread's reply is made from them and the model's answer for the rest of its set. A divergence on replay if the thread is not
+    /// blocked in a call that holds those descriptors, or what is reported leaves it nothing ready.
+    Poll { thread: u32, revents: Vec<(u64, i16)> },
+}
+
+/// M66: another program answered. Recorded at a scheduling point, never inside a call, so replay applies it at the
+/// same point: it is in the file right after the landmark whose settle took it, and is not a landmark itself.
+/// `thread` is the thread current at that point (the one that blocked or exited), which replay checks after it has
+/// compared everything else about the wake; `clock` is the host ticks the program lived through in a real wait, 0 for a
+/// zero-timeout look, which both sides add to the synthetic clock. Replay reports as a divergence a wake that names a
+/// descriptor no thread waits on, one that wakes nobody, one the settle does not take where it was taken, and one tagged
+/// with another thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutsideWake { pub thread: u32, pub clock: u64, pub at: WakeAt, pub ready: Vec<WakeReady> }
 
 /// M65: the host's verdict on a `connect` to a local address.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,8 +103,8 @@ pub enum ConnectVerdict {
     InProgram { listener: u64 },
     /// Nothing listens there; the host refused the connection.
     Refused,
-    /// The host accepted it: a peer outside the program.
-    Outside,
+    /// The host accepted it: a peer outside the program. M66: with the connection's two addresses.
+    Outside { conn: ConnAddrs },
 }
 
 /// M65: where an accepted connection came from.
@@ -39,8 +112,8 @@ pub enum ConnectVerdict {
 pub enum AcceptFrom {
     /// A client inside the program.
     InProgram,
-    /// A peer outside the program, accepted by the host.
-    Outside,
+    /// A peer outside the program, accepted by the host. M66: with the connection's two addresses.
+    Outside { conn: ConnAddrs },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,9 +198,13 @@ pub enum Event {
         num: u64, args: [u64; 8], path: Vec<u8>, image: Vec<u8>, script: Vec<u8>, dylinker: Vec<u8>,
         closed: Vec<u32>, thread: u32,
     },
+    /// M66: another program answered (a connection a thread is parked on became ready), at a scheduling point. Not a
+    /// landmark: it is the host's side of the schedule. `retrace-core`'s `split_wakes` takes these out of the event
+    /// list at load, keyed by the number of other events before it, so a debugger position never counts one.
+    OutsideWake(OutsideWake),
 }
 
-pub const TRACE_MAGIC: [u8;4] = *b"RT\x00\x17"; // "RT" + format version 0x0017. M65 bumped it because a recording now carries what replay cannot ask the host about a socket (bound addresses, connect verdicts, accept kinds), in `Event::Syscall`'s new `net`, so a pre-M65 recording would replay without them. It also carries a `NetNote::Parked` landmark, which a blocking socket call that parks its thread leaves (the guest's own `num` and `args`, no return), and `write_nocancel` (397) now raises SIGPIPE through `sigpipe_due` as `write` does, so a pre-M65 recording of an `EPIPE` on it would replay without the signal. 0x0016 was M64's: M64 bumped it for two reasons. Every snapshot's EL1 vector table (and the TLBI stub) now ends in `hvc #2` instead of `hvc #0`, and restore asserts the table equals this build's, so a 0x0015 recording is refused by name rather than at that assert. And an event record's length is a `u64`, so a snapshot over 4 GiB keeps its length (charpente_sim's final snapshot is about 4.8 GB). 0x0015 was M63's: M63 bumped it because a recording may now hold a successful child spawn, a `wait4` of it and a `kill` of it, and a pre-M63 retrace would replay those landmarks into a false divergence (its box has no child to reap or signal, and its pipe model counts a child's bytes as lost). It also changed what a recorded `args` means: a descriptor operand (and dup2's target and F_DUPFD's minimum) is now normalised to its low 32 bits before the landmark is built, so a pre-M63 recording of a call with garbage in the upper half holds the 64-bit value. 0x0014 was M62's: M62 bumped it because `Event::Syscall` gained `clock`, the host ticks the call took, which advances the guest's synthetic clock on record and replay, so a pre-M62 recording replays with a clock it never had. 0x0013 was M59's: M59 bumped it because xzone malloc's deferred-reclamation ring (MIG 4822) is now granted where every earlier retrace refused it, so a pre-M59 recording's 4822 landmark holds a refusal this retrace recomputes as a ring, and replay would diverge at the first malloc instead of being refused by name. 0x0012 was M57's: M57 bumped it for two reasons. The header now carries a host record (the macOS product, build and shared-cache UUID) after the magic, which changes its layout, so a recording replays only on the macOS build that made it. And the guest address space is 40 bits, which moved retrace's L2 page-table array from IPA 0x8000 to `PT_L2_IPA`, so a snapshot's page-table bytes mean something different and a pre-M57 snapshot restored under the new layout would be wrong. 0x0011 was M55's: M55 bumped it because a write that returns `EPIPE` on a guest pipe or socket end raises SIGPIPE, so a pre-M55 recording's `EPIPE` would replay with a signal its recording never took. 0x0010 was M54's: M54 bumped it because a successful exec is an `Event::Exec` carrying the new image, and a pre-M54 recording's exec landmark is the M38 refusal. 0x000f was M53's: M53 bumped it because `readv`, `writev`, `preadv` and `pwritev` are translated (a console `writev` is a console write; a forwarded iovec lands as per-entry writes), so a pre-M53 recording of one holds an EFAULT or a wall where this retrace records the transfer. 0x000e was M52's: M52 bumped it because the synthetic clock moves 5 ticks per timebase read, not 0x2400, so a pre-M52 recording carries a clock whose meaning differs (the clock is regenerated, not recorded, but every recorded timeout, sleep deadline and `gettimeofday` out-parameter was computed against it). 0x000d was M51's: M51 bumped it because `Event::Crash` gained `sig` and J1 changes the ESR a recorded instruction abort carries, so a pre-M51 recording is refused whole. 0x000c was M49's: a translation fault's SignalDelivery frame carries SEGV_ACCERR and the store-exclusive rewrite changes the code bytes a snapshot holds, so a pre-M49 recording would replay into a false divergence. 0x000b was M47's, for `mach_vm_map`'s mask.
+pub const TRACE_MAGIC: [u8;4] = *b"RT\x00\x18"; // "RT" + format version 0x0018. M66 bumped it because a recording now holds outside wakes (when another program answered, at a scheduling point), the host readiness a `kevent`, `poll` or `select` saw, outside parks, and each outside connection's two addresses, so a pre-M66 recording would replay without them. 0x0017 was M65's: M65 bumped it because a recording now carries what replay cannot ask the host about a socket (bound addresses, connect verdicts, accept kinds), in `Event::Syscall`'s new `net`, so a pre-M65 recording would replay without them. It also carries a `NetNote::Parked` landmark, which a blocking socket call that parks its thread leaves (the guest's own `num` and `args`, no return), and `write_nocancel` (397) now raises SIGPIPE through `sigpipe_due` as `write` does, so a pre-M65 recording of an `EPIPE` on it would replay without the signal. 0x0016 was M64's: M64 bumped it for two reasons. Every snapshot's EL1 vector table (and the TLBI stub) now ends in `hvc #2` instead of `hvc #0`, and restore asserts the table equals this build's, so a 0x0015 recording is refused by name rather than at that assert. And an event record's length is a `u64`, so a snapshot over 4 GiB keeps its length (charpente_sim's final snapshot is about 4.8 GB). 0x0015 was M63's: M63 bumped it because a recording may now hold a successful child spawn, a `wait4` of it and a `kill` of it, and a pre-M63 retrace would replay those landmarks into a false divergence (its box has no child to reap or signal, and its pipe model counts a child's bytes as lost). It also changed what a recorded `args` means: a descriptor operand (and dup2's target and F_DUPFD's minimum) is now normalised to its low 32 bits before the landmark is built, so a pre-M63 recording of a call with garbage in the upper half holds the 64-bit value. 0x0014 was M62's: M62 bumped it because `Event::Syscall` gained `clock`, the host ticks the call took, which advances the guest's synthetic clock on record and replay, so a pre-M62 recording replays with a clock it never had. 0x0013 was M59's: M59 bumped it because xzone malloc's deferred-reclamation ring (MIG 4822) is now granted where every earlier retrace refused it, so a pre-M59 recording's 4822 landmark holds a refusal this retrace recomputes as a ring, and replay would diverge at the first malloc instead of being refused by name. 0x0012 was M57's: M57 bumped it for two reasons. The header now carries a host record (the macOS product, build and shared-cache UUID) after the magic, which changes its layout, so a recording replays only on the macOS build that made it. And the guest address space is 40 bits, which moved retrace's L2 page-table array from IPA 0x8000 to `PT_L2_IPA`, so a snapshot's page-table bytes mean something different and a pre-M57 snapshot restored under the new layout would be wrong. 0x0011 was M55's: M55 bumped it because a write that returns `EPIPE` on a guest pipe or socket end raises SIGPIPE, so a pre-M55 recording's `EPIPE` would replay with a signal its recording never took. 0x0010 was M54's: M54 bumped it because a successful exec is an `Event::Exec` carrying the new image, and a pre-M54 recording's exec landmark is the M38 refusal. 0x000f was M53's: M53 bumped it because `readv`, `writev`, `preadv` and `pwritev` are translated (a console `writev` is a console write; a forwarded iovec lands as per-entry writes), so a pre-M53 recording of one holds an EFAULT or a wall where this retrace records the transfer. 0x000e was M52's: M52 bumped it because the synthetic clock moves 5 ticks per timebase read, not 0x2400, so a pre-M52 recording carries a clock whose meaning differs (the clock is regenerated, not recorded, but every recorded timeout, sleep deadline and `gettimeofday` out-parameter was computed against it). 0x000d was M51's: M51 bumped it because `Event::Crash` gained `sig` and J1 changes the ESR a recorded instruction abort carries, so a pre-M51 recording is refused whole. 0x000c was M49's: a translation fault's SignalDelivery frame carries SEGV_ACCERR and the store-exclusive rewrite changes the code bytes a snapshot holds, so a pre-M49 recording would replay into a false divergence. 0x000b was M47's, for `mach_vm_map`'s mask.
 
 // Minimal in-tree CRC32 (IEEE) — no external checksum dependency.
 fn crc32(data: &[u8]) -> u32 {
@@ -292,15 +369,45 @@ mod tests {
             Event::Exit { code:0, thread: 0 },
         ]
     }
+    fn addrs() -> ConnAddrs {
+        ConnAddrs { local: vec![16, 2, 0x1f, 0x90, 127, 0, 0, 1], peer: vec![16, 2, 0xc3, 0x50, 127, 0, 0, 1] }
+    }
+    fn hk(fd: u64) -> HostKevent { HostKevent { fd, filter: -1, flags: 0x21, fflags: 7, data: 4096 } }
+    #[test]
+    fn an_outside_wake_and_the_new_notes_round_trip() {
+        let notes = [
+            NetNote::OutsideParked { sent: 0 },
+            NetNote::OutsideParked { sent: 65536 },
+            NetNote::Kevents { events: vec![hk(5), hk(6)] },
+            NetNote::Kevents { events: vec![] },
+            NetNote::Polled { revents: vec![(5, 1), (7, 0x11)] },
+        ];
+        let mut evs: Vec<Event> = notes.iter().cloned().map(|n| Event::Syscall {
+            num: 363, args: [3, 0, 0, 0, 0, 0, 0, 0], ret: 0, ret1: 0, err: false, writes: vec![],
+            thread: 0, clock: 0, net: Some(n) }).collect();
+        evs.push(Event::OutsideWake(OutsideWake {
+            thread: 2, clock: 0xabcd, at: WakeAt::Entry,
+            ready: vec![
+                WakeReady::Fd { fd: 5, revents: 1 },
+                WakeReady::Kqueue { kq: 4, events: vec![hk(5)] },
+                WakeReady::Poll { thread: 1, revents: vec![(5, 1), (6, 4)] },
+            ] }));
+        evs.push(Event::OutsideWake(OutsideWake { thread: 0, clock: 1, at: WakeAt::Idle { pass: 3 }, ready: vec![] }));
+        let f = tempfile();
+        let mut w = Writer::create(&f).unwrap();
+        for e in &evs { w.append(e).unwrap(); }
+        drop(w);
+        assert_eq!(Reader::open(&f).unwrap(), evs);
+    }
     #[test]
     fn a_syscall_with_a_net_note_round_trips() {
         let notes = [
             NetNote::Connect(ConnectVerdict::InProgram { listener: 3 }),
             NetNote::Connect(ConnectVerdict::Refused),
-            NetNote::Connect(ConnectVerdict::Outside),
+            NetNote::Connect(ConnectVerdict::Outside { conn: addrs() }),
             NetNote::Bound { addr: vec![16, 2, 0x1f, 0x90, 127, 0, 0, 1] },
             NetNote::Accepted(AcceptFrom::InProgram),
-            NetNote::Accepted(AcceptFrom::Outside),
+            NetNote::Accepted(AcceptFrom::Outside { conn: addrs() }),
             NetNote::Parked,
         ];
         let evs: Vec<Event> = notes.iter().cloned().map(|n| Event::Syscall {
@@ -500,7 +607,7 @@ mod tests {
     }
 
     #[test]
-    fn the_magic_is_0x17() {
+    fn the_magic_is_0x18() {
         // M24: the trampoline page's vector padding changed from `UDF #0` to `hvc #1` (M23),
         // which is snapshot *content*, not `Event` shape — a pre-M24 snapshot is not merely
         // older, it means something different at the bytes `Box_::restore` re-applies. Two
@@ -525,7 +632,8 @@ mod tests {
         // M63: a recording may hold a child spawn, its wait4 and its kill, which a pre-M63 retrace would replay into a false divergence.
         // M64: every snapshot's vector table ends in `hvc #2`, so a 0x0015 recording is refused by name.
         // M65: a recording carries socket notes (bound addresses, connect verdicts, accept kinds).
-        assert_eq!(TRACE_MAGIC, *b"RT\x00\x17");
+        // M66: a recording carries outside wakes, host readiness, outside parks and each outside connection's addresses.
+        assert_eq!(TRACE_MAGIC, *b"RT\x00\x18");
     }
 
     fn host() -> Host { Host { product: "27.2".into(), build: "26B123".into(), cache_uuid: Some([0x11; 16]) } }
@@ -540,7 +648,7 @@ mod tests {
         body.extend_from_slice(&6u64.to_le_bytes()); body.extend_from_slice(b"26B123");
         body.push(1); body.extend_from_slice(&[0x11; 16]);
         assert_eq!(body.len(), 43);
-        let mut want = b"RT\x00\x17".to_vec();
+        let mut want = b"RT\x00\x18".to_vec();
         want.extend_from_slice(&43u32.to_le_bytes());
         want.extend_from_slice(&crc32(&body).to_le_bytes());
         want.extend_from_slice(&body);
@@ -583,7 +691,7 @@ mod tests {
         let f = named_tempfile("prem57");
         std::fs::write(&f, b"RT\x00\x11rest-of-a-pre-M57-trace").unwrap();
         let msg = Reader::format_skew(&f).unwrap().expect("skew");
-        assert!(msg.contains(r"RT\x00\x11") && msg.contains(r"RT\x00\x17"), "{msg}");
+        assert!(msg.contains(r"RT\x00\x11") && msg.contains(r"RT\x00\x18"), "{msg}");
         assert_eq!(Reader::host(&f).unwrap(), None);
         std::fs::remove_file(&f).ok();
     }

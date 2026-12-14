@@ -166,8 +166,10 @@ fn a_rebuilt_program_opens_without_symbols_and_says_why() {
     assert!(!out.contains("crashy`main"), "{out}");
 }
 
+/// M66 (D9), withdrawing M50's door refusal: a recording that ends at a wall opens, so `retrace lldb` serves it and
+/// starts lldb on it (a stand-in here, which only marks that it ran), and ends with the stand-in's status.
 #[test]
-fn an_incomplete_recording_ends_with_the_servers_line_and_starts_no_lldb() {
+fn an_incomplete_recording_opens_and_starts_lldb() {
     let d = scratch("wall");
     let r = util::run_in(&d, &["record", "-o", "w.retrace", retrace_guest::CF_WALLS, "chroot"], &[], BOUND);
     assert_eq!(r.code, Some(4), "{}", r.stderr);
@@ -176,9 +178,9 @@ fn an_incomplete_recording_ends_with_the_servers_line_and_starts_no_lldb() {
     std::fs::write(&script, format!("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo lldb-1; exit 0; fi\ntouch {}\n", marker.display())).unwrap();
     Command::new("chmod").args(["+x", script.to_str().unwrap()]).status().unwrap();
     let r = util::run_in(&d, &["lldb", "w.retrace"], &[("RETRACE_LLDB", script.to_str().unwrap())], BOUND);
-    assert_eq!(r.code, Some(5), "{}", r.stderr);
-    assert!(r.stderr.contains("GDBSERVER ERROR:"), "{}", r.stderr);
-    assert!(!marker.exists(), "lldb must not have been started");
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert!(!r.stderr.contains("GDBSERVER ERROR:") && !r.stderr.contains("is an incomplete recording"), "{}", r.stderr);
+    assert!(marker.exists(), "lldb was started on the recording");
 }
 
 #[test]

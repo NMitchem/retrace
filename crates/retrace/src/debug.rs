@@ -486,6 +486,9 @@ pub(crate) struct Exec<'a> {
     children: Option<Vec<crate::childsum::Child>>,
     /// M65 D9: the stream index, built by one replay pass at the first read that needs it and kept.
     streams: Option<crate::streams::StreamIndex>,
+    /// M66 D9: whether the program that started this recording's process killed it (`ending::killed_given`), read on the
+    /// first stop at the end of a recording without one and kept.
+    killed: Option<Option<(std::path::PathBuf, usize)>>,
     /// M65 D9: set while a `last-write` runs as the sender-side half of another, which then follows no further
     /// connection: a relay reports its own `received` and `sent` and nests no deeper.
     nested: bool,
@@ -495,15 +498,9 @@ impl<'a> Exec<'a> {
     /// Open at the recording start: P = (1, 0), the first landmark's window, step 0.
     pub(crate) fn new(trace: &'a Path) -> Result<Self, String> {
         let mut cache = CheckpointCache::new(CHECKPOINT_BYTE_BUDGET, CHECKPOINT_COST_GATE_STEPS);
-        // M50 R5: an incomplete recording (no exit, crash or fatal signal at its end: it stopped at a
-        // wall, or its recorder was killed) is refused at the door, for `debug` and `gdbserver` alike,
-        // rather than failing somewhere inside the session.
-        if !cache.decoded(trace)?.is_complete() {
-            return Err(format!("{} is an incomplete recording: it has no exit, crash or fatal signal at \
-                its end, because it stopped at a wall or its recorder was killed. Debugging an incomplete \
-                recording is not supported yet - see {}#incomplete-recordings",
-                trace.display(), retrace_arch::WALLS_URL));
-        }
+        // M66 (D9), withdrawing M50's R5: a recording without an ending (it stopped at a wall, its recorder was
+        // killed, or its program killed it) opens like any other, for `debug` and `gdbserver` alike, whose records
+        // are intact; it ends where its records end, and says how (`ended`).
         let session = checkpointed_seek(trace, &mut cache, 1, 0)?;
         // M19: build the symbol table from the OPENING snapshot, once. It is the image as loaded,
         // which is what every pc in the session refers to. Any failure here — unreadable trace, no
@@ -528,7 +525,7 @@ impl<'a> Exec<'a> {
         Ok(Exec {
             trace, session: Some(session), n: 1, k: 0,
             breakpoints: Vec::new(), watches: Vec::new(), phase: Phase::Bp, cache, readables, epochs,
-            sources, start_cands, children: None, streams: None, nested: false,
+            sources, start_cands, children: None, streams: None, killed: None, nested: false,
         })
     }
 
@@ -621,6 +618,24 @@ impl<'a> Exec<'a> {
     }
 
     pub(crate) fn sess(&self) -> &ReplaySession { self.session.as_ref().expect("live session") }
+
+    /// M66 (D9): how the recording ends when `outcome` is where it stops without an ending; `None` for an exit, a crash
+    /// or a fatal signal. The landmark it names is the recording's own count, the one `replay`'s line names. The
+    /// decision is `ending::ended_with`'s, which `replay` and the gdbserver use too.
+    pub(crate) fn ended_of(&mut self, outcome: &Outcome) -> Option<crate::ending::Ended> {
+        if matches!(outcome, Outcome::Exit { .. } | Outcome::Crash { .. } | Outcome::Signal { .. }) { return None; }
+        let own = self.cache.decoded(self.trace).ok()?;
+        // The parent's recording is read once per session, not at every stop at the end.
+        if self.killed.is_none() {
+            self.killed = Some(crate::ending::killed_given(self.trace, &own));
+        }
+        crate::ending::ended_with(outcome, self.killed.clone().flatten(), own.events().len())
+    }
+
+    /// M66 (D9): `ended_of`'s text, for the gdb-remote server's stop at a terminal it has just parked on.
+    pub(crate) fn ended_text(&mut self, outcome: &Outcome) -> Option<String> {
+        self.ended_of(outcome).map(|e| e.how())
+    }
     /// M43: the cursor `(n, k, phase)` (M41 §3b), for the gdb-remote server.
     pub(crate) fn cursor(&self) -> (usize, u64, Phase) { (self.n, self.k, self.phase) }
     fn sess_mut(&mut self) -> &mut ReplaySession { self.session.as_mut().expect("live session") }
@@ -925,28 +940,37 @@ impl<'a> Exec<'a> {
     }
 
     /// M58 B5: move to (n, k) with phase `Bp` and print `where`'s line. A position the recording does not reach is
-    /// an error naming the last one; the cursor stays where it was.
+    /// an error naming the last one; the cursor stays where it was. M66 (D9): in a recording without an ending a
+    /// position past its last record is not an error: the cursor stops at the last record, which says how it ends.
     fn cmd_goto<W: Write>(&mut self, n: usize, k: u64, out: &mut W) -> Result<(), String> {
         let at = (self.n, self.k, self.phase);
         if let Err(e) = self.reseek(n, k) {
             self.recover(at)?;
-            let last = self.last_position()?;
+            let (last, ended) = self.last_position()?;
+            if let (Some(ended), true) = (ended, (n, k) > last) {
+                self.reseek(last.0, last.1)?;
+                self.phase = Phase::Watch; // the end sits after every hit, as a terminal's park does
+                line(out, format_args!("the recording ends here: {}", ended.how()))?;
+                return self.cmd_where(out);
+            }
             return Err(format!("goto ({n}, {k}): {e}; the recording's last position is ({}, {})", last.0, last.1));
         }
         self.cmd_where(out)
     }
 
-    /// The recording's last position, the terminal's park. The cursor is restored.
-    fn last_position(&mut self) -> Result<(usize, u64), String> {
+    /// The recording's last position, the terminal's park, and how the recording ends when it has no ending. The
+    /// cursor is restored.
+    fn last_position(&mut self) -> Result<((usize, u64), Option<crate::ending::Ended>), String> {
         let at = (self.n, self.k, self.phase);
         let (bps, ws) = (std::mem::take(&mut self.breakpoints), std::mem::take(&mut self.watches));
         let r = self.cmd_continue(&mut std::io::sink());
         let pos = (self.n, self.k);
+        let ended = match &r { Ok(Halt::Terminal(t)) => self.ended_of(&t.outcome), _ => None };
         self.breakpoints = bps;
         self.watches = ws;
         self.recover(at)?;
         match r? {
-            Halt::Terminal(_) => Ok(pos),
+            Halt::Terminal(_) => Ok((pos, ended)),
             h => Err(format!("goto: no end of the recording was reached ({h:?})")),
         }
     }
@@ -1123,10 +1147,21 @@ impl<'a> Exec<'a> {
         Ok(f)
     }
 
+    /// M66: the recording of this run that holds the other end of `conn`, which this recording's read took the byte at `offset` from. Looking
+    /// at other recordings may replay them (a connection two recordings hold is told apart by what each carried), and a process holds one
+    /// VM, so the live session is released first and the cursor put back, as the stream index's pass does.
+    fn find_peer_recording(&mut self, conn: &retrace_trace::ConnAddrs, offset: u64) -> Result<crate::peers::PeerLookup, String> {
+        let at = self.cursor();
+        self.session = None;
+        let found = crate::peers::find_peer(self.trace, conn, offset, true);
+        self.recover(at)?;
+        found
+    }
+
     /// M65 D9: a byte a read call wrote, at the cursor `(n, 0)` after that read, may have come through a stream the
     /// program itself wrote to. When the read is a read-family call on a stream end (the model at the read says so), the
     /// stream index names the send that wrote the byte, and `last-write` continues from the bytes in the sender's buffer
-    /// before that send. `f` holds the syscall outcome and gains `received` for an outside end, or becomes
+    /// before that send. `f` holds the syscall outcome and gains `received` (see `outside_json`) for an outside end, or becomes
     /// `kind: "received"` with `sent` and `sender_last_write`. An answer the index lacks (`Unknown`) leaves today's
     /// output; a failed index pass is an error, never a silent fallback, because it means replay went wrong. The
     /// cursor ends at the read `(n, 0)` as a plain syscall outcome leaves it, so `explain` and `relay` (which read
@@ -1138,14 +1173,19 @@ impl<'a> Exec<'a> {
         let read_family = matches!(rnum, 3 | 396 | 120 | 411 | 29 | 403);
         // Ask the model at the read, never the index: a file or tty read builds nothing.
         if !read_family || !self.sess().is_stream_fd(rargs[0]) { return Ok(()); }
-        let fd = rargs[0];
         if self.streams.is_none() { self.streams = Some(StreamIndex::build(self)?); }
         let found = self.streams.as_ref().expect("built just above").sender_of(n as u64, addr, len);
         match found {
             Received::Unknown => Ok(()),
-            Received::Outside => {
-                line(out, format_args!("it came from outside the program (fd {fd})"))?;
-                f.push(("received", J::Obj(vec![("outside", J::Bool(true)), ("fd", J::UInt(fd))])));
+            Received::Outside { fd, conn, offset } => {
+                // The other program's recording, when the run holds one. A pipe a child holds names no connection, so no recording.
+                let lookup = match &conn {
+                    Some(c) => Some(self.find_peer_recording(c, offset)?),
+                    None => None,
+                };
+                let r = outside_json(fd, conn.as_ref(), offset, lookup.as_ref());
+                line(out, format_args!("{}", outside_line(&r)))?;
+                f.push(("received", r));
                 Ok(())
             }
             Received::Sent(sent) => {
@@ -1240,7 +1280,7 @@ impl<'a> Exec<'a> {
                     let (n0, k0, p0) = (self.n, self.k, self.phase);
                     if self.probe_window_len(n0)? == k0 {
                         self.reseek(n0, k0)?;
-                        let adv = self.sess_mut().advance().map_err(|d|
+                        let adv = self.sess_mut().advance_or_end().map_err(|d|
                             format!("stepi diverged at landmark {} pc {:#x}: {}", d.landmark, d.pc, d.detail))?;
                         match adv {
                             Advance::Exited(report) => return self.park_at_terminal(report, out),
@@ -1271,7 +1311,7 @@ impl<'a> Exec<'a> {
     /// nothing: it reports the terminal as `continue` does and the cursor stays at `(n, 0)`. `None` anywhere else.
     fn step_at_pending_terminal<W: Write>(&mut self, out: &mut W) -> Result<Option<Halt>, String> {
         if self.sess().terminal_pending().is_none() { return Ok(None); }
-        match self.sess_mut().advance().map_err(|d| format!("step diverged at landmark {} pc {:#x}: {}", d.landmark, d.pc, d.detail))? {
+        match self.sess_mut().advance_or_end().map_err(|d| format!("step diverged at landmark {} pc {:#x}: {}", d.landmark, d.pc, d.detail))? {
             Advance::Exited(report) => self.park_at_terminal(report, out).map(Some),
             _ => Err("step: a pending terminal did not end the run".into()),
         }
@@ -1333,9 +1373,20 @@ impl<'a> Exec<'a> {
             // presented as one. Calling a SIGABRT a fault is the same lie that got Event::Crash
             // reuse rejected in the spec, and the debug output would carry it forever.
             Outcome::Signal { sig } => line(out, format_args!("guest terminated by signal {sig}"))?,
-            Outcome::Refused(_) | Outcome::Incomplete(_) => unreachable!("a debugger opens only a complete recording, and replay never refuses one"),
+            // M66 (D9): a recording without an ending ends at its last record, parked as a terminal is, and says how.
+            Outcome::Refused(_) | Outcome::Incomplete(_) => {
+                let how = self.ended_of(&report.outcome).map(|e| e.how()).unwrap_or_default();
+                line(out, format_args!("the recording ends here: {how}"))?
+            }
         }
-        let t = self.sess().landmark();
+        let mut t = self.sess().landmark();
+        // M66 (D9): a wall replay meets while it finishes the last landmark (the deadlock wall after a call that
+        // blocked its last thread) fails that landmark's own seek, as it fails replay's: the last position a session
+        // reaches is the window before it, parked at its trap.
+        if matches!(report.outcome, Outcome::Refused(_)) {
+            let events = self.cache.decoded(self.trace)?.events().len();
+            t = t.min(events.saturating_sub(1)).max(1);
+        }
         let kf = self.probe_window_len(t)?; // drops the live session (one VM per process)
         self.reseek(t, kf)?;
         self.phase = Phase::Watch; // after every hit, the terminal instruction's breakpoint too
@@ -1435,7 +1486,7 @@ impl<'a> Exec<'a> {
                         let (n, k) = (self.n, self.k);
                         self.reseek(n, k)?;
                         self.sess_mut().arm_watchpoints(&ws);
-                        let adv = self.sess_mut().advance().map_err(diverged)?;
+                        let adv = self.sess_mut().advance_or_end().map_err(diverged)?;
                         match adv {
                             Advance::Exited(report) => return self.park_at_terminal(report, out),
                             Advance::WatchSyscall { watched, thread } if self.watch_thread_matches(watched, thread) => {
@@ -1468,7 +1519,7 @@ impl<'a> Exec<'a> {
             self.sess_mut().arm_breakpoints(&bps);
             self.sess_mut().arm_watchpoints(&ws);
             loop {
-                match self.sess_mut().advance().map_err(diverged)? {
+                match self.sess_mut().advance_or_end().map_err(diverged)? {
                     Advance::Break => {
                         let n = self.sess().landmark();
                         let p_hit = self.sess().pc();
@@ -1612,7 +1663,7 @@ impl<'a> Exec<'a> {
                 let (n, k) = (self.n, self.k);
                 self.reseek(n, k)?;
                 self.sess_mut().arm_watchpoints(&ws);
-                let adv = self.sess_mut().advance()
+                let adv = self.sess_mut().advance_or_end()
                     .map_err(|d| format!("step diverged at landmark {} pc {:#x}: {}", d.landmark, d.pc, d.detail));
                 self.sess_mut().clear_watchpoints();
                 match adv? {
@@ -1696,7 +1747,8 @@ impl<'a> Exec<'a> {
                     Outcome::Exit { code } => format!("the guest exited (code {code}) on thread {by}"),
                     Outcome::Crash { pc, esr, far, .. } => format!("thread {by} crashed: pc={pc:#x} far={far:#x} esr={esr:#x}"),
                     Outcome::Signal { sig } => format!("the guest was terminated by signal {sig} on thread {by}"),
-                    Outcome::Refused(_) | Outcome::Incomplete(_) => unreachable!("a debugger opens only a complete recording, and replay never refuses one"),
+                    // M66 (D9): the end of a recording without an ending, on the thread that was running.
+                    Outcome::Refused(_) | Outcome::Incomplete(_) => format!("its last record is on thread {by}"),
                 };
                 Halt::Refused(format!("the recording ended ({what}) before thread {} ran{}",
                     t + 1, if again { " again" } else { "" }))
@@ -2041,13 +2093,18 @@ impl Exec<'_> {
         }
         panics.truncate(SUMMARY_PANIC_CAP);
 
-        // The cursor is at the terminal.
+        // The cursor is at the terminal. M66 (D9): or at the last record of a recording without an ending, which
+        // `ended` describes in place of `ending`, and whose end has no crash to show a backtrace of.
+        let no_ending = self.ended_of(&report.outcome);
         let mut bt = Vec::new();
-        let frames = self.cmd_bt(None, &mut bt)?.into_iter().find(|(k, _)| *k == "frames").map_or(J::Arr(Vec::new()), |(_, v)| v);
+        let frames = if no_ending.is_some() { J::Arr(Vec::new()) } else {
+            self.cmd_bt(None, &mut bt)?.into_iter().find(|(k, _)| *k == "frames").map_or(J::Arr(Vec::new()), |(_, v)| v)
+        };
         // `bt`'s frame lines at the end, as a panic's are printed (a note line is left out, as it is there).
         let end_text: Vec<String> = String::from_utf8_lossy(&bt).lines().filter(|l| l.starts_with('#')).map(str::to_string).collect();
         let (end_pos, end_thread) = ((self.n, self.k), self.sess().current_thread());
         let (kind, ended, extra): (&str, String, Vec<(&'static str, J)>) = match &report.outcome {
+            _ if no_ending.is_some() => ("ended", no_ending.as_ref().map(|e| e.how()).unwrap_or_default(), Vec::new()),
             Outcome::Exit { code } => ("exit", format!("exited with {code}"), vec![("code", J::UInt(*code))]),
             Outcome::Crash { sig, far, .. } => {
                 let name = retrace_arch::signal_name(*sig);
@@ -2063,6 +2120,8 @@ impl Exec<'_> {
         ending.extend(extra);
         ending.extend(self.state_fields().into_iter().filter(|(k, _)| *k != "source_note"));
         ending.push(("frames", frames));
+        // `ending` for a recording that has its ending, `ended` for one that has none; never both.
+        let ending_field = match &no_ending { Some(e) => ("ended", e.json()), None => ("ending", J::Obj(ending)) };
 
         let tail_of = |b: &[u8]| -> Vec<String> {
             let s = String::from_utf8_lossy(b).into_owned();
@@ -2077,7 +2136,7 @@ impl Exec<'_> {
         line(out, format_args!("ended: {ended}"))?;
         // Where a crash or a signal stopped the program: the thread, the position and its backtrace. An exit's
         // backtrace is the runtime's exit path, so it stays in JSON only.
-        if kind != "exit" {
+        if kind != "exit" && no_ending.is_none() {
             line(out, format_args!("{kind} on thread {end_thread} at ({}, {})", end_pos.0, end_pos.1))?;
             for l in &end_text { line(out, format_args!("  {l}"))?; }
         }
@@ -2120,7 +2179,7 @@ impl Exec<'_> {
         }).collect();
         let mut v = vec![
             ("programs", J::Arr(programs.into_iter().map(J::Str).collect())),
-            ("ending", J::Obj(ending)),
+            ending_field,
             ("panics", J::Arr(jpanics)),
             ("threads", J::Arr(threads.into_iter().map(|(t, s, cur)| J::Obj(vec![
                 ("thread", J::UInt(u64::from(t))), ("state", J::Str(s)), ("current", J::Bool(cur))])).collect())),
@@ -2421,6 +2480,8 @@ impl Exec<'_> {
         let summary = self.cmd_summary(&mut std::io::sink())?;
         let field = |k: &str| summary.iter().find(|(key, _)| *key == k).map(|(_, v)| v.clone());
         let ending = field("ending").unwrap_or(J::Null);
+        // M66 (D9): a recording without an ending has `ended` in its summary, and no crash or exit to explain.
+        let no_ending = field("ended").and_then(|j| crate::ending::Ended::from_json(&j));
         let panics = match field("panics") { Some(J::Arr(p)) => p, _ => Vec::new() };
         let tails = format!("{}\n{}", get_str_of(&summary, "stdout_tail"), get_str_of(&summary, "stderr_tail"));
         let own_locs: Vec<Option<(String, u64)>> = panics.iter().take(EXPLAIN_PANIC_CAP).map(|p| {
@@ -2437,8 +2498,9 @@ impl Exec<'_> {
         let ask_of = |n: u64, k: u64| format!("retrace debug {trace} --script 'goto {n} {k}; bt'");
         let pos_of = |j: &J| match get(j, "position") { Some(J::Arr(p)) => match p[..] { [J::UInt(n), J::UInt(k)] => (n, k), _ => (1, 0) }, _ => (1, 0) };
 
-        let kind = get_str(&ending, "kind").unwrap_or("exit").to_string();
+        let kind = if no_ending.is_some() { "ended".to_string() } else { get_str(&ending, "kind").unwrap_or("exit").to_string() };
         let ended = match kind.as_str() {
+            "ended" => no_ending.as_ref().map(|e| e.how()).unwrap_or_default(),
             "exit" => format!("exited with {}", get_u64(&ending, "code").unwrap_or(0)),
             "crash" => format!("killed by {}, fault at {}", get_str(&ending, "signal").unwrap_or("a signal"), get_str(&ending, "fault_address").unwrap_or("?")),
             _ => format!("killed by {}", get_str(&ending, "signal").unwrap_or("a signal")),
@@ -2448,7 +2510,7 @@ impl Exec<'_> {
         let mut notes: Vec<String> = Vec::new();
         let mut jpanics: Vec<J> = Vec::new();
 
-        if kind != "exit" {
+        if kind != "exit" && no_ending.is_none() {
             let t = get_u64(&ending, "thread").unwrap_or(0);
             let (n, k) = pos_of(&ending);
             let frames = get(&ending, "frames").cloned().unwrap_or(J::Null);
@@ -2699,7 +2761,8 @@ impl Exec<'_> {
         }
         for n in &notes { line(out, format_args!("retrace:   note: {n}"))?; }
         line(out, format_args!("retrace:   ask: {ask}"))?;
-        let mut v = vec![("ending", ending), ("panics", J::Arr(jpanics)), ("ask", J::Str(ask)),
+        let end_field = match &no_ending { Some(e) => ("ended", e.json()), None => ("ending", ending) };
+        let mut v = vec![end_field, ("panics", J::Arr(jpanics)), ("ask", J::Str(ask)),
                 ("notes", J::Arr(notes.into_iter().map(J::Str).collect()))];
         if !children.is_empty() { v.push(("children", J::Arr(children.iter().map(|c| c.to_json()).collect()))); }
         Ok(v)
@@ -2726,7 +2789,9 @@ fn children_after_read<W: Write>(out: &mut W, lw: &J, children: &[crate::childsu
     use crate::explain::{get, get_str};
     let name = get(lw, "syscall").and_then(|s| get_str(s, "name")).unwrap_or("");
     let read = matches!(name.strip_suffix("_nocancel").unwrap_or(name), "read" | "readv" | "pread" | "preadv");
-    if get_str(lw, "kind") != Some("syscall") || !read || children.is_empty() || *listed { return Ok(()); }
+    // A read from a connection to another program was named by its connection and recording (`outside_line`), not a file or a pipe.
+    let connection = get(lw, "received").and_then(|r| get(r, "conn")).is_some_and(|c| *c != J::Null);
+    if get_str(lw, "kind") != Some("syscall") || !read || children.is_empty() || *listed || connection { return Ok(()); }
     *listed = true;
     line(out, format_args!("retrace:   it was read from a file or pipe; this run's recorded children:"))?;
     let (all, others) = crate::childsum::for_panics(children, threads, false);
@@ -2764,6 +2829,43 @@ fn loc_text(j: &J) -> String {
         (Some(file), Some(l)) => format!("{f} at {file}:{l}"),
         _ => f.to_string(),
     }
+}
+
+/// M66 (D8): the `received` object of a byte another program sent: the descriptor read, the connection (`null` for a pipe a child holds), the
+/// byte's offset in what that program sent and its recording. `recording` is the one recording that holds the other end and sent the byte, and
+/// `null` when none does or more than one does; then `candidates` lists them. With no connection there is nothing to look for, so it is `null`.
+fn outside_json(fd: u64, conn: Option<&retrace_trace::ConnAddrs>, offset: u64, peer: Option<&crate::peers::PeerLookup>) -> J {
+    use crate::peers::{addr_text, PeerLookup};
+    let path = |p: &std::path::Path| J::Str(p.to_string_lossy().into_owned());
+    let mut v = vec![
+        ("outside", J::Bool(true)),
+        ("fd", J::UInt(fd)),
+        ("conn", conn.map_or(J::Null, |c| J::Obj(vec![("local", J::Str(addr_text(&c.local))), ("peer", J::Str(addr_text(&c.peer)))]))),
+        ("offset", J::UInt(offset)),
+        ("recording", match peer { Some(PeerLookup::Found(p)) => path(p), _ => J::Null }),
+    ];
+    if let Some(PeerLookup::Many(ps)) = peer { v.push(("candidates", J::Arr(ps.iter().map(|p| path(p)).collect()))); }
+    J::Obj(v)
+}
+
+/// M66 (D8): the sentence for a `received` object `outside_json` made, in `last-write`'s text and `explain`'s. A pipe a child holds names no
+/// connection, so it keeps the older words.
+fn outside_line(r: &J) -> String {
+    use crate::explain::{get, get_str, get_u64};
+    let Some(conn) = get(r, "conn").filter(|c| **c != J::Null) else {
+        return format!("it came from outside the program (fd {})", get_u64(r, "fd").unwrap_or(0));
+    };
+    let mut text = format!("it came from another program over {} <-> {}, byte {} of what it sent",
+        get_str(conn, "local").unwrap_or("unknown"), get_str(conn, "peer").unwrap_or("unknown"), get_u64(r, "offset").unwrap_or(0));
+    match (get_str(r, "recording"), get(r, "candidates")) {
+        (Some(p), _) => text += &format!("; its recording is {p}"),
+        (None, Some(J::Arr(ps))) => {
+            let all: Vec<&str> = ps.iter().filter_map(|p| match p { J::Str(s) => Some(s.as_str()), _ => None }).collect();
+            text += &format!("; more than one recording holds that connection: {}", all.join(", "));
+        }
+        (None, _) => text += "; that program was not recorded",
+    }
+    text
 }
 
 /// M65 D9: the line saying a `received` last write's bytes came through a send inside the program.
@@ -2821,6 +2923,10 @@ fn print_writer<W: Write>(out: &mut W, lw: &J, ty: &str, (sn, sk): (u64, u64)) -
         _ => {
             let name = get(lw, "syscall").and_then(|s| get_str(s, "name")).unwrap_or("a system call");
             line(out, format_args!("retrace:   last write: syscall {name} on thread {thread}, ({sn}, {sk})"))?;
+            // M66: a read of another program's bytes says over which connection, at which offset, and in whose recording.
+            if let Some(r) = get(lw, "received").filter(|r| get(r, "outside") == Some(&J::Bool(true))) {
+                line(out, format_args!("retrace:   {}", outside_line(r)))?;
+            }
         }
     }
     Ok(())
@@ -3337,5 +3443,56 @@ mod tests {
         let h = ex.step_thread(0, &mut sink).unwrap();
         assert!(matches!(h, Halt::WatchStepped { watched } if watched == buf0), "{h:?}");
         assert_eq!(ex.cursor(), (1, 9, Phase::Bp));
+    }
+
+    // ---- M66 (D8): the words and the object for a byte another program sent ----
+
+    fn conn_of(local_port: u16, peer_port: u16) -> retrace_trace::ConnAddrs {
+        let sa = |p: u16| { let mut v = vec![16, 2, (p >> 8) as u8, p as u8, 127, 0, 0, 1]; v.resize(16, 0); v };
+        retrace_trace::ConnAddrs { local: sa(local_port), peer: sa(peer_port) }
+    }
+
+    #[test]
+    fn a_byte_from_another_program_is_told_with_its_connection_offset_and_recording() {
+        use crate::peers::PeerLookup;
+        let c = conn_of(5000, 50321);
+        let said = |peer: Option<PeerLookup>| { let j = outside_json(7, Some(&c), 41, peer.as_ref()); (outside_line(&j), j.render()) };
+        let (text, json) = said(Some(PeerLookup::Found("/d/t.bin.child-9.retrace".into())));
+        assert_eq!(text, "it came from another program over 127.0.0.1:5000 <-> 127.0.0.1:50321, byte 41 of what it sent; its recording is /d/t.bin.child-9.retrace");
+        assert_eq!(json, r#"{"outside":true,"fd":7,"conn":{"local":"127.0.0.1:5000","peer":"127.0.0.1:50321"},"offset":41,"recording":"/d/t.bin.child-9.retrace"}"#);
+        let (text, json) = said(Some(PeerLookup::NotRecorded));
+        assert_eq!(text, "it came from another program over 127.0.0.1:5000 <-> 127.0.0.1:50321, byte 41 of what it sent; that program was not recorded");
+        assert!(json.ends_with(r#""offset":41,"recording":null}"#), "{json}");
+        let (text, json) = said(Some(PeerLookup::Many(vec!["/d/a.retrace".into(), "/d/b.retrace".into()])));
+        assert_eq!(text, "it came from another program over 127.0.0.1:5000 <-> 127.0.0.1:50321, byte 41 of what it sent; more than one recording holds that connection: /d/a.retrace, /d/b.retrace");
+        assert!(json.ends_with(r#""recording":null,"candidates":["/d/a.retrace","/d/b.retrace"]}"#), "{json}");
+    }
+
+    /// A pipe a child holds has no connection: `conn` is null, there is no recording to look for, and the words are the older ones.
+    #[test]
+    fn a_byte_from_a_childs_pipe_names_no_connection() {
+        let j = outside_json(4, None, 13, None);
+        assert_eq!(j.render(), r#"{"outside":true,"fd":4,"conn":null,"offset":13,"recording":null}"#);
+        assert_eq!(outside_line(&j), "it came from outside the program (fd 4)");
+    }
+
+    /// `explain` says it where it names the read as the last write of the value: one line under it, in `explain`'s own prefix.
+    #[test]
+    fn explain_names_the_other_program_under_the_read_that_took_the_byte() {
+        use crate::peers::PeerLookup;
+        let r = outside_json(7, Some(&conn_of(5000, 50321)), 2, Some(&PeerLookup::NotRecorded));
+        let lw = J::Obj(vec![("found", J::Bool(true)), ("kind", J::Str("syscall".into())), ("thread", J::UInt(0)),
+            ("syscall", J::Obj(vec![("number", J::UInt(3)), ("name", J::Str("read".into()))])), ("received", r)]);
+        let mut out = Vec::new();
+        print_writer(&mut out, &lw, "u8", (428, 0)).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text, "retrace:   last write: syscall read on thread 0, (428, 0)\n\
+            retrace:   it came from another program over 127.0.0.1:5000 <-> 127.0.0.1:50321, byte 2 of what it sent; that program was not recorded\n");
+        // A read of a file keeps the one line.
+        let plain = J::Obj(vec![("found", J::Bool(true)), ("kind", J::Str("syscall".into())), ("thread", J::UInt(0)),
+            ("syscall", J::Obj(vec![("number", J::UInt(3)), ("name", J::Str("read".into()))]))]);
+        let mut out = Vec::new();
+        print_writer(&mut out, &plain, "u8", (428, 0)).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "retrace:   last write: syscall read on thread 0, (428, 0)\n");
     }
 }

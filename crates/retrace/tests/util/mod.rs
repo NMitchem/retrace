@@ -11,6 +11,8 @@ pub mod hits;
 pub mod rsp;
 /// M58: `cargo test` of a fixture crate through the runner hook (see `cargo.rs`).
 pub mod cargo;
+/// M66: the connections to another program a recording holds, read from its landmarks (see `conns.rs`).
+pub mod conns;
 
 // `.cargo/config.toml`'s `runner` ad-hoc codesigns the binary cargo invokes
 // directly (the test harness) with the hypervisor entitlement, but CARGO_BIN_EXE_retrace
@@ -162,14 +164,24 @@ pub fn run_in(dir: &std::path::Path, args: &[&str], env: &[(&str, &str)], secs: 
     run_bounded_at(Some(dir), bin(), args, env, secs)
 }
 
+/// M66: `run_bounded` with the program's standard input a pipe that nothing ever writes to, and that stays open until the program has
+/// ended: a program that polls its stdin finds it quiet, as it is from a terminal or a parent that has not spoken.
+pub fn run_bounded_quiet_stdin(prog: &str, args: &[&str], env: &[(&str, &str)], secs: u64) -> Bounded {
+    run_bounded_full(None, prog, args, env, secs, true)
+}
+
 fn run_bounded_at(dir: Option<&std::path::Path>, prog: &str, args: &[&str], env: &[(&str, &str)], secs: u64) -> Bounded {
+    run_bounded_full(dir, prog, args, env, secs, false)
+}
+
+fn run_bounded_full(dir: Option<&std::path::Path>, prog: &str, args: &[&str], env: &[(&str, &str)], secs: u64, quiet_stdin: bool) -> Bounded {
     use std::os::unix::process::ExitStatusExt;
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let base = std::env::temp_dir().join(format!("retrace-bounded-{}-{n}", std::process::id()));
     let (out_p, err_p) = (base.with_extension("out"), base.with_extension("err"));
     let mut c = Command::new(prog);
-    c.args(args).env_clear().stdin(std::process::Stdio::null())
+    c.args(args).env_clear().stdin(if quiet_stdin { std::process::Stdio::piped() } else { std::process::Stdio::null() })
         .stdout(std::fs::File::create(&out_p).expect("create stdout file"))
         .stderr(std::fs::File::create(&err_p).expect("create stderr file"));
     for (k, v) in env { c.env(k, v); }

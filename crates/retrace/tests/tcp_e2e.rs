@@ -155,7 +155,9 @@ fn two_recordings_have_the_same_returns() {
     let _ = (std::fs::remove_file(&a), std::fs::remove_file(&b));
 }
 
-/// The record must have kept the listener's host address: the note is on the `listen` landmark.
+/// The record must have kept the listener's host address: the note is on the `listen` landmark. M66: the program's `poll` over its own
+/// listener carries a note too, since a listener is a descriptor the host answers beside the model (a connection from outside is
+/// the host's): the host's `revents` for it, here 0, because the program's own client was taken off the host's queue and is the model's.
 #[test]
 fn the_listen_landmark_carries_the_bound_address() {
     let (_, trace) = matches_native_keep(&["selfpair"]);
@@ -164,10 +166,11 @@ fn the_listen_landmark_carries_the_bound_address() {
         _ => None,
     }).collect();
     let nums: Vec<u64> = notes.iter().map(|(n, _)| *n).collect();
-    assert_eq!(nums, [106, 98, 30], "listen, connect, accept carry a note: {notes:?}");
+    assert_eq!(nums, [106, 98, 230, 30], "listen, connect, the poll over the listener, accept carry a note: {notes:?}");
     assert!(matches!(&notes[0].1, retrace_trace::NetNote::Bound { addr } if addr.len() >= 16 && addr[1] == 2), "{:?}", notes[0]);
     assert!(matches!(&notes[1].1, retrace_trace::NetNote::Connect(retrace_trace::ConnectVerdict::InProgram { .. })), "{:?}", notes[1]);
-    assert!(matches!(&notes[2].1, retrace_trace::NetNote::Accepted(retrace_trace::AcceptFrom::InProgram)), "{:?}", notes[2]);
+    assert!(matches!(&notes[2].1, retrace_trace::NetNote::Polled { revents } if revents.len() == 1 && revents[0].1 == 0), "{:?}", notes[2]);
+    assert!(matches!(&notes[3].1, retrace_trace::NetNote::Accepted(retrace_trace::AcceptFrom::InProgram)), "{:?}", notes[3]);
     let _ = std::fs::remove_file(&trace);
 }
 
@@ -386,8 +389,11 @@ fn a_handled_signal_to_a_parked_socket_call_is_a_wall() {
         ", blocked in recvfrom on a socket: whether the call is interrupted or restarted is not modelled", "signals");
 }
 
-/// Every event of `trace` with its landmark index (the replay session's `idx`).
-fn indexed(trace: &Path) -> Vec<(usize, Event)> { retrace_trace::Reader::open(trace).unwrap().into_iter().enumerate().collect() }
+/// Every event of `trace` with its landmark index (the replay session's `idx`). An `OutsideWake` is not a landmark, so it is
+/// left out and the indexes after it are the session's.
+fn indexed(trace: &Path) -> Vec<(usize, Event)> {
+    retrace_trace::Reader::open(trace).unwrap().into_iter().filter(|e| !matches!(e, Event::OutsideWake(_))).enumerate().collect()
+}
 
 /// A checkpoint at `(from, 0)`, continued to `to`, must equal a cold seek to `(to, 0)`: the thread, the registers, the
 /// parked thread's saved context, the box state (the guest sockets and what the parked calls remember) and memory.
@@ -474,13 +480,15 @@ fn accepttimeo_matches_native() {
     let _ = std::fs::remove_file(&trace);
 }
 
-/// R-T6-parklandmark: a park is a landmark, so a window ends at it. The server thread's accept parks (a `Parked`
-/// landmark carrying the guest's own num and args, no return), and the client thread then runs, building its message,
+/// R-T6-parklandmark: a park is a landmark, so a window ends at it. The server thread's accept parks (a `Parked` or, since M66,
+/// an `OutsideParked` landmark, which an accept on a listener with nothing pending always is: the host may hold a connection the
+/// model does not, so what the wait ends with is recorded; the landmark carries the guest's own num and args, no return), and the client thread then runs, building its message,
 /// inside the window that follows it.
 fn the_server_park(trace: &Path) -> usize {
     let ev = indexed(trace);
     let (i, thread) = ev.iter().find_map(|(i, e)| match e {
-        Event::Syscall { num: 30, thread, ret: 0, err: false, net: Some(retrace_trace::NetNote::Parked), .. } => Some((*i, *thread)),
+        Event::Syscall { num: 30, thread, ret: 0, err: false,
+                         net: Some(retrace_trace::NetNote::Parked | retrace_trace::NetNote::OutsideParked { .. }), .. } => Some((*i, *thread)),
         _ => None,
     }).expect("the server thread's accept parked");
     assert_ne!(thread, 0, "the server thread parked, not main");
@@ -549,16 +557,54 @@ fn a_peer_closing_during_a_parked_write_matches_native() {
 const PEER: &str = retrace_guest::TCP_PEER_DYN;
 const CHILD_LINES: &str = "accept ok\nread 6 bytes: hello\nwrite rc=3\nwaitpid ok exit=0\nclose rc=0\nclose listener rc=0\n";
 
-/// A blocking accept with no other thread and no timer waits for the peer on the host: nothing else can run and no
-/// deadline exists, so both sides grant that one accept a real wait, and the recording carries what it returned.
+/// A blocking accept with no other thread and no timer waits for the peer on the host: the accept parks with nothing sent, the
+/// recorder waits at the idle point for the connection, and the recording carries the wake and then what the accept returned.
 #[test]
 fn child_with_no_timer_accepts_from_the_host() {
     let (out, trace) = matches_native_keep(&["child", PEER]);
     assert_eq!(out, CHILD_LINES);
     let accepted: Vec<_> = retrace_trace::Reader::open(&trace).unwrap().into_iter().filter_map(|e| match e {
         Event::Syscall { num: 30, net: Some(n), .. } => Some(n), _ => None }).collect();
-    assert_eq!(accepted, [retrace_trace::NetNote::Parked, retrace_trace::NetNote::Accepted(retrace_trace::AcceptFrom::Outside)],
-        "the accept parks, then is granted and lands as an accept from outside");
+    assert_eq!(accepted.len(), 2, "{accepted:?}");
+    assert_eq!(accepted[0], retrace_trace::NetNote::OutsideParked { sent: 0 });
+    assert!(matches!(&accepted[1], retrace_trace::NetNote::Accepted(retrace_trace::AcceptFrom::Outside { .. })),
+        "the accept parks, then lands as an accept from outside: {accepted:?}");
+    assert_eq!(outside_wakes(&trace), 1, "one wake, which ended the park");
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// The `OutsideWake`s in the recording, in order (a raw read: a wake is not a landmark, so no debugger position counts one).
+fn outside_wakes(trace: &Path) -> usize {
+    retrace_trace::Reader::open(trace).unwrap().into_iter().filter(|e| matches!(e, Event::OutsideWake(_))).count()
+}
+
+/// The `OutsideParked` landmarks in the recording as `(syscall, sent)`.
+fn outside_parks(trace: &Path) -> Vec<(u64, u64)> {
+    retrace_trace::Reader::open(trace).unwrap().into_iter().filter_map(|e| match e {
+        Event::Syscall { num, net: Some(retrace_trace::NetNote::OutsideParked { sent }), .. } => Some((num, sent)),
+        _ => None,
+    }).collect()
+}
+
+/// A sockaddr's port, in host order (`sockaddr_in` and `sockaddr_in6` both carry it at bytes 2..4, big endian).
+fn sockaddr_port(sa: &[u8]) -> u16 { u16::from_be_bytes([sa[2], sa[3]]) }
+
+/// M66 (D7): an accept that reached the host carries the connection's two addresses, both as the host names them. The
+/// local one is the listener's own (its `Bound` port), and the peer is the child on loopback.
+#[test]
+fn an_outside_accept_carries_both_addresses() {
+    let (_, trace) = matches_native_keep(&["child", PEER]);
+    let notes: Vec<_> = retrace_trace::Reader::open(&trace).unwrap().into_iter().filter_map(|e| match e {
+        Event::Syscall { num, net: Some(n), .. } => Some((num, n)), _ => None }).collect();
+    let bound = notes.iter().find_map(|(num, n)| match n {
+        retrace_trace::NetNote::Bound { addr } if *num == 106 => Some(addr.clone()), _ => None }).expect("the listener's Bound note");
+    let conn = notes.iter().find_map(|(num, n)| match n {
+        retrace_trace::NetNote::Accepted(retrace_trace::AcceptFrom::Outside { conn }) if *num == 30 => Some(conn.clone()), _ => None })
+        .expect("an Accepted(Outside) note");
+    assert_eq!(sockaddr_port(&conn.local), sockaddr_port(&bound), "the accepted connection's local port is the listener's: {conn:?}");
+    assert_eq!(&conn.local[4..8], &[127u8, 0, 0, 1], "the local address is the listener's 127.0.0.1: {conn:?}");
+    assert_eq!((conn.peer[1], &conn.peer[4..8]), (2, &[127u8, 0, 0, 1][..]), "the peer is 127.0.0.1: {conn:?}");
+    assert_ne!(sockaddr_port(&conn.peer), sockaddr_port(&conn.local), "the peer's port is its own: {conn:?}");
     let _ = std::fs::remove_file(&trace);
 }
 
@@ -569,23 +615,30 @@ fn a_spin_like_ctls_records() {
     assert_eq!(matches_native(&["childspin", PEER]), CHILD_LINES);
 }
 
-/// The same program with another thread asleep: the accept waits while a timer runs, and which comes first (the
-/// connection or the timer) would need an order recorded. One wall line, exit 4, reached long before the sleep ends.
+/// The same program with another thread asleep: the accept waits while a timer runs. Before M66 this was a wall (which comes first,
+/// the connection or the timer, would need an order recorded); now the recording holds the order, as the wake the connection
+/// made, and replays it.
 #[test]
-fn an_outside_connection_while_a_timer_runs_is_a_wall() {
-    let line = assert_wall_args(&["childtimer", PEER], 20, "", "thread ",
-        "while its clock runs: deciding whether the connection or a timer comes first would need that order recorded, which retrace does not do",
-        "threads");
-    assert!(line.contains(" waits for a connection from outside the program on fd "), "{line}");
+fn an_outside_connection_while_a_timer_runs_records() {
+    let (out, trace) = matches_native_keep(&["childtimer", PEER]);
+    assert_eq!(out, CHILD_LINES);
+    assert!(outside_wakes(&trace) >= 1, "the connection is a wake in the recording");
+    assert!(outside_parks(&trace).iter().any(|&(num, sent)| num == 30 && sent == 0), "the accept parked: {:?}", outside_parks(&trace));
+    let _ = std::fs::remove_file(&trace);
 }
 
-/// Two threads blocked in accept on two listeners, with nothing else to run: which listener a connection from outside
-/// arrives on first would need that order recorded.
+/// Two threads blocked in accept on two listeners and no peer anywhere: natively this waits for ever, and so does the recording
+/// (it used to end at a wall naming both threads). Both are ended by their bound here, with nothing of retrace's on stderr.
+/// `outside_e2e`'s `two_accepts_record` is the same shape with a connection for each.
 #[test]
-fn two_threads_accepting_from_outside_is_a_wall() {
-    assert_wall_args(&["twoaccept"], 20, "before the accepts\n",
-        "threads 0 and 1 wait for connections from outside the program: which arrives first would need that order recorded, which retrace does not do",
-        "", "threads");
+fn two_threads_accepting_with_no_peer_wait_as_native_does() {
+    let n = util::run_bounded(retrace_guest::TCP_DYN, &["twoaccept"], &[], 5);
+    assert_eq!(n.code, None, "native waits for ever");
+    let (rec, trace) = record_bounded(&["twoaccept"], 5);
+    assert_eq!(rec.code, None, "the recording waits too. stderr:\n{}", rec.stderr);
+    assert_eq!(rec.stdout, b"before the accepts\n", "stderr:\n{}", rec.stderr);
+    assert!(!rec.stderr.contains("retrace: unsupported:") && !rec.stderr.contains("internal error"), "no wall and no bug. stderr:\n{}", rec.stderr);
+    let _ = std::fs::remove_file(&trace);
 }
 
 /// A listener handed to a child by a file action: what the child does with it would not reach the model.
@@ -595,38 +648,197 @@ fn a_listener_handed_to_a_child_is_a_wall() {
         "posix_spawn of a child process that receives descriptor ", ", a listening socket: ", "process-creation");
 }
 
-/// Readiness of a connection to a peer outside the program is not modelled.
+/// The `Kevents` notes a recording carries on its `kevent` (363) landmarks, in order: what each call delivered from the host's kqueue.
+fn kevent_notes(trace: &Path) -> Vec<Vec<retrace_trace::HostKevent>> {
+    retrace_trace::Reader::open(trace).unwrap().into_iter().filter_map(|e| match e {
+        Event::Syscall { num: 363, net: Some(retrace_trace::NetNote::Kevents { events }), .. } => Some(events),
+        _ => None,
+    }).collect()
+}
+
+/// The `Kqueue` parts of the recording's `OutsideWake`s, as `(kqueue, events)`.
+fn kqueue_wakes(trace: &Path) -> Vec<(u64, Vec<retrace_trace::HostKevent>)> {
+    retrace_trace::Reader::open(trace).unwrap().into_iter().filter_map(|e| match e {
+        Event::OutsideWake(w) => Some(w.ready), _ => None,
+    }).flatten().filter_map(|r| match r {
+        retrace_trace::WakeReady::Kqueue { kq, events } => Some((kq, events)), _ => None,
+    }).collect()
+}
+
+/// A lone blocking `kevent` (no timeout, no other thread, no timer) on a kqueue holding an accepted connection from a peer outside the
+/// program returns when the peer's line arrives, as natively. Before M66 this was a wall (the readiness of such a connection comes from
+/// the host); now the call blocks, the recording holds the wake the peer's line made, and the event goes back to the program under its own
+/// descriptor.
 #[test]
-fn kevent_on_an_outside_connection_is_a_wall() {
-    assert_wall_args(&["kqout", PEER], 30, "accept ok\nbefore the kevent\n",
-        "kevent on fd ", ": a socket connected to a peer outside the program; waiting for its readiness is not modelled", "threads");
+fn kevent_on_an_outside_connection_matches_native() {
+    let (out, trace) = matches_native_keep(&["kqout", PEER]);
+    assert_eq!(out, "accept ok\nbefore the kevent\nkevent rc=0\nkevent wait rc=1\nevent: READ eof=0 data=6\nread 6 bytes: hello\nwrite rc=3\n\
+                     waitpid ok exit=0\nclose rc=0\nclose listener rc=0\n");
+    // The event is the host's: one READ event for the guest's own descriptor, with the host's count, either at the call or at a wake.
+    let delivered: Vec<_> = kevent_notes(&trace).into_iter().flatten().chain(kqueue_wakes(&trace).into_iter().flat_map(|(_, e)| e)).collect();
+    assert!(delivered.iter().any(|e| e.filter == -1 && e.data == 6 && e.flags & 0x8000 == 0), "the READ event with its 6 bytes is in the recording: {delivered:?}");
+    assert!(kevent_notes(&trace).iter().any(|n| n.is_empty()), "the registering call's note is an empty list: it has a mirrored knote and delivered no host event");
+    let _ = std::fs::remove_file(&trace);
 }
 
 /// std's `connect_timeout`: a non-blocking connect to a server in another process, `poll(POLLOUT)` for 5 s, a line out
 /// and the echo back.
 #[test]
 fn connect_timeout_to_an_outside_server_records() {
-    let out = matches_native(&["ctimeout", PEER]);
+    let (out, trace) = matches_native_keep(&["ctimeout", PEER]);
     assert_eq!(out, "the peer serves\nconnect rc=-1 errno=EINPROGRESS\npoll out=1\nSO_ERROR=0\nwrite rc=5\npoll in=1\nread rc=5 data=ping\nwaitpid ok exit=0\n");
+    // M66 (D7): the connect's note carries the connection's two addresses, and the peer's port is the one the child printed.
+    let events = retrace_trace::Reader::open(&trace).unwrap();
+    let conn = events.iter().find_map(|e| match e {
+        Event::Syscall { num: 98, net: Some(retrace_trace::NetNote::Connect(retrace_trace::ConnectVerdict::Outside { conn })), .. } => Some(conn.clone()),
+        _ => None,
+    }).expect("the connect's Outside note");
+    assert_eq!((conn.peer[1], &conn.peer[4..8]), (2, &[127u8, 0, 0, 1][..]), "the peer is 127.0.0.1: {conn:?}");
+    assert_eq!((conn.local[1], &conn.local[4..8]), (2, &[127u8, 0, 0, 1][..]), "the local end is 127.0.0.1: {conn:?}");
+    assert_eq!(u64::from(sockaddr_port(&conn.peer)), printed_port(&events), "the peer port is the one the child printed: {conn:?}");
+    assert_ne!(sockaddr_port(&conn.local), sockaddr_port(&conn.peer), "an ephemeral local port: {conn:?}");
+    let _ = std::fs::remove_file(&trace);
 }
 
-/// One thread blocked with no deadline in `kevent` (the mio and tokio shape) or `poll` on a listener, while a peer
-/// outside the program connects: natively it wakes, and retrace cannot wait for that arrival. The wall is decided
-/// from the model alone, so it does not depend on whether the connection has arrived yet.
-fn listener_alone_wall(mode: &str, call: &str, out: &str) {
-    for _ in 0..5 {
-        let line = assert_wall_args(&[mode, PEER], 30, out, "thread 0 waits in ",
-            &format!("thread 0 waits in {call} for a connection from outside the program on fd "), "threads");
-        assert!(line.ends_with(&format!(": waking it would need that arrival recorded, which retrace does not do - see {WALLS}#threads")), "{line}");
-        assert!(!line.contains("DEADLOCK"), "{line}");
+/// The decimal number the child wrote to the pipe the program read before its `connect`, from the one-byte reads' recorded
+/// bytes. A read that changed nothing (the same digit twice into one buffer) leaves no write, so it repeats the last byte.
+fn printed_port(events: &[Event]) -> u64 {
+    let mut text = String::new();
+    let mut last: Option<u8> = None;
+    for e in events {
+        match e {
+            Event::Syscall { num: 98, .. } => break,
+            Event::Syscall { num: 3 | 396, args, ret: 1, err: false, writes, .. } if args[2] == 1 => {
+                let at = writes.iter().find(|w| w.ipa <= args[1] && args[1] < w.ipa + w.bytes.len() as u64)
+                    .map(|w| w.bytes[(args[1] - w.ipa) as usize]);
+                let Some(b) = at.or(last) else { panic!("a one-byte read with no recorded byte and none before it: {e:?}") };
+                last = Some(b);
+                if b == b'\n' { break; }
+                text.push(b as char);
+            }
+            _ => {}
+        }
     }
+    text.parse().unwrap_or_else(|_| panic!("the child's line is not a number: {text:?}"))
 }
 
-#[test]
-fn kevent_waiting_on_a_listener_alone_is_a_wall() { listener_alone_wall("kqwait", "kevent", "before the wait\nkevent add rc=0\n"); }
+/// Every note a recording carries, with the call it is on.
+fn net_notes(trace: &Path) -> Vec<(u64, retrace_trace::NetNote)> {
+    retrace_trace::Reader::open(trace).unwrap().into_iter().filter_map(|e| match e {
+        Event::Syscall { num, net: Some(n), .. } => Some((num, n)), _ => None }).collect()
+}
 
+/// M66 review I2: the host stops naming a peer once it resets (`getpeername` fails with EINVAL, measured on macOS 27.2, while `getsockname`
+/// still works), and a peer that reset before the program's accept is the program's own affair, not a failure of record. The peer connects
+/// and closes with SO_LINGER 0, so the connection is queued and reset when the program accepts it: natively the accept still returns it
+/// with the peer's address, and its read is ECONNRESET. Record carries on and the note's `peer` is empty. The peer waits 300 ms after its
+/// close and then prints `done` on a pipe the program reads, so the reset has reached the listener's side before the accept.
 #[test]
-fn poll_waiting_on_a_listener_alone_is_a_wall() { listener_alone_wall("pollwait", "poll", "before the wait\n"); }
+fn a_peer_that_resets_before_the_accept_is_recorded_with_an_empty_peer() {
+    let (out, trace) = matches_native_keep(&["rstqueued", PEER]);
+    assert_eq!(out, "the peer is done: yes\naccept ok len=16 fam=inet ip=127.0.0.1\nread rc=-1 errno=ECONNRESET\nwaitpid ok exit=0\n");
+    let notes = net_notes(&trace);
+    let bound = notes.iter().find_map(|(_, n)| match n { retrace_trace::NetNote::Bound { addr } => Some(addr.clone()), _ => None }).expect("Bound");
+    let conns: Vec<_> = notes.iter().filter_map(|(num, n)| match n {
+        retrace_trace::NetNote::Accepted(retrace_trace::AcceptFrom::Outside { conn }) if *num == 30 => Some(conn.clone()), _ => None }).collect();
+    assert_eq!(conns.len(), 1, "one accept from outside: {notes:?}");
+    assert!(conns[0].peer.is_empty(), "the reset peer has no name: {:?}", conns[0]);
+    assert_eq!(conns[0].local, bound, "the local end is still named: {:?}", conns[0]);
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// The same reset peer, taken off the listener's queue by the program's own connect (record looks for the program's connection among the
+/// queued ones, and holds the others for the program's accept). It is named when it is taken, with an empty `peer`, and the program's
+/// first accept returns it with the address the host's own accept gave, as natively; the second is the program's own connection.
+#[test]
+fn a_reset_connection_taken_off_the_queue_by_the_programs_own_connect_is_recorded_with_an_empty_peer() {
+    let (out, trace) = matches_native_keep(&["rstheld", PEER]);
+    assert_eq!(out, "the peer is done: yes\nconnect rc=-1 errno=EINPROGRESS\naccept 1 ok len=16 fam=inet ip=127.0.0.1\n\
+                     accept 2 ok len=16 fam=inet ip=127.0.0.1\nwaitpid ok exit=0\n");
+    let notes = net_notes(&trace);
+    let bound = notes.iter().find_map(|(_, n)| match n { retrace_trace::NetNote::Bound { addr } => Some(addr.clone()), _ => None }).expect("Bound");
+    let kinds: Vec<_> = notes.iter().filter(|(num, _)| *num == 30).map(|(_, n)| n.clone()).collect();
+    assert_eq!(kinds.len(), 2, "two accepts: {notes:?}");
+    match &kinds[0] {
+        retrace_trace::NetNote::Accepted(retrace_trace::AcceptFrom::Outside { conn }) => {
+            assert!(conn.peer.is_empty(), "the reset peer has no name: {conn:?}");
+            assert_eq!(conn.local, bound, "the local end is still named: {conn:?}");
+        }
+        other => panic!("the first accept is the reset connection from outside: {other:?}"),
+    }
+    assert_eq!(kinds[1], retrace_trace::NetNote::Accepted(retrace_trace::AcceptFrom::InProgram));
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// M66 review I1: a connect to another machine that is still in progress has no peer for the host to name, so record takes the peer from
+/// the address the program passed. Rust's std leaves `sin_len` 0 in it, so the length is the call's own (`args[2]`), not that byte: the
+/// peer is the whole `sockaddr_in` with its port and address, not two bytes. Needs a route to 192.0.2.1 (TEST-NET-1) that leaves the connect in
+/// progress; without one the connect fails at once and there is nothing to record.
+#[test]
+fn an_in_progress_connect_to_another_machine_with_no_sa_len_records_its_peer() {
+    let n = native(&["nolen"]);
+    if n.stdout != b"connect rc=-1 errno=EINPROGRESS\n" {
+        util::announce(&format!("SKIPPED an_in_progress_connect_to_another_machine_with_no_sa_len_records_its_peer: no route to 192.0.2.1 here, so the connect is not left in progress ({:?})",
+                                String::from_utf8_lossy(&n.stdout)));
+        return;
+    }
+    let (out, trace) = matches_native_keep(&["nolen"]);
+    assert_eq!(out, "connect rc=-1 errno=EINPROGRESS\n");
+    let notes = net_notes(&trace);
+    let conn = notes.iter().find_map(|(num, n)| match n {
+        retrace_trace::NetNote::Connect(retrace_trace::ConnectVerdict::Outside { conn }) if *num == 98 => Some(conn.clone()), _ => None })
+        .expect("the connect's Outside note");
+    assert_eq!(conn.peer[..8], [16, 2, 0, 9, 192, 0, 2, 1], "sa_len 16, AF_INET, port 9, 192.0.2.1: {conn:?}");
+    assert_eq!(conn.peer.len(), 16, "{conn:?}");
+    assert_eq!(conn.local[1], 2, "the local end is the host's own: {conn:?}");
+    assert_ne!(sockaddr_port(&conn.local), 0, "{conn:?}");
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// The mio and tokio shape: one thread blocked with no deadline in `kevent` on a kqueue holding a listener, while a peer outside the program
+/// connects. Natively it wakes with one pending connection. Before M66 this was a wall (waking it would need the arrival recorded); now the
+/// arrival is the wake the peer's connect made, and the event is the host's.
+#[test]
+fn kevent_waiting_on_a_listener_alone_matches_native() {
+    let (out, trace) = matches_native_keep(&["kqwait", PEER]);
+    assert_eq!(out, "before the wait\nkevent add rc=0\nkevent wait rc=1\nevent: READ eof=0 data=1\naccept ok\nread 6 bytes\nwrite rc=3\nwaitpid ok exit=0\n");
+    // The peer starts connecting as it is spawned, so the connection may arrive before the call (the call's own look finds it) or while it
+    // waits (a wake): either way the event is the host's, a READ with the one pending connection.
+    let delivered: Vec<_> = kevent_notes(&trace).into_iter().flatten().chain(kqueue_wakes(&trace).into_iter().flat_map(|(_, e)| e)).collect();
+    assert!(delivered.iter().any(|e| e.filter == -1 && e.data == 1 && e.flags & 0x8000 == 0),
+        "the READ event of one pending connection is in the recording: {delivered:?}");
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// The same wait through `poll`: one thread blocked with no deadline in `poll(POLLIN)` on a listener while a peer outside the program connects.
+/// Before M66 this was a wall (waking it would need the arrival recorded); now the call blocks on the host's answer, and the recording holds
+/// it: the call's note names the listener with nothing ready, and the wake the peer's connect made carries its `POLLIN`.
+#[test]
+fn poll_waiting_on_a_listener_alone_matches_native() {
+    let (out, trace) = matches_native_keep(&["pollwait", PEER]);
+    assert_eq!(out, "before the wait\npoll rc=1\naccept ok\nread 6 bytes\nwrite rc=3\nwaitpid ok exit=0\n");
+    let calls: Vec<Option<Vec<(u64, i16)>>> = retrace_trace::Reader::open(&trace).unwrap().into_iter().filter_map(|e| match e {
+        Event::Syscall { num: 230 | 417, net, .. } => Some(match net {
+            Some(retrace_trace::NetNote::Polled { revents }) => Some(revents),
+            None => None,
+            other => panic!("a poll landmark carries a Polled note or none: {other:?}"),
+        }),
+        _ => None,
+    }).collect();
+    assert_eq!(calls.len(), 1, "one poll call: {calls:?}");
+    let note = calls[0].as_ref().expect("a poll over a listener notes the host's answer for it");
+    assert_eq!(note.len(), 1, "the listener is the only member the host answers: {note:?}");
+    // The peer starts connecting as it is spawned, so the connection may be queued before the call (its own look finds it) or arrive while
+    // it waits (a wake): either way the listener's `POLLIN` is in the recording.
+    let woken: Vec<(u64, i16)> = retrace_trace::Reader::open(&trace).unwrap().into_iter().filter_map(|e| match e {
+        Event::OutsideWake(w) => Some(w.ready), _ => None,
+    }).flatten().filter_map(|r| match r {
+        retrace_trace::WakeReady::Poll { revents, .. } => Some(revents), _ => None,
+    }).flatten().collect();
+    assert!(note[0].1 & 1 != 0 || woken.iter().any(|&(fd, rv)| fd == note[0].0 && rv & 1 != 0),
+        "the listener's POLLIN reaches the trace, in the call's note or in a wake: {note:?} {woken:?}");
+    let _ = std::fs::remove_file(&trace);
+}
 
 // ---- M65 task 10d: a blocking read on a connection from a peer outside the program ----
 // The peer here is `tcp_peer_dyn slowsend`: it connects at once and sends "late\n" 1.5 s after the program's go, a byte the
@@ -637,52 +849,51 @@ fn poll_waiting_on_a_listener_alone_is_a_wall() { listener_alone_wall("pollwait"
 // and the program's clock stood still. Natively another thread runs, or a timer fires, while the read waits; a recording
 // that froze both could never come to the program's next step (charpente's proxy test hung for good this way).
 
-/// The one wall line of a blocking call on an outside connection, with `<call>` and `<fd>` taken from it: the text before and
-/// after them is asserted by value. `calls` are the names the guest's libc may reach the call by (the plain and the
-/// `_nocancel` twin), and `tail` is everything after `fd <fd>`.
-fn outside_wait_wall(mode: &str, stdout: &str, calls: &[&str], tail: &str) { outside_wait_wall_args(&[mode, PEER], stdout, calls, tail) }
-
-fn outside_wait_wall_args(args: &[&str], stdout: &str, calls: &[&str], tail: &str) {
-    let line = assert_wall_args(args, 20, stdout, "thread 0 waits in ", tail, "threads");
-    let rest = line.strip_prefix("retrace: unsupported: thread 0 waits in ").unwrap();
-    let (call, rest) = rest.split_once(" on fd ").unwrap_or_else(|| panic!("{line}"));
-    assert!(calls.contains(&call), "the call is named as {calls:?}: {line}");
-    let (fd, _) = rest.split_once(", connected to a program outside this one, ").unwrap_or_else(|| panic!("{line}"));
-    assert!(!fd.is_empty() && fd.bytes().all(|b| b.is_ascii_digit()), "the fd is a number: {line}");
+/// Native, then the recording and two replays (`matches_native_keep`), with what M66 added to the recording: the wait on the other
+/// program is parked (`OutsideParked`, `sent` 0 for a read; a write may have moved a first piece) and ended by an `OutsideWake`.
+/// `call` is the park's syscall numbers (the plain and the `_nocancel` twin). Returns the recording's path for more assertions.
+fn outside_wait_records(args: &[&str], stdout: &str, call: [u64; 2]) -> PathBuf {
+    let (out, trace) = matches_native_keep(args);
+    assert_eq!(out, stdout, "{args:?}");
+    assert!(outside_parks(&trace).iter().any(|&(num, _)| call.contains(&num)),
+        "the call parked on the other program: {:?}", outside_parks(&trace));
+    assert!(outside_wakes(&trace) >= 1, "the peer's answer is a wake in the recording");
+    trace
 }
 
-const READ_CALLS: [&str; 2] = ["read", "read_nocancel"];
-const COULD_RUN: &str = ", connected to a program outside this one, while thread 1 could run: what runs during the wait would need that \
-    order recorded, which retrace does not do";
+const READ_NUMS: [u64; 2] = [3, 396];
+const READV_NUMS: [u64; 2] = [120, 411];
+const WRITE_NUMS: [u64; 2] = [4, 397];
 
-/// A thread sleeps 300 ms while main reads from a peer that answers after 1.5 s: natively `timer` prints first. Which of
-/// the timer and the peer comes first would need that order recorded, so the recording ends at once, before the sleep
-/// is over and with `timer` unprinted.
+/// A thread sleeps 300 ms while main reads from a peer that answers after 1.5 s: natively `timer` prints first. Before M66 this
+/// was a wall (which of the timer and the peer comes first would need that order recorded); now the sleeper's timer fires while
+/// the read is parked, and the peer's answer is the wake after it.
 #[test]
-fn a_read_on_an_outside_connection_while_a_timer_runs_is_a_wall() {
-    outside_wait_wall("childreadtimer", "accept ok\nbefore the read\n", &READ_CALLS,
-        ", connected to a program outside this one, while its clock runs: deciding whether the peer or a timer comes first \
-         would need that order recorded, which retrace does not do");
+fn a_read_on_an_outside_connection_while_a_timer_runs_records() {
+    let trace = outside_wait_records(&["childreadtimer", PEER], "accept ok\nbefore the read\ntimer\nread 5 bytes: late\nwaitpid ok exit=0\n", READ_NUMS);
+    let _ = std::fs::remove_file(&trace);
 }
 
-/// A thread that has not run yet when main reads: natively it prints `worker` while main waits. What runs during the
-/// wait would need that order recorded; the wall names the thread that could run.
+/// A thread that has not run yet when main reads: natively it prints `worker` while main waits. It runs while the read is parked.
 #[test]
-fn a_read_on_an_outside_connection_while_another_thread_could_run_is_a_wall() {
-    outside_wait_wall("childreadrun", "accept ok\n", &READ_CALLS, COULD_RUN);
+fn a_read_on_an_outside_connection_while_another_thread_could_run_records() {
+    let trace = outside_wait_records(&["childreadrun", PEER], "accept ok\nworker\nread 5 bytes: late\nwaitpid ok exit=0\n", READ_NUMS);
+    let _ = std::fs::remove_file(&trace);
 }
 
 /// The same through `readv`, which record's iovec arm handles on its own.
 #[test]
-fn a_readv_on_an_outside_connection_while_another_thread_could_run_is_a_wall() {
-    outside_wait_wall("childreadvrun", "accept ok\n", &["readv", "readv_nocancel"], COULD_RUN);
+fn a_readv_on_an_outside_connection_while_another_thread_could_run_records() {
+    let trace = outside_wait_records(&["childreadvrun", PEER], "accept ok\nworker\nreadv 5 bytes: late\nwaitpid ok exit=0\n", READV_NUMS);
+    let _ = std::fs::remove_file(&trace);
 }
 
-/// The write side: the peer does not read, so non-blocking writes fill the send buffer (until it is steady: the first
-/// EAGAIN is not a full buffer), and a blocking `write` that would wait for room, with a thread that could run, is the same wall.
+/// The write side: the peer does not read at first, so non-blocking writes fill the send buffer (until it is steady: the first
+/// EAGAIN is not a full buffer), and a blocking `write` that would wait for room parks while the thread that could run, runs.
 #[test]
-fn a_write_on_an_outside_connection_while_another_thread_could_run_is_a_wall() {
-    outside_wait_wall("childwriterun", "accept ok\nsend buffer full: yes\n", &["write", "write_nocancel"], COULD_RUN);
+fn a_write_on_an_outside_connection_while_another_thread_could_run_records() {
+    let trace = outside_wait_records(&["childwriterun", PEER], "accept ok\nsend buffer full: yes\nworker\nwrite rc=65536\nwaitpid ok exit=0\n", WRITE_NUMS);
+    let _ = std::fs::remove_file(&trace);
 }
 
 /// The read's own `SO_RCVTIMEO` (200 ms) ends the wait before the sleeper's 3 s and before the peer's bytes, so the host
@@ -710,29 +921,32 @@ fn a_read_on_an_outside_connection_with_nothing_else_to_run_matches_native() {
 }
 
 /// Task 10f: the peer's delay counts from the program's go, so a program slow to reach the call (`lag`: 2 s after the accept,
-/// longer than the peer's 1.5 s) meets the same walls. Counted from the peer's own start, each of these failed (no wall, or
+/// longer than the peer's 1.5 s) meets the same waits. Counted from the peer's own start, each of these failed (no wall, or
 /// the wrong output), as the final gate's `childwriterun` did under load: by the call the host showed the peer's answer and
-/// the call was forwarded.
+/// the call was forwarded. Since M66 each records, with the same lines as without `lag`.
 #[test]
-fn a_write_wall_holds_for_a_program_slow_to_reach_the_call() {
-    outside_wait_wall_args(&["childwriterun", PEER, "lag"], "accept ok\nsend buffer full: yes\n", &["write", "write_nocancel"], COULD_RUN);
+fn a_write_that_would_wait_records_for_a_program_slow_to_reach_the_call() {
+    let trace = outside_wait_records(&["childwriterun", PEER, "lag"],
+        "accept ok\nsend buffer full: yes\nworker\nwrite rc=65536\nwaitpid ok exit=0\n", WRITE_NUMS);
+    let _ = std::fs::remove_file(&trace);
 }
 
 #[test]
-fn a_read_wall_for_a_runnable_thread_holds_for_a_program_slow_to_reach_the_call() {
-    outside_wait_wall_args(&["childreadrun", PEER, "lag"], "accept ok\n", &READ_CALLS, COULD_RUN);
+fn a_read_beside_a_runnable_thread_records_for_a_program_slow_to_reach_the_call() {
+    let trace = outside_wait_records(&["childreadrun", PEER, "lag"], "accept ok\nworker\nread 5 bytes: late\nwaitpid ok exit=0\n", READ_NUMS);
+    let _ = std::fs::remove_file(&trace);
 }
 
 #[test]
-fn a_read_wall_for_a_timer_holds_for_a_program_slow_to_reach_the_call() {
-    outside_wait_wall_args(&["childreadtimer", PEER, "lag"], "accept ok\nbefore the read\n", &READ_CALLS,
-        ", connected to a program outside this one, while its clock runs: deciding whether the peer or a timer comes first \
-         would need that order recorded, which retrace does not do");
+fn a_read_beside_a_timer_records_for_a_program_slow_to_reach_the_call() {
+    let trace = outside_wait_records(&["childreadtimer", PEER, "lag"],
+        "accept ok\nbefore the read\ntimer\nread 5 bytes: late\nwaitpid ok exit=0\n", READ_NUMS);
+    let _ = std::fs::remove_file(&trace);
 }
 
 #[test]
-fn an_accept_wall_beside_a_read_holds_for_a_program_slow_to_reach_the_call() {
-    accept_beside_read_wall_args(&["childacceptread", PEER, "lag"]);
+fn an_accept_beside_a_read_records_for_a_program_slow_to_reach_the_call() {
+    accept_beside_read_records(&["childacceptread", PEER, "lag"]);
 }
 
 /// The two rows that compare with native and depend on the wait's length: the read's own 200 ms timeout comes before the peer's
@@ -771,6 +985,70 @@ fn a_big_write_to_an_end_that_shut_its_read_side_ends_as_native_does() {
     }
     let _ = std::fs::remove_file(&trace);
 }
+
+/// M66 Task 3b (Ruling R-BW1). The piece the recorder writes to the host first (the model's whole 256 KiB, `host_write_exact`)
+/// races the reset the host sends back from the end that shut its read side: natively the reset lands before the write is done
+/// about 4 times in 100 (EPIPE or ECONNRESET, from the write itself), and when the writer is descheduled mid-write far more
+/// often. The recorder treated that answer as its own bug (the banner, exit 70, "the model said the host would take them"), though the
+/// model already says this write resets its writer and the peer discards the bytes whichever the host took. `RETRACE_HOST_SNDBUF`
+/// (a debug-build seam on the record side) shrinks the host's send buffer so the write must wait for ACKs and the reset lands
+/// inside it every time. What is pinned is what the program sees: record's lines are the ones of the run where the host
+/// takes the piece whole (`a_big_write_to_an_end_that_shut_its_read_side_ends_as_native_does`), whichever way the race went,
+/// native's own are among the allowed ones, the recording ends at no bug, and both replays repeat it.
+fn a_reset_that_lands_mid_write(mode: &str, call: &str) {
+    let lines = |first: &str| format!("shutdown SHUT_RD rc=0\n{call} rc=-1 errno={first}\nwrite again rc=-1 errno=EPIPE\nclient read rc=-1 errno=ECONNRESET\n");
+    let n = native(&[mode]);
+    assert_eq!(n.code, Some(0));
+    let nout = String::from_utf8_lossy(&n.stdout).into_owned();
+    assert!(nout == lines("EPIPE") || nout == lines("ECONNRESET"), "native: {nout}");
+    let trace = trace_path();
+    let argv = ["record", "-o", trace.to_str().unwrap(), retrace_guest::TCP_DYN, mode];
+    let rec = util::run_bounded(util::bin(), &argv, &[("RETRACE_HOST_SNDBUF", "16384")], BOUND);
+    let out = String::from_utf8_lossy(&rec.stdout).into_owned();
+    assert_eq!((rec.code, rec.stderr.as_str()), (Some(0), ""), "record: {out}");
+    assert_eq!(out, lines("EPIPE"), "record");
+    for k in 1..=2 {
+        let rp = util::run_bounded(util::bin(), &["replay", trace.to_str().unwrap()], &[], BOUND);
+        assert_eq!((rp.code, rp.stdout.as_slice(), rp.stderr.as_str()), (Some(0), rec.stdout.as_slice(), ""), "replay {k}");
+    }
+    let _ = std::fs::remove_file(&trace);
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "RETRACE_HOST_SNDBUF is a debug-build seam, so without it the race is not forced")]
+fn a_reset_that_lands_mid_write_does_not_stop_the_recording() { a_reset_that_lands_mid_write("shutrdbig", "write"); }
+
+/// The same through one `writev` of three entries (`guest_iovec`'s clip loop, the second copy of the assumption).
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "RETRACE_HOST_SNDBUF is a debug-build seam, so without it the race is not forced")]
+fn a_reset_that_lands_mid_writev_does_not_stop_the_recording() { a_reset_that_lands_mid_write("shutrdbigv", "writev"); }
+
+/// A non-blocking write of 1 MiB to such an end (`write` or one `writev` of three entries): the model takes its 262144 bytes of room and
+/// resets the writer, and the program is answered that count, as it is when the host takes them whole. With the host's send buffer
+/// cut the piece is short, the rest waits for room, and the reset lands while it waits and leaves `POLLHUP` and never `POLLOUT`: that wait
+/// ends at the reset, where it used to wait out `CATCH_UP_SECS` and end the recording at a second bug (`host_write_exact`'s wait, and
+/// the same wait in `guest_iovec`'s clip loop). Native's count is whatever its buffer took, so these rows are pinned by value.
+fn a_reset_that_lands_while_a_clipped_write_waits(mode: &str, call: &str) {
+    let want = format!("shutdown SHUT_RD rc=0\n{call} took bytes: yes\nwrite again rc=-1 errno=EPIPE\nclient read rc=-1 errno=ECONNRESET\n");
+    let trace = trace_path();
+    let argv = ["record", "-o", trace.to_str().unwrap(), retrace_guest::TCP_DYN, mode];
+    let rec = util::run_bounded(util::bin(), &argv, &[("RETRACE_HOST_SNDBUF", "16384")], 60);
+    let out = String::from_utf8_lossy(&rec.stdout).into_owned();
+    assert_eq!((rec.code, rec.stderr.as_str(), out.as_str()), (Some(0), "", want.as_str()), "record");
+    for k in 1..=2 {
+        let rp = util::run_bounded(util::bin(), &["replay", trace.to_str().unwrap()], &[], BOUND);
+        assert_eq!((rp.code, rp.stdout.as_slice(), rp.stderr.as_str()), (Some(0), rec.stdout.as_slice(), ""), "replay {k}");
+    }
+    let _ = std::fs::remove_file(&trace);
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "RETRACE_HOST_SNDBUF is a debug-build seam, so without it the race is not forced")]
+fn a_reset_that_lands_while_a_clipped_write_waits_for_room_ends_the_wait() { a_reset_that_lands_while_a_clipped_write_waits("shutrdbignb", "write"); }
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "RETRACE_HOST_SNDBUF is a debug-build seam, so without it the race is not forced")]
+fn a_reset_that_lands_while_a_clipped_writev_waits_for_room_ends_the_wait() { a_reset_that_lands_while_a_clipped_write_waits("shutrdbignbv", "writev"); }
 
 // ---- M65 task 10e: the post-acceptance review's fixes ----
 
@@ -819,14 +1097,15 @@ fn a_write_back_to_the_writer_a_shut_read_side_reset_matches_native() {
 
 /// A `recv(MSG_WAITALL)` of 5 bytes when 3 are there and the rest come at 1.5 s, with a timer due at 300 ms: it still waits,
 /// so the clock runs while it does, and natively `timer` prints first. Counted ready by `POLLIN` alone, it was forwarded and
-/// waited for the peer's second part with the timer unrun (no wall, `timer` last).
+/// waited for the peer's second part with the timer unrun (no wall, `timer` last). Parked, with the host's `POLLIN` taken off
+/// while fewer than the 5 bytes are there, the timer fires first and the recv is woken by the peer's second part (M66).
 #[test]
-fn a_waitall_recv_for_more_than_the_host_holds_is_a_wait_while_a_timer_runs() {
-    let line = assert_wall_args(&["childwaitall", PEER], 20, "accept ok\nbefore the read\n", "thread 0 waits in ",
-        ", connected to a program outside this one, while its clock runs: deciding whether the peer or a timer comes first \
-         would need that order recorded, which retrace does not do", "threads");
-    assert!(line.starts_with("retrace: unsupported: thread 0 waits in recvfrom on fd ")
-            || line.starts_with("retrace: unsupported: thread 0 waits in recvfrom_nocancel on fd "), "{line}");
+fn a_waitall_recv_for_more_than_the_host_holds_waits_while_a_timer_runs() {
+    let (out, trace) = matches_native_keep(&["childwaitall", PEER]);
+    assert_eq!(out, "accept ok\nbefore the read\ntimer\nrecv 5 bytes: late\nwaitpid ok exit=0\n");
+    assert!(outside_parks(&trace).iter().any(|&(num, _)| matches!(num, 29 | 403)), "the recv parked: {:?}", outside_parks(&trace));
+    assert!(outside_wakes(&trace) >= 1, "the peer's second part is a wake");
+    let _ = std::fs::remove_file(&trace);
 }
 
 /// The control: the peer sends 5 bytes and closes, and a `recv(MSG_WAITALL)` of 10 returns the 5 at the close, as natively. The
@@ -838,33 +1117,26 @@ fn a_waitall_recv_the_peers_close_ends_matches_native() {
     assert_eq!(out, "accept ok\nrecv 5 bytes: late\nwaitpid ok exit=0\n");
 }
 
-/// The tail of the new wall's line, after `fd <l> while thread 0 waits in <call> on fd <fd>`.
-const ACCEPT_BESIDE_READ: &str = ", connected to a program outside this one: which comes first would need that order recorded, which retrace does not do";
-
 /// A thread waits in `accept` on a listener, and main blocks in a `read` on a connection to the first peer (bytes 1.5 s after
-/// its go) while a second peer connects to the listener 0.5 s after its own go: natively the accept returns first. The read waits on the host with
-/// no deadline in the program, and the accept thread, which is not runnable, never gets the connection: it is a wall that names
-/// both calls. (Before the fix: no wall, and `read 5 bytes` printed before `thread accept ok`.)
-fn accept_beside_read_wall(mode: &str) { accept_beside_read_wall_args(&[mode, PEER]) }
-
-fn accept_beside_read_wall_args(args: &[&str]) {
-    let line = assert_wall_args(args, 20, "accept ok\nbefore the read\n", "thread 1 waits for a connection from outside the program on fd ",
-        ACCEPT_BESIDE_READ, "threads");
-    let rest = line.strip_prefix("retrace: unsupported: thread 1 waits for a connection from outside the program on fd ").unwrap();
-    let (l, rest) = rest.split_once(" while thread 0 waits in ").unwrap_or_else(|| panic!("{line}"));
-    assert!(!l.is_empty() && l.bytes().all(|b| b.is_ascii_digit()), "the listener's fd is a number: {line}");
-    let (call, rest) = rest.split_once(" on fd ").unwrap_or_else(|| panic!("{line}"));
-    assert!(READ_CALLS.contains(&call), "the call is named as {READ_CALLS:?}: {line}");
-    let (fd, _) = rest.split_once(ACCEPT_BESIDE_READ).unwrap_or_else(|| panic!("{line}"));
-    assert!(!fd.is_empty() && fd.bytes().all(|b| b.is_ascii_digit()), "the fd is a number: {line}");
+/// its go) while a second peer connects to the listener 0.5 s after its own go: natively the accept returns first. Both calls park
+/// on the other programs and the recording holds the order they were answered in, as two wakes. (Before M66 this was a wall
+/// naming both calls, and before M65's fix, no wall and `read 5 bytes` printed before `thread accept ok`.)
+fn accept_beside_read_records(args: &[&str]) {
+    let (out, trace) = matches_native_keep(args);
+    assert_eq!(out, "accept ok\nbefore the read\nthread accept ok\nread 5 bytes: late\nwaitpid ok exit=0\nwaitpid ok exit=0\n");
+    let parks = outside_parks(&trace);
+    assert!(parks.iter().any(|&(num, _)| num == 30) && parks.iter().any(|&(num, _)| READ_NUMS.contains(&num)),
+        "the accept and the read both parked on other programs: {parks:?}");
+    assert!(outside_wakes(&trace) >= 2, "each answer is a wake in the recording: {}", outside_wakes(&trace));
+    let _ = std::fs::remove_file(&trace);
 }
 
 #[test]
-fn a_read_on_an_outside_connection_while_a_thread_waits_to_accept_is_a_wall() { accept_beside_read_wall("childacceptread"); }
+fn a_read_on_an_outside_connection_while_a_thread_waits_to_accept_records() { accept_beside_read_records(&["childacceptread", PEER]); }
 
-/// The same with a sleeper, so a deadline exists and the read's host wait is the timed one: it too watches the listener.
+/// The same with a sleeper, so a deadline exists and the idle point waits on the host for no longer than it.
 #[test]
-fn a_timed_read_on_an_outside_connection_while_a_thread_waits_to_accept_is_a_wall() { accept_beside_read_wall("childacceptreadtimed"); }
+fn a_timed_read_on_an_outside_connection_while_a_thread_waits_to_accept_records() { accept_beside_read_records(&["childacceptreadtimed", PEER]); }
 
 /// 262144 bytes written and the receiver shuts its read side at once, while the host still holds part of them in the writer's
 /// buffer. The model says they were all discarded at the shutdown, so the recorder waits for them before it forwards the

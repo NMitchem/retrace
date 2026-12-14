@@ -4,11 +4,13 @@ mod exec;
 
 /// M65 D9: the stream log's types, for the debugger's index pass.
 pub use retrace_box::gkq::{StreamKey, StreamOp};
+pub use retrace_box::canon_addr;
 use std::path::Path;
 use retrace_box::{ExecRefusal, SpawnFail};
 use std::rc::Rc;
-use retrace_box::{Box_, FaultAction, Stage2, Stop};
-use retrace_trace::{Writer, Event, Region, NetNote};
+use retrace_box::{Box_, FaultAction, HostEvents, HostRevents, Park, ParkVerdict, Stage2, Stop};
+use retrace_trace::{Writer, Event, OutsideWake, Region, NetNote};
+use std::collections::{BTreeMap, BTreeSet};
 use retrace_arch::{wall, Unsupported, WallCategory, SYS_EXIT};
 pub use retrace_box::thread::{BlockReason, ThreadState, ThreadCtx};
 pub use retrace_box::{Excl, SetBy};
@@ -85,7 +87,8 @@ pub enum Outcome {
     /// default fatal action. Terminal in the same shape M6 gave a fault.
     Signal { sig: u64 },
     /// M50 (spec §3b, C1): the recording stopped at a wall. The trace has every landmark before it
-    /// and no terminal event; the summary carries the guest's output up to the wall. Record only.
+    /// and no terminal event; the summary carries the guest's output up to the wall. Record only, and the
+    /// debugger's `ReplaySession::advance_or_end` (M66, D9): the end of a recording that stopped at a wall.
     Refused(Unsupported),
     /// M50 (C2): replay reached the end of a recording that has no terminal event, which stopped
     /// there at a wall or because its recorder was killed. The string says where: the wall's `what`
@@ -552,6 +555,21 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
         // Must run before EVERY `b.run()` on record: it is the only place the owed ticks are advanced.
         { let owed = b.take_clock_owed(); b.advance_clock(owed); }
         let stop = b.run();
+        // M66 (D3): another program answered at the scheduling point `run()` settled on entry. The wake follows the landmark whose
+        // settle it belongs to and comes before whatever this stop appends, which is where replay's `finish_event` reads it. It is
+        // not a landmark: it does not count.
+        if let Some(wake) = b.take_outside_wake() {
+            if trace_log {
+                let at = match &wake.at { retrace_trace::WakeAt::Entry => "Entry".to_string(), retrace_trace::WakeAt::Idle { pass } => format!("Idle {pass}") };
+                let fds: Vec<String> = wake.ready.iter().map(|r| match r {
+                    retrace_trace::WakeReady::Fd { fd, .. } => fd.to_string(),
+                    retrace_trace::WakeReady::Kqueue { kq, .. } => format!("kq{kq}"),
+                    retrace_trace::WakeReady::Poll { thread, .. } => format!("poll(thread {thread})"),
+                }).collect();
+                eprintln!("[wake] at={at} clock={} ready={}", wake.clock, fds.join(","));
+            }
+            w.append(&Event::OutsideWake(wake)).map_err(|e| format!("append outside wake: {e}"))?;
+        }
         // M42 §3f: record never steps and never arms a debug register, so no debug exit reaches it
         // and the exclusive shadow can never be set here. A shadow would mean an exit path skipped
         // `note_exit`.
@@ -597,22 +615,45 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                     *pc, *esr, *far, (*esr >> 26) & 0x3f);
             }
         }
-        match stop {
-            // M65 §3e: a blocking socket call that would wait for another thread of the program parks its thread: it
-            // blocks, its pc is rewound onto the `svc`, and it is resumed on that `svc` with its own `x0`. Replay decides
-            // the same from the model (see `ReplaySession::advance`). This arm is the first of the match, ahead of
-            // the iovec arm, the generic arm and `would_block`.
-            //
-            // R-T6-parklandmark: the park IS a landmark, as the workq park is. It carries the guest's own `num` and
-            // `args`, returns nothing, and is marked `NetNote::Parked`; a piece of a write the park moved belongs to
-            // it (its host time is in `clock`). The re-issued call completes as a landmark of its own.
-            Stop::Syscall { num, args } if b.park_socket_call(num, args).map_err(wall_or_bug)? => {
-                w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock(),
-                                           net: Some(NetNote::Parked) })
+        // M65 §3e: a blocking socket call that would wait for another thread of the program parks its thread: it
+        // blocks, its pc is rewound onto the `svc`, and it is resumed on that `svc` with its own `x0`. Replay decides
+        // the same from the model (see `ReplaySession::advance`). This check is ahead of the whole match, so before the iovec
+        // arm, the generic arm and `would_block`.
+        //
+        // R-T6-parklandmark: the park IS a landmark, as the workq park is. It carries the guest's own `num` and
+        // `args`, returns nothing, and is marked `NetNote::Parked`; a piece of a write the park moved belongs to
+        // it (its host time is in `clock`). The re-issued call completes as a landmark of its own.
+        //
+        // M66: a call on another program's connection, or on a listener with no in-program connection pending, parks when the
+        // host has nothing for it (`Park::Outside`, its landmark `OutsideParked { sent }`, `sent` being the bytes of a write
+        // that went in a non-blocking piece first); replay reads that verdict from the recording.
+        if let Stop::Syscall { num, args } = stop {
+            let note = match b.park_socket_call(num, args, ParkVerdict::Decide).map_err(wall_or_bug)? {
+                Park::No => None,
+                Park::InProgram => Some(NetNote::Parked),
+                Park::Outside { sent } => Some(NetNote::OutsideParked { sent }),
+            };
+            if let Some(note) = note {
+                // M66: a `recv(MSG_WAITALL)` that took a piece before it parked carries the bytes as the landmark's writes, which replay
+                // applies (every other park carries none).
+                w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: b.take_park_writes(), thread, clock: b.take_host_clock(),
+                                           net: Some(note) })
                     .map_err(|e| format!("append park: {e}"))?; count += 1;
                 b.set_x0_err_and_return(args[0], false);
                 continue;
             }
+            // M66: a `recv(MSG_WAITALL)` on another program's connection that the park decision finished on the host (the whole length,
+            // or what the call had at the end of the connection) is answered here, with the bytes of its last piece. Replay's generic
+            // tail applies it (the decision is the recording's: no park landmark came before this one).
+            if let Some((ret, err, writes)) = b.take_outside_read_answer() {
+                w.append(&Event::Syscall { num, args, ret, ret1: 0, err, writes, thread, clock: b.take_host_clock(), net: None })
+                    .map_err(|e| format!("append waitall read: {e}"))?; count += 1;
+                b.set_x0_err_and_return(ret, err);
+                b.note_fd_effects(num, args, ret, 0, err, None).map_err(wall_or_bug)?;
+                continue;
+            }
+        }
+        match stop {
             Stop::Syscall { num, args } if num == SYS_EXIT => {
                 let final_snap = b.snapshot();          // final-memory landmark
                 // M17: the clean-exit path only — see `assert_no_stranded_signals`. The crash path
@@ -1726,9 +1767,14 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
             // `writes` is empty and that is deliberate (R3): the event list the call fills, now or
             // at a later wake, is box output the mirror recomputes from the same guest memory and
             // box state. The exit-time full-memory comparison still covers every byte of it.
+            //
+            // M66 (D5): a kqueue holding a knote on another program's connection or on a listener asks the host kqueue for that
+            // knote's events (a zero-timeout drain), and the landmark carries what the call delivered in its note, which replay is
+            // handed instead (`HostEvents::Recorded`). A kqueue with no such knote notes nothing, as before.
             Stop::Syscall { num, args } if num == retrace_arch::SYS_KEVENT => {
-                let (rc, err) = b.guest_kevent(args).map_err(wall_or_bug)?;
-                w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err, writes: vec![], thread, clock: b.take_host_clock(), net: None })
+                let (rc, err, note) = b.guest_kevent(args, HostEvents::Look).map_err(wall_or_bug)?;
+                w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err, writes: vec![], thread, clock: b.take_host_clock(),
+                                           net: note.map(|events| NetNote::Kevents { events }) })
                     .map_err(|e| format!("append kevent: {e}"))?; count += 1;
                 b.set_x0_err_and_return(rc, err);
             }
@@ -1782,8 +1828,11 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                     b.set_x0_err_and_return(rc, err);
                     b.note_child_poll();
                 } else {
-                    let (rc, err) = b.guest_poll(num, args).map_err(wall_or_bug)?;
-                    w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err, writes: vec![], thread, clock: b.take_host_clock(), net: None })
+                    // M66 (D5): a set with a descriptor only the host can answer (an outside end, a listener, a child's pipe end beside a
+                    // socket) asks the host without waiting, and the landmark carries the answer in its note, which replay is handed instead.
+                    let (rc, err, note) = b.guest_poll(num, args, HostRevents::Look).map_err(wall_or_bug)?;
+                    w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err, writes: vec![], thread, clock: b.take_host_clock(),
+                                               net: note.map(|revents| NetNote::Polled { revents }) })
                         .map_err(|e| format!("append poll: {e}"))?; count += 1;
                     b.set_x0_err_and_return(rc, err);
                 }
@@ -1813,15 +1862,26 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 // M65 5b: a reset end's write waits for the reset to land, a readv for what the model says it holds.
                 // M65 10c: a wait the host never answers is the model disagreeing with the host, a bug (exit 70), never bad input.
                 b.catch_up(num, args).map_err(wall_or_bug)?;
-                // M65 10d: a blocking readv or writev on a connection to a program outside this one is a real host wait while
-                // other threads could run or a timer is due: a wall, before anything is appended.
-                b.outside_io_wall(num, args)?;
+                // M66: a writev on another program's connection was tried on the host by the park decision above, which left its answer
+                // (the whole write, or the host's error); a readv on one is forwarded without waiting, and parks if the host's
+                // readiness went away since the look.
+                let outside_nb = b.outside_forward_begin(num, args);
                 // M65 5b: a writev on an in-program TCP end is answered by the model's room, never the host's.
-                let (ret, err, writes, console_write) = match b.tcp_write_plan(num, args)? {
-                    retrace_box::TcpWrite::Answer(r, e) => (r, e, Vec::new(), None),
-                    retrace_box::TcpWrite::Clip(n) => b.guest_iovec(num, args, b.send_skip(), Some(n)).map_err(wall_or_bug)?,
-                    retrace_box::TcpWrite::Plain => b.guest_iovec(num, args, b.send_skip(), None).map_err(wall_or_bug)?,
+                let (ret, err, writes, console_write) = if let Some((r, e)) = b.take_outside_answer() { (r, e, Vec::new(), None) } else {
+                    match b.tcp_write_plan(num, args)? {
+                        retrace_box::TcpWrite::Answer(r, e) => (r, e, Vec::new(), None),
+                        retrace_box::TcpWrite::Clip(n) => b.guest_iovec(num, args, b.send_skip(), Some(n)).map_err(wall_or_bug)?,
+                        retrace_box::TcpWrite::Plain => b.guest_iovec(num, args, b.send_skip(), None).map_err(wall_or_bug)?,
+                    }
                 };
+                b.outside_forward_end(outside_nb, num, ret, err);
+                if b.outside_reparks(num, args, ret, err).map_err(wall_or_bug)? {
+                    w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock(),
+                                               net: Some(NetNote::OutsideParked { sent: 0 }) })
+                        .map_err(|e| format!("append park: {e}"))?; count += 1;
+                    b.set_x0_err_and_return(args[0], false);
+                    continue;
+                }
                 // M65 10e: a readv or writev on a connection to a program outside this one waits on the host as the generic arm's
                 // calls do: the stall watch restarts after it, or its wait would print a false "has run 20 s without blocking".
                 b.note_child_wait(num, &args);
@@ -2306,9 +2366,6 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 // M65: before a read, the host must hold what the model says the read will see (record-only).
                 // M65 10c: a wait the host never answers is the model disagreeing with the host, a bug (exit 70), never bad input.
                 b.catch_up(num, args).map_err(wall_or_bug)?;
-                // M65 10d: the same for `read`, `recvfrom`, `write`, `sendto` (and `sendmsg`) on a connection to a program outside
-                // this one: forwarded, the wait would freeze every other thread and the program's clock.
-                b.outside_io_wall(num, args)?;
                 // M65: an accept on a guest listener is answered from the connections record already holds, appended
                 // here as the flock arm appends its own. Replay's generic tail finishes it (its `allocates_fd`
                 // compare covers the new descriptor), with the note the landmark carries.
@@ -2338,7 +2395,19 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 // of the fd contract so no caller has to remember the second one.
                 // M63: before a forwarded wait for a child, so its lines and the parent's keep native order.
                 if num == retrace_arch::SYS_WAIT4 || num == retrace_arch::SYS_WAIT4_NOCANCEL { flush_console(); }
+                // M66: a call the guest made blocking, on another program's connection or listener, is forwarded without waiting on
+                // the host. If the host changed its mind since the look (its connection reset before the `accept`), the thread
+                // parks again, with a landmark of its own, instead of answering the guest an error it never had.
+                let outside_nb = b.outside_forward_begin(num, args);
                 let (ret, ret1, err, mut writes) = b.forward_and_diff(num, args);
+                b.outside_forward_end(outside_nb, num, ret, err);
+                if b.outside_reparks(num, args, ret, err).map_err(wall_or_bug)? {
+                    w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock(),
+                                               net: Some(NetNote::OutsideParked { sent: 0 }) })
+                        .map_err(|e| format!("append park: {e}"))?; count += 1;
+                    b.set_x0_err_and_return(args[0], false);
+                    continue;
+                }
                 b.note_child_wait(num, &args);
                 // M38: pipe's write end. Gated on the row, not on `ret1 != 0`, so the guest's x1
                 // is touched for exactly the rows replay touches it for.
@@ -2465,8 +2534,11 @@ pub enum Armed {
 /// a torn tail. Cheap to clone (the events are shared), so every session a debugger opens uses ONE
 /// decode of the file. Before this, each session re-read and re-checked it (t0 M3: seconds of CPU
 /// per session on a 97.6 MB trace, 64 % of it CRC).
+///
+/// M66 (D3): `events` holds no `Event::OutsideWake`; `load` splits them out into `wakes`, keyed by the number of other
+/// events before each (see `split_wakes`), so a debugger position `(n, k)` never counts one.
 #[derive(Clone)]
-pub struct DecodedTrace { events: Rc<[Event]>, truncated: bool }
+pub struct DecodedTrace { events: Rc<[Event]>, wakes: Rc<BTreeMap<usize, OutsideWake>>, truncated: bool }
 
 /// M57 §3e (R4): why `trace` cannot replay on this Mac, or None. Only a recording carrying a cache UUID is checked;
 /// a static one, a torn header, another format and an unreadable file give None and are left to `DecodedTrace::load`.
@@ -2483,6 +2555,43 @@ pub fn host_refusal(trace: &Path) -> Option<String> {
     }
 }
 
+/// Whether a park landmark's recorded `writes` fit the piece the call took (`sent` bytes). The one decision site for that check: replay's park
+/// arm asks it, and no other code compares a park landmark's writes with its piece.
+///
+/// `window` is where the piece's own buffer lies, `[lo, hi)` (`Box_::park_piece_window`: from the piece's first byte to the end of the call's
+/// buffer), and `None` for a park that has no buffer of its own, whose landmark carries no writes. A region that overlaps the window is the
+/// buffer's: the recorder keeps the span one call changed from the window's start to its last changed byte rounded up to an 8-byte word
+/// (`Box_::changed_span`), so it ends at most `sent` rounded up to 8 bytes from `lo` (and never past `hi`). A region that ends further on is
+/// not a piece's capture. A region that lies wholly outside the window belongs to another argument of the call (`recvfrom`'s address length,
+/// which the kernel writes in a window of its own), and replay applies it as it does any recorded write: it is not judged here.
+fn park_writes_fit(writes: &[Region], window: Option<(u64, u64)>, sent: u64) -> bool {
+    let Some((lo, hi)) = window else { return writes.is_empty() };
+    let limit = lo.saturating_add(sent.next_multiple_of(8)).min(hi);
+    writes.iter().all(|r| {
+        let end = r.ipa.saturating_add(r.bytes.len() as u64);
+        !(r.ipa < hi && end > lo) || end <= limit
+    })
+}
+
+/// M66 (D3): take the outside wakes out of a recording's events. A wake is not a landmark, so removing it keeps every
+/// position `(n, k)` meaning what it did; each is keyed by the number of non-wake events before it in the file, the
+/// opening snapshot included, which is the `idx` a replay holds once it has consumed the landmark before the wake.
+/// Two wakes with one key (nothing between them) are an error: record appends at most one per scheduling point.
+pub fn split_wakes(events: Vec<Event>) -> Result<(Vec<Event>, BTreeMap<usize, OutsideWake>), String> {
+    let mut kept = Vec::with_capacity(events.len());
+    let mut wakes = BTreeMap::new();
+    for e in events {
+        match e {
+            Event::OutsideWake(w) => {
+                let k = kept.len();
+                if wakes.insert(k, w).is_some() { return Err(format!("two outside wakes before event {k}")); }
+            }
+            e => kept.push(e),
+        }
+    }
+    Ok((kept, wakes))
+}
+
 impl DecodedTrace {
     pub fn load(trace_path: &Path) -> Result<Self, String> {
         // M57 §3e backstop: a foreign cache is refused before anything is decoded or restored.
@@ -2496,9 +2605,14 @@ impl DecodedTrace {
             if let Some(skew) = retrace_trace::Reader::format_skew(trace_path)
                 .map_err(|e| format!("cannot open trace: {e}"))? { return Err(skew); }
         }
-        Ok(DecodedTrace { events: events.into(), truncated })
+        let (events, wakes) = split_wakes(events)?;
+        Ok(DecodedTrace { events: events.into(), wakes: Rc::new(wakes), truncated })
     }
+    /// The recording's landmarks, in order. Never an `Event::OutsideWake`: those are `wakes`.
     pub fn events(&self) -> &[Event] { &self.events }
+    /// M66 (D3): the outside wakes, by the number of events (the opening snapshot included) before each, which is
+    /// `ReplaySession::idx` once the landmark before it is consumed.
+    pub fn wakes(&self) -> &BTreeMap<usize, OutsideWake> { &self.wakes }
     /// M50 §3c (R5): whether the recording has its end. See `trace_complete`.
     pub fn is_complete(&self) -> bool { trace_complete(&self.events) }
 }
@@ -2539,6 +2653,12 @@ fn trace_complete(events: &[Event]) -> bool {
 pub struct ReplaySession {
     b: Box_,
     events: Rc<[Event]>,
+    /// M66 (D3): the recording's outside wakes, by the number of events before each (`DecodedTrace::wakes`).
+    wakes: Rc<BTreeMap<usize, OutsideWake>>,
+    /// M66: the keys of the wakes `finish_event` has handed a settle, so a plain replay can tell at its end a wake it reached from one it
+    /// never did (one after the last event, or between a landmark and the delivery recorded with it). Not part of a checkpoint: only
+    /// `replay_opts` reads it, and it starts from the opening snapshot.
+    wakes_offered: BTreeSet<usize>,
     idx: usize,
     console: Console,
     // Mirror of record's task-port learning (see record_box): learned from the RECORDED
@@ -2584,7 +2704,17 @@ impl ReplaySession {
     /// with no terminal event the recording itself stopped here, at a wall or because its recorder
     /// was killed, so replay ends here too, as `Outcome::Incomplete`. Anywhere else it is a
     /// divergence (exit 3), as it always was, with a wall's marker made readable.
-    fn end_or_diverge(&mut self, mut d: Divergence) -> Result<ReplayReport, Divergence> {
+    fn end_or_diverge(&mut self, d: Divergence) -> Result<ReplayReport, Divergence> {
+        match self.incomplete_end(d)? {
+            (Some(u), _) => Ok(replay_report(&mut self.console, &self.b, Outcome::Incomplete(u.what))),
+            (None, at) => Ok(replay_report(&mut self.console, &self.b, Outcome::Incomplete(at))),
+        }
+    }
+
+    /// Whether a stop replay cannot continue past is the end of a recording without an ending, and which end:
+    /// `(Some(wall), _)` when replay met a wall itself, `(None, at)` with the landmark and pc when the recording
+    /// simply stops. Anywhere else it is the divergence, with a wall's marker made readable.
+    fn incomplete_end(&self, mut d: Divergence) -> Result<(Option<Unsupported>, String), Divergence> {
         let wall = Unsupported::from_marked(&d.detail);
         // M50 (C2): a wall met while replaying the recording's LAST landmark is where the recording
         // stopped too. Some record arms append their landmark and refuse after it (the unmask arm's
@@ -2592,16 +2722,37 @@ impl ReplaySession {
         let at_end = self.idx >= self.events.len()
             || (wall.is_some() && self.idx + 1 == self.events.len());
         if at_end && !trace_complete(&self.events) {
-            let at = match wall {
-                Some(u) => u.what,
+            let at = match &wall {
+                Some(u) => u.what.clone(),
                 None => format!("landmark {} (pc {:#x})", d.landmark, d.pc),
             };
-            return Ok(replay_report(&mut self.console, &self.b, Outcome::Incomplete(at)));
+            return Ok((wall, at));
         }
         if let Some(u) = wall {
             d.detail = format!("refused on replay, though the recording continued past it: {}", u.what);
         }
         Err(d)
+    }
+
+    /// M66 (D9): `advance`, for a debugger, which opens a recording without an ending and goes to its end. A stop
+    /// `advance` cannot continue past at that end, which `replay` reports as `Outcome::Incomplete`, is
+    /// `Advance::Exited` here: with `Outcome::Refused` when replay met a wall itself (the wall, structured), and with
+    /// `Outcome::Incomplete` when the recording simply stops. A wall's panic in code record and replay share is
+    /// caught as `replay` catches it. Anywhere else the divergence is returned as `advance` returns it.
+    pub fn advance_or_end(&mut self) -> Result<Advance, Divergence> {
+        let d = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.advance())) {
+            Ok(Ok(adv)) => return Ok(adv),
+            Ok(Err(d)) => d,
+            Err(payload) => match Unsupported::from_panic(payload.as_ref()) {
+                Some(u) => Divergence { landmark: self.landmark(), pc: self.pc(), detail: u.marked() },
+                None => std::panic::resume_unwind(payload),
+            },
+        };
+        let outcome = match self.incomplete_end(d)? {
+            (Some(u), _) => Outcome::Refused(u),
+            (None, at) => Outcome::Incomplete(at),
+        };
+        Ok(Advance::Exited(replay_report(&mut self.console, &self.b, outcome)))
     }
 
     pub fn open(trace_path: &Path) -> Result<Self, String> {
@@ -2625,7 +2776,7 @@ impl ReplaySession {
             _ => return Err("trace missing leading Snapshot".into()),
         };
         // events[0] is the initial snapshot; the first landmark to consume is events[1].
-        Ok(ReplaySession { b, events, idx: 1, console: Console::default(), guest_task_port: None,
+        Ok(ReplaySession { b, events, wakes: Rc::clone(&trace.wakes), wakes_offered: BTreeSet::new(), idx: 1, console: Console::default(), guest_task_port: None,
                            truncated: trace.truncated })
     }
 
@@ -2819,7 +2970,8 @@ impl ReplaySession {
 
     /// M15 Task 4, fix round 1: the thread comparison shared by every point in `advance` that
     /// consumes a recorded landmark and returns before reaching the generic dispatch below (itself
-    /// one of the call sites). There are NINE call sites now (the eighth is `Event::Exec`'s mirror, the ninth the park landmark's), not three — each added because a new
+    /// one of the call sites). There are TEN now (the eighth is `Event::Exec`'s mirror, the ninth the park landmark's, the tenth an outside wake's, which is not
+    /// a call of this function: see `finish_event`), not three — each added because a new
     /// mirror was found to return before ever reaching the generic dispatch, so it needed its own
     /// call:
     ///   - M15 Task 4's original three: the generic dispatch below (`Event::Syscall`), the
@@ -2843,13 +2995,20 @@ impl ReplaySession {
     /// against the recomputed target inside `mirror_delivery` instead.
     fn verify_thread(&self, rthread: u32, pc: u64) -> Result<(), Divergence> {
         if self.current_thread() != rthread {
-            return Err(Divergence { landmark: self.idx, pc, detail: format!(
-                "thread {} on replay, {} recorded — the schedule diverged. Two \
-                 threads running the same code issue identical (num, args), which \
-                 is exactly the case this check exists to catch",
-                self.current_thread(), rthread) });
+            return Err(self.thread_divergence(rthread, self.b.threads().current(), pc));
         }
         Ok(())
+    }
+
+    /// The divergence a thread tag that does not match is, in one text: `verify_thread`'s nine sites report it through
+    /// `verify_thread`, and `finish_event` reports an outside wake's through this directly (M66, the tenth site: a wake is not a
+    /// landmark, so no arm of `advance` is its own). `landmark` is `self.idx`, the event being consumed or, for a wake, the
+    /// number of events before it.
+    fn thread_divergence(&self, recorded: u32, actual: usize, pc: u64) -> Divergence {
+        Divergence { landmark: self.idx, pc, detail: format!(
+            "thread {actual} on replay, {recorded} recorded — the schedule diverged. Two \
+             threads running the same code issue identical (num, args), which \
+             is exactly the case this check exists to catch") }
     }
 
     /// M62 (§12.6): consume the event at `idx`. A `Syscall` first advances the clock by its recorded host
@@ -2873,18 +3032,73 @@ impl ReplaySession {
     /// never settling here — and each arm's `verify_thread` has already run, so the divergence
     /// oracle still compares the issuing thread. Record never calls this; its `run()` makes the
     /// same switch on entry.
+    ///
+    /// M66 (D3): the order here is the contract for an outside wake, the host's side of the schedule that record wrote beside the
+    /// landmark whose settle took it:
+    ///   1. consume the landmark (so `idx` is the number of events before the wake that follows it);
+    ///   2. remember `before`, the thread that blocked or exited, which the wake's `thread` names;
+    ///   3. hand the settle the wake recorded for this `idx` (`set_replay_wake`), and settle;
+    ///   4. a settle error is a divergence as ever, but a wake the box could not fit (a descriptor nothing waits on, a wake that wakes
+    ///      nobody) is reported first, as the recording's mismatch and not as the deadlock it leaves behind;
+    ///   5. a wake the settle took is compared with `before` (the tenth thread-identity site, after the box compared the rest);
+    ///   6. a wake the settle left is a divergence: where the recording took one, replay must have made the same decision.
     fn finish_event(&mut self) -> Result<Advance, Divergence> {
         self.consume_landmark();
         let adv = match self.b.take_syscall_watch_hit() {
             Some((watched, _ipa)) => Advance::WatchSyscall { watched, thread: self.current_thread() },
             None => Advance::Event,
         };
+        // M66 (D3): the wake record took at this scheduling point, if it took one, is handed to the settle that follows the
+        // landmark it came after. `wakes` is keyed by the number of events before each wake, which is `idx` now that the
+        // landmark is consumed. (Setting `None` clears a wake an earlier settle left unread.) `before` is the thread that
+        // blocked or exited, which the wake's `thread` names: the settle switches away from it.
+        let before = self.b.threads().current();
+        let wake = self.wakes.get(&self.idx).cloned();
+        let wake_thread = wake.as_ref().map(|w| w.thread);
+        if wake.is_some() { self.wakes_offered.insert(self.idx); }
+        self.b.set_replay_wake(wake);
         // M50 (B5): a deadlock after the last landmark is where an incomplete recording stopped, which
         // `replay()` reads from the marker; anywhere else it is a divergence.
-        if let Err(u) = self.b.settle_schedule() {
+        let settled = self.b.settle_schedule();
+        // M66: a wake whose descriptors nobody waits on here, or that wakes nobody, is the recording's disagreement with this replay and
+        // is reported before anything the settle made of it (a deadlock it left behind is that disagreement's consequence).
+        if let Some(why) = self.b.take_wake_mismatch() {
+            return Err(Divergence { landmark: self.idx, pc: self.b.position(), detail: why });
+        }
+        if let Err(u) = settled {
+            // A wake the settle did not take, ahead of the stop it met, is the better account of it.
+            if wake_thread.is_some() && self.b.take_replay_wake().is_some() {
+                return Err(self.wake_left_over());
+            }
             return Err(Divergence { landmark: self.idx, pc: self.b.position(), detail: u.marked() });
         }
+        if let Some(recorded) = wake_thread {
+            // M66, the tenth thread-identity site (CLAUDE.md, symmetry rule 3): a wake is consumed here and not in an arm of `advance`,
+            // after the box compared everything else about it (what it names, where it was taken). A wake the settle did not take is
+            // left over, and one it took names the thread the settle began on, or the schedule has diverged.
+            if self.b.take_replay_wake().is_some() { return Err(self.wake_left_over()); }
+            if recorded as usize != before {
+                let mut d = self.thread_divergence(recorded, before, self.b.position());
+                d.detail = format!("the outside wake after event {}: {}", self.idx, d.detail);
+                return Err(d);
+            }
+        }
         Ok(adv)
+    }
+
+    /// M66: at the end of a plain replay, a wake in the recording that no settle was ever handed, which can only be one the recording
+    /// holds where no scheduling point of this run is: after its last event, or between a landmark and the event recorded with it.
+    fn unreached_wake(&self) -> Option<Divergence> {
+        let k = *self.wakes.keys().find(|k| !self.wakes_offered.contains(k))?;
+        Some(Divergence { landmark: self.idx, pc: self.b.position(), detail: format!(
+            "the recording has an outside wake after event {k} where this replay reached no scheduling point") })
+    }
+
+    /// M66: a recorded wake that this replay's settle did not take at its point: it made no scheduling decision there (the landmark
+    /// blocked nothing), or the one it made looked elsewhere. Where the recording took a wake, replay must too.
+    fn wake_left_over(&self) -> Divergence {
+        Divergence { landmark: self.idx, pc: self.b.position(), detail: format!(
+            "the recording has an outside wake after event {} where this replay made no matching scheduling decision", self.idx) }
     }
 
     /// Consume exactly ONE trace event (returning `Advance::Event`), or drive the guest to a
@@ -2906,24 +3120,47 @@ impl ReplaySession {
                 Stop::Syscall { num, args } => {
                     let pc = self.b.position();
                     // M65 §3e, R-T6-parklandmark: the mirror of record's first arm. The same call with the same
-                    // arguments decides from the model alone, so a call record parked is parked here, and the
-                    // recording's next event must be its `Parked` landmark. A park the recording lacks, or a recorded
-                    // park this replay does not make, is a divergence.
-                    let parks = self.b.park_socket_call(num, args)
+                    // arguments decides from the model, so a call record parked is parked here, and the recording's next
+                    // event must be its park landmark. A park the recording lacks, or a recorded park this replay does not
+                    // make, is a divergence.
+                    //
+                    // M66: a call whose park depends on the host (another program's connection, or a listener with no
+                    // in-program connection pending) takes the recording's answer: parked after `sent` bytes when the next
+                    // event is this call's `OutsideParked`, not parked otherwise.
+                    let verdict = if self.b.park_needs_recording(num, args) {
+                        ParkVerdict::Recorded(match self.events.get(self.idx) {
+                            Some(Event::Syscall { num: rn, args: ra, net: Some(NetNote::OutsideParked { sent }), .. })
+                                if *rn == num && *ra == args => Some(*sent),
+                            _ => None,
+                        })
+                    } else { ParkVerdict::Decide };
+                    let parks = self.b.park_socket_call(num, args, verdict)
                         .map_err(|m| Divergence { landmark: self.idx, pc, detail: m })?;
                     let recorded = self.events.get(self.idx);
-                    let recorded_park = matches!(recorded, Some(Event::Syscall { net: Some(NetNote::Parked), .. }));
-                    if parks {
-                        match recorded {
-                            Some(Event::Syscall { num: rn, args: ra, thread: rthread, net: Some(NetNote::Parked), .. })
-                                if *rn == num && *ra == args => {
+                    let recorded_park = matches!(recorded, Some(Event::Syscall { net: Some(NetNote::Parked | NetNote::OutsideParked { .. }), .. }));
+                    if parks != Park::No {
+                        let want = match parks { Park::Outside { sent } => NetNote::OutsideParked { sent }, _ => NetNote::Parked };
+                        let taken: Vec<Region> = match recorded {
+                            Some(Event::Syscall { num: rn, args: ra, thread: rthread, net: Some(rnote), writes, .. })
+                                if *rn == num && *ra == args && *rnote == want => {
                                 // The ninth `verify_thread` site: this arm consumes a landmark and returns.
                                 self.verify_thread(*rthread, pc)?;
+                                // M66: the bytes of a `recv(MSG_WAITALL)` piece are judged against the piece's own buffer (`park_writes_fit`); the
+                                // call's other writes, such as `recvfrom`'s address length, are applied as recorded.
+                                let sent = if let Park::Outside { sent } = parks { sent } else { 0 };
+                                let window = self.b.park_piece_window(num, args, sent);
+                                if !park_writes_fit(writes, window, sent) {
+                                    let held: u64 = writes.iter().map(|r| r.bytes.len() as u64).sum();
+                                    return Err(Divergence { landmark: self.idx, pc, detail: format!(
+                                        "the recording's park landmark for syscall {num} carries {held} bytes of writes ({} regions), which do not fit the {sent} bytes \
+                                         the call took in a piece into {window:?}", writes.len()) });
+                                }
+                                writes.clone()
                             }
                             other => return Err(Divergence { landmark: self.idx, pc, detail: format!(
-                                "this call parks its thread on replay (num={num}, args={args:?}), but the recording has {other:?}") }),
-                        }
-                        self.b.set_x0_err_and_return(args[0], false);
+                                "this call parks its thread on replay (num={num}, args={args:?}, {want:?}), but the recording has {other:?}") }),
+                        };
+                        self.b.apply_and_return(args[0], false, &taken);
                         return self.finish_event();
                     }
                     if recorded_park {
@@ -3880,8 +4117,21 @@ impl ReplaySession {
                             // panic: replay reaches one only after an earlier silent divergence
                             // (Review Focus 5).
                             if num == retrace_arch::SYS_KEVENT {
-                                let (rc, e) = match self.b.guest_kevent(args) {
+                                // M66: the host's events the recording noted are what the call is handed (the same method, the
+                                // recording's answer in place of the host's). A note that is not a `Kevents` one is not one record writes
+                                // on this call.
+                                let recorded: Option<Vec<retrace_trace::HostKevent>> = match net {
+                                    Some(NetNote::Kevents { events }) => Some(events.clone()),
+                                    None => None,
+                                    Some(other) => return Err(Divergence { landmark: self.idx, pc, detail: format!(
+                                        "kevent recorded with the note {other:?}, which is not one this call makes") }),
+                                };
+                                let (rc, e, note) = match self.b.guest_kevent(args, HostEvents::Recorded(recorded.clone().unwrap_or_default())) {
                                     Ok(r) => r,
+                                    // The recording's note does not fit this call: it is the recording that is wrong, not a refusal of a call it accepted.
+                                    Err(m) if m.starts_with(retrace_box::POLL_NOTE_MISFIT) => return Err(Divergence { landmark: self.idx, pc, detail: format!(
+                                        "kevent: the recording's note does not fit this call, so replay cannot take the host's events from it: {}",
+                                        &m[retrace_box::POLL_NOTE_MISFIT.len()..]) }),
                                     Err(m) => return Err(Divergence { landmark: self.idx, pc, detail: format!(
                                         "kevent refused on replay, though the recording accepted it \
                                          — replay diverged before this landmark: {m}") }),
@@ -3889,6 +4139,11 @@ impl ReplaySession {
                                 if (rc, e) != (*ret, *err) {
                                     return Err(Divergence { landmark: self.idx, pc, detail: format!(
                                         "kevent rc mismatch: replay {rc:#x} (err={e}) != recorded {ret:#x} (err={err})") });
+                                }
+                                // Whether the kqueue holds a mirrored knote is the model's, so the note is there on both sides or neither.
+                                if note != recorded {
+                                    return Err(Divergence { landmark: self.idx, pc, detail: format!(
+                                        "kevent note mismatch: replay {note:?} != recorded {recorded:?}") });
                                 }
                                 // Record fixes `ret1: 0, writes: []`. A recording carrying either is
                                 // not one this arm produced (M45's stance).
@@ -3978,8 +4233,20 @@ impl ReplaySession {
                                         "{name} refused on replay, though the recording accepted it \
                                          — replay diverged before this landmark: {m}") }),
                                 }
-                                let (rc, e) = match self.b.guest_poll(num, args) {
+                                // M66: the host's answer the recording noted is what the call is handed (the same method, the recording's
+                                // answer in place of the host's). A note that is not a `Polled` one is not one record writes on this call.
+                                let recorded: Option<Vec<(u64, i16)>> = match net {
+                                    Some(NetNote::Polled { revents }) => Some(revents.clone()),
+                                    None => None,
+                                    Some(other) => return Err(Divergence { landmark: self.idx, pc, detail: format!(
+                                        "{name} recorded with the note {other:?}, which is not one this call makes") }),
+                                };
+                                let (rc, e, note) = match self.b.guest_poll(num, args, HostRevents::Recorded(recorded.clone().unwrap_or_default())) {
                                     Ok(r) => r,
+                                    // The recording's note does not fit this call: it is the recording that is wrong, not a refusal of a call it accepted.
+                                    Err(m) if m.starts_with(retrace_box::POLL_NOTE_MISFIT) => return Err(Divergence { landmark: self.idx, pc, detail: format!(
+                                        "{name}: the recording's note does not fit this call, so replay cannot take the host's answer from it: {}",
+                                        &m[retrace_box::POLL_NOTE_MISFIT.len()..]) }),
                                     Err(m) => return Err(Divergence { landmark: self.idx, pc, detail: format!(
                                         "{name} refused on replay, though the recording accepted it \
                                          — replay diverged before this landmark: {m}") }),
@@ -3987,6 +4254,11 @@ impl ReplaySession {
                                 if (rc, e) != (*ret, *err) {
                                     return Err(Divergence { landmark: self.idx, pc, detail: format!(
                                         "{name} rc mismatch: replay {rc:#x} (err={e}) != recorded {ret:#x} (err={err})") });
+                                }
+                                // Whether the set holds a descriptor the host answers is the model's, so the note is there on both sides or neither.
+                                if note != recorded {
+                                    return Err(Divergence { landmark: self.idx, pc, detail: format!(
+                                        "{name} note mismatch: replay {note:?} != recorded {recorded:?}") });
                                 }
                                 if *ret1 != 0 || !writes.is_empty() {
                                     return Err(Divergence { landmark: self.idx, pc, detail: format!(
@@ -4767,7 +5039,16 @@ impl ReplaySession {
                 detail: format!("cannot seek backward to landmark {n} (already at {})", self.idx) });
         }
         while self.idx < n {
-            if let Advance::Exited(_) = self.advance()? {
+            // M66 (D9): a seek past the end of a recording that stopped at a wall can meet the wall's panic; it is an
+            // error of the seek, as the wall's other form is, and no panic of the debugger's.
+            let adv = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.advance())) {
+                Ok(r) => r?,
+                Err(payload) => match Unsupported::from_panic(payload.as_ref()) {
+                    Some(u) => return Err(Divergence { landmark: self.idx, pc: self.position(), detail: u.marked() }),
+                    None => std::panic::resume_unwind(payload),
+                },
+            };
+            if let Advance::Exited(_) = adv {
                 return Err(Divergence { landmark: self.idx, pc: self.position(),
                     detail: format!("run exited before landmark {n}") });
             }
@@ -5061,7 +5342,8 @@ impl ReplaySession {
     pub fn step_armed(&mut self) -> Result<Armed, String> {
         loop {
             match self.b.step() {
-                Stop::Unsupported(u) => return Err(u.line()),
+                // M66 (D9): as `window_len_here`: the wall ends the window, and `advance_or_end` reports it.
+                Stop::Unsupported(_) => return Ok(Armed::AtTrap),
                 Stop::Step => return Ok(Armed::Retired),
                 Stop::Other { esr } => {
                     match retrace_arch::ec_of(esr) {
@@ -5093,7 +5375,9 @@ impl ReplaySession {
         let mut n = 0u64;
         loop {
             match self.b.step() {
-                Stop::Unsupported(u) => return Err(u.line()),
+                // M66 (D9): an instruction retrace cannot run ends the window of a recording that stopped at that
+                // wall, as a fault ends a crash's. A complete recording never reaches one: record ended at it.
+                Stop::Unsupported(_) => return Ok(n),
                 Stop::Step => n += 1,
                 Stop::Other { esr } => match self.b.resolve_stage2(esr) {
                     Stage2::Resolved { .. } => continue,
@@ -5120,7 +5404,7 @@ impl ReplaySession {
     /// M40: `from_checkpoint` over an already-decoded trace.
     pub fn from_checkpoint_decoded(trace: &DecodedTrace, checkpoint: &SessionCheckpoint) -> Result<Self, String> {
         let b = Box_::from_checkpoint(&checkpoint.box_state);
-        Ok(ReplaySession { b, events: Rc::clone(&trace.events), idx: checkpoint.idx, console: Console::default(),
+        Ok(ReplaySession { b, events: Rc::clone(&trace.events), wakes: Rc::clone(&trace.wakes), wakes_offered: BTreeSet::new(), idx: checkpoint.idx, console: Console::default(),
                             guest_task_port: checkpoint.guest_task_port, truncated: trace.truncated })
     }
 
@@ -5324,6 +5608,89 @@ pub fn replay_opts(trace_path: &Path, sink: Option<Box<dyn OutputSink>>) -> Resu
         };
         // M42 §3f: plain replay never arms a debug register either; see record_box's twin assert.
         assert!(s.dbg_excl().is_none(), "plain replay set the exclusive shadow at landmark {}", s.landmark());
-        if let Advance::Exited(report) = adv { return Ok(report); }
+        if let Advance::Exited(report) = adv {
+            if let Some(d) = s.unreached_wake() { return Err(d); }
+            return Ok(report);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use retrace_trace::{OutsideWake, Regs, WakeAt};
+
+    fn snap() -> Event { Event::Snapshot { regs: Regs { x: [0; 31], pc: 0, sp_el0: 0, cpsr: 0 }, mem: vec![] } }
+    fn sys(num: u64) -> Event {
+        Event::Syscall { num, args: [0; 8], ret: 0, ret1: 0, err: false, writes: vec![], thread: 0, clock: 0, net: None }
+    }
+    fn wake(thread: u32) -> OutsideWake { OutsideWake { thread, clock: 7, at: WakeAt::Entry, ready: vec![] } }
+
+    fn region(ipa: u64, n: usize) -> Region { Region { ipa, bytes: vec![0; n] } }
+
+    /// A park landmark's writes are judged against the piece's own buffer, `[lo, hi)`. The piece's regions may run to the next word past its
+    /// bytes and no further (a piece of 16540 bytes was recorded with 16544, and a stricter rule called its replay a divergence), and a write
+    /// that starts outside the buffer (`recvfrom`'s address length: 8 bytes beside a 65536-byte piece called a divergence of 65544 against
+    /// 65536) is another argument's and is not judged.
+    #[test]
+    fn a_park_landmarks_writes_are_judged_by_the_pieces_own_buffer() {
+        let (lo, hi) = (0x1000_0000u64, 0x1040_0000u64);
+        let w = Some((lo, hi));
+        assert!(park_writes_fit(&[], w, 0) && park_writes_fit(&[], None, 0), "nothing recorded fits anything");
+        assert!(park_writes_fit(&[region(lo, 65536)], w, 65536) && park_writes_fit(&[region(lo, 8)], w, 8));
+        assert!(park_writes_fit(&[region(lo, 16544)], w, 16540), "the capture's word padding past the piece");
+        assert!(park_writes_fit(&[region(lo, 16544)], w, 16537) && park_writes_fit(&[region(lo, 16544)], w, 16543), "any piece in its word");
+        assert!(!park_writes_fit(&[region(lo, 16545)], w, 16540) && !park_writes_fit(&[region(lo, 16537)], w, 16536),
+            "past the word is not a piece's capture");
+        assert!(!park_writes_fit(&[region(lo, 1)], w, 0), "a park that took nothing holds no bytes of its buffer");
+        // Another argument's window: the address length, 8 bytes, beside a whole piece.
+        let fromlen = region(0x2000_0000, 8);
+        assert!(park_writes_fit(&[region(lo, 65536), fromlen.clone()], w, 65536), "a write outside the buffer is not the piece's");
+        assert!(park_writes_fit(std::slice::from_ref(&fromlen), w, 0), "even on a park with no piece");
+        // The buffer's own check still binds beside it.
+        assert!(!park_writes_fit(&[region(lo, 65544), fromlen.clone()], w, 65536), "the piece's own regions are not loosened");
+        // The buffer's end: a capture's word never runs past it, and a region that leaves it is not a piece's.
+        let end = Some((lo, lo + 60));
+        assert!(park_writes_fit(&[region(lo, 60)], end, 60) && park_writes_fit(&[region(lo, 60)], end, 57));
+        assert!(!park_writes_fit(&[region(lo, 64)], end, 60) && !park_writes_fit(&[region(lo, 64)], end, 57), "past the buffer's end");
+        // Another window of the call that overlaps the buffer (a stale register pointing into it) is judged by where it ends, and one that
+        // starts before the buffer and runs past the piece is not the piece's capture either.
+        assert!(park_writes_fit(&[region(lo, 65536), region(lo + 8, 64)], w, 65536));
+        assert!(park_writes_fit(&[region(lo - 3, 3 + 16)], w, 16) && !park_writes_fit(&[region(lo - 3, 3 + 17 + 8)], w, 16));
+        assert!(park_writes_fit(&[region(lo - 8, 8)], w, 0) && park_writes_fit(&[region(hi, 8)], w, 0), "adjacent is not overlapping");
+        // A park with no buffer of its own (an in-program park, an accept, a write) records no writes.
+        assert!(!park_writes_fit(&[fromlen], None, 0));
+    }
+
+    #[test]
+    fn wakes_are_split_out_by_the_count_of_events_before_them() {
+        let w = wake(1);
+        let (events, wakes) = split_wakes(vec![snap(), sys(3), Event::OutsideWake(w.clone()), sys(4)]).unwrap();
+        assert_eq!(events, vec![snap(), sys(3), sys(4)]);
+        assert_eq!(wakes.len(), 1);
+        assert_eq!(wakes.get(&2), Some(&w));
+    }
+
+    #[test]
+    fn two_wakes_before_one_event_are_refused() {
+        let evs = vec![snap(), sys(3), Event::OutsideWake(wake(0)), Event::OutsideWake(wake(1)), sys(4)];
+        assert_eq!(split_wakes(evs).unwrap_err(), "two outside wakes before event 2");
+    }
+
+    #[test]
+    fn a_loaded_trace_keeps_its_wakes_apart_from_its_events() {
+        let path = std::env::temp_dir().join(format!("retrace-core-wakes-{}.bin", std::process::id()));
+        let w = wake(2);
+        {
+            let mut wr = Writer::create(&path).unwrap();
+            for e in [snap(), sys(3), Event::OutsideWake(w.clone()), sys(4)] { wr.append(&e).unwrap(); }
+        }
+        let t = DecodedTrace::load(&path);
+        let _ = std::fs::remove_file(&path);
+        let t = t.unwrap();
+        assert_eq!(t.events().len(), 3);
+        assert!(t.events().iter().all(|e| !matches!(e, Event::OutsideWake(_))), "no wake among the events");
+        assert_eq!(t.wakes().get(&2), Some(&w));
+        assert_eq!(t.wakes().len(), 1);
     }
 }
