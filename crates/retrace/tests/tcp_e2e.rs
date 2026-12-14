@@ -102,6 +102,20 @@ fn dropped_matches_native() {
     assert!(out.contains("client poll in=1 hup=1\nread rc=-1 errno=ECONNRESET\nread again rc=0\nwrite rc=-1 errno=EPIPE\nSO_ERROR=0\n"), "{out}");
 }
 
+/// 0.5.1: the program's own client resets (SO_LINGER 0) before the program accepts. Record took the connection off the host's
+/// queue at the connect and holds it, and by the accept the reset has taken the host's name for its peer (`getpeername` is EINVAL,
+/// measured on macOS 27.2). Natively the accept still returns it with the client's address, then ECONNRESET and 0; before 0.5.1 record
+/// asked the host for the peer at the accept and ended with the bug banner, exit 70. The accept stays an in-program one.
+#[test]
+fn the_programs_own_client_resetting_before_the_accept_matches_native() {
+    let (out, trace) = matches_native_keep(&["rstown"]);
+    assert_eq!(out, "connect rc=-1 errno=EINPROGRESS\nclient writable=1\nlinger rc=0\nclose client rc=0\n\
+                     accept ok len=16 fam=inet ip=127.0.0.1\nread rc=-1 errno=ECONNRESET\nread again rc=0\n");
+    let accepts: Vec<_> = net_notes(&trace).into_iter().filter(|(num, _)| *num == 30).map(|(_, n)| n).collect();
+    assert_eq!(accepts, vec![retrace_trace::NetNote::Accepted(retrace_trace::AcceptFrom::InProgram)]);
+    let _ = std::fs::remove_file(&trace);
+}
+
 /// A copy of `trace` with the first event `edit` accepts rewritten; `Writer` re-frames every record, so only the
 /// content lies.
 fn tamper(trace: &Path, tag: &str, mut edit: impl FnMut(&mut Event) -> bool) -> PathBuf {

@@ -44,6 +44,7 @@
 //   tcp_dyn shutrdreply  the end that shut its read side writes back to the writer it reset: what each call answers
 //   tcp_dyn shutrdinflight  262144 bytes written, then the receiver shuts its read side before the host has delivered them all
 //   tcp_dyn parksig    a handled SIGUSR1 to a thread parked in recv (a wall under retrace)
+//   tcp_dyn rstown     the program's own client resets (SO_LINGER 0) before its accept: the accept's address, ECONNRESET, then 0
 // Modes with a peer outside the program take the path of tcp_peer_dyn as argv[2]; none of them sets `alarm`, which
 // would be a deadline (the peer exits on its own timeout, and every run is bounded by its test). A timed peer counts its delay
 // from the program's go, one byte on a pipe that is the peer's stdin, so that how long the program took to reach the call under test
@@ -1249,6 +1250,30 @@ static void mode_rstheld(const char *peer) {
     close(l);
 }
 
+/// 0.5.1: the program's own client connects to its own listener and closes with SO_LINGER 0 before the program accepts. The host resets
+/// the connection while it waits in the queue; natively the accept still returns it with the client's address, `getpeername` of it
+/// fails with EINVAL, and its first read is ECONNRESET, then 0 (measured on macOS 27.2). Retrace took this connection off the host's
+/// queue at the connect, so its accept must not ask the host for a name the reset took away.
+static void mode_rstown(void) {
+    struct sockaddr_storage la;
+    int l = listener(AF_INET, "127.0.0.1", &la, 8);
+    int c = socket(AF_INET, SOCK_STREAM, 0);
+    nb(c);
+    RC("connect", connect(c, (struct sockaddr *)&la, sizeof(struct sockaddr_in)));
+    SAY("client writable=%d", (wait_for(c, POLLOUT, 3000) & POLLOUT) != 0);
+    struct linger lg = { 1, 0 };
+    RC("linger", setsockopt(c, SOL_SOCKET, SO_LINGER, &lg, sizeof lg));
+    RC("close client", close(c));
+    usleep(100000);
+    int s = accept_say("accept", l);
+    wait_for(s, POLLIN, 3000);
+    char b[8];
+    RC("read", read(s, b, sizeof b));
+    RC("read again", read(s, b, sizeof b));
+    close(s);
+    close(l);
+}
+
 /// M66: a non-blocking connect to another machine (TEST-NET-1) with `sin_len` 0, which is how Rust's std builds the address. The connect is
 /// in progress when it returns, and the host cannot name its peer yet, so retrace takes the peer from the address the program passed.
 static void mode_nolen(void) {
@@ -1754,6 +1779,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(m, "ctimeout")) mode_ctimeout(peer);
     else if (!strcmp(m, "rstqueued")) mode_rstqueued(peer);
     else if (!strcmp(m, "rstheld")) mode_rstheld(peer);
+    else if (!strcmp(m, "rstown")) mode_rstown();
     else if (!strcmp(m, "nolen")) mode_nolen();
     else if (!strcmp(m, "kqwait")) mode_listener_wait(peer, 0);
     else if (!strcmp(m, "pollwait")) mode_listener_wait(peer, 1);

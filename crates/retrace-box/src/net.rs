@@ -31,12 +31,14 @@ const MSG_PEEK: u64 = 0x2;
 /// Record-only: the host descriptors of connections record accepted ahead of the guest.
 #[derive(Debug, Default)]
 pub(crate) struct Held {
-    /// Server end id (a pending end of the model) -> the host descriptor of its connection.
-    held: BTreeMap<u64, i32>,
+    /// Server end id (a pending end of the model) -> the host descriptor of its connection, and the peer address the host's own
+    /// `accept` returned for it when record took it (0.5.1: a client that resets before the guest's accept takes away the host's
+    /// `getpeername`, EINVAL, but natively the guest's accept still returns that address).
+    held: BTreeMap<u64, (i32, Vec<u8>)>,
     /// Listener id -> connections taken from its host queue that belong to no in-program client.
     outside_held: BTreeMap<u64, VecDeque<HeldOutside>>,
-    /// The connection `net_note` just matched, until `net_after` learns the server end the model made for it.
-    staged: Option<i32>,
+    /// The connection `net_note` just matched, with its accepted address, until `net_after` learns the server end the model made for it.
+    staged: Option<(i32, Vec<u8>)>,
     /// M66: the wake slots and what a park decision leaves for the arm that finishes the call (`outside.rs`).
     pub(crate) slots: outside::Slots,
     /// M66: what record keeps for the guest kqueues' mirrored knotes (`hostkq.rs`).
@@ -414,8 +416,8 @@ impl Box_ {
         };
         let Some((mp, ma, _)) = canon(&me) else { return outside() };
         match self.take_ours(port, target, (mp, ma))? {
-            Some((id, hfd)) => {
-                self.net_held.staged = Some(hfd);
+            Some((id, hfd, accepted)) => {
+                self.net_held.staged = Some((hfd, accepted));
                 Ok(Some(NetNote::Connect(ConnectVerdict::InProgram { listener: id })))
             }
             None => outside(),
@@ -426,7 +428,8 @@ impl Box_ {
     /// name, is held (a `[::]` listener reports the v4-mapped form, which `canon` has made one). A listener the
     /// target can reach must hold it, so waiting for it is bounded by `CATCH_UP_SECS` and a miss is a bug; any other
     /// listener of that port is looked at once. Connections taken on the way belong to someone else: outside.
-    fn take_ours(&mut self, port: u16, target: [u8; 16], me: (u16, [u8; 16])) -> Result<Option<(u64, i32)>, String> {
+    /// Ours comes back with the peer address the host's accept gave (see `Held::held`).
+    fn take_ours(&mut self, port: u16, target: [u8; 16], me: (u16, [u8; 16])) -> Result<Option<(u64, i32, Vec<u8>)>, String> {
         let cands: Vec<(u64, u64, bool)> = self.listeners_on(port).into_iter()
             .map(|(id, fd, c)| (id, fd, compatible(&c, target))).collect();
         if cands.is_empty() { return Ok(None); }
@@ -444,7 +447,7 @@ impl Box_ {
                     unsafe { libc::fcntl(lh, libc::F_SETFL, flags) };
                     if hfd < 0 { break; }
                     match host_name(hfd, true).and_then(|p| canon(&p)) {
-                        Some((pp, pa, _)) if (pp, pa) == me => return Ok(Some((id, hfd))),
+                        Some((pp, pa, _)) if (pp, pa) == me => return Ok(Some((id, hfd, sockaddr_bytes(&ss, sl)))),
                         _ => {
                             // M66 (D7): someone else's connection, named now, while the host still can (see `conn_addrs`).
                             let conn = conn_addrs(hfd, &format!("a connection taken from a guest listener of port {port}"))?;
@@ -465,10 +468,10 @@ impl Box_ {
     /// Record-only, after `note_fd_effects`: the connection `connect_note` matched is held under the server end the
     /// model made for it.
     pub fn net_after(&mut self, net: Option<&NetNote>) {
-        let Some(fd) = self.net_held.staged.take() else { return };
+        let Some((fd, accepted)) = self.net_held.staged.take() else { return };
         if let Some(NetNote::Connect(ConnectVerdict::InProgram { listener })) = net {
             if let Some(&end) = self.gkq.pending_ends(*listener).last() {
-                self.net_held.held.insert(end, fd);
+                self.net_held.held.insert(end, (fd, accepted));
                 return;
             }
         }
@@ -480,7 +483,7 @@ impl Box_ {
     pub fn reap_held(&mut self) {
         if self.stall.is_none() { return; }
         let gone: Vec<u64> = self.net_held.held.keys().copied().filter(|&e| !self.gkq.is_pending_end(e)).collect();
-        for e in gone { if let Some(fd) = self.net_held.held.remove(&e) { close_with_reset(fd); } }
+        for e in gone { if let Some((fd, _)) = self.net_held.held.remove(&e) { close_with_reset(fd); } }
         let dead: Vec<u64> = self.net_held.outside_held.keys().copied().filter(|&id| !self.gkq.listener_exists(id)).collect();
         for id in dead { for h in self.net_held.outside_held.remove(&id).unwrap_or_default() { close_with_reset(h.fd); } }
         // M66: a closed descriptor's mirrored knote went with it on the host, and any event it had drained is no longer the guest's.
@@ -499,9 +502,8 @@ impl Box_ {
             // M66 (D7): the two addresses it was named with when record took it, and the peer address the host's accept gave then.
             (h.fd, AcceptFrom::Outside { conn: h.conn }, h.accepted)
         } else if let Some(&end) = self.gkq.pending_ends(id).first() {
-            let fd = self.net_held.held.remove(&end)
+            let (fd, peer) = self.net_held.held.remove(&end)
                 .ok_or_else(|| format!("accept on guest fd {lfd}: the model has a pending connection (end {end}) that record holds no host descriptor for"))?;
-            let peer = host_name(fd, true).ok_or_else(|| format!("accept on guest fd {lfd}: the host has no peer address for the accepted connection (host fd {fd})"))?;
             (fd, AcceptFrom::InProgram, peer)
         } else {
             // Nothing held. A blocking accept with nothing pending in the model was parked before it got here
