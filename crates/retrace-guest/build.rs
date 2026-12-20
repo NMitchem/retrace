@@ -623,12 +623,13 @@ fn main() {
         .status().expect("clang stream_dyn");
     assert!(status.success(), "stream_dyn guest build failed");
 
-    // tcp_peer_dyn: the process outside the program for tcp_dyn's child modes (M65).
+    // tcp_peer_dyn: the process outside the program for tcp_dyn's child modes (M65). `-g`: a debugger that follows a byte into its recording names
+    // the line that sent it.
     let src = format!("{}/c/tcp_peer_dyn.c", env!("CARGO_MANIFEST_DIR"));
     let bin = format!("{out}/tcp_peer_dyn");
     println!("cargo:rerun-if-changed={src}");
     let status = Command::new("clang")
-        .args(["-arch","arm64","-o",&bin,&src])
+        .args(["-arch","arm64","-g","-o",&bin,&src])
         .status().expect("clang tcp_peer_dyn");
     assert!(status.success(), "tcp_peer_dyn guest build failed");
 

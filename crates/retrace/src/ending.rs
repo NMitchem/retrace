@@ -9,6 +9,7 @@ use retrace_core::{DecodedTrace, Outcome};
 use retrace_trace::Event;
 
 use crate::json::J;
+use crate::recordings::{Recordings, Shared};
 
 /// The pid in a child recording's name and the name it follows: `t.bin.child-12.retrace` is child 12 of `t.bin`, and
 /// `t.child-12.child-30.retrace` child 30 of `t.child-12`. `None` for a name with no `.child-<pid>` at its end.
@@ -39,13 +40,15 @@ fn kill_landmark(parent: &[Event], pid: i32) -> Option<usize> {
             if *num == retrace_arch::SYS_KILL && args[0] as u32 as i32 == pid && terminates(args[1])))
 }
 
-/// `killed_by_parent` for a recording already decoded.
-pub fn killed_given(trace: &Path, own: &DecodedTrace) -> Option<(PathBuf, usize)> {
+/// `killed_by_parent` for a recording already decoded. The parent's recording is read through `run`, which holds each recording of a
+/// command once: a debugger that has the parent open, or has looked at it, does not read it again.
+pub fn killed_given(trace: &Path, own: &DecodedTrace, run: &Shared) -> Option<(PathBuf, usize)> {
     if own.is_complete() { return None; }
     let (pid, stem) = child_name(trace)?;
     // A parent named `X.retrace` has its children `X.child-<pid>.retrace`; one named otherwise (`t.bin`) is its own stem.
     let parent = [format!("{stem}.retrace"), stem].into_iter().map(|n| trace.with_file_name(n)).find(|p| p.is_file())?;
-    let at = kill_landmark(DecodedTrace::load(&parent).ok()?.events(), pid)?;
+    let decoded = run.borrow_mut().decoded(&parent).ok()?;
+    let at = kill_landmark(decoded.events(), pid)?;
     Some((parent, at))
 }
 
@@ -53,7 +56,7 @@ pub fn killed_given(trace: &Path, own: &DecodedTrace) -> Option<(PathBuf, usize)
 /// `.child-<pid>`) and the landmark of the parent's first `kill` of that pid with SIGKILL, or with a signal whose
 /// default terminates, when `trace` has no ending. `None` when either is missing.
 pub fn killed_by_parent(trace: &Path) -> Option<(PathBuf, usize)> {
-    killed_given(trace, &DecodedTrace::load(trace).ok()?)
+    killed_given(trace, &DecodedTrace::load(trace).ok()?, &Recordings::shared())
 }
 
 /// A recording's file name, as the lines name it.
@@ -224,6 +227,26 @@ mod tests {
         write(&d.join("u.retrace"), &[snap(), sys(37, 8, 9, false)]);
         write(&d.join("u.child-8.retrace"), &[snap()]);
         assert_eq!(killed_by_parent(&d.join("u.child-8.retrace")), Some((d.join("u.retrace"), 1)));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The parent's recording is the command's own: one the run already holds is not read again, and one it does not is read once however
+    /// often it is asked.
+    #[test]
+    fn the_parent_is_read_through_the_runs_recordings() {
+        let d = dir("shared");
+        write(&d.join("t.bin"), &[snap(), sys(4, 1, 0, false), sys(37, 77, 9, false)]);
+        let child = d.join("t.bin.child-77.retrace");
+        write(&child, &[snap(), sys(4, 1, 0, false)]);
+        let own = DecodedTrace::load(&child).unwrap();
+        let run = Recordings::shared();
+        run.borrow_mut().decoded(&d.join("t.bin")).unwrap();
+        let before = retrace_trace::decode_count();
+        for _ in 0..2 { assert_eq!(killed_given(&child, &own, &run), Some((d.join("t.bin"), 2))); }
+        assert_eq!(retrace_trace::decode_count(), before, "the parent the run holds was not read again");
+        let fresh = Recordings::shared();
+        for _ in 0..2 { assert_eq!(killed_given(&child, &own, &fresh), Some((d.join("t.bin"), 2))); }
+        assert_eq!(retrace_trace::decode_count(), before + 1, "a parent the run has not seen is read once");
         let _ = std::fs::remove_dir_all(&d);
     }
 

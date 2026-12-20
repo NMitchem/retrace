@@ -442,20 +442,30 @@ fn came_from(c: &Conn, offset: u64) -> String {
     format!("it came from another program over {} <-> {}, byte {offset} of what it sent", show(&c.conn.local), show(&c.conn.peer))
 }
 
-/// `last-write` on the byte `r` read, in JSON and in text. Returns `received` and the text.
-fn ask_read(trace: &Path, r: &ConnRead) -> (serde_json::Value, String) {
+/// `last-write` on the byte `r` read, in JSON and in text. Returns the whole answer and the text.
+fn ask_read_whole(trace: &Path, r: &ConnRead) -> (serde_json::Value, String) {
     let go = format!("goto {} 0; last-write {:#x} 1", r.landmark, r.buf);
     let (_, o) = script(trace, &go, true);
     assert_eq!(o["found"], true, "{o}");
     assert_eq!(o["kind"], "syscall", "a byte another program sent is where the read ends the chase: {o}");
     let (text, _) = script(trace, &go, false);
+    (o, text)
+}
+
+/// `ask_read_whole`'s `received` and the text.
+fn ask_read(trace: &Path, r: &ConnRead) -> (serde_json::Value, String) {
+    let (o, text) = ask_read_whole(trace, r);
     (o["received"].clone(), text)
 }
 
 /// What every row asserts of a read from another program: the descriptor, the connection as the recorder noted it, the offset the sum of
 /// the earlier reads gives, and (for `recording`) the file the answer names; then the same sentence in text.
+///
+/// M67: when the answer names a recording it goes into it: `sent` and `sender_last_write` are that recording's, each saying so, and the send's
+/// position is inside it. When it names none there is no `sent`.
 fn assert_names(trace: &Path, c: &Conn, r: &ConnRead, tail: &str, recording: Option<&Path>) {
-    let (rv, text) = ask_read(trace, r);
+    let (o, text) = ask_read_whole(trace, r);
+    let rv = &o["received"];
     assert_eq!(rv["outside"], true, "{rv}");
     assert_eq!(rv["fd"], c.fd, "{rv}");
     assert_eq!(rv["conn"]["local"], show(&c.conn.local), "{rv}");
@@ -465,8 +475,18 @@ fn assert_names(trace: &Path, c: &Conn, r: &ConnRead, tail: &str, recording: Opt
         Some(p) => {
             assert_eq!(rv["recording"], p.to_str().unwrap(), "{rv}");
             assert!(p.is_file(), "the recording it names exists: {p:?}");
+            assert_eq!(o["sent"]["recording"], p.to_str().unwrap(), "the send is in the recording the answer names: {o}");
+            assert_eq!(o["sender_last_write"]["recording"], p.to_str().unwrap(), "{o}");
+            let (events, _) = retrace_trace::Reader::open_checked(p).unwrap();
+            let at = &o["sent"]["position"];
+            let n = at[0].as_u64().unwrap_or_else(|| panic!("no position of the send: {o}"));
+            assert!(n >= 2 && n as usize <= events.len() && at[1] == 0, "({n}, 0) is a position of {p:?}, which holds {} events: {o}", events.len());
+            assert!(text.lines().any(|l| l.starts_with("received from ") && l.ends_with(&format!(", in {}", p.display()))), "the text names the send and its recording:\n{text}");
         }
-        None => assert!(rv["recording"].is_null(), "{rv}"),
+        None => {
+            assert!(rv["recording"].is_null(), "{rv}");
+            assert!(o.get("sent").is_none() && o.get("sender_last_write").is_none(), "no recording to cross into, so no send: {o}");
+        }
     }
     let want = format!("{}{tail}", came_from(c, r.offset));
     assert!(text.lines().any(|l| l == want), "want {want:?} in:\n{text}");
@@ -812,5 +832,114 @@ fn explain_names_the_connection_and_the_childs_recording() {
     let lw = &o["panics"][0]["operand"]["origin"]["last_write"];
     assert_eq!(lw["received"]["recording"], kids[0].to_str().unwrap(), "{o}");
     assert_eq!(lw["received"]["offset"], 0, "{o}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- M67: the answer goes on into the other program's recording ----
+
+/// The parent's read of a byte its child sent: `last-write` goes into the child's recording, to the call that sent the byte (the child's
+/// `write`, at the line that made it) and to the child's own last write of the bytes it sent. The oracle is the child's own landmarks
+/// (`util::conns`): the write whose bytes cover the offset, never the debugger's answer. The same two commands typed by hand on the child's
+/// recording give the same writer.
+#[test]
+fn last_write_names_the_childs_send_and_store() {
+    let (dir, root, kids) = record_with_peers("exchange", "crossing");
+    let (parent, child) = (only_connection(&root), only_connection(&kids[0]));
+    // "ping\n" went one byte at a time: the third read is the byte at offset 2.
+    let r = &parent.reads[2];
+    assert_eq!(r.offset, 2);
+    let w = child.writes.iter().find(|w| (w.1..w.1 + w.2).contains(&r.offset)).unwrap_or_else(|| panic!("the child sent byte 2: {:?}", child.writes));
+    let (o, text) = ask_read_whole(&root, r);
+    let kid = kids[0].to_str().unwrap();
+    let sent = &o["sent"];
+    assert_eq!(sent["recording"], kid, "{o}");
+    assert_eq!(sent["position"], serde_json::json!([w.0, 0]), "the position after the child's write: {o}");
+    assert!(matches!(sent["syscall"]["number"].as_u64(), Some(4 | 398)), "the child's write: {o}");
+    assert_eq!(sent["thread"], 0, "{o}");
+    assert!(sent["file"].as_str().is_some_and(|f| f.ends_with("tcp_peer_dyn.c")), "{o}");
+    assert_eq!(sent["line"].as_u64(), Some(source_line("c/tcp_peer_dyn.c", "/* GOEXCHANGE SEND */")), "the child's send line: {o}");
+    let source = sent["source_address"].as_str().unwrap_or_else(|| panic!("no source address: {o}"));
+    let sl = &o["sender_last_write"];
+    assert_eq!(sl["found"], true, "{o}");
+    assert_eq!(sl["recording"], kid, "{o}");
+    // Still the parent's read, in the recording that was opened.
+    assert_eq!(o["syscall"]["number"], 3, "{o}");
+    assert_eq!(o["position"], serde_json::json!([r.landmark, 0]), "{o}");
+    // The same two commands on the child's recording by hand.
+    let (_, by_hand) = script(&kids[0], &format!("goto {} 0; last-write {source} 1", w.0), true);
+    assert_eq!(by_hand["found"], true, "{by_hand}");
+    for key in ["kind", "pc", "function", "file", "line", "position", "thread", "value_after"] {
+        assert_eq!(sl[key], by_hand[key], "the writer's {key}: {sl} against {by_hand}");
+    }
+    // The text says it in this order: the read, the connection, the send, the store.
+    let lines: Vec<&str> = text.lines().collect();
+    let at = |pred: &dyn Fn(&str) -> bool, from: usize| from + lines[from..].iter().position(|l| pred(l)).unwrap_or_else(|| panic!("no such line after {from} in:\n{text}"));
+    let came = at(&|l| l == format!("{}; its recording is {}", came_from(&parent, r.offset), kids[0].display()), 0);
+    let received = at(&|l| l.starts_with(&format!("received from write ({}) on thread 0, ({}, 0): sent from {source} at ", sent["syscall"]["number"], w.0))
+        && l.contains("tcp_peer_dyn.c:") && l.ends_with(&format!(", in {}", kids[0].display())), came + 1);
+    let store = at(&|l| l.starts_with("last write to ") && l.contains(": store at "), received + 1);
+    assert!(came < received && received < store, "{text}");
+    assert!(lines[received].contains(&format!("tcp_peer_dyn.c:{}", source_line("c/tcp_peer_dyn.c", "/* GOEXCHANGE SEND */"))), "{}", lines[received]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A byte another program sent leaves the cursor where the read ended it, in the recording that was opened, as it did before `last-write` went
+/// into the other one: `where` before and after are the same, and a second `last-write` finds the read before this one, which is the answer a
+/// recording with nothing to go into (the root alone, copied to a directory of its own) gives to the same script. The child's recording was
+/// opened and let go in between, which the cursor must not show.
+#[test]
+fn last_write_at_an_outside_byte_leaves_the_cursor_at_the_read() {
+    let (dir, root, _kids) = record_with_peers("exchange", "cursor");
+    let parent = only_connection(&root);
+    let r = &parent.reads[2];
+    let ask = format!("last-write {:#x} 1", r.buf);
+    let go = format!("goto {} 0; where; {ask}; where; {ask}; where", r.landmark);
+    let (text, _) = script(&root, &go, true);
+    let rows = json_lines(&text);
+    assert_eq!(rows.len(), 6, "goto, where, last-write, where, last-write, where:\n{text}");
+    let (before, first, mid, second, last) = (&rows[1], &rows[2], &rows[3], &rows[4], &rows[5]);
+    assert!(first.get("sent").is_some() && second.get("sent").is_some(), "both answers went into the other recording, or this row proves nothing: {first}\n{second}");
+    assert_eq!(before["position"], serde_json::json!([r.landmark, 0]), "{before}");
+    assert_eq!(first["position"], before["position"], "the first last-write is at the read: {first}");
+    // The second finds the read before this one, one byte earlier, and the cursor is there.
+    let earlier = &parent.reads[1];
+    assert_eq!(second["position"], serde_json::json!([earlier.landmark, 0]), "{second}");
+    assert_eq!(second["received"]["offset"], earlier.offset, "{second}");
+    for key in ["position", "thread", "pc"] { assert_eq!(mid[key], before[key], "`where` after the first last-write: {key}\n{text}"); }
+    for key in ["position", "thread", "pc"] { assert_eq!(last[key], second[key], "`where` after the second: {key}\n{text}"); }
+
+    // The control: the same recording with no other recording beside it. The cursor is wherever `last-write` leaves it there, and it is the same.
+    let alone_dir = fresh_dir("cursor-alone");
+    let alone = alone_dir.join("t.bin");
+    std::fs::copy(&root, &alone).unwrap();
+    let (ctl, _) = script(&alone, &go, true);
+    let ctl = json_lines(&ctl);
+    assert_eq!(ctl.len(), 6, "{ctl:?}");
+    assert!(ctl[2].get("sent").is_none(), "nothing to go into: {}", ctl[2]);
+    for (i, key) in [(1, "position"), (1, "thread"), (1, "pc"), (3, "position"), (3, "thread"), (3, "pc"), (5, "position"), (5, "thread"), (5, "pc"),
+                     (2, "position"), (2, "thread"), (2, "value_after"), (4, "position"), (4, "thread"), (4, "value_after")] {
+        assert_eq!(rows[i][key], ctl[i][key], "row {i}'s {key}");
+    }
+    assert_eq!(rows[4]["received"]["offset"], ctl[4]["received"]["offset"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&alone_dir);
+}
+
+/// A peer that was not recorded has no recording to go into: no `sent` and no `sender_last_write`, and the text ends at the sentence it
+/// ended at before.
+#[test]
+fn an_unrecorded_peer_has_no_sent() {
+    let dir = fresh_dir("nosent");
+    let trace = dir.join("t.bin");
+    let r = util::run_bounded(util::bin(), &["record", "-o", trace.to_str().unwrap(), retrace_guest::OUTSIDE_DYN, "exchange", retrace_guest::TCP_PEER_DYN], &[], 300);
+    assert_eq!(r.code, Some(0), "{}\n{}", r.stderr, String::from_utf8_lossy(&r.stdout));
+    let c = only_connection(&trace);
+    let read = &c.reads[3];
+    let (o, text) = ask_read_whole(&trace, read);
+    assert!(o.get("sent").is_none() && o.get("sender_last_write").is_none(), "{o}");
+    assert!(o["received"]["recording"].is_null(), "{o}");
+    let want = format!("{}; that program was not recorded", came_from(&c, read.offset));
+    assert_eq!(text.lines().last(), Some(want.as_str()), "the sentence is still the last line:\n{text}");
+    assert!(!text.contains("received from") && !text.contains("sent from"), "{text}");
     let _ = std::fs::remove_dir_all(&dir);
 }

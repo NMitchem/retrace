@@ -219,7 +219,7 @@ int main(int argc, char **argv) {
         go_delay();
         char out[256];
         int n = snprintf(out, sizeof out, "%s\n", argv[3]);
-        if (write(s, out, n) != n) return 3;
+        if (write(s, out, n) != n) return 3; /* GOEXCHANGE SEND */
         char buf[256];
         if (readline(s, buf, sizeof buf) == 0) return 5;
         fputs(buf, stdout);

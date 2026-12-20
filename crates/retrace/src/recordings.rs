@@ -80,6 +80,10 @@ impl Recordings {
 
     /// The connections to another program that the recording at `p` noted, in the order it noted them, each at an `accept` or a
     /// `connect`. None for a recording that cannot be decoded: it holds no connection anyone can name.
+    ///
+    /// A recording that noted none is no candidate for anything a run asks about a connection, and a run of many programs has many of them:
+    /// its decoded events, which carry its whole memory, are let go after this look, and only its (empty) answer is kept. If it is asked for
+    /// again, which only opening it does, it is decoded again.
     pub fn connections(&mut self, p: &Path) -> Rc<Vec<ConnAddrs>> {
         let key = key_of(p);
         if let Some(held) = self.entries.get(&key).and_then(|e| e.connections.clone()) { return held; }
@@ -90,7 +94,9 @@ impl Recordings {
             }).collect(),
             Err(_) => Vec::new(),
         });
-        self.entries.entry(key).or_default().connections = Some(noted.clone());
+        let entry = self.entries.entry(key).or_default();
+        entry.connections = Some(noted.clone());
+        if noted.is_empty() && entry.decoded.as_ref().is_some_and(Result::is_ok) { entry.decoded = None; }
         noted
     }
 
@@ -141,6 +147,35 @@ mod tests {
         assert_eq!(retrace_trace::decode_count() - before, 1, "the file was read once");
         // The same list, not a copy of it, however often it is asked.
         assert!(Rc::ptr_eq(&run.connections(&t), &run.connections(&t)));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A recording with calls but no connection to another program, which a run of many programs has many of: after the look its events are
+    /// let go and its empty list stays, so asking again for the list costs nothing and asking for the recording reads it again.
+    #[test]
+    fn a_recording_that_noted_no_connection_is_let_go_after_the_look() {
+        let d = scratch("letgo");
+        let plain = d.join("plain.retrace");
+        {
+            let mut w = retrace_trace::Writer::create(&plain).unwrap();
+            w.append(&Event::Syscall { num: 4, args: [0; 8], ret: 1, ret1: 0, err: false, writes: vec![], thread: 0, clock: 0, net: None }).unwrap();
+        }
+        let held = d.join("held.retrace");
+        recording_with(&held, vec![NetNote::Connect(ConnectVerdict::Outside { conn: conn(1, 2) })]);
+        let mut run = Recordings::default();
+        let before = retrace_trace::decode_count();
+        assert!(run.connections(&plain).is_empty());
+        assert!(Rc::ptr_eq(&run.connections(&plain), &run.connections(&plain)), "the empty list stays, the same one each time");
+        assert_eq!(run.work().0, 1, "looked at once");
+        // One that noted a connection keeps what was decoded: it is a candidate, and will be opened.
+        assert_eq!(run.connections(&held).len(), 1);
+        run.decoded(&held).unwrap();
+        assert_eq!(run.work().0, 2);
+        assert_eq!(retrace_trace::decode_count() - before, 2);
+        // The first is read again when something asks for it, which only opening it does.
+        assert_eq!(run.decoded(&plain).unwrap().events().len(), 1);
+        assert_eq!(run.work().0, 3);
+        assert_eq!(retrace_trace::decode_count() - before, 3);
         let _ = std::fs::remove_dir_all(&d);
     }
 

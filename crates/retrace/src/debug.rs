@@ -500,6 +500,9 @@ pub(crate) struct Exec {
     /// M65 D9: set while a `last-write` runs as the sender-side half of another, which then follows no further
     /// connection: a relay reports its own `received` and `sent` and nests no deeper.
     nested: bool,
+    /// M67: this recording was opened `beside` the one the user opened, by a crossing into it. What it says about its own positions
+    /// names the recording, because they are not the ones the user's command is in.
+    beside: bool,
 }
 
 impl Exec {
@@ -510,11 +513,12 @@ impl Exec {
 
     /// M67: another recording of the same run, opened at its start, with a quarter of this one's checkpoint budget. It shares what
     /// the command has learned about the run's recordings, so one this command has decoded is not decoded again. The caller has
-    /// released its own session first: a process holds one VM.
-    #[allow(dead_code)] // M67: a crossing opens the other program's recording with it
+    /// released its own session first: a process holds one VM, so one that did not is a bug in retrace, which is the banner and exit 70.
     pub(crate) fn beside(&self, trace: &Path) -> Result<Exec, String> {
-        if self.session.is_some() { return Err("internal error: a recording was opened beside one that still holds its session".into()); }
-        Self::open(trace, self.run.clone(), BESIDE_CHECKPOINT_BYTE_BUDGET)
+        assert!(self.session.is_none(), "a recording was opened beside one that still holds its session");
+        let mut other = Self::open(trace, self.run.clone(), BESIDE_CHECKPOINT_BYTE_BUDGET)?;
+        other.beside = true;
+        Ok(other)
     }
 
     /// M67: give up the VM and keep everything else: the cursor, the armed stops and what is known about the symbols. A live session
@@ -562,7 +566,7 @@ impl Exec {
         Ok(Exec {
             trace, run, session: Some(session), n: 1, k: 0,
             breakpoints: Vec::new(), watches: Vec::new(), phase: Phase::Bp, cache, readables, epochs,
-            sources, start_cands, children: None, killed: None, nested: false,
+            sources, start_cands, children: None, killed: None, nested: false, beside: false,
         })
     }
 
@@ -664,7 +668,7 @@ impl Exec {
         let own = self.cache.decoded(&self.trace).ok()?;
         // The parent's recording is read once per session, not at every stop at the end.
         if self.killed.is_none() {
-            self.killed = Some(crate::ending::killed_given(&self.trace, &own));
+            self.killed = Some(crate::ending::killed_given(&self.trace, &own, &self.run));
         }
         crate::ending::ended_with(outcome, self.killed.clone().flatten(), own.events().len())
     }
@@ -1176,16 +1180,6 @@ impl Exec {
         Ok(f)
     }
 
-    /// M66: the recording of this run that holds the other end of `conn`, which this recording's read took the byte at `offset` from. Looking
-    /// at other recordings may replay them (a connection two recordings hold is told apart by what each carried), and a process holds one
-    /// VM, so the live session is released first and the cursor put back, as the stream index's pass does.
-    fn find_peer_recording(&mut self, conn: &retrace_trace::ConnAddrs, offset: u64) -> Result<crate::peers::PeerLookup, String> {
-        self.release();
-        let found = crate::peers::find_peer(&self.run, &self.trace, conn, offset, true);
-        self.resume()?;
-        found
-    }
-
     /// M65 D9: this recording's stream index, from one replay pass the first time the command asks and from the run's own record of it
     /// after that. The live session is released for the pass (one VM per process) and the cursor put back, whether or not the pass
     /// worked; a pass that failed is an error here and in every later ask, never a silent fallback, because it means replay went wrong.
@@ -1215,65 +1209,21 @@ impl Exec {
         let found = self.stream_index()?.sender_of(n as u64, addr, len);
         match found {
             Received::Unknown => Ok(()),
-            Received::Outside { fd, conn, offset } => {
-                // The other program's recording, when the run holds one. A pipe a child holds names no connection, so no recording.
-                let lookup = match &conn {
-                    Some(c) => Some(self.find_peer_recording(c, offset)?),
-                    None => None,
-                };
-                let r = outside_json(fd, conn.as_ref(), offset, lookup.as_ref());
-                line(out, format_args!("{}", outside_line(&r)))?;
-                f.push(("received", r));
-                Ok(())
+            Received::Outside { fd, conn, offset, room } => {
+                // One release for the whole hop: finding the other program's recording may replay others to see what each sent, crossing
+                // into it opens one, and a process holds one VM. This recording's session is back before anything is returned, an
+                // error from the other recording included.
+                self.release();
+                let hopped = self.hop_outside(fd, conn.as_ref(), (offset, room, len), f, out);
+                self.resume()?;
+                hopped
             }
             Received::Sent(sent) => {
-                let nw = sent.landmark as usize;
-                let (snum, _) = self.syscall_event(nw - 1).ok_or_else(|| format!("last-write: landmark {nw} is not the send the stream index names"))?;
-                let sname = retrace_arch::syscall_name(snum).map_or_else(|| format!("syscall{snum}"), str::to_string);
-                // The sender at its send: parked before the call, where its frames show the line that sent.
-                self.park_before_event(nw)?;
-                let tid = sent.thread as u32;
-                let frames = self.cmd_bt(Some(tid), &mut std::io::sink())?.into_iter().find(|(k, _)| *k == "frames")
-                    .map_or(J::Null, |(_, v)| v);
-                let at = match &frames {
-                    // The send's own line: the first frame of the program's code that has one, else any frame that has.
-                    J::Arr(fs) => {
-                        let lined = |fr: &&J| get_of(fr, "line").is_some_and(|l| *l != J::Null);
-                        fs.iter().find(|fr| lined(fr) && crate::explain::is_own_frame(fr)).or_else(|| fs.iter().find(lined)).or(fs.first()).cloned()
-                    }
-                    _ => None,
-                };
-                let field = |k: &str| at.as_ref().and_then(|a| get_of(a, k)).cloned().unwrap_or(J::Null);
-                let mut text = format!("received from {sname} ({snum}) on thread {}, ({nw}, 0): sent from {:#x}", sent.thread, sent.source);
-                if let (Some(J::Str(file)), Some(J::UInt(l))) = (at.as_ref().and_then(|a| get_of(a, "file")), at.as_ref().and_then(|a| get_of(a, "line"))) {
-                    text += &format!(" at {file}:{l}");
-                }
-                line(out, format_args!("{text}"))?;
-                // Asked bytes that are not one run of one send: the first byte is the one followed.
-                let mut follow = len;
-                if !sent.whole {
-                    line(out, format_args!("(the {len} bytes came from more than one send; following the first byte)"))?;
-                    follow = 1;
-                }
-                if check_watch_len(follow).is_err() || check_watch_align(sent.source, follow).is_err() { follow = 1; }
-                let mut sent_json = vec![
-                    ("syscall", J::Obj(vec![("number", J::UInt(snum)), ("name", J::Str(sname))])),
-                    ("thread", J::UInt(u64::from(tid))),
-                    ("position", J::Arr(vec![J::UInt(nw as u64), J::UInt(0)])),
-                    ("function", field("function")), ("file", field("file")), ("line", field("line")),
-                    ("source_address", hex(sent.source)),
-                ];
-                if !sent.whole { sent_json.push(("whole", J::Bool(false))); }
-                // The search from before the send, for the bytes where the sender had them. One level: a relay's
-                // own sender is the next `explain` hop's to find.
-                let was = std::mem::replace(&mut self.nested, true);
-                let inner = if was { Ok(Vec::new()) } else { self.cmd_last_write(&Operand::Addr(sent.source), Some(follow), out) };
-                self.nested = was;
-                let inner = inner?;
+                let (sent_json, sender) = self.describe_send(&sent, len, out)?;
                 f.iter_mut().for_each(|(k, v)| if *k == "kind" { *v = J::Str("received".into()); });
                 f.push(("position", J::Arr(vec![J::UInt(n as u64), J::UInt(0)])));
-                f.push(("sent", J::Obj(sent_json)));
-                if !was { f.push(("sender_last_write", J::Obj(overlay(self.state_fields(), inner)))); }
+                f.push(("sent", sent_json));
+                if sender != J::Null { f.push(("sender_last_write", sender)); }
                 // Back to the read, where a plain syscall outcome leaves the cursor and where the JSON's `position` says
                 // it is, so that another `last-write` on the address finds the write before the read.
                 self.reseek(n, 0)?;
@@ -1281,6 +1231,96 @@ impl Exec {
                 Ok(())
             }
         }
+    }
+
+    /// M66, M67: a byte read from another program, called with this recording's session released (a process holds one VM, and finding the other
+    /// recording may replay others). Looks for the recording of this run that holds the other end of `conn` and sent the byte, says where the byte
+    /// came from, and, when exactly one recording is the answer and this is not already the sender-side half of another answer, opens it and
+    /// describes the send there. `at` is `(offset, room, len)`: the byte's offset in what the other program sent, how many bytes of the read's
+    /// buffer lie from the asked byte to the end of the run the read wrote, and how many bytes were asked about. A pipe a child holds names no
+    /// connection, so it has no recording to look for.
+    fn hop_outside<W: Write>(&mut self, fd: u64, conn: Option<&retrace_trace::ConnAddrs>, at: (u64, u64, u64), f: &mut Vec<(&'static str, J)>, out: &mut W)
+        -> Result<(), String> {
+        use crate::peers::PeerLookup;
+        let (offset, room, len) = at;
+        let lookup = match conn {
+            Some(c) => Some(crate::peers::find_peer(&self.run, &self.trace, c, offset, true)?),
+            None => None,
+        };
+        let r = outside_json(fd, conn, offset, lookup.as_ref());
+        line(out, format_args!("{}", outside_line(&r)))?;
+        f.push(("received", r));
+        let (Some(PeerLookup::Found(peer)), Some(conn), false) = (&lookup, conn, self.nested) else { return Ok(()) };
+        // The index of the recording is held: the search just asked it what it sent.
+        let index = self.run.borrow_mut().index(peer)?;
+        // The send is the one whose bytes cover the offset on a connection that mirrors this one. A read that did not itself hold all the bytes
+        // asked about (the buffer ends first) makes them more than one run, as a send's own edge does.
+        let Some(sent) = index.outside_send(offset, len, |theirs| crate::peers::mirrors(conn, theirs)) else { return Ok(()) };
+        let sent = sent.within_read(len, room);
+        let mut there = self.beside(peer)?;
+        let (sent_json, sender) = there.describe_send(&sent, len, out)?;
+        f.push(("sent", sent_json));
+        f.push(("sender_last_write", sender));
+        Ok(())
+    }
+
+    /// M65 D9, M67: the send `sent` of this recording (`len` bytes asked about, from its first): the call, its thread and position, and the
+    /// line of the program that made it, as one line of text; then the last write before the send to the bytes it sent, from the same search
+    /// `last-write` makes. Returns the `sent` object and the `sender_last_write` object, `Null` for the second when this is itself the
+    /// sender-side half of another answer, which nests no deeper. A recording opened beside the user's names itself in the line and in both objects.
+    /// The cursor is left wherever the search ended: the caller puts it back.
+    fn describe_send<W: Write>(&mut self, sent: &crate::streams::Sent, len: u64, out: &mut W) -> Result<(J, J), String> {
+        let nw = sent.landmark as usize;
+        let (snum, _) = self.syscall_event(nw - 1).ok_or_else(|| format!("last-write: landmark {nw} is not the send the stream index names"))?;
+        let sname = retrace_arch::syscall_name(snum).map_or_else(|| format!("syscall{snum}"), str::to_string);
+        // The sender at its send: parked before the call, where its frames show the line that sent.
+        self.park_before_event(nw)?;
+        let tid = sent.thread as u32;
+        let frames = self.cmd_bt(Some(tid), &mut std::io::sink())?.into_iter().find(|(k, _)| *k == "frames")
+            .map_or(J::Null, |(_, v)| v);
+        let at = match &frames {
+            // The send's own line: the first frame of the program's code that has one, else any frame that has.
+            J::Arr(fs) => {
+                let lined = |fr: &&J| get_of(fr, "line").is_some_and(|l| *l != J::Null);
+                fs.iter().find(|fr| lined(fr) && crate::explain::is_own_frame(fr)).or_else(|| fs.iter().find(lined)).or(fs.first()).cloned()
+            }
+            _ => None,
+        };
+        let field = |k: &str| at.as_ref().and_then(|a| get_of(a, k)).cloned().unwrap_or(J::Null);
+        let mut text = format!("received from {sname} ({snum}) on thread {}, ({nw}, 0): sent from {:#x}", sent.thread, sent.source);
+        if let (Some(J::Str(file)), Some(J::UInt(l))) = (at.as_ref().and_then(|a| get_of(a, "file")), at.as_ref().and_then(|a| get_of(a, "line"))) {
+            text += &format!(" at {file}:{l}");
+        }
+        if self.beside { text += &format!(", in {}", self.trace.display()); }
+        line(out, format_args!("{text}"))?;
+        // Asked bytes that are not one run of one send: the first byte is the one followed.
+        let mut follow = len;
+        if !sent.whole {
+            line(out, format_args!("(the {len} bytes came from more than one send; following the first byte)"))?;
+            follow = 1;
+        }
+        if check_watch_len(follow).is_err() || check_watch_align(sent.source, follow).is_err() { follow = 1; }
+        let mut sent_json = vec![
+            ("syscall", J::Obj(vec![("number", J::UInt(snum)), ("name", J::Str(sname))])),
+            ("thread", J::UInt(u64::from(tid))),
+            ("position", J::Arr(vec![J::UInt(nw as u64), J::UInt(0)])),
+            ("function", field("function")), ("file", field("file")), ("line", field("line")),
+            ("source_address", hex(sent.source)),
+        ];
+        if !sent.whole { sent_json.push(("whole", J::Bool(false))); }
+        // The search from before the send, for the bytes where the sender had them. One level: a relay's
+        // own sender is the next `explain` hop's to find.
+        let was = std::mem::replace(&mut self.nested, true);
+        let inner = if was { Ok(Vec::new()) } else { self.cmd_last_write(&Operand::Addr(sent.source), Some(follow), out) };
+        self.nested = was;
+        let inner = inner?;
+        let mut sender = if was { J::Null } else { J::Obj(overlay(self.state_fields(), inner)) };
+        if self.beside {
+            let recording = || J::Str(self.trace.to_string_lossy().into_owned());
+            sent_json.push(("recording", recording()));
+            if let J::Obj(v) = &mut sender { v.push(("recording", recording())); }
+        }
+        Ok((J::Obj(sent_json), sender))
     }
 
     fn cmd_where<W: Write>(&mut self, out: &mut W) -> Result<(), String> {
@@ -3628,15 +3668,18 @@ mod tests {
         assert_eq!(ex.cursor(), (1, 5, Phase::Bp), "and the session is usable");
     }
 
-    /// A debugger opened beside one that still holds its VM would find the process's one VM taken; it says so by name.
+    /// A debugger opened beside one that still holds its VM would find the process's one VM taken. That is a bug in retrace, not an error
+    /// of the user's command, so it is a panic (the banner and exit 70) that names the misuse, and it comes before anything is opened.
     #[test]
     fn a_recording_is_not_opened_beside_one_that_holds_the_vm() {
         let trace = record_watchsweep("holds-vm");
         let copy = copy_beside(&trace);
         let ex = Exec::new(&trace).unwrap();
-        let err = ex.beside(&copy).err().expect("refused");
-        assert!(err.contains("still holds its session"), "{err}");
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ex.beside(&copy).map(|_| ())));
         let _ = std::fs::remove_file(&copy);
+        let payload = caught.expect_err("a bug in retrace panics, it is not an error of the command");
+        let said = payload.downcast_ref::<String>().cloned().or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string())).unwrap_or_default();
+        assert!(said.contains("still holds its session"), "{said}");
     }
 
     // ---- M66 (D8): the words and the object for a byte another program sent ----
