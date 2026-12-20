@@ -862,6 +862,9 @@ fn last_write_names_the_childs_send_and_store() {
     let sl = &o["sender_last_write"];
     assert_eq!(sl["found"], true, "{o}");
     assert_eq!(sl["recording"], kid, "{o}");
+    // Independent of the by-hand run below: the store the child's answer names left the byte the parent then read.
+    assert!(o["value_after"].as_str().is_some_and(|v| !v.is_empty()), "the parent's read has a byte: {o}");
+    assert_eq!(sl["value_after"], o["value_after"], "the child's store left the byte the parent read: {o}");
     // Still the parent's read, in the recording that was opened.
     assert_eq!(o["syscall"]["number"], 3, "{o}");
     assert_eq!(o["position"], serde_json::json!([r.landmark, 0]), "{o}");

@@ -97,10 +97,7 @@ impl StreamIndex {
             None | Some(StreamKey::Outside { .. }) => return Received::Outside { fd: read.fd, conn: read.conn.clone(), offset, room: rrun },
             Some(key) => key,
         };
-        let Some(&wi) = self.writes.get(&key).and_then(|v| v.iter().find(|&&i| {
-            let w = &self.ops[i].1;
-            w.offset <= offset && offset < w.offset + w.spans.iter().map(|s| s.1).sum::<u64>()
-        })) else { return Received::Unknown };
+        let Some(&wi) = self.writes.get(&key).and_then(|v| v.iter().find(|&&i| covers(&self.ops[i].1, offset))) else { return Received::Unknown };
         let (landmark, w) = &self.ops[wi];
         if *landmark > read_landmark { return Received::Unknown; }
         let Some((wpos, wrun)) = place_offset(&w.spans, offset - w.offset) else { return Received::Unknown };
@@ -115,7 +112,7 @@ impl StreamIndex {
         self.ops.iter().map(|(_, op)| op).any(|op| {
             matches!(op.key, Some(StreamKey::Outside { write, .. }) if write == sent)
                 && op.conn.as_ref().is_some_and(&ours)
-                && op.offset <= offset && offset < op.offset + op.spans.iter().map(|s| s.1).sum::<u64>()
+                && covers(op, offset)
         })
     }
 
@@ -128,13 +125,19 @@ impl StreamIndex {
         let mut covering = self.ops.iter().filter(|(_, op)| {
             matches!(op.key, Some(StreamKey::Outside { write: true, .. }))
                 && op.conn.as_ref().is_some_and(&ours)
-                && op.offset <= offset && offset < op.offset + op.spans.iter().map(|s| s.1).sum::<u64>()
+                && covers(op, offset)
         });
         let (landmark, send) = covering.next()?;
         if covering.any(|(_, other)| other.key != send.key) { return None; }
         let (into, run) = place_offset(&send.spans, offset - send.offset)?;
         Some(Sent { landmark: *landmark, thread: send.thread, source: run.0 + into, whole: len <= run.1 })
     }
+}
+
+/// Whether the bytes `op` moved, its spans laid end to end from its offset, include stream byte `offset`. `outside_carried` (which names the recording
+/// that held a byte), `outside_send` (which names the call) and `sender_of` all ask it, so the recording found and the call named cannot drift apart.
+fn covers(op: &StreamOp, offset: u64) -> bool {
+    op.offset <= offset && offset < op.offset + op.spans.iter().map(|s| s.1).sum::<u64>()
 }
 
 /// Where `va` lies in `spans` laid end to end: its offset from the first byte and the bytes left in its span.

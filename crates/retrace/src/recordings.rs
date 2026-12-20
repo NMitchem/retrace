@@ -83,10 +83,12 @@ impl Recordings {
     ///
     /// A recording that noted none is no candidate for anything a run asks about a connection, and a run of many programs has many of them:
     /// its decoded events, which carry its whole memory, are let go after this look, and only its (empty) answer is kept. If it is asked for
-    /// again, which only opening it does, it is decoded again.
+    /// again, which only opening it does, it is decoded again. A decode that something else had already asked for is not this look's to let go.
     pub fn connections(&mut self, p: &Path) -> Rc<Vec<ConnAddrs>> {
         let key = key_of(p);
         if let Some(held) = self.entries.get(&key).and_then(|e| e.connections.clone()) { return held; }
+        // Only a decode this look made is let go below: an earlier caller that paid for it (the parent's, read for who killed a child) still has it.
+        let had_decode = self.entries.get(&key).is_some_and(|e| e.decoded.is_some());
         let noted: Rc<Vec<ConnAddrs>> = Rc::new(match self.decoded(p) {
             Ok(t) => t.events().iter().filter_map(|e| match e {
                 Event::Syscall { net: Some(NetNote::Accepted(AcceptFrom::Outside { conn }) | NetNote::Connect(ConnectVerdict::Outside { conn })), .. } => Some(conn.clone()),
@@ -96,7 +98,7 @@ impl Recordings {
         });
         let entry = self.entries.entry(key).or_default();
         entry.connections = Some(noted.clone());
-        if noted.is_empty() && entry.decoded.as_ref().is_some_and(Result::is_ok) { entry.decoded = None; }
+        if noted.is_empty() && !had_decode && entry.decoded.as_ref().is_some_and(Result::is_ok) { entry.decoded = None; }
         noted
     }
 
@@ -176,6 +178,23 @@ mod tests {
         assert_eq!(run.decoded(&plain).unwrap().events().len(), 1);
         assert_eq!(run.work().0, 3);
         assert_eq!(retrace_trace::decode_count() - before, 3);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A decode that an earlier caller asked for (the parent's, read for who killed a child) is not the connection look's to drop: the
+    /// recording is read once however the two calls are ordered.
+    #[test]
+    fn a_decode_someone_else_asked_for_is_kept_when_the_recording_noted_no_connection() {
+        let d = scratch("kept");
+        let plain = d.join("plain.retrace");
+        recording_with(&plain, vec![]);
+        let mut run = Recordings::default();
+        let before = retrace_trace::decode_count();
+        run.decoded(&plain).unwrap();
+        assert!(run.connections(&plain).is_empty());
+        run.decoded(&plain).unwrap();
+        assert_eq!(run.work().0, 1, "decoded once");
+        assert_eq!(retrace_trace::decode_count() - before, 1, "the file was read once");
         let _ = std::fs::remove_dir_all(&d);
     }
 
