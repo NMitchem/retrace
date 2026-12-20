@@ -429,7 +429,7 @@ pub fn walk(steps: &[Step], s: usize, a0: u64, size: u64) -> Result<Walk, String
                     let mut found = None;
                     'back: for j in (0..i).rev() {
                         let prior = decode(steps[j].word);
-                        // A word that may write memory without decoding as a store (an atomic, `stlr`, `stxr`,
+                        // A word that may write memory without decoding as a store (an atomic, `stxr`,
                         // `st1`, `dc zva`) may have changed these bytes: stop, and let `last-write` decide.
                         let w = steps[j].word;
                         if matches!(prior, Insn::Other) && ((w >> 25) & 5 == 4 || w & 0xffff_ffe0 == 0xd50b_7420) {
@@ -789,9 +789,15 @@ mod tests {
         // ldp q0, q1, [x2]; ld1 {v0.16b}, [x1]; str q0, [x0]
         let w = steps(&[0xad400440, 0x4c407020, 0x3d800000], |_, _| {});
         assert_eq!(walk(&w, 2, 0x7000, 8), Ok(Walk::Computed { at: 1 }));
-        // ldr x1, [x8, #24]; ldar x0, [x1]: x0 is loaded by an undecoded load, and unchanged
-        let w = steps(&[0xf9400d00, 0xc8dffc20, 0xf90007e0], |_, _| {});
+        // ldr x1, [x8, #24]; ldaxr x0, [x1]: x0 is loaded by an undecoded load, and unchanged
+        let w = steps(&[0xf9400d00, 0xc85ffc20, 0xf90007e0], |_, _| {});
         assert_eq!(walk(&w, 2, 0x2_0008, 8), Ok(Walk::Computed { at: 1 }));
+        // ldar x0, [x1] is an ordinary load: the walk reads x0 from where it was loaded
+        let w = steps(&[0xf9400d00, 0xc8dffc20, 0xf90007e0], |_, _| {});
+        assert_eq!(walk(&w, 2, 0x2_0008, 8), Ok(Walk::Mem { addr: 0x5000, at: 1 }));
+        // and stlr x0, [x1] an ordinary store: ldr x0, [x8, #24]; stlr x0, [x1]; ldr x2, [x1]; str x2, [sp, #8]
+        let w = steps(&[0xf9400d00, 0xc89ffc20, 0xf9400022, 0xf90007e2], |_, _| {});
+        assert_eq!(walk(&w, 3, 0x2_0008, 8), Ok(Walk::Mem { addr: 0x9000 + 24, at: 0 }));
         // ldr x0, [x8, #24]; ccmp x1, x2, #0, ne; str x0, [sp, #8]: ccmp's low bits are flags, not x0
         let w = steps(&[0xf9400d00, 0xfa421020, 0xf90007e0], |_, _| {});
         assert_eq!(walk(&w, 2, 0x2_0008, 8), Ok(Walk::Mem { addr: 0x9000 + 24, at: 0 }));

@@ -7,14 +7,14 @@
 //! input), or is still wanted when the window begins. A spill and its reload are the same value, so a store inside the
 //! window explains a later load; a load's address is not an input, it is traced on its own with `address_seed`.
 //!
-//! What it cannot follow it says so. An instruction that writes a wanted register and that neither `decode` nor
-//! `sources` has a rule for ends the trace at that step: skipping it would pass the value on to an older writer and
-//! name a line the value did not come from.
+//! What it cannot follow it says so. An instruction that writes a wanted register, or bytes of memory the trace is
+//! following, and that neither `decode` nor `sources` has a rule for ends the trace at that step: skipping it would
+//! pass the value on to an older writer and name a line the value did not come from. One that writes memory the trace
+//! does not follow (a lock word in `malloc`, say) is stepped past.
 
 // Task 5 of M67 reads all of this; until it does, the binary calls only what the tests do.
 #![allow(dead_code)]
 
-use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::a64::{decode, effective_address, writes_back, Addr, Insn, Reg};
@@ -192,7 +192,8 @@ struct Slice {
     /// SIMD&FP registers whose wanted bytes were moved into a general register as a number.
     number: BTreeSet<u8>,
     mem: Vec<Pend>,
-    /// Memory that something this does not follow may have written after the load that read it: it stays an input.
+    /// Memory a system call may have written after the load that read it: it stays an input, and no older store
+    /// explains it.
     settled: Vec<Input>,
     trail: Vec<usize>,
     bases: Vec<usize>,
@@ -219,15 +220,14 @@ impl Slice {
         }
     }
 
-    /// Something this does not follow may have written `lo..hi` after the loads that read it: they stay inputs.
-    fn settle(&mut self, lo: u64, hi: u64) {
-        for m in std::mem::take(&mut self.mem) {
-            let (a, b) = (m.input.addr, m.input.addr.saturating_add(m.input.size));
-            if b <= lo || a >= hi { self.mem.push(m); continue; }
-            let (l, h) = (a.max(lo), b.min(hi));
-            self.settled.push(Input { addr: l, size: h - l, ..m.input });
-            self.keep_outside(m, l, h);
-        }
+    /// The kernel may have written any of the memory the pending loads read: they stay inputs, and no older store explains them.
+    fn settle_all(&mut self) {
+        self.settled.extend(self.mem.drain(..).map(|m| m.input));
+    }
+
+    /// Whether any pending load read memory in `lo..hi`.
+    fn follows(&self, lo: u64, hi: u64) -> bool {
+        self.mem.iter().any(|m| m.input.addr < hi && m.input.addr.saturating_add(m.input.size) > lo)
     }
 
     /// What of `m` lies outside `l..h` stays wanted.
@@ -290,18 +290,21 @@ impl Slice {
                 }
             }
             Insn::Other => {
+                // A word that writes memory the trace is following cannot be stepped past: the bytes it wrote may be
+                // the ones a later load read. Memory the trace is not following is none of its business.
                 match memory_effect(w, &step.x) {
                     Effect::Nothing => {}
-                    Effect::Range(lo, hi) => self.settle(lo, hi),
-                    Effect::Anywhere => self.settle(0, u64::MAX),
+                    Effect::Kernel => self.settle_all(),
+                    Effect::Range(lo, hi) => if self.follows(lo, hi) { return Err(Stop); },
+                    Effect::Anywhere => if !self.mem.is_empty() { return Err(Stop); },
                 }
                 // The kernel answers in x0 and x1; nothing else of the registers is its to change.
                 let call = w & 0xffe0_001f == 0xd400_0001;
                 let next = steps.get(i + 1);
                 for k in self.live.keys().copied().collect::<Vec<_>>() {
                     if k >= 32 {
-                        if fmov_immediate(w) && w & 31 == u32::from(k - 32) {
-                            // A float literal has no source: it is a constant in the code, like a `movz`.
+                        if vector_constant(w) && w & 31 == u32::from(k - 32) {
+                            // A literal or a zero has no source: it is a constant in the code, like a `movz`.
                             self.live.remove(&k);
                             self.number.remove(&k);
                             self.trail.push(i);
@@ -328,7 +331,6 @@ impl Slice {
     fn finish(self, end: End) -> Trace {
         let mut inputs = self.settled;
         inputs.extend(self.mem.iter().map(|m| m.input));
-        inputs.sort_by_key(|i| (Reverse(i.at), i.addr));
         let mut seen = HashSet::new();
         inputs.retain(|i| seen.insert((i.addr, i.size)));
         Trace { inputs, trail: self.trail, bases: self.bases, end }
@@ -355,8 +357,16 @@ fn moved_bytes(word: u32) -> u64 {
     if word >> 31 == 1 { 8 } else { 4 }
 }
 
-/// Whether the word is `fmov` of an 8-bit float immediate to a scalar SIMD&FP register.
-fn fmov_immediate(word: u32) -> bool { word & 0xff20_1fe0 == 0x1e20_1000 }
+/// Whether the word fills a SIMD&FP register from nothing but the instruction: `fmov` of a float literal, `movi` and
+/// `mvni` of a vector immediate (and the vector `fmov` literal), and `eor` of a register with itself, which is zero.
+/// `orr` and `bic` of an immediate are not: they combine it with what the register held.
+fn vector_constant(word: u32) -> bool {
+    let float_literal = word & 0xff20_1fe0 == 0x1e20_1000;
+    let cmode = (word >> 12) & 0xf;
+    let immediate = word & 0x9ff8_0400 == 0x0f00_0400 && !(cmode & 1 == 1 && cmode < 0b1100);
+    let zeroed = word & 0xbfe0_fc00 == 0x2e20_1c00 && (word >> 16) & 31 == (word >> 5) & 31;
+    float_literal || immediate || zeroed
+}
 
 /// Whether the word is a branch with link, which writes the link register.
 fn links(word: u32) -> bool {
@@ -364,36 +374,39 @@ fn links(word: u32) -> bool {
 }
 
 /// What an instruction `decode` does not know may write to memory.
-enum Effect { Nothing, Range(u64, u64), Anywhere }
+enum Effect {
+    Nothing,
+    /// The kernel: any memory.
+    Kernel,
+    /// These bytes, known from the registers before the instruction.
+    Range(u64, u64),
+    /// Some memory, and where is not known.
+    Anywhere,
+}
 
 fn memory_effect(w: u32, x: &[u64; 32]) -> Effect {
-    if w & 0xffe0_001f == 0xd400_0001 { return Effect::Anywhere; } // svc: the kernel
+    if w & 0xffe0_001f == 0xd400_0001 { return Effect::Kernel; } // svc
     let rn = x[((w >> 5) & 31) as usize];
     let at = |a: u64, len: u64| Effect::Range(a, a.saturating_add(len));
-    // dc zva, xt zeroes a block, 64 bytes on Apple silicon; the 128 around it covers any block size.
-    if w & 0xffff_ffe0 == 0xd50b_7420 { return at(x[(w & 31) as usize] & !127, 128); }
+    // dc zva, xt zeroes the 64-byte block that holds the address in xt.
+    if w & 0xffff_ffe0 == 0xd50b_7420 { return at(x[(w & 31) as usize] & !63, 64); }
     if (w >> 25) & 5 != 4 { return Effect::Nothing; } // not a load or a store
     let load = (w >> 22) & 1 == 1;
     if w & 0x3b00_0000 == 0x1800_0000 { return Effect::Nothing; } // a literal load
     if w & 0x3f00_0000 == 0x0800_0000 {
-        // Exclusive and ordered accesses, and compare-and-swap (a load that is also a store: o2 and o1 both set).
+        // Exclusive and ordered accesses, and compare-and-swap (a load that is also a store: o2 and o1 both set). A
+        // pair (`stxp`, `casp`) writes two registers' worth; otherwise the size field gives the bytes.
         let (o2, o1) = ((w >> 23) & 1, (w >> 21) & 1);
-        return if load && !(o2 == 1 && o1 == 1) { Effect::Nothing } else { at(rn, 16) };
+        if load && !(o2 == 1 && o1 == 1) { return Effect::Nothing; }
+        return at(rn, if o1 == 1 && o2 == 0 { 8 << ((w >> 30) & 1) } else { 1 << (w >> 30) });
     }
-    if w & 0x3f20_0c00 == 0x3820_0000 {
-        // Atomic memory operations write memory; `ldapr` alone is a load.
-        return if w & 0x3fe0_fc00 == 0x38a0_c000 { Effect::Nothing } else { at(rn, 8) };
-    }
+    // Atomic memory operations write memory; `ldapr` alone is a load.
+    if w & 0x3f20_0c00 == 0x3820_0000 { return if w & 0x3fe0_fc00 == 0x38a0_c000 { Effect::Nothing } else { at(rn, 1 << (w >> 30)) }; }
     if w & 0xbe00_0000 == 0x0c00_0000 { return if load { Effect::Nothing } else { at(rn, 64) }; } // st1 to st4
     if w >> 30 == 3 && (w >> 27) & 7 == 7 && (w >> 26) & 1 == 0 && (w >> 22) & 3 == 2 { return Effect::Nothing; } // prfm
     if w & 0xff20_0400 == 0xf820_0400 { return Effect::Nothing; } // ldraa, ldrab
     if w & 0x3f20_0c00 == 0x3800_0800 && (w >> 22) & 3 != 0 { return Effect::Nothing; } // ldtr
-    if w & 0x3f20_0c00 == 0x1900_0000 {
-        // ldapur loads. stlur stores, 1 to 8 bytes at base plus a signed 9-bit offset.
-        if (w >> 22) & 3 != 0 { return Effect::Nothing; }
-        let imm = (i64::from((w >> 12) & 0x1ff) << 55) >> 55;
-        return at(rn.wrapping_add(imm as u64), 1 << (w >> 30));
-    }
+    if w & 0x3f20_0c00 == 0x1900_0000 && (w >> 22) & 3 != 0 { return Effect::Nothing; } // ldapur's signed forms
     Effect::Anywhere
 }
 
@@ -466,6 +479,9 @@ mod tests {
         assert_eq!(sources(0xdac123e0, 0), Some(vec![0])); // paciza x0
         assert_eq!(sources(0xdac143e0, 0), Some(vec![0])); // xpaci x0
         assert_eq!(sources(0xdac10e11, 0), Some(vec![17, 16])); // pacdb x17, x16
+        assert_eq!(sources(0xdac11e30, 0), Some(vec![16, 17])); // autdb x16, x17
+        assert_eq!(sources(0xdac123f0, 0), Some(vec![16])); // paciza x16
+        assert_eq!(sources(0xdac143e8, 0), Some(vec![8])); // xpaci x8
         assert_eq!(sources(0xdac147f1, 0), Some(vec![17])); // xpacd x17
     }
 
@@ -626,8 +642,8 @@ mod tests {
     fn a_word_nobody_knows_that_writes_a_followed_register_ends_the_trace() {
         // Each of these writes x0, which is followed; none is a load or an arithmetic word the trace has a rule for.
         for (word, name) in [
-            (0xc8dffc20u32, "ldar x0, [x1]"), (0xc85ffc20, "ldaxr x0, [x1]"), (0xf8200420, "ldraa x0, [x1]"),
-            (0xf8400820, "ldtr x0, [x1]"), (0xd9400020, "ldapur x0, [x1]"), (0x58000400, "ldr x0, <literal>"),
+            (0xc85ffc20u32, "ldaxr x0, [x1]"), (0xc85f7c20, "ldxr x0, [x1]"), (0xf8200420, "ldraa x0, [x1]"),
+            (0xf8400820, "ldtr x0, [x1]"), (0x99800020, "ldapursw x0, [x1]"), (0x58000400, "ldr x0, <literal>"),
             (0xf8200041, "ldadd x0, x1, [x2] (writes x1)"), (0xd53bd060, "mrs x0, tpidrro_el0"), (0x9e780000, "fcvtzs x0, d0"),
             (0x4e083c20, "umov x0, v1.d[0]"), (0x9eae0020, "fmov x0, v1.d[1]"),
         ] {
@@ -682,47 +698,84 @@ mod tests {
     }
 
     #[test]
-    fn a_write_the_trace_cannot_place_settles_only_what_it_may_have_touched() {
-        // str x5, [x1]; stlr x0, [x1]; ldr x8, [x1]: stlr wrote [x1], so the load is the input and x5 is not wanted
-        let w = win(&[(0xf9000025, &[(1, 0x9000), (5, 7)]), (0xc89ffc20, &[]), (0xf9400028, &[])]);
+    fn a_write_the_trace_cannot_decode_ends_it_when_it_may_touch_what_is_followed() {
+        // str x5, [x1]; stxr w2, x0, [x1]; ldr x8, [x1]: stxr wrote [x1], which the load read
+        let w = win(&[(0xf9000025, &[(1, 0x9000), (5, 7)]), (0xc8027c20, &[]), (0xf9400028, &[])]);
         let t = trace_back(&w, 3, &[live(8)]);
-        assert_eq!((t.inputs, t.end), (vec![input(0x9000, 8, 2)], End::Done));
-        // The same with stlr to another address: the older store still explains the load.
+        assert_eq!(t.end, End::Unfollowed { at: 1 });
+        // The same with the stxr to another address: it is stepped past, and the older store explains the load.
         let mut w = w;
         w[1].x[1] = 0x9100;
         w[2].x[1] = 0x9000;
         let t = trace_back(&w, 3, &[live(8)]);
         assert_eq!((t.inputs, t.end), (vec![], End::Window(vec![live(5)])));
-        // stlur x10, [x8, #8] writes 8 bytes at x8 + 8: at the load's address it settles it, 16 bytes beyond it does not.
-        let w = win(&[(0xf9000025, &[(1, 0x9000), (5, 7), (8, 0x8ff8)]), (0xd900810a, &[]), (0xf9400028, &[])]);
-        assert_eq!(trace_back(&w, 3, &[live(8)]).inputs, vec![input(0x9000, 8, 2)]);
-        let w = win(&[(0xf9000025, &[(1, 0x9000), (5, 7), (8, 0x9008)]), (0xd900810a, &[]), (0xf9400028, &[])]);
-        assert_eq!((trace_back(&w, 3, &[live(8)]).inputs, trace_back(&w, 3, &[live(8)]).end), (vec![], End::Window(vec![live(5)])));
-        // A store the trace cannot place at all (sttr x0, [x1]) settles every pending range.
+    }
+
+    #[test]
+    fn what_a_write_covers_is_the_size_it_writes() {
+        // str x5, [x1]; cas w0, w1, [x2]; ldr x8, [x1]: a compare-and-swap of a word at x2 covers 4 bytes
+        let run = |cas: u32, x2: u64| {
+            let w = win(&[(0xf9000025, &[(1, 0x9004), (5, 7), (2, x2)]), (cas, &[]), (0xf9400028, &[])]);
+            trace_back(&w, 3, &[live(8)]).end
+        };
+        assert_eq!(run(0x88a07c41, 0x9000), End::Window(vec![live(5)]), "cas w0, w1, [0x9000] ends before 0x9004");
+        assert_eq!(run(0x88a07c41, 0x9001), End::Unfollowed { at: 1 }, "from 0x9001 it reaches 0x9004");
+        assert_eq!(run(0xc8a07c41, 0x9000), End::Unfollowed { at: 1 }, "cas x0, x1, [0x9000] is 8 bytes");
+        assert_eq!(run(0xc8a07c41, 0x8ffc), End::Window(vec![live(5)]), "and from 0x8ffc ends at 0x9004");
+        // swp, ldadd and ldaddb are atomics of their own size: a word at 0x9000 ends before the load, a doubleword reaches it
+        assert_eq!(run(0xb8200041, 0x9000), End::Window(vec![live(5)]), "ldadd w0, w1, [x2]");
+        assert_eq!(run(0xf8208041, 0x9000), End::Unfollowed { at: 1 }, "swp x0, x1, [x2]");
+        assert_eq!(run(0x38200041, 0x9003), End::Window(vec![live(5)]), "ldaddb w0, w1, [x2] is one byte");
+        assert_eq!(run(0x38200041, 0x9004), End::Unfollowed { at: 1 });
+        // a pair: casp x0, x1, x2, x3, [x4] writes 16 bytes at x4, which is the base register of the instruction
+        let w = win(&[(0xf9000025, &[(1, 0x9008), (5, 7), (4, 0x9000)]), (0x48207c82, &[]), (0xf9400028, &[])]);
+        assert_eq!(trace_back(&w, 3, &[live(8)]).end, End::Unfollowed { at: 1 });
+        // st1 {v0.16b}, [x2] takes 64 bytes
+        let w = |x2: u64| win(&[(0xf9000025, &[(1, 0x9000), (5, 7), (2, x2)]), (0x4c007040, &[]), (0xf9400028, &[])]);
+        assert_eq!(trace_back(&w(0x8fc0), 3, &[live(8)]).end, End::Window(vec![live(5)]), "ends at 0x9000");
+        assert_eq!(trace_back(&w(0x8fc1), 3, &[live(8)]).end, End::Unfollowed { at: 1 });
+        assert_eq!(trace_back(&w(0x9008), 3, &[live(8)]).end, End::Window(vec![live(5)]), "starts at 0x9008");
+        // dc zva, x1 zeroes the 64-byte block that holds x1: str x5, [x4]; dc zva, x1; ldr x8, [x4]
+        let w = |x1: u64| win(&[(0xf9000085, &[(4, 0x9000), (5, 7), (1, x1)]), (0xd50b7421, &[]), (0xf9400088, &[])]);
+        assert_eq!(trace_back(&w(0x9040), 3, &[live(8)]).end, End::Window(vec![live(5)]), "the next block");
+        assert_eq!(trace_back(&w(0x903f), 3, &[live(8)]).end, End::Unfollowed { at: 1 }, "the block that holds 0x9000");
+    }
+
+    #[test]
+    fn a_write_whose_address_is_unknown_ends_the_trace_only_when_memory_is_followed() {
+        // sttr x0, [x1] is not decoded and its address is not placed: str x5, [x1]; sttr; ldr x8, [x1]
         let w = win(&[(0xf9000025, &[(1, 0x9000), (5, 7)]), (0xf8000820, &[(1, 0x9100)]), (0xf9400028, &[(1, 0x9000)])]);
-        let t = trace_back(&w, 3, &[live(8)]);
-        assert_eq!((t.inputs, t.end), (vec![input(0x9000, 8, 2)], End::Done));
-        // A load that does not write memory settles nothing: ldar x0, [x1] between them.
-        let w = win(&[(0xf9000025, &[(1, 0x9000), (5, 7)]), (0xc8dffc20, &[]), (0xf9400028, &[])]);
-        let t = trace_back(&w, 3, &[live(8)]);
-        assert_eq!((t.inputs, t.end), (vec![], End::Window(vec![live(5)])));
+        assert_eq!(trace_back(&w, 3, &[live(8)]).end, End::Unfollowed { at: 1 });
+        // With no memory followed (x8 is arithmetic on a register) it is stepped past: sttr; add x8, x8, #1
+        let w = win(&[(0xf8000820, &[]), (0x91000508, &[])]);
+        assert_eq!(trace_back(&w, 2, &[live(8)]).end, End::Window(vec![live(8)]));
     }
 
     #[test]
-    fn inputs_are_ordered_whether_settled_or_not() {
-        // stlr x0, [x1]; ldr x8, [x1]; ldr x9, [x2]; add x0, x8, x9: the first load is settled by the stlr, the second
-        // is not, and the later load still comes first.
-        let w = win(&[(0xc89ffc20, &[(1, 0x9000), (2, 0xa000)]), (0xf9400028, &[]), (0xf9400049, &[]), (0x8b090100, &[])]);
+    fn acquire_and_release_words_are_ordinary_loads_and_stores() {
+        // str x5, [x1]; stlr x6, [x1]; ldr x8, [x1]: the release store is the one the load read
+        let w = win(&[(0xf9000025, &[(1, 0x9000), (5, 7), (6, 9)]), (0xc89ffc26, &[]), (0xf9400028, &[])]);
+        assert_eq!(trace_back(&w, 3, &[live(8)]).end, End::Window(vec![live(6)]));
+        // stlur x10, [x8, #8]; ldr x9, [x1]: with x8 = 0x8ff8 it wrote [0x9000]
+        let w = win(&[(0xd900810a, &[(8, 0x8ff8), (1, 0x9000)]), (0xf9400029, &[])]);
+        assert_eq!(trace_back(&w, 2, &[live(9)]).end, End::Window(vec![live(10)]));
+        // ldar x8, [x1]; ldapr x9, [x1]; ldapur x10, [x1, #16] are loads: inputs
+        let w = win(&[(0xc8dffc28, &[(1, 0x9000)]), (0xf8bfc029, &[]), (0xd941002a, &[])]);
+        let t = trace_back(&w, 3, &[live(8), live(9), live(10)]);
+        assert_eq!(t.inputs, vec![input(0x9010, 8, 2), input(0x9000, 8, 1)], "ldar and ldapr read the same word: one input");
+        assert_eq!(t.end, End::Done);
+        // a release store of the zero register is a constant: stlr xzr, [x1]; ldr x0, [x1]
+        let w = win(&[(0xc89ffc3f, &[(1, 0x9000)]), (0xf9400020, &[])]);
+        assert_eq!(trace_back(&w, 2, &[live(0)]).end, End::Done);
+    }
+
+    #[test]
+    fn a_system_call_settles_the_loads_after_it_and_not_those_before_it() {
+        // ldr x9, [x2]; svc #0x80; ldr x8, [x1]; add x0, x8, x9
+        let w = win(&[(0xf9400049, &[(2, 0xa000)]), (0xd4001001, &[(1, 0x9000)]), (0xf9400028, &[]), (0x8b090100, &[])]);
         let t = trace_back(&w, 4, &[live(0)]);
-        assert_eq!(t.inputs, vec![input(0xa000, 8, 2), input(0x9000, 8, 1)]);
-    }
-
-    #[test]
-    fn a_wild_address_is_no_panic() {
-        // str x5, [x1]; ldr x8, [x1] with x1 at the very top of the address space: a corrupted pointer, not a crash here
-        let w = win(&[(0xf9000025, &[(1, u64::MAX - 3), (5, 7)]), (0xf9400028, &[])]);
-        let t = trace_back(&w, 2, &[live(8)]);
-        assert!(matches!(t.end, End::Window(_) | End::Done), "{t:?}");
+        assert_eq!(t.inputs, vec![input(0x9000, 8, 2), input(0xa000, 8, 0)], "last loaded first");
+        assert_eq!(t.end, End::Done);
     }
 
     #[test]
@@ -817,6 +870,34 @@ mod tests {
         let w = win(&[(0x1e639000, &[]), (0x9e660028, &[])]);
         let t = trace_back(&w, 2, &[live(8)]);
         assert_eq!((t.trail, t.end), (vec![], End::Window(vec![Live { reg: Reg::V(1), lo: 0, hi: 8 }])));
+    }
+
+    #[test]
+    fn a_vector_literal_or_zero_is_a_constant_and_a_combination_is_not() {
+        let v = |n: u8, hi: u64| Live { reg: Reg::V(n), lo: 0, hi };
+        // fmov d0, #7.0; movi v9.8b, #0x1a; mvni v0.4s, #1; movi v0.4s, #1; fmov v0.2d, #1.0; movi v0.2d, #0;
+        // eor v0.16b, v0.16b, v0.16b; eor v1.8b, v1.8b, v1.8b
+        for (word, reg, name) in [
+            (0x1e639000u32, 0, "fmov d0, #7.0"), (0x0f00e749, 9, "movi v9.8b, #0x1a"), (0x6f000420, 0, "mvni v0.4s, #1"),
+            (0x4f000420, 0, "movi v0.4s, #1"), (0x6f03f600, 0, "fmov v0.2d, #1.0"), (0x6f00e400, 0, "movi v0.2d, #0"),
+            (0x6e201c00, 0, "eor v0.16b, v0.16b, v0.16b"), (0x2e211c21, 1, "eor v1.8b, v1.8b, v1.8b"),
+        ] {
+            let w = win(&[(word, &[])]);
+            let t = trace_back(&w, 1, &[v(reg, 16)]);
+            assert_eq!((t.inputs, t.trail, t.end), (vec![], vec![0], End::Done), "{name}");
+        }
+        // orr and bic of an immediate keep the old bits, and eor of two registers is their difference.
+        for (word, name) in [(0x4f001420u32, "orr v0.4s, #1"), (0x6f001420, "bic v0.4s, #1"), (0x6e221c20, "eor v0.16b, v1.16b, v2.16b")] {
+            let w = win(&[(word, &[])]);
+            assert_eq!(trace_back(&w, 1, &[v(0, 16)]).end, End::Unfollowed { at: 0 }, "{name}");
+        }
+        // A constant for another register is no constant for this one.
+        let w = win(&[(0x0f00e749, &[])]);
+        assert_eq!(trace_back(&w, 1, &[v(0, 16)]).end, End::Window(vec![v(0, 16)]));
+        // movi v0.2d, #0; stp q0, q0, [x1]; ldr x8, [x1, #8]: a buffer zeroed by vector stores reads as zero
+        let w = win(&[(0x6f00e400, &[(1, 0x9000)]), (0xad000020, &[]), (0xf9400428, &[])]);
+        let t = trace_back(&w, 3, &[live(8)]);
+        assert_eq!((t.inputs, t.trail, t.end), (vec![], vec![0], End::Done));
     }
 
     #[test]

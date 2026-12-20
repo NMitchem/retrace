@@ -1,5 +1,8 @@
 //! A small A64 decoder: only the instructions that move a value between a register and memory, or from one
 //! register to another. `explain` follows a value backwards through them. Everything else decodes as `Other`.
+//! The acquire loads and release stores of one register (`ldar`, `ldapr`, `ldapur`, `stlr`, `stlur`) are loads and
+//! stores here: the ordering they ask of other cores does not change where the bytes go. The exclusive and
+//! read-modify-write forms are not, and are `Other`.
 
 /// A register: `X(0..=30)`, with 31 the stack pointer or the zero register by context; or SIMD&FP `V(0..=31)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +35,7 @@ fn sext(v: u32, bits: u32) -> i64 { (i64::from(v) << (64 - bits)) >> (64 - bits)
 
 pub fn decode(w: u32) -> Insn {
     if let Some(i) = decode_mov(w) { return i; }
+    if let Some(i) = decode_ordered(w) { return i; }
     if (w >> 25) & 1 == 0 {
         match (w >> 27) & 7 {
             0b101 => if let Some(i) = decode_pair(w) { return i; },
@@ -68,6 +72,23 @@ fn decode_mov(w: u32) -> Option<Insn> {
         return Some(Insn::Mov { rd: Reg::V(rd), rm: Reg::X(rn) });
     }
     None
+}
+
+/// `ldar` and `stlr`, `ldapr` (byte to doubleword), and `ldapur` and `stlur`, which take a 9-bit offset. The signed
+/// forms of `ldapur` (`ldapursw`) and the exclusive and limited-ordering forms are not decoded.
+fn decode_ordered(w: u32) -> Option<Insn> {
+    let (rt, rn) = ((w & 31) as u8, ((w >> 5) & 31) as u8);
+    let one = vec![(Reg::X(rt), 1u8 << (w >> 30))];
+    let (load, addr) = if w & 0x3fbf_fc00 == 0x089f_fc00 {
+        ((w >> 22) & 1 == 1, Addr::Imm(0)) // ldar, stlr
+    } else if w & 0x3fff_fc00 == 0x38bf_c000 {
+        (true, Addr::Imm(0)) // ldapr
+    } else if w & 0x3f20_0c00 == 0x1900_0000 && (w >> 22) & 3 < 2 {
+        ((w >> 22) & 3 == 1, Addr::Imm(sext((w >> 12) & 0x1ff, 9))) // stlur, ldapur
+    } else {
+        return None;
+    };
+    Some(if load { Insn::Load { regs: one, base: rn, addr } } else { Insn::Store { regs: one, base: rn, addr } })
 }
 
 fn decode_pair(w: u32) -> Option<Insn> {
@@ -191,6 +212,49 @@ mod tests {
         assert_eq!(decode(0x7d400441), Insn::Load { regs: one(V(1), 2), base: 2, addr: Addr::Imm(2) }); // ldr h1, [x2, #2]
         assert_eq!(decode(0x2d010440), Insn::Store { regs: vec![(V(0), 4), (V(1), 4)], base: 2, addr: Addr::Imm(8) }); // stp s0, s1, [x2, #8]
         assert_eq!(decode(0x6d400440), Insn::Load { regs: vec![(V(0), 8), (V(1), 8)], base: 2, addr: Addr::Imm(0) }); // ldp d0, d1, [x2]
+    }
+
+    #[test]
+    fn acquire_loads_and_release_stores() {
+        let at = |base, imm| (base, Addr::Imm(imm));
+        let load = |r, b, (base, addr)| Insn::Load { regs: one(X(r), b), base, addr };
+        let store = |r, b, (base, addr)| Insn::Store { regs: one(X(r), b), base, addr };
+        assert_eq!(decode(0xc8dffc20), load(0, 8, at(1, 0))); // ldar x0, [x1]
+        assert_eq!(decode(0x88dffc20), load(0, 4, at(1, 0))); // ldar w0, [x1]
+        assert_eq!(decode(0x48dffc20), load(0, 2, at(1, 0))); // ldarh w0, [x1]
+        assert_eq!(decode(0x08dffc20), load(0, 1, at(1, 0))); // ldarb w0, [x1]
+        assert_eq!(decode(0xc8dffc5f), load(31, 8, at(2, 0))); // ldar xzr, [x2]
+        assert_eq!(decode(0xc89ffc20), store(0, 8, at(1, 0))); // stlr x0, [x1]
+        assert_eq!(decode(0x889ffc09), store(9, 4, at(0, 0))); // stlr w9, [x0]
+        assert_eq!(decode(0x489ffc20), store(0, 2, at(1, 0))); // stlrh w0, [x1]
+        assert_eq!(decode(0x089ffc20), store(0, 1, at(1, 0))); // stlrb w0, [x1]
+        assert_eq!(decode(0xc89ffc7f), store(31, 8, at(3, 0))); // stlr xzr, [x3]
+        assert_eq!(decode(0xf8bfc020), load(0, 8, at(1, 0))); // ldapr x0, [x1]
+        assert_eq!(decode(0xb8bfc020), load(0, 4, at(1, 0))); // ldapr w0, [x1]
+        assert_eq!(decode(0x78bfc020), load(0, 2, at(1, 0))); // ldaprh w0, [x1]
+        assert_eq!(decode(0x38bfc020), load(0, 1, at(1, 0))); // ldaprb w0, [x1]
+        assert_eq!(decode(0xd9410020), load(0, 8, at(1, 16))); // ldapur x0, [x1, #16]
+        assert_eq!(decode(0x995fc020), load(0, 4, at(1, -4))); // ldapur w0, [x1, #-4]
+        assert_eq!(decode(0x59402020), load(0, 2, at(1, 2))); // ldapurh w0, [x1, #2]
+        assert_eq!(decode(0x19401020), load(0, 1, at(1, 1))); // ldapurb w0, [x1, #1]
+        assert_eq!(decode(0xd900810a), store(10, 8, at(8, 8))); // stlur x10, [x8, #8]
+        assert_eq!(decode(0x991f8041), store(1, 4, at(2, -8))); // stlur w1, [x2, #-8]
+        assert_eq!(decode(0x59000041), store(1, 2, at(2, 0))); // stlurh w1, [x2]
+        assert_eq!(decode(0x19003041), store(1, 1, at(2, 3))); // stlurb w1, [x2, #3]
+        assert_eq!(effective_address(&decode(0xd9410020), &xs()), Some(0x2000 + 16)); // ldapur x0, [x1, #16]
+    }
+
+    #[test]
+    fn the_exclusive_and_read_modify_write_forms_are_not_loads_and_stores() {
+        for (w, asm) in [
+            (0xc85ffc20u32, "ldaxr x0, [x1]"), (0xc85f7c20, "ldxr x0, [x1]"), (0xc8027c20, "stxr w2, x0, [x1]"),
+            (0xc802fc20, "stlxr w2, x0, [x1]"), (0xc8df7c20, "ldlar x0, [x1]"), (0xc89f7c20, "stllr x0, [x1]"),
+            (0x88a07c41, "cas w0, w1, [x2]"), (0x48207c82, "casp x0, x1, x2, x3, [x4]"), (0xc8250440, "stxp w5, x0, x1, [x2]"),
+            (0xc87f0440, "ldxp x0, x1, [x2]"), (0xf8208041, "swp x0, x1, [x2]"), (0xb8200041, "ldadd w0, w1, [x2]"),
+            (0x99800020, "ldapursw x0, [x1]"), (0x19800020, "ldapursb x0, [x1]"),
+        ] {
+            assert_eq!(decode(w), Insn::Other, "{asm}");
+        }
     }
 
     #[test]
