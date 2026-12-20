@@ -10,7 +10,8 @@
 //! What it cannot follow it says so. An instruction that writes a wanted register, or bytes of memory the trace is
 //! following, and that neither `decode` nor `sources` has a rule for ends the trace at that step: skipping it would
 //! pass the value on to an older writer and name a line the value did not come from. One that writes memory the trace
-//! does not follow (a lock word in `malloc`, say) is stepped past.
+//! does not follow (a lock word in `malloc`, say) is stepped past. A system call may write any memory, so it ends the trace
+//! while some is followed.
 
 // Task 5 of M67 reads all of this; until it does, the binary calls only what the tests do.
 #![allow(dead_code)]
@@ -24,20 +25,23 @@ use crate::explain::{computes_v, computes_x, laid_out, loads_v, loads_x, Step};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Live { pub reg: Reg, pub lo: u64, pub hi: u64 }
 
-/// Memory the value was computed from: loaded at step `at`, written by nothing earlier in the window. `float`: into a
-/// SIMD&FP register of 4 or 8 bytes that arithmetic read as a number.
+/// Memory the value was computed from: loaded at step `at`. When the trace ends in `Done` or `Window`, no step before `at`
+/// in the window wrote it; when it ends in `Unfollowed`, the step named there may have. `float`: into a SIMD&FP register of
+/// 4 or 8 bytes that arithmetic read as a number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Input { pub addr: u64, pub size: u64, pub at: usize, pub float: bool }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum End {
-    /// Every register is accounted for.
+    /// Every register is accounted for. No input is a constant in the code only when `Trace::others` is empty as well: the
+    /// value may have come from the stack pointer or from a comparison. An input's memory may have been written before the
+    /// window began.
     Done,
     /// Still wanted at the window's start. The inputs found so far were not written inside the window, but something
     /// before it may have: to go further, trace again over a longer window from the same seed.
     Window(Vec<Live>),
-    /// The instruction at this step writes a wanted register in a way this has no rule for, so the value cannot be
-    /// followed past it.
+    /// The instruction at this step writes a wanted register, or memory the trace is following, in a way this has no rule
+    /// for, so the value cannot be followed past it. The inputs found so far are memory it may have written.
     Unfollowed { at: usize },
 }
 
@@ -51,6 +55,10 @@ pub struct Trace {
     /// `adr` and `adrp` steps reached, last to first: the address came from a constant in the code. They are not in
     /// `trail`.
     pub bases: Vec<usize>,
+    /// Steps reached, last to first, that took a value this does not follow: the stack pointer (`add x0, sp, #16`,
+    /// `mov x29, sp`), or a select of two zero registers, whose 0, 1 or -1 comes from a comparison (`cset`). A step that is
+    /// arithmetic is in `trail` too.
+    pub others: Vec<usize>,
     pub end: End,
 }
 
@@ -127,15 +135,23 @@ pub fn result(steps: &[Step], i: usize) -> Option<u64> {
     (rd != 31).then(|| next.x[rd as usize])
 }
 
-/// The first step of `trail`, in the order they ran, whose result is not `expected`. `None` when every result is, and
-/// when a result that cannot be read comes before any that differs: which step changed the value is then not known.
-pub fn first_change(steps: &[Step], trail: &[usize], expected: u64) -> Option<usize> {
+/// The step that turned `expected` into `followed`: going through `trail` in the order it ran, up to the first step whose
+/// result is `followed`, the one after the last whose result is `expected` (the first step when none is). Only the low
+/// `size` bytes of a result count, so a value that a register holds sign-extended or with other bits above it is still
+/// found. `None` when no step's result is `followed`, and when the result of a step cannot be read before one is: which
+/// step changed the value is then not known.
+pub fn changed_at(steps: &[Step], trail: &[usize], expected: u64, followed: u64, size: u64) -> Option<usize> {
+    let mask = if size >= 8 { u64::MAX } else { (1u64 << (8 * size)) - 1 };
+    let (expected, followed) = (expected & mask, followed & mask);
+    let mut changer = *trail.last()?;
+    let mut next = false;
     for &i in trail.iter().rev() {
-        match result(steps, i) {
-            Some(v) if v == expected => {}
-            Some(_) => return Some(i),
-            None => return None,
-        }
+        // Each step with the right value makes the one after it the candidate. The first step with the followed value ends
+        // the search, so a right value that comes back after it is never reached.
+        if next { changer = i; }
+        let value = result(steps, i)? & mask;
+        if value == followed { return Some(changer); }
+        next = value == expected;
     }
     None
 }
@@ -192,11 +208,9 @@ struct Slice {
     /// SIMD&FP registers whose wanted bytes were moved into a general register as a number.
     number: BTreeSet<u8>,
     mem: Vec<Pend>,
-    /// Memory a system call may have written after the load that read it: it stays an input, and no older store
-    /// explains it.
-    settled: Vec<Input>,
     trail: Vec<usize>,
     bases: Vec<usize>,
+    others: Vec<usize>,
 }
 
 impl Slice {
@@ -218,11 +232,6 @@ impl Slice {
             if m.number && matches!(reg, Reg::V(_)) { self.number.insert(key(reg)); }
             self.keep_outside(m, l, h);
         }
-    }
-
-    /// The kernel may have written any of the memory the pending loads read: they stay inputs, and no older store explains them.
-    fn settle_all(&mut self) {
-        self.settled.extend(self.mem.drain(..).map(|m| m.input));
     }
 
     /// Whether any pending load read memory in `lo..hi`.
@@ -254,13 +263,15 @@ impl Slice {
                 let laid = laid_out(regs);
                 if laid.iter().any(|&(r, _, _)| self.live.contains_key(&key(r))) {
                     let ea = effective_address(&insn, &step.x).ok_or(Stop)?;
-                    let signed = sign_extends(w);
+                    let signed = sign_extended_width(w);
                     for (r, o, b) in laid {
                         let Some((lo, hi)) = self.live.remove(&key(r)) else { continue };
                         let number = self.number.remove(&key(r)) && matches!(r, Reg::V(_));
-                        // Bytes above those the load fills are zero, or for a sign-extending load the sign: then the
-                        // whole value is read.
-                        let (lo, hi) = if hi > b && signed { (0, b) } else { (lo, hi.min(b)) };
+                        // Bytes above those the load fills are zero, or for a sign-extending load the sign up to the
+                        // width of the register it fills (a `w` register is 4 bytes, and its upper half is zero): then
+                        // the whole value is read.
+                        let hi = signed.map_or(hi, |width| hi.min(width));
+                        let (lo, hi) = if hi > b && lo < hi && signed.is_some() { (0, b) } else { (lo, hi.min(b)) };
                         if lo >= hi { continue; }
                         let input = Input { addr: ea.wrapping_add(o + lo), size: hi - lo, at: i, float: number && (b == 4 || b == 8) };
                         self.mem.push(Pend { input, number });
@@ -281,6 +292,8 @@ impl Slice {
             Insn::Mov { rd, rm } => {
                 if let Some((lo, hi)) = self.live.remove(&key(*rd)) {
                     let number = self.number.remove(&key(*rd));
+                    // The only move from register 31 that `decode` makes is `add Rd, sp, #0`: the stack pointer.
+                    if *rm == Reg::X(31) { self.others.push(i); }
                     // Bytes of `rd` above the ones the move copies are zero.
                     self.want(key(*rm), lo, hi.min(moved_bytes(w)));
                     // Moving a float register into an integer one reads it as a number, and so does a copy of one that was.
@@ -294,7 +307,8 @@ impl Slice {
                 // the ones a later load read. Memory the trace is not following is none of its business.
                 match memory_effect(w, &step.x) {
                     Effect::Nothing => {}
-                    Effect::Kernel => self.settle_all(),
+                    // Any memory: the bytes a load read may be what the call wrote, and no older store explains them.
+                    Effect::Kernel => if !self.mem.is_empty() { return Err(Stop); },
                     Effect::Range(lo, hi) => if self.follows(lo, hi) { return Err(Stop); },
                     Effect::Anywhere => if !self.mem.is_empty() { return Err(Stop); },
                 }
@@ -316,6 +330,7 @@ impl Slice {
                         self.live.remove(&k);
                         // An address built from a constant in the code is not arithmetic on a value.
                         if w & 0x1f00_0000 == 0x1000_0000 { self.bases.push(i); } else { self.trail.push(i); }
+                        if reads_stack_pointer(w) || select_of_flag(w) { self.others.push(i); }
                         let width = if w >> 31 == 1 { 8 } else { 4 };
                         for r in src { self.want(r, 0, width); }
                     } else if loads_x(w, k) || (call && k < 2) || (k == 30 && links(w)) || next.is_some_and(|n| n.x[k as usize] != step.x[k as usize]) {
@@ -329,23 +344,38 @@ impl Slice {
     }
 
     fn finish(self, end: End) -> Trace {
-        let mut inputs = self.settled;
-        inputs.extend(self.mem.iter().map(|m| m.input));
+        // Memory loaded twice with nothing written between is one input, named by the later load: a store between would
+        // have explained the later one, and a system call between ends the trace.
+        let mut inputs: Vec<Input> = self.mem.iter().map(|m| m.input).collect();
         let mut seen = HashSet::new();
         inputs.retain(|i| seen.insert((i.addr, i.size)));
-        Trace { inputs, trail: self.trail, bases: self.bases, end }
+        Trace { inputs, trail: self.trail, bases: self.bases, others: self.others, end }
     }
 }
 
-/// Whether a load writes the register's bytes above those it reads as the sign of the value: `ldrsb`, `ldrsh`, `ldrsw`,
-/// `ldpsw`.
-fn sign_extends(word: u32) -> bool {
+/// For a load that fills the bytes above those it reads with the sign of the value (`ldrsb`, `ldrsh`, `ldrsw`, `ldpsw`),
+/// how many bytes the register it fills has: 4 for a `w` register, whose upper half is zero, and 8 for an `x` register.
+fn sign_extended_width(word: u32) -> Option<u64> {
     let simd = (word >> 26) & 1 == 1;
+    let opc = (word >> 22) & 3;
     match (word >> 27) & 7 {
-        0b111 => !simd && (word >> 22) & 3 >= 2,
-        0b101 => !simd && word >> 30 == 1,
-        _ => false,
+        0b111 if !simd && opc >= 2 => Some(if opc == 3 { 4 } else { 8 }),
+        0b101 if !simd && word >> 30 == 1 => Some(8),
+        _ => None,
     }
+}
+
+/// Whether the word is add or subtract that reads the stack pointer as `Rn`: the immediate form and the extended-register
+/// form. In the shifted-register and the logical forms register 31 is the zero register.
+fn reads_stack_pointer(word: u32) -> bool {
+    let add_sub = (word >> 24) & 0x1f;
+    (word >> 5) & 31 == 31 && (add_sub == 0b10001 || (add_sub == 0b01011 && (word >> 21) & 1 == 1))
+}
+
+/// Whether the word is a conditional select of two zero registers, whose 0, 1 or -1 is the flag and no register (`cset`,
+/// `csetm`, `cneg x0, xzr`).
+fn select_of_flag(word: u32) -> bool {
+    word & 0x1fe0_0000 == 0x1a80_0000 && word & 0x2000_0000 == 0 && word & 0x800 == 0 && (word >> 5) & 31 == 31 && (word >> 16) & 31 == 31
 }
 
 /// How many bytes of its source a register move copies; the rest of the destination is zero.
@@ -388,16 +418,18 @@ fn memory_effect(w: u32, x: &[u64; 32]) -> Effect {
     if w & 0xffe0_001f == 0xd400_0001 { return Effect::Kernel; } // svc
     let rn = x[((w >> 5) & 31) as usize];
     let at = |a: u64, len: u64| Effect::Range(a, a.saturating_add(len));
-    // dc zva, xt zeroes the 64-byte block that holds the address in xt.
+    // dc zva, xt zeroes the block that holds the address in xt: 64 bytes on every Apple Silicon core (DCZID_EL0 is 4).
     if w & 0xffff_ffe0 == 0xd50b_7420 { return at(x[(w & 31) as usize] & !63, 64); }
     if (w >> 25) & 5 != 4 { return Effect::Nothing; } // not a load or a store
     let load = (w >> 22) & 1 == 1;
     if w & 0x3b00_0000 == 0x1800_0000 { return Effect::Nothing; } // a literal load
     if w & 0x3f00_0000 == 0x0800_0000 {
-        // Exclusive and ordered accesses, and compare-and-swap (a load that is also a store: o2 and o1 both set). A
-        // pair (`stxp`, `casp`) writes two registers' worth; otherwise the size field gives the bytes.
+        // Exclusive and ordered accesses, and compare-and-swap: `cas` and `casp` read memory and write it, and for them
+        // bit 22 is the acquire flag, not the load bit. `casp` is the pair form with bit 31 clear; `ldxp` and `stxp` have
+        // it set. A pair (`stxp`, `casp`) writes two registers' worth; otherwise the size field gives the bytes.
         let (o2, o1) = ((w >> 23) & 1, (w >> 21) & 1);
-        if load && !(o2 == 1 && o1 == 1) { return Effect::Nothing; }
+        let compare_and_swap = o1 == 1 && (o2 == 1 || w >> 31 == 0);
+        if load && !compare_and_swap { return Effect::Nothing; }
         return at(rn, if o1 == 1 && o2 == 0 { 8 << ((w >> 30) & 1) } else { 1 << (w >> 30) });
     }
     // Atomic memory operations write memory; `ldapr` alone is a load.
@@ -646,10 +678,24 @@ mod tests {
             (0xf8400820, "ldtr x0, [x1]"), (0x99800020, "ldapursw x0, [x1]"), (0x58000400, "ldr x0, <literal>"),
             (0xf8200041, "ldadd x0, x1, [x2] (writes x1)"), (0xd53bd060, "mrs x0, tpidrro_el0"), (0x9e780000, "fcvtzs x0, d0"),
             (0x4e083c20, "umov x0, v1.d[0]"), (0x9eae0020, "fmov x0, v1.d[1]"),
+            // The second register of a pair, which the register keeps its value through: nothing but the word says it wrote it.
+            (0xc87f0440, "ldxp x0, x1, [x2] (writes x1)"), (0xc87f8440, "ldaxp x0, x1, [x2] (writes x1)"),
+            (0x887f0440, "ldxp w0, w1, [x2] (writes x1)"), (0x48207c82, "casp x0, x1, x2, x3, [x4] (writes x1)"),
+            (0x4860fc82, "caspal x0, x1, x2, x3, [x4] (writes x1)"), (0x0820fc82, "caspl w0, w1, w2, w3, [x4] (writes x1)"),
+            (0xc8a07c41, "cas x0, x1, [x2]"), (0xc8250440, "stxp w5, x0, x1, [x2] (writes x5)"),
         ] {
-            let reg = if name.contains("writes x1") { 1 } else { 0 };
+            let reg = if name.contains("writes x1") { 1 } else if name.contains("writes x5") { 5 } else { 0 };
             let w = win(&[(word, &[]), (0x91000400 | (reg << 5) | reg, &[])]); // add x<reg>, x<reg>, #1
             assert_eq!(trace_back(&w, 2, &[live(reg as u8)]).end, End::Unfollowed { at: 0 }, "{name}");
+        }
+        // The registers such a word only reads, or that happen to share a number with a SIMD register it names, are not written.
+        for (word, name, reg) in [
+            (0xc89f7c20u32, "stllr x0, [x1]", 0), (0x4c007040, "st1 {v0.16b}, [x2]", 0), (0xc8250440, "stxp w5, x0, x1, [x2]", 1),
+            (0xc87f0440, "ldxp x0, x1, [x2]", 2), (0x4860fc82, "caspal x0, x1, x2, x3, [x4]", 2), (0xc8a07c41, "cas x0, x1, [x2]", 1),
+            (0xc8e07c41, "casa x0, x1, [x2]", 1), (0xc8e0fc41, "casal x0, x1, [x2]", 1),
+        ] {
+            let w = win(&[(word, &[]), (0x91000400 | (reg << 5) | reg, &[])]);
+            assert_eq!(trace_back(&w, 2, &[live(reg as u8)]).end, End::Window(vec![live(reg as u8)]), "{name} does not write x{reg}");
         }
         // A value that is the same before and after is not enough to skip a word that writes it: bl writes x30.
         let w = win(&[(0x94000002, &[(30, 0x4008)]), (0xaa1e03e0, &[])]); // bl; mov x0, x30
@@ -682,17 +728,17 @@ mod tests {
     }
 
     #[test]
-    fn a_system_call_ends_a_trace_that_wants_its_results_and_settles_what_it_may_have_written() {
-        // str xzr, [x1]; svc #0x80; ldr x0, [x1]: the kernel may have written [x1], so the load stays the input
+    fn a_system_call_ends_a_trace_that_wants_its_results_or_memory_it_may_have_written() {
+        // str xzr, [x1]; svc #0x80; ldr x0, [x1]: the kernel may have written [x1], so the load is the end of what is known
         let w = win(&[(0xf900003f, &[(1, 0x9000)]), (0xd4001001, &[]), (0xf9400020, &[])]);
         let t = trace_back(&w, 3, &[live(0)]);
-        assert_eq!((t.inputs, t.end), (vec![input(0x9000, 8, 2)], End::Done));
+        assert_eq!((t.inputs, t.end), (vec![input(0x9000, 8, 2)], End::Unfollowed { at: 1 }), "the store is not what it read");
         // The result registers are the kernel's: x0 and x1.
         let w = win(&[(0xd4001001, &[]), (0x91000400, &[])]); // svc #0x80; add x0, x0, #1
         assert_eq!(trace_back(&w, 2, &[live(0)]).end, End::Unfollowed { at: 0 });
         let w = win(&[(0xd4001001, &[]), (0x91000421, &[])]); // svc #0x80; add x1, x1, #1
         assert_eq!(trace_back(&w, 2, &[live(1)]).end, End::Unfollowed { at: 0 });
-        // Another register passes through it.
+        // Another register passes through it, while no memory is followed.
         let w = win(&[(0xd4001001, &[]), (0x91001484, &[])]); // svc #0x80; add x4, x4, #5
         assert_eq!(trace_back(&w, 2, &[live(4)]).end, End::Window(vec![live(4)]));
     }
@@ -727,9 +773,35 @@ mod tests {
         assert_eq!(run(0xf8208041, 0x9000), End::Unfollowed { at: 1 }, "swp x0, x1, [x2]");
         assert_eq!(run(0x38200041, 0x9003), End::Window(vec![live(5)]), "ldaddb w0, w1, [x2] is one byte");
         assert_eq!(run(0x38200041, 0x9004), End::Unfollowed { at: 1 });
-        // a pair: casp x0, x1, x2, x3, [x4] writes 16 bytes at x4, which is the base register of the instruction
-        let w = win(&[(0xf9000025, &[(1, 0x9008), (5, 7), (4, 0x9000)]), (0x48207c82, &[]), (0xf9400028, &[])]);
-        assert_eq!(trace_back(&w, 3, &[live(8)]).end, End::Unfollowed { at: 1 });
+        // a pair writes two registers' worth at x4, the base register of these words, whether or not it acquires: bit 22 of
+        // `casp` is the acquire flag, where for a load it is the load bit. str x5, [x1]; <pair>; ldr x8, [x1]
+        let pair = |word: u32, x1: u64| {
+            let w = win(&[(0xf9000025, &[(1, x1), (5, 7), (4, 0x9000)]), (word, &[]), (0xf9400028, &[])]);
+            trace_back(&w, 3, &[live(8)]).end
+        };
+        for (word, name, bytes) in [
+            (0x48207c82u32, "casp x0, x1, x2, x3, [x4]", 16), (0x48607c82, "caspa x0, x1, x2, x3, [x4]", 16),
+            (0x4820fc82, "caspl x0, x1, x2, x3, [x4]", 16), (0x4860fc82, "caspal x0, x1, x2, x3, [x4]", 16),
+            (0x08207c82, "casp w0, w1, w2, w3, [x4]", 8), (0x08607c82, "caspa w0, w1, w2, w3, [x4]", 8),
+            (0x0820fc82, "caspl w0, w1, w2, w3, [x4]", 8), (0x0860fc82, "caspal w0, w1, w2, w3, [x4]", 8),
+        ] {
+            assert_eq!(pair(word, 0x9000 + bytes - 8), End::Unfollowed { at: 1 }, "{name}: its last 8 bytes");
+            assert_eq!(pair(word, 0x9000 + bytes), End::Window(vec![live(5)]), "{name}: ends at {bytes} bytes");
+        }
+        // the exclusive pair store takes x2 for its base: 16 bytes for x registers and 8 for w
+        let stxp = |word: u32, x1: u64| {
+            let w = win(&[(0xf9000025, &[(1, x1), (5, 7), (2, 0x9000)]), (word, &[]), (0xf9400028, &[])]);
+            trace_back(&w, 3, &[live(8)]).end
+        };
+        assert_eq!(stxp(0xc8250440, 0x9008), End::Unfollowed { at: 1 }, "stxp w5, x0, x1, [x2]");
+        assert_eq!(stxp(0x88250440, 0x9004), End::Unfollowed { at: 1 }, "stxp w5, w0, w1, [x2]");
+        assert_eq!(stxp(0x88250440, 0x9008), End::Window(vec![live(5)]), "stxp w5, w0, w1, [x2] ends at 0x9008");
+        // and the acquire forms of cas write too
+        assert_eq!(run(0xc8e07c41, 0x9000), End::Unfollowed { at: 1 }, "casa x0, x1, [x2]");
+        assert_eq!(run(0xc8e0fc41, 0x9000), End::Unfollowed { at: 1 }, "casal x0, x1, [x2]");
+        // the exclusive pair loads write no memory: ldxp x6, x7, [x2]; ldaxp likewise
+        let w = win(&[(0xf9000025, &[(1, 0x9000), (5, 7), (2, 0x9000)]), (0xc87f1c46, &[]), (0xc87f9c46, &[]), (0xf9400028, &[])]);
+        assert_eq!(trace_back(&w, 4, &[live(8)]).end, End::Window(vec![live(5)]));
         // st1 {v0.16b}, [x2] takes 64 bytes
         let w = |x2: u64| win(&[(0xf9000025, &[(1, 0x9000), (5, 7), (2, x2)]), (0x4c007040, &[]), (0xf9400028, &[])]);
         assert_eq!(trace_back(&w(0x8fc0), 3, &[live(8)]).end, End::Window(vec![live(5)]), "ends at 0x9000");
@@ -770,12 +842,20 @@ mod tests {
     }
 
     #[test]
-    fn a_system_call_settles_the_loads_after_it_and_not_those_before_it() {
-        // ldr x9, [x2]; svc #0x80; ldr x8, [x1]; add x0, x8, x9
-        let w = win(&[(0xf9400049, &[(2, 0xa000)]), (0xd4001001, &[(1, 0x9000)]), (0xf9400028, &[]), (0x8b090100, &[])]);
+    fn a_system_call_between_two_loads_of_the_same_memory_ends_the_trace() {
+        // ldr x5, [x2]; svc #0x80; ldr x6, [x2]; add x0, x5, x6: the two loads read different values, so there are not one
+        // input but two, and the trace names neither
+        let w = win(&[(0xf9400045, &[(2, 0x9000)]), (0xd4001001, &[]), (0xf9400046, &[]), (0x8b0600a0, &[])]);
         let t = trace_back(&w, 4, &[live(0)]);
-        assert_eq!(t.inputs, vec![input(0x9000, 8, 2), input(0xa000, 8, 0)], "last loaded first");
-        assert_eq!(t.end, End::Done);
+        assert_eq!(t.end, End::Unfollowed { at: 1 });
+        assert_eq!(t.inputs, vec![input(0x9000, 8, 2)], "the load after the call, and nothing before it");
+        // The same with another address before the call: ldr x9, [x2]; svc; ldr x8, [x1]; add x0, x8, x9
+        let w = win(&[(0xf9400049, &[(2, 0xa000)]), (0xd4001001, &[(1, 0x9000)]), (0xf9400028, &[]), (0x8b090100, &[])]);
+        assert_eq!(trace_back(&w, 4, &[live(0)]).end, End::Unfollowed { at: 1 });
+        // A call after a load cannot have changed what it read: ldr x8, [x1]; svc; add x0, x8, #1
+        let w = win(&[(0xf9400028, &[(1, 0x9000)]), (0xd4001001, &[]), (0x91000500, &[])]);
+        let t = trace_back(&w, 3, &[live(0)]);
+        assert_eq!((t.inputs, t.end), (vec![input(0x9000, 8, 0)], End::Done), "no memory is followed when the call is reached");
     }
 
     #[test]
@@ -822,6 +902,21 @@ mod tests {
         // ldrsb x0, [x1] likewise, and the one byte is all there is
         let w = win(&[(0x39800020, &[(1, 0x9000)])]);
         assert_eq!(trace_back(&w, 1, &[live(0)]).inputs, vec![input(0x9000, 1, 0)]);
+        // ldrsb w0, [x1] fills the 32-bit register: its upper half is zero, however the byte reads
+        let w = win(&[(0x39c00020, &[(1, 0x9000)])]);
+        assert_eq!(trace_back(&w, 1, &[Live { reg: X(0), lo: 4, hi: 8 }]).inputs, vec![], "the upper half of a w register");
+        assert_eq!(trace_back(&w, 1, &[Live { reg: X(0), lo: 1, hi: 4 }]).inputs, vec![input(0x9000, 1, 0)], "the sign, up to bit 31");
+        assert_eq!(trace_back(&w, 1, &[live(0)]).inputs, vec![input(0x9000, 1, 0)]);
+        let w = win(&[(0x79c00020, &[(1, 0x9000)])]); // ldrsh w0, [x1]
+        assert_eq!(trace_back(&w, 1, &[Live { reg: X(0), lo: 4, hi: 8 }]).inputs, vec![]);
+        // the same loads into an x register fill all 8 bytes with the sign
+        let w = win(&[(0x39800020, &[(1, 0x9000)])]); // ldrsb x0, [x1]
+        assert_eq!(trace_back(&w, 1, &[Live { reg: X(0), lo: 4, hi: 8 }]).inputs, vec![input(0x9000, 1, 0)]);
+        let w = win(&[(0x79800020, &[(1, 0x9000)])]); // ldrsh x0, [x1]
+        assert_eq!(trace_back(&w, 1, &[Live { reg: X(0), lo: 4, hi: 8 }]).inputs, vec![input(0x9000, 2, 0)]);
+        // ldpsw x0, x1, [x2] fills two x registers: the second word, signed
+        let w = win(&[(0x69400440, &[(2, 0x9000)])]);
+        assert_eq!(trace_back(&w, 1, &[Live { reg: X(1), lo: 6, hi: 8 }]).inputs, vec![input(0x9004, 4, 0)]);
         // ldp x0, x1, [x2] with only x1 wanted: the second 8 bytes
         let w = win(&[(0xa9400440, &[(2, 0x9000)])]);
         assert_eq!(trace_back(&w, 1, &[live(1)]).inputs, vec![input(0x9008, 8, 0)]);
@@ -911,6 +1006,39 @@ mod tests {
     }
 
     #[test]
+    fn a_value_taken_from_the_stack_pointer_or_a_comparison_is_not_a_constant() {
+        // Each word beside the assembly that clang produced it from. Where the word reads nothing else, nothing is left
+        // wanted and there is no input, which is a constant only if `others` is empty.
+        for (word, name) in [
+            (0x910043e0u32, "add x0, sp, #16"), (0x910003e0, "mov x0, sp"), (0xd10043e0, "sub x0, sp, #16"), (0xb10043e0, "adds x0, sp, #16"),
+            (0x110043e0, "add w0, wsp, #16"), (0x9a9f17e0, "cset x0, eq"), (0xda9f13e0, "csetm x0, eq"), (0xda9f17e0, "cneg x0, xzr, eq"),
+        ] {
+            let t = trace_back(&win(&[(word, &[])]), 1, &[live(0)]);
+            assert_eq!((t.others, t.inputs, t.bases, t.end), (vec![0], vec![], vec![], End::Done), "{name}");
+        }
+        // A word with a second source follows it and notes the stack pointer as well.
+        let w = win(&[(0x8b2163e0, &[])]); // add x0, sp, x1
+        let t = trace_back(&w, 1, &[live(0)]);
+        assert_eq!((t.others, t.trail, t.end), (vec![0], vec![0], End::Window(vec![live(1)])));
+        // A copy of the stack pointer is no arithmetic and is noted all the same, through the register it passed in.
+        let w = win(&[(0x910003fd, &[]), (0xaa1d03e0, &[])]); // mov x29, sp; mov x0, x29
+        let t = trace_back(&w, 2, &[live(0)]);
+        assert_eq!((t.others, t.trail, t.end), (vec![0], vec![], End::Done));
+        // Steps are listed last to first, like the trail: add x0, sp, #16; cset x1, eq; add x0, x0, x1
+        let w = win(&[(0x910043e0, &[]), (0x9a9f17e1, &[]), (0x8b010000, &[])]);
+        let t = trace_back(&w, 3, &[live(0)]);
+        assert_eq!((t.others, t.trail), (vec![1, 0], vec![2, 1, 0]));
+        // What is not the stack pointer or a flag is not noted: the zero register is the constant 0, and a select that
+        // takes one of its sources is a copy of it.
+        for (word, name) in [
+            (0xaa1f03e0u32, "mov x0, xzr"), (0x8b0103e0, "add x0, xzr, x1"), (0x91004020, "add x0, x1, #16"), (0x9a9f0020, "csel x0, x1, xzr, eq"),
+            (0x9a8103e0, "csel x0, xzr, x1, eq"), (0xd2800020, "movz x0, #1"), (0x8b020020, "add x0, x1, x2"),
+        ] {
+            assert_eq!(trace_back(&win(&[(word, &[])]), 1, &[live(0)]).others, vec![], "{name}");
+        }
+    }
+
+    #[test]
     fn a_pointer_that_is_loaded_leaves_an_input() {
         // ldr x8, [x1]; ldr x0, [x8, #8]: the address is a value read from memory
         let w = win(&[(0xf9400028, &[(1, 0x9000)]), (0xf9400500, &[(8, 0xb000)])]);
@@ -938,26 +1066,52 @@ mod tests {
         assert_eq!((result(&w, 0), result(&w, 1)), (Some(0x9008), Some(0x55)));
     }
 
+    /// A window of `add x0, x0, #1` words, one per result and a `nop` after them, in which the step after step `i` sees
+    /// `results[i]` in x0; with the trail that names them, last to first.
+    fn results(values: &[u64]) -> (Vec<Step>, Vec<usize>) {
+        let mut spec: Vec<(u32, &[(u8, u64)])> = values.iter().map(|_| (0x91000400u32, &[][..])).collect();
+        spec.push((0xd503201f, &[]));
+        let mut w = win(&spec);
+        for (i, v) in values.iter().enumerate() { w[i + 1].x[0] = *v; }
+        (w, (0..values.len()).rev().collect())
+    }
+
     #[test]
-    fn first_change_is_the_first_wrong_result() {
-        // Three adds of x0: after each, x0 holds 200, 201, 101.
-        let mut w = win(&[(0x91000400, &[]), (0x91000400, &[]), (0x91000400, &[]), (0xd503201f, &[])]);
-        for (i, v) in [200, 201, 101].into_iter().enumerate() { w[i + 1].x[0] = v; }
-        let trail = [2, 1, 0]; // last to first, as trace_back gives it
-        assert_eq!(first_change(&w, &trail, 200), Some(1));
-        for s in &mut w { s.x[0] = 200; }
-        assert_eq!(first_change(&w, &trail, 200), None);
-        // A result that cannot be read (nothing follows the last step) decides nothing, whatever comes after it.
-        let mut w = win(&[(0x91000400, &[]), (0x91000400, &[])]);
-        w[1].x[0] = 200;
-        assert_eq!(first_change(&w, &[1, 0], 200), None);
-        assert_eq!(first_change(&w, &[1, 0], 5), Some(0), "the first step's result is known and is not 5");
-        assert_eq!(first_change(&w, &[1], 5), None, "the only step's result is unknown");
-        // An unreadable result before a changed one is not skipped over: the first change may be that step.
-        let mut w = win(&[(0xd503201f, &[]), (0x91000400, &[]), (0xd503201f, &[])]); // nop; add x0, x0, #1; nop
+    fn changed_at_is_the_step_after_the_last_right_result_before_the_first_wrong_one() {
+        let at = |values: &[u64], expected, followed, size| { let (w, trail) = results(values); changed_at(&w, &trail, expected, followed, size) };
+        // the value was 200 and turned into 201 at the one step there is
+        assert_eq!(at(&[201], 200, 201, 8), Some(0));
+        // 200 shifted left and then back, the right value from the second step on, then wrong: the third step
+        assert_eq!(at(&[200 << 16, 200, 201], 200, 201, 8), Some(2));
+        // 200 comes back later (as 2 * 100), after the wrong value was seen: it is the first step with the wrong value that counts
+        assert_eq!(at(&[200, 201, 2, 200, 1], 200, 201, 8), Some(1));
+        // never the expected value: the first step already had it wrong
+        assert_eq!(at(&[5, 201], 200, 201, 8), Some(0));
+        // the right value then something else, then the wrong value: the something else is the change
+        assert_eq!(at(&[200, 5, 201], 200, 201, 8), Some(1));
+        // only the low `size` bytes of a result count
+        assert_eq!(at(&[201 << 32 | 201], 200, 201, 4), Some(0));
+        assert_eq!(at(&[201 << 32 | 201], 200, 201, 8), None, "all 8 bytes are not 201");
+        assert_eq!(at(&[3, (-5i64) as u64], 3, (-5i32) as u32 as u64, 4), Some(1), "a sign-extended i32 is a u32 in the low half");
+        assert_eq!(at(&[3, (-5i32) as u32 as u64], 3, (-5i64) as u64, 4), Some(1), "and the value followed may be the whole register");
+        // nothing in the trail holds the followed value
+        assert_eq!(at(&[5, 6], 200, 201, 8), None);
+        assert_eq!(at(&[200, 200], 200, 201, 8), None, "every result is the expected one");
+        assert_eq!(at(&[], 200, 201, 8), None);
+    }
+
+    #[test]
+    fn a_result_that_cannot_be_read_decides_nothing_after_it() {
+        // nothing follows the last step, so its result is unknown
+        let (mut w, _) = results(&[200, 5]);
+        w.pop();
+        assert_eq!(changed_at(&w, &[1, 0], 5, 200, 8), Some(0), "the followed value is found before the unknown result");
+        assert_eq!(changed_at(&w, &[1, 0], 200, 7, 8), None, "which step changed it is not known");
+        // nop, add, nop: the nop has no result, and it is not skipped over
+        let mut w = win(&[(0xd503201f, &[]), (0x91000400, &[]), (0xd503201f, &[])]);
         w[2].x[0] = 7;
-        assert_eq!(first_change(&w, &[1, 0], 5), None);
-        assert_eq!(first_change(&w, &[1], 5), Some(1));
+        assert_eq!(changed_at(&w, &[1, 0], 5, 7, 8), None);
+        assert_eq!(changed_at(&w, &[1], 5, 7, 8), Some(1));
     }
 
     #[test]

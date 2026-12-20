@@ -363,13 +363,22 @@ pub(crate) fn computes_x(word: u32, r: u8) -> bool {
     (dp && !ccmp || from_fp || from_lane || mrs) && word & 31 == u32::from(r)
 }
 
-/// Whether an instruction retrace does not decode loads (or, for an exclusive store, reports a status) into general
-/// register `r`: exclusive and acquire loads, `cas`, atomics and `swp`, literal loads, pointer-authenticated loads
-/// (`ldraa`), unprivileged loads (`ldtr`) and `ldapur`.
+/// Whether an instruction retrace does not decode writes general register `r` as a load, or reports a status in it:
+/// exclusive loads (single and pair), `ldlar`, a status from an exclusive store, `cas` and `casp` (which put the old
+/// value in `Rs`, and in the register after it for a pair), atomics and `swp`, literal loads, pointer-authenticated
+/// loads (`ldraa`), unprivileged loads (`ldtr`) and `ldapur`.
 pub(crate) fn loads_x(word: u32, r: u8) -> bool {
     let (rt, rs) = (word & 31, (word >> 16) & 31);
     let r = u32::from(r);
-    if word & 0x3f00_0000 == 0x0800_0000 { return (word >> 22) & 1 == 1 && rt == r || rs == r; }
+    if word & 0x3f00_0000 == 0x0800_0000 {
+        let (o2, o1, load) = ((word >> 23) & 1, (word >> 21) & 1, (word >> 22) & 1 == 1);
+        // `cas` and `casp` have the acquire flag where a load has its bit: they only read `Rt`, and write `Rs`.
+        if o1 == 1 && o2 == 1 { return rs == r; }
+        if o1 == 1 && word >> 31 == 0 { return rs == r || rs + 1 == r; }
+        // What is left is `ldxr` and `ldar` with one register, `ldxp` and `ldaxp` with `Rt` and `Rt2`, and the stores,
+        // which write a status to `Rs` when they are exclusive (it is the unused 31 otherwise).
+        return rs == r || (load && (rt == r || (o1 == 1 && (word >> 10) & 31 == r)));
+    }
     if word & 0x3f20_0c00 == 0x3820_0000 { return rt == r; }
     // `ldraa` and `ldrab` (their writeback form also changes the base, which the value check of a trace sees); `ldtr`
     // and `ldapur`, whose opc field is 0 for the stores `sttr` and `stlur`.
@@ -823,6 +832,16 @@ mod tests {
         assert!(loads_x(0xf8400820, 0)); // ldtr x0, [x1]
         assert!(!loads_x(0xf8000820, 0), "sttr x0, [x1] is a store");
         assert!(loads_x(0xd9400020, 0)); // ldapur x0, [x1]
+        // A pair names two registers: ldxp and ldaxp fill Rt and Rt2, casp writes the old values to Rs and the next register.
+        assert!(loads_x(0xc87f0440, 0) && loads_x(0xc87f0440, 1) && !loads_x(0xc87f0440, 2)); // ldxp x0, x1, [x2]
+        assert!(loads_x(0xc87f8440, 1)); // ldaxp x0, x1, [x2]
+        assert!(loads_x(0x887f0440, 1)); // ldxp w0, w1, [x2]
+        assert!(loads_x(0x48207c82, 0) && loads_x(0x48207c82, 1)); // casp x0, x1, x2, x3, [x4]
+        assert!(!loads_x(0x48207c82, 2) && !loads_x(0x48207c82, 3), "casp reads x2 and x3");
+        assert!(loads_x(0x4860fc82, 1) && !loads_x(0x4860fc82, 2), "and so does caspal, whose bit 22 is the acquire flag");
+        assert!(loads_x(0xc8a07c41, 0) && !loads_x(0xc8a07c41, 1), "cas x0, x1, [x2] writes x0 and reads x1");
+        assert!(loads_x(0xc8250440, 5) && !loads_x(0xc8250440, 1), "stxp w5, x0, x1, [x2] reports a status in w5");
+        assert!(!loads_x(0xc89f7c20, 0), "stllr x0, [x1] writes no register");
         // ld1 { v0.16b, v1.16b }, [x1] fills v0 and v1; the single-register form fills v0; ld4 fills v0 to v3.
         assert!(loads_v(0x4c40a020, 0) && loads_v(0x4c40a020, 1) && !loads_v(0x4c40a020, 2));
         assert!(loads_v(0x4c407020, 0) && !loads_v(0x4c407020, 1));
