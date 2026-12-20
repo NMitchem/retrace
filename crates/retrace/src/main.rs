@@ -11,6 +11,7 @@ mod ending;
 mod explain;
 mod json;
 mod peers;
+mod recordings;
 mod rsp;
 mod gdbserver;
 mod image;

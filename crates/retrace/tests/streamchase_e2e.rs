@@ -595,6 +595,53 @@ fn a_candidate_that_does_not_replay_is_named_and_left_out() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// M67: a command that asks about several bytes another program sent answers each as a script of its own would: the recordings it looks at
+/// (this one's index, and the child's, which the lookup replays to see what it sent) are each read and replayed once for the command, and
+/// the answers do not depend on which question came first. One script asks three reads of the one connection of `exchange`'s root, in
+/// JSON and in text, and every answer is the one three separate scripts give. This row passes without the refactor; it pins it.
+#[test]
+fn every_outside_read_of_a_run_is_answered_from_one_index() {
+    let (dir, root, kids) = record_with_peers("exchange", "oneindex");
+    let parent = only_connection(&root);
+    let reads = [&parent.reads[0], &parent.reads[2], parent.reads.last().unwrap()];
+    assert!(reads.windows(2).all(|w| w[0].offset < w[1].offset), "three different bytes: {reads:?}");
+    let ask = |r: &ConnRead| format!("goto {} 0; last-write {:#x} 1", r.landmark, r.buf);
+    let together = reads.iter().map(|r| ask(r)).collect::<Vec<_>>().join("; ");
+
+    // JSON: the script's lines are goto, last-write, goto, last-write, goto, last-write.
+    let (code, out, err) = debug(root.to_str().unwrap(), &["--json", "--script", &together]);
+    assert_eq!(code, 0, "{err}\n{out}");
+    let all = json_lines(&out);
+    assert_eq!(all.len(), 6, "{out}");
+    for (i, r) in reads.iter().enumerate() {
+        let (_, alone) = script(&root, &ask(r), true);
+        let answer = &all[2 * i + 1];
+        assert_eq!(answer["received"]["recording"], kids[0].to_str().unwrap(), "{answer}");
+        assert_eq!(answer["received"]["offset"], r.offset, "{answer}");
+        assert_eq!(*answer, alone, "read {i} of the one script is read {i} of a script of its own");
+    }
+
+    // Text: what each `last-write` printed, from its echoed command to the next one's.
+    let blocks = |text: &str| -> Vec<Vec<String>> {
+        let mut v: Vec<Vec<String>> = Vec::new();
+        for l in text.lines() {
+            if l.starts_with("> ") { v.push(Vec::new()); }
+            v.last_mut().expect("the output begins with an echoed command").push(l.to_string());
+        }
+        v
+    };
+    let (text, _) = script(&root, &together, false);
+    let all = blocks(&text);
+    assert_eq!(all.len(), 6, "{text}");
+    for (i, r) in reads.iter().enumerate() {
+        let (alone, _) = script(&root, &ask(r), false);
+        let alone = blocks(&alone);
+        assert_eq!(all[2 * i + 1], alone[1], "read {i}");
+        assert!(all[2 * i + 1].iter().any(|l| l.contains(&format!("byte {} of what it sent; its recording is {}", r.offset, kids[0].display()))), "{:?}", all[2 * i + 1]);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// What the replay of `trace` logged as stream ops, each with the landmark it ended at and, for a write, the bytes it sent as the guest held
 /// them right after the call.
 fn stream_ops(trace: &Path) -> Vec<(u64, retrace_core::StreamOp, Vec<u8>)> {

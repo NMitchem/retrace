@@ -6,10 +6,8 @@
 //! index only informs what the debugger prints: no replay decision reads it.
 
 use std::collections::BTreeMap;
-use std::path::Path;
-use retrace_core::{Advance, DecodedTrace, ReplaySession, StreamKey, StreamOp};
+use retrace_core::{Advance, ReplaySession, StreamKey, StreamOp};
 use retrace_trace::ConnAddrs;
-use crate::debug::Exec;
 
 /// The write call that sent a byte.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,26 +42,11 @@ pub struct StreamIndex {
 }
 
 impl StreamIndex {
-    /// One replay of the whole recording with the stream log on. The live session is dropped for it (one VM per
-    /// process) and the cursor is put back afterwards.
-    pub fn build(exec: &mut Exec) -> Result<StreamIndex, String> {
-        let at = exec.cursor();
-        let pass = Self::pass(exec);
-        // The cursor goes back whether or not the pass worked: its live session was dropped for it.
-        exec.recover(at)?;
-        Ok(Self::from_ops(pass?))
-    }
-
-    fn pass(exec: &mut Exec) -> Result<Vec<(u64, StreamOp)>, String> {
-        Self::replay(exec.fresh_session()?)
-    }
-
-    /// The index of the recording at `trace`, which is not the one a debugger holds open: one replay of it, in a session of its own. The
-    /// process holds no other VM while it runs (one VM per process), so the caller releases its own first.
-    pub fn of_recording(trace: &Path) -> Result<StreamIndex, String> {
-        let t = DecodedTrace::load(trace).map_err(|e| format!("{}: {e}", trace.display()))?;
-        let s = ReplaySession::open_decoded(&t).map_err(|e| format!("{}: {e}", trace.display()))?;
-        Ok(Self::from_ops(Self::replay(s).map_err(|e| format!("{}: {e}", trace.display()))?))
+    /// The index of a recording, from one replay of it in `session` with the stream log on, which is a session at the recording's
+    /// start. The process holds no other VM while it runs (one VM per process), so the caller has released its own. The
+    /// error is the replay's, with no recording named: `Recordings::index` holds it and each caller adds the path it was given.
+    pub fn of_session(session: ReplaySession) -> Result<StreamIndex, String> {
+        Ok(Self::from_ops(Self::replay(session)?))
     }
 
     fn replay(mut s: ReplaySession) -> Result<Vec<(u64, StreamOp)>, String> {

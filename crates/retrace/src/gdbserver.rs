@@ -50,7 +50,7 @@ pub fn serve(trace: &Path, port: u16, exe: Option<String>) -> Result<(), String>
 }
 
 /// The packet loop over one accepted connection, until `k`, `D` or the peer closes.
-fn session(srv: &mut Server<'_>, mut sock: TcpStream) -> std::io::Result<()> {
+fn session(srv: &mut Server, mut sock: TcpStream) -> std::io::Result<()> {
     let mut dec = Decoder::default();
     let mut buf = vec![0u8; 64 * 1024];
     let mut last_sent: Vec<u8> = Vec::new();
@@ -81,8 +81,8 @@ fn session(srv: &mut Server<'_>, mut sock: TcpStream) -> std::io::Result<()> {
     }
 }
 
-pub(crate) struct Server<'a> {
-    ex: Exec<'a>,
+pub(crate) struct Server {
+    ex: Exec,
     /// §3g: the exe's one-image JSON, built once from the opening snapshot's `mach_header_64` and
     /// load commands. None when no path is known or that header does not parse, and then lldb gets
     /// neither `os_version` nor an image list. Advertising `os_version` without an image to answer
@@ -112,8 +112,8 @@ pub(crate) struct Server<'a> {
     dead: Option<String>,
 }
 
-impl<'a> Server<'a> {
-    fn new(trace: &'a Path, exe_arg: Option<String>) -> Result<Self, String> {
+impl Server {
+    fn new(trace: &Path, exe_arg: Option<String>) -> Result<Self, String> {
         let ex = Exec::new(trace)?;
         let mut exe_images = vec![None; ex.epoch_count()];
         let trace_dir = match trace.parent() { Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(), _ => PathBuf::from(".") };
@@ -515,7 +515,7 @@ fn is_resume(body: &str) -> bool {
     matches!(body, "c" | "s" | "bc" | "bs") || body.starts_with("vCont;") || body.starts_with('C') || body.starts_with('S')
 }
 
-impl Server<'_> {
+impl Server {
     /// §3b: after a failed re-seek there is no session. Every resume repeats why, `?` repeats the
     /// last stop, `k` and `D` still end the session, and everything else is refused.
     fn handle_dead(&self, body: &str, why: &str) -> (Vec<String>, bool) {

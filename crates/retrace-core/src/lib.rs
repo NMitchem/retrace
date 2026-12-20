@@ -5460,6 +5460,15 @@ impl CheckpointCache {
                           seeks: 0, trace: None }
     }
 
+    /// M67: a cache for the recording at `trace_path` that is already decoded, so that a debugger holding several
+    /// recordings of one run, or one recording twice, decodes each file once. `trace_path` is the path `decoded` and
+    /// `checkpointed_seek` will be asked for, as the single-trace check compares it.
+    pub fn for_trace(trace_path: &Path, trace: DecodedTrace, byte_budget: usize, cost_gate_steps: u64) -> Self {
+        let mut cache = Self::new(byte_budget, cost_gate_steps);
+        cache.trace = Some((trace_path.to_path_buf(), trace));
+        cache
+    }
+
     /// M40: the decoded trace this cache serves, decoding it on first use. The cache is
     /// single-trace by contract (see the struct doc), so a different path is a caller bug and
     /// fails loud.

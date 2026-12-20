@@ -5,7 +5,9 @@
 
 use std::io::Write;
 use crate::json::{hex, J};
+use crate::recordings::{Recordings, Shared};
 use std::path::Path;
+use std::rc::Rc;
 use retrace_core::{checkpointed_seek, Advance, Armed, CheckpointCache, Outcome, ReplayReport, ReplaySession, Stepped, ThreadState};
 use retrace_core::symbols::Symbols;
 use retrace_core::{exec_epochs, Epoch};
@@ -20,6 +22,9 @@ const MAX_EXAMINE_LEN: usize = 65536;
 /// excluded from this count).
 const CHECKPOINT_BYTE_BUDGET: usize = 256 * 1024 * 1024;
 const CHECKPOINT_COST_GATE_STEPS: u64 = 64;
+/// M67: the budget of a recording opened `beside` another. A command that follows a value into other programs' recordings holds
+/// the cursors of several at once; the first keeps today's budget and each of the others a quarter of it.
+const BESIDE_CHECKPOINT_BYTE_BUDGET: usize = 64 * 1024 * 1024;
 
 /// One parsed debugger command. `Break`/`Delete` carry a guest VA; `Examine` carries (VA, len);
 /// `Stepi`/`ReverseStepi` carry a repeat count (default 1); `RegsOf` carries a thread id (M15).
@@ -445,8 +450,13 @@ pub(crate) enum Hit {
 /// live `ReplaySession` parked exactly at (`n`, `k`) (one VM per process → every command that MOVES
 /// drops the old session before seeking a fresh one). `breakpoints` is kept sorted + deduped (≤ 6,
 /// enforced by `break`) so the hardware-slot assignment and any iteration are deterministic.
-pub(crate) struct Exec<'a> {
-    trace: &'a Path,
+///
+/// M67: an `Exec` is one recording's debugger, and a command can hold several (`beside`), of which at most one has a live session
+/// (`release` and `resume`). What the command has learned about the run's recordings is in `run`, shared by all of them.
+pub(crate) struct Exec {
+    trace: Rc<Path>,
+    /// M67: the recordings of this run that the command has looked at: each decoded once, its stream index replayed once.
+    run: Shared,
     session: Option<ReplaySession>,
     n: usize,
     k: u64,
@@ -484,8 +494,6 @@ pub(crate) struct Exec<'a> {
     start_cands: Vec<String>,
     /// M63b: the recording's recorded children (direct ones), read on the first `summary` or `explain` and kept.
     children: Option<Vec<crate::childsum::Child>>,
-    /// M65 D9: the stream index, built by one replay pass at the first read that needs it and kept.
-    streams: Option<crate::streams::StreamIndex>,
     /// M66 D9: whether the program that started this recording's process killed it (`ending::killed_given`), read on the
     /// first stop at the end of a recording without one and kept.
     killed: Option<Option<(std::path::PathBuf, usize)>>,
@@ -494,20 +502,49 @@ pub(crate) struct Exec<'a> {
     nested: bool,
 }
 
-impl<'a> Exec<'a> {
+impl Exec {
     /// Open at the recording start: P = (1, 0), the first landmark's window, step 0.
-    pub(crate) fn new(trace: &'a Path) -> Result<Self, String> {
-        let mut cache = CheckpointCache::new(CHECKPOINT_BYTE_BUDGET, CHECKPOINT_COST_GATE_STEPS);
+    pub(crate) fn new(trace: &Path) -> Result<Self, String> {
+        Self::open(trace, Recordings::shared(), CHECKPOINT_BYTE_BUDGET)
+    }
+
+    /// M67: another recording of the same run, opened at its start, with a quarter of this one's checkpoint budget. It shares what
+    /// the command has learned about the run's recordings, so one this command has decoded is not decoded again. The caller has
+    /// released its own session first: a process holds one VM.
+    #[allow(dead_code)] // M67: a crossing opens the other program's recording with it
+    pub(crate) fn beside(&self, trace: &Path) -> Result<Exec, String> {
+        if self.session.is_some() { return Err("internal error: a recording was opened beside one that still holds its session".into()); }
+        Self::open(trace, self.run.clone(), BESIDE_CHECKPOINT_BYTE_BUDGET)
+    }
+
+    /// M67: give up the VM and keep everything else: the cursor, the armed stops and what is known about the symbols. A live session
+    /// is always hit-clean between commands, so nothing in it is lost. `resume` takes it back.
+    pub(crate) fn release(&mut self) { self.session = None; }
+
+    /// M67: the session back at the cursor `release` left: the same position, thread and phase, with the same stops armed (they are
+    /// the executor's, and a session is armed only while a motion runs). A session that is live is already there.
+    pub(crate) fn resume(&mut self) -> Result<(), String> {
+        if self.session.is_some() { return Ok(()); }
+        let at = (self.n, self.k, self.phase);
+        self.recover(at)
+    }
+
+    fn open(trace: &Path, run: Shared, byte_budget: usize) -> Result<Self, String> {
+        // The decode is the run's: a recording the command has opened before is not read again, and one that failed to open says
+        // the same words as the first time without being tried again.
+        let decoded = run.borrow_mut().decoded(trace)?;
+        let mut cache = CheckpointCache::for_trace(trace, decoded, byte_budget, CHECKPOINT_COST_GATE_STEPS);
         // M66 (D9), withdrawing M50's R5: a recording without an ending (it stopped at a wall, its recorder was
         // killed, or its program killed it) opens like any other, for `debug` and `gdbserver` alike, whose records
         // are intact; it ends where its records end, and says how (`ended`).
         let session = checkpointed_seek(trace, &mut cache, 1, 0)?;
+        let trace: Rc<Path> = Rc::from(trace);
         // M19: build the symbol table from the OPENING snapshot, once. It is the image as loaded,
         // which is what every pc in the session refers to. Any failure here — unreadable trace, no
         // Snapshot, stripped binary — yields an empty table and bare-hex output rather than an
         // error: symbolication is presentation, and must never be able to fail a debug session.
         // M40: from the cache's one decode, not a second read of the file.
-        let epochs = cache.decoded(trace).ok().map(|t| {
+        let epochs = cache.decoded(&trace).ok().map(|t| {
             let ev = t.events();
             exec_epochs(ev).into_iter().map(|e| {
                 let syms = if e.first_event == 0 {
@@ -523,9 +560,9 @@ impl<'a> Exec<'a> {
         let start_cands = crate::image::start_candidates(&session);
         let sources = std::cell::RefCell::new((0..epochs.len().max(1)).map(|_| None).collect());
         Ok(Exec {
-            trace, session: Some(session), n: 1, k: 0,
+            trace, run, session: Some(session), n: 1, k: 0,
             breakpoints: Vec::new(), watches: Vec::new(), phase: Phase::Bp, cache, readables, epochs,
-            sources, start_cands, children: None, streams: None, killed: None, nested: false,
+            sources, start_cands, children: None, killed: None, nested: false,
         })
     }
 
@@ -624,10 +661,10 @@ impl<'a> Exec<'a> {
     /// decision is `ending::ended_with`'s, which `replay` and the gdbserver use too.
     pub(crate) fn ended_of(&mut self, outcome: &Outcome) -> Option<crate::ending::Ended> {
         if matches!(outcome, Outcome::Exit { .. } | Outcome::Crash { .. } | Outcome::Signal { .. }) { return None; }
-        let own = self.cache.decoded(self.trace).ok()?;
+        let own = self.cache.decoded(&self.trace).ok()?;
         // The parent's recording is read once per session, not at every stop at the end.
         if self.killed.is_none() {
-            self.killed = Some(crate::ending::killed_given(self.trace, &own));
+            self.killed = Some(crate::ending::killed_given(&self.trace, &own));
         }
         crate::ending::ended_with(outcome, self.killed.clone().flatten(), own.events().len())
     }
@@ -646,7 +683,7 @@ impl<'a> Exec<'a> {
     /// it after.
     fn reseek(&mut self, n: usize, k: u64) -> Result<(), String> {
         self.session = None; // free the old VM BEFORE opening a new one
-        self.session = Some(checkpointed_seek(self.trace, &mut self.cache, n, k)?);
+        self.session = Some(checkpointed_seek(&self.trace, &mut self.cache, n, k)?);
         self.n = n;
         self.k = k;
         self.phase = Phase::Bp; // an arrival (R4); a hit's or a terminal's park sets its phase after
@@ -666,17 +703,9 @@ impl<'a> Exec<'a> {
     /// M43 §3c: set the cursor's phase without moving (a reverse store watch becomes `Bp`).
     pub(crate) fn set_phase(&mut self, phase: Phase) { self.phase = phase; }
 
-    /// M65 D9: a fresh session at the recording's start, for the stream index's pass. The live session is dropped
-    /// first (one VM per process), so the caller puts the cursor back with `recover`.
-    pub(crate) fn fresh_session(&mut self) -> Result<ReplaySession, String> {
-        self.session = None;
-        let t = self.cache.decoded(self.trace)?;
-        ReplaySession::open_decoded(&t)
-    }
-
     /// M65 D9: the system call event at index `idx` of the recording: its number and arguments.
     fn syscall_event(&mut self, idx: usize) -> Option<(u64, [u64; 8])> {
-        let t = self.cache.decoded(self.trace).ok()?;
+        let t = self.cache.decoded(&self.trace).ok()?;
         match t.events().get(idx)? { retrace_trace::Event::Syscall { num, args, .. } => Some((*num, *args)), _ => None }
     }
 
@@ -699,7 +728,7 @@ impl<'a> Exec<'a> {
     /// `reseek`.
     fn probe_window_len(&mut self, n: usize) -> Result<u64, String> {
         self.session = None; // free the live VM before any probe (one VM per process)
-        self.cache.window_len(self.trace, n)
+        self.cache.window_len(&self.trace, n)
     }
 
     fn exec<W: Write>(&mut self, cmd: &Cmd, out: &mut W) -> Result<(), String> {
@@ -1151,11 +1180,21 @@ impl<'a> Exec<'a> {
     /// at other recordings may replay them (a connection two recordings hold is told apart by what each carried), and a process holds one
     /// VM, so the live session is released first and the cursor put back, as the stream index's pass does.
     fn find_peer_recording(&mut self, conn: &retrace_trace::ConnAddrs, offset: u64) -> Result<crate::peers::PeerLookup, String> {
-        let at = self.cursor();
-        self.session = None;
-        let found = crate::peers::find_peer(self.trace, conn, offset, true);
-        self.recover(at)?;
+        self.release();
+        let found = crate::peers::find_peer(&self.run, &self.trace, conn, offset, true);
+        self.resume()?;
         found
+    }
+
+    /// M65 D9: this recording's stream index, from one replay pass the first time the command asks and from the run's own record of it
+    /// after that. The live session is released for the pass (one VM per process) and the cursor put back, whether or not the pass
+    /// worked; a pass that failed is an error here and in every later ask, never a silent fallback, because it means replay went wrong.
+    fn stream_index(&mut self) -> Result<Rc<crate::streams::StreamIndex>, String> {
+        let held = self.run.borrow().has_index(&self.trace);
+        if !held { self.release(); }
+        let built = self.run.borrow_mut().index(&self.trace);
+        if !held { self.resume()?; }
+        built
     }
 
     /// M65 D9: a byte a read call wrote, at the cursor `(n, 0)` after that read, may have come through a stream the
@@ -1168,13 +1207,12 @@ impl<'a> Exec<'a> {
     /// positions from the JSON) and a repeated `last-write` agree with it.
     fn follow_received<W: Write>(&mut self, n: usize, addr: u64, len: u64, f: &mut Vec<(&'static str, J)>, out: &mut W)
         -> Result<(), String> {
-        use crate::streams::{Received, StreamIndex};
+        use crate::streams::Received;
         let Some((rnum, rargs)) = self.syscall_event(n - 1) else { return Ok(()) };
         let read_family = matches!(rnum, 3 | 396 | 120 | 411 | 29 | 403);
         // Ask the model at the read, never the index: a file or tty read builds nothing.
         if !read_family || !self.sess().is_stream_fd(rargs[0]) { return Ok(()); }
-        if self.streams.is_none() { self.streams = Some(StreamIndex::build(self)?); }
-        let found = self.streams.as_ref().expect("built just above").sender_of(n as u64, addr, len);
+        let found = self.stream_index()?.sender_of(n as u64, addr, len);
         match found {
             Received::Unknown => Ok(()),
             Received::Outside { fd, conn, offset } => {
@@ -1384,7 +1422,7 @@ impl<'a> Exec<'a> {
         // blocked its last thread) fails that landmark's own seek, as it fails replay's: the last position a session
         // reaches is the window before it, parked at its trap.
         if matches!(report.outcome, Outcome::Refused(_)) {
-            let events = self.cache.decoded(self.trace)?.events().len();
+            let events = self.cache.decoded(&self.trace)?.events().len();
             t = t.min(events.saturating_sub(1)).max(1);
         }
         let kf = self.probe_window_len(t)?; // drops the live session (one VM per process)
@@ -1531,7 +1569,7 @@ impl<'a> Exec<'a> {
                         // (n, 0) is found rather than skipped.
                         let kctx = if n == start_n { start_k } else { 0 };
                         self.session = None; // free the VM before the resolution seek
-                        let k = resolve_nth(self.trace, &mut self.cache, n, kctx, HitKind::Break(&[p_hit]), 1, p_hit)?;
+                        let k = resolve_nth(&self.trace, &mut self.cache, n, kctx, HitKind::Break(&[p_hit]), 1, p_hit)?;
                         line(out, format_args!("resolved ({n}, {k})"))?;
                         self.reseek(n, k)?; // phase Bp
                         return Ok(Halt::Break);
@@ -1579,7 +1617,7 @@ impl<'a> Exec<'a> {
                         // the vCPU is physically parked pre-retire at the store either way.
                         let kctx = if n == start_n { start_k } else { 0 };
                         self.session = None; // free the VM before the resolution seek
-                        let k = resolve_nth(self.trace, &mut self.cache, n, kctx, HitKind::Watch(&ws), 1, p_hit)?;
+                        let k = resolve_nth(&self.trace, &mut self.cache, n, kctx, HitKind::Watch(&ws), 1, p_hit)?;
                         if matched {
                             line(out, format_args!("resolved ({n}, {k})"))?;
                         }
@@ -1780,7 +1818,7 @@ impl<'a> Exec<'a> {
         self.session = None; // the scan and the resolution use their own transient sessions
         let mut last: Option<(usize, RHit)> = None;
         {
-            let mut s = checkpointed_seek(self.trace, &mut self.cache, 1, 0)?;
+            let mut s = checkpointed_seek(&self.trace, &mut self.cache, 1, 0)?;
             s.arm_breakpoints(&bps);
             s.arm_watchpoints(&ws);
             let mut win = s.landmark();
@@ -1923,7 +1961,7 @@ impl<'a> Exec<'a> {
         match last {
             Some((n, RHit::Exec)) => exec_hit(self, n, out),
             Some((n, RHit::Bp { pc, ord })) => {
-                let k = resolve_nth(self.trace, &mut self.cache, n, 0, HitKind::Break(&bps), ord, pc)?;
+                let k = resolve_nth(&self.trace, &mut self.cache, n, 0, HitKind::Break(&bps), ord, pc)?;
                 before_p(n, k, Phase::Bp)?;
                 if k == 0 && self.exec_at(n).is_some() { return exec_hit(self, n, out); }
                 let a = self.annot(n, pc);
@@ -1932,7 +1970,7 @@ impl<'a> Exec<'a> {
                 Ok(Halt::Break)
             }
             Some((n, RHit::Watch { watched, pc, ord })) => {
-                let k = resolve_nth(self.trace, &mut self.cache, n, 0, HitKind::Watch(&ws), ord, pc)?;
+                let k = resolve_nth(&self.trace, &mut self.cache, n, 0, HitKind::Watch(&ws), ord, pc)?;
                 before_p(n, k, Phase::Watch)?;
                 let a = self.annot(n, pc);
                 line(out, format_args!("hit watch {watched:#x} (write at {pc:#x}) at ({n}, {k}){a}"))?;
@@ -1986,7 +2024,7 @@ fn assert_failed_start(frames: &J) -> Option<u64> {
     })
 }
 
-impl Exec<'_> {
+impl Exec {
     /// The executable's addresses whose readable name (hash dropped) `pred` accepts, ascending. A raw name must
     /// contain `needle` first, so no name is demangled that cannot match.
     fn exe_addrs(&self, needle: &str, pred: impl Fn(&str) -> bool) -> Vec<u64> {
@@ -2195,7 +2233,7 @@ impl Exec<'_> {
 
     /// M63b: the recording's direct recorded children, each summarised once per session.
     fn children(&mut self) -> &[crate::childsum::Child] {
-        let trace = self.trace;
+        let trace: &Path = &self.trace;
         let nested = std::env::var_os("RETRACE_CHILD_SUMMARY").is_some();
         let cache = &mut self.cache;
         self.children.get_or_insert_with(|| {
@@ -2293,7 +2331,7 @@ fn overlay(mut base: Vec<(&'static str, J)>, extra: Vec<(&'static str, J)>) -> V
     base
 }
 
-impl Exec<'_> {
+impl Exec {
     /// The type `T` of the left operand of the `assert_failed` instantiation starting at `start`, from the
     /// recorded program's debug info: lldb lists the instantiation's parameters, and `left` is a `&T`.
     fn assert_left_type(&self, start: u64) -> Result<String, String> {
@@ -3010,7 +3048,7 @@ pub fn run_script_mode(trace: &Path, script: &str, mode: Mode, out: &mut impl Wr
     Ok(())
 }
 
-impl Exec<'_> {
+impl Exec {
     /// Today's `exec` into `out`, plus the extra fields a command contributes (none yet; B2-B6 add them).
     pub fn exec_structured(&mut self, cmd: &Cmd, out: &mut Vec<u8>) -> Result<Vec<(&'static str, J)>, String> {
         if let Cmd::Bt(tid) = cmd { return self.cmd_bt(*tid, out); }
@@ -3445,6 +3483,160 @@ mod tests {
         let h = ex.step_thread(0, &mut sink).unwrap();
         assert!(matches!(h, Halt::WatchStepped { watched } if watched == buf0), "{h:?}");
         assert_eq!(ex.cursor(), (1, 9, Phase::Bp));
+    }
+
+    // ---- M67: several recordings of one run in one command ----
+
+    /// A second recording beside `trace`: the same file under another name, which is all `beside` needs to hold two recordings at once.
+    fn copy_beside(trace: &Path) -> std::path::PathBuf {
+        let copy = trace.with_extension("beside.bin");
+        std::fs::copy(trace, &copy).unwrap();
+        copy
+    }
+
+    /// A recording given up for another and taken back is where it was: the cursor, the thread and pc, and the stops that were armed,
+    /// seen by what `continue` does from there, which is what a recording that was never given up does.
+    #[test]
+    fn a_released_recording_resumes_where_it_was() {
+        let trace = record_watchsweep("released");
+        let copy = copy_beside(&trace);
+        let t = watchsweep_target(&trace);
+        let script = |store: u64| format!("break 0x{store:x}; watch 0x{t:x}; goto 1 20");
+
+        // What `continue` prints from the cursor, for a recording that was never released.
+        let (store, expected) = {
+            let mut ex = Exec::new(&trace).unwrap();
+            let mut sink = Vec::new();
+            run_cmds(&mut ex, "stepi 8", &mut sink);
+            let store = ex.sess().pc();
+            run_cmds(&mut ex, &script(store), &mut sink);
+            let mut after = Vec::new();
+            run_cmds(&mut ex, "continue", &mut after);
+            (store, String::from_utf8(after).unwrap())
+        };
+        assert!(expected.contains("hit "), "the control stops on something: {expected}");
+
+        let mut ex = Exec::new(&trace).unwrap();
+        let mut sink = Vec::new();
+        run_cmds(&mut ex, "stepi 8", &mut sink);
+        run_cmds(&mut ex, &script(store), &mut sink);
+        let (cursor, state) = (ex.cursor(), ex.state_fields());
+        assert_eq!(cursor.0, 1);
+        ex.release();
+        assert!(ex.session.is_none(), "a released recording holds no VM");
+        // The copy opens with the first one's VM gone, and moves.
+        let mut other = ex.beside(&copy).unwrap();
+        run_cmds(&mut other, "stepi 5; reverse-stepi 2; goto 1 3", &mut sink);
+        assert_ne!(other.state_fields(), state, "the copy is somewhere else");
+        other.release();
+        ex.resume().unwrap();
+        assert_eq!(ex.cursor(), cursor, "the same position and phase");
+        assert_eq!(ex.state_fields(), state, "the same thread and pc");
+        let mut after = Vec::new();
+        run_cmds(&mut ex, "continue", &mut after);
+        assert_eq!(String::from_utf8(after).unwrap(), expected, "the same stops are armed");
+        // A recording whose session is live is already resumed, and one released twice is as released as once.
+        ex.resume().unwrap();
+        ex.release();
+        ex.release();
+        assert!(ex.session.is_none());
+        let _ = std::fs::remove_file(&copy);
+    }
+
+    /// Two recordings are decoded once each however many debuggers are opened on them and however often each is moved: the second
+    /// debugger on a recording starts its checkpoint cache from the run's decode.
+    #[test]
+    fn two_recordings_are_decoded_once_each() {
+        let trace = record_watchsweep("decoded-once");
+        let copy = copy_beside(&trace);
+        let before = retrace_trace::decode_count();
+        let mut sink = Vec::new();
+        let mut a = Exec::new(&trace).unwrap();
+        for k in [9, 2, 14] { run_cmds(&mut a, &format!("goto 1 {k}"), &mut sink); }
+        a.release();
+        let mut b = a.beside(&copy).unwrap();
+        for k in [4, 1, 12] { run_cmds(&mut b, &format!("goto 1 {k}"), &mut sink); }
+        b.release();
+        a.resume().unwrap();
+        for k in [6, 0, 10] { run_cmds(&mut a, &format!("goto 1 {k}"), &mut sink); }
+        a.release();
+        // The copy again: its own checkpoint cache, and no second read of it.
+        let mut again = a.beside(&copy).unwrap();
+        run_cmds(&mut again, "goto 1 7", &mut sink);
+        assert_eq!(a.run.borrow().work(), (2, 0), "two recordings decoded, none indexed");
+        assert!(Rc::ptr_eq(&a.run, &b.run) && Rc::ptr_eq(&a.run, &again.run), "one command, one record of the run");
+        assert_eq!(retrace_trace::decode_count() - before, 2, "and the files were read twice in all");
+        // Another spelling of a recording the command holds is the same recording.
+        let dotted = trace.parent().unwrap().join(".").join(trace.file_name().unwrap());
+        a.run.borrow_mut().decoded(&dotted).unwrap();
+        assert_eq!(a.run.borrow().work().0, 2, "{dotted:?} is {trace:?}");
+        let _ = std::fs::remove_file(&copy);
+    }
+
+    /// A debugger that cannot be opened says what it always said, and the run does not try the file again.
+    #[test]
+    fn a_recording_that_cannot_be_opened_is_not_opened_twice() {
+        let trace = record_watchsweep("unopenable-base");
+        let mut base = Exec::new(&trace).unwrap();
+        base.release();
+        let missing = trace.with_file_name("retrace-m67-not-here.bin");
+        let first = base.beside(&missing).err().expect("no such recording");
+        let second = base.beside(&missing).err().expect("still none");
+        assert_eq!(first, second);
+        assert!(first.starts_with("cannot open trace"), "{first}");
+        assert_eq!(base.run.borrow().work(), (2, 0), "the base, and the missing one once");
+    }
+
+    /// The stream index of the recording a debugger holds is one replay for the command: the first ask releases the session for it and
+    /// puts the cursor back, and the next asks answer from the run's record, without touching the session.
+    #[test]
+    fn the_stream_index_is_replayed_once_and_the_cursor_comes_back() {
+        let trace = record_watchsweep("stream-index");
+        let mut ex = Exec::new(&trace).unwrap();
+        run_cmds(&mut ex, "goto 1 13", &mut Vec::new());
+        let (cursor, state) = (ex.cursor(), ex.state_fields());
+        assert!(!ex.run.borrow().has_index(&trace));
+        let first = ex.stream_index().unwrap();
+        assert!(ex.run.borrow().has_index(&trace));
+        assert_eq!((ex.cursor(), ex.state_fields()), (cursor, state.clone()), "the session is back where it was");
+        let second = ex.stream_index().unwrap();
+        assert!(Rc::ptr_eq(&first, &second));
+        assert_eq!((ex.cursor(), ex.state_fields()), (cursor, state));
+        assert_eq!(ex.run.borrow().work(), (1, 1), "one decode and one replay");
+    }
+
+    /// A recording that does not replay gives the same failure to every ask, replays once, and leaves the cursor where it was.
+    #[test]
+    fn a_stream_index_that_fails_is_not_tried_again() {
+        let good = record_watchsweep("stream-index-bad");
+        let mut ev = retrace_trace::Reader::open(&good).unwrap();
+        let i = ev.iter().rposition(|e| matches!(e, retrace_trace::Event::Syscall { num: 4, .. })).unwrap();
+        if let retrace_trace::Event::Syscall { args, .. } = &mut ev[i] { args[2] += 1; }
+        let bad = good.with_extension("tampered-index.bin");
+        let mut w = retrace_trace::Writer::create(&bad).unwrap();
+        for e in &ev { w.append(e).unwrap(); }
+        drop(w);
+        let mut ex = Exec::new(&bad).unwrap();
+        run_cmds(&mut ex, "stepi 4", &mut Vec::new());
+        let cursor = ex.cursor();
+        let first = ex.stream_index().expect_err("the replay diverges");
+        assert!(first.starts_with("the stream index's replay diverged at landmark"), "no path in front of it: {first}");
+        assert_eq!(ex.cursor(), cursor, "the session is back after a pass that failed");
+        assert_eq!(ex.stream_index().expect_err("held"), first);
+        assert_eq!(ex.run.borrow().work(), (1, 1), "replayed once");
+        run_cmds(&mut ex, "stepi 1", &mut Vec::new());
+        assert_eq!(ex.cursor(), (1, 5, Phase::Bp), "and the session is usable");
+    }
+
+    /// A debugger opened beside one that still holds its VM would find the process's one VM taken; it says so by name.
+    #[test]
+    fn a_recording_is_not_opened_beside_one_that_holds_the_vm() {
+        let trace = record_watchsweep("holds-vm");
+        let copy = copy_beside(&trace);
+        let ex = Exec::new(&trace).unwrap();
+        let err = ex.beside(&copy).err().expect("refused");
+        assert!(err.contains("still holds its session"), "{err}");
+        let _ = std::fs::remove_file(&copy);
     }
 
     // ---- M66 (D8): the words and the object for a byte another program sent ----
