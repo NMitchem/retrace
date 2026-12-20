@@ -42,7 +42,7 @@ pub struct Recordings {
 /// held across such a call would panic. `Recordings` itself never calls back out.
 pub type Shared = Rc<RefCell<Recordings>>;
 
-fn key_of(p: &Path) -> PathBuf { std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()) }
+pub(crate) fn key_of(p: &Path) -> PathBuf { std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()) }
 
 impl Recordings {
     pub fn shared() -> Shared { Rc::new(RefCell::new(Recordings::default())) }

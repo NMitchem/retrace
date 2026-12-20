@@ -2907,6 +2907,42 @@ mod tests {
         let _ = std::fs::remove_file(&copy);
     }
 
+    /// A chase that goes into another recording and back: the one it enters is opened once and resumed where it was left when it is entered again,
+    /// the opened recording is the debugger the command holds and not a second one on its file, and `home` puts the opened one back at the cursor
+    /// it had, after an entry that failed as well.
+    #[test]
+    fn a_visit_goes_into_a_recording_and_home_again() {
+        use super::chase::Visit;
+        let trace = record_watchsweep("visit");
+        let copy = copy_beside(&trace);
+        let mut sink = Vec::new();
+        let mut ex = Exec::new(&trace).unwrap();
+        run_cmds(&mut ex, "stepi 8; goto 1 20", &mut sink);
+        let (cursor, state) = (ex.cursor(), ex.state_fields());
+        {
+            let mut visit = Visit::new(&mut ex);
+            assert_eq!(visit.here().cursor(), cursor, "it begins in the opened recording");
+            visit.enter(&copy).unwrap();
+            assert_eq!(visit.here().cursor().0, 1, "a recording entered is at its start");
+            run_cmds(visit.here(), "stepi 5; goto 1 3", &mut sink);
+            let there = visit.here().state_fields();
+            // Back in the opened recording, which is the debugger the command holds, resumed where it was.
+            visit.enter(&trace).unwrap();
+            assert_eq!(visit.here().cursor(), cursor);
+            assert_eq!(visit.here().state_fields(), state);
+            // The other one again is resumed where it was left, not opened at its start.
+            visit.enter(&copy).unwrap();
+            assert_eq!(visit.here().state_fields(), there);
+            // A recording that cannot be opened is an error that leaves the chase where it was, and home still brings the opened one back.
+            assert!(visit.enter(&trace.with_extension("missing.bin")).is_err());
+            visit.home().unwrap();
+        }
+        assert!(ex.session.is_some(), "the opened recording holds the VM again");
+        assert_eq!(ex.cursor(), cursor);
+        assert_eq!(ex.state_fields(), state);
+        let _ = std::fs::remove_file(&copy);
+    }
+
     /// Two recordings are decoded once each however many debuggers are opened on them and however often each is moved: the second
     /// debugger on a recording starts its checkpoint cache from the run's decode.
     #[test]

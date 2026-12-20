@@ -376,6 +376,12 @@ pub const TCPCHASE: &str = concat!(env!("OUT_DIR"), "/tcpchase");
 /// M66: a Rust client asserting on a byte that `TCP_PEER_DYN` (its path the next argument) sent it, read with `read(2)`, so that `explain`
 /// meets a read from another program's connection when the peer is a recorded child.
 pub const OUTCHASE: &str = concat!(env!("OUT_DIR"), "/outchase");
+/// M67: a client that starts a server (the same binary, `crosschase serve <role>`), talks to it over loopback and asserts on what it sent back, built
+/// `-g`: modes `copystr`, `echo`, `sibling`, `second`, `pieces` and `killed` (see the source's header). Run under `record --children`, the server
+/// is a program of its own, and `explain` follows a wrong value into its recording.
+pub const CROSSCHASE: &str = concat!(env!("OUT_DIR"), "/crosschase");
+/// M67: `CROSSCHASE` built `-g -O`, the code a release build runs.
+pub const CROSSCHASE_O: &str = concat!(env!("OUT_DIR"), "/crosschase_o");
 /// M65: the process outside the program for `tcp_dyn`'s child modes.
 pub const TCP_PEER_DYN: &str = concat!(env!("OUT_DIR"), "/tcp_peer_dyn");
 /// M66: a program that waits on another program (`TCP_PEER_DYN`, its path the next argument), by mode: `ctlshape`, `pumpread`,

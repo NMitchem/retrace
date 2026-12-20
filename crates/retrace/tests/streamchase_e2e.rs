@@ -828,10 +828,21 @@ fn explain_names_the_connection_and_the_childs_recording() {
     assert!(lines[at - 1].starts_with("retrace:   last write: syscall read on thread "), "it is the line under the read that took the byte: {text}");
     assert!(!text.contains("file or pipe"), "the byte is not from a file or a pipe: {text}");
     assert!(!text.contains("recorded children"), "{text}");
+    // The chase goes on in the child's recording: under that line is the child's send, at the line of the program that made it.
+    let send = format!("tcp_peer_dyn.c:{}", source_line("c/tcp_peer_dyn.c", "/* GOEXCHANGE SEND */"));
+    assert!(lines[at + 1].starts_with("retrace:   in that recording: sent by write (4) on thread 0, (") && lines[at + 1].ends_with(&send), "the child's send: {}", lines[at + 1]);
     let (_, o) = script(&trace, "explain", true);
-    let lw = &o["panics"][0]["operand"]["origin"]["last_write"];
-    assert_eq!(lw["received"]["recording"], kids[0].to_str().unwrap(), "{o}");
-    assert_eq!(lw["received"]["offset"], 0, "{o}");
+    let origin = &o["panics"][0]["operand"]["origin"];
+    // What the crossing says is in `steps`; the answer's last write is the child's, since the chase went on there.
+    let step = &origin["steps"][0];
+    assert_eq!(origin["steps"].as_array().map(Vec::len), Some(1), "{o}");
+    assert_eq!(step["recording"], kids[0].to_str().unwrap(), "{o}");
+    assert_eq!(step["offset"], 0, "{o}");
+    assert_eq!(step["connection"]["local"], show(&c.conn.local), "{o}");
+    assert_eq!(step["connection"]["peer"], show(&c.conn.peer), "{o}");
+    assert_eq!(origin["last_write"]["recording"], kids[0].to_str().unwrap(), "{o}");
+    assert!(origin["copies"].as_array().is_some_and(|cs| cs.iter().any(|c| c["recording"] == kids[0].to_str().unwrap() && c["file"].as_str().is_some_and(|f| f.ends_with("tcp_peer_dyn.c")))),
+            "the child's own copy is named: {o}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
