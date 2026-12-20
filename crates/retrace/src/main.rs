@@ -18,6 +18,7 @@ mod source;
 mod streams;
 mod tool;
 mod runner;
+mod slice;
 mod unwind;
 mod lldbcmd;
 

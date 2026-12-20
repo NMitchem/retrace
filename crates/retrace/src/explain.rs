@@ -316,10 +316,16 @@ pub fn pair_messages(blocks: &[(String, String)], frames: &[Option<(String, u64)
     }).collect()
 }
 
-/// One instruction of a replayed window: where it ran, its word, and the general registers before it
-/// (`x[0..=30]`, `x[31]` the stack pointer).
+/// One instruction of a replayed window: where it ran, its word, the general registers before it (`x[0..=30]`, `x[31]`
+/// the stack pointer) and the condition flags before it.
 #[derive(Clone, Debug)]
-pub struct Step { pub pc: u64, pub word: u32, pub x: [u64; 32] }
+pub struct Step {
+    pub pc: u64,
+    pub word: u32,
+    pub x: [u64; 32],
+    /// N, Z, C and V before it, as bits 3 to 0 (they are cpsr bits 31 to 28).
+    pub nzcv: u8,
+}
 
 /// Where a backwards walk over a window ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -337,42 +343,57 @@ pub enum Walk {
 struct Loc { reg: Reg, off: u64 }
 
 /// The registers of a load or store with the byte offset of each from the first one's address.
-fn laid_out(regs: &[(Reg, u8)]) -> Vec<(Reg, u64, u64)> {
+pub(crate) fn laid_out(regs: &[(Reg, u8)]) -> Vec<(Reg, u64, u64)> {
     let mut at = 0;
     regs.iter().map(|&(r, b)| { let o = at; at += u64::from(b); (r, o, u64::from(b)) }).collect()
 }
 
 /// Whether the instruction is integer data processing (immediate or register) whose `Rd` field is `r`: it computes
 /// the register even when the result equals the old value (`adds x8, x8, #0`). A conditional compare's low bits are
-/// flags, not a register.
-fn computes_x(word: u32, r: u8) -> bool {
+/// flags, not a register. A SIMD&FP or system instruction that fills a general register counts too: a float
+/// converted to an integer, a vector lane moved out (`fcvtzs`, `umov`, `fmov x0, v1.d[1]`), a system register read.
+pub(crate) fn computes_x(word: u32, r: u8) -> bool {
     let dp = (word >> 25) & 0xe == 0x8 || (word >> 25) & 7 == 5;
     let ccmp = word & 0x3fe0_0000 == 0x3a40_0000; // ccmn and ccmp, both forms
-    dp && !ccmp && word & 31 == u32::from(r)
+    // Scalar float to or from integer: opcodes 000, 001, 100 and 101 convert to an integer and 110 moves to one;
+    // 010, 011 and 111 fill a SIMD&FP register instead. `umov` and `smov` copy a lane; `mrs` reads a system register.
+    let from_fp = word & 0x7f20_fc00 == 0x1e20_0000 && matches!((word >> 16) & 7, 0 | 1 | 4 | 5 | 6);
+    let from_lane = word & 0xbfe0_fc00 == 0x0e00_3c00 || word & 0xbfe0_fc00 == 0x0e00_2c00;
+    let mrs = word & 0xfff0_0000 == 0xd530_0000;
+    (dp && !ccmp || from_fp || from_lane || mrs) && word & 31 == u32::from(r)
 }
 
 /// Whether an instruction retrace does not decode loads (or, for an exclusive store, reports a status) into general
-/// register `r`: exclusive and acquire loads, `cas`, atomics and `swp`, literal loads.
-fn loads_x(word: u32, r: u8) -> bool {
+/// register `r`: exclusive and acquire loads, `cas`, atomics and `swp`, literal loads, pointer-authenticated loads
+/// (`ldraa`), unprivileged loads (`ldtr`) and `ldapur`.
+pub(crate) fn loads_x(word: u32, r: u8) -> bool {
     let (rt, rs) = (word & 31, (word >> 16) & 31);
     let r = u32::from(r);
     if word & 0x3f00_0000 == 0x0800_0000 { return (word >> 22) & 1 == 1 && rt == r || rs == r; }
     if word & 0x3f20_0c00 == 0x3820_0000 { return rt == r; }
+    // `ldraa` and `ldrab` (their writeback form also changes the base, which the value check of a trace sees); `ldtr`
+    // and `ldapur`, whose opc field is 0 for the stores `sttr` and `stlur`.
+    if word & 0xff20_0400 == 0xf820_0400 { return rt == r; }
+    if (word & 0x3f20_0c00 == 0x3800_0800 || word & 0x3f20_0c00 == 0x1900_0000) && (word >> 22) & 3 != 0 { return rt == r; }
     word & 0x3b00_0000 == 0x1800_0000 && (word >> 26) & 1 == 0 && rt == r
 }
 
 /// Whether an instruction retrace does not decode loads into SIMD&FP register `r`: structure loads (`ld1`..`ld4`,
-/// `ld1r`) and literal loads.
-fn loads_v(word: u32, r: u8) -> bool {
+/// `ld1r`), which fill up to four registers from `Rt`, and literal loads.
+pub(crate) fn loads_v(word: u32, r: u8) -> bool {
     let rt = word & 31 == u32::from(r);
-    let structure = word & 0xbf40_0000 == 0x0c40_0000 || word & 0xbf40_0000 == 0x0d40_0000;
+    let multiple = word & 0xbf40_0000 == 0x0c40_0000;
+    let structure = multiple || word & 0xbf40_0000 == 0x0d40_0000;
+    // How many registers from Rt: by the opcode for the multiple-structure forms, at most four for the others.
+    let count = if multiple { match (word >> 12) & 0xf { 0b0111 => 1, 0b1010 | 0b1000 => 2, 0b0110 | 0b0100 => 3, _ => 4 } } else { 4 };
+    let filled = u32::from(r).wrapping_sub(word & 31) & 31 < count;
     let literal = word & 0x3b00_0000 == 0x1800_0000 && (word >> 26) & 1 == 1;
-    rt && (structure || literal)
+    (rt && literal) || (structure && filled)
 }
 
 /// Whether the instruction names SIMD&FP register `r` as its destination: a SIMD or FP data-processing word whose
 /// `Rd` field is `r`.
-fn computes_v(word: u32, r: u8) -> bool {
+pub(crate) fn computes_v(word: u32, r: u8) -> bool {
     // fcmp and fccmp have flag bits where a destination would be.
     let compare = word & 0xff20_fc07 == 0x1e20_2000 || word & 0xff20_0c00 == 0x1e20_0400;
     (word >> 25) & 7 == 7 && !compare && word & 31 == u32::from(r)
@@ -683,7 +704,7 @@ mod tests {
             let mut x = [0u64; 32];
             x[8] = 0x9000; x[1] = 0x5000; x[0] = 0x7000; x[29] = 0x1_0000; x[31] = 0x2_0000;
             set(i, &mut x);
-            Step { pc: 0x4000 + 4 * i as u64, word: w, x }
+            Step { pc: 0x4000 + 4 * i as u64, word: w, x, nzcv: 0 }
         }).collect()
     }
 
@@ -777,6 +798,29 @@ mod tests {
         // ldr q0, [x8, #16]; fcmp d0, d1; str q0, [x0]: fcmp has opcode bits where a destination would be
         let w = steps(&[0x3dc00500, 0x1e612000, 0x3d800000], |_, _| {});
         assert_eq!(walk(&w, 2, 0x7000, 8), Ok(Walk::Mem { addr: 0x9000 + 16, at: 0 }));
+    }
+
+    #[test]
+    fn the_writers_that_are_not_arithmetic_are_named() {
+        // Each word beside the assembly that clang produced it from.
+        assert!(computes_x(0x9e780000, 0)); // fcvtzs x0, d0
+        assert!(computes_x(0x1e390000, 0)); // fcvtzu w0, s0
+        assert!(computes_x(0x9eae0020, 0)); // fmov x0, v1.d[1]
+        assert!(computes_x(0x0e013c20, 0)); // umov w0, v1.b[0]
+        assert!(computes_x(0x4e012c20, 0)); // smov x0, v1.b[0]
+        assert!(computes_x(0xd53bd060, 0)); // mrs x0, tpidrro_el0
+        assert!(!computes_x(0x9e780000, 1), "fcvtzs x0 does not write x1");
+        assert!(!computes_x(0x9e620020, 0), "scvtf d0, x1 fills d0");
+        assert!(!computes_x(0x9e670000, 0), "fmov d0, x0 fills d0");
+        assert!(!computes_x(0x1e612000, 0), "fcmp d0, d1 has flag bits where a register would be");
+        assert!(loads_x(0xf8200420, 0)); // ldraa x0, [x1]
+        assert!(loads_x(0xf8400820, 0)); // ldtr x0, [x1]
+        assert!(!loads_x(0xf8000820, 0), "sttr x0, [x1] is a store");
+        assert!(loads_x(0xd9400020, 0)); // ldapur x0, [x1]
+        // ld1 { v0.16b, v1.16b }, [x1] fills v0 and v1; the single-register form fills v0; ld4 fills v0 to v3.
+        assert!(loads_v(0x4c40a020, 0) && loads_v(0x4c40a020, 1) && !loads_v(0x4c40a020, 2));
+        assert!(loads_v(0x4c407020, 0) && !loads_v(0x4c407020, 1));
+        assert!(loads_v(0x4c400020, 3) && !loads_v(0x4c400020, 4));
     }
 
     #[test]

@@ -2337,7 +2337,8 @@ impl Exec<'_> {
     }
 
     /// The window of up to `CHASE_WINDOW` instructions that ends at `(n, k)`, single-stepped on thread `t`: each
-    /// instruction's pc, word and general registers before it, the last being the instruction at `(n, k)` itself.
+    /// instruction's pc, word, general registers and condition flags before it, the last being the instruction at
+    /// `(n, k)` itself.
     /// Returns the position of the first. Within one landmark only one thread runs, so these are its own, callees
     /// included.
     fn chase_window(&mut self, n: usize, k: u64, t: u32, spent: &mut u64) -> Result<(u64, Vec<crate::explain::Step>), String> {
@@ -2357,7 +2358,8 @@ impl Exec<'_> {
             let mut x = [0u64; 32];
             x[..31].copy_from_slice(&ctx.regs.x);
             x[31] = ctx.regs.sp_el0;
-            steps.push(crate::explain::Step { pc, word, x });
+            let nzcv = ((ctx.regs.cpsr >> 28) & 0xf) as u8;
+            steps.push(crate::explain::Step { pc, word, x, nzcv });
             if j < k - k0 { self.sess_mut().step_insns(1)?; }
         }
         Ok((k0, steps))
