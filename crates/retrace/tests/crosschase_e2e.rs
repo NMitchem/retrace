@@ -3,8 +3,9 @@
 //! that made it, and back into the client's if the server only sent on what the client had sent. The fixture is `crosschase`, a client that
 //! starts its server as a program of its own (run under `record --children`, so each is a recording), in each mode a different way for the value
 //! to be wrong: `copystr`, `echo` (out to the server and back), `sibling` (through a front server to a back one), `second` (the second
-//! reply of one connection), `pieces` (one byte of 4 MiB), `killed` (the server killed before the client asserts). Each mode runs in its
-//! `-g` build and in its `-g -O` build, the code a release build runs.
+//! reply of one connection), `pieces` (one byte of 4 MiB), `killed` (the server killed before the client asserts), `bounce` (a name sent out
+//! and back as many times as asked: in the `-g` build only, with a count under the limit on crossings and one over it). Each other mode runs in
+//! its `-g` build and in its `-g -O` build, the code a release build runs.
 //!
 //! One recording and one `explain` serve every row that asks about a mode and build, because a recording and an `explain` of it take most of
 //! half a minute. Each row looks for what its mode puts wrong at the marker comment of the fixture's source, and compares the debugger with the
@@ -15,6 +16,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, Once, OnceLock};
 use retrace_trace::{AcceptFrom, ConnectVerdict, Event, NetNote};
 use util::conns::show;
+
+/// The most crossings one `explain` makes. The debugger's own limit, pinned here by value: a change to it is a change to this file.
+const CROSSINGS_MAX: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum Build { Debug, Optimised }
@@ -89,11 +93,12 @@ fn children_of(dir: &Path) -> Vec<PathBuf> {
 
 /// `record [--children] -o <dir>/t.bin <program> <mode>`: the client panics, so the exit is 101.
 fn record(mode: &str, build: Build, children: bool, tag: &str) -> (PathBuf, PathBuf, Vec<PathBuf>) {
-    let dir = fresh_dir(tag);
+    let dir = fresh_dir(&tag.replace(' ', "-"));
     let root = dir.join("t.bin");
     let mut args = vec!["record"];
     if children { args.push("--children"); }
-    args.extend(["-o", root.to_str().unwrap(), build.program(), mode]);
+    args.extend(["-o", root.to_str().unwrap(), build.program()]);
+    args.extend(mode.split(' '));
     let r = util::run_bounded(util::bin(), &args, &[], 300);
     assert_eq!(r.code, Some(101), "record {mode}: {}\n{}", r.stderr, String::from_utf8_lossy(&r.stdout));
     let kids = children_of(&dir);
@@ -175,9 +180,31 @@ fn position(j: &serde_json::Value) -> (u64, u64) {
 /// it and the end of the write (`parked`); any other send's position is the end of the write.
 struct Hop { offset: u64, send: &'static str, parked: bool }
 
+/// Why a chase that crossed as it should did not go on, when it did not: every row but these two ends where the program made the value.
+#[derive(Clone, Copy)]
+enum Stop {
+    /// `origin.stopped` is absent.
+    No,
+    /// The instruction budget of one leg ran out in the leg that named the answer: the known limit of the late byte of `pieces`, which is
+    /// the line of the store all the same.
+    Budget,
+    /// The chase crossed as often as it may and refused one more: the last leg is in `end`'s recording at the read of the next crossing,
+    /// and its copy at `end` is the last one in that recording.
+    Crossings,
+}
+
+fn check(mode: &str, build: Build, hops: &[Hop], end: &str) { check_with(mode, build, hops, end, Stop::No); }
+
+/// The read a crossing is made at, from the landmarks of the recording that received the byte: the call whose bytes cover `offset` on the
+/// connection `(local, peer)` read from the other side, and the call that read it.
+fn read_of(trace: &Path, local: &str, peer: &str, offset: u64) -> u64 {
+    let w = wires(trace).into_iter().find(|w| w.local == local && w.peer == peer).unwrap_or_else(|| panic!("{trace:?} holds no connection {local} <-> {peer}"));
+    w.ops.iter().find(|o| !o.write && (o.offset..o.offset + o.len).contains(&offset)).unwrap_or_else(|| panic!("no read of byte {offset} on {local} <-> {peer}")).landmark
+}
+
 /// What `explain` does for `mode` in `build`: it crosses `hops` in order, the last answer is on the line of `end` in the last recording, the
 /// text says so in order, and the `ask:` line opens that recording at that answer.
-fn check(mode: &str, build: Build, hops: &[Hop], end: &str) {
+fn check_with(mode: &str, build: Build, hops: &[Hop], end: &str, stop: Stop) {
     let Some(run) = explained(mode, build) else { return };
     let (o, text) = (&run.json["panics"][0]["operand"]["origin"], &run.text);
     let steps = o["steps"].as_array().unwrap_or_else(|| panic!("no steps in the answer:\n{}", text.join("\n")));
@@ -191,6 +218,14 @@ fn check(mode: &str, build: Build, hops: &[Hop], end: &str) {
         let (local, peer) = (step["connection"]["local"].as_str().unwrap(), step["connection"]["peer"].as_str().unwrap());
         assert!(wires(&reader).iter().any(|w| w.local == local && w.peer == peer), "crossing {i}: {local} <-> {peer} is a connection of {reader:?}");
         assert_eq!(step["offset"], hop.offset, "crossing {i}'s byte: {step}");
+        // The read it was made at: the call of the recording that received the byte, named only when that recording is not the opened one.
+        let read = &step["read"];
+        let landmark_read = read_of(&reader, local, peer, hop.offset);
+        assert_eq!(read["position"], serde_json::json!([landmark_read, 0]), "crossing {i}'s read: {step}");
+        assert!([3, 396, 29].contains(&read["syscall"]["number"].as_u64().unwrap_or(0)), "crossing {i}'s read is a read: {step}");
+        assert!(read["thread"].is_u64(), "{step}");
+        if reader == run.root { assert!(read.get("recording").is_none(), "the opened recording is not named: {step}"); }
+        else { assert_eq!(read["recording"], reader.to_str().unwrap(), "{step}"); }
         let (sender, after, landmark) = sender_of(run, local, peer, hop.offset);
         assert_eq!(step["recording"], sender.to_str().unwrap(), "crossing {i} goes into the recording that sent the byte: {step}");
         let sent = &step["sent"];
@@ -215,17 +250,34 @@ fn check(mode: &str, build: Build, hops: &[Hop], end: &str) {
     let line = marker_line(end);
     let last_s = last.to_str().unwrap();
     let holders: Vec<&serde_json::Value> = std::iter::once(&o["last_write"]).chain(o["copies"].as_array().into_iter().flatten()).collect();
-    let holder = holders.iter().find(|h| h["line"].as_u64() == Some(line) && h["file"].as_str().is_some_and(|f| f.ends_with("crosschase.rs")) && h["recording"] == last_s)
+    let at_marker = |h: &&&serde_json::Value| h["line"].as_u64() == Some(line) && h["file"].as_str().is_some_and(|f| f.ends_with("crosschase.rs")) && h["recording"] == last_s;
+    // A chase that was cut short has copied at the marker's line once for every leg that came back into the recording: the last is the answer.
+    let holder = if matches!(stop, Stop::Crossings) { holders.iter().rev().find(at_marker) } else { holders.iter().find(at_marker) }
         .unwrap_or_else(|| panic!("no last write or copy at {end} (line {line}) in {last:?}:\n{}", text.join("\n")));
     assert_eq!(o["last_write"]["recording"], last_s, "the last write is in the last recording:\n{}", text.join("\n"));
     assert!(text[at_text..].iter().any(|l| l.starts_with("retrace:   ") && l.contains(&format!("crosschase.rs:{line}"))), "the text names {end}'s line {line} after the last crossing:\n{}", text.join("\n"));
-    // `ask:` is the command, as printed, that opens the last recording at the answer.
+    // Why it stopped, if it did: what the known limit of the row says, in the JSON and in the text, and nothing else crossed.
+    match (stop, o.get("stopped")) {
+        (Stop::No, None) => {}
+        (Stop::Budget, Some(why)) => assert!(why.as_str().is_some_and(|w| w.starts_with("too far into the run")), "{why}"),
+        (Stop::Crossings, Some(why)) => {
+            let want = format!("it crossed from one program to another more than {CROSSINGS_MAX} times");
+            assert_eq!(why, &want, "{o}");
+            assert_eq!(text.iter().filter(|l| **l == format!("retrace:   could not follow it further: {want}")).count(), 1, "said once:\n{}", text.join("\n"));
+            assert_eq!(text.iter().filter(|l| l.starts_with("retrace:   in that recording")).count(), CROSSINGS_MAX, "no crossing past the limit:\n{}", text.join("\n"));
+            assert_eq!(o["last_write"]["kind"], "syscall", "the leg ended at the read the next crossing would have been made at: {}", o["last_write"]);
+            assert!(o["last_write"]["received"]["outside"] == true && o["last_write"].get("sent").is_some_and(|s| !s.is_null()), "{}", o["last_write"]);
+        }
+        (_, found) => panic!("origin.stopped is {found:?} where the row expects {}", match stop { Stop::No => "none", Stop::Budget => "the budget", Stop::Crossings => "the limit on crossings" }),
+    }
+    // `ask:` is the command, as printed, that opens the last recording at the answer: the copy or write where the program made the value, or, for
+    // a chase that was cut short, the read where it stopped.
     let ask = text.last().unwrap();
     assert_eq!(run.json["ask"], ask.strip_prefix("retrace:   ask: ").unwrap_or_else(|| panic!("the last line is the ask: {ask}")), "the JSON says the same");
     let words = ask.strip_prefix("retrace:   ask: retrace debug ").unwrap_or_else(|| panic!("{ask}"));
     let (path, script) = words.split_once(" --script ").unwrap_or_else(|| panic!("{ask}"));
     assert_eq!(path, last_s, "{ask}");
-    let (n, k) = position(holder);
+    let (n, k) = if matches!(stop, Stop::Crossings) { position(&o["last_write"]) } else { position(holder) };
     let script = script.trim_matches('\'');
     assert_eq!(script, format!("goto {n} {k}; bt"), "the answer's own position");
     let (code, out, err) = debug(Path::new(path), &["--script", script]);
@@ -242,8 +294,6 @@ macro_rules! rows {
 const fn hop(offset: u64, send: &'static str) -> Hop { Hop { offset, send, parked: false } }
 const fn piece(offset: u64, send: &'static str) -> Hop { Hop { offset, send, parked: true } }
 
-// The optimised build of `second` is not here: see `second_in_the_optimised_build_stops_where_its_assert_has_no_line`.
-//
 // `copystr`, `killed`: one crossing, to the server that copied a wrong literal. `echo`: the client's name went to the server and came
 // back, two crossings, and the answer is in the client's own recording again. `sibling`: the front server sent on what the back server sent,
 // so the first crossing's sender had only read the bytes, and the chase asks again in its recording. `second`: byte 2 of the second reply is
@@ -256,32 +306,42 @@ rows! {
     sibling_in_the_debug_build: "sibling", Build::Debug, [hop(5, "FRONTSEND"), hop(5, "BACKSEND")], "BACKSTR";
     sibling_in_the_optimised_build: "sibling", Build::Optimised, [hop(5, "FRONTSEND"), hop(5, "BACKSEND")], "BACKSTR";
     second_in_the_debug_build: "second", Build::Debug, [hop(5, "SECONDSEND")], "SECOND";
-    pieces_in_the_debug_build: "pieces", Build::Debug, [piece(3 << 20, "PIECESEND")], "LATEBYTE";
-    pieces_in_the_optimised_build: "pieces", Build::Optimised, [piece(3 << 20, "PIECESEND")], "LATEBYTE";
+    second_in_the_optimised_build: "second", Build::Optimised, [hop(5, "SECONDSEND")], "SECOND";
     killed_in_the_debug_build: "killed", Build::Debug, [hop(5, "COPYSEND")], "WRONGSTR";
     killed_in_the_optimised_build: "killed", Build::Optimised, [hop(5, "COPYSEND")], "WRONGSTR";
 }
 
-/// In the optimised build the second assert of `second` is the last thing its arm does, and the compiler puts the call that panics where no
-/// line of the program covers the address it returns to (the line table says line 0 there), so the panic's frame has no line and the message
-/// cannot be paired with its panic. `explain` says so and goes no further, as 0.5.1 did on the same recording: this is what is true of that
-/// binary, and the row does not look for a crossing it cannot make. The other optimised rows are the ones that cross.
+// `pieces` names the store of the late byte, but the leg that found it ran out of its instruction budget on the way (the store is 328,281
+// instructions into the call), so `origin.stopped` says so. That is the limit as it is; a larger budget changes this assertion and nothing else.
+#[test] fn pieces_in_the_debug_build() { check_with("pieces", Build::Debug, &[piece(3 << 20, "PIECESEND")], "LATEBYTE", Stop::Budget); }
+#[test] fn pieces_in_the_optimised_build() { check_with("pieces", Build::Optimised, &[piece(3 << 20, "PIECESEND")], "LATEBYTE", Stop::Budget); }
+
+/// The crossings of `bounce <rounds>` that `explain` makes, newest first: each round trip is the server's send of the name (the client reads
+/// it) and the client's send of it before that (the server reads it), both at the same byte of their direction of the stream, `11 * round + 5`.
+fn bounce_hops(rounds: u64, crossings: usize) -> Vec<Hop> {
+    (0..rounds).rev().flat_map(|r| [hop(11 * r + 5, "BOUNCEBACK"), hop(11 * r + 5, "BOUNCESEND")]).take(crossings).collect()
+}
+
+/// Three round trips are six crossings, under the limit: the chase goes into the server and back into the client three times each, every
+/// return to a recording earlier than where it left it, and ends at the line that made the name, the client's first.
 #[test]
-fn second_in_the_optimised_build_stops_where_its_assert_has_no_line() {
-    let Some(run) = explained("second", Build::Optimised) else { return };
-    let text = run.text.join("\n");
-    assert!(run.text.contains(&"retrace:   note: the operand is a string, but the panic message does not show both sides as strings".to_string()), "{text}");
-    assert!(run.text.contains(&"retrace:   in crosschase::main".to_string()), "the panic's frame has no line: {text}");
-    assert!(!text.contains("in that recording"), "nothing was followed:\n{text}");
-    assert!(run.json["panics"][0]["operand"].get("origin").is_none(), "{}", run.json["panics"][0]["operand"]);
+fn a_name_that_bounces_three_times_is_followed_back_to_the_line_that_made_it() {
+    check_with("bounce 3", Build::Debug, &bounce_hops(3, 6), "BOUNCENAME", Stop::No);
+}
+
+/// Five round trips are ten crossings, past the limit: the chase makes eight, says it crossed more than eight times, and is where the ninth
+/// would have been made, in the client's recording at its read of what the server sent in the first round trip, with every line before it right.
+#[test]
+fn a_name_that_bounces_past_the_limit_stops_and_says_so() {
+    check_with("bounce 5", Build::Debug, &bounce_hops(5, CROSSINGS_MAX), "BOUNCECOPY", Stop::Crossings);
 }
 
 /// `explain` leaves the opened recording where it always left it: a script of `where`, `explain`, `where` on the run's root, which crosses
-/// into the other recordings and comes back, ends at the same position, thread and pc as the same script on a copy of the root alone, where
-/// there is no other recording to cross into and `explain` stops at the read.
-#[test]
-fn the_opened_recording_is_unmoved() {
-    let Some(run) = explained("copystr", Build::Debug) else { return };
+/// into the other recordings, ends at the same position, thread and pc as the same script on a copy of the root alone, where there is no other
+/// recording to cross into and `explain` stops at the read. `copystr` leaves the root and never comes back into it; `echo` comes back into it
+/// for the second crossing, where the chase moves the root's own debugger and must still put it back.
+fn unmoved(mode: &str) {
+    let Some(run) = explained(mode, Build::Debug) else { return };
     let alone = fresh_dir("alone").join("t.bin");
     std::fs::copy(&run.root, &alone).unwrap();
     let go = "where; explain; where";
@@ -301,6 +361,12 @@ fn the_opened_recording_is_unmoved() {
         assert_eq!(after[key], control_after[key], "{key} after explain, as it was left before the crossing existed");
     }
 }
+
+#[test]
+fn the_opened_recording_is_unmoved() { unmoved("copystr"); }
+
+#[test]
+fn the_opened_recording_is_unmoved_when_the_chase_comes_back_into_it() { unmoved("echo"); }
 
 /// A server that was not recorded (`record` without `--children`) is named as it was: no crossing, no `steps`, and the answer ends at the read
 /// of the bytes, with the sentence that the other program was not recorded; `ask:` opens the client's own recording.

@@ -838,6 +838,9 @@ fn explain_names_the_connection_and_the_childs_recording() {
     assert_eq!(origin["steps"].as_array().map(Vec::len), Some(1), "{o}");
     assert_eq!(step["recording"], kids[0].to_str().unwrap(), "{o}");
     assert_eq!(step["offset"], 0, "{o}");
+    // The step names the read it was made at, the parent's own read, in the opened recording, which is where `explain` leaves the cursor.
+    assert_eq!(step["read"]["position"], o["position"], "{o}");
+    assert!(step["read"].get("recording").is_none(), "{o}");
     assert_eq!(step["connection"]["local"], show(&c.conn.local), "{o}");
     assert_eq!(step["connection"]["peer"], show(&c.conn.peer), "{o}");
     assert_eq!(origin["last_write"]["recording"], kids[0].to_str().unwrap(), "{o}");

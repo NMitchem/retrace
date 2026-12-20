@@ -2908,16 +2908,33 @@ mod tests {
     }
 
     /// A chase that goes into another recording and back: the one it enters is opened once and resumed where it was left when it is entered again,
-    /// the opened recording is the debugger the command holds and not a second one on its file, and `home` puts the opened one back at the cursor
-    /// it had, after an entry that failed as well.
+    /// the opened recording is the debugger the command holds and not a second one on its file, and `home` puts the opened one back as it was when
+    /// the chase began (its cursor, thread and pc, and the stops that were armed) even when the chase moved it while it was in it, and after an
+    /// entry that failed.
     #[test]
     fn a_visit_goes_into_a_recording_and_home_again() {
         use super::chase::Visit;
         let trace = record_watchsweep("visit");
         let copy = copy_beside(&trace);
-        let mut sink = Vec::new();
+        let script = |store: u64, t: u64| format!("break 0x{store:x}; watch 0x{t:x}; goto 1 20");
+        let t = watchsweep_target(&trace);
+        // What `continue` prints from the cursor, for a recording that was never visited.
+        let (store, expected) = {
+            let mut ex = Exec::new(&trace).unwrap();
+            let mut sink = Vec::new();
+            run_cmds(&mut ex, "stepi 8", &mut sink);
+            let store = ex.sess().pc();
+            run_cmds(&mut ex, &script(store, t), &mut sink);
+            let mut after = Vec::new();
+            run_cmds(&mut ex, "continue", &mut after);
+            (store, String::from_utf8(after).unwrap())
+        };
+        assert!(expected.contains("hit "), "the control stops on something: {expected}");
+
         let mut ex = Exec::new(&trace).unwrap();
-        run_cmds(&mut ex, "stepi 8; goto 1 20", &mut sink);
+        let mut sink = Vec::new();
+        run_cmds(&mut ex, "stepi 8", &mut sink);
+        run_cmds(&mut ex, &script(store, t), &mut sink);
         let (cursor, state) = (ex.cursor(), ex.state_fields());
         {
             let mut visit = Visit::new(&mut ex);
@@ -2926,10 +2943,12 @@ mod tests {
             assert_eq!(visit.here().cursor().0, 1, "a recording entered is at its start");
             run_cmds(visit.here(), "stepi 5; goto 1 3", &mut sink);
             let there = visit.here().state_fields();
-            // Back in the opened recording, which is the debugger the command holds, resumed where it was.
+            // Back in the opened recording, which is the debugger the command holds, resumed where it was; and the chase moves it there.
             visit.enter(&trace).unwrap();
             assert_eq!(visit.here().cursor(), cursor);
             assert_eq!(visit.here().state_fields(), state);
+            run_cmds(visit.here(), "stepi 5; reverse-stepi 2; goto 1 3", &mut sink);
+            assert_ne!(visit.here().state_fields(), state, "the chase moved the opened recording");
             // The other one again is resumed where it was left, not opened at its start.
             visit.enter(&copy).unwrap();
             assert_eq!(visit.here().state_fields(), there);
@@ -2938,8 +2957,11 @@ mod tests {
             visit.home().unwrap();
         }
         assert!(ex.session.is_some(), "the opened recording holds the VM again");
-        assert_eq!(ex.cursor(), cursor);
-        assert_eq!(ex.state_fields(), state);
+        assert_eq!(ex.cursor(), cursor, "the cursor it had when the chase began");
+        assert_eq!(ex.state_fields(), state, "the same thread and pc");
+        let mut after = Vec::new();
+        run_cmds(&mut ex, "continue", &mut after);
+        assert_eq!(String::from_utf8(after).unwrap(), expected, "the same stops are armed");
         let _ = std::fs::remove_file(&copy);
     }
 

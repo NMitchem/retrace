@@ -13,6 +13,9 @@
 //   crosschase second    the server answers two requests on one connection, the first right and the second from a wrong literal (SECOND)
 //   crosschase pieces    the server sends 4 MiB, one byte of it (at 3 MiB) wrong (LATEBYTE); the client asserts on that byte
 //   crosschase killed    as copystr, and the client kills the server with SIGKILL before it asserts
+//   crosschase bounce <rounds>   the client sends a wrong name (BOUNCENAME) and the server sends back what it got, in the buffer it got it in;
+//                        the client sends on a copy of what it got back (BOUNCECOPY), and so on for <rounds> round trips, so the value goes
+//                        out and back twice as many times as there are rounds and ends up in the client's assert
 //
 //   crosschase serve <role> [<port>]   a server: roles are the modes above, and `back` and `front <back's port>` for sibling. It listens on
 //                        127.0.0.1:0, prints the port and a newline, and serves one connection.
@@ -100,6 +103,17 @@ fn serve_second(l: TcpListener) {
     }
 }
 
+// The server of `bounce`: what it reads it writes back from the same buffer, until the client closes the connection.
+#[inline(never)]
+fn serve_bounce(l: TcpListener) {
+    let (mut s, _) = l.accept().unwrap();
+    loop {
+        let mut buf = [0u8; 11];
+        if s.read_exact(&mut buf).is_err() { break; } // BOUNCERECV
+        s.write_all(&buf).unwrap(); // BOUNCEBACK
+    }
+}
+
 #[inline(never)]
 fn serve_pieces(l: TcpListener) {
     let (mut s, _) = l.accept().unwrap();
@@ -120,6 +134,7 @@ fn serve(role: &str, extra: &[String]) {
         "front" => serve_front(l, extra[0].parse().unwrap()),
         "second" => serve_second(l),
         "pieces" => serve_pieces(l),
+        "bounce" => serve_bounce(l),
         other => panic!("no such server role: {other}"),
     }
 }
@@ -155,8 +170,23 @@ fn main() {
             c.read_exact(&mut second).unwrap(); // RECV
             drop(c);
             assert!(server.wait().unwrap().success(), "the server");
-            assert_eq!(std::str::from_utf8(&first).unwrap(), "red", "the first reply");
+            // Two `assert_eq!`s of the same shape in one arm are one block in an optimised build, whose call to `assert_failed` then has no line
+            // and cannot be paired with its message; the first reply is checked with a different macro so that the second assert has its own.
+            assert!(&first == b"red", "the first reply");
             assert_eq!(std::str::from_utf8(&second).unwrap(), "red", "the second reply");
+        }
+        "bounce" => {
+            let rounds: usize = args.get(2).map_or(3, |r| r.parse().unwrap());
+            let mut msg = format!("NAME {}\n", std::hint::black_box("carol")).into_bytes(); // BOUNCENAME
+            for _ in 0..rounds {
+                c.write_all(&msg).unwrap(); // BOUNCESEND
+                let mut buf = [0u8; 11];
+                c.read_exact(&mut buf).unwrap(); // RECV
+                msg = buf.to_vec(); // BOUNCECOPY
+            }
+            drop(c);
+            assert!(server.wait().unwrap().success(), "the server");
+            assert_eq!(std::str::from_utf8(&msg).unwrap(), "NAME alice\n", "the bounced name");
         }
         "pieces" => {
             c.write_all(b"GET\n").unwrap();
