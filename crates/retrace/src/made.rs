@@ -96,7 +96,9 @@ pub fn judge(trace: &Trace, inputs: &[(Input, Vec<u8>)], constants: &[Constant],
     };
     let constant_given = |c: &Constant| {
         let bytes = c.value.to_le_bytes()[..(c.size as usize).min(8)].to_vec();
-        Given { source: Source::Constant { at: c.at }, shown: show(&bytes, signed, c.float, text_byte), expected: !c.float && is_expected(Some(c.value), c.size as usize), bytes }
+        // A constant that can be a character (`'b'` for 98) is shown as one where the value traced is a byte of text.
+        let shown_bytes = if text_byte && !c.float && c.value <= 0xff { &bytes[..1] } else { &bytes[..] };
+        Given { source: Source::Constant { at: c.at }, shown: show(shown_bytes, signed, c.float, text_byte), expected: !c.float && is_expected(Some(c.value), c.size as usize), bytes }
     };
 
     if !inputs.is_empty() {
@@ -138,10 +140,11 @@ fn holds_bytes(value: &Value, bytes: &[u8], float: bool) -> bool {
     }
 }
 
+/// A constant is a whole register, so one that makes a byte of text (`movz w9, #0x62`) is 4 or 8 bytes wide: it is that byte when its value is.
 fn holds_constant(value: &Value, c: &Constant) -> bool {
     match value {
         Value::Number { num, .. } => num.holds(c.value, c.size),
-        Value::Byte(b) => c.size == 1 && c.value == u64::from(*b),
+        Value::Byte(b) => !c.float && c.value <= 0xff && c.value == u64::from(*b),
     }
 }
 
@@ -252,6 +255,9 @@ pub fn byte_to_follow(text: &str, expected: Option<&Num>) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::a64::Reg;
+    use crate::explain::Step;
+    use crate::slice::{constants, trace_back, Live};
 
     fn num(n: i64) -> Num { Num { neg: n < 0, abs: n.unsigned_abs() } }
 
@@ -477,7 +483,27 @@ mod tests {
         assert_eq!(judge(&t, std::slice::from_ref(&b), &[], &Value::Byte(b'b'), None), Made::Same(b.0));
         assert_eq!(judge(&t, std::slice::from_ref(&b), &[], &Value::Byte(b'c'), Some(&num(98))), Made::From(given_memory(b, "'b'", false)), "a byte is not an expected number");
         assert_eq!(judge(&done(), &[], &[constant(2, 98, 1)], &Value::Byte(b'b'), None), Made::Constant { at: Some(2) });
-        assert!(matches!(judge(&done(), &[], &[constant(2, 98, 4)], &Value::Byte(b'b'), None), Made::From(_)), "a constant of another width");
+        assert_eq!(judge(&done(), &[], &[constant(2, 98, 4)], &Value::Byte(b'b'), None), Made::Constant { at: Some(2) }, "a constant is a whole register");
+        assert!(matches!(judge(&done(), &[], &[constant(2, 98, 8)], &Value::Byte(b'c'), None), Made::From(_)), "another byte");
+        assert!(matches!(judge(&done(), &[], &[constant(2, 0x162, 4)], &Value::Byte(b'b'), None), Made::From(_)), "a value that is more than a byte is not one");
+    }
+
+    #[test]
+    fn a_byte_of_text_made_by_a_constant_in_the_code_is_that_constant() {
+        // movz w9, #0x62 (`'b'`), then a step that reads w9: the constants the trace of its one byte lists are what `constants` makes of the window.
+        let word = |x9: u64| { let mut x = [0u64; 32]; x[9] = x9; x };
+        let window = [
+            Step { pc: 0x4000, word: 0x5280_0c49, x: word(0), nzcv: 0 },
+            Step { pc: 0x4004, word: 0xd503_201f, x: word(0x62), nzcv: 0 },
+        ];
+        let seed = Live { reg: Reg::X(9), lo: 0, hi: 1 };
+        let t = trace_back(&window, 1, &[seed]);
+        let found = constants(&window, &t);
+        assert_eq!(found, vec![Constant { at: 0, value: 0x62, size: 4, float: false }]);
+        assert_eq!(judge(&t, &[], &found, &Value::Byte(b'b'), None), Made::Constant { at: Some(0) });
+        // A different byte was made from it, and the constant is shown as the character the code names.
+        let Made::From(g) = judge(&t, &[], &found, &Value::Byte(b'c'), None) else { panic!("not the byte") };
+        assert_eq!((g.shown.as_str(), g.source), ("'b'", Source::Constant { at: 0 }));
     }
 
     #[test]

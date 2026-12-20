@@ -20,4 +20,5 @@ for opt in 0 2; do
   cap sub_2_1_utoa10 sub 1; cap sub_101_100_utoa10 sub 1; cap sub_200_100_utoa100 sub 100; cap sub_200_100_utoa10 sub 100
   cap sub_11_1_utoa10_sub sub 10; cap sub_2_1_utoa100 sub 1
   cap add_sub_add add 3; cap mask_sext add 201; cap halves none 4294967303; cap neg_1_6 sub -5
+  cap flag_var flag 5; cap flag_plain flag 5; cap pages_var flag 1
 done

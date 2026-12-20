@@ -570,6 +570,10 @@ pub enum Held { Step(usize), Input(Input), Constant(Constant) }
 /// The most registers `held` traces before it gives up. A formatter's chain from a digit to its number is a few per digit.
 const HELD_LOOKS: usize = 4096;
 
+/// The deepest the walk recurses, from one side to the sides behind it. A debug build's test thread has 2 MiB of stack, and a chain of two
+/// thousand adds overflowed it; a number that was made by more steps than this behind the digit is not known.
+const HELD_DEPTH: usize = 256;
+
 /// Where `trace` held the number `n`: the step that made it, the input it was read from, or the constant it is. `None` is "not known" and
 /// is the answer wherever the walk cannot tell, because a place named wrongly sends the user to a line the number never passed.
 ///
@@ -589,15 +593,30 @@ const HELD_LOOKS: usize = 4096;
 ///    (written in two halves) makes the whole answer `None`.
 /// 2. **What it finds.** On each side, the first result, input or constant whose value is the number, compared in its own width, and for a
 ///    negative number as its two's complement. It looks no further back by value: from there it goes on only through `kept`, to what made
-///    the number. `Step` where `kept` names no operand, else the `Input` or `Constant` reached.
+///    the number. `Step` where `kept` names no operand, else the `Input` or `Constant` reached. `kept` holds only where the code makes it
+///    hold: the 1 of a multiplication, the 0 of an addition or of a product, beside the operand it hands on, is a constant or was made from
+///    that operand. A 1 or a 0 read from memory is data, and `x * 10` with `x` loaded as 1 is a product, not the constant 10.
 /// 3. **More than one.** Sides that lead to one origin are one answer. Two origins are `None`.
+/// 4. **A flag, the stack pointer, a table.** A byte of text that has a comparison's answer or the stack pointer in what made it is not
+///    known: the add that put the answer in is the step that made the number, and the walk cannot tell it from the operand beside it. The
+///    same goes for a table's address when its index has one in it. An index scaled by the size of the access (`ldrh w0, [x8, x9, lsl #1]`)
+///    is the entry number, and is looked at as any operand is.
+/// 5. **How deep.** The walk goes at most `HELD_DEPTH` sides down from one to the next, and looks at most `HELD_LOOKS` registers; a number
+///    made further back than that is not known.
 pub fn held(steps: &[Step], trace: &Trace, n: &Num, text: Option<u8>) -> Option<Held> {
     if trace.end != End::Done { return None; }
     if text.is_some() && !matches!(trace.seed.as_slice(), [one] if one.hi == one.lo + 1) { return None; }
-    let mut walk = Walk { steps, n, looks: 0, made: HashMap::new(), done: HashMap::new() };
+    let mut walk = Walk { steps, n, looks: 0, depth: 0, made: HashMap::new(), done: HashMap::new(), neutral: HashMap::new() };
     let mut found = Out::Nothing;
+    let scaled = scaled_index(steps.get(trace.from)?);
     for seed in &trace.seed {
-        let start = match walk.made(trace.from, *seed).kind {
+        let made = walk.made(trace.from, *seed);
+        // The entry number of a table is where the number may be, like any operand; the offset it scales to is no register.
+        if scaled == Some(seed.reg) {
+            found = join(found, walk.side(trace.from, *seed));
+            continue;
+        }
+        let start = match made.kind {
             Kind::Step(j) => j,
             Kind::Abort => return None,
             // The seed is a constant, an input, an address or zero: nothing behind it was made into it by arithmetic.
@@ -606,10 +625,23 @@ pub fn held(steps: &[Step], trace: &Trace, n: &Num, text: Option<u8>) -> Option<
         // A caller that says the seed is this byte must be right about it.
         let own = seed_value(steps.get(trace.from)?, *seed)?;
         if text.is_some_and(|b| u64::from(b) != own) { return None; }
-        // A table's address is a base from the code and an index made from the number; the index is passed like a character is.
-        found = join(found, if walk.made(trace.from, *seed).address { walk.behind_address(start) } else { walk.behind_seed(start) });
+        found = join(found, if made.address {
+            // A byte of text was made by arithmetic, never read at an address, and a comparison's answer or the stack pointer in a table's
+            // address is no base from the code.
+            if text.is_some() || made.flagged { return None; }
+            // A table's address is a base from the code and an index made from the number; the index is passed like a character is.
+            walk.behind_address(start)
+        } else {
+            walk.behind_seed(start)
+        });
     }
     match found { Out::Found(h) => Some(h), _ => None }
+}
+
+/// The index register of a load whose offset is scaled by the size of the access: `ldrh w0, [x8, x9, lsl #1]` is the register x9.
+fn scaled_index(step: &Step) -> Option<Reg> {
+    let Insn::Load { base, addr: Addr::Reg { rm, shift, .. }, .. } = decode(step.word) else { return None };
+    (shift != 0 && rm != 31 && rm != base).then_some(Reg::X(rm))
 }
 
 /// The bytes of the register a seed names, as the step that reads it sees them.
@@ -657,22 +689,27 @@ enum Kind {
 }
 
 /// `address`: an address from the code, the stack pointer or a flag went into it, so it is no number (but a table's address is where the
-/// walk starts). `plain`: made of the code alone, with no memory, address or flag in it.
+/// walk starts). `flagged`: the stack pointer or a comparison's answer did, which no table is. `plain`: made of the code alone, with no
+/// memory, address or flag in it.
 #[derive(Clone, Copy, Debug)]
-struct Made { kind: Kind, plain: bool, address: bool }
+struct Made { kind: Kind, plain: bool, address: bool, flagged: bool }
 
 struct Walk<'a> {
     steps: &'a [Step],
     n: &'a Num,
     looks: usize,
+    /// How many sides deep the walk is.
+    depth: usize,
     made: HashMap<(usize, u8, u64, u64), Made>,
     done: HashMap<(usize, u8, u64), Out>,
+    /// Whether the identity `kept` found at a step holds by the code: the step, the register it kept and the neutral register.
+    neutral: HashMap<(usize, u8, u8), bool>,
 }
 
 impl Walk<'_> {
     /// What made the bytes `live` just before step `at`, by tracing that register alone.
     fn made(&mut self, at: usize, live: Live) -> Made {
-        let abort = Made { kind: Kind::Abort, plain: false, address: false };
+        let abort = Made { kind: Kind::Abort, plain: false, address: false, flagged: false };
         let Reg::X(r) = live.reg else { return abort };
         let key = (at, r, live.lo, live.hi);
         if let Some(m) = self.made.get(&key) { return *m; }
@@ -683,11 +720,12 @@ impl Walk<'_> {
     }
 
     fn look(&self, at: usize, r: u8, live: Live) -> Made {
-        let abort = Made { kind: Kind::Abort, plain: false, address: false };
+        let abort = Made { kind: Kind::Abort, plain: false, address: false, flagged: false };
         let Some(here) = self.steps.get(at).map(|s| s.x[r as usize]) else { return abort };
         let t = trace_back(self.steps, at, &[live]);
         if t.end != End::Done { return abort; }
-        let address = !t.others.is_empty() || !t.bases.is_empty();
+        let flagged = !t.others.is_empty();
+        let address = flagged || !t.bases.is_empty();
         let plain = t.inputs.is_empty() && !address;
         // What the trace says made it must be the whole of it: a register read from two stores is made by neither.
         let bytes = byte_mask(live.hi) & !byte_mask(live.lo);
@@ -695,14 +733,14 @@ impl Walk<'_> {
         match (t.trail.first(), t.inputs.as_slice()) {
             (Some(&j), _) if !result(self.steps, j).is_some_and(whole) => abort,
             (Some(&j), _) => match constant_chain(self.steps, j) {
-                Some((c, _)) => Made { kind: Kind::Constant(c), plain, address },
-                None => Made { kind: Kind::Step(j), plain, address },
+                Some((c, _)) => Made { kind: Kind::Constant(c), plain, address, flagged },
+                None => Made { kind: Kind::Step(j), plain, address, flagged },
             },
             (None, [one]) => match input_register(self.steps, one) {
-                Some(v) if whole(v) => Made { kind: Kind::Input(*one, v), plain, address },
+                Some(v) if whole(v) => Made { kind: Kind::Input(*one, v), plain, address, flagged },
                 _ => abort,
             },
-            (None, []) => Made { kind: Kind::Zero, plain, address },
+            (None, []) => Made { kind: Kind::Zero, plain, address, flagged },
             _ => abort,
         }
     }
@@ -712,6 +750,8 @@ impl Walk<'_> {
         let Reg::X(r) = live.reg else { return Out::Abort };
         let key = (at, r, live.hi);
         if let Some(o) = self.done.get(&key) { return *o; }
+        if self.depth >= HELD_DEPTH { return Out::Abort; }
+        self.depth += 1;
         let made = self.made(at, live);
         let o = match made.kind {
             Kind::Abort => Out::Abort,
@@ -725,15 +765,55 @@ impl Walk<'_> {
                 _ => self.behind(j, None),
             },
         };
+        self.depth -= 1;
         self.done.insert(key, o);
         o
+    }
+
+    /// The register `step j` hands on unchanged (`kept`), when it does by the code: the operand beside it that made it so (the 1 of a
+    /// multiplication, the 0 of an addition or of a product) is a constant or was made from what the kept register was made from. A 1 or 0
+    /// read from memory is data, and the number the step returned is then made by it: `x * 10` with `x` loaded as 1 is a product.
+    fn kept_by_code(&mut self, j: usize) -> Option<u8> {
+        let step = &self.steps[j];
+        let reg = result(self.steps, j).and_then(|v| kept(step, v))?;
+        let beside = neutral(step, reg)?;
+        beside.into_iter().all(|other| self.is_neutral_by_code(j, reg, other)).then_some(reg)
+    }
+
+    /// Whether `other`, read by step `j` beside the kept register `reg`, is a constant or was made from `reg` (and nothing else but the code):
+    /// the quotient `n / 10` beside the `n` that `n - q * 10` keeps when `n` is below 10. A 1 or 0 that `reg` was made from, or that was
+    /// read from memory `reg` was not, is data, and the step made its result from it.
+    fn is_neutral_by_code(&mut self, j: usize, reg: u8, other: u8) -> bool {
+        if let Some(known) = self.neutral.get(&(j, reg, other)) { return *known; }
+        let width = width_of(self.steps[j].word);
+        let (theirs, ours) = (self.made(j, Live { reg: Reg::X(other), lo: 0, hi: width }), self.made(j, Live { reg: Reg::X(reg), lo: 0, hi: width }));
+        let ok = match theirs.kind {
+            _ if theirs.address => false,
+            Kind::Abort => false,
+            _ if theirs.plain => true,
+            _ => {
+                self.looks += 2;
+                let overlap = |a: &Input, b: &Input| a.addr < b.addr + b.size && b.addr < a.addr + a.size;
+                let (a, b) = (trace_back(self.steps, j, &[Live { reg: Reg::X(other), lo: 0, hi: width }]), trace_back(self.steps, j, &[Live { reg: Reg::X(reg), lo: 0, hi: width }]));
+                let from_ours = match ours.kind {
+                    Kind::Step(k) => a.trail.contains(&k),
+                    Kind::Constant(c) => a.trail.contains(&c.at),
+                    Kind::Input(i, _) => a.inputs.iter().any(|x| overlap(x, &i)),
+                    _ => false,
+                };
+                from_ours && a.end == End::Done && b.end == End::Done && self.looks <= HELD_LOOKS
+                    && a.inputs.iter().all(|i| b.inputs.iter().any(|k| overlap(i, k)))
+            }
+        };
+        self.neutral.insert((j, reg, other), ok);
+        ok
     }
 
     /// From step `start`, whose result is the number, to what made it: through every operand `kept` says came back unchanged.
     fn origin(&mut self, start: usize) -> Out {
         let (mut j, mut width) = (start, width_of(self.steps[start].word));
         loop {
-            let Some(reg) = result(self.steps, j).and_then(|v| kept(&self.steps[j], v)) else { return Out::Found(Held::Step(j)) };
+            let Some(reg) = self.kept_by_code(j) else { return Out::Found(Held::Step(j)) };
             // The operand is read in the width of the instruction, or of the field an extension takes.
             width = width.min(read_width(self.steps[j].word));
             let made = self.made(j, Live { reg: Reg::X(reg), lo: 0, hi: width });
@@ -752,7 +832,7 @@ impl Walk<'_> {
     fn behind_seed(&mut self, start: usize) -> Out {
         let (mut j, mut width, mut out) = (start, width_of(self.steps[start].word), Out::Nothing);
         loop {
-            let Some(reg) = result(self.steps, j).and_then(|v| kept(&self.steps[j], v)) else { return join(out, self.behind(j, None)) };
+            let Some(reg) = self.kept_by_code(j) else { return join(out, self.behind(j, None)) };
             out = join(out, self.behind(j, Some(reg)));
             width = width.min(read_width(self.steps[j].word));
             match self.made(j, Live { reg: Reg::X(reg), lo: 0, hi: width }).kind {
@@ -768,18 +848,24 @@ impl Walk<'_> {
     fn behind_address(&mut self, j: usize) -> Out {
         let step = &self.steps[j];
         let Some(carry) = carriers(step, self.n.neg) else { return Out::Abort };
+        if self.depth >= HELD_DEPTH { return Out::Abort; }
+        self.depth += 1;
         let mut out = Out::Nothing;
         for (reg, hi) in carry.regs {
             if reg == 31 { continue; }
             let made = self.made(j, Live { reg: Reg::X(reg), lo: 0, hi });
             out = join(out, match made.kind {
                 Kind::Abort => Out::Abort,
+                // Only an address from the code marks a table: a comparison's answer or the stack pointer in it, and the step that
+                // added it is no index to pass over, as it may be the step that made the number.
+                _ if made.flagged => Out::Abort,
                 Kind::Step(k) if made.address => self.behind_address(k),
                 Kind::Step(k) => self.behind_seed(k),
                 // A constant, memory or zero is an index or a pointer with nothing made of the number behind it.
                 _ => Out::Nothing,
             });
         }
+        self.depth -= 1;
         out
     }
 
@@ -874,7 +960,8 @@ fn input_register(steps: &[Step], input: &Input) -> Option<u64> {
 /// its negation is itself.
 ///
 /// Equal is not enough, and each rule says what else it needs: `sub(2, 1)` is 1, which is its second operand, and keeps nothing
-/// because the second operand of a subtraction is taken away, not returned.
+/// because the second operand of a subtraction is taken away, not returned. This is what the values allow; whether the operand beside the
+/// kept one is a constant of the code or data is `neutral`'s question, and the walk's.
 fn kept(step: &Step, result: u64) -> Option<u8> {
     let w = step.word;
     let (rn, rm, ra) = (((w >> 5) & 31) as u8, ((w >> 16) & 31) as u8, ((w >> 10) & 31) as u8);
@@ -943,6 +1030,33 @@ fn kept(step: &Step, result: u64) -> Option<u8> {
         },
         _ => None,
     }
+}
+
+/// The registers read beside `kept` that made `step` hand it on unchanged: the other operand of an `add`, `sub`, `orr`, `and` or `mul` (the 0,
+/// 0, 0, all ones and 1), of a division (the 1), and the factors of `madd` and `msub` that are 0. `Some` of none for a word whose identity
+/// is in the word itself (an immediate, a shift, an extension, a select), and `None` where there is no operand to vouch for it: a product
+/// that is 0 with neither factor 0, because it wrapped.
+fn neutral(step: &Step, kept: u8) -> Option<Vec<u8>> {
+    let w = step.word;
+    let (rn, rm, ra) = (((w >> 5) & 31) as u8, ((w >> 16) & 31) as u8, ((w >> 10) & 31) as u8);
+    let mask = if w >> 31 == 1 { u64::MAX } else { 0xffff_ffff };
+    let other = if kept == rn { rm } else { rn };
+    let regs = match (w >> 24) & 0x1f {
+        // and, orr, add, sub of registers
+        0b01010 | 0b01011 => vec![other],
+        // madd and msub: with the addend kept, the factors that are 0; mul (madd with the zero register) keeps one factor of two
+        0b11011 if (w >> 21) & 7 == 0 => if (w >> 15) & 1 == 1 || ra != 31 {
+            let zeros: Vec<u8> = [rn, rm].into_iter().filter(|&r| r != 31 && step.x[r as usize] & mask == 0).collect();
+            if zeros.is_empty() && !(rn == 31 || rm == 31) { return None; }
+            zeros
+        } else {
+            vec![other]
+        },
+        // udiv by 1
+        0b11010 if (w >> 21) & 7 == 0b110 => vec![rm],
+        _ => Vec::new(),
+    };
+    Some(regs.into_iter().filter(|&r| r != 31 && r != kept).collect())
 }
 
 #[cfg(test)]
@@ -1768,19 +1882,51 @@ mod tests {
         }
     }
 
+    /// The windows whose number has a comparison's answer added into it, which at -O0 is a `cset` and no step the walk may name.
+    fn compared(w: &Captured) -> bool { w.name.starts_with("O0") && (w.name.ends_with("flag_var") || w.name.ends_with("pages_var")) }
+
     #[test]
     fn every_digit_of_a_number_is_held_where_the_number_was_made() {
         let all = captured();
-        assert_eq!(all.len(), 128, "the fixture has every case at both optimisation levels");
+        assert_eq!(all.len(), 134, "the fixture has every case at both optimisation levels");
         let mut checked = 0;
-        for w in all.iter().filter(|w| !w.name.ends_with("halves")) {
+        for w in all.iter().filter(|w| !w.name.ends_with("halves") && !compared(w)) {
             let want = made_at(w).expect("every other window says where its number was made");
             for (k, &addr) in w.digits.iter().enumerate() {
                 assert_eq!(held_for_digit(w, addr), Some(want), "{}: digit {k} of {}", w.name, w.n.abs);
                 checked += 1;
             }
         }
-        assert_eq!(checked, 272, "digits of the 126 windows with a known origin");
+        assert_eq!(checked, 276, "digits of the 130 windows with a known origin");
+    }
+
+    #[test]
+    fn a_number_made_with_a_comparisons_answer_in_it_is_the_add_or_not_known() {
+        // `utoa10(x - 1 + (y != 0))` with x = 5 and y = 1, and `utoa10(b / 4096 + (b % 4096 != 0))` with b = 1. At -O0 the answer of the
+        // comparison is a `cset` in a register, and the byte of text has it in its lineage: nothing the walk could name is where the 5 was
+        // made, and the input x that holds a 5 is not it. At -O2 a `cinc` reads its operand, and the walk names it.
+        let all = captured();
+        let mut seen = 0;
+        for w in all.iter().filter(|w| w.name.ends_with("flag_var") || w.name.ends_with("pages_var")) {
+            for &addr in &w.digits {
+                let got = held_for_digit(w, addr);
+                if compared(w) {
+                    assert_eq!(got, None, "{}", w.name);
+                } else {
+                    assert_eq!(got, made_at(w), "{}", w.name);
+                    assert!(matches!(got, Some(Held::Step(_))), "{}", w.name);
+                }
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, 4);
+        // The same sum without the comparison is the add: x - 1 + y.
+        for w in all.iter().filter(|w| w.name.ends_with("flag_plain")) {
+            for &addr in &w.digits {
+                assert_eq!(held_for_digit(w, addr), made_at(w), "{}", w.name);
+                assert!(matches!(held_for_digit(w, addr), Some(Held::Step(_))), "{}", w.name);
+            }
+        }
     }
 
     #[test]
@@ -1889,6 +2035,29 @@ mod tests {
     }
 
     type KeptCase = (u32, &'static str, &'static [(u8, u64)], u8, u64, Option<u8>);
+
+    #[test]
+    fn the_operands_that_made_an_identity_hold_are_the_ones_beside_the_kept_one() {
+        let beside = |word: u32, x: &[(u8, u64)], kept: u8| {
+            let mut regs = [0u64; 32];
+            for &(r, v) in x { regs[r as usize] = v; }
+            neutral(&Step { pc: 0x4000, word, x: regs, nzcv: 0 }, kept)
+        };
+        assert_eq!(beside(0x1b027c20, &[(1, 1), (2, 10)], 2), Some(vec![1]), "mul w0, w1, w2: the 1 beside w2");
+        assert_eq!(beside(0x1b027c20, &[(1, 10), (2, 1)], 1), Some(vec![2]), "and the other way");
+        assert_eq!(beside(0x0b020020, &[(1, 7), (2, 0)], 1), Some(vec![2]), "add w0, w1, w2: the 0");
+        assert_eq!(beside(0x2a020020, &[(1, 7), (2, 0)], 1), Some(vec![2]), "orr");
+        assert_eq!(beside(0x0a020020, &[(1, 7), (2, 0xffff_ffff)], 1), Some(vec![2]), "and: the mask of all ones");
+        assert_eq!(beside(0x4b0203e0, &[(2, 0x8000_0000)], 2), Some(vec![]), "neg: the zero register is no operand");
+        assert_eq!(beside(0x1b0aa56c, &[(9, 57), (10, 100), (11, 0)], 9), Some(vec![11]), "msub w12, w11, w10, w9: the factor that is 0");
+        assert_eq!(beside(0x1b020c20, &[(1, 0), (2, 0), (3, 7)], 3), Some(vec![1, 2]), "madd: each factor that is 0");
+        assert_eq!(beside(0x1b020c20, &[(1, 65536), (2, 65536), (3, 7)], 3), None, "a product that wrapped to 0 has no operand that is 0");
+        assert_eq!(beside(0x1b020fe0, &[(2, 5), (3, 7)], 3), Some(vec![]), "madd with the zero register: the product is 0 by the code");
+        assert_eq!(beside(0x1aca092b, &[(9, 57), (10, 1)], 9), Some(vec![10]), "udiv w11, w9, w10: the divisor 1");
+        for (word, name) in [(0x11000020u32, "add w0, w1, #0"), (0x1a820020, "csel w0, w1, w2, eq"), (0x53001c20, "uxtb w0, w1")] {
+            assert_eq!(beside(word, &[(1, 7), (2, 7)], 1), Some(vec![]), "{name}: the word itself says why");
+        }
+    }
 
     #[test]
     fn kept_names_the_operand_that_came_back_and_nothing_else() {
@@ -2165,10 +2334,10 @@ mod tests {
         ];
         assert_eq!(held_in(&copied, 0, Some(0x35), 53), Some(Held::Constant(constant(0, 53, 4))));
         // A table's index is no more the number than a character is: the index 2 * 57 is 114, which is the number 114 that is in the window
-        // elsewhere. movz w4, #57; adrp x6; add x6, x6, #16; lsl w8, w4, #1; movz w9, #114; ldrh w7, [x6, x8, lsl #1]
+        // elsewhere. movz w4, #57; adrp x6; add x6, x6, #16; lsl w8, w4, #1; movz w9, #114; ldrb w7, [x6, x8]
         let table = [
             (mov(4, 57), &[][..]), (0x90000026, &[(4, 57)]), (0x910040c6, &[(6, 0x4000)]), (0x531f7888, &[(6, 0x4010)]), (mov(9, 114), &[(8, 114)]),
-            (0x786878c7, &[(9, 114)]), (NOP, &[(7, 0x3131)]),
+            (0x386868c7, &[(9, 114)]), (NOP, &[(7, 0x3131)]),
         ];
         let w = win(&table);
         let t = trace_back(&w, 5, &address_seed(&w[5]));
@@ -2316,6 +2485,143 @@ mod tests {
     }
 
     #[test]
+    fn a_byte_of_text_with_a_flag_or_an_address_in_what_made_it_is_not_known() {
+        // ldr w1, [x4] (5); sub w1, w1, #1; cset w2, ne; add w3, w1, w2; orr w0, w3, #0x30: the byte '5' is `x - 1 + (y != 0)`. The add made the
+        // 5, and the input x that holds 5 is not where it was made: the walk cannot tell the add from the 5 it was built beside.
+        let flag = [
+            (0xb9400081u32, &[(4, 0x9000)][..]), (0x51000421, &[(1, 5)]), (0x1a9f07e2, &[(1, 4)]), (0x0b020023, &[(2, 1)]), (0x321c0460, &[(3, 5)]),
+            (NOP, &[(0, 0x35)]),
+        ];
+        assert_eq!(held_in(&flag, 0, Some(0x35), 5), None);
+        assert_eq!(held_in(&flag, 0, Some(0x35), 4), None, "nor is the 4 before the flag was added");
+        // The same with a second value loaded in place of the comparison: the add made the number
+        let loaded = [
+            (0xb9400081u32, &[(4, 0x9000), (5, 0xa000)][..]), (0x51000421, &[(1, 5)]), (0xb94000a2, &[(1, 4)]), (0x0b020023, &[(2, 1)]), (0x321c0460, &[(3, 5)]),
+            (NOP, &[(0, 0x35)]),
+        ];
+        assert_eq!(held_in(&loaded, 0, Some(0x35), 5), Some(Held::Step(3)));
+        // The stack pointer added and taken away again: mov x2, sp; add x3, x1, x2; sub x3, x3, x2
+        let stack = [
+            (0xb9400081u32, &[(4, 0x9000)][..]), (0x910003e2, &[(1, 7)]), (0x8b020023, &[(2, SP)]), (0xcb020063, &[(3, SP + 7)]), (0x321c0460, &[(3, 7)]),
+            (NOP, &[(0, 0x37)]),
+        ];
+        assert_eq!(held_in(&stack, 0, Some(0x37), 7), None);
+        // and an address from the code: adrp x2; add x3, x1, x2; sub x3, x3, x2
+        let code = [
+            (0xb9400081u32, &[(4, 0x9000)][..]), (0x90000022, &[(1, 7)]), (0x8b020023, &[(2, 0x4000)]), (0xcb020063, &[(3, 0x4007)]), (0x321c0460, &[(3, 7)]),
+            (NOP, &[(0, 0x37)]),
+        ];
+        assert_eq!(held_in(&code, 0, Some(0x37), 7), None);
+    }
+
+    #[test]
+    fn a_table_address_with_a_flag_in_its_index_is_not_known() {
+        // ldr w1, [x4] (3); cset w2, ne; add w3, w1, w2; adrp x6; add x6, x6, #16; ldrb w0, [x6, x3]: `LUT[x + (y != 0)]`. The add that put the
+        // flag in is the step that made the index, and passing over it as a table's index would name the input beside it.
+        let table = [
+            (0xb9400081u32, &[(4, 0x9000)][..]), (0x1a9f07e2, &[(1, 3)]), (0x0b020023, &[(2, 1)]), (0x90000026, &[(3, 4)]), (0x910040c6, &[(6, 0x4000)]),
+            (0x386368c0, &[(6, 0x4010)]), (NOP, &[(0, 0x31)]),
+        ];
+        let w = win(&table);
+        let t = trace_back(&w, 5, &address_seed(&w[5]));
+        assert_eq!(t.end, End::Done);
+        assert_eq!(held(&w, &t, &num(3), None), None);
+        assert_eq!(held(&w, &t, &num(4), None), None);
+    }
+
+    #[test]
+    fn a_one_or_a_zero_read_from_memory_is_data_and_the_step_that_used_it_made_the_number() {
+        // ldr w1, [x4] (1); movz w2, #10; mul w0, w1, w2; orr w0, w0, #0x30: the 10 is a product, and not the constant in the code that
+        // the 1 happens to leave unchanged
+        let product = [
+            (0xb9400081u32, &[(4, 0x9000)][..]), (mov(2, 10), &[(1, 1)]), (0x1b027c20, &[(2, 10)]), (0x321c0400, &[(0, 10)]), (NOP, &[(0, 0x3a)]),
+        ];
+        assert_eq!(held_in(&product, 0, None, 10), Some(Held::Step(2)));
+        // with the 1 made by the code, it is the constant: movz w1, #1; movz w2, #10; mul w0, w1, w2
+        let by_code = [(mov(1, 1), &[][..]), (mov(2, 10), &[(1, 1)]), (0x1b027c20, &[(2, 10)]), (0x321c0400, &[(0, 10)]), (NOP, &[(0, 0x3a)])];
+        assert_eq!(held_in(&by_code, 0, None, 10), Some(Held::Constant(constant(1, 10, 4))));
+        // ldr w1, [x4] (0); movz w2, #5; movz w3, #7; madd w0, w1, w2, w3: the 7 is the sum, though a 0 product leaves it as the addend
+        let sum = [
+            (0xb9400081u32, &[(4, 0x9000)][..]), (mov(2, 5), &[(1, 0)]), (mov(3, 7), &[(2, 5)]), (0x1b020c20, &[(3, 7)]), (0x321c0400, &[(0, 7)]),
+            (NOP, &[(0, 0x37)]),
+        ];
+        assert_eq!(held_in(&sum, 0, None, 7), Some(Held::Step(3)));
+        // a 0 made from the number is not data beside it: ldrh w9, [x0] (57); movz w10, #100; udiv w11, w9, w10 (0); msub w12, w11, w10, w9 (57)
+        let remainder = [
+            (0x79400009u32, &[(0, 0x9000)][..]), (mov(10, 100), &[(9, 57)]), (0x1aca092b, &[(10, 100)]), (0x1b0aa56c, &[(11, 0)]), (0x321c0580, &[(12, 57)]),
+            (NOP, &[(0, 0x39)]),
+        ];
+        assert_eq!(held_in(&remainder, 0, None, 57), Some(Held::Input(input(0x9000, 2, 0))));
+        // and the number the kept operand was made from, not made it: ldr w8, [x0] (0); mvn w9, w8; add w0, w9, w8, lsl #3 is -1 + 0, and the add made it
+        let reverse = [
+            (0xb9400008u32, &[(0, 0x9000)][..]), (0x2a2803e9, &[(8, 0)]), (0x0b080d20, &[(9, 0xffff_ffff)]), (0x321c0400, &[(0, 0xffff_ffff)]),
+            (NOP, &[(0, 0xffff_ffff)]),
+        ];
+        assert_eq!(held_in(&reverse, 0, None, 0xffff_ffff), Some(Held::Step(2)));
+    }
+
+    #[test]
+    fn an_index_scaled_by_the_size_of_the_access_is_the_entry_number() {
+        // ldrh w9, [x0] (57); movz w10, #100; udiv w11, w9, w10 (0); msub w12, w11, w10, w9 (57); adrp x8; add x8, x8, #16;
+        // ldrh w0, [x8, x12, lsl #1]: the entry 57 of a table of pairs is the number 57 below 100, and it is where the number was read
+        let two = [
+            (0x79400009u32, &[(0, 0x9000)][..]), (mov(10, 100), &[(9, 57)]), (0x1aca092b, &[(10, 100)]), (0x1b0aa56c, &[(11, 0)]), (0x90000048, &[(12, 57)]),
+            (0x91004108, &[(8, 0x4000)]), (0x786c7900, &[(8, 0x4010)]), (NOP, &[(0, 0x3731)]),
+        ];
+        let w = win(&two);
+        let t = trace_back(&w, 6, &address_seed(&w[6]));
+        assert_eq!(t.end, End::Done);
+        assert_eq!(held(&w, &t, &num(57), None), Some(Held::Input(input(0x9000, 2, 0))));
+        assert_eq!(held(&w, &t, &num(114), None), None, "the offset the entry scales to is not the number");
+        // Past 100 the entry is the remainder, and the number is what the remainder was taken from: ldrh w9, [x0] (157)
+        let three = [
+            (0x79400009u32, &[(0, 0x9000)][..]), (mov(10, 100), &[(9, 157)]), (0x1aca092b, &[(10, 100)]), (0x1b0aa56c, &[(11, 1)]), (0x90000048, &[(12, 57)]),
+            (0x91004108, &[(8, 0x4000)]), (0x786c7900, &[(8, 0x4010)]), (NOP, &[(0, 0x3731)]),
+        ];
+        let w = win(&three);
+        let t = trace_back(&w, 6, &address_seed(&w[6]));
+        assert_eq!(held(&w, &t, &num(157), None), Some(Held::Input(input(0x9000, 2, 0))));
+        // The same index added as a byte offset is passed over as it always was: lsl x13, x12, #1; ldrb w0, [x8, x13]
+        let bytes = [
+            (0x79400009u32, &[(0, 0x9000)][..]), (mov(10, 100), &[(9, 57)]), (0x1aca092b, &[(10, 100)]), (0x1b0aa56c, &[(11, 0)]), (0x90000048, &[(12, 57)]),
+            (0x91004108, &[(8, 0x4000)]), (0xd37ff98d, &[(8, 0x4010)]), (0x386d6900, &[(13, 114)]), (NOP, &[(0, 0x31)]),
+        ];
+        let w = win(&bytes);
+        let t = trace_back(&w, 7, &address_seed(&w[7]));
+        assert_eq!(t.end, End::Done);
+        assert_eq!(held(&w, &t, &num(114), None), None, "2 * 57 is a byte offset, and equal to a number by chance");
+        assert_eq!(held(&w, &t, &num(57), None), Some(Held::Input(input(0x9000, 2, 0))));
+    }
+
+    /// `movz w0, #1` and `add w0, w0, #1` k times: w0 is k + 1 at the end, the number 7 is the result of step 6.
+    fn counted(k: usize) -> Option<Held> {
+        let sets: Vec<Vec<(u8, u64)>> = (0..=k + 1).map(|i| if i == 0 { Vec::new() } else { vec![(0, i as u64)] }).collect();
+        let mut spec: Vec<(u32, &[(u8, u64)])> = vec![(mov(0, 1), &sets[0])];
+        spec.extend((1..=k).map(|i| (0x1100_0400u32, sets[i].as_slice())));
+        spec.push((NOP, &sets[k + 1]));
+        held_in(&spec, 0, None, 7)
+    }
+
+    #[test]
+    fn a_long_chain_of_steps_is_not_known_and_does_not_overflow_the_stack() {
+        assert_eq!(counted(7), Some(Held::Step(6)));
+        // The number 7 is behind the 7th step to the last; the walk goes one side deeper for each step between, so it gives up at the length
+        // where the sides it has entered are as many as the bound, and answers every length before it.
+        let first = HELD_DEPTH + 7;
+        assert_eq!(counted(100), Some(Held::Step(6)));
+        assert_eq!(counted(first - 1), Some(Held::Step(6)));
+        assert_eq!(counted(first), None);
+        assert_eq!(counted(first + 1), None);
+        // The walk at the bound fits half the stack a debug test thread has (it needs between a quarter and a half), and past it nothing is walked
+        let small = |k: usize| std::thread::Builder::new().stack_size(1024 * 1024).spawn(move || counted(k)).unwrap().join().unwrap();
+        assert_eq!(small(first - 1), Some(Held::Step(6)));
+        assert_eq!(small(2000), None);
+        // A chain of 2000 steps overflowed a debug build's test thread before the walk had a bound
+        assert_eq!(counted(2000), None);
+        assert_eq!(counted(4090), None);
+    }
+
+    #[test]
     fn zero_is_a_number_nobody_can_name() {
         // str wzr, [sp, #4]; ldr w1, [sp, #4]: a 0 that no step made. With the number 7 beside it, mul w0, w1, w2: the 7 is found.
         let seven = [
@@ -2361,8 +2667,8 @@ mod tests {
         let t = trace_back(&w, 3, &address_seed(&w[3]));
         assert_eq!(t.end, End::Done);
         assert_eq!(held(&w, &t, &num(57), None), Some(Held::Constant(constant(0, 57, 4))));
-        // An index that is a constant says nothing about the number: movz w8, #3; adrp x6; add x6, x6, #16; ldrh w0, [x6, x8, lsl #1]
-        let fixed = [(mov(8, 3), &[][..]), (0x90000026, &[(8, 3)]), (0x910040c6, &[(6, 0x4000)]), (0x786878c0, &[(6, 0x4010)]), (NOP, &[(0, 0x3131)])];
+        // A byte offset that is a constant says nothing about the number: movz w8, #3; adrp x6; add x6, x6, #16; ldrb w0, [x6, x8]
+        let fixed = [(mov(8, 3), &[][..]), (0x90000026, &[(8, 3)]), (0x910040c6, &[(6, 0x4000)]), (0x386868c0, &[(6, 0x4010)]), (NOP, &[(0, 0x31)])];
         let w = win(&fixed);
         let t = trace_back(&w, 3, &address_seed(&w[3]));
         assert_eq!(held(&w, &t, &num(3), None), None);

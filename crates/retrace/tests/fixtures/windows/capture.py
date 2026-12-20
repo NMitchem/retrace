@@ -7,7 +7,8 @@ The window runs from the case function's first instruction until it returns. The
 construction: the number the digits spell (`n`), where its digits are in memory (`digits`, most significant first), and where the
 number was made: `origin=KIND:INDEX`, the index of the step in the window. KIND is `const` (the `movz` that makes the argument
 before the case calls the formatter), `mem` (the one load before the call), `sub` (the one subtraction before it), `add` (its
-last addition) or `none` (no step holds the whole number). The lines after it are each instruction word before it runs, then the
+last addition), `flag` (the last step that wrote the number and is neither a copy nor a load: where a comparison's answer was added) or
+`none` (no step holds the whole number). The lines after it are each instruction word before it runs, then the
 registers that changed since the line before (the first line has every register that is not zero), as the unit tests in
 `slice.rs` read them: `WORD rN=HEX ...`, with `sp` and `nz` (the flags, N, Z, C and V as bits 3 to 0).
 """
@@ -20,7 +21,7 @@ def is_call(word):
     return word & 0xFC000000 in (0x94000000, 0x14000000)  # bl, b
 
 
-def origin(kind, rows):
+def origin(kind, rows, number=0):
     """The index of the step that made the number, from the case function's own code before it calls the formatter."""
     end = next(i for i, (word, _) in enumerate(rows) if is_call(word))
     mine = [(i, word) for i, (word, _) in enumerate(rows[:end])]
@@ -36,6 +37,17 @@ def origin(kind, rows):
         return subs[0]
     if kind == "add":  # the last add of registers
         return [i for i, w in mine if w & 0x7F200000 == 0x0B000000][-1]
+    if kind == "flag":  # the last data-processing step that wrote the number: not a move, an add of 0, an extension or a mask
+        for i, w in reversed(mine):
+            rd = w & 31
+            if (w >> 25) & 0xE != 0x8 and (w >> 25) & 7 != 5:
+                continue
+            copy = (w & 0x7F2003E0 == 0x2A0003E0 or (w & 0x7F000000 == 0x11000000 and (w >> 10) & 0xFFF == 0)
+                    or (w & 0x1F800000 == 0x13000000 and (w >> 16) & 0x3F == 0) or (w & 0x1F800000 == 0x12000000 and (w >> 29) & 3 == 0))
+            after = rows[i + 1][1][f"x{rd}"] & (0xFFFFFFFFFFFFFFFF if w >> 31 else 0xFFFFFFFF)
+            if rd != 31 and not copy and after == number:
+                return i
+        raise SystemExit("no step wrote the number")
     return -1
 
 
@@ -88,7 +100,7 @@ def main():
     magnitude = str(abs(number))
     sign = 1 if number < 0 else 0
     digits = [text + sign + k for k in range(len(magnitude))]
-    idx = origin(kind, rows)
+    idx = origin(kind, rows, number)
     print(f"== O{opt} {case} n={number} origin={kind}:{idx} digits=" + ",".join(f"{a:x}" for a in digits))
 
     # A register that no word of the window names (as a destination, a source or a base) cannot be read by it, so

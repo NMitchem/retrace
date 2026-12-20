@@ -70,6 +70,13 @@ __attribute__((noinline)) char *halves(void) {
     u.s.lo = 7; u.s.hi = 1;
     return utoa10_64(u.w);
 }
+// A number made by arithmetic with a comparison's answer in it. At -O0 the answer is a `cset` into a register that an `add` takes in; at -O2
+// it is a `cinc`, and the answer is a select that reads its operand. `flag_plain` has no comparison: the same sum of two loaded values.
+volatile uint32_t mem_x = 5, mem_y = 1, mem_b = 1;
+__attribute__((noinline)) char *flag_var(void) { uint32_t x = mem_x, y = mem_y; uint32_t f = (y != 0); return utoa10(x - 1 + f); }
+__attribute__((noinline)) char *flag_plain(void) { uint32_t x = mem_x, y = mem_y; return utoa10(x - 1 + y); }
+// A ceiling division: the number of 4096-byte pages that 1 byte takes.
+__attribute__((noinline)) char *pages_var(void) { uint32_t b = mem_b; uint32_t f = (b % 4096 != 0); return utoa10(b / 4096 + f); }
 // A number that is negative on the way: 1 - 6.
 __attribute__((noinline)) char *neg_1_6(void) { volatile int32_t a = 1, b = 6; return itoa10(a - b); }
 
@@ -82,7 +89,7 @@ struct entry { const char *name; fn f; };
 const struct entry cases[] = {
     CALL(C_, utoa10) CALL(C_, utoa10_sub) CALL(C_, utoa100) CALL(C_, utoa100_sub) CALL(M_, utoa10) CALL(M_, utoa100)
     S_(sub_2_1_utoa10) S_(sub_101_100_utoa10) S_(sub_200_100_utoa100) S_(sub_200_100_utoa10) S_(sub_11_1_utoa10_sub) S_(sub_2_1_utoa100)
-    S_(add_sub_add) S_(mask_sext) S_(halves) S_(neg_1_6)
+    S_(add_sub_add) S_(mask_sext) S_(halves) S_(neg_1_6) S_(flag_var) S_(flag_plain) S_(pages_var)
     { 0, 0 },
 };
 
