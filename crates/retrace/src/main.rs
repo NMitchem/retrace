@@ -10,6 +10,7 @@ mod demangle;
 mod ending;
 mod explain;
 mod json;
+mod made;
 mod peers;
 mod recordings;
 mod rsp;

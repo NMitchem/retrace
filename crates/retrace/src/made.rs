@@ -1,0 +1,576 @@
+//! What a finished trace of a value means: the number it was made of, and where.
+//!
+//! `slice` traces a value backwards over the instructions that ran and lists what it found: memory it read, constants in the
+//! code, steps it could not follow. This module judges that list. A value was copied from one input, computed from one or
+//! several, parsed from text, a constant in the code, or its origin could not be followed and the answer says why. It never
+//! calls two things the same because their values are equal: an answer may be "not known", but it is never a line the value did
+//! not come from.
+
+// Nothing outside the tests calls this yet; `explain` will.
+#![allow(dead_code)]
+
+use crate::slice::{joined, Constant, End, Input, Trace};
+
+/// A whole number as text has it: a sign and a magnitude that fits `u64`. Zero is never negative.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Num { pub neg: bool, pub abs: u64 }
+
+impl Num {
+    /// Whether the low `size` bytes of `v` are this number: a positive one as itself, a negative one by two's complement in that many
+    /// bytes. A number that does not fit `size` bytes is not held by them.
+    pub fn holds(&self, v: u64, size: u64) -> bool {
+        if size == 0 || size > 8 { return false; }
+        let mask = if size == 8 { u64::MAX } else { (1u64 << (8 * size)) - 1 };
+        if self.neg {
+            self.abs <= (mask >> 1) + 1 && v & mask == self.abs.wrapping_neg() & mask
+        } else {
+            self.abs <= mask && v & mask == self.abs
+        }
+    }
+
+    /// The number as decimal text.
+    fn text(&self) -> String { format!("{}{}", if self.neg { "-" } else { "" }, self.abs) }
+}
+
+/// Where an input of a value came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source { Memory(Input), Constant { at: usize } }
+
+/// An input with what it held. `expected`: it equals the value the assert expected.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Given { pub source: Source, pub bytes: Vec<u8>, pub shown: String, pub expected: bool }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Made {
+    /// The value itself is in the code: the step that makes it, `None` for the zero register.
+    Constant { at: Option<usize> },
+    /// The one input holds the value: nothing was computed.
+    Same(Input),
+    From(Given),
+    /// The digits of `text` at `addr` spell the value.
+    Parsed { text: String, addr: u64 },
+    Several(Vec<Given>),
+    Unfollowed(Why),
+}
+
+/// Why a value could not be followed to what made it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    /// An instruction the trace does not follow; `float` when it is scalar floating point.
+    Instruction { at: usize, float: bool },
+    /// A select of two zero registers: its 0, 1 or -1 is the answer of a comparison.
+    Comparison { at: usize },
+    /// An address on the stack.
+    StackAddress { at: usize },
+    /// The window ended before every register was accounted for.
+    Window,
+}
+
+/// What is followed: a number, or one byte of text; and whether the number is signed, when that is known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Value { Number { num: Num, signed: Option<bool> }, Byte(u8) }
+
+/// Judge a finished trace of `value`. `inputs` are its memory inputs with the bytes each load read, in the order the caller wants
+/// them listed; `constants` are the constants it reached, in running order; `expected` is the number the assert expected.
+///
+/// A memory input is what the value was computed from, and the constants beside it are not: a divisor or a mask is no input of the
+/// number. Only a trace with no memory input has its constants as its inputs. A trace that did not end (`End::Window`) or ended at an
+/// instruction that is not followed says so whatever it found, since what it found is not all there is.
+pub fn judge(trace: &Trace, inputs: &[(Input, Vec<u8>)], constants: &[Constant], value: &Value, expected: Option<&Num>) -> Made {
+    match &trace.end {
+        End::Window(_) => return Made::Unfollowed(Why::Window),
+        End::Unfollowed { at } => return Made::Unfollowed(Why::Instruction { at: *at, float: trace.float }),
+        End::Done => {}
+    }
+    let (number, signed, text_byte) = match value {
+        Value::Number { num, signed } => (Some(num), *signed, false),
+        Value::Byte(_) => (None, None, true),
+    };
+    // Whether an integer of `size` bytes is the number the assert expected. A byte of text is compared with no number.
+    let is_expected = |v: Option<u64>, size: usize| number.is_some() && expected.is_some_and(|e| v.is_some_and(|v| e.holds(v, size as u64)));
+    let input_given = |(input, bytes): &(Input, Vec<u8>)| Given {
+        source: Source::Memory(*input),
+        shown: show(bytes, signed, input.float, text_byte),
+        expected: !input.float && is_expected(le(bytes), bytes.len()),
+        bytes: bytes.clone(),
+    };
+    let constant_given = |c: &Constant| {
+        let bytes = c.value.to_le_bytes()[..(c.size as usize).min(8)].to_vec();
+        Given { source: Source::Constant { at: c.at }, shown: show(&bytes, signed, c.float, text_byte), expected: !c.float && is_expected(Some(c.value), c.size as usize), bytes }
+    };
+
+    if !inputs.is_empty() {
+        if let Some(num) = number {
+            if let Some((text, addr)) = parsed(inputs, num) { return Made::Parsed { text, addr }; }
+        }
+        return match inputs {
+            [(input, bytes)] if holds_bytes(value, bytes, input.float) => Made::Same(*input),
+            [one] => Made::From(input_given(one)),
+            many => Made::Several(many.iter().map(input_given).collect()),
+        };
+    }
+    // No memory input. A value that came from the stack pointer or a flag is not made of constants, whatever else it was made of.
+    if let Some(&at) = trace.others.first() {
+        return Made::Unfollowed(if trace.compared.contains(&at) { Why::Comparison { at } } else { Why::StackAddress { at } });
+    }
+    match constants {
+        [] if is_zero(value) => Made::Constant { at: None },
+        // Nothing the trace lists made it: an address from the code, or a vector literal. Say where the trace last was.
+        [] => match trace.trail.first().into_iter().chain(trace.bases.first()).max() {
+            Some(&at) => Made::Unfollowed(Why::Instruction { at, float: false }),
+            None => Made::Unfollowed(Why::Window),
+        },
+        [one] if !one.float && holds_constant(value, one) => Made::Constant { at: Some(one.at) },
+        [one] => Made::From(constant_given(one)),
+        many => Made::Several(many.iter().map(constant_given).collect()),
+    }
+}
+
+fn is_zero(value: &Value) -> bool {
+    match value { Value::Number { num, .. } => num.abs == 0, Value::Byte(b) => *b == 0 }
+}
+
+/// Whether `bytes`, an input's, are the value: a number as an integer of their width, a byte as that byte.
+fn holds_bytes(value: &Value, bytes: &[u8], float: bool) -> bool {
+    match value {
+        Value::Number { num, .. } => !float && le(bytes).is_some_and(|v| num.holds(v, bytes.len() as u64)),
+        Value::Byte(b) => bytes == [*b],
+    }
+}
+
+fn holds_constant(value: &Value, c: &Constant) -> bool {
+    match value {
+        Value::Number { num, .. } => num.holds(c.value, c.size),
+        Value::Byte(b) => c.size == 1 && c.value == u64::from(*b),
+    }
+}
+
+/// Up to 8 bytes as a little-endian integer.
+fn le(bytes: &[u8]) -> Option<u64> {
+    (!bytes.is_empty() && bytes.len() <= 8).then(|| bytes.iter().rev().fold(0u64, |v, &b| (v << 8) | u64::from(b)))
+}
+
+/// The run of text among the inputs that spells `num`, and the address of its first byte. The inputs must be one contiguous run of
+/// memory: text beside an unrelated input is a number computed from both, not a parse.
+fn parsed(inputs: &[(Input, Vec<u8>)], num: &Num) -> Option<(String, u64)> {
+    let runs = joined(&inputs.iter().map(|(i, _)| *i).collect::<Vec<_>>());
+    let &[(start, len)] = runs.as_slice() else { return None };
+    if len > 4096 { return None; }
+    let mut text = vec![0u8; len as usize];
+    for (input, bytes) in inputs {
+        let at = (input.addr - start) as usize;
+        let n = bytes.len().min(input.size as usize);
+        text[at..at + n].copy_from_slice(&bytes[..n]);
+    }
+    (0..text.len()).find_map(|i| {
+        let (from, to, found) = number_span(&text, i)?;
+        (found == *num).then(|| (String::from_utf8_lossy(&text[from..to]).into_owned(), start + from as u64))
+    })
+}
+
+/// How a value is shown. An integer in its operand's signedness; where that is not known, 4 and 8 bytes with the top bit set as
+/// negative. A float always with a decimal point. One byte of text as the string line of `chase` shows it, so the two agree on the same byte.
+fn show(bytes: &[u8], signed: Option<bool>, float: bool, text_byte: bool) -> String {
+    if text_byte && bytes.len() == 1 {
+        let b = bytes[0];
+        return if b.is_ascii() { format!("{:?}", b as char) } else { format!("{b:#04x}") };
+    }
+    if float && bytes.len() == 4 { return float_text(&format!("{:?}", f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))); }
+    if float && bytes.len() == 8 {
+        let mut raw = [0u8; 8];
+        raw.copy_from_slice(bytes);
+        return float_text(&format!("{:?}", f64::from_le_bytes(raw)));
+    }
+    let Some(v) = le(bytes) else {
+        // Wider than a register, or nothing: the bytes as one hexadecimal number, the last in memory first.
+        return format!("{:#x}", bytes.iter().rev().fold(0u128, |v, &b| (v << 8) | u128::from(b)));
+    };
+    let bits = 8 * bytes.len() as u32;
+    let top = (v >> (bits - 1)) & 1 == 1;
+    let negative = match signed { Some(s) => s && top, None => top && (bytes.len() == 4 || bytes.len() == 8) };
+    if negative { (((v << (64 - bits)) as i64) >> (64 - bits)).to_string() } else { v.to_string() }
+}
+
+/// A float's text with a decimal point: `7.0`, `1.0e21`. `NaN` and `inf` have none to give.
+fn float_text(debug: &str) -> String {
+    match debug.split_once('e') {
+        Some((mantissa, exponent)) if !mantissa.contains('.') => format!("{mantissa}.0e{exponent}"),
+        _ => debug.to_string(),
+    }
+}
+
+/// The number the text spells around byte `i`, which must be a digit: where its text starts (at its `-` when it has a sign) and the
+/// number.
+///
+/// `None` when the digits are next to a decimal point (`7.50`: neither 7 nor 50 is the number), or past `u64`. A `-` is a sign when
+/// nothing alphanumeric comes before it (`-57` in `"id":"-57"`, not `5-3` or `x-5`).
+pub fn digits_at(text: &[u8], i: usize) -> Option<(usize, Num)> {
+    let (start, _, num) = number_span(text, i)?;
+    Some((start, num))
+}
+
+/// `digits_at` with where the text ends too.
+fn number_span(text: &[u8], i: usize) -> Option<(usize, usize, Num)> {
+    if !text.get(i)?.is_ascii_digit() { return None; }
+    let mut first = i;
+    while first > 0 && text[first - 1].is_ascii_digit() { first -= 1; }
+    let signed = first > 0 && text[first - 1] == b'-' && (first < 2 || !text[first - 2].is_ascii_alphanumeric() && text[first - 2] != b'.');
+    let start = if signed { first - 1 } else { first };
+    let (end, num) = number_from(text, start)?;
+    Some((start, end, num))
+}
+
+/// The number whose text starts at `start`, which is its `-` or its first digit, and where that text ends.
+fn number_from(text: &[u8], start: usize) -> Option<(usize, Num)> {
+    let neg = *text.get(start)? == b'-';
+    let first = start + usize::from(neg);
+    if !text.get(first)?.is_ascii_digit() { return None; }
+    // The text before it must not run into it: another digit would make it the tail of a longer number, a point a fraction.
+    if start > 0 && (text[start - 1] == b'.' || text[start - 1].is_ascii_digit()) { return None; }
+    let digits = text[first..].iter().take_while(|b| b.is_ascii_digit()).count();
+    let end = first + digits;
+    if digits > 20 || text.get(end) == Some(&b'.') { return None; }
+    let abs = text[first..end].iter().try_fold(0u64, |v, &b| v.checked_mul(10)?.checked_add(u64::from(b - b'0')))?;
+    Some((end, Num { neg: neg && abs != 0, abs }))
+}
+
+/// The number the right side of an assert has where the left side's digits are: the text of `right` that starts where the one
+/// around byte `i` of `left` does. `7` against `x`, which has no digits there, gives `None`.
+pub fn expected_in(left: &[u8], right: &[u8], i: usize) -> Option<Num> {
+    let (start, _) = digits_at(left, i)?;
+    number_from(right, start).map(|(_, num)| num)
+}
+
+/// Which byte of the text of a parsed number to follow: the first that differs from the expected number's text when both have the
+/// same length, else the first.
+pub fn byte_to_follow(text: &str, expected: Option<&Num>) -> usize {
+    let Some(expected) = expected.map(Num::text) else { return 0 };
+    if expected.len() != text.len() { return 0; }
+    text.bytes().zip(expected.bytes()).position(|(a, b)| a != b).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn num(n: i64) -> Num { Num { neg: n < 0, abs: n.unsigned_abs() } }
+
+    fn number(n: i64) -> Value { Value::Number { num: num(n), signed: None } }
+
+    fn input(addr: u64, size: u64, at: usize) -> Input { Input { addr, size, at, float: false } }
+
+    fn constant(at: usize, value: u64, size: u64) -> Constant { Constant { at, value, size, float: false } }
+
+    fn done() -> Trace {
+        Trace {
+            inputs: vec![], trail: vec![], bases: vec![], others: vec![], compared: vec![], float: false, seed: vec![], from: 0, end: End::Done,
+        }
+    }
+
+    /// An input with the bytes of an integer of `size` bytes.
+    fn int(addr: u64, size: u64, at: usize, v: u64) -> (Input, Vec<u8>) { (input(addr, size, at), v.to_le_bytes()[..size as usize].to_vec()) }
+
+    /// A one-byte input at `addr` holding `b`.
+    fn byte(addr: u64, at: usize, b: u8) -> (Input, Vec<u8>) { (input(addr, 1, at), vec![b]) }
+
+    fn given_memory(i: (Input, Vec<u8>), shown: &str, expected: bool) -> Given {
+        Given { source: Source::Memory(i.0), bytes: i.1, shown: shown.to_string(), expected }
+    }
+
+    #[test]
+    fn a_number_is_held_by_bytes_of_its_own_width() {
+        assert!(num(201).holds(201, 4) && num(201).holds(0x1_0000_00c9, 4), "the low bytes only");
+        assert!(!num(201).holds(201, 0) && !num(201).holds(201, 9) && !num(0).holds(0, 0));
+        assert!(!num(300).holds(300, 1), "a number that does not fit is not held");
+        assert!(num(-5).holds(0xffff_fffb, 4) && num(-5).holds(u64::MAX - 4, 8) && num(-5).holds(0xfb, 1));
+        assert!(!num(-5).holds(5, 4) && !num(-5).holds(0xfb, 2), "two's complement in that many bytes");
+        assert!(num(-128).holds(0x80, 1) && !num(-129).holds(0x7f, 1), "the most negative number of a width");
+        assert!(num(0).holds(0, 1));
+    }
+
+    #[test]
+    fn the_number_around_a_digit() {
+        assert_eq!(digits_at(b"{\"id\":\"-57\"}", 8), Some((7, num(-57))));
+        assert_eq!(digits_at(b"{\"id\":\"-57\"}", 9), Some((7, num(-57))), "any digit of it");
+        assert_eq!(digits_at(b"{\"id\":\"-57\"}", 7), None, "the sign is no digit");
+        assert_eq!(digits_at(b"{\"id\":\"57\"}", 7), Some((7, num(57))));
+        assert_eq!(digits_at(b"5-3", 2), Some((2, num(3))), "after a digit, a dash is a minus, not a sign");
+        assert_eq!(digits_at(b"x-5", 2), Some((2, num(5))), "and after a letter");
+        assert_eq!(digits_at(b"7.50", 0), None);
+        assert_eq!(digits_at(b"7.50", 1), None);
+        assert_eq!(digits_at(b"7.50", 2), None);
+        assert_eq!(digits_at(b"7.50", 3), None, "neither 7 nor 50 is the number of 7.50");
+        assert_eq!(digits_at(b"abc", 1), None);
+        assert_eq!(digits_at(b"57", 2), None, "past the end");
+        let twenty = b"18446744073709551615";
+        assert_eq!(digits_at(twenty, 0), Some((0, Num { neg: false, abs: u64::MAX })));
+        assert_eq!(digits_at(b"18446744073709551616", 0), None, "past u64");
+        assert_eq!(digits_at(b"123456789012345678901", 0), None, "21 digits");
+        assert_eq!(digits_at(b"000000000000000000007", 0), None, "21 digits, though they fit");
+        assert_eq!(digits_at(b"00000000000000000007", 0), Some((0, num(7))), "20");
+        assert_eq!(digits_at(b"-0", 1), Some((0, Num { neg: false, abs: 0 })), "zero has no sign");
+    }
+
+    #[test]
+    fn the_number_the_other_side_has_where_the_digits_are() {
+        assert_eq!(expected_in(b"\"id\":\"7\"", b"\"id\":\"1\"", 6), Some(num(1)));
+        assert_eq!(expected_in(b"1250", b"999", 2), Some(num(999)));
+        assert_eq!(expected_in(b"7", b"x", 0), None);
+        assert_eq!(expected_in(b"x", b"7", 0), None, "no digit to start from");
+        assert_eq!(expected_in(b"id -7", b"id -9", 4), Some(num(-9)), "from where the sign starts");
+        assert_eq!(expected_in(b"id 7", b"id 7.5", 3), None, "the right side's text is no number there");
+        assert_eq!(expected_in(b"x5", b"95", 1), None, "the right side's digits run on from before");
+    }
+
+    #[test]
+    fn the_byte_to_follow_is_the_first_that_differs() {
+        assert_eq!(byte_to_follow("201", Some(&num(200))), 2);
+        assert_eq!(byte_to_follow("1000", Some(&num(999))), 0, "another length: the first");
+        assert_eq!(byte_to_follow("201", None), 0);
+        assert_eq!(byte_to_follow("301", Some(&num(201))), 0);
+        assert_eq!(byte_to_follow("-57", Some(&num(-58))), 2);
+        assert_eq!(byte_to_follow("57", Some(&num(57))), 0, "equal: the first");
+        assert_eq!(byte_to_follow("-57", Some(&num(57))), 0);
+        assert_eq!(byte_to_follow("123", Some(&num(456))), 0, "the first of several that differ");
+        assert_eq!(byte_to_follow("2010", Some(&num(200))), 0, "another length: the first, though they agree up to the end of the shorter");
+    }
+
+    #[test]
+    fn one_input_is_the_value_or_what_it_came_from() {
+        let mut t = done();
+        let x = int(0x9000, 4, 3, 200);
+        t.inputs = vec![input(0x9000, 4, 3)];
+        // another value: it came from the input, and the expected one is marked
+        assert_eq!(judge(&t, std::slice::from_ref(&x), &[], &number(201), Some(&num(200))), Made::From(given_memory(x.clone(), "200", true)));
+        assert_eq!(judge(&t, std::slice::from_ref(&x), &[], &number(201), Some(&num(199))), Made::From(given_memory(x.clone(), "200", false)));
+        assert_eq!(judge(&t, std::slice::from_ref(&x), &[], &number(201), None), Made::From(given_memory(x.clone(), "200", false)));
+        // the same value: nothing was computed
+        assert_eq!(judge(&t, &[int(0x9000, 4, 3, 201)], &[], &number(201), None), Made::Same(input(0x9000, 4, 3)));
+        // the same bytes of another width are another value
+        assert_eq!(judge(&t, &[int(0x9000, 2, 3, 201)], &[], &number(201), None), Made::Same(input(0x9000, 2, 3)));
+        assert!(matches!(judge(&t, &[int(0x9000, 4, 3, 201)], &[], &number(-55), None), Made::From(_)));
+        // a negative value is held by its two's complement
+        assert_eq!(judge(&t, &[int(0x9000, 4, 3, 0xffff_fffb)], &[], &number(-5), None), Made::Same(input(0x9000, 4, 3)));
+        // the sign is the operand's: 0xfffffffb is -5, or 4294967291 where it is unsigned
+        let signed = |s| Value::Number { num: num(4294967290), signed: s };
+        let Made::From(g) = judge(&t, &[int(0x9000, 4, 3, 0xffff_fffb)], &[], &signed(Some(false)), None) else { panic!() };
+        assert_eq!(g.shown, "4294967291");
+        let Made::From(g) = judge(&t, &[int(0x9000, 4, 3, 0xffff_fffb)], &[], &signed(Some(true)), None) else { panic!() };
+        assert_eq!(g.shown, "-5");
+    }
+
+    #[test]
+    fn text_that_spells_the_value_is_parsed() {
+        let mut t = done();
+        // three contiguous one-byte inputs, last loaded first
+        let three = [byte(0x9002, 1, b'1'), byte(0x9001, 2, b'0'), byte(0x9000, 3, b'2')];
+        t.inputs = three.iter().map(|i| i.0).collect();
+        assert_eq!(judge(&t, &three, &[], &number(201), None), Made::Parsed { text: "201".into(), addr: 0x9000 });
+        // the same bytes of a number that is not 201 are three inputs of it
+        let Made::Several(parts) = judge(&t, &three, &[], &number(7), None) else { panic!() };
+        assert_eq!(parts.iter().map(|g| g.shown.as_str()).collect::<Vec<_>>(), ["49", "48", "50"]);
+        assert!(parts.iter().all(|g| !g.expected));
+        // one eight-byte input that starts with the text
+        let line = (input(0x9000, 8, 0), b"201 OK\r\n".to_vec());
+        t.inputs = vec![line.0];
+        assert_eq!(judge(&t, std::slice::from_ref(&line), &[], &number(201), None), Made::Parsed { text: "201".into(), addr: 0x9000 });
+        assert!(matches!(judge(&t, std::slice::from_ref(&line), &[], &number(202), None), Made::From(_)));
+        // the text is found wherever it is in the input, and its address is its own
+        let mid = (input(0x9000, 8, 0), b"id=201\r\n".to_vec()[..8].to_vec());
+        assert_eq!(judge(&t, &[mid], &[], &number(201), None), Made::Parsed { text: "201".into(), addr: 0x9003 });
+        // a negative number
+        let minus = [byte(0x9000, 1, b'-'), byte(0x9001, 2, b'5')];
+        t.inputs = minus.iter().map(|i| i.0).collect();
+        assert_eq!(judge(&t, &minus, &[], &number(-5), None), Made::Parsed { text: "-5".into(), addr: 0x9000 });
+        // but the digits alone are not the number -5, and not 5 either once the minus is in the run
+        assert!(matches!(judge(&t, &minus, &[], &number(5), None), Made::Several(_)));
+        // text beside an unrelated input is a number computed from both, not a parse
+        let apart = [byte(0x9000, 1, b'7'), byte(0xa000, 2, b'7')];
+        t.inputs = apart.iter().map(|i| i.0).collect();
+        assert!(matches!(judge(&t, &apart, &[], &number(7), None), Made::Several(_)));
+    }
+
+    #[test]
+    fn two_inputs_are_listed_and_the_expected_one_is_marked() {
+        let mut t = done();
+        let (a, b) = (int(0x9000, 4, 1, 200), int(0xa000, 4, 2, 5));
+        t.inputs = vec![a.0, b.0];
+        assert_eq!(
+            judge(&t, &[a.clone(), b.clone()], &[], &number(205), Some(&num(200))),
+            Made::Several(vec![given_memory(a, "200", true), given_memory(b, "5", false)])
+        );
+    }
+
+    #[test]
+    fn with_no_input_the_constants_are_the_inputs() {
+        let t = done();
+        // the value itself is a constant in the code
+        assert_eq!(judge(&t, &[], &[constant(4, 201, 4)], &number(201), None), Made::Constant { at: Some(4) });
+        // another value: it came from the constant, and the expected one is marked
+        let from = |expected| Made::From(Given { source: Source::Constant { at: 4 }, bytes: vec![200, 0, 0, 0], shown: "200".into(), expected });
+        assert_eq!(judge(&t, &[], &[constant(4, 200, 4)], &number(201), Some(&num(200))), from(true));
+        assert_eq!(judge(&t, &[], &[constant(4, 200, 4)], &number(201), None), from(false));
+        // several, in the order they ran
+        let Made::Several(parts) = judge(&t, &[], &[constant(1, 500, 4), constant(2, 400, 4), constant(5, 1, 4)], &number(99), None) else { panic!() };
+        assert_eq!(parts.iter().map(|g| (g.source, g.shown.as_str())).collect::<Vec<_>>(), [
+            (Source::Constant { at: 1 }, "500"), (Source::Constant { at: 2 }, "400"), (Source::Constant { at: 5 }, "1"),
+        ]);
+        // a memory input is what the value was made of, and the constants beside it are a divisor or a mask
+        let mut t = done();
+        let x = int(0x9000, 4, 3, 200);
+        t.inputs = vec![x.0];
+        assert_eq!(judge(&t, std::slice::from_ref(&x), &[constant(1, 10, 4), constant(2, 3, 4)], &number(20), None), Made::From(given_memory(x, "200", false)));
+        // a float constant is never the value, and is shown as a float
+        let f = Constant { at: 0, value: 7.0f64.to_bits(), size: 8, float: true };
+        let Made::From(g) = judge(&done(), &[], &[f], &number(7), Some(&num(7))) else { panic!() };
+        assert_eq!((g.shown.as_str(), g.expected), ("7.0", false));
+    }
+
+    #[test]
+    fn a_value_with_nothing_behind_it_is_zero_or_not_known() {
+        let t = done();
+        assert_eq!(judge(&t, &[], &[], &number(0), None), Made::Constant { at: None });
+        assert_eq!(judge(&t, &[], &[], &Value::Byte(0), None), Made::Constant { at: None });
+        assert_eq!(judge(&t, &[], &[], &number(7), None), Made::Unfollowed(Why::Window), "nothing says where it was made");
+        // an address from the code or a vector literal: the last step the trace reached
+        let mut t = done();
+        t.trail = vec![5, 3];
+        t.bases = vec![7, 1];
+        assert_eq!(judge(&t, &[], &[], &number(7), None), Made::Unfollowed(Why::Instruction { at: 7, float: false }));
+        t.bases = vec![4];
+        assert_eq!(judge(&t, &[], &[], &number(7), None), Made::Unfollowed(Why::Instruction { at: 5, float: false }));
+    }
+
+    #[test]
+    fn a_stack_address_or_a_comparison_is_no_constant() {
+        let mut t = done();
+        t.others = vec![6, 2];
+        t.trail = vec![6, 2];
+        assert_eq!(judge(&t, &[], &[constant(1, 4, 4)], &number(4), None), Made::Unfollowed(Why::StackAddress { at: 6 }));
+        t.compared = vec![6];
+        assert_eq!(judge(&t, &[], &[constant(1, 4, 4)], &number(4), None), Made::Unfollowed(Why::Comparison { at: 6 }));
+        // the value is not made of constants alone even if it is 0
+        assert_eq!(judge(&t, &[], &[], &number(0), None), Made::Unfollowed(Why::Comparison { at: 6 }));
+        // with an input, the input is what it was made from
+        let x = int(0x9000, 4, 3, 1);
+        assert_eq!(judge(&t, std::slice::from_ref(&x), &[], &number(1), None), Made::Same(x.0));
+    }
+
+    #[test]
+    fn a_trace_that_did_not_finish_says_why_whatever_it_found() {
+        let x = int(0x9000, 4, 3, 200);
+        let mut t = done();
+        t.inputs = vec![x.0];
+        t.end = End::Unfollowed { at: 9 };
+        assert_eq!(judge(&t, std::slice::from_ref(&x), &[], &number(200), None), Made::Unfollowed(Why::Instruction { at: 9, float: false }));
+        t.float = true;
+        assert_eq!(judge(&t, std::slice::from_ref(&x), &[], &number(200), None), Made::Unfollowed(Why::Instruction { at: 9, float: true }));
+        t.end = End::Window(vec![]);
+        assert_eq!(judge(&t, &[x], &[constant(1, 200, 4)], &number(200), None), Made::Unfollowed(Why::Window));
+    }
+
+    #[test]
+    fn a_byte_of_text_is_compared_with_a_byte() {
+        let mut t = done();
+        let b = byte(0x9000, 1, b'b');
+        t.inputs = vec![b.0];
+        assert_eq!(judge(&t, std::slice::from_ref(&b), &[], &Value::Byte(b'b'), None), Made::Same(b.0));
+        assert_eq!(judge(&t, std::slice::from_ref(&b), &[], &Value::Byte(b'c'), Some(&num(98))), Made::From(given_memory(b, "'b'", false)), "a byte is not an expected number");
+        assert_eq!(judge(&done(), &[], &[constant(2, 98, 1)], &Value::Byte(b'b'), None), Made::Constant { at: Some(2) });
+        assert!(matches!(judge(&done(), &[], &[constant(2, 98, 4)], &Value::Byte(b'b'), None), Made::From(_)), "a constant of another width");
+    }
+
+    #[test]
+    fn values_are_shown_in_their_signedness_floats_with_a_point_and_text_bytes_as_characters() {
+        let int = |v: u64, size: usize, signed| show(&v.to_le_bytes()[..size], signed, false, false);
+        // an integer in the operand's signedness
+        assert_eq!(int(0xffff_fffe, 4, Some(true)), "-2");
+        assert_eq!(int(0xffff_fffe, 4, Some(false)), "4294967294");
+        assert_eq!(int(0xfffe, 2, Some(true)), "-2");
+        assert_eq!(int(0x80, 1, Some(true)), "-128");
+        assert_eq!(int(0x80, 1, Some(false)), "128");
+        assert_eq!(int(7, 4, Some(true)), "7");
+        // where the type is not known, 4 and 8 bytes with the top bit set are negative, and other widths are not
+        assert_eq!(int(0xffff_fffe, 4, None), "-2");
+        assert_eq!(int(u64::MAX - 1, 8, None), "-2");
+        assert_eq!(int(0xfffe, 2, None), "65534");
+        assert_eq!(int(0x80, 1, None), "128");
+        assert_eq!(int(0x7fff_ffff, 4, None), "2147483647");
+        // wider than a register: hexadecimal
+        let sixteen: Vec<u8> = (1..=16).collect();
+        assert_eq!(show(&sixteen, None, false, false), "0x100f0e0d0c0b0a090807060504030201", "the last byte in memory first");
+        // a float always has a decimal point
+        assert_eq!(show(&7.0f32.to_le_bytes(), None, true, false), "7.0");
+        assert_eq!(show(&7.0f64.to_le_bytes(), None, true, false), "7.0");
+        assert_eq!(show(&0.5f64.to_le_bytes(), None, true, false), "0.5");
+        assert_eq!(show(&1e21f64.to_le_bytes(), None, true, false), "1.0e21");
+        assert_eq!(show(&(-2.5f32).to_le_bytes(), Some(false), true, false), "-2.5");
+        // the float input of 4 bytes through `judge`
+        let mut t = done();
+        let f = (Input { addr: 0x9000, size: 4, at: 0, float: true }, 7.0f32.to_le_bytes().to_vec());
+        t.inputs = vec![f.0];
+        let Made::From(g) = judge(&t, &[f], &[], &number(7), Some(&num(7))) else { panic!("a float is never the integer") };
+        assert_eq!((g.shown.as_str(), g.expected), ("7.0", false));
+        // a byte of a string as the string line shows it: a character, or hexadecimal where it is not ASCII
+        let text = |b: u8| show(&[b], None, false, true);
+        assert_eq!(text(b'b'), "'b'");
+        assert_eq!(text(b' '), "' '");
+        assert_eq!(text(b'\n'), "'\\n'");
+        assert_eq!(text(0x1b), "'\\u{1b}'");
+        assert_eq!(text(0xe9), "0xe9");
+        // and a byte that is not alone in its input is a number
+        assert_eq!(show(&[b'a', 0], None, false, true), "97");
+    }
+
+    #[test]
+    fn a_float_is_never_the_integer_its_bits_are() {
+        let bits = i64::from(7.0f32.to_bits());
+        let mut t = done();
+        let f = (Input { addr: 0x9000, size: 4, at: 0, float: true }, 7.0f32.to_le_bytes().to_vec());
+        t.inputs = vec![f.0];
+        let Made::From(g) = judge(&t, std::slice::from_ref(&f), &[], &number(bits), Some(&num(bits))) else { panic!("an input that is a float is not the same integer") };
+        assert_eq!((g.shown.as_str(), g.expected), ("7.0", false));
+        let c = Constant { at: 3, value: 7.0f64.to_bits(), size: 8, float: true };
+        let bits = 7.0f64.to_bits() as i64;
+        let Made::From(g) = judge(&done(), &[], &[c], &number(bits), Some(&num(bits))) else { panic!("a float constant is not the same integer") };
+        assert_eq!((g.shown.as_str(), g.expected, g.source), ("7.0", false, Source::Constant { at: 3 }));
+    }
+
+    #[test]
+    fn a_constant_is_compared_in_its_own_width() {
+        // movn w1, #4: 0xfffffffb is -5 in a word
+        let c = constant(2, 0xffff_fffb, 4);
+        assert_eq!(judge(&done(), &[], &[c], &number(-5), None), Made::Constant { at: Some(2) });
+        let Made::From(g) = judge(&done(), &[], &[c], &number(7), Some(&num(-5))) else { panic!() };
+        assert_eq!((g.shown.as_str(), g.expected), ("-5", true));
+        // and a constant of a byte is a byte of text
+        assert_eq!(judge(&done(), &[], &[constant(2, 98, 1)], &Value::Byte(b'b'), None), Made::Constant { at: Some(2) });
+    }
+
+    #[test]
+    fn constants_beside_an_input_do_not_decide_whether_it_is_the_value() {
+        let mut t = done();
+        let x = int(0x9000, 4, 3, 201);
+        t.inputs = vec![x.0];
+        assert_eq!(judge(&t, &[x], &[constant(1, 10, 4)], &number(201), None), Made::Same(input(0x9000, 4, 3)));
+    }
+
+    #[test]
+    fn text_is_parsed_up_to_a_size_and_by_the_bytes_the_input_covers() {
+        let mut t = done();
+        // a run of 4096 bytes is parsed, one of 4097 is not
+        let mut big = b"201".to_vec();
+        big.resize(4096, b' ');
+        let run = (input(0x9000, 4096, 0), big.clone());
+        t.inputs = vec![run.0];
+        assert_eq!(judge(&t, std::slice::from_ref(&run), &[], &number(201), None), Made::Parsed { text: "201".into(), addr: 0x9000 });
+        big.push(b' ');
+        let run = (input(0x9000, 4097, 0), big);
+        t.inputs = vec![run.0];
+        assert!(matches!(judge(&t, std::slice::from_ref(&run), &[], &number(201), None), Made::From(_)));
+        // a load that read more bytes than the input covers: only the covered ones are text
+        let wide = (input(0x9000, 1, 0), b"2010".to_vec());
+        t.inputs = vec![wide.0];
+        assert_eq!(judge(&t, &[wide], &[], &number(2), None), Made::Parsed { text: "2".into(), addr: 0x9000 });
+    }
+}
