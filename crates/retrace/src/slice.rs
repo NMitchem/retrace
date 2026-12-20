@@ -57,7 +57,8 @@ pub struct Trace {
     pub bases: Vec<usize>,
     /// Steps reached, last to first, that took a value this does not follow: the stack pointer (`add x0, sp, #16`,
     /// `mov x29, sp`), or a select of two zero registers, whose 0, 1 or -1 comes from a comparison (`cset`). A step that is
-    /// arithmetic is in `trail` too.
+    /// arithmetic is in `trail` too. A select of one zero register is not listed: where it takes the zero side the value is
+    /// a constant in the code, and where it takes the other side it is a copy of that register, which is followed.
     pub others: Vec<usize>,
     pub end: End,
 }
@@ -119,11 +120,9 @@ pub fn address_seed(step: &Step) -> Vec<Live> {
     out
 }
 
-/// What step `i` left in the register it wrote: the destination of an arithmetic word, a move or a single-register load;
-/// the base register of a load or store that updates it. `None` when the step has no such register, or no step follows it.
-pub fn result(steps: &[Step], i: usize) -> Option<u64> {
-    let word = steps.get(i)?.word;
-    let next = steps.get(i + 1)?;
+/// The general register a word writes that `result` reads: the destination of an arithmetic word, a move or a single-register
+/// load; the base register of a load or store that updates it. `None` when it has no such register.
+fn destination(word: u32) -> Option<u8> {
     let insn = decode(word);
     let rd = match &insn {
         Insn::Load { base, .. } | Insn::Store { base, .. } if writes_back(&insn) => *base,
@@ -132,26 +131,49 @@ pub fn result(steps: &[Step], i: usize) -> Option<u64> {
         Insn::Other if computes_x(word, (word & 31) as u8) => (word & 31) as u8,
         _ => return None,
     };
-    (rd != 31).then(|| next.x[rd as usize])
+    (rd != 31).then_some(rd)
+}
+
+/// What step `i` left in the register it wrote (`destination`). `None` when the step has no such register, or no step
+/// follows it.
+pub fn result(steps: &[Step], i: usize) -> Option<u64> {
+    let rd = destination(steps.get(i)?.word)?;
+    Some(steps.get(i + 1)?.x[rd as usize])
 }
 
 /// The step that turned `expected` into `followed`: going through `trail` in the order it ran, up to the first step whose
 /// result is `followed`, the one after the last whose result is `expected` (the first step when none is). Only the low
 /// `size` bytes of a result count, so a value that a register holds sign-extended or with other bits above it is still
-/// found. `None` when no step's result is `followed`, and when the result of a step cannot be read before one is: which
-/// step changed the value is then not known.
+/// found. `None` when no step's result is `followed`.
+///
+/// Only a step that depends on an input is considered, for the value it held and for the change: a number added or a
+/// table's address built beside the value (`movz`, `movk`, `adrp`) may belong to another line, and naming it would be a
+/// wrong line. A step depends on an input when tracing its own result back finds one; one that does not is passed over
+/// whatever its result is, so a constant equal to `followed` is not named either, and a trail of constants alone gives `None`.
+///
+/// The last step of a window has no step after it to show its result, so it is not tested, and nothing is lost by that:
+/// no step of the trail runs after it.
 pub fn changed_at(steps: &[Step], trail: &[usize], expected: u64, followed: u64, size: u64) -> Option<usize> {
+    debug_assert!(size > 0, "changed_at: size is the width of the value in bytes");
     let mask = if size >= 8 { u64::MAX } else { (1u64 << (8 * size)) - 1 };
     let (expected, followed) = (expected & mask, followed & mask);
-    let mut changer = *trail.last()?;
-    let mut next = false;
+    // One trace of the step's own result back; asked only where the answer can change, since each one reads the window.
+    let depends = |i: usize, rd: u8| {
+        let seed = [Live { reg: Reg::X(rd), lo: 0, hi: size.min(8) }];
+        !trace_back(steps, i + 1, &seed).inputs.is_empty()
+    };
+    // The step after the last one that depends on an input and held the expected value, or the first that depends on one.
+    let mut changer = None;
+    let mut after_holder = false;
     for &i in trail.iter().rev() {
-        // Each step with the right value makes the one after it the candidate. The first step with the followed value ends
-        // the search, so a right value that comes back after it is never reached.
-        if next { changer = i; }
-        let value = result(steps, i)? & mask;
-        if value == followed { return Some(changer); }
-        next = value == expected;
+        // A step with no general register to write, a vector constant, has no input.
+        let Some(rd) = destination(steps.get(i)?.word) else { continue };
+        let Some(value) = result(steps, i).map(|v| v & mask) else { continue };
+        if value != followed && value != expected && changer.is_some() && !after_holder { continue; }
+        if !depends(i, rd) { continue; }
+        if after_holder || changer.is_none() { changer = Some(i); }
+        if value == followed { return changer; }
+        after_holder = value == expected;
     }
     None
 }
@@ -1066,19 +1088,24 @@ mod tests {
         assert_eq!((result(&w, 0), result(&w, 1)), (Some(0x9008), Some(0x55)));
     }
 
-    /// A window of `add x0, x0, #1` words, one per result and a `nop` after them, in which the step after step `i` sees
-    /// `results[i]` in x0; with the trail that names them, last to first.
+    /// A window of `ldr x0, [x2]` and then one `add x0, x0, #1` per value and a `nop`, in which the step after the add for
+    /// `values[i]` sees `values[i]` in x0: every add depends on the load. With the trail that names the adds, last to first.
     fn results(values: &[u64]) -> (Vec<Step>, Vec<usize>) {
-        let mut spec: Vec<(u32, &[(u8, u64)])> = values.iter().map(|_| (0x91000400u32, &[][..])).collect();
+        let mut spec: Vec<(u32, &[(u8, u64)])> = vec![(0xf9400040, &[(2, 0x9000)])];
+        spec.extend(values.iter().map(|_| (0x91000400u32, &[][..])));
         spec.push((0xd503201f, &[]));
         let mut w = win(&spec);
-        for (i, v) in values.iter().enumerate() { w[i + 1].x[0] = *v; }
-        (w, (0..values.len()).rev().collect())
+        for (i, v) in values.iter().enumerate() { w[i + 2].x[0] = *v; }
+        (w, (1..=values.len()).rev().collect())
     }
 
     #[test]
     fn changed_at_is_the_step_after_the_last_right_result_before_the_first_wrong_one() {
-        let at = |values: &[u64], expected, followed, size| { let (w, trail) = results(values); changed_at(&w, &trail, expected, followed, size) };
+        // The answer is the index of a value in `values`.
+        let at = |values: &[u64], expected, followed, size| {
+            let (w, trail) = results(values);
+            changed_at(&w, &trail, expected, followed, size).map(|i| i - 1)
+        };
         // the value was 200 and turned into 201 at the one step there is
         assert_eq!(at(&[201], 200, 201, 8), Some(0));
         // 200 shifted left and then back, the right value from the second step on, then wrong: the third step
@@ -1100,18 +1127,70 @@ mod tests {
         assert_eq!(at(&[], 200, 201, 8), None);
     }
 
+    /// The step `changed_at` names for the trace of x8 over `words`, with `sets` as in `win`, from `expected` to `followed`, and the trail.
+    fn changed(words: &[(u32, &[(u8, u64)])], end: usize, expected: u64, followed: u64, size: u64) -> (Option<usize>, Vec<usize>) {
+        let w = win(words);
+        let t = trace_back(&w, end, &[live(8)]);
+        assert_eq!(t.end, End::Done, "every register is accounted for");
+        (changed_at(&w, &t.trail, expected, followed, size), t.trail)
+    }
+
     #[test]
-    fn a_result_that_cannot_be_read_decides_nothing_after_it() {
-        // nothing follows the last step, so its result is unknown
-        let (mut w, _) = results(&[200, 5]);
+    fn a_constant_beside_the_value_is_not_what_changed_it() {
+        // movz w9, #1; ldr w8, [x1] (200); add w8, w8, w9 (201): the add changed it, not the movz of the number it added
+        let (at, trail) = changed(&[(0x52800029, &[(1, 0x9000)]), (0xb9400028, &[(9, 1)]), (0x0b090108, &[(8, 200)]), (0xd503201f, &[(8, 201)])], 3, 200, 201, 4);
+        assert_eq!((at, trail), (Some(2), vec![2, 0]));
+        // The same constant built by movz and movk, before the load and after it: x9 is 1 and then 0x10001, x8 is 200 and then 65737
+        // movz x9, #1; movk x9, #1, lsl #16; ldr x8, [x1]; add x8, x8, x9
+        let before = [(0xd2800029u32, &[(1, 0x9000)][..]), (0xf2a00029, &[(9, 1)]), (0xf9400028, &[(9, 0x1_0001)]), (0x8b090108, &[(8, 200)]), (0xd503201f, &[(8, 65737)])];
+        let (at, trail) = changed(&before, 4, 200, 65737, 8);
+        assert_eq!((at, trail), (Some(3), vec![3, 1, 0]));
+        // ldr x8, [x1]; movz x9, #1; movk x9, #1, lsl #16; add x8, x8, x9
+        let after = [(0xf9400028u32, &[(1, 0x9000)][..]), (0xd2800029, &[(8, 200)]), (0xf2a00029, &[(9, 1)]), (0x8b090108, &[(9, 0x1_0001)]), (0xd503201f, &[(8, 65737)])];
+        let (at, trail) = changed(&after, 4, 200, 65737, 8);
+        assert_eq!((at, trail), (Some(3), vec![3, 2, 1]));
+        // A table's address built by adrp and add, before and after the load: adrp x9, 0x4000; add x9, x9, #16; ldr x8, [x1]; add x8, x8, x9
+        let before = [(0x90000029u32, &[(1, 0x9000)][..]), (0x91004129, &[(9, 0x4000)]), (0xf9400028, &[(9, 0x4010)]), (0x8b090108, &[(8, 200)]), (0xd503201f, &[(8, 16600)])];
+        let (at, trail) = changed(&before, 4, 200, 16600, 8);
+        assert_eq!((at, trail), (Some(3), vec![3, 1]));
+        let after = [(0xf9400028u32, &[(1, 0x9000)][..]), (0x90000029, &[(8, 200)]), (0x91004129, &[(9, 0x4000)]), (0x8b090108, &[(9, 0x4010)]), (0xd503201f, &[(8, 16600)])];
+        let (at, trail) = changed(&after, 4, 200, 16600, 8);
+        assert_eq!((at, trail), (Some(3), vec![3, 2]));
+        // A constant equal to the expected value is not the last step that held it. ldr w8, [x1] (0); add w8, w8, #1 (1);
+        // movz w9, #200; add w8, w8, w9 (201): of the data's steps the first, the add of 1, is the first to take 0 away
+        let (at, trail) = changed(&[(0xb9400028, &[(1, 0x9000)]), (0x11000508, &[(8, 0)]), (0x52801909, &[(8, 1)]), (0x0b090108, &[(9, 200)]), (0xd503201f, &[(8, 201)])], 4, 200, 201, 4);
+        assert_eq!((at, trail), (Some(1), vec![3, 2, 1]));
+        // A constant that is the followed value is not named either: movz w9, #201; ldr w8, [x1] (0); add w8, w8, w9 (201)
+        let (at, trail) = changed(&[(0x52801929, &[(1, 0x9000)]), (0xb9400028, &[(9, 201)]), (0x0b090108, &[(8, 0)]), (0xd503201f, &[(8, 201)])], 3, 200, 201, 4);
+        assert_eq!((at, trail), (Some(2), vec![2, 0]));
+        // a trail of constants alone has no step that changed anything: movz x8, #1; movk x8, #1, lsl #16
+        let (at, trail) = changed(&[(0xd2800028, &[]), (0xf2a00028, &[(8, 1)]), (0xd503201f, &[(8, 0x1_0001)])], 2, 200, 0x1_0001, 8);
+        assert_eq!((at, trail), (None, vec![1, 0]));
+        // and the plain case, where the data is 1 and the add of the constant 200 is the only step: ldr w8, [x1]; movz w9, #200; add w8, w8, w9
+        let (at, trail) = changed(&[(0xb9400028, &[(1, 0x9000)]), (0x52801909, &[(8, 1)]), (0x0b090108, &[(9, 200)]), (0xd503201f, &[(8, 201)])], 3, 200, 201, 4);
+        assert_eq!((at, trail), (Some(2), vec![2, 1]));
+    }
+
+    #[test]
+    fn a_step_whose_result_cannot_be_read_is_not_tested() {
+        // nothing follows the last step, so its result is unknown: it is not tested, and the one before it still is
+        let (mut w, trail) = results(&[200, 5]);
         w.pop();
-        assert_eq!(changed_at(&w, &[1, 0], 5, 200, 8), Some(0), "the followed value is found before the unknown result");
-        assert_eq!(changed_at(&w, &[1, 0], 200, 7, 8), None, "which step changed it is not known");
-        // nop, add, nop: the nop has no result, and it is not skipped over
-        let mut w = win(&[(0xd503201f, &[]), (0x91000400, &[]), (0xd503201f, &[])]);
-        w[2].x[0] = 7;
-        assert_eq!(changed_at(&w, &[1, 0], 5, 7, 8), None);
-        assert_eq!(changed_at(&w, &[1], 5, 7, 8), Some(1));
+        assert_eq!(changed_at(&w, &trail, 5, 200, 8), Some(1), "the followed value is found before the unknown result");
+        assert_eq!(changed_at(&w, &trail, 200, 5, 8), None, "5 is the unknown result");
+        // A step with no result and no input, a vector constant, is no candidate and does not make the answer unknown:
+        // ldr x0, [x2]; movi v0.2d, #0; add x0, x0, #1; nop
+        let words = [(0xf9400040u32, &[(2, 0x9000)][..]), (0x6f00e400, &[]), (0x91000400, &[]), (0xd503201f, &[(0, 7)])];
+        let w = win(&words);
+        assert_eq!(changed_at(&w, &[2, 1], 5, 7, 8), Some(2));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "size")]
+    fn changed_at_is_asked_for_a_width() {
+        let (w, trail) = results(&[1]);
+        changed_at(&w, &trail, 0, 1, 0);
     }
 
     #[test]
