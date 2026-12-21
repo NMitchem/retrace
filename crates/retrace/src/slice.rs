@@ -3354,6 +3354,12 @@ mod tests {
         let w = Seq::new(&[]).then(mov(8, 35), &[(8, 35)]).then(0x5280_0149, &[(9, 10)]).then(0x9000_000b, &[(11, 0x4000)]).then(0x9101_016b, &[(11, 0x4040)])
             .then(0x1ac9_090a, &[(10, 3)]).then(0x4b0a_0108, &[(8, 32)]).then(0xb940_016a, &[(10, 3)]).then(0x2a0a_0108, &[(8, 35)]).then(0x321c_0500, &[(0, 0x33)]).end();
         assert_eq!(held_text(&w, 0x33, 35), Some(Held::Step(7)));
+        // nor is a number less something no rule follows: 35 - (10 ^ 9) or-ed with a loaded 3 is 35: mov w8, #35; mov w9, #10; mov w12, #9; adrp x11; add x11,
+        // x11, #0x40; eor w10, w9, w12; sub w8, w8, w10; ldr w10, [x11] (3); orr w8, w8, w10; orr w0, w8, #0x30
+        let w = Seq::new(&[]).then(mov(8, 35), &[(8, 35)]).then(0x5280_0149, &[(9, 10)]).then(mov(12, 9), &[(12, 9)]).then(0x9000_000b, &[(11, 0x4000)])
+            .then(0x9101_016b, &[(11, 0x4040)]).then(0x4a0c_012a, &[(10, 3)]).then(0x4b0a_0108, &[(8, 32)]).then(0xb940_016a, &[(10, 3)])
+            .then(0x2a0a_0108, &[(8, 35)]).then(0x321c_0500, &[(0, 0x33)]).end();
+        assert_eq!(held_text(&w, 0x33, 35), Some(Held::Step(8)));
         // and a multiple of a quotient of another number is none either: 35 - 5 / 10 * 10 or-ed with 0x20 is 35: mov w8, #5; mov w11, #35; mov w9, #10; adrp
         // x15; add x15, x15, #0x40; udiv w10, w8, w9; mul w10, w10, w9; sub w12, w11, w10; ldr w14, [x15]; orr w12, w12, w14; orr w0, w12, #0x30
         let w = Seq::new(&[]).then(mov(8, 5), &[(8, 5)]).then(mov(11, 35), &[(11, 35)]).then(0x5280_0149, &[(9, 10)]).then(0x9000_000f, &[(15, 0x4000)])
@@ -3444,6 +3450,18 @@ mod tests {
         let scaled = less_one_plus_flag(57).then(0x9000_000c, &[(12, 0x4000)]).then(0x9100_418c, &[(12, 0x4010)]).then(0x2a00_03ed, &[(13, 57)])
             .then(0x786d_798f, &[(15, 0x3735)]);
         assert_eq!(held_entry(scaled, 57), Some(Held::Step(4)));
+    }
+
+    #[test]
+    fn an_index_that_equals_the_number_is_a_doubt_whatever_the_rest_of_the_address_finds() {
+        // `rows[x][n]` with n = x - 1 + (y != 0): the row leads to the x that equals the number, and the index is the number made from it, so the x is not
+        // where it was made. ldr w4, [x19] beside the rest; adrp x6; add x6, x6, #16; lsl x5, x4, #6; add x6, x6, x5; then ldrb w15, [x6, w0, uxtw], or
+        // add x13, x6, w0, uxtw; ldrb w15, [x13].
+        let row = || less_one_plus_flag(57).then(0xb940_0264, &[(4, 57)]).then(0x9000_0006, &[(6, 0x4000)]).then(0x9100_40c6, &[(6, 0x4010)])
+            .then(0xd37a_e485, &[(5, 57 << 6)]).then(0x8b05_00c6, &[(6, 0x4010 + (57 << 6))]);
+        let loaded = row().then(0x3860_48cf, &[(15, 0x37)]);
+        let added = row().then(0x8b20_40cd, &[(13, 0x4010 + (57 << 6) + 57)]).then(0x3940_01af, &[(15, 0x37)]);
+        assert_eq!([held_entry(loaded, 57), held_entry(added, 57)], [None, None]);
     }
 
     #[test]
