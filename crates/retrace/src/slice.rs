@@ -571,7 +571,8 @@ pub enum Held { Step(usize), Input(Input), Constant(Constant) }
 const HELD_LOOKS: usize = 4096;
 
 /// The deepest the walk recurses, from one side to the sides behind it. A debug build's test thread has 2 MiB of stack, and a chain of two
-/// thousand adds overflowed it; a number that was made by more steps than this behind the digit is not known.
+/// thousand adds overflowed it; a number that was made by more steps than this behind the digit is not known. The search for divisions
+/// recurses beside it, and has the same bound (`nested`).
 const HELD_DEPTH: usize = 256;
 
 /// Where `trace` held the number `n`: the step that made it, the input it was read from, or the constant it is. `None` is "not known" and
@@ -605,7 +606,8 @@ const HELD_DEPTH: usize = 256;
 ///    same goes for a table's address when its index has one in it. An index scaled by the size of the access (`ldrh w0, [x8, x9, lsl #1]`)
 ///    is the entry number, and is looked at as any operand is.
 /// 5. **How deep.** The walk goes at most `HELD_DEPTH` sides down from one to the next, and looks at most `HELD_LOOKS` registers, for the
-///    two runs of 6 together; a number made further back than that is not known.
+///    two runs of 6 together; a number made further back than that is not known. Nor is one where the search for the divisions of 6 goes
+///    deeper than `HELD_DEPTH` calls.
 /// 6. **Agreement.** Decimal digits come from a number only by a division by a power of ten, so at a step that combines a digit with anything
 ///    else the number is behind the digit, and a digit or-ed with data that equals the number by chance (`3 | 0x20` is the number 35) is no
 ///    place the number was made. The walk is run again with that rule: a side that has such a division behind it answers alone, and the
@@ -621,7 +623,8 @@ fn held_by(steps: &[Step], trace: &Trace, n: &Num, text: Option<u8>, agree: bool
     if trace.end != End::Done { return None; }
     if text.is_some() && !matches!(trace.seed.as_slice(), [one] if one.hi == one.lo + 1) { return None; }
     let mut walk = Walk {
-        steps, n, looks: 0, depth: 0, made: HashMap::new(), done: HashMap::new(), neutral: HashMap::new(), divides: HashMap::new(), decimal: false,
+        steps, n, looks: 0, depth: 0, searching: 0, too_deep: false, made: HashMap::new(), done: HashMap::new(), neutral: HashMap::new(),
+        divides: HashMap::new(), decimal: false,
     };
     let Out::Found(first) = walk.run(trace, text) else { return None };
     if !agree { return Some(first); }
@@ -629,6 +632,7 @@ fn held_by(steps: &[Step], trace: &Trace, n: &Num, text: Option<u8>, agree: bool
     // kept, since it was found by the other rule.
     (walk.decimal, walk.done) = (true, HashMap::new());
     match walk.run(trace, text) {
+        _ if walk.too_deep => None,
         Out::Found(other) if !same_place(&first, &other) => None,
         _ => Some(first),
     }
@@ -722,6 +726,9 @@ struct Walk<'a> {
     looks: usize,
     /// How many sides deep the walk is.
     depth: usize,
+    /// How many calls deep the search for divisions is (`nested`), and whether it ever gave up at the bound.
+    searching: usize,
+    too_deep: bool,
     made: HashMap<(usize, u8, u64, u64), Made>,
     /// Keyed by the step, the register, the bytes read, and whether the side may be a digit (`side_with`).
     done: HashMap<(usize, u8, u64, bool), Out>,
@@ -880,21 +887,24 @@ impl Walk<'_> {
             },
             // sub, subs of a shifted register
             0b01011 if (w >> 30) & 1 == 1 && (w >> 21) & 1 == 0 && rm != 31 && rn != 31 => {
-                // What is taken away is made by something and not the quotient itself (`n - n / 10` is no digit), and that something has a division
-                // behind it, of the number the sub reads.
-                let Kind::Step(taken) = self.made(k, Live { reg: Reg::X(rm), lo: 0, hi: natural }).kind else { return None };
-                if self.division_edges(taken).is_some() { return None; }
-                let carry = carriers(&self.steps[taken], self.n.neg)?;
-                let mask = byte_mask(natural);
-                let same = carry.regs.into_iter().filter(|&(r, _)| r != 31).any(|(r, hi)| {
-                    let Some(d) = self.division_behind(taken, Live { reg: Reg::X(r), lo: 0, hi }, 0) else { return false };
-                    let Some(edges) = self.division_edges(d) else { return false };
-                    edges.iter().any(|&(e, _)| self.steps[d].x[e as usize] & mask == self.steps[k].x[rn as usize] & mask)
-                });
-                same.then(|| vec![(rn, natural)])
+                self.nested(|walk| walk.takes_away_a_multiple(k, rn, rm, natural).then(|| vec![(rn, natural)]))
             }
             _ => None,
         }
+    }
+
+    /// Whether the `sub` at step `k` takes away from `rn` a multiple of a quotient of `rn`: `rm` is made by something and not the quotient itself
+    /// (`n - n / 10` is no digit), and that something has a division behind it, of the number the sub reads.
+    fn takes_away_a_multiple(&mut self, k: usize, rn: u8, rm: u8, natural: u64) -> bool {
+        let Kind::Step(taken) = self.made(k, Live { reg: Reg::X(rm), lo: 0, hi: natural }).kind else { return false };
+        if self.division_edges(taken).is_some() { return false; }
+        let Some(carry) = carriers(&self.steps[taken], self.n.neg) else { return false };
+        let mask = byte_mask(natural);
+        carry.regs.into_iter().filter(|&(r, _)| r != 31).any(|(r, hi)| {
+            let Some(d) = self.division_behind(taken, Live { reg: Reg::X(r), lo: 0, hi }, 0) else { return false };
+            let Some(edges) = self.division_edges(d) else { return false };
+            edges.iter().any(|&(e, _)| self.steps[d].x[e as usize] & mask == self.steps[k].x[rn as usize] & mask)
+        })
     }
 
     /// The first division among the makers of `live` as step `at` reads it, going back through at most `DIVISION_HOPS` steps from one operand to
@@ -911,9 +921,24 @@ impl Walk<'_> {
             None
         } else {
             let carry = carriers(&self.steps[k], self.n.neg);
-            carry.and_then(|c| c.regs.into_iter().filter(|&(r, _)| r != 31).find_map(|(r, hi)| self.division_behind(k, Live { reg: Reg::X(r), lo: 0, hi }, hops + 1)))
+            carry.and_then(|c| self.nested(|walk| {
+                c.regs.into_iter().filter(|&(r, _)| r != 31).find_map(|(r, hi)| walk.division_behind(k, Live { reg: Reg::X(r), lo: 0, hi }, hops + 1))
+            }))
         };
         if hops == 0 { self.divides.insert(key, found); }
+        found
+    }
+
+    /// What `look` finds, one call deeper into the search for divisions. What a `sub` takes away may be made by a `sub` too, and what that one takes
+    /// away, so the search goes as deep as the code is long; past `HELD_DEPTH` calls it gives up (`too_deep`), and the number is not known.
+    fn nested<T>(&mut self, look: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
+        if self.searching >= HELD_DEPTH {
+            self.too_deep = true;
+            return None;
+        }
+        self.searching += 1;
+        let found = look(self);
+        self.searching -= 1;
         found
     }
 
@@ -3558,6 +3583,35 @@ mod tests {
         // A chain of 2000 steps overflowed a debug build's test thread before the walk had a bound
         assert_eq!(counted(2000), None);
         assert_eq!(counted(4090), None);
+    }
+
+    /// The units digit of the number 57 with 1 taken from it, '8' of 56, where the 1 is `2 - 1` made `k` times over, and every subtraction's result goes
+    /// through `hops` adds of 0: ldr w9, [x20] (57); ldr w1, [x20, #4] (1); movz w2, #2; k times sub w1, w2, w1 and hops times add w1, w1, #0;
+    /// sub w3, w9, w1; orr w0, w3, #0x30. What each subtraction takes away is made by the one before.
+    fn subtractions(k: usize, hops: usize) -> Option<Held> {
+        let mut s = Seq::new(&[(20, 0x9000)]).then(0xb940_0289, &[(9, 57)]).then(0xb940_0681, &[(1, 1)]).then(mov(2, 2), &[(2, 2)]);
+        for _ in 0..k {
+            s = s.then(0x4b01_0041, &[(1, 1)]);
+            for _ in 0..hops { s = s.then(0x1100_0021, &[(1, 1)]); }
+        }
+        held_text(&s.then(0x4b01_0123, &[(3, 56)]).then(0x321c_0460, &[(0, 0x38)]).end(), 0x38, 57)
+    }
+
+    #[test]
+    fn a_long_chain_of_subtractions_is_not_known_and_does_not_overflow_the_stack() {
+        the_bound_leaves_a_debug_test_thread_most_of_its_stack();
+        let read = Some(Held::Input(input(0x9000, 4, 0)));
+        assert_eq!(subtractions(100, 0), read);
+        // The first of `k + 1` subtractions is one call deep, and one more for each that it takes away
+        assert_eq!(subtractions(HELD_DEPTH - 1, 0), read);
+        assert_eq!(subtractions(HELD_DEPTH, 0), None);
+        // An add between two of them is a call as well
+        assert_eq!(subtractions(HELD_DEPTH / 5, 5), read);
+        assert_eq!(subtractions(HELD_DEPTH / 5 + 1, 5), None);
+        // The search at its bound fits half the stack a debug test thread has, whichever way it gets there, and 4000 subtractions overflowed all of it
+        let on = |stack: usize, k: usize, hops: usize| std::thread::Builder::new().stack_size(stack).spawn(move || subtractions(k, hops)).unwrap().join().unwrap();
+        assert_eq!([on(1024 * 1024, 300, 0), on(1024 * 1024, 300, 5)], [None, None]);
+        assert_eq!(on(2 * 1024 * 1024, 4000, 0), None);
     }
 
     #[test]
