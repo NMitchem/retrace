@@ -825,13 +825,11 @@ impl Walk<'_> {
 
     /// The digit that made a character, which is in the low byte of `reg`: `'0'` was added to it.
     fn character(&mut self, mut at: usize, mut reg: u8, place: u32) -> Option<Digits> {
-        let digit = self.digits(place, 1);
-        if self.steps.get(at)?.x[usize::from(reg)] & 0xff != u64::from(b'0') + digit { return None; }
         loop {
             let Held::Step(j) = self.made(at, reg, 8)? else { return None };
             match self.linear(j).as_slice() {
                 [l] if l.num == l.den && l.bits >= 8 && l.plus == 0 => (at, reg) = (j, l.reg),
-                [l] if l.num == l.den && l.bits >= 8 && l.plus == u64::from(b'0') => return self.exactly(j, l.reg, 8, place, digit),
+                [l] if l.num == l.den && l.bits >= 8 && l.plus == u64::from(b'0') => return self.exactly(j, l.reg, 8, place, self.digits(place, 1)),
                 _ => return None,
             }
         }
@@ -903,7 +901,7 @@ impl Walk<'_> {
             0b11010 => word & 0x7fe0_0c00 == 0x5a80_0400 && !holds((word >> 12) & 0xf, self.steps[j].nzcv),
             _ => false,
         };
-        if self.n.neg && negated { self.exactly(j, rm, d.bits.min(natural), d.from, d.value) } else { None }
+        if negated { self.exactly(j, rm, d.bits.min(natural), d.from, d.value) } else { None }
     }
 
     /// The digits that step `j` made `d` of by dividing by a power of ten, where what follows it multiplied by `num` and divided by `den`: back
@@ -913,7 +911,7 @@ impl Walk<'_> {
         for l in self.linear(j) {
             let (Some(num), Some(den), 0) = (num.checked_mul(l.num), den.checked_mul(l.den), l.plus) else { continue };
             let divided = (1..=d.from.min(19)).find(|&e| divides_by_ten(num, den, e))
-                .and_then(|e| self.some(j, l.reg, l.bits, d.from - e).filter(|m| m.value / 10u64.pow(e) == d.value));
+                .and_then(|e| self.some(j, l.reg, l.bits, d.from - e));
             match divided {
                 Some(m) => found.push(m),
                 None => if let Some(Held::Step(k)) = self.made(j, l.reg, l.bits) { found.extend(self.deeper(|w| w.quotient(k, d, num, den))); },
@@ -960,7 +958,7 @@ impl Walk<'_> {
     /// The register that `t` is a power of ten times of, as the quotient that leaves `d` of `m`. It may have been multiplied in more than one step
     /// (`q * 5`, then by 2).
     fn quotients(&mut self, t: Term, m: Digits, d: Digits, mask: u64) -> Vec<Digits> {
-        let ten = (1..20).find(|&k| (10u64.pow(k) ^ t.times) & mask == 0 && m.value % 10u64.pow(k) == d.value);
+        let ten = (1..20).find(|&k| (10u64.pow(k) ^ t.times) & mask == 0);
         if let Some(k) = ten { return self.exactly(t.at, t.reg, t.bits, d.from + k, m.value / 10u64.pow(k)).into_iter().collect(); }
         let Some(Held::Step(j)) = self.made(t.at, t.reg, t.bits) else { return Vec::new() };
         let mut found = Vec::new();
@@ -1041,9 +1039,8 @@ impl Walk<'_> {
         let Some(Held::Step(j)) = self.made(t.at, t.reg, t.bits) else { return Vec::new() };
         let mut found = Vec::new();
         for l in self.linear(j) {
-            if l.den != 1 || l.num > 2 || l.plus > u64::from(!second) { continue; }
-            let bits = l.bits.min(t.bits + 1 - l.num as u32);
-            found.extend(self.deeper(|w| w.pair(Term { at: j, reg: l.reg, bits, times: l.num as u64 }, second || l.plus == 1, place)));
+            if l.den != 1 || l.plus > u64::from(!second) { continue; }
+            found.extend(self.deeper(|w| w.pair(Term { at: j, reg: l.reg, bits: l.bits, times: l.num as u64 }, second || l.plus == 1, place)));
         }
         found
     }
@@ -2427,6 +2424,9 @@ mod tests {
         // the other word, and has read the 7 with it, but was not made from it.
         let words = Seq::new(&[(4, 0x9000)]).then(0xf940_0082, &[(2, 7 << 32)]).then(0xb940_0481, &[(1, 7)]).then(0x9240_7c43, &[(3, 0)]).then(0x0b03_0020, &[(0, 7)]);
         assert_eq!(printed(words, 7), Some(Held::Step(3)));
+        // and with the 7 in the lower word: ldr w1, [x4]; ldr x2, [x4]; lsr x3, x2, #32 (0); add w0, w1, w3
+        let lower = Seq::new(&[(4, 0x9000)]).then(0xb940_0081, &[(1, 7)]).then(0xf940_0082, &[(2, 7)]).then(0xd360_fc43, &[(3, 0)]).then(0x0b03_0020, &[(0, 7)]);
+        assert_eq!(printed(lower, 7), Some(Held::Step(3)));
         // `x + (byte 0 of x >> 3)` of 7, the byte read by itself: ldr w1, [x4]; ldrb w2, [x4]; lsr w3, w2, #3; add w0, w1, w3
         let byte = Seq::new(&[(4, 0x9000)]).then(0xb940_0081, &[(1, 7)]).then(0x3940_0082, &[(2, 7)]).then(0x5303_7c43, &[(3, 0)]).then(0x0b03_0020, &[(0, 7)]);
         assert_eq!(printed(byte, 7), read(0x9000, 4, 0));
@@ -2467,11 +2467,15 @@ mod tests {
             // The number 7, which spells the same digit, was made by the negation
             assert_eq!(digit(way.clone(), 7), Some(Held::Step(way.spec.len() - 1)), "way {k}");
         }
+        // A minus sign before a number that is not negative: ldr w8, [x1] (7); orr w0, w8, #0x30
+        assert_eq!(held_text(Seq::new(&[(1, 0x9000)]).then(0xb940_0028, &[(8, 7)]).then(0x321c_0500, &[(0, 0x37)]), 0, -7), None);
         // The digit itself negated, as the remainder of a negative number is: ldr w8, [x1] (-57); mov w10, #10; sdiv w11, w8, w10; msub w12, w11, w10, w8 (-7);
         // neg w12, w12
-        let after = Seq::new(&[(1, 0x9000)]).then(0xb940_0028, &[(8, minus(-57))]).then(0x5280_014a, &[(10, 10)]).then(0x1aca_0d0b, &[(11, minus(-5))]).then(0x1b0a_a16c, &[(12, minus(-7))])
-            .then(0x4b0c_03ec, &[(12, 7)]).then(0x321c_0580, &[(0, 0x37)]);
-        assert_eq!(held_text(after, 0, -57), read(0x9000, 4, 0));
+        let after = Seq::new(&[(1, 0x9000)]).then(0xb940_0028, &[(8, minus(-57))]).then(0x5280_014a, &[(10, 10)]).then(0x1aca_0d0b, &[(11, minus(-5))]).then(0x1b0a_a16c, &[(12, minus(-7))]);
+        assert_eq!(held_text(after.clone().then(0x4b0c_03ec, &[(12, 7)]).then(0x321c_0580, &[(0, 0x37)]), 0, -57), read(0x9000, 4, 0));
+        // but not taken from a number: mov w4, #-14; sub w13, w4, w12 (-7); neg w13, w13; orr w0, w13, #0x30
+        let taken = after.then(0x1280_01a4, &[(4, minus(-14))]).then(0x4b0c_008d, &[(13, minus(-7))]).then(0x4b0d_03ed, &[(13, 7)]).then(0x321c_05a0, &[(0, 0x37)]);
+        assert_eq!(held_text(taken, 0, -57), None);
     }
 
     #[test]
@@ -2568,10 +2572,16 @@ mod tests {
             q().then(0x9baa_a16c, &[(12, 7)]), q().then(0x9b2a_a16c, &[(12, 7)]),                          // umsubl, smsubl x12, w11, w10, x8
             q().then(0x1280_0129, &[(9, 0xffff_fff6)]).then(0x1b09_216c, &[(12, 7)]),                       // mov w9, #-10; madd w12, w11, w9, w8
             q().then(0x1280_0129, &[(9, 0xffff_fff6)]).then(0x9b29_216c, &[(12, 7)]),                       // smaddl x12, w11, w9, x8
+            q().then(0x9340_7d4a, &[(10, 10)]).then(0x9aca_090b, &[(11, 5)]).then(0x9b0a_a16c, &[(12, 7)]), // sxtw x10, w10; udiv x11, x8, x10; msub x12, x11, x10, x8
             q().then(0x1b0a_7d6c, &[(12, 50)]).then(0x4b0c_010c, &[(12, 7)]),                               // mul w12, w11, w10; sub w12, w8, w12
             q().then(0x0b0b_096c, &[(12, 25)]).then(0x4b0c_050c, &[(12, 7)]),                               // add w12, w11, w11, lsl #2; sub w12, w8, w12, lsl #1
         ];
         for (k, s) in left.into_iter().enumerate() { assert_eq!(digit(s), read(0x9000, 4, 0), "way {k}"); }
+        // The same long form for the entry of a table, all of whose index is read: ldrb w0, [x6, x12]
+        let long = q().then(0x1280_0129, &[(9, 0xffff_fff6)]).then(0x9b29_216c, &[(12, 7)]).then(0x9000_0006, &[(6, 0x4000)]).then(0x9100_40c6, &[(6, 0x4010)]).then(0x386c_68c0, &[(0, 0x37)]);
+        assert_eq!(held_entry(long, 0, 57), read(0x9000, 4, 0));
+        // The quotient of the number and 2 more is no quotient of it: add w9, w8, #2; udiv w11, w9, w10; orr w0, w11, #0x30
+        assert_eq!(held_text(q().then(0x1100_0909, &[(9, 59)]).then(0x1aca_092b, &[(11, 5)]).then(0x321c_0560, &[(0, 0x35)]), 1, 57), None);
         // One loaded in place of the quotient is not known to be one, and nor is one of a number that equals this: ldr w11, [x4, #4]; or ldr w3, [x4, #4];
         // udiv w11, w3, w10
         let loaded = Seq::new(&[(4, 0x9000)]).then(0xb940_0088, &[(8, 57)]).then(0x5280_014a, &[(10, 10)]).then(0xb940_048b, &[(11, 5)]).then(0x1b0a_a16c, &[(12, 7)]);
@@ -2621,6 +2631,12 @@ mod tests {
         // The same byte twice, or-ed: ldrb w1, [x6]; ldrb w2, [x6]; orr w0, w1, w2
         let twice = Seq::new(&[(6, 0xa005)]).then(0x3940_00c1, &[(1, 0x35)]).then(0x3940_00c2, &[(2, 0x35)]).then(0x2a02_0020, &[(0, 0x35)]);
         assert_eq!(held_text(twice, 1, 53), None);
+        // The character after the digit's: ldr w8, [x4] (7); add w0, w8, #0x31
+        assert_eq!(held_text(Seq::new(&[(4, 0x9000)]).then(0xb940_0088, &[(8, 7)]).then(0x1100_c500, &[(0, 0x38)]), 0, 7), None);
+        // The 5 and the 7 of two numbers side by side, which no number 57 was made of: movz w8, #7, or ldr w8, [x4] (7); orr w0, w8, #0x30
+        for side in [Seq::new(&[]).then(mov(8, 7), &[(8, 7)]), Seq::new(&[(4, 0x9000)]).then(0xb940_0088, &[(8, 7)])] {
+            assert_eq!(held_text(side.then(0x321c_0500, &[(0, 0x37)]), 0, 57), None);
+        }
         // The number of one digit folded into its '0': `'0' + (x - 1 + (y != 0))` is add w0, w8, #0x2f, and the number is in no register; x equals it
         assert_eq!(held_text(plus_flag(5).then(0x1100_bd00, &[(0, 0x35)]), 0, 5), None);
     }
@@ -2655,6 +2671,21 @@ mod tests {
             // Below ten the digit is the number, and `5 | 0` with the 0 loaded is a register that holds the number, made there.
             assert_eq!(held_text(or_loop(5, 0, mem, 1), 0, 5), Some(Held::Step(11)));
         }
+    }
+
+    #[test]
+    fn a_register_holds_digits_of_the_number_by_its_value() {
+        // x1 is 57, x2 the word -57, x3 57 with something above its word, x4 5
+        let w = win(&[(NOP, &[(1, 57), (2, u64::from(-57i32 as u32)), (3, 1 << 32 | 57), (4, 5)])]);
+        let digits = |n: i64, reg: u8, bits: u32, from: u32, value: u64| {
+            let n = num(n);
+            let walk = Walk { steps: &w, n: &n, looks: 0, depth: 0, done: HashMap::new(), made: HashMap::new(), neutral: HashMap::new() };
+            (walk.exactly(0, reg, bits, from, value).is_some(), walk.some(0, reg, bits, from).map(|d| d.value))
+        };
+        assert_eq!([digits(57, 1, 32, 0, 57), digits(57, 3, 32, 0, 57), digits(57, 3, 64, 0, 57)], [(true, Some(57)), (true, Some(57)), (false, None)]);
+        assert_eq!([digits(57, 2, 32, 0, 57), digits(-57, 2, 32, 0, 57), digits(-57, 1, 32, 0, 57)], [(false, None), (true, Some(57)), (true, Some(57))]);
+        // the last two digits of 357, the two first, and what is not a digit of it
+        assert_eq!([digits(357, 1, 32, 0, 7), digits(577, 1, 32, 1, 5), digits(575, 4, 32, 0, 5), digits(1234, 1, 32, 0, 4)], [(false, Some(57)), (false, Some(57)), (true, Some(5)), (false, None)]);
     }
 
     /// `n % by` in w12, `n` made by step 4 (`less_one_plus_flag`), and the address of a table in x6: mov w8, w0; mov w10, #by; udiv w11, w8, w10;
@@ -2727,8 +2758,8 @@ mod tests {
         // which reads as the loop that copies `"v1"` does: mov x8, #0; ldrb w0, [x6, x8]; add x8, x8, #1; ldrb w0, [x6, x8]
         let copy = base(Seq::new(&[])).then(0xd280_0008, &[(8, 0)]).then(0x3868_68c0, &[(0, 0x76)]).then(0x9100_0508, &[(8, 1)]).then(0x3868_68c0, &[(0, 0x31)]);
         assert_eq!(held_entry(copy, 0, 1), None);
-        // With the division it is a digit, and through a copy of what is left: mov w13, w12; ldrb w0, [x6, w13, uxtw]
-        assert_eq!(held_entry(left_by(5, 10).then(0x2a0c_03ed, &[(13, 5)]).then(0x386d_48c0, &[(0, 0x35)]), 0, 5), Some(Held::Step(4)));
+        // With the division it is a digit, and through a mask of what is left: and w13, w12, #0xff; ldrb w0, [x6, w13, uxtw]
+        assert_eq!(held_entry(left_by(5, 10).then(0x1200_1d8d, &[(13, 5)]).then(0x386d_48c0, &[(0, 0x35)]), 0, 5), Some(Held::Step(4)));
         // A 5 left of 5 without 10 times a loaded 0 is not left by a division: ldr w8, [x4]; mov w10, #10; ldr w11, [x4, #4]; msub w12, w11, w10, w8
         let data = Seq::new(&[(4, 0x9000)]).then(0xb940_0088, &[(8, 5)]).then(0x5280_014a, &[(10, 10)]).then(0xb940_048b, &[(11, 0)]).then(0x1b0a_a16c, &[(12, 5)]);
         assert_eq!(held_entry(base(data).then(0x386c_48c0, &[(0, 0x35)]), 0, 5), None);
@@ -2778,11 +2809,17 @@ mod tests {
         // A table that is not the code's: ldr x6, [x5]; ldr w1, [x4]; ldrb w0, [x6, w1, uxtw]
         let loaded = Seq::new(&[(4, 0x9000), (5, 0xa000)]).then(0xf940_00a6, &[(6, 0xb000)]).then(0xb940_0081, &[(1, 5)]).then(0x3861_48c0, &[(0, 0x35)]);
         assert_eq!(held_entry(loaded, 0, 5), None);
-        // Two addresses of the code, one added to the other: adrp x2; ldr w1, [x4]; add x2, x2, x1; adrp x6; add x6, x6, #16; ldrb w0, [x6, x2]
-        let two = base(Seq::new(&[(4, 0x9000)]).then(0x9000_0002, &[(2, 0x4000)]).then(0xb940_0081, &[(1, 5)]).then(0x8b01_0042, &[(2, 0x4005)])).then(0x3862_68c0, &[(0, 0x35)]);
-        assert_eq!(held_entry(two, 0, 5), None);
+        // A digit that is added to two addresses of the code, to twice one, and to none: adrp x2; add x2, x2, x12; ldrb w0, [x6, x2]; add x13, x12, x6, lsl #1;
+        // ldrb w0, [x13]; ldrb w0, [x12]
+        assert_eq!(held_entry(left_by(57, 10).then(0x9000_0002, &[(2, 0x4000)]).then(0x8b0c_0042, &[(2, 0x4007)]).then(0x3862_68c0, &[(0, 0x37)]), 0, 57), None);
+        assert_eq!(held_entry(left_by(57, 10).then(0x8b06_058d, &[(13, 0x8027)]).then(0x3940_01a0, &[(0, 0x37)]), 0, 57), None);
+        assert_eq!(held_entry(left_by(57, 10).then(0x3940_0180, &[(0, 0x37)]), 0, 57), None);
         // An entry of a table with no index: ldrb w0, [x6]
         assert_eq!(held_entry(base(Seq::new(&[])).then(0x3940_00c0, &[(0, 0x35)]), 0, 5), None);
+        // The pair in an entry of four digits, ldr w0, [x6, x12, lsl #2], and one that is read a pair too far: lsl w13, w12, #1; orr w13, w13, #1; add w13, w13, #1
+        assert_eq!(held_entry(left_by(57, 100).then(0xb86c_78c0, &[(0, 0x3735_3030)]), 0, 57), None);
+        let after = left_by(57, 100).then(0x531f_798d, &[(13, 114)]).then(0x3200_01ad, &[(13, 115)]).then(0x1100_05ad, &[(13, 116)]).then(0x386d_68c0, &[(0, 0x35)]);
+        assert_eq!([0, 1].map(|place| held_entry(after.clone(), place, 57)), [None; 2]);
         // An index that is three times the pair, and a pair that is nine times something: add w13, w12, w12, lsl #1, and add w13, w12, w12, lsl #3; ldrb w0, [x6, x13]
         for (word, times) in [(0x0b0c_058d, 3), (0x0b0c_0d8d, 9)] {
             assert_eq!([0, 1].map(|place| held_entry(left_by(57, 100).then(word, &[(13, 57 * times)]).then(0x386d_68c0, &[(0, 0x35)]), place, 57)), [None; 2]);
@@ -2809,6 +2846,10 @@ mod tests {
         let zero = Seq::new(&[(1, 0x9000)]).then(0xf940_0020, &[(0, n)]).then(0xaa00_03e8, &[(8, n)]).then(0x5280_014a, &[(10, 10)]).then(0x9aca_090b, &[(11, n / 10)])
             .then(0x1b0a_a16c, &[(12, 0)]).then(0x321c_0580, &[(0, 0x30)]);
         assert_eq!(held_text(zero, 0, n as i64), read(0x9000, 8, 0));
+        // a constant: mov x0, #0xa00000000
+        let zero = Seq::new(&[]).then(0xd2c0_0140, &[(0, n)]).then(0xaa00_03e8, &[(8, n)]).then(0x5280_014a, &[(10, 10)]).then(0x9aca_090b, &[(11, n / 10)])
+            .then(0x1b0a_a16c, &[(12, 0)]).then(0x321c_0580, &[(0, 0x30)]);
+        assert_eq!(held_text(zero, 0, n as i64), Some(Held::Constant(constant(0, n, 8))));
     }
 
     #[test]
@@ -2887,11 +2928,16 @@ mod tests {
         }
     }
 
-    /// The tens digit of 57 read from 0x9000, with `k` steps that pass on what is between the product and the shift of its division: lsr x12, x12, #0.
-    fn long_division(k: usize) -> Option<Held> {
-        let mut s = Seq::new(&[(1, 0x9000)]).then(0xb940_0028, &[(8, 57)]).then(0x5299_99a9, &[(9, 0xcccd)]).then(0x72b9_9989, &[(9, 0xcccc_cccd)]).then(0x9ba9_7d0c, &[(12, 57 * 0xcccc_cccd)]);
-        for _ in 0..k { s = s.then(0xd340_fd8c, &[(12, 57 * 0xcccc_cccd)]); }
-        held_text(s.then(0xd363_fd8c, &[(12, 5)]).then(0x321c_0580, &[(0, 0x35)]), 1, 57)
+    /// The first digit of 657 read from 0x9000, by two divisions by ten, one after the other, with `k` steps in each that pass on what is between its
+    /// product and its shift: lsr x12, x12, #0.
+    fn long_divisions(k: usize) -> Option<Held> {
+        let mut s = Seq::new(&[(1, 0x9000)]).then(0xb940_0028, &[(8, 657)]).then(0x5299_99a9, &[(9, 0xcccd)]).then(0x72b9_9989, &[(9, 0xcccc_cccd)]);
+        for v in [657, 65] {
+            s = s.then(0x9ba9_7d0c, &[(12, v * 0xcccc_cccd)]);
+            for _ in 0..k { s = s.then(0xd340_fd8c, &[(12, v * 0xcccc_cccd)]); }
+            s = s.then(0xd363_fd8c, &[(12, v / 10)]).then(0x2a0c_03e8, &[(8, v / 10)]);
+        }
+        held_text(s.then(0x321c_0500, &[(0, 0x36)]), 2, 657)
     }
 
     /// The pair 57 of `left_by`, with `k` steps that pass on its byte offset: lsl w13, w12, #1; lsr x13, x13, #0; ldrb w0, [x6, x13].
@@ -2914,7 +2960,8 @@ mod tests {
         let bound = std::hint::black_box(HELD_DEPTH);
         assert!(bound <= 512, "{bound} levels is more than a 2 MiB stack holds with room to spare");
         let on = |f: fn(usize) -> Option<Held>, k: usize| std::thread::Builder::new().stack_size(1024 * 1024).spawn(move || f(k)).unwrap().join().unwrap();
-        for (name, f, want) in [("division", long_division as fn(usize) -> Option<Held>, read(0x9000, 4, 0)), ("offset", long_offset, Some(Held::Step(4))), ("address", long_address, Some(Held::Step(4)))] {
+        for (name, f, want) in [("divisions", long_divisions as fn(usize) -> Option<Held>, read(0x9000, 4, 0)), ("offset", long_offset, Some(Held::Step(4))), ("address", long_address, Some(Held::Step(4)))] {
+            // Each of the two divisions may be as deep as the bound: a level is counted while it is open
             assert_eq!([0, 5, bound - 8].map(|k| on(f, k)), [want; 3], "{name}");
             assert_eq!([bound + 1, 1000, 3000].map(|k| on(f, k)), [None; 3], "{name}");
         }
