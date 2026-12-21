@@ -827,26 +827,38 @@ impl Walk<'_> {
         }
     }
 
-    /// The number's place behind the step that made a seed: past it, and past each step `kept` hands the value on through. What those steps read
+    /// The number's place behind the step that made a seed: past it, and past each step that hands the seed's value on. What those steps read
     /// besides the operand they hand on can still carry the number (`2 * r` is the operand 2 when `r` is 1), so it is looked at.
     ///
-    /// `kept` is by the values here, not by the code (`kept_by_code`, which `origin` uses). What this walks is the seed's own value, a character
-    /// or a table's byte offset, which is never the number, so the operand a step hands on holds that value whatever sits beside it: a 0 read
-    /// from memory and or-ed in does not make the character the number. The place of the operand is never named here; once the walk reaches a
-    /// register that holds the number, `side` and `origin` judge it, and `origin` asks the code.
+    /// What this walks is the seed's own value, a character or a table's byte offset, which is never the number, so the operand that holds it
+    /// is the seed handed on and is never compared with the number, whatever sits beside it or whichever step it is: a 0 read from memory
+    /// and or-ed in, `'5' | 0x20`, an add of the zero register. That operand is the one `kept` names (by the values here, not by the code,
+    /// which `origin` asks), or else the one operand that holds the value; two that do are in doubt, since neither is the one the seed
+    /// came from. The place of the operand is never named here; once the walk reaches a register that holds the number, `side` and
+    /// `origin` judge it, and `origin` asks the code.
     fn behind_seed(&mut self, start: usize) -> Out {
         let (mut j, mut width, mut out) = (start, width_of(self.steps[start].word), Out::Nothing);
         loop {
             let (step, value) = (&self.steps[j], result(self.steps, j));
-            let Some(reg) = value.and_then(|v| kept(step, v)) else {
-                // `kept` names none when two operands came back as well: each holds the seed's own value, which is never the number, and
-                // neither is the one the seed came from, so looking at them would compare the seed with the number. A seed of 0 is the
-                // exception for a number that is not 0: no operand that holds it can hold the number, and the walk must go on behind them
-                // (the 0 of `2 * (100 % 100)` plus a 0 from memory was made from the 100).
-                let holds = |&(r, bytes): &(u8, u64)| Some(step.x[r as usize] & byte_mask(bytes)) == value.map(|v| v & byte_mask(bytes));
-                let harmless = value == Some(0) && self.n.abs != 0;
-                if !harmless && carriers(step, self.n.neg).is_some_and(|c| c.regs.iter().filter(|r| holds(r)).count() > 1) { return Out::Abort; }
-                return join(out, self.behind(j, None));
+            let reg = match value.and_then(|v| kept(step, v)) {
+                Some(reg) => reg,
+                None => {
+                    // A register 31 is the zero register, and reads 0 (where the encoding means the stack pointer, a seed made from it ends the walk
+                    // before it starts, in `held`, so it holds nothing here).
+                    let read = |r: u8| if r == 31 { 0 } else { step.x[r as usize] };
+                    let holders: Vec<u8> = carriers(step, self.n.neg).map_or_else(Vec::new, |c| {
+                        c.regs.iter().filter(|&&(r, bytes)| Some(read(r) & byte_mask(bytes)) == value.map(|v| v & byte_mask(bytes))).map(|r| r.0).collect()
+                    });
+                    // A seed of 0 is the exception for a number that is not 0: no operand that holds it can hold the number, and the walk must
+                    // go on behind them (the 0 of `2 * (100 % 100)` plus a 0 from memory was made from the 100).
+                    match holders.as_slice() {
+                        _ if value == Some(0) && self.n.abs != 0 => return join(out, self.behind(j, None)),
+                        [] => return join(out, self.behind(j, None)),
+                        [31] => return Out::Abort,
+                        &[reg] => reg,
+                        _ => return Out::Abort,
+                    }
+                }
             };
             out = join(out, self.behind(j, Some(reg)));
             width = width.min(read_width(self.steps[j].word));
@@ -2567,18 +2579,22 @@ mod tests {
             (NOP, &[(0, 0x37)]),
         ];
         assert_eq!(held_in(&sum, 0, None, 7), Some(Held::Step(3)));
-        // a 0 made from the number is not data beside it: ldrh w9, [x0] (57); movz w10, #100; udiv w11, w9, w10 (0); msub w12, w11, w10, w9 (57)
-        let remainder = [
-            (0x79400009u32, &[(0, 0x9000)][..]), (mov(10, 100), &[(9, 57)]), (0x1aca092b, &[(10, 100)]), (0x1b0aa56c, &[(11, 0)]), (0x321c0580, &[(12, 57)]),
-            (NOP, &[(0, 0x39)]),
-        ];
-        assert_eq!(held_in(&remainder, 0, None, 57), Some(Held::Input(input(0x9000, 2, 0))));
-        // and the number the kept operand was made from, not made it: ldr w8, [x0] (0); mvn w9, w8; add w0, w9, w8, lsl #3 is -1 + 0, and the add made it
-        let reverse = [
-            (0xb9400008u32, &[(0, 0x9000)][..]), (0x2a2803e9, &[(8, 0)]), (0x0b080d20, &[(9, 0xffff_ffff)]), (0x321c0400, &[(0, 0xffff_ffff)]),
-            (NOP, &[(0, 0xffff_ffff)]),
-        ];
-        assert_eq!(held_in(&reverse, 0, None, 0xffff_ffff), Some(Held::Step(2)));
+        // a 0 made from the number is not data beside it, and the remainder is the entry of a table of pairs: ldrh w9, [x0] (57); movz w10, #100;
+        // udiv w11, w9, w10 (0); msub w12, w11, w10, w9 (57); adrp x8; add x8, x8, #16; ldrh w0, [x8, x12, lsl #1]
+        let remainder = win(&[
+            (0x79400009u32, &[(0, 0x9000)][..]), (mov(10, 100), &[(9, 57)]), (0x1aca092b, &[(10, 100)]), (0x1b0aa56c, &[(11, 0)]), (0x90000048, &[(12, 57)]),
+            (0x91004108, &[(8, 0x4000)]), (0x786c7900, &[(8, 0x4010)]), (NOP, &[(0, 0x3731)]),
+        ]);
+        let t = trace_back(&remainder, 6, &address_seed(&remainder[6]));
+        assert_eq!(held(&remainder, &t, &num(57), None), Some(Held::Input(input(0x9000, 2, 0))));
+        // and the number the kept operand was made from, not made it, as an entry of a table: ldr w8, [x0] (0); mvn w9, w8; add w0, w9, w8, lsl #3 is
+        // -1 + 0, and the add made it; adrp x10; add x10, x10, #16; ldrh w1, [x10, x0, lsl #1]
+        let reverse = win(&[
+            (0xb9400008u32, &[(0, 0x9000)][..]), (0x2a2803e9, &[(8, 0)]), (0x0b080d20, &[(9, 0xffff_ffff)]), (0x9000002a, &[(0, 0xffff_ffff)]),
+            (0x9100414a, &[(10, 0x4000)]), (0x78607941, &[(10, 0x4010)]), (NOP, &[(1, 0x31)]),
+        ]);
+        let t = trace_back(&reverse, 5, &address_seed(&reverse[5]));
+        assert_eq!(held(&reverse, &t, &num(0xffff_ffff), None), Some(Held::Step(2)));
     }
 
     #[test]
@@ -2737,6 +2753,97 @@ mod tests {
         let t = trace_back(&zero, 5, &address_seed(&zero[5]));
         assert_eq!(t.end, End::Done);
         assert_eq!(held(&zero, &t, &num(0), None), None);
+    }
+
+    // An operand that holds the seed's own value is the seed handed on, whatever the step is: `'5' | 0x20` is the '5' it was given, and no identity
+    // `kept` knows is needed to say so. It is never compared with the number, and the walk goes on behind it.
+
+    #[test]
+    fn a_table_digit_or_ed_with_bits_it_has_is_the_text_handed_on() {
+        // musl's `xdigits[x & 15] | lower`, `lower` being 'x' & 0x20: ldrb w2, [x6] ('5'); ldrb w9, [x7] ('x'); and w8, w9, #0x20; orr w0, w2, w8.
+        // The text '5' of the number 53: the table entry holds the character, and the number was never there.
+        let g1 = [
+            (0x394000c2u32, &[(6, 0xa005), (7, 0xb000)][..]), (0x394000e9, &[(2, 0x35)]), (0x121b0128, &[(9, 0x78)]), (0x2a080040, &[(8, 0x20)]),
+            (NOP, &[(0, 0x35)]),
+        ];
+        assert_eq!(held_in(&g1, 0, Some(0x35), 53), None);
+    }
+
+    #[test]
+    fn a_character_made_from_the_number_and_or_ed_with_bits_it_has_is_passed_along() {
+        // The number 53 read from memory, its digit made by `orr` of 0x30 and or-ed with a loaded 0x20 (G2) or the immediate (G3): ldr w5, [x4]; movz w10,
+        // #10; udiv w3, w5, w10; orr w2, w3, #0x30; then ldr w8, [x7] and orr w0, w2, w8, or orr w0, w2, #0x20. The `orr` that made the character is
+        // not where 53 was made; the load of 53 is.
+        let g2 = [
+            (0xb9400085u32, &[(4, 0x9000), (7, 0xb000)][..]), (0x5280014a, &[(5, 53)]), (0x1aca08a3, &[(10, 10)]), (0x321c0462, &[(3, 5)]),
+            (0xb94000e8, &[(2, 0x35)]), (0x2a080040, &[(8, 0x20)]), (NOP, &[(0, 0x35)]),
+        ];
+        let g3 = [
+            (0xb9400085u32, &[(4, 0x9000), (7, 0xb000)][..]), (0x5280014a, &[(5, 53)]), (0x1aca08a3, &[(10, 10)]), (0x321c0462, &[(3, 5)]),
+            (0x321b0040, &[(2, 0x35)]), (NOP, &[(0, 0x35)]),
+        ];
+        let at_the_load = Some(Held::Input(input(0x9000, 4, 0)));
+        assert_eq!([held_in(&g2, 0, Some(0x35), 53), held_in(&g3, 0, Some(0x35), 53)], [at_the_load, at_the_load]);
+    }
+
+    #[test]
+    fn a_byte_offset_or_ed_with_a_loaded_1_is_not_the_number() {
+        // The byte offset 2 * 99 + 1 = 199 of a pair table, or-ed with a loaded 1 it already has: ldr w9, [x0] (99); lsl w8, w9, #1; orr w8, w8, #1;
+        // ldr w11, [x7] (1); orr x8, x8, x11; adrp x6; add x6, x6, #16; ldrb w0, [x6, x8]. No more the number 199 than before; the 99 is where it was read.
+        let g4 = win(&[
+            (0xb9400009u32, &[(0, 0x9000), (7, 0xb000)][..]), (0x531f7928, &[(9, 99)]), (0x32000108, &[(8, 198)]), (0xb94000eb, &[(8, 199)]),
+            (0xaa0b0108, &[(11, 1)]), (0x90000026, &[(8, 199)]), (0x910040c6, &[(6, 0x4000)]), (0x386868c0, &[(6, 0x4010)]), (NOP, &[(0, 0x39)]),
+        ]);
+        let t = trace_back(&g4, 7, &address_seed(&g4[7]));
+        assert_eq!(t.end, End::Done);
+        assert_eq!(held(&g4, &t, &num(199), None), None);
+        assert_eq!(held(&g4, &t, &num(99), None), Some(Held::Input(input(0x9000, 4, 0))));
+    }
+
+    #[test]
+    fn the_zero_register_is_a_0_where_a_step_reads_it_and_holds_the_seed() {
+        // The offset 2 * 0 of the number 0 read from memory, then `add x8, x8, xzr`: ldr w9, [x0] (0); lsl w8, w9, #1; add x8, x8, xzr; adrp x6;
+        // add x6, x6, #16; ldrb w0, [x6, x8]. Both operands are the seed's 0 (the encoding's register 31 is the zero register, not the stack
+        // pointer), so the number 0 is in doubt, and the `lsl` that made the offset is not the number.
+        let z = win(&[
+            (0xb9400009u32, &[(0, 0x9000)][..]), (0x531f7928, &[(9, 0)]), (0x8b1f0108, &[(8, 0)]), (0x90000026, &[(8, 0)]), (0x910040c6, &[(6, 0x4000)]),
+            (0x386868c0, &[(6, 0x4010)]), (NOP, &[(0, 0x30)]),
+        ]);
+        let t = trace_back(&z, 5, &address_seed(&z[5]));
+        assert_eq!(t.end, End::Done);
+        assert_eq!(held(&z, &t, &num(0), None), None);
+    }
+
+    #[test]
+    fn the_zero_register_is_read_as_the_zero_register_in_every_slot_of_a_step_that_holds_the_seed() {
+        // As above, with a 0 beside the one the number could be read from: ldr x9, [x4] (0); ldr x10, [x5] (0); add x8, x9, x10, lsl #1; add x8, x8,
+        // xzr; adrp x6; add x6, x6, #16; ldrb w0, [x6, x8]. The xzr and the x8 both hold the seed's 0, so the number 0 is in doubt, and the 0 read
+        // from memory at the first add, which would be named if the walk went on behind x8, is not.
+        let z2 = win(&[
+            (0xf9400089u32, &[(4, 0x9000), (5, 0xa000)][..]), (0xf94000aa, &[(9, 0)]), (0x8b0a0528, &[(10, 0)]), (0x8b1f0108, &[(8, 0)]), (0x90000026, &[(8, 0)]),
+            (0x910040c6, &[(6, 0x4000)]), (0x386868c0, &[(6, 0x4010)]), (NOP, &[(0, 0x30)]),
+        ]);
+        let t = trace_back(&z2, 6, &address_seed(&z2[6]));
+        assert_eq!(t.end, End::Done);
+        assert_eq!(held(&z2, &t, &num(0), None), None);
+        // A seed of 0 made by an `and` with the zero register is not from any operand that is not 0: ldr x9, [x4] (5); and x8, x9, xzr; adrp x6;
+        // add x6, x6, #16; ldrb w0, [x6, x8]
+        let and = win(&[
+            (0xf9400089u32, &[(4, 0x9000)][..]), (0x8a1f0128, &[(9, 5)]), (0x90000026, &[(8, 0)]), (0x910040c6, &[(6, 0x4000)]), (0x386868c0, &[(6, 0x4010)]),
+            (NOP, &[(0, 0x30)]),
+        ]);
+        let t = trace_back(&and, 4, &address_seed(&and[4]));
+        assert_eq!(t.end, End::Done);
+        assert_eq!(held(&and, &t, &num(0), None), None);
+        // and what was found beside it, a 0 read from memory at the add that took it on, does not stand: ldr x11, [x4] (5); ldr x10, [x5] (0);
+        // and x9, x11, xzr; add x8, x9, x10, lsl #1; adrp x6; add x6, x6, #16; ldrb w0, [x6, x8]
+        let beside = win(&[
+            (0xf940008bu32, &[(4, 0x9000), (5, 0xa000)][..]), (0xf94000aa, &[(11, 5)]), (0x8a1f0169, &[(10, 0)]), (0x8b0a0528, &[(9, 0)]), (0x90000026, &[(8, 0)]),
+            (0x910040c6, &[(6, 0x4000)]), (0x386868c0, &[(6, 0x4010)]), (NOP, &[(0, 0x30)]),
+        ]);
+        let t = trace_back(&beside, 6, &address_seed(&beside[6]));
+        assert_eq!(t.end, End::Done);
+        assert_eq!(held(&beside, &t, &num(0), None), None);
     }
 
     #[test]
