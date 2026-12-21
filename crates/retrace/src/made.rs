@@ -490,9 +490,12 @@ mod tests {
         let shown = |c: Constant, b: u8| match judge(&done(), &[], &[c], &Value::Byte(b), None) { Made::From(g) => g.shown, other => panic!("{other:?}") };
         assert_eq!(shown(constant(2, 0x62, 4), b'c'), "'b'");
         assert_eq!(shown(constant(2, 0x162, 4), b'b'), "354");
-        // and a number is a number: the constant 98 that is not the number 99 is 98
+        // and a number is a number: the constant 98 that is not the number 99 is 98, and the constant 200 of a signed number is not a byte
         let Made::From(g) = judge(&done(), &[], &[constant(2, 98, 4)], &number(99), None) else { panic!("not the number") };
         assert_eq!(g.shown, "98");
+        let signed = Value::Number { num: num(5), signed: Some(true) };
+        let Made::From(g) = judge(&done(), &[], &[constant(2, 200, 4)], &signed, None) else { panic!("not the number") };
+        assert_eq!(g.shown, "200");
         let float = Constant { at: 2, value: 0x62, size: 4, float: true };
         assert_eq!(shown(float, b'b'), float_text(&format!("{:?}", f32::from_bits(0x62))), "a float is no character");
     }

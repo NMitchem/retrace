@@ -2682,15 +2682,18 @@ mod tests {
     #[test]
     fn a_long_chain_of_address_steps_is_bounded_and_one_does_not_count_against_the_next() {
         assert_eq!(table_chain(0, 0), Some(Held::Constant(constant(0, 57, 4))));
-        let found = |k| table_chain(0, k) == Some(Held::Constant(constant(0, 57, 4)));
-        // the entry is at the bottom of the chain: found while the chain is within the bound, and not known once it is not
-        let last = (0..HELD_DEPTH + 10).take_while(|&k| found(k)).last().expect("a short chain is walked");
-        // (the index's own steps and the side behind it are two of the sides the bound counts)
-        assert_eq!(last, HELD_DEPTH - 2, "walked this many adds up");
-        assert!(!found(last + 1) && !found(last + 2) && table_chain(0, 1000).is_none());
-        // the base chain beside it is walked first, and its depth is not carried over to the entry's
-        assert_eq!(table_chain(200, 200), Some(Held::Constant(constant(0, 57, 4))));
-        assert_eq!(table_chain(1000, 0), None, "a base chain past the bound is not known, and so is the whole");
+        let entry = Some(Held::Constant(constant(0, 57, 4)));
+        // the entry is at the bottom of the index's chain: found while the chain is within the bound, and not known once it is not (the
+        // index's own steps and the side behind it are two of the sides the bound counts)
+        assert_eq!(table_chain(0, HELD_DEPTH - 2), entry);
+        assert_eq!(table_chain(0, HELD_DEPTH - 1), None);
+        assert_eq!(table_chain(0, 1000), None);
+        // the base chain beside it leads nowhere, but a chain past the bound is a doubt, and the entry beside it is not known either
+        assert_eq!(table_chain(HELD_DEPTH, 0), entry);
+        assert_eq!(table_chain(HELD_DEPTH + 1, 0), None);
+        assert_eq!(table_chain(1000, 0), None);
+        // the base chain is walked first, and its depth is not carried over to the entry's
+        assert_eq!(table_chain(200, 200), entry);
     }
 
     /// `movz w0, #1` and `add w0, w0, #1` k times: w0 is k + 1 at the end, the number 7 is the result of step 6.
