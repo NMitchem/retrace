@@ -603,41 +603,34 @@ const HELD_DEPTH: usize = 256;
 ///    known: the add that put the answer in is the step that made the number, and the walk cannot tell it from the operand beside it. The
 ///    same goes for a table's address when its index has one in it. An index scaled by the size of the access (`ldrh w0, [x8, x9, lsl #1]`)
 ///    is the entry number, and is looked at as any operand is.
-/// 5. **How deep.** The walk goes at most `HELD_DEPTH` sides down from one to the next, and looks at most `HELD_LOOKS` registers; a number
-///    made further back than that is not known.
-pub fn held(steps: &[Step], trace: &Trace, n: &Num, text: Option<u8>) -> Option<Held> {
+/// 5. **How deep.** The walk goes at most `HELD_DEPTH` sides down from one to the next, and looks at most `HELD_LOOKS` registers, for the
+///    two runs of 6 together; a number made further back than that is not known.
+/// 6. **Agreement.** Decimal digits come from a number only by a division by a power of ten, so at a step that combines a digit with anything
+///    else the number is behind the digit, and a digit or-ed with data that equals the number by chance (`3 | 0x20` is the number 35) is no
+///    place the number was made. The walk is run again with that rule: a side that has such a division behind it answers alone, and the
+///    step's own result is not compared. Where it names a different place the answer is `None`; where it names the same one, or none (no
+///    such division, two places, a side that cannot be followed), the first run's answer stands. So the second run can only take an
+///    answer away: it is wrong where a division by a power of ten makes the number (a page count, `b / 10 + 1` of b = 1, is a place the
+///    rule would name wrongly), and must never name a place by itself.
+pub fn held(steps: &[Step], trace: &Trace, n: &Num, text: Option<u8>) -> Option<Held> { held_by(steps, trace, n, text, true) }
+
+/// `held`, with `agree` saying whether the walk is run a second time under the rule that decimal digits come from a number only by a division by
+/// a power of ten (6 above). Without it the answer is the walk's own, which `held`'s is always one of, or `None`.
+fn held_by(steps: &[Step], trace: &Trace, n: &Num, text: Option<u8>, agree: bool) -> Option<Held> {
     if trace.end != End::Done { return None; }
     if text.is_some() && !matches!(trace.seed.as_slice(), [one] if one.hi == one.lo + 1) { return None; }
-    let mut walk = Walk { steps, n, looks: 0, depth: 0, made: HashMap::new(), done: HashMap::new(), neutral: HashMap::new() };
-    let mut found = Out::Nothing;
-    let scaled = scaled_index(steps.get(trace.from)?);
-    for seed in &trace.seed {
-        let made = walk.made(trace.from, *seed);
-        // The entry number of a table is where the number may be, like any operand; the offset it scales to is no register.
-        if scaled == Some(seed.reg) {
-            found = join(found, walk.side(trace.from, *seed));
-            continue;
-        }
-        let start = match made.kind {
-            Kind::Step(j) => j,
-            Kind::Abort => return None,
-            // The seed is a constant, an input, an address or zero: nothing behind it was made into it by arithmetic.
-            _ => continue,
-        };
-        // A caller that says the seed is this byte must be right about it.
-        let own = seed_value(steps.get(trace.from)?, *seed)?;
-        if text.is_some_and(|b| u64::from(b) != own) { return None; }
-        found = join(found, if made.address {
-            // A byte of text was made by arithmetic, never read at an address, and a comparison's answer or the stack pointer in a table's
-            // address is no base from the code.
-            if text.is_some() || made.flagged { return None; }
-            // A table's address is a base from the code and an index made from the number; the index is passed like a character is.
-            walk.behind_address(start)
-        } else {
-            walk.behind_seed(start)
-        });
+    let mut walk = Walk {
+        steps, n, looks: 0, depth: 0, made: HashMap::new(), done: HashMap::new(), neutral: HashMap::new(), divides: HashMap::new(), decimal: false,
+    };
+    let Out::Found(first) = walk.run(trace, text) else { return None };
+    if !agree { return Some(first); }
+    // The same traces answer again (`made` is the code's and the values', and the looks are counted once for both runs); what a side found is not
+    // kept, since it was found by the other rule.
+    (walk.decimal, walk.done) = (true, HashMap::new());
+    match walk.run(trace, text) {
+        Out::Found(other) if !same_place(&first, &other) => None,
+        _ => Some(first),
     }
-    match found { Out::Found(h) => Some(h), _ => None }
 }
 
 /// The index register of a load whose offset is scaled by the size of the access: `ldrh w0, [x8, x9, lsl #1]` is the register x9.
@@ -696,6 +689,25 @@ enum Kind {
 #[derive(Clone, Copy, Debug)]
 struct Made { kind: Kind, plain: bool, address: bool, flagged: bool }
 
+/// Whether `v` is a power of ten above 1: the divisor of a decimal digit.
+fn is_decimal_base(v: u64) -> bool {
+    v >= 10 && std::iter::successors(Some(v), |&v| (v % 10 == 0).then_some(v / 10)).last() == Some(1)
+}
+
+/// Whether `word` is `umull`, `smull`, `umulh` or `smulh`, the multiplications a division by a constant is made of.
+fn is_product_by_reciprocal(word: u32) -> bool {
+    (word >> 24) & 0x1f == 0b11011 && match ((word >> 21) & 7, (word >> 15) & 1) { (1 | 5, 0) => (word >> 10) & 31 == 31, (2 | 6, 0) => true, _ => false }
+}
+
+/// Whether `m` is the multiplier a division by a power of ten is made of: `m * 10^j` is a power of two and a little more (`0xcccccccd * 10` is
+/// 2^35 + 2). A multiplier below 2^28 is no reciprocal of a divisor a word can have, and `x * 2` is not a division.
+fn is_decimal_reciprocal(m: u64) -> bool {
+    m >= 1 << 28 && (1..=19u32).any(|j| {
+        let d = 10u128.pow(j);
+        u128::from(m).checked_mul(d).is_some_and(|p| p - (1u128 << (127 - p.leading_zeros())) < d)
+    })
+}
+
 struct Walk<'a> {
     steps: &'a [Step],
     n: &'a Num,
@@ -703,12 +715,54 @@ struct Walk<'a> {
     /// How many sides deep the walk is.
     depth: usize,
     made: HashMap<(usize, u8, u64, u64), Made>,
-    done: HashMap<(usize, u8, u64), Out>,
+    /// Keyed by the step, the register, the bytes read, and whether the side may be a digit (`side_with`).
+    done: HashMap<(usize, u8, u64, bool), Out>,
     /// Whether the identity `kept` found at a step holds by the code: the step, the register it kept and the neutral register.
     neutral: HashMap<(usize, u8, u8), bool>,
+    /// The first division the makers of a register meet going back from a step, by the step, the register and the bytes read.
+    divides: HashMap<(usize, u8, u64), Option<usize>>,
+    /// Whether this run goes by the rule that the number is behind a digit (6 of `held`).
+    decimal: bool,
 }
 
+/// The most steps `division_behind` goes back through, one operand to its maker, to find a division.
+const DIVISION_HOPS: usize = 4;
+
 impl Walk<'_> {
+    /// What the walk finds from the seeds of `trace`, and `Out::Abort` where `held` gives no answer without one.
+    fn run(&mut self, trace: &Trace, text: Option<u8>) -> Out {
+        let Some(from) = self.steps.get(trace.from) else { return Out::Abort };
+        let mut found = Out::Nothing;
+        let scaled = scaled_index(from);
+        for seed in &trace.seed {
+            let made = self.made(trace.from, *seed);
+            // The entry number of a table is where the number may be, like any operand; the offset it scales to is no register.
+            if scaled == Some(seed.reg) {
+                found = join(found, self.side(trace.from, *seed));
+                continue;
+            }
+            let start = match made.kind {
+                Kind::Step(j) => j,
+                Kind::Abort => return Out::Abort,
+                // The seed is a constant, an input, an address or zero: nothing behind it was made into it by arithmetic.
+                _ => continue,
+            };
+            // A caller that says the seed is this byte must be right about it.
+            let Some(own) = seed_value(from, *seed) else { return Out::Abort };
+            if text.is_some_and(|b| u64::from(b) != own) { return Out::Abort; }
+            found = join(found, if made.address {
+                // A byte of text was made by arithmetic, never read at an address, and a comparison's answer or the stack pointer in a table's
+                // address is no base from the code.
+                if text.is_some() || made.flagged { return Out::Abort; }
+                // A table's address is a base from the code and an index made from the number; the index is passed like a character is.
+                self.behind_address(start)
+            } else {
+                self.behind_seed(start)
+            });
+        }
+        found
+    }
+
     /// What made the bytes `live` just before step `at`, by tracing that register alone.
     fn made(&mut self, at: usize, live: Live) -> Made {
         let abort = Made { kind: Kind::Abort, plain: false, address: false, flagged: false };
@@ -748,9 +802,13 @@ impl Walk<'_> {
     }
 
     /// The number's place on the side that reads `live` at step `at`.
-    fn side(&mut self, at: usize, live: Live) -> Out {
+    fn side(&mut self, at: usize, live: Live) -> Out { self.side_with(at, live, true) }
+
+    /// The same, where `digit` says the register may be a digit made from the number. It may not be where it is the number a division reads: what
+    /// made that is judged as the making of the number, whatever a division behind it says.
+    fn side_with(&mut self, at: usize, live: Live, digit: bool) -> Out {
         let Reg::X(r) = live.reg else { return Out::Abort };
-        let key = (at, r, live.hi);
+        let key = (at, r, live.hi, digit);
         if let Some(o) = self.done.get(&key) { return *o; }
         if self.depth >= HELD_DEPTH { return Out::Abort; }
         self.depth += 1;
@@ -763,6 +821,12 @@ impl Walk<'_> {
             Kind::Constant(c) => if self.n.holds(c.value, c.size) { Out::Found(Held::Constant(c)) } else { Out::Nothing },
             Kind::Input(i, v) => if self.n.holds(v, live.hi) { Out::Found(Held::Input(i)) } else { Out::Nothing },
             Kind::Step(j) => match result(self.steps, j) {
+                // A step that has a digit on one of its sides is not compared with the number, whatever it returned: a digit or-ed with a bit
+                // is the number 35 by chance, as the digit is no more the number than it. A division itself is: a quotient or a remainder that
+                // is the number was made by it.
+                _ if digit && self.division_edges(j).is_none() && self.divided(j) => self.behind(j, None),
+                // What multiplies by the reciprocal returned neither the number nor a digit of it (0 times the reciprocal is the number 0).
+                _ if digit && self.decimal && is_product_by_reciprocal(self.steps[j].word) => self.behind(j, None),
                 Some(v) if self.n.holds(v, width_of(self.steps[j].word)) => self.origin(j),
                 _ => self.behind(j, None),
             },
@@ -770,6 +834,108 @@ impl Walk<'_> {
         self.depth -= 1;
         self.done.insert(key, o);
         o
+    }
+
+    /// The registers a division by a power of ten at step `k` takes its number from, with the bytes of each, or `None` when `k` is none. Decimal
+    /// digits come from a number only by that division: the dividend of `udiv` and `sdiv`, the minuend of `msub`, the minuend of a `sub` that takes
+    /// away a multiple of a quotient of that same number (the form `n - n / 10 * 10` has unoptimised), and the operand that `umull`, `smull`,
+    /// `umulh` and `smulh` multiply by the reciprocal a division by a constant is made of. A division by another number (`b / 4096` of a page count)
+    /// makes numbers, and the one that is the number is where it was made.
+    fn division_edges(&mut self, k: usize) -> Option<Vec<(u8, u64)>> {
+        if !self.decimal { return None; }
+        let w = self.steps[k].word;
+        let (rn, rm, ra) = (((w >> 5) & 31) as u8, ((w >> 16) & 31) as u8, ((w >> 10) & 31) as u8);
+        let natural = width_of(w);
+        // The operand of a multiplication by the reciprocal of a power of ten that is not the reciprocal: the number. Either may be, when both are.
+        let by_a_reciprocal = |bytes: u64| {
+            let (n, m) = (self.steps[k].x[rn as usize] & byte_mask(bytes), self.steps[k].x[rm as usize] & byte_mask(bytes));
+            let mut edges = Vec::new();
+            if is_decimal_reciprocal(m) { edges.push((rn, bytes)); }
+            if is_decimal_reciprocal(n) { edges.push((rm, bytes)); }
+            (!edges.is_empty()).then_some(edges)
+        };
+        let divisor = |r: u8| is_decimal_base(self.steps[k].x[r as usize] & byte_mask(natural));
+        match (w >> 24) & 0x1f {
+            // udiv, sdiv
+            0b11010 if (w >> 21) & 7 == 0b110 && w & 0x6000_0000 == 0 && matches!((w >> 10) & 0x3f, 2 | 3) => divisor(rm).then(|| vec![(rn, natural)]),
+            0b11011 => match ((w >> 21) & 7, (w >> 15) & 1) {
+                // msub: the quotient times the divisor taken from the number, and either may be the divisor
+                (0, 1) => (divisor(rn) || divisor(rm)).then(|| vec![(ra, natural)]),
+                // smull, umull (smaddl and umaddl with the zero register added)
+                (1 | 5, 0) if ra == 31 => by_a_reciprocal(4),
+                // smulh, umulh
+                (2 | 6, 0) => by_a_reciprocal(8),
+                _ => None,
+            },
+            // sub, subs of a shifted register
+            0b01011 if (w >> 30) & 1 == 1 && (w >> 21) & 1 == 0 && rm != 31 && rn != 31 => {
+                // What is taken away is made by something and not the quotient itself (`n - n / 10` is no digit), and that something has a division
+                // behind it, of the number the sub reads.
+                let Kind::Step(taken) = self.made(k, Live { reg: Reg::X(rm), lo: 0, hi: natural }).kind else { return None };
+                if self.division_edges(taken).is_some() { return None; }
+                let carry = carriers(&self.steps[taken], self.n.neg)?;
+                let mask = byte_mask(natural);
+                let same = carry.regs.into_iter().filter(|&(r, _)| r != 31).any(|(r, hi)| {
+                    let Some(d) = self.division_behind(taken, Live { reg: Reg::X(r), lo: 0, hi }, 0) else { return false };
+                    let Some(edges) = self.division_edges(d) else { return false };
+                    edges.iter().any(|&(e, _)| self.steps[d].x[e as usize] & mask == self.steps[k].x[rn as usize] & mask)
+                });
+                same.then(|| vec![(rn, natural)])
+            }
+            _ => None,
+        }
+    }
+
+    /// The first division among the makers of `live` as step `at` reads it, going back through at most `DIVISION_HOPS` steps from one operand to
+    /// its maker.
+    fn division_behind(&mut self, at: usize, live: Live, hops: usize) -> Option<usize> {
+        if !self.decimal { return None; }
+        let Reg::X(r) = live.reg else { return None };
+        let key = (at, r, live.hi);
+        if hops == 0 && self.divides.contains_key(&key) { return self.divides[&key]; }
+        let Kind::Step(k) = self.made(at, live).kind else { return None };
+        let found = if self.division_edges(k).is_some() {
+            Some(k)
+        } else if hops >= DIVISION_HOPS {
+            None
+        } else {
+            let carry = carriers(&self.steps[k], self.n.neg);
+            carry.and_then(|c| c.regs.into_iter().filter(|&(r, _)| r != 31).find_map(|(r, hi)| self.division_behind(k, Live { reg: Reg::X(r), lo: 0, hi }, hops + 1)))
+        };
+        if hops == 0 { self.divides.insert(key, found); }
+        found
+    }
+
+    /// Whether an operand of step `j` has a division among its makers: a digit on one of its sides, and so the number behind it.
+    fn divided(&mut self, j: usize) -> bool {
+        let Some(carry) = carriers(&self.steps[j], self.n.neg) else { return false };
+        carry.regs.into_iter().any(|(r, hi)| r != 31 && self.division_behind(j, Live { reg: Reg::X(r), lo: 0, hi }, 0).is_some())
+    }
+
+    /// The number's place through a division, when a side of step `j` has one. Decimal digits come from a number only by division, so a step
+    /// that combines a digit with anything else has the number behind the digit, and the side that reaches it so answers alone: what else the
+    /// step reads is not looked at, and what it returned is not compared with the number. A step that is a division answers by the registers it
+    /// divides. `None` when no side of the step has one, and the walk goes by its other rules.
+    fn through_division(&mut self, j: usize) -> Option<Out> {
+        let mut out = None;
+        if let Some(edges) = self.division_edges(j) {
+            for (r, hi) in edges {
+                out = Some(join(out.unwrap_or(Out::Nothing), self.side_with(j, Live { reg: Reg::X(r), lo: 0, hi }, false)));
+            }
+        } else {
+            for (r, hi) in carriers(&self.steps[j], self.n.neg)?.regs.into_iter().filter(|&(r, _)| r != 31) {
+                let live = Live { reg: Reg::X(r), lo: 0, hi };
+                if self.division_behind(j, live, 0).is_some() { out = Some(join(out.unwrap_or(Out::Nothing), self.side(j, live))); }
+            }
+        }
+        out
+    }
+
+    /// Whether the operand `r` of step `j` is, or has behind it, a division.
+    fn reaches_division(&mut self, j: usize, r: u8) -> bool {
+        if self.division_edges(j).is_some_and(|edges| edges.iter().any(|&(e, _)| e == r)) { return true; }
+        let Some(carry) = carriers(&self.steps[j], self.n.neg) else { return false };
+        carry.regs.into_iter().any(|(c, hi)| c == r && self.division_behind(j, Live { reg: Reg::X(c), lo: 0, hi }, 0).is_some())
     }
 
     /// The register `step j` hands on unchanged (`kept`), when it does by the code: the operand beside it that made it so (the 1 of a
@@ -860,7 +1026,8 @@ impl Walk<'_> {
                     }
                 }
             };
-            out = join(out, self.behind(j, Some(reg)));
+            // A seed handed on from an operand that has a division behind it has the number there, and nothing beside it is looked at.
+            if !self.reaches_division(j, reg) { out = join(out, self.behind(j, Some(reg))); }
             width = width.min(read_width(self.steps[j].word));
             match self.made(j, Live { reg: Reg::X(reg), lo: 0, hi: width }).kind {
                 Kind::Step(next) => j = next,
@@ -896,6 +1063,7 @@ impl Walk<'_> {
     /// The number's place behind step `j`, which did not make it: through the operands of that instruction that can carry it, but not
     /// `except`, which the caller has already followed.
     fn behind(&mut self, j: usize, except: Option<u8>) -> Out {
+        if let Some(o) = self.through_division(j) { return o; }
         let step = &self.steps[j];
         let Some(carry) = carriers(step, self.n.neg) else { return Out::Abort };
         let mut sides = Vec::new();
@@ -1974,6 +2142,14 @@ mod tests {
 
     fn num(n: i64) -> Num { Num { neg: n < 0, abs: n.unsigned_abs() } }
 
+    /// `super::held`, which every window of this module is answered by, checked against the walk without the second run: an answer is that walk's,
+    /// or `None`.
+    fn held(steps: &[Step], trace: &Trace, n: &Num, text: Option<u8>) -> Option<Held> {
+        let (plain, answer) = (held_by(steps, trace, n, text, false), super::held(steps, trace, n, text));
+        assert!(answer == plain || answer.is_none(), "the walk answers {plain:?} and the second run made it {answer:?}");
+        answer
+    }
+
     /// `movz wK, #v`.
     fn mov(k: u32, v: u32) -> u32 { 0x5280_0000 | v << 5 | k }
 
@@ -2844,6 +3020,280 @@ mod tests {
         let t = trace_back(&beside, 6, &address_seed(&beside[6]));
         assert_eq!(t.end, End::Done);
         assert_eq!(held(&beside, &t, &num(0), None), None);
+    }
+
+    /// The -O2 loop of a decimal formatter that or-s a loaded word into each digit, `*--p = (d | word) | 0x30`, for the number `n` and as far as the
+    /// `digits`th character it writes. The number is made by `movz w0` (step 0) or read by `ldr w0, [x1]` from 0x9000, and the word is read from
+    /// 0x4040. The `orr` that makes the character writes w0 here, where the compiler's wrote the register it then stored, so the window ends at a
+    /// nop that reads it.
+    fn or_loop(n: u64, word: u64, mem: bool, digits: usize) -> Vec<Step> { or_loop_with(n, word, mem, digits, 0, false) }
+
+    /// `or_loop`, with `hops` steps that pass each digit on (`add w13, w13, #0`) and, for `swapped`, the divisor the first factor of the `msub`.
+    fn or_loop_with(n: u64, word: u64, mem: bool, digits: usize, hops: usize, swapped: bool) -> Vec<Step> {
+        let mut spec: Vec<(u32, Vec<(u8, u64)>)> = vec![
+            if mem { (0xb940_0020, vec![(1, 0x9000)]) } else { (mov(0, n as u32), vec![]) },
+            (0xaa00_03e8, vec![(0, n)]),               // mov x8, x0
+            (0x5299_99a9, vec![(8, n)]),               // mov w9, #0xcccd
+            (0x72b9_9989, vec![(9, 0xcccd)]),          // movk w9, #0xcccc, lsl #16
+            (0x5280_014a, vec![(9, 0xcccc_cccd)]),     // mov w10, #10
+            (0x9000_000b, vec![(10, 10)]),             // adrp x11, 0x4000
+            (0x9101_016b, vec![(11, 0x4000)]),         // add x11, x11, #0x40: the address of the word
+        ];
+        let mut v = n;
+        for k in 0..digits {
+            let (product, q) = (v * 0xcccc_cccd, (v * 0xcccc_cccd) >> 35);
+            let d = v - q * 10;
+            spec.push((0x9ba9_7d0c, vec![(8, v), (11, 0x4040)])); // umull x12, w8, w9
+            spec.push((0xd363_fd8c, vec![(12, product)]));         // lsr x12, x12, #35
+            spec.push((if swapped { 0x1b0c_a14d } else { 0x1b0a_a18d }, vec![(12, q)])); // msub w13, w12, w10, w8
+            spec.extend((0..hops).map(|_| (0x1100_01ad, vec![(13, d)])));                 // add w13, w13, #0
+            spec.push((0xb940_016e, vec![(13, d)]));               // ldr w14, [x11]
+            spec.push((0x2a0d_01cd, vec![(14, word)]));            // orr w13, w14, w13
+            spec.push((0x321c_05a0, vec![(13, word | d)]));        // orr w0, w13, #0x30
+            if k + 1 < digits {
+                spec.push((0x7100_251f, vec![(0, word | d | 0x30)])); // cmp w8, #9
+                spec.push((0xaa0c_03e8, vec![]));                     // mov x8, x12
+                v = q;
+            } else {
+                spec.push((NOP, vec![(0, word | d | 0x30)]));
+            }
+        }
+        win(&spec.iter().map(|(word, set)| (*word, set.as_slice())).collect::<Vec<_>>())
+    }
+
+    /// A window written as the code runs: `then` takes a word and the registers it writes, and the entry of the next word lists them.
+    struct Seq { spec: Vec<(u32, Vec<(u8, u64)>)>, wrote: Vec<(u8, u64)> }
+
+    impl Seq {
+        fn new(start: &[(u8, u64)]) -> Seq { Seq { spec: Vec::new(), wrote: start.to_vec() } }
+
+        fn then(mut self, word: u32, wrote: &[(u8, u64)]) -> Seq {
+            let before = std::mem::replace(&mut self.wrote, wrote.to_vec());
+            self.spec.push((word, before));
+            self
+        }
+
+        /// The window, ended by a nop that reads what the last word wrote.
+        fn end(self) -> Vec<Step> {
+            let w = self.then(NOP, &[]);
+            win(&w.spec.iter().map(|(word, set)| (*word, set.as_slice())).collect::<Vec<_>>())
+        }
+    }
+
+    /// The walk's own answer for the same window and text, without the second run.
+    fn plain_text(w: &[Step], text: u8, n: u64) -> Option<Held> {
+        let t = trace_back(w, w.len() - 1, &[Live { reg: X(0), lo: 0, hi: 1 }]);
+        held_by(w, &t, &num(n as i64), Some(text), false)
+    }
+
+    /// The leading digit of the two-digit number `n`, which is its quotient by ten, `(q | 0x20) | 0x30` with the loaded word 0x20, the quotient made
+    /// the way `form` says: `umull` (a word times the reciprocal, then a shift; `umull_swapped` with the operands the other way, `umull_wide` of a
+    /// number read as a double word that has something above its word), `smull`, `umulh`, `smulh` (the double word forms), `udiv`, `sdiv`, or `umaddl`
+    /// (a product with something added, which is no division). The number is made by a `movz`, or read from 0x9000.
+    fn leading_digit(form: &str, n: u64, mem: bool) -> Vec<Step> {
+        let q = n / 10;
+        quotient(form, n, mem).then(0x9000_000b, &[(11, 0x4000)]).then(0x9101_016b, &[(11, 0x4040)]).then(0xb940_016e, &[(14, 0x20)])
+            .then(0x2a0c_01cd, &[(13, 0x20 | q)]).then(0x321c_05a0, &[(0, 0x20 | q | 0x30)]).end()
+    }
+
+    /// The window up to the quotient of `n` by ten in w12, made the way `leading_digit` says.
+    fn quotient(form: &str, n: u64, mem: bool) -> Seq {
+        let (q, m32, m64, wide) = (n / 10, 0xcccc_cccdu64, 0xcccc_cccc_cccc_cccdu64, n | 1 << 32);
+        let origin = match (form, mem) {
+            ("umull_wide", _) => Seq::new(&[(1, 0x9000)]).then(0xf940_0020, &[(0, wide)]).then(0xaa00_03e8, &[(8, wide)]),
+            (_, true) => Seq::new(&[(1, 0x9000)]).then(0xb940_0020, &[(0, n)]).then(0xaa00_03e8, &[(8, n)]),
+            (_, false) => Seq::new(&[]).then(mov(0, n as u32), &[(0, n)]).then(0xaa00_03e8, &[(8, n)]),
+        };
+        let s = origin.then(0x5280_014a, &[(10, 10)]);
+        let s = if form == "umaddl" { s.then(mov(13, 0), &[(13, 0)]) } else { s };
+        let s = match form {
+            "umull" | "umull_swapped" | "umull_wide" | "umaddl" => {
+                let word = match form { "umull_swapped" => 0x9ba8_7d2c, "umaddl" => 0x9ba9_350c, _ => 0x9ba9_7d0c };
+                s.then(0x5299_99a9, &[(9, 0xcccd)]).then(0x72b9_9989, &[(9, m32)]).then(word, &[(12, n * m32)]).then(0xd363_fd8c, &[(12, q)])
+            }
+            "smull" => s.then(0x528c_cce9, &[(9, 0x6667)]).then(0x72ac_ccc9, &[(9, 0x6666_6667)]).then(0x9b29_7d0c, &[(12, n * 0x6666_6667)]).then(0x9362_fd8c, &[(12, q)]),
+            "umulh" => s
+                .then(0xd299_99a9, &[(9, 0xcccd)]).then(0xf2b9_9989, &[(9, 0xcccc_cccd)]).then(0xf2d9_9989, &[(9, 0xcccc_cccc_cccd)]).then(0xf2f9_9989, &[(9, m64)])
+                .then(0x9bc9_7d0c, &[(12, ((u128::from(n) * u128::from(m64)) >> 64) as u64)]).then(0xd343_fd8c, &[(12, q)]),
+            "smulh" => s
+                .then(0xd28c_cce9, &[(9, 0x6667)]).then(0xf2ac_ccc9, &[(9, 0x6666_6667)]).then(0xf2cc_ccc9, &[(9, 0x6666_6666_6667)]).then(0xf2ec_ccc9, &[(9, 0x6666_6666_6666_6667)])
+                .then(0x9b49_7d0c, &[(12, ((u128::from(n) * 0x6666_6666_6666_6667) >> 64) as u64)]).then(0x9342_fd8c, &[(12, q)]),
+            "udiv" => s.then(0x1aca_090c, &[(12, q)]),
+            "sdiv" => s.then(0x1aca_0d0c, &[(12, q)]),
+            _ => unreachable!("{form}"),
+        };
+        s
+    }
+
+    /// `held` for the byte of text `text` that the nop at the end of `w` reads in w0.
+    fn held_text(w: &[Step], text: u8, n: u64) -> Option<Held> {
+        let t = trace_back(w, w.len() - 1, &[Live { reg: X(0), lo: 0, hi: 1 }]);
+        held(w, &t, &num(n as i64), Some(text))
+    }
+
+    #[test]
+    fn a_digit_or_ed_with_data_that_equals_the_number_is_not_known() {
+        // `(d | word) | 0x30` with the word loaded. In the number 32 the word is 0x20, the number itself, and where the digit's own side is made of
+        // constants the walk passed over it and named the load of the word (for a read number, it named the load of the number and of the word,
+        // which are two). In the number 35 the tens digit 3 or-ed with 0x20 is 35, the number by the bits of the two and no more the number
+        // than the digit is, and the walk named the `orr`. The number was divided into the digit, and is a place the walk can name there: but
+        // the plain walk names another, so neither is known.
+        let cases = [("the units digit of 32", 32, 1, 0x32), ("the tens digit of 32", 32, 2, 0x33), ("the tens digit of 35", 35, 2, 0x33)];
+        let (mut got, mut want) = (Vec::new(), Vec::new());
+        for (name, n, digits, text) in cases {
+            for mem in [false, true] {
+                got.push((name, mem, held_text(&or_loop(n, 0x20, mem, digits), text, n)));
+                want.push((name, mem, None));
+            }
+        }
+        assert_eq!(got, want);
+        // the walk's own answers, which are what the second run takes away: the load of the word and the `orr`, and for a number that was read, the
+        // two places of 32 and a `orr` that is the number by chance in 35
+        let plain: Vec<_> = [(32, 1, 0x32), (32, 2, 0x33), (35, 2, 0x33)].into_iter().flat_map(|(n, d, t)| [false, true].map(|mem| plain_text(&or_loop(n, 0x20, mem, d), t, n))).collect();
+        assert_eq!(plain.iter().map(|p| matches!(p, Some(Held::Input(i)) if i.addr == 0x4040)).collect::<Vec<_>>(), [true, false, true, false, false, false]);
+        assert_eq!(plain[4..], [Some(Held::Step(19)), Some(Held::Step(19))]);
+    }
+
+    #[test]
+    fn a_digit_or_ed_with_a_loaded_0_is_not_known() {
+        // `(d | 0) | 0x30` for the number 5, where the digit is the number and the step that or-s the 0 returns it: the `orr` is a place the plain
+        // walk names, and the load or the constant is where the digit was divided from the number.
+        let got: Vec<_> = [false, true].map(|mem| held_text(&or_loop(5, 0, mem, 1), 0x35, 5)).into();
+        assert_eq!(got, [None, None]);
+    }
+
+    #[test]
+    fn a_number_made_by_a_division_is_where_it_was_made_and_not_the_dividend_that_equals_it() {
+        // `utoa(b / 4096 + (b % 4096 != 0))` with b = 1, the number 1 made by the `cinc` that adds the comparison's answer to the quotient, and the
+        // dividend, the load of b, also 1: ldr w8, [x9]; mov w10, #4096; tst w8, #0xfff; <quotient>; cinc w0, w11, ne; add w0, w0, #0x30. The quotient
+        // is a shift (the compiler's, for a constant) or a `udiv` (the divisor in a register): the number was made by the `cinc` either way.
+        let shift = win(&[
+            (0x9000_0009u32, &[][..]), (0x9101_0129, &[(9, 0x4000)]), (0xb940_0128, &[(9, 0x4040)]), (0x5282_000a, &[(8, 1)]), (0x7200_2d1f, &[(10, 0x1000)]),
+            (0x530c_7d0b, &[]), (0x1a8b_0560, &[(11, 0)]), (0x1100_c000, &[(0, 1)]), (NOP, &[(0, 0x31)]),
+        ]);
+        let divide = win(&[
+            (0x9000_0009u32, &[][..]), (0x9101_0129, &[(9, 0x4000)]), (0xb940_0128, &[(9, 0x4040)]), (0x5282_000a, &[(8, 1)]), (0x7200_2d1f, &[(10, 0x1000)]),
+            (0x1aca_090b, &[]), (0x1a8b_0560, &[(11, 0)]), (0x1100_c000, &[(0, 1)]), (NOP, &[(0, 0x31)]),
+        ]);
+        assert_eq!([held_text(&shift, 0x31, 1), held_text(&divide, 0x31, 1)], [Some(Held::Step(6)), Some(Held::Step(6))]);
+    }
+
+    #[test]
+    fn a_number_made_by_a_division_by_ten_is_not_known_when_the_dividend_equals_it() {
+        // `utoa(b / 10 + (b % 10 != 0))` with b = 1 and the text made from the number with no division of its own (the tail of a formatter for
+        // one digit): ldr w8, [x9]; mov w10, #10; udiv w11, w8, w10; msub w12, w11, w10, w8; cmp w12, #0; cinc w0, w11, ne; add w0, w0, #0x30.
+        // The number is the `cinc`, a page count, and the plain walk names it. The rule that the number is behind a digit names the load of b, which
+        // is 1 as well, and nothing in the code tells a division by ten that makes a number from one that makes a digit of it: the places differ,
+        // so the number is not known.
+        let by_ten = win(&[
+            (0x9000_0009u32, &[][..]), (0x9101_0129, &[(9, 0x4000)]), (0xb940_0128, &[(9, 0x4040)]), (0x5280_014a, &[(8, 1)]), (0x1aca_090b, &[(10, 10)]),
+            (0x1b0a_a16c, &[(11, 0)]), (0x7100_019f, &[(12, 1)]), (0x1a8b_0560, &[]), (0x1100_c000, &[(0, 1)]), (NOP, &[(0, 0x31)]),
+        ]);
+        assert_eq!(held_text(&by_ten, 0x31, 1), None);
+    }
+
+    #[test]
+    fn a_decimal_divisor_is_a_power_of_ten_and_its_reciprocal_is_a_power_of_two_and_a_little_more() {
+        let bases = [0u64, 1, 2, 9, 10, 11, 20, 100, 1000, 4096, 4000, 10_000_000_000_000_000_000];
+        assert_eq!(bases.map(is_decimal_base), [false, false, false, false, true, false, false, true, true, false, false, true]);
+        // the multipliers the compiler makes of /10, /100, /1000, /10000 (32 and 64 bit, signed and not), and of /4096 and /4000, and 2 and 5
+        let m = [0xcccc_cccdu64, 0x51eb_851f, 0x1062_4dd3, 0xd1b7_1759, 0x6666_6667, 0xcccc_cccc_cccc_cccd, 0x28f5_c28f_5c28_f5c3, 0x1_0000_0000, 0x3e8_0000, 2, 5];
+        assert_eq!(m.map(is_decimal_reciprocal), [true, true, true, true, true, true, true, false, false, false, false]);
+        // a multiplier under 2^28 that has a power of two and a little more in its product with ten, one over it with twelve more than the power of two,
+        // and the reciprocal of 10^19
+        let m = [1_677_722u64, 0xcccc_ccce];
+        assert_eq!(m.map(is_decimal_reciprocal), [false, false]);
+        assert!(is_decimal_reciprocal((1u128 << 92).div_ceil(10u128.pow(19)) as u64));
+    }
+
+    #[test]
+    fn a_quotient_that_is_a_digit_has_the_number_behind_it_by_every_division_a_compiler_makes() {
+        // The leading digit of 35 is its quotient by ten, 3, and `3 | 0x20` is 35: the `orr` is the walk's own answer, the number is where the quotient
+        // was divided from it, and the answers differ. So for each way of dividing by a constant, from a constant and from a load. A product that adds
+        // something (`umaddl`) is no division, and the walk's answer stands.
+        let (mut got, mut want) = (Vec::new(), Vec::new());
+        for form in ["umull", "umull_swapped", "smull", "umulh", "smulh", "udiv", "sdiv"] {
+            for mem in [false, true] {
+                let w = leading_digit(form, 35, mem);
+                assert!(plain_text(&w, 0x33, 35).is_some(), "{form} mem {mem}: the walk names a place");
+                got.push((form, mem, held_text(&w, 0x33, 35)));
+                want.push((form, mem, None));
+            }
+        }
+        assert_eq!(got, want);
+        let w = leading_digit("umaddl", 35, false);
+        assert!(held_text(&w, 0x33, 35).is_some());
+        assert_eq!(held_text(&w, 0x33, 35), plain_text(&w, 0x33, 35));
+        // a number read as a double word with something above it, which a product of words does not read
+        let w = leading_digit("umull_wide", 35, true);
+        assert!(plain_text(&w, 0x33, 35).is_some());
+        assert_eq!(held_text(&w, 0x33, 35), None);
+    }
+
+    #[test]
+    fn the_digit_of_a_number_is_behind_it_whichever_order_the_factors_are_and_up_to_four_steps_on() {
+        // `msub w13, w10, w12, w8` is `w8 - w10 * w12` as well, and the digit may be passed on by up to four steps before it is or-ed with data
+        let w = or_loop_with(32, 0x20, false, 1, 0, true);
+        assert_eq!(held_text(&w, 0x32, 32), None);
+        let w = or_loop_with(32, 0x20, false, 1, 4, false);
+        assert_eq!(held_text(&w, 0x32, 32), None);
+        let w = or_loop_with(32, 0x20, false, 1, 5, false);
+        assert!(plain_text(&w, 0x32, 32).is_some());
+        assert_eq!(held_text(&w, 0x32, 32), plain_text(&w, 0x32, 32), "five steps on is too far to say a digit was divided, and the walk's answer stands");
+    }
+
+    #[test]
+    fn a_number_made_by_a_division_by_a_number_that_is_not_a_power_of_ten_is_no_digit_of_it() {
+        // `(t % 60) | 0x20` of t = 35 is 35, a count of minutes: mov w8, #35; mov w10, #60; udiv w12, w8, w10; msub w13, w12, w10, w8; adrp x11; add x11, x11,
+        // #0x40; ldr w14, [x11] (0x20); orr w13, w14, w13; orr w0, w13, #0x30. The `orr` is where it was made, and no division by sixty says otherwise.
+        let w = Seq::new(&[]).then(mov(8, 35), &[(8, 35)]).then(0x5280_078a, &[(10, 60)]).then(0x1aca_090c, &[(12, 0)]).then(0x1b0a_a18d, &[(13, 35)])
+            .then(0x9000_000b, &[(11, 0x4000)]).then(0x9101_016b, &[(11, 0x4040)]).then(0xb940_016e, &[(14, 0x20)]).then(0x2a0d_01cd, &[(13, 35)])
+            .then(0x321c_05a0, &[(0, 0x33)]).end();
+        assert_eq!(held_text(&w, 0x33, 35), Some(Held::Step(7)));
+        // `b / 3 + (b % 3 != 0)` of b = 1: the quotient by the reciprocal 0xaaaaaaab is no division by ten, and the number is the `cinc`
+        let w = Seq::new(&[]).then(0x9000_000f, &[(15, 0x4000)]).then(0x9101_01ef, &[(15, 0x4040)]).then(0xb940_01e8, &[(8, 1)]).then(0x5295_5569, &[(9, 0xaaab)])
+            .then(0x72b5_5549, &[(9, 0xaaaa_aaab)]).then(0x9ba9_7d0c, &[(12, 0xaaaa_aaab)]).then(0xd361_fd8c, &[(12, 0)]).then(0x5280_006a, &[(10, 3)])
+            .then(0x1b0a_a18d, &[(13, 1)]).then(0x7100_01bf, &[]).then(0x1a8c_0580, &[(0, 1)]).then(0x1100_c000, &[(0, 0x31)]).end();
+        assert_eq!(held_text(&w, 0x31, 1), Some(Held::Step(10)));
+    }
+
+    #[test]
+    fn a_page_count_by_ten_that_goes_on_to_a_formatter_is_where_it_was_made() {
+        // `b / 10 + (b % 10 != 0)` of b = 1, then a formatter that divides by ten itself for the digit: the rule that the number is behind the digit
+        // asks where the number the formatter divides was made, and it is the `cinc`, which is also what the walk says. Only a one-digit tail with no
+        // division of its own leaves the rule naming the load of b (a_number_made_by_a_division_by_ten_…).
+        let w = Seq::new(&[]).then(0x9000_000f, &[(15, 0x4000)]).then(0x9102_01ef, &[(15, 0x4080)]).then(0xb940_01e1, &[(1, 1)]).then(mov(2, 10), &[(2, 10)])
+            .then(0x1ac2_0823, &[(3, 0)]).then(0x1b02_8464, &[(4, 1)]).then(0x7100_009f, &[]).then(0x1a83_0460, &[(0, 1)]).then(0xaa00_03e8, &[(8, 1)])
+            .then(0x5299_99a9, &[(9, 0xcccd)]).then(0x72b9_9989, &[(9, 0xcccc_cccd)]).then(0x5280_014a, &[(10, 10)]).then(0x9ba9_7d0c, &[(12, 0xcccc_cccd)])
+            .then(0xd363_fd8c, &[(12, 0)]).then(0x1b0a_a18d, &[(13, 1)]).then(0x1100_c1a0, &[(0, 0x31)]).end();
+        assert_eq!(held_text(&w, 0x31, 1), Some(Held::Step(7)));
+    }
+
+    #[test]
+    fn the_unoptimised_digit_is_a_subtraction_of_a_multiple_of_a_quotient_of_that_number_and_no_other() {
+        // n - n / 10 * 10 or-ed with a loaded word is a digit of n: mov w8, #32; mov w9, #10; adrp x11; add x11, x11, #0x40; udiv w10, w8, w9; mul w10, w10,
+        // w9; mov w12, #5; <the subtraction> w8, w8, w10; ldr w10, [x11] (0x20); orr w8, w8, w10; orr w0, w8, #0x30
+        let digit = |sub: u32| {
+            Seq::new(&[]).then(0x5280_0408, &[(8, 32)]).then(0x5280_0149, &[(9, 10)]).then(0x9000_000b, &[(11, 0x4000)]).then(0x9101_016b, &[(11, 0x4040)])
+                .then(0x1ac9_090a, &[(10, 3)]).then(0x1b09_7d4a, &[(10, 30)]).then(0x5280_00ac, &[(12, 5)]).then(sub, &[(8, 2)]).then(0xb940_016a, &[(10, 0x20)])
+                .then(0x2a0a_0108, &[(8, 0x22)]).then(0x321c_0500, &[(0, 0x32)]).end()
+        };
+        assert_eq!(held_text(&digit(0x6b0a_0108), 0x32, 32), None);
+        // a subtraction of an extended register is no such thing, and the walk's answer stands
+        let w = digit(0x4b2a_4108);
+        assert!(plain_text(&w, 0x32, 32).is_some());
+        assert_eq!(held_text(&w, 0x32, 32), plain_text(&w, 0x32, 32));
+        // a tenth taken from the number is no digit of it: 35 - 35 / 10 or-ed with a loaded 3 is 35: mov w8, #35; mov w9, #10; adrp x11; add x11, x11,
+        // #0x40; udiv w10, w8, w9; sub w8, w8, w10; ldr w10, [x11] (3); orr w8, w8, w10; orr w0, w8, #0x30
+        let w = Seq::new(&[]).then(mov(8, 35), &[(8, 35)]).then(0x5280_0149, &[(9, 10)]).then(0x9000_000b, &[(11, 0x4000)]).then(0x9101_016b, &[(11, 0x4040)])
+            .then(0x1ac9_090a, &[(10, 3)]).then(0x4b0a_0108, &[(8, 32)]).then(0xb940_016a, &[(10, 3)]).then(0x2a0a_0108, &[(8, 35)]).then(0x321c_0500, &[(0, 0x33)]).end();
+        assert_eq!(held_text(&w, 0x33, 35), Some(Held::Step(7)));
+        // and a multiple of a quotient of another number is none either: 35 - 5 / 10 * 10 or-ed with 0x20 is 35: mov w8, #5; mov w11, #35; mov w9, #10; adrp
+        // x15; add x15, x15, #0x40; udiv w10, w8, w9; mul w10, w10, w9; sub w12, w11, w10; ldr w14, [x15]; orr w12, w12, w14; orr w0, w12, #0x30
+        let w = Seq::new(&[]).then(mov(8, 5), &[(8, 5)]).then(mov(11, 35), &[(11, 35)]).then(0x5280_0149, &[(9, 10)]).then(0x9000_000f, &[(15, 0x4000)])
+            .then(0x9101_01ef, &[(15, 0x4040)]).then(0x1ac9_090a, &[(10, 0)]).then(0x1b09_7d4a, &[(10, 0)]).then(0x4b0a_016c, &[(12, 35)])
+            .then(0xb940_01ee, &[(14, 0x20)]).then(0x2a0e_018c, &[(12, 35)]).then(0x321c_0580, &[(0, 0x33)]).end();
+        assert_eq!(held_text(&w, 0x33, 35), Some(Held::Step(9)));
     }
 
     #[test]
