@@ -837,7 +837,14 @@ impl Walk<'_> {
     fn behind_seed(&mut self, start: usize) -> Out {
         let (mut j, mut width, mut out) = (start, width_of(self.steps[start].word), Out::Nothing);
         loop {
-            let Some(reg) = result(self.steps, j).and_then(|v| kept(&self.steps[j], v)) else { return join(out, self.behind(j, None)) };
+            let (step, value) = (&self.steps[j], result(self.steps, j));
+            let Some(reg) = value.and_then(|v| kept(step, v)) else {
+                // `kept` names none when two operands came back as well: each holds the seed's own value, which is never the number, and
+                // neither is the one the seed came from, so looking at them would compare the seed with the number.
+                let holds = |&(r, bytes): &(u8, u64)| r != 31 && Some(step.x[r as usize] & byte_mask(bytes)) == value.map(|v| v & byte_mask(bytes));
+                if carriers(step, self.n.neg).is_some_and(|c| c.regs.iter().filter(|r| holds(r)).count() > 1) { return Out::Abort; }
+                return join(out, self.behind(j, None));
+            };
             out = join(out, self.behind(j, Some(reg)));
             width = width.min(read_width(self.steps[j].word));
             match self.made(j, Live { reg: Reg::X(reg), lo: 0, hi: width }).kind {
@@ -2652,6 +2659,15 @@ mod tests {
             (0xb94000e8, &[(2, 0x1_0000_0035)]), (0x2a08_0040, &[(8, 0)]), (NOP, &[(0, 0x35)]),
         ];
         assert_eq!(held_in(&wide, 0, Some(0x35), 0x1_0000_0035), None);
+    }
+
+    #[test]
+    fn two_operands_that_both_hold_the_seed_name_nothing() {
+        // ldrb w1, [x4] ('5'); ldrb w2, [x4] (the same byte again); orr w0, w1, w2. Both operands are the seed's own value, which is never the
+        // number even when it equals it (53 is the byte '5'), and neither is the one the seed was handed on from, so nothing is looked at.
+        // `and` of the same two is the same.
+        let held_by = |op: u32| held_in(&[(0x3940_0081u32, &[(4, 0xa005)][..]), (0x3940_0082, &[(1, 0x35)]), (op, &[(2, 0x35)]), (NOP, &[(0, 0x35)])], 0, Some(0x35), 53);
+        assert_eq!([held_by(0x2a02_0020), held_by(0x0a02_0020)], [None, None]);
     }
 
     #[test]
