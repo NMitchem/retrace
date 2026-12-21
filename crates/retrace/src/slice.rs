@@ -841,7 +841,7 @@ impl Walk<'_> {
             let Some(reg) = value.and_then(|v| kept(step, v)) else {
                 // `kept` names none when two operands came back as well: each holds the seed's own value, which is never the number, and
                 // neither is the one the seed came from, so looking at them would compare the seed with the number.
-                let holds = |&(r, bytes): &(u8, u64)| r != 31 && Some(step.x[r as usize] & byte_mask(bytes)) == value.map(|v| v & byte_mask(bytes));
+                let holds = |&(r, bytes): &(u8, u64)| Some(step.x[r as usize] & byte_mask(bytes)) == value.map(|v| v & byte_mask(bytes));
                 if carriers(step, self.n.neg).is_some_and(|c| c.regs.iter().filter(|r| holds(r)).count() > 1) { return Out::Abort; }
                 return join(out, self.behind(j, None));
             };
@@ -2668,6 +2668,33 @@ mod tests {
         // `and` of the same two is the same.
         let held_by = |op: u32| held_in(&[(0x3940_0081u32, &[(4, 0xa005)][..]), (0x3940_0082, &[(1, 0x35)]), (op, &[(2, 0x35)]), (NOP, &[(0, 0x35)])], 0, Some(0x35), 53);
         assert_eq!([held_by(0x2a02_0020), held_by(0x0a02_0020)], [None, None]);
+    }
+
+    #[test]
+    fn two_operands_that_both_hold_the_seed_leave_the_whole_answer_in_doubt() {
+        // What was found before, and what another seed finds, do not stand: the walk met a step it cannot follow.
+        // A text byte '1' that a `mul` by a loaded 1 passed on from an `orr` of the same byte read twice, the number 1:
+        // ldr w7, [x8] (1); ldrb w1, [x6]; ldrb w2, [x6]; orr w3, w1, w2; mul w0, w3, w7. The 1 beside the kept operand is the number by value.
+        let text = [
+            (0xb940_0107u32, &[(8, 0x9000), (6, 0xa001)][..]), (0x3940_00c1, &[(7, 1)]), (0x3940_00c2, &[(1, 0x31)]), (0x2a02_0023, &[(2, 0x31)]),
+            (0x1b07_7c60, &[(3, 0x31)]), (NOP, &[(0, 0x31)]),
+        ];
+        assert_eq!(held_in(&text, 0, Some(0x31), 1), None);
+        // A table whose index was made from the number 99 (2 * 99 + 1) and whose base is the or of one pointer read twice:
+        // ldr w9, [x0] (99); lsl w8, w9, #1; orr w8, w8, #1; ldr x10, [x12]; ldr x11, [x12]; orr x6, x10, x11; ldrb w0, [x6, x8].
+        // The index finds the 99, and the base is in doubt, so the answer is. With a 0 for the second pointer the base is the first, and the
+        // 99 is where it was read.
+        let table = |second: u64| {
+            let w = win(&[
+                (0xb940_0009u32, &[(0, 0x9000), (12, 0xb000)][..]), (0x531f_7928, &[(9, 99)]), (0x3200_0108, &[(8, 198)]), (0xf940_018a, &[(8, 199)]),
+                (0xf940_018b, &[(10, 0x4010)]), (0xaa0b_0146, &[(11, second)]), (0x3868_68c0, &[(6, 0x4010)]), (NOP, &[(0, 0x39)]),
+            ]);
+            let t = trace_back(&w, 6, &address_seed(&w[6]));
+            assert_eq!(t.end, End::Done);
+            held(&w, &t, &num(99), None)
+        };
+        assert_eq!(table(0), Some(Held::Input(input(0x9000, 4, 0))));
+        assert_eq!(table(0x4010), None);
     }
 
     #[test]
