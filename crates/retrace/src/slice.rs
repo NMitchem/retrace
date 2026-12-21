@@ -567,604 +567,485 @@ fn read_width(word: u32) -> u64 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Held { Step(usize), Input(Input), Constant(Constant) }
 
-/// The most registers `held` traces before it gives up. A formatter's chain from a digit to its number is a few per digit.
+/// The most registers `held` looks at before it gives up. A formatter's chain from a digit to its number is a few per digit.
 const HELD_LOOKS: usize = 4096;
 
-/// The deepest the walk recurses, from one side to the sides behind it. A debug build's test thread has 2 MiB of stack, and a chain of two
-/// thousand adds overflowed it; a number that was made by more steps than this behind the digit is not known. The search for divisions
-/// recurses beside it, and has the same bound (`nested`).
+/// The deepest `held` recurses, from a digit to the digits it was made from. A debug build's test thread has 2 MiB of stack.
 const HELD_DEPTH: usize = 256;
 
-/// Where `trace` held the number `n`: the step that made it, the input it was read from, or the constant it is. `None` is "not known" and
-/// is the answer wherever the walk cannot tell, because a place named wrongly sends the user to a line the number never passed.
+/// Where `trace` held the number `n`: the step that made it, the input it was read from, or the constant it is. `None` is "not known" and is
+/// the answer wherever the code is not one this knows for making decimal digits, because a place named wrongly sends the user to a line the
+/// number never passed.
 ///
-/// Equal values prove nothing: the divisor 10 equals the number 10, the product `10 * 10` the number 100, the digit `'5'` the number 53.
-/// So the walk goes by what each instruction does with its operands. `text` is the byte the trace was seeded with, when it was a byte of
-/// the text; it is `None` when the seed was a table entry's address (the trace's `seed` is then its base and its index).
+/// `trace` is of one digit of the number's text: of the byte that holds the character (a seed of one byte), or, where the character was read
+/// from a table, of the load's address (`address_seed`; the trace's `from` is the load). `place` is which digit it is, counted from the number's
+/// last one, which is 0: the `5` of `1057` is at place 1.
 ///
-/// 1. **Where it goes.** What the seed holds was made *from* the number. A character is never the number, even when it equals it: not the step
-///    that made it, and not what `kept` hands it to while the value is unchanged. An index or a byte offset into a table that equals the
-///    number may be the very register the number was in (`"0123456789"[n % 10]` below ten), or equal it by chance (`2 * 99 + 1` is 199): that
-///    is a doubt, and the whole answer is `None`. The walk goes on behind the seed, from an instruction to the operands that can carry the
-///    number, each resolved by `trace_back` from that step with that register as the seed: the one register operand of an immediate form, a
-///    shift, an extension or a bit-field extract; the first operand of `sub` and `subs`, never what is taken away (for a negative number,
-///    `neg` passes to the operand it negates); the minuend of `msub`; the dividend of `udiv` and `sdiv`; what a shift by a register shifts;
-///    the side a select takes; each operand of `add`, `orr`, `and`, `mul`, `madd`, their long forms and `umulh`, where a side made of
-///    constants is passed over when another side is not. A side that is an address (an `adrp` base, the stack pointer, a flag) or a value
-///    read from memory that is not the number ends there with nothing. Any other instruction, a register the window does not account for,
-///    one the trace does not follow, or one not whole in a register (written in two halves) makes the whole answer `None`.
-/// 2. **What it finds.** On each side, the first result, input or constant whose value is the number, compared in its own width, and for a
-///    negative number as its two's complement. It looks no further back by value: from there it goes on only through `kept`, to what made
-///    the number. `Step` where `kept` names no operand, else the `Input` or `Constant` reached. `kept` holds only where the code makes it
-///    hold: the 1 of a multiplication, the 0 of an addition or of a product, beside the operand it hands on, is a constant or was made from
-///    that operand. A 1 or a 0 read from memory is data, and `x * 10` with `x` loaded as 1 is a product, not the constant 10. That is said of
-///    a register that holds the number; behind the seed, whose value is a character, or an offset that is not the number, a step hands its
-///    operand on by the values (`'5' | 0` is the `'5'` whether the 0 was loaded or not).
-/// 3. **More than one.** Sides that lead to one origin are one answer. Two origins are `None`.
-/// 4. **A flag, the stack pointer, a table.** A byte of text that has a comparison's answer or the stack pointer in what made it is not
-///    known: the add that put the answer in is the step that made the number, and the walk cannot tell it from the operand beside it. The
-///    same goes for a table's address when its index has one in it. An index scaled by the size of the access (`ldrh w0, [x8, x9, lsl #1]`)
-///    is the entry number, and is looked at as any operand is.
-/// 5. **How deep.** The walk goes at most `HELD_DEPTH` sides down from one to the next, and looks at most `HELD_LOOKS` registers, for the
-///    two runs of 6 together; a number made further back than that is not known. Nor is one where the search for the divisions of 6 goes
-///    deeper than `HELD_DEPTH` calls.
-/// 6. **Agreement.** Decimal digits come from a number only by a division by a power of ten, so at a step that combines a digit with anything
-///    else the number is behind the digit, and a digit or-ed with data that equals the number by chance (`3 | 0x20` is the number 35) is no
-///    place the number was made. The walk is run again with that rule: a side that has such a division behind it answers alone, and the
-///    step's own result is not compared. Where it names a different place the answer is `None`; where it names the same one, or none (no
-///    such division, two places, a side that cannot be followed), the first run's answer stands. So the second run can only take an
-///    answer away: it is wrong where a division by a power of ten makes the number (a page count, `b / 10 + 1` of b = 1, is a place the
-///    rule would name wrongly), and must never name a place by itself.
-pub fn held(steps: &[Step], trace: &Trace, n: &Num, text: Option<u8>) -> Option<Held> { held_by(steps, trace, n, text, true) }
-
-/// `held`, with `agree` saying whether the walk is run a second time under the rule that decimal digits come from a number only by a division by
-/// a power of ten (6 above). Without it the answer is the walk's own, which `held`'s is always one of, or `None`.
-fn held_by(steps: &[Step], trace: &Trace, n: &Num, text: Option<u8>, agree: bool) -> Option<Held> {
-    if trace.end != End::Done { return None; }
-    if text.is_some() && !matches!(trace.seed.as_slice(), [one] if one.hi == one.lo + 1) { return None; }
-    let mut walk = Walk {
-        steps, n, looks: 0, depth: 0, searching: 0, too_deep: false, made: HashMap::new(), done: HashMap::new(), neutral: HashMap::new(),
-        divides: HashMap::new(), decimal: false,
+/// Equal values prove nothing: the divisor 10 equals the number 10, the character '5' the number 53, a page count of 1 the one item on it. So
+/// this goes by how decimal digits are made, and a value only confirms it. It goes back from the character through the registers that hold
+/// digits of the number, each known by its place in the formatter:
+///
+/// 1. The character is `'0'` added to or or-ed into a register that holds the digit, or the entry of a table: one with an entry per digit, whose
+///    index is the digit a division left, or one of pairs of digits, whose index, or half its byte offset, is the pair the digit is in.
+/// 2. A register that holds digits of the number was made from another that holds them (a copy, a change of width, a step that hands it on by the
+///    code (`kept_by_code`), or the negation of a negative number's), or is the quotient of one that holds more, by a power of ten, or the
+///    remainder of one, less a power of ten times that quotient. The power is the code's (`linear`), and says which digits the other holds.
+/// 3. The first register that holds the whole number ends that, and from there `origin` goes back only through steps that were handed the number, to
+///    the one that made it, the constant or the input. A 1 or a 0 read from memory is data, and `x * 10` with `x` loaded as 1 is a product, which made
+///    the 10.
+///
+/// Each register must hold exactly the digits that `place` and the powers of ten on the way call for. Any other step, a register the window does
+/// not account for, two places, and more than `HELD_LOOKS` registers or `HELD_DEPTH` levels are `None`. So is a digit that has data in it (`(d | x)`
+/// with `x` loaded), and an entry of a table that is found by two registers (`XD[upper][d]`), where the code does not say which one is the digit.
+///
+/// An index says which entry was read, and not what is in it, and a number below a hundred is its own index in a table of pairs. So a string of two
+/// bytes a character that is copied by its index, and has the digit 1 at 1, has the loop's counter for the place of its 1.
+pub fn held(steps: &[Step], trace: &Trace, n: &Num, place: u32) -> Option<Held> {
+    let mut walk = Walk { steps, n, looks: 0, depth: 0, done: HashMap::new(), made: HashMap::new(), neutral: HashMap::new() };
+    let digits = match trace.seed.as_slice() {
+        [Live { reg: Reg::X(reg), lo: 0, hi: 1 }] => walk.character(trace.from, *reg, place).into_iter().collect(),
+        _ => walk.entry(trace.from, place),
     };
-    let Out::Found(first) = walk.run(trace, text) else { return None };
-    if !agree { return Some(first); }
-    // The same traces answer again (`made` is the code's and the values', and the looks are counted once for both runs); what a side found is not
-    // kept, since it was found by the other rule.
-    (walk.decimal, walk.done) = (true, HashMap::new());
-    match walk.run(trace, text) {
-        _ if walk.too_deep => None,
-        Out::Found(other) if !same_place(&first, &other) => None,
-        _ => Some(first),
-    }
+    // Two places are no answer.
+    let places: Vec<Held> = digits.into_iter().flat_map(|d| walk.places(d)).collect();
+    places.first().filter(|one| places.iter().all(|p| same_place(p, one))).copied()
 }
 
-/// The index register of a load whose offset is scaled by the size of the access: `ldrh w0, [x8, x9, lsl #1]` is the register x9.
-fn scaled_index(step: &Step) -> Option<Reg> {
-    let Insn::Load { addr: Addr::Reg { rm, shift, .. }, .. } = decode(step.word) else { return None };
-    (shift != 0).then_some(Reg::X(rm))
-}
-
-/// How many bytes of its operand `reg` the word reads as an index: the low ones where it adds an extended register (`add x8, x8, w9, uxtw #1`
-/// reads w9), else `natural`.
-fn index_width(word: u32, reg: u8, natural: u64) -> u64 {
-    let extended = (word >> 24) & 0x1f == 0b01011 && (word >> 21) & 1 == 1 && (word >> 16) & 31 == u32::from(reg);
-    if extended { 1 << ((word >> 13) & 3) } else { natural }
-}
-
-/// The bytes of the register a seed names, as the step that reads it sees them.
-fn seed_value(step: &Step, seed: Live) -> Option<u64> {
-    let Reg::X(r) = seed.reg else { return None };
-    Some((step.x[r as usize] >> (8 * seed.lo)) & byte_mask(seed.hi - seed.lo))
-}
-
-/// What the walk found along one or more sides.
-#[derive(Clone, Copy, Debug)]
-enum Out { Found(Held), Nothing, Abort }
-
-/// Two sides: both found it in one place, or one found it, or neither; and any doubt is a doubt.
-fn join(a: Out, b: Out) -> Out {
-    match (a, b) {
-        (Out::Abort, _) | (_, Out::Abort) => Out::Abort,
-        (Out::Nothing, x) | (x, Out::Nothing) => x,
-        (Out::Found(x), Out::Found(y)) if same_place(&x, &y) => Out::Found(x),
-        (Out::Found(_), Out::Found(_)) => Out::Abort,
-    }
-}
-
-/// Memory loaded twice with nothing written between is one place, however many loads read it.
+/// Memory read twice with nothing written between is one place, however many loads read it and however much of it each did.
 fn same_place(a: &Held, b: &Held) -> bool {
     match (a, b) {
         (Held::Step(x), Held::Step(y)) => x == y,
         (Held::Constant(x), Held::Constant(y)) => x.at == y.at,
-        (Held::Input(x), Held::Input(y)) => x.addr == y.addr && x.size == y.size,
+        (Held::Input(x), Held::Input(y)) => x.addr == y.addr,
         _ => false,
     }
 }
 
-/// What made a register just before a step.
-#[derive(Clone, Copy, Debug)]
-enum Kind {
-    /// Arithmetic: the newest step of the register's trail.
-    Step(usize),
-    Constant(Constant),
-    /// Memory that nothing in the window wrote, with the register the load filled.
-    Input(Input, u64),
-    /// The zero register, or a store of it.
-    Zero,
-    /// Not known: the window ends, an instruction is not followed, or the value is not whole in a register.
-    Abort,
+/// A register that holds digits of the number, as step `at` reads it: its low `bits` are `value`, the digits from place `from` up or the last few
+/// of those, or for a negative number the negative of that.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Digits { at: usize, reg: u8, bits: u32, from: u32, value: u64 }
+
+/// What a step computed from one register and the code: the low `bits` of `reg` times `num` over `den`, rounded, and `plus` added.
+struct Linear { reg: u8, bits: u32, num: u128, den: u128, plus: u64 }
+
+/// A register, as step `at` reads it, that is added into an address `times` times.
+#[derive(Clone, Copy)]
+struct Term { at: usize, reg: u8, bits: u32, times: u64 }
+
+/// The low `bits` bits.
+fn low(bits: u32) -> u64 { if bits >= 64 { u64::MAX } else { (1 << bits) - 1 } }
+
+/// The immediate of a logical word (the ARM manual's DecodeBitMasks): a run of ones, rotated, in every element of the register.
+fn logical_immediate(word: u32) -> u64 {
+    let (n, rotate, ones) = ((word >> 22) & 1, (word >> 16) & 0x3f, (word >> 10) & 0x3f);
+    let size = 1u32 << (31 - (n << 6 | (!ones & 0x3f)).leading_zeros()).min(6);
+    let (rotate, run) = (rotate % size, low(ones % size + 1));
+    let element = if rotate == 0 { run } else { (run >> rotate | run << (size - rotate)) & low(size) };
+    (0..64 / size).fold(0, |all, k| all | element << (k * size)) & low(8 * width_of(word) as u32)
 }
 
-/// `address`: an address from the code, the stack pointer or a flag went into it, so it is no number (but a table's address is where the
-/// walk starts). `flagged`: the stack pointer or a comparison's answer did, which no table is. `plain`: made of the code alone, with no
-/// memory, address or flag in it.
-#[derive(Clone, Copy, Debug)]
-struct Made { kind: Kind, plain: bool, address: bool, flagged: bool }
-
-/// Whether `v` is a power of ten above 1: the divisor of a decimal digit.
-fn is_decimal_base(v: u64) -> bool {
-    v >= 10 && std::iter::successors(Some(v), |&v| (v % 10 == 0).then_some(v / 10)).last() == Some(1)
-}
-
-/// Whether `word` is `umull`, `smull`, `umulh` or `smulh`, the multiplications a division by a constant is made of.
-fn is_product_by_reciprocal(word: u32) -> bool {
-    (word >> 24) & 0x1f == 0b11011 && match ((word >> 21) & 7, (word >> 15) & 1) { (1 | 5, 0) => (word >> 10) & 31 == 31, (2 | 6, 0) => true, _ => false }
-}
-
-/// Whether `m` is the multiplier a division by a power of ten is made of: `m * 10^j` is a power of two and a little more (`0xcccccccd * 10` is
-/// 2^35 + 2). A multiplier below 2^28 is no reciprocal of a divisor a word can have, and `x * 2` is not a division.
-fn is_decimal_reciprocal(m: u64) -> bool {
-    m >= 1 << 28 && (1..=19u32).any(|j| {
-        let d = 10u128.pow(j);
-        u128::from(m).checked_mul(d).is_some_and(|p| p - (1u128 << (127 - p.leading_zeros())) < d)
-    })
+/// Whether multiplying by `num` and dividing by `den` divides by `10^e`: exactly, or as a compiler does it, by the least `num` that is a tenth, a
+/// hundredth and so on of a power of two (0xcccccccd of 2^35), and is no more than a 64th over it.
+fn divides_by_ten(num: u128, den: u128, e: u32) -> bool {
+    let ten = 10u128.pow(e);
+    num.checked_mul(ten).is_some_and(|p| p == den || den.is_power_of_two() && p > den && p - den < ten && p - den <= den >> 6)
 }
 
 struct Walk<'a> {
     steps: &'a [Step],
     n: &'a Num,
     looks: usize,
-    /// How many sides deep the walk is.
     depth: usize,
-    /// How many calls deep the search for divisions is (`nested`), and whether it ever gave up at the bound.
-    searching: usize,
-    too_deep: bool,
-    made: HashMap<(usize, u8, u64, u64), Made>,
-    /// Keyed by the step, the register, the bytes read, and whether the side may be a digit (`side_with`).
-    done: HashMap<(usize, u8, u64, bool), Out>,
+    done: HashMap<Digits, Vec<Held>>,
+    made: HashMap<(usize, u8, u64), Option<Held>>,
     /// Whether the identity `kept` found at a step holds by the code: the step, the register it kept and the neutral register.
     neutral: HashMap<(usize, u8, u8), bool>,
-    /// The first division the makers of a register meet going back from a step, by the step, the register and the bytes read.
-    divides: HashMap<(usize, u8, u64), Option<usize>>,
-    /// Whether this run goes by the rule that the number is behind a digit (6 of `held`).
-    decimal: bool,
 }
 
-/// The most steps `division_behind` goes back through, one operand to its maker, to find a division.
-const DIVISION_HOPS: usize = 4;
-
 impl Walk<'_> {
-    /// What the walk finds from the seeds of `trace`, and `Out::Abort` where `held` gives no answer without one.
-    fn run(&mut self, trace: &Trace, text: Option<u8>) -> Out {
-        let Some(from) = self.steps.get(trace.from) else { return Out::Abort };
-        let mut found = Out::Nothing;
-        let scaled = scaled_index(from);
-        for seed in &trace.seed {
-            let made = self.made(trace.from, *seed);
-            // The entry number of a table is where the number may be, like any operand; the offset it scales to is no register.
-            if scaled == Some(seed.reg) {
-                found = join(found, self.side(trace.from, *seed));
-                continue;
-            }
-            let start = match made.kind {
-                Kind::Step(j) => j,
-                Kind::Abort => return Out::Abort,
-                // The seed is a constant, an input, an address or zero: nothing behind it was made into it by arithmetic.
-                _ => continue,
-            };
-            // A caller that says the seed is this byte must be right about it.
-            let Some(own) = seed_value(from, *seed) else { return Out::Abort };
-            if text.is_some_and(|b| u64::from(b) != own) { return Out::Abort; }
-            // A character is passed over whatever it equals. An index or an offset that equals the number may be the register the number was in, and
-            // what is behind that is what the number was made from.
-            if text.is_none() && self.n.holds(own, seed.hi - seed.lo) { return Out::Abort; }
-            found = join(found, if made.address {
-                // A byte of text was made by arithmetic, never read at an address, and a comparison's answer or the stack pointer in a table's
-                // address is no base from the code.
-                if text.is_some() || made.flagged { return Out::Abort; }
-                // A table's address is a base from the code and an index made from the number; the index is passed like a character is.
-                self.behind_address(start)
-            } else {
-                self.behind_seed(start)
-            });
-        }
+    /// What `look` finds, one level deeper, or nothing past `HELD_DEPTH` levels.
+    fn deeper<T: Default>(&mut self, look: impl FnOnce(&mut Self) -> T) -> T {
+        if self.depth >= HELD_DEPTH { return T::default(); }
+        self.depth += 1;
+        let found = look(self);
+        self.depth -= 1;
         found
     }
 
-    /// What made the bytes `live` just before step `at`, by tracing that register alone.
-    fn made(&mut self, at: usize, live: Live) -> Made {
-        let abort = Made { kind: Kind::Abort, plain: false, address: false, flagged: false };
-        let Reg::X(r) = live.reg else { return abort };
-        let key = (at, r, live.lo, live.hi);
-        if let Some(m) = self.made.get(&key) { return *m; }
+    /// `count` digits of the number, the last of them at place `from`.
+    fn digits(&self, from: u32, count: u32) -> u64 {
+        10u128.checked_pow(from).map_or(0, |ten| (u128::from(self.n.abs) / ten % 10u128.pow(count)) as u64)
+    }
+
+    /// Whether the low `bits` of the register are `value`, or its negative where the number is negative.
+    fn holds(&self, at: usize, reg: u8, bits: u32, value: u64) -> bool {
+        let x = self.steps[at].x[usize::from(reg)];
+        reg != 31 && (x & low(bits) == value || self.n.neg && x.wrapping_neg() & low(bits) == value)
+    }
+
+    /// The register as digits of the number, when `value` is what it holds, or what its low `bits` do. A step may read less of a register than the
+    /// number needs: `msub w12, w11, w10, w8` takes a digit from a 64-bit number in x8.
+    fn exactly(&self, at: usize, reg: u8, bits: u32, from: u32, value: u64) -> Option<Digits> {
+        (self.holds(at, reg, 64, value) || self.holds(at, reg, bits, value)).then_some(Digits { at, reg, bits, from, value })
+    }
+
+    /// The register as digits of the number from place `from` up, however many it holds; all of it is looked at first.
+    fn some(&self, at: usize, reg: u8, bits: u32, from: u32) -> Option<Digits> {
+        let counts = |bits| (1..=20).map(|count| self.digits(from, count)).find(|&value| self.holds(at, reg, bits, value)).map(|value| Digits { at, reg, bits, from, value });
+        counts(64).or_else(|| counts(bits))
+    }
+
+    /// What made the low `bits` of `reg` just before step `at`: arithmetic, a constant or a load, and `None` for what is not known: the window ends,
+    /// an instruction is not followed, the value is not whole in a register, or it is the zero register's or an address from the code.
+    fn made(&mut self, at: usize, reg: u8, bits: u32) -> Option<Held> {
         self.looks += 1;
-        let m = if self.looks > HELD_LOOKS { abort } else { self.look(at, r, live) };
-        self.made.insert(key, m);
-        m
+        if self.looks > HELD_LOOKS { return None; }
+        let bytes = u64::from(bits.div_ceil(8));
+        if let Some(made) = self.made.get(&(at, reg, bytes)) { return *made; }
+        let made = self.look(at, reg, bytes);
+        self.made.insert((at, reg, bytes), made);
+        made
     }
 
-    fn look(&self, at: usize, r: u8, live: Live) -> Made {
-        let abort = Made { kind: Kind::Abort, plain: false, address: false, flagged: false };
-        let Some(here) = self.steps.get(at).map(|s| s.x[r as usize]) else { return abort };
-        let t = trace_back(self.steps, at, &[live]);
-        if t.end != End::Done { return abort; }
-        let flagged = !t.others.is_empty();
-        let address = flagged || !t.bases.is_empty();
-        let plain = t.inputs.is_empty() && !address;
+    fn look(&self, at: usize, reg: u8, bytes: u64) -> Option<Held> {
+        let here = self.steps.get(at)?.x[usize::from(reg)];
+        let t = trace_back(self.steps, at, &[Live { reg: Reg::X(reg), lo: 0, hi: bytes }]);
+        if t.end != End::Done { return None; }
         // What the trace says made it must be the whole of it: a register read from two stores is made by neither.
-        let bytes = byte_mask(live.hi) & !byte_mask(live.lo);
-        let whole = |v: u64| (v ^ here) & bytes == 0;
+        let whole = |v: u64| (v ^ here) & byte_mask(bytes) == 0;
         match (t.trail.first(), t.inputs.as_slice()) {
-            (Some(&j), _) if !result(self.steps, j).is_some_and(whole) => abort,
-            (Some(&j), _) => match constant_chain(self.steps, j) {
-                Some((c, _)) => Made { kind: Kind::Constant(c), plain, address, flagged },
-                None => Made { kind: Kind::Step(j), plain, address, flagged },
-            },
-            (None, [one]) => match input_register(self.steps, one) {
-                Some(v) if whole(v) => Made { kind: Kind::Input(*one, v), plain, address, flagged },
-                _ => abort,
-            },
-            (None, []) => Made { kind: Kind::Zero, plain, address, flagged },
-            _ => abort,
-        }
-    }
-
-    /// The number's place on the side that reads `live` at step `at`.
-    fn side(&mut self, at: usize, live: Live) -> Out { self.side_with(at, live, true) }
-
-    /// The same, where `digit` says the register may be a digit made from the number. It may not be where it is the number a division reads: what
-    /// made that is judged as the making of the number, whatever a division behind it says.
-    fn side_with(&mut self, at: usize, live: Live, digit: bool) -> Out {
-        let Reg::X(r) = live.reg else { return Out::Abort };
-        let key = (at, r, live.hi, digit);
-        if let Some(o) = self.done.get(&key) { return *o; }
-        if self.depth >= HELD_DEPTH { return Out::Abort; }
-        self.depth += 1;
-        let made = self.made(at, live);
-        let o = match made.kind {
-            Kind::Abort => Out::Abort,
-            _ if made.address => Out::Nothing,
-            // Zero is a number nobody can name.
-            Kind::Zero => if self.n.abs == 0 { Out::Abort } else { Out::Nothing },
-            Kind::Constant(c) => if self.n.holds(c.value, c.size) { Out::Found(Held::Constant(c)) } else { Out::Nothing },
-            Kind::Input(i, v) => if self.n.holds(v, live.hi) { Out::Found(Held::Input(i)) } else { Out::Nothing },
-            Kind::Step(j) => match result(self.steps, j) {
-                // A step that has a digit on one of its sides is not compared with the number, whatever it returned: a digit or-ed with a bit
-                // is the number 35 by chance, as the digit is no more the number than it. A division itself is: a quotient or a remainder that
-                // is the number was made by it.
-                _ if digit && self.division_edges(j).is_none() && self.divided(j) => self.behind(j, None),
-                // What multiplies by the reciprocal returned neither the number nor a digit of it (0 times the reciprocal is the number 0).
-                _ if digit && self.decimal && is_product_by_reciprocal(self.steps[j].word) => self.behind(j, None),
-                Some(v) if self.n.holds(v, width_of(self.steps[j].word)) => self.origin(j),
-                _ => self.behind(j, None),
-            },
-        };
-        self.depth -= 1;
-        self.done.insert(key, o);
-        o
-    }
-
-    /// The registers a division by a power of ten at step `k` takes its number from, with the bytes of each, or `None` when `k` is none. Decimal
-    /// digits come from a number only by that division: the dividend of `udiv` and `sdiv`, the minuend of `msub`, the minuend of a `sub` that takes
-    /// away a multiple of a quotient of that same number (the form `n - n / 10 * 10` has unoptimised), and the operand that `umull`, `smull`,
-    /// `umulh` and `smulh` multiply by the reciprocal a division by a constant is made of. A division by another number (`b / 4096` of a page count)
-    /// makes numbers, and the one that is the number is where it was made.
-    fn division_edges(&mut self, k: usize) -> Option<Vec<(u8, u64)>> {
-        if !self.decimal { return None; }
-        let w = self.steps[k].word;
-        let (rn, rm, ra) = (((w >> 5) & 31) as u8, ((w >> 16) & 31) as u8, ((w >> 10) & 31) as u8);
-        let natural = width_of(w);
-        // The operand of a multiplication by the reciprocal of a power of ten that is not the reciprocal: the number. Either may be, when both are.
-        let by_a_reciprocal = |bytes: u64| {
-            let (n, m) = (self.steps[k].x[rn as usize] & byte_mask(bytes), self.steps[k].x[rm as usize] & byte_mask(bytes));
-            let mut edges = Vec::new();
-            if is_decimal_reciprocal(m) { edges.push((rn, bytes)); }
-            if is_decimal_reciprocal(n) { edges.push((rm, bytes)); }
-            (!edges.is_empty()).then_some(edges)
-        };
-        let divisor = |r: u8| is_decimal_base(self.steps[k].x[r as usize] & byte_mask(natural));
-        match (w >> 24) & 0x1f {
-            // udiv, sdiv
-            0b11010 if (w >> 21) & 7 == 0b110 && w & 0x6000_0000 == 0 && matches!((w >> 10) & 0x3f, 2 | 3) => divisor(rm).then(|| vec![(rn, natural)]),
-            0b11011 => match ((w >> 21) & 7, (w >> 15) & 1) {
-                // msub: the quotient times the divisor taken from the number, and either may be the divisor
-                (0, 1) => (divisor(rn) || divisor(rm)).then(|| vec![(ra, natural)]),
-                // smull, umull (smaddl and umaddl with the zero register added)
-                (1 | 5, 0) if ra == 31 => by_a_reciprocal(4),
-                // smulh, umulh
-                (2 | 6, 0) => by_a_reciprocal(8),
-                _ => None,
-            },
-            // sub, subs of a shifted register
-            0b01011 if (w >> 30) & 1 == 1 && (w >> 21) & 1 == 0 && rm != 31 && rn != 31 => {
-                self.nested(|walk| walk.takes_away_a_multiple(k, rn, rm, natural).then(|| vec![(rn, natural)]))
-            }
+            (Some(&j), _) if result(self.steps, j).is_some_and(whole) => Some(constant_chain(self.steps, j).map_or(Held::Step(j), |(c, _)| Held::Constant(c))),
+            (None, [one]) if input_register(self.steps, one).is_some_and(whole) => Some(Held::Input(*one)),
             _ => None,
         }
     }
 
-    /// Whether the `sub` at step `k` takes away from `rn` a multiple of a quotient of `rn`: `rm` is made by something and not the quotient itself
-    /// (`n - n / 10` is no digit), and that something has a division behind it, of the number the sub reads.
-    fn takes_away_a_multiple(&mut self, k: usize, rn: u8, rm: u8, natural: u64) -> bool {
-        let Kind::Step(taken) = self.made(k, Live { reg: Reg::X(rm), lo: 0, hi: natural }).kind else { return false };
-        if self.division_edges(taken).is_some() { return false; }
-        let Some(carry) = carriers(&self.steps[taken], self.n.neg) else { return false };
-        let mask = byte_mask(natural);
-        carry.regs.into_iter().filter(|&(r, _)| r != 31).any(|(r, hi)| {
-            let Some(d) = self.division_behind(taken, Live { reg: Reg::X(r), lo: 0, hi }, 0) else { return false };
-            let Some(edges) = self.division_edges(d) else { return false };
-            edges.iter().any(|&(e, _)| self.steps[d].x[e as usize] & mask == self.steps[k].x[rn as usize] & mask)
-        })
-    }
-
-    /// The first division among the makers of `live` as step `at` reads it, going back through at most `DIVISION_HOPS` steps from one operand to
-    /// its maker.
-    fn division_behind(&mut self, at: usize, live: Live, hops: usize) -> Option<usize> {
-        if !self.decimal { return None; }
-        let Reg::X(r) = live.reg else { return None };
-        let key = (at, r, live.hi);
-        if hops == 0 && self.divides.contains_key(&key) { return self.divides[&key]; }
-        let Kind::Step(k) = self.made(at, live).kind else { return None };
-        let found = if self.division_edges(k).is_some() {
-            Some(k)
-        } else if hops >= DIVISION_HOPS {
-            None
-        } else {
-            let carry = carriers(&self.steps[k], self.n.neg);
-            carry.and_then(|c| self.nested(|walk| {
-                c.regs.into_iter().filter(|&(r, _)| r != 31).find_map(|(r, hi)| walk.division_behind(k, Live { reg: Reg::X(r), lo: 0, hi }, hops + 1))
-            }))
-        };
-        if hops == 0 { self.divides.insert(key, found); }
-        found
-    }
-
-    /// What `look` finds, one call deeper into the search for divisions. What a `sub` takes away may be made by a `sub` too, and what that one takes
-    /// away, so the search goes as deep as the code is long; past `HELD_DEPTH` calls it gives up (`too_deep`), and the number is not known.
-    fn nested<T>(&mut self, look: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
-        if self.searching >= HELD_DEPTH {
-            self.too_deep = true;
-            return None;
-        }
-        self.searching += 1;
-        let found = look(self);
-        self.searching -= 1;
-        found
-    }
-
-    /// Whether an operand of step `j` has a division among its makers: a digit on one of its sides, and so the number behind it.
-    fn divided(&mut self, j: usize) -> bool {
-        let Some(carry) = carriers(&self.steps[j], self.n.neg) else { return false };
-        carry.regs.into_iter().any(|(r, hi)| r != 31 && self.division_behind(j, Live { reg: Reg::X(r), lo: 0, hi }, 0).is_some())
-    }
-
-    /// The number's place through a division, when a side of step `j` has one. Decimal digits come from a number only by division, so a step
-    /// that combines a digit with anything else has the number behind the digit, and the side that reaches it so answers alone: what else the
-    /// step reads is not looked at, and what it returned is not compared with the number. A step that is a division answers by the registers it
-    /// divides. `None` when no side of the step has one, and the walk goes by its other rules.
-    fn through_division(&mut self, j: usize) -> Option<Out> {
-        let mut out = None;
-        if let Some(edges) = self.division_edges(j) {
-            for (r, hi) in edges {
-                out = Some(join(out.unwrap_or(Out::Nothing), self.side_with(j, Live { reg: Reg::X(r), lo: 0, hi }, false)));
-            }
-        } else {
-            for (r, hi) in carriers(&self.steps[j], self.n.neg)?.regs.into_iter().filter(|&(r, _)| r != 31) {
-                let live = Live { reg: Reg::X(r), lo: 0, hi };
-                if self.division_behind(j, live, 0).is_some() { out = Some(join(out.unwrap_or(Out::Nothing), self.side(j, live))); }
+    /// The low `bits` of `reg`, when they are a constant of the code, handed on or not.
+    fn constant(&mut self, at: usize, reg: u8, bits: u32) -> Option<u64> {
+        let (mut from, mut of) = (at, reg);
+        loop {
+            match self.made(from, of, bits)? {
+                Held::Constant(_) => return Some(self.steps[at].x[usize::from(reg)] & low(bits)),
+                Held::Step(j) => (from, of) = (j, self.kept_by_code(j)?),
+                Held::Input(_) => return None,
             }
         }
-        out
     }
 
-    /// Whether the operand `r` of step `j` is, or has behind it, a division.
-    fn reaches_division(&mut self, j: usize, r: u8) -> bool {
-        if self.division_edges(j).is_some_and(|edges| edges.iter().any(|&(e, _)| e == r)) { return true; }
-        let Some(carry) = carriers(&self.steps[j], self.n.neg) else { return false };
-        carry.regs.into_iter().any(|(c, hi)| c == r && self.division_behind(j, Live { reg: Reg::X(c), lo: 0, hi }, 0).is_some())
-    }
-
-    /// The register `step j` hands on unchanged (`kept`), when it does by the code: the operand beside it that made it so (the 1 of a
+    /// The register step `j` hands on unchanged (`kept`), when it does by the code: the operand beside it that made it so (the 1 of a
     /// multiplication, the 0 of an addition or of a product) is a constant or was made from what the kept register was made from. A 1 or 0
-    /// read from memory is data, and the number the step returned is then made by it: `x * 10` with `x` loaded as 1 is a product. This is
-    /// for a register that holds the number (`origin`); behind the seed the walk is on the text's own value and `kept` is by the values.
+    /// read from memory is data, and the number the step returned is then made by it: `x * 10` with `x` loaded as 1 is a product.
     fn kept_by_code(&mut self, j: usize) -> Option<u8> {
         let step = &self.steps[j];
-        let reg = result(self.steps, j).and_then(|v| kept(step, v))?;
-        let beside = neutral(step, reg)?;
-        beside.into_iter().all(|other| self.is_neutral_by_code(j, reg, other)).then_some(reg)
+        let reg = kept(step, result(self.steps, j)?)?;
+        neutral(step, reg)?.into_iter().all(|other| self.is_neutral_by_code(j, reg, other)).then_some(reg)
     }
 
     /// Whether `other`, read by step `j` beside the kept register `reg`, is a constant or was made from `reg` (and nothing else but the code):
-    /// the quotient `n / 10` beside the `n` that `n - q * 10` keeps when `n` is below 10. A 1 or 0 that `reg` was made from, or that was
-    /// read from memory `reg` was not, is data, and the step made its result from it.
+    /// the quotient `n / 10` beside the `n` that `n - q * 10` keeps when `n` is below 10. A 1 or 0 that `reg` was made from, or that has other
+    /// memory, a comparison's answer or an address in it that `reg` has not, is data, and the step made its result from it.
     fn is_neutral_by_code(&mut self, j: usize, reg: u8, other: u8) -> bool {
         if let Some(known) = self.neutral.get(&(j, reg, other)) { return *known; }
         let width = width_of(self.steps[j].word);
-        let (theirs, ours) = (self.made(j, Live { reg: Reg::X(other), lo: 0, hi: width }), self.made(j, Live { reg: Reg::X(reg), lo: 0, hi: width }));
-        // The walk is in a lineage with no address, flag or stack pointer in it (those end a side), so neither operand has one.
-        let ok = match theirs.kind {
-            Kind::Abort => false,
-            _ if theirs.plain => true,
-            _ => {
-                // Made from memory, so from the memory `reg` was made from and no other, by way of the step that made `reg`.
-                let overlap = |a: &Input, b: &Input| a.addr < b.addr + b.size && b.addr < a.addr + a.size;
-                let (a, b) = (trace_back(self.steps, j, &[Live { reg: Reg::X(other), lo: 0, hi: width }]), trace_back(self.steps, j, &[Live { reg: Reg::X(reg), lo: 0, hi: width }]));
-                let through = match ours.kind {
-                    Kind::Step(k) => a.trail.contains(&k),
-                    _ => true,
-                };
-                through && a.inputs.iter().all(|i| b.inputs.iter().any(|k| overlap(i, k)))
-            }
+        let trace = |r: u8| trace_back(self.steps, j, &[Live { reg: Reg::X(r), lo: 0, hi: width }]);
+        let (theirs, ours) = (trace(other), trace(reg));
+        let known = self.made(j, other, 8 * width as u32).is_some();
+        let plain = theirs.inputs.is_empty() && theirs.others.is_empty() && theirs.bases.is_empty();
+        let through = match self.made(j, reg, 8 * width as u32) {
+            Some(Held::Step(k)) => theirs.trail.contains(&k),
+            made => made.is_some(),
         };
+        let overlap = |a: &Input, b: &Input| a.addr < b.addr + b.size && b.addr < a.addr + a.size;
+        let of_ours = theirs.inputs.iter().all(|i| ours.inputs.iter().any(|k| overlap(i, k)))
+            && theirs.others.iter().all(|i| ours.others.contains(i)) && theirs.bases.iter().all(|i| ours.bases.contains(i));
+        let ok = known && (plain || through && of_ours);
         self.neutral.insert((j, reg, other), ok);
         ok
     }
 
-    /// From step `start`, whose result is the number, to what made it: through every operand `kept` says came back unchanged.
-    fn origin(&mut self, start: usize) -> Out {
-        let (mut j, mut width) = (start, width_of(self.steps[start].word));
+    /// What step `j` computed from one register and the code. Nothing for a step that reads two registers of data, or that this has no rule for; and
+    /// both ways for a product of two constants, either of which may be the number.
+    fn linear(&mut self, j: usize) -> Vec<Linear> {
+        let word = self.steps[j].word;
+        let (rn, rm, ra) = (((word >> 5) & 31) as u8, ((word >> 16) & 31) as u8, ((word >> 10) & 31) as u8);
+        let (opc, amount, natural) = ((word >> 29) & 3, (word >> 10) & 0x3f, 8 * width_of(word) as u32);
+        let one = |reg, bits, num, den, plus| (reg != 31).then_some(Linear { reg, bits, num, den, plus });
+        let found = match (word >> 24) & 0x1f {
+            // sbfm and ubfm: an extension or a shift right, or a shift left
+            0b10011 if (word >> 23) & 1 == 0 && opc != 1 => {
+                let rotate = (word >> 16) & 0x3f;
+                if amount >= rotate { one(rn, amount + 1, 1, 1 << rotate, 0) } else { one(rn, amount + 1, 1 << (natural - rotate), 1, 0) }
+            }
+            // and, ands of the low bits, and orr of bits the register has none of
+            0b10010 if (word >> 23) & 1 == 0 => {
+                let mask = logical_immediate(word);
+                if opc != 1 && opc != 2 && mask & mask.wrapping_add(1) == 0 { one(rn, mask.count_ones(), 1, 1, 0) }
+                else if opc == 1 && self.steps[j].x[usize::from(rn)] & mask == 0 { one(rn, natural, 1, 1, mask) }
+                else { None }
+            }
+            // add of an immediate
+            0b10001 if word & 0x4040_0000 == 0 => one(rn, natural, 1, 1, u64::from((word >> 10) & 0xfff)),
+            // add of a register to itself, shifted or read twice, and of its sign bit, which rounds a quotient towards 0
+            0b01011 if word & 0x4020_0000 == 0 => match (word >> 22) & 3 {
+                0 if self.alike(j, rn, rm) => one(rn, natural, 1 + (1 << amount), 1, 0),
+                1 if rn == rm && amount == natural - 1 => one(rn, natural, 1, 1, 0),
+                _ => None,
+            },
+            // udiv, sdiv
+            0b11010 if word & 0x7fe0_f800 == 0x1ac0_0800 => self.constant(j, rm, natural).filter(|&d| d != 0).and_then(|d| one(rn, natural, 1, u128::from(d), 0)),
+            // madd, smaddl, umaddl, smulh, umulh
+            0b11011 if (word >> 15) & 1 == 0 => {
+                let (bits, den) = match (word >> 21) & 7 { 1 | 5 => (32, 1), 2 | 6 => (64, 1 << 64), _ => (natural, 1) };
+                let Some(plus) = (if ra == 31 { Some(0) } else { self.constant(j, ra, natural) }) else { return Vec::new() };
+                return self.factors(j, bits).into_iter().filter_map(|(reg, c)| one(reg, bits, u128::from(c), den, plus)).collect();
+            }
+            _ => None,
+        };
+        found.or_else(|| self.kept_by_code(j).and_then(|reg| one(reg, 8 * read_width(word) as u32, 1, 1, 0))).into_iter().collect()
+    }
+
+    /// The factors of the product in step `j` that are not the code's, each with the constant beside it. A number that is itself a constant leaves two.
+    fn factors(&mut self, j: usize, bits: u32) -> Vec<(u8, u64)> {
+        let word = self.steps[j].word;
+        let (rn, rm) = (((word >> 5) & 31) as u8, ((word >> 16) & 31) as u8);
+        match (self.constant(j, rn, bits), self.constant(j, rm, bits)) {
+            (None, Some(c)) => vec![(rn, c)],
+            (Some(c), None) => vec![(rm, c)],
+            (Some(n), Some(m)) => vec![(rn, m), (rm, n)],
+            (None, None) => Vec::new(),
+        }
+    }
+
+    /// Whether two registers step `j` reads are one, or were made at one place.
+    fn alike(&mut self, j: usize, a: u8, b: u8) -> bool {
+        let same = self.steps[j].x[usize::from(a)] == self.steps[j].x[usize::from(b)];
+        a == b || same && matches!((self.made(j, a, 64), self.made(j, b, 64)), (Some(a), Some(b)) if same_place(&a, &b))
+    }
+
+    /// The digit that made a character, which is in the low byte of `reg`: `'0'` was added to it.
+    fn character(&mut self, mut at: usize, mut reg: u8, place: u32) -> Option<Digits> {
+        let digit = self.digits(place, 1);
+        if self.steps.get(at)?.x[usize::from(reg)] & 0xff != u64::from(b'0') + digit { return None; }
         loop {
-            let Some(reg) = self.kept_by_code(j) else { return Out::Found(Held::Step(j)) };
-            // The operand is read in the width of the instruction, or of the field an extension takes.
-            width = width.min(read_width(self.steps[j].word));
-            let made = self.made(j, Live { reg: Reg::X(reg), lo: 0, hi: width });
-            match made.kind {
-                _ if made.address => return Out::Abort,
-                Kind::Step(next) if result(self.steps, next).is_some_and(|v| self.n.holds(v, width_of(self.steps[next].word))) => j = next,
-                Kind::Constant(c) if self.n.holds(c.value, c.size) => return Out::Found(Held::Constant(c)),
-                Kind::Input(i, v) if self.n.holds(v, width) => return Out::Found(Held::Input(i)),
-                _ => return Out::Abort,
+            let Held::Step(j) = self.made(at, reg, 8)? else { return None };
+            match self.linear(j).as_slice() {
+                [l] if l.num == l.den && l.bits >= 8 && l.plus == 0 => (at, reg) = (j, l.reg),
+                [l] if l.num == l.den && l.bits >= 8 && l.plus == u64::from(b'0') => return self.exactly(j, l.reg, 8, place, digit),
+                _ => return None,
             }
         }
     }
 
-    /// The number's place behind the step that made a seed: past it, and past each step that hands the seed's value on. What those steps read
-    /// besides the operand they hand on can still carry the number (`2 * r` is the operand 2 when `r` is 1), so it is looked at.
-    ///
-    /// What this walks is the seed's own value: a character, which is never the number, or a table's index or byte offset that does not equal it
-    /// (one that does is a doubt before the walk gets here, in `run` and `behind_address`). So the operand that holds it is the seed handed on
-    /// and is never compared with the number, whatever sits beside it or whichever step it is: a 0 read from memory and or-ed in,
-    /// `'5' | 0x20`, an add of the zero register. That operand is the one `kept` names (by the values here, not by the code, which `origin`
-    /// asks), or else the one operand that holds the value; two that do are in doubt, since neither is the one the seed came from. The place
-    /// of the operand is never named here; once the walk reaches a register that holds the number, `side` and `origin` judge it, and `origin`
-    /// asks the code.
-    fn behind_seed(&mut self, start: usize) -> Out {
-        let (mut j, mut width, mut out) = (start, width_of(self.steps[start].word), Out::Nothing);
+    /// The places that held the number, going back from a register that holds digits of it. There is one, or two where the number is a constant and
+    /// so is what it is multiplied by in a division: 0xcccccccd is the reciprocal of ten, and either may be the other.
+    fn places(&mut self, digits: Digits) -> Vec<Held> {
+        if let Some(found) = self.done.get(&digits) { return found.clone(); }
+        let found = self.deeper(|w| w.behind(digits));
+        self.done.insert(digits, found.clone());
+        found
+    }
+
+    fn behind(&mut self, mut d: Digits) -> Vec<Held> {
         loop {
-            let (step, value) = (&self.steps[j], result(self.steps, j));
-            let reg = match value.and_then(|v| kept(step, v)) {
-                Some(reg) => reg,
-                None => {
-                    // A register 31 is the zero register, and reads 0 (where the encoding means the stack pointer, a seed made from it ends the walk
-                    // before it starts, in `held`, so it holds nothing here).
-                    let read = |r: u8| if r == 31 { 0 } else { step.x[r as usize] };
-                    let holders: Vec<u8> = carriers(step, self.n.neg).map_or_else(Vec::new, |c| {
-                        c.regs.iter().filter(|&&(r, bytes)| Some(read(r) & byte_mask(bytes)) == value.map(|v| v & byte_mask(bytes))).map(|r| r.0).collect()
-                    });
-                    // A seed of 0 is the exception for a number that is not 0: no operand that holds it can hold the number, and the walk must
-                    // go on behind them (the 0 of `2 * (100 % 100)` plus a 0 from memory was made from the 100).
-                    match holders.as_slice() {
-                        _ if value == Some(0) && self.n.abs != 0 => return join(out, self.behind(j, None)),
-                        [] => return join(out, self.behind(j, None)),
-                        [31] => return Out::Abort,
-                        &[reg] => reg,
-                        _ => return Out::Abort,
-                    }
-                }
+            let whole = d.from == 0 && d.value == self.n.abs;
+            let bits = [64, 32].into_iter().find(|&bits| self.holds(d.at, d.reg, bits, d.value)).unwrap_or(d.bits);
+            let made = self.made(d.at, d.reg, bits);
+            let j = match made {
+                Some(Held::Step(j)) => j,
+                Some(Held::Constant(c)) if whole && self.n.holds(c.value, c.size) => return made.into_iter().collect(),
+                Some(Held::Input(i)) if whole && self.n.holds(self.steps[d.at].x[usize::from(d.reg)], i.size) => return made.into_iter().collect(),
+                _ => return Vec::new(),
             };
-            // A seed handed on from an operand that has a division behind it has the number there, and nothing beside it is looked at.
-            if !self.reaches_division(j, reg) { out = join(out, self.behind(j, Some(reg))); }
-            width = width.min(read_width(self.steps[j].word));
-            match self.made(j, Live { reg: Reg::X(reg), lo: 0, hi: width }).kind {
-                Kind::Step(next) => j = next,
-                Kind::Abort => return Out::Abort,
-                _ => return out,
+            if whole && result(self.steps, j).is_some_and(|v| self.n.holds(v, width_of(self.steps[j].word))) {
+                match self.origin(j, d) {
+                    Some(earlier) => d = earlier,
+                    None => return if self.made_here(j, d) { vec![Held::Step(j)] } else { Vec::new() },
+                }
+            } else {
+                match self.remainder(j, d).or_else(|| self.same(j, d)) {
+                    Some(earlier) => d = earlier,
+                    None => return self.quotient(j, d, 1, 1).into_iter().flat_map(|m| self.places(m)).collect(),
+                }
             }
         }
     }
 
-    /// The number's place behind the step `j` that made an address: its base from the code ends with nothing, and what is added to it is an
-    /// index that was made from the number, so it is passed over. One that equals the number is in doubt, as it is where the load reads it
-    /// (`run`): the entry 57 of a table of pairs is the register the number 57 was in, and the offset `2 * 99 + 1` is 199 by chance.
-    fn behind_address(&mut self, j: usize) -> Out {
-        let step = &self.steps[j];
-        let Some(carry) = carriers(step, self.n.neg) else { return Out::Abort };
-        if self.depth >= HELD_DEPTH { return Out::Abort; }
-        self.depth += 1;
-        let mut out = Out::Nothing;
-        for (reg, hi) in carry.regs {
-            if reg == 31 { continue; }
-            let made = self.made(j, Live { reg: Reg::X(reg), lo: 0, hi });
-            out = join(out, match made.kind {
-                Kind::Abort => Out::Abort,
-                Kind::Step(_) if self.n.holds(step.x[reg as usize], index_width(step.word, reg, hi)) => Out::Abort,
-                Kind::Step(k) if made.address => self.behind_address(k),
-                Kind::Step(k) => self.behind_seed(k),
-                // A constant, memory or zero is an index or a pointer with nothing made of the number behind it.
-                _ => Out::Nothing,
-            });
+    /// The register that step `j`, whose result is the number, was handed it in: the one it hands on by the code, or, of a number below the power of
+    /// ten that its last digits are taken with, the number they are taken from.
+    fn origin(&mut self, j: usize, d: Digits) -> Option<Digits> {
+        match self.kept_by_code(j) {
+            Some(reg) => Some(Digits { at: j, reg, bits: d.bits.min(8 * read_width(self.steps[j].word) as u32), ..d }),
+            None => self.remainder(j, d),
         }
-        self.depth -= 1;
-        out
     }
 
-    /// The number's place behind step `j`, which did not make it: through the operands of that instruction that can carry it, but not
-    /// `except`, which the caller has already followed.
-    fn behind(&mut self, j: usize, except: Option<u8>) -> Out {
-        if let Some(o) = self.through_division(j) { return o; }
+    /// Whether step `j`, whose result is the number and which `origin` has no register for, made it. It did where no register came back unchanged,
+    /// and where one did because of data beside it. It is not known where what is beside it is not, nor for a step that takes ten times a quotient
+    /// away and leaves the number whole: that is a formatter's, or one that looks like it, and handed the number on or not by what the quotient was.
+    fn made_here(&mut self, j: usize, d: Digits) -> bool {
         let step = &self.steps[j];
-        let Some(carry) = carriers(step, self.n.neg) else { return Out::Abort };
-        let mut sides = Vec::new();
-        for (reg, hi) in carry.regs {
-            if reg == 31 { continue; }
-            let live = Live { reg: Reg::X(reg), lo: 0, hi };
-            let made = self.made(j, live);
-            // An address ends its side with nothing, and is not a side that makes the others constants.
-            if !made.address { sides.push((reg, live, made.plain)); }
-        }
-        // A side made of constants is passed over when another side is not made of them; when all are, all are looked at.
-        let skip = carry.each && sides.iter().any(|s| !s.2);
-        let mut out = Out::Nothing;
-        for (reg, live, plain) in sides {
-            if !(skip && plain) && except != Some(reg) { out = join(out, self.side(j, live)); }
-        }
-        out
+        let Some(reg) = result(self.steps, j).and_then(|v| kept(step, v)) else { return true };
+        let (beside, bits) = (neutral(step, reg), 8 * width_of(step.word) as u32);
+        beside.is_none_or(|b| b.into_iter().all(|r| self.made(j, r, bits).is_some())) && self.taken(j, d).is_none_or(|(_, quotients)| quotients.is_empty())
     }
-}
 
-/// The register operands of an integer word that can carry a number to its result, with the bytes of each it reads, and whether every one
-/// of them may (`each`) or the list is the one operand there is. `None` for a word the walk has no rule for.
-struct Carry { regs: Vec<(u8, u64)>, each: bool }
+    /// The same digits in the register that step `j` copied, or took the low bits or the sign of.
+    fn same(&mut self, j: usize, d: Digits) -> Option<Digits> {
+        if let [l] = self.linear(j).as_slice() {
+            if l.num == l.den && l.plus == 0 { return self.exactly(j, l.reg, d.bits.min(l.bits), d.from, d.value); }
+        }
+        let word = self.steps[j].word;
+        let (rn, rm, natural) = (((word >> 5) & 31) as u8, ((word >> 16) & 31) as u8, 8 * width_of(word) as u32);
+        let negated = match (word >> 24) & 0x1f {
+            // sub from 0, and csneg where it negates
+            0b01011 => word & 0x4020_fc00 == 0x4000_0000 && (rn == 31 || self.constant(j, rn, natural) == Some(0)),
+            0b11010 => word & 0x7fe0_0c00 == 0x5a80_0400 && !holds((word >> 12) & 0xf, self.steps[j].nzcv),
+            _ => false,
+        };
+        if self.n.neg && negated { self.exactly(j, rm, d.bits.min(natural), d.from, d.value) } else { None }
+    }
 
-fn carriers(step: &Step, negative: bool) -> Option<Carry> {
-    let (w, nzcv) = (step.word, step.nzcv);
-    let (rn, rm, ra) = (((w >> 5) & 31) as u8, ((w >> 16) & 31) as u8, ((w >> 10) & 31) as u8);
-    let natural = width_of(w);
-    let one = |r: u8, bytes: u64| Some(Carry { regs: vec![(r, bytes)], each: false });
-    let each = |regs: &[(u8, u64)]| Some(Carry { regs: regs.to_vec(), each: true });
-    match (w >> 24) & 0x1f {
-        // add, sub, adds, subs and and, orr, eor, ands of an immediate
-        0b10001 => one(rn, natural),
-        0b10010 if (w >> 23) & 1 == 0 => one(rn, natural),
-        // shifts, extensions and extracts (ubfm, sbfm); bfm reads the register it inserts into as well, and extr two registers
-        0b10011 if (w >> 23) & 1 == 0 && matches!((w >> 29) & 3, 0 | 2) => one(rn, read_width(w)),
-        // add and adds of registers: each; sub and subs: the first, never what is taken away; but a negative number's digits spell its
-        // magnitude, which `0 - x` made, so there it is the negated operand that holds the number
-        0b01011 if (w >> 30) & 1 == 0 => each(&[(rn, natural), (rm, natural)]),
-        0b01011 if negative && (if rn == 31 { (w >> 21) & 1 == 0 } else { step.x[rn as usize] & byte_mask(natural) == 0 }) => one(rm, natural),
-        0b01011 => one(rn, natural),
-        // and, orr, ands of registers; the others (eor and the inverted forms) are no rule
-        0b01010 if (w >> 21) & 1 == 0 && matches!((w >> 29) & 3, 0 | 1 | 3) => each(&[(rn, natural), (rm, natural)]),
-        0b11010 => match (w >> 21) & 7 {
-            // csel, csinc, csinv, csneg: the side taken
-            0b100 if w & 0x2000_0000 == 0 && w & 0x800 == 0 => {
-                Some(Carry { regs: sources(w, nzcv)?.into_iter().map(|r| (r, natural)).collect(), each: false })
+    /// The digits that step `j` made `d` of by dividing by a power of ten, where what follows it multiplied by `num` and divided by `den`: back
+    /// through the shifts and the product a compiler makes a division by a constant of, to the register they lead to.
+    fn quotient(&mut self, j: usize, d: Digits, num: u128, den: u128) -> Vec<Digits> {
+        let mut found = Vec::new();
+        for l in self.linear(j) {
+            let (Some(num), Some(den), 0) = (num.checked_mul(l.num), den.checked_mul(l.den), l.plus) else { continue };
+            let divided = (1..=d.from.min(19)).find(|&e| divides_by_ten(num, den, e))
+                .and_then(|e| self.some(j, l.reg, l.bits, d.from - e).filter(|m| m.value / 10u64.pow(e) == d.value));
+            match divided {
+                Some(m) => found.push(m),
+                None => if let Some(Held::Step(k)) = self.made(j, l.reg, l.bits) { found.extend(self.deeper(|w| w.quotient(k, d, num, den))); },
             }
-            // udiv and sdiv: the dividend; lslv, lsrv, asrv and rorv: what is shifted
-            0b110 if w & 0x6000_0000 == 0 && matches!((w >> 10) & 0x3f, 2 | 3 | 8..=11) => one(rn, natural),
-            _ => None,
-        },
-        0b11011 => match ((w >> 21) & 7, (w >> 15) & 1) {
-            // madd and msub: each of three, and the minuend alone; smaddl and umaddl, smsubl and umsubl: likewise, the products read as words
-            (0, 0) => each(&[(rn, natural), (rm, natural), (ra, natural)]),
-            (1 | 5, 0) => each(&[(rn, 4), (rm, 4), (ra, 8)]),
-            (0, 1) | (1 | 5, 1) => one(ra, natural),
-            // smulh and umulh
-            (2 | 6, 0) => each(&[(rn, 8), (rm, 8)]),
-            _ => None,
-        },
-        _ => None,
+        }
+        found
+    }
+
+    /// The digits that step `j` made `d` of by taking away all but the last few: `m - q * 10^k`, where `q` is the quotient of `m`, the two made from
+    /// the number at one place.
+    fn remainder(&mut self, j: usize, d: Digits) -> Option<Digits> {
+        let (m, taken) = self.taken(j, d)?;
+        let places = self.places(m);
+        taken.into_iter().any(|q| self.places(q).iter().any(|a| places.iter().any(|b| same_place(a, b)))).then_some(m)
+    }
+
+    /// For a step that takes a power of ten times a register away from a register that holds digits of the number and leaves `d`: that register, and
+    /// what the other must hold, where it does.
+    fn taken(&mut self, j: usize, d: Digits) -> Option<(Digits, Vec<Digits>)> {
+        let word = self.steps[j].word;
+        let (rn, rm, ra) = (((word >> 5) & 31) as u8, ((word >> 16) & 31) as u8, ((word >> 10) & 31) as u8);
+        let (natural, form) = (8 * width_of(word) as u32, (word >> 21) & 7);
+        // The register it is taken from, and what is taken away: a register, and what it is multiplied by.
+        let (from, bits, products) = match (word >> 24) & 0x1f {
+            // msub and its long forms, and madd of a negative constant
+            0b11011 if ra != 31 && matches!(form, 0 | 1 | 5) => {
+                let bits = if form == 0 { natural } else { 32 };
+                let mut products = self.factors(j, bits);
+                for (_, c) in &mut products {
+                    if form == 1 { *c = *c as i32 as u64; }
+                    if (word >> 15) & 1 == 0 { *c = c.wrapping_neg(); }
+                }
+                (ra, bits, products)
+            }
+            // sub of a register, shifted left or not
+            0b01011 if word & 0x40e0_0000 == 0x4000_0000 => (rn, natural, vec![(rm, 1 << ((word >> 10) & 0x3f))]),
+            _ => return None,
+        };
+        let m = self.some(j, from, natural, d.from)?;
+        let taken = products.into_iter().flat_map(|(q, times)| self.quotients(Term { at: j, reg: q, bits, times }, m, d, low(d.bits.min(natural)))).collect();
+        Some((m, taken))
+    }
+
+    /// The register that `t` is a power of ten times of, as the quotient that leaves `d` of `m`. It may have been multiplied in more than one step
+    /// (`q * 5`, then by 2).
+    fn quotients(&mut self, t: Term, m: Digits, d: Digits, mask: u64) -> Vec<Digits> {
+        let ten = (1..20).find(|&k| (10u64.pow(k) ^ t.times) & mask == 0 && m.value % 10u64.pow(k) == d.value);
+        if let Some(k) = ten { return self.exactly(t.at, t.reg, t.bits, d.from + k, m.value / 10u64.pow(k)).into_iter().collect(); }
+        let Some(Held::Step(j)) = self.made(t.at, t.reg, t.bits) else { return Vec::new() };
+        let mut found = Vec::new();
+        for l in self.linear(j) {
+            if l.den != 1 || l.num == 1 || l.plus != 0 { continue; }
+            let term = Term { at: j, reg: l.reg, bits: l.bits, times: t.times.wrapping_mul(l.num as u64) };
+            found.extend(self.deeper(|w| w.quotients(term, m, d, mask)));
+        }
+        found
+    }
+
+    /// The digits in the index of the entry that the load at step `from` reads, of a table whose address is the code's: a pair of them, or one. The
+    /// pair may have the digit second or first, and the code does not say which.
+    fn entry(&mut self, from: usize, place: u32) -> Vec<Digits> {
+        let Some(Insn::Load { base, addr, .. }) = self.steps.get(from).map(|s| decode(s.word)) else { return Vec::new() };
+        let mut terms = vec![Term { at: from, reg: base, bits: 64, times: 1 }];
+        if let Addr::Reg { rm, shift, extend } = addr { terms.push(Term { at: from, reg: rm, bits: if extend == 2 || extend == 6 { 32 } else { 64 }, times: 1 << shift }); }
+        let Some(&[index]) = self.beside_table(terms).as_deref() else { return Vec::new() };
+        let mut found = self.pair(index, false, place);
+        if index.times == 1 { found.extend(self.exactly(index.at, index.reg, index.bits, place, self.digits(place, 1)).filter(|&digit| self.is_digit(digit))); }
+        found
+    }
+
+    /// Whether the code says that an index is a digit of the number. It does by the division that leads from the digit to the number; where the digit is
+    /// all of it, there must be one all the same, whose remainder it is. The counter of a loop that copies `"v1"` by its index is 1 at the `1`.
+    fn is_digit(&mut self, mut d: Digits) -> bool {
+        if d.from != 0 || d.value != self.n.abs { return true; }
+        while let Some(Held::Step(j)) = self.made(d.at, d.reg, d.bits) {
+            if self.taken(j, d).is_some_and(|(_, quotients)| !quotients.is_empty()) { return true; }
+            match self.same(j, d) { Some(earlier) => d = earlier, None => return false }
+        }
+        false
+    }
+
+    /// Of the registers an address is the sum of, those that are not the table's own address from the code, which must be in it once.
+    fn beside_table(&mut self, terms: Vec<Term>) -> Option<Vec<Term>> {
+        let (mut beside, mut tables) = (Vec::new(), 0);
+        for term in terms {
+            match self.in_table(term) {
+                Some(more) => { tables += 1; beside.extend(more); }
+                None => beside.push(term),
+            }
+        }
+        (tables == 1).then_some(beside)
+    }
+
+    /// The registers added to a table's address to make `term`, when it is made so.
+    fn in_table(&mut self, term: Term) -> Option<Vec<Term>> {
+        if term.times != 1 || term.reg == 31 { return None; }
+        let t = trace_back(self.steps, term.at, &[Live { reg: Reg::X(term.reg), lo: 0, hi: 8 }]);
+        if t.end != End::Done || t.bases.is_empty() { return None; }
+        if t.trail.is_empty() && t.inputs.is_empty() { return Some(Vec::new()); }
+        let Some(Held::Step(j)) = self.made(term.at, term.reg, 64) else { return None };
+        let word = self.steps[j].word;
+        let (rn, rm, ra, amount) = (((word >> 5) & 31) as u8, ((word >> 16) & 31) as u8, ((word >> 10) & 31) as u8, (word >> 10) & 0x3f);
+        let whole = |reg| Term { at: j, reg, bits: 64, times: 1 };
+        let terms = match (word >> 24) & 0x1f {
+            0b10001 => vec![whole(rn)],
+            // add of a register, shifted left or extended
+            0b01011 if word & 0x40e0_0000 == 0 => vec![whole(rn), Term { times: 1 << amount, ..whole(rm) }],
+            0b01011 if word & 0x4020_0000 == 0x20_0000 => vec![whole(rn), Term { bits: 8 << ((word >> 13) & 3), times: 1 << (amount & 7), ..whole(rm) }],
+            0b11011 if matches!((word >> 21) & 7, 0 | 1 | 5) && (word >> 15) & 1 == 0 => {
+                let bits = if (word >> 21) & 7 == 0 { 64 } else { 32 };
+                let &[(reg, times)] = self.factors(j, bits).as_slice() else { return None };
+                vec![whole(ra), Term { at: j, reg, bits, times }]
+            }
+            _ => vec![whole(self.kept_by_code(j)?)],
+        };
+        self.deeper(|w| w.beside_table(terms))
+    }
+
+    /// The pair of digits in a pair table's index: the index itself, or half a byte offset that is twice the pair, or that and 1 (`second`).
+    fn pair(&mut self, t: Term, second: bool, place: u32) -> Vec<Digits> {
+        if t.times != 1 {
+            let places = [Some(place), place.checked_sub(1)].into_iter().flatten().filter(|_| t.times == 2);
+            return places.filter_map(|from| self.exactly(t.at, t.reg, t.bits, from, self.digits(from, 2))).collect();
+        }
+        let Some(Held::Step(j)) = self.made(t.at, t.reg, t.bits) else { return Vec::new() };
+        let mut found = Vec::new();
+        for l in self.linear(j) {
+            if l.den != 1 || l.num > 2 || l.plus > u64::from(!second) { continue; }
+            let bits = l.bits.min(t.bits + 1 - l.num as u32);
+            found.extend(self.deeper(|w| w.pair(Term { at: j, reg: l.reg, bits, times: l.num as u64 }, second || l.plus == 1, place)));
+        }
+        found
     }
 }
 
@@ -2085,18 +1966,17 @@ mod tests {
         })
     }
 
-    /// What `explain` asks of `held` for the digit at `addr`: the trace of the byte that was stored there, or, when that byte is an entry of
-    /// a table, the trace of the table's address.
-    fn held_for_digit(window: &Captured, addr: u64) -> Option<Held> {
-        let (s, seed) = last_store(&window.steps, addr).expect("the digit was stored");
+    /// What `explain` asks of `held` for the `k`th digit of the window's number: the trace of the byte that was stored for it, or, when that byte is an
+    /// entry of a table, the trace of the table's address.
+    fn held_for_digit(window: &Captured, k: usize) -> Option<Held> {
+        let (s, seed) = last_store(&window.steps, window.digits[k]).expect("the digit was stored");
         let steps = &window.steps[..=s];
+        let place = (window.digits.len() - 1 - k) as u32;
         let t = trace_back(steps, s, &[seed]);
         if let ([entry], true) = (t.inputs.as_slice(), t.trail.is_empty()) {
-            let table = trace_back(steps, entry.at, &address_seed(&steps[entry.at]));
-            return held(steps, &table, &window.n, None);
+            return held(steps, &trace_back(steps, entry.at, &address_seed(&steps[entry.at])), &window.n, place);
         }
-        let byte = u8::try_from((steps[s].x[match seed.reg { X(r) => r as usize, _ => unreachable!() }] >> (8 * seed.lo)) & 0xff).unwrap();
-        held(steps, &t, &window.n, Some(byte))
+        held(steps, &t, &window.n, place)
     }
 
     /// What the compiler made of the number, from the header: the constant, the input, or the step.
@@ -2113,51 +1993,19 @@ mod tests {
         }
     }
 
-    /// The windows whose number has a comparison's answer added into it, which at -O0 is a `cset` and no step the walk may name.
-    fn compared(w: &Captured) -> bool { w.name.starts_with("O0") && (w.name.ends_with("flag_var") || w.name.ends_with("pages_var")) }
-
     #[test]
     fn every_digit_of_a_number_is_held_where_the_number_was_made() {
         let all = captured();
         assert_eq!(all.len(), 134, "the fixture has every case at both optimisation levels");
         let mut checked = 0;
-        for w in all.iter().filter(|w| !w.name.ends_with("halves") && !compared(w)) {
+        for w in all.iter().filter(|w| !w.name.ends_with("halves")) {
             let want = made_at(w).expect("every other window says where its number was made");
-            for (k, &addr) in w.digits.iter().enumerate() {
-                assert_eq!(held_for_digit(w, addr), Some(want), "{}: digit {k} of {}", w.name, w.n.abs);
+            for k in 0..w.digits.len() {
+                assert_eq!(held_for_digit(w, k), Some(want), "{}: digit {k} of {}", w.name, w.n.abs);
                 checked += 1;
             }
         }
-        assert_eq!(checked, 276, "digits of the 130 windows with a known origin");
-    }
-
-    #[test]
-    fn a_number_made_with_a_comparisons_answer_in_it_is_the_add_or_not_known() {
-        // `utoa10(x - 1 + (y != 0))` with x = 5 and y = 1, and `utoa10(b / 4096 + (b % 4096 != 0))` with b = 1. At -O0 the answer of the
-        // comparison is a `cset` in a register, and the byte of text has it in its lineage: nothing the walk could name is where the 5 was
-        // made, and the input x that holds a 5 is not it. At -O2 a `cinc` reads its operand, and the walk names it.
-        let all = captured();
-        let mut seen = 0;
-        for w in all.iter().filter(|w| w.name.ends_with("flag_var") || w.name.ends_with("pages_var")) {
-            for &addr in &w.digits {
-                let got = held_for_digit(w, addr);
-                if compared(w) {
-                    assert_eq!(got, None, "{}", w.name);
-                } else {
-                    assert_eq!(got, made_at(w), "{}", w.name);
-                    assert!(matches!(got, Some(Held::Step(_))), "{}", w.name);
-                }
-                seen += 1;
-            }
-        }
-        assert_eq!(seen, 4);
-        // The same sum without the comparison is the add: x - 1 + y.
-        for w in all.iter().filter(|w| w.name.ends_with("flag_plain")) {
-            for &addr in &w.digits {
-                assert_eq!(held_for_digit(w, addr), made_at(w), "{}", w.name);
-                assert!(matches!(held_for_digit(w, addr), Some(Held::Step(_))), "{}", w.name);
-            }
-        }
+        assert_eq!(checked, 278, "digits of the 132 windows with a known origin");
     }
 
     #[test]
@@ -2168,8 +2016,8 @@ mod tests {
         let halves: Vec<&Captured> = all.iter().filter(|w| w.name.ends_with("halves")).collect();
         assert_eq!(halves.len(), 2);
         for w in halves {
-            for &addr in &w.digits {
-                let got = held_for_digit(w, addr);
+            for k in 0..w.digits.len() {
+                let got = held_for_digit(w, k);
                 if w.name.starts_with("O0") {
                     assert_eq!(got, None, "{}", w.name);
                 } else {
@@ -2180,14 +2028,6 @@ mod tests {
     }
 
     fn num(n: i64) -> Num { Num { neg: n < 0, abs: n.unsigned_abs() } }
-
-    /// `super::held`, which every window of this module is answered by, checked against the walk without the second run: an answer is that walk's,
-    /// or `None`.
-    fn held(steps: &[Step], trace: &Trace, n: &Num, text: Option<u8>) -> Option<Held> {
-        let (plain, answer) = (held_by(steps, trace, n, text, false), super::held(steps, trace, n, text));
-        assert!(answer == plain || answer.is_none(), "the walk answers {plain:?} and the second run made it {answer:?}");
-        answer
-    }
 
     /// `movz wK, #v`.
     fn mov(k: u32, v: u32) -> u32 { 0x5280_0000 | v << 5 | k }
@@ -2273,8 +2113,6 @@ mod tests {
         kept(&Step { pc: 0x4000, word, x: regs, nzcv }, result)
     }
 
-    type KeptCase = (u32, &'static str, &'static [(u8, u64)], u8, u64, Option<u8>);
-
     #[test]
     fn the_operands_that_made_an_identity_hold_are_the_ones_beside_the_kept_one() {
         let beside = |word: u32, x: &[(u8, u64)], kept: u8| {
@@ -2298,6 +2136,8 @@ mod tests {
             assert_eq!(beside(word, &[(1, 7), (2, 7)], 1), Some(vec![]), "{name}: the word itself says why");
         }
     }
+
+    type KeptCase = (u32, &'static str, &'static [(u8, u64)], u8, u64, Option<u8>);
 
     #[test]
     fn kept_names_the_operand_that_came_back_and_nothing_else() {
@@ -2415,240 +2255,6 @@ mod tests {
         }
     }
 
-    /// `held` for the register x0 as the last step of `spec`, a nop, reads it, with the flags `nzcv` throughout.
-    fn held_in(spec: &[(u32, &[(u8, u64)])], nzcv: u8, text: Option<u8>, n: i64) -> Option<Held> {
-        let mut w = win(spec);
-        let end = w.len() - 1;
-        for step in &mut w { step.nzcv = nzcv; }
-        let seed = Live { reg: X(0), lo: 0, hi: if text.is_some() { 1 } else { 8 } };
-        let t = trace_back(&w, end, &[seed]);
-        held(&w, &t, &num(n), text)
-    }
-
-    /// w1, w2 and w3 made by `movz` (steps 0 to 2), then `word` writing w0, then `orr w0, w0, #0x30` and the nop that reads w0: where `held`
-    /// finds the number `n`, as the register (1 to 3) whose `movz` it names, or `None` where it finds nothing. The `orr` is what a digit is
-    /// made by, so the result of `word` is a place the number may be, as the seed's own maker is not.
-    fn found_in(word: u32, nzcv: u8, v: [u32; 3], result: u64, n: i64) -> Option<u8> {
-        let spec: [(u32, &[(u8, u64)]); 6] = [
-            (mov(1, v[0]), &[]), (mov(2, v[1]), &[(1, v[0] as u64)]), (mov(3, v[2]), &[(2, v[1] as u64)]),
-            (word, &[(3, v[2] as u64)]), (0x321c0400, &[(0, result)]), (NOP, &[(0, result | 0x30)]),
-        ];
-        match held_in(&spec, nzcv, None, n) {
-            None => None,
-            Some(Held::Constant(c)) => Some(c.at as u8 + 1),
-            Some(other) => panic!("{word:08x} with {v:?}, flags {nzcv}: {other:?}"),
-        }
-    }
-
-    type FoundCase = (u32, &'static str, [u32; 3], u8, u64, Option<u8>);
-
-    #[test]
-    fn the_number_is_found_in_each_operand_that_can_carry_it_and_in_no_other() {
-        // The number is 7. Each row has it in one operand and another value in the rest, and the register the word reads it from is named.
-        // (word, assembly, [w1, w2, w3], the flags, the result, the operand that held 7)
-        let cases: &[FoundCase] = &[
-            // each operand of these can carry it
-            (0x0b020020, "add w0, w1, w2", [7, 5, 0], 0, 12, Some(1)),
-            (0x0b020020, "add w0, w1, w2", [5, 7, 0], 0, 12, Some(2)),
-            (0x2a020020, "orr w0, w1, w2", [7, 0x30, 0], 0, 0x37, Some(1)),
-            (0x2a020020, "orr w0, w1, w2", [0x30, 7, 0], 0, 0x37, Some(2)),
-            (0x0a020020, "and w0, w1, w2", [7, 0x1c, 0], 0, 4, Some(1)),
-            (0x0a020020, "and w0, w1, w2", [0x1c, 7, 0], 0, 4, Some(2)),
-            (0x1b027c20, "mul w0, w1, w2", [7, 5, 0], 0, 35, Some(1)),
-            (0x1b027c20, "mul w0, w1, w2", [5, 7, 0], 0, 35, Some(2)),
-            (0x1b020c20, "madd w0, w1, w2, w3", [7, 5, 9], 0, 44, Some(1)),
-            (0x1b020c20, "madd w0, w1, w2, w3", [5, 7, 9], 0, 44, Some(2)),
-            (0x1b020c20, "madd w0, w1, w2, w3", [5, 9, 7], 0, 52, Some(3)),
-            (0x9ba27c20, "umull x0, w1, w2", [7, 5, 0], 0, 35, Some(1)),
-            (0x9ba27c20, "umull x0, w1, w2", [5, 7, 0], 0, 35, Some(2)),
-            (0x6a020020, "ands w0, w1, w2", [7, 0x1c, 0], 0, 4, Some(1)),
-            (0x6a020020, "ands w0, w1, w2", [0x1c, 7, 0], 0, 4, Some(2)),
-            (0x9ba20c20, "umaddl x0, w1, w2, x3", [7, 5, 9], 0, 44, Some(1)),
-            (0x9ba20c20, "umaddl x0, w1, w2, x3", [5, 7, 9], 0, 44, Some(2)),
-            (0x9ba20c20, "umaddl x0, w1, w2, x3", [5, 9, 7], 0, 52, Some(3)),
-            (0x9b220c20, "smaddl x0, w1, w2, x3", [7, 5, 9], 0, 44, Some(1)),
-            (0x9b220c20, "smaddl x0, w1, w2, x3", [5, 9, 7], 0, 52, Some(3)),
-            (0x9ba28c20, "umsubl x0, w1, w2, x3", [3, 5, 7], 0, 0xffff_ffff_ffff_fff8, Some(3)),
-            (0x9ba28c20, "umsubl x0, w1, w2, x3", [7, 5, 3], 0, 0xffff_ffff_ffff_ffe0, None),
-            (0x9b228c20, "smsubl x0, w1, w2, x3", [3, 5, 7], 0, 0xffff_ffff_ffff_fff8, Some(3)),
-            (0x9b228c20, "smsubl x0, w1, w2, x3", [5, 7, 3], 0, 0xffff_ffff_ffff_ffe0, None),
-            (0x9bc27c20, "umulh x0, x1, x2", [7, 5, 0], 0, 0, Some(1)),
-            (0x9bc27c20, "umulh x0, x1, x2", [5, 7, 0], 0, 0, Some(2)),
-            // an immediate form reads one register; a shift, an extension or a field extract too
-            (0x11000420, "add w0, w1, #1", [7, 5, 0], 0, 8, Some(1)),
-            (0x11000420, "add w0, w1, #1", [5, 7, 0], 0, 6, None),
-            (0x51000420, "sub w0, w1, #1", [7, 5, 0], 0, 6, Some(1)),
-            (0x321c0420, "orr w0, w1, #0x30", [7, 5, 0], 0, 0x37, Some(1)),
-            (0x531f7820, "lsl w0, w1, #1", [7, 5, 0], 0, 14, Some(1)),
-            (0x53037c20, "lsr w0, w1, #3", [7, 5, 0], 0, 0, Some(1)),
-            (0x53022420, "ubfx w0, w1, #2, #8", [7, 5, 0], 0, 1, Some(1)),
-            (0x53022420, "ubfx w0, w1, #2, #8", [5, 7, 0], 0, 1, None),
-            // only what is divided, only what is subtracted from, only what is shifted
-            (0x1ac20820, "udiv w0, w1, w2", [7, 5, 0], 0, 1, Some(1)),
-            (0x1ac20820, "udiv w0, w1, w2", [5, 7, 0], 0, 0, None),
-            (0x1ac20c20, "sdiv w0, w1, w2", [7, 5, 0], 0, 1, Some(1)),
-            (0x1ac20c20, "sdiv w0, w1, w2", [5, 7, 0], 0, 0, None),
-            (0x4b020020, "sub w0, w1, w2", [7, 5, 0], 0, 2, Some(1)),
-            (0x4b020020, "sub w0, w1, w2", [5, 7, 0], 0, 0xffff_fffe, None),
-            (0x6b020020, "subs w0, w1, w2", [7, 5, 0], 0, 2, Some(1)),
-            (0x6b020020, "subs w0, w1, w2", [5, 7, 0], 0, 0xffff_fffe, None),
-            (0x1b028c20, "msub w0, w1, w2, w3", [3, 5, 7], 0, 0xffff_fff8, Some(3)),
-            (0x1b028c20, "msub w0, w1, w2, w3", [7, 5, 3], 0, 0xffff_ffe0, None),
-            (0x1b028c20, "msub w0, w1, w2, w3", [5, 7, 3], 0, 0xffff_ffe0, None),
-            (0x1ac22420, "lsr w0, w1, w2", [7, 5, 0], 0, 0, Some(1)),
-            (0x1ac22420, "lsr w0, w1, w2", [5, 7, 0], 0, 0, None),
-            (0x1ac22020, "lsl w0, w1, w2", [7, 5, 0], 0, 224, Some(1)),
-            (0x1ac22020, "lsl w0, w1, w2", [5, 7, 0], 0, 640, None),
-            (0x1ac22820, "asr w0, w1, w2", [7, 5, 0], 0, 0, Some(1)),
-            (0x1ac22820, "asr w0, w1, w2", [5, 7, 0], 0, 0, None),
-            (0x1ac22c20, "ror w0, w1, w2", [7, 5, 0], 0, 0x3800_0000, Some(1)),
-            (0x1ac22c20, "ror w0, w1, w2", [5, 7, 0], 0, 0x0a00_0000, None),
-            // a select reads the side its condition takes
-            (0x1a820020, "csel w0, w1, w2, eq (taken)", [7, 7, 0], 4, 7, Some(1)),
-            (0x1a820020, "csel w0, w1, w2, eq (not taken)", [7, 7, 0], 0, 7, Some(2)),
-            (0x1a820020, "csel w0, w1, w2, eq (taken, the number on the other side)", [5, 7, 0], 4, 5, None),
-            (0x1a820020, "csel w0, w1, w2, eq (not taken, the number on the other side)", [7, 5, 0], 0, 5, None),
-            (0x1a820420, "csinc w0, w1, w2, eq (taken)", [7, 5, 0], 4, 7, Some(1)),
-            (0x1a820420, "csinc w0, w1, w2, eq (not taken, which adds one)", [5, 7, 0], 0, 8, Some(2)),
-            // words with no rule give no answer, and neither does an inverted logical form
-            (0x4a020020, "eor w0, w1, w2", [7, 5, 0], 0, 2, None),
-            (0x0a220020, "bic w0, w1, w2", [7, 5, 0], 0, 2, None),
-        ];
-        for &(word, name, v, nzcv, result, want) in cases {
-            assert_eq!(found_in(word, nzcv, v, result, 7), want, "{name} with w1, w2, w3 = {v:?}, flags {nzcv}");
-        }
-    }
-
-    #[test]
-    fn the_number_is_one_origin_or_not_known() {
-        // Two constants of the same value are two places: add w0, w1, w2 with 7 and 7
-        assert_eq!(found_in(0x0b020020, 0, [7, 7, 0], 14, 7), None);
-        // The same constant, held in two registers and used twice, is one: movz w1, #7; mov w2, w1; add w0, w1, w2
-        let twice = [(mov(1, 7), &[][..]), (0x2a0103e2, &[(1, 7)]), (0x0b020020, &[(2, 7)]), (NOP, &[(0, 14)])];
-        assert_eq!(held_in(&twice, 0, None, 7), Some(Held::Constant(constant(0, 7, 4))));
-        // Where all the sides are constants, all are looked at: the 7 is found though the other side is a constant too
-        assert_eq!(found_in(0x0b020020, 0, [5, 7, 0], 12, 7), Some(2));
-        // Where one side is not a constant, the sides that are are passed over (the number 7 and a 7 added to it):
-        // ldr w1, [x4]; movz w2, #7; add w0, w1, w2
-        let loaded = [(0xb9400081u32, &[(4, 0x9000)][..]), (mov(2, 7), &[(1, 7)]), (0x0b020020, &[(2, 7)]), (NOP, &[(0, 14)])];
-        assert_eq!(held_in(&loaded, 0, None, 7), Some(Held::Input(input(0x9000, 4, 0))));
-        // Two inputs of the same value are two places, and one input read twice is one:
-        // ldr w1, [x4]; ldr w2, [x5]; add w0, w1, w2
-        let two = [(0xb9400081u32, &[(4, 0x9000), (5, 0xa000)][..]), (0xb94000a2, &[(1, 7)]), (0x0b020020, &[(2, 7)]), (NOP, &[(0, 14)])];
-        assert_eq!(held_in(&two, 0, None, 7), None);
-        let same = [(0xb9400081u32, &[(4, 0x9000)][..]), (0xb9400082, &[(1, 7)]), (0x0b020020, &[(2, 7)]), (NOP, &[(0, 14)])];
-        assert_eq!(held_in(&same, 0, None, 7), Some(Held::Input(input(0x9000, 4, 0))));
-        // A number that is not in the window at all is not found: movz w1, #5; add w0, w1, #1
-        let other = [(mov(1, 5), &[][..]), (0x11000420, &[(1, 5)]), (NOP, &[(0, 6)])];
-        assert_eq!(held_in(&other, 0, None, 7), None);
-    }
-
-    #[test]
-    fn a_window_that_does_not_account_for_the_value_gives_no_answer() {
-        // x1 is not set in the window: add w0, w1, #1
-        assert_eq!(held_in(&[(0x11000420, &[(1, 7)]), (NOP, &[(0, 8)])], 0, None, 7), None);
-        // the trace ends at a word nothing follows: movz w1, #7; fadd s0, s1, s2 cannot be the number's, but fcvtzs w0, s0 writes w0
-        let unfollowed = [(mov(1, 7), &[][..]), (0x1e222820, &[(1, 7)]), (0x1e380000, &[]), (NOP, &[(0, 7)])];
-        assert_eq!(held_in(&unfollowed, 0, None, 7), None);
-        // a seed that is not a byte of the text is no text: the one byte is 0x37, and the caller says the byte is 0x38
-        let byte = [(mov(1, 7), &[][..]), (0x321c0420, &[(1, 7)]), (NOP, &[(0, 0x37)])];
-        assert_eq!(held_in(&byte, 0, Some(0x37), 7), Some(Held::Constant(constant(0, 7, 4))));
-        assert_eq!(held_in(&byte, 0, Some(0x38), 7), None);
-        // and a seed of more than a byte is no byte
-        let w = win(&byte);
-        let t = trace_back(&w, 2, &[Live { reg: X(0), lo: 0, hi: 2 }]);
-        assert_eq!(held(&w, &t, &num(7), Some(0x37)), None);
-    }
-
-    #[test]
-    fn what_the_seed_holds_is_never_the_number() {
-        // The digit '5' is 53: movz w8, #53; movz w12, #10; udiv w11, w8, w12; orr w0, w11, #0x30 is '5' of the number 53. The orr made 53,
-        // and 53 is the number; the number was made by the movz.
-        let five = [
-            (0x528006a8u32, &[][..]), (mov(12, 10), &[(8, 53)]), (0x1acc090b, &[(12, 10)]), (0x321c0560, &[(11, 5)]), (NOP, &[(0, 0x35)]),
-        ];
-        assert_eq!(held_in(&five, 0, Some(0x35), 53), Some(Held::Constant(constant(0, 53, 4))));
-        // The same with the byte kept by a copy: and w0, w0, #0xff
-        let copied = [
-            (0x528006a8u32, &[][..]), (mov(12, 10), &[(8, 53)]), (0x1acc090b, &[(12, 10)]), (0x321c0560, &[(11, 5)]), (0x12001c00, &[(0, 0x35)]), (NOP, &[(0, 0x35)]),
-        ];
-        assert_eq!(held_in(&copied, 0, Some(0x35), 53), Some(Held::Constant(constant(0, 53, 4))));
-        // A table's index is no more the number than a character is: the index 2 * 57 is 114, which is the number 114 that is in the window
-        // elsewhere. movz w4, #57; adrp x6; add x6, x6, #16; lsl w8, w4, #1; movz w9, #114; ldrb w7, [x6, x8]
-        let table = [
-            (mov(4, 57), &[][..]), (0x90000026, &[(4, 57)]), (0x910040c6, &[(6, 0x4000)]), (0x531f7888, &[(6, 0x4010)]), (mov(9, 114), &[(8, 114)]),
-            (0x386868c7, &[(9, 114)]), (NOP, &[(7, 0x3131)]),
-        ];
-        let w = win(&table);
-        let t = trace_back(&w, 5, &address_seed(&w[5]));
-        assert_eq!(t.end, End::Done);
-        assert_eq!(held(&w, &t, &num(114), None), None, "the index was made from 57, and the 114 elsewhere has no part in it");
-        assert_eq!(held(&w, &t, &num(57), None), Some(Held::Constant(constant(0, 57, 4))));
-    }
-
-    #[test]
-    fn the_first_value_that_is_the_number_is_where_it_was() {
-        // 2 - 1 is 1, which is also the second operand: the number 1 was made by the subtraction, not read from where the 1 was
-        // ldr w1, [x4]; ldr w2, [x5]; sub w3, w1, w2; orr w0, w3, #0x30
-        let spec = [
-            (0xb9400081u32, &[(4, 0x9000), (5, 0xa000)][..]), (0xb94000a2, &[(1, 2)]), (0x4b020023, &[(2, 1)]), (0x321c0460, &[(3, 1)]), (NOP, &[(0, 0x31)]),
-        ];
-        assert_eq!(held_in(&spec, 0, Some(0x31), 1), Some(Held::Step(2)));
-        // 3 - 1 + 1 is 3, and the 3 that was read is the first operand: the last add made it
-        // ldr w1, [x4]; ldr w2, [x5]; sub w3, w1, w2; add w4, w3, #1; orr w0, w4, #0x30
-        let spec = [
-            (0xb9400081u32, &[(4, 0x9000), (5, 0xa000)][..]), (0xb94000a2, &[(1, 3)]), (0x4b020023, &[(2, 1)]), (0x11000464, &[(3, 2)]), (0x321c0480, &[(4, 3)]),
-            (NOP, &[(0, 0x33)]),
-        ];
-        assert_eq!(held_in(&spec, 0, Some(0x33), 3), Some(Held::Step(3)));
-        // Where nothing changed the value, it is the input: ldr w1, [x4]; and w2, w1, #0xffff; sxth w3, w2; orr w0, w3, #0x30
-        let spec = [
-            (0xb9400081u32, &[(4, 0x9000)][..]), (0x12003c22, &[(1, 7)]), (0x13003c43, &[(2, 7)]), (0x321c0460, &[(3, 7)]), (NOP, &[(0, 0x37)]),
-        ];
-        assert_eq!(held_in(&spec, 0, Some(0x37), 7), Some(Held::Input(input(0x9000, 2, 0))), "the bytes of the load that the extension read");
-        // and the same for a masked value that was not whole: the mask took something off, so the and made the 7
-        let spec = [
-            (0xb9400081u32, &[(4, 0x9000)][..]), (0x12001c22, &[(1, 0x107)]), (0x321c0440, &[(2, 7)]), (NOP, &[(0, 0x37)]),
-        ];
-        assert_eq!(held_in(&spec, 0, Some(0x37), 7), Some(Held::Step(1)));
-    }
-
-    #[test]
-    fn a_negative_number_is_what_was_negated() {
-        // The digits spell 7, and the number is -7, made by movn w1, #6: neg w3, w1; orr w0, w3, #0x30
-        let neg = [(0x128000c1u32, &[][..]), (0x4b0103e3, &[(1, 0xffff_fff9)]), (0x321c0460, &[(3, 7)]), (NOP, &[(0, 0x37)])];
-        assert_eq!(held_in(&neg, 0, Some(0x37), -7), Some(Held::Constant(constant(0, 0xffff_fff9, 4))));
-        // negation written as a subtraction from a register that holds 0: movn w1, #6; movz w4, #0; sub w3, w4, w1
-        let sub = [(0x128000c1u32, &[][..]), (mov(4, 0), &[(1, 0xffff_fff9)]), (0x4b010083, &[(4, 0)]), (0x321c0460, &[(3, 7)]), (NOP, &[(0, 0x37)])];
-        assert_eq!(held_in(&sub, 0, Some(0x37), -7), Some(Held::Constant(constant(0, 0xffff_fff9, 4))));
-        // a subtraction that is not a negation passes the minuend: movn w1, #6; movz w2, #5; sub w3, w1, w2; orr w0, w3, #0x30
-        let minus = [(0x128000c1u32, &[][..]), (mov(2, 5), &[(1, 0xffff_fff9)]), (0x4b020023, &[(2, 5)]), (0x321c0460, &[(3, 0xffff_fff4)]), (NOP, &[(0, 0xffff_fff4)])];
-        assert_eq!(held_in(&minus, 0, Some(0xf4), -7), Some(Held::Constant(constant(0, 0xffff_fff9, 4))));
-        // negation by a select: cneg w3, w1, mi with the flags negative
-        let cneg = [(0x128000c1u32, &[][..]), (0x5a815423, &[(1, 0xffff_fff9)]), (0x321c0460, &[(3, 7)]), (NOP, &[(0, 0x37)])];
-        assert_eq!(held_in(&cneg, 8, Some(0x37), -7), Some(Held::Constant(constant(0, 0xffff_fff9, 4))));
-        // the magnitude is not the number, though it is a positive 7 in the window: movz w1, #7 beside movn w2, #6 negated
-        let positive = [(mov(1, 7), &[][..]), (0x128000c2, &[(1, 7)]), (0x4b0203e3, &[(2, 0xffff_fff9)]), (0x321c0460, &[(3, 7)]), (NOP, &[(0, 0x37)])];
-        assert_eq!(held_in(&positive, 0, Some(0x37), -7), Some(Held::Constant(constant(1, 0xffff_fff9, 4))));
-        // a sign extension was what -5 became in 8 bytes: ldr w1, [x4]; sxtw x2, w1; neg x3, x2; orr w0, w3, #0x30
-        let wide = [
-            (0xb9400081u32, &[(4, 0x9000)][..]), (0x93407c22, &[(1, 0xffff_fffb)]), (0xcb0203e3, &[(2, 0xffff_ffff_ffff_fffb)]), (0x321c0460, &[(3, 5)]),
-            (NOP, &[(0, 0x35)]),
-        ];
-        assert_eq!(held_in(&wide, 0, Some(0x35), -5), Some(Held::Input(input(0x9000, 4, 0))));
-        // the most negative number negates to itself, and it is still where it was read from: ldr w1, [x4]; neg w3, w1; orr w0, w3, #0x30
-        let min = [(0xb9400081u32, &[(4, 0x9000)][..]), (0x4b0103e3, &[(1, 0x8000_0000)]), (0x321c0460, &[(3, 0x8000_0000)]), (NOP, &[(0, 0x30)])];
-        assert_eq!(held_in(&min, 0, Some(0x30), -2147483648), Some(Held::Input(input(0x9000, 4, 0))));
-    }
-
-    #[test]
-    fn a_number_made_of_two_halves_is_not_held_in_one_place() {
-        // strh w1, [sp, #8]; strh w2, [sp, #10]; ldr w0, [sp, #8]: the register is whole, but no step made it
-        let w = win(&[(mov(1, 0x34), &[][..]), (mov(2, 0x12), &[(1, 0x34)]), (0x790013e1, &[(2, 0x12)]), (0x790017e2, &[]), (0xb9400be0, &[]), (NOP, &[(0, 0x12_0034)])]);
-        let t = trace_back(&w, 5, &[live(0)]);
-        assert_eq!(held(&w, &t, &num(0x12_0034), None), None);
-    }
-
     #[test]
     fn changed_at_with_one_source_considers_every_step() {
         // movz x8, #1; movk x8, #1, lsl #16: a trail of constants alone, with no memory input to depend on
@@ -2658,462 +2264,8 @@ mod tests {
         assert_eq!(changed_at(&w, &t.trail, 200, 0x1_0001, 8, true), Some(0));
     }
 
-    #[test]
-    fn a_trace_that_did_not_finish_gives_no_answer() {
-        // movz w1, #7; orr w0, w1, #0x30
-        let byte = [(mov(1, 7), &[][..]), (0x321c0420, &[(1, 7)]), (NOP, &[(0, 0x37)])];
-        let w = win(&byte);
-        let mut t = trace_back(&w, 2, &[Live { reg: X(0), lo: 0, hi: 1 }]);
-        assert_eq!(held(&w, &t, &num(7), Some(0x37)), Some(Held::Constant(constant(0, 7, 4))));
-        t.end = End::Window(vec![]);
-        assert_eq!(held(&w, &t, &num(7), Some(0x37)), None);
-        t.end = End::Unfollowed { at: 0 };
-        assert_eq!(held(&w, &t, &num(7), Some(0x37)), None);
-    }
-
-    #[test]
-    fn a_side_that_cannot_be_followed_makes_the_answer_not_known() {
-        // ldr w1, [x4] (7); eor w2, w4, w5 (not followed, and w4 is not set); add w0, w1, w2; orr w0, w0, #0x30
-        let spec = [
-            (0xb9400081u32, &[(4, 0x9000)][..]), (0x4a050082, &[(1, 7)]), (0x0b020020, &[(1, 7), (2, 5)]), (0x321c0400, &[(0, 12)]), (NOP, &[(0, 0x3c)]),
-        ];
-        assert_eq!(held_in(&spec, 0, None, 7), None);
-        // the same without the side that cannot be followed: ldr w1, [x4]; movz w2, #5
-        let spec = [
-            (0xb9400081u32, &[(4, 0x9000)][..]), (mov(2, 5), &[(1, 7)]), (0x0b020020, &[(2, 5)]), (0x321c0400, &[(0, 12)]), (NOP, &[(0, 0x3c)]),
-        ];
-        assert_eq!(held_in(&spec, 0, None, 7), Some(Held::Input(input(0x9000, 4, 0))));
-    }
-
-    #[test]
-    fn two_places_with_the_number_are_not_one() {
-        // Two subtractions of 3 - 1 are two steps that made 2: ldr w1, [x4]; ldr w2, [x5]; sub w3, w1, w2; sub w6, w1, w2; add w0, w3, w6
-        let spec = [
-            (0xb9400081u32, &[(4, 0x9000), (5, 0xa000)][..]), (0xb94000a2, &[(1, 3)]), (0x4b020023, &[(2, 1)]), (0x4b020026, &[(3, 2)]), (0x0b060060, &[(3, 2), (6, 2)]),
-            (0x321c0400, &[(0, 4)]), (NOP, &[(0, 0x34)]),
-        ];
-        assert_eq!(held_in(&spec, 0, None, 2), None);
-        // one memory read at two widths, ldr w1, [x4]; ldrb w2, [x4]; add w0, w1, w2, is two reads of it, and not known
-        let spec = [
-            (0xb9400081u32, &[(4, 0x9000)][..]), (0x39400082, &[(1, 7)]), (0x0b020020, &[(2, 7)]), (0x321c0400, &[(0, 14)]), (NOP, &[(0, 0x3e)]),
-        ];
-        assert_eq!(held_in(&spec, 0, None, 7), None);
-        // a side that is another input of another value is not the number: ldr w1, [x4]; ldr w2, [x5]; add w0, w1, w2
-        let spec = [
-            (0xb9400081u32, &[(4, 0x9000), (5, 0xa000)][..]), (0xb94000a2, &[(1, 7)]), (0x0b020020, &[(2, 5)]), (0x321c0400, &[(0, 12)]), (NOP, &[(0, 0x3c)]),
-        ];
-        assert_eq!(held_in(&spec, 0, None, 7), Some(Held::Input(input(0x9000, 4, 0))));
-        // an input is compared in the bytes the instruction reads: ldr x1, [x4] of 0x1_0000_0007; add w0, w1, #1 reads the low word
-        let spec = [(0xf9400081u32, &[(4, 0x9000)][..]), (0x11000420, &[(1, 0x1_0000_0007)]), (0x321c0400, &[(0, 8)]), (NOP, &[(0, 0x38)])];
-        assert_eq!(held_in(&spec, 0, None, 7), Some(Held::Input(input(0x9000, 4, 0))));
-    }
-
-    #[test]
-    fn a_value_that_has_a_comparison_or_the_stack_pointer_in_it_is_not_known() {
-        // ldr w1, [x4] (7); cset w2, eq (1); add w0, w1, w2: the 7 is in the sum, but so is the answer of a comparison, and the sum is
-        // 8. Neither 7 nor 8 is held by a place the walk can name.
-        let flag = [
-            (0xb9400081u32, &[(4, 0x9000)][..]), (0x1a9f17e2, &[(1, 7)]), (0x0b020020, &[(2, 1)]), (0x321c0400, &[(0, 8)]), (NOP, &[(0, 0x38)]),
-        ];
-        assert_eq!(held_in(&flag, 0, None, 7), None);
-        assert_eq!(held_in(&flag, 0, None, 8), None);
-        // the same with the stack pointer: mov x2, sp; add x0, x1, x2
-        let stack = [
-            (0xb9400081u32, &[(4, 0x9000)][..]), (0x910003e2, &[(1, 7)]), (0x8b020020, &[(2, SP)]), (0x321c0400, &[(0, SP + 7)]), (NOP, &[(0, SP + 7)]),
-        ];
-        assert_eq!(held_in(&stack, 0, None, 7), None);
-    }
-
-    #[test]
-    fn a_byte_of_text_with_a_flag_or_an_address_in_what_made_it_is_not_known() {
-        // ldr w1, [x4] (5); sub w1, w1, #1; cset w2, ne; add w3, w1, w2; orr w0, w3, #0x30: the byte '5' is `x - 1 + (y != 0)`. The add made the
-        // 5, and the input x that holds 5 is not where it was made: the walk cannot tell the add from the 5 it was built beside.
-        let flag = [
-            (0xb9400081u32, &[(4, 0x9000)][..]), (0x51000421, &[(1, 5)]), (0x1a9f07e2, &[(1, 4)]), (0x0b020023, &[(2, 1)]), (0x321c0460, &[(3, 5)]),
-            (NOP, &[(0, 0x35)]),
-        ];
-        assert_eq!(held_in(&flag, 0, Some(0x35), 5), None);
-        assert_eq!(held_in(&flag, 0, Some(0x35), 4), None, "nor is the 4 before the flag was added");
-        // The same with a second value loaded in place of the comparison: the add made the number
-        let loaded = [
-            (0xb9400081u32, &[(4, 0x9000), (5, 0xa000)][..]), (0x51000421, &[(1, 5)]), (0xb94000a2, &[(1, 4)]), (0x0b020023, &[(2, 1)]), (0x321c0460, &[(3, 5)]),
-            (NOP, &[(0, 0x35)]),
-        ];
-        assert_eq!(held_in(&loaded, 0, Some(0x35), 5), Some(Held::Step(3)));
-        // The stack pointer added and taken away again: mov x2, sp; add x3, x1, x2; sub x3, x3, x2
-        let stack = [
-            (0xb9400081u32, &[(4, 0x9000)][..]), (0x910003e2, &[(1, 7)]), (0x8b020023, &[(2, SP)]), (0xcb020063, &[(3, SP + 7)]), (0x321c0460, &[(3, 7)]),
-            (NOP, &[(0, 0x37)]),
-        ];
-        assert_eq!(held_in(&stack, 0, Some(0x37), 7), None);
-        // and an address from the code: adrp x2; add x3, x1, x2; sub x3, x3, x2
-        let code = [
-            (0xb9400081u32, &[(4, 0x9000)][..]), (0x90000022, &[(1, 7)]), (0x8b020023, &[(2, 0x4000)]), (0xcb020063, &[(3, 0x4007)]), (0x321c0460, &[(3, 7)]),
-            (NOP, &[(0, 0x37)]),
-        ];
-        assert_eq!(held_in(&code, 0, Some(0x37), 7), None);
-        // and where a step between the input and the address has the 7 as its first operand and a 0 loaded beside it: the byte is not read at
-        // an address, so the table's way past the add would name the input that holds the 7 where the add made it.
-        // ldr w1, [x4] (7); ldr w9, [x5] (0); add w6, w1, w9; adrp x2; add x3, x2, x6; sub x3, x3, x2; orr w0, w3, #0x30
-        let beside = [
-            (0xb9400081u32, &[(4, 0x9000), (5, 0xa000)][..]), (0xb94000a9, &[(1, 7)]), (0x0b090026, &[(9, 0)]), (0x90000022, &[(6, 7)]), (0x8b060043, &[(2, 0x4000)]),
-            (0xcb020063, &[(3, 0x4007)]), (0x321c0460, &[(3, 7)]), (NOP, &[(0, 0x37)]),
-        ];
-        assert_eq!(held_in(&beside, 0, Some(0x37), 7), None);
-        // Nor is it known where the way through the address would find the number behind the digit: the 7 of 57 added to an address and that taken away
-        // again: ldr w1, [x4] (57); mov w10, #10; udiv w11, w1, w10; msub w6, w11, w10, w1; adrp x2; add x3, x2, x6; sub x3, x3, x2; orr w0, w3, #0x30.
-        // Without the address the 57 is where it was read: orr w0, w6, #0x30.
-        let digit = || Seq::new(&[(4, 0x9000)]).then(0xb940_0081, &[(1, 57)]).then(0x5280_014a, &[(10, 10)]).then(0x1aca_082b, &[(11, 5)]).then(0x1b0a_8566, &[(6, 7)]);
-        let there_and_back = digit().then(0x9000_0002, &[(2, 0x4000)]).then(0x8b06_0043, &[(3, 0x4007)]).then(0xcb02_0063, &[(3, 7)]).then(0x321c_0460, &[(0, 0x37)]).end();
-        assert_eq!(held_text(&there_and_back, 0x37, 57), None);
-        assert_eq!(held_text(&digit().then(0x321c_04c0, &[(0, 0x37)]).end(), 0x37, 57), Some(Held::Input(input(0x9000, 4, 0))));
-        // and a 7 that a 5 was made from, an add to that 5 of the 2 making the number: ldr w1, [x4] (7); sub w1, w1, #2; add w6, w1, #2; adrp x2;
-        // add x3, x2, x6; sub x3, x3, x2; orr w0, w3, #0x30
-        let made_again = Seq::new(&[(4, 0x9000)]).then(0xb940_0081, &[(1, 7)]).then(0x5100_0821, &[(1, 5)]).then(0x1100_0826, &[(6, 7)]).then(0x9000_0022, &[(2, 0x4000)])
-            .then(0x8b06_0043, &[(3, 0x4007)]).then(0xcb02_0063, &[(3, 7)]).then(0x321c_0460, &[(0, 0x37)]).end();
-        assert_eq!(held_text(&made_again, 0x37, 7), None);
-    }
-
-    #[test]
-    fn a_table_address_with_a_flag_in_its_index_is_not_known() {
-        // ldr w1, [x4] (4); sub w1, w1, #1; cset w2, ne; add w3, w1, w2; adrp x6; add x6, x6, #16; ldrb w0, [x6, x3]: `LUT[x - 1 + (y != 0)]`.
-        // The add that put the flag in is the step that made the index, and passing over it as a table's index would name the input.
-        let table = [
-            (0xb9400081u32, &[(4, 0x9000)][..]), (0x51000421, &[(1, 4)]), (0x1a9f07e2, &[(1, 3)]), (0x0b020023, &[(2, 1)]), (0x90000026, &[(3, 4)]),
-            (0x910040c6, &[(6, 0x4000)]), (0x386368c0, &[(6, 0x4010)]), (NOP, &[(0, 0x31)]),
-        ];
-        let w = win(&table);
-        let t = trace_back(&w, 6, &address_seed(&w[6]));
-        assert_eq!(t.end, End::Done);
-        assert_eq!(held(&w, &t, &num(4), None), None);
-        assert_eq!(held(&w, &t, &num(3), None), None);
-    }
-
-    #[test]
-    fn a_one_or_a_zero_read_from_memory_is_data_and_the_step_that_used_it_made_the_number() {
-        // ldr w1, [x4] (1); movz w2, #10; mul w0, w1, w2; orr w0, w0, #0x30: the 10 is a product, and not the constant in the code that
-        // the 1 happens to leave unchanged
-        let product = [
-            (0xb9400081u32, &[(4, 0x9000)][..]), (mov(2, 10), &[(1, 1)]), (0x1b027c20, &[(2, 10)]), (0x321c0400, &[(0, 10)]), (NOP, &[(0, 0x3a)]),
-        ];
-        assert_eq!(held_in(&product, 0, None, 10), Some(Held::Step(2)));
-        // with the 1 made by the code, it is the constant: movz w1, #1; movz w2, #10; mul w0, w1, w2
-        let by_code = [(mov(1, 1), &[][..]), (mov(2, 10), &[(1, 1)]), (0x1b027c20, &[(2, 10)]), (0x321c0400, &[(0, 10)]), (NOP, &[(0, 0x3a)])];
-        assert_eq!(held_in(&by_code, 0, None, 10), Some(Held::Constant(constant(1, 10, 4))));
-        // ldr w1, [x4] (0); movz w2, #5; movz w3, #7; madd w0, w1, w2, w3: the 7 is the sum, though a 0 product leaves it as the addend
-        let sum = [
-            (0xb9400081u32, &[(4, 0x9000)][..]), (mov(2, 5), &[(1, 0)]), (mov(3, 7), &[(2, 5)]), (0x1b020c20, &[(3, 7)]), (0x321c0400, &[(0, 7)]),
-            (NOP, &[(0, 0x37)]),
-        ];
-        assert_eq!(held_in(&sum, 0, None, 7), Some(Held::Step(3)));
-        // a 0 made from the number is not data beside it, and the remainder is the entry of a table of pairs: ldrh w9, [x0] (57); movz w10, #100;
-        // udiv w11, w9, w10 (0); msub w12, w11, w10, w9 (57); adrp x8; add x8, x8, #16; ldrh w0, [x8, x12, lsl #1]
-        let remainder = win(&[
-            (0x79400009u32, &[(0, 0x9000)][..]), (mov(10, 100), &[(9, 57)]), (0x1aca092b, &[(10, 100)]), (0x1b0aa56c, &[(11, 0)]), (0x90000048, &[(12, 57)]),
-            (0x91004108, &[(8, 0x4000)]), (0x786c7900, &[(8, 0x4010)]), (NOP, &[(0, 0x3731)]),
-        ]);
-        let t = trace_back(&remainder, 6, &address_seed(&remainder[6]));
-        assert_eq!(held(&remainder, &t, &num(57), None), Some(Held::Input(input(0x9000, 2, 0))));
-        // and the number the kept operand was made from, not made it, as an entry of a table: ldr w8, [x0] (0); mvn w9, w8; add w0, w9, w8, lsl #3 is
-        // -1 + 0, and the add made it; adrp x10; add x10, x10, #16; ldrh w1, [x10, x0, lsl #1]
-        let reverse = win(&[
-            (0xb9400008u32, &[(0, 0x9000)][..]), (0x2a2803e9, &[(8, 0)]), (0x0b080d20, &[(9, 0xffff_ffff)]), (0x9000002a, &[(0, 0xffff_ffff)]),
-            (0x9100414a, &[(10, 0x4000)]), (0x78607941, &[(10, 0x4010)]), (NOP, &[(1, 0x31)]),
-        ]);
-        let t = trace_back(&reverse, 5, &address_seed(&reverse[5]));
-        assert_eq!(held(&reverse, &t, &num(0xffff_ffff), None), Some(Held::Step(2)));
-    }
-
-    #[test]
-    fn an_identity_is_by_the_code_only_where_the_operand_beside_the_kept_one_is_a_constant_or_was_made_from_it() {
-        // ldr w1, [x4] (65536); ldr w2, [x5] (65536); movz w3, #7; madd w0, w1, w2, w3 wraps to 0 + 7, and no factor is 0
-        let wrapped = [
-            (0xb9400081u32, &[(4, 0x9000), (5, 0xa000)][..]), (0xb94000a2, &[(1, 65536)]), (mov(3, 7), &[(2, 65536)]), (0x1b020c20, &[(3, 7)]),
-            (0x321c0400, &[(0, 7)]), (NOP, &[(0, 0x37)]),
-        ];
-        assert_eq!(held_in(&wrapped, 0, None, 7), Some(Held::Step(3)));
-        // a 1 that is two halves of two stores is not a number the walk can follow: movz w5, #1; movz w6, #0; strh w5, [sp, #8];
-        // strh w6, [sp, #10]; ldr w1, [sp, #8]; movz w2, #10; mul w0, w1, w2
-        let halves = [
-            (mov(5, 1), &[][..]), (mov(6, 0), &[(5, 1)]), (0x790013e5, &[(6, 0)]), (0x790017e6, &[]), (0xb9400be1, &[]), (mov(2, 10), &[(1, 1)]),
-            (0x1b027c20, &[(2, 10)]), (0x321c0400, &[(0, 10)]), (NOP, &[(0, 0x3a)]),
-        ];
-        assert_eq!(held_in(&halves, 0, None, 10), Some(Held::Step(6)));
-        // a 0 that was made from the number and from other memory too is data: the udiv's quotient plus a loaded 0
-        let other = [
-            (0xb9400009u32, &[(0, 0x9000), (5, 0xa000)][..]), (mov(10, 10), &[(9, 7)]), (0x1aca092b, &[(10, 10)]), (0xb94000ac, &[(11, 0)]),
-            (0x0b0c016b, &[(12, 0)]), (0x1b0aa56d, &[]), (0x321c05a0, &[(13, 7)]), (NOP, &[(0, 0x37)]),
-        ];
-        assert_eq!(held_in(&other, 0, None, 7), Some(Held::Step(5)));
-        // The memory it was made from overlaps the kept operand's though it starts elsewhere: ldr x2, [x4] (the 7 in the upper half);
-        // ldr w1, [x4, #4]; lsr x3, x2, #32; udiv w11, w3, w10; msub w12, w11, w10, w1
-        let overlap = [
-            (0xf9400082u32, &[(4, 0x9000)][..]), (0xb9400481, &[(2, 7 << 32)]), (mov(10, 10), &[(1, 7)]), (0xd360fc43, &[(10, 10)]), (0x1aca086b, &[(3, 7)]),
-            (0x1b0a856c, &[(11, 0)]), (0x321c0580, &[(12, 7)]), (NOP, &[(0, 0x37)]),
-        ];
-        assert_eq!(held_in(&overlap, 0, None, 7), Some(Held::Input(input(0x9004, 4, 1))));
-        // The seed itself made by a 1 that is data: ldr w1, [x4] (1); ldr w3, [x5] (9); add w2, w3, #1; mul w0, w1, w2. The seed holds 10, and so
-        // does the add that made the operand it was passed through from: both are the seed's own value, which is never the number, so the
-        // walk goes on behind them and finds nothing. (It named the add, `Step(2)`, when a data identity was not passed along by the walk
-        // behind the seed.)
-        let seed = [
-            (0xb9400081u32, &[(4, 0x9000), (5, 0xa000)][..]), (0xb94000a3, &[(1, 1)]), (0x1100_0462, &[(3, 9)]), (0x1b027c20, &[(2, 10)]), (NOP, &[(0, 10)]),
-        ];
-        assert_eq!(held_in(&seed, 0, None, 10), None);
-    }
-
-    // A character is made from the number, so it is never the number even when it equals it, and a table's byte offset that equals it is not known.
-    // A 0 read from memory that is or-ed or added into either is data, and the identity is not the code's; but the operand it leaves unchanged
-    // still holds the text's own value, so the walk goes past it as it goes past any step that hands the value on, and does not compare it with
-    // the number.
-
-    #[test]
-    fn a_character_read_from_a_table_and_or_ed_with_a_loaded_0_is_not_the_number() {
-        // The shape of `xdigits[x & 15] | lower` with `lower` 0: ldrb w2, [x6] ('5'); ldrb w9, [x7]; and w8, w9, #0x20 (0); orr w0, w2, w8. The text
-        // '5' of the number 53: the table entry holds the character, and the number was never there.
-        let a = [
-            (0x394000c2u32, &[(6, 0xa005), (7, 0xb000)][..]), (0x394000e9, &[(2, 0x35)]), (0x121b0128, &[(9, 0x58)]), (0x2a080040, &[(8, 0)]), (NOP, &[(0, 0x35)]),
-        ];
-        assert_eq!(held_in(&a, 0, Some(0x35), 53), None);
-    }
-
-    #[test]
-    fn a_character_made_from_the_number_and_or_ed_with_a_loaded_0_is_passed_along() {
-        // The number 53 read from memory, its tens digit made by `orr` of 0x30 and or-ed with a loaded 0: ldr w5, [x4] (53); movz w10, #10;
-        // udiv w3, w5, w10; orr w2, w3, #0x30; ldr w8, [x7] (0); orr w0, w2, w8. The `orr` that made the character is not where 53 was made;
-        // the load of 53 is.
-        let b = [
-            (0xb9400085u32, &[(4, 0x9000), (7, 0xb000)][..]), (0x5280014a, &[(5, 53)]), (0x1aca08a3, &[(10, 10)]), (0x321c0462, &[(3, 5)]),
-            (0xb94000e8, &[(2, 0x35)]), (0x2a080040, &[(8, 0)]), (NOP, &[(0, 0x35)]),
-        ];
-        assert_eq!(held_in(&b, 0, Some(0x35), 53), Some(Held::Input(input(0x9000, 4, 0))));
-        // the same with the 0 made by the code (movz w8, #0): the identity is the code's, and it was always so
-        let b0 = [
-            (0xb9400085u32, &[(4, 0x9000), (7, 0xb000)][..]), (0x5280014a, &[(5, 53)]), (0x1aca08a3, &[(10, 10)]), (0x321c0462, &[(3, 5)]),
-            (0x52800008, &[(2, 0x35)]), (0x2a080040, &[(8, 0)]), (NOP, &[(0, 0x35)]),
-        ];
-        assert_eq!(held_in(&b0, 0, Some(0x35), 53), Some(Held::Input(input(0x9000, 4, 0))));
-    }
-
-    #[test]
-    fn a_step_further_back_is_asked_about_what_it_returned_not_what_the_seed_did() {
-        // ldr x3, [x4] (0x1_0000_0035); ldr x5, [x6] (0); add x2, x3, x5; ldr w8, [x7] (0); orr w0, w2, w8. The seed is the byte 0x35 the `orr`
-        // returned in 32 bits, and the `add` returned it in 64: with the upper word still there. That register is what the seed was handed on
-        // from, so it is not compared with the number, though the number is the very 4294967349 it holds; the walk goes past it and finds
-        // nothing, as it does past every register that holds the seed.
-        let wide = [
-            (0xf9400083u32, &[(4, 0x9000), (6, 0xa000), (7, 0xb000)][..]), (0xf94000c5, &[(3, 0x1_0000_0035)]), (0x8b05_0062, &[(5, 0)]),
-            (0xb94000e8, &[(2, 0x1_0000_0035)]), (0x2a08_0040, &[(8, 0)]), (NOP, &[(0, 0x35)]),
-        ];
-        assert_eq!(held_in(&wide, 0, Some(0x35), 0x1_0000_0035), None);
-    }
-
-    #[test]
-    fn two_operands_that_both_hold_the_seed_name_nothing() {
-        // ldrb w1, [x4] ('5'); ldrb w2, [x4] (the same byte again); orr w0, w1, w2. Both operands are the seed's own value, which is never the
-        // number even when it equals it (53 is the byte '5'), and neither is the one the seed was handed on from, so nothing is looked at.
-        // `and` of the same two is the same.
-        let held_by = |op: u32| held_in(&[(0x3940_0081u32, &[(4, 0xa005)][..]), (0x3940_0082, &[(1, 0x35)]), (op, &[(2, 0x35)]), (NOP, &[(0, 0x35)])], 0, Some(0x35), 53);
-        assert_eq!([held_by(0x2a02_0020), held_by(0x0a02_0020)], [None, None]);
-    }
-
-    #[test]
-    fn two_operands_that_both_hold_the_seed_leave_the_whole_answer_in_doubt() {
-        // What was found before, and what another seed finds, do not stand: the walk met a step it cannot follow.
-        // A text byte '1' that a `mul` by a loaded 1 passed on from an `orr` of the same byte read twice, the number 1:
-        // ldr w7, [x8] (1); ldrb w1, [x6]; ldrb w2, [x6]; orr w3, w1, w2; mul w0, w3, w7. The 1 beside the kept operand is the number by value.
-        let text = [
-            (0xb940_0107u32, &[(8, 0x9000), (6, 0xa001)][..]), (0x3940_00c1, &[(7, 1)]), (0x3940_00c2, &[(1, 0x31)]), (0x2a02_0023, &[(2, 0x31)]),
-            (0x1b07_7c60, &[(3, 0x31)]), (NOP, &[(0, 0x31)]),
-        ];
-        assert_eq!(held_in(&text, 0, Some(0x31), 1), None);
-        // A table whose index was made from the number 99 (2 * 99 + 1) and whose base is the or of one pointer read twice:
-        // ldr w9, [x0] (99); lsl w8, w9, #1; orr w8, w8, #1; ldr x10, [x12]; ldr x11, [x12]; orr x6, x10, x11; ldrb w0, [x6, x8].
-        // The index finds the 99, and the base is in doubt, so the answer is. With a 0 for the second pointer the base is the first, and the
-        // 99 is where it was read.
-        let table = |second: u64| {
-            let w = win(&[
-                (0xb940_0009u32, &[(0, 0x9000), (12, 0xb000)][..]), (0x531f_7928, &[(9, 99)]), (0x3200_0108, &[(8, 198)]), (0xf940_018a, &[(8, 199)]),
-                (0xf940_018b, &[(10, 0x4010)]), (0xaa0b_0146, &[(11, second)]), (0x3868_68c0, &[(6, 0x4010)]), (NOP, &[(0, 0x39)]),
-            ]);
-            let t = trace_back(&w, 6, &address_seed(&w[6]));
-            assert_eq!(t.end, End::Done);
-            held(&w, &t, &num(99), None)
-        };
-        assert_eq!(table(0), Some(Held::Input(input(0x9000, 4, 0))));
-        assert_eq!(table(0x4010), None);
-    }
-
-    #[test]
-    fn two_operands_hold_the_seed_in_the_bits_the_step_reads_them_in() {
-        // An operand is the seed's value in the bits the step reads it in: the upper word of a register a word-form step ignores is not one.
-        // ldr x1, [x4] (0x1_0000_0035); mov w2, w1; orr w0, w1, w2: the byte '5', the number 53.
-        let upper = [(0xf940_0081u32, &[(4, 0x9000)][..]), (0x2a01_03e2, &[(1, 0x1_0000_0035)]), (0x2a02_0020, &[(2, 0x35)]), (NOP, &[(0, 0x35)])];
-        assert_eq!(held_in(&upper, 0, Some(0x35), 53), None);
-        // And so is the word a widening multiply-add reads, when what it returned is wider:
-        // ldr w1, [x4] (1); ldr w2, [x4]; ldr x3, [x5] (1 << 32); umaddl x0, w1, w2, x3 returned 0x1_0000_0001, and the number is 1.
-        let wide = [
-            (0xb940_0081u32, &[(4, 0x9000), (5, 0xa000)][..]), (0xb940_0082, &[(1, 1)]), (0xf940_00a3, &[(2, 1)]), (0x9ba2_0c20, &[(3, 1 << 32)]),
-            (NOP, &[(0, 0x1_0000_0001)]),
-        ];
-        assert_eq!(held_in(&wide, 0, None, 1), None);
-    }
-
-    #[test]
-    fn two_operands_that_are_both_0_are_no_number_and_no_doubt() {
-        // A seed that is 0 is no nonzero number, however many operands hold it, so the walk goes on behind them. The offset of the pair `100 % 100`
-        // in a table of pairs, plus a 0 read from memory: ldr w9, [x0] (100); movz w10, #100; udiv w11, w9, w10; msub w12, w11, w10, w9 (0);
-        // lsl w8, w12, #1 (0); ldr w13, [x7] (0); add x8, x8, x13; adrp x6; add x6, x6, #16; ldrb w0, [x6, x8]. The offset was made from the 100.
-        let w = win(&[
-            (0xb940_0009u32, &[(0, 0x9000), (7, 0xb000)][..]), (0x5280_0c8a, &[(9, 100)]), (0x1aca_092b, &[(10, 100)]), (0x1b0a_a56c, &[(11, 1)]),
-            (0x531f_7988, &[(12, 0)]), (0xb940_00ed, &[(8, 0)]), (0x8b0d_0108, &[(13, 0)]), (0x9000_0026, &[(8, 0)]), (0x9100_40c6, &[(6, 0x4000)]),
-            (0x3868_68c0, &[(6, 0x4010)]), (NOP, &[(0, 0x39)]),
-        ]);
-        let t = trace_back(&w, 9, &address_seed(&w[9]));
-        assert_eq!(t.end, End::Done);
-        assert_eq!(held(&w, &t, &num(100), None), Some(Held::Input(input(0x9000, 4, 0))));
-        // The number 0 is another matter: a 0 is the number, and two places that hold it are in doubt. ldr w1, [x4] (0); ldr w2, [x4] (0);
-        // add x8, x1, x2; adrp x6; add x6, x6, #16; ldrb w0, [x6, x8].
-        let zero = win(&[
-            (0xb940_0081u32, &[(4, 0x9000)][..]), (0xb940_0082, &[(1, 0)]), (0x8b02_0028, &[(2, 0)]), (0x9000_0026, &[(8, 0)]), (0x9100_40c6, &[(6, 0x4000)]),
-            (0x3868_68c0, &[(6, 0x4010)]), (NOP, &[(0, 0x30)]),
-        ]);
-        let t = trace_back(&zero, 5, &address_seed(&zero[5]));
-        assert_eq!(t.end, End::Done);
-        assert_eq!(held(&zero, &t, &num(0), None), None);
-    }
-
-    // An operand that holds the seed's own value is the seed handed on, whatever the step is: `'5' | 0x20` is the '5' it was given, and no identity
-    // `kept` knows is needed to say so. It is never compared with the number, and the walk goes on behind it.
-
-    #[test]
-    fn a_table_digit_or_ed_with_bits_it_has_is_the_text_handed_on() {
-        // musl's `xdigits[x & 15] | lower`, `lower` being 'x' & 0x20: ldrb w2, [x6] ('5'); ldrb w9, [x7] ('x'); and w8, w9, #0x20; orr w0, w2, w8.
-        // The text '5' of the number 53: the table entry holds the character, and the number was never there.
-        let g1 = [
-            (0x394000c2u32, &[(6, 0xa005), (7, 0xb000)][..]), (0x394000e9, &[(2, 0x35)]), (0x121b0128, &[(9, 0x78)]), (0x2a080040, &[(8, 0x20)]),
-            (NOP, &[(0, 0x35)]),
-        ];
-        assert_eq!(held_in(&g1, 0, Some(0x35), 53), None);
-    }
-
-    #[test]
-    fn a_character_made_from_the_number_and_or_ed_with_bits_it_has_is_passed_along() {
-        // The number 53 read from memory, its digit made by `orr` of 0x30 and or-ed with a loaded 0x20 (G2) or the immediate (G3): ldr w5, [x4]; movz w10,
-        // #10; udiv w3, w5, w10; orr w2, w3, #0x30; then ldr w8, [x7] and orr w0, w2, w8, or orr w0, w2, #0x20. The `orr` that made the character is
-        // not where 53 was made; the load of 53 is.
-        let g2 = [
-            (0xb9400085u32, &[(4, 0x9000), (7, 0xb000)][..]), (0x5280014a, &[(5, 53)]), (0x1aca08a3, &[(10, 10)]), (0x321c0462, &[(3, 5)]),
-            (0xb94000e8, &[(2, 0x35)]), (0x2a080040, &[(8, 0x20)]), (NOP, &[(0, 0x35)]),
-        ];
-        let g3 = [
-            (0xb9400085u32, &[(4, 0x9000), (7, 0xb000)][..]), (0x5280014a, &[(5, 53)]), (0x1aca08a3, &[(10, 10)]), (0x321c0462, &[(3, 5)]),
-            (0x321b0040, &[(2, 0x35)]), (NOP, &[(0, 0x35)]),
-        ];
-        let at_the_load = Some(Held::Input(input(0x9000, 4, 0)));
-        assert_eq!([held_in(&g2, 0, Some(0x35), 53), held_in(&g3, 0, Some(0x35), 53)], [at_the_load, at_the_load]);
-    }
-
-    #[test]
-    fn a_byte_offset_or_ed_with_a_loaded_1_is_not_the_number() {
-        // The byte offset 2 * 99 + 1 = 199 of a pair table, or-ed with a loaded 1 it already has: ldr w9, [x0] (99); lsl w8, w9, #1; orr w8, w8, #1;
-        // ldr w11, [x7] (1); orr x8, x8, x11; adrp x6; add x6, x6, #16; ldrb w0, [x6, x8]. No more the number 199 than before; the 99 is where it was read.
-        let g4 = win(&[
-            (0xb9400009u32, &[(0, 0x9000), (7, 0xb000)][..]), (0x531f7928, &[(9, 99)]), (0x32000108, &[(8, 198)]), (0xb94000eb, &[(8, 199)]),
-            (0xaa0b0108, &[(11, 1)]), (0x90000026, &[(8, 199)]), (0x910040c6, &[(6, 0x4000)]), (0x386868c0, &[(6, 0x4010)]), (NOP, &[(0, 0x39)]),
-        ]);
-        let t = trace_back(&g4, 7, &address_seed(&g4[7]));
-        assert_eq!(t.end, End::Done);
-        assert_eq!(held(&g4, &t, &num(199), None), None);
-        assert_eq!(held(&g4, &t, &num(99), None), Some(Held::Input(input(0x9000, 4, 0))));
-    }
-
-    #[test]
-    fn the_zero_register_is_a_0_where_a_step_reads_it_and_holds_the_seed() {
-        // The offset 2 * 0 of the number 0 read from memory, then `add x8, x8, xzr`: ldr w9, [x0] (0); lsl w8, w9, #1; add x8, x8, xzr; adrp x6;
-        // add x6, x6, #16; ldrb w0, [x6, x8]. Both operands are the seed's 0 (the encoding's register 31 is the zero register, not the stack
-        // pointer), so the number 0 is in doubt, and the `lsl` that made the offset is not the number.
-        let z = win(&[
-            (0xb9400009u32, &[(0, 0x9000)][..]), (0x531f7928, &[(9, 0)]), (0x8b1f0108, &[(8, 0)]), (0x90000026, &[(8, 0)]), (0x910040c6, &[(6, 0x4000)]),
-            (0x386868c0, &[(6, 0x4010)]), (NOP, &[(0, 0x30)]),
-        ]);
-        let t = trace_back(&z, 5, &address_seed(&z[5]));
-        assert_eq!(t.end, End::Done);
-        assert_eq!(held(&z, &t, &num(0), None), None);
-    }
-
-    #[test]
-    fn the_zero_register_is_read_as_the_zero_register_in_every_slot_of_a_step_that_holds_the_seed() {
-        // As above, with a 0 beside the one the number could be read from: ldr x9, [x4] (0); ldr x10, [x5] (0); add x8, x9, x10, lsl #1; add x8, x8,
-        // xzr; adrp x6; add x6, x6, #16; ldrb w0, [x6, x8]. The xzr and the x8 both hold the seed's 0, so the number 0 is in doubt, and the 0 read
-        // from memory at the first add, which would be named if the walk went on behind x8, is not.
-        let z2 = win(&[
-            (0xf9400089u32, &[(4, 0x9000), (5, 0xa000)][..]), (0xf94000aa, &[(9, 0)]), (0x8b0a0528, &[(10, 0)]), (0x8b1f0108, &[(8, 0)]), (0x90000026, &[(8, 0)]),
-            (0x910040c6, &[(6, 0x4000)]), (0x386868c0, &[(6, 0x4010)]), (NOP, &[(0, 0x30)]),
-        ]);
-        let t = trace_back(&z2, 6, &address_seed(&z2[6]));
-        assert_eq!(t.end, End::Done);
-        assert_eq!(held(&z2, &t, &num(0), None), None);
-        // A seed of 0 made by an `and` with the zero register is not from any operand that is not 0: ldr x9, [x4] (5); and x8, x9, xzr; adrp x6;
-        // add x6, x6, #16; ldrb w0, [x6, x8]
-        let and = win(&[
-            (0xf9400089u32, &[(4, 0x9000)][..]), (0x8a1f0128, &[(9, 5)]), (0x90000026, &[(8, 0)]), (0x910040c6, &[(6, 0x4000)]), (0x386868c0, &[(6, 0x4010)]),
-            (NOP, &[(0, 0x30)]),
-        ]);
-        let t = trace_back(&and, 4, &address_seed(&and[4]));
-        assert_eq!(t.end, End::Done);
-        assert_eq!(held(&and, &t, &num(0), None), None);
-        // and what was found beside it, a 0 read from memory at the add that took it on, does not stand: ldr x11, [x4] (5); ldr x10, [x5] (0);
-        // and x9, x11, xzr; add x8, x9, x10, lsl #1; adrp x6; add x6, x6, #16; ldrb w0, [x6, x8]
-        let beside = win(&[
-            (0xf940008bu32, &[(4, 0x9000), (5, 0xa000)][..]), (0xf94000aa, &[(11, 5)]), (0x8a1f0169, &[(10, 0)]), (0x8b0a0528, &[(9, 0)]), (0x90000026, &[(8, 0)]),
-            (0x910040c6, &[(6, 0x4000)]), (0x386868c0, &[(6, 0x4010)]), (NOP, &[(0, 0x30)]),
-        ]);
-        let t = trace_back(&beside, 6, &address_seed(&beside[6]));
-        assert_eq!(t.end, End::Done);
-        assert_eq!(held(&beside, &t, &num(0), None), None);
-    }
-
-    /// The -O2 loop of a decimal formatter that or-s a loaded word into each digit, `*--p = (d | word) | 0x30`, for the number `n` and as far as the
-    /// `digits`th character it writes. The number is made by `movz w0` (step 0) or read by `ldr w0, [x1]` from 0x9000, and the word is read from
-    /// 0x4040. The `orr` that makes the character writes w0 here, where the compiler's wrote the register it then stored, so the window ends at a
-    /// nop that reads it.
-    fn or_loop(n: u64, word: u64, mem: bool, digits: usize) -> Vec<Step> { or_loop_with(n, word, mem, digits, 0, false) }
-
-    /// `or_loop`, with `hops` steps that pass each digit on (`add w13, w13, #0`) and, for `swapped`, the divisor the first factor of the `msub`.
-    fn or_loop_with(n: u64, word: u64, mem: bool, digits: usize, hops: usize, swapped: bool) -> Vec<Step> {
-        let mut spec: Vec<(u32, Vec<(u8, u64)>)> = vec![
-            if mem { (0xb940_0020, vec![(1, 0x9000)]) } else { (mov(0, n as u32), vec![]) },
-            (0xaa00_03e8, vec![(0, n)]),               // mov x8, x0
-            (0x5299_99a9, vec![(8, n)]),               // mov w9, #0xcccd
-            (0x72b9_9989, vec![(9, 0xcccd)]),          // movk w9, #0xcccc, lsl #16
-            (0x5280_014a, vec![(9, 0xcccc_cccd)]),     // mov w10, #10
-            (0x9000_000b, vec![(10, 10)]),             // adrp x11, 0x4000
-            (0x9101_016b, vec![(11, 0x4000)]),         // add x11, x11, #0x40: the address of the word
-        ];
-        let mut v = n;
-        for k in 0..digits {
-            let (product, q) = (v * 0xcccc_cccd, (v * 0xcccc_cccd) >> 35);
-            let d = v - q * 10;
-            spec.push((0x9ba9_7d0c, vec![(8, v), (11, 0x4040)])); // umull x12, w8, w9
-            spec.push((0xd363_fd8c, vec![(12, product)]));         // lsr x12, x12, #35
-            spec.push((if swapped { 0x1b0c_a14d } else { 0x1b0a_a18d }, vec![(12, q)])); // msub w13, w12, w10, w8
-            spec.extend((0..hops).map(|_| (0x1100_01ad, vec![(13, d)])));                 // add w13, w13, #0
-            spec.push((0xb940_016e, vec![(13, d)]));               // ldr w14, [x11]
-            spec.push((0x2a0d_01cd, vec![(14, word)]));            // orr w13, w14, w13
-            spec.push((0x321c_05a0, vec![(13, word | d)]));        // orr w0, w13, #0x30
-            if k + 1 < digits {
-                spec.push((0x7100_251f, vec![(0, word | d | 0x30)])); // cmp w8, #9
-                spec.push((0xaa0c_03e8, vec![]));                     // mov x8, x12
-                v = q;
-            } else {
-                spec.push((NOP, vec![(0, word | d | 0x30)]));
-            }
-        }
-        win(&spec.iter().map(|(word, set)| (*word, set.as_slice())).collect::<Vec<_>>())
-    }
-
     /// A window written as the code runs: `then` takes a word and the registers it writes, and the entry of the next word lists them.
+    #[derive(Clone)]
     struct Seq { spec: Vec<(u32, Vec<(u8, u64)>)>, wrote: Vec<(u8, u64)> }
 
     impl Seq {
@@ -3132,23 +2284,196 @@ mod tests {
         }
     }
 
-    /// The walk's own answer for the same window and text, without the second run.
-    fn plain_text(w: &[Step], text: u8, n: u64) -> Option<Held> {
-        let t = trace_back(w, w.len() - 1, &[Live { reg: X(0), lo: 0, hi: 1 }]);
-        held_by(w, &t, &num(n as i64), Some(text), false)
+    /// The input of `size` bytes at `addr` that step `at` loads.
+    fn read(addr: u64, size: u64, at: usize) -> Option<Held> { Some(Held::Input(input(addr, size, at))) }
+
+    /// `held` for the character in w0 at the end of `s`, the digit at `place` of `n`.
+    fn held_text(s: Seq, place: u32, n: i64) -> Option<Held> {
+        let w = s.end();
+        let t = trace_back(&w, w.len() - 1, &[Live { reg: X(0), lo: 0, hi: 1 }]);
+        held(&w, &t, &num(n), place)
     }
 
-    /// The leading digit of the two-digit number `n`, which is its quotient by ten, `(q | 0x20) | 0x30` with the loaded word 0x20, the quotient made
-    /// the way `form` says: `umull` (a word times the reciprocal, then a shift; `umull_swapped` with the operands the other way, `umull_wide` of a
-    /// number read as a double word that has something above its word), `smull`, `umulh`, `smulh` (the double word forms), `udiv`, `sdiv`, or `umaddl`
-    /// (a product with something added, which is no division). The number is made by a `movz`, or read from 0x9000.
-    fn leading_digit(form: &str, n: u64, mem: bool) -> Vec<Step> {
-        let q = n / 10;
-        quotient(form, n, mem).then(0x9000_000b, &[(11, 0x4000)]).then(0x9101_016b, &[(11, 0x4040)]).then(0xb940_016e, &[(14, 0x20)])
-            .then(0x2a0c_01cd, &[(13, 0x20 | q)]).then(0x321c_05a0, &[(0, 0x20 | q | 0x30)]).end()
+    /// `held` for the entry of a table that the last word of `s`, a load, reads for the digit at `place` of `n`.
+    fn held_entry(s: Seq, place: u32, n: i64) -> Option<Held> {
+        let w = s.end();
+        let load = w.len() - 2;
+        let t = trace_back(&w, load, &address_seed(&w[load]));
+        assert_eq!(t.end, End::Done);
+        held(&w, &t, &num(n), place)
     }
 
-    /// The window up to the quotient of `n` by ten in w12, made the way `leading_digit` says.
+    /// Where `held` says the number `n` was that `origin` leaves in w0 (in x0, when it does not fit a word), by each digit of its text, which must
+    /// agree. The formatter is the plainest there is: mov w8, w0 (neg w8, w0 of a negative number); mov w10, #10; then for each digit from the last,
+    /// udiv w11, w8, w10; msub w12, w11, w10, w8; orr w0, w12, #0x30, with mov w8, w11 between two.
+    fn printed(origin: Seq, n: i64) -> Option<Held> {
+        let abs = n.unsigned_abs();
+        let word = |w: u32| if abs > u64::from(u32::MAX) { w | 1 << 31 } else { w };
+        let by_digit: Vec<_> = (0..=abs.checked_ilog10().unwrap_or(0)).map(|place| {
+            let (mut v, mut s) = (abs, origin.clone().then(word(if n < 0 { 0x4b00_03e8 } else { 0x2a00_03e8 }), &[(8, abs)]).then(0x5280_014a, &[(10, 10)]));
+            for p in 0..=place {
+                if p > 0 {
+                    v /= 10;
+                    s = s.then(word(0x2a0b_03e8), &[(8, v)]);
+                }
+                s = s.then(word(0x1aca_090b), &[(11, v / 10)]).then(word(0x1b0a_a16c), &[(12, v % 10)]);
+            }
+            held_text(s.then(0x321c_0580, &[(0, 0x30 + v % 10)]), place, n)
+        }).collect();
+        assert!(by_digit.iter().all(|d| *d == by_digit[0]), "{n}: {by_digit:?}");
+        by_digit[0]
+    }
+
+    /// x + (y != 0) in w8, x read from 0x9000 and y (1) from 0x9008: ldr w8, [x19]; ldr w9, [x19, #8]; cmp w9, #0; cinc w8, w8, ne.
+    fn plus_flag(x: u64) -> Seq {
+        Seq::new(&[(19, 0x9000)]).then(0xb940_0268, &[(8, x)]).then(0xb940_0a69, &[(9, 1)]).then(0x7100_013f, &[]).then(0x1a88_0508, &[(8, x + 1)])
+    }
+
+    /// The number `n` in w0, made by step 4 as `x - 1 + (y != 0)`, the way clang and rustc compile it: `plus_flag`, then sub w0, w8, #1. The x that is
+    /// read from memory equals it, and is not where it was made.
+    fn less_one_plus_flag(n: u64) -> Seq { plus_flag(n).then(0x5100_0500, &[(0, n)]) }
+
+    /// Two words from memory, `a` in w1 and `b` in w2, and `word`, which makes `n` of them in w0: ldr w1, [x4]; ldr w2, [x5]; <word>.
+    fn of_two(a: u64, b: u64, word: u32, n: u64) -> Seq {
+        Seq::new(&[(4, 0x9000), (5, 0xa000)]).then(0xb940_0081, &[(1, a)]).then(0xb940_00a2, &[(2, b)]).then(word, &[(0, n)])
+    }
+
+    #[test]
+    fn a_number_is_held_where_the_code_made_it() {
+        let step = |at| Some(Held::Step(at));
+        assert_eq!(printed(Seq::new(&[]).then(mov(0, 57), &[(0, 57)]), 57), Some(Held::Constant(constant(0, 57, 4))));
+        assert_eq!(printed(Seq::new(&[(1, 0x9000)]).then(0xb940_0020, &[(0, 57)]), 57), read(0x9000, 4, 0));
+        assert_eq!(printed(Seq::new(&[(1, 0x9000)]).then(0xf940_0020, &[(0, u64::MAX >> 1)]), i64::MAX), read(0x9000, 8, 0));
+        assert_eq!(printed(of_two(59, 2, 0x4b02_0020, 57), 57), step(2)); // sub w0, w1, w2
+        // 2 - 1 is 1, and so is what was taken away
+        assert_eq!(printed(of_two(2, 1, 0x4b02_0020, 1), 1), step(2));
+        // 3 - 1 + 1 is 3, and so is the first operand: sub w0, w1, w2; add w0, w0, #1
+        assert_eq!(printed(of_two(3, 1, 0x4b02_0020, 2).then(0x1100_0400, &[(0, 3)]), 3), step(3));
+        assert_eq!([57, 1, 0].map(|n| printed(less_one_plus_flag(n), n as i64)), [step(4); 3]);
+        // The same with the comparison's answer in a register: ldr w1, [x4]; sub w1, w1, #1; cset w2, ne; add w0, w1, w2
+        let answer = Seq::new(&[(4, 0x9000)]).then(0xb940_0081, &[(1, 5)]).then(0x5100_0421, &[(1, 4)]).then(0x1a9f_07e2, &[(2, 1)]).then(0x0b02_0020, &[(0, 5)]);
+        assert_eq!(printed(answer, 5), step(3));
+        // A byte of a number that is more than a byte: ldr w1, [x4] (0x107); and w0, w1, #0xff
+        assert_eq!(printed(Seq::new(&[(4, 0x9000)]).then(0xb940_0081, &[(1, 0x107)]).then(0x1200_1c20, &[(0, 7)]), 7), step(1));
+        // `end - buf`, the distance between two addresses, with `end = buf + (x - 1) + 1`: ldr w1, [x4] (5); sub w1, w1, #1; adrp x2; add x3, x2, x1;
+        // add x3, x3, #1; sub x0, x3, x2
+        let distance = Seq::new(&[(4, 0x9000)]).then(0xb940_0081, &[(1, 5)]).then(0x5100_0421, &[(1, 4)]).then(0x9000_0002, &[(2, 0x4000)]).then(0x8b01_0043, &[(3, 0x4004)])
+            .then(0x9100_0463, &[(3, 0x4005)]).then(0xcb02_0060, &[(0, 5)]);
+        assert_eq!(printed(distance, 5), step(5));
+    }
+
+    #[test]
+    fn a_number_that_a_division_made_is_where_it_was_made_and_not_its_dividend() {
+        // `b / 4096 + (b % 4096 != 0)` of b = 1 is 1, and so is b: ldr w1, [x4]; tst w1, #0xfff; lsr w3, w1, #12; cinc w0, w3, ne
+        let pages = Seq::new(&[(4, 0x9000)]).then(0xb940_0081, &[(1, 1)]).then(0x7200_2c3f, &[]).then(0x530c_7c23, &[(3, 0)]).then(0x1a83_0460, &[(0, 1)]);
+        assert_eq!(printed(pages, 1), Some(Held::Step(3)));
+        // The same by ten, which is what a formatter divides by: ldr w1, [x4]; mov w2, #10; udiv w3, w1, w2; msub w4, w3, w2, w1; cmp w4, #0; cinc w0, w3, ne
+        let by_ten = Seq::new(&[(4, 0x9000)]).then(0xb940_0081, &[(1, 1)]).then(mov(2, 10), &[(2, 10)]).then(0x1ac2_0823, &[(3, 0)]).then(0x1b02_8464, &[(4, 1)])
+            .then(0x7100_009f, &[]).then(0x1a83_0460, &[(0, 1)]);
+        assert_eq!(printed(by_ten.clone(), 1), Some(Held::Step(5)));
+        // and with no division in the formatter, of one digit: add w0, w0, #0x30
+        assert_eq!(held_text(by_ten.then(0x1100_c000, &[(0, 0x31)]), 0, 1), Some(Held::Step(5)));
+        // A page count of 57, and a formatter inlined after it that divides what was counted by a hundred for the count's tens: ldr w8, [x4] (570);
+        // mov w10, #10; mov w9, #100; udiv w1, w8, w10; udiv w11, w8, w9; msub w12, w11, w10, w1; orr w0, w12, #0x30. The two quotients are the digits
+        // that the text calls for, but the second was not made from the first, and nothing says so.
+        let inlined = |b: u64| {
+            let (count, tens) = (b / 10, b / 100);
+            Seq::new(&[(4, 0x9000)]).then(0xb940_0088, &[(8, b)]).then(0x5280_014a, &[(10, 10)]).then(0x5280_0c89, &[(9, 100)]).then(0x1aca_0901, &[(1, count)])
+                .then(0x1ac9_090b, &[(11, tens)]).then(0x1b0a_856c, &[(12, count % 10)]).then(0x321c_0580, &[(0, 0x30 + count % 10)])
+        };
+        assert_eq!([held_text(inlined(570), 0, 57), held_text(inlined(50), 0, 5)], [None, None]);
+    }
+
+    #[test]
+    fn a_number_handed_on_by_the_code_is_where_it_came_from() {
+        // ldr w1, [x4]; and w2, w1, #0xffff; sxth w0, w2
+        let extended = Seq::new(&[(4, 0x9000)]).then(0xb940_0081, &[(1, 57)]).then(0x1200_3c22, &[(2, 57)]).then(0x1300_3c40, &[(0, 57)]);
+        assert_eq!(printed(extended, 57), read(0x9000, 4, 0));
+        // `x % 60` of 35: mov w8, #35; mov w10, #60; udiv w11, w8, w10; msub w0, w11, w10, w8
+        let minutes = Seq::new(&[]).then(mov(8, 35), &[(8, 35)]).then(0x5280_078a, &[(10, 60)]).then(0x1aca_090b, &[(11, 0)]).then(0x1b0a_a160, &[(0, 35)]);
+        assert_eq!(printed(minutes, 35), Some(Held::Constant(constant(0, 35, 4))));
+        // `x + x / 10` of 7: ldr w1, [x4]; mov w10, #10; udiv w2, w1, w10; add w0, w1, w2
+        let tenth = Seq::new(&[(4, 0x9000)]).then(0xb940_0081, &[(1, 7)]).then(0x5280_014a, &[(10, 10)]).then(0x1aca_0822, &[(2, 0)]).then(0x0b02_0020, &[(0, 7)]);
+        assert_eq!(printed(tenth, 7), read(0x9000, 4, 0));
+        // `10 * 1` of the code: movz w1, #1; movz w2, #10; mul w0, w1, w2
+        let product = Seq::new(&[]).then(mov(1, 1), &[(1, 1)]).then(mov(2, 10), &[(2, 10)]).then(0x1b02_7c20, &[(0, 10)]);
+        assert_eq!(printed(product, 10), Some(Held::Constant(constant(1, 10, 4))));
+    }
+
+    #[test]
+    fn a_number_that_data_made_of_an_equal_one_is_where_it_was_made() {
+        // The operand that leaves the other as it was is read from memory: x * 10 of x = 1, 7 + x * 5 of x = 0, x + 0, x | 0.
+        let one = Seq::new(&[(4, 0x9000)]).then(0xb940_0081, &[(1, 1)]).then(mov(2, 10), &[(2, 10)]).then(0x1b02_7c20, &[(0, 10)]); // mul w0, w1, w2
+        assert_eq!(printed(one, 10), Some(Held::Step(2)));
+        let nothing = Seq::new(&[(4, 0x9000)]).then(0xb940_0081, &[(1, 0)]).then(mov(2, 5), &[(2, 5)]).then(mov(3, 7), &[(3, 7)]).then(0x1b02_0c20, &[(0, 7)]); // madd w0, w1, w2, w3
+        assert_eq!(printed(nothing, 7), Some(Held::Step(3)));
+        assert_eq!([0x0b02_0020, 0x2a02_0020].map(|word| printed(of_two(57, 0, word, 57), 57)), [Some(Held::Step(2)); 2]); // add, orr w0, w1, w2
+        // a product that wrapped to 0, with neither factor 0: ldr w1, [x4] (65536); ldr w2, [x5] (65536); movz w3, #7; madd w0, w1, w2, w3
+        let wrapped = Seq::new(&[(4, 0x9000), (5, 0xa000)]).then(0xb940_0081, &[(1, 65536)]).then(0xb940_00a2, &[(2, 65536)]).then(mov(3, 7), &[(3, 7)]).then(0x1b02_0c20, &[(0, 7)]);
+        assert_eq!(printed(wrapped, 7), Some(Held::Step(3)));
+        // a comparison's answer of 0 beside the number: ldr w1, [x4]; cset w2, ne; add w0, w1, w2
+        let answer = Seq::new(&[(4, 0x9000)]).then(0xb940_0081, &[(1, 57)]).then(0x1a9f_07e2, &[(2, 0)]).then(0x0b02_0020, &[(0, 57)]);
+        assert_eq!(printed(answer, 57), Some(Held::Step(2)));
+        // and a 1 that is two halves of two stores, which no step made: movz w5, #1; movz w6, #0; strh w5, [sp, #8]; strh w6, [sp, #10]; ldr w1, [sp, #8];
+        // movz w2, #10; mul w0, w1, w2
+        let halves = Seq::new(&[]).then(mov(5, 1), &[(5, 1)]).then(mov(6, 0), &[(6, 0)]).then(0x7900_13e5, &[]).then(0x7900_17e6, &[]).then(0xb940_0be1, &[(1, 1)])
+            .then(mov(2, 10), &[(2, 10)]).then(0x1b02_7c20, &[(0, 10)]);
+        assert_eq!(printed(halves, 10), None);
+    }
+
+    #[test]
+    fn a_negative_number_is_what_was_negated() {
+        let minus = |n: i32| u64::from(n as u32);
+        assert_eq!(printed(Seq::new(&[(1, 0x9000)]).then(0xb940_0020, &[(0, minus(-57))]), -57), read(0x9000, 4, 0));
+        assert_eq!(printed(Seq::new(&[]).then(0x1280_0700, &[(0, minus(-57))]), -57), Some(Held::Constant(constant(0, minus(-57), 4)))); // movn w0, #56
+        assert_eq!(printed(of_two(2, 59, 0x4b02_0020, minus(-57)), -57), Some(Held::Step(2)));
+        assert_eq!(printed(Seq::new(&[(1, 0x9000)]).then(0xb940_0020, &[(0, 1 << 31)]), i64::from(i32::MIN)), read(0x9000, 4, 0), "which its negation is, too");
+        // the ways to negate w0 into w8, for the digit 7 of -7: neg w8, w0; mov w4, #0 and sub w8, w4, w0; cneg w8, w0, mi, with the flags negative; and
+        // sxtw x1, w0 and neg x8, x1
+        let read_7 = || Seq::new(&[(1, 0x9000)]).then(0xb940_0020, &[(0, minus(-7))]);
+        let digit = |s: Seq, n: i64| {
+            let mut w = s.then(0x321c_0500, &[(0, 0x37)]).end(); // orr w0, w8, #0x30
+            for step in &mut w { step.nzcv = 8; }
+            let t = trace_back(&w, w.len() - 1, &[Live { reg: X(0), lo: 0, hi: 1 }]);
+            held(&w, &t, &num(n), 0)
+        };
+        let ways = [
+            read_7().then(0x4b00_03e8, &[(8, 7)]), read_7().then(mov(4, 0), &[(4, 0)]).then(0x4b00_0088, &[(8, 7)]), read_7().then(0x5a80_5408, &[(8, 7)]),
+            read_7().then(0x9340_7c01, &[(1, (-7i64) as u64)]).then(0xcb01_03e8, &[(8, 7)]),
+        ];
+        for (k, way) in ways.into_iter().enumerate() {
+            assert_eq!(digit(way.clone(), -7), read(0x9000, 4, 0), "way {k}");
+            // The number 7, which spells the same digit, was made by the negation
+            assert_eq!(digit(way.clone(), 7), Some(Held::Step(way.spec.len() - 1)), "way {k}");
+        }
+        // The digit itself negated, as the remainder of a negative number is: ldr w8, [x1] (-57); mov w10, #10; sdiv w11, w8, w10; msub w12, w11, w10, w8 (-7);
+        // neg w12, w12
+        let after = Seq::new(&[(1, 0x9000)]).then(0xb940_0028, &[(8, minus(-57))]).then(0x5280_014a, &[(10, 10)]).then(0x1aca_0d0b, &[(11, minus(-5))]).then(0x1b0a_a16c, &[(12, minus(-7))])
+            .then(0x4b0c_03ec, &[(12, 7)]).then(0x321c_0580, &[(0, 0x37)]);
+        assert_eq!(held_text(after, 0, -57), read(0x9000, 4, 0));
+    }
+
+    #[test]
+    fn a_number_the_window_does_not_account_for_is_not_known() {
+        assert_eq!(printed(Seq::new(&[(0, 57)]), 57), None, "nothing set w0");
+        // made from something that is not: add w0, w1, #1
+        assert_eq!(printed(Seq::new(&[(1, 56)]).then(0x1100_0420, &[(0, 57)]), 57), None);
+        // fcvtzs w0, s0, which is not followed
+        assert_eq!(printed(Seq::new(&[]).then(0x1e38_0000, &[(0, 57)]), 57), None);
+        // the bits of a float: fmov d0, #7.0; fmov x0, d0
+        let bits = 7.0f64.to_bits();
+        assert_eq!(printed(Seq::new(&[]).then(0x1e63_9000, &[]).then(0x9e66_0000, &[(0, bits)]), bits as i64), None);
+        // two halves stored by themselves and read as one: movz w2, #0x12; movz w1, #0x34; strh w2, [sp, #10]; strh w1, [sp, #8]; ldr w0, [sp, #8]
+        let halves = Seq::new(&[]).then(mov(2, 0x12), &[(2, 0x12)]).then(mov(1, 0x34), &[(1, 0x34)]).then(0x7900_17e2, &[]).then(0x7900_13e1, &[]).then(0xb940_0be0, &[(0, 0x12_0034)]);
+        assert_eq!(printed(halves, 0x12_0034), None);
+        // a word read, stored, and its top byte overwritten: ldr w1, [x4]; str w1, [sp, #8]; strb wzr, [sp, #11]; ldr w0, [sp, #8]
+        let zeroed = Seq::new(&[(4, 0x9000)]).then(0xb940_0081, &[(1, 0x0102_0304)]).then(0xb900_0be1, &[]).then(0x3900_2fff, &[]).then(0xb940_0be0, &[(0, 0x0002_0304)]);
+        assert_eq!(printed(zeroed, 0x0002_0304), None);
+    }
+
+    /// The window up to the quotient of `n` by ten in w12, by the division `form` says: `umull` (a word times the reciprocal, then a shift; `umull_swapped`
+    /// with the operands the other way, `umull_wide` of a number read as a double word that has something above its word), `smull`, `umulh`, `smulh` (the
+    /// double word forms), `udiv`, `sdiv`, or `umaddl` (`umull` with a 0 added). The number is made by a `movz`, or read from 0x9000.
     fn quotient(form: &str, n: u64, mem: bool) -> Seq {
         let (q, m32, m64, wide) = (n / 10, 0xcccc_cccdu64, 0xcccc_cccc_cccc_cccdu64, n | 1 << 32);
         let origin = match (form, mem) {
@@ -3158,7 +2483,7 @@ mod tests {
         };
         let s = origin.then(0x5280_014a, &[(10, 10)]);
         let s = if form == "umaddl" { s.then(mov(13, 0), &[(13, 0)]) } else { s };
-        let s = match form {
+        match form {
             "umull" | "umull_swapped" | "umull_wide" | "umaddl" => {
                 let word = match form { "umull_swapped" => 0x9ba8_7d2c, "umaddl" => 0x9ba9_350c, _ => 0x9ba9_7d0c };
                 s.then(0x5299_99a9, &[(9, 0xcccd)]).then(0x72b9_9989, &[(9, m32)]).then(word, &[(12, n * m32)]).then(0xd363_fd8c, &[(12, q)])
@@ -3173,608 +2498,416 @@ mod tests {
             "udiv" => s.then(0x1aca_090c, &[(12, q)]),
             "sdiv" => s.then(0x1aca_0d0c, &[(12, q)]),
             _ => unreachable!("{form}"),
+        }
+    }
+
+    #[test]
+    fn a_digit_has_its_number_behind_it_by_every_division_a_compiler_makes() {
+        // The 5 of 57 is the quotient: orr w0, w12, #0x30. In `umull_wide` the number is the low word of what was read.
+        for form in ["umull", "umull_swapped", "umull_wide", "umaddl", "smull", "umulh", "smulh", "udiv", "sdiv"] {
+            for mem in [false, true] {
+                let want = if mem || form == "umull_wide" { read(0x9000, 4, 0) } else { Some(Held::Constant(constant(0, 57, 4))) };
+                let s = quotient(form, 57, mem).then(0x321c_0580, &[(0, 0x35)]);
+                assert_eq!(held_text(s.clone(), 1, 57), want, "{form} mem {mem}");
+                assert_eq!(held_text(s, 0, 57), None, "the last digit is 7");
+            }
+        }
+        // By ten thousand, and by a hundred, of a number of two bytes: lsr w12, w8, #4; mov w9, #0x347; mul w12, w12, w9; lsr w12, w12, #19, and
+        // ubfx w12, w8, #2, #14; mov w9, #0x147b; mul w12, w12, w9; lsr w12, w12, #17
+        let short = |n: u64| Seq::new(&[(1, 0x9000)]).then(0x7940_0028, &[(8, n)]); // ldrh w8, [x1]
+        let n = 35657;
+        let myriads = short(n).then(0x5304_7d0c, &[(12, n >> 4)]).then(0x5280_68e9, &[(9, 0x347)]).then(0x1b09_7d8c, &[(12, (n >> 4) * 0x347)]).then(0x5313_7d8c, &[(12, 3)]);
+        assert_eq!(held_text(myriads.then(0x321c_0580, &[(0, 0x33)]), 4, n as i64), read(0x9000, 2, 0));
+        let n = 657;
+        let hundreds = short(n).then(0x5302_3d0c, &[(12, n >> 2)]).then(0x5282_8f69, &[(9, 0x147b)]).then(0x1b09_7d8c, &[(12, (n >> 2) * 0x147b)]).then(0x5311_7d8c, &[(12, 6)]);
+        assert_eq!(held_text(hundreds.then(0x321c_0580, &[(0, 0x36)]), 2, n as i64), read(0x9000, 2, 0));
+    }
+
+    #[test]
+    fn a_power_of_ten_is_divided_by_exactly_or_by_its_reciprocal() {
+        let cases: &[(u128, u128, u32, bool)] = &[
+            (1, 10, 1, true), (1, 10, 2, false), (1, 100, 2, true), (1, 1000, 3, true), (1, 99, 2, false), (1, 60, 1, false), (1, 1 << 12, 3, false), (1, 1, 1, false),
+            // the reciprocals a compiler uses, of 10, 100, 1000 and 10000, by a word and by a double word, and what is not one: of 9 and 11, one more, one less
+            (0xcccc_cccd, 1 << 35, 1, true), (0x51eb_851f, 1 << 37, 2, true), (0x1062_4dd3, 1 << 38, 3, true), (0xd1b7_1759, 1 << 45, 4, true), (0x6666_6667, 1 << 34, 1, true),
+            (0xcccc_cccc_cccc_cccd, 1 << 67, 1, true), (0x346d_c5d6_3886_594b, 1 << 75, 4, true), (0x347, 1 << 23, 4, true), (103, 1 << 10, 1, true), (13, 1 << 7, 1, true),
+            (0x38e3_8e39, 1 << 33, 1, false), (0xba2e_8ba3, 1 << 35, 1, false), (0xcccc_ccce, 1 << 35, 1, false), (0xcccc_cccc, 1 << 35, 1, false),
+            // the least number over a tenth of a power of two that is a 64th over it or more: 7 / 64
+            (7, 1 << 6, 1, false),
+        ];
+        for &(num, den, e, want) in cases { assert_eq!(divides_by_ten(num, den, e), want, "{num} / {den} by 10^{e}"); }
+    }
+
+    #[test]
+    fn a_digit_is_what_is_left_of_a_number_without_ten_times_its_quotient_and_no_other() {
+        // The 7 of 57, w8 the number read from 0x9000 and w11 a 5 made from it: ldr w8, [x4]; mov w10, #10; udiv w11, w8, w10
+        let q = || Seq::new(&[(4, 0x9000)]).then(0xb940_0088, &[(8, 57)]).then(0x5280_014a, &[(10, 10)]).then(0x1aca_090b, &[(11, 5)]);
+        let digit = |s: Seq| held_text(s.then(0x321c_0580, &[(0, 0x37)]), 0, 57);
+        let left = [
+            q().then(0x1b0a_a16c, &[(12, 7)]), q().then(0x1b0b_a14c, &[(12, 7)]),                          // msub w12, w11, w10, w8 and w12, w10, w11, w8
+            q().then(0x9baa_a16c, &[(12, 7)]), q().then(0x9b2a_a16c, &[(12, 7)]),                          // umsubl, smsubl x12, w11, w10, x8
+            q().then(0x1280_0129, &[(9, 0xffff_fff6)]).then(0x1b09_216c, &[(12, 7)]),                       // mov w9, #-10; madd w12, w11, w9, w8
+            q().then(0x1280_0129, &[(9, 0xffff_fff6)]).then(0x9b29_216c, &[(12, 7)]),                       // smaddl x12, w11, w9, x8
+            q().then(0x1b0a_7d6c, &[(12, 50)]).then(0x4b0c_010c, &[(12, 7)]),                               // mul w12, w11, w10; sub w12, w8, w12
+            q().then(0x0b0b_096c, &[(12, 25)]).then(0x4b0c_050c, &[(12, 7)]),                               // add w12, w11, w11, lsl #2; sub w12, w8, w12, lsl #1
+        ];
+        for (k, s) in left.into_iter().enumerate() { assert_eq!(digit(s), read(0x9000, 4, 0), "way {k}"); }
+        // One loaded in place of the quotient is not known to be one, and nor is one of a number that equals this: ldr w11, [x4, #4]; or ldr w3, [x4, #4];
+        // udiv w11, w3, w10
+        let loaded = Seq::new(&[(4, 0x9000)]).then(0xb940_0088, &[(8, 57)]).then(0x5280_014a, &[(10, 10)]).then(0xb940_048b, &[(11, 5)]).then(0x1b0a_a16c, &[(12, 7)]);
+        assert_eq!(digit(loaded), None);
+        let other = Seq::new(&[(4, 0x9000)]).then(0xb940_0088, &[(8, 57)]).then(0x5280_014a, &[(10, 10)]).then(0xb940_0483, &[(3, 57)]).then(0x1aca_086b, &[(11, 5)])
+            .then(0x1b0a_a16c, &[(12, 7)]);
+        assert_eq!(digit(other), None);
+        // Nor is it known where a number of one digit was, less ten times a loaded 0
+        let none = Seq::new(&[(4, 0x9000)]).then(0xb940_0088, &[(8, 7)]).then(0x5280_014a, &[(10, 10)]).then(0xb940_048b, &[(11, 0)]).then(0x1b0a_a16c, &[(12, 7)]);
+        assert_eq!(held_text(none.then(0x321c_0580, &[(0, 0x37)]), 0, 7), None);
+    }
+
+    #[test]
+    fn a_digit_is_known_by_its_place() {
+        // The 5 at place 1 of 1057 and the 1 at place 3, and the two of 55: each is its own digit's register, and no other's.
+        let digits = |n: u64, place: u32| {
+            let (mut v, mut s) = (n, Seq::new(&[(1, 0x9000)]).then(0xb940_0028, &[(8, n)]).then(0x5280_014a, &[(10, 10)]));
+            for _ in 0..place { v /= 10; s = s.then(0x1aca_0908, &[(8, v)]); } // udiv w8, w8, w10
+            s.then(0x1aca_090b, &[(11, v / 10)]).then(0x1b0a_a16c, &[(12, v % 10)]).then(0x321c_0580, &[(0, 0x30 + v % 10)])
         };
+        for n in [1057u64, 55, 1001, 7] {
+            for made in 0..4 {
+                for asked in 0..4 {
+                    let want = if made == asked { read(0x9000, 4, 0) } else { None };
+                    assert_eq!(held_text(digits(n, made), asked, n as i64), want, "{n}: the digit at {made} asked about as the one at {asked}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_character_with_data_in_it_is_not_known() {
+        // ldr w5, [x4] (53); mov w10, #10; udiv w3, w5, w10; orr w2, w3, #0x30: the '5' of 53, which is the byte 53.
+        let five = || Seq::new(&[(4, 0x9000), (6, 0xa005), (7, 0xb000)]).then(0xb940_0085, &[(5, 53)]).then(0x5280_014a, &[(10, 10)]).then(0x1aca_08a3, &[(3, 5)]).then(0x321c_0462, &[(2, 0x35)]);
+        let read_53 = read(0x9000, 4, 0);
+        assert_eq!(held_text(five().then(0x1200_1c40, &[(0, 0x35)]), 1, 53), read_53); // and w0, w2, #0xff
+        assert_eq!(held_text(five().then(mov(8, 0), &[(8, 0)]).then(0x2a08_0040, &[(0, 0x35)]), 1, 53), read_53); // movz w8, #0; orr w0, w2, w8
+        // A loaded word or-ed into it, whether it changes nothing for being 0 or for being bits the character has: ldr w8, [x7]; orr w0, w2, w8
+        for word in [0, 0x20] { assert_eq!(held_text(five().then(0xb940_00e8, &[(8, word)]).then(0x2a08_0040, &[(0, 0x35)]), 1, 53), None, "{word}"); }
+        // or by the code: orr w0, w2, #0x20
+        assert_eq!(held_text(five().then(0x321b_0040, &[(0, 0x35)]), 1, 53), None);
+        // A character from a table with a case bit or-ed in, `xdigits[x & 15] | lower`: ldrb w2, [x6]; ldrb w9, [x7]; and w8, w9, #0x20; orr w0, w2, w8
+        for (case, bit) in [(0x58, 0), (0x78, 0x20)] {
+            let s = Seq::new(&[(6, 0xa005), (7, 0xb000)]).then(0x3940_00c2, &[(2, 0x35)]).then(0x3940_00e9, &[(9, case)]).then(0x121b_0128, &[(8, bit)]).then(0x2a08_0040, &[(0, 0x35)]);
+            assert_eq!([held_text(s.clone(), 0, 53), held_text(s, 1, 53)], [None, None], "{bit}");
+        }
+        // The same byte twice, or-ed: ldrb w1, [x6]; ldrb w2, [x6]; orr w0, w1, w2
+        let twice = Seq::new(&[(6, 0xa005)]).then(0x3940_00c1, &[(1, 0x35)]).then(0x3940_00c2, &[(2, 0x35)]).then(0x2a02_0020, &[(0, 0x35)]);
+        assert_eq!(held_text(twice, 1, 53), None);
+        // The number of one digit folded into its '0': `'0' + (x - 1 + (y != 0))` is add w0, w8, #0x2f, and the number is in no register; x equals it
+        assert_eq!(held_text(plus_flag(5).then(0x1100_bd00, &[(0, 0x35)]), 0, 5), None);
+    }
+
+    /// The -O2 loop of a decimal formatter that or-s a loaded word into each digit, `*--p = (d | word) | 0x30`, for the number `n` and as far as the
+    /// `digits`th character it writes. The number is made by `movz w0` (step 0) or read by `ldr w0, [x1]` from 0x9000, and the word is read from
+    /// 0x4040. The `orr` that makes the character writes w0 here, where the compiler's wrote the register it then stored.
+    fn or_loop(n: u64, word: u64, mem: bool, digits: usize) -> Seq {
+        let origin = if mem { Seq::new(&[(1, 0x9000)]).then(0xb940_0020, &[(0, n)]) } else { Seq::new(&[]).then(mov(0, n as u32), &[(0, n)]) };
+        let mut s = origin.then(0xaa00_03e8, &[(8, n)]).then(0x5299_99a9, &[(9, 0xcccd)]).then(0x72b9_9989, &[(9, 0xcccc_cccd)]) // mov x8, x0; mov w9, #0xcccccccd
+            .then(0x5280_014a, &[(10, 10)]).then(0x9000_000b, &[(11, 0x4000)]).then(0x9101_016b, &[(11, 0x4040)]);                 // mov w10, #10; adrp x11; add x11, x11, #0x40
+        let mut v = n;
+        for k in 0..digits {
+            let q = v / 10;
+            let d = v - q * 10;
+            if k > 0 { s = s.then(0x7100_251f, &[]).then(0xaa0c_03e8, &[(8, v)]); } // cmp w8, #9; mov x8, x12
+            s = s.then(0x9ba9_7d0c, &[(12, v * 0xcccc_cccd)]).then(0xd363_fd8c, &[(12, q)]).then(0x1b0a_a18d, &[(13, d)]) // umull x12, w8, w9; lsr x12, x12, #35; msub w13, w12, w10, w8
+                .then(0xb940_016e, &[(14, word)]).then(0x2a0d_01cd, &[(13, word | d)]).then(0x321c_05a0, &[(0, word | d | 0x30)]); // ldr w14, [x11]; orr w13, w14, w13; orr w0, w13, #0x30
+            v = q;
+        }
         s
     }
 
-    /// `held` for the byte of text `text` that the nop at the end of `w` reads in w0.
-    fn held_text(w: &[Step], text: u8, n: u64) -> Option<Held> {
-        let t = trace_back(w, w.len() - 1, &[Live { reg: X(0), lo: 0, hi: 1 }]);
-        held(w, &t, &num(n as i64), Some(text))
-    }
-
     #[test]
-    fn a_digit_or_ed_with_data_that_equals_the_number_is_not_known() {
-        // `(d | word) | 0x30` with the word loaded. In the number 32 the word is 0x20, the number itself, and where the digit's own side is made of
-        // constants the walk passed over it and named the load of the word (for a read number, it named the load of the number and of the word,
-        // which are two). In the number 35 the tens digit 3 or-ed with 0x20 is 35, the number by the bits of the two and no more the number
-        // than the digit is, and the walk named the `orr`. The number was divided into the digit, and is a place the walk can name there: but
-        // the plain walk names another, so neither is known.
-        let cases = [("the units digit of 32", 32, 1, 0x32), ("the tens digit of 32", 32, 2, 0x33), ("the tens digit of 35", 35, 2, 0x33)];
-        let (mut got, mut want) = (Vec::new(), Vec::new());
-        for (name, n, digits, text) in cases {
-            for mem in [false, true] {
-                got.push((name, mem, held_text(&or_loop(n, 0x20, mem, digits), text, n)));
-                want.push((name, mem, None));
-            }
-        }
-        assert_eq!(got, want);
-        // the walk's own answers, which are what the second run takes away: the load of the word and the `orr`, and for a number that was read, the
-        // two places of 32 and a `orr` that is the number by chance in 35
-        let plain: Vec<_> = [(32, 1, 0x32), (32, 2, 0x33), (35, 2, 0x33)].into_iter().flat_map(|(n, d, t)| [false, true].map(|mem| plain_text(&or_loop(n, 0x20, mem, d), t, n))).collect();
-        assert_eq!(plain.iter().map(|p| matches!(p, Some(Held::Input(i)) if i.addr == 0x4040)).collect::<Vec<_>>(), [true, false, true, false, false, false]);
-        assert_eq!(plain[4..], [Some(Held::Step(19)), Some(Held::Step(19))]);
-    }
-
-    #[test]
-    fn a_digit_or_ed_with_a_loaded_0_is_not_known() {
-        // `(d | 0) | 0x30` for the number 5, where the digit is the number and the step that or-s the 0 returns it: the `orr` is a place the plain
-        // walk names, and the load or the constant is where the digit was divided from the number.
-        let got: Vec<_> = [false, true].map(|mem| held_text(&or_loop(5, 0, mem, 1), 0x35, 5)).into();
-        assert_eq!(got, [None, None]);
-    }
-
-    #[test]
-    fn a_number_made_by_a_division_is_where_it_was_made_and_not_the_dividend_that_equals_it() {
-        // `utoa(b / 4096 + (b % 4096 != 0))` with b = 1, the number 1 made by the `cinc` that adds the comparison's answer to the quotient, and the
-        // dividend, the load of b, also 1: ldr w8, [x9]; mov w10, #4096; tst w8, #0xfff; <quotient>; cinc w0, w11, ne; add w0, w0, #0x30. The quotient
-        // is a shift (the compiler's, for a constant) or a `udiv` (the divisor in a register): the number was made by the `cinc` either way.
-        let shift = win(&[
-            (0x9000_0009u32, &[][..]), (0x9101_0129, &[(9, 0x4000)]), (0xb940_0128, &[(9, 0x4040)]), (0x5282_000a, &[(8, 1)]), (0x7200_2d1f, &[(10, 0x1000)]),
-            (0x530c_7d0b, &[]), (0x1a8b_0560, &[(11, 0)]), (0x1100_c000, &[(0, 1)]), (NOP, &[(0, 0x31)]),
-        ]);
-        let divide = win(&[
-            (0x9000_0009u32, &[][..]), (0x9101_0129, &[(9, 0x4000)]), (0xb940_0128, &[(9, 0x4040)]), (0x5282_000a, &[(8, 1)]), (0x7200_2d1f, &[(10, 0x1000)]),
-            (0x1aca_090b, &[]), (0x1a8b_0560, &[(11, 0)]), (0x1100_c000, &[(0, 1)]), (NOP, &[(0, 0x31)]),
-        ]);
-        assert_eq!([held_text(&shift, 0x31, 1), held_text(&divide, 0x31, 1)], [Some(Held::Step(6)), Some(Held::Step(6))]);
-    }
-
-    #[test]
-    fn a_number_made_by_a_division_by_ten_is_not_known_when_the_dividend_equals_it() {
-        // `utoa(b / 10 + (b % 10 != 0))` with b = 1 and the text made from the number with no division of its own (the tail of a formatter for
-        // one digit): ldr w8, [x9]; mov w10, #10; udiv w11, w8, w10; msub w12, w11, w10, w8; cmp w12, #0; cinc w0, w11, ne; add w0, w0, #0x30.
-        // The number is the `cinc`, a page count, and the plain walk names it. The rule that the number is behind a digit names the load of b, which
-        // is 1 as well, and nothing in the code tells a division by ten that makes a number from one that makes a digit of it: the places differ,
-        // so the number is not known.
-        let by_ten = win(&[
-            (0x9000_0009u32, &[][..]), (0x9101_0129, &[(9, 0x4000)]), (0xb940_0128, &[(9, 0x4040)]), (0x5280_014a, &[(8, 1)]), (0x1aca_090b, &[(10, 10)]),
-            (0x1b0a_a16c, &[(11, 0)]), (0x7100_019f, &[(12, 1)]), (0x1a8b_0560, &[]), (0x1100_c000, &[(0, 1)]), (NOP, &[(0, 0x31)]),
-        ]);
-        assert_eq!(held_text(&by_ten, 0x31, 1), None);
-    }
-
-    #[test]
-    fn a_decimal_divisor_is_a_power_of_ten_and_its_reciprocal_is_a_power_of_two_and_a_little_more() {
-        let bases = [0u64, 1, 2, 9, 10, 11, 20, 100, 1000, 4096, 4000, 10_000_000_000_000_000_000];
-        assert_eq!(bases.map(is_decimal_base), [false, false, false, false, true, false, false, true, true, false, false, true]);
-        // the multipliers the compiler makes of /10, /100, /1000, /10000 (32 and 64 bit, signed and not), and of /4096 and /4000, and 2 and 5
-        let m = [0xcccc_cccdu64, 0x51eb_851f, 0x1062_4dd3, 0xd1b7_1759, 0x6666_6667, 0xcccc_cccc_cccc_cccd, 0x28f5_c28f_5c28_f5c3, 0x1_0000_0000, 0x3e8_0000, 2, 5];
-        assert_eq!(m.map(is_decimal_reciprocal), [true, true, true, true, true, true, true, false, false, false, false]);
-        // a multiplier under 2^28 that has a power of two and a little more in its product with ten, one over it with twelve more than the power of two,
-        // and the reciprocal of 10^19
-        let m = [1_677_722u64, 0xcccc_ccce];
-        assert_eq!(m.map(is_decimal_reciprocal), [false, false]);
-        assert!(is_decimal_reciprocal((1u128 << 92).div_ceil(10u128.pow(19)) as u64));
-    }
-
-    #[test]
-    fn a_quotient_that_is_a_digit_has_the_number_behind_it_by_every_division_a_compiler_makes() {
-        // The leading digit of 35 is its quotient by ten, 3, and `3 | 0x20` is 35: the `orr` is the walk's own answer, the number is where the quotient
-        // was divided from it, and the answers differ. So for each way of dividing by a constant, from a constant and from a load. A product that adds
-        // something (`umaddl`) is no division, and the walk's answer stands.
-        let (mut got, mut want) = (Vec::new(), Vec::new());
-        for form in ["umull", "umull_swapped", "smull", "umulh", "smulh", "udiv", "sdiv"] {
-            for mem in [false, true] {
-                let w = leading_digit(form, 35, mem);
-                assert!(plain_text(&w, 0x33, 35).is_some(), "{form} mem {mem}: the walk names a place");
-                got.push((form, mem, held_text(&w, 0x33, 35)));
-                want.push((form, mem, None));
-            }
-        }
-        assert_eq!(got, want);
-        let w = leading_digit("umaddl", 35, false);
-        assert!(held_text(&w, 0x33, 35).is_some());
-        assert_eq!(held_text(&w, 0x33, 35), plain_text(&w, 0x33, 35));
-        // a number read as a double word with something above it, which a product of words does not read
-        let w = leading_digit("umull_wide", 35, true);
-        assert!(plain_text(&w, 0x33, 35).is_some());
-        assert_eq!(held_text(&w, 0x33, 35), None);
-    }
-
-    #[test]
-    fn the_digit_of_a_number_is_behind_it_whichever_order_the_factors_are_and_up_to_four_steps_on() {
-        // `msub w13, w10, w12, w8` is `w8 - w10 * w12` as well, and the digit may be passed on by up to four steps before it is or-ed with data
-        let w = or_loop_with(32, 0x20, false, 1, 0, true);
-        assert_eq!(held_text(&w, 0x32, 32), None);
-        let w = or_loop_with(32, 0x20, false, 1, 4, false);
-        assert_eq!(held_text(&w, 0x32, 32), None);
-        let w = or_loop_with(32, 0x20, false, 1, 5, false);
-        assert!(plain_text(&w, 0x32, 32).is_some());
-        assert_eq!(held_text(&w, 0x32, 32), plain_text(&w, 0x32, 32), "five steps on is too far to say a digit was divided, and the walk's answer stands");
-    }
-
-    #[test]
-    fn a_number_that_is_the_reciprocal_it_is_divided_by_is_where_the_walk_finds_it() {
-        // The tens digit of 3435973837, which is 0xcccccccd, the multiplier of a division by ten: ldr w0, [x1]; mov x8, x0; movz w9, #0xcccd; movk w9, #0xcccc,
-        // lsl #16; mov w10, #10; then twice umull x12, w8, w9; lsr x12, x12, #35, with mov x8, x12 between; msub w13, w12, w10, w8; orr w0, w13, #0x30. By the
-        // rule of the second run both factors of the first `umull` are reciprocals, and so two places; the walk's own rule passes the constant over
-        // beside a number that was read, and its answer stands.
-        let (n, m) = (0xcccc_cccdu64, 0xcccc_cccdu64);
-        let (q, qq) = (n / 10, n / 100);
-        let w = Seq::new(&[(1, 0x9000)]).then(0xb940_0020, &[(0, n)]).then(0xaa00_03e8, &[(8, n)]).then(0x5299_99a9, &[(9, 0xcccd)]).then(0x72b9_9989, &[(9, m)])
-            .then(0x5280_014a, &[(10, 10)]).then(0x9ba9_7d0c, &[(12, n * m)]).then(0xd363_fd8c, &[(12, q)]).then(0xaa0c_03e8, &[(8, q)])
-            .then(0x9ba9_7d0c, &[(12, q * m)]).then(0xd363_fd8c, &[(12, qq)]).then(0x1b0a_a18d, &[(13, q - 10 * qq)]).then(0x321c_05a0, &[(0, 0x33)]).end();
-        assert_eq!(held_text(&w, 0x33, n), Some(Held::Input(input(0x9000, 4, 0))));
-    }
-
-    #[test]
-    fn a_number_made_by_a_division_by_a_number_that_is_not_a_power_of_ten_is_no_digit_of_it() {
-        // `(t % 60) | 0x20` of t = 35 is 35, a count of minutes: mov w8, #35; mov w10, #60; udiv w12, w8, w10; msub w13, w12, w10, w8; adrp x11; add x11, x11,
-        // #0x40; ldr w14, [x11] (0x20); orr w13, w14, w13; orr w0, w13, #0x30. The `orr` is where it was made, and no division by sixty says otherwise.
-        let w = Seq::new(&[]).then(mov(8, 35), &[(8, 35)]).then(0x5280_078a, &[(10, 60)]).then(0x1aca_090c, &[(12, 0)]).then(0x1b0a_a18d, &[(13, 35)])
-            .then(0x9000_000b, &[(11, 0x4000)]).then(0x9101_016b, &[(11, 0x4040)]).then(0xb940_016e, &[(14, 0x20)]).then(0x2a0d_01cd, &[(13, 35)])
-            .then(0x321c_05a0, &[(0, 0x33)]).end();
-        assert_eq!(held_text(&w, 0x33, 35), Some(Held::Step(7)));
-        // `b / 3 + (b % 3 != 0)` of b = 1: the quotient by the reciprocal 0xaaaaaaab is no division by ten, and the number is the `cinc`
-        let w = Seq::new(&[]).then(0x9000_000f, &[(15, 0x4000)]).then(0x9101_01ef, &[(15, 0x4040)]).then(0xb940_01e8, &[(8, 1)]).then(0x5295_5569, &[(9, 0xaaab)])
-            .then(0x72b5_5549, &[(9, 0xaaaa_aaab)]).then(0x9ba9_7d0c, &[(12, 0xaaaa_aaab)]).then(0xd361_fd8c, &[(12, 0)]).then(0x5280_006a, &[(10, 3)])
-            .then(0x1b0a_a18d, &[(13, 1)]).then(0x7100_01bf, &[]).then(0x1a8c_0580, &[(0, 1)]).then(0x1100_c000, &[(0, 0x31)]).end();
-        assert_eq!(held_text(&w, 0x31, 1), Some(Held::Step(10)));
-    }
-
-    #[test]
-    fn a_page_count_by_ten_that_goes_on_to_a_formatter_is_where_it_was_made() {
-        // `b / 10 + (b % 10 != 0)` of b = 1, then a formatter that divides by ten itself for the digit: the rule that the number is behind the digit
-        // asks where the number the formatter divides was made, and it is the `cinc`, which is also what the walk says. Only a one-digit tail with no
-        // division of its own leaves the rule naming the load of b (a_number_made_by_a_division_by_ten_…).
-        let w = Seq::new(&[]).then(0x9000_000f, &[(15, 0x4000)]).then(0x9102_01ef, &[(15, 0x4080)]).then(0xb940_01e1, &[(1, 1)]).then(mov(2, 10), &[(2, 10)])
-            .then(0x1ac2_0823, &[(3, 0)]).then(0x1b02_8464, &[(4, 1)]).then(0x7100_009f, &[]).then(0x1a83_0460, &[(0, 1)]).then(0xaa00_03e8, &[(8, 1)])
-            .then(0x5299_99a9, &[(9, 0xcccd)]).then(0x72b9_9989, &[(9, 0xcccc_cccd)]).then(0x5280_014a, &[(10, 10)]).then(0x9ba9_7d0c, &[(12, 0xcccc_cccd)])
-            .then(0xd363_fd8c, &[(12, 0)]).then(0x1b0a_a18d, &[(13, 1)]).then(0x1100_c1a0, &[(0, 0x31)]).end();
-        assert_eq!(held_text(&w, 0x31, 1), Some(Held::Step(7)));
-    }
-
-    #[test]
-    fn the_unoptimised_digit_is_a_subtraction_of_a_multiple_of_a_quotient_of_that_number_and_no_other() {
-        // n - n / 10 * 10 or-ed with a loaded word is a digit of n: mov w8, #32; mov w9, #10; adrp x11; add x11, x11, #0x40; udiv w10, w8, w9; mul w10, w10,
-        // w9; mov w12, #5; <the subtraction> w8, w8, w10; ldr w10, [x11] (0x20); orr w8, w8, w10; orr w0, w8, #0x30
-        let digit = |sub: u32| {
-            Seq::new(&[]).then(0x5280_0408, &[(8, 32)]).then(0x5280_0149, &[(9, 10)]).then(0x9000_000b, &[(11, 0x4000)]).then(0x9101_016b, &[(11, 0x4040)])
-                .then(0x1ac9_090a, &[(10, 3)]).then(0x1b09_7d4a, &[(10, 30)]).then(0x5280_00ac, &[(12, 5)]).then(sub, &[(8, 2)]).then(0xb940_016a, &[(10, 0x20)])
-                .then(0x2a0a_0108, &[(8, 0x22)]).then(0x321c_0500, &[(0, 0x32)]).end()
-        };
-        assert_eq!(held_text(&digit(0x6b0a_0108), 0x32, 32), None);
-        // a subtraction of an extended register is no such thing, and the walk's answer stands
-        let w = digit(0x4b2a_4108);
-        assert!(plain_text(&w, 0x32, 32).is_some());
-        assert_eq!(held_text(&w, 0x32, 32), plain_text(&w, 0x32, 32));
-        // a tenth taken from the number is no digit of it: 35 - 35 / 10 or-ed with a loaded 3 is 35: mov w8, #35; mov w9, #10; adrp x11; add x11, x11,
-        // #0x40; udiv w10, w8, w9; sub w8, w8, w10; ldr w10, [x11] (3); orr w8, w8, w10; orr w0, w8, #0x30
-        let w = Seq::new(&[]).then(mov(8, 35), &[(8, 35)]).then(0x5280_0149, &[(9, 10)]).then(0x9000_000b, &[(11, 0x4000)]).then(0x9101_016b, &[(11, 0x4040)])
-            .then(0x1ac9_090a, &[(10, 3)]).then(0x4b0a_0108, &[(8, 32)]).then(0xb940_016a, &[(10, 3)]).then(0x2a0a_0108, &[(8, 35)]).then(0x321c_0500, &[(0, 0x33)]).end();
-        assert_eq!(held_text(&w, 0x33, 35), Some(Held::Step(7)));
-        // nor is a number less something no rule follows: 35 - (10 ^ 9) or-ed with a loaded 3 is 35: mov w8, #35; mov w9, #10; mov w12, #9; adrp x11; add x11,
-        // x11, #0x40; eor w10, w9, w12; sub w8, w8, w10; ldr w10, [x11] (3); orr w8, w8, w10; orr w0, w8, #0x30
-        let w = Seq::new(&[]).then(mov(8, 35), &[(8, 35)]).then(0x5280_0149, &[(9, 10)]).then(mov(12, 9), &[(12, 9)]).then(0x9000_000b, &[(11, 0x4000)])
-            .then(0x9101_016b, &[(11, 0x4040)]).then(0x4a0c_012a, &[(10, 3)]).then(0x4b0a_0108, &[(8, 32)]).then(0xb940_016a, &[(10, 3)])
-            .then(0x2a0a_0108, &[(8, 35)]).then(0x321c_0500, &[(0, 0x33)]).end();
-        assert_eq!(held_text(&w, 0x33, 35), Some(Held::Step(8)));
-        // and a multiple of a quotient of another number is none either: 35 - 5 / 10 * 10 or-ed with 0x20 is 35: mov w8, #5; mov w11, #35; mov w9, #10; adrp
-        // x15; add x15, x15, #0x40; udiv w10, w8, w9; mul w10, w10, w9; sub w12, w11, w10; ldr w14, [x15]; orr w12, w12, w14; orr w0, w12, #0x30
-        let w = Seq::new(&[]).then(mov(8, 5), &[(8, 5)]).then(mov(11, 35), &[(11, 35)]).then(0x5280_0149, &[(9, 10)]).then(0x9000_000f, &[(15, 0x4000)])
-            .then(0x9101_01ef, &[(15, 0x4040)]).then(0x1ac9_090a, &[(10, 0)]).then(0x1b09_7d4a, &[(10, 0)]).then(0x4b0a_016c, &[(12, 35)])
-            .then(0xb940_01ee, &[(14, 0x20)]).then(0x2a0e_018c, &[(12, 35)]).then(0x321c_0580, &[(0, 0x33)]).end();
-        assert_eq!(held_text(&w, 0x33, 35), Some(Held::Step(9)));
-    }
-
-    // Behind a table the seed is an index or a byte offset. Where that equals the number, it may be the very register the number was in, and what is
-    // behind it is what the number was made from.
-
-    /// The start of a window that makes the number `n` as `x - 1 + (y != 0)`, x (which equals n) read from 0x9000 and y (1) from 0x9008, the way clang
-    /// and rustc compile it: ldr w8, [x19]; ldr w9, [x19, #8]; cmp w9, #0; cinc w8, w8, ne; sub w0, w8, #1. The number is made by step 4.
-    fn less_one_plus_flag(n: u64) -> Seq {
-        Seq::new(&[(19, 0x9000)]).then(0xb940_0268, &[(8, n)]).then(0xb940_0a69, &[(9, 1)]).then(0x7100_013f, &[]).then(0x1a88_0508, &[(8, n + 1)])
-            .then(0x5100_0500, &[(0, n)])
-    }
-
-    /// `held` for the entry of a table that the last word of `s`, a load, reads.
-    fn held_entry(s: Seq, n: i64) -> Option<Held> {
-        let w = s.end();
-        let load = w.len() - 2;
-        let t = trace_back(&w, load, &address_seed(&w[load]));
-        assert_eq!(t.end, End::Done);
-        held(&w, &t, &num(n), None)
-    }
-
-    #[test]
-    fn the_number_0_behind_a_byte_offset_of_0_is_not_a_0_it_was_made_from() {
-        // The offset 2 * 0 is the number 0 too, and so is the x that `x - 1 + 1` was made from. Rust's `Display` at opt-level 3: str w0, [sp, #4];
-        // ldr w9, [sp, #4]; adrp x8; add x8, x8, #16; mov x11, x9; ubfiz w9, w11, #1, #4; add x8, x8, x9; ldrb w8, [x8, #1].
-        let display = less_one_plus_flag(0).then(0xb900_07e0, &[]).then(0xb940_07e9, &[(9, 0)]).then(0x9000_0008, &[(8, 0x4000)]).then(0x9100_4108, &[(8, 0x4010)])
-            .then(0xaa09_03eb, &[(11, 0)]).then(0x531f_0d69, &[(9, 0)]).then(0x8b09_0108, &[(8, 0x4010)]).then(0x3940_0508, &[(8, 0x30)]);
-        assert_eq!(held_entry(display, 0), None);
-        // `remaining = (start + len) - pos` with a start of 0: ldr w1, [x4] (0); ldr w2, [x5] (9); ldr w3, [x6] (9); add w8, w1, w2; sub w9, w8, w3 (0);
-        // lsl w9, w9, #1; adrp x8; add x8, x8, #16; ldrb w0, [x8, x9]. The subtraction made the 0, and the start is another.
-        let remaining = Seq::new(&[(4, 0x9000), (5, 0xa000), (6, 0xb000)]).then(0xb940_0081, &[(1, 0)]).then(0xb940_00a2, &[(2, 9)]).then(0xb940_00c3, &[(3, 9)])
-            .then(0x0b02_0028, &[(8, 9)]).then(0x4b03_0109, &[(9, 0)]).then(0x531f_7929, &[(9, 0)]).then(0x9000_0008, &[(8, 0x4000)]).then(0x9100_4108, &[(8, 0x4010)])
-            .then(0x3869_6900, &[(0, 0x30)]);
-        assert_eq!(held_entry(remaining, 0), None);
-    }
-
-    #[test]
-    fn the_number_0_behind_a_pair_read_at_r_plus_r_is_not_a_0_it_was_made_from() {
-        // `LUT[r + r]` with r = n % 100, by the reciprocal: movz w9, #0x851f; movk w9, #0x51eb, lsl #16; mov w10, #100; adrp x11; add x11, x11, #16;
-        // umull x12, w0, w9; lsr x13, x12, #37; msub w12, w13, w10, w0; <r + r>; ldrb w12, [x11, x12]. clang makes `ubfiz x12, x12, #1, #32` of the sum;
-        // `add w12, w12, w12` is the sum itself.
-        for twice in [0xd37f_7d8c, 0x0b0c_018c] {
-            let pair = less_one_plus_flag(0).then(0x5290_a3e9, &[(9, 0x851f)]).then(0x72aa_3d69, &[(9, 0x51eb_851f)]).then(0x5280_0c8a, &[(10, 100)])
-                .then(0x9000_000b, &[(11, 0x4000)]).then(0x9100_416b, &[(11, 0x4010)]).then(0x9ba9_7c0c, &[(12, 0)]).then(0xd365_fd8d, &[(13, 0)])
-                .then(0x1b0a_81ac, &[(12, 0)]).then(twice, &[(12, 0)]).then(0x386c_696c, &[(12, 0x30)]);
-            assert_eq!(held_entry(pair, 0), None, "{twice:08x}");
+    fn a_digit_with_data_in_it_is_not_known() {
+        for mem in [false, true] {
+            // The number 32 is the word 0x20 that is or-ed in, and 3 | 0x20 is the number 35.
+            assert_eq!(held_text(or_loop(32, 0x20, mem, 1), 0, 32), None);
+            assert_eq!(held_text(or_loop(32, 0x20, mem, 2), 1, 32), None);
+            assert_eq!(held_text(or_loop(35, 0x20, mem, 2), 1, 35), None);
+            assert_eq!(held_text(or_loop(57, 0, mem, 1), 0, 57), None);
+            // Below ten the digit is the number, and `5 | 0` with the 0 loaded is a register that holds the number, made there.
+            assert_eq!(held_text(or_loop(5, 0, mem, 1), 0, 5), Some(Held::Step(11)));
         }
     }
 
-    #[test]
-    fn a_digit_read_from_a_table_with_an_entry_per_digit_does_not_say_where_a_number_of_one_digit_was() {
-        // `"0123456789"[n % 10]` as clang -O2 compiles it: mov x8, x0; movz w9, #0xcccd; movk w9, #0xcccc, lsl #16; mov w10, #10; adrp x11;
-        // add x11, x11, #16; umull x12, w8, w9; lsr x12, x12, #35; msub w13, w12, w10, w8; ldrb w13, [x11, w13, uxtw]. Below ten the index is the
-        // number, and the register was handed the number by the `msub`: the 5 that x holds is not where it was made. Of a larger number it is a
-        // digit, and the number is behind it.
-        let digit = |n: u64| {
-            let (product, q) = (n * 0xcccc_cccd, n / 10);
-            less_one_plus_flag(n).then(0xaa00_03e8, &[(8, n)]).then(0x5299_99a9, &[(9, 0xcccd)]).then(0x72b9_9989, &[(9, 0xcccc_cccd)]).then(0x5280_014a, &[(10, 10)])
-                .then(0x9000_000b, &[(11, 0x4000)]).then(0x9100_416b, &[(11, 0x4010)]).then(0x9ba9_7d0c, &[(12, product)]).then(0xd363_fd8c, &[(12, q)])
-                .then(0x1b0a_a18d, &[(13, n - 10 * q)]).then(0x386d_496d, &[(13, 0x30 + n - 10 * q)])
-        };
-        assert_eq!(held_entry(digit(5), 5), None);
-        assert_eq!(held_entry(digit(57), 57), Some(Held::Step(4)));
-        assert_eq!(held_entry(digit(50), 50), Some(Held::Step(4)));
-    }
-
-    #[test]
-    fn an_index_added_to_a_tables_address_is_the_number_when_it_equals_it() {
-        // The entry of a table of pairs, scaled where it is added to the table's address, as rustc has it at opt-level 3: adrp x12; add x12, x12, #16;
-        // mov w13, w0; add x13, x12, w13, uxtw #1; ldrb w15, [x13, #1]. The entry 57 is the number 57, and the x beside it is not where it was made.
-        let pair = |n: u64| {
-            less_one_plus_flag(n).then(0x9000_000c, &[(12, 0x4000)]).then(0x9100_418c, &[(12, 0x4010)]).then(0x2a00_03ed, &[(13, n)])
-                .then(0x8b2d_458d, &[(13, 0x4010 + 2 * n)]).then(0x3940_05af, &[(15, 0x37)])
-        };
-        assert_eq!(held_entry(pair(57), 57), None);
-        // The entry is what the add reads of the register, and the register may hold more: `LUT[2 * (uint32_t)v]` with v = x + (1 << 32) and x = 57:
-        // ldr w1, [x4]; mov x2, #1 << 32; add x0, x1, x2; adrp x12; add x12, x12, #16; add x13, x12, w0, uxtw #1; ldrb w15, [x13, #1]
-        let low_word = Seq::new(&[(4, 0x9000)]).then(0xb940_0081, &[(1, 57)]).then(0xd2c0_0022, &[(2, 1 << 32)]).then(0x8b02_0020, &[(0, 1 << 32 | 57)])
-            .then(0x9000_000c, &[(12, 0x4000)]).then(0x9100_418c, &[(12, 0x4010)]).then(0x8b20_458d, &[(13, 0x4082)]).then(0x3940_05af, &[(15, 0x37)]);
-        assert_eq!(held_entry(low_word, 57), None);
-        // An index scaled by the load itself is an operand like any other, looked at and not passed over: ldrh w15, [x12, x13, lsl #1]
-        let scaled = less_one_plus_flag(57).then(0x9000_000c, &[(12, 0x4000)]).then(0x9100_418c, &[(12, 0x4010)]).then(0x2a00_03ed, &[(13, 57)])
-            .then(0x786d_798f, &[(15, 0x3735)]);
-        assert_eq!(held_entry(scaled, 57), Some(Held::Step(4)));
-    }
-
-    #[test]
-    fn an_index_that_equals_the_number_is_a_doubt_whatever_the_rest_of_the_address_finds() {
-        // `rows[x][n]` with n = x - 1 + (y != 0): the row leads to the x that equals the number, and the index is the number made from it, so the x is not
-        // where it was made. ldr w4, [x19] beside the rest; adrp x6; add x6, x6, #16; lsl x5, x4, #6; add x6, x6, x5; then ldrb w15, [x6, w0, uxtw], or
-        // add x13, x6, w0, uxtw; ldrb w15, [x13].
-        let row = || less_one_plus_flag(57).then(0xb940_0264, &[(4, 57)]).then(0x9000_0006, &[(6, 0x4000)]).then(0x9100_40c6, &[(6, 0x4010)])
-            .then(0xd37a_e485, &[(5, 57 << 6)]).then(0x8b05_00c6, &[(6, 0x4010 + (57 << 6))]);
-        let loaded = row().then(0x3860_48cf, &[(15, 0x37)]);
-        let added = row().then(0x8b20_40cd, &[(13, 0x4010 + (57 << 6) + 57)]).then(0x3940_01af, &[(15, 0x37)]);
-        assert_eq!([held_entry(loaded, 57), held_entry(added, 57)], [None, None]);
-    }
-
-    #[test]
-    fn a_negative_index_is_a_negative_number_that_equals_it() {
-        // `(T + 9)[n]` with T = "9876543210123456789", a table that goes both ways from its middle, for a number of one digit made as `x - 1 + (y != 0)`:
-        // adrp x10; add x10, x10, #16; then add x12, x10, w0, sxtw; ldrb w12, [x12, #9], or ldrb w12, [x10, w0, sxtw]. The index of -7 is -7, a word.
-        let word = |v: i32| u64::from(v as u32);
-        let table = |n: i32| less_one_plus_flag(word(n)).then(0x9000_000a, &[(10, 0x4000)]).then(0x9100_414a, &[(10, 0x4010)]);
-        let added = |n: i32| table(n).then(0x8b20_c14c, &[(12, (0x4010 + i64::from(n)) as u64)]).then(0x3940_258c, &[(12, 0x37)]);
-        let loaded = |n: i32| table(n).then(0x3860_c94c, &[(12, 0x37)]);
-        assert_eq!([held_entry(added(-7), -7), held_entry(loaded(-7), -7)], [None, None]);
-        assert_eq!([held_entry(added(7), 7), held_entry(loaded(7), 7)], [None, None]);
-        // A digit of a longer one is an index with the number behind it, `(T + 9)[n - n / 10 * 10]` as clang -O2 compiles it: mov w8, #0x6667; movk w8, #0x6666,
-        // lsl #16; mov w9, #-10; smull x11, w0, w8; asr x11, x11, #34; add w11, w11, w11, lsr #31; madd w12, w11, w9, w0; ldrb w12, [x10, w12, sxtw]
-        let digit = |n: i32| {
-            let (product, q) = (i64::from(n) * 0x6666_6667, n / 10);
-            table(n).then(0x528c_cce8, &[(8, 0x6667)]).then(0x72ac_ccc8, &[(8, 0x6666_6667)]).then(0x1280_0129, &[(9, word(-10))])
-                .then(0x9b28_7c0b, &[(11, product as u64)]).then(0x9362_fd6b, &[(11, (product >> 34) as u64)]).then(0x0b4b_7d6b, &[(11, word(q))])
-                .then(0x1b09_016c, &[(12, word(n - q * 10))]).then(0x386c_c94c, &[(12, 0x37)])
-        };
-        assert_eq!([held_entry(digit(-57), -57), held_entry(digit(57), 57)], [Some(Held::Step(4)), Some(Held::Step(4))]);
-    }
-
-    #[test]
-    fn an_index_is_as_wide_as_the_step_that_adds_it_reads_it() {
-        // (word, assembly, the register, how much of it the word reads)
-        let cases: &[(u32, &str, u8, u64)] = &[
-            (0x8b22_0020, "add x0, x1, w2, uxtb", 2, 1),
-            (0x8b22_2020, "add x0, x1, w2, uxth", 2, 2),
-            (0x8b22_4420, "add x0, x1, w2, uxtw #1", 2, 4),
-            (0x8b22_4420, "add x0, x1, w2, uxtw #1: the address", 1, 8),
-            (0x8b22_6020, "add x0, x1, x2, uxtx", 2, 8),
-            (0x8b22_c020, "add x0, x1, w2, sxtw", 2, 4),
-            (0x8b02_0420, "add x0, x1, x2, lsl #1", 2, 8),
-            // a word that adds no register has something else in the bits an extension is in
-            (0x9b22_2020, "smaddl x0, w1, w2, x8", 2, 8),
-        ];
-        for &(word, name, reg, want) in cases {
-            assert_eq!(index_width(word, reg, 8), want, "{name}");
-        }
-    }
-
-    #[test]
-    fn a_number_that_is_the_distance_between_two_addresses_is_not_a_number_it_was_made_from() {
-        // `end - buf` with `end = buf + (x - 1) + 1` and x = 5, both from an address in the code: ldr w1, [x4] (5); sub w1, w1, #1; adrp x2; add x3, x2, x1;
-        // add x3, x3, #1; sub x9, x3, x2 (5). The subtraction of the addresses made the 5, and what is behind an address is no number's place.
-        let distance = |then: &dyn Fn(Seq) -> Seq| {
-            let s = Seq::new(&[(4, 0x9000)]).then(0xb940_0081, &[(1, 5)]).then(0x5100_0421, &[(1, 4)]).then(0x9000_0002, &[(2, 0x4000)]).then(0x8b01_0043, &[(3, 0x4004)])
-                .then(0x9100_0463, &[(3, 0x4005)]).then(0xcb02_0069, &[(9, 5)]);
-            held_entry(then(s).then(0x9000_0008, &[(8, 0x4000)]).then(0x9100_4108, &[(8, 0x4010)]).then(0x3869_6900, &[(0, 0x35)]), 5)
-        };
-        // an entry per digit, the index the number itself; and a byte offset of twice the number, lsl x9, x9, #1
-        assert_eq!([distance(&|s| s), distance(&|s| s.then(0xd37f_f929, &[(9, 10)]))], [None, None]);
-    }
-
-    #[test]
-    fn a_byte_offset_with_a_loaded_0_added_to_it_is_not_the_number() {
-        // The byte offset 2 * 99 + 1 = 199 of a pair table, and a loaded 0 added to it: ldr w9, [x0] (99); lsl w8, w9, #1; orr w8, w8, #1;
-        // ldr w11, [x7] (0); add x8, x8, x11; adrp x6; add x6, x6, #16; ldrb w0, [x6, x8]. The offset is no more the number 199 than a
-        // character is, though it equals it.
-        let c = [
-            (0xb9400009u32, &[(0, 0x9000), (7, 0xb000)][..]), (0x531f7928, &[(9, 99)]), (0x32000108, &[(8, 198)]), (0xb94000eb, &[(8, 199)]),
-            (0x8b0b0108, &[(11, 0)]), (0x90000026, &[(8, 199)]), (0x910040c6, &[(6, 0x4000)]), (0x386868c0, &[(6, 0x4010)]), (NOP, &[(0, 0x39)]),
-        ];
-        let w = win(&c);
-        let t = trace_back(&w, 7, &address_seed(&w[7]));
-        assert_eq!(t.end, End::Done);
-        assert_eq!(held(&w, &t, &num(199), None), None);
-        // and the number the offset was made from is where it was read
-        assert_eq!(held(&w, &t, &num(99), None), Some(Held::Input(input(0x9000, 4, 0))));
-    }
-
-    #[test]
-    fn an_index_scaled_by_the_size_of_the_access_is_the_entry_number() {
-        // ldrh w9, [x0] (57); movz w10, #100; udiv w11, w9, w10 (0); msub w12, w11, w10, w9 (57); adrp x8; add x8, x8, #16;
-        // ldrh w0, [x8, x12, lsl #1]: the entry 57 of a table of pairs is the number 57 below 100, and it is where the number was read
-        let two = [
-            (0x79400009u32, &[(0, 0x9000)][..]), (mov(10, 100), &[(9, 57)]), (0x1aca092b, &[(10, 100)]), (0x1b0aa56c, &[(11, 0)]), (0x90000048, &[(12, 57)]),
-            (0x91004108, &[(8, 0x4000)]), (0x786c7900, &[(8, 0x4010)]), (NOP, &[(0, 0x3731)]),
-        ];
-        let w = win(&two);
-        let t = trace_back(&w, 6, &address_seed(&w[6]));
-        assert_eq!(t.end, End::Done);
-        assert_eq!(held(&w, &t, &num(57), None), Some(Held::Input(input(0x9000, 2, 0))));
-        assert_eq!(held(&w, &t, &num(114), None), None, "the offset the entry scales to is not the number");
-        // Past 100 the entry is the remainder, and the number is what the remainder was taken from: ldrh w9, [x0] (157)
-        let three = [
-            (0x79400009u32, &[(0, 0x9000)][..]), (mov(10, 100), &[(9, 157)]), (0x1aca092b, &[(10, 100)]), (0x1b0aa56c, &[(11, 1)]), (0x90000048, &[(12, 57)]),
-            (0x91004108, &[(8, 0x4000)]), (0x786c7900, &[(8, 0x4010)]), (NOP, &[(0, 0x3731)]),
-        ];
-        let w = win(&three);
-        let t = trace_back(&w, 6, &address_seed(&w[6]));
-        assert_eq!(held(&w, &t, &num(157), None), Some(Held::Input(input(0x9000, 2, 0))));
-        // The same index added as a byte offset is passed over as it always was: lsl x13, x12, #1; ldrb w0, [x8, x13]
-        let bytes = [
-            (0x79400009u32, &[(0, 0x9000)][..]), (mov(10, 100), &[(9, 57)]), (0x1aca092b, &[(10, 100)]), (0x1b0aa56c, &[(11, 0)]), (0x90000048, &[(12, 57)]),
-            (0x91004108, &[(8, 0x4000)]), (0xd37ff98d, &[(8, 0x4010)]), (0x386d6900, &[(13, 114)]), (NOP, &[(0, 0x31)]),
-        ];
-        let w = win(&bytes);
-        let t = trace_back(&w, 7, &address_seed(&w[7]));
-        assert_eq!(t.end, End::Done);
-        assert_eq!(held(&w, &t, &num(114), None), None, "2 * 57 is a byte offset, and equal to a number by chance");
-        assert_eq!(held(&w, &t, &num(57), None), Some(Held::Input(input(0x9000, 2, 0))));
-    }
-
-    #[test]
-    fn a_base_that_equals_the_number_is_no_entry_number() {
-        // movz w4, #57; ldr x6, [x1] (a pointer that happens to be 57); ldrh w0, [x6, x4, lsl #1]: the entry is 57, the base is no entry
-        let spec = [(mov(4, 57), &[(1, 0x9000)][..]), (0xf9400026, &[(4, 57)]), (0x786478c0, &[(6, 57)]), (NOP, &[(0, 0x3131)])];
-        let w = win(&spec);
-        let t = trace_back(&w, 2, &address_seed(&w[2]));
-        assert_eq!(t.end, End::Done);
-        assert_eq!(held(&w, &t, &num(57), None), Some(Held::Constant(constant(0, 57, 4))));
-    }
-
-    /// What every test of the bound checks first, before it builds a window as long as the bound: a side costs a debug build 1 to 2 KiB of
-    /// stack, a test thread has 2 MiB, and the bound must leave most of it.
-    fn the_bound_leaves_a_debug_test_thread_most_of_its_stack() {
-        let bound = std::hint::black_box(HELD_DEPTH);
-        assert!(bound <= 512, "{bound} sides is more than a 2 MiB stack holds with room to spare");
-    }
-
-    /// Two chains of `k` adds, one from 1 and one from 1000, then their sum: the number 7 is the result of step 6 of the first.
-    fn two_chains(k: usize) -> Option<Held> {
-        let mut spec: Vec<(u32, Vec<(u8, u64)>)> = vec![(mov(10, 1), vec![])];
-        spec.extend((1..=k).map(|i| (0x1100_054au32, vec![(10, i as u64)])));
-        spec.push((mov(11, 1000), vec![(10, k as u64 + 1)]));
-        spec.extend((1..=k).map(|i| (0x1100_056bu32, vec![(11, 999 + i as u64)])));
-        spec.push((0x0b0b_0140, vec![(11, 1000 + k as u64)]));
-        spec.push((NOP, vec![(0, 2 * k as u64 + 1001)]));
-        let spec: Vec<(u32, &[(u8, u64)])> = spec.iter().map(|(w, s)| (*w, s.as_slice())).collect();
-        held_in(&spec, 0, None, 7)
-    }
-
-    #[test]
-    fn the_depth_of_one_side_does_not_count_against_the_next() {
-        the_bound_leaves_a_debug_test_thread_most_of_its_stack();
-        // Each chain is walked 200 sides deep, which is under the bound alone and over it together.
-        assert_eq!(two_chains(200), Some(Held::Step(6)));
-    }
-
-    /// A table whose base is `adrp` and `kb` adds of 16, and whose index is the entry 57 made by a shift and an add to an `adrp` address, with
-    /// `ki` adds of 16 on top: the number 57 is the constant the entry was shifted from.
-    fn table_chain(kb: usize, ki: usize) -> Option<Held> {
-        let mut spec: Vec<(u32, Vec<(u8, u64)>)> = vec![
-            (mov(4, 57), vec![]), (0x531f7885, vec![(4, 57)]), (0x9000_0029, vec![(5, 114)]), (0x8b05_0129, vec![(9, 0x4000)]),
-        ];
-        spec.extend((0..ki).map(|i| (0x9100_4129u32, vec![(9, 0x4072 + 16 * i as u64)])));
-        spec.push((0x9000_0026, vec![(9, 0x4072 + 16 * ki as u64)]));
-        spec.extend((0..kb).map(|i| (0x9100_40c6u32, vec![(6, 0x4000 + 16 * i as u64)])));
-        spec.push((0x3869_68c0, vec![(6, 0x4000 + 16 * kb as u64)]));
-        spec.push((NOP, vec![(0, 0x31)]));
-        let spec: Vec<(u32, &[(u8, u64)])> = spec.iter().map(|(w, s)| (*w, s.as_slice())).collect();
-        let w = win(&spec);
-        let load = w.len() - 2;
-        let t = trace_back(&w, load, &address_seed(&w[load]));
-        assert_eq!(t.end, End::Done);
-        held(&w, &t, &num(57), None)
-    }
-
-    #[test]
-    fn a_long_chain_of_address_steps_is_bounded_and_one_does_not_count_against_the_next() {
-        the_bound_leaves_a_debug_test_thread_most_of_its_stack();
-        assert_eq!(table_chain(0, 0), Some(Held::Constant(constant(0, 57, 4))));
-        let entry = Some(Held::Constant(constant(0, 57, 4)));
-        // the entry is at the bottom of the index's chain: found while the chain is within the bound, and not known once it is not (the
-        // index's own steps and the side behind it are two of the sides the bound counts)
-        assert_eq!(table_chain(0, HELD_DEPTH - 2), entry);
-        assert_eq!(table_chain(0, HELD_DEPTH - 1), None);
-        assert_eq!(table_chain(0, 1000), None);
-        // the base chain beside it leads nowhere, but a chain past the bound is a doubt, and the entry beside it is not known either
-        assert_eq!(table_chain(HELD_DEPTH, 0), entry);
-        assert_eq!(table_chain(HELD_DEPTH + 1, 0), None);
-        assert_eq!(table_chain(1000, 0), None);
-        // the base chain is walked first, and its depth is not carried over to the entry's
-        assert_eq!(table_chain(200, 200), entry);
-    }
-
-    /// `movz w0, #1` and `add w0, w0, #1` k times: w0 is k + 1 at the end, the number 7 is the result of step 6.
-    fn counted(k: usize) -> Option<Held> {
-        let sets: Vec<Vec<(u8, u64)>> = (0..=k + 1).map(|i| if i == 0 { Vec::new() } else { vec![(0, i as u64)] }).collect();
-        let mut spec: Vec<(u32, &[(u8, u64)])> = vec![(mov(0, 1), &sets[0])];
-        spec.extend((1..=k).map(|i| (0x1100_0400u32, sets[i].as_slice())));
-        spec.push((NOP, &sets[k + 1]));
-        held_in(&spec, 0, None, 7)
-    }
-
-    #[test]
-    fn a_long_chain_of_steps_is_not_known_and_does_not_overflow_the_stack() {
-        the_bound_leaves_a_debug_test_thread_most_of_its_stack();
-        assert_eq!(counted(7), Some(Held::Step(6)));
-        // The number 7 is behind the 7th step to the last; the walk goes one side deeper for each step between, so it gives up at the length
-        // where the sides it has entered are as many as the bound, and answers every length before it.
-        let first = HELD_DEPTH + 7;
-        assert_eq!(counted(100), Some(Held::Step(6)));
-        assert_eq!(counted(first - 1), Some(Held::Step(6)));
-        assert_eq!(counted(first), None);
-        assert_eq!(counted(first + 1), None);
-        // The walk at the bound fits half the stack a debug test thread has (it needs between a quarter and a half), and past it nothing is walked
-        let small = |k: usize| std::thread::Builder::new().stack_size(1024 * 1024).spawn(move || counted(k)).unwrap().join().unwrap();
-        assert_eq!(small(first - 1), Some(Held::Step(6)));
-        assert_eq!(small(2000), None);
-        // A chain of 2000 steps overflowed a debug build's test thread before the walk had a bound
-        assert_eq!(counted(2000), None);
-        assert_eq!(counted(4090), None);
-    }
-
-    /// The units digit of the number 57 with 1 taken from it, '8' of 56, where the 1 is `2 - 1` made `k` times over, and every subtraction's result goes
-    /// through `hops` adds of 0: ldr w9, [x20] (57); ldr w1, [x20, #4] (1); movz w2, #2; k times sub w1, w2, w1 and hops times add w1, w1, #0;
-    /// sub w3, w9, w1; orr w0, w3, #0x30. What each subtraction takes away is made by the one before.
-    fn subtractions(k: usize, hops: usize) -> Option<Held> {
-        let mut s = Seq::new(&[(20, 0x9000)]).then(0xb940_0289, &[(9, 57)]).then(0xb940_0681, &[(1, 1)]).then(mov(2, 2), &[(2, 2)]);
-        for _ in 0..k {
-            s = s.then(0x4b01_0041, &[(1, 1)]);
-            for _ in 0..hops { s = s.then(0x1100_0021, &[(1, 1)]); }
-        }
-        held_text(&s.then(0x4b01_0123, &[(3, 56)]).then(0x321c_0460, &[(0, 0x38)]).end(), 0x38, 57)
-    }
-
-    #[test]
-    fn a_long_chain_of_subtractions_is_not_known_and_does_not_overflow_the_stack() {
-        the_bound_leaves_a_debug_test_thread_most_of_its_stack();
-        let read = Some(Held::Input(input(0x9000, 4, 0)));
-        assert_eq!(subtractions(100, 0), read);
-        // The first of `k + 1` subtractions is one call deep, and one more for each that it takes away
-        assert_eq!(subtractions(HELD_DEPTH - 1, 0), read);
-        assert_eq!(subtractions(HELD_DEPTH, 0), None);
-        // An add between two of them is a call as well
-        assert_eq!(subtractions(HELD_DEPTH / 5, 5), read);
-        assert_eq!(subtractions(HELD_DEPTH / 5 + 1, 5), None);
-        // The search at its bound fits half the stack a debug test thread has, whichever way it gets there, and 4000 subtractions overflowed all of it
-        let on = |stack: usize, k: usize, hops: usize| std::thread::Builder::new().stack_size(stack).spawn(move || subtractions(k, hops)).unwrap().join().unwrap();
-        assert_eq!([on(1024 * 1024, 300, 0), on(1024 * 1024, 300, 5)], [None, None]);
-        assert_eq!(on(2 * 1024 * 1024, 4000, 0), None);
-    }
-
-    #[test]
-    fn zero_is_a_number_nobody_can_name() {
-        // str wzr, [sp, #4]; ldr w1, [sp, #4]: a 0 that no step made. With the number 7 beside it, mul w0, w1, w2: the 7 is found.
-        let seven = [
-            (0xb90007ffu32, &[][..]), (0xb94007e1, &[]), (mov(2, 7), &[(1, 0)]), (0x1b027c20, &[(2, 7)]), (0x321c0400, &[(0, 0)]), (NOP, &[(0, 0x30)]),
-        ];
-        assert_eq!(held_in(&seven, 0, None, 7), Some(Held::Constant(constant(2, 7, 4))));
-        // For the number 0 the same zero could be it, and is not known: madd w0, w1, w2, w3 of 0 * 0 + 1 beside a movz of 0
-        let zero = [
-            (0xb90007ffu32, &[][..]), (0xb94007e1, &[]), (mov(2, 0), &[(1, 0)]), (mov(3, 1), &[(2, 0)]), (0x1b020c20, &[(3, 1)]), (0x321c0400, &[(0, 1)]),
-            (NOP, &[(0, 0x31)]),
-        ];
-        assert_eq!(held_in(&zero, 0, None, 0), None);
+    /// `n % by` in w12, `n` made by step 4 (`less_one_plus_flag`), and the address of a table in x6: mov w8, w0; mov w10, #by; udiv w11, w8, w10;
+    /// msub w12, w11, w10, w8; adrp x6; add x6, x6, #16.
+    fn left_by(n: u64, by: u32) -> Seq {
+        let (q, r) = (n / u64::from(by), n % u64::from(by));
+        less_one_plus_flag(n).then(0x2a00_03e8, &[(8, n)]).then(mov(10, by), &[(10, u64::from(by))]).then(0x1aca_090b, &[(11, q)]).then(0x1b0a_a16c, &[(12, r)])
+            .then(0x9000_0006, &[(6, 0x4000)]).then(0x9100_40c6, &[(6, 0x4010)])
     }
 
     #[test]
     fn a_table_entry_is_held_by_the_number_its_index_was_made_from() {
-        // A pointer into a table made by an add of the base and an index: movz w4, #57; adrp x6; add x6, x6, #16; lsl w9, w4, #1;
-        // add x8, x6, x9; ldrb w0, [x8]. The index is 114, and 114 is the number if that is what the window is asked about.
-        let table = [
-            (mov(4, 57), &[][..]), (0x90000026, &[(4, 57)]), (0x910040c6, &[(6, 0x4000)]), (0x531f7889, &[(6, 0x4010)]), (0x8b0900c8, &[(9, 114)]),
-            (0x39400100, &[(8, 0x4082)]), (NOP, &[(0, 0x31)]),
-        ];
-        let w = win(&table);
-        let t = trace_back(&w, 5, &address_seed(&w[5]));
-        assert_eq!(t.end, End::Done);
-        assert_eq!(held(&w, &t, &num(114), None), None, "the index equals 114, and was made from 57");
-        assert_eq!(held(&w, &t, &num(57), None), Some(Held::Constant(constant(0, 57, 4))));
-        // A base built by adding an offset to the code's address is no number even if the offset is the number: movz w10, #16; adrp x6;
-        // add x6, x6, x10; add x6, x6, #8; movz w8, #3; ldrh w0, [x6, x8, lsl #1]
-        let offset = [
-            (mov(10, 16), &[][..]), (0x90000026, &[(10, 16)]), (0x8b0a00c6, &[(6, 0x4000)]), (0x910020c6, &[(6, 0x4010)]), (mov(8, 3), &[(6, 0x4018)]),
-            (0x786878c0, &[(8, 3)]), (NOP, &[(0, 0x3131)]),
-        ];
-        let w = win(&offset);
-        let t = trace_back(&w, 5, &address_seed(&w[5]));
-        assert_eq!(t.end, End::Done);
-        assert_eq!(held(&w, &t, &num(16), None), None);
-        // A pointer read from memory beside an index made from the number: movz w4, #57; ldr x6, [x1]; lsl w8, w4, #1; ldrh w0, [x6, x8, lsl #1]
-        let loaded = [
-            (mov(4, 57), &[(1, 0x9000)][..]), (0xf9400026, &[(4, 57)]), (0x531f7888, &[(6, 0xb000)]), (0x786878c0, &[(8, 114)]), (NOP, &[(0, 0x3131)]),
-        ];
-        let w = win(&loaded);
-        let t = trace_back(&w, 3, &address_seed(&w[3]));
-        assert_eq!(t.end, End::Done);
-        assert_eq!(held(&w, &t, &num(57), None), Some(Held::Constant(constant(0, 57, 4))));
-        // A byte offset that is a constant says nothing about the number: movz w8, #3; adrp x6; add x6, x6, #16; ldrb w0, [x6, x8]
-        let fixed = [(mov(8, 3), &[][..]), (0x90000026, &[(8, 3)]), (0x910040c6, &[(6, 0x4000)]), (0x386868c0, &[(6, 0x4010)]), (NOP, &[(0, 0x31)])];
-        let w = win(&fixed);
-        let t = trace_back(&w, 3, &address_seed(&w[3]));
-        assert_eq!(held(&w, &t, &num(3), None), None);
+        let made = Some(Held::Step(4));
+        // An entry for each digit: ldrb w0, [x6, w12, uxtw]; or add x13, x6, x12; ldrb w0, [x13]
+        for n in [0u64, 5, 9, 57, 50, 1057] {
+            let c = 0x30 + n % 10;
+            assert_eq!(held_entry(left_by(n, 10).then(0x386c_48c0, &[(0, c)]), 0, n as i64), made, "{n}");
+            assert_eq!(held_entry(left_by(n, 10).then(0x8b0c_00cd, &[(13, 0x4010 + n % 10)]).then(0x3940_01a0, &[(0, c)]), 0, n as i64), made, "{n}");
+        }
+        // Pairs of digits, by the ways compilers have of reading the first or the second of one.
+        for n in [0u64, 7, 57, 99, 100, 1057, 1000] {
+            let r = n % 100;
+            let s = || left_by(n, 100);
+            let ways = [
+                s().then(0x531f_798d, &[(13, 2 * r)]).then(0x386d_68c0, &[(0, 0x30)]), // lsl w13, w12, #1; ldrb w0, [x6, x13]
+                s().then(0x0b0c_018d, &[(13, 2 * r)]).then(0x386d_68c0, &[(0, 0x30)]), // add w13, w12, w12
+                s().then(0x2a0c_03ee, &[(14, r)]).then(0x0b0e_018d, &[(13, 2 * r)]).then(0x386d_68c0, &[(0, 0x30)]), // mov w14, w12; add w13, w12, w14
+                s().then(0xd37f_7d8d, &[(13, 2 * r)]).then(0x386d_68c0, &[(0, 0x30)]), // ubfiz x13, x12, #1, #32
+                s().then(0x531f_798d, &[(13, 2 * r)]).then(0x3200_01ad, &[(13, 2 * r + 1)]).then(0x386d_68c0, &[(0, 0x30)]), // lsl w13, w12, #1; orr w13, w13, #1
+                s().then(0x8b2c_44cd, &[(13, 0x4010 + 2 * r)]).then(0x3940_05a0, &[(0, 0x30)]), // add x13, x6, w12, uxtw #1; ldrb w0, [x13, #1]
+                s().then(0x786c_78c0, &[(0, 0x3030)]), // ldrh w0, [x6, x12, lsl #1]
+                s().then(mov(14, 2), &[(14, 2)]).then(mov(15, 1), &[(15, 1)]).then(0x9bae_3d8d, &[(13, 2 * r + 1)]).then(0x386d_68c0, &[(0, 0x30)]), // umaddl x13, w12, w14, x15
+                s().then(mov(14, 2), &[(14, 2)]).then(0x9bae_198d, &[(13, 0x4010 + 2 * r)]).then(0x3940_01a0, &[(0, 0x30)]), // umaddl x13, w12, w14, x6
+            ];
+            for (k, way) in ways.into_iter().enumerate() {
+                assert_eq!([0, 1].map(|place| held_entry(way.clone(), place, n as i64)), [made; 2], "{n}, way {k}");
+                if n > 100 { assert_eq!(held_entry(way, 2, n as i64), None, "{n}, way {k}: a digit of another pair"); }
+            }
+        }
+        // An index of two bytes of a register: ldrh w0, [x6, x12, lsl #1] after and x12, x12, #0xffff
+        assert_eq!(held_entry(left_by(57, 100).then(0x9240_3d8c, &[(12, 57)]).then(0x786c_78c0, &[(0, 0x3735)]), 0, 57), made);
     }
 
     #[test]
-    fn a_number_that_is_halves_of_two_stores_is_not_the_last_of_them() {
-        // movz w2, #0x12; movz w1, #0x34; strh w2, [sp, #10]; strh w1, [sp, #8]; ldr w0, [sp, #8]: the word is 0x120034. The newest step in its
-        // trail made 0x34, which is not what the register holds.
-        let halves = [
-            (mov(2, 0x12), &[][..]), (mov(1, 0x34), &[(2, 0x12)]), (0x790017e2, &[(1, 0x34)]), (0x790013e1, &[]), (0xb9400be0, &[]), (0x321c0400, &[(0, 0x12_0034)]),
-            (NOP, &[(0, 0x12_0034)]),
-        ];
-        assert_eq!(held_in(&halves, 0, None, 0x34), None);
-        assert_eq!(held_in(&halves, 0, None, 0x12_0034), None);
-        // A word read from memory, stored, and its top byte overwritten with zero: it is not what was read. ldr w1, [x4]; str w1, [sp, #8];
-        // strb wzr, [sp, #11]; ldr w0, [sp, #8]
-        let zeroed = [
-            (0xb9400081u32, &[(4, 0x9000)][..]), (0xb9000be1, &[(1, 0x0102_0304)]), (0x39002fff, &[]), (0xb9400be0, &[]), (0x321c0400, &[(0, 0x0002_0304)]),
-            (NOP, &[(0, 0x0002_0334)]),
-        ];
-        assert_eq!(held_in(&zeroed, 0, None, 0x0102_0304), None);
+    fn a_number_that_is_its_own_index_is_where_it_was_made() {
+        // The tail of a formatter, with no division left. adrp x6; add x6, x6, #16; then
+        let tail = |n: u64| less_one_plus_flag(n).then(0x9000_0006, &[(6, 0x4000)]).then(0x9100_40c6, &[(6, 0x4010)]);
+        // `pairs[n]`: ldrh w0, [x6, x0, lsl #1], and with the shift in an add: add x6, x6, x0, lsl #1; ldrh w0, [x6]
+        for n in [57, 7, 0] {
+            assert_eq!(held_entry(tail(n).then(0x7860_78c0, &[(0, 0x3735)]), 0, n as i64), Some(Held::Step(4)), "{n}");
+            assert_eq!(held_entry(tail(n).then(0x8b00_04c6, &[(6, 0x4010 + 2 * n)]).then(0x7940_00c0, &[(0, 0x3735)]), 0, n as i64), Some(Held::Step(4)), "{n}");
+        }
+        // A counter that is 1 at the entry '1': adrp x8; add x8, x8, #16; mov x9, #0; add x9, x9, #1; ldrh w0, [x8, x9, lsl #1], or lsl x10, x9, #1 and
+        // ldrh w0, [x8, x10]. The entry is the counter's, whatever the counter is for.
+        let counter = || Seq::new(&[]).then(0x9000_0048, &[(8, 0x4000)]).then(0x9100_4108, &[(8, 0x4010)]).then(0xd280_0009, &[(9, 0)]).then(0x9100_0529, &[(9, 1)]);
+        assert_eq!(held_entry(counter().then(0x7869_7900, &[(0, 0x31)]), 0, 1), Some(Held::Step(3)));
+        assert_eq!(held_entry(counter().then(0xd37f_f92a, &[(10, 2)]).then(0x786a_6900, &[(0, 0x31)]), 0, 1), Some(Held::Step(3)));
+        // `LUT[2 * n]` of n = x - 1 + (y != 0) with the 1 folded into the address: adrp x6; add x6, x6, #14; add x13, x6, w8, uxtw #1; ldrb w0, [x13]; and
+        // `digits[n]`: ldrb w0, [x6, w8, uxtw]. The number is in no register, and x equals it.
+        let folded = |n: u64| plus_flag(n).then(0x9000_0006, &[(6, 0x4000)]).then(0x9100_38c6, &[(6, 0x400e)]);
+        assert_eq!([0, 1].map(|place| held_entry(folded(57).then(0x8b28_44cd, &[(13, 0x4082)]).then(0x3940_01a0, &[(0, 0x35)]), place, 57)), [None; 2]);
+        assert_eq!(held_entry(folded(5).then(0x3868_48c0, &[(0, 0x35)]), 0, 5), None);
     }
 
     #[test]
-    fn the_bits_of_a_float_are_not_an_integer() {
-        // fmov d0, #7.0; fmov x0, d0; orr w0, w0, #0x30: the integer 0x401c000000000000 is where the float's bits are, and no place for it
-        let bits = 7.0f64.to_bits() as i64;
-        let spec = [(0x1e639000u32, &[][..]), (0x9e660000, &[]), (0x321c0400, &[(0, bits as u64)]), (NOP, &[(0, bits as u64 | 0x30)])];
-        assert_eq!(held_in(&spec, 0, None, bits), None);
+    fn an_index_that_no_division_left_is_not_a_digit() {
+        let base = |s: Seq| s.then(0x9000_0006, &[(6, 0x4000)]).then(0x9100_40c6, &[(6, 0x4010)]);
+        // `digits[n]` of a number of one digit: ldrb w0, [x6, w0, uxtw]
+        assert_eq!(held_entry(base(less_one_plus_flag(5)).then(0x3860_48c0, &[(0, 0x35)]), 0, 5), None);
+        // which reads as the loop that copies `"v1"` does: mov x8, #0; ldrb w0, [x6, x8]; add x8, x8, #1; ldrb w0, [x6, x8]
+        let copy = base(Seq::new(&[])).then(0xd280_0008, &[(8, 0)]).then(0x3868_68c0, &[(0, 0x76)]).then(0x9100_0508, &[(8, 1)]).then(0x3868_68c0, &[(0, 0x31)]);
+        assert_eq!(held_entry(copy, 0, 1), None);
+        // With the division it is a digit, and through a copy of what is left: mov w13, w12; ldrb w0, [x6, w13, uxtw]
+        assert_eq!(held_entry(left_by(5, 10).then(0x2a0c_03ed, &[(13, 5)]).then(0x386d_48c0, &[(0, 0x35)]), 0, 5), Some(Held::Step(4)));
+        // A 5 left of 5 without 10 times a loaded 0 is not left by a division: ldr w8, [x4]; mov w10, #10; ldr w11, [x4, #4]; msub w12, w11, w10, w8
+        let data = Seq::new(&[(4, 0x9000)]).then(0xb940_0088, &[(8, 5)]).then(0x5280_014a, &[(10, 10)]).then(0xb940_048b, &[(11, 0)]).then(0x1b0a_a16c, &[(12, 5)]);
+        assert_eq!(held_entry(base(data).then(0x386c_48c0, &[(0, 0x35)]), 0, 5), None);
+    }
+
+    #[test]
+    fn the_number_0_is_known_by_an_index_that_the_code_says_it_is() {
+        for n in [0, 10] { assert_eq!(held_entry(left_by(n, 10).then(0x386c_48c0, &[(0, 0x30)]), 0, n as i64), Some(Held::Step(4)), "{n}"); }
+        // The offset of a pair, and a zero register added: ldr w9, [x4] (0); lsl w8, w9, #1; add x8, x8, xzr; adrp x6; add x6, x6, #16; ldrb w0, [x6, x8]
+        let read_0 = || Seq::new(&[(4, 0x9000), (5, 0xa000)]).then(0xb940_0089, &[(9, 0)]).then(0x531f_7928, &[(8, 0)]);
+        let table = |s: Seq| held_entry(s.then(0x9000_0026, &[(6, 0x4000)]).then(0x9100_40c6, &[(6, 0x4010)]).then(0x3868_68c0, &[(0, 0x30)]), 0, 0);
+        assert_eq!([table(read_0()), table(read_0().then(0x8b1f_0108, &[(8, 0)]))], [read(0x9000, 4, 0), None]);
+        // a second 0 from memory, plain and shifted: ldr w1, [x4]; ldr w2, [x5]; add x8, x1, x2, and add x8, x1, x2, lsl #1
+        let two = |word: u32| Seq::new(&[(4, 0x9000), (5, 0xa000)]).then(0xb940_0081, &[(1, 0)]).then(0xb940_00a2, &[(2, 0)]).then(word, &[(8, 0)]);
+        assert_eq!([0x8b02_0028, 0x8b02_0428].map(|word| table(two(word))), [None; 2]);
+        // 5 and the zero register: ldr x9, [x4] (5); and x8, x9, xzr
+        assert_eq!(table(Seq::new(&[(4, 0x9000)]).then(0xf940_0089, &[(9, 5)]).then(0x8a1f_0128, &[(8, 0)])), None);
+        // `remaining = (start + len) - pos` with a start of 0, as Rust's `Display` reads its pair: ldr w1, [x4] (0); ldr w3, [x5] (5); add w2, w1, w3;
+        // ldr w4, [x5, #4] (5); sub w9, w2, w4; ubfiz w8, w9, #1, #4
+        let remaining = Seq::new(&[(4, 0x9000), (5, 0xa000)]).then(0xb940_0081, &[(1, 0)]).then(0xb940_00a3, &[(3, 5)]).then(0x0b03_0022, &[(2, 5)]).then(0xb940_04a4, &[(4, 5)])
+            .then(0x4b04_0049, &[(9, 0)]).then(0x531f_0d28, &[(8, 0)]);
+        assert_eq!(table(remaining), Some(Held::Step(4)));
+        // a constant whose low word is 0, and a number that is more than its low word: movz x9, #0x19, lsl #32; ldr w13, [x7] (0); add w8, w9, w13
+        let wide = Seq::new(&[(7, 0xb000)]).then(0xd2c0_0329, &[(9, 0x19_0000_0000)]).then(0xb940_00ed, &[(13, 0)]).then(0x0b0d_0128, &[(8, 0)])
+            .then(0x9000_0026, &[(6, 0x4000)]).then(0x9100_40c6, &[(6, 0x4010)]).then(0x3868_68c0, &[(0, 0x30)]);
+        assert_eq!([0, 1].map(|place| held_entry(wide.clone(), place, 0x19_0000_0000)), [None; 2]);
+    }
+
+    #[test]
+    fn an_address_that_is_not_a_table_and_one_index_is_not_known() {
+        let base = |s: Seq| s.then(0x9000_0006, &[(6, 0x4000)]).then(0x9100_40c6, &[(6, 0x4010)]);
+        // An offset with data in it, 2 * 99 + 1 = 199, which is no more the number 199 than it is the pair 99: ldr w9, [x4] (99); lsl w8, w9, #1;
+        // orr w8, w8, #1; ldr w11, [x7]; then add x8, x8, x11 of a loaded 0, or orr x8, x8, x11 of a loaded 1
+        for (word, data) in [(0x8b0b_0108, 0), (0xaa0b_0108, 1)] {
+            let s = base(Seq::new(&[(4, 0x9000), (7, 0xb000)]).then(0xb940_0089, &[(9, 99)]).then(0x531f_7928, &[(8, 198)]).then(0x3200_0108, &[(8, 199)]).then(0xb940_00eb, &[(11, data)])
+                .then(word, &[(8, 199)])).then(0x3868_68c0, &[(0, 0x39)]);
+            for n in [99, 199] { assert_eq!([0, 1].map(|place| held_entry(s.clone(), place, n)), [None; 2], "{n}, {data}"); }
+        }
+        // Without it, 99 is where it was read and 199 is nowhere
+        let s = base(Seq::new(&[(4, 0x9000)]).then(0xb940_0089, &[(9, 99)]).then(0x531f_7928, &[(8, 198)]).then(0x3200_0108, &[(8, 199)])).then(0x3868_68c0, &[(0, 0x39)]);
+        assert_eq!([99, 199].map(|n| held_entry(s.clone(), 0, n)), [read(0x9000, 4, 0), None]);
+        // `XD[upper][n]`, a table of rows, with upper and n both 1: ldr w1, [x4]; ldr w2, [x5]; adrp x6; add x6, x6, #16; add x6, x6, x2, lsl #4; then
+        // ldrb w0, [x6, w1, uxtw]; or add x13, x6, w1, uxtw; ldrb w0, [x13]. Two registers are in the address, and the code does not say which is the digit.
+        let row = || base(Seq::new(&[(4, 0x9000), (5, 0xa000)]).then(0xb940_0081, &[(1, 1)]).then(0xb940_00a2, &[(2, 1)])).then(0x8b02_10c6, &[(6, 0x4020)]);
+        assert_eq!(held_entry(row().then(0x3861_48c0, &[(0, 0x31)]), 0, 1), None);
+        assert_eq!(held_entry(row().then(0x8b21_40cd, &[(13, 0x4021)]).then(0x3940_01a0, &[(0, 0x31)]), 0, 1), None);
+        // A table that is not the code's: ldr x6, [x5]; ldr w1, [x4]; ldrb w0, [x6, w1, uxtw]
+        let loaded = Seq::new(&[(4, 0x9000), (5, 0xa000)]).then(0xf940_00a6, &[(6, 0xb000)]).then(0xb940_0081, &[(1, 5)]).then(0x3861_48c0, &[(0, 0x35)]);
+        assert_eq!(held_entry(loaded, 0, 5), None);
+        // Two addresses of the code, one added to the other: adrp x2; ldr w1, [x4]; add x2, x2, x1; adrp x6; add x6, x6, #16; ldrb w0, [x6, x2]
+        let two = base(Seq::new(&[(4, 0x9000)]).then(0x9000_0002, &[(2, 0x4000)]).then(0xb940_0081, &[(1, 5)]).then(0x8b01_0042, &[(2, 0x4005)])).then(0x3862_68c0, &[(0, 0x35)]);
+        assert_eq!(held_entry(two, 0, 5), None);
+        // An entry of a table with no index: ldrb w0, [x6]
+        assert_eq!(held_entry(base(Seq::new(&[])).then(0x3940_00c0, &[(0, 0x35)]), 0, 5), None);
+        // An index that is three times the pair, and a pair that is nine times something: add w13, w12, w12, lsl #1, and add w13, w12, w12, lsl #3; ldrb w0, [x6, x13]
+        for (word, times) in [(0x0b0c_058d, 3), (0x0b0c_0d8d, 9)] {
+            assert_eq!([0, 1].map(|place| held_entry(left_by(57, 100).then(word, &[(13, 57 * times)]).then(0x386d_68c0, &[(0, 0x35)]), place, 57)), [None; 2]);
+        }
+    }
+
+    #[test]
+    fn an_index_is_what_the_step_that_adds_it_reads_of_it() {
+        let table = |s: Seq| s.then(0x9000_000c, &[(12, 0x4000)]).then(0x9100_418c, &[(12, 0x4010)]);
+        // `LUT[2 * (uint32_t)v]` with v = x + (1 << 32), x = 57: ldr w1, [x4]; mov x2, #1 << 32; add x0, x1, x2; adrp x12; add x12, x12, #16;
+        // add x13, x12, w0, uxtw #1; ldrb w15, [x13, #1]. The low word is x's, and holds the 57 that x does.
+        let low_word = table(Seq::new(&[(4, 0x9000)]).then(0xb940_0081, &[(1, 57)]).then(0xd2c0_0022, &[(2, 1 << 32)]).then(0x8b02_0020, &[(0, 1 << 32 | 57)]))
+            .then(0x8b20_458d, &[(13, 0x4082)]).then(0x3940_05af, &[(15, 0x37)]);
+        assert_eq!(held_entry(low_word, 0, 57), None);
+        // Of a number that is more than a word, whose low word is its last digit: ldr x0, [x1]; mov x8, x0; mov w10, #10; udiv x11, x8, x10; then
+        // msub w12, w11, w10, w8 and a table's entry, or a character. 5 * 2^32 + 5 is 21474836485.
+        let n = 5u64 << 32 | 5;
+        let wide = Seq::new(&[(1, 0x9000)]).then(0xf940_0020, &[(0, n)]).then(0xaa00_03e8, &[(8, n)]).then(0x5280_014a, &[(10, 10)]).then(0x9aca_090b, &[(11, n / 10)])
+            .then(0x1b0a_a16c, &[(12, 5)]);
+        assert_eq!(held_text(wide.clone().then(0x321c_0580, &[(0, 0x35)]), 0, n as i64), read(0x9000, 8, 0));
+        assert_eq!(held_entry(wide.then(0x9000_0006, &[(6, 0x4000)]).then(0x9100_40c6, &[(6, 0x4010)]).then(0x386c_48c0, &[(0, 0x35)]), 0, n as i64), read(0x9000, 8, 0));
+        // and the same number with its low word 0: the 0 of 42949672960
+        let n = 10u64 << 32;
+        let zero = Seq::new(&[(1, 0x9000)]).then(0xf940_0020, &[(0, n)]).then(0xaa00_03e8, &[(8, n)]).then(0x5280_014a, &[(10, 10)]).then(0x9aca_090b, &[(11, n / 10)])
+            .then(0x1b0a_a16c, &[(12, 0)]).then(0x321c_0580, &[(0, 0x30)]);
+        assert_eq!(held_text(zero, 0, n as i64), read(0x9000, 8, 0));
+    }
+
+    #[test]
+    fn a_negative_index_is_a_digit_of_a_negative_number() {
+        // `(T + 9)[n - n / 10 * 10]` with T = "9876543210123456789", as clang -O2 compiles it: adrp x10; add x10, x10, #16; mov w8, #0x66666667; mov w9, #-10;
+        // smull x11, w0, w8; asr x11, x11, #34; add w11, w11, w11, lsr #31; madd w12, w11, w9, w0; then add x12, x10, w12, sxtw and ldrb w12, [x12, #9], or
+        // ldrb w12, [x10, w12, sxtw]
+        let word = |v: i32| u64::from(v as u32);
+        for n in [-57, 57, -7, 7] {
+            let (product, q) = (i64::from(n) * 0x6666_6667, n / 10);
+            let digit = less_one_plus_flag(word(n)).then(0x9000_000a, &[(10, 0x4000)]).then(0x9100_414a, &[(10, 0x4010)]).then(0x528c_cce8, &[(8, 0x6667)])
+                .then(0x72ac_ccc8, &[(8, 0x6666_6667)]).then(0x1280_0129, &[(9, word(-10))]).then(0x9b28_7c0b, &[(11, product as u64)]).then(0x9362_fd6b, &[(11, (product >> 34) as u64)])
+                .then(0x0b4b_7d6b, &[(11, word(q))]).then(0x1b09_016c, &[(12, word(n - q * 10))]);
+            let added = digit.clone().then(0x8b2c_c14c, &[(12, (0x4010 + i64::from(n - q * 10)) as u64)]).then(0x3940_258c, &[(12, 0x37)]);
+            let loaded = digit.then(0x386c_c94c, &[(12, 0x37)]);
+            assert_eq!([held_entry(added, 0, i64::from(n)), held_entry(loaded, 0, i64::from(n))], [Some(Held::Step(4)); 2], "{n}");
+        }
+    }
+
+    #[test]
+    fn a_number_that_is_the_reciprocal_it_is_divided_by_is_in_two_places_when_both_are_constants() {
+        // The tens digit of 3435973837, which is 0xcccccccd, the multiplier of a division by ten: <x0>; mov x8, x0; movz w9, #0xcccd; movk w9, #0xcccc, lsl #16;
+        // mov w10, #10; then twice umull x12, w8, w9; lsr x12, x12, #35, with mov x8, x12 between; msub w13, w12, w10, w8; orr w0, w13, #0x30.
+        let n = 0xcccc_cccdu64;
+        let (q, qq) = (n / 10, n / 100);
+        let tens = |origin: Seq| {
+            held_text(origin.then(0xaa00_03e8, &[(8, n)]).then(0x5299_99a9, &[(9, 0xcccd)]).then(0x72b9_9989, &[(9, n)]).then(0x5280_014a, &[(10, 10)])
+                .then(0x9ba9_7d0c, &[(12, n * n)]).then(0xd363_fd8c, &[(12, q)]).then(0xaa0c_03e8, &[(8, q)]).then(0x9ba9_7d0c, &[(12, q * n)]).then(0xd363_fd8c, &[(12, qq)])
+                .then(0x1b0a_a18d, &[(13, q - 10 * qq)]).then(0x321c_05a0, &[(0, 0x33)]), 1, n as i64)
+        };
+        assert_eq!(tens(Seq::new(&[(1, 0x9000)]).then(0xb940_0020, &[(0, n)])), read(0x9000, 4, 0)); // ldr w0, [x1]
+        assert_eq!(tens(Seq::new(&[]).then(0x5299_99a0, &[(0, 0xcccd)]).then(0x72b9_9980, &[(0, n)])), None); // movz w0, #0xcccd; movk w0, #0xcccc, lsl #16
+    }
+
+    #[test]
+    fn the_immediate_of_a_logical_word_is_a_run_of_ones_in_each_element() {
+        let cases: &[(u32, &str, u64)] = &[
+            (0x1200_0820, "and w0, w1, #0x7", 7), (0x9240_3c42, "and x2, x2, #0xffff", 0xffff), (0x321c_0420, "orr w0, w1, #0x30", 0x30), (0x3200_01ad, "orr w13, w13, #0x1", 1),
+            (0x121b_0128, "and w8, w9, #0x20", 0x20), (0x1200_f020, "and w0, w1, #0x55555555", 0x5555_5555), (0x1200_9c20, "and w0, w1, #0xff00ff", 0xff_00ff),
+            (0x3201_0420, "orr w0, w1, #0x80000001", 0x8000_0001), (0x927f_f820, "and x0, x1, #0xfffffffffffffffe", !1),
+        ];
+        for &(word, name, want) in cases { assert_eq!(logical_immediate(word), want, "{name}"); }
+    }
+
+    #[test]
+    fn a_step_computes_from_one_register_and_the_code_what_its_word_says() {
+        // w1 is read from memory (0x105), w2 is the constant 6, w3 the constant 7, w4 a copy of w1 and w5 read from elsewhere, a 0; then the word, and the
+        // registers it computes from, with the bits of it that it reads, what it multiplies and divides by, and what it adds.
+        type Row = (u32, &'static str, &'static [(u8, u32, u128, u128, u64)]);
+        let cases: &[Row] = &[
+            (0x1100_c020, "add w0, w1, #0x30", &[(1, 32, 1, 1, 0x30)]), (0x1140_0420, "add w0, w1, #0x1, lsl #12", &[]), (0x5100_c020, "sub w0, w1, #0x30", &[]),
+            (0x321c_0420, "orr w0, w1, #0x30", &[(1, 32, 1, 1, 0x30)]), (0x3200_0020, "orr w0, w1, #0x1: a bit it has", &[]), (0x5200_0820, "eor w0, w1, #0x7", &[]),
+            (0x1200_0820, "and w0, w1, #0x7", &[(1, 3, 1, 1, 0)]), (0x7200_0820, "ands w0, w1, #0x7", &[(1, 3, 1, 1, 0)]), (0x1200_9c20, "and w0, w1, #0xff00ff", &[]),
+            (0x5302_7c20, "lsr w0, w1, #2", &[(1, 32, 1, 4, 0)]), (0xd342_fc20, "lsr x0, x1, #2", &[(1, 64, 1, 4, 0)]), (0x1302_7c20, "asr w0, w1, #2", &[(1, 32, 1, 4, 0)]),
+            (0x5302_3c20, "ubfx w0, w1, #2, #14", &[(1, 16, 1, 4, 0)]), (0x531f_7820, "lsl w0, w1, #1", &[(1, 31, 2, 1, 0)]), (0xd37d_f020, "lsl x0, x1, #3", &[(1, 61, 8, 1, 0)]),
+            (0x531f_0c20, "ubfiz w0, w1, #1, #4", &[(1, 4, 2, 1, 0)]), (0x9340_7c20, "sxtw x0, w1", &[(1, 32, 1, 1, 0)]), (0x331f_0820, "bfi w0, w1, #1, #3", &[]),
+            (0x1382_0c20, "extr w0, w1, w2, #3", &[]), (0x0b01_0820, "add w0, w1, w1, lsl #2", &[(1, 32, 5, 1, 0)]), (0x0b04_0020, "add w0, w1, w4", &[(1, 32, 2, 1, 0)]),
+            (0x0b02_0020, "add w0, w1, w2", &[]), (0x0b05_0020, "add w0, w1, w5: a 0 that is data", &[]), (0x0b41_7c20, "add w0, w1, w1, lsr #31", &[(1, 32, 1, 1, 0)]),
+            (0x0b41_7820, "add w0, w1, w1, lsr #30", &[(1, 32, 1, 1, 0)]), (0x4b01_0020, "sub w0, w1, w1", &[]), (0x1ac2_0820, "udiv w0, w1, w2", &[(1, 32, 1, 6, 0)]),
+            (0x9ac2_0c20, "sdiv x0, x1, x2", &[(1, 64, 1, 6, 0)]), (0x1ac1_0840, "udiv w0, w2, w1", &[]), (0x1ac2_2020, "lsl w0, w1, w2", &[]),
+            (0x1b02_7c20, "mul w0, w1, w2", &[(1, 32, 6, 1, 0)]), (0x1b01_7c40, "mul w0, w2, w1", &[(1, 32, 6, 1, 0)]), (0x9ba2_7c20, "umull x0, w1, w2", &[(1, 32, 6, 1, 0)]),
+            (0x9b02_7c20, "mul x0, x1, x2", &[(1, 64, 6, 1, 0)]), (0x9bc2_7c20, "umulh x0, x1, x2", &[(1, 64, 6, 1 << 64, 0)]), (0x9b42_7c20, "smulh x0, x1, x2", &[(1, 64, 6, 1 << 64, 0)]),
+            (0x9ba2_0c20, "umaddl x0, w1, w2, x3", &[(1, 32, 6, 1, 7)]), (0x1b05_7c20, "mul w0, w1, w5", &[]), (0x1b03_7c40, "mul w0, w2, w3", &[(2, 32, 7, 1, 0), (3, 32, 6, 1, 0)]),
+            (0x1b02_1420, "madd w0, w1, w2, w5: a 0 that is data", &[]), (0x1b02_8c20, "msub w0, w1, w2, w3", &[]), (0x2a01_03e0, "mov w0, w1", &[(1, 32, 1, 1, 0)]),
+        ];
+        for &(word, name, want) in cases {
+            let w = Seq::new(&[(4, 0x9000), (5, 0xa000)]).then(0xb940_0081, &[(1, 0x105)]).then(mov(2, 6), &[(2, 6)]).then(mov(3, 7), &[(3, 7)]).then(0x2a01_03e4, &[(4, 0x105)])
+                .then(0xb940_00a5, &[(5, 0)]).then(word, &[]);
+            let mut w = w.end();
+            // What the word returns, where it hands a register on, is what `kept` looks at: the copies, and the adds of a shifted sign, of w1.
+            if matches!(word, 0x2a01_03e0 | 0x0b41_7820 | 0x0b05_0020) { w[6].x[0] = 0x105; }
+            let n = num(0);
+            let mut walk = Walk { steps: &w, n: &n, looks: 0, depth: 0, done: HashMap::new(), made: HashMap::new(), neutral: HashMap::new() };
+            let got: Vec<_> = walk.linear(5).into_iter().map(|l| (l.reg, l.bits, l.num, l.den, l.plus)).collect();
+            assert_eq!(got, want, "{name}");
+        }
+    }
+
+    /// The tens digit of 57 read from 0x9000, with `k` steps that pass on what is between the product and the shift of its division: lsr x12, x12, #0.
+    fn long_division(k: usize) -> Option<Held> {
+        let mut s = Seq::new(&[(1, 0x9000)]).then(0xb940_0028, &[(8, 57)]).then(0x5299_99a9, &[(9, 0xcccd)]).then(0x72b9_9989, &[(9, 0xcccc_cccd)]).then(0x9ba9_7d0c, &[(12, 57 * 0xcccc_cccd)]);
+        for _ in 0..k { s = s.then(0xd340_fd8c, &[(12, 57 * 0xcccc_cccd)]); }
+        held_text(s.then(0xd363_fd8c, &[(12, 5)]).then(0x321c_0580, &[(0, 0x35)]), 1, 57)
+    }
+
+    /// The pair 57 of `left_by`, with `k` steps that pass on its byte offset: lsl w13, w12, #1; lsr x13, x13, #0; ldrb w0, [x6, x13].
+    fn long_offset(k: usize) -> Option<Held> {
+        let mut s = left_by(57, 100).then(0x531f_798d, &[(13, 114)]);
+        for _ in 0..k { s = s.then(0xd340_fdad, &[(13, 114)]); } // add x13, x13, #0
+        held_entry(s.then(0x386d_68c0, &[(0, 0x35)]), 0, 57)
+    }
+
+    /// The entry of a digit in a table whose address has 16 added to it `k` times: add x6, x6, #16.
+    fn long_address(k: usize) -> Option<Held> {
+        let mut s = left_by(57, 10);
+        for i in 0..k { s = s.then(0x9100_40c6, &[(6, 0x4020 + 16 * i as u64)]); }
+        held_entry(s.then(0x386c_48c0, &[(0, 0x37)]), 0, 57)
+    }
+
+    #[test]
+    fn a_chain_deeper_than_the_bound_is_not_known_and_does_not_overflow_the_stack() {
+        // A level costs a debug build a few KiB of stack at most, a test thread has 2 MiB, and the bound must leave most of it.
+        let bound = std::hint::black_box(HELD_DEPTH);
+        assert!(bound <= 512, "{bound} levels is more than a 2 MiB stack holds with room to spare");
+        let on = |f: fn(usize) -> Option<Held>, k: usize| std::thread::Builder::new().stack_size(1024 * 1024).spawn(move || f(k)).unwrap().join().unwrap();
+        for (name, f, want) in [("division", long_division as fn(usize) -> Option<Held>, read(0x9000, 4, 0)), ("offset", long_offset, Some(Held::Step(4))), ("address", long_address, Some(Held::Step(4)))] {
+            assert_eq!([0, 5, bound - 8].map(|k| on(f, k)), [want; 3], "{name}");
+            assert_eq!([bound + 1, 1000, 3000].map(|k| on(f, k)), [None; 3], "{name}");
+        }
+    }
+
+    #[test]
+    fn a_number_further_back_than_the_bound_on_looks_is_not_known() {
+        // The digit 7, passed on `k` times before its character is made: add w8, w8, #0. Copies are no levels, and each is a few looks.
+        let copies = |k: usize| {
+            let mut s = Seq::new(&[(1, 0x9000)]).then(0xb940_0028, &[(8, 7)]);
+            for _ in 0..k { s = s.then(0x1100_0108, &[(8, 7)]); }
+            held_text(s.then(0x321c_0500, &[(0, 0x37)]), 0, 7)
+        };
+        assert_eq!([0, 1000].map(copies), [read(0x9000, 4, 0); 2]);
+        assert_eq!(copies(HELD_LOOKS + 1), None);
     }
 }
