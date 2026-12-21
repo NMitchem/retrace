@@ -2793,6 +2793,9 @@ mod tests {
         let doubled = Seq::new(&[(4, 0x9000)]).then(0xb940_0089, &[(9, 0)]).then(0x531f_7928, &[(8, 0)]).then(0x9000_0026, &[(6, 0x4000)]).then(0x9100_40c6, &[(6, 0x4010)])
             .then(0x3868_68c0, &[(0, 0x30)]);
         assert_eq!([held_digit(doubled.clone(), 0, 0), held_pair(doubled, 0, 0)], [None, read(0x9000, 4, 0)]);
+        // Twice what a division left of 50, doubled in the address: add x13, x6, w12, uxtw #1; ldrb w0, [x13]
+        let in_address = left_by(50, 10).then(0x8b2c_44cd, &[(13, 0x4010)]).then(0x3940_01a0, &[(0, 0x30)]);
+        assert_eq!(held_digit(in_address, 0, 50), None);
     }
 
     #[test]
@@ -2829,7 +2832,7 @@ mod tests {
             assert_eq!(table(entry, n, place), Some(Of::Pairs), "{n}, {place}");
             assert_eq!([table(entry - 2, n, place), table(entry + 2, n, place)], [None; 2], "{n}, {place}: another pair's entry");
         }
-        assert_eq!(table(at(70, 0), 7, 0), None, "the last digit is first in no pair");
+        assert_eq!([table(at(70, 0), 7, 0), table(at(77, 0), 77, 0)], [None; 2], "the last digit is first in no pair");
         // the table that a negative number's digits index backwards from its middle, which is not one of a positive number's
         assert_eq!([table(0x6002, -57, 0), table(0x6002, 57, 0)], [Some(Of::Digits), None]);
         assert_eq!([table(0x6010, -57, 0), table(0x6010, 57, 0)], [Some(Of::Digits); 2]);
