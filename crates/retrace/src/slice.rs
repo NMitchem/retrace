@@ -652,6 +652,9 @@ fn divides_by_ten(num: u128, den: u128, e: u32) -> bool {
     num.checked_mul(ten).is_some_and(|p| p == den || den.is_power_of_two() && p > den && p - den < ten && p - den <= den >> 6)
 }
 
+/// Whether nothing of what a finished trace followed is data: an input, a comparison's answer, the stack pointer or an address.
+fn by_the_code(t: &Trace) -> bool { t.inputs.is_empty() && t.others.is_empty() && t.bases.is_empty() }
+
 struct Walk<'a> {
     steps: &'a [Step],
     n: &'a Num,
@@ -721,16 +724,10 @@ impl Walk<'_> {
         }
     }
 
-    /// The low `bits` of `reg`, when they are a constant of the code, handed on or not.
-    fn constant(&mut self, at: usize, reg: u8, bits: u32) -> Option<u64> {
-        let (mut from, mut of) = (at, reg);
-        loop {
-            match self.made(from, of, bits)? {
-                Held::Constant(_) => return Some(self.steps[at].x[usize::from(reg)] & low(bits)),
-                Held::Step(j) => (from, of) = (j, self.kept_by_code(j)?),
-                Held::Input(_) => return None,
-            }
-        }
+    /// The low `bits` of `reg`, when the code alone makes them: a constant, or what was counted from one (the 100 that a loop makes of 1 by ten times 10).
+    fn constant(&self, at: usize, reg: u8, bits: u32) -> Option<u64> {
+        let t = trace_back(self.steps, at, &[Live { reg: Reg::X(reg), lo: 0, hi: u64::from(bits.div_ceil(8)) }]);
+        (t.end == End::Done && by_the_code(&t)).then(|| self.steps[at].x[usize::from(reg)] & low(bits))
     }
 
     /// The register step `j` hands on unchanged (`kept`), when it does by the code: the operand beside it that made it so (the 1 of a
@@ -751,7 +748,7 @@ impl Walk<'_> {
         let trace = |r: u8| trace_back(self.steps, j, &[Live { reg: Reg::X(r), lo: 0, hi: width }]);
         let (theirs, ours) = (trace(other), trace(reg));
         let known = self.made(j, other, 8 * width as u32).is_some();
-        let plain = theirs.inputs.is_empty() && theirs.others.is_empty() && theirs.bases.is_empty();
+        let plain = by_the_code(&theirs);
         let through = match self.made(j, reg, 8 * width as u32) {
             Some(Held::Step(k)) => theirs.trail.contains(&k),
             made => made.is_some(),
@@ -2411,6 +2408,10 @@ mod tests {
         // a comparison's answer of 0 beside the number: ldr w1, [x4]; cset w2, ne; add w0, w1, w2
         let answer = Seq::new(&[(4, 0x9000)]).then(0xb940_0081, &[(1, 57)]).then(0x1a9f_07e2, &[(2, 0)]).then(0x0b02_0020, &[(0, 57)]);
         assert_eq!(printed(answer, 57), Some(Held::Step(2)));
+        // and a 0 that is one address less another: ldr w1, [x4]; adrp x6; adrp x7; sub x9, x6, x7; add w0, w1, w9
+        let distance = Seq::new(&[(4, 0x9000)]).then(0xb940_0081, &[(1, 57)]).then(0x9000_0006, &[(6, 0x4000)]).then(0x9000_0007, &[(7, 0x4000)]).then(0xcb07_00c9, &[(9, 0)])
+            .then(0x0b09_0020, &[(0, 57)]);
+        assert_eq!(printed(distance, 57), Some(Held::Step(4)));
         // and a 1 that is two halves of two stores, which no step made: movz w5, #1; movz w6, #0; strh w5, [sp, #8]; strh w6, [sp, #10]; ldr w1, [sp, #8];
         // movz w2, #10; mul w0, w1, w2
         let halves = Seq::new(&[]).then(mov(5, 1), &[(5, 1)]).then(mov(6, 0), &[(6, 0)]).then(0x7900_13e5, &[]).then(0x7900_17e6, &[]).then(0xb940_0be1, &[(1, 1)])
@@ -2546,6 +2547,29 @@ mod tests {
         let n = 657;
         let hundreds = short(n).then(0x5302_3d0c, &[(12, n >> 2)]).then(0x5282_8f69, &[(9, 0x147b)]).then(0x1b09_7d8c, &[(12, (n >> 2) * 0x147b)]).then(0x5311_7d8c, &[(12, 6)]);
         assert_eq!(held_text(hundreds.then(0x321c_0580, &[(0, 0x36)]), 2, n as i64), read(0x9000, 2, 0));
+    }
+
+    #[test]
+    fn a_digit_has_its_number_behind_it_when_the_code_counts_the_power_of_ten() {
+        // 657 from its first digit: ldr w8, [x1]; mov w9, #1; then add w9, w9, w9, lsl #2; lsl w9, w9, #1 for each ten times
+        let power = |k: u32| (0..k).map(|i| 10u64.pow(i)).fold(Seq::new(&[(1, 0x9000), (3, 0xb000)]).then(0xb940_0028, &[(8, 657)]).then(0x5280_0029, &[(9, 1)]),
+            |s, d| s.then(0x0b09_0929, &[(9, 5 * d)]).then(0x531f_7929, &[(9, 10 * d)]));
+        // `n / d % 10`: udiv w11, w8, w9; mov w10, #10; udiv w12, w11, w10; msub w12, w12, w10, w11; orr w0, w12, #0x30
+        let digit = |s: Seq, k: u32| {
+            let q = 657 / 10u64.pow(k);
+            s.then(0x1ac9_090b, &[(11, q)]).then(0x5280_014a, &[(10, 10)]).then(0x1aca_096c, &[(12, q / 10)]).then(0x1b0a_ad8c, &[(12, q % 10)]).then(0x321c_0580, &[(0, 0x30 + q % 10)])
+        };
+        for k in 0..3 {
+            for place in 0..3 {
+                assert_eq!(held_text(digit(power(k), k), place, 657), if place == k { read(0x9000, 4, 0) } else { None }, "10^{k}, place {place}");
+            }
+        }
+        // `n / d; n -= n / d * d`: udiv w11, w8, w9; msub w8, w11, w9, w8 (57); mov w10, #10; udiv w12, w8, w10; orr w0, w12, #0x30
+        let taken = power(2).then(0x1ac9_090b, &[(11, 6)]).then(0x1b09_a168, &[(8, 57)]).then(0x5280_014a, &[(10, 10)]).then(0x1aca_090c, &[(12, 5)]).then(0x321c_0580, &[(0, 0x35)]);
+        assert_eq!([0, 1, 2].map(|place| held_text(taken.clone(), place, 657)), [None, read(0x9000, 4, 0), None]);
+        // A 100 that is data is not the formatter's: ldr w9, [x3]. A 1 that a comparison made is data too, and the division by it made the 657: cset w9, ne
+        assert_eq!(held_text(digit(power(0).then(0xb940_0069, &[(9, 100)]), 2), 2, 657), None);
+        assert_eq!(held_text(digit(power(0).then(0x1a9f_07e9, &[(9, 1)]), 0), 0, 657), Some(Held::Step(3)));
     }
 
     #[test]
@@ -2809,6 +2833,10 @@ mod tests {
         // A table that is not the code's: ldr x6, [x5]; ldr w1, [x4]; ldrb w0, [x6, w1, uxtw]
         let loaded = Seq::new(&[(4, 0x9000), (5, 0xa000)]).then(0xf940_00a6, &[(6, 0xb000)]).then(0xb940_0081, &[(1, 5)]).then(0x3861_48c0, &[(0, 0x35)]);
         assert_eq!(held_entry(loaded, 0, 5), None);
+        // A table on the stack, whose entries are not the code's: mov x6, sp, or add x6, sp, #16; ldrb w0, [x6, x12]
+        for (word, at) in [(0x9100_03e6, 0x7000), (0x9100_43e6, 0x7010)] {
+            assert_eq!(held_entry(left_by(57, 10).then(word, &[(6, at)]).then(0x386c_68c0, &[(0, 0x37)]), 0, 57), None);
+        }
         // A digit that is added to two addresses of the code, to twice one, and to none: adrp x2; add x2, x2, x12; ldrb w0, [x6, x2]; add x13, x12, x6, lsl #1;
         // ldrb w0, [x13]; ldrb w0, [x12]
         assert_eq!(held_entry(left_by(57, 10).then(0x9000_0002, &[(2, 0x4000)]).then(0x8b0c_0042, &[(2, 0x4007)]).then(0x3862_68c0, &[(0, 0x37)]), 0, 57), None);
