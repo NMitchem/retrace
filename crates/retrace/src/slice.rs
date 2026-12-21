@@ -840,9 +840,12 @@ impl Walk<'_> {
             let (step, value) = (&self.steps[j], result(self.steps, j));
             let Some(reg) = value.and_then(|v| kept(step, v)) else {
                 // `kept` names none when two operands came back as well: each holds the seed's own value, which is never the number, and
-                // neither is the one the seed came from, so looking at them would compare the seed with the number.
+                // neither is the one the seed came from, so looking at them would compare the seed with the number. A seed of 0 is the
+                // exception for a number that is not 0: no operand that holds it can hold the number, and the walk must go on behind them
+                // (the 0 of `2 * (100 % 100)` plus a 0 from memory was made from the 100).
                 let holds = |&(r, bytes): &(u8, u64)| Some(step.x[r as usize] & byte_mask(bytes)) == value.map(|v| v & byte_mask(bytes));
-                if carriers(step, self.n.neg).is_some_and(|c| c.regs.iter().filter(|r| holds(r)).count() > 1) { return Out::Abort; }
+                let harmless = value == Some(0) && self.n.abs != 0;
+                if !harmless && carriers(step, self.n.neg).is_some_and(|c| c.regs.iter().filter(|r| holds(r)).count() > 1) { return Out::Abort; }
                 return join(out, self.behind(j, None));
             };
             out = join(out, self.behind(j, Some(reg)));
@@ -2710,6 +2713,30 @@ mod tests {
             (NOP, &[(0, 0x1_0000_0001)]),
         ];
         assert_eq!(held_in(&wide, 0, None, 1), None);
+    }
+
+    #[test]
+    fn two_operands_that_are_both_0_are_no_number_and_no_doubt() {
+        // A seed that is 0 is no nonzero number, however many operands hold it, so the walk goes on behind them. The offset of the pair `100 % 100`
+        // in a table of pairs, plus a 0 read from memory: ldr w9, [x0] (100); movz w10, #100; udiv w11, w9, w10; msub w12, w11, w10, w9 (0);
+        // lsl w8, w12, #1 (0); ldr w13, [x7] (0); add x8, x8, x13; adrp x6; add x6, x6, #16; ldrb w0, [x6, x8]. The offset was made from the 100.
+        let w = win(&[
+            (0xb940_0009u32, &[(0, 0x9000), (7, 0xb000)][..]), (0x5280_0c8a, &[(9, 100)]), (0x1aca_092b, &[(10, 100)]), (0x1b0a_a56c, &[(11, 1)]),
+            (0x531f_7988, &[(12, 0)]), (0xb940_00ed, &[(8, 0)]), (0x8b0d_0108, &[(13, 0)]), (0x9000_0026, &[(8, 0)]), (0x9100_40c6, &[(6, 0x4000)]),
+            (0x3868_68c0, &[(6, 0x4010)]), (NOP, &[(0, 0x39)]),
+        ]);
+        let t = trace_back(&w, 9, &address_seed(&w[9]));
+        assert_eq!(t.end, End::Done);
+        assert_eq!(held(&w, &t, &num(100), None), Some(Held::Input(input(0x9000, 4, 0))));
+        // The number 0 is another matter: a 0 is the number, and two places that hold it are in doubt. ldr w1, [x4] (0); ldr w2, [x4] (0);
+        // add x8, x1, x2; adrp x6; add x6, x6, #16; ldrb w0, [x6, x8].
+        let zero = win(&[
+            (0xb940_0081u32, &[(4, 0x9000)][..]), (0xb940_0082, &[(1, 0)]), (0x8b02_0028, &[(2, 0)]), (0x9000_0026, &[(8, 0)]), (0x9100_40c6, &[(6, 0x4000)]),
+            (0x3868_68c0, &[(6, 0x4010)]), (NOP, &[(0, 0x30)]),
+        ]);
+        let t = trace_back(&zero, 5, &address_seed(&zero[5]));
+        assert_eq!(t.end, End::Done);
+        assert_eq!(held(&zero, &t, &num(0), None), None);
     }
 
     #[test]
