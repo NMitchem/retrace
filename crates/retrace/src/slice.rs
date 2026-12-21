@@ -640,8 +640,8 @@ pub fn held(steps: &[Step], trace: &Trace, n: &Num, text: Option<u8>) -> Option<
 
 /// The index register of a load whose offset is scaled by the size of the access: `ldrh w0, [x8, x9, lsl #1]` is the register x9.
 fn scaled_index(step: &Step) -> Option<Reg> {
-    let Insn::Load { base, addr: Addr::Reg { rm, shift, .. }, .. } = decode(step.word) else { return None };
-    (shift != 0 && rm != 31 && rm != base).then_some(Reg::X(rm))
+    let Insn::Load { addr: Addr::Reg { rm, shift, .. }, .. } = decode(step.word) else { return None };
+    (shift != 0).then_some(Reg::X(rm))
 }
 
 /// The bytes of the register a seed names, as the step that reads it sees them.
@@ -787,22 +787,19 @@ impl Walk<'_> {
         if let Some(known) = self.neutral.get(&(j, reg, other)) { return *known; }
         let width = width_of(self.steps[j].word);
         let (theirs, ours) = (self.made(j, Live { reg: Reg::X(other), lo: 0, hi: width }), self.made(j, Live { reg: Reg::X(reg), lo: 0, hi: width }));
+        // The walk is in a lineage with no address, flag or stack pointer in it (those end a side), so neither operand has one.
         let ok = match theirs.kind {
-            _ if theirs.address => false,
             Kind::Abort => false,
             _ if theirs.plain => true,
             _ => {
-                self.looks += 2;
+                // Made from memory, so from the memory `reg` was made from and no other, by way of the step that made `reg`.
                 let overlap = |a: &Input, b: &Input| a.addr < b.addr + b.size && b.addr < a.addr + a.size;
                 let (a, b) = (trace_back(self.steps, j, &[Live { reg: Reg::X(other), lo: 0, hi: width }]), trace_back(self.steps, j, &[Live { reg: Reg::X(reg), lo: 0, hi: width }]));
-                let from_ours = match ours.kind {
+                let through = match ours.kind {
                     Kind::Step(k) => a.trail.contains(&k),
-                    Kind::Constant(c) => a.trail.contains(&c.at),
-                    Kind::Input(i, _) => a.inputs.iter().any(|x| overlap(x, &i)),
-                    _ => false,
+                    _ => true,
                 };
-                from_ours && a.end == End::Done && b.end == End::Done && self.looks <= HELD_LOOKS
-                    && a.inputs.iter().all(|i| b.inputs.iter().any(|k| overlap(i, k)))
+                through && a.inputs.iter().all(|i| b.inputs.iter().any(|k| overlap(i, k)))
             }
         };
         self.neutral.insert((j, reg, other), ok);
@@ -856,9 +853,6 @@ impl Walk<'_> {
             let made = self.made(j, Live { reg: Reg::X(reg), lo: 0, hi });
             out = join(out, match made.kind {
                 Kind::Abort => Out::Abort,
-                // Only an address from the code marks a table: a comparison's answer or the stack pointer in it, and the step that
-                // added it is no index to pass over, as it may be the step that made the number.
-                _ if made.flagged => Out::Abort,
                 Kind::Step(k) if made.address => self.behind_address(k),
                 Kind::Step(k) => self.behind_seed(k),
                 // A constant, memory or zero is an index or a pointer with nothing made of the number behind it.
@@ -1056,7 +1050,7 @@ fn neutral(step: &Step, kept: u8) -> Option<Vec<u8>> {
         0b11010 if (w >> 21) & 7 == 0b110 => vec![rm],
         _ => Vec::new(),
     };
-    Some(regs.into_iter().filter(|&r| r != 31 && r != kept).collect())
+    Some(regs.into_iter().filter(|&r| r != 31).collect())
 }
 
 #[cfg(test)]
@@ -2053,6 +2047,7 @@ mod tests {
         assert_eq!(beside(0x1b020c20, &[(1, 0), (2, 0), (3, 7)], 3), Some(vec![1, 2]), "madd: each factor that is 0");
         assert_eq!(beside(0x1b020c20, &[(1, 65536), (2, 65536), (3, 7)], 3), None, "a product that wrapped to 0 has no operand that is 0");
         assert_eq!(beside(0x1b020fe0, &[(2, 5), (3, 7)], 3), Some(vec![]), "madd with the zero register: the product is 0 by the code");
+        assert_eq!(beside(0x1b020c20, &[(1, 0x1_0000_0000), (2, 5), (3, 7)], 3), Some(vec![1]), "a word form reads the low half: 0");
         assert_eq!(beside(0x1aca092b, &[(9, 57), (10, 1)], 9), Some(vec![10]), "udiv w11, w9, w10: the divisor 1");
         for (word, name) in [(0x11000020u32, "add w0, w1, #0"), (0x1a820020, "csel w0, w1, w2, eq"), (0x53001c20, "uxtb w0, w1")] {
             assert_eq!(beside(word, &[(1, 7), (2, 7)], 1), Some(vec![]), "{name}: the word itself says why");
@@ -2512,21 +2507,29 @@ mod tests {
             (NOP, &[(0, 0x37)]),
         ];
         assert_eq!(held_in(&code, 0, Some(0x37), 7), None);
+        // and where a step between the input and the address has the 7 as its first operand and a 0 loaded beside it: the byte is not read at
+        // an address, so the table's way past the add would name the input that holds the 7 where the add made it.
+        // ldr w1, [x4] (7); ldr w9, [x5] (0); add w6, w1, w9; adrp x2; add x3, x2, x6; sub x3, x3, x2; orr w0, w3, #0x30
+        let beside = [
+            (0xb9400081u32, &[(4, 0x9000), (5, 0xa000)][..]), (0xb94000a9, &[(1, 7)]), (0x0b090026, &[(9, 0)]), (0x90000022, &[(6, 7)]), (0x8b060043, &[(2, 0x4000)]),
+            (0xcb020063, &[(3, 0x4007)]), (0x321c0460, &[(3, 7)]), (NOP, &[(0, 0x37)]),
+        ];
+        assert_eq!(held_in(&beside, 0, Some(0x37), 7), None);
     }
 
     #[test]
     fn a_table_address_with_a_flag_in_its_index_is_not_known() {
-        // ldr w1, [x4] (3); cset w2, ne; add w3, w1, w2; adrp x6; add x6, x6, #16; ldrb w0, [x6, x3]: `LUT[x + (y != 0)]`. The add that put the
-        // flag in is the step that made the index, and passing over it as a table's index would name the input beside it.
+        // ldr w1, [x4] (4); sub w1, w1, #1; cset w2, ne; add w3, w1, w2; adrp x6; add x6, x6, #16; ldrb w0, [x6, x3]: `LUT[x - 1 + (y != 0)]`.
+        // The add that put the flag in is the step that made the index, and passing over it as a table's index would name the input.
         let table = [
-            (0xb9400081u32, &[(4, 0x9000)][..]), (0x1a9f07e2, &[(1, 3)]), (0x0b020023, &[(2, 1)]), (0x90000026, &[(3, 4)]), (0x910040c6, &[(6, 0x4000)]),
-            (0x386368c0, &[(6, 0x4010)]), (NOP, &[(0, 0x31)]),
+            (0xb9400081u32, &[(4, 0x9000)][..]), (0x51000421, &[(1, 4)]), (0x1a9f07e2, &[(1, 3)]), (0x0b020023, &[(2, 1)]), (0x90000026, &[(3, 4)]),
+            (0x910040c6, &[(6, 0x4000)]), (0x386368c0, &[(6, 0x4010)]), (NOP, &[(0, 0x31)]),
         ];
         let w = win(&table);
-        let t = trace_back(&w, 5, &address_seed(&w[5]));
+        let t = trace_back(&w, 6, &address_seed(&w[6]));
         assert_eq!(t.end, End::Done);
-        assert_eq!(held(&w, &t, &num(3), None), None);
         assert_eq!(held(&w, &t, &num(4), None), None);
+        assert_eq!(held(&w, &t, &num(3), None), None);
     }
 
     #[test]
@@ -2561,6 +2564,42 @@ mod tests {
     }
 
     #[test]
+    fn an_identity_is_by_the_code_only_where_the_operand_beside_the_kept_one_is_a_constant_or_was_made_from_it() {
+        // ldr w1, [x4] (65536); ldr w2, [x5] (65536); movz w3, #7; madd w0, w1, w2, w3 wraps to 0 + 7, and no factor is 0
+        let wrapped = [
+            (0xb9400081u32, &[(4, 0x9000), (5, 0xa000)][..]), (0xb94000a2, &[(1, 65536)]), (mov(3, 7), &[(2, 65536)]), (0x1b020c20, &[(3, 7)]),
+            (0x321c0400, &[(0, 7)]), (NOP, &[(0, 0x37)]),
+        ];
+        assert_eq!(held_in(&wrapped, 0, None, 7), Some(Held::Step(3)));
+        // a 1 that is two halves of two stores is not a number the walk can follow: movz w5, #1; movz w6, #0; strh w5, [sp, #8];
+        // strh w6, [sp, #10]; ldr w1, [sp, #8]; movz w2, #10; mul w0, w1, w2
+        let halves = [
+            (mov(5, 1), &[][..]), (mov(6, 0), &[(5, 1)]), (0x790013e5, &[(6, 0)]), (0x790017e6, &[]), (0xb9400be1, &[]), (mov(2, 10), &[(1, 1)]),
+            (0x1b027c20, &[(2, 10)]), (0x321c0400, &[(0, 10)]), (NOP, &[(0, 0x3a)]),
+        ];
+        assert_eq!(held_in(&halves, 0, None, 10), Some(Held::Step(6)));
+        // a 0 that was made from the number and from other memory too is data: the udiv's quotient plus a loaded 0
+        let other = [
+            (0xb9400009u32, &[(0, 0x9000), (5, 0xa000)][..]), (mov(10, 10), &[(9, 7)]), (0x1aca092b, &[(10, 10)]), (0xb94000ac, &[(11, 0)]),
+            (0x0b0c016b, &[(12, 0)]), (0x1b0aa56d, &[]), (0x321c05a0, &[(13, 7)]), (NOP, &[(0, 0x37)]),
+        ];
+        assert_eq!(held_in(&other, 0, None, 7), Some(Held::Step(5)));
+        // The memory it was made from overlaps the kept operand's though it starts elsewhere: ldr x2, [x4] (the 7 in the upper half);
+        // ldr w1, [x4, #4]; lsr x3, x2, #32; udiv w11, w3, w10; msub w12, w11, w10, w1
+        let overlap = [
+            (0xf9400082u32, &[(4, 0x9000)][..]), (0xb9400481, &[(2, 7 << 32)]), (mov(10, 10), &[(1, 7)]), (0xd360fc43, &[(10, 10)]), (0x1aca086b, &[(3, 7)]),
+            (0x1b0a856c, &[(11, 0)]), (0x321c0580, &[(12, 7)]), (NOP, &[(0, 0x37)]),
+        ];
+        assert_eq!(held_in(&overlap, 0, None, 7), Some(Held::Input(input(0x9004, 4, 1))));
+        // The seed itself made by a 1 that is data: ldr w1, [x4] (1); ldr w3, [x5] (9); add w2, w3, #1; mul w0, w1, w2. The product is not the 10
+        // it is passed through, so the add that made the 10 beside the 1 is looked at.
+        let seed = [
+            (0xb9400081u32, &[(4, 0x9000), (5, 0xa000)][..]), (0xb94000a3, &[(1, 1)]), (0x1100_0462, &[(3, 9)]), (0x1b027c20, &[(2, 10)]), (NOP, &[(0, 10)]),
+        ];
+        assert_eq!(held_in(&seed, 0, None, 10), Some(Held::Step(2)));
+    }
+
+    #[test]
     fn an_index_scaled_by_the_size_of_the_access_is_the_entry_number() {
         // ldrh w9, [x0] (57); movz w10, #100; udiv w11, w9, w10 (0); msub w12, w11, w10, w9 (57); adrp x8; add x8, x8, #16;
         // ldrh w0, [x8, x12, lsl #1]: the entry 57 of a table of pairs is the number 57 below 100, and it is where the number was read
@@ -2591,6 +2630,67 @@ mod tests {
         assert_eq!(t.end, End::Done);
         assert_eq!(held(&w, &t, &num(114), None), None, "2 * 57 is a byte offset, and equal to a number by chance");
         assert_eq!(held(&w, &t, &num(57), None), Some(Held::Input(input(0x9000, 2, 0))));
+    }
+
+    #[test]
+    fn a_base_that_equals_the_number_is_no_entry_number() {
+        // movz w4, #57; ldr x6, [x1] (a pointer that happens to be 57); ldrh w0, [x6, x4, lsl #1]: the entry is 57, the base is no entry
+        let spec = [(mov(4, 57), &[(1, 0x9000)][..]), (0xf9400026, &[(4, 57)]), (0x786478c0, &[(6, 57)]), (NOP, &[(0, 0x3131)])];
+        let w = win(&spec);
+        let t = trace_back(&w, 2, &address_seed(&w[2]));
+        assert_eq!(t.end, End::Done);
+        assert_eq!(held(&w, &t, &num(57), None), Some(Held::Constant(constant(0, 57, 4))));
+    }
+
+    /// Two chains of `k` adds, one from 1 and one from 1000, then their sum: the number 7 is the result of step 6 of the first.
+    fn two_chains(k: usize) -> Option<Held> {
+        let mut spec: Vec<(u32, Vec<(u8, u64)>)> = vec![(mov(10, 1), vec![])];
+        spec.extend((1..=k).map(|i| (0x1100_054au32, vec![(10, i as u64)])));
+        spec.push((mov(11, 1000), vec![(10, k as u64 + 1)]));
+        spec.extend((1..=k).map(|i| (0x1100_056bu32, vec![(11, 999 + i as u64)])));
+        spec.push((0x0b0b_0140, vec![(11, 1000 + k as u64)]));
+        spec.push((NOP, vec![(0, 2 * k as u64 + 1001)]));
+        let spec: Vec<(u32, &[(u8, u64)])> = spec.iter().map(|(w, s)| (*w, s.as_slice())).collect();
+        held_in(&spec, 0, None, 7)
+    }
+
+    #[test]
+    fn the_depth_of_one_side_does_not_count_against_the_next() {
+        // Each chain is walked 200 sides deep, which is under the bound alone and over it together.
+        assert_eq!(two_chains(200), Some(Held::Step(6)));
+    }
+
+    /// A table whose base is `adrp` and `kb` adds of 16, and whose index is the entry 57 made by a shift and an add to an `adrp` address, with
+    /// `ki` adds of 16 on top: the number 57 is the constant the entry was shifted from.
+    fn table_chain(kb: usize, ki: usize) -> Option<Held> {
+        let mut spec: Vec<(u32, Vec<(u8, u64)>)> = vec![
+            (mov(4, 57), vec![]), (0x531f7885, vec![(4, 57)]), (0x9000_0029, vec![(5, 114)]), (0x8b05_0129, vec![(9, 0x4000)]),
+        ];
+        spec.extend((0..ki).map(|i| (0x9100_4129u32, vec![(9, 0x4072 + 16 * i as u64)])));
+        spec.push((0x9000_0026, vec![(9, 0x4072 + 16 * ki as u64)]));
+        spec.extend((0..kb).map(|i| (0x9100_40c6u32, vec![(6, 0x4000 + 16 * i as u64)])));
+        spec.push((0x3869_68c0, vec![(6, 0x4000 + 16 * kb as u64)]));
+        spec.push((NOP, vec![(0, 0x31)]));
+        let spec: Vec<(u32, &[(u8, u64)])> = spec.iter().map(|(w, s)| (*w, s.as_slice())).collect();
+        let w = win(&spec);
+        let load = w.len() - 2;
+        let t = trace_back(&w, load, &address_seed(&w[load]));
+        assert_eq!(t.end, End::Done);
+        held(&w, &t, &num(57), None)
+    }
+
+    #[test]
+    fn a_long_chain_of_address_steps_is_bounded_and_one_does_not_count_against_the_next() {
+        assert_eq!(table_chain(0, 0), Some(Held::Constant(constant(0, 57, 4))));
+        let found = |k| table_chain(0, k) == Some(Held::Constant(constant(0, 57, 4)));
+        // the entry is at the bottom of the chain: found while the chain is within the bound, and not known once it is not
+        let last = (0..HELD_DEPTH + 10).take_while(|&k| found(k)).last().expect("a short chain is walked");
+        // (the index's own steps and the side behind it are two of the sides the bound counts)
+        assert_eq!(last, HELD_DEPTH - 2, "walked this many adds up");
+        assert!(!found(last + 1) && !found(last + 2) && table_chain(0, 1000).is_none());
+        // the base chain beside it is walked first, and its depth is not carried over to the entry's
+        assert_eq!(table_chain(200, 200), Some(Held::Constant(constant(0, 57, 4))));
+        assert_eq!(table_chain(1000, 0), None, "a base chain past the bound is not known, and so is the whole");
     }
 
     /// `movz w0, #1` and `add w0, w0, #1` k times: w0 is k + 1 at the end, the number 7 is the result of step 6.
