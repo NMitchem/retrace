@@ -2698,6 +2698,21 @@ mod tests {
     }
 
     #[test]
+    fn two_operands_hold_the_seed_in_the_bits_the_step_reads_them_in() {
+        // An operand is the seed's value in the bits the step reads it in: the upper word of a register a word-form step ignores is not one.
+        // ldr x1, [x4] (0x1_0000_0035); mov w2, w1; orr w0, w1, w2: the byte '5', the number 53.
+        let upper = [(0xf940_0081u32, &[(4, 0x9000)][..]), (0x2a01_03e2, &[(1, 0x1_0000_0035)]), (0x2a02_0020, &[(2, 0x35)]), (NOP, &[(0, 0x35)])];
+        assert_eq!(held_in(&upper, 0, Some(0x35), 53), None);
+        // And so is the word a widening multiply-add reads, when what it returned is wider:
+        // ldr w1, [x4] (1); ldr w2, [x4]; ldr x3, [x5] (1 << 32); umaddl x0, w1, w2, x3 returned 0x1_0000_0001, and the number is 1.
+        let wide = [
+            (0xb940_0081u32, &[(4, 0x9000), (5, 0xa000)][..]), (0xb940_0082, &[(1, 1)]), (0xf940_00a3, &[(2, 1)]), (0x9ba2_0c20, &[(3, 1 << 32)]),
+            (NOP, &[(0, 0x1_0000_0001)]),
+        ];
+        assert_eq!(held_in(&wide, 0, None, 1), None);
+    }
+
+    #[test]
     fn a_byte_offset_with_a_loaded_0_added_to_it_is_not_the_number() {
         // The byte offset 2 * 99 + 1 = 199 of a pair table, and a loaded 0 added to it: ldr w9, [x0] (99); lsl w8, w9, #1; orr w8, w8, #1;
         // ldr w11, [x7] (0); add x8, x8, x11; adrp x6; add x6, x6, #16; ldrb w0, [x6, x8]. The offset is no more the number 199 than a
