@@ -221,6 +221,16 @@ pub fn left_value(message: &str) -> Option<String> {
     (!digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())).then(|| v.to_string())
 }
 
+/// The decimal integer on a panic message's `right:` line: the last such line, since a custom message comes before the real one and may hold one of
+/// its own.
+pub fn right_value(message: &str) -> Option<crate::made::Num> {
+    let v = message.lines().rev().find_map(|l| l.trim().strip_prefix("right:"))?.trim();
+    let digits = v.strip_prefix('-').unwrap_or(v);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) { return None; }
+    let abs = digits.parse().ok()?;
+    Some(crate::made::Num { neg: v.starts_with('-') && abs != 0, abs })
+}
+
 /// The smallest of 1, 2, 4 and 8 bytes whose little-endian contents at the start of `bytes` equal the decimal integer
 /// `value` (signed when it is negative, unsigned otherwise), with the Rust type of that width and signedness.
 pub fn integer_size(value: &str, bytes: &[u8]) -> Option<(u64, &'static str)> {

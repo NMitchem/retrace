@@ -7,6 +7,10 @@
 //! and back as many times as asked: in the `-g` build only, with a count under the limit on crossings and one over it). Each other mode runs in
 //! its `-g` build and in its `-g -O` build, the code a release build runs.
 //!
+//! In the other modes the server computed a number and wrote it as text (`status`, `id`, `negative`, `total`, `pick`, `lookup`, `price`, `folded`,
+//! `copied`): `explain` goes on from the text to the number, and from the number to the server's line that computed it and what it computed it from.
+//! It names no line that the number did not pass through, and the last three are there for that.
+//!
 //! One recording and one `explain` serve every row that asks about a mode and build, because a recording and an `explain` of it take most of
 //! half a minute. Each row looks for what its mode puts wrong at the marker comment of the fixture's source, and compares the debugger with the
 //! recordings' own landmarks (`wires`), never with the debugger's answer to another question.
@@ -439,3 +443,270 @@ fn one_last_write_follows_one_crossing_only() {
     assert!(run.kids.iter().any(|k| k.to_str() == Some(back)), "{back} is a recording of the run: {:?}", run.kids);
     assert!(relayed.get("sent").is_none() && relayed.get("sender_last_write").is_none(), "one crossing only; it went on to the back server's send: {o}");
 }
+
+// ---- a number the server computed ----
+
+/// The answer of a mode whose server computed a number: `origin.steps` before and after the one crossing, into the server's recording.
+struct Answer { run: &'static Run, server: PathBuf, before: Vec<serde_json::Value>, after: Vec<serde_json::Value> }
+
+fn is_fixture(j: &serde_json::Value) -> bool { j["file"].as_str().is_some_and(|f| f.ends_with("crosschase.rs")) }
+
+/// `explain` of `mode`, with what holds for every such row: the chase crossed once; each step says where it is, and names the recording it is in when
+/// that is not the opened one; each line it lists is the program's; and what `ask:` prints opens the recording of the last step, or of the place where the
+/// chase stopped, at it.
+fn computed(mode: &str, build: Build) -> Option<Answer> {
+    let run = explained(mode, build)?;
+    let text = run.text.join("\n");
+    let o = &run.json["panics"][0]["operand"]["origin"];
+    let steps = o["steps"].as_array().unwrap_or_else(|| panic!("no steps in the answer:\n{text}"));
+    let crossings: Vec<usize> = (0..steps.len()).filter(|&i| steps[i]["kind"] == "crossing").collect();
+    let &[at] = crossings.as_slice() else { panic!("one crossing, not {crossings:?}:\n{text}") };
+    let server = PathBuf::from(steps[at]["recording"].as_str().unwrap());
+    assert_eq!(steps[at]["sent"]["line"].as_u64(), Some(marker_line("COMPUTEDSEND")), "{}", steps[at]);
+    let (before, after) = (steps[..at].to_vec(), steps[at + 1..].to_vec());
+    for step in &before { assert!(step.get("recording").is_none(), "the opened recording is not named: {step}"); }
+    for step in &after { assert_eq!(step["recording"], server.to_str().unwrap(), "{step}"); }
+    for step in before.iter().chain(&after) {
+        position(step);
+        assert!(step["thread"].is_u64(), "{step}");
+        let lines = step["lines"].as_array().unwrap_or_else(|| panic!("no lines: {step}"));
+        assert!(lines.len() <= 4 && lines.iter().all(is_fixture), "{step}");
+    }
+    let end = o.get("stopped_at").or(after.last()).unwrap_or_else(|| panic!("no step after the crossing, and no place where it stopped:\n{text}"));
+    let (n, k) = position(end);
+    assert_eq!(run.text.last().unwrap(), &format!("retrace:   ask: retrace debug {} --script 'goto {n} {k}; bt'", server.display()), "{text}");
+    let (code, out, err) = debug(&server, &["--script", &format!("goto {n} {k}; bt")]);
+    assert!(code == 0 && out.contains(&format!("at ({n}, {k})")), "{err}\n{out}");
+    Some(Answer { run, server, before, after })
+}
+
+impl Answer {
+    fn text(&self) -> String { self.run.text.join("\n") }
+    fn origin(&self) -> &serde_json::Value { &self.run.json["panics"][0]["operand"]["origin"] }
+
+    /// The kinds of the steps, in order: before the crossing, and after it.
+    fn kinds(&self, before: &[&str], after: &[&str]) {
+        let of = |v: &[serde_json::Value]| v.iter().map(|s| s["kind"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!((of(&self.before), of(&self.after)), (before.iter().map(|s| s.to_string()).collect(), after.iter().map(|s| s.to_string()).collect()), "{}", self.text());
+    }
+
+    /// `step` names the line of `marker` and no other, and the text says `said` of it once, with that line after ` at `. `f` is what the text ends the
+    /// line with.
+    fn at_line(&self, step: &serde_json::Value, marker: &str, said: &str, f: &str) -> usize {
+        let want = marker_line(marker);
+        let lines = step["lines"].as_array().unwrap();
+        assert!(lines.iter().all(|l| l["line"].as_u64() == Some(want)) && lines.len() == 1, "the line of {marker}, {want}, and no other: {step}\n{}", self.text());
+        let line = format!("retrace:   {said} at {}:{want}{f}", lines[0]["file"].as_str().unwrap());
+        let found: Vec<usize> = (0..self.run.text.len()).filter(|&i| self.run.text[i] == line).collect();
+        assert_eq!(found.len(), 1, "{line:?} is said once:\n{}", self.text());
+        found[0]
+    }
+
+    /// The line under an answer: the function that holds the line, and the step's thread and position.
+    fn under(&self, at: usize, step: &serde_json::Value, function: &str) {
+        let (n, k) = position(step);
+        assert_eq!(self.run.text[at], format!("retrace:     in crosschase::{function} on thread {}, ({n}, {k})", step["thread"]), "{}", self.text());
+    }
+
+    /// The number, a `ty`, was written as text at the line of `marker`, by the function of the standard library that the program called there.
+    fn written(&self, step: &serde_json::Value, value: &str, ty: &str, marker: &str) {
+        assert_eq!(step["value"], value, "{step}");
+        let want = marker_line(marker);
+        assert_eq!(step["lines"].as_array().unwrap().iter().map(|l| l["line"].as_u64()).collect::<Vec<_>>(), [Some(want)], "{step}\n{}", self.text());
+        let (by, file) = (step["lines"][0]["function"].as_str().unwrap(), step["lines"][0]["file"].as_str().unwrap());
+        let said = format!("retrace:   {value} was written as text in <{ty} as core::fmt::Display>::fmt, called from {by} at {file}:{want}");
+        assert_eq!(self.run.text.iter().filter(|l| **l == said).count(), 1, "{said}:\n{}", self.text());
+    }
+
+    /// No step that says the value was computed, is a constant or was read names a line but those of `markers`, in the text or in the JSON.
+    fn names_only(&self, markers: &[&str]) {
+        let allowed: Vec<u64> = markers.iter().map(|m| marker_line(m)).collect();
+        for step in self.before.iter().chain(&self.after) {
+            for l in step["lines"].as_array().unwrap() { assert!(allowed.contains(&l["line"].as_u64().unwrap()), "{step} names a line that is none of {markers:?}:\n{}", self.text()); }
+        }
+        for l in self.run.text.iter().filter(|l| ["was computed from", "is a constant", "was read from a table", "was written as text", "could not follow", "parsed from"].iter().any(|w| l.contains(w))) {
+            if let Some((_, n)) = l.rsplit_once("crosschase.rs:") {
+                let n: u64 = n.trim_end_matches(':').parse().unwrap_or_else(|e| panic!("{l}: {e}"));
+                assert!(allowed.contains(&n), "{l:?} names a line that is none of {markers:?}:\n{}", self.text());
+            }
+        }
+    }
+}
+
+/// The client parsed the server's status: the step before the crossing says so, with the text and the address of its first digit.
+fn parsed(a: &Answer) {
+    let step = &a.before[0];
+    assert_eq!(step["text"], "201", "{step}");
+    assert!(step["address"].as_str().is_some_and(|x| x.starts_with("0x")), "{step}");
+    let want = marker_line("PARSE");
+    assert_eq!(step["lines"].as_array().unwrap().iter().map(|l| l["line"].as_u64()).collect::<Vec<_>>(), [Some(want)], "{step}");
+    let end = format!(" at {}:{want}", step["lines"][0]["file"].as_str().unwrap());
+    let said: Vec<usize> = (0..a.run.text.len()).filter(|&i| a.run.text[i].starts_with("retrace:   parsed from the text \"201\" in ") && a.run.text[i].ends_with(&end)).collect();
+    let came = a.run.text.iter().position(|l| l.starts_with("retrace:   it came from another program over ")).unwrap();
+    assert!(said.len() == 1 && said[0] < came, "the parse, then the connection its text came over:\n{}", a.text());
+}
+
+/// The number was computed from one other, which is the one the assert expected: the answer is that line, and nothing is followed past it.
+fn computed_from_the_expected(a: &Answer, value: &str, from: &str, marker: &str, function: &str) {
+    let step = a.after.last().unwrap();
+    assert_eq!((step["kind"].as_str(), step["value"].as_str()), (Some("computed"), Some(value)), "{step}");
+    let inputs = step["inputs"].as_array().unwrap();
+    assert_eq!(inputs.len(), 1, "{step}");
+    assert_eq!((inputs[0]["value"].as_str(), &inputs[0]["expected"]), (Some(from), &serde_json::json!(true)), "{step}");
+    assert!(inputs[0]["address"].as_str().is_some_and(|x| x.starts_with("0x")) && inputs[0]["size"].is_u64(), "{step}");
+    let at = a.at_line(step, marker, &format!("{value} was computed from {from}, the value the assert expected,"), "");
+    a.under(at + 1, step, function);
+    assert!(a.origin().get("stopped").is_none(), "the end is an answer, not a stop: {}", a.origin());
+}
+
+fn status(build: Build) {
+    let Some(a) = computed("status", build) else { return };
+    a.kinds(&["parsed"], &["formatted", "computed"]);
+    parsed(&a);
+    a.written(&a.after[0], "201", "u16", "STATUSTEXT");
+    computed_from_the_expected(&a, "201", "200", "STATUS", "next_status");
+    a.names_only(&["PARSE", "STATUSTEXT", "STATUS"]);
+}
+#[test] fn a_status_one_too_high_in_the_debug_build() { status(Build::Debug); }
+#[test] fn a_status_one_too_high_in_the_optimised_build() { status(Build::Optimised); }
+
+fn conststatus(build: Build) {
+    let Some(a) = computed("conststatus", build) else { return };
+    a.kinds(&["parsed"], &["formatted", "constant"]);
+    parsed(&a);
+    let step = &a.after[1];
+    assert_eq!(step["value"], "201", "{step}");
+    let at = a.at_line(step, "CONSTSTATUS", "201 is a constant in the code", "");
+    a.under(at + 1, step, "const_status");
+    a.names_only(&["PARSE", "STATUSTEXT", "CONSTSTATUS"]);
+}
+#[test] fn a_status_that_is_a_constant_in_the_debug_build() { conststatus(Build::Debug); }
+#[test] fn a_status_that_is_a_constant_in_the_optimised_build() { conststatus(Build::Optimised); }
+
+fn id(build: Build) {
+    let Some(a) = computed("id", build) else { return };
+    a.kinds(&[], &["formatted", "computed"]);
+    a.written(&a.after[0], "7", "i64", "IDTEXT");
+    computed_from_the_expected(&a, "7", "1", "ID", "next_id");
+    a.names_only(&["IDTEXT", "ID"]);
+}
+#[test] fn an_id_six_too_high_in_the_debug_build() { id(Build::Debug); }
+#[test] fn an_id_six_too_high_in_the_optimised_build() { id(Build::Optimised); }
+
+/// The first byte that differs is the sign, which no digit of the number is made with: the chase goes on with the number the sign belongs to.
+fn negative(build: Build) {
+    let Some(a) = computed("negative", build) else { return };
+    assert!(a.run.text.iter().any(|l| l.ends_with("following byte 7 ('-'), the first that differs from right")), "{}", a.text());
+    a.kinds(&[], &["formatted", "computed"]);
+    a.written(&a.after[0], "-5", "i64", "NEGATIVETEXT");
+    computed_from_the_expected(&a, "-5", "1", "NEGATIVE", "negative_id");
+    a.names_only(&["NEGATIVETEXT", "NEGATIVE"]);
+}
+#[test] fn an_id_below_zero_in_the_debug_build() { negative(Build::Debug); }
+#[test] fn an_id_below_zero_in_the_optimised_build() { negative(Build::Optimised); }
+
+/// Three numbers made the total, and which of them is wrong is not the debugger's to say: each is listed, in the order the program read them, and none
+/// is followed.
+fn total(build: Build) {
+    let Some(a) = computed("total", build) else { return };
+    a.kinds(&[], &["formatted", "computed"]);
+    a.written(&a.after[0], "127", "i64", "TOTALTEXT");
+    let step = &a.after[1];
+    assert_eq!(step["value"], "127", "{step}");
+    let at = a.at_line(step, "TOTAL", "127 was computed from 3 values", ":");
+    let inputs = step["inputs"].as_array().unwrap();
+    assert_eq!(inputs.iter().map(|i| i["value"].as_str().unwrap()).collect::<Vec<_>>(), ["12", "11", "5"], "{step}");
+    for (i, input) in inputs.iter().enumerate() {
+        assert_eq!((&input["size"], &input["expected"]), (&serde_json::json!(8), &serde_json::json!(false)), "{step}");
+        assert_eq!(a.run.text[at + 1 + i], format!("retrace:     {} (8 bytes at {})", input["value"].as_str().unwrap(), input["address"].as_str().unwrap()), "{}", a.text());
+    }
+    a.under(at + 4, step, "total");
+    // What is left is what every run with a child ends with.
+    assert!(a.run.text[at + 5..].iter().all(|l| l.starts_with("retrace: child ") || l.starts_with("retrace:   ask: ")), "nothing is followed from there:\n{}", a.text());
+    a.names_only(&["TOTALTEXT", "TOTAL"]);
+}
+#[test] fn a_total_of_three_numbers_in_the_debug_build() { total(Build::Debug); }
+#[test] fn a_total_of_three_numbers_in_the_optimised_build() { total(Build::Optimised); }
+
+/// A select hands on one of two registers: the side it took is followed to the store that made it, and nothing is said of the other. Only the optimised
+/// build has a select there.
+#[test]
+fn the_side_a_select_took_is_followed_to_its_store() {
+    let Some(a) = computed("pick", Build::Optimised) else { return };
+    a.kinds(&["parsed"], &["formatted", "constant"]);
+    let lw = &a.origin()["last_write"];
+    assert_eq!((lw["kind"].as_str(), lw["line"].as_u64()), (Some("store"), Some(marker_line("PICKED"))), "{lw}");
+    let step = &a.after[1];
+    assert_eq!(step["value"], "201", "{step}");
+    let at = a.at_line(step, "PICKED", "201 is a constant in the code", "");
+    a.under(at + 1, step, "stored");
+    a.names_only(&["PARSE", "STATUSTEXT", "PICKED"]);
+    assert!(!a.text().contains(&format!("crosschase.rs:{}", marker_line("OTHER"))), "the side not taken:\n{}", a.text());
+}
+
+/// A status looked up in a table of the code's: the table says nothing of its index, so the answer is the line that read it.
+fn lookup(build: Build) {
+    let Some(a) = computed("lookup", build) else { return };
+    a.kinds(&["parsed"], &["formatted", "table"]);
+    let step = &a.after[1];
+    assert_eq!(step["value"], "201", "{step}");
+    let at = a.at_line(step, "LOOKUP", "201 was read from a table in the code", "");
+    a.under(at + 1, step, "status_of_route");
+    a.names_only(&["PARSE", "STATUSTEXT", "LOOKUP"]);
+}
+#[test] fn a_status_from_a_table_in_the_debug_build() { lookup(Build::Debug); }
+#[test] fn a_status_from_a_table_in_the_optimised_build() { lookup(Build::Optimised); }
+
+/// The digits of a float are made by the library's integer arithmetic, and the float by the processor's, which is not followed: the answer is the line that
+/// computed it, in a step or as the place the chase stopped at, and of the program's other lines only the one that wrote it as text may be named.
+fn price(build: Build) {
+    let Some(a) = computed("price", build) else { return };
+    let line = marker_line("PRICE");
+    let named = |j: &serde_json::Value| j["line"].as_u64() == Some(line) && is_fixture(j);
+    let o = a.origin();
+    let in_a_step = a.after.iter().any(|s| s["lines"].as_array().unwrap().iter().any(named));
+    assert!(in_a_step || named(&o["stopped_at"]), "the line of PRICE, {line}, in a step or where it stopped:\n{}", a.text());
+    if let Some(why) = o.get("stopped") {
+        let at = &o["stopped_at"];
+        assert_eq!(why, &format!("it was computed in floating point at {}:{line}", at["file"].as_str().unwrap()), "{o}");
+        assert_eq!(at["recording"], a.server.to_str().unwrap(), "{o}");
+        assert!(at["thread"].is_u64() && at["function"].as_str().is_some_and(|f| f.ends_with("::price")), "{o}");
+        assert_eq!(a.run.text.iter().filter(|l| **l == format!("retrace:   could not follow it further: {}", why.as_str().unwrap())).count(), 1, "{}", a.text());
+    }
+    a.names_only(&["PRICETEXT", "PRICE"]);
+}
+#[test] fn a_float_with_two_decimals_in_the_debug_build() { price(Build::Debug); }
+#[test] fn a_float_with_two_decimals_in_the_optimised_build() { price(Build::Optimised); }
+
+/// `'0' + (x - 1 + f)`: an optimised build adds 47 to `x + f` and never has the digit in a register, so nothing may say that the digit was, and each value
+/// that is said to have made it did. The character goes on to the line that writes it, which cuts it to a byte.
+fn folded(build: Build) {
+    let Some(a) = computed("folded", build) else { return };
+    let step = a.after.last().unwrap();
+    assert_eq!(step["kind"], "computed", "{}", a.text());
+    let mut from: Vec<&str> = step["inputs"].as_array().unwrap().iter().map(|i| i["value"].as_str().unwrap()).collect();
+    from.sort_unstable();
+    match build {
+        Build::Debug => { a.kinds(&[], &["formatted", "computed"]); assert_eq!((step["value"].as_str(), from), (Some("7"), vec!["3", "5"]), "{step}"); }
+        Build::Optimised => { a.kinds(&[], &["computed"]); assert_eq!((step["value"].as_str(), from), (Some("'7'"), vec!["'\\u{3}'", "'\\u{5}'"]), "{step}"); }
+    }
+    a.names_only(&["FOLDED", "FOLDEDTEXT"]);
+    assert_eq!(a.run.text.iter().filter(|l| l.contains("computed from") && l.ends_with(&format!("crosschase.rs:{}:", marker_line("FOLDED")))).count(), 1, "{}", a.text());
+}
+#[test] fn a_digit_that_no_register_held_in_the_debug_build() { folded(Build::Debug); }
+#[test] fn a_digit_that_no_register_held_in_the_optimised_build() { folded(Build::Optimised); }
+
+/// A string of two-byte characters is read as a table of pairs of digits is, and its '1' is at index 1: the counter is not the number. The answer is the
+/// line that read the character.
+fn copied(build: Build) {
+    let Some(a) = computed("copied", build) else { return };
+    a.kinds(&[], &["table"]);
+    let step = &a.after[0];
+    assert_eq!(step["value"], "'1'", "{step}");
+    let at = a.at_line(step, "COPIED", "'1' was read from a table in the code", "");
+    a.under(at + 1, step, "tagged");
+    a.names_only(&["COPIED"]);
+    assert!(!a.run.text.iter().any(|l| !l.contains("called from") && l.contains(&format!("crosschase.rs:{}", marker_line("COUNTER")))), "the counter's line:\n{}", a.text());
+}
+#[test] fn a_string_copied_by_its_index_in_the_debug_build() { copied(Build::Debug); }
+#[test] fn a_string_copied_by_its_index_in_the_optimised_build() { copied(Build::Optimised); }

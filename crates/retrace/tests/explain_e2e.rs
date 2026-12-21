@@ -89,7 +89,8 @@ fn explain_on_a_crash() {
 }
 
 /// A scratch crate whose failing assert compares a computed value: its left operand is a temporary, and the last
-/// write to it is on the assert's own line, in the test itself.
+/// write to it is on the assert's own line, in the test itself. Adding 0 made it of one value that it equals, so the chase goes on with that one, to
+/// the store that made it.
 #[test]
 fn explain_says_a_temporary_is_a_temporary() {
     if skip("explain_says_a_temporary_is_a_temporary") { return; }
@@ -105,10 +106,16 @@ fn explain_says_a_temporary_is_a_temporary() {
     let (_, trace) = pairs.iter().find(|(r, _)| r.contains("unittests")).unwrap_or_else(|| panic!("{pairs:?}\n{out}"));
     let (code, text, err) = debug(trace, &["--script", "explain"]);
     assert_eq!(code, 0, "{err}");
-    // The chase finds the sum was computed in the test itself, on the assert's line, and goes no further.
+    // The chase finds the sum was computed in the test itself, on the assert's line.
     assert!(text.contains("left was computed in ") && text.contains("tests::settling_four_hundred_leaves_the_rest at "), "{text}");
     assert!(text.contains("lib.rs:63"), "the assert's line:\n{text}");
-    assert!(!text.contains("fees.rs"), "a temporary is not presented as the cause:\n{text}");
+    // The balance held the 99 already: the step says nothing, and the store in `charge` comes after the assert's line, with what it was made of.
+    let bad = format!("fees.rs:{}", line_of("fees.rs", LEDGER_BAD_STORE));
+    let at = |p: &str| text.lines().position(|l| l.starts_with(p)).unwrap_or_else(|| panic!("no {p:?}:\n{text}"));
+    let (temporary, store) = (at("retrace:   left was computed in "), at("retrace:   last write: ledger::fees::charge at "));
+    assert!(temporary < store && text.lines().nth(store).unwrap().contains(&bad), "{text}");
+    assert_eq!(text.matches(" was computed from ").count(), 1, "adding 0 is no step:\n{text}");
+    assert!(text.lines().any(|l| l.starts_with("retrace:   99 was computed from ") && l.ends_with(&format!("{bad}:"))), "{text}");
     let (_, js, _) = debug(trace, &["--json", "--script", "explain"]);
     let o: serde_json::Value = serde_json::from_str(js.lines().next().unwrap()).unwrap();
     assert_eq!(o["panics"][0]["operand"]["temporary"], true, "{o}");
@@ -237,6 +244,31 @@ fn explain_names_a_user_copy() {
     assert!(out.lines().any(|l| l.starts_with("retrace:   last write: ") && l.contains(&want)), "the writer {want}:\n{out}");
 }
 
+/// The line of `text` in the test `name` of the getter fixture's lib.rs.
+fn getter_line_in(name: &str, text: &str) -> u64 {
+    let src = std::fs::read_to_string(Path::new(GETTER_MANIFEST).parent().unwrap().join("src/lib.rs")).unwrap();
+    let from = src.lines().position(|l| l.contains(&format!("fn {name}()"))).unwrap_or_else(|| panic!("{name} not in lib.rs"));
+    1 + (from + src.lines().skip(from).position(|l| l.contains(text)).unwrap_or_else(|| panic!("{text} not in {name}"))) as u64
+}
+
+/// 99 is what 500, 400 and a fee of 1 made: `out` lists the three after the line that computed it, `at` (`FILE:LINE`), each with the line of the
+/// getter fixture that holds it in the test `name`, and the JSON has the same. Neither says which of them is wrong.
+fn made_of_three_constants(out: &str, op: &serde_json::Value, at: &str, name: &str) {
+    let steps = op["origin"]["steps"].as_array().unwrap_or_else(|| panic!("no steps: {op}"));
+    let [step] = steps.as_slice() else { panic!("one step: {op}") };
+    assert_eq!((step["kind"].as_str(), step["value"].as_str()), (Some("computed"), Some("99")), "{step}");
+    let want = [("500", "lib.rs", getter_line_in(name, "500")), ("400", "lib.rs", getter_line_in(name, "400")), ("1", "fees.rs", getter_line("fees.rs", "        1"))];
+    let inputs = step["inputs"].as_array().unwrap();
+    assert_eq!(inputs.len(), 3, "{step}");
+    let lines: Vec<&str> = out.lines().collect();
+    let head = lines.iter().position(|l| l.starts_with("retrace:   99 was computed from 3 values at ") && l.ends_with(&format!("{at}:"))).unwrap_or_else(|| panic!("no list at {at}:\n{out}"));
+    for (i, (value, file, line)) in want.iter().enumerate() {
+        assert!(inputs[i]["constant"] == true && inputs[i]["value"] == *value && inputs[i]["expected"] == false, "{step}");
+        assert!(inputs[i]["line"].as_u64() == Some(*line) && inputs[i]["file"].as_str().is_some_and(|f| f.ends_with(file)), "{value} is at {file}:{line}: {step}");
+        assert_eq!(lines[head + 1 + i], format!("retrace:     {value}, a constant in the code at {}:{line}", inputs[i]["file"].as_str().unwrap()), "{out}");
+    }
+}
+
 /// The wrong arithmetic is on its own line inside a struct literal that starts on an earlier one, so the compiler
 /// attributes the field's store to the literal's first line. explain names the line that computed the value.
 #[test]
@@ -252,6 +284,7 @@ fn explain_names_where_a_stored_value_was_computed() {
     let lw = &o["panics"][0]["operand"]["origin"]["last_write"];
     let lw = if lw.is_null() { &o["panics"][0]["operand"]["last_write"] } else { lw };
     assert_eq!(lw["computed"]["line"].as_u64(), Some(getter_line("fees.rs", "balance: acct.balance - amount - fee,")), "{o}");
+    made_of_three_constants(&out, &o["panics"][0]["operand"], &want, "literal_fails");
 }
 
 /// A multi-line `assert_eq!` on a getter that returns a sum: the sum was computed inside the getter, a different
@@ -269,6 +302,7 @@ fn explain_names_the_callee_that_computed_a_value() {
     let op = &o["panics"][0]["operand"];
     let lw = if op["origin"]["last_write"].is_null() { &op["last_write"] } else { &op["origin"]["last_write"] };
     assert!(lw["computed"]["function"].as_str().unwrap().contains("total"), "{o}");
+    made_of_three_constants(&out, op, &at, "total_fails");
 }
 
 /// The counter was bumped by `fetch_add` (an atomic that is not a decoded store) in another function; the older
@@ -297,5 +331,26 @@ fn explain_follows_a_string_operand() {
     let wrong = 1 + src.lines().position(|l| l.contains("// WRONG")).unwrap();
     assert!(out.lines().any(|l| l.starts_with("retrace:   left is a string of 6 bytes at ") && l.contains("following byte 3 ('X')")), "the string line:\n{out}");
     assert!(out.contains(&format!("tcpchase.rs:{wrong}")), "the marked line {wrong}:\n{out}");
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// The literal is copied by `memmove`, which counts down the copy's length as it goes, so the address of the byte it reads is the literal's plus a number
+/// that came from that length. The length is no index into a table, and the answer stays the line that copied the literal.
+#[test]
+fn a_literals_length_is_not_an_index() {
+    if !lldb_runs() { util::announce("SKIPPED a_literals_length_is_not_an_index: lldb did not run. This gate did NOT run."); return; }
+    let (rec, trace) = util::record_dynamic_args(retrace_guest::TCPCHASE, &["plain"]);
+    assert_eq!(rec.code, 101, "record: {}", rec.stderr);
+    let (code, js, err) = debug(trace.to_str().unwrap(), &["--json", "--script", "explain"]);
+    assert_eq!(code, 0, "{err}");
+    let o: serde_json::Value = serde_json::from_str(js.lines().next().unwrap()).unwrap();
+    let origin = &o["panics"][0]["operand"]["origin"];
+    let src = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../retrace-guest/rs/tcpchase.rs")).unwrap();
+    let wrong = 1 + src.lines().position(|l| l.contains("// WRONG")).unwrap() as u64;
+    assert_eq!(origin["load"]["function"], "_platform_memmove", "the copy that this is about: {origin}");
+    let copies = origin["copies"].as_array().unwrap_or_else(|| panic!("no copies: {origin}"));
+    assert_eq!(copies.last().unwrap()["line"].as_u64(), Some(wrong), "{origin}");
+    assert_eq!(origin["last_write"]["found"], false, "the literal: {origin}");
+    for key in ["steps", "stopped", "stopped_at"] { assert!(origin.get(key).is_none(), "{key}: {origin}"); }
     let _ = std::fs::remove_file(&trace);
 }

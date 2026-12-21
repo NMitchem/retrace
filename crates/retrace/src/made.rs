@@ -6,9 +6,6 @@
 //! calls two things the same because their values are equal: an answer may be "not known", but it is never a line the value did
 //! not come from.
 
-// Nothing outside the tests calls this yet; `explain` will.
-#![allow(dead_code)]
-
 use crate::slice::{joined, Constant, End, Input, Trace};
 
 /// A whole number as text has it: a sign and a magnitude that fits `u64`. Zero is never negative.
@@ -28,8 +25,17 @@ impl Num {
         }
     }
 
+    /// The integer in up to 8 little-endian bytes, by the rule that `show` shows it by.
+    pub fn read(bytes: &[u8], signed: Option<bool>) -> Option<Num> {
+        let v = le(bytes)?;
+        let bits = 8 * bytes.len() as u32;
+        let top = (v >> (bits - 1)) & 1 == 1;
+        let neg = match signed { Some(s) => s && top, None => top && (bytes.len() == 4 || bytes.len() == 8) };
+        Some(Num { neg, abs: if neg { (((v << (64 - bits)) as i64) >> (64 - bits)).unsigned_abs() } else { v } })
+    }
+
     /// The number as decimal text.
-    fn text(&self) -> String { format!("{}{}", if self.neg { "-" } else { "" }, self.abs) }
+    pub fn text(&self) -> String { format!("{}{}", if self.neg { "-" } else { "" }, self.abs) }
 }
 
 /// Where an input of a value came from.
@@ -132,11 +138,12 @@ fn is_zero(value: &Value) -> bool {
     match value { Value::Number { num, .. } => num.abs == 0, Value::Byte(b) => *b == 0 }
 }
 
-/// Whether `bytes`, an input's, are the value: a number as an integer of their width, a byte as that byte.
+/// Whether `bytes`, an input's, are the value: a number as an integer of their width; a byte as that byte, or as a wider integer that is no more than it,
+/// which is how a `char` or a two-byte character holds one.
 fn holds_bytes(value: &Value, bytes: &[u8], float: bool) -> bool {
     match value {
         Value::Number { num, .. } => !float && le(bytes).is_some_and(|v| num.holds(v, bytes.len() as u64)),
-        Value::Byte(b) => bytes == [*b],
+        Value::Byte(b) => !float && le(bytes) == Some(u64::from(*b)),
     }
 }
 
@@ -149,7 +156,7 @@ fn holds_constant(value: &Value, c: &Constant) -> bool {
 }
 
 /// Up to 8 bytes as a little-endian integer.
-fn le(bytes: &[u8]) -> Option<u64> {
+pub fn le(bytes: &[u8]) -> Option<u64> {
     (!bytes.is_empty() && bytes.len() <= 8).then(|| bytes.iter().rev().fold(0u64, |v, &b| (v << 8) | u64::from(b)))
 }
 
@@ -173,7 +180,7 @@ fn parsed(inputs: &[(Input, Vec<u8>)], num: &Num) -> Option<(String, u64)> {
 
 /// How a value is shown. An integer in its operand's signedness; where that is not known, 4 and 8 bytes with the top bit set as
 /// negative. A float always with a decimal point. One byte of text as the string line of `chase` shows it, so the two agree on the same byte.
-fn show(bytes: &[u8], signed: Option<bool>, float: bool, text_byte: bool) -> String {
+pub fn show(bytes: &[u8], signed: Option<bool>, float: bool, text_byte: bool) -> String {
     if text_byte && bytes.len() == 1 {
         let b = bytes[0];
         return if b.is_ascii() { format!("{:?}", b as char) } else { format!("{b:#04x}") };
@@ -184,14 +191,8 @@ fn show(bytes: &[u8], signed: Option<bool>, float: bool, text_byte: bool) -> Str
         raw.copy_from_slice(bytes);
         return float_text(&format!("{:?}", f64::from_le_bytes(raw)));
     }
-    let Some(v) = le(bytes) else {
-        // Wider than a register, or nothing: the bytes as one hexadecimal number, the last in memory first.
-        return format!("{:#x}", bytes.iter().rev().fold(0u128, |v, &b| (v << 8) | u128::from(b)));
-    };
-    let bits = 8 * bytes.len() as u32;
-    let top = (v >> (bits - 1)) & 1 == 1;
-    let negative = match signed { Some(s) => s && top, None => top && (bytes.len() == 4 || bytes.len() == 8) };
-    if negative { (((v << (64 - bits)) as i64) >> (64 - bits)).to_string() } else { v.to_string() }
+    // Wider than a register, or nothing: the bytes as one hexadecimal number, the last in memory first.
+    Num::read(bytes, signed).map_or_else(|| format!("{:#x}", bytes.iter().rev().fold(0u128, |v, &b| (v << 8) | u128::from(b))), |n| n.text())
 }
 
 /// A float's text with a decimal point: `7.0`, `1.0e21`. `NaN` and `inf` have none to give.
@@ -235,6 +236,15 @@ fn number_from(text: &[u8], start: usize) -> Option<(usize, Num)> {
     if digits > 20 || text.get(end) == Some(&b'.') { return None; }
     let abs = text[first..end].iter().try_fold(0u64, |v, &b| v.checked_mul(10)?.checked_add(u64::from(b - b'0')))?;
     Some((end, Num { neg: neg && abs != 0, abs }))
+}
+
+/// The number that byte `i` of `text` belongs to, the digit of it to follow, and that digit's place, counted from the number's last one. The digit is
+/// byte `i` itself, or, where `i` is the number's sign, the first one: nothing makes a sign of the number's digits.
+pub fn digit_to_follow(text: &[u8], i: usize) -> Option<(usize, Num, u32)> {
+    let sign = text.get(i) == Some(&b'-') && digits_at(text, i + 1).is_some_and(|(start, _)| start == i);
+    let digit = i + usize::from(sign);
+    let (_, end, num) = number_span(text, digit)?;
+    Some((digit, num, (end - 1 - digit) as u32))
 }
 
 /// The number the right side of an assert has where the left side's digits are: the text of `right` that starts where the one
@@ -292,6 +302,26 @@ mod tests {
         assert!(!num(-5).holds(5, 4) && !num(-5).holds(0xfb, 2), "two's complement in that many bytes");
         assert!(num(-128).holds(0x80, 1) && !num(-129).holds(0x7f, 1), "the most negative number of a width");
         assert!(num(0).holds(0, 1));
+    }
+
+    #[test]
+    fn a_number_is_read_by_its_operands_sign_and_else_by_its_width() {
+        let read = |v: u64, size: usize, signed| Num::read(&v.to_le_bytes()[..size], signed);
+        assert_eq!([read(0xfb, 1, Some(true)), read(0xfb, 1, Some(false)), read(0xfb, 1, None)], [Some(num(-5)), Some(num(251)), Some(num(251))]);
+        assert_eq!([read(0xfffb, 2, None), read(0xffff_fffb, 4, None), read(0xffff_fffb, 4, Some(false))], [Some(num(65531)), Some(num(-5)), Some(num(0xffff_fffb))]);
+        assert_eq!(read(1 << 63, 8, None), Some(Num { neg: true, abs: 1 << 63 }));
+        assert_eq!([read(7, 4, Some(true)), Num::read(&[], None), Num::read(&[1; 9], None)], [Some(num(7)), None, None]);
+        assert_eq!([num(-5).text(), num(0).text(), num(201).text()], ["-5", "0", "201"]);
+    }
+
+    #[test]
+    fn the_digit_of_a_number_to_follow_and_its_place() {
+        assert_eq!(digit_to_follow(b"id 201", 3), Some((3, num(201), 2)));
+        assert_eq!(digit_to_follow(b"id 201", 5), Some((5, num(201), 0)));
+        assert_eq!(digit_to_follow(b"id -57", 3), Some((4, num(-57), 1)), "of a sign, the first digit");
+        assert_eq!(digit_to_follow(b"id -57", 5), Some((5, num(-57), 0)));
+        assert_eq!(digit_to_follow(b"5-3", 1), None, "a dash that is no sign");
+        assert_eq!([digit_to_follow(b"id 201", 1), digit_to_follow(b"7.50", 2), digit_to_follow(b"-", 0), digit_to_follow(b"7", 1)], [None; 4]);
     }
 
     #[test]

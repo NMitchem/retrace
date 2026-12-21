@@ -1,0 +1,698 @@
+//! What `explain` does where copying ends: an instruction computed the value, or a load read it from memory that nothing wrote. The value is traced back over
+//! the instructions that ran (`slice`), what the trace found is judged (`made`), and this module gets the two what they ask for from the recording (the
+//! window of instructions, the bytes a load read, whether anything wrote them), says the answer as text and as a step of the JSON, and gives the chase the
+//! place in memory to go on from, where there is one.
+//!
+//! A child of `chase`, whose legs it goes between, in a file of its own because it needs only a leg's end and gives back only a place.
+
+use super::*;
+use crate::explain::Step;
+use crate::made::{self, Given, Made, Num, Source, Value, Why};
+use crate::slice::{self, address_seed, trace_back, Constant, End, Held, Input, Live, Of, Trace};
+use std::collections::{BTreeSet, HashMap};
+
+/// The most times one `explain` says that a value was computed.
+const COMPUTED_MAX: usize = 8;
+/// The most inputs the text lists.
+const INPUTS_SHOWN: usize = 8;
+/// The most lines of the program that a step of the JSON lists.
+const LINES_MAX: usize = 4;
+
+/// Where a leg's copies ended at something that is not a copy: the instruction at `(n, k)` on `thread`, which stored the `size` bytes at `addr` that were
+/// computed before it, or (`read`) loaded them from there, where nothing wrote them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Point { pub n: usize, pub k: u64, pub thread: u32, pub addr: u64, pub size: u64, pub read: bool }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum What {
+    Number,
+    /// An IEEE float; the number the judge compares is its bits.
+    Float,
+    /// A byte of text. `digit`: the number its digits spell, and which of them the byte is, counted from the last.
+    Text { digit: Option<(Num, u32)> },
+}
+
+/// The value the chase follows, and what is known of it.
+#[derive(Clone, Debug)]
+pub(crate) struct Followed {
+    /// As it lies in memory: 1, 2, 4 or 8 bytes.
+    bytes: Vec<u8>,
+    shown: String,
+    /// The Rust type a write of it is shown as.
+    pub(super) ty: String,
+    signed: Option<bool>,
+    what: What,
+    /// What the assert expected, while the value is still the assert's own number.
+    expected: Option<Num>,
+    /// For the sign of a number in a text: where its first digit is, and that digit. No digit's arithmetic made the sign, so the chase goes on with the
+    /// digit, from the text itself.
+    pub(super) sign: Option<(u64, u8)>,
+}
+
+impl Followed {
+    /// The left operand of an assert, `bytes` of the type `ty`, whose message shows both sides.
+    pub(super) fn operand(ty: &str, bytes: Vec<u8>, message: Option<&str>) -> Self {
+        let (signed, what) = match ty.trim() {
+            "f32" | "f64" => (None, What::Float),
+            t => (Some(t.starts_with('i')), What::Number),
+        };
+        let integer = matches!(ty.trim().as_bytes(), [b'i' | b'u', rest @ ..] if rest == b"size" || rest.iter().all(u8::is_ascii_digit));
+        let shown = if integer || what == What::Float { made::show(&bytes, signed, what == What::Float, false) } else { crate::explain::decode_value(&bytes, ty).unwrap_or_default() };
+        let expected = message.filter(|_| integer).and_then(crate::explain::right_value).filter(|e| Num::read(&bytes, signed) != Some(*e));
+        Followed { bytes, shown, ty: ty.to_string(), signed, what, expected, sign: None }
+    }
+
+    /// Byte `i` of the text `left`, at `addr`, which the assert compared with `right`.
+    pub(super) fn text(left: &[u8], right: &[u8], i: usize, addr: u64) -> Self {
+        let digit = made::digit_to_follow(left, i);
+        let expected = digit.and_then(|(d, num, _)| made::expected_in(left, right, d).filter(|e| *e != num));
+        let sign = digit.filter(|(d, ..)| *d != i).map(|(d, ..)| (addr + (d - i) as u64, left[d]));
+        Followed { expected, sign, ..Self::byte(left[i], digit.map(|(_, num, place)| (num, place))) }
+    }
+
+    fn byte(b: u8, digit: Option<(Num, u32)>) -> Self {
+        Followed { bytes: vec![b], shown: made::show(&[b], None, false, true), ty: "u8".into(), signed: None, what: What::Text { digit }, expected: None, sign: None }
+    }
+
+    /// The number after its sign, which `sign` said where to find.
+    pub(super) fn after_sign(&self, digit: u8) -> Self {
+        Followed { expected: self.expected, ..Self::byte(digit, self.digit()) }
+    }
+
+    /// The value in `bytes`, an input's or a constant's.
+    fn number(bytes: Vec<u8>, signed: Option<bool>, float: bool) -> Self {
+        let mut f = Followed { shown: made::show(&bytes, signed, float, false), bytes, ty: String::new(), signed, what: if float { What::Float } else { What::Number }, expected: None, sign: None };
+        f.ty = f.type_of(f.bytes.len());
+        f
+    }
+
+    /// The Rust type of `size` bytes that hold the value.
+    fn type_of(&self, size: usize) -> String {
+        let letter = match self.what { What::Float => 'f', _ if self.shown.starts_with('-') => 'i', _ => 'u' };
+        format!("{letter}{}", 8 * size)
+    }
+
+    fn digit(&self) -> Option<(Num, u32)> { match self.what { What::Text { digit } => digit, _ => None } }
+
+    pub(super) fn size(&self) -> u64 { self.bytes.len() as u64 }
+
+    fn is_text(&self) -> bool { matches!(self.what, What::Text { .. }) }
+
+    /// The value for the judge. A float is the number its bits are, which a copy of it holds.
+    fn value(&self) -> Value {
+        match self.what {
+            What::Text { .. } => Value::Byte(self.bytes[0]),
+            What::Float => Value::Number { num: Num { neg: false, abs: self.word() }, signed: Some(false) },
+            What::Number => Value::Number { num: Num::read(&self.bytes, self.signed).unwrap_or(Num { neg: false, abs: 0 }), signed: self.signed },
+        }
+    }
+
+    fn word(&self) -> u64 { made::le(&self.bytes).unwrap_or(0) }
+
+    /// The sizes the value can be looked for in, from `size` bytes that hold it down to the fewest that do.
+    fn sizes(&self, size: u64) -> Vec<u64> {
+        let whole = Num::read(&self.bytes, self.signed);
+        let narrower = |s: u64| self.what == What::Number && whole.is_some() && Num::read(&self.bytes[..s as usize], self.signed) == whole;
+        std::iter::once(size).chain([4, 2, 1].into_iter().filter(|&s| s < size && narrower(s))).collect()
+    }
+
+    /// The value in the `size` first of its bytes.
+    fn narrowed(&mut self, size: u64) {
+        if size as usize == self.bytes.len() { return; }
+        self.bytes.truncate(size as usize);
+        self.ty = self.type_of(size as usize);
+    }
+
+    /// Only the first of its bytes is followed on: a byte of the value, which is no longer the number.
+    pub(super) fn first_byte(&mut self) {
+        if self.bytes.len() > 1 { *self = Self::byte(self.bytes[0], None); self.ty = "u8".into(); }
+    }
+}
+
+/// Where the chase goes on.
+pub(super) enum Turn {
+    /// At the last write, before the instruction at `(n, k)`, to the `size` bytes at `addr`, which that instruction read.
+    On { n: usize, k: u64, addr: u64, size: u64 },
+    End,
+}
+
+/// The instructions that ran on one thread up to a point, one landmark's at the most, and what was asked of the recording about them. A trace that wants
+/// more of them makes the window longer, so a step is known by its position and not by its index.
+struct Window { n: usize, thread: u32, k0: u64, steps: Vec<Step>, spent: u64, short: Option<String>, unwritten: HashMap<(u64, u64), bool> }
+
+impl Window {
+    fn at(&self, k: u64) -> usize { (k - self.k0) as usize }
+    fn k(&self, i: usize) -> u64 { self.k0 + i as u64 }
+}
+
+/// What the address of a load was made of, which is what tells apart the memory it read where nothing wrote that.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Address {
+    /// Constants of the code alone: a literal, a number the program has in its data.
+    Literal,
+    /// The same and something computed: an entry of a table.
+    Table,
+    /// Anything else, a pointer read from memory above all, and what is not known.
+    Pointer,
+}
+
+/// A trace with each of its inputs settled: `inputs` are memory that something wrote (or that a pointer led to), with the bytes each load read.
+struct Settled {
+    trace: Trace,
+    inputs: Vec<(Input, Vec<u8>)>,
+    constants: Vec<Constant>,
+    /// The inputs of the trace that came from `inputs`: those, and the entries of tables whose index did.
+    through: Vec<Input>,
+    /// The value is an entry of a table in the code, which the load at this step read.
+    table: Option<usize>,
+}
+
+/// Where a step of the answer is.
+struct Place {
+    k: u64,
+    /// `{function, file, line}` of the program: of the instruction, or of the nearest call in the program's code when the instruction is not in it.
+    line: Option<J>,
+    /// The instruction's own function, and whether `line` is its.
+    function: String,
+    own: bool,
+    /// The program's nearest function, else the instruction's own.
+    nearest: String,
+}
+
+impl Place {
+    /// ` at FILE:LINE`, or ` in F` where the program has no line.
+    fn at(&self) -> String {
+        match self.line.as_ref().and_then(crate::explain::frame_loc) { Some(at) => format!(" at {at}"), None => format!(" in {}", self.nearest) }
+    }
+
+    /// ` in F`, F the instruction's own function, and how the program got there.
+    fn within(&self) -> String {
+        let at = self.line.as_ref().and_then(crate::explain::frame_loc);
+        match (at, self.own) {
+            (Some(at), true) => format!(" in {} at {at}", self.function),
+            (Some(at), false) => format!(" in {}, called from {} at {at}", self.function, self.nearest),
+            (None, _) => format!(" in {}", self.function),
+        }
+    }
+}
+
+/// Functions of the C library that copy a string or a block from the address in their second argument to the one in their first.
+const COPIERS: [&str; 8] = ["memmove", "memcpy", "memccpy", "strcpy", "stpcpy", "strncpy", "stpncpy", "strlcpy"];
+
+fn is_copier(function: &str) -> bool {
+    let bare = function.trim_start_matches('_');
+    let bare = bare.strip_prefix("platform_").unwrap_or(bare);
+    COPIERS.contains(&bare.split('$').next().unwrap_or(bare))
+}
+
+/// `frame` is in the program's own code: not in the Rust distribution's, by its file where it has one, else by its name, which for a method of a primitive
+/// (`<u16>::from_str_radix`, `<str>::parse`, `<[u8]>::to_vec`) has no crate in it.
+fn programs(frame: &J) -> bool {
+    use crate::explain::{get_str, is_own_frame};
+    const PRIMITIVES: [&str; 18] = ["u8>", "u16>", "u32>", "u64>", "u128>", "usize>", "i8>", "i16>", "i32>", "i64>", "i128>", "isize>", "f32>", "f64>", "bool>", "char>", "str>", "["];
+    let of_a_primitive = get_str(frame, "function").and_then(|f| f.strip_prefix('<')).is_some_and(|f| !f.contains(" as ") && PRIMITIVES.iter().any(|p| f.starts_with(p)));
+    is_own_frame(frame) && !of_a_primitive && get_str(frame, "file").is_none_or(|f| !f.contains("/rustc/") && !f.contains("/rustlib/"))
+}
+
+/// `{function, file, line}` of a frame.
+fn line_of(frame: &J) -> J {
+    J::Obj(["function", "file", "line"].into_iter().map(|k| (k, get_of(frame, k).cloned().unwrap_or(J::Null))).collect())
+}
+
+/// What memory that nothing wrote is, by the finished trace `t` of the address it was read at.
+fn address_of_what(steps: &[Step], t: &Trace) -> Address {
+    let stack = t.others.iter().any(|i| !t.compared.contains(i));
+    if t.end != End::Done || t.bases.is_empty() || stack { return Address::Pointer; }
+    if t.inputs.is_empty() && t.compared.is_empty() && slice::constants(steps, t).is_empty() { Address::Literal } else { Address::Table }
+}
+
+/// Of the steps that computed the value `f`, last to first, the one that made it: the first to run of the last ones that all left it whole. What runs after
+/// that changes its width or hands it on. The last of them all where none left it whole.
+fn maker(steps: &[Step], computing: &[usize], f: &Followed) -> Option<usize> {
+    let mask = u64::MAX >> (64 - 8 * f.size());
+    let whole = |i: &&usize| slice::result(steps, **i).is_some_and(|v| v & mask == f.word());
+    computing.iter().take_while(whole).last().or(computing.first()).copied()
+}
+
+impl Exec {
+    /// The value `f` was computed at `p`, or read there from memory that nothing wrote: say what it was made of, put that in `went`, and give the place
+    /// to go on from, where it was made of one value in memory or parsed from text. `f` becomes what is followed there.
+    pub(super) fn compute<W: Write>(&mut self, p: Point, f: &mut Followed, went: &mut Went, out: &mut W) -> Result<Turn, String> {
+        let mut w = Window { n: p.n, thread: p.thread, k0: 0, steps: Vec::new(), spent: 0, short: None, unwritten: HashMap::new() };
+        match self.chase_window(p.n, p.k, p.thread, &mut w.spent) {
+            Ok((k0, steps)) => (w.k0, w.steps) = (k0, steps),
+            Err(why) => return self.stop(went, why, None, out),
+        }
+        // The step after what is traced, and the bytes of the register it is traced in.
+        let (mut end, mut seed) = (p.k, None);
+        if !p.read {
+            let Some(live) = slice::stored(&w.steps[w.at(p.k)], p.addr, p.size) else { return Ok(Turn::End) };
+            seed = Some(live);
+        }
+        if let Some((num, place)) = f.digit() {
+            let held = match seed { Some(live) => self.held_character(&mut w, p.k, live, &num, place, f)?, None => self.held_entry(&mut w, p.k, p.addr, &num, place)?.map(|h| (h, p.k)) };
+            if let Some((next, live, at)) = held.and_then(|(h, at)| h.seed(&w.steps, &num).map(|(next, live)| (next, live, at))) {
+                let at = self.place(&w, at)?;
+                line(out, format_args!("retrace:   {} was written as text{}", num.text(), at.within()))?;
+                let lines = at.line.iter().cloned().collect();
+                self.step(went, "formatted", vec![("value", J::Str(num.text()))], &w, &at, lines);
+                // The number in as many bytes as the register held it in. A formatter that had only the magnitude goes on with that.
+                let bits = w.steps[next].x[match live.reg { crate::a64::Reg::X(r) => usize::from(r), crate::a64::Reg::V(_) => return Ok(Turn::End) }] >> (8 * live.lo);
+                let size = live.hi - live.lo;
+                let signed = if num.neg && num.holds(bits, size) { Some(true) } else if num.abs > i64::MAX as u64 { Some(false) } else { None };
+                let signed = if signed.is_none() && Num::read(&bits.to_le_bytes()[..size as usize], None).is_some_and(|n| n.neg) { Some(false) } else { signed };
+                *f = Followed { expected: f.expected, ..Followed::number(bits.to_le_bytes()[..size as usize].to_vec(), signed, false) };
+                (end, seed) = (w.k(next), Some(live));
+            }
+        }
+        let Some(live) = seed else { return self.read_from_nowhere(&mut w, p, f, went, out) };
+        let s = self.settle(&mut w, end, live, f)?;
+        self.tell(w, end, s, f, went, out)
+    }
+
+    /// The load at `p` read the value from memory that nothing wrote. A table's entry is the answer. A literal is one, which the copies already named for a
+    /// byte of text; and where a pointer led to the memory, what it holds is not explained, as it never was.
+    fn read_from_nowhere<W: Write>(&mut self, w: &mut Window, p: Point, f: &Followed, went: &mut Went, out: &mut W) -> Result<Turn, String> {
+        match self.address(w, p.k)?.1 {
+            Address::Table => self.say_table(w, p.k, f, went, out),
+            Address::Literal if !f.is_text() => self.say_constant(w, p.k, f, went, out),
+            _ => Ok(Turn::End),
+        }
+    }
+
+    /// Say what the settled trace `s` of the value, in a register just before the step at `end`, was made of.
+    fn tell<W: Write>(&mut self, mut w: Window, end: u64, s: Settled, f: &mut Followed, went: &mut Went, out: &mut W) -> Result<Turn, String> {
+        if let Some(i) = s.table { let k = w.k(i); return self.say_table(&mut w, k, f, went, out); }
+        let made = made::judge(&s.trace, &s.inputs, &s.constants, &f.value(), f.expected.as_ref());
+        let computing = slice::arithmetic(&w.steps, &s.trace);
+        // Nothing computed: the value is a part of the one place it came from, whose other bytes are not its. And a float the judge calls by its bits.
+        let copied = |g: &Given| computing.is_empty() || f.what == What::Float && g.bytes == f.bytes;
+        let made = match made {
+            Made::From(g) if copied(&g) => match g.source { Source::Memory(i) => Made::Same(i), Source::Constant { at } => Made::Constant { at: Some(at) } },
+            made => made,
+        };
+        match made {
+            Made::Constant { at } => {
+                // The zero register made it where it was stored, or the arithmetic that made nothing of it.
+                let k = at.or(s.trace.trail.first().copied()).map_or(end.min(w.k(w.steps.len() - 1)), |i| w.k(i));
+                self.say_constant(&mut w, k, f, went, out)
+            }
+            Made::Same(input) => {
+                if went.quiet >= CHASE_HOPS { return self.stop(went, format!("it was copied more than {CHASE_HOPS} times"), None, out); }
+                went.quiet += 1;
+                let bytes = s.inputs.iter().find(|(i, _)| *i == input).map(|(_, b)| b.clone()).unwrap_or_default();
+                if !f.is_text() { *f = Followed { expected: f.expected, ..Followed::number(bytes, f.signed, f.what == What::Float) }; }
+                // Of a character held in more bytes than it has, the first is the byte that is followed.
+                Ok(Turn::On { n: w.n, k: w.k(input.at), addr: input.addr, size: if f.is_text() { f.size() } else { input.size } })
+            }
+            Made::Parsed { text, addr } => {
+                let at = self.nearest(&w, &s, &computing, f)?;
+                line(out, format_args!("retrace:   parsed from the text {text:?}{}", at.within()))?;
+                let lines = self.lines(&w, &s, &computing, &at);
+                self.step(went, "parsed", vec![("text", J::Str(text.clone())), ("address", hex(addr))], &w, &at, lines);
+                let Some((i, num, place)) = made::digit_to_follow(text.as_bytes(), made::byte_to_follow(&text, f.expected.as_ref())) else { return Ok(Turn::End) };
+                let byte = addr + i as u64;
+                let Some((input, _)) = s.inputs.iter().find(|(i, _)| i.addr <= byte && byte < i.addr + i.size) else { return Ok(Turn::End) };
+                *f = Followed { expected: f.expected, ..Followed::byte(text.as_bytes()[i], Some((num, place))) };
+                Ok(Turn::On { n: w.n, k: w.k(input.at), addr: byte, size: 1 })
+            }
+            Made::From(given) => {
+                if let Some(end) = self.one_more(went, out)? { return Ok(end); }
+                let trail = if s.through.len() == s.trace.inputs.len() { s.trace.trail.clone() }
+                            else { s.trace.trail.iter().copied().filter(|&i| slice::came_from(&w.steps, i, &s.through)).collect() };
+                let constant = matches!(given.source, Source::Constant { .. });
+                let changed = slice::changed_at(&w.steps, &trail, made::le(&given.bytes).unwrap_or(0), f.word(), f.bytes.len() as u64, constant);
+                let at = match changed { Some(i) => { let k = w.k(i); self.place(&w, k)? } None => self.nearest(&w, &s, &computing, f)? };
+                let (a, b, l) = (&f.shown, &given.shown, at.at());
+                if given.expected { line(out, format_args!("retrace:   {a} was computed from {b}, the value the assert expected,{l}"))?; }
+                else { line(out, format_args!("retrace:   {a} was computed from {b}{l}"))?; }
+                self.under(&w, &at, out)?;
+                let input = self.input(&w, &given)?.1;
+                let lines = self.lines(&w, &s, &computing, &at);
+                self.step(went, "computed", vec![("value", J::Str(f.shown.clone())), ("inputs", J::Arr(vec![input]))], &w, &at, lines);
+                let Source::Memory(input) = given.source else { return Ok(Turn::End) };
+                // The input was right and the value is wrong: this is where it went wrong, and what made the input is not the answer.
+                if given.expected { return Ok(Turn::End); }
+                *f = if f.is_text() && given.bytes.len() == 1 { Followed::byte(given.bytes[0], None) } else { Followed::number(given.bytes, f.signed, input.float) };
+                Ok(Turn::On { n: w.n, k: w.k(input.at), addr: input.addr, size: input.size })
+            }
+            Made::Several(givens) => {
+                if let Some(end) = self.one_more(went, out)? { return Ok(end); }
+                let at = self.nearest(&w, &s, &computing, f)?;
+                line(out, format_args!("retrace:   {} was computed from {} values{}:", f.shown, givens.len(), at.at()))?;
+                let mut inputs = Vec::new();
+                for (i, given) in givens.iter().enumerate() {
+                    if i == INPUTS_SHOWN { line(out, format_args!("retrace:     and {} more", givens.len() - INPUTS_SHOWN))?; }
+                    let (said, input) = self.input(&w, given)?;
+                    if i < INPUTS_SHOWN { line(out, format_args!("retrace:     {said}{}", if given.expected { ", the value the assert expected" } else { "" }))?; }
+                    inputs.push(input);
+                }
+                self.under(&w, &at, out)?;
+                let lines = self.lines(&w, &s, &computing, &at);
+                self.step(went, "computed", vec![("value", J::Str(f.shown.clone())), ("inputs", J::Arr(inputs))], &w, &at, lines);
+                Ok(Turn::End)
+            }
+            Made::Unfollowed(why) => {
+                let (at, said) = match why {
+                    Why::Window => return self.stop(went, w.short.take().unwrap_or_else(|| "the value came from before the last system call".into()), None, out),
+                    Why::StackAddress { .. } => return self.stop(went, "it is an address on the stack".into(), None, out),
+                    Why::Comparison { at } => (at, "it was decided by a comparison"),
+                    Why::Instruction { at, float: true } => (at, "it was computed in floating point"),
+                    Why::Instruction { at, float: false } => (at, "it came from an instruction retrace does not follow,"),
+                };
+                let k = w.k(at);
+                let at = self.place(&w, k)?;
+                self.stop(went, format!("{said}{}", at.at()), Some((&w, &at)), out)
+            }
+        }
+    }
+
+    fn say_constant<W: Write>(&mut self, w: &mut Window, k: u64, f: &Followed, went: &mut Went, out: &mut W) -> Result<Turn, String> {
+        self.say(w, k, "constant", format!("{} is a constant in the code", f.shown), f, went, out)
+    }
+
+    fn say_table<W: Write>(&mut self, w: &mut Window, k: u64, f: &Followed, went: &mut Went, out: &mut W) -> Result<Turn, String> {
+        self.say(w, k, "table", format!("{} was read from a table in the code", f.shown), f, went, out)
+    }
+
+    /// The answer `said`, made by the step at `k` alone: its line and, under it, where it is.
+    #[allow(clippy::too_many_arguments)]
+    fn say<W: Write>(&mut self, w: &Window, k: u64, kind: &str, said: String, f: &Followed, went: &mut Went, out: &mut W) -> Result<Turn, String> {
+        let at = self.place(w, k)?;
+        line(out, format_args!("retrace:   {said}{}", at.at()))?;
+        self.under(w, &at, out)?;
+        let lines = at.line.iter().cloned().collect();
+        self.step(went, kind, vec![("value", J::Str(f.shown.clone()))], w, &at, lines);
+        Ok(Turn::End)
+    }
+
+    /// One more value that was computed, or the end when there were too many.
+    fn one_more<W: Write>(&mut self, went: &mut Went, out: &mut W) -> Result<Option<Turn>, String> {
+        if went.computed >= COMPUTED_MAX { return self.stop(went, format!("it was computed more than {COMPUTED_MAX} times"), None, out).map(Some); }
+        went.computed += 1;
+        Ok(None)
+    }
+
+    /// The chase ends here and says why; `at` when the reason names a place.
+    fn stop<W: Write>(&self, went: &mut Went, why: String, at: Option<(&Window, &Place)>, out: &mut W) -> Result<Turn, String> {
+        line(out, format_args!("retrace:   could not follow it further: {why}"))?;
+        went.stopped = Some(why);
+        if let Some((w, at)) = at {
+            let mut v = match at.line.clone() { Some(J::Obj(v)) => v, _ => vec![("function", J::Str(at.nearest.clone())), ("file", J::Null), ("line", J::Null)] };
+            v.extend(self.whereabouts(w, at));
+            went.stopped_at = Some(J::Obj(v));
+            went.ask = Some((self.trace.clone(), (w.n as u64, at.k)));
+        }
+        Ok(Turn::End)
+    }
+
+    /// `position` and `thread` of a step, and its recording when that is not the one the user opened.
+    fn whereabouts(&self, w: &Window, at: &Place) -> Vec<(&'static str, J)> {
+        let mut v = vec![("position", J::Arr(vec![J::UInt(w.n as u64), J::UInt(at.k)])), ("thread", J::UInt(u64::from(w.thread)))];
+        if self.beside { v.push(("recording", J::Str(self.trace.to_string_lossy().into_owned()))); }
+        v
+    }
+
+    fn step(&self, went: &mut Went, kind: &str, fields: Vec<(&'static str, J)>, w: &Window, at: &Place, lines: Vec<J>) {
+        let mut v = vec![("kind", J::Str(kind.into()))];
+        v.extend(fields);
+        v.extend(self.whereabouts(w, at));
+        v.push(("lines", J::Arr(lines)));
+        went.steps.push(J::Obj(v));
+        went.ask = Some((self.trace.clone(), (w.n as u64, at.k)));
+    }
+
+    /// The line under an answer: the function, thread and position of the step it names.
+    fn under<W: Write>(&self, w: &Window, at: &Place, out: &mut W) -> Result<(), String> {
+        line(out, format_args!("retrace:     in {} on thread {}, ({}, {})", at.nearest, w.thread, w.n, at.k))
+    }
+
+    /// An input as the text lists it and as the JSON does.
+    fn input(&mut self, w: &Window, given: &Given) -> Result<(String, J), String> {
+        let mut v = vec![("value", J::Str(given.shown.clone())), ("expected", J::Bool(given.expected))];
+        match given.source {
+            Source::Memory(i) => {
+                v.splice(0..0, [("address", hex(i.addr)), ("size", J::UInt(i.size))]);
+                Ok((format!("{} ({} bytes at {:#x})", given.shown, i.size, i.addr), J::Obj(v)))
+            }
+            Source::Constant { at } => {
+                let at = self.place(w, w.k(at))?;
+                v.insert(0, ("constant", J::Bool(true)));
+                for key in ["file", "line"] { v.push((key, at.line.as_ref().and_then(|l| get_of(l, key)).cloned().unwrap_or(J::Null))); }
+                Ok((format!("{}, a constant in the code{}", given.shown, at.at()), J::Obj(v)))
+            }
+        }
+    }
+
+    /// The place of the step that made the value `f` (`maker`). An optimised build has instructions of no line: for one of those it is the last step before
+    /// it that has a line of the program's.
+    fn nearest(&mut self, w: &Window, s: &Settled, computing: &[usize], f: &Followed) -> Result<Place, String> {
+        let on_the_way = |i: &&usize| s.through.is_empty() || slice::came_from(&w.steps, **i, &s.through);
+        let last = maker(&w.steps, computing, f).or(s.trace.trail.first().copied());
+        let at = self.place(w, last.map_or(w.k(w.steps.len() - 1), |i| w.k(i)))?;
+        if at.line.is_some() { return Ok(at); }
+        let own = self.own_lines(w, computing);
+        match computing.iter().filter(|i| own.contains_key(&w.steps[**i].pc)).find(on_the_way) { Some(&i) => self.place(w, w.k(i)), None => Ok(at) }
+    }
+
+    /// `{function, file, line}` of the program for each of `at`'s instructions that is in the program's own code and has a line, by its pc.
+    fn own_lines(&self, w: &Window, at: &[usize]) -> HashMap<u64, J> {
+        let pcs: Vec<u64> = at.iter().map(|&i| w.steps[i].pc).collect::<BTreeSet<_>>().into_iter().collect();
+        let (located, _) = self.source_lines(&pcs);
+        pcs.iter().zip(located).filter_map(|(&pc, loc)| {
+            let (file, l) = loc?;
+            let name = self.pc_name(w.n, pc);
+            let mut v = vec![("function", name.function.map_or(J::Null, J::Str)), ("file", J::Str(file)), ("line", J::UInt(u64::from(l)))];
+            if let Some(library) = name.library { v.push(("library", J::Str(library))); }
+            let frame = J::Obj(v);
+            programs(&frame).then(|| (pc, line_of(&frame)))
+        }).collect()
+    }
+
+    /// Where the step at `k` is. Leaves the cursor there.
+    fn place(&mut self, w: &Window, k: u64) -> Result<Place, String> {
+        use crate::explain::{frame_loc, get_str};
+        self.cmd_goto(w.n, k, &mut std::io::sink())?;
+        let bt = self.cmd_bt(Some(w.thread), &mut std::io::sink())?;
+        let frames = match bt.into_iter().find(|(k, _)| *k == "frames") { Some((_, J::Arr(f))) => f, _ => Vec::new() };
+        let name = |f: Option<&J>| f.and_then(|f| get_str(f, "function")).unwrap_or("an unknown function").to_string();
+        let nearest = frames.iter().position(programs);
+        let own = nearest.map(|i| &frames[i]);
+        Ok(Place {
+            k,
+            line: own.filter(|f| frame_loc(f).is_some()).map(line_of),
+            function: name(frames.first()),
+            own: nearest == Some(0),
+            nearest: name(own.or(frames.first())),
+        })
+    }
+
+    /// The program's own lines among the steps that computed the value, in the order they ran: those nearest to it, at most `LINES_MAX`, with the line of
+    /// `at`, which the text names. The steps beside the value, which made a number it was computed with, are not among them.
+    fn lines(&self, w: &Window, s: &Settled, computing: &[usize], at: &Place) -> Vec<J> {
+        let own = self.own_lines(w, computing);
+        let mut found: Vec<(u64, J)> = at.line.iter().map(|l| (at.k, l.clone())).collect();
+        for &i in computing {
+            if found.len() >= LINES_MAX { break; }
+            let Some(l) = own.get(&w.steps[i].pc) else { continue };
+            if found.iter().any(|(_, have)| have == l) || !(s.through.is_empty() || slice::came_from(&w.steps, i, &s.through)) { continue; }
+            found.push((w.k(i), l.clone()));
+        }
+        found.sort_by_key(|(k, _)| *k);
+        found.into_iter().map(|(_, l)| l).collect()
+    }
+
+    /// `seed` traced back from just before the step at `end`, over a window made longer, from the start of the landmark at the most, until every register is
+    /// accounted for. A window that could not be made as long as the trace wanted says why in `short`.
+    fn trace(&mut self, w: &mut Window, end: u64, seed: &[Live]) -> Result<Trace, String> {
+        loop {
+            let t = trace_back(&w.steps, w.at(end), seed);
+            if !matches!(t.end, End::Window(_)) || w.k0 == 0 || w.short.is_some() { return Ok(t); }
+            if let Err(why) = self.grow_window(w.n, w.thread, &mut w.k0, &mut w.steps, &mut w.spent) { w.short = Some(why); }
+        }
+    }
+
+    /// What `reads` found, each `(step, address, length)`, in one pass over the window: a load's bytes are read where the load ran.
+    fn read_there(&mut self, w: &Window, reads: &[(u64, u64, u64)]) -> Result<Vec<Vec<u8>>, String> {
+        let mut order: Vec<usize> = (0..reads.len()).collect();
+        order.sort_by_key(|&i| reads[i].0);
+        let mut found = vec![Vec::new(); reads.len()];
+        let mut here = None;
+        for i in order {
+            let (k, addr, len) = reads[i];
+            match here { None => self.reseek(w.n, k)?, Some(at) if at < k => self.sess_mut().step_insns(k - at)?, Some(_) => {} }
+            here = Some(k);
+            found[i] = self.sess().read_mem(addr, len as usize).ok_or_else(|| bug(format_args!("the {len} bytes at {addr:#x} that a load read are not readable")))?;
+        }
+        // The session was stepped, and the cursor says where it was sought to.
+        if let Some(k) = here { self.reseek(w.n, k)?; }
+        Ok(found)
+    }
+
+    /// How the address of the load at `load` was made, and the trace of it. In a function of the C library that copies, the load's own address is the
+    /// source's plus a count of what is copied, which is no index, so the trace is of the source the function was called with.
+    fn address(&mut self, w: &mut Window, load: u64) -> Result<(Trace, Address), String> {
+        let step = &w.steps[w.at(load)];
+        let name = self.pc_name(w.n, step.pc);
+        let (end, seed) = match name.function.as_deref().filter(|f| is_copier(f)).zip(name.offset) {
+            None => (load, address_seed(step)),
+            Some((_, offset)) => {
+                let start = step.pc - offset;
+                loop {
+                    if let Some(i) = (0..=w.at(load)).rev().find(|&i| w.steps[i].pc == start) { break (w.k(i), vec![Live { reg: crate::a64::Reg::X(1), lo: 0, hi: 8 }]); }
+                    let more = if w.k0 == 0 { Err(String::new()) } else { self.grow_window(w.n, w.thread, &mut w.k0, &mut w.steps, &mut w.spent) };
+                    if more.is_err() { return Ok((trace_back(&w.steps, 0, &[]), Address::Pointer)); }
+                }
+            }
+        };
+        // A trace that found no more window for an address has not run out of it for the value.
+        let short = w.short.take();
+        let t = self.trace(w, end, &seed)?;
+        w.short = short;
+        let what = address_of_what(&w.steps, &t);
+        Ok((t, what))
+    }
+
+    /// Whether nothing wrote the `size` bytes at `addr` before the step at `k`, so that they are as the program was loaded. The program's own `__TEXT` is
+    /// never written; anything else is searched, in pieces a watchpoint can hold.
+    fn unwritten(&mut self, w: &mut Window, k: u64, addr: u64, size: u64) -> Result<bool, String> {
+        if let Some(&known) = w.unwritten.get(&(addr, size)) { return Ok(known); }
+        let text = self.syms_at(w.n).exe().map_or(0, |t| t.text_end());
+        let mut unwritten = true;
+        let mut at = addr;
+        while unwritten && at < addr + size && !(retrace_core::EXE_BASE..text).contains(&at) {
+            let piece = [8, 4, 2, 1].into_iter().find(|&p| at.is_multiple_of(p) && at + p <= addr + size).unwrap_or(1);
+            unwritten = get_of(&self.written_before(w.n, k, at, piece)?, "found") == Some(&J::Bool(false));
+            at += piece;
+        }
+        w.unwritten.insert((addr, size), unwritten);
+        Ok(unwritten)
+    }
+
+    /// The last write to the `size` bytes at `addr` before `(n, k)`. Leaves the cursor at it.
+    pub(super) fn written_before(&mut self, n: usize, k: u64, addr: u64, size: u64) -> Result<J, String> {
+        self.cmd_goto(n, k, &mut std::io::sink())?;
+        let found = self.cmd_last_write(&Operand::Addr(addr), Some(size), &mut std::io::sink())?;
+        Ok(J::Obj(overlay(self.state_fields(), found)))
+    }
+
+    /// The last write to the value `f`, which the instruction at `(n, k)` read in `size` bytes at `addr`, and how many of them were looked for. A load can
+    /// read more than the variable, and the last write to what lies beside it did not write the value: a store that does not cover the bytes looked for
+    /// is passed over for the last one to fewer of them, as long as those hold the value.
+    pub(super) fn wrote(&mut self, n: usize, k: u64, addr: u64, size: u64, f: &mut Followed) -> Result<(J, u64), String> {
+        let sizes = f.sizes(size);
+        let mut refused = None;
+        for &size in &sizes {
+            let found = match self.written_before(n, k, addr, size) {
+                Ok(found) => found,
+                Err(why) => { refused.get_or_insert(why); continue }
+            };
+            let whole = match crate::explain::get_str(&found, "kind") {
+                Some("store") => self.covers(addr, size)?,
+                // How much a system call wrote is not known here: it wrote the value when the fewest bytes that hold it have the same last write.
+                Some(_) => match sizes.last() {
+                    Some(&least) if least < size => self.written_before(n, k, addr, least).is_ok_and(|l| position_of(&l) == position_of(&found)),
+                    _ => true,
+                },
+                None => true,
+            };
+            if whole { f.narrowed(size); return Ok((found, size)); }
+            refused = Some("the store does not cover the value".into());
+        }
+        Err(refused.unwrap_or_else(|| "the store does not cover the value".into()))
+    }
+
+    /// Whether the instruction at the cursor, a store, writes all of the `size` bytes at `addr`. One that `decode` does not know is taken to: the chase
+    /// from it stops there and says so.
+    fn covers(&mut self, addr: u64, size: u64) -> Result<bool, String> {
+        let t = self.sess().current_thread();
+        let (step, word) = self.step_here(t)?;
+        let step = Step { word: word.unwrap_or(0), ..step };
+        Ok(!matches!(crate::a64::decode(step.word), crate::a64::Insn::Store { .. }) || slice::stored(&step, addr, size).is_some())
+    }
+
+    /// Where the number `n` was held, whose digit at `place`, the character `f`, the store at `end` wrote from `live`, and the step that made the character.
+    fn held_character(&mut self, w: &mut Window, end: u64, live: Live, n: &Num, place: u32, f: &Followed) -> Result<Option<(Held, u64)>, String> {
+        let short = w.short.take();
+        let t = self.trace(w, end, &[live])?;
+        w.short = short;
+        if let Some(held) = slice::held(&w.steps, &t, n, place, Of::Character) {
+            return Ok(Some((held, w.k(maker(&w.steps, &t.trail, f).unwrap_or(t.from)))));
+        }
+        // The character came whole from memory: from a table of digits, or of pairs of them.
+        let (End::Done, [], [one]) = (&t.end, t.trail.as_slice(), t.inputs.as_slice()) else { return Ok(None) };
+        let load = w.k(one.at);
+        Ok(self.held_entry(w, load, one.addr, n, place)?.map(|h| (h, load)))
+    }
+
+    /// Where the number `n` was held, whose digit at `place` the load at `load` read at `addr`, when that is an entry of a table of digits in the code. The
+    /// table's own bytes say what it is a table of.
+    fn held_entry(&mut self, w: &mut Window, load: u64, addr: u64, n: &Num, place: u32) -> Result<Option<Held>, String> {
+        let short = w.short.take();
+        let seed = address_seed(&w.steps[w.at(load)]);
+        let t = self.trace(w, load, &seed)?;
+        w.short = short;
+        // A pointer read from memory is not a table's address in the code, whatever it leads to.
+        if t.end != End::Done || t.bases.is_empty() { return Ok(None); }
+        self.reseek(w.n, load)?;
+        let sess = self.sess();
+        let of = slice::table_of(&mut |va, len| sess.read_mem(va, len), addr, n, place);
+        Ok(of.and_then(|of| slice::held(&w.steps, &t, n, place, of)))
+    }
+
+    /// Trace `live` back from just before the step at `end`, and settle each input: read what its load read; take memory that nothing wrote at an address
+    /// from the code for the constant it is; and put in the place of an entry of a table the trace of its index, which chose it.
+    fn settle(&mut self, w: &mut Window, end: u64, live: Live, f: &Followed) -> Result<Settled, String> {
+        'longer: loop {
+            let mut trace = self.trace(w, end, &[live])?;
+            let mut s = Settled { inputs: vec![], constants: vec![], through: vec![], table: None, trace: trace.clone() };
+            if trace.end != End::Done { return Ok(s); }
+            let k0 = w.k0;
+            let alone = trace.inputs.len() == 1;
+            let mut todo = trace.inputs.clone();
+            let mut seen: Vec<Input> = todo.clone();
+            let (mut memory, mut literals, mut entries) = (Vec::new(), Vec::new(), Vec::new());
+            while let Some(input) = todo.pop() {
+                let load = w.k(input.at);
+                let (address, what) = self.address(w, load)?;
+                // The indices of `trace` are those of the window it was made over.
+                if w.k0 != k0 { continue 'longer; }
+                if what == Address::Pointer || !self.unwritten(w, load, input.addr, input.size)? { memory.push(input); continue; }
+                if what == Address::Literal && input.size <= 8 { literals.push(input); continue; }
+                if what == Address::Literal { memory.push(input); continue; }
+                if alone {
+                    let bytes = self.read_there(w, &[(load, input.addr, input.size)])?.remove(0);
+                    // The value is the entry: the table is the answer, and its index is not followed.
+                    if slice::arithmetic(&w.steps, &trace).is_empty() || matches!(made::judge(&trace, &[(input, bytes)], &[], &f.value(), None), Made::Same(_)) {
+                        s.table = Some(input.at);
+                        return Ok(s);
+                    }
+                }
+                entries.push((input, address.inputs.clone()));
+                for i in address.inputs { if !seen.contains(&i) { seen.push(i); todo.push(i); } }
+                for (all, more) in [(&mut trace.trail, address.trail), (&mut trace.bases, address.bases), (&mut trace.others, address.others), (&mut trace.compared, address.compared)] {
+                    for i in more { if !all.contains(&i) { all.push(i); } }
+                    all.sort_unstable_by(|a, b| b.cmp(a));
+                }
+            }
+            memory.sort_by_key(|i| (i.at, i.addr));
+            let reads: Vec<(u64, u64, u64)> = memory.iter().chain(&literals).map(|i| (w.k(i.at), i.addr, i.size)).collect();
+            let mut bytes = self.read_there(w, &reads)?;
+            s.constants = slice::constants(&w.steps, &trace);
+            for (i, b) in literals.iter().zip(bytes.split_off(memory.len())) {
+                s.constants.push(Constant { at: i.at, value: made::le(&b).unwrap_or(0), size: i.size, float: i.float });
+            }
+            s.constants.sort_by_key(|c| c.at);
+            // An entry whose index came from memory is on the way of that memory to the value.
+            s.through = memory.clone();
+            loop {
+                let more: Vec<Input> = entries.iter().filter(|(e, from)| !s.through.contains(e) && from.iter().any(|i| s.through.contains(i))).map(|(e, _)| *e).collect();
+                if more.is_empty() { break; }
+                s.through.extend(more);
+            }
+            s.inputs = memory.into_iter().zip(bytes).collect();
+            s.trace = trace;
+            return Ok(s);
+        }
+    }
+}

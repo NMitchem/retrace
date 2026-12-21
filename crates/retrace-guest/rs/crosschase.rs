@@ -17,8 +17,25 @@
 //                        the client sends on a copy of what it got back (BOUNCECOPY), and so on for <rounds> round trips, so the value goes
 //                        out and back twice as many times as there are rounds and ends up in the client's assert
 //
+// In the modes below the server computes a number and writes it as text (at STATUSTEXT, IDTEXT, NEGATIVETEXT, TOTALTEXT and FOLDEDTEXT). The numbers it computes
+// with are written before it reads the request and go through `black_box`, so a handler reads each from memory, as a server reads what it was asked
+// for or what it has stored. Each handler is one function with its marker on the line that computes.
+//
+//   crosschase status    the server adds one to a stored 200 (STATUS) and sends it as `HTTP/1.1 201`; the client parses it as a number
+//   crosschase conststatus   the handler returns 201 (CONSTSTATUS)
+//   crosschase id        the server adds 6 to a stored 1 (ID) and sends it in a JSON body, on which the client asserts as a string
+//   crosschase negative  as id, but it takes 6 from it (NEGATIVE), and the number it sends is negative
+//   crosschase total     the server computes `price * count - discount` (TOTAL) of three stored numbers
+//   crosschase pick      the server takes one of two stored numbers by a flag (PICK), the wrong one (PICKED, and not OTHER)
+//   crosschase lookup    the server reads its status from a table in the code by a stored route number (LOOKUP)
+//   crosschase price     the server multiplies two stored floats (PRICE) and writes the product with two decimals (PRICETEXT)
+//   crosschase folded    the server makes a digit of `'0' + (x - 1 + f)` (FOLDED): an optimised build never has the number in a register
+//   crosschase copied    the server copies the start of a string of the code's, whose characters are two bytes each, by a counter (COUNTER) into
+//                        its reply (COPIED): the character it copies wrong is a '1', at index 1
+//
 //   crosschase serve <role> [<port>]   a server: roles are the modes above, and `back` and `front <back's port>` for sibling. It listens on
 //                        127.0.0.1:0, prints the port and a newline, and serves one connection.
+use std::hint::black_box;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
@@ -124,6 +141,114 @@ fn serve_pieces(l: TcpListener) {
     s.write_all(&body).unwrap(); // PIECESEND
 }
 
+/// What the handlers compute with.
+struct Stored { status: u16, id: i64, price: i64, count: i64, discount: i64, flag: bool, picked: u16, other: u16, route: usize, amount: f64, rate: f64, x: u8, f: u8 }
+
+#[inline(never)]
+fn stored() -> Box<Stored> {
+    let mut s = Box::new(Stored { status: 0, id: 0, price: 0, count: 0, discount: 0, flag: false, picked: 0, other: 0, route: 0, amount: 0.0, rate: 0.0, x: 0, f: 0 });
+    s.status = black_box(200);
+    s.id = black_box(1);
+    s.price = black_box(12);
+    s.count = black_box(11);
+    s.discount = black_box(5);
+    s.flag = black_box(true);
+    s.picked = black_box(201); // PICKED
+    s.other = black_box(200); // OTHER
+    s.route = black_box(2);
+    s.amount = black_box(5.0);
+    s.rate = black_box(1.5);
+    s.x = black_box(3);
+    s.f = black_box(5);
+    s
+}
+
+#[inline(never)]
+fn next_status(s: &Stored) -> u16 {
+    s.status + 1 // STATUS
+}
+
+#[inline(never)]
+fn const_status() -> u16 {
+    black_box(201) // CONSTSTATUS
+}
+
+#[inline(never)]
+fn next_id(s: &Stored) -> i64 {
+    s.id + 6 // ID
+}
+
+#[inline(never)]
+fn negative_id(s: &Stored) -> i64 {
+    s.id - 6 // NEGATIVE
+}
+
+#[inline(never)]
+fn total(s: &Stored) -> i64 {
+    s.price * s.count - s.discount // TOTAL
+}
+
+#[inline(never)]
+fn pick(flag: bool, a: u16, b: u16) -> u16 {
+    if flag { a } else { b } // PICK
+}
+
+const STATUSES: &[u16; 4] = &[200, 404, 201, 500];
+
+#[inline(never)]
+fn status_of_route(s: &Stored) -> u16 {
+    STATUSES[s.route] // LOOKUP
+}
+
+#[inline(never)]
+fn price(s: &Stored) -> f64 {
+    s.amount * s.rate // PRICE
+}
+
+#[inline(never)]
+fn digit(s: &Stored) -> u8 {
+    b'0' + (s.x - 1 + s.f) // FOLDED
+}
+
+/// "v1-b" in characters of two bytes, as wide as the pairs of a table of digits.
+const TAG: &[u16; 4] = &[b'v' as u16, b'1' as u16, b'-' as u16, b'b' as u16];
+
+#[inline(never)]
+fn tagged(tag: &[u16], len: usize) -> String {
+    let mut text = String::from("tag=");
+    for i in 0..len { // COUNTER
+        text.push(tag[i] as u8 as char); // COPIED
+    }
+    text
+}
+
+/// A reply with a status line, which the client reads the number of.
+#[inline(never)]
+fn status_line(status: u16) -> String {
+    format!("HTTP/1.1 {}\r\n\r\n", status) // STATUSTEXT
+}
+
+#[inline(never)]
+fn serve_computed(l: TcpListener, mode: &str) {
+    let (mut s, _) = l.accept().unwrap();
+    let n = black_box(stored());
+    let mut req = [0u8; 8];
+    let _ = s.read(&mut req).unwrap();
+    let reply = match mode {
+        "status" => status_line(next_status(&n)),
+        "conststatus" => status_line(const_status()),
+        "lookup" => status_line(status_of_route(&n)),
+        "pick" => status_line(pick(n.flag, n.picked, n.other)),
+        "id" => format!("{{\"id\":\"{}\"}}", next_id(&n)), // IDTEXT
+        "negative" => format!("{{\"id\":\"{}\"}}", negative_id(&n)), // NEGATIVETEXT
+        "total" => format!("{{\"total\":{}}}", total(&n)), // TOTALTEXT
+        "price" => format!("{{\"price\":{:.2}}}", price(&n)), // PRICETEXT
+        "folded" => format!("n={}", digit(&n) as char), // FOLDEDTEXT
+        _ => tagged(black_box(TAG), black_box(2)),
+    };
+    s.write_all(reply.as_bytes()).unwrap(); // COMPUTEDSEND
+}
+
 fn serve(role: &str, extra: &[String]) {
     let l = listen();
     match role {
@@ -135,6 +260,7 @@ fn serve(role: &str, extra: &[String]) {
         "second" => serve_second(l),
         "pieces" => serve_pieces(l),
         "bounce" => serve_bounce(l),
+        "status" | "conststatus" | "id" | "negative" | "total" | "pick" | "lookup" | "price" | "folded" | "copied" => serve_computed(l, role),
         other => panic!("no such server role: {other}"),
     }
 }
@@ -205,6 +331,30 @@ fn main() {
             let _ = server.wait();
             let got = std::str::from_utf8(&reply).unwrap();
             assert_eq!(got, "user=eve", "the server's reply");
+        }
+        "status" | "conststatus" | "pick" | "lookup" => {
+            c.write_all(b"GET\n").unwrap();
+            let mut reply = String::new();
+            c.read_to_string(&mut reply).unwrap(); // RECV
+            drop(c);
+            assert!(server.wait().unwrap().success(), "the server");
+            let status: u16 = reply.lines().next().unwrap().strip_prefix("HTTP/1.1 ").unwrap().parse().unwrap(); // PARSE
+            assert_eq!(status, 200, "the server's status");
+        }
+        "id" | "negative" | "total" | "price" | "folded" | "copied" => {
+            c.write_all(b"GET\n").unwrap();
+            let mut reply = String::new();
+            c.read_to_string(&mut reply).unwrap(); // RECV
+            drop(c);
+            assert!(server.wait().unwrap().success(), "the server");
+            let want = match mode {
+                "id" | "negative" => "{\"id\":\"1\"}",
+                "total" => "{\"total\":130}",
+                "price" => "{\"price\":7.25}",
+                "folded" => "n=6",
+                _ => "tag=v2",
+            };
+            assert_eq!(reply.as_str(), want, "the server's body");
         }
         // copystr and sibling: the client reads the whole reply, which is the server's close.
         _ => {

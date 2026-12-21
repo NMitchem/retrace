@@ -13,9 +13,6 @@
 //! does not follow (a lock word in `malloc`, say) is stepped past. A system call may write any memory, so it ends the trace
 //! while some is followed.
 
-// `explain` will read all of this; until it does, the binary calls only what the tests do.
-#![allow(dead_code)]
-
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::a64::{decode, effective_address, writes_back, Addr, Insn, Reg};
@@ -129,6 +126,18 @@ pub fn address_seed(step: &Step) -> Vec<Live> {
     out
 }
 
+/// The bytes of the register that the store at `step` wrote to the `size` bytes at `addr`; register 31, the zero register, for a store of zeros. `None`
+/// when the word is not a store `decode` knows, or one of its registers did not write all of them.
+pub fn stored(step: &Step, addr: u64, size: u64) -> Option<Live> {
+    let insn = decode(step.word);
+    let Insn::Store { regs, .. } = &insn else { return None };
+    let ea = effective_address(&insn, &step.x)?;
+    laid_out(regs).into_iter().find_map(|(reg, offset, bytes)| {
+        let lo = addr.checked_sub(ea.wrapping_add(offset))?;
+        (lo.checked_add(size)? <= bytes).then_some(Live { reg, lo, hi: lo + size })
+    })
+}
+
 /// The general register a word writes that `result` reads: the destination of an arithmetic word, a move or a single-register
 /// load; the base register of a load or store that updates it. `None` when it has no such register.
 fn destination(word: u32) -> Option<u8> {
@@ -150,8 +159,8 @@ pub fn result(steps: &[Step], i: usize) -> Option<u64> {
     Some(steps.get(i + 1)?.x[rd as usize])
 }
 
-/// The step that turned `expected` into `followed`, in the trace of a value made from one memory input, or from one constant and no
-/// input (`one_source`): going through `trail` in the order it ran, up to the first step whose result is `followed`, the one after the
+/// The step that turned `expected` into `followed`, in the trace of a value made from one input and no other: one memory input, or one constant and
+/// no memory (`one_source`). In a trace of several it says nothing, because a step that held the one may not be on the way of the other. Going through `trail` in the order it ran, up to the first step whose result is `followed`, the one after the
 /// last whose result is `expected` (the first step when none is). Only the low `size` bytes of a result count, so a value that a
 /// register holds sign-extended or with other bits above it is still found. `None` when no step's result is `followed`.
 ///
@@ -186,6 +195,22 @@ pub fn changed_at(steps: &[Step], trail: &[usize], expected: u64, followed: u64,
         after_holder = value == expected;
     }
     None
+}
+
+/// The steps of the trace that compute, last to first: its arithmetic without the steps that only make a constant. None when the value is a copy of
+/// an input or of a constant, or of a part of one.
+pub fn arithmetic(steps: &[Step], trace: &Trace) -> Vec<usize> {
+    let constant: HashSet<usize> = trace.trail.iter().filter(|i| !trace.others.contains(i))
+        .filter_map(|&i| constant_chain(steps, i)).flat_map(|(c, made)| made.into_iter().chain([c.at])).collect();
+    trace.trail.iter().copied().filter(|i| !constant.contains(i)).collect()
+}
+
+/// Whether what step `i` computed came from one of `inputs`: the trace of its own result finds that memory. False for a step whose result `result` does
+/// not know, and for one that made a number the value was computed with beside the input (`movz`, or a table's address).
+pub fn came_from(steps: &[Step], i: usize, inputs: &[Input]) -> bool {
+    let Some(rd) = steps.get(i).and_then(|s| destination(s.word)) else { return false };
+    trace_back(steps, i + 1, &[Live { reg: Reg::X(rd), lo: 0, hi: 8 }]).inputs.iter()
+        .any(|a| inputs.iter().any(|b| a.addr < b.addr.saturating_add(b.size) && b.addr < a.addr.saturating_add(a.size)))
 }
 
 /// Inputs whose memory is one run, joined: address, length. Ordered by address; touching or overlapping inputs are one.
@@ -566,6 +591,31 @@ fn read_width(word: u32) -> u64 {
 /// Where a trace held a number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Held { Step(usize), Input(Input), Constant(Constant) }
+
+impl Held {
+    /// What to trace to go on from there: the step after the one that put the number in a register, and the bytes of the register that hold `n`, or its
+    /// magnitude where a formatter had only that. The most bytes that do, up to what the instruction wrote.
+    pub fn seed(&self, steps: &[Step], n: &Num) -> Option<(usize, Live)> {
+        let (at, reg, lo, bytes) = match self {
+            Held::Step(at) | Held::Constant(Constant { at, .. }) => (*at, destination(steps.get(*at)?.word)?, 0, width_of(steps[*at].word)),
+            Held::Input(input) => {
+                let load = steps.get(input.at)?;
+                let insn = decode(load.word);
+                let Insn::Load { regs, .. } = &insn else { return None };
+                let ea = effective_address(&insn, &load.x)?;
+                let (reg, lo) = laid_out(regs).into_iter().find_map(|(r, offset, bytes)| {
+                    let lo = input.addr.checked_sub(ea.wrapping_add(offset))?;
+                    match r { Reg::X(r) if r != 31 && lo + input.size <= bytes => Some((r, lo)), _ => None }
+                })?;
+                (input.at, reg, lo, input.size)
+            }
+        };
+        let value = steps.get(at + 1)?.x[usize::from(reg)] >> (8 * lo);
+        let held = |n: &Num| [8, 4, 2, 1].into_iter().find(|&size| size <= bytes && n.holds(value, size));
+        let size = held(n).or_else(|| held(&Num { neg: false, ..*n }))?;
+        Some((at + 1, Live { reg: Reg::X(reg), lo, hi: lo + size }))
+    }
+}
 
 /// What the trace of a digit that `held` is given is of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1929,6 +1979,46 @@ mod tests {
     }
 
     #[test]
+    fn a_store_gives_the_bytes_of_the_register_that_the_memory_got() {
+        let at = |word, addr, size| stored(&win(&[(word, &[(3, 0x9000)])])[0], addr, size);
+        let bytes = |reg, lo, hi| Some(Live { reg: X(reg), lo, hi });
+        let pair = 0xa901_0861; // stp x1, x2, [x3, #16]
+        assert_eq!([at(pair, 0x9010, 8), at(pair, 0x9018, 8), at(pair, 0x901c, 1)], [bytes(1, 0, 8), bytes(2, 0, 8), bytes(2, 4, 5)]);
+        assert_eq!(at(pair, 0x9014, 8), None, "half of each register");
+        assert_eq!(at(pair, 0x9018, 16), None);
+        let byte = 0x3900_0061; // strb w1, [x3]
+        assert_eq!([at(byte, 0x9000, 1), at(byte, 0x9000, 2), at(byte, 0x8fff, 1), at(byte, 0x9001, 1)], [bytes(1, 0, 1), None, None, None]);
+        assert_eq!(at(0x2900_087f, 0x9000, 4), bytes(31, 0, 4), "stp wzr, w2, [x3]: the zero register");
+        assert_eq!(at(0x3d80_0060, 0x9008, 4), Some(Live { reg: Reg::V(0), lo: 8, hi: 12 }), "str q0, [x3]");
+        assert_eq!(at(0xf940_0061, 0x9000, 8), None, "ldr x1, [x3] is no store");
+    }
+
+    #[test]
+    fn a_copy_and_a_constant_compute_nothing() {
+        // ldr w8, [x1] (200); movz w9, #1; movk w9, #1, lsl #16; add w8, w8, w9; the steps that make 65537 compute nothing, and the add does
+        let w = win(&[(0xb940_0028, &[(1, 0x9000)]), (0x5280_0029, &[(8, 200)]), (0x72a0_0029, &[(9, 1)]), (0x0b09_0108, &[(9, 0x1_0001)]), (NOP, &[(8, 65737)])]);
+        assert_eq!(arithmetic(&w, &trace_back(&w, 4, &[live(8)])), [3]);
+        assert_eq!(arithmetic(&w, &trace_back(&w, 3, &[live(9)])), [], "the constant alone");
+        assert_eq!(arithmetic(&w, &trace_back(&w, 1, &[live(8)])), [], "the load alone");
+        // cset w2, ne is a comparison's answer, which looks like a constant and is none
+        let w = win(&[(0x1a9f_07e2, &[]), (NOP, &[(2, 1)])]);
+        assert_eq!(arithmetic(&w, &trace_back(&w, 1, &[live(2)])), [0]);
+    }
+
+    #[test]
+    fn a_step_came_from_the_memory_that_its_own_trace_finds() {
+        // ldr w8, [x1]; ldr w9, [x2]; sub w8, w8, #1; movz w10, #7; add w9, w9, w10
+        let w = win(&[(0xb940_0028, &[(1, 0x9000), (2, 0xa000)]), (0xb940_0049, &[]), (0x5100_0508, &[]), (mov(10, 7), &[]), (0x0b0a_0129, &[]), (NOP, &[])]);
+        let (a, b) = (input(0x9000, 4, 0), input(0xa000, 4, 1));
+        let from = |i, inputs: &[Input]| came_from(&w, i, inputs);
+        assert!(from(2, &[a]) && !from(2, &[b]) && from(2, &[b, a]));
+        assert!(from(4, &[b]) && !from(4, &[a]));
+        assert!(!from(3, &[a, b]), "a constant came from no memory");
+        assert!(from(2, &[input(0x9003, 1, 0)]) && !from(2, &[input(0x9004, 4, 0)]), "any byte of it, and none beside it");
+        assert!(!from(5, &[a, b]) && !from(9, &[a, b]), "no result, and no step");
+    }
+
+    #[test]
     fn contiguous_inputs_join() {
         let a = 0x9000;
         let one = |addr, at| input(addr, 1, at);
@@ -2392,6 +2482,25 @@ mod tests {
         let distance = Seq::new(&[(4, 0x9000)]).then(0xb940_0081, &[(1, 5)]).then(0x5100_0421, &[(1, 4)]).then(0x9000_0002, &[(2, 0x4000)]).then(0x8b01_0043, &[(3, 0x4004)])
             .then(0x9100_0463, &[(3, 0x4005)]).then(0xcb02_0060, &[(0, 5)]);
         assert_eq!(printed(distance, 5), step(5));
+    }
+
+    #[test]
+    fn a_held_number_is_traced_on_from_the_register_it_was_in() {
+        let from = |at, reg, lo, hi| Some((at, Live { reg: X(reg), lo, hi }));
+        // ldp w8, w9, [x1]; neg w8, w8; sub x8, x8, #1; movz w0, #57
+        let w = win(&[(0x2940_2428, &[(1, 0x9000)]), (0x4b08_03e8, &[(8, 5), (9, 201)]), (0xd100_0508, &[(8, 0xffff_fffb)]), (mov(0, 57), &[(8, 57)]), (NOP, &[(0, 57)])]);
+        let load = |addr, size| Held::Input(input(addr, size, 0));
+        assert_eq!([load(0x9000, 4).seed(&w, &num(5)), load(0x9004, 4).seed(&w, &num(201))], [from(1, 8, 0, 4), from(1, 9, 0, 4)], "each register of a pair");
+        assert_eq!(load(0x9004, 2).seed(&w, &num(201)), from(1, 9, 0, 2), "the bytes that were read, and no more");
+        assert_eq!(load(0x9000, 4).seed(&w, &num(-5)), from(1, 8, 0, 4), "a formatter that had the magnitude");
+        assert_eq!(Held::Step(1).seed(&w, &num(-5)), from(2, 8, 0, 4), "neg wrote a word");
+        assert_eq!(Held::Step(2).seed(&w, &num(57)), from(3, 8, 0, 8), "sub x8 wrote all of it");
+        assert_eq!(Held::Constant(constant(3, 57, 4)).seed(&w, &num(57)), from(4, 0, 0, 4));
+        assert_eq!(Held::Step(1).seed(&w, &num(7)), None, "a register that does not hold it");
+        // -5 in two bytes of a register with other bits above them: the bytes that hold it
+        let w = win(&[(0x4b08_03e8, &[]), (NOP, &[(8, 0x1_fffb)])]);
+        assert_eq!(Held::Step(0).seed(&w, &num(-5)), from(1, 8, 0, 2));
+        assert_eq!(Held::Step(1).seed(&w, &num(-5)), None, "a word that writes no register");
     }
 
     #[test]
