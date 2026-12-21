@@ -144,7 +144,7 @@ fn holds_bytes(value: &Value, bytes: &[u8], float: bool) -> bool {
 fn holds_constant(value: &Value, c: &Constant) -> bool {
     match value {
         Value::Number { num, .. } => num.holds(c.value, c.size),
-        Value::Byte(b) => !c.float && c.value <= 0xff && c.value == u64::from(*b),
+        Value::Byte(b) => !c.float && c.value == u64::from(*b),
     }
 }
 
@@ -486,6 +486,12 @@ mod tests {
         assert_eq!(judge(&done(), &[], &[constant(2, 98, 4)], &Value::Byte(b'b'), None), Made::Constant { at: Some(2) }, "a constant is a whole register");
         assert!(matches!(judge(&done(), &[], &[constant(2, 98, 8)], &Value::Byte(b'c'), None), Made::From(_)), "another byte");
         assert!(matches!(judge(&done(), &[], &[constant(2, 0x162, 4)], &Value::Byte(b'b'), None), Made::From(_)), "a value that is more than a byte is not one");
+        // what a constant that is not the byte is shown as: a character where it could be one, and a number where it could not
+        let shown = |c: Constant, b: u8| match judge(&done(), &[], &[c], &Value::Byte(b), None) { Made::From(g) => g.shown, other => panic!("{other:?}") };
+        assert_eq!(shown(constant(2, 0x62, 4), b'c'), "'b'");
+        assert_eq!(shown(constant(2, 0x162, 4), b'b'), "354");
+        let float = Constant { at: 2, value: 0x62, size: 4, float: true };
+        assert_eq!(shown(float, b'b'), float_text(&format!("{:?}", f32::from_bits(0x62))), "a float is no character");
     }
 
     #[test]
