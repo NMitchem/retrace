@@ -2642,6 +2642,13 @@ mod tests {
         assert_eq!(held(&w, &t, &num(57), None), Some(Held::Constant(constant(0, 57, 4))));
     }
 
+    /// What every test of the bound checks first, before it builds a window as long as the bound: a side costs a debug build 1 to 2 KiB of
+    /// stack, a test thread has 2 MiB, and the bound must leave most of it.
+    fn the_bound_leaves_a_debug_test_thread_most_of_its_stack() {
+        let bound = std::hint::black_box(HELD_DEPTH);
+        assert!(bound <= 512, "{bound} sides is more than a 2 MiB stack holds with room to spare");
+    }
+
     /// Two chains of `k` adds, one from 1 and one from 1000, then their sum: the number 7 is the result of step 6 of the first.
     fn two_chains(k: usize) -> Option<Held> {
         let mut spec: Vec<(u32, Vec<(u8, u64)>)> = vec![(mov(10, 1), vec![])];
@@ -2656,6 +2663,7 @@ mod tests {
 
     #[test]
     fn the_depth_of_one_side_does_not_count_against_the_next() {
+        the_bound_leaves_a_debug_test_thread_most_of_its_stack();
         // Each chain is walked 200 sides deep, which is under the bound alone and over it together.
         assert_eq!(two_chains(200), Some(Held::Step(6)));
     }
@@ -2681,6 +2689,7 @@ mod tests {
 
     #[test]
     fn a_long_chain_of_address_steps_is_bounded_and_one_does_not_count_against_the_next() {
+        the_bound_leaves_a_debug_test_thread_most_of_its_stack();
         assert_eq!(table_chain(0, 0), Some(Held::Constant(constant(0, 57, 4))));
         let entry = Some(Held::Constant(constant(0, 57, 4)));
         // the entry is at the bottom of the index's chain: found while the chain is within the bound, and not known once it is not (the
@@ -2707,6 +2716,7 @@ mod tests {
 
     #[test]
     fn a_long_chain_of_steps_is_not_known_and_does_not_overflow_the_stack() {
+        the_bound_leaves_a_debug_test_thread_most_of_its_stack();
         assert_eq!(counted(7), Some(Held::Step(6)));
         // The number 7 is behind the 7th step to the last; the walk goes one side deeper for each step between, so it gives up at the length
         // where the sides it has entered are as many as the bound, and answers every length before it.
