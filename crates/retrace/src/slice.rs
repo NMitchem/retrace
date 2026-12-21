@@ -581,22 +581,23 @@ const HELD_DEPTH: usize = 256;
 /// So the walk goes by what each instruction does with its operands. `text` is the byte the trace was seeded with, when it was a byte of
 /// the text; it is `None` when the seed was a table entry's address (the trace's `seed` is then its base and its index).
 ///
-/// 1. **Where it goes.** What the seed holds was made *from* the number, so it is never the number even when it equals it: not the step that
-///    made the character or the table's index, and not what `kept` hands it to while the value is unchanged. The walk goes on behind it,
-///    from an instruction to the operands that can carry the number, each resolved by `trace_back` from that step with that register as the
-///    seed: the one register operand of an immediate form, a shift, an extension or a bit-field extract; the first operand of `sub` and
-///    `subs`, never what is taken away (for a negative number, `neg` passes to the operand it negates); the minuend of `msub`; the
-///    dividend of `udiv` and `sdiv`; what a shift by a register shifts; the side a select takes; each operand of `add`, `orr`, `and`, `mul`,
-///    `madd`, their long forms and `umulh`, where a side made of constants is passed over when another side is not. A side that is an
-///    address (an `adrp` base, the stack pointer, a flag) or a value read from memory that is not the number ends there with nothing. Any
-///    other instruction, a register the window does not account for, one the trace does not follow, or one not whole in a register
-///    (written in two halves) makes the whole answer `None`.
+/// 1. **Where it goes.** What the seed holds was made *from* the number. A character is never the number, even when it equals it: not the step
+///    that made it, and not what `kept` hands it to while the value is unchanged. An index or a byte offset into a table that equals the
+///    number may be the very register the number was in (`"0123456789"[n % 10]` below ten), or equal it by chance (`2 * 99 + 1` is 199): that
+///    is a doubt, and the whole answer is `None`. The walk goes on behind the seed, from an instruction to the operands that can carry the
+///    number, each resolved by `trace_back` from that step with that register as the seed: the one register operand of an immediate form, a
+///    shift, an extension or a bit-field extract; the first operand of `sub` and `subs`, never what is taken away (for a negative number,
+///    `neg` passes to the operand it negates); the minuend of `msub`; the dividend of `udiv` and `sdiv`; what a shift by a register shifts;
+///    the side a select takes; each operand of `add`, `orr`, `and`, `mul`, `madd`, their long forms and `umulh`, where a side made of
+///    constants is passed over when another side is not. A side that is an address (an `adrp` base, the stack pointer, a flag) or a value
+///    read from memory that is not the number ends there with nothing. Any other instruction, a register the window does not account for,
+///    one the trace does not follow, or one not whole in a register (written in two halves) makes the whole answer `None`.
 /// 2. **What it finds.** On each side, the first result, input or constant whose value is the number, compared in its own width, and for a
 ///    negative number as its two's complement. It looks no further back by value: from there it goes on only through `kept`, to what made
 ///    the number. `Step` where `kept` names no operand, else the `Input` or `Constant` reached. `kept` holds only where the code makes it
 ///    hold: the 1 of a multiplication, the 0 of an addition or of a product, beside the operand it hands on, is a constant or was made from
 ///    that operand. A 1 or a 0 read from memory is data, and `x * 10` with `x` loaded as 1 is a product, not the constant 10. That is said of
-///    a register that holds the number; behind the seed, whose value is the character or the offset and never the number, a step hands its
+///    a register that holds the number; behind the seed, whose value is a character, or an offset that is not the number, a step hands its
 ///    operand on by the values (`'5' | 0` is the `'5'` whether the 0 was loaded or not).
 /// 3. **More than one.** Sides that lead to one origin are one answer. Two origins are `None`.
 /// 4. **A flag, the stack pointer, a table.** A byte of text that has a comparison's answer or the stack pointer in what made it is not
@@ -637,6 +638,13 @@ fn held_by(steps: &[Step], trace: &Trace, n: &Num, text: Option<u8>, agree: bool
 fn scaled_index(step: &Step) -> Option<Reg> {
     let Insn::Load { addr: Addr::Reg { rm, shift, .. }, .. } = decode(step.word) else { return None };
     (shift != 0).then_some(Reg::X(rm))
+}
+
+/// How many bytes of its operand `reg` the word reads as an index: the low ones where it adds an extended register (`add x8, x8, w9, uxtw #1`
+/// reads w9), else `natural`.
+fn index_width(word: u32, reg: u8, natural: u64) -> u64 {
+    let extended = (word >> 24) & 0x1f == 0b01011 && (word >> 21) & 1 == 1 && (word >> 16) & 31 == u32::from(reg);
+    if extended { 1 << ((word >> 13) & 3) } else { natural }
 }
 
 /// The bytes of the register a seed names, as the step that reads it sees them.
@@ -750,6 +758,9 @@ impl Walk<'_> {
             // A caller that says the seed is this byte must be right about it.
             let Some(own) = seed_value(from, *seed) else { return Out::Abort };
             if text.is_some_and(|b| u64::from(b) != own) { return Out::Abort; }
+            // A character is passed over whatever it equals. An index or an offset that equals the number may be the register the number was in, and
+            // what is behind that is what the number was made from.
+            if text.is_none() && self.n.holds(own, seed.hi - seed.lo) { return Out::Abort; }
             found = join(found, if made.address {
                 // A byte of text was made by arithmetic, never read at an address, and a comparison's answer or the stack pointer in a table's
                 // address is no base from the code.
@@ -996,12 +1007,13 @@ impl Walk<'_> {
     /// The number's place behind the step that made a seed: past it, and past each step that hands the seed's value on. What those steps read
     /// besides the operand they hand on can still carry the number (`2 * r` is the operand 2 when `r` is 1), so it is looked at.
     ///
-    /// What this walks is the seed's own value, a character or a table's byte offset, which is never the number, so the operand that holds it
-    /// is the seed handed on and is never compared with the number, whatever sits beside it or whichever step it is: a 0 read from memory
-    /// and or-ed in, `'5' | 0x20`, an add of the zero register. That operand is the one `kept` names (by the values here, not by the code,
-    /// which `origin` asks), or else the one operand that holds the value; two that do are in doubt, since neither is the one the seed
-    /// came from. The place of the operand is never named here; once the walk reaches a register that holds the number, `side` and
-    /// `origin` judge it, and `origin` asks the code.
+    /// What this walks is the seed's own value: a character, which is never the number, or a table's index or byte offset that does not equal it
+    /// (one that does is a doubt before the walk gets here, in `run` and `behind_address`). So the operand that holds it is the seed handed on
+    /// and is never compared with the number, whatever sits beside it or whichever step it is: a 0 read from memory and or-ed in,
+    /// `'5' | 0x20`, an add of the zero register. That operand is the one `kept` names (by the values here, not by the code, which `origin`
+    /// asks), or else the one operand that holds the value; two that do are in doubt, since neither is the one the seed came from. The place
+    /// of the operand is never named here; once the walk reaches a register that holds the number, `side` and `origin` judge it, and `origin`
+    /// asks the code.
     fn behind_seed(&mut self, start: usize) -> Out {
         let (mut j, mut width, mut out) = (start, width_of(self.steps[start].word), Out::Nothing);
         loop {
@@ -1038,7 +1050,8 @@ impl Walk<'_> {
     }
 
     /// The number's place behind the step `j` that made an address: its base from the code ends with nothing, and what is added to it is an
-    /// index that was made from the number, so it is no more the number than a character is, even when it equals it (`2 * 99 + 1` is 199).
+    /// index that was made from the number, so it is passed over. One that equals the number is in doubt, as it is where the load reads it
+    /// (`run`): the entry 57 of a table of pairs is the register the number 57 was in, and the offset `2 * 99 + 1` is 199 by chance.
     fn behind_address(&mut self, j: usize) -> Out {
         let step = &self.steps[j];
         let Some(carry) = carriers(step, self.n.neg) else { return Out::Abort };
@@ -1050,6 +1063,7 @@ impl Walk<'_> {
             let made = self.made(j, Live { reg: Reg::X(reg), lo: 0, hi });
             out = join(out, match made.kind {
                 Kind::Abort => Out::Abort,
+                Kind::Step(_) if self.n.holds(step.x[reg as usize], index_width(step.word, reg, hi)) => Out::Abort,
                 Kind::Step(k) if made.address => self.behind_address(k),
                 Kind::Step(k) => self.behind_seed(k),
                 // A constant, memory or zero is an index or a pointer with nothing made of the number behind it.
@@ -2811,9 +2825,10 @@ mod tests {
         assert_eq!(held_in(&seed, 0, None, 10), None);
     }
 
-    // A character or a table's byte offset is made from the number, so it is never the number even when it equals it. A 0 read from memory that
-    // is or-ed or added into it is data, and the identity is not the code's; but the operand it leaves unchanged still holds the text's own
-    // value, so the walk goes past it as it goes past any step that hands the value on, and does not compare it with the number.
+    // A character is made from the number, so it is never the number even when it equals it, and a table's byte offset that equals it is not known.
+    // A 0 read from memory that is or-ed or added into either is data, and the identity is not the code's; but the operand it leaves unchanged
+    // still holds the text's own value, so the walk goes past it as it goes past any step that hands the value on, and does not compare it with
+    // the number.
 
     #[test]
     fn a_character_read_from_a_table_and_or_ed_with_a_loaded_0_is_not_the_number() {
@@ -3294,6 +3309,103 @@ mod tests {
             .then(0x9101_01ef, &[(15, 0x4040)]).then(0x1ac9_090a, &[(10, 0)]).then(0x1b09_7d4a, &[(10, 0)]).then(0x4b0a_016c, &[(12, 35)])
             .then(0xb940_01ee, &[(14, 0x20)]).then(0x2a0e_018c, &[(12, 35)]).then(0x321c_0580, &[(0, 0x33)]).end();
         assert_eq!(held_text(&w, 0x33, 35), Some(Held::Step(9)));
+    }
+
+    // Behind a table the seed is an index or a byte offset. Where that equals the number, it may be the very register the number was in, and what is
+    // behind it is what the number was made from.
+
+    /// The start of a window that makes the number `n` as `x - 1 + (y != 0)`, x (which equals n) read from 0x9000 and y (1) from 0x9008, the way clang
+    /// and rustc compile it: ldr w8, [x19]; ldr w9, [x19, #8]; cmp w9, #0; cinc w8, w8, ne; sub w0, w8, #1. The number is made by step 4.
+    fn less_one_plus_flag(n: u64) -> Seq {
+        Seq::new(&[(19, 0x9000)]).then(0xb940_0268, &[(8, n)]).then(0xb940_0a69, &[(9, 1)]).then(0x7100_013f, &[]).then(0x1a88_0508, &[(8, n + 1)])
+            .then(0x5100_0500, &[(0, n)])
+    }
+
+    /// `held` for the entry of a table that the last word of `s`, a load, reads.
+    fn held_entry(s: Seq, n: u64) -> Option<Held> {
+        let w = s.end();
+        let load = w.len() - 2;
+        let t = trace_back(&w, load, &address_seed(&w[load]));
+        assert_eq!(t.end, End::Done);
+        held(&w, &t, &num(n as i64), None)
+    }
+
+    #[test]
+    fn the_number_0_behind_a_byte_offset_of_0_is_not_a_0_it_was_made_from() {
+        // The offset 2 * 0 is the number 0 too, and so is the x that `x - 1 + 1` was made from. Rust's `Display` at opt-level 3: str w0, [sp, #4];
+        // ldr w9, [sp, #4]; adrp x8; add x8, x8, #16; mov x11, x9; ubfiz w9, w11, #1, #4; add x8, x8, x9; ldrb w8, [x8, #1].
+        let display = less_one_plus_flag(0).then(0xb900_07e0, &[]).then(0xb940_07e9, &[(9, 0)]).then(0x9000_0008, &[(8, 0x4000)]).then(0x9100_4108, &[(8, 0x4010)])
+            .then(0xaa09_03eb, &[(11, 0)]).then(0x531f_0d69, &[(9, 0)]).then(0x8b09_0108, &[(8, 0x4010)]).then(0x3940_0508, &[(8, 0x30)]);
+        assert_eq!(held_entry(display, 0), None);
+        // `remaining = (start + len) - pos` with a start of 0: ldr w1, [x4] (0); ldr w2, [x5] (9); ldr w3, [x6] (9); add w8, w1, w2; sub w9, w8, w3 (0);
+        // lsl w9, w9, #1; adrp x8; add x8, x8, #16; ldrb w0, [x8, x9]. The subtraction made the 0, and the start is another.
+        let remaining = Seq::new(&[(4, 0x9000), (5, 0xa000), (6, 0xb000)]).then(0xb940_0081, &[(1, 0)]).then(0xb940_00a2, &[(2, 9)]).then(0xb940_00c3, &[(3, 9)])
+            .then(0x0b02_0028, &[(8, 9)]).then(0x4b03_0109, &[(9, 0)]).then(0x531f_7929, &[(9, 0)]).then(0x9000_0008, &[(8, 0x4000)]).then(0x9100_4108, &[(8, 0x4010)])
+            .then(0x3869_6900, &[(0, 0x30)]);
+        assert_eq!(held_entry(remaining, 0), None);
+    }
+
+    #[test]
+    fn the_number_0_behind_a_pair_read_at_r_plus_r_is_not_a_0_it_was_made_from() {
+        // `LUT[r + r]` with r = n % 100, by the reciprocal: movz w9, #0x851f; movk w9, #0x51eb, lsl #16; mov w10, #100; adrp x11; add x11, x11, #16;
+        // umull x12, w0, w9; lsr x13, x12, #37; msub w12, w13, w10, w0; <r + r>; ldrb w12, [x11, x12]. clang makes `ubfiz x12, x12, #1, #32` of the sum;
+        // `add w12, w12, w12` is the sum itself.
+        for twice in [0xd37f_7d8c, 0x0b0c_018c] {
+            let pair = less_one_plus_flag(0).then(0x5290_a3e9, &[(9, 0x851f)]).then(0x72aa_3d69, &[(9, 0x51eb_851f)]).then(0x5280_0c8a, &[(10, 100)])
+                .then(0x9000_000b, &[(11, 0x4000)]).then(0x9100_416b, &[(11, 0x4010)]).then(0x9ba9_7c0c, &[(12, 0)]).then(0xd365_fd8d, &[(13, 0)])
+                .then(0x1b0a_81ac, &[(12, 0)]).then(twice, &[(12, 0)]).then(0x386c_696c, &[(12, 0x30)]);
+            assert_eq!(held_entry(pair, 0), None, "{twice:08x}");
+        }
+    }
+
+    #[test]
+    fn a_digit_read_from_a_table_with_an_entry_per_digit_does_not_say_where_a_number_of_one_digit_was() {
+        // `"0123456789"[n % 10]` as clang -O2 compiles it: mov x8, x0; movz w9, #0xcccd; movk w9, #0xcccc, lsl #16; mov w10, #10; adrp x11;
+        // add x11, x11, #16; umull x12, w8, w9; lsr x12, x12, #35; msub w13, w12, w10, w8; ldrb w13, [x11, w13, uxtw]. Below ten the index is the
+        // number, and the register was handed the number by the `msub`: the 5 that x holds is not where it was made. Of a larger number it is a
+        // digit, and the number is behind it.
+        let digit = |n: u64| {
+            let (product, q) = (n * 0xcccc_cccd, n / 10);
+            less_one_plus_flag(n).then(0xaa00_03e8, &[(8, n)]).then(0x5299_99a9, &[(9, 0xcccd)]).then(0x72b9_9989, &[(9, 0xcccc_cccd)]).then(0x5280_014a, &[(10, 10)])
+                .then(0x9000_000b, &[(11, 0x4000)]).then(0x9100_416b, &[(11, 0x4010)]).then(0x9ba9_7d0c, &[(12, product)]).then(0xd363_fd8c, &[(12, q)])
+                .then(0x1b0a_a18d, &[(13, n - 10 * q)]).then(0x386d_496d, &[(13, 0x30 + n - 10 * q)])
+        };
+        assert_eq!(held_entry(digit(5), 5), None);
+        assert_eq!(held_entry(digit(57), 57), Some(Held::Step(4)));
+        assert_eq!(held_entry(digit(50), 50), Some(Held::Step(4)));
+    }
+
+    #[test]
+    fn an_index_added_to_a_tables_address_is_the_number_when_it_equals_it() {
+        // The entry of a table of pairs, scaled where it is added to the table's address, as rustc has it at opt-level 3: adrp x12; add x12, x12, #16;
+        // mov w13, w0; add x13, x12, w13, uxtw #1; ldrb w15, [x13, #1]. The entry 57 is the number 57, and the x beside it is not where it was made.
+        let pair = |n: u64| {
+            less_one_plus_flag(n).then(0x9000_000c, &[(12, 0x4000)]).then(0x9100_418c, &[(12, 0x4010)]).then(0x2a00_03ed, &[(13, n)])
+                .then(0x8b2d_458d, &[(13, 0x4010 + 2 * n)]).then(0x3940_05af, &[(15, 0x37)])
+        };
+        assert_eq!(held_entry(pair(57), 57), None);
+        // The entry is what the add reads of the register, and the register may hold more: `LUT[2 * (uint32_t)v]` with v = x + (1 << 32) and x = 57:
+        // ldr w1, [x4]; mov x2, #1 << 32; add x0, x1, x2; adrp x12; add x12, x12, #16; add x13, x12, w0, uxtw #1; ldrb w15, [x13, #1]
+        let low_word = Seq::new(&[(4, 0x9000)]).then(0xb940_0081, &[(1, 57)]).then(0xd2c0_0022, &[(2, 1 << 32)]).then(0x8b02_0020, &[(0, 1 << 32 | 57)])
+            .then(0x9000_000c, &[(12, 0x4000)]).then(0x9100_418c, &[(12, 0x4010)]).then(0x8b20_458d, &[(13, 0x4082)]).then(0x3940_05af, &[(15, 0x37)]);
+        assert_eq!(held_entry(low_word, 57), None);
+        // An index scaled by the load itself is an operand like any other, looked at and not passed over: ldrh w15, [x12, x13, lsl #1]
+        let scaled = less_one_plus_flag(57).then(0x9000_000c, &[(12, 0x4000)]).then(0x9100_418c, &[(12, 0x4010)]).then(0x2a00_03ed, &[(13, 57)])
+            .then(0x786d_798f, &[(15, 0x3735)]);
+        assert_eq!(held_entry(scaled, 57), Some(Held::Step(4)));
+    }
+
+    #[test]
+    fn a_number_that_is_the_distance_between_two_addresses_is_not_a_number_it_was_made_from() {
+        // `end - buf` with `end = buf + (x - 1) + 1` and x = 5, both from an address in the code: ldr w1, [x4] (5); sub w1, w1, #1; adrp x2; add x3, x2, x1;
+        // add x3, x3, #1; sub x9, x3, x2 (5). The subtraction of the addresses made the 5, and what is behind an address is no number's place.
+        let distance = |then: &dyn Fn(Seq) -> Seq| {
+            let s = Seq::new(&[(4, 0x9000)]).then(0xb940_0081, &[(1, 5)]).then(0x5100_0421, &[(1, 4)]).then(0x9000_0002, &[(2, 0x4000)]).then(0x8b01_0043, &[(3, 0x4004)])
+                .then(0x9100_0463, &[(3, 0x4005)]).then(0xcb02_0069, &[(9, 5)]);
+            held_entry(then(s).then(0x9000_0008, &[(8, 0x4000)]).then(0x9100_4108, &[(8, 0x4010)]).then(0x3869_6900, &[(0, 0x35)]), 5)
+        };
+        // an entry per digit, the index the number itself; and a byte offset of twice the number, lsl x9, x9, #1
+        assert_eq!([distance(&|s| s), distance(&|s| s.then(0xd37f_f929, &[(9, 10)]))], [None, None]);
     }
 
     #[test]
