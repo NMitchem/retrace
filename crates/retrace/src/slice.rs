@@ -2760,6 +2760,18 @@ mod tests {
             (0xcb020063, &[(3, 0x4007)]), (0x321c0460, &[(3, 7)]), (NOP, &[(0, 0x37)]),
         ];
         assert_eq!(held_in(&beside, 0, Some(0x37), 7), None);
+        // Nor is it known where the way through the address would find the number behind the digit: the 7 of 57 added to an address and that taken away
+        // again: ldr w1, [x4] (57); mov w10, #10; udiv w11, w1, w10; msub w6, w11, w10, w1; adrp x2; add x3, x2, x6; sub x3, x3, x2; orr w0, w3, #0x30.
+        // Without the address the 57 is where it was read: orr w0, w6, #0x30.
+        let digit = || Seq::new(&[(4, 0x9000)]).then(0xb940_0081, &[(1, 57)]).then(0x5280_014a, &[(10, 10)]).then(0x1aca_082b, &[(11, 5)]).then(0x1b0a_8566, &[(6, 7)]);
+        let there_and_back = digit().then(0x9000_0002, &[(2, 0x4000)]).then(0x8b06_0043, &[(3, 0x4007)]).then(0xcb02_0063, &[(3, 7)]).then(0x321c_0460, &[(0, 0x37)]).end();
+        assert_eq!(held_text(&there_and_back, 0x37, 57), None);
+        assert_eq!(held_text(&digit().then(0x321c_04c0, &[(0, 0x37)]).end(), 0x37, 57), Some(Held::Input(input(0x9000, 4, 0))));
+        // and a 7 that a 5 was made from, an add to that 5 of the 2 making the number: ldr w1, [x4] (7); sub w1, w1, #2; add w6, w1, #2; adrp x2;
+        // add x3, x2, x6; sub x3, x3, x2; orr w0, w3, #0x30
+        let made_again = Seq::new(&[(4, 0x9000)]).then(0xb940_0081, &[(1, 7)]).then(0x5100_0821, &[(1, 5)]).then(0x1100_0826, &[(6, 7)]).then(0x9000_0022, &[(2, 0x4000)])
+            .then(0x8b06_0043, &[(3, 0x4007)]).then(0xcb02_0063, &[(3, 7)]).then(0x321c_0460, &[(0, 0x37)]).end();
+        assert_eq!(held_text(&made_again, 0x37, 7), None);
     }
 
     #[test]
@@ -3280,6 +3292,20 @@ mod tests {
         let w = or_loop_with(32, 0x20, false, 1, 5, false);
         assert!(plain_text(&w, 0x32, 32).is_some());
         assert_eq!(held_text(&w, 0x32, 32), plain_text(&w, 0x32, 32), "five steps on is too far to say a digit was divided, and the walk's answer stands");
+    }
+
+    #[test]
+    fn a_number_that_is_the_reciprocal_it_is_divided_by_is_where_the_walk_finds_it() {
+        // The tens digit of 3435973837, which is 0xcccccccd, the multiplier of a division by ten: ldr w0, [x1]; mov x8, x0; movz w9, #0xcccd; movk w9, #0xcccc,
+        // lsl #16; mov w10, #10; then twice umull x12, w8, w9; lsr x12, x12, #35, with mov x8, x12 between; msub w13, w12, w10, w8; orr w0, w13, #0x30. By the
+        // rule of the second run both factors of the first `umull` are reciprocals, and so two places; the walk's own rule passes the constant over
+        // beside a number that was read, and its answer stands.
+        let (n, m) = (0xcccc_cccdu64, 0xcccc_cccdu64);
+        let (q, qq) = (n / 10, n / 100);
+        let w = Seq::new(&[(1, 0x9000)]).then(0xb940_0020, &[(0, n)]).then(0xaa00_03e8, &[(8, n)]).then(0x5299_99a9, &[(9, 0xcccd)]).then(0x72b9_9989, &[(9, m)])
+            .then(0x5280_014a, &[(10, 10)]).then(0x9ba9_7d0c, &[(12, n * m)]).then(0xd363_fd8c, &[(12, q)]).then(0xaa0c_03e8, &[(8, q)])
+            .then(0x9ba9_7d0c, &[(12, q * m)]).then(0xd363_fd8c, &[(12, qq)]).then(0x1b0a_a18d, &[(13, q - 10 * qq)]).then(0x321c_05a0, &[(0, 0x33)]).end();
+        assert_eq!(held_text(&w, 0x33, n), Some(Held::Input(input(0x9000, 4, 0))));
     }
 
     #[test]
