@@ -567,6 +567,41 @@ fn read_width(word: u32) -> u64 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Held { Step(usize), Input(Input), Constant(Constant) }
 
+/// What the trace of a digit that `held` is given is of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Of {
+    /// The character: the byte of the register that arithmetic left it in.
+    Character,
+    /// The address of the character's entry in a table of the ten digits, by the load that read it.
+    Digits,
+    /// The address of an entry in a table of the pairs of digits from `00` to `99`, by the load that read the character or the pair it is in.
+    Pairs,
+}
+
+/// `count` digits of the number, the last of them at place `from`.
+fn digits(n: &Num, from: u32, count: u32) -> u64 {
+    10u128.checked_pow(from).map_or(0, |ten| (u128::from(n.abs) / ten % 10u128.pow(count)) as u64)
+}
+
+/// Which table of digits the character at address `at`, the digit at `place` of `n`, is an entry of: `Of::Digits` where the ten bytes that have the
+/// digit there are `0123456789` (or, for a negative number, whose digits index a table backwards from its middle, `9876543210`), and `Of::Pairs` where
+/// the two hundred that have a pair with the digit there are `00` to `99`. `None` for every other place. `read` gives `len` bytes at an address, or
+/// nothing where they are not all there.
+///
+/// Only the table's own bytes say what an index means. A string that is copied by its index, and names whose code is their index, are read by the
+/// same instructions as digits are.
+pub fn table_of(read: &mut dyn FnMut(u64, usize) -> Option<Vec<u8>>, at: u64, n: &Num, place: u32) -> Option<Of> {
+    let mut has = |before: u64, want: &[u8]| {
+        at.checked_sub(before).filter(|start| start.checked_add(want.len() as u64).is_some()).and_then(|start| read(start, want.len())).is_some_and(|b| b == want)
+    };
+    let digit = digits(n, place, 1);
+    if has(digit, b"0123456789") || n.neg && has(9 - digit, b"9876543210") { return Some(Of::Digits); }
+    let pairs: Vec<u8> = (0..100u8).flat_map(|p| [b'0' + p / 10, b'0' + p % 10]).collect();
+    // The digit is second in the pair that ends with it, or first in the one it starts.
+    let second = has(2 * digits(n, place, 2) + 1, &pairs);
+    (second || place > 0 && has(2 * digits(n, place - 1, 2), &pairs)).then_some(Of::Pairs)
+}
+
 /// The most registers `held` looks at before it gives up. A formatter's chain from a digit to its number is a few per digit.
 const HELD_LOOKS: usize = 4096;
 
@@ -577,16 +612,18 @@ const HELD_DEPTH: usize = 256;
 /// the answer wherever the code is not one this knows for making decimal digits, because a place named wrongly sends the user to a line the
 /// number never passed.
 ///
-/// `trace` is of one digit of the number's text: of the byte that holds the character (a seed of one byte), or, where the character was read
-/// from a table, of the load's address (`address_seed`; the trace's `from` is the load). `place` is which digit it is, counted from the number's
-/// last one, which is 0: the `5` of `1057` is at place 1.
+/// `trace` is of one digit of the number's text, and `of` says what of it. For `Of::Character` its seed is the byte that holds the character, and that
+/// is the lowest of one general register: a character that arithmetic left higher up in one is not known. For `Of::Digits` and `Of::Pairs`, the character
+/// was read from a table of that kind, and the trace is of the load's address: its `from` is the load and its seed that load's `address_seed`. A
+/// trace that is not what `of` says is `None`. `place` is which digit it is, counted from the number's last one, which is 0: the `5` of `1057` is at
+/// place 1.
 ///
 /// Equal values prove nothing: the divisor 10 equals the number 10, the character '5' the number 53, a page count of 1 the one item on it. So
 /// this goes by how decimal digits are made, and a value only confirms it. It goes back from the character through the registers that hold
 /// digits of the number, each known by its place in the formatter:
 ///
-/// 1. The character is `'0'` added to or or-ed into a register that holds the digit, or the entry of a table: one with an entry per digit, whose
-///    index is the digit a division left, or one of pairs of digits, whose index, or half its byte offset, is the pair the digit is in.
+/// 1. The character is `'0'` added to or or-ed into a register that holds the digit, or the entry of a table: of digits, whose index is the digit a
+///    division left, or of pairs of digits, whose index, or half its byte offset, is the pair the digit is in.
 /// 2. A register that holds digits of the number was made from another that holds them (a copy, a change of width, a step that hands it on by the
 ///    code (`kept_by_code`), or the negation of a negative number's), or is the quotient of one that holds more, by a power of ten, or the
 ///    remainder of one, less a power of ten times that quotient. The power is the code's (`linear`), and says which digits the other holds.
@@ -598,13 +635,15 @@ const HELD_DEPTH: usize = 256;
 /// not account for, two places, and more than `HELD_LOOKS` registers or `HELD_DEPTH` levels are `None`. So is a digit that has data in it (`(d | x)`
 /// with `x` loaded), and an entry of a table that is found by two registers (`XD[upper][d]`), where the code does not say which one is the digit.
 ///
-/// An index says which entry was read, and not what is in it, and a number below a hundred is its own index in a table of pairs. So a string of two
-/// bytes a character that is copied by its index, and has the digit 1 at 1, has the loop's counter for the place of its 1.
-pub fn held(steps: &[Step], trace: &Trace, n: &Num, place: u32) -> Option<Held> {
+/// An index says which entry was read, and not what is in it, and a number below a hundred is its own index in a table of pairs. So the kind of table is
+/// for the caller to find out, from its bytes (`table_of`). One that says `Of::Pairs` of a string of two bytes a character, which a loop copies by its
+/// index, is told that the 1 at index 1 was held in the loop's counter.
+pub fn held(steps: &[Step], trace: &Trace, n: &Num, place: u32, of: Of) -> Option<Held> {
     let mut walk = Walk { steps, n, looks: 0, depth: 0, done: HashMap::new(), made: HashMap::new(), neutral: HashMap::new() };
-    let digits = match trace.seed.as_slice() {
-        [Live { reg: Reg::X(reg), lo: 0, hi: 1 }] => walk.character(trace.from, *reg, place).into_iter().collect(),
-        _ => walk.entry(trace.from, place),
+    let digits = match (of, trace.seed.as_slice()) {
+        (Of::Character, [Live { reg: Reg::X(reg), lo: 0, hi: 1 }]) => walk.character(trace.from, *reg, place).into_iter().collect(),
+        (Of::Digits | Of::Pairs, seed) if !seed.is_empty() && steps.get(trace.from).is_some_and(|load| address_seed(load) == seed) => walk.entry(trace.from, place, of),
+        _ => return None,
     };
     // Two places are no answer.
     let places: Vec<Held> = digits.into_iter().flat_map(|d| walk.places(d)).collect();
@@ -676,11 +715,6 @@ impl Walk<'_> {
         found
     }
 
-    /// `count` digits of the number, the last of them at place `from`.
-    fn digits(&self, from: u32, count: u32) -> u64 {
-        10u128.checked_pow(from).map_or(0, |ten| (u128::from(self.n.abs) / ten % 10u128.pow(count)) as u64)
-    }
-
     /// Whether the low `bits` of the register are `value`, or its negative where the number is negative.
     fn holds(&self, at: usize, reg: u8, bits: u32, value: u64) -> bool {
         let x = self.steps[at].x[usize::from(reg)];
@@ -695,7 +729,7 @@ impl Walk<'_> {
 
     /// The register as digits of the number from place `from` up, however many it holds; all of it is looked at first.
     fn some(&self, at: usize, reg: u8, bits: u32, from: u32) -> Option<Digits> {
-        let counts = |bits| (1..=20).map(|count| self.digits(from, count)).find(|&value| self.holds(at, reg, bits, value)).map(|value| Digits { at, reg, bits, from, value });
+        let counts = |bits| (1..=20).map(|count| digits(self.n, from, count)).find(|&value| self.holds(at, reg, bits, value)).map(|value| Digits { at, reg, bits, from, value });
         counts(64).or_else(|| counts(bits))
     }
 
@@ -826,7 +860,7 @@ impl Walk<'_> {
             let Held::Step(j) = self.made(at, reg, 8)? else { return None };
             match self.linear(j).as_slice() {
                 [l] if l.num == l.den && l.bits >= 8 && l.plus == 0 => (at, reg) = (j, l.reg),
-                [l] if l.num == l.den && l.bits >= 8 && l.plus == u64::from(b'0') => return self.exactly(j, l.reg, 8, place, self.digits(place, 1)),
+                [l] if l.num == l.den && l.bits >= 8 && l.plus == u64::from(b'0') => return self.exactly(j, l.reg, 8, place, digits(self.n, place, 1)),
                 _ => return None,
             }
         }
@@ -967,20 +1001,20 @@ impl Walk<'_> {
         found
     }
 
-    /// The digits in the index of the entry that the load at step `from` reads, of a table whose address is the code's: a pair of them, or one. The
-    /// pair may have the digit second or first, and the code does not say which.
-    fn entry(&mut self, from: usize, place: u32) -> Vec<Digits> {
+    /// The digits in the index of the entry that the load at step `from` reads, of a table of `of` whose address is the code's: one of them, or a pair.
+    /// The pair may have the digit second or first, and the code does not say which.
+    fn entry(&mut self, from: usize, place: u32, of: Of) -> Vec<Digits> {
         let Some(Insn::Load { base, addr, .. }) = self.steps.get(from).map(|s| decode(s.word)) else { return Vec::new() };
         let mut terms = vec![Term { at: from, reg: base, bits: 64, times: 1 }];
         if let Addr::Reg { rm, shift, extend } = addr { terms.push(Term { at: from, reg: rm, bits: if extend == 2 || extend == 6 { 32 } else { 64 }, times: 1 << shift }); }
         let Some(&[index]) = self.beside_table(terms).as_deref() else { return Vec::new() };
-        let mut found = self.pair(index, false, place);
-        if index.times == 1 { found.extend(self.exactly(index.at, index.reg, index.bits, place, self.digits(place, 1)).filter(|&digit| self.is_digit(digit))); }
-        found
+        if of == Of::Pairs { return self.pair(index, false, place); }
+        if index.times != 1 { return Vec::new(); }
+        self.exactly(index.at, index.reg, index.bits, place, digits(self.n, place, 1)).filter(|&digit| self.is_digit(digit)).into_iter().collect()
     }
 
     /// Whether the code says that an index is a digit of the number. It does by the division that leads from the digit to the number; where the digit is
-    /// all of it, there must be one all the same, whose remainder it is. The counter of a loop that copies `"v1"` by its index is 1 at the `1`.
+    /// all of it, there must be one all the same, whose remainder it is. The counter of a loop that copies the start of such a table by its index is 1 at the `1`.
     fn is_digit(&mut self, mut d: Digits) -> bool {
         if d.from != 0 || d.value != self.n.abs { return true; }
         while let Some(Held::Step(j)) = self.made(d.at, d.reg, d.bits) {
@@ -1031,7 +1065,7 @@ impl Walk<'_> {
     fn pair(&mut self, t: Term, second: bool, place: u32) -> Vec<Digits> {
         if t.times != 1 {
             let places = [Some(place), place.checked_sub(1)].into_iter().flatten().filter(|_| t.times == 2);
-            return places.filter_map(|from| self.exactly(t.at, t.reg, t.bits, from, self.digits(from, 2))).collect();
+            return places.filter_map(|from| self.exactly(t.at, t.reg, t.bits, from, digits(self.n, from, 2))).collect();
         }
         let Some(Held::Step(j)) = self.made(t.at, t.reg, t.bits) else { return Vec::new() };
         let mut found = Vec::new();
@@ -1961,16 +1995,16 @@ mod tests {
     }
 
     /// What `explain` asks of `held` for the `k`th digit of the window's number: the trace of the byte that was stored for it, or, when that byte is an
-    /// entry of a table, the trace of the table's address.
+    /// entry of the one table in the program, of pairs of digits, the trace of the entry's address.
     fn held_for_digit(window: &Captured, k: usize) -> Option<Held> {
         let (s, seed) = last_store(&window.steps, window.digits[k]).expect("the digit was stored");
         let steps = &window.steps[..=s];
         let place = (window.digits.len() - 1 - k) as u32;
         let t = trace_back(steps, s, &[seed]);
         if let ([entry], true) = (t.inputs.as_slice(), t.trail.is_empty()) {
-            return held(steps, &trace_back(steps, entry.at, &address_seed(&steps[entry.at])), &window.n, place);
+            return held(steps, &trace_back(steps, entry.at, &address_seed(&steps[entry.at])), &window.n, place, Of::Pairs);
         }
-        held(steps, &t, &window.n, place)
+        held(steps, &t, &window.n, place, Of::Character)
     }
 
     /// What the compiler made of the number, from the header: the constant, the input, or the step.
@@ -2285,17 +2319,21 @@ mod tests {
     fn held_text(s: Seq, place: u32, n: i64) -> Option<Held> {
         let w = s.end();
         let t = trace_back(&w, w.len() - 1, &[Live { reg: X(0), lo: 0, hi: 1 }]);
-        held(&w, &t, &num(n), place)
+        held(&w, &t, &num(n), place, Of::Character)
     }
 
-    /// `held` for the entry of a table that the last word of `s`, a load, reads for the digit at `place` of `n`.
-    fn held_entry(s: Seq, place: u32, n: i64) -> Option<Held> {
+    /// `held` for the entry of a table of `of` that the last word of `s`, a load, reads for the digit at `place` of `n`.
+    fn held_entry(of: Of, s: Seq, place: u32, n: i64) -> Option<Held> {
         let w = s.end();
         let load = w.len() - 2;
         let t = trace_back(&w, load, &address_seed(&w[load]));
         assert_eq!(t.end, End::Done);
-        held(&w, &t, &num(n), place)
+        held(&w, &t, &num(n), place, of)
     }
+
+    fn held_digit(s: Seq, place: u32, n: i64) -> Option<Held> { held_entry(Of::Digits, s, place, n) }
+
+    fn held_pair(s: Seq, place: u32, n: i64) -> Option<Held> { held_entry(Of::Pairs, s, place, n) }
 
     /// Where `held` says the number `n` was that `origin` leaves in w0 (in x0, when it does not fit a word), by each digit of its text, which must
     /// agree. The formatter is the plainest there is: mov w8, w0 (neg w8, w0 of a negative number); mov w10, #10; then for each digit from the last,
@@ -2457,7 +2495,7 @@ mod tests {
             let mut w = s.then(0x321c_0500, &[(0, 0x37)]).end(); // orr w0, w8, #0x30
             for step in &mut w { step.nzcv = 8; }
             let t = trace_back(&w, w.len() - 1, &[Live { reg: X(0), lo: 0, hi: 1 }]);
-            held(&w, &t, &num(n), 0)
+            held(&w, &t, &num(n), 0, Of::Character)
         };
         let ways = [
             read_7().then(0x4b00_03e8, &[(8, 7)]), read_7().then(mov(4, 0), &[(4, 0)]).then(0x4b00_0088, &[(8, 7)]), read_7().then(0x5a80_5408, &[(8, 7)]),
@@ -2603,7 +2641,7 @@ mod tests {
         for (k, s) in left.into_iter().enumerate() { assert_eq!(digit(s), read(0x9000, 4, 0), "way {k}"); }
         // The same long form for the entry of a table, all of whose index is read: ldrb w0, [x6, x12]
         let long = q().then(0x1280_0129, &[(9, 0xffff_fff6)]).then(0x9b29_216c, &[(12, 7)]).then(0x9000_0006, &[(6, 0x4000)]).then(0x9100_40c6, &[(6, 0x4010)]).then(0x386c_68c0, &[(0, 0x37)]);
-        assert_eq!(held_entry(long, 0, 57), read(0x9000, 4, 0));
+        assert_eq!(held_digit(long, 0, 57), read(0x9000, 4, 0));
         // The quotient of the number and 2 more is no quotient of it: add w9, w8, #2; udiv w11, w9, w10; orr w0, w11, #0x30
         assert_eq!(held_text(q().then(0x1100_0909, &[(9, 59)]).then(0x1aca_092b, &[(11, 5)]).then(0x321c_0560, &[(0, 0x35)]), 1, 57), None);
         // One loaded in place of the quotient is not known to be one, and nor is one of a number that equals this: ldr w11, [x4, #4]; or ldr w3, [x4, #4];
@@ -2721,13 +2759,97 @@ mod tests {
     }
 
     #[test]
+    fn held_goes_by_what_it_is_told_the_trace_is_of() {
+        let kinds = [Of::Character, Of::Digits, Of::Pairs];
+        let asked = |w: &[Step], end: usize, seed: &[Live], n: i64, place: u32| kinds.map(|of| held(w, &trace_back(w, end, seed), &num(n), place, of));
+        // Two digits of a day packed into one register by arithmetic, and beside them a name read from a table by the month, both 7: ldr w14, [x1, #4];
+        // adrp x10; add x10, x10, #16; ldr w8, [x1]; lsl w13, w8, #8; orr w13, w13, #0x30303030; ldrh w14, [x10, x14, lsl #1]. The 7 is byte 1 of w13.
+        let packed = Seq::new(&[(1, 0x9000)]).then(0xb940_042e, &[(14, 7)]).then(0x9000_000a, &[(10, 0x4000)]).then(0x9100_414a, &[(10, 0x4010)]).then(0xb940_0028, &[(8, 7)])
+            .then(0x5318_5d0d, &[(13, 0x700)]).then(0x3204_c5ad, &[(13, 0x3030_3730)]).then(0x786e_794e, &[(14, 0x6c4a)]).end();
+        assert_eq!(asked(&packed, 6, &[Live { reg: X(13), lo: 1, hi: 2 }], 7, 0), [None; 3]);
+        assert_eq!(asked(&packed, 6, &address_seed(&packed[6]), 7, 0), [None, None, read(0x9004, 4, 0)], "the entry that the load reads is the month's");
+        // Each of the three asked about as each: a character in the low byte of w0, a digit's entry and a pair's.
+        let made = Some(Held::Step(4));
+        let character = left_by(57, 10).then(0x321c_0580, &[(0, 0x37)]).end(); // orr w0, w12, #0x30
+        let one = |reg, lo, hi| Live { reg, lo, hi };
+        assert_eq!(asked(&character, character.len() - 1, &[one(X(0), 0, 1)], 57, 0), [made, None, None]);
+        for seed in [&[one(X(0), 0, 2)][..], &[one(X(0), 1, 2)], &[one(Reg::V(0), 0, 1)], &[one(X(0), 0, 1), one(X(12), 0, 1)], &[]] {
+            assert_eq!(asked(&character, character.len() - 1, seed, 57, 0), [None; 3], "{seed:?}");
+        }
+        for (s, want) in [(left_by(57, 10).then(0x386c_48c0, &[(0, 0x37)]), [None, made, None]), (left_by(57, 100).then(0x786c_78c0, &[(0, 0x3735)]), [None, None, made])] {
+            let w = s.end();
+            let load = w.len() - 2;
+            assert_eq!(asked(&w, load, &address_seed(&w[load]), 57, 0), want);
+            // the entry's own registers, or one byte of the register it was read into, asked about at the wrong step
+            assert_eq!(asked(&w, load + 1, &address_seed(&w[load]), 57, 0), [None; 3]);
+            assert_eq!(asked(&w, load, &[one(X(6), 0, 8)], 57, 0), [None; 3], "half of the address");
+        }
+    }
+
+    #[test]
+    fn a_digit_of_twice_something_is_where_it_was_doubled_or_not_known() {
+        // `"0123456789"[2 * x]` with x = 0: ldr w9, [x4]; lsl w8, w9, #1; adrp x6; add x6, x6, #16; ldrb w0, [x6, x8]. The digit is 2 * x, not x; in a table of
+        // pairs the same words read the pair x.
+        let doubled = Seq::new(&[(4, 0x9000)]).then(0xb940_0089, &[(9, 0)]).then(0x531f_7928, &[(8, 0)]).then(0x9000_0026, &[(6, 0x4000)]).then(0x9100_40c6, &[(6, 0x4010)])
+            .then(0x3868_68c0, &[(0, 0x30)]);
+        assert_eq!([held_digit(doubled.clone(), 0, 0), held_pair(doubled, 0, 0)], [None, read(0x9000, 4, 0)]);
+    }
+
+    #[test]
+    fn an_entry_found_by_two_registers_is_not_known_though_one_of_them_is_a_digit() {
+        // `XD[upper][n % 10]`: `left_by`, then ldr w2, [x19, #16]; add x6, x6, x2, lsl #4; ldrb w0, [x6, w12, uxtw]. The remainder is a digit by its
+        // division, and still the code does not say that the other register is not one.
+        for n in [57, 50, 7] {
+            let s = left_by(n, 10).then(0xb940_1262, &[(2, 1)]).then(0x8b02_10c6, &[(6, 0x4020)]).then(0x386c_48c0, &[(0, 0x30 + n % 10)]);
+            assert_eq!(held_digit(s, 0, n as i64), None, "{n}");
+        }
+    }
+
+    #[test]
+    fn a_table_is_of_digits_or_of_pairs_by_its_bytes() {
+        let pairs: Vec<u8> = (0..100).flat_map(|p| format!("{p:02}").into_bytes()).collect();
+        let memory: Vec<(u64, Vec<u8>)> = vec![
+            (0x4010, b"0123456789abcdef".to_vec()), (0x5000, pairs.clone()), (0x6000, b"9876543210123456789".to_vec()),
+            (0x7000, b"v\x001\0\0\0".to_vec()), (0x7100, b"v1\0".to_vec()), (0x7201, b"1".to_vec()), (0x7300, b"5432106789".to_vec()),
+            (0x8000, b"012345678".to_vec()), (0x8100, b"012345678X".to_vec()), (0x8200, pairs[..198].to_vec()), (0x8300, [&pairs[..199], b"8"].concat()),
+            (0x8400, b"987654321".to_vec()), (0, pairs.clone()), (u64::MAX - 5, b"01234".to_vec()),
+        ];
+        let table = |at: u64, n: i64, place: u32| {
+            let mut read = |va: u64, len: usize| {
+                let end = va.checked_add(len as u64).expect("an address that wraps is not read");
+                memory.iter().find_map(|(a, b)| (*a <= va && end - a <= b.len() as u64).then(|| b[(va - a) as usize..(end - a) as usize].to_vec()))
+            };
+            table_of(&mut read, at, &num(n), place)
+        };
+        // each digit of 57 at its own entry, and one entry off
+        assert_eq!([table(0x4017, 57, 0), table(0x4015, 57, 1), table(0x4016, 57, 0), table(0x4018, 57, 0)], [Some(Of::Digits), Some(Of::Digits), None, None]);
+        // the second and the first of a pair, whichever way the pair lies in the number, and with nothing before the digit
+        let at = |pair: u64, second: u64| 0x5000 + 2 * pair + second;
+        for (n, place, entry) in [(57, 0, at(57, 1)), (57, 1, at(57, 0)), (1057, 2, at(10, 1)), (1057, 3, at(10, 0)), (657, 2, at(6, 1)), (657, 2, at(65, 0)), (657, 1, at(65, 1)), (7, 0, at(7, 1)), (0, 0, at(0, 1))] {
+            assert_eq!(table(entry, n, place), Some(Of::Pairs), "{n}, {place}");
+            assert_eq!([table(entry - 2, n, place), table(entry + 2, n, place)], [None; 2], "{n}, {place}: another pair's entry");
+        }
+        assert_eq!(table(at(70, 0), 7, 0), None, "the last digit is first in no pair");
+        // the table that a negative number's digits index backwards from its middle, which is not one of a positive number's
+        assert_eq!([table(0x6002, -57, 0), table(0x6002, 57, 0)], [Some(Of::Digits), None]);
+        assert_eq!([table(0x6010, -57, 0), table(0x6010, 57, 0)], [Some(Of::Digits); 2]);
+        // the characters of a string, of two bytes each and of one; and of a table that has the digits in another order
+        assert_eq!([table(0x7002, 1, 0), table(0x7101, 1, 0), table(0x7201, 1, 0), table(0x7306, 6, 0), table(0x7304, 1, 0)], [None; 5]);
+        // tables cut short, by the end of memory and by another byte
+        assert_eq!([table(0x8005, 5, 0), table(0x8105, 5, 0), table(0x8200 + 115, 57, 0), table(0x8300 + 115, 57, 0), table(0x8404, -5, 0)], [None; 5]);
+        // an entry before address 0 and a table past the last address
+        assert_eq!([table(3, 5, 0), table(0, 57, 0), table(u64::MAX - 1, -3, 0), table(u64::MAX - 2, 3, 0), table(0xdead_0000, 5, 0)], [None; 5]);
+        assert_eq!(table(1, 0, 0), Some(Of::Pairs), "a table at address 0 is one");
+    }
+
+    #[test]
     fn a_table_entry_is_held_by_the_number_its_index_was_made_from() {
         let made = Some(Held::Step(4));
         // An entry for each digit: ldrb w0, [x6, w12, uxtw]; or add x13, x6, x12; ldrb w0, [x13]
         for n in [0u64, 5, 9, 57, 50, 1057] {
             let c = 0x30 + n % 10;
-            assert_eq!(held_entry(left_by(n, 10).then(0x386c_48c0, &[(0, c)]), 0, n as i64), made, "{n}");
-            assert_eq!(held_entry(left_by(n, 10).then(0x8b0c_00cd, &[(13, 0x4010 + n % 10)]).then(0x3940_01a0, &[(0, c)]), 0, n as i64), made, "{n}");
+            assert_eq!(held_digit(left_by(n, 10).then(0x386c_48c0, &[(0, c)]), 0, n as i64), made, "{n}");
+            assert_eq!(held_digit(left_by(n, 10).then(0x8b0c_00cd, &[(13, 0x4010 + n % 10)]).then(0x3940_01a0, &[(0, c)]), 0, n as i64), made, "{n}");
         }
         // Pairs of digits, by the ways compilers have of reading the first or the second of one.
         for n in [0u64, 7, 57, 99, 100, 1057, 1000] {
@@ -2745,12 +2867,12 @@ mod tests {
                 s().then(mov(14, 2), &[(14, 2)]).then(0x9bae_198d, &[(13, 0x4010 + 2 * r)]).then(0x3940_01a0, &[(0, 0x30)]), // umaddl x13, w12, w14, x6
             ];
             for (k, way) in ways.into_iter().enumerate() {
-                assert_eq!([0, 1].map(|place| held_entry(way.clone(), place, n as i64)), [made; 2], "{n}, way {k}");
-                if n > 100 { assert_eq!(held_entry(way, 2, n as i64), None, "{n}, way {k}: a digit of another pair"); }
+                assert_eq!([0, 1].map(|place| held_pair(way.clone(), place, n as i64)), [made; 2], "{n}, way {k}");
+                if n > 100 { assert_eq!(held_pair(way, 2, n as i64), None, "{n}, way {k}: a digit of another pair"); }
             }
         }
         // An index of two bytes of a register: ldrh w0, [x6, x12, lsl #1] after and x12, x12, #0xffff
-        assert_eq!(held_entry(left_by(57, 100).then(0x9240_3d8c, &[(12, 57)]).then(0x786c_78c0, &[(0, 0x3735)]), 0, 57), made);
+        assert_eq!(held_pair(left_by(57, 100).then(0x9240_3d8c, &[(12, 57)]).then(0x786c_78c0, &[(0, 0x3735)]), 0, 57), made);
     }
 
     #[test]
@@ -2759,42 +2881,42 @@ mod tests {
         let tail = |n: u64| less_one_plus_flag(n).then(0x9000_0006, &[(6, 0x4000)]).then(0x9100_40c6, &[(6, 0x4010)]);
         // `pairs[n]`: ldrh w0, [x6, x0, lsl #1], and with the shift in an add: add x6, x6, x0, lsl #1; ldrh w0, [x6]
         for n in [57, 7, 0] {
-            assert_eq!(held_entry(tail(n).then(0x7860_78c0, &[(0, 0x3735)]), 0, n as i64), Some(Held::Step(4)), "{n}");
-            assert_eq!(held_entry(tail(n).then(0x8b00_04c6, &[(6, 0x4010 + 2 * n)]).then(0x7940_00c0, &[(0, 0x3735)]), 0, n as i64), Some(Held::Step(4)), "{n}");
+            assert_eq!(held_pair(tail(n).then(0x7860_78c0, &[(0, 0x3735)]), 0, n as i64), Some(Held::Step(4)), "{n}");
+            assert_eq!(held_pair(tail(n).then(0x8b00_04c6, &[(6, 0x4010 + 2 * n)]).then(0x7940_00c0, &[(0, 0x3735)]), 0, n as i64), Some(Held::Step(4)), "{n}");
         }
         // A counter that is 1 at the entry '1': adrp x8; add x8, x8, #16; mov x9, #0; add x9, x9, #1; ldrh w0, [x8, x9, lsl #1], or lsl x10, x9, #1 and
         // ldrh w0, [x8, x10]. The entry is the counter's, whatever the counter is for.
         let counter = || Seq::new(&[]).then(0x9000_0048, &[(8, 0x4000)]).then(0x9100_4108, &[(8, 0x4010)]).then(0xd280_0009, &[(9, 0)]).then(0x9100_0529, &[(9, 1)]);
-        assert_eq!(held_entry(counter().then(0x7869_7900, &[(0, 0x31)]), 0, 1), Some(Held::Step(3)));
-        assert_eq!(held_entry(counter().then(0xd37f_f92a, &[(10, 2)]).then(0x786a_6900, &[(0, 0x31)]), 0, 1), Some(Held::Step(3)));
+        assert_eq!(held_pair(counter().then(0x7869_7900, &[(0, 0x31)]), 0, 1), Some(Held::Step(3)));
+        assert_eq!(held_pair(counter().then(0xd37f_f92a, &[(10, 2)]).then(0x786a_6900, &[(0, 0x31)]), 0, 1), Some(Held::Step(3)));
         // `LUT[2 * n]` of n = x - 1 + (y != 0) with the 1 folded into the address: adrp x6; add x6, x6, #14; add x13, x6, w8, uxtw #1; ldrb w0, [x13]; and
         // `digits[n]`: ldrb w0, [x6, w8, uxtw]. The number is in no register, and x equals it.
         let folded = |n: u64| plus_flag(n).then(0x9000_0006, &[(6, 0x4000)]).then(0x9100_38c6, &[(6, 0x400e)]);
-        assert_eq!([0, 1].map(|place| held_entry(folded(57).then(0x8b28_44cd, &[(13, 0x4082)]).then(0x3940_01a0, &[(0, 0x35)]), place, 57)), [None; 2]);
-        assert_eq!(held_entry(folded(5).then(0x3868_48c0, &[(0, 0x35)]), 0, 5), None);
+        assert_eq!([0, 1].map(|place| held_pair(folded(57).then(0x8b28_44cd, &[(13, 0x4082)]).then(0x3940_01a0, &[(0, 0x35)]), place, 57)), [None; 2]);
+        assert_eq!(held_digit(folded(5).then(0x3868_48c0, &[(0, 0x35)]), 0, 5), None);
     }
 
     #[test]
     fn an_index_that_no_division_left_is_not_a_digit() {
         let base = |s: Seq| s.then(0x9000_0006, &[(6, 0x4000)]).then(0x9100_40c6, &[(6, 0x4010)]);
         // `digits[n]` of a number of one digit: ldrb w0, [x6, w0, uxtw]
-        assert_eq!(held_entry(base(less_one_plus_flag(5)).then(0x3860_48c0, &[(0, 0x35)]), 0, 5), None);
+        assert_eq!(held_digit(base(less_one_plus_flag(5)).then(0x3860_48c0, &[(0, 0x35)]), 0, 5), None);
         // which reads as the loop that copies `"v1"` does: mov x8, #0; ldrb w0, [x6, x8]; add x8, x8, #1; ldrb w0, [x6, x8]
         let copy = base(Seq::new(&[])).then(0xd280_0008, &[(8, 0)]).then(0x3868_68c0, &[(0, 0x76)]).then(0x9100_0508, &[(8, 1)]).then(0x3868_68c0, &[(0, 0x31)]);
-        assert_eq!(held_entry(copy, 0, 1), None);
+        assert_eq!(held_digit(copy, 0, 1), None);
         // With the division it is a digit, and through a mask of what is left: and w13, w12, #0xff; ldrb w0, [x6, w13, uxtw]
-        assert_eq!(held_entry(left_by(5, 10).then(0x1200_1d8d, &[(13, 5)]).then(0x386d_48c0, &[(0, 0x35)]), 0, 5), Some(Held::Step(4)));
+        assert_eq!(held_digit(left_by(5, 10).then(0x1200_1d8d, &[(13, 5)]).then(0x386d_48c0, &[(0, 0x35)]), 0, 5), Some(Held::Step(4)));
         // A 5 left of 5 without 10 times a loaded 0 is not left by a division: ldr w8, [x4]; mov w10, #10; ldr w11, [x4, #4]; msub w12, w11, w10, w8
         let data = Seq::new(&[(4, 0x9000)]).then(0xb940_0088, &[(8, 5)]).then(0x5280_014a, &[(10, 10)]).then(0xb940_048b, &[(11, 0)]).then(0x1b0a_a16c, &[(12, 5)]);
-        assert_eq!(held_entry(base(data).then(0x386c_48c0, &[(0, 0x35)]), 0, 5), None);
+        assert_eq!(held_digit(base(data).then(0x386c_48c0, &[(0, 0x35)]), 0, 5), None);
     }
 
     #[test]
     fn the_number_0_is_known_by_an_index_that_the_code_says_it_is() {
-        for n in [0, 10] { assert_eq!(held_entry(left_by(n, 10).then(0x386c_48c0, &[(0, 0x30)]), 0, n as i64), Some(Held::Step(4)), "{n}"); }
+        for n in [0, 10] { assert_eq!(held_digit(left_by(n, 10).then(0x386c_48c0, &[(0, 0x30)]), 0, n as i64), Some(Held::Step(4)), "{n}"); }
         // The offset of a pair, and a zero register added: ldr w9, [x4] (0); lsl w8, w9, #1; add x8, x8, xzr; adrp x6; add x6, x6, #16; ldrb w0, [x6, x8]
         let read_0 = || Seq::new(&[(4, 0x9000), (5, 0xa000)]).then(0xb940_0089, &[(9, 0)]).then(0x531f_7928, &[(8, 0)]);
-        let table = |s: Seq| held_entry(s.then(0x9000_0026, &[(6, 0x4000)]).then(0x9100_40c6, &[(6, 0x4010)]).then(0x3868_68c0, &[(0, 0x30)]), 0, 0);
+        let table = |s: Seq| held_pair(s.then(0x9000_0026, &[(6, 0x4000)]).then(0x9100_40c6, &[(6, 0x4010)]).then(0x3868_68c0, &[(0, 0x30)]), 0, 0);
         assert_eq!([table(read_0()), table(read_0().then(0x8b1f_0108, &[(8, 0)]))], [read(0x9000, 4, 0), None]);
         // a second 0 from memory, plain and shifted: ldr w1, [x4]; ldr w2, [x5]; add x8, x1, x2, and add x8, x1, x2, lsl #1
         let two = |word: u32| Seq::new(&[(4, 0x9000), (5, 0xa000)]).then(0xb940_0081, &[(1, 0)]).then(0xb940_00a2, &[(2, 0)]).then(word, &[(8, 0)]);
@@ -2809,7 +2931,7 @@ mod tests {
         // a constant whose low word is 0, and a number that is more than its low word: movz x9, #0x19, lsl #32; ldr w13, [x7] (0); add w8, w9, w13
         let wide = Seq::new(&[(7, 0xb000)]).then(0xd2c0_0329, &[(9, 0x19_0000_0000)]).then(0xb940_00ed, &[(13, 0)]).then(0x0b0d_0128, &[(8, 0)])
             .then(0x9000_0026, &[(6, 0x4000)]).then(0x9100_40c6, &[(6, 0x4010)]).then(0x3868_68c0, &[(0, 0x30)]);
-        assert_eq!([0, 1].map(|place| held_entry(wide.clone(), place, 0x19_0000_0000)), [None; 2]);
+        assert_eq!([0, 1].map(|place| held_pair(wide.clone(), place, 0x19_0000_0000)), [None; 2]);
     }
 
     #[test]
@@ -2820,37 +2942,37 @@ mod tests {
         for (word, data) in [(0x8b0b_0108, 0), (0xaa0b_0108, 1)] {
             let s = base(Seq::new(&[(4, 0x9000), (7, 0xb000)]).then(0xb940_0089, &[(9, 99)]).then(0x531f_7928, &[(8, 198)]).then(0x3200_0108, &[(8, 199)]).then(0xb940_00eb, &[(11, data)])
                 .then(word, &[(8, 199)])).then(0x3868_68c0, &[(0, 0x39)]);
-            for n in [99, 199] { assert_eq!([0, 1].map(|place| held_entry(s.clone(), place, n)), [None; 2], "{n}, {data}"); }
+            for n in [99, 199] { assert_eq!([0, 1].map(|place| held_pair(s.clone(), place, n)), [None; 2], "{n}, {data}"); }
         }
         // Without it, 99 is where it was read and 199 is nowhere
         let s = base(Seq::new(&[(4, 0x9000)]).then(0xb940_0089, &[(9, 99)]).then(0x531f_7928, &[(8, 198)]).then(0x3200_0108, &[(8, 199)])).then(0x3868_68c0, &[(0, 0x39)]);
-        assert_eq!([99, 199].map(|n| held_entry(s.clone(), 0, n)), [read(0x9000, 4, 0), None]);
+        assert_eq!([99, 199].map(|n| held_pair(s.clone(), 0, n)), [read(0x9000, 4, 0), None]);
         // `XD[upper][n]`, a table of rows, with upper and n both 1: ldr w1, [x4]; ldr w2, [x5]; adrp x6; add x6, x6, #16; add x6, x6, x2, lsl #4; then
         // ldrb w0, [x6, w1, uxtw]; or add x13, x6, w1, uxtw; ldrb w0, [x13]. Two registers are in the address, and the code does not say which is the digit.
         let row = || base(Seq::new(&[(4, 0x9000), (5, 0xa000)]).then(0xb940_0081, &[(1, 1)]).then(0xb940_00a2, &[(2, 1)])).then(0x8b02_10c6, &[(6, 0x4020)]);
-        assert_eq!(held_entry(row().then(0x3861_48c0, &[(0, 0x31)]), 0, 1), None);
-        assert_eq!(held_entry(row().then(0x8b21_40cd, &[(13, 0x4021)]).then(0x3940_01a0, &[(0, 0x31)]), 0, 1), None);
+        assert_eq!(held_digit(row().then(0x3861_48c0, &[(0, 0x31)]), 0, 1), None);
+        assert_eq!(held_digit(row().then(0x8b21_40cd, &[(13, 0x4021)]).then(0x3940_01a0, &[(0, 0x31)]), 0, 1), None);
         // A table that is not the code's: ldr x6, [x5]; ldr w1, [x4]; ldrb w0, [x6, w1, uxtw]
         let loaded = Seq::new(&[(4, 0x9000), (5, 0xa000)]).then(0xf940_00a6, &[(6, 0xb000)]).then(0xb940_0081, &[(1, 5)]).then(0x3861_48c0, &[(0, 0x35)]);
-        assert_eq!(held_entry(loaded, 0, 5), None);
+        assert_eq!(held_digit(loaded, 0, 5), None);
         // A table on the stack, whose entries are not the code's: mov x6, sp, or add x6, sp, #16; ldrb w0, [x6, x12]
         for (word, at) in [(0x9100_03e6, 0x7000), (0x9100_43e6, 0x7010)] {
-            assert_eq!(held_entry(left_by(57, 10).then(word, &[(6, at)]).then(0x386c_68c0, &[(0, 0x37)]), 0, 57), None);
+            assert_eq!(held_digit(left_by(57, 10).then(word, &[(6, at)]).then(0x386c_68c0, &[(0, 0x37)]), 0, 57), None);
         }
         // A digit that is added to two addresses of the code, to twice one, and to none: adrp x2; add x2, x2, x12; ldrb w0, [x6, x2]; add x13, x12, x6, lsl #1;
         // ldrb w0, [x13]; ldrb w0, [x12]
-        assert_eq!(held_entry(left_by(57, 10).then(0x9000_0002, &[(2, 0x4000)]).then(0x8b0c_0042, &[(2, 0x4007)]).then(0x3862_68c0, &[(0, 0x37)]), 0, 57), None);
-        assert_eq!(held_entry(left_by(57, 10).then(0x8b06_058d, &[(13, 0x8027)]).then(0x3940_01a0, &[(0, 0x37)]), 0, 57), None);
-        assert_eq!(held_entry(left_by(57, 10).then(0x3940_0180, &[(0, 0x37)]), 0, 57), None);
+        assert_eq!(held_digit(left_by(57, 10).then(0x9000_0002, &[(2, 0x4000)]).then(0x8b0c_0042, &[(2, 0x4007)]).then(0x3862_68c0, &[(0, 0x37)]), 0, 57), None);
+        assert_eq!(held_digit(left_by(57, 10).then(0x8b06_058d, &[(13, 0x8027)]).then(0x3940_01a0, &[(0, 0x37)]), 0, 57), None);
+        assert_eq!(held_digit(left_by(57, 10).then(0x3940_0180, &[(0, 0x37)]), 0, 57), None);
         // An entry of a table with no index: ldrb w0, [x6]
-        assert_eq!(held_entry(base(Seq::new(&[])).then(0x3940_00c0, &[(0, 0x35)]), 0, 5), None);
+        assert_eq!(held_digit(base(Seq::new(&[])).then(0x3940_00c0, &[(0, 0x35)]), 0, 5), None);
         // The pair in an entry of four digits, ldr w0, [x6, x12, lsl #2], and one that is read a pair too far: lsl w13, w12, #1; orr w13, w13, #1; add w13, w13, #1
-        assert_eq!(held_entry(left_by(57, 100).then(0xb86c_78c0, &[(0, 0x3735_3030)]), 0, 57), None);
+        assert_eq!(held_pair(left_by(57, 100).then(0xb86c_78c0, &[(0, 0x3735_3030)]), 0, 57), None);
         let after = left_by(57, 100).then(0x531f_798d, &[(13, 114)]).then(0x3200_01ad, &[(13, 115)]).then(0x1100_05ad, &[(13, 116)]).then(0x386d_68c0, &[(0, 0x35)]);
-        assert_eq!([0, 1].map(|place| held_entry(after.clone(), place, 57)), [None; 2]);
+        assert_eq!([0, 1].map(|place| held_pair(after.clone(), place, 57)), [None; 2]);
         // An index that is three times the pair, and a pair that is nine times something: add w13, w12, w12, lsl #1, and add w13, w12, w12, lsl #3; ldrb w0, [x6, x13]
         for (word, times) in [(0x0b0c_058d, 3), (0x0b0c_0d8d, 9)] {
-            assert_eq!([0, 1].map(|place| held_entry(left_by(57, 100).then(word, &[(13, 57 * times)]).then(0x386d_68c0, &[(0, 0x35)]), place, 57)), [None; 2]);
+            assert_eq!([0, 1].map(|place| held_pair(left_by(57, 100).then(word, &[(13, 57 * times)]).then(0x386d_68c0, &[(0, 0x35)]), place, 57)), [None; 2]);
         }
     }
 
@@ -2861,14 +2983,14 @@ mod tests {
         // add x13, x12, w0, uxtw #1; ldrb w15, [x13, #1]. The low word is x's, and holds the 57 that x does.
         let low_word = table(Seq::new(&[(4, 0x9000)]).then(0xb940_0081, &[(1, 57)]).then(0xd2c0_0022, &[(2, 1 << 32)]).then(0x8b02_0020, &[(0, 1 << 32 | 57)]))
             .then(0x8b20_458d, &[(13, 0x4082)]).then(0x3940_05af, &[(15, 0x37)]);
-        assert_eq!(held_entry(low_word, 0, 57), None);
+        assert_eq!(held_pair(low_word, 0, 57), None);
         // Of a number that is more than a word, whose low word is its last digit: ldr x0, [x1]; mov x8, x0; mov w10, #10; udiv x11, x8, x10; then
         // msub w12, w11, w10, w8 and a table's entry, or a character. 5 * 2^32 + 5 is 21474836485.
         let n = 5u64 << 32 | 5;
         let wide = Seq::new(&[(1, 0x9000)]).then(0xf940_0020, &[(0, n)]).then(0xaa00_03e8, &[(8, n)]).then(0x5280_014a, &[(10, 10)]).then(0x9aca_090b, &[(11, n / 10)])
             .then(0x1b0a_a16c, &[(12, 5)]);
         assert_eq!(held_text(wide.clone().then(0x321c_0580, &[(0, 0x35)]), 0, n as i64), read(0x9000, 8, 0));
-        assert_eq!(held_entry(wide.then(0x9000_0006, &[(6, 0x4000)]).then(0x9100_40c6, &[(6, 0x4010)]).then(0x386c_48c0, &[(0, 0x35)]), 0, n as i64), read(0x9000, 8, 0));
+        assert_eq!(held_digit(wide.then(0x9000_0006, &[(6, 0x4000)]).then(0x9100_40c6, &[(6, 0x4010)]).then(0x386c_48c0, &[(0, 0x35)]), 0, n as i64), read(0x9000, 8, 0));
         // and the same number with its low word 0: the 0 of 42949672960
         let n = 10u64 << 32;
         let zero = Seq::new(&[(1, 0x9000)]).then(0xf940_0020, &[(0, n)]).then(0xaa00_03e8, &[(8, n)]).then(0x5280_014a, &[(10, 10)]).then(0x9aca_090b, &[(11, n / 10)])
@@ -2893,7 +3015,7 @@ mod tests {
                 .then(0x0b4b_7d6b, &[(11, word(q))]).then(0x1b09_016c, &[(12, word(n - q * 10))]);
             let added = digit.clone().then(0x8b2c_c14c, &[(12, (0x4010 + i64::from(n - q * 10)) as u64)]).then(0x3940_258c, &[(12, 0x37)]);
             let loaded = digit.then(0x386c_c94c, &[(12, 0x37)]);
-            assert_eq!([held_entry(added, 0, i64::from(n)), held_entry(loaded, 0, i64::from(n))], [Some(Held::Step(4)); 2], "{n}");
+            assert_eq!([held_digit(added, 0, i64::from(n)), held_digit(loaded, 0, i64::from(n))], [Some(Held::Step(4)); 2], "{n}");
         }
     }
 
@@ -2972,14 +3094,14 @@ mod tests {
     fn long_offset(k: usize) -> Option<Held> {
         let mut s = left_by(57, 100).then(0x531f_798d, &[(13, 114)]);
         for _ in 0..k { s = s.then(0xd340_fdad, &[(13, 114)]); } // add x13, x13, #0
-        held_entry(s.then(0x386d_68c0, &[(0, 0x35)]), 0, 57)
+        held_pair(s.then(0x386d_68c0, &[(0, 0x35)]), 0, 57)
     }
 
     /// The entry of a digit in a table whose address has 16 added to it `k` times: add x6, x6, #16.
     fn long_address(k: usize) -> Option<Held> {
         let mut s = left_by(57, 10);
         for i in 0..k { s = s.then(0x9100_40c6, &[(6, 0x4020 + 16 * i as u64)]); }
-        held_entry(s.then(0x386c_48c0, &[(0, 0x37)]), 0, 57)
+        held_digit(s.then(0x386c_48c0, &[(0, 0x37)]), 0, 57)
     }
 
     #[test]
