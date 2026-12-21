@@ -743,7 +743,7 @@ impl Walk<'_> {
     }
 
     /// Whether `other`, read by step `j` beside the kept register `reg`, is a constant or was made from `reg` (and nothing else but the code):
-    /// the quotient `n / 10` beside the `n` that `n - q * 10` keeps when `n` is below 10. A 1 or 0 that `reg` was made from, or that has other
+    /// the quotient `n / 10` beside the `n` that `n - q * 10` keeps when `n` is below 10. A 1 or 0 that `reg` was made from, or that has a byte of
     /// memory, a comparison's answer or an address in it that `reg` has not, is data, and the step made its result from it.
     fn is_neutral_by_code(&mut self, j: usize, reg: u8, other: u8) -> bool {
         if let Some(known) = self.neutral.get(&(j, reg, other)) { return *known; }
@@ -756,8 +756,8 @@ impl Walk<'_> {
             Some(Held::Step(k)) => theirs.trail.contains(&k),
             made => made.is_some(),
         };
-        let overlap = |a: &Input, b: &Input| a.addr < b.addr + b.size && b.addr < a.addr + a.size;
-        let of_ours = theirs.inputs.iter().all(|i| ours.inputs.iter().any(|k| overlap(i, k)))
+        let bytes = joined(&ours.inputs);
+        let of_ours = theirs.inputs.iter().all(|i| bytes.iter().any(|&(addr, size)| addr <= i.addr && i.addr + i.size <= addr + size))
             && theirs.others.iter().all(|i| ours.others.contains(i)) && theirs.bases.iter().all(|i| ours.bases.contains(i));
         let ok = known && (plain || through && of_ours);
         self.neutral.insert((j, reg, other), ok);
@@ -2419,6 +2419,27 @@ mod tests {
         let halves = Seq::new(&[]).then(mov(5, 1), &[(5, 1)]).then(mov(6, 0), &[(6, 0)]).then(0x7900_13e5, &[]).then(0x7900_17e6, &[]).then(0xb940_0be1, &[(1, 1)])
             .then(mov(2, 10), &[(2, 10)]).then(0x1b02_7c20, &[(0, 10)]);
         assert_eq!(printed(halves, 10), None);
+    }
+
+    #[test]
+    fn a_0_is_made_from_the_number_when_each_byte_it_was_read_from_is_the_numbers() {
+        // The two words of one double word, added: ldr x2, [x4] (7 << 32); ldr w1, [x4, #4] (7); and x3, x2, #0xffffffff (0); add w0, w1, w3. The 0 is
+        // the other word, and has read the 7 with it, but was not made from it.
+        let words = Seq::new(&[(4, 0x9000)]).then(0xf940_0082, &[(2, 7 << 32)]).then(0xb940_0481, &[(1, 7)]).then(0x9240_7c43, &[(3, 0)]).then(0x0b03_0020, &[(0, 7)]);
+        assert_eq!(printed(words, 7), Some(Held::Step(3)));
+        // `x + (byte 0 of x >> 3)` of 7, the byte read by itself: ldr w1, [x4]; ldrb w2, [x4]; lsr w3, w2, #3; add w0, w1, w3
+        let byte = Seq::new(&[(4, 0x9000)]).then(0xb940_0081, &[(1, 7)]).then(0x3940_0082, &[(2, 7)]).then(0x5303_7c43, &[(3, 0)]).then(0x0b03_0020, &[(0, 7)]);
+        assert_eq!(printed(byte, 7), read(0x9000, 4, 0));
+        // The digit of 7 in the upper word, with the quotient made from the double word: ldr x2, [x4]; ldr w1, [x4, #4]; mov w10, #10; lsr x3, x2, #32;
+        // udiv w11, w3, w10; msub w12, w11, w10, w1. The quotient is of the 7 that the shift made, and the digit left of the one that was read.
+        let digit = Seq::new(&[(4, 0x9000)]).then(0xf940_0082, &[(2, 7 << 32)]).then(0xb940_0481, &[(1, 7)]).then(0x5280_014a, &[(10, 10)]).then(0xd360_fc43, &[(3, 7)])
+            .then(0x1aca_086b, &[(11, 0)]).then(0x1b0a_856c, &[(12, 7)]).then(0x321c_0580, &[(0, 0x37)]);
+        assert_eq!(held_text(digit, 0, 7), None);
+        // The digit of a double word, taken in a word, reads less of the number than its quotient did: ldr x8, [x4]; mov w10, #10; udiv x11, x8, x10;
+        // msub w12, w11, w10, w8
+        let wide = Seq::new(&[(4, 0x9000)]).then(0xf940_0088, &[(8, 7)]).then(0x5280_014a, &[(10, 10)]).then(0x9aca_090b, &[(11, 0)]).then(0x1b0a_a16c, &[(12, 7)])
+            .then(0x321c_0580, &[(0, 0x37)]);
+        assert_eq!(held_text(wide, 0, 7), read(0x9000, 8, 0));
     }
 
     #[test]
