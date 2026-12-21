@@ -3373,12 +3373,12 @@ mod tests {
     }
 
     /// `held` for the entry of a table that the last word of `s`, a load, reads.
-    fn held_entry(s: Seq, n: u64) -> Option<Held> {
+    fn held_entry(s: Seq, n: i64) -> Option<Held> {
         let w = s.end();
         let load = w.len() - 2;
         let t = trace_back(&w, load, &address_seed(&w[load]));
         assert_eq!(t.end, End::Done);
-        held(&w, &t, &num(n as i64), None)
+        held(&w, &t, &num(n), None)
     }
 
     #[test]
@@ -3444,6 +3444,46 @@ mod tests {
         let scaled = less_one_plus_flag(57).then(0x9000_000c, &[(12, 0x4000)]).then(0x9100_418c, &[(12, 0x4010)]).then(0x2a00_03ed, &[(13, 57)])
             .then(0x786d_798f, &[(15, 0x3735)]);
         assert_eq!(held_entry(scaled, 57), Some(Held::Step(4)));
+    }
+
+    #[test]
+    fn a_negative_index_is_a_negative_number_that_equals_it() {
+        // `(T + 9)[n]` with T = "9876543210123456789", a table that goes both ways from its middle, for a number of one digit made as `x - 1 + (y != 0)`:
+        // adrp x10; add x10, x10, #16; then add x12, x10, w0, sxtw; ldrb w12, [x12, #9], or ldrb w12, [x10, w0, sxtw]. The index of -7 is -7, a word.
+        let word = |v: i32| u64::from(v as u32);
+        let table = |n: i32| less_one_plus_flag(word(n)).then(0x9000_000a, &[(10, 0x4000)]).then(0x9100_414a, &[(10, 0x4010)]);
+        let added = |n: i32| table(n).then(0x8b20_c14c, &[(12, (0x4010 + i64::from(n)) as u64)]).then(0x3940_258c, &[(12, 0x37)]);
+        let loaded = |n: i32| table(n).then(0x3860_c94c, &[(12, 0x37)]);
+        assert_eq!([held_entry(added(-7), -7), held_entry(loaded(-7), -7)], [None, None]);
+        assert_eq!([held_entry(added(7), 7), held_entry(loaded(7), 7)], [None, None]);
+        // A digit of a longer one is an index with the number behind it, `(T + 9)[n - n / 10 * 10]` as clang -O2 compiles it: mov w8, #0x6667; movk w8, #0x6666,
+        // lsl #16; mov w9, #-10; smull x11, w0, w8; asr x11, x11, #34; add w11, w11, w11, lsr #31; madd w12, w11, w9, w0; ldrb w12, [x10, w12, sxtw]
+        let digit = |n: i32| {
+            let (product, q) = (i64::from(n) * 0x6666_6667, n / 10);
+            table(n).then(0x528c_cce8, &[(8, 0x6667)]).then(0x72ac_ccc8, &[(8, 0x6666_6667)]).then(0x1280_0129, &[(9, word(-10))])
+                .then(0x9b28_7c0b, &[(11, product as u64)]).then(0x9362_fd6b, &[(11, (product >> 34) as u64)]).then(0x0b4b_7d6b, &[(11, word(q))])
+                .then(0x1b09_016c, &[(12, word(n - q * 10))]).then(0x386c_c94c, &[(12, 0x37)])
+        };
+        assert_eq!([held_entry(digit(-57), -57), held_entry(digit(57), 57)], [Some(Held::Step(4)), Some(Held::Step(4))]);
+    }
+
+    #[test]
+    fn an_index_is_as_wide_as_the_step_that_adds_it_reads_it() {
+        // (word, assembly, the register, how much of it the word reads)
+        let cases: &[(u32, &str, u8, u64)] = &[
+            (0x8b22_0020, "add x0, x1, w2, uxtb", 2, 1),
+            (0x8b22_2020, "add x0, x1, w2, uxth", 2, 2),
+            (0x8b22_4420, "add x0, x1, w2, uxtw #1", 2, 4),
+            (0x8b22_4420, "add x0, x1, w2, uxtw #1: the address", 1, 8),
+            (0x8b22_6020, "add x0, x1, x2, uxtx", 2, 8),
+            (0x8b22_c020, "add x0, x1, w2, sxtw", 2, 4),
+            (0x8b02_0420, "add x0, x1, x2, lsl #1", 2, 8),
+            // a word that adds no register has something else in the bits an extension is in
+            (0x9b22_2020, "smaddl x0, w1, w2, x8", 2, 8),
+        ];
+        for &(word, name, reg, want) in cases {
+            assert_eq!(index_width(word, reg, 8), want, "{name}");
+        }
     }
 
     #[test]
