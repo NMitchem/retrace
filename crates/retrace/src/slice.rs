@@ -2642,6 +2642,19 @@ mod tests {
     }
 
     #[test]
+    fn a_step_further_back_is_asked_about_what_it_returned_not_what_the_seed_did() {
+        // ldr x3, [x4] (0x1_0000_0035); ldr x5, [x6] (0); add x2, x3, x5; ldr w8, [x7] (0); orr w0, w2, w8. The seed is the byte 0x35 the `orr`
+        // returned in 32 bits, and the `add` returned it in 64: with the upper word still there. That register is what the seed was handed on
+        // from, so it is not compared with the number, though the number is the very 4294967349 it holds; the walk goes past it and finds
+        // nothing, as it does past every register that holds the seed.
+        let wide = [
+            (0xf9400083u32, &[(4, 0x9000), (6, 0xa000), (7, 0xb000)][..]), (0xf94000c5, &[(3, 0x1_0000_0035)]), (0x8b05_0062, &[(5, 0)]),
+            (0xb94000e8, &[(2, 0x1_0000_0035)]), (0x2a08_0040, &[(8, 0)]), (NOP, &[(0, 0x35)]),
+        ];
+        assert_eq!(held_in(&wide, 0, Some(0x35), 0x1_0000_0035), None);
+    }
+
+    #[test]
     fn a_byte_offset_with_a_loaded_0_added_to_it_is_not_the_number() {
         // The byte offset 2 * 99 + 1 = 199 of a pair table, and a loaded 0 added to it: ldr w9, [x0] (99); lsl w8, w9, #1; orr w8, w8, #1;
         // ldr w11, [x7] (0); add x8, x8, x11; adrp x6; add x6, x6, #16; ldrb w0, [x6, x8]. The offset is no more the number 199 than a
