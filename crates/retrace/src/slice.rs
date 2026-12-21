@@ -595,7 +595,9 @@ const HELD_DEPTH: usize = 256;
 ///    negative number as its two's complement. It looks no further back by value: from there it goes on only through `kept`, to what made
 ///    the number. `Step` where `kept` names no operand, else the `Input` or `Constant` reached. `kept` holds only where the code makes it
 ///    hold: the 1 of a multiplication, the 0 of an addition or of a product, beside the operand it hands on, is a constant or was made from
-///    that operand. A 1 or a 0 read from memory is data, and `x * 10` with `x` loaded as 1 is a product, not the constant 10.
+///    that operand. A 1 or a 0 read from memory is data, and `x * 10` with `x` loaded as 1 is a product, not the constant 10. That is said of
+///    a register that holds the number; behind the seed, whose value is the character or the offset and never the number, a step hands its
+///    operand on by the values (`'5' | 0` is the `'5'` whether the 0 was loaded or not).
 /// 3. **More than one.** Sides that lead to one origin are one answer. Two origins are `None`.
 /// 4. **A flag, the stack pointer, a table.** A byte of text that has a comparison's answer or the stack pointer in what made it is not
 ///    known: the add that put the answer in is the step that made the number, and the walk cannot tell it from the operand beside it. The
@@ -772,7 +774,8 @@ impl Walk<'_> {
 
     /// The register `step j` hands on unchanged (`kept`), when it does by the code: the operand beside it that made it so (the 1 of a
     /// multiplication, the 0 of an addition or of a product) is a constant or was made from what the kept register was made from. A 1 or 0
-    /// read from memory is data, and the number the step returned is then made by it: `x * 10` with `x` loaded as 1 is a product.
+    /// read from memory is data, and the number the step returned is then made by it: `x * 10` with `x` loaded as 1 is a product. This is
+    /// for a register that holds the number (`origin`); behind the seed the walk is on the text's own value and `kept` is by the values.
     fn kept_by_code(&mut self, j: usize) -> Option<u8> {
         let step = &self.steps[j];
         let reg = result(self.steps, j).and_then(|v| kept(step, v))?;
@@ -826,10 +829,15 @@ impl Walk<'_> {
 
     /// The number's place behind the step that made a seed: past it, and past each step `kept` hands the value on through. What those steps read
     /// besides the operand they hand on can still carry the number (`2 * r` is the operand 2 when `r` is 1), so it is looked at.
+    ///
+    /// `kept` is by the values here, not by the code (`kept_by_code`, which `origin` uses). What this walks is the seed's own value, a character
+    /// or a table's byte offset, which is never the number, so the operand a step hands on holds that value whatever sits beside it: a 0 read
+    /// from memory and or-ed in does not make the character the number. The place of the operand is never named here; once the walk reaches a
+    /// register that holds the number, `side` and `origin` judge it, and `origin` asks the code.
     fn behind_seed(&mut self, start: usize) -> Out {
         let (mut j, mut width, mut out) = (start, width_of(self.steps[start].word), Out::Nothing);
         loop {
-            let Some(reg) = self.kept_by_code(j) else { return join(out, self.behind(j, None)) };
+            let Some(reg) = result(self.steps, j).and_then(|v| kept(&self.steps[j], v)) else { return join(out, self.behind(j, None)) };
             out = join(out, self.behind(j, Some(reg)));
             width = width.min(read_width(self.steps[j].word));
             match self.made(j, Live { reg: Reg::X(reg), lo: 0, hi: width }).kind {
@@ -2591,12 +2599,63 @@ mod tests {
             (0x1b0a856c, &[(11, 0)]), (0x321c0580, &[(12, 7)]), (NOP, &[(0, 0x37)]),
         ];
         assert_eq!(held_in(&overlap, 0, None, 7), Some(Held::Input(input(0x9004, 4, 1))));
-        // The seed itself made by a 1 that is data: ldr w1, [x4] (1); ldr w3, [x5] (9); add w2, w3, #1; mul w0, w1, w2. The product is not the 10
-        // it is passed through, so the add that made the 10 beside the 1 is looked at.
+        // The seed itself made by a 1 that is data: ldr w1, [x4] (1); ldr w3, [x5] (9); add w2, w3, #1; mul w0, w1, w2. The seed holds 10, and so
+        // does the add that made the operand it was passed through from: both are the seed's own value, which is never the number, so the
+        // walk goes on behind them and finds nothing. (It named the add, `Step(2)`, when a data identity was not passed along by the walk
+        // behind the seed.)
         let seed = [
             (0xb9400081u32, &[(4, 0x9000), (5, 0xa000)][..]), (0xb94000a3, &[(1, 1)]), (0x1100_0462, &[(3, 9)]), (0x1b027c20, &[(2, 10)]), (NOP, &[(0, 10)]),
         ];
-        assert_eq!(held_in(&seed, 0, None, 10), Some(Held::Step(2)));
+        assert_eq!(held_in(&seed, 0, None, 10), None);
+    }
+
+    // A character or a table's byte offset is made from the number, so it is never the number even when it equals it. A 0 read from memory that
+    // is or-ed or added into it is data, and the identity is not the code's; but the operand it leaves unchanged still holds the text's own
+    // value, so the walk goes past it as it goes past any step that hands the value on, and does not compare it with the number.
+
+    #[test]
+    fn a_character_read_from_a_table_and_or_ed_with_a_loaded_0_is_not_the_number() {
+        // The shape of `xdigits[x & 15] | lower` with `lower` 0: ldrb w2, [x6] ('5'); ldrb w9, [x7]; and w8, w9, #0x20 (0); orr w0, w2, w8. The text
+        // '5' of the number 53: the table entry holds the character, and the number was never there.
+        let a = [
+            (0x394000c2u32, &[(6, 0xa005), (7, 0xb000)][..]), (0x394000e9, &[(2, 0x35)]), (0x121b0128, &[(9, 0x58)]), (0x2a080040, &[(8, 0)]), (NOP, &[(0, 0x35)]),
+        ];
+        assert_eq!(held_in(&a, 0, Some(0x35), 53), None);
+    }
+
+    #[test]
+    fn a_character_made_from_the_number_and_or_ed_with_a_loaded_0_is_passed_along() {
+        // The number 53 read from memory, its tens digit made by `orr` of 0x30 and or-ed with a loaded 0: ldr w5, [x4] (53); movz w10, #10;
+        // udiv w3, w5, w10; orr w2, w3, #0x30; ldr w8, [x7] (0); orr w0, w2, w8. The `orr` that made the character is not where 53 was made;
+        // the load of 53 is.
+        let b = [
+            (0xb9400085u32, &[(4, 0x9000), (7, 0xb000)][..]), (0x5280014a, &[(5, 53)]), (0x1aca08a3, &[(10, 10)]), (0x321c0462, &[(3, 5)]),
+            (0xb94000e8, &[(2, 0x35)]), (0x2a080040, &[(8, 0)]), (NOP, &[(0, 0x35)]),
+        ];
+        assert_eq!(held_in(&b, 0, Some(0x35), 53), Some(Held::Input(input(0x9000, 4, 0))));
+        // the same with the 0 made by the code (movz w8, #0): the identity is the code's, and it was always so
+        let b0 = [
+            (0xb9400085u32, &[(4, 0x9000), (7, 0xb000)][..]), (0x5280014a, &[(5, 53)]), (0x1aca08a3, &[(10, 10)]), (0x321c0462, &[(3, 5)]),
+            (0x52800008, &[(2, 0x35)]), (0x2a080040, &[(8, 0)]), (NOP, &[(0, 0x35)]),
+        ];
+        assert_eq!(held_in(&b0, 0, Some(0x35), 53), Some(Held::Input(input(0x9000, 4, 0))));
+    }
+
+    #[test]
+    fn a_byte_offset_with_a_loaded_0_added_to_it_is_not_the_number() {
+        // The byte offset 2 * 99 + 1 = 199 of a pair table, and a loaded 0 added to it: ldr w9, [x0] (99); lsl w8, w9, #1; orr w8, w8, #1;
+        // ldr w11, [x7] (0); add x8, x8, x11; adrp x6; add x6, x6, #16; ldrb w0, [x6, x8]. The offset is no more the number 199 than a
+        // character is, though it equals it.
+        let c = [
+            (0xb9400009u32, &[(0, 0x9000), (7, 0xb000)][..]), (0x531f7928, &[(9, 99)]), (0x32000108, &[(8, 198)]), (0xb94000eb, &[(8, 199)]),
+            (0x8b0b0108, &[(11, 0)]), (0x90000026, &[(8, 199)]), (0x910040c6, &[(6, 0x4000)]), (0x386868c0, &[(6, 0x4010)]), (NOP, &[(0, 0x39)]),
+        ];
+        let w = win(&c);
+        let t = trace_back(&w, 7, &address_seed(&w[7]));
+        assert_eq!(t.end, End::Done);
+        assert_eq!(held(&w, &t, &num(199), None), None);
+        // and the number the offset was made from is where it was read
+        assert_eq!(held(&w, &t, &num(99), None), Some(Held::Input(input(0x9000, 4, 0))));
     }
 
     #[test]
