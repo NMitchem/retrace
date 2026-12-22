@@ -42,7 +42,11 @@ impl Exec {
         let mut here = None;
         for (i, spot) in spots {
             let k = k0 + i as u64;
-            match here { None => self.reseek(n, k)?, Some(at) if at < k => self.sess_mut().step_insns(k - at)?, Some(_) => {} }
+            match here {
+                None => { self.reach(n, k)?; }
+                Some(at) if at < k => { self.sess_mut().step_insns(k - at)?; self.budget.borrow_mut().charge(k - at); }
+                Some(_) => {}
+            }
             // The session was stepped, and the cursor goes with it.
             self.k = k;
             here = Some(k);

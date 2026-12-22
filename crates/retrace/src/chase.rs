@@ -1558,6 +1558,20 @@ mod window_tests {
         assert_eq!(spent(&e) - before, 65_536 - 8_192 - 1);
     }
 
+    /// The places that a chase checks in a window are looked at from the window's own checkpoint, and what that steps is counted.
+    #[test]
+    fn what_checking_the_places_of_a_window_steps_is_counted_from_its_start() {
+        let trace = longspin("places");
+        let mut e = Exec::open(&trace, Recordings::shared(), 0).unwrap();
+        give(&e, 10_000_000);
+        let (k0, _) = e.chase_window(2, AT, 0).unwrap();
+        let before = spent(&e);
+        // w3 is 5 all through the spin.
+        let five = Spot::Reg(crate::explain::Loc { reg: crate::a64::Reg::X(3), off: 0 });
+        e.held_at((2, k0, 0), [(100, five), (300, five)].into_iter(), &[5, 0, 0, 0]).unwrap();
+        assert_eq!(spent(&e) - before, 300);
+    }
+
     /// The steps of the landmark's second that have a window kept from them, and the bytes all the kept ones hold.
     fn pins_of(e: &Exec) -> (Vec<u64>, usize) {
         let mut at: Vec<u64> = e.pins.iter().map(|p| p.1).collect();
