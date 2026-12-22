@@ -180,7 +180,16 @@ pub enum Shape {
     Whole,
 }
 
-pub fn shape(trace: &Path) -> Shape { records(trace).unwrap_or(Shape::Empty) }
+pub fn shape(trace: &Path) -> Shape { records(trace).map_or(Shape::Empty, |r| r.0) }
+
+/// Cut a trace with an ending and no final snapshot back to just before the ending: what is left is a sound recording
+/// without one.
+fn cut_back(trace: &Path) {
+    let Ok((Shape::Cut, Some(at))) = records(trace) else { return };
+    if let Err(e) = std::fs::OpenOptions::new().write(true).open(trace).and_then(|f| f.set_len(at)) {
+        note(&format!("cannot cut {}: {e}", trace.display()));
+    }
+}
 
 /// The variant tags an event's bytes begin with (bincode, `retrace_trace::Event`'s order), pinned against the writer's
 /// own by `a_traces_shape_is_read_from_its_records`.
@@ -188,17 +197,18 @@ const SNAPSHOT: u32 = 0;
 const ENDINGS: [u32; 3] = [2, 3, 4];
 
 /// `shape`, reading each record's header and tag and passing over its body: a final snapshot is all of the program's
-/// memory. A record the file does not hold whole is not one, as `Reader` drops it.
-fn records(trace: &Path) -> std::io::Result<Shape> {
+/// memory. A record the file does not hold whole is not one, as `Reader` drops it. With it, where the first ending's
+/// record begins.
+fn records(trace: &Path) -> std::io::Result<(Shape, Option<u64>)> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::io::BufReader::new(std::fs::File::open(trace)?);
     let len = f.get_ref().metadata()?.len();
     // The magic, then the host record: a `u32` length, a CRC and the body.
     let mut head = [0u8; 12];
     f.read_exact(&mut head)?;
-    if head[..4] != retrace_trace::TRACE_MAGIC { return Ok(Shape::Empty); }
+    if head[..4] != retrace_trace::TRACE_MAGIC { return Ok((Shape::Empty, None)); }
     let mut at = 12 + u64::from(u32::from_le_bytes([head[4], head[5], head[6], head[7]]));
-    let (mut last, mut ended) = (None, false);
+    let (mut last, mut ending) = (None, None);
     loop {
         // An event: a `u64` length, a CRC and the body.
         let mut record = [0u8; 16];
@@ -208,16 +218,23 @@ fn records(trace: &Path) -> std::io::Result<Shape> {
         let body = u64::from_le_bytes(record[..8].try_into().expect("8 bytes"));
         if body < 4 || body > len - at - retrace_trace::FRAME_HEADER_LEN as u64 { break; }
         let tag = u32::from_le_bytes(record[12..].try_into().expect("4 bytes"));
-        ended |= ENDINGS.contains(&tag);
+        if ending.is_none() && ENDINGS.contains(&tag) { ending = Some(at); }
         last = Some(tag);
         at += retrace_trace::FRAME_HEADER_LEN as u64 + body;
     }
-    Ok(match last {
+    let shape = match last {
         None => Shape::Empty,
-        Some(_) if !ended => Shape::Open,
+        Some(_) if ending.is_none() => Shape::Open,
         Some(SNAPSHOT) => Shape::Whole,
         Some(_) => Shape::Cut,
-    })
+    };
+    Ok((shape, ending))
+}
+
+/// The status of a child recorder that could not write its recording: it says so, so that a recording cut short by a
+/// failed write is not taken for one its program's `kill` cut short.
+pub fn failed_status(why: &str) -> String {
+    J::Obj(vec![("kind", J::Str("incomplete".into())), ("line", J::Str(format!("cannot write the trace: {why}")))]).render()
 }
 
 /// Whether a child's trace is one to keep: it has a record to open, and no ending without the snapshot that follows it.
@@ -231,6 +248,8 @@ const STILL_RUNNING_AT_STOP: &str = "it was still running when the recording of 
 const STILL_BELOW: &str = "a child process of it was still running";
 const NOT_BELOW: &str = "a child process of it was not fully recorded";
 const CUT_OFF: &str = "its recording was cut off before its final snapshot";
+/// How many `TICK`s a killed recorder that is still writing its end is given to be gone: 30 s.
+const DYING_TICKS: u32 = 3000;
 
 /// Whether a reason in a child's status says only that something was still running.
 pub fn only_still_running(reason: &str) -> bool {
@@ -320,7 +339,8 @@ fn remove(f: &Path) {
 /// At a recording's end (R2, R3): read each child's status and remove the status files; a child whose status is
 /// a wall, a stall, an incomplete recording, missing or unreadable, or that itself reports a child not fully
 /// recorded, or whose trace has an ending without its final snapshot, is a `Gap`. A child the program killed (M66, D9)
-/// whose recorder left no status is no gap: its recording ends where the signal tore it, and is kept like any other. So,
+/// whose recorder left no status is no gap: its recording ends where the signal tore it, and is kept like any other (one
+/// torn in its final snapshot, cut back to before its ending). So,
 /// at the end of a run of `retrace test`, is a child that is still running: the runner ends it, and its recording ends
 /// there. Elsewhere that child is a gap (the run's recorder under the runner counts for nothing what a child recorder
 /// below it said was only still running). Then, unless this recording's own trace is a `.partial` (the runner's, or a
@@ -338,6 +358,14 @@ pub fn finish_children(out: &Path, children: &[retrace_core::RecordedChild], end
         let mut running = still_running(c.pid);
         if running && last {
             hold(c.pid, &c.trace, &c.status, end.runner, || !still_running(c.pid));
+            running = still_running(c.pid);
+        }
+        // A `kill` that the program did not wait for may not have landed yet.
+        if running && c.killed && shape(&c.trace) == Shape::Cut {
+            for _ in 0..DYING_TICKS {
+                if c.status.exists() || !still_running(c.pid) { break; }
+                std::thread::sleep(TICK);
+            }
             running = still_running(c.pid);
         }
         let ends_with_the_run = running && last && in_our_group(c.pid);
@@ -362,6 +390,10 @@ pub fn finish_children(out: &Path, children: &[retrace_core::RecordedChild], end
         // A child the program killed, whose recording the signal tore, is not a gap (final review I3), and since
         // M66 (D9) its recording is kept: it is a whole run that natively ended by the signal, and `debug` opens it.
         let torn_by_parent = c.killed && status.is_none();
+        // A program that had ended by itself may be writing its final snapshot when its parent's `kill` lands, which is
+        // a far longer write than the parent takes to go on: what was written up to the ending is kept, and reads as
+        // killed. A recorder that failed says so in its status, and one nothing killed stays a gap.
+        if torn_by_parent && !written && !running { cut_back(&c.trace); }
         // However it came about, a recording with an ending and no final snapshot replays to a divergence.
         let cut = || (!running && shape(&c.trace) == Shape::Cut).then(|| CUT_OFF.to_string());
         if let Some(reason) = why.filter(|_| !torn_by_parent).or_else(cut) {
@@ -749,15 +781,56 @@ mod tests {
         let gaps = finish_children(&d.join("t.retrace"), &kids, plain());
         assert_eq!(reasons(&gaps), vec![GONE, GONE, GONE]);
         assert_eq!(names(&d), vec!["t.child-999003.retrace"]);
-        // Killed by the program in the middle of its end: not kept either, and said.
-        let mut kids = [child(&d, 999_004, None)];
-        kids[0].killed = true;
-        write_trace(&kids[0].trace, &[exit()]);
-        assert_eq!(reasons(&finish_children(&d.join("t.retrace"), &kids, plain())), vec![CUT]);
-        assert!(!d.join("t.child-999004.retrace").exists());
         assert!(keepable(&d.join("t.child-999003.retrace")));
         write_trace(&d.join("x"), &[exit()]);
         assert!(!keepable(&d.join("x")) && !keepable(&d.join("none")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A server that has ended by itself is writing its final snapshot when the test's guard kills it: what is left of
+    /// the file up to its ending is a sound recording, and is kept. A recorder that says it could not write stays a gap.
+    #[test]
+    fn a_child_killed_in_its_final_snapshot_is_kept_without_its_ending() {
+        let d = tmpdir("killed-ending");
+        let cut = |pid: i32, status: Option<&str>, killed: bool| {
+            let mut c = child(&d, pid, status);
+            c.killed = killed;
+            write_trace(&c.trace, &[]);
+            let before = std::fs::metadata(&c.trace).unwrap().len();
+            write_trace(&c.trace, &[exit(), snapshot()]);
+            let whole = std::fs::metadata(&c.trace).unwrap().len();
+            std::fs::OpenOptions::new().write(true).open(&c.trace).unwrap().set_len(whole - 1).unwrap();
+            (c, before)
+        };
+        let (c, before) = cut(999_001, None, true);
+        assert_eq!(finish_children(&d.join("t.retrace"), &[c], plain()), vec![]);
+        let kept = d.join("t.child-999001.retrace");
+        assert_eq!((std::fs::metadata(&kept).unwrap().len(), shape(&kept)), (before, Shape::Open));
+        // Its recorder could not write, and the program killed what was left of it.
+        let (c, _) = cut(999_002, Some(&failed_status("No space left on device")), true);
+        assert_eq!(reasons(&finish_children(&d.join("t.retrace"), &[c], plain())),
+            vec!["cannot write the trace: No space left on device"]);
+        // Not killed: its recorder died in the middle of its end.
+        let (c, _) = cut(999_003, None, false);
+        assert_eq!(reasons(&finish_children(&d.join("t.retrace"), &[c], plain())), vec![GONE]);
+        assert!(!d.join("t.child-999002.retrace").exists() && !d.join("t.child-999003.retrace").exists(), "{:?}", names(&d));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The cut file replays to the incomplete line, not to a divergence.
+    #[test]
+    fn a_recording_cut_back_to_its_last_call_replays_as_incomplete() {
+        let d = tmpdir("replay-cut");
+        let mut kids = [child(&d, 999_001, None)];
+        kids[0].killed = true;
+        let loaded = retrace_guest::parse_macho(&std::fs::read(retrace_guest::HELLO).unwrap());
+        retrace_core::record(&loaded, &kids[0].trace).unwrap();
+        let whole = std::fs::metadata(&kids[0].trace).unwrap().len();
+        std::fs::OpenOptions::new().write(true).open(&kids[0].trace).unwrap().set_len(whole - 1).unwrap();
+        assert!(retrace_core::replay(&d.join(".t.child-999001.retrace.partial")).is_err(), "cut in its snapshot it diverges");
+        assert_eq!(finish_children(&d.join("t.retrace"), &kids, plain()), vec![]);
+        let report = retrace_core::replay(&d.join("t.child-999001.retrace")).expect("no divergence");
+        assert!(matches!(report.outcome, retrace_core::Outcome::Incomplete(_)), "{:?}", report.outcome);
         let _ = std::fs::remove_dir_all(&d);
     }
 

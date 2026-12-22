@@ -933,17 +933,117 @@ fn explain_names_the_line_of_a_server_that_was_left_running() {
     remove_fixture_copy(&src);
 }
 
+/// A server that exits by itself after one request, and a test whose guard kills it a moment later: the kill lands
+/// while the server's recorder is writing its final snapshot. What it had written up to its ending is kept, reads as
+/// killed by the test, and `explain` names the server's line. The window is held by the recording itself: the server
+/// ends with 200 MiB still allocated, and the test fails once that recording has its `Exit` record.
+#[test]
+fn a_server_killed_while_it_writes_its_end_keeps_its_recording() {
+    let name = "a_server_killed_while_it_writes_its_end_keeps_its_recording";
+    let Some(cargo) = cargo_path() else { util::announce(&format!("SKIPPED {name}: cargo did not run. This gate did NOT run.")); return };
+    let src = copy_fixture(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/orders/Cargo.toml"), "orders-oneshot");
+    let edit = |file: &str, from: &str, to: &str| {
+        let p = src.join(file);
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.contains(from), "{file} has no `{from}`");
+        std::fs::write(&p, text.replacen(from, to, 1)).unwrap();
+    };
+    edit("src/main.rs", "        handle(stream?)?;\n", "        handle(stream?)?;\n        break;\n");
+    edit("src/main.rs", "    }\n    Ok(())\n}", "    }\n    std::mem::forget(std::hint::black_box(vec![7u8; 200 << 20]));\n    Ok(())\n}");
+    edit("tests/orders.rs", "    let status: u16", r#"    if let Some(dir) = std::env::var_os("ORDERS_WAIT_DIR") {
+        let name = format!(".child-{}.retrace.partial", server.0.id());
+        let mut at = 0;
+        // Natively there is no recording, and the server has soon ended.
+        while server.0.try_wait().unwrap().is_none() {
+            let trace = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).find(|p| p.to_str().unwrap().ends_with(&name));
+            if trace.is_some_and(|p| has_exit(&p, &mut at)) { break; }
+        }
+    }
+    let status: u16"#);
+    let test = src.join("tests/orders.rs");
+    let mut text = std::fs::read_to_string(&test).unwrap();
+    // Whether a recording has its `Exit` record (tag 2), walking the records from where the last look stopped.
+    text.push_str(r#"
+fn has_exit(path: &std::path::Path, at: &mut u64) -> bool {
+    use std::io::{Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).unwrap();
+    let len = f.metadata().unwrap().len();
+    let mut head = [0; 16];
+    if *at == 0 {
+        if f.read_exact(&mut head[..12]).is_err() { return false; }
+        *at = 12 + u64::from(u32::from_le_bytes(head[4..8].try_into().unwrap()));
+    }
+    while *at + 16 <= len {
+        f.seek(SeekFrom::Start(*at)).unwrap();
+        f.read_exact(&mut head).unwrap();
+        if u32::from_le_bytes(head[12..].try_into().unwrap()) == 2 { return true; }
+        let body = u64::from_le_bytes(head[..8].try_into().unwrap());
+        if body > len - *at - 12 { break; }
+        *at += 12 + body;
+    }
+    false
+}
+"#);
+    std::fs::write(&test, text).unwrap();
+    let o = std::process::Command::new(&cargo).args(["build", "--offline", "--tests", "--message-format=json"]).current_dir(&src)
+        .output().expect("run cargo");
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let binary = String::from_utf8_lossy(&o.stdout).lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|v| v["target"]["kind"][0] == "test").and_then(|v| v["executable"].as_str().map(String::from)).expect("the test binary");
+    let line = 1 + std::fs::read_to_string(src.join("src/main.rs")).unwrap().lines().position(|l| l.contains("// one more item")).unwrap();
+
+    let dir = fresh_dir("rt-oneshot");
+    let r = retrace_test_with(&binary, &["--exact", "an_order_is_accepted", "--test-threads=1"], &dir,
+        &[("RETRACE_CHILDREN", "1"), ("ORDERS_WAIT_DIR", dir.to_str().unwrap())]);
+    assert_eq!(r.code, Some(101), "{}", r.stderr);
+    assert!(!r.stderr.contains("not recorded"), "{}", r.stderr);
+    assert!(r.stderr.lines().any(|l| l.starts_with("retrace:   201 was computed from 200, the value the assert expected, at ")
+        && l.ends_with(&format!("/src/main.rs:{line}"))), "{}", r.stderr);
+    assert_eq!(running_with(&dir), 0, "no recorder is left");
+    nothing_left(&dir);
+    let (parents, kids) = families(&dir);
+    assert_eq!((parents.len(), kids.len()), (1, 1), "{:?}", names_in(&dir));
+    let (parent, child) = (dir.join(&parents[0]), dir.join(&kids[0]));
+    let (events, _) = retrace_trace::Reader::open_checked(&child).unwrap();
+    assert!(!events.iter().any(|e| matches!(e, retrace_trace::Event::Exit { .. })), "its ending is cut off");
+    let v = summary_json(&child);
+    assert_eq!(v["ended"]["kind"], "killed", "the kill landed in the final snapshot: {v}");
+    let replayed = replay(&child);
+    assert_eq!(replayed.code, Some(4), "{}", replayed.stderr);
+    assert!(replayed.stderr.contains(&format!("where its process was killed by the program that started it ({}", parents[0])),
+        "{}", replayed.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+    remove_fixture_copy(&src);
+}
+
 /// The budget kills the whole group: the test's child recorder dies with the recorder, and no file is left.
 #[test]
 fn the_budget_kill_leaves_no_recorder_and_no_file() {
+    use std::io::BufRead;
     let Some(f) = have("the_budget_kill_leaves_no_recorder_and_no_file") else { return };
-    let dir = fresh_dir("rt-budget");
-    let r = retrace_test(f, "sleeper", &dir, &[("RETRACE_TEST_BUDGET", "8"), ("CLITOOL_SPINS", "60000")]);
-    assert_eq!(r.code, Some(0), "the native run passes: {}", r.stderr);
-    assert!(r.stderr.contains("the recording ran past 8 s"), "{}", r.stderr);
+    let (dir, aside) = (fresh_dir("rt-budget"), fresh_dir("rt-budget-stop"));
+    // The child runs until this row says so, which is once the runner has said its bound has passed: the recorded run
+    // cannot end first however fast the recorder is, and the native run that follows ends at once.
+    let stop = aside.join("stop");
+    let env = runner_env(dir.to_str().unwrap(), &[("RETRACE_TEST_BUDGET", "8"), ("RETRACE_CHILDREN", "1"),
+        ("CLITOOL_SPINS", "100000000"), ("CLITOOL_UNTIL", stop.to_str().unwrap())]);
+    let mut run = std::process::Command::new(util::bin()).args(["test", &f.cli, "--exact", "sleeper", "--test-threads=1"])
+        .env_clear().envs(env).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped()).spawn().expect("spawn the runner");
+    let mut said = String::new();
+    for line in std::io::BufReader::new(run.stderr.take().unwrap()).lines() {
+        let line = line.expect("read the runner's stderr");
+        if line.contains("the recording ran past 8 s") { std::fs::write(&stop, b"").unwrap(); }
+        said.push_str(&line);
+        said.push('\n');
+    }
+    let status = run.wait().expect("wait for the runner");
+    assert_eq!(status.code(), Some(0), "the native run passes: {said}");
+    assert!(said.contains("the recording ran past 8 s"), "{said}");
     assert_eq!(running_with(&dir), 0, "no recorder is left");
     assert_eq!(names_in(&dir), Vec::<String>::new());
     let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&aside);
 }
 
 /// Ctrl-C to the runner while the test's child sleeps: no recorder and no file are left and the runner ends by SIGINT.

@@ -549,7 +549,10 @@ fn record(a: &[String]) -> i32 {
             bail("", &format!("retrace failed before the program started: {e}"))
         }
         // A child recorder's own lines stay off the child's stderr; the status carries what matters.
-        Err(_) if r.child => 2,
+        Err(e) if r.child => {
+            if let Some(f) = r.status.as_deref() { write_status_text(f, &childrec::failed_status(&e)); }
+            2
+        }
         Err(e) => bad_input(&format!("cannot write the trace {out}: {e}")),
     }
 }
