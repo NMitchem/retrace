@@ -244,28 +244,19 @@ fn explain_names_a_user_copy() {
     assert!(out.lines().any(|l| l.starts_with("retrace:   last write: ") && l.contains(&want)), "the writer {want}:\n{out}");
 }
 
-/// The line of `text` in the test `name` of the getter fixture's lib.rs.
-fn getter_line_in(name: &str, text: &str) -> u64 {
-    let src = std::fs::read_to_string(Path::new(GETTER_MANIFEST).parent().unwrap().join("src/lib.rs")).unwrap();
-    let from = src.lines().position(|l| l.contains(&format!("fn {name}()"))).unwrap_or_else(|| panic!("{name} not in lib.rs"));
-    1 + (from + src.lines().skip(from).position(|l| l.contains(text)).unwrap_or_else(|| panic!("{text} not in {name}"))) as u64
-}
-
-/// 99 is what 500, 400 and a fee of 1 made: `out` lists the three after the line that computed it, `at` (`FILE:LINE`), each with the line of the
-/// getter fixture that holds it in the test `name`, and the JSON has the same. Neither says which of them is wrong.
-fn made_of_three_constants(out: &str, op: &serde_json::Value, at: &str, name: &str) {
+/// 99 is what 500, 400 and a fee of 1 made: `out` lists the three after the line that computed it, `at` (`FILE:LINE`), each with the function whose code
+/// it is in (`amount`, that of the first two), and the JSON has the same. Neither says which of them is wrong, or names a line for a constant.
+fn made_of_three_constants(out: &str, op: &serde_json::Value, at: &str, amount: &str) {
     let steps = op["origin"]["steps"].as_array().unwrap_or_else(|| panic!("no steps: {op}"));
     let [step] = steps.as_slice() else { panic!("one step: {op}") };
     assert_eq!((step["kind"].as_str(), step["value"].as_str()), (Some("computed"), Some("99")), "{step}");
-    let want = [("500", "lib.rs", getter_line_in(name, "500")), ("400", "lib.rs", getter_line_in(name, "400")), ("1", "fees.rs", getter_line("fees.rs", "        1"))];
     let inputs = step["inputs"].as_array().unwrap();
     assert_eq!(inputs.len(), 3, "{step}");
     let lines: Vec<&str> = out.lines().collect();
     let head = lines.iter().position(|l| l.starts_with("retrace:   99 was computed from 3 values at ") && l.ends_with(&format!("{at}:"))).unwrap_or_else(|| panic!("no list at {at}:\n{out}"));
-    for (i, (value, file, line)) in want.iter().enumerate() {
-        assert!(inputs[i]["constant"] == true && inputs[i]["value"] == *value && inputs[i]["expected"] == false, "{step}");
-        assert!(inputs[i]["line"].as_u64() == Some(*line) && inputs[i]["file"].as_str().is_some_and(|f| f.ends_with(file)), "{value} is at {file}:{line}: {step}");
-        assert_eq!(lines[head + 1 + i], format!("retrace:     {value}, a constant in the code at {}:{line}", inputs[i]["file"].as_str().unwrap()), "{out}");
+    for (i, (value, function)) in [("500", amount), ("400", amount), ("1", "getter::fees::fee_for")].into_iter().enumerate() {
+        assert_eq!(inputs[i], serde_json::json!({"constant": true, "value": value, "expected": false, "function": function}), "{step}");
+        assert_eq!(lines[head + 1 + i], format!("retrace:     {value}, a constant in the code of {function}"), "{out}");
     }
 }
 
@@ -284,11 +275,11 @@ fn explain_names_where_a_stored_value_was_computed() {
     let lw = &o["panics"][0]["operand"]["origin"]["last_write"];
     let lw = if lw.is_null() { &o["panics"][0]["operand"]["last_write"] } else { lw };
     assert_eq!(lw["computed"]["line"].as_u64(), Some(getter_line("fees.rs", "balance: acct.balance - amount - fee,")), "{o}");
-    made_of_three_constants(&out, &o["panics"][0]["operand"], &want, "literal_fails");
+    made_of_three_constants(&out, &o["panics"][0]["operand"], &want, "getter::tests::literal_fails");
 }
 
 /// A multi-line `assert_eq!` on a getter that returns a sum: the sum was computed inside the getter, a different
-/// function from the one that stored it, and explain names that function and line.
+/// function from the one that stored it, and explain names that function and line. What the getter adds is 0, so the 99 was made before, in `charge`.
 #[test]
 fn explain_names_the_callee_that_computed_a_value() {
     if skip("explain_names_the_callee_that_computed_a_value") { return; }
@@ -302,7 +293,7 @@ fn explain_names_the_callee_that_computed_a_value() {
     let op = &o["panics"][0]["operand"];
     let lw = if op["origin"]["last_write"].is_null() { &op["last_write"] } else { &op["origin"]["last_write"] };
     assert!(lw["computed"]["function"].as_str().unwrap().contains("total"), "{o}");
-    made_of_three_constants(&out, op, &at, "total_fails");
+    made_of_three_constants(&out, op, &format!("fees.rs:{}", getter_line("fees.rs", GETTER_BAD_STORE)), "getter::tests::total_fails");
 }
 
 /// The counter was bumped by `fetch_add` (an atomic that is not a decoded store) in another function; the older
@@ -352,5 +343,32 @@ fn a_literals_length_is_not_an_index() {
     assert_eq!(copies.last().unwrap()["line"].as_u64(), Some(wrong), "{origin}");
     assert_eq!(origin["last_write"]["found"], false, "the literal: {origin}");
     for key in ["steps", "stopped", "stopped_at"] { assert!(origin.get(key).is_none(), "{key}: {origin}"); }
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// Two fields are set from constants on two lines. The debug info gives the instruction that makes the second constant the line of the first field's store,
+/// which the constant never passed through: the line named is the one of the store, and no line of the output has the first field's.
+#[test]
+fn a_constant_never_gets_its_neighbours_line() {
+    if !lldb_runs() { util::announce("SKIPPED a_constant_never_gets_its_neighbours_line: lldb did not run. This gate did NOT run."); return; }
+    let (rec, trace) = util::record_dynamic_args(retrace_guest::TCPCHASE, &["fields"]);
+    assert_eq!(rec.code, 101, "record: {}", rec.stderr);
+    let (code, js, err) = debug(trace.to_str().unwrap(), &["--json", "--script", "explain"]);
+    assert_eq!(code, 0, "{err}");
+    let o: serde_json::Value = serde_json::from_str(js.lines().next().unwrap()).unwrap();
+    let text: Vec<&str> = o["output"].as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect();
+    let out = text.join("\n");
+    let src = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../retrace-guest/rs/tcpchase.rs")).unwrap();
+    let line = |marker: &str| 1 + src.lines().position(|l| l.ends_with(marker)).unwrap_or_else(|| panic!("{marker} not in tcpchase.rs")) as u64;
+    let op = &o["panics"][0]["operand"];
+    let lw = &op["last_write"];
+    assert_eq!((lw["function"].as_str(), lw["line"].as_u64()), (Some("tcpchase::choose"), Some(line("// PICKED"))), "{op}");
+    assert!(text.iter().any(|l| l.starts_with("retrace:   last write: tcpchase::choose at ") && l.contains(&format!("tcpchase.rs:{} ", line("// PICKED")))), "{out}");
+    assert!(!out.contains(&format!("tcpchase.rs:{}", line("// FLAG"))), "the first field's line:\n{out}");
+    assert!(!out.contains("computed at"), "{out}");
+    assert_eq!(lw["computed"], serde_json::json!({"file": null, "line": null}), "{op}");
+    let [step] = op["origin"]["steps"].as_array().unwrap().as_slice() else { panic!("one step: {op}") };
+    assert_eq!((step["kind"].as_str(), step["function"].as_str(), &step["lines"]), (Some("constant"), Some("tcpchase::choose"), &serde_json::json!([])), "{op}");
+    assert!(text.contains(&"retrace:   201 is a constant in the code of tcpchase::choose"), "{out}");
     let _ = std::fs::remove_file(&trace);
 }

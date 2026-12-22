@@ -152,7 +152,7 @@ fn stored() -> Box<Stored> {
     s.price = black_box(12);
     s.count = black_box(11);
     s.discount = black_box(5);
-    s.flag = black_box(true);
+    s.flag = black_box(true); // FLAG
     s.picked = black_box(201); // PICKED
     s.other = black_box(200); // OTHER
     s.route = black_box(2);

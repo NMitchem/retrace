@@ -508,6 +508,17 @@ impl Answer {
         assert_eq!(self.run.text[at], format!("retrace:     in crosschase::{function} on thread {}, ({n}, {k})", step["thread"]), "{}", self.text());
     }
 
+    /// The value of `step` is in the code of the program's `function`: `what` says how. The debug info has no line of its own for such an instruction, so
+    /// neither the text nor the step names one.
+    fn in_the_code(&self, step: &serde_json::Value, value: &str, what: &str, function: &str) {
+        assert_eq!((step["value"].as_str(), step["function"].as_str()), (Some(value), Some(format!("crosschase::{function}").as_str())), "{step}");
+        assert_eq!(step["lines"], serde_json::json!([]), "{step}");
+        let line = format!("retrace:   {value} {what} in the code of crosschase::{function}");
+        let found: Vec<usize> = (0..self.run.text.len()).filter(|&i| self.run.text[i] == line).collect();
+        assert_eq!(found.len(), 1, "{line:?} is said once:\n{}", self.text());
+        self.under(found[0] + 1, step, function);
+    }
+
     /// The number, a `ty`, was written as text at the line of `marker`, by the function of the standard library that the program called there.
     fn written(&self, step: &serde_json::Value, value: &str, ty: &str, marker: &str) {
         assert_eq!(step["value"], value, "{step}");
@@ -574,11 +585,8 @@ fn conststatus(build: Build) {
     let Some(a) = computed("conststatus", build) else { return };
     a.kinds(&["parsed"], &["formatted", "constant"]);
     parsed(&a);
-    let step = &a.after[1];
-    assert_eq!(step["value"], "201", "{step}");
-    let at = a.at_line(step, "CONSTSTATUS", "201 is a constant in the code", "");
-    a.under(at + 1, step, "const_status");
-    a.names_only(&["PARSE", "STATUSTEXT", "CONSTSTATUS"]);
+    a.in_the_code(&a.after[1], "201", "is a constant", "const_status");
+    a.names_only(&["PARSE", "STATUSTEXT"]);
 }
 #[test] fn a_status_that_is_a_constant_in_the_debug_build() { conststatus(Build::Debug); }
 #[test] fn a_status_that_is_a_constant_in_the_optimised_build() { conststatus(Build::Optimised); }
@@ -628,31 +636,29 @@ fn total(build: Build) {
 #[test] fn a_total_of_three_numbers_in_the_debug_build() { total(Build::Debug); }
 #[test] fn a_total_of_three_numbers_in_the_optimised_build() { total(Build::Optimised); }
 
-/// A select hands on one of two registers: the side it took is followed to the store that made it, and nothing is said of the other. Only the optimised
-/// build has a select there.
-#[test]
-fn the_side_a_select_took_is_followed_to_its_store() {
-    let Some(a) = computed("pick", Build::Optimised) else { return };
+/// A select hands on one of two registers: the side it took is followed to the store that made it, and nothing is said of the other. The debug build has
+/// branches there. The store's line is the one that set the field. The debug info gives the constant's own instruction the line above, FLAG, which no
+/// line of the answer may be.
+fn pick(build: Build) {
+    let Some(a) = computed("pick", build) else { return };
     a.kinds(&["parsed"], &["formatted", "constant"]);
     let lw = &a.origin()["last_write"];
     assert_eq!((lw["kind"].as_str(), lw["line"].as_u64()), (Some("store"), Some(marker_line("PICKED"))), "{lw}");
-    let step = &a.after[1];
-    assert_eq!(step["value"], "201", "{step}");
-    let at = a.at_line(step, "PICKED", "201 is a constant in the code", "");
-    a.under(at + 1, step, "stored");
-    a.names_only(&["PARSE", "STATUSTEXT", "PICKED"]);
-    assert!(!a.text().contains(&format!("crosschase.rs:{}", marker_line("OTHER"))), "the side not taken:\n{}", a.text());
+    a.in_the_code(&a.after[1], "201", "is a constant", "stored");
+    a.names_only(&["PARSE", "STATUSTEXT"]);
+    for (marker, what) in [("OTHER", "the side not taken"), ("FLAG", "the line above")] {
+        assert!(!a.text().contains(&format!("crosschase.rs:{}", marker_line(marker))), "{what}:\n{}", a.text());
+    }
 }
+#[test] fn the_side_a_branch_took_is_followed_to_its_store() { pick(Build::Debug); }
+#[test] fn the_side_a_select_took_is_followed_to_its_store() { pick(Build::Optimised); }
 
-/// A status looked up in a table of the code's: the table says nothing of its index, so the answer is the line that read it.
+/// A status looked up in a table of the code's: the table says nothing of its index, so the answer is the function that read it.
 fn lookup(build: Build) {
     let Some(a) = computed("lookup", build) else { return };
     a.kinds(&["parsed"], &["formatted", "table"]);
-    let step = &a.after[1];
-    assert_eq!(step["value"], "201", "{step}");
-    let at = a.at_line(step, "LOOKUP", "201 was read from a table in the code", "");
-    a.under(at + 1, step, "status_of_route");
-    a.names_only(&["PARSE", "STATUSTEXT", "LOOKUP"]);
+    a.in_the_code(&a.after[1], "201", "was read from a table", "status_of_route");
+    a.names_only(&["PARSE", "STATUSTEXT"]);
 }
 #[test] fn a_status_from_a_table_in_the_debug_build() { lookup(Build::Debug); }
 #[test] fn a_status_from_a_table_in_the_optimised_build() { lookup(Build::Optimised); }
@@ -697,15 +703,12 @@ fn folded(build: Build) {
 #[test] fn a_digit_that_no_register_held_in_the_optimised_build() { folded(Build::Optimised); }
 
 /// A string of two-byte characters is read as a table of pairs of digits is, and its '1' is at index 1: the counter is not the number. The answer is the
-/// line that read the character.
+/// function that read the character.
 fn copied(build: Build) {
     let Some(a) = computed("copied", build) else { return };
     a.kinds(&[], &["table"]);
-    let step = &a.after[0];
-    assert_eq!(step["value"], "'1'", "{step}");
-    let at = a.at_line(step, "COPIED", "'1' was read from a table in the code", "");
-    a.under(at + 1, step, "tagged");
-    a.names_only(&["COPIED"]);
+    a.in_the_code(&a.after[0], "'1'", "was read from a table", "tagged");
+    a.names_only(&[]);
     assert!(!a.run.text.iter().any(|l| !l.contains("called from") && l.contains(&format!("crosschase.rs:{}", marker_line("COUNTER")))), "the counter's line:\n{}", a.text());
 }
 #[test] fn a_string_copied_by_its_index_in_the_debug_build() { copied(Build::Debug); }

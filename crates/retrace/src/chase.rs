@@ -32,11 +32,25 @@ pub(crate) enum Chase {
     /// Read from `address`, whose last writer is `last_write`.
     Origin(Origin),
     /// Computed by the instruction at this position, for the store the chase started from, which is `point`.
-    Computed { pos: (u64, u64), loc: J, point: Point },
+    Computed { pos: (u64, u64), by: Computed, point: Point },
     /// The chase could not start or go on, and why.
     Stuck(String),
     /// A search the chase relies on failed: retrace's own error, which `explain` returns.
     Bug(String),
+}
+
+/// The instruction that computed a value: `at`, its function, file and line as the debug info has them, and whether that line is one to go by, which that of
+/// one that made a constant is not (`slice::makes_constant`).
+pub(crate) struct Computed { at: J, lined: bool }
+
+impl Computed {
+    /// Where it is, as far as that is known: `at`, whose file and line are null when they are not to go by.
+    fn known(&self) -> J {
+        match &self.at {
+            J::Obj(v) if !self.lined => J::Obj(v.iter().map(|(k, x)| (*k, if *k == "function" { x.clone() } else { J::Null })).collect()),
+            at => at.clone(),
+        }
+    }
 }
 
 /// `via` are the connections the chase crossed to get here, oldest first: each the hop's `address`, its `load` and its
@@ -420,21 +434,20 @@ fn o_tag(o: &mut Origin, rec: &Path) {
     }
 }
 
-/// `lw` with a `computed` field `{file, line}` from `loc`, when `loc` is in the same function as the store on another line.
-fn with_computed(lw: J, loc: Option<&J>) -> J {
+/// `lw` with a `computed` field `{file, line}` for the instruction `by`, and its `function` when it is not in that of the store: when the debug info gives it a
+/// line that is not the store's. The two are null when that line is not one to go by.
+fn with_computed(lw: J, by: &Computed) -> J {
     use crate::explain::{get, get_str, get_u64};
-    let (J::Obj(mut v), Some(loc)) = (lw.clone(), loc) else { return lw };
+    let J::Obj(mut v) = lw.clone() else { return lw };
+    let loc = &by.at;
     let (file, line) = (get_str(loc, "file"), get_u64(loc, "line"));
     let named = get(loc, "function").is_some_and(|f| *f != J::Null);
     let same_fn = named && get(loc, "function") == get(&lw, "function");
     if let (true, Some(file), Some(line)) = (named, file, line) {
-        let mut c = Vec::new();
-        // A callee whose return value was stored is named; the writer's own function needs only the line.
-        if !same_fn { c.push(("function", get(loc, "function").cloned().unwrap_or(J::Null))); }
-        c.push(("file", J::Str(file.to_string())));
-        c.push(("line", J::UInt(line)));
         if !same_fn || get(&lw, "line") != Some(&J::UInt(line)) || get_str(&lw, "file") != Some(file) {
-            v.push(("computed", J::Obj(c)));
+            // A callee whose return value was stored is named; the writer's own function needs only the line.
+            let known = by.known();
+            v.push(("computed", if same_fn { without(&known, "function") } else { known }));
         }
     }
     J::Obj(v)
@@ -580,11 +593,11 @@ impl Exec {
             let stored = Point { n: at.0, k: at.1, thread: at.2, addr: a, size, read: false };
             match w {
                 crate::explain::Walk::Computed { at: i } => {
-                    let loc = self.chase_loc(steps[i].pc);
+                    let by = Computed { at: self.chase_loc(steps[i].pc), lined: !crate::slice::makes_constant(&steps, i) };
                     return match last {
                         // The value the last writer stored was made here: its line, when that is not the store's own.
-                        Some(o) => Chase::Origin(Origin { last_write: with_computed(o.last_write, Some(&loc)), point: Some(stored), ..o }),
-                        None => Chase::Computed { pos: (at.0 as u64, k0 + i as u64), loc, point: stored },
+                        Some(o) => Chase::Origin(Origin { last_write: with_computed(o.last_write, &by), point: Some(stored), ..o }),
+                        None => Chase::Computed { pos: (at.0 as u64, k0 + i as u64), by, point: stored },
                     };
                 }
                 crate::explain::Walk::Before => {
@@ -660,7 +673,7 @@ impl Exec {
         let (n, k) = need_position(&lw, "a store")?;
         let mut o = match self.chase_value(n as usize, k, get_u64(&lw, "thread").unwrap_or(0) as u32, addr, size, 0) {
             Chase::Origin(o) => o,
-            Chase::Computed { loc, point, .. } => Origin { point: Some(point), ..Origin::at(addr, with_computed(lw.clone(), Some(&loc))) },
+            Chase::Computed { by, point, .. } => Origin { point: Some(point), ..Origin::at(addr, with_computed(lw.clone(), &by)) },
             Chase::Stuck(why) => Origin { stopped: Some(why), ..Origin::at(addr, lw.clone()) },
             Chase::Bug(e) => return Err(e),
         };
@@ -692,7 +705,7 @@ impl Exec {
                 if let Some(c) = sender_copy { o.copies.insert(0, (1, c)); }
                 Chase::Origin(o)
             }
-            Chase::Computed { loc, point, .. } => Chase::Origin(Origin { via: vec![entry], point: Some(point), ..Origin::at(src, with_computed(sl, Some(&loc))) }),
+            Chase::Computed { by, point, .. } => Chase::Origin(Origin { via: vec![entry], point: Some(point), ..Origin::at(src, with_computed(sl, &by)) }),
             Chase::Stuck(why) => Chase::Origin(Origin { stopped: Some(why), ..Origin::at(addr, lw.clone()) }),
             bug @ Chase::Bug(_) => bug,
         })
@@ -920,7 +933,8 @@ impl Exec {
                                         op.push(("origin", origin_json(hex(at), o, copies, went)));
                                         op.push(("last_write", lw));
                                     }
-                                    Some(Chase::Computed { pos, loc, point }) if temporary => {
+                                    Some(Chase::Computed { pos, by, point }) if temporary => {
+                                        let loc = by.known();
                                         line(out, format_args!("retrace:   left was computed in {}: ask: {}", loc_text(&loc), ask_of(pos.0, pos.1)))?;
                                         op.push(("temporary", J::Bool(true)));
                                         let first = Origin { point: Some(point), ..Origin::at(faddr, lw.clone()) };
@@ -933,7 +947,7 @@ impl Exec {
                                     }
                                     other => {
                                         let lw = match &other {
-                                            Some(Chase::Computed { loc, .. }) if !temporary => with_computed(lw, Some(loc)),
+                                            Some(Chase::Computed { by, .. }) if !temporary => with_computed(lw, by),
                                             _ => lw,
                                         };
                                         if temporary {
@@ -1096,11 +1110,12 @@ pub(super) fn print_writer<W: Write>(out: &mut W, lw: &J, ty: &str, (sn, sk): (u
                 line(out, format_args!("retrace:     value after: {after}{before}"))?;
             }
             if let Some(c) = get(lw, "computed") {
-                if let (Some(f), Some(l)) = (get_str(c, "file"), get_u64(c, "line")) {
-                    match get_str(c, "function") {
-                        Some(func) => line(out, format_args!("retrace:     computed in {func} at {f}:{l}"))?,
-                        None => line(out, format_args!("retrace:     computed at {f}:{l}"))?,
-                    }
+                match (get_str(c, "function"), crate::explain::frame_loc(c)) {
+                    (Some(func), Some(at)) => line(out, format_args!("retrace:     computed in {func} at {at}"))?,
+                    (Some(func), None) => line(out, format_args!("retrace:     computed in {func}"))?,
+                    (None, Some(at)) => line(out, format_args!("retrace:     computed at {at}"))?,
+                    // The store's own function, at no line to go by, made a constant: the last write says all there is.
+                    (None, None) => {}
                 }
             }
             let fr = get(lw, "frames").cloned().unwrap_or(J::Null);
@@ -1276,5 +1291,30 @@ mod tests {
         let origin = Origin { last_write: J::Obj(vec![("found", J::Bool(false))]), copies: vec![(0, copy)], ..origin };
         let e = print_later_leg(&mut Vec::new(), &origin, "").unwrap_err();
         assert!(e.contains("a copy in a leg has no position"), "{e}");
+    }
+
+    /// A store in `f` at line 30 of `/w/a.rs`, and the lines that `print_writer` says of it when `by` computed what it stored.
+    fn store_with(by: &Computed) -> (J, Vec<String>) {
+        let lw = with_computed(J::Obj(vec![("kind", J::Str("store".into())), ("thread", J::UInt(0)), ("function", J::Str("f".into())), ("file", J::Str("/w/a.rs".into())), ("line", J::UInt(30))]), by);
+        let mut out = Vec::new();
+        print_writer(&mut out, &lw, "u8", (1, 2)).unwrap();
+        let said = String::from_utf8(out).unwrap().lines().skip(1).map(|l| l.trim_start_matches("retrace:").trim().to_string()).collect();
+        (get_of(&lw, "computed").cloned().unwrap_or(J::Bool(false)), said)
+    }
+
+    /// The line of what made a constant is never said, nor in the JSON. Its function is, when that is not the store's.
+    #[test]
+    fn what_computed_a_stored_value_has_a_line_only_when_it_is_one_to_go_by() {
+        let by = |function: &str, line: u64, lined: bool| Computed { at: J::Obj(vec![("function", J::Str(function.into())), ("file", J::Str("/w/a.rs".into())), ("line", J::UInt(line))]), lined };
+        let json = |function: Option<&str>, at: Option<u64>| {
+            let mut v: Vec<(&'static str, J)> = function.map(|f| ("function", J::Str(f.into()))).into_iter().collect();
+            v.extend([("file", at.map_or(J::Null, |_| J::Str("/w/a.rs".into()))), ("line", at.map_or(J::Null, J::UInt))]);
+            J::Obj(v)
+        };
+        assert_eq!(store_with(&by("f", 29, true)), (json(None, Some(29)), vec!["computed at /w/a.rs:29".to_string()]));
+        assert_eq!(store_with(&by("f", 29, false)), (json(None, None), vec![]), "the store's function: nothing is left to say");
+        assert_eq!(store_with(&by("g", 16, true)), (json(Some("g"), Some(16)), vec!["computed in g at /w/a.rs:16".to_string()]));
+        assert_eq!(store_with(&by("g", 16, false)), (json(Some("g"), None), vec!["computed in g".to_string()]));
+        assert_eq!(store_with(&by("f", 30, true)), (J::Bool(false), vec![]), "the store's own line says it");
     }
 }

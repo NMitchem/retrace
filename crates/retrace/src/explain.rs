@@ -488,7 +488,8 @@ pub fn walk(steps: &[Step], s: usize, a0: u64, size: u64) -> Result<Walk, String
                 if writes_back(&insn) && loc.reg == Reg::X(*base) { return Ok(end(first, Walk::Computed { at: i })); }
             }
             Insn::Mov { rd, rm } => {
-                if *rd == loc.reg { loc.reg = *rm; }
+                // Register 31 is the stack pointer here, whose value is an address, or the zero register, which made a float's 0: neither is a copy.
+                if *rd == loc.reg { if *rm == Reg::X(31) { return Ok(end(first, Walk::Computed { at: i })); } loc.reg = *rm; }
             }
             Insn::Other => match loc.reg {
                 Reg::X(r) => if steps[i].x[r as usize] != steps[i + 1].x[r as usize] || computes_x(steps[i].word, r) || loads_x(steps[i].word, r) { return Ok(end(first, Walk::Computed { at: i })); },
@@ -502,6 +503,14 @@ pub fn walk(steps: &[Step], s: usize, a0: u64, size: u64) -> Result<Walk, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_float_zero_was_made_by_the_zero_register_and_not_by_the_last_move_of_the_stack() {
+        // sub sp, sp, #32; fmov d0, xzr; str d0, [x1]
+        let step = |word, sp| { let mut x = [0u64; 32]; (x[1], x[31]) = (0x9000, sp); Step { pc: 0x4000, word, x, nzcv: 0 } };
+        let w = [step(0xd100_83ff, 0x2_0020), step(0x9e67_03e0, 0x2_0000), step(0xfd00_0020, 0x2_0000)];
+        assert_eq!(walk(&w, 2, 0x9000, 8), Ok(Walk::Computed { at: 1 }));
+    }
 
     #[test]
     fn a_quoted_value_is_unescaped_and_a_number_is_not_a_string() {

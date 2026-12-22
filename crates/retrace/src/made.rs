@@ -279,7 +279,7 @@ mod tests {
 
     fn done() -> Trace {
         Trace {
-            inputs: vec![], trail: vec![], bases: vec![], others: vec![], compared: vec![], float: false, seed: vec![], from: 0, end: End::Done,
+            inputs: vec![], trail: vec![], bases: vec![], others: vec![], compared: vec![], zeros: vec![], float: false, seed: vec![], from: 0, end: End::Done,
         }
     }
 

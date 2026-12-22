@@ -170,9 +170,10 @@ struct Settled {
 /// Where a step of the answer is.
 struct Place {
     k: u64,
-    /// `{function, file, line}` of the program: of the instruction, or of the nearest call in the program's code when the instruction is not in it.
+    /// `{function, file, line}` of the program: of the instruction, where its line is one to go by, or of the nearest call in the program's code when the
+    /// instruction is not in it. A call's own line always is.
     line: Option<J>,
-    /// The instruction's own function, and whether `line` is its.
+    /// The function whose symbol holds the instruction, and whether it is the program's own.
     function: String,
     own: bool,
     /// The program's nearest function, else the instruction's own.
@@ -185,13 +186,13 @@ impl Place {
         match self.line.as_ref().and_then(crate::explain::frame_loc) { Some(at) => format!(" at {at}"), None => format!(" in {}", self.nearest) }
     }
 
-    /// ` in F`, F the instruction's own function, and how the program got there.
-    fn within(&self) -> String {
+    /// ` in F`, F the instruction's own function, and how the program got there. `what` is the words before F.
+    fn within(&self, what: &str) -> String {
         let at = self.line.as_ref().and_then(crate::explain::frame_loc);
         match (at, self.own) {
-            (Some(at), true) => format!(" in {} at {at}", self.function),
-            (Some(at), false) => format!(" in {}, called from {} at {at}", self.function, self.nearest),
-            (None, _) => format!(" in {}", self.function),
+            (Some(at), true) => format!(" {what} {} at {at}", self.function),
+            (Some(at), false) => format!(" {what} {}, called from {} at {at}", self.function, self.nearest),
+            (None, _) => format!(" {what} {}", self.function),
         }
     }
 }
@@ -205,13 +206,22 @@ fn is_copier(function: &str) -> bool {
     COPIERS.contains(&bare.split('$').next().unwrap_or(bare))
 }
 
-/// `frame` is in the program's own code: not in the Rust distribution's, by its file where it has one, else by its name, which for a method of a primitive
-/// (`<u16>::from_str_radix`, `<str>::parse`, `<[u8]>::to_vec`) has no crate in it.
-fn programs(frame: &J) -> bool {
+/// Whether a source file is the Rust distribution's or a dependency's, and not the program's.
+fn of_a_library(file: &str) -> bool { ["/rustc/", "/rustlib/", "/.cargo/registry/", "/.cargo/git/"].iter().any(|dir| file.contains(dir)) }
+
+/// Whether the function of `frame` is the program's own, by its symbol: its image, and `source`, the file the function itself is in, where that is known, and
+/// its name where it is not. A method of a primitive (`<u16>::from_str_radix`, `<str>::parse`, `<[u8]>::to_vec`) has no crate in its name.
+///
+/// Never by the frame's own `file`, which is what the debug info gives for the instruction the frame is at: for one that makes a constant that can be a
+/// neighbour's, and a library's.
+fn programs(frame: &J, source: Option<&str>) -> bool {
     use crate::explain::{get_str, is_own_frame};
     const PRIMITIVES: [&str; 18] = ["u8>", "u16>", "u32>", "u64>", "u128>", "usize>", "i8>", "i16>", "i32>", "i64>", "i128>", "isize>", "f32>", "f64>", "bool>", "char>", "str>", "["];
-    let of_a_primitive = get_str(frame, "function").and_then(|f| f.strip_prefix('<')).is_some_and(|f| !f.contains(" as ") && PRIMITIVES.iter().any(|p| f.starts_with(p)));
-    is_own_frame(frame) && !of_a_primitive && get_str(frame, "file").is_none_or(|f| !f.contains("/rustc/") && !f.contains("/rustlib/"))
+    let Some(name) = get_str(frame, "function") else { return false };
+    if get_of(frame, "library").is_some_and(|l| *l != J::Null) { return false; }
+    if let Some(file) = source { return !of_a_library(file); }
+    let of_a_primitive = name.strip_prefix('<').is_some_and(|f| !f.contains(" as ") && PRIMITIVES.iter().any(|p| f.starts_with(p)));
+    is_own_frame(&J::Obj(vec![("function", J::Str(name.into()))])) && !of_a_primitive
 }
 
 /// `{function, file, line}` of a frame.
@@ -253,7 +263,7 @@ impl Exec {
             let held = match seed { Some(live) => self.held_character(&mut w, p.k, live, &num, place, f)?, None => self.held_entry(&mut w, p.k, p.addr, &num, place)?.map(|h| (h, p.k)) };
             if let Some((next, live, at)) = held.and_then(|(h, at)| h.seed(&w.steps, &num).map(|(next, live)| (next, live, at))) {
                 let at = self.place(&w, at)?;
-                line(out, format_args!("retrace:   {} was written as text{}", num.text(), at.within()))?;
+                line(out, format_args!("retrace:   {} was written as text{}", num.text(), at.within("in")))?;
                 let lines = at.line.iter().cloned().collect();
                 self.step(went, "formatted", vec![("value", J::Str(num.text()))], &w, &at, lines);
                 // The number in as many bytes as the register held it in. A formatter that had only the magnitude goes on with that.
@@ -307,7 +317,7 @@ impl Exec {
             }
             Made::Parsed { text, addr } => {
                 let at = self.nearest(&w, &s, &computing, f)?;
-                line(out, format_args!("retrace:   parsed from the text {text:?}{}", at.within()))?;
+                line(out, format_args!("retrace:   parsed from the text {text:?}{}", at.within("in")))?;
                 let lines = self.lines(&w, &s, &computing, &at);
                 self.step(went, "parsed", vec![("text", J::Str(text.clone())), ("address", hex(addr))], &w, &at, lines);
                 let Some((i, num, place)) = made::digit_to_follow(text.as_bytes(), made::byte_to_follow(&text, f.expected.as_ref())) else { return Ok(Turn::End) };
@@ -368,21 +378,22 @@ impl Exec {
     }
 
     fn say_constant<W: Write>(&mut self, w: &mut Window, k: u64, f: &Followed, went: &mut Went, out: &mut W) -> Result<Turn, String> {
-        self.say(w, k, "constant", format!("{} is a constant in the code", f.shown), f, went, out)
+        self.say(w, k, "constant", "is a constant", f, went, out)
     }
 
     fn say_table<W: Write>(&mut self, w: &mut Window, k: u64, f: &Followed, went: &mut Went, out: &mut W) -> Result<Turn, String> {
-        self.say(w, k, "table", format!("{} was read from a table in the code", f.shown), f, went, out)
+        self.say(w, k, "table", "was read from a table", f, went, out)
     }
 
-    /// The answer `said`, made by the step at `k` alone: its line and, under it, where it is.
+    /// The answer: the value is in the code, and `said` how. The step at `k` made it or read it, and the function whose symbol holds that is named and no line
+    /// of its own.
     #[allow(clippy::too_many_arguments)]
-    fn say<W: Write>(&mut self, w: &Window, k: u64, kind: &str, said: String, f: &Followed, went: &mut Went, out: &mut W) -> Result<Turn, String> {
-        let at = self.place(w, k)?;
-        line(out, format_args!("retrace:   {said}{}", at.at()))?;
+    fn say<W: Write>(&mut self, w: &Window, k: u64, kind: &str, said: &str, f: &Followed, went: &mut Went, out: &mut W) -> Result<Turn, String> {
+        let at = self.place_in_code(w, k)?;
+        line(out, format_args!("retrace:   {} {said}{}", f.shown, at.within("in the code of")))?;
         self.under(w, &at, out)?;
         let lines = at.line.iter().cloned().collect();
-        self.step(went, kind, vec![("value", J::Str(f.shown.clone()))], w, &at, lines);
+        self.step(went, kind, vec![("value", J::Str(f.shown.clone())), ("function", J::Str(at.function.clone()))], w, &at, lines);
         Ok(Turn::End)
     }
 
@@ -436,10 +447,10 @@ impl Exec {
                 Ok((format!("{} ({} bytes at {:#x})", given.shown, i.size, i.addr), J::Obj(v)))
             }
             Source::Constant { at } => {
-                let at = self.place(w, w.k(at))?;
+                let at = self.place_in_code(w, w.k(at))?;
                 v.insert(0, ("constant", J::Bool(true)));
-                for key in ["file", "line"] { v.push((key, at.line.as_ref().and_then(|l| get_of(l, key)).cloned().unwrap_or(J::Null))); }
-                Ok((format!("{}, a constant in the code{}", given.shown, at.at()), J::Obj(v)))
+                v.push(("function", J::Str(at.function.clone())));
+                Ok((format!("{}, a constant{}", given.shown, at.within("in the code of")), J::Obj(v)))
             }
         }
     }
@@ -455,35 +466,54 @@ impl Exec {
         match computing.iter().filter(|i| own.contains_key(&w.steps[**i].pc)).find(on_the_way) { Some(&i) => self.place(w, w.k(i)), None => Ok(at) }
     }
 
-    /// `{function, file, line}` of the program for each of `at`'s instructions that is in the program's own code and has a line, by its pc.
+    /// `{function, file, line}` of the program for each of `at`'s instructions that is in the program's own code and has a line to go by, by its pc.
     fn own_lines(&self, w: &Window, at: &[usize]) -> HashMap<u64, J> {
-        let pcs: Vec<u64> = at.iter().map(|&i| w.steps[i].pc).collect::<BTreeSet<_>>().into_iter().collect();
+        let pcs: Vec<u64> = at.iter().filter(|&&i| self.has_line(w, i)).map(|&i| w.steps[i].pc).collect::<BTreeSet<_>>().into_iter().collect();
         let (located, _) = self.source_lines(&pcs);
-        pcs.iter().zip(located).filter_map(|(&pc, loc)| {
-            let (file, l) = loc?;
+        let frames: Vec<J> = pcs.iter().zip(located).map(|(&pc, loc)| {
             let name = self.pc_name(w.n, pc);
-            let mut v = vec![("function", name.function.map_or(J::Null, J::Str)), ("file", J::Str(file)), ("line", J::UInt(u64::from(l)))];
-            if let Some(library) = name.library { v.push(("library", J::Str(library))); }
-            let frame = J::Obj(v);
-            programs(&frame).then(|| (pc, line_of(&frame)))
-        }).collect()
+            let (file, l) = loc.map_or((J::Null, J::Null), |(file, l)| (J::Str(file), J::UInt(u64::from(l))));
+            J::Obj(vec![("pc", hex(pc)), ("function", name.function.map_or(J::Null, J::Str)), ("offset", name.offset.map_or(J::Null, J::UInt)),
+                        ("library", name.library.map_or(J::Null, J::Str)), ("file", file), ("line", l)])
+        }).collect();
+        let own = self.are_programs(&frames);
+        pcs.iter().zip(frames.iter().zip(own)).filter(|(_, (f, own))| *own && crate::explain::frame_loc(f).is_some()).map(|(&pc, (f, _))| (pc, line_of(f))).collect()
     }
+
+    /// `programs` for each frame. The file a function is in is that of its first instruction, which its symbol names.
+    fn are_programs(&self, frames: &[J]) -> Vec<bool> {
+        let starts: Vec<u64> = frames.iter().map(|f| address_of(f, "pc").unwrap_or(0).saturating_sub(crate::explain::get_u64(f, "offset").unwrap_or(0))).collect();
+        let (files, _) = self.source_lines(&starts);
+        frames.iter().zip(files).map(|(f, file)| programs(f, file.as_ref().map(|(file, _)| file.as_str()))).collect()
+    }
+
+    /// Whether the line that the debug info gives for the instruction of step `i` is one to go by. It has none of its own for one that makes a constant.
+    fn has_line(&self, w: &Window, i: usize) -> bool { !slice::makes_constant(&w.steps, i) }
 
     /// Where the step at `k` is. Leaves the cursor there.
     fn place(&mut self, w: &Window, k: u64) -> Result<Place, String> {
+        let lined = self.has_line(w, w.at(k));
+        self.place_with(w, k, lined)
+    }
+
+    /// Where the step at `k` is, which made a constant or read what is in the code: whatever line the debug info gives for it is not one to go by.
+    fn place_in_code(&mut self, w: &Window, k: u64) -> Result<Place, String> { self.place_with(w, k, false) }
+
+    /// `lined`: the instruction's own line is one to go by.
+    fn place_with(&mut self, w: &Window, k: u64, lined: bool) -> Result<Place, String> {
         use crate::explain::{frame_loc, get_str};
         self.cmd_goto(w.n, k, &mut std::io::sink())?;
         let bt = self.cmd_bt(Some(w.thread), &mut std::io::sink())?;
         let frames = match bt.into_iter().find(|(k, _)| *k == "frames") { Some((_, J::Arr(f))) => f, _ => Vec::new() };
         let name = |f: Option<&J>| f.and_then(|f| get_str(f, "function")).unwrap_or("an unknown function").to_string();
-        let nearest = frames.iter().position(programs);
-        let own = nearest.map(|i| &frames[i]);
+        let nearest = self.are_programs(&frames).iter().position(|&own| own);
+        let frame = nearest.map(|i| &frames[i]);
         Ok(Place {
             k,
-            line: own.filter(|f| frame_loc(f).is_some()).map(line_of),
+            line: frame.filter(|f| (lined || nearest != Some(0)) && frame_loc(f).is_some()).map(line_of),
             function: name(frames.first()),
             own: nearest == Some(0),
-            nearest: name(own.or(frames.first())),
+            nearest: name(frame.or(frames.first())),
         })
     }
 
@@ -682,6 +712,9 @@ impl Exec {
             for (i, b) in literals.iter().zip(bytes.split_off(memory.len())) {
                 s.constants.push(Constant { at: i.at, value: made::le(&b).unwrap_or(0), size: i.size, float: i.float });
             }
+            if let (true, Some(at)) = (s.constants.is_empty(), slice::literal(&w.steps, &trace)) {
+                s.constants.push(Constant { at, value: f.word(), size: f.size(), float: f.what == What::Float });
+            }
             s.constants.sort_by_key(|c| c.at);
             // An entry whose index came from memory is on the way of that memory to the value.
             s.through = memory.clone();
@@ -694,5 +727,33 @@ impl Exec {
             s.trace = trace;
             return Ok(s);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A frame of `function` whose instruction the debug info gives `file` for.
+    fn frame(function: &str, file: Option<&str>, library: Option<&str>) -> J {
+        let mut v = vec![("function", J::Str(function.into())), ("file", file.map_or(J::Null, |f| J::Str(f.into())))];
+        if let Some(l) = library { v.push(("library", J::Str(l.into()))); }
+        J::Obj(v)
+    }
+
+    /// A function is the program's by its symbol: the file its first instruction is in, or its name. The file of the instruction asked about is never used.
+    #[test]
+    fn a_function_is_the_programs_by_its_symbol_and_not_by_the_line_of_an_instruction() {
+        let (own, std) = ("/w/src/main.rs", "/rustc/59807616/library/core/src/num/mod.rs");
+        for of_the_instruction in [None, Some(own), Some(std)] {
+            let is = |function: &str, source: Option<&str>| programs(&frame(function, of_the_instruction, None), source);
+            assert!(is("app::choose", Some(own)) && is("app::choose", None) && is("main", Some("/w/a.c")));
+            assert!(!is("app::choose", Some(std)), "a library's generic function, by where it is written");
+            assert!(!is("hyper::io::write", Some("/Users/u/.cargo/registry/src/hyper-1/io.rs")) && !is("dep::f", Some("/Users/u/.cargo/git/checkouts/dep/f.rs")));
+            assert!(!is("<u16>::from_str_radix", None) && !is("<[u8]>::to_vec", None) && !is("core::fmt::write", None), "by its name, where its file is not known");
+            assert!(is("<app::Reply as core::fmt::Display>::fmt", Some(own)) && is("<app::Reply>::new", None));
+            assert!(!programs(&frame("write", of_the_instruction, Some("libsystem_kernel.dylib")), Some(own)), "another image");
+        }
+        assert!(!programs(&J::Obj(vec![("function", J::Null)]), Some(own)), "no symbol");
     }
 }

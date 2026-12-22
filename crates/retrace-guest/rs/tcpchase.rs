@@ -17,6 +17,7 @@
 //                       table in core::fmt; and the client's assert carries the whole response in its message, so the
 //                       message holds the header/body blank line before its `left:` and `right:` lines
 //   tcpchase plain      no sockets: a String built by push_str of a wrong literal, then an assert on it
+//   tcpchase fields     no sockets: two fields of a struct are set from constants on two lines (FLAG, PICKED), and an assert on the second, which is wrong
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 
@@ -83,6 +84,14 @@ fn serve_strcopy(l: TcpListener, mode: &str) {
 #[repr(align(8))]
 struct Aligned([u8; 8]);
 
+struct Choice { flag: bool, picked: u16 }
+
+#[inline(never)]
+fn choose(s: &mut Choice) {
+    s.flag = std::hint::black_box(true); // FLAG
+    s.picked = std::hint::black_box(201); // PICKED
+}
+
 fn main() {
     let mode = std::env::args().nth(1).unwrap_or_else(|| "copy".into());
     if mode == "plain" {
@@ -90,6 +99,12 @@ fn main() {
         built.push_str("abc");
         built.push_str(std::hint::black_box("XYZ")); // WRONG
         assert_eq!(built, "abcxyz", "the built string");
+        return;
+    }
+    if mode == "fields" {
+        let mut s = Choice { flag: false, picked: 0 };
+        choose(&mut s);
+        assert_eq!(s.picked, 200, "the field, with the flag {}", s.flag);
         return;
     }
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
