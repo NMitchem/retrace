@@ -6,8 +6,9 @@
 //   unfollowed bare      the count itself is written as text (BARETEXT)
 //   unfollowed scaled    the program writes a number itself, each digit looked up in a table of digits by an index computed in floating point (SCALED)
 //   unfollowed packed    two decimal digits packed into a byte, each looked up in the same table (PACKED): no register ever holds the number
-//   unfollowed literal   a string of digits in the code is copied (LITERAL)
-//   unfollowed alphabet  the same of the string of the ten digits (ALPHABET), which reads as a table of digits does
+//   unfollowed masked    the same, and each character is cut to seven bits before it is stored (MASKED)
+//   unfollowed literal   a string of digits in the code, whose address is read from memory, is copied
+//   unfollowed alphabet  the same of the string of the ten digits, which reads as a table of digits does
 use std::hint::black_box;
 
 static DIGITS: &[u8; 10] = b"0123456789";
@@ -47,6 +48,14 @@ fn packed(day: u8) -> String {
 }
 
 #[inline(never)]
+fn masked(day: u8) -> [u8; 4] {
+    let mut s = *b"s=00";
+    s[2] = DIGITS[(day >> 4) as usize] & 0x7f; // MASKED
+    s[3] = DIGITS[(day & 15) as usize] & 0x7f;
+    s
+}
+
+#[inline(never)]
 fn copied(text: &str) -> String {
     let mut s = String::from("s=");
     s.push_str(text);
@@ -54,6 +63,7 @@ fn copied(text: &str) -> String {
 }
 
 fn main() {
+    let texts = vec!["57", "0123456789"];
     println!("start");
     let mode = std::env::args().nth(1).expect("a mode");
     let (left, right) = match mode.as_str() {
@@ -61,8 +71,9 @@ fn main() {
         "bare" => (bare(black_box(0xffff_ffff_ffff)), "s=47"),
         "scaled" => (scaled(black_box(0.575)), "s=47"),
         "packed" => (packed(black_box(0x57)), "s=47"),
-        "literal" => (copied(black_box("57")), "s=47"), // LITERAL
-        "alphabet" => (copied(black_box("0123456789")), "s=1123456789"), // ALPHABET
+        "masked" => (std::str::from_utf8(&masked(black_box(0x57))).unwrap().to_string(), "s=47"),
+        "literal" => (copied(black_box(&texts)[0]), "s=47"),
+        "alphabet" => (copied(black_box(&texts)[1]), "s=1123456789"),
         _ => panic!("unknown mode"),
     };
     assert_eq!(left, right);

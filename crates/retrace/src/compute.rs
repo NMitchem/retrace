@@ -271,18 +271,23 @@ impl Exec {
     }
 
     /// The load at `p` read the value from memory that nothing wrote. A table's entry is the answer. A literal is one, which the copies already named for a
-    /// byte of text; and where a pointer led to the memory, what it holds is not explained, as it never was.
+    /// byte of text; and where a pointer led to the memory, what it holds is not explained, as it never was, but for a digit's entry (`say_unread`).
     fn read_from_nowhere<W: Write>(&mut self, w: &mut Window, p: Point, f: &Followed, went: &mut Went, out: &mut W) -> Result<Turn, String> {
         match self.address(w, p.k)?.1 {
-            Address::Table => self.say_table(w, p.k, f, went, out),
+            Address::Table => { self.say_table(w, p.k, f, went, out)?; self.say_unread(w, p.k, p.addr, f, went, out) }
             Address::Literal if !f.is_text() => self.say_constant(w, p.k, f, went, out),
+            Address::Pointer => self.say_unread(w, p.k, p.addr, f, went, out),
             _ => Ok(Turn::End),
         }
     }
 
     /// Say what the settled trace `s` of the value, in a register just before the step at `end`, was made of.
     fn tell<W: Write>(&mut self, mut w: Window, end: u64, s: Settled, f: &mut Followed, went: &mut Went, out: &mut W) -> Result<Turn, String> {
-        if let Some(i) = s.table { let k = w.k(i); return self.say_table(&mut w, k, f, went, out); }
+        if let Some(i) = s.table {
+            let k = w.k(i);
+            self.say_table(&mut w, k, f, went, out)?;
+            return match s.trace.inputs.as_slice() { [entry] => self.say_unread(&w, k, entry.addr, f, went, out), _ => Ok(Turn::End) };
+        }
         let made = made::judge(&s.trace, &s.inputs, &s.constants, &f.value(), f.expected.as_ref());
         let computing = slice::arithmetic(&w.steps, &s.trace);
         // Nothing computed: the value is a part of the one place it came from, whose other bytes are not its. And a float the judge calls by its bits.
@@ -373,6 +378,19 @@ impl Exec {
 
     fn say_table<W: Write>(&mut self, w: &mut Window, k: u64, f: &Followed, went: &mut Went, out: &mut W) -> Result<Turn, String> {
         self.say(w, k, "table", format!("{} was read from a table in the code", f.shown), f, went, out)
+    }
+
+    /// The chase ends at what the load at `k` read at `addr`, and the number whose digit `f` is was not found. Where that is the digit's entry in a table of
+    /// digits, code that `held` does not know wrote the number as text, and that is the reason. A string of the ten digits reads as such a table; a text that
+    /// has it was copied from it.
+    fn say_unread<W: Write>(&mut self, w: &Window, k: u64, addr: u64, f: &Followed, went: &mut Went, out: &mut W) -> Result<Turn, String> {
+        let Some((n, place)) = f.digit() else { return Ok(Turn::End) };
+        let text = format!("0{}", n.abs);
+        if text.contains("0123456789") || n.neg && text.contains("9876543210") { return Ok(Turn::End); }
+        self.reseek(w.n, k)?;
+        let sess = self.sess();
+        if slice::table_of(&mut |va, len| sess.read_mem(va, len), addr, &n, place).is_none() { return Ok(Turn::End); }
+        self.stop(went, "the code that wrote the number as text is not one retrace follows".into(), None, out)
     }
 
     /// The answer `said`, made by the step at `k` alone: its line and, under it, where it is.
