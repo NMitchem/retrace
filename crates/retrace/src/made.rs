@@ -401,6 +401,9 @@ mod tests {
         assert!(matches!(judge(&t, &[int(0x9000, 4, 3, 201)], &[], &number(-55), None), Made::From(_)));
         // a negative value is held by its two's complement
         assert_eq!(judge(&t, &[int(0x9000, 4, 3, 0xffff_fffb)], &[], &number(-5), None), Made::Same(input(0x9000, 4, 3)));
+        // a float whose bits are a byte's is not that character
+        let bits = |float| (Input { float, ..input(0x9000, 4, 3) }, vec![7, 0, 0, 0]);
+        assert!(matches!(judge(&t, &[bits(false)], &[], &Value::Byte(7), None), Made::Same(_)) && matches!(judge(&t, &[bits(true)], &[], &Value::Byte(7), None), Made::From(_)));
         // the sign is the operand's: 0xfffffffb is -5, or 4294967291 where it is unsigned
         let signed = |s| Value::Number { num: num(4294967290), signed: s };
         let Made::From(g) = judge(&t, &[int(0x9000, 4, 3, 0xffff_fffb)], &[], &signed(Some(false)), None) else { panic!() };

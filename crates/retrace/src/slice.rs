@@ -163,7 +163,8 @@ pub fn result(steps: &[Step], i: usize) -> Option<u64> {
 }
 
 /// The step that turned `expected` into `followed`, in the trace of a value made from one input and no other: one memory input, or one constant and
-/// no memory (`one_source`). In a trace of several it says nothing, because a step that held the one may not be on the way of the other. Going through `trail` in the order it ran, up to the first step whose result is `followed`, the one after the
+/// no memory (`one_source`). In a trace of several it says nothing, because a step that held the one may not be on the way of the other. Going
+/// through `trail` in the order it ran, up to the first step whose result is `followed`, the one after the
 /// last whose result is `expected` (the first step when none is). Only the low `size` bytes of a result count, so a value that a
 /// register holds sign-extended or with other bits above it is still found. `None` when no step's result is `followed`.
 ///
@@ -203,9 +204,7 @@ pub fn changed_at(steps: &[Step], trail: &[usize], expected: u64, followed: u64,
 /// The steps of the trace that compute, last to first: its arithmetic without the steps that only make a constant. None when the value is a copy of
 /// an input or of a constant, or of a part of one.
 pub fn arithmetic(steps: &[Step], trace: &Trace) -> Vec<usize> {
-    let constant: HashSet<usize> = trace.trail.iter().filter(|i| !trace.others.contains(i))
-        .filter_map(|&i| constant_chain(steps, i)).flat_map(|(c, made)| made.into_iter().chain([c.at])).collect();
-    trace.trail.iter().copied().filter(|i| !constant.contains(i) && !makes_constant(steps, *i)).collect()
+    trace.trail.iter().copied().filter(|&i| !makes_constant(steps, i)).collect()
 }
 
 /// Whether step `i` only makes a constant, or brings one from the code: a move of an immediate, a `movk`, `adr` and `adrp` and an `add` that completes the
@@ -767,8 +766,8 @@ pub fn held(steps: &[Step], trace: &Trace, n: &Num, place: u32, of: Of) -> Optio
 }
 
 /// The step that made the value which `trace` is of, where arithmetic did: the one that wrote the register the value was in, or, where that step was handed the
-/// value in another register and only passed it on by the code (`passed_on`), the one that wrote that register, and so on back. `None` where no step computed the value, and for one that is not in the low bytes of
-/// a general register.
+/// value in another register and only passed it on by the code (`passed_on`), the one that wrote that register, and so on back. `None` where no step computed
+/// the value, and for one that is not in the low bytes of a general register.
 ///
 /// What a step leaves in its register says nothing by itself: the 5 of `10 - b` is made by the subtraction, though the step that made `b` left a 5 too.
 pub fn maker(steps: &[Step], trace: &Trace) -> Option<usize> {
@@ -971,13 +970,13 @@ impl Walk<'_> {
     }
 
     /// The register, and the step that reads it, whose low `bits` step `j` only passed on, by the code: a copy, a change of width, a mask or a shift left and
-    /// as far right again (`lsl #16`, `lsr #16`) that leaves those bits, or an operand beside it that is 0 or 1 in the code.
+    /// as far right again (`lsl #16`, `lsr #16`), or an operand beside it that is 0 or 1 in the code; where that left those bits as they were.
     fn passed_on(&mut self, j: usize, bits: u32) -> Option<(usize, u8)> {
         let (at, reg) = match *self.linear(j) {
-            [Linear { reg, bits: read, num, den, plus: 0 }] if num == den && read >= bits => (j, reg),
+            [Linear { reg, num, den, plus: 0, .. }] if num == den => (j, reg),
             [Linear { reg, num: 1, den: back, plus: 0, .. }] if back > 1 => {
                 let Held::Step(k) = self.made(j, reg, 8 * width_of(self.steps[j].word) as u32)? else { return None };
-                match *self.linear(k) { [Linear { reg, bits: read, num, den: 1, plus: 0 }] if num == back && read >= bits => (k, reg), _ => return None }
+                match *self.linear(k) { [Linear { reg, num, den: 1, plus: 0, .. }] if num == back => (k, reg), _ => return None }
             }
             _ => (j, self.kept_by_code(j)?),
         };
@@ -3351,6 +3350,9 @@ mod tests {
     fn the_zero_register_is_a_constant_of_the_step_that_stored_it() {
         // str xzr, [x1]; ldr x0, [x1]; nop: the 0 is the store's, and not that of the step that reads it
         assert_eq!(values_of(&[(0xf900_003f, &[(1, 0x9000)]), (0xf940_0020, &[]), (0xd503_201f, &[(0, 0)])], X(0)), (vec![(0, 0)], End::Done));
+        // str wzr, [x1]; ldr w0, [x1]; nop: as wide as the store
+        let w = win(&[(0xb900_003f, &[(1, 0x9000)]), (0xb940_0020, &[]), (0xd503_201f, &[])]);
+        assert_eq!(constants(&w, &trace_back(&w, 2, &[Live { reg: X(0), lo: 0, hi: 4 }])), vec![Constant { at: 0, value: 0, size: 4, float: false }]);
         // str xzr, [x1]; ldr x0, [x1]; add x0, x0, #5; nop: what was added to the 0 is in the code of the add, and the 0 is what it was added to
         assert_eq!(values_of(&[(0xf900_003f, &[(1, 0x9000)]), (0xf940_0020, &[]), (0x9100_1400, &[(0, 0)]), (0xd503_201f, &[(0, 5)])], X(0)), (vec![(0, 0)], End::Done));
         // str xzr, [x1]; mov w9, #7; str w9, [x1]; ldr x0, [x1]; nop: a 7 in a zeroed word is 7, and the zeros above it are no second constant
@@ -3433,6 +3435,13 @@ mod tests {
         let w = win(&[(0x6f00_e400, &[]), (0x9e66_0008, &[]), (0x9100_0508, &[(8, 0)]), (0xd503_201f, &[(8, 1)])]);
         let t = trace_back(&w, 3, &[live(8)]);
         assert_eq!((arithmetic(&w, &t), literal(&w, &t)), (vec![2], None));
+        // movi v0.2d, #0; str xzr, [x1]; str s0, [x1]; ldr x0, [x1]; nop: a literal and the zeros above it; and without the first store, memory above it
+        let halves = |from: usize| {
+            let w = win(&[&[(0x6f00_e400, &[(1u8, 0x9000u64)][..])], &[(0xf900_003f, &[][..])][from..], &[(0xbd00_0020, &[]), (0xf940_0020, &[]), (0xd503_201f, &[])]].concat());
+            let t = trace_back(&w, w.len() - 1, &[live(0)]);
+            (t.zeros.len(), t.inputs.len(), literal(&w, &t))
+        };
+        assert_eq!((halves(0), halves(1)), ((1, 0, None), (0, 1, None)), "the literal is not all of the value");
     }
 
     #[test]
@@ -3483,13 +3492,15 @@ mod tests {
         assert_eq!(maker_of(&[(0xb940_0028, &[(1, 0x9000)][..]), (0x1100_0508, &[(8, 6)]), (0x321c_0508, &[(8, 7)]), (NOP, &[(8, 0x37)])], 8), Some(2));
         // Nothing computed it: ldr w8, [x1]
         assert_eq!(maker_of(&[(0xb940_0028, &[(1, 0x9000)][..]), (NOP, &[(8, 7)])], 32), None);
-        // add w10, w10, #1 (201); lsl w8, w10, #16; lsr w8, w8, #16: two shifts that cut a register to 16 bits hand the 16 on. Other shifts do not
+        // add w10, w10, #1 (201); lsl w8, w10, #16; lsr w8, w8, #16: two shifts that cut a register to 16 bits hand on a number that fits them. Other shifts
+        // do not, though of 0 they make a 0
         let shifted = |right: u32, bits: u32, before: u64, to: u64| {
-            maker_of(&[(0xb940_002a, &[(1, 0x9000)][..]), (0x1100_054a, &[(10, before - 1)]), (0x5310_3d48, &[(10, before)]), (right, &[(8, before << 16 & 0xffff_ffff)]), (NOP, &[(8, to)])], bits)
+            maker_of(&[(0xb940_002a, &[(1, 0x9000)][..]), (0x1100_054a, &[(10, before.wrapping_sub(1))]), (0x5310_3d48, &[(10, before)]), (right, &[(8, before << 16 & 0xffff_ffff)]), (NOP, &[(8, to)])], bits)
         };
         assert_eq!(shifted(0x5310_7d08, 16, 201, 201), Some(1));
-        assert_eq!(shifted(0x5310_7d08, 32, 201, 201), Some(3), "32 bits are not handed on: the upper ones were cut");
-        assert_eq!(shifted(0x5311_7d08, 16, 402, 201), Some(3), "lsr w8, w8, #17: half of it");
+        assert_eq!(shifted(0x5310_7d08, 32, 201, 201), Some(1), "as a mask that cuts nothing hands it on");
+        assert_eq!(shifted(0x5310_7d08, 32, 0x1_00c9, 201), Some(3), "the upper ones were cut");
+        assert_eq!((shifted(0x5311_7d08, 16, 402, 201), shifted(0x5311_7d08, 16, 0, 0)), (Some(3), Some(3)), "lsr w8, w8, #17: half of it");
         // lsr w8, w8, #1 is a computation of another number
         assert_eq!(maker_of(&[(0xb940_0028, &[(1, 0x9000)][..]), (0x5301_7d08, &[(8, 14)]), (NOP, &[(8, 7)])], 32), Some(1));
         // A value in a register's upper half, or in a SIMD&FP register, is not known.

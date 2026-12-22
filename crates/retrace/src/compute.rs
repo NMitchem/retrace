@@ -204,18 +204,14 @@ impl Place {
     }
 }
 
-/// Functions of the C library that copy a string or a block from the address in their second argument to the one in their first, with loads of their own.
-/// (`stpcpy` and `stpncpy` call `memmove`.)
-const COPIERS: [&str; 6] = ["memmove", "memcpy", "memccpy", "strcpy", "strncpy", "strlcpy"];
-
-/// The name of a function of the C library without what its variants have before and after it: `memmove` for `_platform_memmove`.
-fn bare_name(function: &str) -> &str {
+/// Whether a function, by its name in the C library or a variant's (`_platform_memmove`, `memcpy$VARIANT$Zva`), copies a block: from the address in its second
+/// argument, as many bytes as its third says, which it also makes the addresses it reads at from. Those that copy a string (`strcpy`, `memccpy`) step
+/// through it, or call `memmove`.
+fn copies_a_block(function: &str) -> bool {
     let bare = function.trim_start_matches('_');
     let bare = bare.strip_prefix("platform_").unwrap_or(bare);
-    bare.split('$').next().unwrap_or(bare)
+    matches!(bare.split('$').next(), Some("memmove" | "memcpy"))
 }
-
-fn is_copier(function: &str) -> bool { COPIERS.contains(&bare_name(function)) }
 
 /// How far around a byte its number is looked for: the digits of a `u64`, a sign, and what is before that.
 const AROUND: u64 = 22;
@@ -318,7 +314,7 @@ impl Exec {
     /// From where to where the function of step `i` was copying, when it is one of the C library's that copy a block: its second and third arguments.
     pub(super) fn block_copied(&self, n: usize, steps: &[Step], i: usize) -> Option<(u64, u64)> {
         let name = self.pc_name(n, steps[i].pc);
-        let (_, offset) = name.function.as_deref().filter(|f| ["memmove", "memcpy"].contains(&bare_name(f))).zip(name.offset)?;
+        let (_, offset) = name.function.as_deref().filter(|f| copies_a_block(f)).zip(name.offset)?;
         let called = steps[..=i].iter().rev().find(|s| s.pc == steps[i].pc - offset)?;
         Some((called.x[1], called.x[1].checked_add(called.x[2])?))
     }
@@ -605,12 +601,12 @@ impl Exec {
         Ok(found)
     }
 
-    /// How the address of the load at `load` was made, and the trace of it. In a function of the C library that copies, the load's own address is the
-    /// source's plus a count of what is copied, which is no index, so the trace is of the source the function was called with.
+    /// How the address of the load at `load` was made, and the trace of it. In a function of the C library that copies a block, the load's own address is
+    /// the source's plus a count of what is copied, which is no index, so the trace is of the source the function was called with.
     fn address(&mut self, w: &mut Window, load: u64) -> Result<(Trace, Address), String> {
         let step = &w.steps[w.at(load)];
         let name = self.pc_name(w.n, step.pc);
-        let (end, seed) = match name.function.as_deref().filter(|f| is_copier(f)).zip(name.offset) {
+        let (end, seed) = match name.function.as_deref().filter(|f| copies_a_block(f)).zip(name.offset) {
             None => (load, address_seed(step)),
             Some((_, offset)) => {
                 let start = step.pc - offset;
@@ -811,7 +807,8 @@ mod tests {
         assert_eq!(texts_of(&[alone, joined, written]), [written]);
         assert_eq!(texts_of(&[alone, joined, at(20, None)]), [joined]);
         assert_eq!(texts_of(&[alone, at(20, None)]), [alone, at(20, None)]);
-        assert_eq!([bare_name("_platform_memmove"), bare_name("memcpy$VARIANT$Zva"), bare_name("app::memcpy")], ["memmove", "memcpy", "app::memcpy"]);
+        assert!(["_platform_memmove", "memcpy$VARIANT$Zva", "memcpy"].into_iter().all(copies_a_block));
+        assert!(!["_platform_strcpy", "app::memcpy", "memcpy_checked"].into_iter().any(copies_a_block));
     }
 
     /// `address_of_what` for the load that is the last of `words`, each with the registers that are not 0 before it.
