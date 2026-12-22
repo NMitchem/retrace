@@ -16,6 +16,9 @@
 //   unfollowed replaced  the same (WHOLE), and another lane of the same register is replaced (REPLACED)
 //   unfollowed refused   a `compare_exchange` finds another number than it asks for (REFUSED) and leaves the one that is there; then one is added (ADDED)
 //   unfollowed exchanged a `compare_exchange` finds the number it asks for and puts another there (EXCHANGED); then one is added (AFTER)
+//   unfollowed mixed     the text of 201 is copied (MIXED) from a table of the numbers from 100 to 999, at an index made of two numbers that are both 201: one
+//                        is added to the first (HALF), and the second is the upper half of a word (OTHER), which `explain` does not take apart
+//   unfollowed mixedback the same with the two the other way round
 //   unfollowed part      a part of the string "0123456789", whose address is read from memory, is copied (COPIED); it reads as a table of digits does
 use std::hint::black_box;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -29,6 +32,24 @@ struct Row { lanes: [u32; 8], count: u32 }
 #[repr(C)]
 #[derive(Default)]
 struct Quad { count: u32, rest: [u32; 3] }
+
+/// The three digits of each number from 100 to 999, as the `http` crate has them.
+static CODES: [u8; 2700] = codes();
+
+const fn codes() -> [u8; 2700] {
+    let (mut t, mut i) = ([0; 2700], 0);
+    while i < 900 {
+        let n = i + 100;
+        t[3 * i] = b'0' + (n / 100) as u8;
+        t[3 * i + 1] = b'0' + (n / 10 % 10) as u8;
+        t[3 * i + 2] = b'0' + (n % 10) as u8;
+        i += 1;
+    }
+    t
+}
+
+#[repr(C)]
+struct Two { first: u16, wide: [u16; 2] }
 
 #[inline(never)]
 fn ones(mask: u64) -> String {
@@ -129,6 +150,19 @@ fn exchanged(n: u32) -> u32 {
 }
 
 #[inline(never)]
+fn mixed(n: u16, m: u16, back: bool) -> String {
+    let mut t = Two { first: n, wide: [0; 2] };
+    t.first += 1; // HALF
+    unsafe { (&raw mut t.wide).cast::<u32>().write_unaligned(u32::from(m) << 16 | 1) } // OTHER
+    let t = black_box(&t);
+    let index = |n: u16| usize::from(n - 100);
+    let at = if back { index(t.wide[1]) + 2 * index(t.first) } else { index(t.first) + 2 * index(t.wide[1]) };
+    let mut s = Vec::from(&b"s="[..]);
+    s.extend_from_slice(&CODES[at..at + 3]); // MIXED
+    String::from_utf8(s).unwrap()
+}
+
+#[inline(never)]
 fn part(text: &str) -> String {
     let mut s = String::from("s=");
     s.push_str(&text[1..5]); // COPIED
@@ -151,6 +185,8 @@ fn main() {
         "replaced" => assert_eq!(replaced(black_box(48)), 48),
         "refused" => assert_eq!(refused(black_box(48)), 48),
         "exchanged" => assert_eq!(exchanged(black_box(48)), 48),
+        "mixed" => assert_eq!(mixed(black_box(200), black_box(201), false), "s=200"),
+        "mixedback" => assert_eq!(mixed(black_box(200), black_box(201), true), "s=200"),
         "part" => assert_eq!(part(black_box(&texts)[0]), "s=1235"),
         _ => panic!("unknown mode"),
     }

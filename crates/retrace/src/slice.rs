@@ -1292,7 +1292,9 @@ impl Walk<'_> {
         if of == Of::Pairs { return self.pair(index, false, place); }
         if of == Of::Triples {
             let three = in_triples(self.n).and_then(|i| self.less_100(index, i)).filter(|(times, _)| *times == 3);
-            return three.map_or(Vec::new(), |(_, numbers)| numbers);
+            let numbers = three.map_or(Vec::new(), |(_, numbers)| numbers);
+            // Where 100 was taken from two registers, the place of one is no answer when that of the other is not known.
+            return if numbers.iter().any(|&d| self.places(d).is_empty()) { Vec::new() } else { numbers };
         }
         if index.times != 1 { return Vec::new(); }
         self.exactly(index.at, index.reg, index.bits, place, digits(self.n, place, 1)).filter(|&digit| self.is_digit(digit)).into_iter().collect()
@@ -3543,6 +3545,16 @@ mod tests {
         let two = |n: u64| Seq::new(&[(4, 0x9000), (5, 0xa000)]).then(0x7940_0080, &[(0, n)]).then(0x7940_00a1, &[(1, n)]).then(0x5101_9008, &[(8, n - 100)])
             .then(0x5101_9029, &[(9, n - 100)]).then(0x8b28_2528, &[(8, 3 * (n - 100))]);
         for n in [100, 201] { assert_eq!(last(to_entry(two(n), 3 * (n - 100)), n), None, "{n}: two places"); }
+        // The same where one of the two places is not known, a half of a wider constant: ldrh w0, [x4]; mov w1, #1; movk w1, #<n>, lsl #16; str w1, [sp, #8];
+        // ldrh w1, [sp, #10]; sub w8, w0, #100; sub w9, w1, #100; then add x8, x9, w8, uxth #1, or with the two the other way round add x8, x8, x9, lsl #1
+        for (n, word) in [(100u64, 0x8b28_2528u32), (201, 0x8b28_2528), (100, 0x8b09_0508), (201, 0x8b09_0508)] {
+            let half = Seq::new(&[(31, 0x8000), (4, 0x9000)]).then(0x7940_0080, &[(0, n)]).then(mov(1, 1), &[(1, 1)]).then(0x72a0_0001 | (n as u32) << 5, &[(1, n << 16 | 1)])
+                .then(0xb900_0be1, &[]).then(0x7940_17e1, &[(1, n)]).then(0x5101_9008, &[(8, n - 100)]).then(0x5101_9029, &[(9, n - 100)]);
+            assert_eq!(last(to_entry(half.then(word, &[(8, 3 * (n - 100))]), 3 * (n - 100)), n), None, "{n}, {word:08x}: a place and one that is not known");
+        }
+        // The index of 103 by itself, which is three times it: mov w0, #103; sub w8, w0, #100; umull x8, w8, w8. Nothing says which factor is the 3.
+        let squared = Seq::new(&[]).then(mov(0, 103), &[(0, 103)]).then(0x5101_9008, &[(8, 3)]).then(0x9ba8_7d08, &[(8, 9)]);
+        assert_eq!(last(to_entry(squared, 9), 103), None, "an index times itself");
         // The low byte of an index that has more: and x9, x8, #0xff
         let cut = |n: u64| to_entry(less_one_plus_flag(n).then(0x5101_9008, &[(8, n - 100)]).then(0x9240_1d09, &[(9, (n - 100) & 0xff)]).then(0x8b09_0528, &[(8, 3 * ((n - 100) & 0xff))]), 3 * ((n - 100) & 0xff));
         assert_eq!([201, 355, 356, 457].map(|n| last(cut(n), n)), [Some(Held::Step(4)), Some(Held::Step(4)), None, None]);
