@@ -881,6 +881,7 @@ impl Exec {
         for (pi, p) in panics.iter().take(EXPLAIN_PANIC_CAP).enumerate() {
             let t = get_u64(p, "thread").unwrap_or(0);
             let (n, k) = pos_of(p);
+            self.budget.borrow_mut().pause();
             let frames = get(p, "frames").cloned().unwrap_or(J::Null);
             let own = own_frame(&frames).and_then(|i| match &frames { J::Arr(fs) => fs.get(i).cloned(), _ => None });
             line(out, format_args!("retrace: panic on thread {t} at ({n}, {k})"))?;
@@ -993,14 +994,12 @@ impl Exec {
                             op.push(("size", J::UInt(size)));
                             line(out, format_args!("retrace:   left is a value of type {t} at {addr:#x} ({size} bytes)"))?;
                         }
-                        // A later panic's seek is not made for a search that will be refused.
-                        let may = self.budget.borrow().may_search();
-                        let found = may.and_then(|()| self.cmd_goto(n as usize, k, &mut std::io::sink())).and_then(|()| {
+                        let found = self.cmd_goto(n as usize, k, &mut std::io::sink()).and_then(|()| {
                             let message = messages.get(pi).and_then(Option::as_deref);
                             let followed = followed.unwrap_or_else(|| Followed::operand(t, self.sess().read_mem_prefix(faddr, size as usize), message));
                             self.cmd_last_write(&Operand::Addr(faddr), Some(size), &mut std::io::sink()).map(|extra| (extra, followed))
                         });
-                        // The first panic's seek and last write are the question itself; what is done from here on is counted.
+                        // That was the panic's own question; what is done from here on is its chase, which is counted.
                         self.budget.borrow_mut().begin();
                         match found {
                             Ok((extra, followed)) => {
@@ -1135,8 +1134,6 @@ impl Exec {
                 let ty = if listed.is_ok() { listed } else { self.assert_left_type(start) };
                 jp.push(("operand", J::Obj(not_found(out, &ty)?)));
             }
-            // Also where the first panic had no operand to search for.
-            self.budget.borrow_mut().begin();
             let missing = match further { Some(m) => m, None => self.missing_lines_at(answer.0, answer.1)? };
             say_once(out, &mut said, missing)?;
             jpanics.push(J::Obj(jp));
@@ -1297,7 +1294,7 @@ fn get_str_of(fields: &[(&'static str, J)], key: &str) -> String {
 const WINDOW_MAX: u64 = 524_288;
 /// How much longer a window is made each time it has to grow.
 const WINDOW_GROWTH: u64 = 8;
-/// The instructions one whole `explain` may step beyond its first answer, shared by its panics, its crossings and its arithmetic. Task 0 measured
+/// The instructions the chases of one whole `explain` may step, shared by its panics, its crossings and its arithmetic. Task 0 measured
 /// 510,000 instructions a second (a release build, a quiet Mac, small and large recordings alike), and 25 s of that is 12,750,000, taken to two
 /// digits. Nothing here may read a clock, so this is how all the chases of one `explain` end in time.
 const EXPLAIN_BUDGET: u64 = 12_000_000;
@@ -1314,9 +1311,10 @@ fn window_starts(k: u64) -> impl Iterator<Item = u64> {
 /// Where the window that ends at `k` and starts at `k0` starts once it has grown. `None` when it cannot: it starts its landmark, or is the longest.
 fn grown(k: u64, k0: u64) -> Option<u64> { window_starts(k).find(|&from| from < k0) }
 
-/// What one `explain` has stepped and may still step. Every instruction it single-steps after the first panic's own seek and `last-write` is counted,
-/// whoever steps it, and a second time when it is stepped a second time, because that takes the time again. Outside an `explain` there is no limit, so
-/// that `last-write` alone has none.
+/// What one `explain` has stepped and may still step. Each panic has its own question, which is its seek, the reading of its operand and the
+/// operand's `last-write`, and that is neither counted nor refused. Every instruction single-stepped for a chase is counted, whoever steps it, and a
+/// second time when it is stepped a second time, because that takes the time again. Outside an `explain` there is no limit, so that `last-write` alone
+/// has none.
 ///
 /// In a build with debug assertions, `RETRACE_EXPLAIN_STEPS` sets the budget of an `explain`, for the tests. A release build ignores it.
 pub(crate) struct Budget {
@@ -1338,8 +1336,11 @@ impl Budget {
 
     fn of(total: u64) -> Budget { Budget { left: total, spent: 0, counting: false, had: BTreeMap::new() } }
 
-    /// Count from here on: the first panic has its answer.
+    /// Count from here on: a panic's own question is answered, and what follows is its chase.
     pub(crate) fn begin(&mut self) { self.counting = true; }
+
+    /// Count and refuse nothing until `begin`: a panic's own question is made always.
+    pub(crate) fn pause(&mut self) { self.counting = false; }
 
     /// Count `insns` that were stepped.
     pub(crate) fn charge(&mut self, insns: u64) {
@@ -1381,9 +1382,9 @@ mod budget_tests {
 
     fn begun(total: u64) -> Budget { let mut b = Budget::of(total); b.begin(); b }
 
-    /// Nothing is counted before the first panic has its answer: that is the question itself.
+    /// Nothing is counted while a panic's own question is made, the first one's or a later one's.
     #[test]
-    fn what_is_stepped_for_the_first_answer_is_free() {
+    fn what_is_stepped_for_a_panics_own_question_is_free() {
         let mut b = Budget::of(100);
         b.charge(1_000_000);
         b.may_search().unwrap();
@@ -1391,6 +1392,14 @@ mod budget_tests {
         b.begin();
         b.charge(40);
         assert_eq!((b.left, b.spent), (60, 40));
+        // The next panic's question is made though nothing may be left, and takes nothing.
+        b.charge(1_000);
+        b.pause();
+        b.charge(1_000_000);
+        b.may_search().unwrap();
+        b.begin();
+        assert_eq!((b.left, b.spent), (0, 1_040));
+        assert!(b.may_search().is_err());
     }
 
     /// A window is asked about before it is made: it needs what lies between it and the nearest place an earlier one was reached from, and one that

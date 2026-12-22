@@ -237,8 +237,8 @@ fn explain_gives_up_far_into_the_run() {
 }
 
 /// Three tests that fail alike, each with a loop of 100,000 instructions before the store it asserts on, and a budget, set by the seam, that the first
-/// one's chase nearly spends: the first is answered in full, the second has its last write and stops in its chase, and the third has its panic and
-/// operand and says why it has no last write.
+/// one's chase nearly spends: the first is answered in full, and the others have their panic, operand and last write, which are never refused, and
+/// say why their chase did not go on.
 #[test]
 fn the_first_of_three_panics_is_answered_in_full() {
     if skip("the_first_of_three_panics_is_answered_in_full") { return; }
@@ -256,7 +256,7 @@ fn the_first_of_three_panics_is_answered_in_full() {
     assert_eq!(code, Some(101), "cargo's failing exit:\n{out}");
     let pairs = saved_after_running(&out);
     let (_, trace) = pairs.iter().find(|(r, _)| r.contains("unittests")).unwrap_or_else(|| panic!("{pairs:?}\n{out}"));
-    let r = util::run_bounded(util::bin(), &["debug", trace, "--script", "explain"], &[("RETRACE_EXPLAIN_STEPS", "300000")], 200);
+    let r = util::run_bounded(util::bin(), &["debug", trace, "--script", "explain"], &[("RETRACE_EXPLAIN_STEPS", "150000")], 200);
     assert_eq!(r.code, Some(0), "{}", r.stderr);
     let text = String::from_utf8_lossy(&r.stdout).into_owned();
     let blocks: Vec<&str> = text.split("retrace: panic on thread ").skip(1).collect();
@@ -269,8 +269,8 @@ fn the_first_of_three_panics_is_answered_in_full() {
         let count = |start: &str| block.lines().filter(|l| l.starts_with(start)).count();
         let written = block.lines().filter(|l| l.starts_with("retrace:   last write: ") && l.contains(&want)).count();
         let stopped = count("retrace:   could not follow it further: too far into the run (");
-        let unsearched = count("retrace:   could not find the last write: too far into the run (");
-        assert_eq!((written, stopped, unsearched), [(1, 0, 0), (1, 1, 0), (0, 0, 1)][i], "panic {i}:\n{text}");
+        assert_eq!((written, stopped), (1, usize::from(i > 0)), "panic {i}:\n{text}");
+        assert_eq!(count("retrace:   could not find the last write"), 0, "panic {i}:\n{text}");
         if i == 0 { assert!(block.contains("retrace:   99 was computed from 3 values at "), "{text}"); }
     }
 }
