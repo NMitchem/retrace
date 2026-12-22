@@ -84,6 +84,18 @@ fn main() {
             let _ = c.wait();
             print!("killedlate: {first}");
         }
+        // A server that is left running and had started a program of its own: starts `clitool spin`, waits for its first
+        // line, says it serves, then runs on. Neither is stopped or waited for.
+        "serve" => {
+            let me = std::env::current_exe().expect("current_exe");
+            let mut c = Command::new(me).arg("spin").stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped()).spawn().expect("spawn clitool spin");
+            let mut first = String::new();
+            std::io::BufReader::new(c.stdout.take().expect("the child's stdout")).read_line(&mut first).expect("read the child's line");
+            println!("serving");
+            let n: u64 = std::env::var("CLITOOL_SPINS").ok().and_then(|v| v.parse().ok()).unwrap_or(1000);
+            for _ in 0..n { let _ = std::fs::metadata("/"); }
+        }
         "argv0" => println!("{}", std::env::args().next().unwrap_or_default()),
         "env" => println!("{}", std::env::var("CLITOOL_X").unwrap_or_default()),
         other => { eprintln!("unknown mode {other:?}"); std::process::exit(64); }

@@ -390,12 +390,24 @@ The first landmark is where the child's own recording ends, and the one in paren
 has its `kill`. A recording moved away from its parent's, or one the parent's recording shows no kill for, gets the first
 form.
 
+A child process that is still running when the program that started it ends, a server a test never stopped for one, ends
+the same way under `retrace test`, which ends what still runs: its recording is kept with the others and stops where the
+process was. When the parent's recording has its ending, started the child, and neither killed it nor collected its exit,
+the line says so:
+
+    retrace: incomplete recording: it ends at landmark 422, where its process was still running when the program that started it ended (orders.4242.retrace) - see https://github.com/NMitchem/retrace/blob/main/docs/walls.md#incomplete-recordings
+
+Plain `retrace record --children` ends nothing that would go on by itself. There such a child is reported as not fully
+recorded, `it was still running when the program that started it ended`, and goes on recording until it ends.
+
 `retrace debug` and `retrace gdbserver` open every incomplete recording whose records are intact, walled, killed or
-stopped, and say how it ends. In `retrace debug`'s summary the line `ended: ...` has one of three forms, and in JSON
+stopped, and say how it ends. In `retrace debug`'s summary the line `ended: ...` has one of four forms, and in JSON
 the summary has an `ended` object in place of `ending`:
 
 - `killed by the program that started it (<parent> at landmark <m>)`, in JSON `{"kind": "killed", "parent": "...",
   "at": <m>, "landmark": <n>}`;
+- `still running when the program that started it ended (<parent>)`, in JSON `{"kind": "left_running",
+  "parent": "...", "landmark": <n>}`;
 - `stopped at a wall: <the wall>`, in JSON `{"kind": "wall", "line": "..."}`, when replay meets the wall itself, as in
   the second line above;
 - `it stops without an ending: its process was killed, or its recorder stopped`, in JSON
@@ -405,7 +417,8 @@ the summary has an `ended` object in place of `ending`:
 A kill the parent's recording shows is what ended the process, and the first form is the answer even when replay also
 meets a wall at the end: a process killed while it waited in a call nothing would wake (a `pause`, say) ends at the
 deadlock wall in replay. A signal counts as a kill when its default action ends the process, SIGKILL included; a
-SIGSTOP, SIGTSTP, SIGCONT, SIGTTIN or SIGTTOU the parent sent does not.
+SIGSTOP, SIGTSTP, SIGCONT, SIGTTIN or SIGTTOU the parent sent does not. A process left running while it waited in such
+a call ends at the deadlock wall in replay too, and the second form is its answer; at any other wall the wall is.
 
 Positions run to the last record. A command that needs a position past it (`continue`, a step into it, a `goto` beyond
 it) stops at the last record and prints `the recording ends here: <how>`, with the same text, and `gdbserver` answers

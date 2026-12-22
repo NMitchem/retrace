@@ -513,9 +513,9 @@ pub(crate) struct Exec {
     start_cands: Vec<String>,
     /// M63b: the recording's recorded children (direct ones), read on the first `summary` or `explain` and kept.
     children: Option<Vec<crate::childsum::Child>>,
-    /// M66 D9: whether the program that started this recording's process killed it (`ending::killed_given`), read on the
-    /// first stop at the end of a recording without one and kept.
-    killed: Option<Option<(std::path::PathBuf, usize)>>,
+    /// M66 D9: what the recording of the program that started this process shows became of it (`ending::parent_given`),
+    /// read on the first stop at the end of a recording without one and kept.
+    by_parent: Option<Option<crate::ending::ByParent>>,
     /// M65 D9: set while a `last-write` runs as the sender-side half of another, which then follows no further
     /// connection: a relay reports its own `received` and `sent` and nests no deeper.
     nested: bool,
@@ -586,7 +586,7 @@ impl Exec {
         Ok(Exec {
             trace, run, budget: Rc::new(RefCell::new(chase::Budget::unlimited())), pins: Vec::new(), pin_budget: CHECKPOINT_BYTE_BUDGET, session: Some(session), n: 1, k: 0,
             breakpoints: Vec::new(), watches: Vec::new(), phase: Phase::Bp, cache, readables, epochs,
-            sources, start_cands, unconfirmed: Vec::new(), children: None, killed: None, nested: false, beside: false,
+            sources, start_cands, unconfirmed: Vec::new(), children: None, by_parent: None, nested: false, beside: false,
         })
     }
 
@@ -687,10 +687,10 @@ impl Exec {
         if matches!(outcome, Outcome::Exit { .. } | Outcome::Crash { .. } | Outcome::Signal { .. }) { return None; }
         let own = self.cache.decoded(&self.trace).ok()?;
         // The parent's recording is read once per session, not at every stop at the end.
-        if self.killed.is_none() {
-            self.killed = Some(crate::ending::killed_given(&self.trace, &own, &self.run));
+        if self.by_parent.is_none() {
+            self.by_parent = Some(crate::ending::parent_given(&self.trace, &own, &self.run));
         }
-        crate::ending::ended_with(outcome, self.killed.clone().flatten(), own.events().len())
+        crate::ending::ended_with(outcome, self.by_parent.clone().flatten(), own.events().len())
     }
 
     /// M66 (D9): `ended_of`'s text, for the gdb-remote server's stop at a terminal it has just parked on.
