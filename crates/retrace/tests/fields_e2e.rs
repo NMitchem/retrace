@@ -130,3 +130,14 @@ fn upper(program: &str) {
 }
 #[test] fn a_capital_was_made_of_the_letter_in_the_debug_build() { upper(retrace_guest::FIELDS); }
 #[test] fn a_capital_was_made_of_the_letter_in_the_optimised_build() { upper(retrace_guest::FIELDS_O); }
+
+/// Nothing is added where a zero is that the code put in the array, by a vector register or not: the line of the subtraction is the answer.
+fn pending(program: &str) {
+    let Some(a) = explained(program, "pending") else { return };
+    assert_eq!(a.steps(), ["computed 99 from 500, 401"], "{}", a.text());
+    let line = marker_line("rs/fields.rs", "BALANCE");
+    let said: Vec<&String> = a.text.iter().filter(|l| l.starts_with("retrace:   99 was computed from 2 values at ")).collect();
+    assert!(matches!(said.as_slice(), [l] if l.ends_with(&format!("rs/fields.rs:{line}:"))), "line {line}:\n{}", a.text());
+}
+#[test] fn an_added_zero_of_an_array_the_code_cleared_is_no_computation_in_the_debug_build() { pending(retrace_guest::FIELDS); }
+#[test] fn an_added_zero_of_an_array_the_code_cleared_is_no_computation_in_the_optimised_build() { pending(retrace_guest::FIELDS_O); }

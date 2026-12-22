@@ -951,8 +951,9 @@ impl Walk<'_> {
         let (theirs, ours) = (trace(other), trace(reg));
         let known = self.made(j, other, 8 * width as u32).is_some();
         let plain = by_the_code(&theirs);
-        // `made` has no answer for a zero of the zero register: with nothing of data in a finished trace, and no step, that is what it is.
-        let zero = plain && theirs.end == End::Done && theirs.trail.is_empty();
+        // `made` has no answer for the zero register's zero, or for the constant that an instruction filled a vector register with: with nothing of data in a
+        // finished trace, and no other step, it is one of those.
+        let zero = plain && theirs.end == End::Done && theirs.trail.iter().all(|&i| vector_constant(self.steps[i].word));
         let through = match self.made(j, reg, 8 * width as u32) {
             Some(Held::Step(k)) => theirs.trail.contains(&k),
             made => made.is_some(),
@@ -3780,6 +3781,13 @@ mod tests {
         // the store, does not, and one that a register held before the window is not known to be the code's
         let by_zero = [(0xb900_043f, &[(1u8, 0x9000u64), (9, 0)][..]), (0xb940_0028, &[(1, 0x9000), (9, 0)]), (0x1100_1908, &[(8, 1)]), (0xb940_0429, &[(8, 7)]), (0x0b09_0108, &[(9, 0)]), (NOP, &[])];
         assert_eq!((maker_of(&by_zero, 32), maker_of(&by_zero[1..], 32)), (Some(2), Some(3)));
+        // movi v0.2d, #0; str s0, [x1, #4]: the same, where the code stored it from a vector register. movi v0.2s, #1 is a 1, and a factor
+        let from_vector = |movi: u32, last: u32, held: u64| {
+            let cleared = [(movi, &[(1u8, 0x9000u64)][..]), (0xbd00_0420, &[(1, 0x9000)])];
+            let after = [(0xb940_0028, &[(1u8, 0x9000u64)][..]), (0x1100_1908, &[(8, 1)]), (0xb940_0429, &[(8, 7)]), (last, &[(9, held)]), (NOP, &[])];
+            maker_of(&[&cleared[..], &after].concat(), 32)
+        };
+        assert_eq!((from_vector(0x6f00_e400, 0x0b09_0108, 0), from_vector(0x0f00_0420, 0x1b09_7d08, 1)), (Some(3), Some(3)));
         let w = win(&[&by_zero[1..3], &by_zero[4..]].concat());
         let n = Num { neg: false, abs: 0 };
         assert_eq!(Walk { steps: &w, n: &n, looks: 0, depth: 0, done: HashMap::new(), made: HashMap::new(), neutral: HashMap::new() }.kept_by_code(2), None);
