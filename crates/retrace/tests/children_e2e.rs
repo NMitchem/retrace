@@ -12,7 +12,7 @@
 // root, and a sibling given descriptor 3, run natively with their reasons. Every CLI run is bounded; each test
 // removes its own trace directory. Skips loudly without cargo.
 // A child still running when the program that started it ends (a server std's `Child` never stopped): under `retrace
-// test` it is no gap and its recording is kept, and says that its parent's program ended without stopping or collecting
+// test` it is no gap and its recording is kept, and says that its parent's program ended without killing or collecting
 // it; under plain `record --children` it goes on and `record` says it was still running.
 // M66 (D9): a child its program killed after it had recorded something keeps its recording under its final name, and
 // `debug` opens it, saying that the program that started it killed it and where (the parent's landmark), as `replay`'s
@@ -791,11 +791,11 @@ fn end_native_leftovers(program: &str) -> Vec<String> {
     ended
 }
 
-/// What a child that its parent's program ended without stopping or collecting says, from the three commands that say how
+/// What a child that its parent's program ended without killing or collecting says, from the three commands that say how
 /// a recording ended.
 fn assert_uncollected(parent: &Path, child: &Path) {
     let parent_name = parent.file_name().unwrap().to_str().unwrap();
-    let said = format!("the program that started it ({parent_name}) ended without stopping it or collecting its exit");
+    let said = format!("the program that started it ({parent_name}) ended without killing it or collecting its exit");
     let v = summary_json(child);
     assert_eq!(v["ended"]["kind"], "stopped", "{v}");
     assert_eq!(v["ended"]["parent"], parent_name, "{v}");
@@ -803,7 +803,7 @@ fn assert_uncollected(parent: &Path, child: &Path) {
     let r = replay(child);
     assert_eq!(r.code, Some(4), "{}", r.stderr);
     let replayed = format!("it ends at landmark {landmark}, where its process stops: the program that started it ({parent_name}) \
-        ended without stopping it or collecting its exit");
+        ended without killing it or collecting its exit");
     assert!(r.stderr.contains(&replayed), "{}", r.stderr);
     let p = summary_json(parent);
     assert_eq!(p["children"][0]["ended"], format!("stops without an ending: {said}").as_str(), "{p}");
@@ -933,15 +933,12 @@ fn explain_names_the_line_of_a_server_that_was_left_running() {
     remove_fixture_copy(&src);
 }
 
-/// A server that exits by itself after one request, and a test whose guard kills it a moment later: the kill lands
-/// while the server's recorder is writing its final snapshot. What it had written up to its ending is kept, reads as
-/// killed by the test, and `explain` names the server's line. The window is held by the recording itself: the server
-/// ends with 200 MiB still allocated, and the test fails once that recording has its `Exit` record.
-#[test]
-fn a_server_killed_while_it_writes_its_end_keeps_its_recording() {
-    let name = "a_server_killed_while_it_writes_its_end_keeps_its_recording";
-    let Some(cargo) = cargo_path() else { util::announce(&format!("SKIPPED {name}: cargo did not run. This gate did NOT run.")); return };
-    let src = copy_fixture(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/orders/Cargo.toml"), "orders-oneshot");
+/// `examples/orders` made a server that handles one request and ends with 200 MiB still allocated, then does `ending`; its
+/// test, which keeps the guard that kills the server, fails once the server's recording holds the record of tag
+/// `tag_of_ending` (`Event::Exit` is 2, `Event::Crash` 3), so the kill lands while the final snapshot is written. The copy,
+/// and its test binary.
+fn oneshot_orders(cargo: &str, tag: &str, ending: &str, tag_of_ending: u32) -> (PathBuf, String) {
+    let src = copy_fixture(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/orders/Cargo.toml"), tag);
     let edit = |file: &str, from: &str, to: &str| {
         let p = src.join(file);
         let text = std::fs::read_to_string(&p).unwrap();
@@ -949,22 +946,24 @@ fn a_server_killed_while_it_writes_its_end_keeps_its_recording() {
         std::fs::write(&p, text.replacen(from, to, 1)).unwrap();
     };
     edit("src/main.rs", "        handle(stream?)?;\n", "        handle(stream?)?;\n        break;\n");
-    edit("src/main.rs", "    }\n    Ok(())\n}", "    }\n    std::mem::forget(std::hint::black_box(vec![7u8; 200 << 20]));\n    Ok(())\n}");
+    edit("src/main.rs", "    }\n    Ok(())\n}",
+        &format!("    }}\n    std::mem::forget(std::hint::black_box(vec![7u8; 200 << 20]));\n{ending}    Ok(())\n}}"));
     edit("tests/orders.rs", "    let status: u16", r#"    if let Some(dir) = std::env::var_os("ORDERS_WAIT_DIR") {
         let name = format!(".child-{}.retrace.partial", server.0.id());
         let mut at = 0;
         // Natively there is no recording, and the server has soon ended.
         while server.0.try_wait().unwrap().is_none() {
             let trace = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).find(|p| p.to_str().unwrap().ends_with(&name));
-            if trace.is_some_and(|p| has_exit(&p, &mut at)) { break; }
+            if trace.is_some_and(|p| has_ending(&p, &mut at)) { break; }
         }
     }
     let status: u16"#);
     let test = src.join("tests/orders.rs");
     let mut text = std::fs::read_to_string(&test).unwrap();
-    // Whether a recording has its `Exit` record (tag 2), walking the records from where the last look stopped.
+    // Whether a recording has its ending record, walking the records from where the last look stopped.
+    text.push_str(&format!("\nconst ENDING: u32 = {tag_of_ending};\n"));
     text.push_str(r#"
-fn has_exit(path: &std::path::Path, at: &mut u64) -> bool {
+fn has_ending(path: &std::path::Path, at: &mut u64) -> bool {
     use std::io::{Seek, SeekFrom};
     let mut f = std::fs::File::open(path).unwrap();
     let len = f.metadata().unwrap().len();
@@ -976,7 +975,7 @@ fn has_exit(path: &std::path::Path, at: &mut u64) -> bool {
     while *at + 16 <= len {
         f.seek(SeekFrom::Start(*at)).unwrap();
         f.read_exact(&mut head).unwrap();
-        if u32::from_le_bytes(head[12..].try_into().unwrap()) == 2 { return true; }
+        if u32::from_le_bytes(head[12..].try_into().unwrap()) == ENDING { return true; }
         let body = u64::from_le_bytes(head[..8].try_into().unwrap());
         if body > len - *at - 12 { break; }
         *at += 12 + body;
@@ -990,6 +989,18 @@ fn has_exit(path: &std::path::Path, at: &mut u64) -> bool {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let binary = String::from_utf8_lossy(&o.stdout).lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
         .find(|v| v["target"]["kind"][0] == "test").and_then(|v| v["executable"].as_str().map(String::from)).expect("the test binary");
+    (src, binary)
+}
+
+/// A server that exits by itself after one request, and a test whose guard kills it a moment later: the kill lands
+/// while the server's recorder is writing its final snapshot. What it had written up to its ending is kept, reads as
+/// killed by the test, and `explain` names the server's line. The window is held by the recording itself: the server
+/// ends with 200 MiB still allocated, and the test fails once that recording has its `Exit` record.
+#[test]
+fn a_server_killed_while_it_writes_its_end_keeps_its_recording() {
+    let name = "a_server_killed_while_it_writes_its_end_keeps_its_recording";
+    let Some(cargo) = cargo_path() else { util::announce(&format!("SKIPPED {name}: cargo did not run. This gate did NOT run.")); return };
+    let (src, binary) = oneshot_orders(&cargo, "orders-oneshot", "", 2);
     let line = 1 + std::fs::read_to_string(src.join("src/main.rs")).unwrap().lines().position(|l| l.contains("// one more item")).unwrap();
 
     let dir = fresh_dir("rt-oneshot");
@@ -1016,6 +1027,52 @@ fn has_exit(path: &std::path::Path, at: &mut u64) -> bool {
         "{}", replayed.stderr);
     let _ = std::fs::remove_dir_all(&dir);
     remove_fixture_copy(&src);
+}
+
+/// A server that replies and then writes through a null pointer, and a guard that kills it while its recorder is writing
+/// that crash down: the crash is not cut out of the recording to make a kill of it. The run is not kept, and the line says
+/// what the server did.
+#[test]
+fn a_server_killed_while_its_crash_is_recorded_is_not_called_killed_by_the_test() {
+    let name = "a_server_killed_while_its_crash_is_recorded_is_not_called_killed_by_the_test";
+    let Some(cargo) = cargo_path() else { util::announce(&format!("SKIPPED {name}: cargo did not run. This gate did NOT run.")); return };
+    let (src, binary) = oneshot_orders(&cargo, "orders-crash",
+        "    // SAFETY: none: the fault this server exists to make.\n    unsafe { std::ptr::write_volatile(std::ptr::null_mut::<u8>(), 1); }\n", 3);
+    let server = Path::new(&binary).parent().unwrap().parent().unwrap().join("orders");
+    let dir = fresh_dir("rt-crash");
+    let before = reports();
+    let r = retrace_test_with(&binary, &["--exact", "an_order_is_accepted", "--test-threads=1"], &dir,
+        &[("RETRACE_CHILDREN", "1"), ("ORDERS_WAIT_DIR", dir.to_str().unwrap())]);
+    end_native_leftovers(server.to_str().unwrap());
+    // The native run's server crashed too; its report is written a moment later.
+    for _ in 0..100 {
+        let mine: Vec<String> = reports().into_iter().flatten()
+            .filter(|n| n.starts_with("orders") && before.as_ref().is_some_and(|b| !b.contains(n))).collect();
+        if !mine.is_empty() { remove_reports(&mine); break; }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(r.stderr.lines().any(|l| l.starts_with("retrace: not recorded (a child process, orders, stopped at: \
+        it was killed while its crash (SIGSEGV) was being recorded)")), "{}", r.stderr);
+    assert_eq!(running_with(&dir), 0, "no recorder is left");
+    assert_eq!(names_in(&dir), Vec::<String>::new());
+    let _ = std::fs::remove_dir_all(&dir);
+    remove_fixture_copy(&src);
+}
+
+/// A child ended before its recorder had written anything was still a child the test started: the rerun's line says that
+/// none of them could be kept, not that there was none.
+#[test]
+fn a_rerun_whose_child_left_nothing_to_open_does_not_say_it_started_none() {
+    let Some(f) = have("a_rerun_whose_child_left_nothing_to_open_does_not_say_it_started_none") else { return };
+    let dir = fresh_dir("rr-stalled");
+    let r = retrace_test_raw(f, "leftstalled", &dir, &[]);
+    assert_eq!(r.code, Some(101), "{}", r.stderr);
+    assert_eq!(rerun_lines(&r.stderr), vec![format!("{BEFORE}leftstalled"),
+        "retrace: failed again: leftstalled, but no recording of its child processes could be kept; the recording kept is the first run's".to_string()],
+        "{}", r.stderr);
+    assert_eq!(running_with(&dir), 0);
+    nothing_left(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The budget kills the whole group: the test's child recorder dies with the recorder, and no file is left.

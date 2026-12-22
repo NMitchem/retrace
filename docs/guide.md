@@ -228,7 +228,7 @@ these forms, in place of `exited with <code>` and `killed by <signal>`:
 ended: killed by the program that started it (t.bin.child-60062.retrace at landmark 433)
 ended: stopped at a wall: <the wall>
 ended: it stops without an ending: its process was killed, or its recorder stopped
-ended: it stops without an ending: the program that started it (orders.4242.retrace) ended without stopping it or collecting its exit
+ended: it stops without an ending: the program that started it (orders.4242.retrace) ended without killing it or collecting its exit
 ```
 
 The first is a child its program killed: under `record --children` the child's recording is kept beside the parent's,
@@ -236,7 +236,7 @@ and the parent's summary lists the child in nearly the same words (the last two 
 is a program that stopped at a wall `retrace replay` meets itself too (the deadlock wall, for one), with the line
 `retrace record` printed. The third is a recorder that stopped of its own bug, or at a wall only `retrace record` meets
 (`chroot`, for one), which can't be told from a process killed from outside. The fourth is such a recording of a child
-whose parent's program ended without stopping it or collecting its exit, as when a failing test never stops its server:
+whose parent's program ended without killing it or collecting its exit, as when a failing test never stops its server:
 `retrace test` ends the server and keeps its recording up to there. With `--json` the summary has an `ended` object in
 place of `ending`: `{"kind": "killed", "parent": …, "at": …, "landmark": …}`, `{"kind": "wall", "line": …}` or
 `{"kind": "stopped", "landmark": …}`, the last with a `parent` in the fourth case.

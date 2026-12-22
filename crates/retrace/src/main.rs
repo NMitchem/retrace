@@ -498,6 +498,11 @@ fn record(a: &[String]) -> i32 {
     }
     #[cfg(debug_assertions)]
     let forced_err = debug_failure.as_deref() == Some("err");
+    // The control for a child that is ended before its recorder has made its file; debug builds only, as above.
+    #[cfg(debug_assertions)]
+    if r.child && std::env::var_os("RETRACE_DEBUG_CHILD_STALL").is_some() {
+        std::thread::sleep(std::time::Duration::from_secs(600));
+    }
     #[cfg(not(debug_assertions))]
     let forced_err = false;
     // M63b: the program's own child binaries are recorded beside it, under the directory of its cargo target (or
@@ -616,7 +621,7 @@ fn replay(a: &[String]) -> i32 {
     if let Err(code) = host_pin(trace) { return code; }
     match retrace_core::replay_opts(Path::new(trace), Some(Box::new(LiveOutput::default()))) {
         Ok(mut r) => {
-            // M66 (D9): the incomplete line of a process its parent killed, or neither stopped nor collected, says so, in place of `landmark <n> (pc <hex>)`.
+            // M66 (D9): the incomplete line of a process its parent killed, or neither killed nor collected, says so, in place of `landmark <n> (pc <hex>)`.
             // `ending::ended_with` decides, as it does for `debug` and the gdbserver.
             if let Some(at) = ending::replay_by_parent(Path::new(trace), &r.outcome) {
                 r.outcome = retrace_core::Outcome::Incomplete(at);

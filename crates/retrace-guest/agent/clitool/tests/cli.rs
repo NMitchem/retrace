@@ -240,3 +240,13 @@ fn wallbeside() {
     let o = tool().arg("bind").output().unwrap();
     assert!(o.status.success());
 }
+
+/// Fails at once beside a child whose recorder has not made its file yet (`RETRACE_DEBUG_CHILD_STALL`, retrace's own
+/// control, which the child itself ignores and which holds its recorder there).
+#[test]
+#[allow(clippy::zombie_processes)]
+fn leftstalled() {
+    let _c = tool().arg("ok").env("RETRACE_DEBUG_CHILD_STALL", "1").stdin(Stdio::null()).stdout(Stdio::null())
+        .stderr(Stdio::null()).spawn().unwrap();
+    panic!("leftstalled");
+}

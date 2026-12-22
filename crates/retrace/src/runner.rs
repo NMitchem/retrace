@@ -686,13 +686,16 @@ pub fn run(a: &[String]) -> i32 {
                     let n = again_names(ran.as_deref(), st2.as_ref().map_or(&[][..], |x| x.failed_tests.as_slice()));
                     match classify(&r.waited, &st2, budget) {
                         Class::Failure => {
-                            if hidden_family(&dir, &rstem).iter().any(|p| p.file_name().and_then(OsStr::to_str).is_some_and(|named| named.contains(".child-") && named.ends_with(".retrace.partial"))
-                                && crate::childrec::keepable(p)) {
+                            let mut children = hidden_family(&dir, &rstem);
+                            children.retain(|p| p.file_name().and_then(OsStr::to_str).is_some_and(|named| named.contains(".child-") && named.ends_with(".retrace.partial")));
+                            if children.iter().any(|p| crate::childrec::keepable(p)) {
                                 say(&format!("retrace: failed again{n}; the recording kept has its child processes"));
                                 let _ = std::fs::remove_file(&partial);
                                 for f in hidden_family(&dir, &stem) { let _ = std::fs::remove_file(f); }
                                 kept_partial = rpartial.clone();
                                 kept_stem = rstem.clone();
+                            } else if !children.is_empty() {
+                                say(&format!("retrace: failed again{n}, but no recording of its child processes could be kept; the recording kept is the first run's"));
                             } else {
                                 say(&format!("retrace: failed again{n}, but started none of the program's own binaries; the recording kept is the first run's"));
                             }

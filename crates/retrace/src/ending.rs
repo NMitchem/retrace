@@ -1,6 +1,6 @@
 //! M66 (D9): how a recording without an ending ends. A recording has none when its recorder stopped at a wall, was
 //! killed, or when the program that started the recorded process (a child under `record --children`) killed it, or ended
-//! without stopping it or collecting its exit. `debug` and `gdbserver` open every such recording whose records are intact
+//! without killing it or collecting its exit. `debug` and `gdbserver` open every such recording whose records are intact
 //! and say which it is; `replay` names what the parent's recording shows in its incomplete-recording line.
 
 use std::path::{Path, PathBuf};
@@ -79,7 +79,7 @@ pub fn parent_given(trace: &Path, own: &DecodedTrace, run: &Shared) -> Option<By
 
 /// What the recording of the program that started `trace`'s process (the name without its last `.child-<pid>`) shows
 /// became of it, when `trace` has no ending: it killed it (the landmark of its first `kill` of that pid with SIGKILL, or
-/// with a signal whose default terminates), or it ended without stopping or collecting it. `None` when it shows neither.
+/// with a signal whose default terminates), or it ended without killing or collecting it. `None` when it shows neither.
 pub fn by_parent(trace: &Path) -> Option<ByParent> {
     parent_given(trace, &DecodedTrace::load(trace).ok()?, &Recordings::shared())
 }
@@ -95,7 +95,7 @@ pub enum Ended {
     /// It stopped at a wall, whose text (as the incomplete line's "at") is `line`.
     Wall { line: String },
     /// Its process was killed by something outside the run, or its recorder stopped. `parent` names the recording of
-    /// the program that started it, when that program ended without stopping it or collecting its exit.
+    /// the program that started it, when that program ended without killing it or collecting its exit.
     Stopped { landmark: usize, parent: Option<String> },
 }
 
@@ -107,7 +107,7 @@ impl Ended {
             Ended::Wall { line } => format!("stopped at a wall: {line}"),
             Ended::Stopped { parent: None, .. } => "it stops without an ending: its process was killed, or its recorder stopped".to_string(),
             Ended::Stopped { parent: Some(parent), .. } => format!(
-                "it stops without an ending: the program that started it ({parent}) ended without stopping it or collecting its exit"),
+                "it stops without an ending: the program that started it ({parent}) ended without killing it or collecting its exit"),
         }
     }
 
@@ -146,7 +146,7 @@ impl Ended {
 /// This is the one decision: `debug`'s summary and stops, the gdbserver's stop and `replay`'s incomplete line all come
 /// through here (`replay_by_parent`), so they cannot disagree. A kill the parent's recording shows wins over what
 /// replay met at the end: a process killed while it sat in a call nothing would wake ends, in replay, at the deadlock
-/// wall (or at nothing), and what ended it was the signal. A process its parent neither stopped nor collected may have
+/// wall (or at nothing), and what ended it was the signal. A process its parent neither killed nor collected may have
 /// sat there too, so the deadlock wall gives way to that; it may as well have stopped at any other wall, which stays.
 /// Without the parent's word, a wall replay met itself is `Wall`, and anything else is `Stopped`.
 pub fn ended_with(outcome: &Outcome, parent: Option<ByParent>, landmark: usize) -> Option<Ended> {
@@ -166,7 +166,7 @@ pub fn ended_with(outcome: &Outcome, parent: Option<ByParent>, landmark: usize) 
 }
 
 /// `replay`'s incomplete-recording line, in place of `landmark <n> (pc <hex>)`, when the program that started `trace`'s
-/// process killed it, or ended without stopping it or collecting its exit: the text after `it ends at `. Decided by `ended_with`, as `debug` and the
+/// process killed it, or ended without killing it or collecting its exit: the text after `it ends at `. Decided by `ended_with`, as `debug` and the
 /// gdbserver decide, at the recording's own landmark count. `None` for any other end.
 pub fn replay_by_parent(trace: &Path, outcome: &Outcome) -> Option<String> {
     if matches!(outcome, Outcome::Exit { .. } | Outcome::Crash { .. } | Outcome::Signal { .. }) { return None; }
@@ -177,7 +177,7 @@ pub fn replay_by_parent(trace: &Path, outcome: &Outcome) -> Option<String> {
         Ended::Killed { parent, at, .. } =>
             Some(format!("landmark {landmark}, where its process was killed by the program that started it ({parent} at landmark {at})")),
         Ended::Stopped { parent: Some(parent), .. } => Some(format!("landmark {landmark}, where its process stops: the program \
-            that started it ({parent}) ended without stopping it or collecting its exit")),
+            that started it ({parent}) ended without killing it or collecting its exit")),
         Ended::Wall { .. } | Ended::Stopped { parent: None, .. } => None,
     }
 }
@@ -313,7 +313,7 @@ mod tests {
         let end = || Outcome::Incomplete("landmark 2 (pc 0x0)".into());
         // The parent's recording cannot show that the child was still running: one that had stopped at a wall, or that
         // another program ended, looks the same there.
-        let line = "landmark 2, where its process stops: the program that started it (t.retrace) ended without stopping it or collecting its exit";
+        let line = "landmark 2, where its process stops: the program that started it (t.retrace) ended without killing it or collecting its exit";
         let parent = |events: &[Event]| {
             write(&d.join("t.retrace"), events);
             replay_by_parent(&child, &end())
@@ -326,7 +326,7 @@ mod tests {
         assert_eq!(parent(&[snap(), spawn(55), waited(400, 55), exit()]), None);
         assert_eq!(parent(&[snap(), spawn(55), sys(4, 1, 0, false)]), None);
         assert_eq!(parent(&[snap(), spawn(56), exit()]), None);
-        // Waiting in a call nothing would wake, replay meets the deadlock wall; a child its parent neither stopped nor collected may have been there
+        // Waiting in a call nothing would wake, replay meets the deadlock wall; a child its parent neither killed nor collected may have been there
         // by it. Any other wall is what it stopped at.
         parent(&[snap(), spawn(55), exit()]);
         let wall = |what: &str| Outcome::Refused(retrace_arch::Unsupported::new(retrace_arch::WallCategory::Threads, what));
@@ -334,7 +334,7 @@ mod tests {
         assert_eq!(replay_by_parent(&child, &wall("chroot (syscall 61)")), None);
         parent(&[snap(), spawn(55), exit()]);
         let ended = ended_with(&end(), by_parent(&child), 2).unwrap();
-        assert_eq!(ended.how(), "it stops without an ending: the program that started it (t.retrace) ended without stopping it or collecting its exit");
+        assert_eq!(ended.how(), "it stops without an ending: the program that started it (t.retrace) ended without killing it or collecting its exit");
         assert_eq!(ended.json().render(), r#"{"kind":"stopped","landmark":2,"parent":"t.retrace"}"#);
         assert_eq!(Ended::from_json(&ended.json()), Some(ended));
         // A kill says more than an ending does.
