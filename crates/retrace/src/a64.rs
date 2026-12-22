@@ -159,6 +159,45 @@ pub fn effective_address(i: &Insn, x: &[u64; 32]) -> Option<u64> {
     })
 }
 
+/// Which bytes of the destination a lane move writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fills {
+    /// The lane that starts at this byte. The rest of the register stays as it was.
+    Lane(u8),
+    /// Each lane of the first 8 or 16 bytes. The rest is zero.
+    Every(u8),
+    /// The lowest bytes. The rest is zero.
+    Low,
+    /// The lowest bytes, and the sign above them up to this many bytes. The rest is zero.
+    Signed(u8),
+}
+
+/// A move of the `size` bytes of `rn` that start at byte `from`: a lane, or the low bytes of a general register, whose register 31 is the zero register.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LaneMove { pub rd: Reg, pub rn: Reg, pub from: u8, pub size: u8, pub fills: Fills }
+
+/// `ins`, `dup`, `umov`, `smov`, and `fmov` to and from the upper half of a SIMD&FP register. `decode` has none of them.
+pub fn lane_move(w: u32) -> Option<LaneMove> {
+    let (rd, rn, imm5, filled) = ((w & 31) as u8, ((w >> 5) & 31) as u8, (w >> 16) & 31, if (w >> 30) & 1 == 1 { 16 } else { 8 });
+    if w & 0xffff_fc00 == 0x9eae_0000 { return Some(LaneMove { rd: Reg::X(rd), rn: Reg::V(rn), from: 8, size: 8, fills: Fills::Low }); }
+    if w & 0xffff_fc00 == 0x9eaf_0000 { return Some(LaneMove { rd: Reg::V(rd), rn: Reg::X(rn), from: 0, size: 8, fills: Fills::Lane(8) }); }
+    // The lowest bit set in imm5 is the size of a lane, and the bits above it are which one.
+    let log = imm5.trailing_zeros();
+    if log > 3 { return None; }
+    let (size, lane) = (1 << log, (imm5 >> (log + 1) << log) as u8);
+    let (rd, rn, from, fills) = match (w & 0xbfe0_fc00, filled) {
+        (0x0e00_1c00, 16) => (Reg::V(rd), Reg::X(rn), 0, Fills::Lane(lane)), // ins from a general register
+        (0x0e00_3c00, _) if (filled == 16) == (size == 8) => (Reg::X(rd), Reg::V(rn), lane, Fills::Low), // umov
+        (0x0e00_2c00, _) if size < filled / 2 => (Reg::X(rd), Reg::V(rn), lane, Fills::Signed(filled / 2)), // smov
+        (0x0e00_0c00, _) if size < filled => (Reg::V(rd), Reg::X(rn), 0, Fills::Every(filled)), // dup of a general register
+        (0x0e00_0400, _) if size < filled => (Reg::V(rd), Reg::V(rn), lane, Fills::Every(filled)), // dup of a lane
+        (0x1e00_0400, 16) => (Reg::V(rd), Reg::V(rn), lane, Fills::Low), // the scalar dup
+        _ if w & 0xffe0_8400 == 0x6e00_0400 => (Reg::V(rd), Reg::V(rn), ((w >> 11) & 0xf >> log << log) as u8, Fills::Lane(lane)), // ins of a lane
+        _ => return None,
+    };
+    Some(LaneMove { rd, rn, from, size, fills })
+}
+
 /// Whether the instruction also writes its base register.
 pub fn writes_back(i: &Insn) -> bool {
     matches!(i, Insn::Load { addr: Addr::PreIndex(_) | Addr::PostIndex(_), .. } | Insn::Store { addr: Addr::PreIndex(_) | Addr::PostIndex(_), .. })
@@ -267,6 +306,47 @@ mod tests {
         assert_eq!(decode(0x4ea11c20), Insn::Mov { rd: V(0), rm: V(1) }); // mov v0.16b, v1.16b
         assert_eq!(decode(0x9e660020), Insn::Mov { rd: X(0), rm: V(1) }); // fmov x0, d1
         assert_eq!(decode(0x9e670020), Insn::Mov { rd: V(0), rm: X(1) }); // fmov d0, x1
+    }
+
+    #[test]
+    fn moves_of_a_lane() {
+        // Each word beside the assembly that clang produced it from.
+        let of = |rd, rn, from, size, fills| Some(LaneMove { rd, rn, from, size, fills });
+        for (w, want, asm) in [
+            (0x4e071d00u32, of(V(0), X(8), 0, 1, Fills::Lane(3)), "ins v0.b[3], w8"), (0x4e0a1d00, of(V(0), X(8), 0, 2, Fills::Lane(4)), "ins v0.h[2], w8"),
+            (0x4e0c1d00, of(V(0), X(8), 0, 4, Fills::Lane(4)), "ins v0.s[1], w8"), (0x4e181d00, of(V(0), X(8), 0, 8, Fills::Lane(8)), "ins v0.d[1], x8"),
+            (0x4e181fe0, of(V(0), X(31), 0, 8, Fills::Lane(8)), "ins v0.d[1], xzr"), (0x9eaf0100, of(V(0), X(8), 0, 8, Fills::Lane(8)), "fmov v0.d[1], x8"),
+            (0x6e072c20, of(V(0), V(1), 5, 1, Fills::Lane(3)), "ins v0.b[3], v1.b[5]"), (0x6e0a7420, of(V(0), V(1), 14, 2, Fills::Lane(4)), "ins v0.h[2], v1.h[7]"),
+            (0x6e0a7c20, of(V(0), V(1), 14, 2, Fills::Lane(4)), "the same with the bit set that a lane of two bytes has no use for"),
+            (0x6e0c4420, of(V(0), V(1), 8, 4, Fills::Lane(4)), "ins v0.s[1], v1.s[2]"), (0x6e180420, of(V(0), V(1), 0, 8, Fills::Lane(8)), "ins v0.d[1], v1.d[0]"),
+            (0x0e0b3c20, of(X(0), V(1), 5, 1, Fills::Low), "umov w0, v1.b[5]"), (0x0e1e3c20, of(X(0), V(1), 14, 2, Fills::Low), "umov w0, v1.h[7]"),
+            (0x0e143c20, of(X(0), V(1), 8, 4, Fills::Low), "umov w0, v1.s[2]"), (0x4e183c20, of(X(0), V(1), 8, 8, Fills::Low), "umov x0, v1.d[1]"),
+            (0x9eae0020, of(X(0), V(1), 8, 8, Fills::Low), "fmov x0, v1.d[1]"),
+            (0x0e0b2c20, of(X(0), V(1), 5, 1, Fills::Signed(4)), "smov w0, v1.b[5]"), (0x0e1e2c20, of(X(0), V(1), 14, 2, Fills::Signed(4)), "smov w0, v1.h[7]"),
+            (0x4e0b2c20, of(X(0), V(1), 5, 1, Fills::Signed(8)), "smov x0, v1.b[5]"), (0x4e1e2c20, of(X(0), V(1), 14, 2, Fills::Signed(8)), "smov x0, v1.h[7]"),
+            (0x4e142c20, of(X(0), V(1), 8, 4, Fills::Signed(8)), "smov x0, v1.s[2]"),
+            (0x0e010d00, of(V(0), X(8), 0, 1, Fills::Every(8)), "dup v0.8b, w8"), (0x4e010d00, of(V(0), X(8), 0, 1, Fills::Every(16)), "dup v0.16b, w8"),
+            (0x0e020d00, of(V(0), X(8), 0, 2, Fills::Every(8)), "dup v0.4h, w8"), (0x4e020d00, of(V(0), X(8), 0, 2, Fills::Every(16)), "dup v0.8h, w8"),
+            (0x0e040d00, of(V(0), X(8), 0, 4, Fills::Every(8)), "dup v0.2s, w8"), (0x4e040d00, of(V(0), X(8), 0, 4, Fills::Every(16)), "dup v0.4s, w8"),
+            (0x4e080d00, of(V(0), X(8), 0, 8, Fills::Every(16)), "dup v0.2d, x8"),
+            (0x0e0b0420, of(V(0), V(1), 5, 1, Fills::Every(8)), "dup v0.8b, v1.b[5]"), (0x4e0b0420, of(V(0), V(1), 5, 1, Fills::Every(16)), "dup v0.16b, v1.b[5]"),
+            (0x0e1e0420, of(V(0), V(1), 14, 2, Fills::Every(8)), "dup v0.4h, v1.h[7]"), (0x4e1e0420, of(V(0), V(1), 14, 2, Fills::Every(16)), "dup v0.8h, v1.h[7]"),
+            (0x0e140420, of(V(0), V(1), 8, 4, Fills::Every(8)), "dup v0.2s, v1.s[2]"), (0x4e140420, of(V(0), V(1), 8, 4, Fills::Every(16)), "dup v0.4s, v1.s[2]"),
+            (0x4e180420, of(V(0), V(1), 8, 8, Fills::Every(16)), "dup v0.2d, v1.d[1]"),
+            (0x5e0b0420, of(V(0), V(1), 5, 1, Fills::Low), "mov b0, v1.b[5]"), (0x5e1e0420, of(V(0), V(1), 14, 2, Fills::Low), "mov h0, v1.h[7]"),
+            (0x5e140420, of(V(0), V(1), 8, 4, Fills::Low), "mov s0, v1.s[2]"), (0x5e180420, of(V(0), V(1), 8, 8, Fills::Low), "mov d0, v1.d[1]"),
+        ] {
+            assert_eq!(lane_move(w), want, "{asm}");
+            assert_eq!(decode(w), Insn::Other, "{asm}");
+        }
+        for (w, asm) in [
+            (0x4e020020u32, "tbl v0.16b, {v1.16b}, v2.16b"), (0x6e024020, "ext v0.16b, v1.16b, v2.16b, #8"), (0x4ec23820, "zip1 v0.2d, v1.2d, v2.2d"),
+            (0x4e421820, "uzp1 v0.8h, v1.8h, v2.8h"), (0x2f08a420, "ushll v0.8h, v1.8b, #0"), (0x4ea28420, "add v0.4s, v1.4s, v2.4s"), (0x4eb1b820, "addv s0, v1.4s"),
+            (0x9e660020, "fmov x0, d1"), (0x9e670020, "fmov d0, x1"), (0x6f00e400, "movi v0.2d, #0"), (0x91000400, "add x0, x0, #1"),
+            // and what no lane size is, or none that the instruction has
+            (0x4e001d00, "ins with no lane size"), (0x4e101d00, "ins of 16 bytes"), (0x0e080d00, "dup v0.1d, x8"), (0x0e180420, "dup v0.1d, v1.d[1]"), (0x0e183c20, "umov w0, v1.d[1]"),
+            (0x4e143c20, "umov x0, v1.s[2]"), (0x0e142c20, "smov w0, v1.s[2]"), (0x4e182c20, "smov x0, v1.d[1]"),
+        ] { assert_eq!(lane_move(w), None, "{asm}"); }
     }
 
     #[test]
