@@ -31,13 +31,6 @@ fn rust(s: &str) -> Option<String> {
     (r != s).then_some(r)
 }
 
-/// Whether a Mach-O symbol is of a Rust function: v0, or legacy with its hash, which no C++ name has.
-pub fn is_rust(raw: &str) -> bool {
-    let s = raw.strip_prefix('_').unwrap_or(raw);
-    let hashed = || s.rfind("17h").and_then(|at| s.get(at + 3..at + 20)).is_some_and(|h| h.ends_with('E') && h[..16].bytes().all(|b| b.is_ascii_hexdigit()));
-    rust(s).is_some() && (s.starts_with("_R") || hashed())
-}
-
 /// One `c++filt` call for the whole batch, names on stdin one per line. Any failure: all `None`.
 /// A failure says why once per process, on stderr (stdout stays pure for `--json`).
 pub fn cxx_batch(raws: &[&str]) -> Vec<Option<String>> {
@@ -171,12 +164,6 @@ impl Readable {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_symbol_of_rust_is_known_by_its_mangling() {
-        assert!(is_rust("__ZN6fields5later17h5dd52e47b234e5e7E") && is_rust("__RNvCs4fqI2P2rA04_7mycrate4main"));
-        assert!(!["__ZN6fields5laterEv", "__ZN3app3fooE", "_kind_of", "_main", "$s4main3fooyyF"].into_iter().any(is_rust));
-    }
 
     #[test] fn rust_v0() {
         assert_eq!(readable("__RNvCsfLfy6EI15iL_7___rustc10rust_panic").as_deref(), Some("__rustc::rust_panic"));

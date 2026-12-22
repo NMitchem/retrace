@@ -13,6 +13,9 @@ use compute::{Followed, Point, Turn};
 #[path = "held.rs"]
 mod held;
 use held::{Kept, MAY_NOT_BE};
+#[path = "writer.rs"]
+mod writer;
+use writer::NOT_COVERED;
 use crate::explain::Spot;
 
 /// How many instructions back `explain` follows a value before it gives up on the window.
@@ -167,6 +170,10 @@ pub(crate) struct Went {
     computed: usize,
     /// The times the value came from one place that held it already, which no step says.
     quiet: usize,
+    /// The steps that took the value out of a word, whole bytes of it, until it is known whether the word is named.
+    taken: Vec<compute::Taken>,
+    /// The last number that was said to be a part of a word: it, the word, and the bit of the word that it starts at.
+    named: Option<(String, String, u32)>,
 }
 
 impl Went {
@@ -282,7 +289,17 @@ fn program_line(sent: &J) -> Option<String> {
 fn print_copy<W: Write>(out: &mut W, c: &J) -> Result<(), String> {
     let th = crate::explain::get_u64(c, "thread").unwrap_or(0);
     let (cn, ck) = position_of(c).unwrap_or((0, 0));
-    line(out, format_args!("retrace:   copied by {} on thread {th}, ({cn}, {ck})", loc_text(c)))
+    line(out, format_args!("retrace:   copied by {} on thread {th}, ({cn}, {ck})", loc_text(c)))?;
+    print_shared(out, c)
+}
+
+/// Under the line of the store `lw`: that it may be the neighbour's, where the store wrote more than was asked about.
+fn print_shared<W: Write>(out: &mut W, lw: &J) -> Result<(), String> {
+    use crate::explain::{get, get_str, get_u64};
+    match get(lw, "store").and_then(|s| get_str(s, "address").zip(get_u64(s, "size"))) {
+        Some((at, size)) => line(out, format_args!("retrace:     {}", super::neighbours_text(size, at))),
+        None => Ok(()),
+    }
 }
 
 /// The copies a leg after the first shows: the program's own, from where the leg started back, without the leg's own writer, which is the
@@ -378,7 +395,7 @@ fn follow<W: Write>(visit: &mut Visit, asked: (usize, u64), first: &Origin, mut 
             Err(e) => return Err(e),
         };
         if let Err(why) = here.holds(&beside, followed.bytes()) { went.stop(why, out)?; return Ok(went); }
-        let leg = here.leg(beside, addr, followed.kept())?;
+        let leg = here.leg(beside, addr, followed.bytes())?;
         // The leg is not printed, so where it stopped nothing else would say so, and the sign before it was followed to its last write.
         if let Some(why) = leg.stopped.filter(|why| says_why(why, &leg.last_write)) {
             let why = if why.starts_with(TOO_FAR) { why } else { format!("the digit {:?} after the sign was followed, and {why}", digit as char) };
@@ -403,7 +420,13 @@ fn follow<W: Write>(visit: &mut Visit, asked: (usize, u64), first: &Origin, mut 
             let here = visit.here();
             let Turn::On { n, k, addr, size } = here.compute(p, &seen, &mut followed, &mut went, out)? else { return Ok(went) };
             match here.wrote(n, k, addr, size, &mut followed) {
-                Ok((found, _)) => (here.leg(found, addr, followed.kept())?, (n as u64, k), addr),
+                Ok(found) => {
+                    let mut leg = here.leg(found, addr, followed.bytes())?;
+                    leg.last_write = followed.written(leg.last_write);
+                    if !went.taken.is_empty() && leg.point.map_or(Ok(false), |p| here.part_of_more(p))? { went.say_taken(out)?; }
+                    went.taken.clear();
+                    (leg, (n as u64, k), addr)
+                }
                 Err(why) => { went.stop(why, out)?; return Ok(went); }
             }
         } else { return Ok(went) };
@@ -471,7 +494,7 @@ fn cross<W: Write>(visit: &mut Visit, x: &Crossing, read: J, lw: &J, reached: &B
         }
     }
     Ok(Some(if stores {
-        visit.here().leg(sl, x.source, followed.kept())?
+        visit.here().leg(sl, x.source, followed.bytes())?
     } else if relay {
         // The recording was found good when the send was; a search in it that fails now is retrace's fault, as it is in the store branch, unless it is the
         // budget that has run out.
@@ -744,8 +767,8 @@ impl Exec {
     /// again from that writer if it too only copied the value, up to `CHASE_HOPS` times. Leaves the cursor at the
     /// last writer it found. `held` is what those bytes are, which every place it goes back to must hold.
     fn chase_value<'a>(&mut self, n: usize, k: u64, t: u32, addr: u64, held: impl Into<Kept<'a>>, hop0: usize) -> Chase {
-        let Kept { bytes: mut held, of_text } = held.into();
-        let (mut at, mut a, mut size, mut less) = ((n, k, t), addr, held.len() as u64, None);
+        let mut held = held.into();
+        let (mut at, mut a, mut size, mut less) = ((n, k, t), addr, held.bytes.len() as u64, None);
         let mut last: Option<Origin> = None;
         let mut seen: Vec<Seen> = Vec::new();
         for hop in hop0..=CHASE_HOPS {
@@ -756,7 +779,7 @@ impl Exec {
             let walked = self.chase_window(at.0, at.1, at.2).and_then(|(k0, steps)| {
                 let s = steps.len() - 1;
                 let mut spots = Vec::new();
-                let own = Kept { bytes: held, of_text }.own(&steps, a);
+                let own = held.own(&steps, a);
                 let (w, whole) = crate::explain::walk(&steps, s, a, own, &mut spots)?;
                 let read = match w { crate::explain::Walk::Mem { addr, at } => Some((at, Spot::Mem(addr), whole)), _ => None };
                 self.held_at((at.0, k0, at.2), spots.iter().copied().chain(read), held)?;
@@ -767,7 +790,7 @@ impl Exec {
             let (k0, steps, w, own, whole) = match walked { Ok(r) => r, Err(e) => return stuck(last, e) };
             // What stored the value the walk is of, for the chase to go on from when it was computed there.
             let stored = Point { n: at.0, k: at.1, thread: at.2, addr: a, size: own, read: false };
-            if own < size { (size, held, less) = (own, &held[..own as usize], Some(Less::Whole(own))); }
+            if own < size { (size, held, less) = (own, held.first(own as usize), Some(Less::Whole(own))); }
             match w {
                 crate::explain::Walk::Computed { at: i } => {
                     let by = Computed { at: self.chase_loc(steps[i].pc), lined: self.has_line(&steps, i) };
@@ -783,17 +806,19 @@ impl Exec {
                 }
                 crate::explain::Walk::Mem { addr: from, at: i } => {
                     if hop == CHASE_HOPS { return stuck(last, format!("it was copied more than {CHASE_HOPS} times")); }
-                    if whole < size { (size, held, less) = (whole, &held[..whole as usize], Some(Less::Whole(whole))); }
+                    // Its bits are above what the number had before a step made it longer.
+                    if held.cut.is_some_and(|bits| u64::from(bits.first + bits.width) > 8 * whole) { return stuck(last, MAY_NOT_BE.into()); }
+                    if whole < size { (size, held, less) = (whole, held.first(whole as usize), Some(Less::Whole(whole))); }
                     let load = self.chase_loc(steps[i].pc);
-                    let mut found = self.last_writer(at.0, k0 + i as u64, from, size);
+                    let mut found = self.writer((at.0, k0 + i as u64), from, held);
                     // A store to what lies above the number of a text did not write it: the last write to fewer bytes that hold it is looked for then.
                     for fewer in [4, 2, 1] {
-                        if of_text.is_none() || !matches!(&found, Ok((_, false))) { break; }
-                        if fewer >= size || !(Kept { bytes: held, of_text }).holds(fewer) { continue; }
-                        (size, held, less) = (fewer, &held[..fewer as usize], Some(Less::Whole(fewer)));
-                        found = self.last_writer(at.0, k0 + i as u64, from, size);
+                        if held.of_text.is_none() || !matches!(&found, Err(why) if why == NOT_COVERED) { break; }
+                        if fewer >= size || !held.holds(fewer) { continue; }
+                        (size, held, less) = (fewer, held.first(fewer as usize), Some(Less::Whole(fewer)));
+                        found = self.writer((at.0, k0 + i as u64), from, held);
                     }
-                    let mut lw = match found { Ok((found, _)) => found, Err(e) => return stuck(last, e) };
+                    let mut lw = match found { Ok(lw) => lw, Err(e) => return stuck(last, e) };
                     if let Err(why) = self.holds(&lw, held) { return stuck(last, why); }
                     // M65 D9: a byte a read took from a stream the program wrote is followed across to the send's buffer: the
                     // chase goes on from the store that filled it, as one more hop. A relay (the sender's own bytes were
@@ -804,7 +829,7 @@ impl Exec {
                     while get_of(&lw, "kind") == Some(&J::Str("received".into())) {
                         let Some(sl) = get_of(&lw, "sender_last_write").cloned() else { break };
                         // The search for that write was for the first byte where the others were not sent with it.
-                        if size > 1 && get_of(&lw, "sent").is_some_and(|sent| !sent_together(sent, size)) { (size, held, less) = (1, &held[..1], Some(Less::First)); }
+                        if size > 1 && get_of(&lw, "sent").is_some_and(|sent| !sent_together(sent, size)) { (size, held, less) = (1, held.first(1), Some(Less::First)); }
                         let entry = |lw: &J| J::Obj(vec![("address", hex(from)), ("load", load.clone()), ("last_write", without(lw, "sender_last_write"))]);
                         let source = get_of(&lw, "sent").and_then(|s| crate::explain::get_str(s, "source_address"))
                             .and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok());
@@ -854,13 +879,6 @@ impl Exec {
         Chase::Stuck("the hop limit".into())
     }
 
-    /// The last write to the `size` bytes at `addr` before `(n, k)`, where it leaves the cursor, and whether one store wrote all of them, or no store did.
-    fn last_writer(&mut self, n: usize, k: u64, addr: u64, size: u64) -> Result<(J, bool), String> {
-        let found = self.written_before(n, k, addr, size)?;
-        let all = crate::explain::get_str(&found, "kind") != Some("store") || self.covers(addr, size)?;
-        Ok((found, all))
-    }
-
     /// The leg that starts at `lw`, the last write to the bytes `held` at `addr`: the chase from there when it is a store or a read of what the program
     /// itself sent, and `lw` alone when it is anything else, which is where the leg ends.
     fn leg<'a>(&mut self, lw: J, addr: u64, held: impl Into<Kept<'a>>) -> Result<Origin, String> {
@@ -888,7 +906,7 @@ impl Exec {
     /// does after a copy on the receiver's side, and the read is its first crossing (one hop). `None` when `lw` is no such read, or the sender's last write
     /// is not a store.
     fn chase_received<'a>(&mut self, lw: &J, addr: u64, held: impl Into<Kept<'a>>) -> Option<Chase> {
-        let Kept { bytes: held, of_text } = held.into();
+        let held = held.into();
         use crate::explain::{get_str, get_u64};
         if get_str(lw, "kind") != Some("received") { return None; }
         let sl = get_of(lw, "sender_last_write").cloned()?;
@@ -898,9 +916,8 @@ impl Exec {
         let th = get_u64(&sl, "thread").unwrap_or(0) as u32;
         let entry = J::Obj(vec![("address", hex(addr)), ("load", J::Null), ("last_write", without(lw, "sender_last_write"))]);
         let sender_copy = crate::explain::own_copy(&sl);
-        let first = held.len() > 1 && get_of(lw, "sent").is_some_and(|sent| !sent_together(sent, held.len() as u64));
-        let (held, less) = if first { (&held[..1], Some(Less::First)) } else { (held, None) };
-        let held = Kept { bytes: held, of_text };
+        let first = held.bytes.len() > 1 && get_of(lw, "sent").is_some_and(|sent| !sent_together(sent, held.bytes.len() as u64));
+        let (held, less) = if first { (held.first(1), Some(Less::First)) } else { (held, None) };
         Some(match self.chase_value(n as usize, k, th, src, held, 1) {
             Chase::Origin(mut o) => {
                 o.less = less.or(o.less);
@@ -1418,11 +1435,7 @@ pub(super) fn print_writer<W: Write>(out: &mut W, lw: &J, ty: &str, (sn, sk): (u
                 let before = dec("value_before").map_or(String::new(), |b| format!(" (before: {b})"));
                 line(out, format_args!("retrace:     value after: {after}{before}"))?;
             }
-            if let Some(s) = get(lw, "store") {
-                if let (Some(at), Some(size)) = (get_str(s, "address"), get_u64(s, "size")) {
-                    line(out, format_args!("retrace:     {}", super::neighbours_text(size, at)))?;
-                }
-            }
+            print_shared(out, lw)?;
             if let Some(c) = get(lw, "computed") {
                 match (get_str(c, "function"), crate::explain::frame_loc(c)) {
                     (Some(func), Some(at)) => line(out, format_args!("retrace:     computed in {func} at {at}"))?,
@@ -1729,16 +1742,16 @@ mod window_tests {
             let bytes = e.sess().read_mem(addr, 8).unwrap();
             let mut f = compute::Followed::seen(vec![bytes[0], bytes[1], bytes[2], bytes[3], 0, 0, 0, 0]);
             give(&e, 1);
-            let why = match e.wrote(n, k, addr, 8, &mut f) { Err(why) => why, Ok((found, size)) => panic!("{size} {found:?}") };
+            let why = match e.wrote(n, k, addr, 8, &mut f) { Err(why) => why, Ok(found) => panic!("{found:?}") };
             assert!(why.starts_with(TOO_FAR), "at ({n}, {k}): {why}");
             *e.budget.borrow_mut() = Budget::unlimited();
         }
     }
 
-    /// What a word was, of which a part is followed, is asked of the code that stored it. Where the budget refuses the search for that, the window at it or a
-    /// longer one, that is the reason given, and not that the word is not known to be one number.
+    /// A store of more than the value is asked whether it only put the value back. Where the budget refuses the search for it, the window at it or a longer
+    /// one, that is the reason given.
     #[test]
-    fn a_refusal_on_the_way_to_what_a_word_was_says_it_is_the_budget() {
+    fn a_refusal_on_the_way_to_what_a_store_did_says_it_is_the_budget() {
         let trace = longspin("word");
         let mut e = Exec::new(&trace).unwrap();
         let ends = [1, 2].map(|n| e.probe_window_len(n).unwrap());
@@ -1746,12 +1759,15 @@ mod window_tests {
         let cell = e.sess().thread_ctx(0).unwrap().regs.x[0] - 8;
         let mut found = Vec::new();
         for (at, addr, left, refused) in [((1, ends[0]), cell, 0, "the search"), ((1, ends[0]), cell, 1, "the window"), ((2, ends[1]), cell + 24, 10_000_000, "a longer window")] {
+            e.reseek(at.0, at.1).unwrap();
+            let held = e.sess().read_mem(addr, 1).unwrap();
             give(&e, left);
-            found.push((refused, e.was_a_number(at, (addr, 4), 0xff)));
+            found.push((refused, e.writer(at, addr, held.as_slice().into())));
             *e.budget.borrow_mut() = Budget::unlimited();
         }
         assert!(found.iter().all(|(_, f)| f.as_ref().is_err_and(|why| why.starts_with(TOO_FAR))), "{found:?}");
-        assert_eq!(e.was_a_number((1, ends[0]), (cell, 4), 0xff), Ok(true), "5, which one instruction made");
+        let lw = e.writer((1, ends[0]), cell, (&[5]).into()).unwrap();
+        assert_eq!((get_of(&lw, "kind"), get_of(&lw, "value_after")), (Some(&J::Str("store".into())), Some(&J::Str("05".into()))));
     }
 }
 

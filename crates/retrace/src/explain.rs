@@ -95,22 +95,26 @@ pub fn is_own_line(frame: &J) -> bool {
 /// The program's own line that made the copy a found store `lw` is: the store's own function when that is the program's
 /// code with a line, else the first frame of its backtrace that is (a `memmove` called from `push_str`, say). Code in
 /// the Rust distribution and in a dependency is never the program's. `{function, file, line, thread, position}`.
-/// Of a program with no line information (`lw` has the note that says so) the function alone is named.
+/// Of a program with no line information (`lw` has the note that says so) the function alone is named. A store of more than was asked about, whose own line may
+/// be the one of what lies beside it, says so here too (`store`, `line_shared`).
 pub fn own_copy(lw: &J) -> Option<J> {
     if get(lw, "found") != Some(&J::Bool(true)) || get_str(lw, "kind") != Some("store") { return None; }
     let no_lines = matches!(get_str(lw, "source_note"), Some(crate::source::NO_LINE | crate::source::REBUILT));
     let ok = |f: &J| if no_lines { is_own_frame(f) } else { is_own_line(f) };
     // Walking up from the store may pass only Rust's runtime and system libraries (a `memmove` under `push_str`). The first
     // other frame decides: the program's own line is the copy, a dependency's or anything else is not.
-    let hit = if ok(lw) { Some(lw.clone()) } else {
+    let own = ok(lw);
+    let hit = if own { Some(lw.clone()) } else {
         match get(lw, "frames") {
             Some(J::Arr(fs)) => fs.iter().find(|f| !is_runtime_frame(f)).filter(|f| ok(f)).cloned(),
             _ => None,
         }
     }?;
     let field = |k: &str| get(&hit, k).cloned().unwrap_or(J::Null);
-    Some(J::Obj(vec![("function", field("function")), ("file", field("file")), ("line", field("line")),
-        ("thread", get(lw, "thread").cloned().unwrap_or(J::Null)), ("position", get(lw, "position").cloned().unwrap_or(J::Null))]))
+    let mut copy = vec![("function", field("function")), ("file", field("file")), ("line", field("line")),
+        ("thread", get(lw, "thread").cloned().unwrap_or(J::Null)), ("position", get(lw, "position").cloned().unwrap_or(J::Null))];
+    copy.extend(["store", "line_shared"].into_iter().filter_map(|k| get(lw, k).filter(|_| own).map(|v| (k, v.clone()))));
+    Some(J::Obj(copy))
 }
 
 /// Whether a type from the debug info is a string: `str`, `String`, or a box or `Cow` of `str`, behind any references, in an `Option` or not.
@@ -659,6 +663,16 @@ mod tests {
         let c = own_copy(&store(vec![memmove.clone(), push.clone(), own.clone()])).expect("runtime frames are skipped");
         assert_eq!(get_u64(&c, "line"), Some(72));
         assert!(own_copy(&store(vec![memmove, dep, own])).is_none(), "a dependency's frame in between: nothing listed");
+        // What a store says of its line goes with that line, and not with the line of the function that called a `memmove`.
+        let wide = |function: J| match store(vec![frame_at("app::join", Some("/w/app/src/main.rs"), 72, None)]) {
+            J::Obj(v) => J::Obj(v.into_iter().map(|(k, x)| if k == "function" { (k, function.clone()) } else { (k, x) }).chain([("store", J::Obj(vec![("size", J::UInt(8))])), ("line_shared", J::Bool(true))]).collect()),
+            _ => unreachable!(),
+        };
+        assert!(get(&own_copy(&wide(J::Str("_platform_memmove".into()))).unwrap(), "store").is_none());
+        let J::Obj(v) = wide(J::Str("app::join".into())) else { unreachable!() };
+        let own = J::Obj(v.into_iter().map(|(k, x)| match k { "file" => (k, J::Str("/w/app/src/main.rs".into())), "library" => (k, J::Null), _ => (k, x) }).chain([("line", J::UInt(70))]).collect());
+        let c = own_copy(&own).unwrap();
+        assert_eq!((get_u64(&c, "line"), get(&c, "line_shared")), (Some(70), Some(&J::Bool(true))));
     }
 
     #[test]
@@ -924,9 +938,9 @@ mod tests {
         // add x0, x0, #1; str x0, [sp, #8]: x0 changes across the add
         let w = steps(&[0x91000400, 0xf90007e0], |i, x| if i == 1 { x[0] = 0x7001 });
         assert_eq!(walk(&w, 1, 0x2_0008, 8), Ok(Walk::Computed { at: 0 }));
-        // adds x0, x0, #0; str x0, [sp, #8]: the register keeps its value, but the instruction computed it
+        // adds x0, x0, #0; str x0, [sp, #8]: the instruction adds nothing, whatever x0 is
         let w = steps(&[0xb1000000, 0xf90007e0], |_, _| {});
-        assert_eq!(walk(&w, 1, 0x2_0008, 8), Ok(Walk::Computed { at: 0 }));
+        assert_eq!(walk(&w, 1, 0x2_0008, 8), Ok(Walk::Before));
         // str x0, [sp, #8] alone: nothing before it
         let w = steps(&[0xf90007e0], |_, _| {});
         assert_eq!(walk(&w, 0, 0x2_0008, 8), Ok(Walk::Before));

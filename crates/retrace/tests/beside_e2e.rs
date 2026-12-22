@@ -107,7 +107,9 @@ fn the_last_write_of_a_number_is_not_that_of_the_one_above_it() {
         for numbers in ["4 0", "4 3"] {
             let text = is_from(program, &format!("copied {numbers}"), "FIRST", "5", &["4"]);
             assert!(says(&text, "last write: beside::fill ", "FILLED"), "{program} {numbers}\n{text}");
-            assert!(!text.contains("so the line may be the neighbour's"), "the store wrote the number and no more: {program} {numbers}\n{text}");
+            // The copy wrote both numbers, and the store before it this one and no more.
+            let last = text.split("retrace:   last write: beside::fill ").nth(1).unwrap().split("retrace:   last write: ").next().unwrap();
+            assert!(!last.contains("so the line may be the neighbour's"), "{program} {numbers}\n{text}");
         }
     }
 }

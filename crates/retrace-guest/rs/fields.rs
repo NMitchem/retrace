@@ -27,6 +27,25 @@
 //   fields months   the same, and the assert is on the month
 //   fields major    a sum of the lower of two bytes that an optimised build has in one constant of the code (0xb04)
 //   fields minor    the same of the higher
+//   fields risen    a member of a bitfield of C's that is passed in a register, changed there (RISEN) and multiplied; `kind` was set to 5 before that
+//   fields green    a struct of four bytes that is passed in one register, one of them changed there (GREENER), which is then multiplied
+//   fields teal     one less (BLUE) than the third of four bytes that are packed by hand in one constant of the code, with a system call after that
+//   fields due      a struct whose day is 14 later than another's (DUE), and then the year after it (YEAR), with a system call between
+//   fields gray     a byte (GRAY) four times in one register, and one more (BRIGHTER) than the third of them, with a system call between
+//   fields alpha    the last of four bytes in one register, which is 255 in the code, beside three that were computed
+//   fields red      bits 16 to 23 of a number (RED), with a system call before that
+//   fields hundreds a number divided by 256 (HUNDREDS), the same
+//   fields tall     the upper half of a number of 8 bytes (TALL), the same
+//   fields packed   four bits and eight that are packed by hand in one word, by setters: the eight (SETKIND), with a system call before they are read (GETKIND)
+//   fields tinted   the same of two bytes: the lower one (SETGREEN), where the other one was set after it (SETBLUE)
+//   fields added    the sum (ADDED) of the first two members of the bitfield of `kind`
+//   fields flipped  the last bit (LASTBIT) of a byte of which others were changed (FLIPPED, SETBIT) before it was copied, with a system call before each
+//   fields words    one more (AFTERWORD) than the third of eight numbers of the code (WORDS), with a system call before that
+//   fields thrice   the second byte of three times a number (THRICE), the same
+//   fields modulo   the remainder of a negative number by 8 (MODULO), the same
+//   fields handed   the number of `same`, whose address was in memory over a system call
+//   fields repeated the last bit of a number (REPEATED), which was one of four that are the same
+//   fields negated  a number (NEGATEDFROM) with its sign turned round (NEGATED), with a system call before that
 use std::hint::black_box;
 use std::net::Ipv4Addr;
 
@@ -38,6 +57,8 @@ extern "C" {
     fn next_kind(length: *const u32) -> u32;
     fn kind_after_a_copy(from: *const [u32; 4]) -> u32;
     fn rest_after_a_copy(from: *const [u32; 4]) -> u32;
+    fn risen_kind(v: *const [u32; 2]) -> u32;
+    fn version_and_kind(h: *const u32) -> u32;
     fn pick(s: *mut Picked, a: i64, b: i64, c: i64);
 }
 
@@ -138,6 +159,191 @@ struct Version { major: u8, minor: u8, patch: u8 }
 #[inline(never)]
 fn both(a: Version, b: Version) -> Version {
     Version { major: a.major + b.major, minor: a.minor + b.minor, patch: a.patch + b.patch }
+}
+
+#[derive(Clone, Copy)]
+struct Rgba { r: u8, g: u8, b: u8, a: u8 }
+
+#[inline(never)]
+fn rgba(r: &u32, g: &u32, b: &u32, a: &u32) -> Rgba {
+    Rgba {
+        r: *r as u8,
+        g: *g as u8,
+        b: *b as u8,
+        a: *a as u8,
+    }
+}
+
+#[inline(never)]
+fn greener(c: Rgba) -> Rgba {
+    let g = c.g + 3; // GREENER
+    let b = c.b + 4;
+    Rgba { g, b, ..c }
+} // GREENED
+
+#[inline(never)]
+fn wide(c: Rgba) -> u32 {
+    u32::from(c.g) * 8 // WIDE
+}
+
+
+/// A word whose fields are packed by hand, as in a register's crate.
+struct Packed(u32);
+
+#[inline(never)]
+fn teal() -> Packed {
+    Packed(0xff81_8000)
+}
+
+#[inline(never)]
+fn blue(c: &Packed) -> u8 {
+    (c.0 >> 16) as u8 - 1 // BLUE
+}
+
+#[inline(never)]
+fn due(from: &Date) -> Date {
+    let day = from.day + 14; // DUE
+    Date { year: from.year, month: from.month, day }
+}
+
+#[inline(never)]
+fn gray(v: &u8) -> [u8; 4] {
+    let g = *v + 1; // GRAY
+    [g; 4]
+}
+
+#[inline(never)]
+fn brighter(p: [u8; 4]) -> u8 {
+    p[2] + 1 // BRIGHTER
+}
+
+#[inline(never)]
+fn opaque(v: &u8) -> [u8; 4] {
+    let g = *v + 1;
+    [g, g, g, 255]
+}
+
+#[inline(never)]
+fn alpha(p: [u8; 4]) -> u8 {
+    p[3]
+}
+
+#[inline(never)]
+fn red(c: &u32) -> u8 {
+    (*c >> 16) as u8 // RED
+}
+
+#[inline(never)]
+fn hundreds(n: &u32) -> u32 {
+    *n / 256 // HUNDREDS
+}
+
+#[inline(never)]
+fn tall(n: &u64) -> u32 {
+    (*n >> 32) as u32 // TALL
+}
+
+impl Packed {
+    fn kind(&self) -> u32 {
+        self.0 >> 4 & 0xff // GETKIND
+    }
+    fn green(&self) -> u8 {
+        (self.0 >> 8) as u8 // GETGREEN
+    }
+    #[inline(never)]
+    fn set_version(&mut self, v: &u32) {
+        self.0 = self.0 & !0xf | *v & 0xf; // SETVERSION
+    }
+    #[inline(never)]
+    fn set_kind(&mut self, v: &u32) {
+        self.0 = self.0 & !0xff0 | (*v & 0xff) << 4; // SETKIND
+    }
+    #[inline(never)]
+    fn set_length(&mut self, v: &u32) {
+        self.0 = self.0 & 0xfff | *v << 12; // SETLENGTH
+    }
+    #[inline(never)]
+    fn set_green(&mut self, v: &u8) {
+        self.0 = self.0 & !0xff00 | u32::from(*v) << 8; // SETGREEN
+    }
+    #[inline(never)]
+    fn set_blue(&mut self, v: &u8) {
+        self.0 = self.0 & !0xff_0000 | u32::from(*v) << 16; // SETBLUE
+    }
+}
+
+#[inline(never)]
+fn flip(s: &mut [u8; 4]) {
+    s[1] ^= 6; // FLIPPED
+}
+
+#[inline(never)]
+fn set(s: &mut [u8; 4]) {
+    s[1] |= 4; // SETBIT
+}
+
+#[inline(never)]
+fn last_bit(s: &[u8; 4]) -> u8 {
+    s[1] & 1 // LASTBIT
+}
+
+#[inline(never)]
+fn after_word(v: &[u64; 8]) -> u64 {
+    v[2] + 1 // AFTERWORD
+}
+
+#[inline(never)]
+fn thrice(n: &u32) -> u8 {
+    ((*n * 3) >> 8) as u8 // THRICE
+}
+
+#[inline(never)]
+fn modulo(n: &i32) -> i32 {
+    *n % 8 // MODULO
+}
+
+/// A number (NEGATED) with its sign turned round, which was made of another (NEGATEDFROM) before a system call. An array is cleared by a call that is handed a 0, and
+/// a build without optimisation keeps that 0 in the frame for the negation, as no branch lies between them.
+#[inline(never)]
+fn negated(n: &u8) -> u32 {
+    let mut s = (0u8, [0u32; 15]);
+    more(&mut s, n);
+    (s.0 as u32).wrapping_neg() // NEGATED
+}
+
+#[inline(never)]
+fn more(s: &mut (u8, [u32; 15]), n: &u8) {
+    s.0 = *n + 3; // NEGATEDFROM
+    println!("."); // a system call
+}
+
+/// Eight numbers, of which the first four are the same: an optimised build has those as one that it repeats.
+#[inline(never)]
+fn eight() -> [u32; 8] {
+    black_box([76, 76, 76, 76, 30, 76, 40, 47])
+}
+
+/// A struct of a byte from the first of them, with another beside it.
+#[inline(never)]
+fn bytes_of(eight: &[u32; 8]) -> [u8; 2] {
+    let two = [eight[0] as u8 ^ 5, eight[1] as u8];
+    println!("."); // a system call
+    two
+}
+
+/// The last bit of a number (REPEATED), which was one of four that are the same.
+#[inline(never)]
+fn repeated(n: &u8) -> u32 {
+    let turned = black_box(*n ^ 69); // REPEATED
+    turned as u32 & 1
+}
+
+/// The reference that it was given, with a system call before it is handed on.
+#[inline(never)]
+fn handed(x: &i64) -> &i64 {
+    let kept = black_box(x);
+    println!("."); // a system call
+    black_box(kept)
 }
 
 fn main() {
@@ -253,6 +459,99 @@ fn main() {
             let v = black_box(black_box(both as fn(Version, Version) -> Version)(Version { major: 4, minor: 11, patch: 0 }, Version { major: 1, minor: 2, patch: 0 }));
             if mode == "major" { assert_eq!(v.major, 6, "the major version, beside {}", v.minor); }
             assert_eq!(v.minor, 12, "the minor version, beside {} and {}", v.major, v.patch);
+        }
+        "risen" => {
+            let v = black_box([5u32, 9]);
+            pause();
+            assert_eq!(unsafe { risen_kind(black_box(&v)) }, 40, "eight times the kind");
+        }
+        "green" => {
+            let (r, g, b, a) = (black_box(5u32), black_box(6), black_box(7), black_box(8));
+            pause();
+            // Each by itself, so that the optimiser does not make them bytes of one vector register.
+            assert_eq!(wide(greener(rgba(black_box(&r), black_box(&g), black_box(&b), black_box(&a)))), 48, "eight times the green");
+        }
+        "teal" => {
+            let c = teal(); // TEAL
+            pause();
+            assert_eq!(blue(black_box(&c)), 130, "one less than the blue");
+        }
+        "due" => {
+            let d = black_box(due(&date_from));
+            pause();
+            assert_eq!(black_box(next_year(black_box(d))).year, 2030, "the year after");
+        }
+        "gray" => {
+            let p = black_box(gray(&black_box(6))); // GRAYS
+            pause();
+            assert_eq!(brighter(black_box(p)), 9, "the third of them");
+        }
+        "alpha" => assert_eq!(alpha(black_box(opaque(&black_box(6)))), 9, "the last of them"),
+        "red" => {
+            let c = black_box(0x33_6699u32); // REDFROM
+            pause();
+            assert_eq!(red(black_box(&c)), 9, "the red");
+        }
+        "hundreds" => {
+            let n = black_box(500u32); // HUNDREDSFROM
+            pause();
+            assert_eq!(hundreds(black_box(&n)), 9, "the number divided");
+        }
+        "tall" => {
+            let n = black_box(0x7_0000_0009u64); // TALLFROM
+            pause();
+            assert_eq!(tall(black_box(&n)), 9, "the upper half");
+        }
+        "packed" => {
+            let (version, kind, length, mut h) = (black_box(1u32), black_box(5u32), black_box(40u32) + 2, black_box(Packed(0)));
+            h.set_version(black_box(&version));
+            h.set_kind(black_box(&kind));
+            h.set_length(black_box(&length));
+            pause();
+            assert_eq!(black_box(&h).kind(), 4, "the kind");
+        }
+        "tinted" => {
+            let (g, b, mut h) = (black_box(6u8), black_box(7u8), black_box(Packed(0)));
+            h.set_green(black_box(&g));
+            h.set_blue(black_box(&b));
+            pause();
+            assert_eq!(black_box(&h).green(), 9, "the green");
+        }
+        "added" => {
+            let (length, mut h) = (black_box(40u32) + 2, 0u32);
+            unsafe { fill(&mut h, black_box(&length)) };
+            pause();
+            assert_eq!(unsafe { version_and_kind(black_box(&h)) }, 7, "the two together");
+        }
+        "flipped" => {
+            let mut s = black_box([5u8, 255, 7, 9]); // FLIPPEDFROM
+            pause();
+            flip(black_box(&mut s));
+            set(black_box(&mut s));
+            let copy = black_box(s); // FLIPCOPY
+            pause();
+            assert_eq!(last_bit(black_box(&copy)), 0, "the last bit");
+        }
+        "words" => {
+            let v = black_box([101u64, 0x1_0000_0007, 71234, 5, 6, 7, 8, 9]); // WORDS
+            pause();
+            assert_eq!(after_word(black_box(&v)), 9, "the one after");
+        }
+        "thrice" => {
+            let n = black_box(1000u32); // THRICEFROM
+            pause();
+            assert_eq!(thrice(black_box(&n)), 9, "the second byte");
+        }
+        "modulo" => {
+            let n = black_box(-1888569993i32); // MODULOFROM
+            pause();
+            assert_eq!(modulo(black_box(&n)), 7, "the remainder");
+        }
+        "handed" => assert_eq!(same(handed(&201)), 200, "the number"), // HANDED
+        "negated" => assert_eq!(negated(black_box(&80)), 7, "the number"),
+        "repeated" => {
+            let two = black_box(bytes_of(&eight()));
+            assert_eq!(repeated(&two[1]), 7, "the last bit");
         }
         _ => panic!("no such mode: {}", mode),
     }

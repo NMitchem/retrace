@@ -75,6 +75,37 @@ impl Answer {
     }
 }
 
+/// A statement of the answer: how it starts, and the line it names, by its file and the marker there, where it names one.
+type Said<'a> = (&'a str, Option<(&'a str, &'a str)>);
+
+const RS: &str = "rs/fields.rs";
+const C: &str = "c/fields_kind.c";
+
+/// That the answer ends with these statements, and has no others between them.
+fn ends_with(a: &Answer, build: &str, said: &[Said]) {
+    let is = |l: &&String| l.starts_with("retrace:   last write: ") || l.starts_with("retrace:   could not ") || l.starts_with("retrace:   ") && !l.starts_with("retrace:    ") && !l.starts_with("retrace:   left ")
+        && [" was computed from ", " is a constant", " is bits ", " is bit ", " is the low "].iter().any(|w| l.contains(w));
+    let all: Vec<&String> = a.text.iter().filter(is).collect();
+    assert!(all.len() >= said.len(), "{build}: {}", a.text());
+    for (l, (start, at)) in all[all.len() - said.len()..].iter().zip(said) {
+        let rest = l["retrace:   ".len()..].strip_prefix(start).unwrap_or_else(|| panic!("{build}: {l:?} does not say {start:?}: {}", a.text()));
+        let named = at.map(|(file, marker)| format!("{file}:{}", marker_line(file, marker)));
+        let place = rest.split(" on thread ").next().unwrap().trim_end_matches(':');
+        match named {
+            Some(named) => assert!(place.starts_with(" at ") && place.ends_with(&format!("/{named}")), "{build}: {l:?} is not at {named}: {}", a.text()),
+            None => assert_eq!(rest, "", "{build}: {l:?}: {}", a.text()),
+        }
+    }
+}
+
+/// The statements of a mode, the same in both builds.
+fn says(mode: &str, said: &[Said]) {
+    for (build, program) in BOTH {
+        let Some(a) = explained(program, mode) else { return };
+        ends_with(&a, &format!("{mode} {build}"), said);
+    }
+}
+
 /// A comparison chose the value, in a unit that is optimised and tuned for gdb, which does not say so. The comparison's instruction has the line of the
 /// statement before it, where the value never was, so no line is given for it: the store's own is the only one of the file.
 #[test]
@@ -163,35 +194,31 @@ fn a_constant_that_a_select_took_is_the_answer() {
 
 const BOTH: [(&str, &str); 2] = [("debug", retrace_guest::FIELDS), ("optimised", retrace_guest::FIELDS_O)];
 
-/// A member of a C bitfield, which shares both of its bytes with the members beside it: those were made of other numbers, and none of them is named.
+/// A member of a C bitfield, which shares both of its bytes with the members beside it: those were made of other numbers, and none of them is named. The code
+/// has the 5 in its place, as 80.
 #[test]
 fn a_member_of_a_bitfield_is_followed_without_those_beside_it() {
     for (build, program) in BOTH {
         let Some(a) = explained(program, "kind") else { return };
         assert_eq!(a.steps(), ["constant 5"], "{build}: {}", a.text());
-        a.is_in_the_code_of("constant", "_kind_of", None, "retrace:   5 is a constant in the code of _kind_of");
+        a.is_in_the_code_of("constant", "_kind_of", None, "retrace:   5 is bits 4 to 11 of 80, a constant in the code of _kind_of");
+        let step = &a.op["origin"]["steps"][0];
+        assert_eq!((&step["of"], &step["bits"]), (&json!({"value": "80", "size": 4}), &json!([4, 11])), "{build}: {step}");
     }
 }
 
-/// With a system call between its store and its load the word has to be followed through memory, where a write of a member is a write of the whole word. Nothing
-/// says that the bits taken out of it are a member and not those of one number, so no line is named.
+/// With a system call between its store and its load the word has to be followed through memory, where a write of a member is a write of the whole word. The
+/// member was taken out of it, which is said, and its last write is the one that made its bits, and not the later one that read them there and put them back.
 #[test]
-fn a_member_of_a_bitfield_that_was_in_memory_stops_and_says_so() {
-    for (build, program) in BOTH {
-        let Some(a) = explained(program, "crossed") else { return };
-        assert_eq!((a.steps(), a.op["origin"]["stopped"].as_str()), (vec![], Some("it shares a byte with another value")), "{build}: {}", a.text());
-        assert_eq!(a.text.iter().filter(|l| *l == "retrace:   could not follow it further: it shares a byte with another value").count(), 1, "{build}: {}", a.text());
-    }
+fn a_member_of_a_bitfield_that_was_in_memory_is_followed_to_the_write_of_its_own_bits() {
+    says("crossed", &[("5 is bits 4 to 11 of 172113", Some((C, "KINDIN"))), ("last write: _fill", Some((C, "FILLKIND"))), ("5 is bits 4 to 11 of 80, a constant in the code of _fill", None)]);
 }
 
-/// A number that C takes the lowest bits off is one number, which one addition made, and is followed as one.
+/// A number that C takes the lowest bits off looks like a word with a member in it, so what is followed is the 29 bits that are left, and both lines are named.
+/// Bit 0 of the 40 has no part in them, as 2 was added to it.
 #[test]
-fn a_number_that_loses_bits_is_not_taken_for_a_bitfield() {
-    for (build, program) in BOTH {
-        let Some(a) = explained(program, "eighth") else { return };
-        assert_eq!(a.steps()[..2], ["computed 5 from 42", "computed 42 from 40"], "{build}: {}", a.text());
-        assert_eq!(a.lines_of_steps()[..2], [[marker_line("c/fields_kind.c", "EIGHTH")], [marker_line("rs/fields.rs", "EIGHTHFROM")]], "{build}: {}", a.text());
-    }
+fn a_number_that_loses_bits_is_followed_by_those_that_are_left() {
+    says("eighth", &[("5 is bits 3 to 31 of 42", Some((C, "EIGHTH"))), ("last write: fields::main", Some((RS, "EIGHTHFROM"))), ("5 was computed from 20, bits 1 to 31 of 40,", Some((RS, "EIGHTHFROM")))]);
 }
 
 /// A struct of three fields in one register: the field beside `code` was computed from a 6, which is not what 500 was made of.
@@ -235,18 +262,17 @@ fn a_field_that_was_computed_is_made_of_its_own_input() { computed_in_its_place(
 #[test]
 fn a_field_that_was_added_to_in_its_word_has_one_input() { computed_in_its_place("date", &["computed 6 from 4", "constant 4"], "6 was computed from 4", "MONTH", "DATED"); }
 
-/// One of the four numbers of an address, all of which are put in one register: it was parsed from its own two digits, and the other numbers' are not its. In
-/// the optimised build the standard library's code is a part of `main`, and has no line of the program's.
+/// One of the four numbers of an address, all of which are put in one register: it was parsed from its own two digits, and the other numbers' are not its. The
+/// standard library made it, and what put it beside them later did not.
 #[test]
 fn an_octet_was_parsed_from_its_own_digits() {
-    let line = |a: &Answer| a.text.iter().find(|l| l.starts_with("retrace:   parsed from the text ")).cloned();
-    let Some(a) = explained(retrace_guest::FIELDS, "octet") else { return };
-    assert_eq!(a.steps(), ["parsed 44"], "{}", a.text());
-    let said = line(&a).unwrap();
-    assert!(said.starts_with("retrace:   parsed from the text \"44\" in fields::main at ") && said.ends_with(&format!("rs/fields.rs:{}", marker_line("rs/fields.rs", "OCTET"))), "{said}");
-    let Some(a) = explained(retrace_guest::FIELDS_O, "octet") else { return };
-    assert_eq!(a.steps(), ["parsed 44", "constant '4'"], "{}", a.text());
-    assert_eq!(line(&a).as_deref(), Some("retrace:   parsed from the text \"44\" in fields::main"), "{}", a.text());
+    for ((build, program), steps) in BOTH.into_iter().zip([&["parsed 44"][..], &["parsed 44", "constant '4'"]]) {
+        let Some(a) = explained(program, "octet") else { return };
+        assert_eq!(a.steps(), steps, "{build}: {}", a.text());
+        let said = a.text.iter().find(|l| l.starts_with("retrace:   parsed from the text ")).unwrap();
+        assert!(said.starts_with("retrace:   parsed from the text \"44\" in <core::net::parser::Parser>::read_ipv4_addr, called from fields::main at ")
+            && said.ends_with(&format!("/{RS}:{}", marker_line(RS, "OCTET"))), "{build}: {said}");
+    }
 }
 
 /// The first step of a mode is `value`, computed from one input at the first of `lines`, which are all the step has in either build. Of the input in the debug build, and in the optimised one: its value, how the text has
@@ -263,19 +289,25 @@ fn computed_from(mode: &str, value: &str, lines: [&[&str]; 2], inputs: [(&str, &
     }
 }
 
-/// A sum of which only the lowest byte is followed, 201 of 457, is made of 500 less 43. An input is as wide as what is followed of it, unless something shows
-/// that all of the word it was in is one number: the 500 was stored by itself in the debug build, and was copied with others in the optimised one, where its
-/// lowest byte, 244, is the input, and is said to be that of the 500.
+/// A sum of which only the lowest byte is followed, 201 of 457, is made of 500 less 43: of the lowest byte of the 500, which is 244. The debug build followed
+/// the 500 to the instruction of 4 bytes that has it, and the optimised one to the 8 bytes it was read from.
 #[test]
-fn a_number_that_was_made_shorter_is_followed_to_the_sum_it_was() {
-    computed_from("cast", "201", [&["TOTAL"]; 2], [("500", "500", Value::Null), ("244", "244, the low byte of 500,", json!({"value": "500", "size": 8}))]);
+fn a_number_that_was_made_shorter_is_followed_by_its_low_byte() {
+    computed_from("cast", "201", [&["TOTAL"]; 2], [("244", "244, the low byte of 500,", json!({"value": "500", "size": 4})), ("244", "244, the low byte of 500,", json!({"value": "500", "size": 8}))]);
 }
 
-/// Rust has no field of less than a byte, so four bits of a word are the program's arithmetic on it. Optimised, the word was put together of digits by an `orr`,
-/// as a struct is of its fields, and the input is the byte that has the four bits: 201, of 457.
+/// Four bits of a word in Rust, which are taken out of it as C takes a member of a bitfield.
 #[test]
-fn bits_that_rust_takes_out_of_a_number_are_computed_from_it() {
-    computed_from("digit", "9", [&["DIGIT"]; 2], [("457", "457", Value::Null), ("201", "201, the low byte of 457,", json!({"value": "457", "size": 4}))]);
+fn bits_that_rust_takes_out_of_a_number_are_said_to_be_some_of_it() {
+    for (build, program) in BOTH {
+        let Some(a) = explained(program, "digit") else { return };
+        assert_eq!(a.steps()[0], "part 9", "{build}: {}", a.text());
+        let step = &a.op["origin"]["steps"][0];
+        assert_eq!((&step["of"], &step["bits"]), (&json!({"value": "457", "size": 4}), &json!([0, 3])), "{build}: {step}");
+        assert_eq!(a.lines_of_steps()[0], [marker_line(RS, "DIGIT")], "{build}: {}", a.text());
+        let (start, end) = ("retrace:   9 is bits 0 to 3 of 457 at ", format!("/{RS}:{}", marker_line(RS, "DIGIT")));
+        assert_eq!(a.text.iter().filter(|l| l.starts_with(start) && l.ends_with(&end)).count(), 1, "{build}: {}", a.text());
+    }
 }
 
 /// A member that one instruction set in its place, `orr w8, w8, #0x10` for 1 at bit 4, is the 1 that the program has, wherever in the word it is.
@@ -289,13 +321,12 @@ fn a_member_that_was_set_in_its_place_is_the_number_the_program_has() {
     }
 }
 
-/// A block that one vector register copied is no word: a member of the bitfield in it was taken out of the 4 bytes that a general register had of it, and ends
-/// the chase as it does without the copy. What is a number of its own there is followed.
+/// A block that one vector register copied is no word: a member of the bitfield in it was taken out of the 4 bytes that a general register had of it. It is
+/// followed through the copy to its own write, and so is what is a number of its own there.
 #[test]
-fn a_member_of_a_bitfield_in_a_block_that_was_copied_stops_and_says_so() {
+fn a_member_of_a_bitfield_in_a_block_that_was_copied_is_followed_to_its_own_write() {
+    says("block", &[("6 was computed from 5, bits 4 to 11 of 172113,", Some((C, "COPIEDKIND"))), ("last write: _fill", Some((C, "FILLKIND"))), ("5 is bits 4 to 11 of 80, a constant in the code of _fill", None)]);
     for (build, program) in BOTH {
-        let Some(a) = explained(program, "block") else { return };
-        assert_eq!((a.steps(), a.op["origin"]["stopped"].as_str()), (vec![], Some("it shares a byte with another value")), "{build}: {}", a.text());
         let Some(a) = explained(program, "rest") else { return };
         assert_eq!(a.steps()[0], "computed 10 from 9", "{build}: {}", a.text());
         assert_eq!(a.lines_of_steps()[0], [marker_line("c/fields_kind.c", "REST")], "{build}: {}", a.text());
@@ -331,50 +362,212 @@ fn each_of_several_inputs_is_said_to_be_the_low_bytes_of_its_word() {
     }
 }
 
-/// A field that is higher up in the register is shown by itself, as nothing takes it for a number that lost bits.
+/// A field that is higher up in the register is said by its bits.
 #[test]
-fn a_field_that_is_not_the_lowest_in_a_register_is_shown_by_itself() {
+fn a_field_that_is_not_the_lowest_in_a_register_is_said_by_its_bits() {
+    let words = [11 << 24 | 4 << 16 | 2025, 2 << 24 | 1 << 16 | 1970].map(|w: u32| w.to_string());
     for (build, program) in BOTH {
         let Some(a) = explained(program, "months") else { return };
         assert_eq!(a.steps()[0], "computed 5 from 4, 1", "{build}: {}", a.text());
-        for input in a.op["origin"]["steps"][0]["inputs"].as_array().unwrap() {
-            assert_eq!(input["of"], Value::Null, "{build}: {input}");
-            let said = format!("retrace:     {} (1 bytes at {})", input["value"].as_str().unwrap(), input["address"].as_str().unwrap());
+        for (input, word) in a.op["origin"]["steps"][0]["inputs"].as_array().unwrap().iter().zip(&words) {
+            assert_eq!((&input["of"], &input["bits"]), (&json!({"value": word, "size": 4}), &json!([16, 23])), "{build}: {input}");
+            let said = format!("retrace:     {} (1 bytes at {}), bits 16 to 23 of {word}", input["value"].as_str().unwrap(), input["address"].as_str().unwrap());
             assert_eq!(a.text.iter().filter(|l| **l == said).count(), 1, "{build}: {said}: {}", a.text());
         }
     }
 }
 
-/// Two fields in one constant, 0xb04 for 4 and 11: the lower one is said to be the low byte of it, and the higher one is shown by itself. The debug build stores
-/// each by itself.
+/// Two fields in one constant, 0xb04 for 4 and 11: the lower one is said to be the low byte of it, and the higher one is said by its bits. The debug build
+/// stores each by itself.
 #[test]
-fn a_field_of_a_constant_is_said_to_be_the_low_byte_of_it_where_it_is() {
-    for (mode, step, inputs) in [("major", "computed 5 from 4, 1", [("4", Some("2820")), ("1", Some("513"))]), ("minor", "computed 13 from 11, 2", [("11", None), ("2", None)])] {
+fn a_field_of_a_constant_is_said_to_be_the_part_of_it_that_it_is() {
+    for (mode, step, inputs, part) in [("major", "computed 5 from 4, 1", ["4", "1"], "the low byte"), ("minor", "computed 13 from 11, 2", ["11", "2"], "bits 8 to 15")] {
         for (build, program) in BOTH {
             let Some(a) = explained(program, mode) else { return };
             assert_eq!(a.steps(), [step], "{mode} {build}: {}", a.text());
-            for (input, (value, word)) in a.op["origin"]["steps"][0]["inputs"].as_array().unwrap().iter().zip(inputs) {
-                let word = word.filter(|_| build == "optimised");
-                assert_eq!(input["of"], word.map_or(Value::Null, |w| json!({"value": w, "size": 4})), "{mode} {build}: {input}");
-                let said = format!("retrace:     {value}, a constant in the code of fields::main{}", word.map_or(String::new(), |w| format!(", the low byte of {w}")));
+            for ((input, value), word) in a.op["origin"]["steps"][0]["inputs"].as_array().unwrap().iter().zip(inputs).zip(["2820", "513"]) {
+                let (of, bits, said) = if build == "debug" { (Value::Null, Value::Null, String::new()) }
+                    else { (json!({"value": word, "size": 4}), if mode == "minor" { json!([8, 15]) } else { Value::Null }, format!(", {part} of {word}")) };
+                assert_eq!((&input["of"], &input["bits"]), (&of, &bits), "{mode} {build}: {input}");
+                let said = format!("retrace:     {value}, a constant in the code of fields::main{said}");
                 assert_eq!(a.text.iter().filter(|l| **l == said).count(), 1, "{mode} {build}: {said}: {}", a.text());
             }
         }
     }
 }
 
-/// Whether a word was one number is asked of the code that stored it. A budget that is spent on the way to that is the reason the chase stops, in C, where the
-/// word could have been a bitfield, and in Rust, where the part could have been shown.
+/// A store of a whole word is asked whether it only put back the bits that are followed. A budget that is spent on the way to that is the reason the chase stops.
 #[test]
-fn a_budget_spent_asking_what_a_word_was_stops_the_chase_there() {
-    if !lldb_runs() { return util::announce("SKIPPED fields a_budget_spent_asking_what_a_word_was: lldb did not run. This gate did NOT run."); }
-    for (mode, said) in [("eighth", "retrace:   5 was computed from 42 at "), ("digit", "retrace:   9 was computed from 457 at ")] {
+fn a_budget_spent_asking_what_a_store_did_stops_the_chase_there() {
+    if !lldb_runs() { return util::announce("SKIPPED fields a_budget_spent_asking_what_a_store_did: lldb did not run. This gate did NOT run."); }
+    for (mode, said) in [("crossed", "retrace:   last write: _fill at "), ("packed", "retrace:   last write: fields::Packed::set_kind at ")] {
         let (run, trace) = util::record_dynamic_args(retrace_guest::FIELDS, &[mode]);
         assert_eq!(run.code, 101, "the assert fails: {}", run.stderr);
         let path = trace.to_str().unwrap();
         let text = util::explain_under(path, util::budgets_around(path, said).0);
         std::fs::remove_file(&trace).unwrap();
         assert_eq!(text.iter().filter(|l| l.starts_with(util::TOO_FAR_LINE)).count(), 1, "{mode}: {}", text.join("\n"));
-        assert!(!text.iter().any(|l| l.contains("shares a byte") || l.contains(" was computed from ")), "{mode}: {}", text.join("\n"));
+        assert!(!text.iter().any(|l| l.contains("share a byte") || l.starts_with(said)), "{mode}: {}", text.join("\n"));
+    }
+}
+
+/// Of a value computed from one input, the line is that of the first operation that changed the input, and not of the store that put it, right, beside the
+/// others of its register. `markers` are the lines in the debug build and in the optimised one.
+fn changed_at(mode: &str, step: &str, said: &str, file: &str, markers: [&str; 2]) {
+    for ((build, program), marker) in BOTH.into_iter().zip(markers) {
+        let Some(a) = explained(program, mode) else { return };
+        assert_eq!(a.steps()[0], step, "{build}: {}", a.text());
+        let (start, end) = (format!("retrace:   {said}"), format!("/{file}:{}", marker_line(file, marker)));
+        assert_eq!(a.text.iter().filter(|l| l.starts_with(&start) && l.ends_with(&end)).count(), 1, "{build}: {start}..{end}: {}", a.text());
+    }
+}
+#[test]
+fn the_line_is_of_the_operation_that_changed_a_member_of_a_bitfield() {
+    changed_at("risen", "computed 64 from 5", "64 was computed from 5", "c/fields_kind.c", ["RISEN"; 2]);
+}
+/// The optimised build gives the addition the line of the function's end, where the struct is put together.
+#[test]
+fn the_line_is_of_the_operation_that_changed_a_byte_among_others() {
+    changed_at("green", "computed 72 from 6", "72 was computed from 6", "rs/fields.rs", ["GREENER", "GREENED"]);
+}
+
+/// A constant of the code is not one number because the build is not optimised: the program has four bytes in this one, and 129 is the third.
+#[test]
+fn a_byte_of_a_constant_is_the_input_and_not_the_constant() {
+    for ((build, program), function) in BOTH.into_iter().zip(["fields::teal", "fields::main"]) {
+        let Some(a) = explained(program, "teal") else { return };
+        let constant = format!("129 is bits 16 to 23 of 4286676992, a constant in the code of {function}");
+        ends_with(&a, build, &[("128 was computed from 129, bits 16 to 23 of 4286676992,", Some((RS, "BLUE"))), ("last write: fields::main", Some((RS, "TEAL"))), (&constant, None)]);
+        assert_eq!(a.steps(), ["computed 128 from 129", "constant 129"], "{build}: {}", a.text());
+        a.is_in_the_code_of("constant", function, None, &format!("retrace:   {constant}"));
+    }
+}
+
+/// 14 was added to the last byte of the word, by an instruction whose constant is in a register, as 14 << 24. The year in the lower half is not made of it.
+#[test]
+fn a_constant_that_is_added_to_a_higher_field_is_no_input_of_a_lower_one() {
+    let word = (25 << 24 | 4 << 16 | 2025u32).to_string();
+    let input = ("2025", format!("2025, the low 2 bytes of {word},"), json!({"value": word, "size": 4}));
+    computed_from("due", "2026", [&["YEAR"]; 2], [(input.0, &input.1, input.2.clone()), (input.0, &input.1, input.2.clone())]);
+    let Some(a) = explained(retrace_guest::FIELDS_O, "due") else { return };
+    assert_eq!(a.steps(), ["computed 2026 from 2025", "constant 2025"], "{}", a.text());
+}
+
+/// Four equal bytes are made by one multiplication, by 0x01010101: each of them is the byte that was multiplied, and is no sum of the four.
+#[test]
+fn a_byte_that_was_put_in_a_word_four_times_is_that_byte() {
+    says("gray", &[("8 was computed from 7, bits 16 to 23 of 117901063,", Some((RS, "BRIGHTER"))), ("last write: fields::main", Some((RS, "GRAYS"))), ("7 was computed from 6", Some((RS, "GRAY")))]);
+}
+
+/// The last of four bytes is a constant that an instruction set in its place. Optimised, that is an `orr` of 0xff000000.
+#[test]
+fn a_byte_that_the_code_set_beside_computed_ones_is_the_codes() {
+    for (program, said) in [(retrace_guest::FIELDS, "255 is a constant in the code of fields::opaque"), (retrace_guest::FIELDS_O, "255 is bits 24 to 31 of 4278190080, a constant in the code of fields::opaque")] {
+        let Some(a) = explained(program, "alpha") else { return };
+        assert_eq!(a.steps(), ["constant 255"], "{}", a.text());
+        a.is_in_the_code_of("constant", "fields::opaque", None, &format!("retrace:   {said}"));
+    }
+}
+
+/// The upper part of a number: the line that took it out is said, and the number it was taken from, and the code has the number and not the part. Where a
+/// division was one, in the debug build, the number was an input of it.
+#[test]
+fn the_upper_part_of_a_number_is_taken_out_of_it_at_its_own_line() {
+    says("red", &[("51 is bits 16 to 23 of 3368601", Some((RS, "RED"))), ("last write: fields::main", Some((RS, "REDFROM"))), ("51 is bits 16 to 23 of 3368601, a constant in the code of fields::main", None)]);
+    says("tall", &[("7 is bits 32 to 63 of 30064771081", Some((RS, "TALL"))), ("last write: fields::main", Some((RS, "TALLFROM"))), ("7 is bits 32 to 63 of 30064771081, a constant in the code of fields::main", None)]);
+    let [divided, shifted] = [retrace_guest::FIELDS, retrace_guest::FIELDS_O].map(|program| explained(program, "hundreds"));
+    let (Some(divided), Some(shifted)) = (divided, shifted) else { return };
+    ends_with(&divided, "debug", &[("1 was computed from 500", Some((RS, "HUNDREDS"))), ("last write: fields::main", Some((RS, "HUNDREDSFROM"))), ("500 is a constant in the code of fields::main", None)]);
+    ends_with(&shifted, "optimised", &[("1 is bits 8 to 31 of 500", Some((RS, "HUNDREDS"))), ("last write: fields::main", Some((RS, "HUNDREDSFROM"))), ("1 is bits 8 to 31 of 500, a constant in the code of fields::main", None)]);
+}
+
+/// Fields that Rust code packs in a word by hand: the last write of one is its own setter, and not a later one that read the word and put it back with another
+/// field changed, by bits and by whole bytes. Optimised, a load of the one byte takes nothing out of the word.
+#[test]
+fn a_field_that_is_packed_by_hand_was_written_by_its_own_setter() {
+    says("packed", &[("last write: fields::Packed::set_kind", Some((RS, "SETKIND"))), ("5 is a constant in the code of fields::main", None)]);
+    says("tinted", &[("last write: fields::Packed::set_green", Some((RS, "SETGREEN"))), ("6 is a constant in the code of fields::main", None)]);
+    let Some(a) = explained(retrace_guest::FIELDS, "packed") else { return };
+    assert_eq!((a.steps(), a.lines_of_steps()[0].clone()), (vec!["part 5".into(), "constant 5".into()], vec![marker_line(RS, "GETKIND")]), "{}", a.text());
+}
+
+/// Two members of one word that are added are two inputs, each with its own bits.
+#[test]
+fn two_members_of_a_word_that_are_added_are_two_inputs() {
+    for (build, program) in BOTH {
+        let Some(a) = explained(program, "added") else { return };
+        ends_with(&a, build, &[("6 was computed from 2 values", Some((C, "ADDED")))]);
+        assert_eq!(a.steps(), ["computed 6 from 1, 5"], "{build}: {}", a.text());
+        for (input, bits) in a.op["origin"]["steps"][0]["inputs"].as_array().unwrap().iter().zip([[0, 3], [4, 11]]) {
+            assert_eq!((&input["of"], &input["bits"]), (&json!({"value": "172113", "size": 4}), &json!(bits)), "{build}: {input}");
+        }
+    }
+}
+
+/// The other bits of a byte were changed twice before it was copied. No line of those is one that the bit was taken out at, or was made at, and none is named.
+/// Optimised, the code has the byte in a word of four.
+#[test]
+fn a_change_of_the_other_bits_of_a_number_is_not_named() {
+    let changed = [("1 is bit 0 of 253", Some((RS, "LASTBIT"))), ("last write: fields::main", Some((RS, "FLIPCOPY")))];
+    let from: [&[Said]; 2] = [&[("last write: fields::main", Some((RS, "FLIPPEDFROM"))), ("1 is bit 0 of 255, a constant in the code of fields::main", None)],
+                              &[("1 is bit 8 of 151518981, a constant in the code of fields::main", None)]];
+    for ((build, program), from) in BOTH.into_iter().zip(from) {
+        let Some(a) = explained(program, "flipped") else { return };
+        ends_with(&a, build, &[&changed[..], from].concat());
+    }
+}
+
+/// An optimised build copies numbers of the code sixteen bytes at a time, and the block has them side by side: what is known of one is that it is in there.
+#[test]
+fn a_number_that_was_copied_in_a_block_of_the_code_is_said_to_be_in_one() {
+    for ((build, program), last) in BOTH.into_iter().zip(["71234 is a constant in the code of fields::main", "71234 is in a block of constants in the code of fields::main"]) {
+        let Some(a) = explained(program, "words") else { return };
+        assert_eq!(a.steps(), ["computed 71235 from 71234", "constant 71234"], "{build}: {}", a.text());
+        assert!(a.text.iter().any(|l| l == &format!("retrace:   {last}")), "{build}: {}", a.text());
+        assert_eq!(a.op["origin"]["steps"][1]["block"], if build == "debug" { Value::Null } else { Value::Bool(true) }, "{build}: {}", a.op);
+    }
+}
+
+/// Three times a number is it and twice it, of one register: one input, of which all the bits were used up to the ones that are followed.
+#[test]
+fn a_byte_of_a_number_that_was_read_twice_has_one_input() {
+    says("thrice", &[("11 was computed from 1000", Some((RS, "THRICE"))), ("last write: fields::main", Some((RS, "THRICEFROM"))), ("1000 is a constant in the code of fields::main", None)]);
+}
+
+/// The remainder by 8 of a number below 0 is made of all of it. Optimised, the last three bits are taken of it and of what it negates to, and its sign says which.
+#[test]
+fn a_remainder_of_a_negative_number_is_no_part_of_it() {
+    says("modulo", &[("-1 was computed from -1888569993", Some((RS, "MODULO"))), ("last write: fields::main", Some((RS, "MODULOFROM"))), ("-1888569993 is a constant in the code of fields::main", None)]);
+}
+
+/// A constant whose address was read from memory: nothing says which function has it, and it is a constant all the same, as the program can't write to its code.
+/// Optimised, the function that is handed the address is handed the number instead, and the one that calls it reads it.
+#[test]
+fn a_constant_whose_address_came_from_memory_is_a_constant_that_was_read() {
+    for (program, reader) in [(retrace_guest::FIELDS, "fields::same"), (retrace_guest::FIELDS_O, "fields::main")] {
+        let Some(a) = explained(program, "handed") else { return };
+        assert_eq!(a.steps(), ["constant 201"], "{}", a.text());
+        a.is_in_the_code_of("constant", reader, Some(reader), &format!("retrace:   201 is a constant, read in {reader}"));
+    }
+}
+
+/// A build without optimisation can keep the 0 that a negation is a subtraction from in the function's frame. It is a number of the code's, and the negation has one
+/// input, which is followed.
+#[test]
+fn a_negation_has_one_input() {
+    for (build, program) in BOTH {
+        let Some(a) = explained(program, "negated") else { return };
+        assert_eq!(a.steps(), ["computed 4294967213 from 83", "computed 83 from 80"], "{build}: {}", a.text());
+        ends_with(&a, build, &[("4294967213 was computed from 83", Some((RS, "NEGATED"))), ("last write: fields::more", Some((RS, "NEGATEDFROM"))), ("83 was computed from 80", Some((RS, "NEGATEDFROM")))]);
+    }
+}
+
+/// A bit of a number that an optimised build repeats over sixteen bytes by one instruction: 0 is no constant of the code's, and the number that it is a bit of is.
+#[test]
+fn a_bit_of_a_number_that_the_code_repeats_is_said_to_be_of_it() {
+    for ((build, program), last) in BOTH.into_iter().zip(["0 is bit 0 of 76, a constant in the code of fields::eight", "0 is bit 0 of 76, in a block of constants in the code of fields::eight"]) {
+        let Some(a) = explained(program, "repeated") else { return };
+        assert_eq!(a.steps().last().map(String::as_str), Some("constant 0"), "{build}: {}", a.text());
+        assert!(a.text.iter().any(|l| l == &format!("retrace:   {last}")), "{build}: {}", a.text());
     }
 }

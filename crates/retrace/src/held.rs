@@ -6,22 +6,39 @@
 use super::*;
 use crate::explain::{Spot, bytes_of_hex, get, get_str};
 use crate::a64::Reg;
+use crate::bits::low;
 use crate::made::Num;
-use crate::slice;
+use crate::slice::{self, Bits};
 
-/// What is followed, as it lies in memory.
+/// Why a chase ended where a place did not hold what was followed, or something may have written it that nothing says did.
+pub(super) const MAY_NOT_BE: &str = "it may have come from an instruction retrace does not follow";
+
+/// What is followed as it lies in memory: these bytes, and of a value that is not all of them its bits.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Kept<'a> {
     pub bytes: &'a [u8],
+    pub cut: Option<Bits>,
     /// Of the number of a text, whether it is below zero. Nothing said its type: the bytes are those that a load read, and the ones above the fewest that hold
     /// it can be another value.
     pub of_text: Option<bool>,
 }
 
-impl<'a> From<&'a [u8]> for Kept<'a> { fn from(bytes: &'a [u8]) -> Self { Kept { bytes, of_text: None } } }
-impl<'a, const N: usize> From<&'a [u8; N]> for Kept<'a> { fn from(bytes: &'a [u8; N]) -> Self { Kept { bytes, of_text: None } } }
+impl<'a> From<&'a [u8]> for Kept<'a> { fn from(bytes: &'a [u8]) -> Self { Kept { bytes, cut: None, of_text: None } } }
+impl<'a, const N: usize> From<&'a [u8; N]> for Kept<'a> { fn from(bytes: &'a [u8; N]) -> Self { Kept { bytes, cut: None, of_text: None } } }
 
-impl Kept<'_> {
+impl<'a> Kept<'a> {
+    /// Whether all of the bytes are.
+    pub fn all(self) -> bool { self.cut.is_none() }
+
+    /// The bits of byte `i` that are followed.
+    pub fn mask(self, i: usize) -> u8 { self.cut.map_or(0xff, |c| (c.mask() >> (8 * i)) as u8) }
+
+    /// Of its bytes `lo..=hi`, the bits that are followed, where those are not all.
+    pub fn bits_of(self, lo: u64, hi: u64) -> Option<Bits> {
+        let of = Bits::of(self.cut?.mask() >> (8 * lo) & low(8 * (hi + 1 - lo) as u32));
+        (u64::from(of.width) != 8 * (hi + 1 - lo)).then_some(of)
+    }
+
     /// How many of its bytes are the number's, where the last of `steps` stored them at `addr`. One store can write the number of a text and what lies above
     /// it: as much of that is the number's as was made or read with it.
     pub fn own(self, steps: &[crate::explain::Step], addr: u64) -> u64 {
@@ -40,20 +57,26 @@ impl Kept<'_> {
         let number = |size: usize| self.of_text.and_then(|neg| Num::read(self.bytes.get(..size)?, Some(neg)));
         size as usize == self.bytes.len() || number(size as usize).is_some_and(|n| Some(n) == number(self.bytes.len()))
     }
+
+    /// Only its first `n` bytes.
+    pub fn first(self, n: usize) -> Kept<'a> { Kept { bytes: &self.bytes[..n.min(self.bytes.len())], ..self } }
+
+    /// Whether `there` holds the same.
+    fn is(self, there: &[u8]) -> bool {
+        there.len() == self.bytes.len() && there.iter().zip(self.bytes).enumerate().all(|(i, (a, b))| (a ^ b) & self.mask(i) == 0)
+    }
 }
 
-/// Why a chase ended where a place did not hold what was followed, or something may have written it that nothing says did.
-pub(super) const MAY_NOT_BE: &str = "it may have come from an instruction retrace does not follow";
-
 /// Whether the last write `lw` left the bytes `held`: its `value after`, where it has one. The search was for fewer of them where only the first is followed.
-fn leaves(lw: &J, held: &[u8]) -> bool {
-    get_str(lw, "value_after").and_then(bytes_of_hex).is_none_or(|after| !after.is_empty() && held.starts_with(&after))
+fn leaves(lw: &J, held: Kept) -> bool {
+    get_str(lw, "value_after").and_then(bytes_of_hex).is_none_or(|after| !after.is_empty() && after.len() <= held.bytes.len() && held.first(after.len()).is(&after))
 }
 
 impl Exec {
     /// Err, with the reason to stop, unless the last write `lw` left the bytes `held` and, for a read of what this program itself sent, they were there to
     /// be sent. Moves the cursor.
-    pub(super) fn holds(&mut self, lw: &J, held: &[u8]) -> Result<(), String> {
+    pub(super) fn holds<'a>(&mut self, lw: &J, held: impl Into<Kept<'a>>) -> Result<(), String> {
+        let held = held.into();
         if !leaves(lw, held) { return Err(MAY_NOT_BE.into()); }
         match (get(lw, "sent"), get(lw, "sender_last_write")) {
             (Some(sent), Some(before)) if get_str(lw, "kind") == Some("received") => self.held_at_send(sent, before, held),
@@ -62,17 +85,18 @@ impl Exec {
     }
 
     /// The same of a send in this recording, `sent`: the bytes at its source, and the last write to them before it, `before`.
-    pub(super) fn held_at_send(&mut self, sent: &J, before: &J, held: &[u8]) -> Result<(), String> {
-        let held = if get(sent, "whole") == Some(&J::Bool(false)) { &held[..1] } else { held };
+    pub(super) fn held_at_send<'a>(&mut self, sent: &J, before: &J, held: impl Into<Kept<'a>>) -> Result<(), String> {
+        let held = held.into();
+        let held = if get(sent, "whole") == Some(&J::Bool(false)) { held.first(1) } else { held };
         let ((n, _), addr) = position_of(sent).zip(address_of(sent, "source_address")).ok_or_else(|| bug("a send has no position or no source"))?;
         self.park_before_event(n as usize)?;
-        let mut there = self.sess().read_mem(addr, held.len());
+        let mut there = self.sess().read_mem(addr, held.bytes.len());
         // The send itself can be the first to read a page of a system library, which is in memory once it has.
         if there.is_none() {
             self.reseek(n as usize, 0)?;
-            there = self.sess().read_mem(addr, held.len());
+            there = self.sess().read_mem(addr, held.bytes.len());
         }
-        if leaves(before, held) && there.as_deref() == Some(held) { Ok(()) } else { Err(MAY_NOT_BE.into()) }
+        if leaves(before, held) && there.is_some_and(|there| held.is(&there)) { Ok(()) } else { Err(MAY_NOT_BE.into()) }
     }
 
     /// The `len` bytes at `addr` that the instruction at the cursor loads, and how many steps it took to have them. A page of a system library is in memory
@@ -86,12 +110,13 @@ impl Exec {
 
     /// The same of `spots`, where a walk over the window of thread `t` that starts at `(n, k0)` followed the value through, and in how many bytes. One pass
     /// over the window.
-    pub(super) fn held_at(&mut self, (n, k0, t): (usize, u64, u32), spots: impl Iterator<Item = (usize, Spot, u64)>, held: &[u8]) -> Result<(), String> {
+    pub(super) fn held_at<'a>(&mut self, (n, k0, t): (usize, u64, u32), spots: impl Iterator<Item = (usize, Spot, u64)>, held: impl Into<Kept<'a>>) -> Result<(), String> {
+        let held = held.into();
         let mut spots: Vec<(usize, Spot, u64)> = spots.collect();
         spots.sort_by_key(|(i, ..)| *i);
         let mut here = None;
         for (i, spot, size) in spots {
-            let held = &held[..size as usize];
+            let held = held.first(size as usize);
             let k = k0 + i as u64;
             match here {
                 None => { self.reach(n, k)?; }
@@ -99,16 +124,16 @@ impl Exec {
                 Some(_) => {}
             }
             let (there, stepped) = match spot {
-                Spot::Mem(addr) => self.loaded(addr, held.len())?,
+                Spot::Mem(addr) => self.loaded(addr, held.bytes.len())?,
                 Spot::Reg(loc) => (self.sess().thread_ctx(t as usize).map(|ctx| {
                     let register = match loc.reg { Reg::X(31) => 0, Reg::X(r) => u128::from(ctx.regs.x[r as usize]), Reg::V(r) => ctx.fp[r as usize] };
-                    register.to_le_bytes().into_iter().skip(loc.off as usize).take(held.len()).collect()
+                    register.to_le_bytes().into_iter().skip(loc.off as usize).take(held.bytes.len()).collect()
                 }), 0),
             };
             // The session was stepped, and the cursor goes with it.
             self.k = here.map_or(k, |at: u64| at.max(k)) + stepped;
             here = Some(self.k);
-            if there.as_deref() != Some(held) { return Err(MAY_NOT_BE.into()); }
+            if !there.is_some_and(|there: Vec<u8>| held.is(&there)) { return Err(MAY_NOT_BE.into()); }
         }
         Ok(())
     }
@@ -137,7 +162,7 @@ mod tests {
     /// Of the number of a text, the bytes that hold it by themselves. Of any other value, all.
     #[test]
     fn the_first_bytes_of_a_number_can_hold_it() {
-        let holding = |bytes: &[u8], of_text| [1, 2, 4, 8].into_iter().filter(|&size| Kept { bytes, of_text }.holds(size)).collect::<Vec<_>>();
+        let holding = |bytes: &[u8], of_text| [1, 2, 4, 8].into_iter().filter(|&size| Kept { bytes, cut: None, of_text }.holds(size)).collect::<Vec<_>>();
         assert_eq!(holding(&5u64.to_le_bytes(), Some(false)), [1, 2, 4, 8]);
         assert_eq!(holding(&300u32.to_le_bytes(), Some(false)), [2, 4], "and no more than there are");
         assert_eq!(holding(&(-5i32).to_le_bytes(), Some(true)), [1, 2, 4]);
@@ -193,9 +218,23 @@ mod tests {
     fn a_last_write_left_the_value_or_was_not_the_last() {
         let lw = |after: J| J::Obj(vec![("kind", J::Str("store".into())), ("value_after", after)]);
         let hex = |s: &str| J::Str(s.into());
+        let leaves = |lw: &J, held: &[u8]| super::leaves(lw, held.into());
         assert!(leaves(&lw(hex("0000000005000000")), &VALUE) && leaves(&lw(hex("00")), &VALUE) && leaves(&lw(J::Null), &VALUE) && leaves(&J::Null, &VALUE));
         assert!(!leaves(&lw(hex("0500000000000000")), &VALUE) && !leaves(&lw(hex("05")), &VALUE) && !leaves(&lw(hex("")), &VALUE));
         assert!(!leaves(&lw(hex("0000000005000000")), &VALUE[..4]), "more than is followed");
+        // Of a value of 3 bits, the third to the fifth, only those are asked about.
+        let kept = Kept { cut: Some(Bits { first: 2, width: 3 }), ..(&[0x0c]).into() };
+        assert!(super::leaves(&lw(hex("ef")), kept) && !super::leaves(&lw(hex("1c")), kept));
+    }
+
+    /// The bits of each byte that are followed, and those of some of the bytes.
+    #[test]
+    fn the_bits_that_are_followed_lie_in_their_bytes() {
+        let kept = Kept { cut: Some(Bits { first: 5, width: 12 }), ..(&[0, 0, 0]).into() };
+        assert_eq!([0, 1, 2].map(|i| kept.mask(i)), [0xe0, 0xff, 1]);
+        assert_eq!([kept.bits_of(0, 2), kept.bits_of(0, 0), kept.bits_of(1, 1), kept.bits_of(1, 2)],
+                   [Some(Bits { first: 5, width: 12 }), Some(Bits { first: 5, width: 3 }), None, Some(Bits { first: 0, width: 9 })]);
+        assert_eq!((Kept::from(&[1, 2]).mask(1), Kept::from(&[1, 2]).bits_of(0, 1)), (0xff, None));
     }
 
     /// What was sent lay at the send's source: `copychain`'s write is the send.
