@@ -67,6 +67,8 @@ pub struct Trace {
     pub packed: Vec<usize>,
     /// Inputs that are less than their load read, or that share a byte with bits that are not wanted.
     pub cut: Vec<Part>,
+    /// The bits of each byte of memory that the value was made of.
+    pub memory: HashMap<u64, u8>,
     /// Steps, last to first, that filled a general register from memory or a SIMD&FP register, where only some of its bits were wanted: the step, the
     /// register, and how many bytes it was given.
     pub words: Vec<(usize, u8, u64)>,
@@ -476,8 +478,8 @@ impl Slice {
             Fills::Lane(at) => (wanted >> (8 * at) & lane, wanted & !(lane << (8 * at)), 16),
             Fills::Every(filled) => ((0..filled).step_by(m.size.into()).fold(0, |moved, at| moved | wanted >> (8 * at) & lane), 0, filled),
             Fills::Low => (wanted & lane, 0, m.size),
-            // A byte above the lane is its sign, which is of the whole of it.
-            Fills::Signed(width) => (if wanted & span(size, width.into()) != 0 { lane } else { wanted & lane }, 0, width),
+            // Above the lane are copies of its last bit.
+            Fills::Signed(width) => (wanted & lane | if wanted & span(size, width.into()) != 0 { 1 << (8 * size - 1) } else { 0 }, 0, width),
         };
         self.zeros_above(wanted, filled.into(), i);
         self.want(rd, left);
@@ -565,10 +567,9 @@ impl Slice {
             }
             Insn::Other => {
                 if let Some(m) = lane_move(w) { self.given_word(i, m.rd, m.size.into()); self.lane_moved(&m, i); return Ok(()); }
-                let next = steps.get(i + 1);
                 // A word that writes memory the trace is following cannot be stepped past: the bytes it wrote are the ones a later load read, and no
                 // older store explains them. Memory the trace is not following is none of its business.
-                let may_have = match memory_effect(step, next) {
+                let may_have = match memory_effect(step, steps.get(i + 1)) {
                     Effect::Nothing => false,
                     Effect::Wrote(lo, hi) => if self.follows(lo, hi) { return Err(Stop::Wrote) } else { false },
                     Effect::MayHave(lo, hi) => self.follows(lo, hi),
@@ -599,8 +600,7 @@ impl Slice {
                         if stack || flag { self.others.push(i); }
                         if flag { self.compared.push(i); }
                         for (r, bits) in made.regs { self.want(r, bits.into()); }
-                    } else if loads_x(w, k) || (to_fixed_point(w) && w & 31 == u32::from(k)) || (call && k < 2) || (k == 30 && links(w))
-                        || next.is_some_and(|n| n.x[k as usize] != step.x[k as usize]) {
+                    } else if (call && k < 2) || written_otherwise(steps, i, k) {
                         // It wrote the register in a way this has no rule for; if its value changed, something did.
                         return Err(Stop::Wrote);
                     }
@@ -618,6 +618,10 @@ impl Slice {
         for m in &self.mem {
             match loads.iter_mut().find(|l| (l.addr, l.size) == (m.addr, m.size)) { Some(l) => l.bits |= m.bits, None => loads.push(*m) }
         }
+        let mut memory = HashMap::new();
+        for (at, bits) in self.mem.iter().flat_map(|m| (0..m.size).map(|b| (m.addr.wrapping_add(b), (m.bits >> (8 * b)) as u8))) {
+            if bits != 0 { *memory.entry(at).or_insert(0) |= bits; }
+        }
         let (mut inputs, mut cut, mut seen) = (Vec::new(), Vec::new(), HashSet::new());
         for l in loads {
             for (lo, hi) in runs(l.bits) {
@@ -628,7 +632,7 @@ impl Slice {
             }
         }
         let Slice { trail, parts, fixed, packed, words, bases, others, compared, zeros, cleared, .. } = self;
-        Trace { inputs, cut, trail, parts, fixed, packed, words, bases, others, compared, zeros, cleared, float: false, seed: Vec::new(), from: 0, end }
+        Trace { inputs, cut, memory, trail, parts, fixed, packed, words, bases, others, compared, zeros, cleared, float: false, seed: Vec::new(), from: 0, end }
     }
 }
 
@@ -657,7 +661,7 @@ fn known_before(steps: &[Step], i: usize, r: u8, depth: usize) -> Known {
             },
             Insn::Other if lane_move(w).is_some_and(|m| m.rd == Reg::X(r)) => return unknown,
             Insn::Other if computes_x(w, r) => return known_of(w, step.nzcv, &mut |m| known_before(steps, j, m, depth - 1)),
-            Insn::Other => if loads_x(w, r) || steps[j + 1].x[usize::from(r)] != step.x[usize::from(r)] { return unknown; },
+            Insn::Other => if written_otherwise(steps, j, r) { return unknown; },
         }
     }
     unknown
@@ -713,6 +717,13 @@ fn links(word: u32) -> bool {
 
 /// Whether the word is `fcvtzs` or `fcvtzu` to a fixed-point number in a general register, which `computes_x` does not know.
 fn to_fixed_point(w: u32) -> bool { w & 0x7f3e_0000 == 0x1e18_0000 }
+
+/// Whether step `i`, for which neither `decode` nor `computes_x` has a rule, wrote general register `r`: by its word, or because the register changed.
+fn written_otherwise(steps: &[Step], i: usize, r: u8) -> bool {
+    let (step, w) = (&steps[i], steps[i].word);
+    let changed = steps.get(i + 1).is_some_and(|next| next.x[usize::from(r)] != step.x[usize::from(r)]);
+    changed || loads_x(w, r) || to_fixed_point(w) && w & 31 == u32::from(r) || r == 30 && links(w)
+}
 
 /// The bits of SIMD&FP register `r` that a word writes which `decode` does not know: the bytes it leaves as they were are not its.
 pub(crate) fn written_v(w: u32, r: u8) -> u128 {
@@ -1162,7 +1173,7 @@ impl Walk<'_> {
     }
 
     /// Whether `other`, read by step `j` beside the kept register `reg`, is a constant or was made from `reg` (and nothing else but the code):
-    /// the quotient `n / 10` beside the `n` that `n - q * 10` keeps when `n` is below 10. A 1 or 0 that `reg` was made from, or that has a byte of
+    /// the quotient `n / 10` beside the `n` that `n - q * 10` keeps when `n` is below 10. A 1 or 0 that `reg` was made from, or that has a bit of
     /// memory, a comparison's answer or an address in it that `reg` has not, is data, and the step made its result from it.
     fn is_neutral_by_code(&mut self, j: usize, reg: u8, other: u8) -> bool {
         if let Some(known) = self.neutral.get(&(j, reg, other)) { return *known; }
@@ -1178,8 +1189,7 @@ impl Walk<'_> {
             Some(Held::Step(k)) => theirs.trail.contains(&k),
             made => made.is_some(),
         };
-        let bytes = joined(&ours.inputs);
-        let of_ours = theirs.inputs.iter().all(|i| bytes.iter().any(|&(addr, size)| addr <= i.addr && i.addr + i.size <= addr + size))
+        let of_ours = theirs.memory.iter().all(|(at, bits)| bits & !ours.memory.get(at).copied().unwrap_or(0) == 0)
             && theirs.others.iter().all(|i| ours.others.contains(i)) && theirs.bases.iter().all(|i| ours.bases.contains(i));
         let ok = zero || known && (plain || through && of_ours);
         self.neutral.insert((j, reg, other), ok);
@@ -2349,7 +2359,7 @@ mod tests {
     }
 
     #[test]
-    fn a_lane_moved_out_is_the_low_bytes_and_its_sign_is_all_of_it() {
+    fn a_lane_moved_out_is_the_low_bytes_and_its_sign_is_its_last_bit() {
         let x0 = |lo, hi| Live { reg: X(0), lo, hi };
         for (word, from, size, asm) in [
             (0x0e0b_3c20u32, 0xa005u64, 1u64, "umov w0, v1.b[5]"), (0x0e1e_3c20, 0xa00e, 2, "umov w0, v1.h[7]"), (0x0e14_3c20, 0xa008, 4, "umov w0, v1.s[2]"),
@@ -2365,7 +2375,7 @@ mod tests {
         ] {
             assert_eq!(through_a_lane(word, x0(0, 8)), [(from, size)], "{asm}");
             assert_eq!(through_a_lane(word, x0(0, 1)), [(from, 1)], "{asm}: its first byte");
-            assert_eq!(through_a_lane(word, x0(width - 1, width)), [(from, size)], "{asm}: the sign is of all of it");
+            assert_eq!(through_a_lane(word, x0(width - 1, width)), [(from + size - 1, 1)], "{asm}: the sign is the last bit of it");
             if width == 4 { assert_eq!(through_a_lane(word, x0(4, 8)), [], "{asm}: a word's upper half is zero"); }
         }
         // To the low bytes of a SIMD&FP register, with zeros above them
@@ -4228,7 +4238,7 @@ mod tests {
             (Some(x9), 0xaa09_03e0, X(0), 4, 8, false, Some(4), "mov x0, x9"), (Some(q1), 0x1e20_4020, Reg::V(0), 4, 8, true, None, "fmov s0, s1"),
             (Some(q1), 0x0ea1_1c20, Reg::V(0), 8, 16, true, None, "mov v0.8b, v1.8b"), (Some(q1), 0x1e26_0020, X(0), 4, 8, true, None, "fmov w0, s1"), (Some(x9), 0x1e27_0120, Reg::V(0), 4, 8, true, None, "fmov s0, w9"),
             (Some(q1), 0x5e14_0420, Reg::V(0), 4, 8, true, None, "mov s0, v1.s[2]"), (Some(q1), 0x0e04_3c20, X(0), 4, 8, true, None, "umov w0, v1.s[0]"),
-            (Some(q1), 0x0e06_2c20, X(0), 4, 8, true, None, "smov w0, v1.h[1]"), (Some(q1), 0x4e06_2c20, X(0), 4, 8, false, Some(2), "smov x0, v1.h[1]"),
+            (Some(q1), 0x0e06_2c20, X(0), 4, 8, true, None, "smov w0, v1.h[1]"), (Some(q1), 0x4e06_2c20, X(0), 4, 8, false, Some(1), "smov x0, v1.h[1], whose upper bytes are the sign, the last bit"),
             (Some(x9), 0x0e04_0d20, Reg::V(0), 8, 16, true, None, "dup v0.2s, w9"), (Some(x9), 0x4e04_0d20, Reg::V(0), 8, 16, false, Some(4), "dup v0.4s, w9"),
             (Some(x9), 0x4e0c_1d20, Reg::V(0), 4, 8, false, Some(4), "mov v0.s[1], w9"),
         ] {
@@ -4369,6 +4379,11 @@ mod tests {
         // the store, does not, and one that a register held before the window is not known to be the code's
         let by_zero = [(0xb900_043f, &[(1u8, 0x9000u64), (9, 0)][..]), (0xb940_0028, &[(1, 0x9000), (9, 0)]), (0x1100_1908, &[(8, 1)]), (0xb940_0429, &[(8, 7)]), (0x0b09_0108, &[(9, 0)]), (NOP, &[])];
         assert_eq!((maker_of(&by_zero, 32), maker_of(&by_zero[1..], 32)), (Some(2), Some(3)));
+        // ldrb w10, [x1]; and w8, w10, #15; udiv w9, w8, w8; and w9, w9, w10, lsr #4; mul w8, w8, w9: a 1 that the other half of the byte had a part in
+        let nibbles = [(0x3940_002a, &[(1, 0x9000)][..]), (0x1200_0d48, &[(10, 0x17)]), (0x1ac8_0909, &[(8, 7)]), (0x0a4a_1129, &[(9, 1)]), (0x1b09_7d08, &[(9, 1)]), (NOP, &[])];
+        assert_eq!(maker_of(&nibbles, 32), Some(4));
+        // Without that half the 1 is made of the number alone, which the product hands on.
+        assert_eq!(maker_of(&[&nibbles[..3], &nibbles[4..]].concat(), 32), Some(1));
         // movi v0.2d, #0; str s0, [x1, #4]: the same, where the code stored it from a vector register. movi v0.2s, #1 is a 1, and a factor
         let from_vector = |movi: u32, last: u32, held: u64| {
             let cleared = [(movi, &[(1u8, 0x9000u64)][..]), (0xbd00_0420, &[(1, 0x9000)])];
@@ -4459,6 +4474,21 @@ mod tests {
         // Half of each of two words: ldr w0, [x1]; ldr w9, [x1, #4]; bfxil w0, w9, #0, #16
         let halves = [(0xb940_0020, &[(1, 0x9000)][..]), (0xb940_0429, &[(0, 500)]), (0x3300_3d20, &[(9, 1)])];
         assert_eq!([0xffff, 0xffff_0000].map(|part| whole_of(&halves, part)), [Whole::Unknown; 2]);
+    }
+
+    /// What a register held is not known by the code where an instruction that is not followed wrote it, and wrote what was there.
+    #[test]
+    fn a_register_is_not_known_by_the_code_past_an_instruction_that_is_not_followed() {
+        // ldr w10, [x1]; mov w8, #7; the word; orr w9, w8, w10: whether the second byte is all w10's
+        let end = |word: u32, reg: (u8, u64)| {
+            let mov = 0x5280_00e0 | u32::from(reg.0);
+            let w = win(&[(0xb940_002a, &[(1, 0x9000)]), (mov, &[(10, 0x1234)]), (word, &[reg]), (0x2a0a_0009 | u32::from(reg.0) << 5, &[]), (NOP, &[(9, 0x1237)])]);
+            trace_back(&w, 4, &[Live { reg: X(9), lo: 1, hi: 2 }]).end
+        };
+        assert_eq!(end(NOP, (8, 7)), End::Done);
+        for (word, reg, name) in [(0x1e18_f008, 8, "fcvtzs w8, s0, #4"), (0x9400_0000, 30, "bl"), (0x885f_7c28, 8, "ldxr w8, [x1]")] {
+            assert_eq!(end(word, (reg, 7)), End::Unfollowed { at: 2 }, "{name}");
+        }
     }
 
     #[test]
