@@ -67,6 +67,8 @@ pub struct Trace {
     /// Steps, last to first, where the zero register wrote a value that the trace reached: a store of it (`str wzr`), and a move of it into a SIMD&FP register,
     /// which is how a float zero is made. They are not in `trail`: nothing was computed.
     pub zeros: Vec<usize>,
+    /// Steps, last to first, that filled bytes the trace reached with zeros, above the narrower value that they copied or loaded (`mov w0, w9`, `ldr w0`).
+    pub cleared: Vec<usize>,
     /// The trace ended `Unfollowed` at a scalar floating-point instruction: arithmetic, a conversion or a compare, and not a move.
     pub float: bool,
     /// What the trace was asked about, and the step whose operands those were: `trace_back`'s `seed` and `end`. `held` starts from them.
@@ -220,7 +222,7 @@ pub fn makes_constant(steps: &[Step], i: usize) -> bool {
     let w = step.word;
     let zero = match decode(w) {
         Insn::Store { regs, .. } => regs.iter().any(|(r, _)| *r == Reg::X(31)),
-        Insn::Mov { rd: Reg::V(_), rm: Reg::X(31) } => true,
+        Insn::Mov { rd: Reg::V(_), rm: Reg::X(31), .. } => true,
         _ => false,
     };
     if zero || vector_constant(w) || is_literal_load(w) || is_base(w) || constant_word(w, step.nzcv) { return true; }
@@ -331,6 +333,7 @@ struct Slice {
     others: Vec<usize>,
     compared: Vec<usize>,
     zeros: Vec<usize>,
+    cleared: Vec<usize>,
 }
 
 impl Slice {
@@ -342,20 +345,27 @@ impl Slice {
         if k < 32 { *wanted = span(u64::from(wanted.trailing_zeros()), 16 - u64::from(wanted.leading_zeros())); }
     }
 
+    /// Step `i` filled the lowest `filled` bytes of a register with a value and the rest with zeros: where any of those are `wanted`, it made them.
+    fn zeros_above(&mut self, wanted: u16, filled: u64, i: usize) {
+        if wanted & !span(0, filled) != 0 { self.cleared.push(i); }
+    }
+
     /// A lane is moved: what was wanted of the bytes it was written to is wanted of the ones it was read from, and what the instruction left as it was
     /// is still wanted of the register.
-    fn lane_moved(&mut self, m: &LaneMove) {
+    fn lane_moved(&mut self, m: &LaneMove, i: usize) {
         let (rd, rn, size) = (key(m.rd), key(m.rn), u64::from(m.size));
         let Some(wanted) = self.live.remove(&rd) else { return };
         let number = self.number.remove(&rd);
         let lane = span(0, size);
-        let (moved, left) = match m.fills {
-            Fills::Lane(at) => (wanted >> at & lane, wanted & !(lane << at)),
-            Fills::Every(filled) => ((0..filled).step_by(m.size.into()).fold(0, |moved, at| moved | wanted >> at & lane), 0),
-            Fills::Low => (wanted & lane, 0),
+        // What is asked for of the lane, of the bytes that stay as they were, and how many bytes the instruction fills with the lane before the zeros above.
+        let (moved, left, filled) = match m.fills {
+            Fills::Lane(at) => (wanted >> at & lane, wanted & !(lane << at), 16),
+            Fills::Every(filled) => ((0..filled).step_by(m.size.into()).fold(0, |moved, at| moved | wanted >> at & lane), 0, filled),
+            Fills::Low => (wanted & lane, 0, m.size),
             // A byte above the lane is its sign, which is of the whole of it.
-            Fills::Signed(width) => (if wanted & span(size, width.into()) != 0 { lane } else { wanted & lane }, 0),
+            Fills::Signed(width) => (if wanted & span(size, width.into()) != 0 { lane } else { wanted & lane }, 0, width),
         };
+        self.zeros_above(wanted, filled.into(), i);
         for (lo, hi) in runs(left) { self.want(rd, lo, hi); }
         for (lo, hi) in runs(moved) { self.want(rn, u64::from(m.from) + lo, u64::from(m.from) + hi); }
         // A copy of a register that was read as a number was too.
@@ -410,6 +420,7 @@ impl Slice {
                     for (r, o, b) in laid {
                         let Some(wanted) = self.live.remove(&key(r)) else { continue };
                         let number = self.number.remove(&key(r)) && matches!(r, Reg::V(_));
+                        self.zeros_above(wanted, signed.unwrap_or(b), i);
                         for (lo, hi) in runs(wanted) {
                             // Bytes above those the load fills are zero, or for a sign-extending load the sign up to the
                             // width of the register it fills (a `w` register is 4 bytes, and its upper half is zero): then
@@ -434,13 +445,14 @@ impl Slice {
                 }
                 self.base_updated(&insn, *base, i);
             }
-            Insn::Mov { rd, rm } => {
+            Insn::Mov { rd, rm, bytes } => {
                 if let Some(wanted) = self.live.remove(&key(*rd)) {
                     let number = self.number.remove(&key(*rd));
                     // Register 31 is the stack pointer in `add Rd, sp, #0`, and the zero register in `fmov d0, xzr`.
                     if *rm == Reg::X(31) { if matches!(rd, Reg::V(_)) { self.zeros.push(i) } else { self.others.push(i) } }
                     // Bytes of `rd` above the ones the move copies are zero.
-                    for (lo, hi) in runs(wanted) { self.want(key(*rm), lo, hi.min(moved_bytes(w))); }
+                    self.zeros_above(wanted, (*bytes).into(), i);
+                    for (lo, hi) in runs(wanted) { self.want(key(*rm), lo, hi.min((*bytes).into())); }
                     // Moving a float register into an integer one reads it as a number, and so does a copy of one that was.
                     if matches!(rm, Reg::V(_)) && (number || matches!(rd, Reg::X(_))) && self.live.contains_key(&key(*rm)) {
                         self.number.insert(key(*rm));
@@ -448,7 +460,7 @@ impl Slice {
                 }
             }
             Insn::Other => {
-                if let Some(m) = lane_move(w) { self.lane_moved(&m); return Ok(()); }
+                if let Some(m) = lane_move(w) { self.lane_moved(&m, i); return Ok(()); }
                 let next = steps.get(i + 1);
                 // A word that writes memory the trace is following cannot be stepped past: the bytes it wrote are the ones a later load read, and no
                 // older store explains them. Memory the trace is not following is none of its business.
@@ -497,7 +509,7 @@ impl Slice {
         let mut inputs: Vec<Input> = self.mem.iter().map(|m| m.input).collect();
         let mut seen = HashSet::new();
         inputs.retain(|i| seen.insert((i.addr, i.size)));
-        Trace { inputs, trail: self.trail, bases: self.bases, others: self.others, compared: self.compared, zeros: self.zeros, float: false, seed: Vec::new(), from: 0, end }
+        Trace { inputs, trail: self.trail, bases: self.bases, others: self.others, compared: self.compared, zeros: self.zeros, cleared: self.cleared, float: false, seed: Vec::new(), from: 0, end }
     }
 }
 
@@ -531,15 +543,6 @@ fn select_of_flag(word: u32) -> bool {
 fn scalar_float(word: u32) -> bool {
     let lane_move = word & 0xffff_fc00 == 0x9eae_0000 || word & 0xffff_fc00 == 0x9eaf_0000;
     matches!((word >> 24) & 0x7f, 0x1e | 0x1f) && !lane_move
-}
-
-/// How many bytes of its source a register move copies; the rest of the destination is zero.
-fn moved_bytes(word: u32) -> u64 {
-    if word & 0xbfe0_fc00 == 0x0ea0_1c00 { return if word & 0x4000_0000 != 0 { 16 } else { 8 }; } // mov v.16b and v.8b
-    if word & 0xffff_fc00 == 0x1e60_4000 { return 8; } // fmov d, d
-    if word & 0xffff_fc00 == 0x1e20_4000 { return 4; } // fmov s, s
-    // orr, add, and fmov between a general and a SIMD&FP register: as wide as the general register.
-    if word >> 31 == 1 { 8 } else { 4 }
 }
 
 /// Whether the word fills a SIMD&FP register from nothing but the instruction: `fmov` of a float literal, `movi` and
@@ -4044,6 +4047,30 @@ mod tests {
         // str xzr, [x1]; mov w9, #7; str w9, [x1]; ldr x0, [x1]; nop: a 7 in a zeroed word is 7, and the zeros above it are no second constant
         let word = [(0xf900_003f, &[(1u8, 0x9000u64)][..]), (0x5280_00e9, &[]), (0xb900_0029, &[(9, 7)]), (0xf940_0020, &[]), (0xd503_201f, &[(0, 7)])];
         assert_eq!(values_of(&word, X(0)), (vec![(1, 7)], End::Done));
+    }
+
+    #[test]
+    fn a_zero_above_a_narrower_copy_is_the_step_that_put_it_there() {
+        // The value is loaded, ldr x9, [x2] or ldr q1, [x2], and copied by the word, or the word loads it; and the bytes of the 0th register that are followed
+        let (x9, q1) = (0xf940_0049u32, 0x3dc0_0041u32);
+        for (first, word, reg, lo, hi, clears, size, asm) in [
+            (None, 0xb940_0040u32, X(0), 4u64, 8u64, true, None, "ldr w0, [x2]"), (None, 0xb940_0040, X(0), 0, 4, false, Some(4u64), "ldr w0, [x2]"), (None, 0xb940_0040, X(0), 0, 8, true, Some(4), "ldr w0, [x2]"),
+            (None, 0xb980_0040, X(0), 4, 8, false, Some(4), "ldrsw x0, [x2], whose upper half is the sign"), (None, 0x39c0_0040, X(0), 4, 8, true, None, "ldrsb w0, [x2]"),
+            (None, 0x39c0_0040, X(0), 1, 4, false, Some(1), "ldrsb w0, [x2], below the 4 bytes that the sign fills"), (None, 0xfd40_0040, Reg::V(0), 8, 16, true, None, "ldr d0, [x2]"),
+            (Some(x9), 0x2a09_03e0, X(0), 4, 8, true, None, "mov w0, w9"), (Some(x9), 0x2a09_03e0, X(0), 3, 5, true, Some(1), "mov w0, w9"), (Some(x9), 0x2a09_03e0, X(0), 0, 4, false, Some(4), "mov w0, w9"),
+            (Some(x9), 0xaa09_03e0, X(0), 4, 8, false, Some(4), "mov x0, x9"), (Some(q1), 0x1e20_4020, Reg::V(0), 4, 8, true, None, "fmov s0, s1"),
+            (Some(q1), 0x0ea1_1c20, Reg::V(0), 8, 16, true, None, "mov v0.8b, v1.8b"), (Some(q1), 0x1e26_0020, X(0), 4, 8, true, None, "fmov w0, s1"), (Some(x9), 0x1e27_0120, Reg::V(0), 4, 8, true, None, "fmov s0, w9"),
+            (Some(q1), 0x5e14_0420, Reg::V(0), 4, 8, true, None, "mov s0, v1.s[2]"), (Some(q1), 0x0e04_3c20, X(0), 4, 8, true, None, "umov w0, v1.s[0]"),
+            (Some(q1), 0x0e06_2c20, X(0), 4, 8, true, None, "smov w0, v1.h[1]"), (Some(q1), 0x4e06_2c20, X(0), 4, 8, false, Some(2), "smov x0, v1.h[1]"),
+            (Some(x9), 0x0e04_0d20, Reg::V(0), 8, 16, true, None, "dup v0.2s, w9"), (Some(x9), 0x4e04_0d20, Reg::V(0), 8, 16, false, Some(4), "dup v0.4s, w9"),
+            (Some(x9), 0x4e0c_1d20, Reg::V(0), 4, 8, false, Some(4), "mov v0.s[1], w9"),
+        ] {
+            let words: Vec<(u32, &[(u8, u64)])> = first.into_iter().chain([word, NOP]).map(|w| (w, &[(2u8, 0x9000u64)][..])).collect();
+            let at = words.len() - 2;
+            let t = trace_back(&win(&words), at + 1, &[Live { reg, lo, hi }]);
+            assert_eq!((t.cleared, t.end), (if clears { vec![at] } else { vec![] }, End::Done), "{asm}: {lo}..{hi}");
+            assert_eq!(t.inputs.first().map(|i| i.size), size, "{asm}: {lo}..{hi}, what was read");
+        }
     }
 
     #[test]

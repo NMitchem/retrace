@@ -346,8 +346,8 @@ impl Exec {
         }
         match made {
             Made::Constant { at } => {
-                // With no step that made it, it is the zero register's, where it was stored.
-                let k = at.map_or(end.min(w.k(w.steps.len() - 1)), |i| w.k(i));
+                // With no step that made it, it is a zero above what a step copied or loaded, or the zero register's, where it was stored.
+                let k = at.or_else(|| s.trace.cleared.first().copied()).map_or(end.min(w.k(w.steps.len() - 1)), |i| w.k(i));
                 self.say_constant(&mut w, k, f, went, out)
             }
             Made::Same(input) => {

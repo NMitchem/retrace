@@ -199,6 +199,19 @@ fn a_text_that_two_numbers_found_is_of_neither_where_one_is_not_known() {
     }
 }
 
+/// Two numbers were copied in one register, and a move of its lower half made the upper one 0. Printed now, by the build without optimisation:
+///   left was computed in unfollowed::low at unfollowed.rs:LOW
+///   0 is a constant in the code of unfollowed::low
+/// Before, the move was taken to copy the whole register, and the 0 was said to come from the memory that the 5 was in, last written at unfollowed.rs:FIVE
+/// with `value after: 5`. The optimised build has no such move.
+#[test]
+fn the_zeros_above_a_narrower_move_are_not_the_number_that_was_there() {
+    let (said, named, origin) = explained("low");
+    assert_eq!(named, marker_lines(&["LOW"]), "{said:#?}");
+    assert!(said.iter().any(|l| l == "retrace:   0 is a constant in the code of unfollowed::low"), "{said:#?}");
+    assert_eq!(origin["steps"].as_array().unwrap().iter().map(|s| (&s["kind"], &s["value"])).collect::<Vec<_>>(), [(&"constant".into(), &"0".into())], "{origin}");
+}
+
 /// Four digits of the string of all ten are copied. Printed before and now:
 ///   copied by unfollowed::part at unfollowed.rs:COPIED
 ///   left came from ... (read in _platform_memmove)

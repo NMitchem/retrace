@@ -26,8 +26,8 @@ pub enum Insn {
     /// Each register with the number of bytes it takes from memory, in address order.
     Load { regs: Vec<(Reg, u8)>, base: u8, addr: Addr },
     Store { regs: Vec<(Reg, u8)>, base: u8, addr: Addr },
-    /// `rd` receives all of `rm`'s value.
-    Mov { rd: Reg, rm: Reg },
+    /// `rd` receives the low `bytes` of `rm`, and zeros above them.
+    Mov { rd: Reg, rm: Reg, bytes: u8 },
     Other,
 }
 
@@ -49,28 +49,30 @@ pub fn decode(w: u32) -> Insn {
 
 fn decode_mov(w: u32) -> Option<Insn> {
     let (rd, rn, rm) = ((w & 31) as u8, ((w >> 5) & 31) as u8, ((w >> 16) & 31) as u8);
+    // As wide as the general register, in the moves that have one.
+    let bytes = if w >> 31 == 1 { 8 } else { 4 };
     // ORR Rd, ZR, Rm (the 64-bit and 32-bit forms), shift 0.
     if w & 0xffe0_ffe0 == 0xaa00_03e0 || w & 0xffe0_ffe0 == 0x2a00_03e0 {
-        return (rd != 31 && rm != 31).then_some(Insn::Mov { rd: Reg::X(rd), rm: Reg::X(rm) });
+        return (rd != 31 && rm != 31).then_some(Insn::Mov { rd: Reg::X(rd), rm: Reg::X(rm), bytes });
     }
     // ADD Rd, Rn, #0 (a move to or from SP).
     if w & 0xffc0_0000 == 0x9100_0000 && (w >> 10) & 0xfff == 0 {
-        return Some(Insn::Mov { rd: Reg::X(rd), rm: Reg::X(rn) });
+        return Some(Insn::Mov { rd: Reg::X(rd), rm: Reg::X(rn), bytes });
     }
     // FMOV Dd, Dn and FMOV Sd, Sn.
     if w & 0xffff_fc00 == 0x1e60_4000 || w & 0xffff_fc00 == 0x1e20_4000 {
-        return Some(Insn::Mov { rd: Reg::V(rd), rm: Reg::V(rn) });
+        return Some(Insn::Mov { rd: Reg::V(rd), rm: Reg::V(rn), bytes: if w & 0x0040_0000 != 0 { 8 } else { 4 } });
     }
     // MOV Vd.16B, Vn.16B and the 8B form (ORR with both sources the same).
     if (w & 0xbfe0_fc00 == 0x0ea0_1c00) && rm == rn {
-        return Some(Insn::Mov { rd: Reg::V(rd), rm: Reg::V(rn) });
+        return Some(Insn::Mov { rd: Reg::V(rd), rm: Reg::V(rn), bytes: if w & 0x4000_0000 != 0 { 16 } else { 8 } });
     }
     // FMOV between a general and a SIMD&FP register, both sizes.
     if w & 0xffff_fc00 == 0x9e66_0000 || w & 0xffff_fc00 == 0x1e26_0000 {
-        return Some(Insn::Mov { rd: Reg::X(rd), rm: Reg::V(rn) });
+        return Some(Insn::Mov { rd: Reg::X(rd), rm: Reg::V(rn), bytes });
     }
     if w & 0xffff_fc00 == 0x9e67_0000 || w & 0xffff_fc00 == 0x1e27_0000 {
-        return Some(Insn::Mov { rd: Reg::V(rd), rm: Reg::X(rn) });
+        return Some(Insn::Mov { rd: Reg::V(rd), rm: Reg::X(rn), bytes });
     }
     None
 }
@@ -321,14 +323,17 @@ mod tests {
 
     #[test]
     fn moves() {
-        assert_eq!(decode(0xaa0903e0), Insn::Mov { rd: X(0), rm: X(9) }); // mov x0, x9
-        assert_eq!(decode(0x2a0903e0), Insn::Mov { rd: X(0), rm: X(9) }); // mov w0, w9
-        assert_eq!(decode(0x910003fd), Insn::Mov { rd: X(29), rm: X(31) }); // mov x29, sp
-        assert_eq!(decode(0x1e604020), Insn::Mov { rd: V(0), rm: V(1) }); // fmov d0, d1
-        assert_eq!(decode(0x1e204020), Insn::Mov { rd: V(0), rm: V(1) }); // fmov s0, s1
-        assert_eq!(decode(0x4ea11c20), Insn::Mov { rd: V(0), rm: V(1) }); // mov v0.16b, v1.16b
-        assert_eq!(decode(0x9e660020), Insn::Mov { rd: X(0), rm: V(1) }); // fmov x0, d1
-        assert_eq!(decode(0x9e670020), Insn::Mov { rd: V(0), rm: X(1) }); // fmov d0, x1
+        assert_eq!(decode(0xaa0903e0), Insn::Mov { rd: X(0), rm: X(9), bytes: 8 }); // mov x0, x9
+        assert_eq!(decode(0x2a0903e0), Insn::Mov { rd: X(0), rm: X(9), bytes: 4 }); // mov w0, w9
+        assert_eq!(decode(0x910003fd), Insn::Mov { rd: X(29), rm: X(31), bytes: 8 }); // mov x29, sp
+        assert_eq!(decode(0x1e604020), Insn::Mov { rd: V(0), rm: V(1), bytes: 8 }); // fmov d0, d1
+        assert_eq!(decode(0x1e204020), Insn::Mov { rd: V(0), rm: V(1), bytes: 4 }); // fmov s0, s1
+        assert_eq!(decode(0x4ea11c20), Insn::Mov { rd: V(0), rm: V(1), bytes: 16 }); // mov v0.16b, v1.16b
+        assert_eq!(decode(0x0ea11c20), Insn::Mov { rd: V(0), rm: V(1), bytes: 8 }); // mov v0.8b, v1.8b
+        assert_eq!(decode(0x9e660020), Insn::Mov { rd: X(0), rm: V(1), bytes: 8 }); // fmov x0, d1
+        assert_eq!(decode(0x1e260020), Insn::Mov { rd: X(0), rm: V(1), bytes: 4 }); // fmov w0, s1
+        assert_eq!(decode(0x9e670020), Insn::Mov { rd: V(0), rm: X(1), bytes: 8 }); // fmov d0, x1
+        assert_eq!(decode(0x1e270020), Insn::Mov { rd: V(0), rm: X(1), bytes: 4 }); // fmov s0, w1
     }
 
     #[test]

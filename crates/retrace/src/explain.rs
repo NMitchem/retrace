@@ -566,9 +566,10 @@ pub fn walk(steps: &[Step], s: usize, a0: u64, size: u64, places: &mut Vec<(usiz
             Insn::Store { base, .. } => {
                 if writes_back(&insn) && loc.reg == Reg::X(*base) { return Ok(end(first, Walk::Computed { at: i })); }
             }
-            Insn::Mov { rd, rm } => {
-                // Register 31 is the stack pointer here, whose value is an address, or the zero register, which made a float's 0: neither is a copy.
-                if *rd == loc.reg { if *rm == Reg::X(31) { return Ok(end(first, Walk::Computed { at: i })); } loc.reg = *rm; }
+            Insn::Mov { rd, rm, bytes } => {
+                // Register 31 is the stack pointer here, whose value is an address, or the zero register, which made a float's 0: neither is a copy. Nor are
+                // the bytes above the ones that a narrower move copies: it made them, and they are 0.
+                if *rd == loc.reg { if *rm == Reg::X(31) || loc.off + size > u64::from(*bytes) { return Ok(end(first, Walk::Computed { at: i })); } loc.reg = *rm; }
             }
             Insn::Other => match loc.reg {
                 Reg::X(r) => if steps[i].x[r as usize] != steps[i + 1].x[r as usize] || computes_x(steps[i].word, r) || loads_x(steps[i].word, r) { return Ok(end(first, Walk::Computed { at: i })); },
@@ -955,6 +956,31 @@ mod tests {
             }
             // Eight bytes, of which the word may have written half
             assert_eq!(walk(&w, 2, 0x7000, 8), Ok(if written & 3 != 0 { Walk::Computed { at: 1 } } else { Walk::Mem { addr: 0x9000, at: 0 } }), "{asm}: the lower half");
+        }
+    }
+
+    #[test]
+    fn walk_follows_a_copy_only_through_the_bytes_that_it_copies() {
+        // How many bytes the word copies from x3 or v1, which were loaded from 0x9000, or from there itself; what it fills above them is its own: zeros, or a sign.
+        let (from_x, from_v) = (0xf940_0103u32, 0x3dc0_0101u32); // ldr x3, [x8]; ldr q1, [x8]
+        for (first, word, copied, asm) in [
+            (Some(from_x), 0xaa03_03e9u32, 8u64, "mov x9, x3"), (Some(from_x), 0x2a03_03e9, 4, "mov w9, w3"), (Some(from_x), 0x9100_0069, 8, "add x9, x3, #0"),
+            (Some(from_v), 0x1e60_4029, 8, "fmov d9, d1"), (Some(from_v), 0x1e20_4029, 4, "fmov s9, s1"), (Some(from_v), 0x4ea1_1c29, 16, "mov v9.16b, v1.16b"),
+            (Some(from_v), 0x0ea1_1c29, 8, "mov v9.8b, v1.8b"), (Some(from_v), 0x9e66_0029, 8, "fmov x9, d1"), (Some(from_v), 0x1e26_0029, 4, "fmov w9, s1"),
+            (Some(from_x), 0x9e67_0069, 8, "fmov d9, x3"), (Some(from_x), 0x1e27_0069, 4, "fmov s9, w3"),
+            (None, 0xb940_0109, 4, "ldr w9, [x8]"), (None, 0x7940_0109, 2, "ldrh w9, [x8]"), (None, 0xb980_0109, 4, "ldrsw x9, [x8]"), (None, 0x3980_0109, 1, "ldrsb x9, [x8]"),
+            (None, 0x79c0_0109, 2, "ldrsh w9, [x8]"), (None, 0x2940_2909, 4, "ldp w9, w10, [x8]"), (None, 0x6940_2909, 4, "ldpsw x9, x10, [x8]"), (None, 0x88df_fd09, 4, "ldar w9, [x8]"),
+            (None, 0xbd40_0109, 4, "ldr s9, [x8]"), (None, 0xfd40_0109, 8, "ldr d9, [x8]"), (None, 0x3d40_0109, 1, "ldr b9, [x8]"), (None, 0x2d40_2909, 4, "ldp s9, s10, [x8]"),
+        ] {
+            let to_v = matches!(decode(word), Insn::Mov { rd: Reg::V(_), .. }) || matches!(decode(word), Insn::Load { regs, .. } if matches!(regs[0].0, Reg::V(_)));
+            let words: Vec<u32> = first.into_iter().chain([word, if to_v { 0x3d80_0009 } else { 0xf900_0009 }]).collect(); // str q9, [x0]; str x9, [x0]
+            let (w, at) = (steps(&words, |_, _| {}), words.len() - 2);
+            for size in [1u64, 2, 4, 8] {
+                for off in (0..if to_v { 16 } else { 8 }).step_by(size as usize) {
+                    let expected = if off + size <= copied { Walk::Mem { addr: 0x9000 + off, at: 0 } } else { Walk::Computed { at } };
+                    assert_eq!(walk(&w, at + 1, 0x7000 + off, size), Ok(expected), "{asm}: {size} bytes from byte {off}");
+                }
+            }
         }
     }
 

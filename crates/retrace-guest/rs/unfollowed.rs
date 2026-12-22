@@ -19,6 +19,7 @@
 //   unfollowed mixed     the text of 201 is copied (MIXED) from a table of the numbers from 100 to 999, at an index made of two numbers that are both 201: one
 //                        is added to the first (HALF), and the second is the upper half of a word (OTHER), which `explain` does not take apart
 //   unfollowed mixedback the same with the two the other way round
+//   unfollowed low       two numbers are copied in one register, and the first is taken out of it (LOW), which leaves 0 for the second, where a 5 was (FIVE)
 //   unfollowed part      a part of the string "0123456789", whose address is read from memory, is copied (COPIED); it reads as a table of digits does
 use std::hint::black_box;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -32,6 +33,11 @@ struct Row { lanes: [u32; 8], count: u32 }
 #[repr(C)]
 #[derive(Default)]
 struct Quad { count: u32, rest: [u32; 3] }
+
+/// Two numbers that fit one register.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Pair { status: u32, errors: u32 }
 
 /// The three digits of each number from 100 to 999, as the `http` crate has them.
 static CODES: [u8; 2700] = codes();
@@ -163,6 +169,14 @@ fn mixed(n: u16, m: u16, back: bool) -> String {
 }
 
 #[inline(never)]
+fn low(n: u32) -> Pair {
+    let mut p = Pair { status: 200, errors: 0 };
+    p.errors = n; // FIVE
+    let both: u64 = unsafe { std::mem::transmute(black_box(p)) };
+    unsafe { std::mem::transmute(both as u32 as u64) } // LOW
+}
+
+#[inline(never)]
 fn part(text: &str) -> String {
     let mut s = String::from("s=");
     s.push_str(&text[1..5]); // COPIED
@@ -187,6 +201,7 @@ fn main() {
         "exchanged" => assert_eq!(exchanged(black_box(48)), 48),
         "mixed" => assert_eq!(mixed(black_box(200), black_box(201), false), "s=200"),
         "mixedback" => assert_eq!(mixed(black_box(200), black_box(201), true), "s=200"),
+        "low" => assert_eq!(black_box(low(black_box(5))).errors, 5),
         "part" => assert_eq!(part(black_box(&texts)[0]), "s=1235"),
         _ => panic!("unknown mode"),
     }
