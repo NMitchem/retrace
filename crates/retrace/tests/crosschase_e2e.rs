@@ -513,13 +513,18 @@ impl Answer {
 
     /// The value of `step` is in the code of the program's `function`: `what` says how. The debug info has no line of its own for such an instruction, so
     /// neither the text nor the step names one.
-    fn in_the_code(&self, step: &serde_json::Value, value: &str, what: &str, function: &str) {
+    fn in_the_code(&self, step: &serde_json::Value, value: &str, what: &str, function: &str) { self.in_the_code_read_in(step, value, what, function, function); }
+
+    /// The same, where `reader` read it at an address that `function` made.
+    fn in_the_code_read_in(&self, step: &serde_json::Value, value: &str, what: &str, function: &str, reader: &str) {
+        let read_in = (reader != function).then(|| format!("crosschase::{reader}"));
+        assert_eq!(step["read_in"].as_str(), read_in.as_deref(), "{step}");
         assert_eq!((step["value"].as_str(), step["function"].as_str()), (Some(value), Some(format!("crosschase::{function}").as_str())), "{step}");
         assert_eq!(step["lines"], serde_json::json!([]), "{step}");
         let line = format!("retrace:   {value} {what} in the code of crosschase::{function}");
         let found: Vec<usize> = (0..self.run.text.len()).filter(|&i| self.run.text[i] == line).collect();
         assert_eq!(found.len(), 1, "{line:?} is said once:\n{}", self.text());
-        self.under(found[0] + 1, step, function);
+        self.under(found[0] + 1, step, reader);
     }
 
     /// The value of `step` was computed in the program's `function` by an instruction with no line to go by: the text ends ` in F`, and the step lists no line.
@@ -727,11 +732,11 @@ fn folded(build: Build) {
 #[test] fn a_digit_that_no_register_held_in_the_optimised_build() { folded(Build::Optimised); }
 
 /// A string of two-byte characters is read as a table of pairs of digits is, and its '1' is at index 1: the counter is not the number. The answer is the
-/// function that read the character.
+/// function that has the string, and the one that read the character is under it.
 fn copied(build: Build) {
     let Some(a) = computed("copied", build) else { return };
     a.kinds(&[], &["table"]);
-    a.in_the_code(&a.after[0], "'1'", "was read from a table", "tagged");
+    a.in_the_code_read_in(&a.after[0], "'1'", "was read from a table", "serve_computed", "tagged");
     a.names_only(&[]);
     assert!(!a.run.text.iter().any(|l| !l.contains("called from") && l.contains(&format!("crosschase.rs:{}", marker_line("COUNTER")))), "the counter's line:\n{}", a.text());
 }

@@ -52,6 +52,18 @@ impl Answer {
         self.text.iter().filter(|l| !l.starts_with("retrace:   ask: ")).flat_map(|l| l.split(named.as_str()).skip(1))
             .map(|after| after.chars().take_while(char::is_ascii_digit).collect::<String>().parse().unwrap()).collect()
     }
+
+    /// That the last step is of `kind` and in `function`, with `read_in`, where it is given, as the function that read it there; and that the text says `line`,
+    /// once, with the function that read it, which is where the step is, under it.
+    fn is_in_the_code_of(&self, kind: &str, function: &str, read_in: Option<&str>, line: &str) {
+        let step = self.op["origin"]["steps"].as_array().and_then(|s| s.last()).unwrap_or_else(|| panic!("no step:\n{}", self.text()));
+        assert_eq!((step["kind"].as_str(), step["function"].as_str(), step["read_in"].as_str()), (Some(kind), Some(function), read_in), "{step}");
+        assert_eq!(step["lines"], serde_json::json!([]), "no line of the program's made it: {step}");
+        let at: Vec<usize> = (0..self.text.len()).filter(|&i| self.text[i] == line).collect();
+        let &[at] = at.as_slice() else { panic!("{line:?} once:\n{}", self.text()) };
+        let (n, k, reader) = (&step["position"][0], &step["position"][1], read_in.unwrap_or(function));
+        assert_eq!(self.text[at + 1], format!("retrace:     in {reader} on thread 0, ({n}, {k})"), "{}", self.text());
+    }
 }
 
 /// A comparison chose the value, in a unit that is optimised and tuned for gdb, which does not say so. The comparison's instruction has the line of the
@@ -61,4 +73,38 @@ fn a_unit_that_does_not_say_whether_it_is_optimised_gives_a_comparison_no_line()
     let Some(a) = explained(retrace_guest::FIELDS, "pick") else { return };
     assert_eq!(a.lines_of("fields_pick.c"), [marker_line("c/fields_pick.c", "PICKED")], "{}", a.text());
     assert_eq!(a.steps(), ["constant 6"], "{}", a.text());
+}
+
+/// A constant that is read through a reference is in the function that made the reference, and not in the one that read it there.
+#[test]
+fn a_constant_behind_a_reference_is_in_the_function_that_has_it() {
+    let Some(a) = explained(retrace_guest::FIELDS, "same") else { return };
+    assert_eq!(a.steps(), ["constant 201"], "{}", a.text());
+    a.is_in_the_code_of("constant", "fields::main", Some("fields::same"), "retrace:   201 is a constant in the code of fields::main");
+}
+
+/// And so is an entry of a table.
+#[test]
+fn an_entry_of_a_table_behind_a_reference_is_in_the_function_that_has_it() {
+    let Some(a) = explained(retrace_guest::FIELDS, "entry") else { return };
+    assert_eq!(a.steps(), ["table 201"], "{}", a.text());
+    a.is_in_the_code_of("table", "fields::main", Some("fields::at"), "retrace:   201 was read from a table in the code of fields::main");
+}
+
+/// Optimised, the function that reads the entry makes the table's address itself, and is no other one than the one that has it.
+#[test]
+fn an_entry_of_a_table_that_its_reader_has_is_said_to_be_in_it() {
+    let Some(a) = explained(retrace_guest::FIELDS_O, "entry") else { return };
+    assert_eq!(a.steps(), ["table 201"], "{}", a.text());
+    a.is_in_the_code_of("table", "fields::at", None, "retrace:   201 was read from a table in the code of fields::at");
+}
+
+/// Two functions made the address: neither is said to have the value, and the one that read it is named for that. Optimised, the index is no number any more.
+#[test]
+fn an_entry_whose_address_two_functions_made_is_only_said_to_be_read() {
+    for (program, kind, said) in [(retrace_guest::FIELDS, "table", "was read from a table in"), (retrace_guest::FIELDS_O, "constant", "is a constant, read in")] {
+        let Some(a) = explained(program, "apart") else { return };
+        assert_eq!(a.steps(), [format!("{kind} 201")], "{}", a.text());
+        a.is_in_the_code_of(kind, "fields::at", Some("fields::at"), &format!("retrace:   201 {said} fields::at"));
+    }
 }

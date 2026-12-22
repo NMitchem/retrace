@@ -369,10 +369,11 @@ fn a_byte_at_the_end_of_a_long_copy_is_the_programs_constant() {
     if !lldb_runs() { util::announce("SKIPPED a_byte_at_the_end_of_a_long_copy_is_the_programs_constant: lldb did not run. This gate did NOT run."); return; }
     let (op, text) = tcpchase("block");
     let [step] = op["origin"]["steps"].as_array().unwrap_or_else(|| panic!("no steps:\n{text}")).as_slice() else { panic!("one step:\n{text}") };
-    assert_eq!((step["kind"].as_str(), step["value"].as_str(), step["function"].as_str()), (Some("constant"), Some("9"), Some("_platform_memmove")), "{step}");
-    assert_eq!(step["lines"][0]["line"].as_u64(), Some(tcpchase_line("// BLOCK")), "{step}");
-    let said = format!("retrace:   9 is a constant in the code of _platform_memmove, called from tcpchase::main at {}:{}", step["lines"][0]["file"].as_str().unwrap(), tcpchase_line("// BLOCK"));
-    assert!(text.lines().any(|l| l == said), "{said}:\n{text}");
+    assert_eq!((step["kind"].as_str(), step["value"].as_str()), (Some("constant"), Some("9")), "{step}");
+    assert_eq!((step["function"].as_str(), step["read_in"].as_str(), &step["lines"]), (Some("tcpchase::main"), Some("_platform_memmove"), &serde_json::json!([])), "{step}");
+    assert!(text.lines().any(|l| l == "retrace:   9 is a constant in the code of tcpchase::main"), "{text}");
+    let copied = format!("tcpchase.rs:{} on thread 0, (", tcpchase_line("// BLOCK"));
+    assert!(text.lines().any(|l| l.starts_with("retrace:   copied by tcpchase::main at ") && l.contains(&copied)), "{text}");
 }
 
 /// The byte is the program's constant whichever of the C library's functions that copy a string copied it.
@@ -382,8 +383,11 @@ fn a_byte_copied_by_the_c_library_is_the_programs_constant() {
     for function in ["strcpy", "strncpy", "strlcpy", "memccpy"] {
         let (op, text) = tcpchase(&format!("copied {function}"));
         assert_eq!(steps_of(&op), ["constant 88"], "{function}:\n{text}");
-        assert!(text.contains(&format!("retrace:   88 is a constant in the code of _platform_{function}, called from tcpchase::copy_by at ")), "{function}:\n{text}");
-        assert_eq!(op["origin"]["steps"][0]["lines"][0]["line"].as_u64(), Some(tcpchase_line("// COPIED")), "{function}:\n{text}");
+        assert!(text.lines().any(|l| l == "retrace:   88 is a constant in the code of tcpchase::main"), "{function}:\n{text}");
+        let step = &op["origin"]["steps"][0];
+        assert_eq!((step["function"].as_str(), step["read_in"].as_str()), (Some("tcpchase::main"), Some(format!("_platform_{function}").as_str())), "{step}");
+        let copied = format!("tcpchase.rs:{} on thread 0, (", tcpchase_line("// COPIED"));
+        assert!(text.lines().any(|l| l.starts_with("retrace:   copied by tcpchase::copy_by at ") && l.contains(&copied)), "{function}:\n{text}");
     }
 }
 

@@ -172,9 +172,12 @@ struct Settled {
     through: Vec<Input>,
     /// The value is an entry of a table in the code, which the load at this step read.
     table: Option<usize>,
+    /// For the load of each constant and of `table`: the steps that made its address of the code's (`adrp`).
+    bases: HashMap<usize, Vec<usize>>,
 }
 
 /// Where a step of the answer is.
+#[derive(Clone)]
 struct Place {
     k: u64,
     /// `{function, file, line}` of the program: of the instruction, where its line is one to go by, or of the nearest call in the program's code when the
@@ -185,6 +188,19 @@ struct Place {
     own: bool,
     /// The program's nearest function, else the instruction's own.
     nearest: String,
+}
+
+/// Where a value of the code's is: in the function at `of`, when it is known which one has it, and read at `read`.
+struct Home { of: Option<Place>, read: Place }
+
+impl Home {
+    fn place(&self) -> &Place { self.of.as_ref().unwrap_or(&self.read) }
+
+    /// `function` of the JSON, and `read_in` when the function that read the value is another one, or the only one known.
+    fn fields(&self) -> Vec<(&'static str, J)> {
+        let read_in = self.of.as_ref().is_none_or(|p| p.function != self.read.function).then(|| ("read_in", J::Str(self.read.function.clone())));
+        [("function", J::Str(self.place().function.clone()))].into_iter().chain(read_in).collect()
+    }
 }
 
 impl Place {
@@ -322,16 +338,17 @@ impl Exec {
     /// The load at `p` read the value from memory that nothing wrote. A table's entry is the answer. A literal is one, which the copies already named for a
     /// byte of text; and where a pointer led to the memory, what it holds is not explained, as it never was.
     fn read_from_nowhere<W: Write>(&mut self, w: &mut Window, p: Point, f: &Followed, went: &mut Went, out: &mut W) -> Result<Turn, String> {
-        match self.address(w, p.k)?.1 {
-            Address::Table => self.say_table(w, p.k, f, went, out),
-            Address::Literal if !f.is_text() => self.say_constant(w, p.k, f, went, out),
+        let (address, what) = self.address(w, p.k)?;
+        match what {
+            Address::Table => self.say(w, p.k, "table", Some(&address.bases), f, went, out),
+            Address::Literal if !f.is_text() => self.say(w, p.k, "constant", Some(&address.bases), f, went, out),
             _ => Ok(Turn::End),
         }
     }
 
     /// Say what the settled trace `s` of the value, in a register just before the step at `end`, was made of.
     fn tell<W: Write>(&mut self, mut w: Window, end: u64, s: Settled, f: &mut Followed, went: &mut Went, out: &mut W) -> Result<Turn, String> {
-        if let Some(i) = s.table { let k = w.k(i); return self.say_table(&mut w, k, f, went, out); }
+        if let Some(i) = s.table { return self.say(&w, w.k(i), "table", s.bases.get(&i), f, went, out); }
         let made = made::judge(&s.trace, &s.inputs, &s.constants, &f.value(), f.expected.as_ref());
         let computing = slice::arithmetic(&w.steps, &s.trace);
         // A constant that nothing computed with is the value's, which can be a part of it. And a float is its input when the bits are the same.
@@ -348,7 +365,7 @@ impl Exec {
             Made::Constant { at } => {
                 // With no step that made it, it is the zero register's, where it was stored.
                 let k = at.map_or(end.min(w.k(w.steps.len() - 1)), |i| w.k(i));
-                self.say_constant(&mut w, k, f, went, out)
+                self.say(&w, k, "constant", at.and_then(|i| s.bases.get(&i)), f, went, out)
             }
             Made::Same(input) => {
                 if went.quiet >= CHASE_HOPS { return self.stop(went, format!("it was copied more than {CHASE_HOPS} times"), None, out); }
@@ -380,7 +397,7 @@ impl Exec {
                 if given.expected { line(out, format_args!("retrace:   {a} was computed from {b}, the value the assert expected,{l}"))?; }
                 else { line(out, format_args!("retrace:   {a} was computed from {b}{l}"))?; }
                 self.under(&w, &at, out)?;
-                let input = self.input(&w, &given)?.1;
+                let input = self.input(&w, &s, &given)?.1;
                 let lines = self.lines(&w, &s, &computing, &at);
                 self.step(went, "computed", vec![("value", J::Str(f.shown.clone())), ("inputs", J::Arr(vec![input]))], &w, &at, lines);
                 let Source::Memory(input) = given.source else { return Ok(Turn::End) };
@@ -396,7 +413,7 @@ impl Exec {
                 let mut inputs = Vec::new();
                 for (i, given) in givens.iter().enumerate() {
                     if i == INPUTS_SHOWN { line(out, format_args!("retrace:     and {} more", givens.len() - INPUTS_SHOWN))?; }
-                    let (said, input) = self.input(&w, given)?;
+                    let (said, input) = self.input(&w, &s, given)?;
                     if i < INPUTS_SHOWN { line(out, format_args!("retrace:     {said}{}", if given.expected { ", the value the assert expected" } else { "" }))?; }
                     inputs.push(input);
                 }
@@ -420,24 +437,37 @@ impl Exec {
         }
     }
 
-    fn say_constant<W: Write>(&mut self, w: &mut Window, k: u64, f: &Followed, went: &mut Went, out: &mut W) -> Result<Turn, String> {
-        self.say(w, k, "constant", "is a constant", f, went, out)
-    }
-
-    fn say_table<W: Write>(&mut self, w: &mut Window, k: u64, f: &Followed, went: &mut Went, out: &mut W) -> Result<Turn, String> {
-        self.say(w, k, "table", "was read from a table", f, went, out)
-    }
-
-    /// The answer: the value is in the code, and `said` how. The step at `k` made it or read it, and the function whose symbol holds that is named and no line
-    /// of its own.
+    /// The answer: the value is in the code, a `kind` ("constant" or "table"), and the function that has it is named and no line of its own. The step at `k` made it, or
+    /// read it at an address that the steps `bases` made.
     #[allow(clippy::too_many_arguments)]
-    fn say<W: Write>(&mut self, w: &Window, k: u64, kind: &str, said: &str, f: &Followed, went: &mut Went, out: &mut W) -> Result<Turn, String> {
-        let at = self.place_in_code(w, k)?;
-        line(out, format_args!("retrace:   {} {said}{}", f.shown, at.within("in the code of")))?;
-        self.under(w, &at, out)?;
-        let lines = at.line.iter().cloned().collect();
-        self.step(went, kind, vec![("value", J::Str(f.shown.clone())), ("function", J::Str(at.function.clone()))], w, &at, lines);
+    fn say<W: Write>(&mut self, w: &Window, k: u64, kind: &str, bases: Option<&Vec<usize>>, f: &Followed, went: &mut Went, out: &mut W) -> Result<Turn, String> {
+        let home = self.home(w, k, bases)?;
+        let (said, within) = match (kind, home.of.is_some()) {
+            ("table", true) => ("was read from a table", "in the code of"),
+            ("table", false) => ("was read from a table", "in"),
+            (_, true) => ("is a constant", "in the code of"),
+            (_, false) => ("is a constant,", "read in"),
+        };
+        line(out, format_args!("retrace:   {} {said}{}", f.shown, home.place().within(within)))?;
+        self.under(w, &home.read, out)?;
+        let lines = home.place().line.iter().cloned().collect();
+        let mut fields = vec![("value", J::Str(f.shown.clone()))];
+        fields.extend(home.fields());
+        self.step(went, kind, fields, w, &home.read, lines);
         Ok(Turn::End)
+    }
+
+    /// Where the code has the value that the step at `k` made, or that it read at an address the steps `bases` made: in the function of those, when it is one.
+    fn home(&mut self, w: &Window, k: u64, bases: Option<&Vec<usize>>) -> Result<Home, String> {
+        let read = self.place_in_code(w, k)?;
+        let Some(bases) = bases else { return Ok(Home { of: Some(read.clone()), read }) };
+        let mut of: Option<Place> = None;
+        for &i in bases {
+            let at = self.place_in_code(w, w.k(i))?;
+            if of.as_ref().is_some_and(|p| p.function != at.function) { return Ok(Home { of: None, read }); }
+            of = Some(at);
+        }
+        Ok(Home { of, read })
     }
 
     /// One more value that was computed, or the end when there were too many.
@@ -484,7 +514,7 @@ impl Exec {
     }
 
     /// An input as the text lists it and as the JSON does.
-    fn input(&mut self, w: &Window, given: &Given) -> Result<(String, J), String> {
+    fn input(&mut self, w: &Window, s: &Settled, given: &Given) -> Result<(String, J), String> {
         let mut v = vec![("value", J::Str(given.shown.clone())), ("expected", J::Bool(given.expected))];
         match given.source {
             Source::Memory(i) => {
@@ -492,10 +522,10 @@ impl Exec {
                 Ok((format!("{} ({} bytes at {:#x})", given.shown, i.size, i.addr), J::Obj(v)))
             }
             Source::Constant { at } => {
-                let at = self.place_in_code(w, w.k(at))?;
+                let home = self.home(w, w.k(at), s.bases.get(&at))?;
                 v.insert(0, ("constant", J::Bool(true)));
-                v.push(("function", J::Str(at.function.clone())));
-                Ok((format!("{}, a constant{}", given.shown, at.within("in the code of")), J::Obj(v)))
+                v.extend(home.fields());
+                Ok((format!("{}, a constant{}", given.shown, home.place().within(if home.of.is_some() { "in the code of" } else { "read in" })), J::Obj(v)))
             }
         }
     }
@@ -705,7 +735,7 @@ impl Exec {
     fn settle(&mut self, w: &mut Window, end: u64, live: Live, f: &Followed) -> Result<Settled, String> {
         'longer: loop {
             let mut trace = self.trace(w, end, &[live])?;
-            let mut s = Settled { inputs: vec![], constants: vec![], through: vec![], table: None, trace: trace.clone() };
+            let mut s = Settled { inputs: vec![], constants: vec![], through: vec![], table: None, bases: HashMap::new(), trace: trace.clone() };
             if trace.end != End::Done { return Ok(s); }
             let k0 = w.k0;
             let alone = trace.inputs.len() == 1;
@@ -718,13 +748,14 @@ impl Exec {
                 // The indices of `trace` are those of the window it was made over.
                 if w.k0 != k0 { continue 'longer; }
                 if what == Address::Pointer || !self.unwritten(w, load, input.addr, input.size)? { memory.push(input); continue; }
-                if what == Address::Literal && input.size <= 8 { literals.push(input); continue; }
+                if what == Address::Literal && input.size <= 8 { s.bases.insert(input.at, address.bases); literals.push(input); continue; }
                 if what == Address::Literal { memory.push(input); continue; }
                 if alone {
                     let bytes = self.read_there(w, &[(load, input.addr, input.size)])?.remove(0);
                     // The value is the entry, by its bits: the table is the answer, and its index is not followed.
                     if matches!(made::judge(&trace, &[(Input { float: false, ..input }, bytes)], &[], &f.value(), None), Made::Same(_)) {
                         s.table = Some(input.at);
+                        s.bases.insert(input.at, address.bases);
                         return Ok(s);
                     }
                 }

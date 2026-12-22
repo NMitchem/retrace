@@ -8,6 +8,7 @@
 //   fields date     a struct of three fields that is returned in one register: 2 is added to a month (MONTH)
 //   fields same     201, behind a reference that the caller made (SAME)
 //   fields entry    an entry of a table (TABLE) behind a reference that the caller made
+//   fields apart    the same, by an index that is the distance between two references that another function made
 //   fields pending  a sum with an entry of an array of zeros (PENDING), which leaves the number that was computed (BALANCE)
 //   fields upper    a string's letters as capitals
 //   fields commas   the sum of the numbers in a text (COMMAS)
@@ -48,6 +49,11 @@ static TABLE: [i64; 4] = [7, 70, 201, 700];
 #[inline(never)]
 fn at(table: &[i64; 4], i: usize) -> i64 {
     table[i]
+}
+
+#[inline(never)]
+fn distance() -> usize {
+    (black_box(&TABLE[2]) as *const i64 as usize - black_box(&TABLE) as *const _ as usize) / 8
 }
 
 struct Account { balance: i64, pending: [i64; 4] }
@@ -103,6 +109,7 @@ fn main() {
         }
         "same" => assert_eq!(same(&201), 200, "the number"), // SAME
         "entry" => assert_eq!(at(&TABLE, black_box(1) + 1), 200, "the entry"), // ENTRY
+        "apart" => assert_eq!(at(&TABLE, distance()), 200, "the entry"),
         "pending" => {
             pause();
             let a = charge(&numbers[0], &numbers[1]);
