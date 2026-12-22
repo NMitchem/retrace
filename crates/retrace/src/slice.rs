@@ -201,8 +201,8 @@ pub fn result(steps: &[Step], i: usize) -> Option<u64> {
 /// The last step of a window has no step after it to show its result, so it is not tested, and nothing is lost by that:
 /// no step of the trail runs after it.
 ///
-/// `parts` are the bits of each result that the value was made of (`Trace::parts`): a value that shares its register with others is taken out of it, and
-/// what the others were made of is not asked.
+/// `parts` are the bits of each result that the value was made of (`Trace::parts`): a value that shares its register with others is taken out of it, by those
+/// bits and not by its bytes, which it can share too; and what the others were made of is not asked.
 pub fn changed_at(steps: &[Step], trail: &[usize], parts: &HashMap<usize, u64>, expected: u64, followed: u64, size: u64, one_source: bool) -> Option<usize> {
     debug_assert!(size > 0, "changed_at: size is the width of the value in bytes");
     let mask = if size >= 8 { u64::MAX } else { (1u64 << (8 * size)) - 1 };
@@ -215,8 +215,12 @@ pub fn changed_at(steps: &[Step], trail: &[usize], parts: &HashMap<usize, u64>, 
     for &i in trail.iter().rev() {
         // A step with no general register to write, a vector constant, has no input.
         let Some(rd) = destination(steps.get(i)?.word) else { continue };
-        let first = parts.get(&i).map_or(0, |of| of.trailing_zeros() & !7);
-        let Some(value) = result(steps, i).map(|v| v.checked_shr(first).unwrap_or(0) & mask) else { continue };
+        let Some(all) = result(steps, i) else { continue };
+        let part = parts.get(&i).copied().unwrap_or(0);
+        let of = |first: u32| all.checked_shr(first).unwrap_or(0) & mask;
+        // The value's own bits, where they are one of the two; and else all that is from its first byte on.
+        let own = (all & part).checked_shr(part.trailing_zeros()).unwrap_or(0) & mask;
+        let value = if part != 0 && (own == expected || own == followed) { own } else if part != 0 { of(part.trailing_zeros() & !7) } else { of(0) };
         if value != followed && value != expected && changer.is_some() && !after_holder { continue; }
         if !depends(i, rd) { continue; }
         if after_holder || changer.is_none() { changer = Some(i); }
@@ -4530,6 +4534,17 @@ mod tests {
         assert_eq!((t.inputs.as_slice(), t.trail.as_slice()), (&[input(0x9002, 1, 0)][..], &[1][..]), "the byte of the word, and not the one beside it");
         assert_eq!(changed_at(&w, &t.trail, &t.parts, 4, 6, 1, false), Some(1));
         assert!(came_from(&w, 1, &t.parts, &[input(0x9002, 1, 0)]) && !came_from(&w, 1, &t.parts, &[input(0x9003, 1, 0)]));
+    }
+
+    #[test]
+    fn a_field_that_shares_its_bytes_held_the_right_value_until_a_step_changed_its_own_bits() {
+        // Eight bits from bit 4 of a word whose other bits are 1 and 9: ldr w9, [x1]; ldr w10, [x2] (0x9001); bfi w10, w9, #4, #8 (0x9051);
+        // add w10, w10, #0x30 (0x9081); ubfx w10, w10, #4, #8 (8); lsl w0, w10, #3 (64)
+        let w = win(&[(0xb940_0029, &[(1, 0x9000), (2, 0xa000)]), (0xb940_004a, &[(9, 5)]), (0x331c_1d2a, &[(10, 0x9001)]), (0x1100_c14a, &[(10, 0x9051)]),
+                      (0x5304_2d4a, &[(10, 0x9081)]), (0x531d_7140, &[(10, 8)]), (0xd503_201f, &[(0, 64)])]);
+        let t = trace_back(&w, 6, &[live(0)]);
+        assert_eq!((t.inputs.as_slice(), t.trail.as_slice()), (&[input(0x9000, 1, 0)][..], &[5, 4, 3, 2][..]));
+        assert_eq!(changed_at(&w, &t.trail, &t.parts, 5, 64, 4, false), Some(3), "the insertion left a 5 there, and the addition did not");
     }
 
     /// A block of 16 bytes at 0x9000 is copied to 0xa000 by one register, and a word is read from the copy: 8 bits of it are followed.

@@ -27,6 +27,8 @@
 //   fields months   the same, and the assert is on the month
 //   fields major    a sum of the lower of two bytes that an optimised build has in one constant of the code (0xb04)
 //   fields minor    the same of the higher
+//   fields risen    a member of a bitfield of C's that is passed in a register, changed there (RISEN) and multiplied; `kind` was set to 5 before that
+//   fields green    a struct of four bytes that is passed in one register, one of them changed there (GREENER), which is then multiplied
 use std::hint::black_box;
 use std::net::Ipv4Addr;
 
@@ -38,6 +40,7 @@ extern "C" {
     fn next_kind(length: *const u32) -> u32;
     fn kind_after_a_copy(from: *const [u32; 4]) -> u32;
     fn rest_after_a_copy(from: *const [u32; 4]) -> u32;
+    fn risen_kind(v: *const [u32; 2]) -> u32;
     fn pick(s: *mut Picked, a: i64, b: i64, c: i64);
 }
 
@@ -138,6 +141,31 @@ struct Version { major: u8, minor: u8, patch: u8 }
 #[inline(never)]
 fn both(a: Version, b: Version) -> Version {
     Version { major: a.major + b.major, minor: a.minor + b.minor, patch: a.patch + b.patch }
+}
+
+#[derive(Clone, Copy)]
+struct Rgba { r: u8, g: u8, b: u8, a: u8 }
+
+#[inline(never)]
+fn rgba(r: &u32, g: &u32, b: &u32, a: &u32) -> Rgba {
+    Rgba {
+        r: *r as u8,
+        g: *g as u8,
+        b: *b as u8,
+        a: *a as u8,
+    }
+}
+
+#[inline(never)]
+fn greener(c: Rgba) -> Rgba {
+    let g = c.g + 3; // GREENER
+    let b = c.b + 4;
+    Rgba { g, b, ..c }
+} // GREENED
+
+#[inline(never)]
+fn wide(c: Rgba) -> u32 {
+    u32::from(c.g) * 8 // WIDE
 }
 
 fn main() {
@@ -253,6 +281,17 @@ fn main() {
             let v = black_box(black_box(both as fn(Version, Version) -> Version)(Version { major: 4, minor: 11, patch: 0 }, Version { major: 1, minor: 2, patch: 0 }));
             if mode == "major" { assert_eq!(v.major, 6, "the major version, beside {}", v.minor); }
             assert_eq!(v.minor, 12, "the minor version, beside {} and {}", v.major, v.patch);
+        }
+        "risen" => {
+            let v = black_box([5u32, 9]);
+            pause();
+            assert_eq!(unsafe { risen_kind(black_box(&v)) }, 40, "eight times the kind");
+        }
+        "green" => {
+            let (r, g, b, a) = (black_box(5u32), black_box(6), black_box(7), black_box(8));
+            pause();
+            // Each by itself, so that the optimiser does not make them bytes of one vector register.
+            assert_eq!(wide(greener(rgba(black_box(&r), black_box(&g), black_box(&b), black_box(&a)))), 48, "eight times the green");
         }
         _ => panic!("no such mode: {}", mode),
     }

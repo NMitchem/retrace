@@ -378,3 +378,23 @@ fn a_budget_spent_asking_what_a_word_was_stops_the_chase_there() {
         assert!(!text.iter().any(|l| l.contains("shares a byte") || l.contains(" was computed from ")), "{mode}: {}", text.join("\n"));
     }
 }
+
+/// Of a value computed from one input, the line is that of the first operation that changed the input, and not of the store that put it, right, beside the
+/// others of its register. `markers` are the lines in the debug build and in the optimised one.
+fn changed_at(mode: &str, step: &str, said: &str, file: &str, markers: [&str; 2]) {
+    for ((build, program), marker) in BOTH.into_iter().zip(markers) {
+        let Some(a) = explained(program, mode) else { return };
+        assert_eq!(a.steps()[0], step, "{build}: {}", a.text());
+        let (start, end) = (format!("retrace:   {said}"), format!("/{file}:{}", marker_line(file, marker)));
+        assert_eq!(a.text.iter().filter(|l| l.starts_with(&start) && l.ends_with(&end)).count(), 1, "{build}: {start}..{end}: {}", a.text());
+    }
+}
+#[test]
+fn the_line_is_of_the_operation_that_changed_a_member_of_a_bitfield() {
+    changed_at("risen", "computed 64 from 5", "64 was computed from 5", "c/fields_kind.c", ["RISEN"; 2]);
+}
+/// The optimised build gives the addition the line of the function's end, where the struct is put together.
+#[test]
+fn the_line_is_of_the_operation_that_changed_a_byte_among_others() {
+    changed_at("green", "computed 72 from 6", "72 was computed from 6", "rs/fields.rs", ["GREENER", "GREENED"]);
+}
