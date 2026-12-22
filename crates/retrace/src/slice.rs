@@ -1257,8 +1257,17 @@ pub fn constants(steps: &[Step], trace: &Trace) -> Vec<Constant> {
         trace.trail.iter().filter(|i| !trace.others.contains(i)).filter_map(|&i| constant_chain(steps, i)).collect();
     let consumed: HashSet<usize> = chains.iter().flat_map(|(_, made)| made.iter().copied()).collect();
     let mut out: Vec<Constant> = chains.into_iter().map(|(c, _)| c).filter(|c| !consumed.contains(&c.at)).flat_map(|c| parts_of(steps, trace, c)).collect();
-    // An instruction that made all the bits of a part itself, in a place that was cleared, has a number there as a `mov` has.
-    out.extend(trace.whole.iter().filter_map(|&at| own_of(steps, trace, at)).filter(|c| c.value != 0 && c.of.is_some()));
+    // Beside another, an instruction that made all the bits of a part itself, in a place that was cleared, has a number there as a `mov` has. A later one that put
+    // more bits in the same place has all of it.
+    if !out.is_empty() {
+        let later = |at: usize| {
+            let on_it = |&&j: &&usize| j > at && destination(steps[j].word).is_some_and(|rd| trace_bits(steps, j + 1, rd, trace.parts.get(&j).copied().unwrap_or(0)).trail.contains(&at));
+            trace.fixed.iter().find(on_it).copied().unwrap_or(at)
+        };
+        let listed = |at: &usize| consumed.contains(at) || out.iter().any(|c| c.at == *at);
+        let made: BTreeSet<usize> = trace.whole.iter().map(|&at| later(at)).filter(|at| !listed(at)).collect();
+        out.extend(made.into_iter().filter_map(|at| own_of(steps, trace, at)).filter(|c| c.value != 0));
+    }
     let alone = out.is_empty() && trace.inputs.is_empty() && trace.others.is_empty() && trace.bases.is_empty() && trace.end == End::Done;
     if let (true, Some(&at)) = (alone, trace.fixed.first()) { out.extend(own_of(steps, trace, at)); }
     if out.is_empty() { out = trace.zeros.iter().map(|&at| zero_of(steps, at)).collect(); }
@@ -5371,5 +5380,17 @@ mod tests {
         assert_eq!(t.inputs, []);
         let one = OfWord { value: 0x2000, size: 4, bits: Bits { first: 13, width: 19 } };
         assert_eq!(constants(&w, &t).iter().map(|c| (c.at, c.value, c.of)).collect::<Vec<_>>(), [(2, 1, Some(one)), (3, 0, None)]);
+    }
+
+    #[test]
+    fn a_number_that_two_instructions_put_in_a_cleared_place_is_one_constant() {
+        // ldr w8, [x1]; and w8, w8, #0xff807fff; eor w8, w8, #0xc000; eor w8, w8, #0x380000; ubfx w0, w8, #15, #8 (113)
+        let (cleared, first, both) = (0x5000_0502u64, 0x5000_c502u64, 0x5038_c502u64);
+        let made = [(0xb940_0028, vec![(1, 0x9000)]), (0x1209_5d08, vec![(8, 0x5055_0502)]), (0x5212_0508, vec![(8, cleared)]), (0x520d_0908, vec![(8, first)]), (0x530f_5900, vec![(8, both)])];
+        let window = |more: &[(u32, Vec<(u8, u64)>)]| win(&made.iter().chain(more).map(|(w, x)| (*w, x.as_slice())).collect::<Vec<_>>());
+        let of = |w: &[Step], end| constants(w, &trace_back(w, end, &[Live { reg: Reg::X(0), lo: 0, hi: 4 }])).iter().map(|c| c.value).collect::<Vec<_>>();
+        assert_eq!(of(&window(&[(NOP, vec![(0, 113)])]), 5), [113]);
+        // mov w9, #0; sub w0, w9, w0
+        assert_eq!(of(&window(&[(0x5280_0009, vec![(0, 113)]), (0x4b00_0120, vec![(9, 0)]), (NOP, vec![(0, 0xffff_ff8f)])]), 7), [113, 0]);
     }
 }
