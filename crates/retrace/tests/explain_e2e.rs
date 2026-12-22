@@ -345,8 +345,9 @@ fn tcpchase_line(marker: &str) -> u64 {
     1 + src.lines().position(|l| l.ends_with(marker)).unwrap_or_else(|| panic!("{marker} not in tcpchase.rs")) as u64
 }
 
-/// A literal is copied by `memmove`, which reads the end of a block of 39 bytes at the block's end less 32: the address of the wrong byte is the literal's
-/// plus a number that came from the copy's length. The length is no index into a table, and the answer stays the line that copied the literal.
+/// A literal is copied by `memmove`, which steps through a short one, and reads the last bytes of a long one at an address that it makes of the copy's length:
+/// the address of the wrong byte is the literal's plus a number that came from there. The length is no index into a table, and the answer stays the line that
+/// copied the literal.
 #[test]
 fn a_literals_length_is_not_an_index() {
     if !lldb_runs() { util::announce("SKIPPED a_literals_length_is_not_an_index: lldb did not run. This gate did NOT run."); return; }

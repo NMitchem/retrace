@@ -19,7 +19,7 @@
 //   tcpchase plain      no sockets: a String built by push_str of a wrong literal, then an assert on it
 //   tcpchase fields     no sockets: two fields of a struct are set from constants on two lines (FLAG, PICKED), and an assert on the second, which is wrong
 //   tcpchase digit      no sockets: 107 is written as text (DIGITTEXT), and an assert on its last character alone, as a byte
-//   tcpchase tail       as plain, but the literal is 39 bytes long and wrong at its end (WRONGTAIL)
+//   tcpchase tail       as plain, but the literal is 212 bytes long and wrong at its end (WRONGTAIL)
 //   tcpchase block      no sockets: 100,000 bytes of the program's data are copied (BLOCK), and an assert on the last, which is wrong
 //   tcpchase blockvec   as block, into memory that is allocated after the data's address was taken (BLOCKVEC)
 // In the modes below, too, there are no sockets, and an assert on what one function gave.
@@ -111,6 +111,11 @@ struct Choice { flag: bool, picked: u16 }
 fn choose(s: &mut Choice) {
     s.flag = std::hint::black_box(true); // FLAG
     s.picked = std::hint::black_box(201); // PICKED
+}
+
+macro_rules! long {
+    () => { concat!("the first of four pieces of a string, 52 bytes long. ", "the second of four pieces of a string, 52 bytes also ", "the third of four pieces of a string, 52 bytes also. ",
+                    "the last of four pieces of a string, and 50 bytes ") };
 }
 
 static BLOCK: [u8; 100_000] = {
@@ -213,8 +218,8 @@ fn main() {
     }
     if mode == "tail" {
         let mut built = String::new();
-        built.push_str(std::hint::black_box("0123456789abcdefghijklmnopqrstuvwxyzXYZ")); // WRONGTAIL
-        assert_eq!(built, "0123456789abcdefghijklmnopqrstuvwxyzxyz", "the built string");
+        built.push_str(std::hint::black_box(concat!(long!(), "XYZ"))); // WRONGTAIL
+        assert_eq!(built, concat!(long!(), "xyz"), "the built string");
         return;
     }
     if mode == "block" {
