@@ -951,6 +951,16 @@ fn main() {
         assert!(status.success(), "{name} guest build failed");
     }
 
+    // unfollowed: M67 — numbers and texts whose past holds an instruction `explain` does not follow. `-g` for file and line.
+    let src = format!("{}/rs/unfollowed.rs", env!("CARGO_MANIFEST_DIR"));
+    let bin = format!("{out}/unfollowed");
+    println!("cargo:rerun-if-changed={src}");
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+    let status = Command::new(rustc)
+        .args(["--target", "aarch64-apple-darwin", "-g", "-o", &bin, &src])
+        .status().expect("rustc unfollowed");
+    assert!(status.success(), "unfollowed guest build failed");
+
     // clockreads: M52 §3h — a full-std Rust binary that reads Instant::now() 4 000 000 times and
     // prints whether its own first and last readings are under one second apart. Same rustc recipe
     // as yieldspin.

@@ -625,14 +625,26 @@ fn read_width(word: u32) -> u64 {
 
 /// Where a trace held a number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Held { Step(usize), Input(Input), Constant(Constant) }
+pub enum Held {
+    Step(usize),
+    Input(Input),
+    Constant(Constant),
+    /// It was in general register `reg` as step `at` read it, copied whole from where `from` says, and what put it there is not known: the trace stops
+    /// there. It is the answer only where nothing says more.
+    Register { at: usize, reg: u8, from: Beyond },
+}
+
+/// Where a value was when its trace could go no further, after copies alone: from this byte of a register up, or at an address in memory. It was
+/// there before step `after`, the first that the trace followed (0, the window's first, also for memory that a finished trace found nothing had written).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Beyond { Register { after: usize, reg: Reg, lo: u64 }, Memory { after: usize, addr: u64 } }
 
 impl Held {
     /// What to trace to go on from there: the step after the one that put the number in a register, and the bytes of the register that hold `n`, or its
     /// magnitude where a formatter had only that. The most bytes that do, up to what the instruction wrote.
     pub fn seed(&self, steps: &[Step], n: &Num) -> Option<(usize, Live)> {
-        let (at, reg, lo, bytes) = match self {
-            Held::Step(at) | Held::Constant(Constant { at, .. }) => (*at, destination(steps.get(*at)?.word)?, 0, width_of(steps[*at].word)),
+        let (next, reg, lo, bytes) = match self {
+            Held::Step(at) | Held::Constant(Constant { at, .. }) => (at + 1, destination(steps.get(*at)?.word)?, 0, width_of(steps[*at].word)),
             Held::Input(input) => {
                 let load = steps.get(input.at)?;
                 let insn = decode(load.word);
@@ -642,13 +654,14 @@ impl Held {
                     let lo = input.addr.checked_sub(ea.wrapping_add(offset))?;
                     match r { Reg::X(r) if r != 31 && lo + input.size <= bytes => Some((r, lo)), _ => None }
                 })?;
-                (input.at, reg, lo, input.size)
+                (input.at + 1, reg, lo, input.size)
             }
+            Held::Register { at, reg, .. } => (*at, *reg, 0, 8),
         };
-        let value = steps.get(at + 1)?.x[usize::from(reg)] >> (8 * lo);
+        let value = steps.get(next)?.x[usize::from(reg)] >> (8 * lo);
         let held = |n: &Num| [8, 4, 2, 1].into_iter().find(|&size| size <= bytes && n.holds(value, size));
         let size = held(n).or_else(|| held(&Num { neg: false, ..*n }))?;
-        Some((at + 1, Live { reg: Reg::X(reg), lo, hi: lo + size }))
+        Some((next, Live { reg: Reg::X(reg), lo, hi: lo + size }))
     }
 }
 
@@ -716,13 +729,17 @@ const HELD_DEPTH: usize = 256;
 ///    the one that made it, the constant or the input. A 1 or a 0 read from memory is data, and `x * 10` with `x` loaded as 1 is a product, which made
 ///    the 10.
 ///
-/// Each register must hold exactly the digits that `place` and the powers of ten on the way call for. Any other step, a register the window does
-/// not account for, two places, and more than `HELD_LOOKS` registers or `HELD_DEPTH` levels are `None`. So is a digit that has data in it (`(d | x)`
+/// Each register must hold exactly the digits that `place` and the powers of ten on the way call for. Any other step, two places, and more than
+/// `HELD_LOOKS` registers or `HELD_DEPTH` levels are `None`. So is a digit that has data in it (`(d | x)`
 /// with `x` loaded), and an entry of a table that is found by two registers (`XD[upper][d]`), where the code does not say which one is the digit.
 ///
 /// An index says which entry was read, and not what is in it, and a number below a hundred is its own index in a table of pairs. So the kind of table is
 /// for the caller to find out, from its bytes (`table_of`). One that says `Of::Pairs` of a string of two bytes a character, which a loop copies by its
 /// index, is told that the 1 at index 1 was held in the loop's counter.
+///
+/// `trace` need not have finished. Each register on the way back is traced by itself, and an instruction that is not followed, or the start of the window,
+/// ends only the way that comes to it: before the number is found that is `None`, and behind it the answer is the register that held the number
+/// (`Held::Register`). A constant, a power of ten, or a 0 beside a register is the code's only by a trace that did finish.
 pub fn held(steps: &[Step], trace: &Trace, n: &Num, place: u32, of: Of) -> Option<Held> {
     let mut walk = Walk { steps, n, looks: 0, depth: 0, done: HashMap::new(), made: HashMap::new(), neutral: HashMap::new() };
     let digits = match (of, trace.seed.as_slice()) {
@@ -741,6 +758,7 @@ fn same_place(a: &Held, b: &Held) -> bool {
         (Held::Step(x), Held::Step(y)) => x == y,
         (Held::Constant(x), Held::Constant(y)) => x.at == y.at,
         (Held::Input(x), Held::Input(y)) => x.addr == y.addr,
+        (Held::Register { from: x, .. }, Held::Register { from: y, .. }) => x == y,
         _ => false,
     }
 }
@@ -756,6 +774,47 @@ struct Linear { reg: u8, bits: u32, num: u128, den: u128, plus: u64 }
 /// A register, as step `at` reads it, that is added into an address `times` times.
 #[derive(Clone, Copy)]
 struct Term { at: usize, reg: u8, bits: u32, times: u64 }
+
+/// For a trace that could not finish, the same trace over the last part of the window: the longest that has all of the value in one place in memory, which
+/// a load then read. `None` where there is none, and where the value was only copied since.
+pub fn since_a_load(steps: &[Step], trace: &Trace) -> Option<Trace> {
+    let begin = || {
+        let mut s = Slice::default();
+        for l in &trace.seed { s.want(key(l.reg), l.lo, l.hi); }
+        s
+    };
+    let (after, _) = stopped(steps, trace);
+    let (mut s, mut since) = (begin(), None);
+    for i in (after..trace.from).rev() {
+        s.step(steps, i).ok()?;
+        if s.live.is_empty() && s.mem.len() == 1 { since = Some(i); }
+    }
+    let (mut s, since) = (begin(), since?);
+    for i in (since..trace.from).rev() { s.step(steps, i).ok()?; }
+    if s.trail.is_empty() { return None; }
+    Some(Trace { seed: trace.seed.clone(), from: trace.from, ..s.finish(End::Done) })
+}
+
+/// Where a trace came to its end: the first step it followed, and the registers it still wanted before that one.
+fn stopped(steps: &[Step], t: &Trace) -> (usize, Vec<Live>) {
+    match &t.end {
+        End::Done => (0, Vec::new()),
+        End::Window(wanted) => (0, wanted.clone()),
+        // The steps after the one it does not follow are a window that it follows to the start.
+        End::Unfollowed { at } => match trace_back(&steps[at + 1..], t.from - (at + 1), &t.seed).end { End::Window(wanted) => (at + 1, wanted), _ => (at + 1, Vec::new()) },
+    }
+}
+
+/// The one place that all of what `t` is of was copied from, by nothing but copies.
+fn beyond(steps: &[Step], t: &Trace) -> Option<Beyond> {
+    if !(t.trail.is_empty() && t.others.is_empty() && t.bases.is_empty()) { return None; }
+    let (after, wanted) = stopped(steps, t);
+    match (wanted.as_slice(), t.inputs.as_slice()) {
+        ([one], []) => Some(Beyond::Register { after, reg: one.reg, lo: one.lo }),
+        ([], [one]) => Some(Beyond::Memory { after, addr: one.addr }),
+        _ => None,
+    }
+}
 
 /// The low `bits` bits.
 fn low(bits: u32) -> u64 { if bits >= 64 { u64::MAX } else { (1 << bits) - 1 } }
@@ -818,8 +877,9 @@ impl Walk<'_> {
         counts(64).or_else(|| counts(bits))
     }
 
-    /// What made the low `bits` of `reg` just before step `at`: arithmetic, a constant or a load, and `None` for what is not known: the window ends,
-    /// an instruction is not followed, the value is not whole in a register, or it is the zero register's or an address from the code.
+    /// What made the low `bits` of `reg` just before step `at`: arithmetic, a constant or a load; the register itself where it is a copy of what the trace
+    /// could not go back past; and `None` for what is not known: the value is not whole in one place, or it is the zero register's or an address from the
+    /// code.
     fn made(&mut self, at: usize, reg: u8, bits: u32) -> Option<Held> {
         self.looks += 1;
         if self.looks > HELD_LOOKS { return None; }
@@ -833,14 +893,21 @@ impl Walk<'_> {
     fn look(&self, at: usize, reg: u8, bytes: u64) -> Option<Held> {
         let here = self.steps.get(at)?.x[usize::from(reg)];
         let t = trace_back(self.steps, at, &[Live { reg: Reg::X(reg), lo: 0, hi: bytes }]);
-        if t.end != End::Done { return None; }
         // What the trace says made it must be the whole of it: a register read from two stores is made by neither.
         let whole = |v: u64| (v ^ here) & byte_mask(bytes) == 0;
         match (t.trail.first(), t.inputs.as_slice()) {
-            (Some(&j), _) if result(self.steps, j).is_some_and(whole) => Some(constant_chain(self.steps, j).map_or(Held::Step(j), |(c, _)| Held::Constant(c))),
-            (None, [one]) if input_register(self.steps, one).is_some_and(whole) => Some(Held::Input(*one)),
+            (Some(&j), _) if result(self.steps, j).is_some_and(whole) && (t.end == End::Done || self.is_copy_of(&t, j)) => Some(constant_chain(self.steps, j).map_or(Held::Step(j), |(c, _)| Held::Constant(c))),
+            (None, [one]) if t.end == End::Done && input_register(self.steps, one).is_some() => input_register(self.steps, one).is_some_and(whole).then_some(Held::Input(*one)),
+            (None, _) => beyond(self.steps, &t).map(|from| Held::Register { at, reg, from }),
             _ => None,
         }
+    }
+
+    /// Whether what `t` is of is a copy of the low bytes of what step `j` left in its register, and of nothing else. What is behind that step is not asked.
+    fn is_copy_of(&self, t: &Trace, j: usize) -> bool {
+        let after = &self.steps[j + 1..];
+        let rd = destination(self.steps[j].word);
+        rd.is_some_and(|rd| beyond(after, &trace_back(after, t.from - (j + 1), &t.seed)) == Some(Beyond::Register { after: 0, reg: Reg::X(rd), lo: 0 }))
     }
 
     /// The low `bits` of `reg`, when the code alone makes them: a constant, or what was counted from one (the 100 that a loop makes of 1 by ten times 10).
@@ -867,17 +934,24 @@ impl Walk<'_> {
         let trace = |r: u8| trace_back(self.steps, j, &[Live { reg: Reg::X(r), lo: 0, hi: width }]);
         let (theirs, ours) = (trace(other), trace(reg));
         let known = self.made(j, other, 8 * width as u32).is_some();
-        let plain = by_the_code(&theirs);
+        let plain = theirs.end == End::Done && by_the_code(&theirs);
         let through = match self.made(j, reg, 8 * width as u32) {
             Some(Held::Step(k)) => theirs.trail.contains(&k),
             made => made.is_some(),
         };
         let bytes = joined(&ours.inputs);
         let of_ours = theirs.inputs.iter().all(|i| bytes.iter().any(|&(addr, size)| addr <= i.addr && i.addr + i.size <= addr + size))
-            && theirs.others.iter().all(|i| ours.others.contains(i)) && theirs.bases.iter().all(|i| ours.bases.contains(i));
+            && theirs.others.iter().all(|i| ours.others.contains(i)) && theirs.bases.iter().all(|i| ours.bases.contains(i)) && self.no_further(&theirs, &ours);
         let ok = known && (plain || through && of_ours);
         self.neutral.insert((j, reg, other), ok);
         ok
+    }
+
+    /// Whether a trace came to its end, or wanted nothing more, where it stopped, than another that stopped there did.
+    fn no_further(&self, theirs: &Trace, ours: &Trace) -> bool {
+        if theirs.end == End::Done { return true; }
+        let ((after, wanted), (of_ours, ours)) = (stopped(self.steps, theirs), stopped(self.steps, ours));
+        after == of_ours && wanted.iter().all(|l| ours.iter().any(|o| o.reg == l.reg && o.lo <= l.lo && l.hi <= o.hi))
     }
 
     /// What step `j` computed from one register and the code. Nothing for a step that reads two registers of data, or that this has no rule for; and
@@ -969,6 +1043,7 @@ impl Walk<'_> {
                 Some(Held::Step(j)) => j,
                 Some(Held::Constant(c)) if whole && self.n.holds(c.value, c.size) => return made.into_iter().collect(),
                 Some(Held::Input(i)) if whole && self.n.holds(self.steps[d.at].x[usize::from(d.reg)], i.size) => return made.into_iter().collect(),
+                Some(Held::Register { .. }) if whole && self.n.holds(self.steps[d.at].x[usize::from(d.reg)], u64::from(bits.div_ceil(8))) => return made.into_iter().collect(),
                 _ => return Vec::new(),
             };
             if whole && result(self.steps, j).is_some_and(|v| self.n.holds(v, width_of(self.steps[j].word))) {
@@ -1001,7 +1076,12 @@ impl Walk<'_> {
         let step = &self.steps[j];
         let Some(reg) = result(self.steps, j).and_then(|v| kept(step, v)) else { return true };
         let (beside, bits) = (neutral(step, reg), 8 * width_of(step.word) as u32);
-        beside.is_none_or(|b| b.into_iter().all(|r| self.made(j, r, bits).is_some())) && self.taken(j, d).is_none_or(|(_, quotients)| quotients.is_empty())
+        beside.is_none_or(|b| b.into_iter().all(|r| self.is_known(j, r, bits))) && self.taken(j, d).is_none_or(|(_, quotients)| quotients.is_empty())
+    }
+
+    /// Whether it is known what made the low `bits` of `reg`, and everything that was made of.
+    fn is_known(&mut self, at: usize, reg: u8, bits: u32) -> bool {
+        self.made(at, reg, bits).is_some() && trace_back(self.steps, at, &[Live { reg: Reg::X(reg), lo: 0, hi: u64::from(bits.div_ceil(8)) }]).end == End::Done
     }
 
     /// The same digits in the register that step `j` copied, or took the low bits or the sign of.
@@ -1125,8 +1205,8 @@ impl Walk<'_> {
     fn in_table(&mut self, term: Term) -> Option<Vec<Term>> {
         if term.times != 1 || term.reg == 31 { return None; }
         let t = trace_back(self.steps, term.at, &[Live { reg: Reg::X(term.reg), lo: 0, hi: 8 }]);
-        if t.end != End::Done || t.bases.is_empty() { return None; }
-        if t.trail.is_empty() && t.inputs.is_empty() { return Some(Vec::new()); }
+        if t.bases.is_empty() { return None; }
+        if t.end == End::Done && t.trail.is_empty() && t.inputs.is_empty() { return Some(Vec::new()); }
         let Some(Held::Step(j)) = self.made(term.at, term.reg, 64) else { return None };
         let word = self.steps[j].word;
         let (rn, rm, ra, amount) = (((word >> 5) & 31) as u8, ((word >> 16) & 31) as u8, ((word >> 10) & 31) as u8, (word >> 10) & 0x3f);
@@ -2593,7 +2673,9 @@ mod tests {
             }
             held_text(s.then(0x321c_0580, &[(0, 0x30 + v % 10)]), place, n)
         }).collect();
-        assert!(by_digit.iter().all(|d| *d == by_digit[0]), "{n}: {by_digit:?}");
+        // Each digit may find the number in another register. It is one place when what those were copied from is.
+        let one = |a: &Option<Held>, b: &Option<Held>| a == b || matches!((a, b), (Some(a), Some(b)) if same_place(a, b));
+        assert!(by_digit.iter().all(|d| one(d, &by_digit[0])), "{n}: {by_digit:?}");
         by_digit[0]
     }
 
@@ -2648,6 +2730,8 @@ mod tests {
         assert_eq!(Held::Step(2).seed(&w, &num(57)), from(3, 8, 0, 8), "sub x8 wrote all of it");
         assert_eq!(Held::Constant(constant(3, 57, 4)).seed(&w, &num(57)), from(4, 0, 0, 4));
         assert_eq!(Held::Step(1).seed(&w, &num(7)), None, "a register that does not hold it");
+        let register = |at, reg| Held::Register { at, reg, from: Beyond::Register { after: 0, reg: X(reg), lo: 0 } };
+        assert_eq!([register(1, 9).seed(&w, &num(201)), register(0, 1).seed(&w, &num(0x9000)), register(1, 8).seed(&w, &num(7))], [from(1, 9, 0, 8), from(0, 1, 0, 8), None]);
         // -5 in two bytes of a register with other bits above them: the bytes that hold it
         let w = win(&[(0x4b08_03e8, &[]), (NOP, &[(8, 0x1_fffb)])]);
         assert_eq!(Held::Step(0).seed(&w, &num(-5)), from(1, 8, 0, 2));
@@ -2777,13 +2861,163 @@ mod tests {
         assert_eq!(held_text(taken, 0, -57), None);
     }
 
+    /// What was behind the register that held the number, where the answer is a register.
+    fn beyond_of(held: Option<Held>) -> Option<Beyond> { match held { Some(Held::Register { from, .. }) => Some(from), _ => None } }
+
+    /// Byte 0 of general register `reg` before step `after`, which the first step of a window, or the one after a step that is not followed, is.
+    fn in_x(after: usize, reg: u8) -> Option<Beyond> { Some(Beyond::Register { after, reg: X(reg), lo: 0 }) }
+
     #[test]
-    fn a_number_the_window_does_not_account_for_is_not_known() {
-        assert_eq!(printed(Seq::new(&[(0, 57)]), 57), None, "nothing set w0");
-        // made from something that is not: add w0, w1, #1
-        assert_eq!(printed(Seq::new(&[(1, 56)]).then(0x1100_0420, &[(0, 57)]), 57), None);
-        // fcvtzs w0, s0, which is not followed
-        assert_eq!(printed(Seq::new(&[]).then(0x1e38_0000, &[(0, 57)]), 57), None);
+    fn a_number_is_found_where_the_trace_stops_behind_it() {
+        // Nothing in the window set w0; and fcvtzs w0, s0, which is not followed, did
+        assert_eq!(beyond_of(printed(Seq::new(&[(0, 57)]), 57)), in_x(0, 0));
+        for n in [57, 201, 1057, 7, 0, -57] {
+            let made = Seq::new(&[]).then(0x1e38_0000, &[(0, u64::from(n as i32 as u32))]);
+            assert_eq!(beyond_of(printed(made, n)), in_x(1, 0), "{n}");
+        }
+        // The register is the one that the formatter read: `printed` begins mov w8, w0; mov w10, #10; udiv w11, w8, w10, and its msub reads w8 for the last digit.
+        assert_eq!(printed(Seq::new(&[(0, 57)]), 57), Some(Held::Register { at: 3, reg: 8, from: Beyond::Register { after: 0, reg: X(0), lo: 0 } }));
+        // What was computed from something unknown was made there: add w0, w1, #1, and the same through a spill: str w0, [sp, #20]; ldr w0, [sp, #20]
+        assert_eq!(printed(Seq::new(&[(1, 56)]).then(0x1100_0420, &[(0, 57)]), 57), Some(Held::Step(0)));
+        let spilled = Seq::new(&[]).then(0x1e38_0001, &[(1, 56)]).then(0x1100_0420, &[(0, 57)]).then(0xb900_17e0, &[(0, 9)]).then(0xb940_17e0, &[(0, 57)]);
+        assert_eq!(printed(spilled, 57), Some(Held::Step(1)));
+        // A lane of a vector sum: addv s0, v1.4s; mov w0, v0.s[0]
+        assert_eq!(beyond_of(printed(Seq::new(&[]).then(0x4eb1_b820, &[]).then(0x0e04_3c00, &[(0, 57)]), 57)), Some(Beyond::Register { after: 1, reg: Reg::V(0), lo: 0 }));
+        // Memory that an atomic wrote: ldadd w5, w6, [x1]; ldr w0, [x1]
+        assert_eq!(beyond_of(printed(Seq::new(&[(1, 0x9000)]).then(0xb825_0026, &[]).then(0xb940_0020, &[(0, 57)]), 57)), Some(Beyond::Memory { after: 1, addr: 0x9000 }));
+        // A field of a struct that was read whole, by a finished trace: ldr q0, [x1]; mov w0, v0.s[2]
+        assert_eq!(beyond_of(printed(Seq::new(&[(1, 0x9000)]).then(0x3dc0_0020, &[]).then(0x0e14_3c00, &[(0, 57)]), 57)), Some(Beyond::Memory { after: 0, addr: 0x9008 }));
+    }
+
+    #[test]
+    fn a_number_is_not_known_where_the_trace_stops_before_it() {
+        // The 7 of 57 made by fcvtzs w12, s0; the quotient that its msub takes away made so; and the ten: mov w8, w0 or fcvtzs w8, s0; ...; orr w0, w12, #0x30
+        let from = || Seq::new(&[(4, 0x9000)]).then(0xb940_0088, &[(8, 57)]);
+        let digit = |s: Seq| held_text(s.then(0x321c_0580, &[(0, 0x37)]), 0, 57);
+        assert_eq!(digit(from().then(0x1e38_000c, &[(12, 7)])), None);
+        assert_eq!(digit(from().then(0x5280_014a, &[(10, 10)]).then(0x1e38_000b, &[(11, 5)]).then(0x1b0a_a16c, &[(12, 7)])), None);
+        assert_eq!(digit(from().then(0x1e38_000a, &[(10, 10)]).then(0x1aca_090b, &[(11, 5)]).then(0x1b0a_a16c, &[(12, 7)])), None);
+        // The quotient's own ten is not known, and the one that it is multiplied by is: fcvtzs w9, s1; udiv w11, w8, w9
+        assert_eq!(digit(from().then(0x5280_014a, &[(10, 10)]).then(0x1e38_0029, &[(9, 10)]).then(0x1ac9_090b, &[(11, 5)]).then(0x1b0a_a16c, &[(12, 7)])), None);
+        // Two numbers that are both 57, one divided for the digit's quotient and the other for the digit, are two places: made by two steps that are not
+        // followed; before the window, in two registers; in two lanes of one register; and at two addresses.
+        let two = |s: Seq| digit(s.then(0x5280_014a, &[(10, 10)]).then(0x1aca_092b, &[(11, 5)]).then(0x1b0a_a16c, &[(12, 7)]));
+        assert_eq!(two(Seq::new(&[]).then(0x1e38_0008, &[(8, 57)]).then(0x1e38_0029, &[(9, 57)])), None);
+        assert_eq!(two(Seq::new(&[(8, 57), (9, 57)])), None);
+        assert_eq!(two(Seq::new(&[]).then(0x4eb1_b820, &[]).then(0x0e04_3c08, &[(8, 57)]).then(0x0e0c_3c09, &[(9, 57)])), None);
+        assert_eq!(two(Seq::new(&[(1, 0x9000)]).then(0xb825_0026, &[]).then(0xb940_0028, &[(8, 57)]).then(0xb940_0429, &[(9, 57)])), None);
+        // and the same register read twice, or copied, is one: mov w9, w8
+        assert_eq!(beyond_of(two(Seq::new(&[]).then(0x1e38_0008, &[(8, 57)]).then(0x2a08_03e9, &[(9, 57)]))), in_x(1, 8));
+        // The number -57, where the register held 57: something took its sign away, and what is not known
+        let magnitude = Seq::new(&[]).then(0x1e38_0008, &[(8, 57)]).then(0x5280_014a, &[(10, 10)]).then(0x1aca_090b, &[(11, 5)]).then(0x1b0a_a16c, &[(12, 7)]);
+        assert_eq!(held_text(magnitude.then(0x321c_0580, &[(0, 0x37)]), 0, -57), None);
+    }
+
+    #[test]
+    fn a_number_beside_a_0_whose_origin_is_not_known_is_not_known() {
+        // fcvtzs w1, s0 (57), or ldr w1, [x4]; fcvtzs w2, s0 (0); add w0, w1, w2: a 0 of the code hands the 57 on, and data makes one. Nothing says which
+        // this is.
+        for origin in [Seq::new(&[]).then(0x1e38_0001, &[(1, 57)]), Seq::new(&[(4, 0x9000)]).then(0xb940_0081, &[(1, 57)])] {
+            assert_eq!(printed(origin.then(0x1e38_0002, &[(2, 0)]).then(0x0b02_0020, &[(0, 57)]), 57), None);
+        }
+        // The other way about, the 0 is known: fcvtzs w1, s0 (57); mov w2, #0, or ldr w2, [x5]; add w0, w1, w2
+        let known = |zero: u32| printed(Seq::new(&[(5, 0xa000)]).then(0x1e38_0001, &[(1, 57)]).then(zero, &[(2, 0)]).then(0x0b02_0020, &[(0, 57)]), 57);
+        assert_eq!((beyond_of(known(mov(2, 0))), known(0xb940_00a2)), (in_x(1, 1), Some(Held::Step(2))));
+        // A 0 made from the number itself, whatever made that: `x + x / 100`: fcvtzs w1, s0 (57); mov w10, #100; udiv w2, w1, w10; add w0, w1, w2
+        let own = Seq::new(&[]).then(0x1e38_0001, &[(1, 57)]).then(0x5280_0c8a, &[(10, 100)]).then(0x1aca_0822, &[(2, 0)]).then(0x0b02_0020, &[(0, 57)]);
+        assert_eq!(beyond_of(printed(own, 57)), in_x(1, 1));
+        // and from another register before the window: mov w10, #100; udiv w2, w3, w10; add w0, w1, w2
+        let other = Seq::new(&[(1, 57), (3, 57)]).then(0x5280_0c8a, &[(10, 100)]).then(0x1aca_0862, &[(2, 0)]).then(0x0b02_0020, &[(0, 57)]);
+        assert_eq!(printed(other, 57), None);
+        // and from what the same register held before a later step wrote it: fcvtzs w3, s0 (57); mov w10, #100; udiv w2, w3, w10; fcvtzs w3, s0 (57); add w0, w3, w2
+        let earlier = Seq::new(&[]).then(0x1e38_0003, &[(3, 57)]).then(0x5280_0c8a, &[(10, 100)]).then(0x1aca_0862, &[(2, 0)]).then(0x1e38_0003, &[(3, 57)]).then(0x0b02_0060, &[(0, 57)]);
+        assert_eq!(printed(earlier, 57), None);
+    }
+
+    #[test]
+    fn a_step_made_a_number_only_if_all_of_it_is_a_copy_of_what_the_step_left() {
+        // Two halves of the number 0: fcvtzs w5, s0; strh w5, [sp, #8]; lsr w6, w7, #31 (0); strh w6, [sp, #10]; ldr w0, [sp, #8]. The shift left a 0 and made
+        // one half.
+        let halves = Seq::new(&[(7, 1)]).then(0x1e38_0005, &[(5, 0)]).then(0x7900_13e5, &[]).then(0x531f_7ce6, &[(6, 0)]).then(0x7900_17e6, &[]).then(0xb940_0be0, &[(0, 0)]);
+        assert_eq!(printed(halves, 0), None);
+        // The upper half of a double word that a shift left, and both halves are 0: fcvtzs x7, s0; lsr x5, x7, #1; str x5, [sp, #8]; ldr w0, [sp, #12]
+        let upper = Seq::new(&[]).then(0x9e38_0007, &[(7, 1)]).then(0xd341_fce5, &[(5, 0)]).then(0xf900_07e5, &[]).then(0xb940_0fe0, &[(0, 0)]);
+        assert_eq!(printed(upper, 0), None);
+    }
+
+    #[test]
+    fn a_value_was_in_one_place_only_if_no_part_of_it_came_from_elsewhere() {
+        // fcvtzs w6, s0; what writes w5; strh w5, [sp, #8]; strh w6, [sp, #10]; ldr w0, [sp, #8]
+        let from = |low: u32| {
+            let w = win(&[0x1e38_0006, low, 0x7900_13e5, 0x7900_17e6, 0xb940_0be0, NOP].map(|word| (word, &[][..])));
+            beyond(&w, &trace_back(&w, 5, &[live(0)]))
+        };
+        // mov w5, #3; adrp x5; mov x5, sp
+        for low in [mov(5, 3), 0x9000_0005, 0x9100_03e5] { assert_eq!(from(low), None, "{low:08x}"); }
+        // Half of each of two words: ldrh w5, [x1]; ldrh w6, [x2]; the stores and the load
+        let w = win(&[(0x7940_0025, &[(1, 0x9000), (2, 0xa000)]), (0x7940_0046, &[]), (0x7900_13e5, &[]), (0x7900_17e6, &[]), (0xb940_0be0, &[]), (NOP, &[])]);
+        let t = trace_back(&w, 5, &[live(0)]);
+        assert_eq!((&t.end, t.inputs.len(), beyond(&w, &t)), (&End::Done, 2, None));
+    }
+
+    #[test]
+    fn a_table_entry_leads_to_a_number_whose_origin_is_not_known() {
+        // fcvtzs w8, s0 (57); mov w10, #10 or #100; udiv w11, w8, w10; msub w12, w11, w10, w8; adrp x6; add x6, x6, #16
+        let left = |by: u32| {
+            let (q, r) = (57 / u64::from(by), 57 % u64::from(by));
+            Seq::new(&[]).then(0x1e38_0008, &[(8, 57)]).then(mov(10, by), &[(10, u64::from(by))]).then(0x1aca_090b, &[(11, q)]).then(0x1b0a_a16c, &[(12, r)])
+                .then(0x9000_0006, &[(6, 0x4000)]).then(0x9100_40c6, &[(6, 0x4010)])
+        };
+        let of_entry = |of: Of, s: Seq| {
+            let w = s.end();
+            let load = w.len() - 2;
+            let t = trace_back(&w, load, &address_seed(&w[load]));
+            assert_eq!(t.end, End::Unfollowed { at: 0 });
+            held(&w, &t, &num(57), 0, of)
+        };
+        // ldrb w0, [x6, x12]; add x7, x6, x12 and ldrb w0, [x7]; and of pairs, ldrh w0, [x6, x12, lsl #1]
+        assert_eq!(beyond_of(of_entry(Of::Digits, left(10).then(0x386c_68c0, &[(0, 0x37)]))), in_x(1, 8));
+        assert_eq!(beyond_of(of_entry(Of::Digits, left(10).then(0x8b0c_00c7, &[(7, 0x4017)]).then(0x3940_00e0, &[(0, 0x37)]))), in_x(1, 8));
+        assert_eq!(beyond_of(of_entry(Of::Pairs, left(100).then(0x786c_78c0, &[(0, 0x3735)]))), in_x(1, 8));
+        // The index is what is not known: fcvtzs w12, s0
+        let index = Seq::new(&[]).then(0x1e38_000c, &[(12, 7)]).then(0x9000_0006, &[(6, 0x4000)]).then(0x9100_40c6, &[(6, 0x4010)]);
+        assert_eq!(of_entry(Of::Digits, index.then(0x386c_68c0, &[(0, 0x37)])), None);
+        // The table's address is, half of it: fcvtzs w5, s0 at the start; str x6, [sp, #8]; strh w5, [sp, #8]; ldr x6, [sp, #8]
+        let half = Seq::new(&[(8, 57)]).then(0x1e38_0005, &[(5, 0x4000)]).then(mov(10, 10), &[(10, 10)]).then(0x1aca_090b, &[(11, 5)]).then(0x1b0a_a16c, &[(12, 7)])
+            .then(0x9000_0006, &[(6, 0x4000)]).then(0xf900_07e6, &[]).then(0x7900_13e5, &[]).then(0xf940_07e6, &[(6, 0x4000)]);
+        assert_eq!(of_entry(Of::Digits, half.then(0x386c_68c0, &[(0, 0x37)])), None);
+    }
+
+    #[test]
+    fn what_was_copied_and_computed_since_a_load_is_known_whatever_is_behind_it() {
+        // `status += 1` of a field that a word nobody knows wrote: addv s0, v1.4s; str s0, [sp, #32]; ldrh w8, [sp, #32]; mov x9, x8; add w9, w9, #1; str w9, [sp, #20];
+        // ldr w0, [sp, #20]
+        let words = [0x4eb1_b820u32, 0xbd00_23e0, 0x7940_43e8, 0xaa08_03e9, 0x1100_0529, 0xb900_17e9, 0xb940_17e0];
+        let w = win(&words.map(|word| (word, &[][..])));
+        let t = trace_back(&w, 7, &[live(0)]);
+        assert_eq!((&t.end, &t.trail), (&End::Unfollowed { at: 0 }, &vec![4]));
+        let since = since_a_load(&w, &t).expect("the field is in one place");
+        assert_eq!((since.end, since.inputs, since.trail, since.seed, since.from), (End::Done, vec![input(SP + 32, 2, 2)], vec![4], vec![live(0)], 7));
+        // The same from before the window: ldr w8 reads what str w5 left, w5 is not set in the window, and mov w10, #3; mul w9, w8, w10 computes. The 3 is no input.
+        // str w5, [sp, #32]; mov w10, #3; ldr w8, [sp, #32]; mul w9, w8, w10
+        let w = win(&[(0xb900_23e5, &[]), (mov(10, 3), &[]), (0xb940_23e8, &[(10, 3)]), (0x1b0a_7d09, &[]), (NOP, &[])]);
+        let since = since_a_load(&w, &trace_back(&w, 4, &[live(9)])).expect("the word is in one place");
+        assert_eq!((since.end, since.inputs, since.trail), (End::Done, vec![input(SP + 32, 4, 2)], vec![3, 1]));
+        // Nothing was computed since: the load alone, and a load of what a store had computed before it
+        assert_eq!(since_a_load(&w, &trace_back(&w, 3, &[live(8)])), None);
+        // A register beside the load that the window does not set: str w5, [sp, #32]; ldr w8, [sp, #32]; add w0, w8, w9
+        let w = win(&[(0xb900_23e5, &[]), (0xb940_23e8, &[]), (0x0b09_0100, &[]), (NOP, &[])]);
+        assert_eq!(since_a_load(&w, &trace_back(&w, 3, &[live(0)])), None);
+        // Two places: ldp w8, w9, [x1], of words that two registers left there; add w0, w8, w9
+        let w = win(&[(0x2900_2428, &[(1, 0x9000)]), (0x2940_2428, &[]), (0x0b09_0100, &[]), (NOP, &[])]);
+        assert_eq!(since_a_load(&w, &trace_back(&w, 3, &[live(0)])), None);
+        // No load: add w9, w9, #1 of a register that the window does not set
+        let w = win(&[(0x1100_0529, &[]), (NOP, &[])]);
+        assert_eq!(since_a_load(&w, &trace_back(&w, 1, &[live(9)])), None);
+    }
+
+    #[test]
+    fn a_number_that_no_register_held_whole_is_not_known() {
         // the bits of a float: fmov d0, #7.0; fmov x0, d0
         let bits = 7.0f64.to_bits();
         assert_eq!(printed(Seq::new(&[]).then(0x1e63_9000, &[]).then(0x9e66_0000, &[(0, bits)]), bits as i64), None);

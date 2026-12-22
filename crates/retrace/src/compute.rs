@@ -632,8 +632,9 @@ impl Exec {
         let seed = address_seed(&w.steps[w.at(load)]);
         let t = self.trace(w, load, &seed)?;
         w.short = short;
-        // A pointer read from memory is not a table's address in the code, whatever it leads to.
-        if t.end != End::Done || t.bases.is_empty() { return Ok(None); }
+        // A pointer read from memory is not a table's address in the code, whatever it leads to. The trace may have stopped, behind the number or before it:
+        // `held` goes by the steps it followed.
+        if t.bases.is_empty() { return Ok(None); }
         self.reseek(w.n, load)?;
         let sess = self.sess();
         let of = slice::table_of(&mut |va, len| sess.read_mem(va, len), addr, n, place);
@@ -645,6 +646,8 @@ impl Exec {
     fn settle(&mut self, w: &mut Window, end: u64, live: Live, f: &Followed) -> Result<Settled, String> {
         'longer: loop {
             let mut trace = self.trace(w, end, &[live])?;
+            // What was computed of the number since a load that had all of it is known, whatever stopped the trace behind that. The chase goes on from there.
+            if trace.end != End::Done && !f.is_text() { trace = slice::since_a_load(&w.steps, &trace).unwrap_or(trace); }
             let mut s = Settled { inputs: vec![], constants: vec![], through: vec![], table: None, trace: trace.clone() };
             if trace.end != End::Done { return Ok(s); }
             let k0 = w.k0;
