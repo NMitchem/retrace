@@ -1299,7 +1299,7 @@ fn a_sum_in_simd_registers_stops_and_says_so() {
     let at = &run.json["panics"][0]["operand"]["origin"]["stopped_at"];
     assert!(is_fixture(at) && at["function"] == "crosschase::summed", "{at}");
     assert_eq!(stopped(run), format!("it came from an instruction retrace does not follow, at {}:{}", at["file"].as_str().unwrap(), at["line"]));
-    assert!((marker_line("SUMMED1")..=marker_line("SUMMED10")).contains(&at["line"].as_u64().unwrap()), "{at}");
+    assert_eq!(at["line"].as_u64(), Some(marker_line("SUMMED10")), "{at}");
 }
 
 /// 20,000 instructions run between the line that computed the number and the store of it, all that time in a register: more than one window holds, so the
