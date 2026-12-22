@@ -74,7 +74,7 @@ pub enum Why {
 
 /// What is followed: a number, or one byte of text; and whether the number is signed, when that is known.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Value { Number { num: Num, signed: Option<bool> }, Byte(u8) }
+pub enum Value { Number { num: Num, size: u64, signed: Option<bool> }, Byte(u8) }
 
 /// Judge a finished trace of `value`. `inputs` are its memory inputs with the bytes each load read, in the order the caller wants
 /// them listed; `constants` are the constants it reached, in running order; `expected` is the number the assert expected.
@@ -88,12 +88,13 @@ pub fn judge(trace: &Trace, inputs: &[(Input, Vec<u8>)], constants: &[Constant],
         End::Unfollowed { at } => return Made::Unfollowed(Why::Instruction { at: *at, float: trace.float }),
         End::Done => {}
     }
-    let (number, signed, text_byte) = match value {
-        Value::Number { num, signed } => (Some(num), *signed, false),
-        Value::Byte(_) => (None, None, true),
+    let (number, wide, signed, text_byte) = match value {
+        Value::Number { num, size, signed } => (Some(num), *size > 1, *signed, false),
+        Value::Byte(_) => (None, false, None, true),
     };
-    // Whether an integer of `size` bytes is the number the assert expected. A byte of text is compared with no number.
-    let is_expected = |v: Option<u64>, size: usize| number.is_some() && expected.is_some_and(|e| v.is_some_and(|v| e.holds(v, size as u64)));
+    // Whether an integer of `size` bytes is the number the assert expected. A byte of text is compared with no number, and nor is a byte beside a wider number,
+    // which can be a character.
+    let is_expected = |v: Option<u64>, size: usize| number.is_some() && (size > 1 || !wide) && expected.is_some_and(|e| v.is_some_and(|v| e.holds(v, size as u64)));
     let input_given = |(input, bytes): &(Input, Vec<u8>)| Given {
         source: Source::Memory(*input),
         shown: show(bytes, signed, input.float, text_byte),
@@ -285,7 +286,7 @@ mod tests {
 
     fn num(n: i64) -> Num { Num { neg: n < 0, abs: n.unsigned_abs() } }
 
-    fn number(n: i64) -> Value { Value::Number { num: num(n), signed: None } }
+    fn number(n: i64) -> Value { Value::Number { num: num(n), size: 4, signed: None } }
 
     fn input(addr: u64, size: u64, at: usize) -> Input { Input { addr, size, at, float: false } }
 
@@ -405,7 +406,7 @@ mod tests {
         let bits = |float| (Input { float, ..input(0x9000, 4, 3) }, vec![7, 0, 0, 0]);
         assert!(matches!(judge(&t, &[bits(false)], &[], &Value::Byte(7), None), Made::Same(_)) && matches!(judge(&t, &[bits(true)], &[], &Value::Byte(7), None), Made::From(_)));
         // the sign is the operand's: 0xfffffffb is -5, or 4294967291 where it is unsigned
-        let signed = |s| Value::Number { num: num(4294967290), signed: s };
+        let signed = |s| Value::Number { num: num(4294967290), size: 4, signed: s };
         let Made::From(g) = judge(&t, &[int(0x9000, 4, 3, 0xffff_fffb)], &[], &signed(Some(false)), None) else { panic!() };
         assert_eq!(g.shown, "4294967291");
         let Made::From(g) = judge(&t, &[int(0x9000, 4, 3, 0xffff_fffb)], &[], &signed(Some(true)), None) else { panic!() };
@@ -452,6 +453,20 @@ mod tests {
             judge(&t, &[a.clone(), b.clone()], &[], &number(205), Some(&num(200))),
             Made::Several(vec![given_memory(a, "200", true), given_memory(b, "5", false)])
         );
+    }
+
+    /// A byte of a wider number is a character as often as a number, and '3' is 51. In a number of one byte it is a number too.
+    #[test]
+    fn a_byte_beside_a_wider_number_is_not_the_expected_one() {
+        let (a, b) = (int(0x9000, 1, 1, 51), int(0xa000, 2, 2, 51));
+        let mut t = done();
+        t.inputs = vec![a.0, b.0];
+        let several = |x, y| Made::Several(vec![given_memory(a.clone(), "51", x), given_memory(b.clone(), "51", y)]);
+        assert_eq!(judge(&t, &[a.clone(), b.clone()], &[], &number(50), Some(&num(51))), several(false, true));
+        let narrow = Value::Number { num: num(50), size: 1, signed: Some(false) };
+        assert_eq!(judge(&t, &[a.clone(), b.clone()], &[], &narrow, Some(&num(51))), several(true, true));
+        let Made::From(g) = judge(&done(), &[], &[constant(4, 51, 1)], &number(50), Some(&num(51))) else { panic!() };
+        assert!(!g.expected, "a constant that a load of one byte read");
     }
 
     #[test]
@@ -540,7 +555,7 @@ mod tests {
         // and a number is a number: the constant 98 that is not the number 99 is 98, and the constant 200 of a signed number is not a byte
         let Made::From(g) = judge(&done(), &[], &[constant(2, 98, 4)], &number(99), None) else { panic!("not the number") };
         assert_eq!(g.shown, "98");
-        let signed = Value::Number { num: num(5), signed: Some(true) };
+        let signed = Value::Number { num: num(5), size: 4, signed: Some(true) };
         let Made::From(g) = judge(&done(), &[], &[constant(2, 200, 4)], &signed, None) else { panic!("not the number") };
         assert_eq!(g.shown, "200");
         let float = Constant { at: 2, value: 0x62, size: 4, float: true };

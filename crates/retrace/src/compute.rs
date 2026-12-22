@@ -109,8 +109,8 @@ impl Followed {
     fn value(&self) -> Value {
         match self.what {
             What::Text { .. } => Value::Byte(self.bytes[0]),
-            What::Float => Value::Number { num: Num { neg: false, abs: self.word() }, signed: Some(false) },
-            What::Number => Value::Number { num: Num::read(&self.bytes, self.signed).unwrap_or(Num { neg: false, abs: 0 }), signed: self.signed },
+            What::Float => Value::Number { num: Num { neg: false, abs: self.word() }, size: self.size(), signed: Some(false) },
+            What::Number => Value::Number { num: Num::read(&self.bytes, self.signed).unwrap_or(Num { neg: false, abs: 0 }), size: self.size(), signed: self.signed },
         }
     }
 

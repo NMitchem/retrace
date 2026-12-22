@@ -108,3 +108,12 @@ fn an_entry_whose_address_two_functions_made_is_only_said_to_be_read() {
         a.is_in_the_code_of(kind, "fields::at", Some("fields::at"), &format!("retrace:   201 {said} fields::at"));
     }
 }
+
+/// The digits of a number that was parsed are no numbers: '3' is 51, which is what the assert expected of the sum, and nothing says so of the two.
+#[test]
+fn a_character_is_not_the_number_the_assert_expected() {
+    let Some(a) = explained(retrace_guest::FIELDS, "commas") else { return };
+    assert_eq!(a.steps(), ["computed 50 from 49, 55, 51, 51"], "{}", a.text());
+    assert!(!a.text().contains("the value the assert expected"), "{}", a.text());
+    assert!(a.op["origin"]["steps"][0]["inputs"].as_array().unwrap().iter().all(|i| i["expected"] == false), "{}", a.op);
+}
