@@ -777,6 +777,70 @@ fn a_string_whose_bytes_are_not_the_message_s_is_not_followed() {
     assert!(op.get("last_write").is_none(), "{op}");
 }
 
+// Fat LTO, where `assert_failed_inner` has no kind and nothing but the message says which address is left's.
+
+#[test]
+fn under_fat_lto_left_is_followed_where_the_message_confirms_it() {
+    let Some((j, text)) = explain_program(retrace_guest::LTO, "", "lto") else { return };
+    let shown = text.join("\n");
+    assert!(!text.iter().any(|l| l == NOT_FOUND), "{shown}");
+    let src = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../retrace-guest/rs/lto.rs")).unwrap();
+    let store = 1 + src.lines().position(|l| l.ends_with("// STORE")).unwrap() as u64;
+    assert!(text.iter().any(|l| l.starts_with("retrace:   left is a value of type u16 at ")), "{shown}");
+    let lw = &j["panics"][0]["operand"]["last_write"];
+    assert_eq!(lw["line"].as_u64(), Some(store), "{lw}\n{shown}");
+    assert!(lw["file"].as_str().is_some_and(|f| f.ends_with("lto.rs")), "{lw}");
+}
+
+#[test]
+fn under_fat_lto_a_string_is_followed_where_the_message_confirms_it() {
+    let Some((_, text)) = explain_program(retrace_guest::LTO, "str", "lto-str") else { return };
+    let shown = text.join("\n");
+    assert!(text.iter().any(|l| l.starts_with("retrace:   left is a string of 3 bytes at ") && l.contains("following byte 2 ('d')")), "{shown}");
+}
+
+/// Right is 201.5, written by the program: none of that is said of the constant left.
+#[test]
+fn under_fat_lto_a_constant_left_is_not_given_right_s_history() {
+    let Some((j, text)) = explain_program(retrace_guest::LTO, "f32", "lto-f32") else { return };
+    let shown = text.join("\n");
+    assert!(!text.iter().any(|l| l.contains("last write") || l.contains("computed") || l.contains("is a constant in the code")), "{shown}");
+    let op = &j["panics"][0]["operand"];
+    assert!(op["last_write"].is_null() || op["last_write"]["found"] == false, "{op}");
+}
+
+/// Both sides show alike, so nothing tells left's address from right's: `explain` says so.
+#[test]
+fn under_fat_lto_sides_that_show_alike_are_not_told_apart() {
+    let Some((j, text)) = explain_program(retrace_guest::LTO, "nan", "lto-nan") else { return };
+    let shown = text.join("\n");
+    assert_eq!(text.iter().filter(|l| *l == NOT_FOUND).count(), 1, "{shown}");
+    assert!(!text.iter().any(|l| l.contains("last write") || l.contains("left is a") || l.contains("left came from")), "{shown}");
+    assert!(j["panics"][0]["operand"]["address"].is_null(), "{j}");
+}
+
+/// An `assert_ne!` alone beside std's asserts keeps its kind, and left is found where it always is: the line is left's and not right's.
+#[test]
+fn under_fat_lto_an_assert_ne_keeps_its_kind() {
+    let Some((j, text)) = explain_program(retrace_guest::LTO_NE, "", "lto-ne") else { return };
+    let src = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../retrace-guest/rs/lto.rs")).unwrap();
+    let left = 1 + src.lines().position(|l| l.ends_with("// LEFT")).unwrap() as u64;
+    let lw = &j["panics"][0]["operand"]["last_write"];
+    assert_eq!(lw["line"].as_u64(), Some(left), "{lw}\n{}", text.join("\n"));
+}
+
+/// The addresses the registers hold under fat LTO are not confirmed, so `summary` prints none, in text or JSON.
+#[test]
+fn under_fat_lto_summary_gives_no_operands() {
+    let dir = fresh_dir("lto-summary");
+    let root = dir.join("t.bin");
+    let r = util::run_bounded(util::bin(), &["record", "-o", root.to_str().unwrap(), retrace_guest::LTO], &[], 300);
+    assert_eq!(r.code, Some(101), "record: {}", r.stderr);
+    let (j, text) = debug_json(&root, "summary");
+    assert!(!text.iter().any(|l| l.contains("left operand at")), "{}", text.join("\n"));
+    assert!(j["panics"][0].get("assert").is_none(), "{j}");
+}
+
 // Missing lines: what `explain` says when the program the answer is in has none.
 
 fn sentences(run_text: &[String]) -> Vec<&String> { run_text.iter().filter(|l| l.contains("has no line information here") || l.contains("was rebuilt after this recording")).collect() }

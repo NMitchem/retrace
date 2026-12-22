@@ -494,6 +494,9 @@ pub(crate) struct Exec {
     /// M58 B3: file and line, one lazy `SourceMap` per epoch, built on the first pc that needs one so a session
     /// that never asks for a line never runs `atos`. Host-derived and never written into a trace.
     sources: std::cell::RefCell<Vec<Option<crate::source::SourceMap>>>,
+    /// Of each panic of the last `summary` (in its order): where `assert_failed_inner` without its kind would have left's address, for `explain` to
+    /// confirm against the panic's message. `summary` itself prints none of these.
+    unconfirmed: Vec<Option<u64>>,
     /// M58 B3: epoch 0's candidate paths for its program, read from the opening start stack.
     start_cands: Vec<String>,
     /// M63b: the recording's recorded children (direct ones), read on the first `summary` or `explain` and kept.
@@ -570,7 +573,7 @@ impl Exec {
         Ok(Exec {
             trace, run, session: Some(session), n: 1, k: 0,
             breakpoints: Vec::new(), watches: Vec::new(), phase: Phase::Bp, cache, readables, epochs,
-            sources, start_cands, children: None, killed: None, nested: false, beside: false,
+            sources, start_cands, unconfirmed: Vec::new(), children: None, killed: None, nested: false, beside: false,
         })
     }
 
@@ -2041,7 +2044,7 @@ impl Exec {
 }
 
 /// M58 B6: a hit of `summary`'s scans. `operands` are what `assert_failed_inner` was given, of a hit there.
-struct SumHit { pos: (usize, u64), thread: u32, lr: u64, operands: Option<(u64, u64)>, text: Vec<String>, frames: J }
+struct SumHit { pos: (usize, u64), thread: u32, lr: u64, operands: Option<Operands>, text: Vec<String>, frames: J }
 
 const SUMMARY_PANIC_CAP: usize = 16;
 const SUMMARY_TAIL_LINES: usize = 20;
@@ -2075,14 +2078,25 @@ fn assert_failed_start(frames: &J) -> Option<u64> {
 }
 
 /// The function every `assert_failed` instantiation hands its operands to, `assert_failed_inner(kind, &&T, &&U, ..)`: each `&T` as a pointer and a
-/// vtable. It is one precompiled function, so it has all its arguments; an instantiation in the program's own code has only those the optimiser
-/// did not know, a constant side and the kind among them.
+/// vtable. It is one precompiled function, so the optimiser drops none of its arguments, as it does those of an instantiation in the program's own
+/// code, a constant side and the kind among them; except under fat LTO, which compiles std with the program and there drops the kind when every
+/// assert has the same one.
 const ASSERT_FAILED_INNER: &str = "core::panicking::assert_failed_inner";
 
-/// The addresses of the left and right operands, from the registers at the entry of `assert_failed_inner`: the kind (Eq, Ne or Match) in x0, and in
-/// x1 and x3 where each operand's address is, which `read` follows. `None` when x0 is no kind or an address cannot be read.
-fn inner_operands(x: &[u64], read: impl Fn(u64) -> Option<u64>) -> Option<(u64, u64)> {
-    (x[0] <= 2).then(|| Some((read(x[1])?, read(x[3])?))).flatten()
+/// What the registers at the entry of `assert_failed_inner` give of the operands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Operands {
+    /// The addresses of left and right.
+    Both(u64, u64),
+    /// x0 is no kind, as under fat LTO where the kind is gone and left comes first: what would then be left's address. Nothing here says it is.
+    Unconfirmed(u64),
+}
+
+/// The operands by those registers: the kind (Eq, Ne or Match) in x0, and in x1 and x3 where each operand's address is, which `read` follows; without
+/// the kind, left's is where x0 says. `None` when an address cannot be read.
+fn inner_operands(x: &[u64], read: impl Fn(u64) -> Option<u64>) -> Option<Operands> {
+    if x[0] > 2 { return Some(Operands::Unconfirmed(read(x[0])?)); }
+    Some(Operands::Both(read(x[1])?, read(x[3])?))
 }
 
 impl Exec {
@@ -2166,6 +2180,7 @@ impl Exec {
         // Each panic's own `assert_failed`, from its backtrace: the instantiation that says its operand types. Its operands are read where it hands them
         // on, in `assert_failed_inner`.
         let starts: Vec<Option<u64>> = panics.iter().map(|p| assert_failed_start(&p.frames)).collect();
+        let mut unconfirmed: Vec<Option<u64>> = vec![None; panics.len()];
         let mut inner_at = self.exe_addrs("assert_failed_inner", |r| r == ASSERT_FAILED_INNER);
         inner_at.truncate(6);
         if starts.iter().any(Option::is_some) && !inner_at.is_empty() {
@@ -2184,11 +2199,17 @@ impl Exec {
                 if let Some(ai) = (0..ahits.len()).rev()
                     .find(|&i| !used[i] && callers[i] == Some(start) && ahits[i].thread == p.thread && ahits[i].pos <= p.pos) {
                     used[ai] = true;
-                    asserts[pi] = ahits[ai].operands;
+                    match ahits[ai].operands {
+                        Some(Operands::Both(l, r)) => asserts[pi] = Some((l, r)),
+                        Some(Operands::Unconfirmed(l)) => unconfirmed[pi] = Some(l),
+                        None => {}
+                    }
                 }
             }
         }
         panics.truncate(SUMMARY_PANIC_CAP);
+        unconfirmed.truncate(SUMMARY_PANIC_CAP);
+        self.unconfirmed = unconfirmed;
 
         // The cursor is at the terminal. M66 (D9): or at the last record of a recording without an ending, which
         // `ended` describes in place of `ending`, and whose end has no crash to show a backtrace of.
@@ -2572,10 +2593,12 @@ mod tests {
     #[test] fn the_operands_are_read_where_assert_failed_inner_is_given_them() {
         let memory = |va: u64| match va { 0x100 => Some(0x1111), 0x108 => Some(0x2222), _ => None };
         let regs = |kind, left, right| [kind, left, 7, right];
-        for kind in 0..=2 { assert_eq!(inner_operands(&regs(kind, 0x100, 0x108), memory), Some((0x1111, 0x2222))); }
-        assert_eq!(inner_operands(&regs(3, 0x100, 0x108), memory), None, "no kind");
+        for kind in 0..=2 { assert_eq!(inner_operands(&regs(kind, 0x100, 0x108), memory), Some(Operands::Both(0x1111, 0x2222))); }
         assert_eq!(inner_operands(&regs(0, 0x200, 0x108), memory), None, "left's address is not there");
         assert_eq!(inner_operands(&regs(0, 0x100, 0x200), memory), None, "nor right's");
+        // No kind in x0: what it points at may be left's address, and no other register is taken.
+        assert_eq!(inner_operands(&regs(0x100, 0x500, 0x108), memory), Some(Operands::Unconfirmed(0x1111)));
+        assert_eq!(inner_operands(&regs(3, 0x100, 0x108), memory), None, "x0 points at nothing");
     }
 
     #[test] fn parses_commands() {

@@ -965,6 +965,19 @@ fn main() {
         assert!(status.success(), "{name} guest build failed");
     }
 
+    // lto: M67 — asserts under fat LTO, which drops the kind from `assert_failed_inner` where all of a program's asserts are of one kind.
+    for (name, flags) in [("lto", &[][..]), ("lto_ne", &["--cfg", "ne"][..])] {
+        let src = format!("{}/rs/lto.rs", env!("CARGO_MANIFEST_DIR"));
+        let bin = format!("{out}/{name}");
+        println!("cargo:rerun-if-changed={src}");
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+        let status = Command::new(rustc)
+            .args(["--target", "aarch64-apple-darwin", "-g", "-C", "opt-level=3", "-C", "lto=fat", "-C", "codegen-units=1"])
+            .args(flags).args(["-o", &bin, &src])
+            .status().unwrap_or_else(|e| panic!("rustc {name}: {e}"));
+        assert!(status.success(), "{name} guest build failed");
+    }
+
     // clockreads: M52 §3h — a full-std Rust binary that reads Instant::now() 4 000 000 times and
     // prints whether its own first and last readings are under one second apart. Same rustc recipe
     // as yieldspin.

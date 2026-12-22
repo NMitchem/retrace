@@ -148,6 +148,32 @@ pub fn quoted_value(message: &str, key: &str) -> Option<Vec<u8>> {
     Some(out.into_bytes())
 }
 
+/// Whether an address that nothing vouches for is left's: there is a message, it shows the two sides differently, and `holds` says that the bytes
+/// there are exactly what it shows for left. Then they are not right's. It is asked only with the left side's text.
+pub fn confirms_left(message: Option<&str>, holds: impl FnOnce(&str) -> bool) -> bool {
+    let Some(message) = message else { return false };
+    let right = message.lines().rev().find_map(|l| l.trim().strip_prefix("right:")).map(str::trim);
+    match (shown_left(message), right) {
+        (Some(left), Some(right)) if left != right => holds(left),
+        _ => false,
+    }
+}
+
+/// Whether the string `want` is held at `addr` as `&str` and `String` hold one, a pointer to these bytes followed by their count, among the first three
+/// words there or in what one of those points at. A string that only begins as `want` does, as the other side of an assert may, has another count.
+pub fn holds_string(read: &mut dyn FnMut(u64, usize) -> Vec<u8>, addr: u64, want: &[u8]) -> bool {
+    let words = |bytes: Vec<u8>| -> Vec<u64> { bytes.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().expect("8 bytes"))).collect() };
+    let held = |read: &mut dyn FnMut(u64, usize) -> Vec<u8>, w: &[u64]| w.windows(2).any(|p| p[1] == want.len() as u64 && p[0] != 0 && read(p[0], want.len()) == want);
+    if want.is_empty() { return false; }
+    let first = words(read(addr, 32));
+    if held(read, &first) { return true; }
+    for &w in first.iter().take(3).filter(|&&w| w != 0) {
+        let next = words(read(w, 32));
+        if held(read, &next) { return true; }
+    }
+    false
+}
+
 /// Where a string's bytes `want` are, given its address `addr`: a word among the first three there that points at
 /// memory holding exactly `want`, else the same of the three words each of those points at. `read(va, len)` is
 /// the readable prefix. No field order is assumed.
@@ -244,6 +270,8 @@ pub fn shows(bytes: &[u8], ty: &str, shown: &str) -> Option<bool> {
             let have = f64::from_le_bytes(bytes.get(..8)?.try_into().ok()?);
             Some(shown.parse::<f64>().is_ok_and(|s| same_float(s.to_bits(), have.to_bits(), s.is_nan() && have.is_nan())))
         }
+        // A bool is 0 or 1: another byte is not one, whatever it decodes to.
+        "bool" if bytes.first().is_some_and(|&b| b > 1) => Some(false),
         "bool" | "char" | "u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16" | "i32" | "i64" | "isize" => Some(decode_value(bytes, t)? == shown),
         _ => None,
     }
@@ -997,10 +1025,49 @@ mod tests {
         assert_eq!(shows(&1.0f64.to_le_bytes(), "f64", "NaN"), Some(false));
         assert_eq!(shows(&f32::NEG_INFINITY.to_le_bytes(), "f32", "-inf"), Some(true));
         assert_eq!(shows(&[1], "bool", "true"), Some(true));
+        assert_eq!(shows(&[5], "bool", "true"), Some(false), "no bool");
         assert_eq!(shows(&[0x61, 0, 0, 0], "char", "'z'"), Some(false));
         assert_eq!(shows(&200u16.to_le_bytes(), "u16", "200"), Some(true));
         assert_eq!(shows(&[0; 8], "&u64", "200"), None);
         assert_eq!(shows(&[], "u16", "200"), None);
+    }
+
+    #[test]
+    fn an_unconfirmed_address_needs_a_message() {
+        assert!(!confirms_left(None, |_| true));
+        assert!(!confirms_left(Some("boom"), |_| true), "a message that shows no sides");
+        assert!(confirms_left(Some("assertion\n  left: 201\n right: 200"), |shown| shown == "201"));
+    }
+
+    #[test]
+    fn an_unconfirmed_address_needs_the_sides_to_differ() {
+        for message in ["  left: 200\n right: 200", "  left: NaN\n right: NaN", "  left: \"a\"\n right: \"a\""] {
+            assert!(!confirms_left(Some(message), |_| true), "{message}");
+        }
+        assert!(!confirms_left(Some("  left: 200"), |_| true), "one side");
+        // The last lines are the assert's own: an earlier `right:` is the custom message's.
+        assert!(!confirms_left(Some("right: 1\n  left: 2\n right: 2"), |_| true));
+    }
+
+    #[test]
+    fn an_unconfirmed_address_needs_left_s_value_there() {
+        assert!(!confirms_left(Some("  left: 201\n right: 200"), |_| false));
+    }
+
+    #[test]
+    fn a_string_is_held_by_a_pointer_and_its_count() {
+        let mut memory = vec![0u8; 0x100];
+        let mut put = |at: usize, words: &[u64]| for (i, w) in words.iter().enumerate() { memory[at + 8 * i..at + 8 * i + 8].copy_from_slice(&w.to_le_bytes()); };
+        put(0x08, &[0x80, 3]); // &str "abc"
+        put(0x20, &[16, 0x80, 3]); // String: capacity, pointer, count
+        put(0x40, &[0x08]); // &&str
+        put(0x60, &[0x80, 4]); // &str "abcd", which begins as "abc" does
+        memory[0x80..0x84].copy_from_slice(b"abcd");
+        let mut read = |va: u64, len: usize| memory.get(va as usize..).map_or(Vec::new(), |m| m[..len.min(m.len())].to_vec());
+        for at in [0x08, 0x20, 0x40] { assert!(holds_string(&mut read, at, b"abc"), "{at:#x}"); }
+        assert!(!holds_string(&mut read, 0x60, b"abc"), "another string that begins the same");
+        assert!(!holds_string(&mut read, 0x08, b""), "the empty string is held anywhere");
+        assert!(!holds_string(&mut read, 0x1000, b"abc"), "nothing readable");
     }
 
     #[test]

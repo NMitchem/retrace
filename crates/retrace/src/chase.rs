@@ -507,6 +507,23 @@ impl Exec {
         crate::explain::left_type(&text).ok_or_else(|| "the debug info does not list the assert's left operand".to_string())
     }
 
+    /// The address `summary` could not vouch for, of panic `pi` at `at`, when the message confirms that it is left's: the bytes there are exactly
+    /// what it shows for left, a string's or a value's of the operand's type.
+    fn confirmed_left(&mut self, pi: usize, at: (usize, u64), ty: &Result<String, String>, frames: &J, message: Option<&str>) -> Option<u64> {
+        use crate::explain::{confirms_left, holds_string, is_str_type, left_type_of_name, quoted_value, shows};
+        let addr = self.unconfirmed.get(pi).copied().flatten()?;
+        self.cmd_goto(at.0, at.1, &mut std::io::sink()).ok()?;
+        let ty = ty.clone().ok().or_else(|| assert_failed_name(frames).and_then(left_type_of_name));
+        let string = message.and_then(|m| quoted_value(m, "left:")).filter(|_| ty.as_deref().is_none_or(is_str_type));
+        let sess = self.sess();
+        let mut read = |va: u64, len: usize| sess.read_mem_prefix(va, len);
+        confirms_left(message, |shown| match (&string, &ty) {
+            (Some(want), _) => holds_string(&mut read, addr, want),
+            (None, Some(t)) => shows(&read(addr, 8), t, shown) == Some(true),
+            (None, None) => false,
+        }).then_some(addr)
+    }
+
     /// Whether the left operand at `addr` is a string and where its bytes are: its type says so, or the panic message's
     /// left value is a quoted string when the debug info has no type. The bytes are found by matching, never by a field order.
     fn string_operand(&mut self, n: usize, k: u64, addr: u64, ty: &Result<String, String>, message: Option<&str>) -> StrOp {
@@ -839,11 +856,16 @@ impl Exec {
 
             // The left operand of a failing assert_eq!/assert_ne!.
             let left = get(p, "assert").and_then(|a| get_str(a, "left")).and_then(|l| u64::from_str_radix(l.trim_start_matches("0x"), 16).ok());
+            let start = assert_failed_start(&frames);
+            let listed = match start {
+                Some(start) if left.is_some() || self.unconfirmed.get(pi).is_some_and(Option::is_some) => self.assert_left_type(start),
+                Some(_) => Err("the assert's operands were not found".to_string()),
+                None => Err("the panic's backtrace has no assert_failed frame".to_string()),
+            };
+            // An address nothing vouches for is left's where the message confirms it.
+            let left = left.or_else(|| self.confirmed_left(pi, (n as usize, k), &listed, &frames, messages.get(pi).and_then(Option::as_deref)));
             if let Some(addr) = left {
-                let ty = match assert_failed_start(&frames) {
-                    Some(start) => self.assert_left_type(start),
-                    None => Err("the panic's backtrace has no assert_failed frame".to_string()),
-                };
+                let ty = listed.clone();
                 let mut op = vec![("address", hex(addr))];
                 let orig_ty = ty.clone();
                 let mut ty = ty;
@@ -1051,8 +1073,9 @@ impl Exec {
                     }
                 } }
                 jp.push(("operand", J::Obj(op)));
-            } else if let Some(start) = assert_failed_start(&frames) {
-                let ty = self.assert_left_type(start);
+            } else if let Some(start) = start {
+                // The type is in the debug info whether or not left was found.
+                let ty = if listed.is_ok() { listed } else { self.assert_left_type(start) };
                 jp.push(("operand", J::Obj(not_found(out, &ty)?)));
             }
             let missing = match further { Some(m) => m, None => self.missing_lines_at(answer.0, answer.1)? };
