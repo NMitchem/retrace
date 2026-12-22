@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
+# The examples are crates a reader builds on their own.
+exclude = ["examples"]
 
 [workspace.package]
 edition = "2021"
