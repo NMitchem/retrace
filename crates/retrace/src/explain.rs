@@ -1039,11 +1039,12 @@ mod tests {
         for (word, before, after, (off, size), there, asm) in [
             (0x9340_7c69u32, 0xffff_fff9u64, MINUS_7, (0u64, 8u64), Some((0u64, 4u64)), "sxtw x9, w3"), (0x9340_7c69, MINUS_7, MINUS_7, (0, 8), Some((0, 4)), "sxtw x9, w3, of 64 bits"),
             (0x9340_7c69, 7, 7, (0, 8), Some((0, 4)), "sxtw x9, w3, of 7"), (0x9340_7c69, 1 << 32 | 7, 7, (0, 8), None, "sxtw x9, w3, which cuts a number"),
-            (0x1300_1c69, 0xf9, 0xffff_fff9, (0, 4), Some((0, 1)), "sxtb w9, w3"), (0x1300_1c69, 0xf9, 0xffff_fff9, (0, 8), None, "sxtb w9, w3, as 64 bits, where it is 4294967289"),
+            (0xb260_7c69, 7, 0xffff_ffff_0000_0007, (0, 8), None, "orr x9, x3, #0xffffffff00000000, which is no sign of 7"),
+            (0x9340_1c69, 0xf9, MINUS_7, (0, 4), Some((0, 1)), "sxtb x9, w3, of a lower half"), (0x1300_1c69, 0xf9, 0xffff_fff9, (0, 4), Some((0, 1)), "sxtb w9, w3"), (0x1300_1c69, 0xf9, 0xffff_fff9, (0, 8), None, "sxtb w9, w3, as 64 bits, where it is 4294967289"),
             (0x9240_1c69, 7, 7, (0, 8), Some((0, 1)), "and x9, x3, #0xff"), (0x9240_1c69, 0x107, 7, (0, 8), None, "and x9, x3, #0xff, which cuts a number"),
             (0x2a03_03e9, 7, 7, (0, 8), Some((0, 4)), "mov w9, w3"), (0x2a03_03e9, 1 << 32 | 7, 7, (0, 8), None, "mov w9, w3, which cuts a number"),
             (0x2a03_03e9, 1 << 32 | 7, 7, (0, 4), Some((0, 4)), "mov w9, w3, of a lower half"),
-            (0xaa04_8069, 7, 7, (0, 4), Some((0, 4)), "orr x9, x3, x4, lsl #32: the lower"), (0xaa03_8089, 7, 7 << 32, (4, 4), None, "orr x9, x4, x3, lsl #32: the upper, which could be of x4 too"),
+            (0xaa04_8069, 7, 7, (0, 4), Some((0, 4)), "orr x9, x3, x4, lsl #32: the lower"), (0xaa04_8069, 7, 7, (0, 8), None, "orr x9, x3, x4, lsl #32: both"), (0xaa03_8089, 7, 7 << 32, (4, 4), None, "orr x9, x4, x3, lsl #32: the upper, which could be of x4 too"),
             (0xaa03_0089, 7, 7, (0, 4), None, "orr x9, x4, x3, which could be of both"),
             (0xb360_7c69, 7, 7 << 32, (4, 4), Some((0, 4)), "bfi x9, x3, #32, #32"), (0xd360_fc69, 7 << 32, 7, (0, 4), None, "lsr x9, x3, #32, which takes a part out"),
             (0x9100_0469, 6, 7, (0, 8), None, "add x9, x3, #1"), (0x9100_0469, 0x700, 0x701, (1, 1), None, "add x9, x3, #1, and a byte it left alone"),
@@ -1057,6 +1058,9 @@ mod tests {
         // ldr x3, [x8]; mov w4, w5; orr x9, x4, x3, lsl #32; str x9, [x0]: the upper, where x4 has nothing
         let w = steps(&[0xf940_0103, 0x2a05_03e4, 0xaa03_8089, 0xf900_0009], |i, x| (x[3], x[9]) = (if i > 0 { 7 } else { 0 }, if i > 2 { 7 << 32 } else { 0 }));
         assert_eq!(super::walk(&w, 3, 0x7004, 4, &mut Vec::new()), Ok((Walk::Mem { addr: 0x9000, at: 0 }, 4)));
+        // add w8, w8, #1; str w8, [x0]; ldr w1, [x0]; stur x1, [x29, #-16]: read from there in 4 bytes, and computed before that
+        let w = steps(&[0x1100_0508, 0xb900_0008, 0xb940_0001, 0xf81f_03a1], |i, x| { x[31] = 0xffc0; x[8] = if i > 0 { 7 } else { 6 }; if i > 2 { x[1] = 7 } });
+        assert_eq!(super::walk(&w, 3, 0x1_0000 - 16, 8, &mut Vec::new()), Ok((Walk::Mem { addr: 0x7000, at: 2 }, 4)));
         // ldr q1, [x8]; <word>; str q9 or x9, [x0]: lanes
         for (word, (off, size), there, asm) in [
             (0x6e0c_4429u32, (4u64, 4u64), Some((8u64, 4u64)), "mov v9.s[1], v1.s[2]"), (0x6e0c_4429, (5, 2), Some((9, 2)), "mov v9.s[1], v1.s[2], of a part"),

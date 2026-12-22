@@ -53,8 +53,7 @@ impl Exec {
     /// over the window.
     pub(super) fn held_at(&mut self, (n, k0, t): (usize, u64, u32), spots: impl Iterator<Item = (usize, Spot, u64)>, held: &[u8]) -> Result<(), String> {
         let mut spots: Vec<(usize, Spot, u64)> = spots.collect();
-        // At one step the registers come first, which are not there any more once a load has run.
-        spots.sort_by_key(|(i, spot, _)| (*i, matches!(spot, Spot::Mem(_))));
+        spots.sort_by_key(|(i, ..)| *i);
         let mut here = None;
         for (i, spot, size) in spots {
             let held = &held[..size as usize];

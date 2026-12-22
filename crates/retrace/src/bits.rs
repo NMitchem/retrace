@@ -294,7 +294,7 @@ pub struct Needs {
     pub regs: Vec<(u8, u64)>,
     /// They are all the same bits of one register, handed on as they were.
     pub straight: bool,
-    /// They are bits of one register, side by side as they were there, and nothing was computed from them: they were moved, to the same place or another.
+    /// They are bits of one register, side by side as they were there, whatever the data: they were moved, to the same place or another, and not computed.
     pub moved: bool,
     /// The instruction itself makes some of them 1, or all of them what they are, though it may read registers.
     pub fixed: bool,
@@ -335,10 +335,8 @@ pub fn needs(word: u32, nzcv: u8, x: &[u64; 32], wanted: u64, of: &mut dyn FnMut
             fixed = how == Logic::Or && matches!(b, Operand::Word(_)) && kb.ones & bits != 0;
             let (of_a, of_b) = (handed_on(a, left_a, wanted) && left_b & !nothing_b == 0, handed_on(b, left_b, wanted) && !not && left_a & !nothing_a == 0);
             straight = of_a || of_b;
-            // Of all that is wanted, and not of what is left of it: a 0 that the other operand is known to give is not this one's. A register beside itself is
-            // no other operand.
-            let apart = !matches!((a, b), (Operand::Field { reg: a, .. }, Operand::Field { reg: b, .. } | Operand::Turned { reg: b, .. }) if a == b);
-            moved = apart && (went_through(a, bits, wanted) && bits & !nothing_b == 0 || went_through(b, bits, wanted) && !not && bits & !nothing_a == 0);
+            // Each bit is the operand's own where the other does nothing to it, or where it settles the result itself.
+            moved = went_through(a, bits, wanted) && bits & !(nothing_b | settles_a) == 0 || went_through(b, bits, wanted) && !not && bits & !(nothing_a | settles_b) == 0;
             packed = how == Logic::Or && (of_a && nothing_b != low(width) || of_b && nothing_a != low(width));
         }
         Op::Sum { a, b, minus } => {

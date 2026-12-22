@@ -351,12 +351,18 @@ fn a_bit_that_is_wanted_through_several_words_can_change_the_wanted_part() {
     assert_none_idle(&foreign);
 }
 
-/// What `moved` says of the last word of a window: the bytes were in the other register, each bit of them goes through the word to its place, and where they are
+/// What `moved` says of the last word of a window: the bytes were in the other register, and are the same whatever the window starts with; and where they are
 /// fewer than were asked about, they are the same number.
 #[test]
 fn what_a_word_only_moved_is_what_was_there() {
-    let (mut cpu, mut alone, mut g) = (Cpu::new(), Cpu::new(), Dice(seed(4)));
-    let (mut same, mut fewer, mut above) = (0, 0, 0);
+    let (mut cpu, mut g) = (Cpu::new(), Dice(seed(4)));
+    let (mut same, mut above, mut fewer) = (0, 0, 0);
+    // Numbers of fewer bytes, below zero and not, which are what is widened.
+    let numbers = |g: &mut Dice| {
+        let mut s = state(g);
+        for x in &mut s.x { let by = g.one_of(&[0, 32, 48, 56]); *x = if g.below(2) == 0 { *x << by >> by } else { ((*x << by) as i64 >> by) as u64 } }
+        s
+    };
     for round in 0..20_000 {
         let words = window(&mut g, 1 + round % 3, KINDS, false);
         let last = words.len() - 1;
@@ -364,34 +370,29 @@ fn what_a_word_only_moved_is_what_was_there() {
         // The words that write the register: neither a load nor a store, nor one that writes a vector register of the number.
         if !(matches!(decode(word), Insn::Mov { rd: Reg::X(_), .. }) || decode(word) == Insn::Other && computes_x(word, (word & 7) as u8)) { continue; }
         cpu.load(&words.iter().map(|w| w.word).collect::<Vec<_>>());
-        alone.load(&[word]);
         let (r, size) = ((word & 7) as usize, g.one_of(&[1u64, 2, 4, 8]));
         let to = Loc { reg: Reg::X(r as u8), off: u64::from(g.below((9 - size) as u32)) };
-        let mut from = state(&mut g);
-        // Numbers of fewer bytes, below zero and not, which are what is widened.
-        for x in &mut from.x { let by = g.one_of(&[0, 32, 48, 56]); *x = if g.below(2) == 0 { *x << by >> by } else { ((*x << by) as i64 >> by) as u64 } }
+        let mut from = numbers(&mut g);
         let ran = steps(&cpu, &words, &from);
         let Some((Loc { reg: Reg::X(source), off }, n)) = moved(&ran, last, to, size) else { continue };
         let (source, bytes) = (usize::from(source), |v: u64, off: u64, n: u64| v >> (8 * off) & (u64::MAX >> (64 - 8 * n)));
         let (before, after) = (ran[last].x[source], ran[last + 1].x[r]);
         let said = format!("{}: {n} bytes from byte {off} of x{source}, for {size} from byte {}, from {from:?}", shown(&words, r, 0), to.off);
         assert_eq!(bytes(before, off, n), bytes(after, to.off, n), "{said}");
-        for bit in 0..8 * n as u32 {
-            let mut s = State { x: std::array::from_fn(|i| ran[last].x[i]), nzcv: u64::from(ran[last].nzcv) << 28, mem: from.mem };
-            s.x[source] ^= 1 << (8 * off as u32 + bit);
-            alone.run(1, &mut s);
-            assert_eq!(bytes(s.x[r], to.off, n) ^ bytes(after, to.off, n), 1 << bit, "bit {bit}, {said}");
+        for _ in 0..20 {
+            from.x = numbers(&mut g).x;
+            let ran = steps(&cpu, &words, &from);
+            assert_eq!(bytes(ran[last].x[source], off, n), bytes(ran[last + 1].x[r], to.off, n), "and from {from:?}: {said}");
         }
         if n == size { same += 1; if off != to.off { above += 1; } continue; }
         fewer += 1;
-        let (short, long) = (64 - 8 * n, 64 - 8 * size);
+        let signed = |v: u64, size: u64| ((v << (64 - 8 * size)) as i64) >> (64 - 8 * size);
         let (whole, part) = (bytes(after, to.off, size), bytes(before, off, n));
-        let signed = |v: u64, by: u64| (v << by) as i64 >> by;
         // What the register had above them, which the word left behind, is of the number too.
         let (rest, below_zero) = (before >> (8 * off), before as i64 >> (8 * off));
-        assert!(whole == part && rest == part || signed(whole, long) == signed(part, short) && (rest == part || below_zero == signed(part, short)), "another number: {said}");
+        assert!(whole == part && rest == part || signed(whole, size) == signed(part, n) && (rest == part || below_zero == signed(part, n)), "another number: {said}");
     }
-    assert!(same > 300 && fewer > 30 && above > 30, "{same} moved, {above} of them up, and {fewer} widened");
+    assert!(same > 300 && above > 30 && fewer > 30, "{same} moved, {above} of them up, and {fewer} widened");
 }
 
 /// How far a sign is shifted does not matter to it: `asr x0, x1, x2` and `asr w0, w1, w2`, of which the last bit is wanted, or that and the one below it.

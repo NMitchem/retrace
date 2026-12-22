@@ -33,6 +33,7 @@
 //   unfollowed sentpage  the same bytes are sent through a socket (SENTPAGE) and then read
 //   unfollowed twosends  a number goes through a socket in two sends from one buffer (FIRSTHALF), which is filled again between them (REFILLED)
 //   unfollowed relayed   the same, and is sent on whole through a second socket
+//   unfollowed inplace   the same as the first, read into the number that the assert compares
 //   unfollowed digit     a number's sign is written in the text (SIGN), and its digit comes from before a system call in a register
 //   unfollowed cleared   one function makes a 0, and two more add one to it and shift that away
 use std::hint::black_box;
@@ -296,6 +297,14 @@ fn twosends(n: u64, to: &mut Items) {
 }
 
 #[inline(never)]
+fn inplace(n: u64, to: &mut Items) {
+    let (mut a, mut b) = UnixStream::pair().unwrap();
+    halves(&mut a, n);
+    // SAFETY: the eight bytes of the number, which any bytes make.
+    b.read_exact(unsafe { std::slice::from_raw_parts_mut((&raw mut to.items).cast(), 8) }).unwrap();
+}
+
+#[inline(never)]
 fn relayed(n: u64, to: &mut Items) {
     let ((mut a, mut b), (mut c, mut d)) = (UnixStream::pair().unwrap(), UnixStream::pair().unwrap());
     halves(&mut a, n);
@@ -365,6 +374,11 @@ fn main() {
         "relayed" => {
             let mut r = Items { id: 1, items: 0 };
             relayed(black_box(3 << 32 | 9), black_box(&mut r));
+            assert_eq!(black_box(&r).items, 9)
+        }
+        "inplace" => {
+            let mut r = Items { id: 1, items: 0 };
+            inplace(black_box(3 << 32 | 9), black_box(&mut r));
             assert_eq!(black_box(&r).items, 9)
         }
         "digit" => assert_eq!(digit(black_box(b"5")), "n=5"),

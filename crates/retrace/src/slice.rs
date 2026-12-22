@@ -4440,6 +4440,9 @@ mod tests {
             let w = below_zero(left);
             assert_eq!(maker_of(&w.iter().map(|(w, x)| (*w, x.as_slice())).collect::<Vec<_>>(), 64), Some(made), "{left:#x}");
         }
+        // ldr x8, [x1]; add x8, x8, #1; and w8, w8, #0xff: a mask that also cuts the upper half is no such extension
+        let cut = [(0xf940_0028, &[(1, 0x9000)][..]), (0x9100_0508, &[(8, 0x1_0000_0006)]), (0x1200_1d08, &[(8, 0x1_0000_0007)]), (NOP, &[(8, 7)])];
+        assert_eq!((maker_of(&cut, 32), maker_of(&cut, 64)), (Some(1), Some(2)));
         // The same of a sum past 16 bits: the mask cuts the register, and the two bytes that are the value it hands on
         let wrapped = [(0xb940_0429, &[(1, 0x9000)][..]), (0xb940_0028, &[(9, 0xffff)]), (0x0b09_0108, &[(8, 8)]), (0x1200_3d08, &[(8, 0x1_0007)]), (NOP, &[(8, 7)])];
         assert_eq!((maker_of(&wrapped, 16), maker_of(&wrapped, 32)), (Some(2), Some(3)));
