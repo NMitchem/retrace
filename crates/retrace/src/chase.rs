@@ -605,19 +605,40 @@ impl Exec {
         let k0 = k.saturating_sub(CHASE_WINDOW);
         let from = self.pinned(n, k0).map_or(0, |(p, _)| p);
         self.budget.borrow().fits(k - from)?;
-        // Checkpoints are kept where the window starts and would start once grown, the furthest first, so that growing it steps only what is new.
+        // Checkpoints are kept where the window starts and would start once grown, so that growing it steps only what is new. With them go the
+        // nearest of the older ones before them, `PINS` in all and as many as `pin_budget` holds: each is the program's memory. A start that
+        // cannot be kept is not stepped to.
         let mut starts: Vec<u64> = window_starts(k).filter(|&s| s > from && s <= k0).collect();
+        let room = if starts.is_empty() { PINS } else { self.pin_room(n)? };
+        starts.truncate(room);
+        let mut older: Vec<u64> = self.pins.iter().filter(|p| p.0 == n && p.1 <= from).map(|p| p.1).collect();
+        older.sort_unstable_by_key(|&s| std::cmp::Reverse(s));
+        older.truncate(room - starts.len());
+        // The furthest first, one pass. The older ones that are not kept go once it has started from the nearest of them.
         starts.reverse();
-        for &s in &starts {
-            self.reach(n, s)?;
+        for (i, &s) in starts.iter().enumerate() {
+            let stepped = self.reach(n, s)?;
+            if i == 0 { self.pins.retain(|p| p.0 == n && older.contains(&p.1)); }
             let checkpoint = Rc::new(self.sess().checkpoint());
+            // The cache has it too, as it has what a seek steps to: what seeks on its own, as a search does, then starts from it.
+            if stepped > 0 { self.cache.record_and_maybe_insert(n, s, stepped, checkpoint.clone()); }
             self.pins.push((n, s, checkpoint));
         }
-        // With them go the nearest of the older ones before them, `PINS` in all: each is the program's memory.
-        self.pins.retain(|p| p.0 == n && (p.1 <= from || starts.contains(&p.1)));
+        let steps = self.stepped(n, t, k0, k)?;
+        // The memory of a later checkpoint may have grown by the pages it has run through since.
+        self.pins.retain(|p| p.0 == n && (starts.contains(&p.1) || older.contains(&p.1)));
         self.pins.sort_by_key(|p| std::cmp::Reverse(p.1));
-        self.pins.truncate(PINS);
-        Ok((k0, self.stepped(n, t, k0, k)?))
+        let (mut held, budget) = (0, self.pin_budget);
+        self.pins.retain(|p| { held += p.2.approx_bytes(); held <= budget });
+        Ok((k0, steps))
+    }
+
+    /// How many checkpoints of landmark `n` `pin_budget` holds, up to `PINS`. No system call falls inside a landmark, so all of one have about the
+    /// same memory, and the one that is taken to measure it is where the cursor is, or at the landmark's start, which no step is run to reach.
+    fn pin_room(&mut self, n: usize) -> Result<usize, String> {
+        if self.session.is_none() || self.n != n { self.reseek(n, 0)?; }
+        let each = self.sess().checkpoint().approx_bytes().max(1);
+        Ok((self.pin_budget / each).min(PINS))
     }
 
     /// The nearest checkpoint kept at or before step `k` of landmark `n`, and its step.
@@ -626,15 +647,15 @@ impl Exec {
     }
 
     /// The cursor at `(n, k)`, from a checkpoint kept for a window when there is one, so that what `fits` was asked about is the most that is stepped.
-    /// The cache may have let go of its own.
-    fn reach(&mut self, n: usize, k: u64) -> Result<(), String> {
-        let Some((p, checkpoint)) = self.pinned(n, k) else { return self.reseek(n, k) };
+    /// The cache may have let go of its own. The steps run from such a checkpoint are returned: what a seek without one runs, the cache has seen.
+    fn reach(&mut self, n: usize, k: u64) -> Result<u64, String> {
+        let Some((p, checkpoint)) = self.pinned(n, k) else { return self.reseek(n, k).map(|()| 0) };
         self.session = None; // one VM per process
         let mut session = ReplaySession::from_checkpoint_decoded(&self.cache.decoded(&self.trace)?, &checkpoint)?;
         session.step_insns(k - p)?;
         self.budget.borrow_mut().charge(k - p);
         (self.session, self.n, self.k, self.phase) = (Some(session), n, k, Phase::Bp);
-        Ok(())
+        Ok(k - p)
     }
 
     /// Make the window that starts at `(n, k0)` longer, from the landmark's start at the most and to `WINDOW_MAX` at the longest: only the steps before
@@ -1511,6 +1532,90 @@ mod window_tests {
         assert_eq!((k0, steps.len() as u64), (AT - 65_536, 65_537));
         // All that is new but its last instruction, which the shorter window starts before.
         assert_eq!(spent(&e) - before, 65_536 - 8_192 - 1);
+    }
+
+    /// The steps of the landmark's second that have a window kept from them, and the bytes all the kept ones hold.
+    fn pins_of(e: &Exec) -> (Vec<u64>, usize) {
+        let mut at: Vec<u64> = e.pins.iter().map(|p| p.1).collect();
+        at.sort_unstable();
+        (at, e.pins.iter().map(|p| p.2.approx_bytes()).sum())
+    }
+
+    /// The instructions that what `make` does is asked for before it is made: what the refusal under a budget with nothing left says.
+    fn asked(e: &mut Exec, make: impl FnOnce(&mut Exec) -> Result<(), String>) -> u64 {
+        give(e, 0);
+        let why = make(e).expect_err("made with nothing left");
+        assert_eq!(spent(e), 0, "a refusal stepped");
+        why.strip_prefix("too far into the run (").and_then(|w| w.strip_suffix(" instructions)")).unwrap_or_else(|| panic!("{why}")).parse().unwrap()
+    }
+
+    /// A window of `LONG` steps back from here starts, and would start once grown, at these three steps.
+    const LATE: u64 = 590_000;
+    const STARTS: [u64; 3] = [LATE - 524_288, LATE - 65_536, LATE - 8_192];
+
+    /// Make a window, make it again, and grow it, in a debugger whose kept checkpoints have room for `room` of them. Its cache holds nothing, so that
+    /// what is stepped is all of what is asked for. Only the checkpoints nearest to the window are kept, and no others are stepped to.
+    fn a_window_with_room_for(room: usize, tag: &str) {
+        let trace = longspin(tag);
+        let mut e = Exec::open(&trace, Recordings::shared(), 0).unwrap();
+        e.reseek(2, 0).unwrap();
+        let each = e.sess().checkpoint().approx_bytes();
+        e.pin_budget = room * each + each / 2;
+        let kept = STARTS[3 - room..].to_vec();
+
+        let first = asked(&mut e, |e| e.chase_window(2, LATE, 0).map(drop));
+        assert_eq!(first, LATE);
+        give(&e, 10_000_000);
+        let before = spent(&e);
+        e.chase_window(2, LATE, 0).unwrap();
+        assert_eq!(spent(&e) - before, first);
+        let (at, bytes) = pins_of(&e);
+        assert_eq!(at, kept);
+        assert!(bytes <= e.pin_budget, "{bytes} bytes held, of {}", e.pin_budget);
+
+        let again = asked(&mut e, |e| e.chase_window(2, LATE, 0).map(drop));
+        assert_eq!(again, if room == 0 { LATE } else { 8_192 });
+        give(&e, 10_000_000);
+        let before = spent(&e);
+        let (mut k0, mut steps) = e.chase_window(2, LATE, 0).unwrap();
+        assert_eq!(spent(&e) - before, again);
+        assert_eq!(pins_of(&e).0, kept);
+
+        let grown = asked(&mut e, |e| e.grow_window(2, 0, &mut k0, &mut steps));
+        // From a checkpoint where the longer window starts, when that one is kept. From the landmark's start when not.
+        assert_eq!(grown, if room >= 2 { 65_536 - 8_192 } else { STARTS[2] });
+        give(&e, 10_000_000);
+        let before = spent(&e);
+        e.grow_window(2, 0, &mut k0, &mut steps).unwrap();
+        // All of it but its last instruction, which the shorter window starts before.
+        assert_eq!(spent(&e) - before, grown - 1);
+    }
+
+    #[test]
+    fn a_window_with_room_for_no_checkpoint_keeps_none() { a_window_with_room_for(0, "room0"); }
+
+    #[test]
+    fn a_window_with_room_for_one_checkpoint_keeps_where_it_starts() { a_window_with_room_for(1, "room1"); }
+
+    #[test]
+    fn a_window_with_room_for_two_checkpoints_keeps_the_nearest_two() { a_window_with_room_for(2, "room2"); }
+
+    #[test]
+    fn a_window_with_room_for_three_checkpoints_keeps_all() { a_window_with_room_for(3, "room3"); }
+
+    /// The windows' checkpoints are in the cache too, so that a search made after a window, which seeks to near its end, starts near its end and
+    /// steps no more than it did before there were kept checkpoints.
+    #[test]
+    fn the_end_of_a_grown_window_is_sought_again_from_near_it() {
+        let trace = longspin("sought");
+        let mut e = Exec::new(&trace).unwrap();
+        give(&e, 10_000_000);
+        let (mut k0, mut steps) = e.chase_window(2, LATE, 0).unwrap();
+        e.grow_window(2, 0, &mut k0, &mut steps).unwrap();
+        let before = spent(&e);
+        assert_eq!(before, LATE + (65_536 - 8_192 - 1));
+        e.reseek(2, LATE).unwrap();
+        assert_eq!(spent(&e) - before, 8_192);
     }
 
     /// Every debugger a command opens draws on the one budget.
