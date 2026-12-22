@@ -84,8 +84,8 @@ impl SourceMap {
         self.dsym.get_or_init(|| make_dsym(image, self.want)).as_ref().map_err(|note| Some(note.clone()))
     }
 
-    /// Whether the compile unit that holds `pc` was built with optimisation; `None` when that is not known: a pc outside the executable or in no unit, no
-    /// dSYM, or no `dwarfdump`. Of one program some units are and some are not: the standard library in a debug build is.
+    /// Whether the compile unit that holds `pc` was built with optimisation; `None` when that is not known: a pc outside the executable or in no unit, a
+    /// unit that does not tell, no dSYM, or no `dwarfdump`. Of one program some units are and some are not: the standard library in a debug build is.
     pub fn optimised(&self, pc: u64) -> Option<bool> {
         if !(EXE_BASE..self.text_end).contains(&pc) { return None; }
         if let Some(&known) = self.optimised.borrow().get(&pc) { return known; }
@@ -122,15 +122,21 @@ impl SourceMap {
     }
 }
 
-/// Whether the compile unit in what `dwarfdump --lookup` printed for an address was built with optimisation, which clang and rustc write in the unit. `None`
-/// when no unit has a line for the address, and when there are two that differ.
+/// Whether the compile unit in what `dwarfdump --lookup` printed for an address was built with optimisation, which rustc and clang write in the unit. `None`
+/// when no unit has a line for the address, when there are two that differ, and for a unit that does not say it and would not have said it either way.
+///
+/// rustc always writes it. clang writes it only when it tunes for lldb, as `-g` does on a Mac and `-ggdb` does not, and then it writes where the SDK is too,
+/// which it does at every level (Apple clang 21). What another compiler does is not known.
 fn unit_is_optimised(text: &str) -> Option<bool> {
     if !text.lines().any(|l| l.starts_with("Line info:")) { return None; }
     // Each entry starts at its `DW_TAG_` line. A function has the flag too, and is another entry.
-    let mut units = text.split("DW_TAG_").filter(|entry| entry.starts_with("compile_unit"))
-        .map(|unit| unit.lines().any(|l| l.trim_start().starts_with("DW_AT_APPLE_optimized") && l.ends_with("(true)")));
-    let first = units.next()?;
-    units.all(|other| other == first).then_some(first)
+    let mut units = text.split("DW_TAG_").filter(|entry| entry.starts_with("compile_unit")).map(|unit| {
+        let has = |attribute: &str, value: &str| unit.lines().any(|l| l.trim_start().starts_with(attribute) && l.contains(value));
+        if has("DW_AT_APPLE_optimized", "(true)") { return Some(true); }
+        (has("DW_AT_producer", "(rustc version ") || has("DW_AT_LLVM_sysroot", "") || has("DW_AT_APPLE_sdk", "")).then_some(false)
+    });
+    let first = units.next()??;
+    units.all(|other| other == Some(first)).then_some(first)
 }
 
 /// The `-arch` name of the slice `resolve_image` checked (`try_slice_native`: arm64e when the file has one, else
@@ -329,22 +335,30 @@ mod tests {
         assert_eq!(make_dsym(Path::new(retrace_guest::HELLO_DYN), want).err().as_deref(), Some("the binary changed since the recording"));
     }
 
-    /// What `dwarfdump --lookup` prints for an address in a function of a unit that was built with (`flag`) or without optimisation.
-    fn looked_up(flag: &str) -> String {
+    /// What `dwarfdump --lookup` prints for an address in a function of a unit that `producer` made, with the attributes `more`.
+    fn looked_up(producer: &str, more: &str) -> String {
         format!("x.dSYM/Contents/Resources/DWARF/x:\tfile format Mach-O arm64\n0x00000000: Compile Unit: length = 0x000181bf, format = DWARF32, version = 0x0004\n\n\
-                 0x0000000b: DW_TAG_compile_unit\n              DW_AT_name\t(\"/w/a.rs/@/a.40902bcfe13f7884-cgu.0\")\n{flag}              DW_AT_low_pc\t(0x0000000100000888)\n\n\
+                 0x0000000b: DW_TAG_compile_unit\n              DW_AT_producer\t(\"{producer}\")\n              DW_AT_name\t(\"/w/a.rs/@/a.40902bcfe13f7884-cgu.0\")\n{more}              DW_AT_low_pc\t(0x0000000100000888)\n\n\
                  0x00014ec8:   DW_TAG_subprogram\n                DW_AT_name\t(\"pick\")\n                DW_AT_APPLE_optimized\t(true)\n\
                  Line info: file 'a.rs', line 193, column 5, start file 'a.rs', start line 192\n")
     }
     #[test]
-    fn a_unit_is_optimised_when_it_says_so_and_unknown_when_it_is_not_there() {
+    fn a_unit_is_optimised_when_it_says_so_and_not_only_when_it_would_have() {
         const FLAG: &str = "              DW_AT_APPLE_optimized\t(true)\n";
-        assert_eq!(unit_is_optimised(&looked_up(FLAG)), Some(true));
+        const RUSTC: &str = "clang LLVM (rustc version 1.95.0 (59807616e 2026-04-14))";
+        const CLANG: &str = "Apple clang version 21.0.0 (clang-2100.4.1.1)";
+        let of = |producer: &str, more: &str| unit_is_optimised(&looked_up(producer, more));
         // The flag of a function in it is not the unit's.
-        assert_eq!(unit_is_optimised(&looked_up("")), Some(false));
+        assert_eq!([of(RUSTC, FLAG), of(RUSTC, "")], [Some(true), Some(false)]);
+        // What clang writes with `-g` at every level, one or the other here, and not with `-ggdb`, which says nothing of `-O2` either.
+        let tuned = ["              DW_AT_LLVM_sysroot\t(\"/S/MacOSX.sdk\")\n", "              DW_AT_APPLE_sdk\t(\"MacOSX.sdk\")\n"];
+        for sdk in tuned { assert_eq!([of(CLANG, &format!("{sdk}{FLAG}")), of(CLANG, sdk)], [Some(true), Some(false)], "{sdk}"); }
+        assert_eq!([of(CLANG, FLAG), of(CLANG, ""), of("GNU C17 15.2.0 -O2", "")], [Some(true), None, None]);
         assert_eq!(unit_is_optimised("x.dSYM/Contents/Resources/DWARF/x:\tfile format Mach-O arm64\n"), None, "no unit holds the address");
-        assert_eq!(unit_is_optimised(&looked_up("").replace("Line info:", "")), None, "a unit without a line for it");
-        assert_eq!(unit_is_optimised(&format!("{}{}", looked_up(""), looked_up(FLAG))), None, "two units that differ");
+        assert_eq!(unit_is_optimised(&looked_up(RUSTC, "").replace("Line info:", "")), None, "a unit without a line for it");
+        let two = |a: String, b: String| unit_is_optimised(&format!("{a}{b}"));
+        assert_eq!(two(looked_up(RUSTC, ""), looked_up(RUSTC, FLAG)), None, "two units that differ");
+        assert_eq!(two(looked_up(RUSTC, ""), looked_up(CLANG, "")), None, "one of two is not known");
     }
     #[test]
     fn whether_an_address_is_in_optimised_code_is_its_units_and_not_the_images() {

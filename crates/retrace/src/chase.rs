@@ -12,15 +12,13 @@ use compute::{Followed, Point, Turn};
 
 #[path = "held.rs"]
 mod held;
-use held::{MAY_NOT_BE, says_why};
+use held::MAY_NOT_BE;
 use crate::explain::Spot;
 
 /// How many instructions back `explain` follows a value before it gives up on the window.
 const CHASE_WINDOW: u64 = 8192;
 /// How many copies of a value `explain` follows.
 const CHASE_HOPS: usize = 8;
-/// The most instructions, counted whole for every window, the chase steps before it gives up.
-const CHASE_BUDGET: u64 = 200_000;
 
 /// What `explain` made of a left operand that may be a string.
 enum StrOp {
@@ -103,11 +101,18 @@ impl<'e> Visit<'e> {
         match &self.at { None => &mut *self.root, Some(key) => self.others.get_mut(key).expect("a recording the chase entered") }
     }
 
+    /// Give up where the chase is: its session, and the checkpoints of its windows, which it does not come back to.
+    fn leave(&mut self) {
+        let here = self.here();
+        here.pins.clear();
+        here.release();
+    }
+
     /// Release where the chase is and go to `recording`, opened once: a recording the chase has been in before is resumed where it was left.
     /// The opened recording is its own: a crossing back into it goes on in the debugger the user's command holds.
     pub(crate) fn enter(&mut self, recording: &Path) -> Result<(), String> {
         let key = crate::recordings::key_of(recording);
-        self.here().release();
+        self.leave();
         if key == crate::recordings::key_of(&self.root.trace) {
             self.at = None;
             return self.root.resume();
@@ -124,7 +129,7 @@ impl<'e> Visit<'e> {
     /// Release where the chase is and put the opened recording back at the cursor it had when the visit began. A chase that came back into it
     /// ran on its own debugger, which moved it, so the cursor it holds now is the last leg's and not the one to resume.
     pub(crate) fn home(mut self) -> Result<(), String> {
-        self.here().release();
+        self.leave();
         self.root.recover(self.began)
     }
 }
@@ -167,6 +172,11 @@ impl Went {
         self.ask = Some((recording, at.unwrap_or(from)));
         self.stopped = leg.stopped.clone();
         self.legs.push(leg);
+    }
+
+    /// The stores whose lines the legs' `last write:` lines printed.
+    fn said_by(&self, said: &mut Vec<StoreKey>) {
+        for leg in self.legs.iter().filter(|l| get_of(&l.last_write, "found") == Some(&J::Bool(true))) { said_by(&leg.last_write, said); }
     }
 
     /// The chase ends here for a reason of its own, not a leg's: the line `explain` prints for every stop.
@@ -345,7 +355,11 @@ fn follow<W: Write>(visit: &mut Visit, asked: (usize, u64), first: &Origin, mut 
     if let Some((addr, digit)) = followed.sign {
         followed = followed.after_sign(digit);
         let here = visit.here();
-        let beside = here.written_before(asked.0, asked.1, addr, 1)?;
+        let beside = match here.written_before(asked.0, asked.1, addr, 1) {
+            Ok(beside) => beside,
+            Err(e) if e.starts_with(TOO_FAR) => { went.stop(e, out)?; return Ok(went); }
+            Err(e) => return Err(e),
+        };
         if let Err(why) = here.holds(&beside, followed.bytes()) { went.stop(why, out)?; return Ok(went); }
         let leg = here.leg(beside, addr, followed.bytes())?;
         // The leg is not printed, so where it stopped nothing else would say so.
@@ -439,11 +453,16 @@ fn cross<W: Write>(visit: &mut Visit, x: &Crossing, read: J, lw: &J, reached: &B
     Ok(Some(if stores {
         visit.here().leg(sl, x.source, followed.bytes())?
     } else if relay {
-        // The recording was found good when the send was; a search in it that fails now is retrace's fault, as it is in the store branch.
+        // The recording was found good when the send was; a search in it that fails now is retrace's fault, as it is in the store branch, unless it is the
+        // budget that has run out.
         let here = visit.here();
         let asked = here.park_before_event(x.send_at.0 as usize)
-            .and_then(|()| here.cmd_last_write(&Operand::Addr(x.source), Some(follow), &mut std::io::sink()))
-            .map_err(|e| format!("following a relayed send into {}: {e}", x.recording.display()))?;
+            .and_then(|()| here.cmd_last_write(&Operand::Addr(x.source), Some(follow), &mut std::io::sink()));
+        let asked = match asked {
+            Ok(asked) => asked,
+            Err(e) if e.starts_with(TOO_FAR) => { went.stop(e, out)?; return Ok(None); }
+            Err(e) => return Err(format!("following a relayed send into {}: {e}", x.recording.display())),
+        };
         Origin::at(x.source, J::Obj(overlay(here.state_fields(), asked)))
     } else {
         // A file read, a write the index lacks, no earlier write: the leg is that write, as `explain` ends a chase at one today.
@@ -595,22 +614,51 @@ impl Exec {
     /// `(n, k)` itself.
     /// Returns the position of the first. Within one landmark only one thread runs, so these are its own, callees
     /// included.
-    fn chase_window(&mut self, n: usize, k: u64, t: u32, spent: &mut u64) -> Result<(u64, Vec<crate::explain::Step>), String> {
+    fn chase_window(&mut self, n: usize, k: u64, t: u32) -> Result<(u64, Vec<crate::explain::Step>), String> {
         let k0 = k.saturating_sub(CHASE_WINDOW);
-        // Reaching (n, k0) steps up to k0 instructions from the landmark's start (a cached checkpoint may spare some),
-        // and the window steps the rest: k in all, counted whole so the worst case is bounded.
-        *spent += k;
-        if *spent > CHASE_BUDGET { return Err(format!("too far into the run ({} instructions)", *spent)); }
+        let from = self.pinned(n, k0).map_or(0, |(p, _)| p);
+        self.budget.borrow().fits(k - from)?;
+        // Checkpoints are kept where the window starts and would start once grown, the furthest first, so that growing it steps only what is new.
+        let mut starts: Vec<u64> = window_starts(k).filter(|&s| s > from && s <= k0).collect();
+        starts.reverse();
+        for &s in &starts {
+            self.reach(n, s)?;
+            let checkpoint = Rc::new(self.sess().checkpoint());
+            self.pins.push((n, s, checkpoint));
+        }
+        // With them go the nearest of the older ones before them, `PINS` in all: each is the program's memory.
+        self.pins.retain(|p| p.0 == n && (p.1 <= from || starts.contains(&p.1)));
+        self.pins.sort_by_key(|p| std::cmp::Reverse(p.1));
+        self.pins.truncate(PINS);
         Ok((k0, self.stepped(n, t, k0, k)?))
     }
 
-    /// Make the window that starts at `(n, k0)` twice as long, from the landmark's start at the most: only the steps before it are run, and counted as a
-    /// window's are.
-    fn grow_window(&mut self, n: usize, t: u32, k0: &mut u64, steps: &mut Vec<crate::explain::Step>, spent: &mut u64) -> Result<(), String> {
-        let from = k0.saturating_sub(steps.len() as u64);
-        *spent += *k0;
-        if *spent > CHASE_BUDGET { return Err(format!("too far into the run ({} instructions)", *spent)); }
+    /// The nearest checkpoint kept at or before step `k` of landmark `n`, and its step.
+    fn pinned(&self, n: usize, k: u64) -> Option<(u64, Rc<SessionCheckpoint>)> {
+        self.pins.iter().filter(|p| p.0 == n && p.1 <= k).max_by_key(|p| p.1).map(|p| (p.1, p.2.clone()))
+    }
+
+    /// The cursor at `(n, k)`, from a checkpoint kept for a window when there is one, so that what `fits` was asked about is the most that is stepped.
+    /// The cache may have let go of its own.
+    fn reach(&mut self, n: usize, k: u64) -> Result<(), String> {
+        let Some((p, checkpoint)) = self.pinned(n, k) else { return self.reseek(n, k) };
+        self.session = None; // one VM per process
+        let mut session = ReplaySession::from_checkpoint_decoded(&self.cache.decoded(&self.trace)?, &checkpoint)?;
+        session.step_insns(k - p)?;
+        self.budget.borrow_mut().charge(k - p);
+        (self.session, self.n, self.k, self.phase) = (Some(session), n, k, Phase::Bp);
+        Ok(())
+    }
+
+    /// Make the window that starts at `(n, k0)` longer, from the landmark's start at the most and to `WINDOW_MAX` at the longest: only the steps before
+    /// it are run.
+    fn grow_window(&mut self, n: usize, t: u32, k0: &mut u64, steps: &mut Vec<crate::explain::Step>) -> Result<(), String> {
+        let end = *k0 + steps.len() as u64 - 1;
+        // A window that may not be made longer has its whole landmark still to step.
+        let Some(from) = grown(end, *k0) else { return Err(too_far(self.budget.borrow().spent.saturating_add(end))) };
+        self.budget.borrow().fits(*k0 - self.pinned(n, from).map_or(0, |(p, _)| p))?;
         let mut longer = self.stepped(n, t, from, *k0 - 1)?;
+        longer.reserve_exact(steps.len());
         longer.append(steps);
         (*k0, *steps) = (from, longer);
         Ok(())
@@ -618,7 +666,7 @@ impl Exec {
 
     /// The instructions of thread `t` from `(n, k0)` to `(n, k)`, the last not run.
     fn stepped(&mut self, n: usize, t: u32, k0: u64, k: u64) -> Result<Vec<crate::explain::Step>, String> {
-        self.reseek(n, k0)?;
+        self.reach(n, k0)?;
         if self.sess().current_thread() != t { return Err(format!("thread {t} is not the one running at ({n}, {k0})")); }
         let mut steps = Vec::with_capacity((k - k0 + 1) as usize);
         for j in k0..=k {
@@ -628,13 +676,14 @@ impl Exec {
             step.word = word.or_else(|| self.word_at(step.pc)).ok_or_else(|| format!("the instruction at {:#x} is not readable", step.pc))?;
             steps.push(step);
         }
+        self.budget.borrow_mut().charge(k - k0);
         Ok(steps)
     }
 
     fn word_at(&self, pc: u64) -> Option<u32> { self.sess().read_mem(pc, 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])) }
 
     /// The registers of thread `t` before the instruction it is at, and the instruction's word, which is not in the `Step` because it may not be readable.
-    fn step_here(&self, t: u32) -> Result<(crate::explain::Step, Option<u32>), String> {
+    pub(super) fn step_here(&self, t: u32) -> Result<(crate::explain::Step, Option<u32>), String> {
         let ctx = self.sess().thread_ctx(t as usize).ok_or_else(|| format!("no such thread: {t}"))?;
         let mut x = [0u64; 32];
         x[..31].copy_from_slice(&ctx.regs.x);
@@ -655,7 +704,6 @@ impl Exec {
     /// last writer it found. `held` is what those bytes are, which every place it goes back to must hold.
     fn chase_value(&mut self, n: usize, k: u64, t: u32, addr: u64, held: &[u8], hop0: usize) -> Chase {
         let (mut at, mut a, size) = ((n, k, t), addr, held.len() as u64);
-        let mut spent = 0u64;
         let mut last: Option<Origin> = None;
         let mut seen: Vec<Seen> = Vec::new();
         for hop in hop0..=CHASE_HOPS {
@@ -663,7 +711,7 @@ impl Exec {
                 Some(o) => Chase::Origin(Origin { stopped: Some(why), ..o }),
                 None => Chase::Stuck(why),
             };
-            let walked = self.chase_window(at.0, at.1, at.2, &mut spent).and_then(|(k0, steps)| {
+            let walked = self.chase_window(at.0, at.1, at.2).and_then(|(k0, steps)| {
                 let s = steps.len() - 1;
                 let mut spots = Vec::new();
                 let w = crate::explain::walk(&steps, s, a, size, &mut spots)?;
@@ -718,6 +766,7 @@ impl Exec {
                                         if let Err(why) = self.holds(&next, held) { return stuck(last, why); }
                                         lw = next;
                                     }
+                                    Err(e) if e.starts_with(TOO_FAR) => return stuck(last, e),
                                     // A relay search that fails is a bug to report, not a place to stop quietly.
                                     Err(e) => return Chase::Bug(format!("following a relayed send: {e}")),
                                 }
@@ -811,6 +860,7 @@ impl Exec {
         let source = crate::explain::get_str(sent, "source_address").and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok())
             .ok_or("a send without its source address")?;
         let size = if check_watch_len(size).is_ok() && check_watch_align(source, size).is_ok() { size } else { 1 };
+        self.budget.borrow().may_search()?;
         self.park_before_event(nw)?;
         let was = std::mem::replace(&mut self.nested, true);
         let found = self.cmd_last_write(&Operand::Addr(source), Some(size), &mut std::io::sink());
@@ -822,8 +872,17 @@ impl Exec {
     /// M62 T3: how the run ended, and for each of its first 3 panics the program's own frame, the left operand of a
     /// failing `assert_eq!` and the last write to it. Never fails for want of an operand: what it could not do it says.
     pub(crate) fn cmd_explain<W: Write>(&mut self, out: &mut W) -> Result<Vec<(&'static str, J)>, String> {
+        *self.budget.borrow_mut() = Budget::explain();
+        let explained = self.explain_within_budget(out);
+        *self.budget.borrow_mut() = Budget::unlimited();
+        self.pins.clear();
+        explained
+    }
+
+    fn explain_within_budget<W: Write>(&mut self, out: &mut W) -> Result<Vec<(&'static str, J)>, String> {
         use crate::explain::{frame_loc, frame_text, get, get_str, get_u64, own_frame, pair_messages, panic_blocks, primitive_size};
-        let summary = self.cmd_summary(&mut std::io::sink())?;
+        // Without the children, which take long to summarise: they are asked for below, after the lines that do not need them.
+        let summary = self.summary_of_the_run(&mut std::io::sink())?;
         let field = |k: &str| summary.iter().find(|(key, _)| *key == k).map(|(_, v)| v.clone());
         let ending = field("ending").unwrap_or(J::Null);
         // M66 (D9): a recording without an ending has `ended` in its summary, and no crash or exit to explain.
@@ -837,7 +896,6 @@ impl Exec {
             Some((get_str(f, "file")?.to_string(), get_u64(f, "line")?))
         }).collect();
         let messages = pair_messages(&panic_blocks(&tails), &own_locs);
-        let children: Vec<crate::childsum::Child> = self.children().to_vec();
         let threads: Vec<u32> = panics.iter().take(EXPLAIN_PANIC_CAP).filter_map(|p| get_u64(p, "thread")).map(|t| t as u32).collect();
         let mut children_listed = false;
         let trace = self.trace.display().to_string();
@@ -883,6 +941,7 @@ impl Exec {
         for (pi, p) in panics.iter().take(EXPLAIN_PANIC_CAP).enumerate() {
             let t = get_u64(p, "thread").unwrap_or(0);
             let (n, k) = pos_of(p);
+            self.budget.borrow_mut().pause();
             let frames = get(p, "frames").cloned().unwrap_or(J::Null);
             let own = own_frame(&frames).and_then(|i| match &frames { J::Arr(fs) => fs.get(i).cloned(), _ => None });
             line(out, format_args!("retrace: panic on thread {t} at ({n}, {k})"))?;
@@ -920,6 +979,8 @@ impl Exec {
             if let Some(addr) = left {
                 let ty = listed.clone();
                 let mut op = vec![("address", hex(addr))];
+                // The stores whose lines the text prints: only they keep `store` and `line_shared` in the JSON.
+                let mut said_stores: Vec<StoreKey> = Vec::new();
                 let orig_ty = ty.clone();
                 let mut ty = ty;
                 let mut size = ty.as_ref().ok().and_then(|t| primitive_size(t));
@@ -1002,6 +1063,8 @@ impl Exec {
                             let lw = J::Obj(overlay(self.state_fields(), extra));
                             self.holds(&lw, followed.bytes()).map(|()| (lw, followed))
                         });
+                        // That was the panic's own question; what is done from here on is its chase, which is counted.
+                        self.budget.borrow_mut().begin();
                         match found {
                             Ok((lw, followed)) => {
                                 let temporary = get(&lw, "kind") == Some(&J::Str("store".into())) && own.as_ref().is_some_and(|o|
@@ -1043,6 +1106,8 @@ impl Exec {
                                         if get(&o.last_write, "found") == Some(&J::Bool(true)) {
                                             answer = ((wn, wk), thread_of(&o.last_write));
                                             print_writer(out, &o.last_write, tyname, (wn, wk))?;
+                                            said_by(&o.last_write, &mut said_stores);
+                                            let children = self.children().to_vec();
                                             children_after_read(out, &o.last_write, &children, &threads, &trace, &mut children_listed)?;
                                             if pi == 0 { ask = ask_of(wn, wk); }
                                         } else {
@@ -1054,6 +1119,7 @@ impl Exec {
                                         // The bytes came from another recorded program, or were computed: the chase goes on in its recording, and back, and
                                         // with what they were computed from.
                                         let went = if o.goes_on() { Some(go_on(self, (n as usize, k), &o, followed, out)?).filter(|w| !w.is_empty()) } else { None };
+                                        if let Some(w) = &went { w.said_by(&mut said_stores); }
                                         further = went.as_ref().filter(|w| w.ask.is_some()).map(|w| w.missing.clone());
                                         if let (0, Some(a)) = (pi, went.as_ref().and_then(Went::ask)) { ask = a; }
                                         op.push(("temporary", J::Bool(temporary)));
@@ -1067,6 +1133,7 @@ impl Exec {
                                         let first = Origin { point: Some(point), ..Origin::at(faddr, lw.clone()) };
                                         answer = (pos, panic_thread);
                                         let went = go_on(self, (n as usize, k), &first, followed, out)?;
+                                        went.said_by(&mut said_stores);
                                         further = went.ask.is_some().then(|| went.missing.clone());
                                         if let (0, Some(a)) = (pi, went.ask()) { ask = a; }
                                         let mut origin = vec![("computed", loc)];
@@ -1088,6 +1155,8 @@ impl Exec {
                                         } else if get(&lw, "found") == Some(&J::Bool(true)) {
                                             answer = ((sn, sk), thread_of(&lw));
                                             print_writer(out, &lw, tyname, (sn, sk))?;
+                                            said_by(&lw, &mut said_stores);
+                                            let children = self.children().to_vec();
                                             children_after_read(out, &lw, &children, &threads, &trace, &mut children_listed)?;
                                             if pi == 0 { ask = ask_of(sn, sk); }
                                         } else {
@@ -1103,6 +1172,7 @@ impl Exec {
                                         let crossed = if direct || point.is_some() {
                                             let first = Origin { point, ..Origin::at(faddr, lw.clone()) };
                                             let went = go_on(self, (n as usize, k), &first, followed, out)?;
+                                            went.said_by(&mut said_stores);
                                             further = went.ask.is_some().then(|| went.missing.clone());
                                             if let (0, Some(a)) = (pi, went.ask()) { ask = a; }
                                             (!went.is_empty()).then(|| origin_json(hex(faddr), first, vec![], Some(went)))
@@ -1129,7 +1199,7 @@ impl Exec {
                         notes.push(format!("the operand's type: {why}"));
                     }
                 } }
-                jp.push(("operand", J::Obj(op)));
+                jp.push(("operand", J::Obj(said_only(op, &said_stores))));
             } else if let Some(start) = start {
                 // The type is in the debug info whether or not left was found.
                 let ty = if listed.is_ok() { listed } else { self.assert_left_type(start) };
@@ -1143,6 +1213,7 @@ impl Exec {
             line(out, format_args!("retrace: {} more panics not explained: summary lists them", panics.len() - EXPLAIN_PANIC_CAP))?;
         }
         // A child that ended badly, unless the lines above already listed every child.
+        let children = self.children().to_vec();
         if !children_listed {
             let (bad, others) = crate::childsum::for_panics(&children, &threads, true);
             child_list(out, &bad, &trace)?;
@@ -1231,6 +1302,38 @@ fn print_received<W: Write>(out: &mut W, lw: &J) -> Result<(), String> {
     line(out, format_args!("retrace:   received from {name}{num} on thread {}, ({}, {})", get_u64(sent, "thread").unwrap_or(0), pos.0, pos.1))
 }
 
+/// Which store a last write is: its position, and its recording when that is not the one the user opened.
+type StoreKey = (Option<J>, Option<J>);
+
+fn store_key(lw: &J) -> StoreKey { (get_of(lw, "position").cloned(), get_of(lw, "recording").cloned()) }
+
+/// Add to `said` the store whose line `print_writer(lw)` prints: `lw` itself, or, behind a `received`, the sender's.
+fn said_by(lw: &J, said: &mut Vec<StoreKey>) {
+    match crate::explain::get_str(lw, "kind") {
+        Some("store") => said.push(store_key(lw)),
+        Some("received") => if let Some(sl) = get_of(lw, "sender_last_write").filter(|sl| get_of(sl, "found") == Some(&J::Bool(true))) { said_by(sl, said) },
+        _ => {}
+    }
+}
+
+/// `lw`, a last write in `explain`'s JSON, without `store` and `line_shared` where the text does not say them: in it and in its `sender_last_write`,
+/// for every store that is not one of `said`.
+fn unsaid(lw: J, said: &[StoreKey]) -> J {
+    let keep = said.contains(&store_key(&lw));
+    let J::Obj(v) = lw else { return lw };
+    J::Obj(v.into_iter().filter(|(k, _)| keep || !matches!(*k, "store" | "line_shared"))
+        .map(|(k, x)| if k == "sender_last_write" { (k, unsaid(x, said)) } else { (k, x) }).collect())
+}
+
+/// The fields of the JSON's `operand`, with `unsaid` applied to its `last_write` and to its `origin`'s.
+fn said_only(op: Vec<(&'static str, J)>, said: &[StoreKey]) -> Vec<(&'static str, J)> {
+    op.into_iter().map(|(k, v)| match (k, v) {
+        ("last_write", lw) => (k, unsaid(lw, said)),
+        ("origin", J::Obj(origin)) => (k, J::Obj(origin.into_iter().map(|(k, v)| if k == "last_write" { (k, unsaid(v, said)) } else { (k, v) }).collect())),
+        (_, v) => (k, v),
+    }).collect()
+}
+
 /// `explain`'s lines for a found last write `lw`, at `(n, k)`: a store with its value and callers, or a system call.
 pub(super) fn print_writer<W: Write>(out: &mut W, lw: &J, ty: &str, (sn, sk): (u64, u64)) -> Result<(), String> {
     use crate::explain::{bytes_of_hex, callers, decode_value, frame_text, get, get_str, get_u64};
@@ -1248,6 +1351,11 @@ pub(super) fn print_writer<W: Write>(out: &mut W, lw: &J, ty: &str, (sn, sk): (u
             if let Some(after) = dec("value_after") {
                 let before = dec("value_before").map_or(String::new(), |b| format!(" (before: {b})"));
                 line(out, format_args!("retrace:     value after: {after}{before}"))?;
+            }
+            if let Some(s) = get(lw, "store") {
+                if let (Some(at), Some(size)) = (get_str(s, "address"), get_u64(s, "size")) {
+                    line(out, format_args!("retrace:     {}", super::neighbours_text(size, at)))?;
+                }
             }
             if let Some(c) = get(lw, "computed") {
                 match (get_str(c, "function"), crate::explain::frame_loc(c)) {
@@ -1288,6 +1396,254 @@ pub(super) fn print_writer<W: Write>(out: &mut W, lw: &J, ty: &str, (sn, sk): (u
 /// A string field of a command's extra fields, or "".
 fn get_str_of(fields: &[(&'static str, J)], key: &str) -> String {
     match fields.iter().find(|(k, _)| *k == key) { Some((_, J::Str(s))) => s.clone(), _ => String::new() }
+}
+
+/// The most checkpoints a debugger keeps for its windows: one where a window starts and one for each length it may grow to.
+const PINS: usize = 3;
+/// The longest a window grows: at about 280 bytes a step, 150 MB.
+const WINDOW_MAX: u64 = 524_288;
+/// How much longer a window is made each time it has to grow.
+const WINDOW_GROWTH: u64 = 8;
+/// The instructions the chases of one whole `explain` may step, shared by its panics, its crossings and its arithmetic. Task 0 measured
+/// 510,000 instructions a second (a release build, a quiet Mac, small and large recordings alike), and 25 s of that is 12,750,000, taken to two
+/// digits. Nothing here may read a clock, so this is how all the chases of one `explain` end in time.
+const EXPLAIN_BUDGET: u64 = 12_000_000;
+/// How every refusal of the budget starts, which is how a stop it made is told from the others.
+const TOO_FAR: &str = "too far into the run";
+
+fn too_far(needed: u64) -> String { format!("{TOO_FAR} ({needed} instructions)") }
+
+/// Where the windows that end at step `k` of a landmark start, from the first: the window `explain` looks at, and those it grows into.
+fn window_starts(k: u64) -> impl Iterator<Item = u64> {
+    std::iter::successors(Some(CHASE_WINDOW), |&len| (len < WINDOW_MAX).then(|| (len * WINDOW_GROWTH).min(WINDOW_MAX))).map(move |len| k.saturating_sub(len))
+}
+
+/// Where the window that ends at `k` and starts at `k0` starts once it has grown. `None` when it cannot: it starts its landmark, or is the longest.
+fn grown(k: u64, k0: u64) -> Option<u64> { window_starts(k).find(|&from| from < k0) }
+
+/// What one `explain` has stepped and may still step. Each panic has its own question, which is its seek, the reading of its operand and the
+/// operand's `last-write`, and that is neither counted nor refused. Every instruction single-stepped for a chase is counted, whoever steps it, and a
+/// second time when it is stepped a second time, because that takes the time again. Outside an `explain` there is no limit, so that `last-write` alone
+/// has none.
+///
+/// Not counted, because each is one instruction or ends the command: the step off a breakpoint that `reverse-continue`'s and `continue`'s runs make,
+/// and the steps of a seek or a search that fails.
+///
+/// In a build with debug assertions, `RETRACE_EXPLAIN_STEPS` sets the budget of an `explain`, for the tests. A release build ignores it.
+pub(crate) struct Budget {
+    left: u64,
+    spent: u64,
+    counting: bool,
+}
+
+impl Budget {
+    pub(crate) fn unlimited() -> Budget { Budget::of(u64::MAX) }
+
+    pub(crate) fn explain() -> Budget {
+        #[cfg(debug_assertions)]
+        if let Some(steps) = std::env::var_os("RETRACE_EXPLAIN_STEPS") {
+            let steps = steps.to_str().and_then(|v| v.parse().ok()).unwrap_or_else(|| panic!("RETRACE_EXPLAIN_STEPS is not a number of instructions: {steps:?}"));
+            return Budget::of(steps);
+        }
+        Budget::of(EXPLAIN_BUDGET)
+    }
+
+    fn of(total: u64) -> Budget { Budget { left: total, spent: 0, counting: false } }
+
+    /// Count from here on: a panic's own question is answered, and what follows is its chase.
+    pub(crate) fn begin(&mut self) { self.counting = true; }
+
+    /// Count and refuse nothing until `begin`: a panic's own question is made always.
+    pub(crate) fn pause(&mut self) { self.counting = false; }
+
+    /// Count `insns` that were stepped.
+    pub(crate) fn charge(&mut self, insns: u64) {
+        if !self.counting { return; }
+        self.left = self.left.saturating_sub(insns);
+        self.spent = self.spent.saturating_add(insns);
+    }
+
+    /// Whether a search may be made. What it will step is not known, so it is refused only when nothing is left.
+    pub(crate) fn may_search(&self) -> Result<(), String> {
+        if self.counting && self.left == 0 { Err(too_far(self.spent)) } else { Ok(()) }
+    }
+
+    /// Whether a window, or its growth, that will step `need` instructions may be made. Its steps are charged as they are made.
+    fn fits(&self, need: u64) -> Result<(), String> {
+        if self.counting && need > self.left { Err(too_far(self.spent.saturating_add(need))) } else { Ok(()) }
+    }
+}
+
+/// Whether the line that says why the chase stopped is printed under a leg that ends at `lw`: where the last write has no source line to go by, and
+/// always where it was the budget, or a place that did not hold the value, which the reader has to be told of.
+fn says_why(why: &str, lw: &J) -> bool { why == MAY_NOT_BE || why.starts_with(TOO_FAR) || get_of(lw, "file").is_none_or(|f| *f == J::Null) }
+
+/// The windows and the budget over a recording: `longspin`, whose second landmark is 600,000 instructions.
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+
+    fn longspin(tag: &str) -> PathBuf {
+        let loaded = retrace_guest::parse_macho(&std::fs::read(retrace_guest::LONGSPIN).unwrap());
+        let trace = std::env::temp_dir().join(format!("retrace-m67-{tag}-{}.bin", std::process::id()));
+        retrace_core::record(&loaded, &trace).expect("record longspin");
+        trace
+    }
+
+    /// An `explain`'s budget with `left` instructions, counting.
+    fn give(e: &Exec, left: u64) {
+        let mut b = e.budget.borrow_mut();
+        *b = Budget::of(left);
+        b.begin();
+    }
+
+    fn spent(e: &Exec) -> u64 { e.budget.borrow().spent }
+
+    const AT: u64 = 500_000;
+
+    /// A debugger that has made no window at a landmark has to step to one from the landmark's start, whatever another one of the same recording made,
+    /// and is asked for that.
+    #[test]
+    fn a_second_debugger_on_a_landmark_is_asked_for_what_it_will_step() {
+        let trace = longspin("second");
+        let mut first = Exec::new(&trace).unwrap();
+        give(&first, 10_000_000);
+        first.chase_window(2, AT, 0).unwrap();
+        first.release();
+        let mut second = first.beside(&trace).unwrap();
+        second.budget.borrow_mut().left = 100_000;
+        let before = spent(&second);
+        assert!(second.chase_window(2, AT, 0).is_err(), "stepped {}", spent(&second) - before);
+        assert_eq!(spent(&second), before);
+    }
+
+    /// A window is made again, and grown, from checkpoints that are there: what the cache has evicted is not counted on. Its budget holds nothing.
+    #[test]
+    fn a_window_is_made_and_grown_again_though_the_cache_holds_nothing() {
+        let trace = longspin("evicted");
+        let mut e = Exec::open(&trace, Recordings::shared(), 0).unwrap();
+        give(&e, 10_000_000);
+        e.chase_window(2, AT, 0).unwrap();
+        // Something else is looked at, as a search between two windows looks.
+        e.reseek(1, 10).unwrap();
+        let before = spent(&e);
+        e.budget.borrow_mut().left = 80_000;
+        let (mut k0, mut steps) = e.chase_window(2, AT, 0).unwrap();
+        assert!(spent(&e) - before <= 8_192, "stepped {}", spent(&e) - before);
+        let before = spent(&e);
+        e.grow_window(2, 0, &mut k0, &mut steps).unwrap();
+        assert_eq!((k0, steps.len() as u64), (AT - 65_536, 65_537));
+        // All that is new but its last instruction, which the shorter window starts before.
+        assert_eq!(spent(&e) - before, 65_536 - 8_192 - 1);
+    }
+
+    /// Every debugger a command opens draws on the one budget.
+    #[test]
+    fn a_debugger_opened_beside_draws_on_the_same_budget() {
+        let trace = longspin("beside");
+        let mut first = Exec::new(&trace).unwrap();
+        give(&first, 10_000);
+        first.release();
+        let mut second = first.beside(&trace).unwrap();
+        second.reseek(2, 1_000).unwrap();
+        assert_eq!((spent(&first), first.budget.borrow().left), (1_000, 9_000));
+    }
+
+    /// The last write to a value is looked for in fewer bytes when the store found first does not cover it. A search refused on the way is the reason
+    /// given, and not that the store does not cover the value: after a store, and after a system call.
+    #[test]
+    fn a_refused_search_for_fewer_bytes_says_it_is_the_budget() {
+        let trace = longspin("wrote");
+        let mut e = Exec::new(&trace).unwrap();
+        let end = e.probe_window_len(1).unwrap();
+        let cell = {
+            e.reseek(1, end).unwrap();
+            e.sess().thread_ctx(0).unwrap().regs.x[0] - 8
+        };
+        for (n, k, addr) in [(1, end, cell), (2, 1_000, cell + 8)] {
+            e.cmd_goto(n, k, &mut std::io::sink()).unwrap();
+            let bytes = e.sess().read_mem(addr, 8).unwrap();
+            let mut f = compute::Followed::seen(vec![bytes[0], bytes[1], bytes[2], bytes[3], 0, 0, 0, 0]);
+            give(&e, 1);
+            let why = match e.wrote(n, k, addr, 8, &mut f) { Err(why) => why, Ok((found, size)) => panic!("{size} {found:?}") };
+            assert!(why.starts_with(TOO_FAR), "at ({n}, {k}): {why}");
+            *e.budget.borrow_mut() = Budget::unlimited();
+        }
+    }
+
+    /// What a word was, of which a part is followed, is asked of the code that stored it. Where the budget refuses the search for that, the window at it or a
+    /// longer one, that is the reason given, and not that the word is not known to be one number.
+    #[test]
+    fn a_refusal_on_the_way_to_what_a_word_was_says_it_is_the_budget() {
+        let trace = longspin("word");
+        let mut e = Exec::new(&trace).unwrap();
+        let ends = [1, 2].map(|n| e.probe_window_len(n).unwrap());
+        e.reseek(1, ends[0]).unwrap();
+        let cell = e.sess().thread_ctx(0).unwrap().regs.x[0] - 8;
+        let mut found = Vec::new();
+        for (at, addr, left, refused) in [((1, ends[0]), cell, 0, "the search"), ((1, ends[0]), cell, 1, "the window"), ((2, ends[1]), cell + 24, 10_000_000, "a longer window")] {
+            give(&e, left);
+            found.push((refused, e.was_a_number(at, (addr, 4), 0xff)));
+            *e.budget.borrow_mut() = Budget::unlimited();
+        }
+        assert!(found.iter().all(|(_, f)| f.as_ref().is_err_and(|why| why.starts_with(TOO_FAR))), "{found:?}");
+        assert_eq!(e.was_a_number((1, ends[0]), (cell, 4), 0xff), Ok(true), "5, which one instruction made");
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    fn begun(total: u64) -> Budget { let mut b = Budget::of(total); b.begin(); b }
+
+    /// Nothing is counted while a panic's own question is made, the first one's or a later one's.
+    #[test]
+    fn what_is_stepped_for_a_panics_own_question_is_free() {
+        let mut b = Budget::of(100);
+        b.charge(1_000_000);
+        b.may_search().unwrap();
+        b.fits(1_000_000).unwrap();
+        b.begin();
+        b.charge(40);
+        assert_eq!((b.left, b.spent), (60, 40));
+        // The next panic's question is made though nothing may be left, and takes nothing.
+        b.charge(1_000);
+        b.pause();
+        b.charge(1_000_000);
+        b.may_search().unwrap();
+        b.begin();
+        assert_eq!((b.left, b.spent), (0, 1_040));
+        assert!(b.may_search().is_err());
+    }
+
+    /// What a search steps is not known before it, so it is refused only when nothing is left, and takes what it stepped, down to nothing.
+    #[test]
+    fn a_search_is_refused_only_when_nothing_is_left() {
+        let mut b = begun(1_000);
+        b.charge(999);
+        b.may_search().unwrap();
+        b.charge(5_000);
+        assert_eq!(b.left, 0);
+        assert_eq!(b.may_search(), Err("too far into the run (5999 instructions)".into()));
+    }
+
+    #[test]
+    fn one_budget_is_shared_by_two_chases() {
+        let mut b = begun(EXPLAIN_BUDGET);
+        b.fits(7_000_000).unwrap();
+        b.charge(7_000_000);
+        assert_eq!(b.fits(7_000_000), Err("too far into the run (14000000 instructions)".into()));
+        b.fits(5_000_000).unwrap();
+    }
+
+    /// A window starts where it would if it had grown, and the longest is `WINDOW_MAX`.
+    #[test]
+    fn a_window_grows_by_eight_to_its_longest() {
+        assert_eq!((grown(1_000_000, 991_808), grown(1_000_000, 934_464)), (Some(934_464), Some(475_712)));
+        assert_eq!(grown(1_000_000, 475_712), None);
+        assert_eq!((grown(20_000, 11_808), grown(20_000, 0)), (Some(0), None));
+    }
 }
 
 #[cfg(test)]
@@ -1338,6 +1694,33 @@ mod tests {
         assert_eq!(program_line(&sent(Some("/rustc/abc/library/std/src/net.rs"), "crosschase::serve")), None, "the standard library's line");
         assert_eq!(program_line(&sent(Some("/w/x.rs"), "std::net::tcp::write")), None, "the runtime's function");
         assert_eq!(program_line(&sent(Some("/Users/u/.cargo/registry/src/hyper/io.rs"), "hyper::io::write")), None, "a dependency's");
+    }
+
+    /// `store` and `line_shared` stay in the JSON of a store whose line was printed and of no other, which its position and its recording say: the last
+    /// write itself, and the sender's under a read of another program's bytes.
+    #[test]
+    fn the_json_says_of_a_neighbour_only_where_the_text_did() {
+        let store = |n: u64, recording: Option<&str>| {
+            let mut v = vec![("kind", J::Str("store".into())), ("found", J::Bool(true)), ("position", J::Arr(vec![J::UInt(n), J::UInt(1)])),
+                ("store", J::Obj(vec![("size", J::UInt(8))])), ("line_shared", J::Bool(true))];
+            if let Some(r) = recording { v.push(("recording", J::Str(r.into()))); }
+            J::Obj(v)
+        };
+        let read = |sender: J| J::Obj(vec![("kind", J::Str("syscall".into())), ("sender_last_write", sender)]);
+        let says = |j: &J| (get_of(j, "store").is_some(), get_of(j, "line_shared").is_some());
+        let sender = |j: &J| says(get_of(j, "sender_last_write").unwrap());
+        let mut said = Vec::new();
+        said_by(&store(5, Some("/w/server")), &mut said);
+        assert_eq!(says(&unsaid(store(5, Some("/w/server")), &said)), (true, true));
+        // The same position in another recording, and another position in the same one.
+        assert_eq!(says(&unsaid(store(5, None), &said)), (false, false));
+        assert_eq!(says(&unsaid(store(6, Some("/w/server")), &said)), (false, false));
+        assert_eq!(sender(&unsaid(read(store(5, Some("/w/server"))), &said)), (true, true));
+        assert_eq!(sender(&unsaid(read(store(6, Some("/w/server"))), &said)), (false, false));
+        // A `received` last write prints the sender's store under it.
+        let mut said = Vec::new();
+        said_by(&J::Obj(vec![("kind", J::Str("received".into())), ("sender_last_write", store(7, None))]), &mut said);
+        assert_eq!(says(&unsaid(store(7, None), &said)), (true, true));
     }
 
     /// An object holding a position names its recording once; a leg's copies, connections and last write are all tagged, and the first leg's are not.

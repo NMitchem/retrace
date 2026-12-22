@@ -87,6 +87,11 @@ pub fn is_runtime_frame(frame: &J) -> bool {
     })
 }
 
+/// Whether a frame is at a line of the program's own code: its code, with a file and line, outside the Rust distribution.
+pub fn is_own_line(frame: &J) -> bool {
+    is_own_frame(frame) && get_u64(frame, "line").is_some() && get_str(frame, "file").is_some_and(|p| !p.contains("/rustc/") && !p.contains("/rustlib/"))
+}
+
 /// The program's own line that made the copy a found store `lw` is: the store's own function when that is the program's
 /// code with a line, else the first frame of its backtrace that is (a `memmove` called from `push_str`, say). Code in
 /// the Rust distribution and in a dependency is never the program's. `{function, file, line, thread, position}`.
@@ -94,8 +99,7 @@ pub fn is_runtime_frame(frame: &J) -> bool {
 pub fn own_copy(lw: &J) -> Option<J> {
     if get(lw, "found") != Some(&J::Bool(true)) || get_str(lw, "kind") != Some("store") { return None; }
     let no_lines = matches!(get_str(lw, "source_note"), Some(crate::source::NO_LINE | crate::source::REBUILT));
-    let ok = |f: &J| is_own_frame(f) && (no_lines || get_u64(f, "line").is_some()
-        && get_str(f, "file").is_some_and(|p| !p.contains("/rustc/") && !p.contains("/rustlib/")));
+    let ok = |f: &J| if no_lines { is_own_frame(f) } else { is_own_line(f) };
     // Walking up from the store may pass only Rust's runtime and system libraries (a `memmove` under `push_str`). The first
     // other frame decides: the program's own line is the copy, a dependency's or anything else is not.
     let hit = if ok(lw) { Some(lw.clone()) } else {

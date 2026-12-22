@@ -217,19 +217,78 @@ fn edited_getter_trace(name: &str, from: &str, to: &str) -> String {
     saved.clone()
 }
 
-/// Millions of instructions between the writer and the assert, in one stretch with no system call: the chase gives
-/// up with a line saying so, keeps what explain already said, and finishes well inside the runner's bound.
+/// A number held in a register while a loop runs, more instructions than the longest window `explain` makes: the chase gives up with a line saying
+/// so, and keeps what it already said. It does so within seconds.
 #[test]
 fn explain_gives_up_far_into_the_run() {
     if skip("explain_gives_up_far_into_the_run") { return; }
     let trace = edited_getter_trace("getter_fails", "        assert_eq!(acct.balance(), 100);",
-        "        for i in 0..5_000u64 { std::hint::black_box(i); }\n        assert_eq!(acct.balance(), 100);");
+        "        let mut total = 0u64;\n        \
+        unsafe { std::arch::asm!(\"mov {a}, #93\", \"2:\", \"add {i}, {i}, #1\", \"cmp {i}, #44, lsl #12\", \"b.lo 2b\", \"add {v}, {a}, #6\", \"str {v}, [{p}]\",
+            a = out(reg) _, i = inout(reg) 0u64 => _, v = out(reg) _, p = in(reg) &mut total) };\n        \
+        assert_eq!(total, 100);");
     let r = util::run_bounded(util::bin(), &["debug", &trace, "--script", "explain"], &[], 55);
     assert_eq!(r.code, Some(0), "explain within 55 s: {}", r.stderr);
     let out = String::from_utf8_lossy(&r.stdout).into_owned();
-    assert!(out.contains("could not follow it further: too far into the run ("), "{out}");
-    assert!(out.contains("left is a value of type i64 at 0x"), "the earlier lines stay:\n{out}");
+    assert!(out.lines().any(|l| l.starts_with("retrace:   could not follow it further: too far into the run (")), "{out}");
+    assert!(out.contains("retrace:   left is an integer at 0x"), "the earlier lines stay:\n{out}");
+    assert!(out.lines().any(|l| l.starts_with("retrace:   last write: ")), "{out}");
     assert!(out.lines().any(|l| l.starts_with("retrace:   ask: retrace debug ")), "{out}");
+}
+
+/// Three tests that fail alike, each with a loop of 100,000 instructions before the store it asserts on, and a budget, set by the seam, that the first
+/// one's chase nearly spends: the first is answered in full, and the others have their panic, operand and last write, which are never refused, and
+/// say why their chase did not go on.
+#[test]
+fn the_first_of_three_panics_is_answered_in_full() {
+    if skip("the_first_of_three_panics_is_answered_in_full") { return; }
+    let test = |name: &str| format!("    #[test]\n    fn {name}() {{\n        \
+        unsafe {{ std::arch::asm!(\"2:\", \"add {{i}}, {{i}}, #1\", \"cmp {{i}}, #8, lsl #12\", \"b.lo 2b\", i = inout(reg) 0u64 => _) }};\n        \
+        let mut acct = Account::new(500);\n        fees::charge(&mut acct, 400);\n        assert_eq!(acct.balance, 100);\n    }}\n");
+    let module = format!("#[cfg(test)]\nmod slow {{\n    use super::*;\n{}{}{}}}\n#[cfg(test)]\nmod tests {{", test("slow_a"), test("slow_b"), test("slow_c"));
+    let dir = copy_fixture(GETTER_MANIFEST, "explain-three");
+    let lib = dir.join("src/lib.rs");
+    let src = std::fs::read_to_string(&lib).unwrap();
+    let edited = src.replace("#[cfg(test)]\nmod tests {", &module);
+    assert_ne!(src, edited, "the fixture's text moved");
+    std::fs::write(&lib, edited).unwrap();
+    let (code, out) = cargo_in(&dir, &["test", "--offline", "--no-fail-fast", "--lib", "--", "slow", "--test-threads=1"], &[]);
+    assert_eq!(code, Some(101), "cargo's failing exit:\n{out}");
+    let pairs = saved_after_running(&out);
+    let (_, trace) = pairs.iter().find(|(r, _)| r.contains("unittests")).unwrap_or_else(|| panic!("{pairs:?}\n{out}"));
+    let r = util::run_bounded(util::bin(), &["debug", trace, "--script", "explain"], &[("RETRACE_EXPLAIN_STEPS", "150000")], 200);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    let text = String::from_utf8_lossy(&r.stdout).into_owned();
+    let blocks: Vec<&str> = text.split("retrace: panic on thread ").skip(1).collect();
+    assert_eq!(blocks.len(), 3, "{text}");
+    let want = format!("fees.rs:{}", getter_line("fees.rs", GETTER_BAD_STORE));
+    for (i, block) in blocks.iter().enumerate() {
+        for line in ["retrace:   in getter::slow::slow_", "retrace:   left is a value of type i64 at 0x"] {
+            assert!(block.lines().any(|l| l.starts_with(line)), "panic {i} has `{line}`:\n{text}");
+        }
+        let count = |start: &str| block.lines().filter(|l| l.starts_with(start)).count();
+        let written = block.lines().filter(|l| l.starts_with("retrace:   last write: ") && l.contains(&want)).count();
+        let stopped = count("retrace:   could not follow it further: too far into the run (");
+        assert_eq!((written, stopped), (1, usize::from(i > 0)), "panic {i}:\n{text}");
+        assert_eq!(count("retrace:   could not find the last write"), 0, "panic {i}:\n{text}");
+        if i == 0 { assert!(block.contains("retrace:   99 was computed from 3 values at "), "{text}"); }
+    }
+}
+
+/// A budget that the operand's first copy spends, in a program that relays the value through its own connections: the search at the relay is
+/// refused, and the chase stops with a line saying so, where it used to end the command as a bug of retrace's would. The budget is the least that
+/// gets the chase's first window made.
+#[test]
+fn a_budget_spent_at_a_relay_in_the_program_stops_the_chase_there() {
+    if !lldb_runs() { return util::announce("SKIPPED a_budget_spent_at_a_relay_in_the_program: lldb did not run. This gate did NOT run."); }
+    let (rec, trace) = util::record_dynamic_args(retrace_guest::TCPCHASE, &["relay"]);
+    assert_eq!(rec.code, 101, "record: {}", rec.stderr);
+    let trace = trace.to_str().unwrap();
+    let text = util::explain_under(trace, 500);
+    let at = text.iter().position(|l| l.starts_with("retrace:   last write: tcpchase::main at ")).unwrap_or_else(|| panic!("{}", text.join("\n")));
+    assert!(text[at..].iter().any(|l| l.starts_with(util::TOO_FAR_LINE)), "{}", text.join("\n"));
+    assert!(!text.iter().any(|l| l.starts_with("retrace:   received from ")), "{}", text.join("\n"));
+    let _ = std::fs::remove_file(trace);
 }
 
 /// The program's own copy (`snapshot` copies the balance field by field): its line is printed before the origin,
@@ -369,10 +428,11 @@ fn a_byte_at_the_end_of_a_long_copy_is_the_programs_constant() {
     if !lldb_runs() { util::announce("SKIPPED a_byte_at_the_end_of_a_long_copy_is_the_programs_constant: lldb did not run. This gate did NOT run."); return; }
     let (op, text) = tcpchase("block");
     let [step] = op["origin"]["steps"].as_array().unwrap_or_else(|| panic!("no steps:\n{text}")).as_slice() else { panic!("one step:\n{text}") };
-    assert_eq!((step["kind"].as_str(), step["value"].as_str(), step["function"].as_str()), (Some("constant"), Some("9"), Some("_platform_memmove")), "{step}");
-    assert_eq!(step["lines"][0]["line"].as_u64(), Some(tcpchase_line("// BLOCK")), "{step}");
-    let said = format!("retrace:   9 is a constant in the code of _platform_memmove, called from tcpchase::main at {}:{}", step["lines"][0]["file"].as_str().unwrap(), tcpchase_line("// BLOCK"));
-    assert!(text.lines().any(|l| l == said), "{said}:\n{text}");
+    assert_eq!((step["kind"].as_str(), step["value"].as_str()), (Some("constant"), Some("9")), "{step}");
+    assert_eq!((step["function"].as_str(), step["read_in"].as_str(), &step["lines"]), (Some("tcpchase::main"), Some("_platform_memmove"), &serde_json::json!([])), "{step}");
+    assert!(text.lines().any(|l| l == "retrace:   9 is a constant in the code of tcpchase::main"), "{text}");
+    let copied = format!("tcpchase.rs:{} on thread 0, (", tcpchase_line("// BLOCK"));
+    assert!(text.lines().any(|l| l.starts_with("retrace:   copied by tcpchase::main at ") && l.contains(&copied)), "{text}");
 }
 
 /// The byte is the program's constant whichever of the C library's functions that copy a string copied it.
@@ -382,8 +442,11 @@ fn a_byte_copied_by_the_c_library_is_the_programs_constant() {
     for function in ["strcpy", "strncpy", "strlcpy", "memccpy"] {
         let (op, text) = tcpchase(&format!("copied {function}"));
         assert_eq!(steps_of(&op), ["constant 88"], "{function}:\n{text}");
-        assert!(text.contains(&format!("retrace:   88 is a constant in the code of _platform_{function}, called from tcpchase::copy_by at ")), "{function}:\n{text}");
-        assert_eq!(op["origin"]["steps"][0]["lines"][0]["line"].as_u64(), Some(tcpchase_line("// COPIED")), "{function}:\n{text}");
+        assert!(text.lines().any(|l| l == "retrace:   88 is a constant in the code of tcpchase::main"), "{function}:\n{text}");
+        let step = &op["origin"]["steps"][0];
+        assert_eq!((step["function"].as_str(), step["read_in"].as_str()), (Some("tcpchase::main"), Some(format!("_platform_{function}").as_str())), "{step}");
+        let copied = format!("tcpchase.rs:{} on thread 0, (", tcpchase_line("// COPIED"));
+        assert!(text.lines().any(|l| l.starts_with("retrace:   copied by tcpchase::copy_by at ") && l.contains(&copied)), "{function}:\n{text}");
     }
 }
 
@@ -493,4 +556,93 @@ fn a_constant_never_gets_its_neighbours_line() {
     let [step] = op["origin"]["steps"].as_array().unwrap().as_slice() else { panic!("one step: {op}") };
     assert_eq!((step["kind"].as_str(), step["function"].as_str(), &step["lines"]), (Some("constant"), Some("tcpchase::choose"), &serde_json::json!([])), "{op}");
     assert!(text.contains(&"retrace:   201 is a constant in the code of tcpchase::choose"), "{out}");
+}
+
+/// The optimised build of `s.w2 = c; s.w3 = a + b;` writes both fields with one `stp` that has the first statement's line. `explain` of the
+/// assert on the second names that line, which is not the one that wrote it, and says after the value that it may be the neighbour's. The
+/// build that is not optimised names the second statement and says nothing of the kind.
+#[test]
+fn explain_says_a_store_of_two_fields_may_have_its_neighbours_line() {
+    if !lldb_runs() { util::announce("SKIPPED explain_says_a_store_of_two_fields_may_have_its_neighbours_line: lldb did not run. This gate did NOT run."); return; }
+    let src = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../retrace-guest/rs/sharedline.rs")).unwrap();
+    let line_of = |marker: &str| 1 + src.lines().position(|l| l.ends_with(marker)).unwrap_or_else(|| panic!("{marker} not in sharedline.rs"));
+    for (program, optimised) in [(retrace_guest::SHAREDLINE_O, true), (retrace_guest::SHAREDLINE, false)] {
+        let (rec, trace) = util::record_dynamic(program);
+        assert_eq!(rec.code, 101, "record: {}", rec.stderr);
+        let (code, js, err) = debug(trace.to_str().unwrap(), &["--json", "--script", "explain"]);
+        assert_eq!(code, 0, "{err}");
+        let o: serde_json::Value = serde_json::from_str(js.lines().next().unwrap()).unwrap();
+        let lines: Vec<&str> = o["output"].as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect();
+        let text = lines.join("\n");
+        let at = lines.iter().position(|l| l.starts_with("retrace:   last write: ")).unwrap_or_else(|| panic!("no last write:\n{text}"));
+        let want = format!("sharedline.rs:{}", line_of(if optimised { "// FIRST" } else { "// SECOND" }));
+        assert!(lines[at].contains(&want), "{want}:\n{text}");
+        assert_eq!(lines[at + 1], "retrace:     value after: 5 (before: 0)", "{text}");
+        let lw = &o["panics"][0]["operand"]["last_write"];
+        if optimised {
+            let w2 = lw["store"]["address"].as_str().unwrap_or_else(|| panic!("no store: {o}"));
+            assert_eq!(lw["store"]["size"], 8, "{o}");
+            assert_eq!(lw["line_shared"], true, "{o}");
+            assert_eq!(lines[at + 2], format!("retrace:     one instruction wrote this and what is beside it (8 bytes at {w2}), so the line may be the neighbour's"), "{text}");
+            assert_eq!(text.matches("beside it").count(), 1, "{text}");
+        } else {
+            assert!(lw.get("store").is_none() && lw.get("line_shared").is_none(), "{o}");
+            assert!(!text.contains("beside it"), "{text}");
+        }
+        let _ = std::fs::remove_file(&trace);
+    }
+}
+
+/// `explain` of `SHAREDLINE_O <mode>`: its JSON, its text, and the recording.
+fn sharedline(mode: &str) -> (serde_json::Value, Vec<String>, std::path::PathBuf) {
+    let (rec, trace) = util::record_dynamic_args(retrace_guest::SHAREDLINE_O, &[mode]);
+    assert_eq!(rec.code, 101, "record: {}", rec.stderr);
+    let (code, js, err) = debug(trace.to_str().unwrap(), &["--json", "--script", "explain"]);
+    assert_eq!(code, 0, "{err}");
+    let o: serde_json::Value = serde_json::from_str(js.lines().next().unwrap()).unwrap();
+    let text = o["output"].as_array().unwrap().iter().map(|l| l.as_str().unwrap().to_string()).collect();
+    (o, text, trace)
+}
+
+/// Whether a last write of the JSON says that its line may be a neighbour's: both fields, or neither.
+fn says_shared(lw: &serde_json::Value) -> bool {
+    assert!(lw.is_object(), "no last write: {lw}");
+    assert_eq!(lw.get("store").is_some(), lw.get("line_shared").is_some(), "{lw}");
+    lw.get("store").is_some()
+}
+
+/// A temporary of the assert's own is stored beside the other side's, by one instruction, and `explain` names no last write for it: its JSON says nothing
+/// of a neighbour either. `last-write` on the same bytes does name that store, and says so, in the text and in the JSON.
+#[test]
+fn explain_says_nothing_of_a_neighbour_in_the_json_of_a_temporary() {
+    if !lldb_runs() { util::announce("SKIPPED explain_says_nothing_of_a_neighbour_in_the_json_of_a_temporary: lldb did not run. This gate did NOT run."); return; }
+    let (o, text, trace) = sharedline("temporary");
+    let (op, all) = (&o["panics"][0]["operand"], text.join("\n"));
+    assert_eq!(op["temporary"], true, "{op}\n{all}");
+    assert!(!all.contains("beside it") && !all.contains("retrace:   last write: "), "{all}");
+    assert!(!says_shared(&op["last_write"]), "no line is printed for the temporary: {op}\n{all}");
+    assert!(!says_shared(&op["origin"]["last_write"]), "no line is printed for the temporary: {op}\n{all}");
+    let at = &o["panics"][0]["position"];
+    let script = format!("goto {} {}; last-write {} 4", at[0], at[1], op["address"].as_str().unwrap());
+    let (code, js, err) = debug(trace.to_str().unwrap(), &["--json", "--script", &script]);
+    assert_eq!(code, 0, "{err}");
+    let lw: serde_json::Value = serde_json::from_str(js.lines().last().unwrap()).unwrap();
+    assert!(says_shared(&lw), "the store is a wide one: {lw}");
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// The operand is a field of a copy made sixteen bytes at once: `explain` names that store as a copy, with no word of a neighbour, and its JSON has none.
+/// Behind the copy is the `stp` of the two fields, which is the last write it names, with the line and the fields.
+#[test]
+fn explain_says_nothing_of_a_neighbour_in_the_json_of_a_copy() {
+    if !lldb_runs() { util::announce("SKIPPED explain_says_nothing_of_a_neighbour_in_the_json_of_a_copy: lldb did not run. This gate did NOT run."); return; }
+    let (o, text, trace) = sharedline("copied");
+    let _ = std::fs::remove_file(&trace);
+    let (op, all) = (&o["panics"][0]["operand"], text.join("\n"));
+    assert!(text.iter().any(|l| l.starts_with("retrace:   copied by sharedline::keep ")), "{all}");
+    assert_eq!(op["last_write"]["function"], "sharedline::keep", "{op}\n{all}");
+    assert!(!says_shared(&op["last_write"]), "no line is printed for the copy: {op}\n{all}");
+    assert_eq!(op["origin"]["last_write"]["function"], "sharedline::fill", "{op}\n{all}");
+    assert!(says_shared(&op["origin"]["last_write"]), "{op}\n{all}");
+    assert_eq!(text.iter().filter(|l| l.contains("beside it")).count(), 1, "{all}");
 }

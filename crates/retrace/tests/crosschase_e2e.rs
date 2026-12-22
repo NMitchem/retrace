@@ -189,9 +189,8 @@ struct Hop { offset: u64, send: &'static str, parked: bool }
 enum Stop {
     /// `origin.stopped` is absent.
     No,
-    /// The instruction budget of one leg ran out in the leg that named the answer: the known limit of the late byte of `pieces`, which is
-    /// the line of the store all the same.
-    Budget,
+    /// The value that the store at the end wrote is a constant in the code of this function, which the chase says in a step after the crossings.
+    Constant(&'static str, &'static str),
     /// The chase crossed as often as it may and refused one more: the last leg is in `end`'s recording at the read of the next crossing,
     /// and its copy at `end` is the last one in that recording.
     Crossings,
@@ -212,7 +211,14 @@ fn check_with(mode: &str, build: Build, hops: &[Hop], end: &str, stop: Stop) {
     let Some(run) = explained(mode, build) else { return };
     let (o, text) = (&run.json["panics"][0]["operand"]["origin"], &run.text);
     let steps = o["steps"].as_array().unwrap_or_else(|| panic!("no steps in the answer:\n{}", text.join("\n")));
-    assert_eq!(steps.len(), hops.len(), "the crossings:\n{}", text.join("\n"));
+    let past = usize::from(matches!(stop, Stop::Constant(..)));
+    assert_eq!(steps.len(), hops.len() + past, "the crossings:\n{}", text.join("\n"));
+    if let Stop::Constant(value, function) = stop {
+        let made = &steps[hops.len()];
+        assert_eq!((made["kind"].as_str(), made["value"].as_str(), made["function"].as_str()), (Some("constant"), Some(value), Some(function)), "{made}");
+        let said = format!("retrace:   {value} is a constant in the code of {function}");
+        assert_eq!(text.iter().filter(|l| **l == said).count(), 1, "{said}:\n{}", text.join("\n"));
+    }
     // The recordings, in order, from the recordings' own landmarks: each crossing's reader is where the one before went.
     let mut reader = run.root.clone();
     let mut at_text = 0;
@@ -262,8 +268,7 @@ fn check_with(mode: &str, build: Build, hops: &[Hop], end: &str, stop: Stop) {
     assert!(text[at_text..].iter().any(|l| l.starts_with("retrace:   ") && l.contains(&format!("crosschase.rs:{line}"))), "the text names {end}'s line {line} after the last crossing:\n{}", text.join("\n"));
     // Why it stopped, if it did: what the known limit of the row says, in the JSON and in the text, and nothing else crossed.
     match (stop, o.get("stopped")) {
-        (Stop::No, None) => {}
-        (Stop::Budget, Some(why)) => assert!(why.as_str().is_some_and(|w| w.starts_with("too far into the run")), "{why}"),
+        (Stop::No | Stop::Constant(..), None) => {}
         (Stop::Crossings, Some(why)) => {
             let want = format!("it crossed from one program to another more than {CROSSINGS_MAX} times");
             assert_eq!(why, &want, "{o}");
@@ -272,7 +277,7 @@ fn check_with(mode: &str, build: Build, hops: &[Hop], end: &str, stop: Stop) {
             assert_eq!(o["last_write"]["kind"], "syscall", "the leg ended at the read the next crossing would have been made at: {}", o["last_write"]);
             assert!(o["last_write"]["received"]["outside"] == true && o["last_write"].get("sent").is_some_and(|s| !s.is_null()), "{}", o["last_write"]);
         }
-        (_, found) => panic!("origin.stopped is {found:?} where the row expects {}", match stop { Stop::No => "none", Stop::Budget => "the budget", Stop::Crossings => "the limit on crossings" }),
+        (_, found) => panic!("origin.stopped is {found:?} where the row expects {}", match stop { Stop::No | Stop::Constant(..) => "none", Stop::Crossings => "the limit on crossings" }),
     }
     // `ask:` is the command, as printed, that opens the last recording at the answer: the copy or write where the program made the value, or, for
     // a chase that was cut short, the read where it stopped.
@@ -281,7 +286,7 @@ fn check_with(mode: &str, build: Build, hops: &[Hop], end: &str, stop: Stop) {
     let words = ask.strip_prefix("retrace:   ask: retrace debug ").unwrap_or_else(|| panic!("{ask}"));
     let (path, script) = words.split_once(" --script ").unwrap_or_else(|| panic!("{ask}"));
     assert_eq!(path, last_s, "{ask}");
-    let (n, k) = if matches!(stop, Stop::Crossings) { position(&o["last_write"]) } else { position(holder) };
+    let (n, k) = match stop { Stop::Crossings => position(&o["last_write"]), Stop::Constant(..) => position(&steps[hops.len()]), Stop::No => position(holder) };
     let script = script.trim_matches('\'');
     assert_eq!(script, format!("goto {n} {k}; bt"), "the answer's own position");
     let (code, out, err) = debug(Path::new(path), &["--script", script]);
@@ -315,10 +320,10 @@ rows! {
     killed_in_the_optimised_build: "killed", Build::Optimised, [hop(5, "COPYSEND")], "WRONGSTR";
 }
 
-// `pieces` names the store of the late byte, but the leg that found it ran out of its instruction budget on the way (the store is 328,281
-// instructions into the call), so `origin.stopped` says so. That is the limit as it is; a larger budget changes this assertion and nothing else.
-#[test] fn pieces_in_the_debug_build() { check_with("pieces", Build::Debug, &[piece(3 << 20, "PIECESEND")], "LATEBYTE", Stop::Budget); }
-#[test] fn pieces_in_the_optimised_build() { check_with("pieces", Build::Optimised, &[piece(3 << 20, "PIECESEND")], "LATEBYTE", Stop::Budget); }
+// `pieces` follows the late byte to the store that wrote it, 328,281 instructions into the call, and says that what was stored, 'z', is a constant.
+const LATE: Stop = Stop::Constant("122", "crosschase::serve_pieces");
+#[test] fn pieces_in_the_debug_build() { check_with("pieces", Build::Debug, &[piece(3 << 20, "PIECESEND")], "LATEBYTE", LATE); }
+#[test] fn pieces_in_the_optimised_build() { check_with("pieces", Build::Optimised, &[piece(3 << 20, "PIECESEND")], "LATEBYTE", LATE); }
 
 /// The crossings of `bounce <rounds>` that `explain` makes, newest first: each round trip is the server's send of the name (the client reads
 /// it) and the client's send of it before that (the server reads it), both at the same byte of their direction of the stream, `11 * round + 5`.
@@ -513,13 +518,18 @@ impl Answer {
 
     /// The value of `step` is in the code of the program's `function`: `what` says how. The debug info has no line of its own for such an instruction, so
     /// neither the text nor the step names one.
-    fn in_the_code(&self, step: &serde_json::Value, value: &str, what: &str, function: &str) {
+    fn in_the_code(&self, step: &serde_json::Value, value: &str, what: &str, function: &str) { self.in_the_code_read_in(step, value, what, function, function); }
+
+    /// The same, where `reader` read it at an address that `function` made.
+    fn in_the_code_read_in(&self, step: &serde_json::Value, value: &str, what: &str, function: &str, reader: &str) {
+        let read_in = (reader != function).then(|| format!("crosschase::{reader}"));
+        assert_eq!(step["read_in"].as_str(), read_in.as_deref(), "{step}");
         assert_eq!((step["value"].as_str(), step["function"].as_str()), (Some(value), Some(format!("crosschase::{function}").as_str())), "{step}");
         assert_eq!(step["lines"], serde_json::json!([]), "{step}");
         let line = format!("retrace:   {value} {what} in the code of crosschase::{function}");
         let found: Vec<usize> = (0..self.run.text.len()).filter(|&i| self.run.text[i] == line).collect();
         assert_eq!(found.len(), 1, "{line:?} is said once:\n{}", self.text());
-        self.under(found[0] + 1, step, function);
+        self.under(found[0] + 1, step, reader);
     }
 
     /// The value of `step` was computed in the program's `function` by an instruction with no line to go by: the text ends ` in F`, and the step lists no line.
@@ -737,17 +747,19 @@ fn folded(build: Build) {
         Build::Optimised => { a.kinds(&[], &["computed"]); assert_eq!((step["value"].as_str(), from), (Some("'7'"), vec!["'\\u{3}'", "'\\u{5}'"]), "{step}"); }
     }
     a.names_only(&["FOLDED", "FOLDEDTEXT"]);
+    // The optimised build writes the four bytes of the text at once, and one of them was asked about.
+    assert_eq!(shared_lines(&a.run.text), if build == Build::Debug { vec![] } else { vec![4] }, "{}", a.text());
     assert_eq!(a.run.text.iter().filter(|l| l.contains("computed from") && l.ends_with(&format!("crosschase.rs:{}:", marker_line("FOLDED")))).count(), 1, "{}", a.text());
 }
 #[test] fn a_digit_that_no_register_held_in_the_debug_build() { folded(Build::Debug); }
 #[test] fn a_digit_that_no_register_held_in_the_optimised_build() { folded(Build::Optimised); }
 
 /// A string of two-byte characters is read as a table of pairs of digits is, and its '1' is at index 1: the counter is not the number. The answer is the
-/// function that read the character.
+/// function that has the string, and the one that read the character is under it.
 fn copied(build: Build) {
     let Some(a) = computed("copied", build) else { return };
     a.kinds(&[], &["table"]);
-    a.in_the_code(&a.after[0], "'1'", "was read from a table", "tagged");
+    a.in_the_code_read_in(&a.after[0], "'1'", "was read from a table", "serve_computed", "tagged");
     a.names_only(&[]);
     assert!(!a.run.text.iter().any(|l| !l.contains("called from") && l.contains(&format!("crosschase.rs:{}", marker_line("COUNTER")))), "the counter's line:\n{}", a.text());
 }
@@ -1053,6 +1065,13 @@ fn large(build: Build) {
     let at = a.at_line(step, "LARGE", "4 was computed from 2", "");
     a.under(at + 1, step, "large");
     a.in_the_code(&a.after[1], "2", "is a constant", "stored");
+    // The optimised build's text is written four bytes at once, of which one was asked about, and `stored`'s `route`, four bytes, with four beside it.
+    assert_eq!(shared_lines(&a.run.text), if build == Build::Debug { vec![] } else { vec![4, 8] }, "{}", a.text());
+    // The last write the chase ended at is in the server's recording, and its JSON has the fields there as the text has the line.
+    let lw = &a.run.json["panics"][0]["operand"]["origin"]["last_write"];
+    assert_ne!(lw["recording"], serde_json::Value::Null, "in the server's recording: {lw}");
+    let want = (build == Build::Optimised).then(|| (serde_json::json!(8), serde_json::json!(true)));
+    assert_eq!(lw.get("store").map(|s| (s["size"].clone(), lw["line_shared"].clone())), want, "{lw}");
 }
 #[test] fn a_number_at_an_odd_address_is_followed_by_its_first_byte_in_the_debug_build() { large(Build::Debug); }
 #[test] fn a_number_at_an_odd_address_is_followed_by_its_first_byte_in_the_optimised_build() { large(Build::Optimised); }
@@ -1070,6 +1089,18 @@ fn stopped(run: &Run) -> &str {
     let why = run.json["panics"][0]["operand"]["origin"]["stopped"].as_str().unwrap_or_else(|| panic!("it did not stop:\n{}", run.text.join("\n")));
     assert_eq!(run.text.iter().filter(|l| **l == format!("retrace:   could not follow it further: {why}")).count(), 1, "{}", run.text.join("\n"));
     why
+}
+
+/// The stores that `text` says may have a neighbour's line, by how many bytes each wrote: each is said under the value of a last write. Only the
+/// optimised build writes more than the chase asked about with one instruction.
+fn shared_lines(text: &[String]) -> Vec<u64> {
+    text.iter().enumerate().filter(|(_, l)| l.contains("what is beside it")).map(|(i, l)| {
+        assert!(text[i - 1].starts_with("retrace:     value after: "), "not under a value:\n{}", text.join("\n"));
+        let said = l.strip_prefix("retrace:     one instruction wrote this and what is beside it (").and_then(|r| r.strip_suffix("), so the line may be the neighbour's"));
+        let (size, at) = said.and_then(|r| r.split_once(" bytes at 0x")).unwrap_or_else(|| panic!("{l}"));
+        assert!(u64::from_str_radix(at, 16).is_ok(), "{l}");
+        size.parse().unwrap_or_else(|_| panic!("{l}"))
+    }).collect()
 }
 
 /// The lines of `step`'s JSON.
@@ -1143,6 +1174,8 @@ fn halves(build: Build) {
     assert_eq!((constant["kind"].as_str(), constant["value"].as_str(), constant["function"].as_str()), (Some("constant"), Some("201"), Some("crosschase::halves")), "{text}");
     assert_eq!(run.json["panics"][0]["operand"]["origin"]["last_write"]["line"].as_u64(), Some(marker_line("LOWER")), "{text}");
     assert!(!text.contains(&format!("crosschase.rs:{} ", marker_line("UPPER"))), "{text}");
+    // The optimised build writes both halves with one instruction.
+    assert_eq!(shared_lines(&run.text), if build == Build::Debug { vec![] } else { vec![8] }, "{text}");
 }
 #[test] fn a_number_written_in_halves_is_its_lower_halfs_in_the_debug_build() { halves(Build::Debug); }
 #[test] fn a_number_written_in_halves_is_its_lower_halfs_in_the_optimised_build() { halves(Build::Optimised); }
@@ -1165,6 +1198,7 @@ fn halfread(build: Build) {
     let [_, constant] = steps.as_slice() else { panic!("two steps:\n{text}") };
     assert_eq!((constant["kind"].as_str(), constant["value"].as_str(), constant["function"].as_str()), (Some("constant"), Some("201"), Some("crosschase::halves")), "{text}");
     assert_eq!(run.json["panics"][0]["operand"]["origin"]["last_write"]["line"].as_u64(), Some(marker_line("LOWER")), "{text}");
+    assert_eq!(shared_lines(&run.text), if build == Build::Debug { vec![] } else { vec![8] }, "{text}");
 }
 #[test] fn a_number_half_read_is_its_stores_in_the_debug_build() { halfread(Build::Debug); }
 #[test] fn a_number_half_read_is_its_stores_in_the_optimised_build() { halfread(Build::Optimised); }
@@ -1310,7 +1344,7 @@ fn a_sum_in_simd_registers_stops_and_says_so() {
     let at = &run.json["panics"][0]["operand"]["origin"]["stopped_at"];
     assert!(is_fixture(at) && at["function"] == "crosschase::summed", "{at}");
     assert_eq!(stopped(run), format!("it came from an instruction retrace does not follow, at {}:{}", at["file"].as_str().unwrap(), at["line"]));
-    assert!((marker_line("SUMMED1")..=marker_line("SUMMED10")).contains(&at["line"].as_u64().unwrap()), "{at}");
+    assert_eq!(at["line"].as_u64(), Some(marker_line("SUMMED10")), "{at}");
 }
 
 /// 20,000 instructions run between the line that computed the number and the store of it, all that time in a register: more than one window holds, so the
@@ -1323,13 +1357,83 @@ fn a_number_held_in_a_register_for_long_is_followed_to_its_line() {
     assert_eq!((step["value"].as_str(), step["inputs"][0]["value"].as_str(), lines_of(step)), (Some("7"), Some("1"), vec![marker_line("FAR")]), "{step}");
 }
 
-/// The same with 140,000 of them, which is more than the chase steps through, and with 80,000, which is less but leaves too little to make the window as long
-/// as that: it stops, and says why.
+/// The same with 80,000 and 140,000 of them, which the longest window, of 524,288, still holds.
+#[test]
+fn a_number_held_in_a_register_for_longer_is_followed_to_its_line() {
+    for mode in ["far 20000", "far 35000"] {
+        let Some((run, steps)) = alone(mode, Build::Optimised) else { return };
+        let text = run.text.join("\n");
+        let [step] = steps.as_slice() else { panic!("one step:\n{text}") };
+        assert_eq!((step["value"].as_str(), step["inputs"][0]["value"].as_str(), lines_of(step)), (Some("7"), Some("1"), vec![marker_line("FAR")]), "{step}");
+    }
+}
+
+/// With a million of them, more than the longest window holds: it stops, and says why.
 #[test]
 fn a_number_held_in_a_register_for_too_long_stops_and_says_so() {
-    for mode in ["far 35000", "far 20000"] {
-        let Some((run, steps)) = alone(mode, Build::Optimised) else { return };
-        assert!(steps.is_empty(), "{steps:?}");
-        assert!(stopped(run).starts_with("too far into the run (") && stopped(run).ends_with(" instructions)"), "{mode}: {}", stopped(run));
+    let Some((run, steps)) = alone("far 250000", Build::Optimised) else { return };
+    assert!(steps.is_empty(), "{steps:?}");
+    assert!(stopped(run).starts_with("too far into the run (") && stopped(run).ends_with(" instructions)"), "{}", stopped(run));
+}
+
+/// A budget that runs out between two searches stops the chase with a line saying so, wherever the second search is made. Each row finds the budget
+/// that just gets as far as the step before, so that nothing is left for the search after it.
+///
+/// Here the search is the one made at a relay: the front server only sent on what the back server sent, so the chase into it has to ask again.
+#[test]
+fn a_budget_spent_at_a_relay_in_another_program_stops_the_chase_there() {
+    if !lldb_runs() { return util::announce("SKIPPED crosschase a_budget_spent_at_a_relay: lldb did not run. This gate did NOT run."); }
+    let (_dir, root, _kids) = record("sibling", Build::Debug, true, "spent-relay");
+    let root = root.to_str().unwrap();
+    let text = util::explain_under(root, util::budgets_around(root, "retrace:   in that recording: sent by ").1);
+    let at = text.iter().position(|l| l.starts_with("retrace:   in that recording: sent by ")).unwrap();
+    assert!(text[at + 1].starts_with(util::TOO_FAR_LINE), "{}", text.join("\n"));
+}
+
+/// Here it is the search for what stood where the sign of a number was read, made before the chase crosses.
+#[test]
+fn a_budget_spent_at_the_sign_of_a_number_stops_the_chase_there() {
+    if !lldb_runs() { return util::announce("SKIPPED crosschase a_budget_spent_at_the_sign: lldb did not run. This gate did NOT run."); }
+    let (_dir, root, _kids) = record("negative", Build::Optimised, true, "spent-sign");
+    let root = root.to_str().unwrap();
+    let text = util::explain_under(root, util::budgets_around(root, "retrace:   it came from another program over ").1);
+    let at = text.iter().position(|l| l.starts_with("retrace:   it came from another program over ")).unwrap();
+    assert!(text[at + 1].starts_with(util::TOO_FAR_LINE), "{}", text.join("\n"));
+    assert!(!text.iter().any(|l| l.starts_with("retrace:   in that recording")), "{}", text.join("\n"));
+}
+
+/// Here it is one of the searches that settle what a computed number was made from: an entry of a table that the program wrote.
+#[test]
+fn a_budget_spent_settling_what_a_number_was_made_from_stops_the_chase_there() {
+    if !lldb_runs() { return util::announce("SKIPPED crosschase a_budget_spent_settling: lldb did not run. This gate did NOT run."); }
+    let (_dir, root, _kids) = record("tallied", Build::Debug, false, "spent-settle");
+    let root = root.to_str().unwrap();
+    let said = "retrace:   201 was computed from 200 at ";
+    let text = util::explain_under(root, util::budgets_around(root, said).0);
+    assert!(!text.iter().any(|l| l.starts_with(said)), "{}", text.join("\n"));
+    let at = text.iter().position(|l| l.starts_with("retrace:   last write: ")).expect("the store of the number");
+    assert_eq!(text.iter().skip(at).filter(|l| l.starts_with(util::TOO_FAR_LINE)).count(), 1, "{}", text.join("\n"));
+}
+
+/// The children are summarised, which can take half of the time, only after the lines that do not need them: a child's recording that appears once
+/// the panic's lines are out is still listed.
+#[test]
+fn the_panics_lines_come_before_the_children_are_summarised() {
+    use std::io::BufRead;
+    if !lldb_runs() { return util::announce("SKIPPED crosschase the_panics_lines_come_before_the_children: lldb did not run. This gate did NOT run."); }
+    let (dir, root, kids) = record("far 5000", Build::Optimised, false, "latechild");
+    assert!(kids.is_empty(), "{kids:?}");
+    let mut c = std::process::Command::new(util::bin());
+    c.args(["debug", root.to_str().unwrap(), "--script", "explain"]).env_clear().stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::inherit());
+    let mut child = c.spawn().expect("spawn");
+    let mut said = Vec::new();
+    for l in std::io::BufReader::new(child.stdout.take().unwrap()).lines() {
+        let l = l.unwrap();
+        if l.starts_with("retrace:   in ") && said.iter().all(|s: &String| !s.starts_with("retrace:   in ")) {
+            std::fs::copy(&root, dir.join("t.bin.child-99999.retrace")).unwrap();
+        }
+        said.push(l);
     }
+    assert!(child.wait().unwrap().success(), "{said:?}");
+    assert!(said.iter().any(|l| l.starts_with("retrace: child 99999 ")), "{}", said.join("\n"));
 }

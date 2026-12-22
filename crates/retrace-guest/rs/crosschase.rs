@@ -477,7 +477,8 @@ extern "C" { fn cbrt(x: f64) -> f64; }
 #[inline(never)]
 fn alone(mode: &str, rounds: u64) -> Option<(i64, i64)> {
     let pause = || println!("."); // a system call
-    let mut n = black_box(match mode { "drifted" | "quietly" => 12, "far" | "indexed" | "farindex" => 1, "masked" => 201, "paired" => 5, _ => 0 }); // MASKEDWRONG
+    // Each has a `black_box` of its own: with one around the match, an optimised build may take the number by a select, and then a comparison made it.
+    let mut n = match mode { "drifted" | "quietly" => black_box(12), "far" | "indexed" | "farindex" => black_box(1), "masked" => black_box(201), "paired" => black_box(5), _ => black_box(0) }; // MASKEDWRONG
     let of = black_box([1, 20, 300, 4000, 50000, 6, 70, 800, 9000, 10000]);
     let limit = black_box(&CODES[2]);
     if mode == "fresh" {

@@ -55,6 +55,15 @@ fn main() {
         .status().expect("clang spinloop");
     assert!(status.success(), "spinloop guest build failed");
 
+    // longspin: two stores side by side and a `gettimeofday`, then 600,000 instructions with no system call (M67).
+    let src = format!("{}/asm/longspin.s", env!("CARGO_MANIFEST_DIR"));
+    let bin = format!("{out}/longspin");
+    println!("cargo:rerun-if-changed={src}");
+    let status = Command::new("clang")
+        .args(["-arch","arm64","-nostdlib","-static","-Wl,-e,_start","-o",&bin,&src])
+        .status().expect("clang longspin");
+    assert!(status.success(), "longspin guest build failed");
+
     // Fixture file with known contents.
     let fixture = format!("{out}/fixture.txt");
     std::fs::write(&fixture, b"retrace-m1-fixture\n").unwrap();
@@ -953,6 +962,18 @@ fn main() {
         assert!(status.success(), "{name} guest build failed");
     }
 
+    // sharedline: M67 — two statements that an optimised build writes with one store, `-g` and `-g -O`.
+    for (name, flags) in [("sharedline", &["-g"][..]), ("sharedline_o", &["-g", "-O"][..])] {
+        let src = format!("{}/rs/sharedline.rs", env!("CARGO_MANIFEST_DIR"));
+        let bin = format!("{out}/{name}");
+        println!("cargo:rerun-if-changed={src}");
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+        let status = Command::new(rustc)
+            .args(["--target", "aarch64-apple-darwin"]).args(flags).args(["-o", &bin, &src])
+            .status().unwrap_or_else(|e| panic!("rustc {name}: {e}"));
+        assert!(status.success(), "{name} guest build failed");
+    }
+
     // operand: M67 — where an optimised build leaves the address of a failed assert's operand. Opt level 3, which drops the arguments it knows.
     for (name, flags) in [("operand", &["-g"][..]), ("operand_o", &["-g", "-C", "opt-level=3"][..])] {
         let src = format!("{}/rs/operand.rs", env!("CARGO_MANIFEST_DIR"));
@@ -987,6 +1008,29 @@ fn main() {
         let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
         let status = Command::new(rustc)
             .args(["--target", "aarch64-apple-darwin"]).args(flags).args(["-o", &bin, &src])
+            .status().unwrap_or_else(|e| panic!("rustc {name}: {e}"));
+        assert!(status.success(), "{name} guest build failed");
+    }
+
+    // fields: M67 — values that share a register or a word with others. The C parts are objects beside the program, where their debug info stays: one is not
+    // optimised, and one is, tuned for gdb, so that its compile unit does not say it.
+    let mut objects = Vec::new();
+    for (name, flags) in [("fields_kind", ["-g", "-O0"]), ("fields_pick", ["-ggdb", "-O2"])] {
+        let (src, object) = (format!("{}/c/{name}.c", env!("CARGO_MANIFEST_DIR")), format!("{out}/{name}.o"));
+        println!("cargo:rerun-if-changed={src}");
+        let status = Command::new("clang")
+            .args(["-target", "arm64-apple-macos", "-c"]).args(flags).args(["-o", &object, &src])
+            .status().unwrap_or_else(|e| panic!("clang {name}: {e}"));
+        assert!(status.success(), "{name} guest build failed");
+        objects.push(format!("link-arg={object}"));
+    }
+    for (name, flags) in [("fields", &["-g"][..]), ("fields_o", &["-g", "-O"][..])] {
+        let src = format!("{}/rs/fields.rs", env!("CARGO_MANIFEST_DIR"));
+        let bin = format!("{out}/{name}");
+        println!("cargo:rerun-if-changed={src}");
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+        let status = Command::new(rustc)
+            .args(["--target", "aarch64-apple-darwin"]).args(flags).args(["-C", &objects[0], "-C", &objects[1], "-o", &bin, &src])
             .status().unwrap_or_else(|e| panic!("rustc {name}: {e}"));
         assert!(status.success(), "{name} guest build failed");
     }

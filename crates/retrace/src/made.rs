@@ -46,6 +46,25 @@ pub enum Source { Memory(Input), Constant { at: usize } }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Given { pub source: Source, pub bytes: Vec<u8>, pub shown: String, pub expected: bool }
 
+/// The word that an input is the `low` lowest bytes of, where that is not known to have been one number: it can be a number that lost the rest (`500 as u8`),
+/// and it can be a struct that is held in a register. `value` is the word as a number, and `size` its bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bottom { pub value: String, pub size: u64, pub low: u64 }
+
+impl Bottom {
+    /// `None` where the word is the same number as its `low` first bytes, which then is all there is to show.
+    pub fn new(word: &[u8], low: usize, signed: Option<bool>) -> Option<Bottom> {
+        let part = word.get(..low).filter(|part| part.len() < word.len())?;
+        if le(part) == le(word) || Num::read(part, signed) == Num::read(word, signed) { return None; }
+        Some(Bottom { value: show(word, signed, false, false), size: word.len() as u64, low: low as u64 })
+    }
+
+    /// `the low byte of 500`.
+    pub fn said(&self) -> String {
+        match self.low { 1 => format!("the low byte of {}", self.value), n => format!("the low {n} bytes of {}", self.value) }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Made {
     /// The value itself is in the code: the step that makes it, `None` for the zero register.
@@ -76,7 +95,7 @@ pub enum Why {
 
 /// What is followed: a number, or one byte of text; and whether the number is signed, when that is known.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Value { Number { num: Num, signed: Option<bool> }, Byte(u8) }
+pub enum Value { Number { num: Num, size: u64, signed: Option<bool> }, Byte(u8) }
 
 /// Judge a finished trace of `value`. `inputs` are its memory inputs with the bytes each load read, in the order the caller wants
 /// them listed; `constants` are the constants it reached, in running order; `expected` is the number the assert expected.
@@ -91,12 +110,13 @@ pub fn judge(trace: &Trace, inputs: &[(Input, Vec<u8>)], constants: &[Constant],
         End::Unknown { .. } => return Made::Unfollowed(Why::Unknown),
         End::Done => {}
     }
-    let (number, signed, text_byte) = match value {
-        Value::Number { num, signed } => (Some(num), *signed, false),
-        Value::Byte(_) => (None, None, true),
+    let (number, wide, signed, text_byte) = match value {
+        Value::Number { num, size, signed } => (Some(num), *size > 1, *signed, false),
+        Value::Byte(_) => (None, false, None, true),
     };
-    // Whether an integer of `size` bytes is the number the assert expected. A byte of text is compared with no number.
-    let is_expected = |v: Option<u64>, size: usize| number.is_some() && expected.is_some_and(|e| v.is_some_and(|v| e.holds(v, size as u64)));
+    // Whether an integer of `size` bytes is the number the assert expected. A byte of text is compared with no number, and nor is a byte beside a wider number,
+    // which can be a character.
+    let is_expected = |v: Option<u64>, size: usize| number.is_some() && (size > 1 || !wide) && expected.is_some_and(|e| v.is_some_and(|v| e.holds(v, size as u64)));
     let input_given = |(input, bytes): &(Input, Vec<u8>)| Given {
         source: Source::Memory(*input),
         shown: show(bytes, signed, input.float, text_byte),
@@ -288,7 +308,7 @@ mod tests {
 
     fn num(n: i64) -> Num { Num { neg: n < 0, abs: n.unsigned_abs() } }
 
-    fn number(n: i64) -> Value { Value::Number { num: num(n), signed: None } }
+    fn number(n: i64) -> Value { Value::Number { num: num(n), size: 4, signed: None } }
 
     fn input(addr: u64, size: u64, at: usize) -> Input { Input { addr, size, at, float: false } }
 
@@ -297,6 +317,7 @@ mod tests {
     fn done() -> Trace {
         Trace {
             inputs: vec![], trail: vec![], bases: vec![], others: vec![], compared: vec![], zeros: vec![], cleared: vec![], float: false, seed: vec![], from: 0, end: End::Done,
+            parts: Default::default(), fixed: vec![], packed: vec![], cut: vec![], words: vec![],
         }
     }
 
@@ -408,7 +429,7 @@ mod tests {
         let bits = |float| (Input { float, ..input(0x9000, 4, 3) }, vec![7, 0, 0, 0]);
         assert!(matches!(judge(&t, &[bits(false)], &[], &Value::Byte(7), None), Made::Same(_)) && matches!(judge(&t, &[bits(true)], &[], &Value::Byte(7), None), Made::From(_)));
         // the sign is the operand's: 0xfffffffb is -5, or 4294967291 where it is unsigned
-        let signed = |s| Value::Number { num: num(4294967290), signed: s };
+        let signed = |s| Value::Number { num: num(4294967290), size: 4, signed: s };
         let Made::From(g) = judge(&t, &[int(0x9000, 4, 3, 0xffff_fffb)], &[], &signed(Some(false)), None) else { panic!() };
         assert_eq!(g.shown, "4294967291");
         let Made::From(g) = judge(&t, &[int(0x9000, 4, 3, 0xffff_fffb)], &[], &signed(Some(true)), None) else { panic!() };
@@ -455,6 +476,20 @@ mod tests {
             judge(&t, &[a.clone(), b.clone()], &[], &number(205), Some(&num(200))),
             Made::Several(vec![given_memory(a, "200", true), given_memory(b, "5", false)])
         );
+    }
+
+    /// A byte of a wider number is a character as often as a number, and '3' is 51. In a number of one byte it is a number too.
+    #[test]
+    fn a_byte_beside_a_wider_number_is_not_the_expected_one() {
+        let (a, b) = (int(0x9000, 1, 1, 51), int(0xa000, 2, 2, 51));
+        let mut t = done();
+        t.inputs = vec![a.0, b.0];
+        let several = |x, y| Made::Several(vec![given_memory(a.clone(), "51", x), given_memory(b.clone(), "51", y)]);
+        assert_eq!(judge(&t, &[a.clone(), b.clone()], &[], &number(50), Some(&num(51))), several(false, true));
+        let narrow = Value::Number { num: num(50), size: 1, signed: Some(false) };
+        assert_eq!(judge(&t, &[a.clone(), b.clone()], &[], &narrow, Some(&num(51))), several(true, true));
+        let Made::From(g) = judge(&done(), &[], &[constant(4, 51, 1)], &number(50), Some(&num(51))) else { panic!() };
+        assert!(!g.expected, "a constant that a load of one byte read");
     }
 
     #[test]
@@ -546,7 +581,7 @@ mod tests {
         // and a number is a number: the constant 98 that is not the number 99 is 98, and the constant 200 of a signed number is not a byte
         let Made::From(g) = judge(&done(), &[], &[constant(2, 98, 4)], &number(99), None) else { panic!("not the number") };
         assert_eq!(g.shown, "98");
-        let signed = Value::Number { num: num(5), signed: Some(true) };
+        let signed = Value::Number { num: num(5), size: 4, signed: Some(true) };
         let Made::From(g) = judge(&done(), &[], &[constant(2, 200, 4)], &signed, None) else { panic!("not the number") };
         assert_eq!(g.shown, "200");
         let float = Constant { at: 2, value: 0x62, size: 4, float: true };
@@ -677,5 +712,29 @@ mod tests {
         assert_eq!(of(&[(b"7.50", 2), (b"5", 0)]), None, "a digit of a fraction is no digit of a number, though alone it looks like one");
         assert_eq!(of(&[(b"abc", 1)]), None);
         assert_eq!(of(&[]), None);
+    }
+
+    /// 244 of 500 in one byte, 2025 of a date in two, and half of 8 bytes in four.
+    #[test]
+    fn an_input_is_the_low_bytes_of_the_word_it_was_in() {
+        let of = |word: u64, size: usize, low: usize, signed| Bottom::new(&word.to_le_bytes()[..size], low, signed);
+        let said = |word, size, low| of(word, size, low, None).map(|b| b.said());
+        assert_eq!(said(500, 4, 1).as_deref(), Some("the low byte of 500"));
+        assert_eq!(said(0x0b04_07e9, 4, 2).as_deref(), Some("the low 2 bytes of 184813545"));
+        assert_eq!(said(0x7_0000_0005, 8, 4).as_deref(), Some("the low 4 bytes of 30064771077"));
+        assert_eq!([said(500, 2, 1), said(500, 8, 1)], [Some("the low byte of 500".to_string()), Some("the low byte of 500".to_string())]);
+        // The word has the sign that the value has, and where that is not known 4 and 8 bytes can be negative, as an input that is a word is.
+        let minus = 0xffff_fe0c;
+        assert_eq!([None, Some(true), Some(false)].map(|signed| of(minus, 4, 1, signed).unwrap().value), ["-500", "-500", "4294966796"]);
+        assert_eq!(of(500, 4, 1, None), Some(Bottom { value: "500".into(), size: 4, low: 1 }));
+    }
+
+    /// Where the part is all that the word holds, there is one number to show.
+    #[test]
+    fn an_input_that_is_the_number_in_its_word_is_not_said_to_be_the_bottom_of_it() {
+        let of = |word: u64, size: usize, low: usize, signed| Bottom::new(&word.to_le_bytes()[..size], low, signed);
+        assert_eq!([of(244, 4, 1, None), of(2025, 8, 2, None), of(0, 4, 1, None), of(500, 4, 4, None)], [None, None, None, None]);
+        assert_eq!([of(0xffff_fff4, 4, 1, Some(true)), of(0xffff_fff4, 8, 4, None)], [None, None], "-12 in both, and the same bits with zeros above them");
+        assert!(of(0xffff_fff4, 4, 1, Some(false)).is_some(), "244 and 4294967284 are two numbers");
     }
 }

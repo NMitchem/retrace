@@ -15,10 +15,6 @@ fn leaves(lw: &J, held: &[u8]) -> bool {
     get_str(lw, "value_after").and_then(bytes_of_hex).is_none_or(|after| !after.is_empty() && held.starts_with(&after))
 }
 
-/// Whether the reason a leg ended is printed under its last write `lw`: always when it was that a place did not hold the value, and else where the write has
-/// no source line to go by.
-pub(super) fn says_why(why: &str, lw: &J) -> bool { why == MAY_NOT_BE || get(lw, "file").is_none_or(|f| *f == J::Null) }
-
 impl Exec {
     /// Err, with the reason to stop, unless the last write `lw` left the bytes `held` and, for a read of what this program itself sent, they were there to
     /// be sent. Moves the cursor.

@@ -1,0 +1,259 @@
+// A dynamically-linked program whose failing assert is on a value that shares a register or a word with others, or that the code has at an address. It is built
+// both ways, and its C parts (c/fields_kind.c, c/fields_pick.c) one way each.
+//
+//   fields kind     a bitfield of C's, 5 (KIND), in the same bytes as the fields beside it, which are of other numbers
+//   fields pick     a value that a comparison of C's chose, in a compile unit that is optimised and does not say so
+//   fields status   a struct of three fields that is returned in one register: `code` is 500, `level` was computed (LEVEL)
+//   fields octet    the last number of an address that the standard library parsed from text
+//   fields date     a struct of three fields that is returned in one register: 2 is added to a month (MONTH)
+//   fields same     201, behind a reference that the caller made (SAME)
+//   fields entry    an entry of a table (TABLE) behind a reference that the caller made
+//   fields apart    the same, by an index that is the distance between two references that another function made
+//   fields pending  a sum with an entry of an array of zeros (PENDING), which leaves the number that was computed (BALANCE)
+//   fields upper    a string's letters as capitals
+//   fields commas   the sum of the numbers in a text (COMMAS)
+//   fields answered one of two numbers of the code, which an optimised build takes by a select
+//   fields crossed  the bitfield of `kind`, with a system call between the function that fills it in and the one that reads it
+//   fields eighth   a number (EIGHTHFROM) that C shifts right (EIGHTH), with a system call before that
+//   fields level    `level` of the struct of `status`, with a system call after it is returned
+//   fields cast     a sum (TOTAL) that loses its upper bytes (CAST), with a system call before that
+//   fields digit    the last hexadecimal digit (DIGIT) of a number that was read from text
+//   fields lower    `a` of a struct of two that is returned in one register: it is 7, and `b` is a sum
+//   fields nextkind one more (NEXTKIND) than a member of the bitfield of `kind`, which is 1
+//   fields block    one more than a member of the bitfield of `kind`, which is copied with 12 bytes beside it before that
+//   fields rest     one more (REST) than the first four of those 12 bytes
+//   fields year     a struct of three fields that is passed in one register: 1 is added to a year (YEAR), which is the lower half of it
+//   fields years    the same, where the years of two structs are added
+//   fields months   the same, and the assert is on the month
+//   fields major    a sum of the lower of two bytes that an optimised build has in one constant of the code (0xb04)
+//   fields minor    the same of the higher
+use std::hint::black_box;
+use std::net::Ipv4Addr;
+
+extern "C" {
+    fn kind_of(length: *const u32) -> u32;
+    fn fill(h: *mut u32, length: *const u32);
+    fn kind_in(h: *const u32) -> u32;
+    fn eighth_of(n: *const u32) -> u32;
+    fn next_kind(length: *const u32) -> u32;
+    fn kind_after_a_copy(from: *const [u32; 4]) -> u32;
+    fn rest_after_a_copy(from: *const [u32; 4]) -> u32;
+    fn pick(s: *mut Picked, a: i64, b: i64, c: i64);
+}
+
+#[repr(C)]
+struct Picked { c: i64, b: i64, a: i64 }
+
+struct Status { code: u16, level: u8, kind: u8 }
+
+#[inline(never)]
+fn status(from: &Status) -> Status {
+    let level = from.level + 1; // LEVEL
+    Status { code: 500, level, kind: 0 }
+} // STATED
+
+struct Date { year: u16, month: u8, day: u8 }
+
+#[inline(never)]
+fn later(from: &Date) -> Date {
+    let month = from.month + 2; // MONTH
+    Date { year: from.year, month, day: from.day }
+} // DATED
+
+#[inline(never)]
+fn same(x: &i64) -> i64 {
+    *x
+}
+
+static TABLE: [i64; 4] = [7, 70, 201, 700];
+
+#[inline(never)]
+fn at(table: &[i64; 4], i: usize) -> i64 {
+    table[i]
+}
+
+#[inline(never)]
+fn distance() -> usize {
+    (black_box(&TABLE[2]) as *const i64 as usize - black_box(&TABLE) as *const _ as usize) / 8
+}
+
+struct Account { balance: i64, pending: [i64; 4] }
+
+#[inline(never)]
+fn charge(of: &i64, by: &i64) -> Account {
+    Account { balance: *of - *by, pending: [0; 4] } // BALANCE
+}
+
+#[inline(never)]
+fn left(a: &Account, i: usize) -> i64 {
+    a.balance + a.pending[i] // PENDING
+}
+
+#[inline(never)]
+fn sum_of(text: &str) -> u32 {
+    text.split(',').filter_map(|word| word.parse::<u32>().ok()).sum() // COMMAS
+}
+
+#[inline(never)]
+fn answered(ok: &bool) -> i64 {
+    if *ok { 200 } else { 503 }
+}
+
+#[inline(never)]
+fn total(of: &[i64; 6]) -> u32 {
+    (of[0] - 43) as u32 // TOTAL
+}
+
+#[inline(never)]
+fn cast(n: &u32) -> u8 {
+    *n as u8 // CAST
+}
+
+#[inline(never)]
+fn digit(n: &u32) -> u32 {
+    *n & 15 // DIGIT
+}
+
+struct Pair { a: u32, b: u32 }
+
+fn paired(n: &u32) -> Pair {
+    let b = *n + 20;
+    Pair { a: 7, b }
+}
+
+#[inline(never)]
+fn next_year(from: Date) -> Date {
+    let year = from.year + 1; // YEAR
+    Date { year, month: from.month, day: from.day }
+}
+
+#[inline(never)]
+fn since(by: Date, from: Date) -> Date {
+    let year = by.year + from.year;
+    Date { year, month: by.month + from.month, day: by.day + from.day }
+}
+
+struct Version { major: u8, minor: u8, patch: u8 }
+
+#[inline(never)]
+fn both(a: Version, b: Version) -> Version {
+    Version { major: a.major + b.major, minor: a.minor + b.minor, patch: a.patch + b.patch }
+}
+
+fn main() {
+    let mode = std::env::args().nth(1).unwrap_or_default();
+    let mut status_from = Status { code: 0, level: 0, kind: 0 };
+    status_from.level = black_box(6); // LEVELFROM
+    let date_from = black_box(Date { year: 2025, month: 4, day: 11 });
+    let numbers = black_box([500i64, 401, 2, 9, 6, 3]);
+    let pause = || println!("."); // a system call
+    match mode.as_str() {
+        "kind" => {
+            let length = black_box(40u32) + 2; // LENGTHFROM
+            pause();
+            assert_eq!(unsafe { kind_of(black_box(&length)) }, 4, "the kind"); // KINDASKED
+        }
+        "pick" => {
+            let mut s = Picked { c: 0, b: 0, a: 0 };
+            unsafe { pick(&mut s, numbers[3], numbers[4], numbers[5]) };
+            assert_eq!(s.b, 7, "the picked, beside {} and {}", s.a, s.c);
+        }
+        "status" => {
+            pause();
+            let s = black_box(status(black_box(&status_from)));
+            assert_eq!(s.code, 200, "the code, beside {} and {}", s.level, s.kind);
+        }
+        "octet" => {
+            let text = black_box(String::from("10.20.30.44")); // OCTETTEXT
+            pause();
+            let address: Ipv4Addr = text.parse().unwrap(); // OCTET
+            assert_eq!(address.octets()[3], 45, "the last number");
+        }
+        "date" => {
+            pause();
+            let d = black_box(later(&date_from));
+            assert_eq!(d.month, 5, "the month, beside {} and {}", d.year, d.day);
+        }
+        "same" => assert_eq!(same(&201), 200, "the number"), // SAME
+        "entry" => assert_eq!(at(&TABLE, black_box(1) + 1), 200, "the entry"), // ENTRY
+        "apart" => assert_eq!(at(&TABLE, distance()), 200, "the entry"),
+        "pending" => {
+            pause();
+            let a = charge(&numbers[0], &numbers[1]);
+            assert_eq!(left(black_box(&a), black_box(2)), 100, "what is left");
+        }
+        "upper" => assert_eq!(black_box("hello").to_uppercase(), "HELLo", "the capitals"), // UPPER
+        "commas" => {
+            let text = black_box(String::from("a,b,17,33")); // COMMASTEXT
+            pause();
+            assert_eq!(sum_of(&text), 51, "the sum");
+        }
+        "answered" => assert_eq!(answered(&black_box(false)), 200, "the answer"),
+        "crossed" => {
+            let (length, mut h) = (black_box(40u32) + 2, 0u32);
+            unsafe { fill(&mut h, black_box(&length)) };
+            pause();
+            assert_eq!(unsafe { kind_in(black_box(&h)) }, 4, "the kind");
+        }
+        "eighth" => {
+            let length = black_box(40u32) + 2; // EIGHTHFROM
+            pause();
+            assert_eq!(unsafe { eighth_of(black_box(&length)) }, 6, "an eighth of the length");
+        }
+        "level" => {
+            let s = black_box(status(black_box(&status_from)));
+            pause();
+            let level = black_box(&s).level;
+            assert_eq!(level, 8, "the level, beside {} and {}", s.code, s.kind);
+        }
+        "cast" => {
+            let n = total(&numbers);
+            pause();
+            assert_eq!(cast(black_box(&n)), 200, "the number");
+        }
+        "digit" => {
+            let n = u32::from_str_radix(&black_box(String::from("1c9")), 16).unwrap();
+            pause();
+            assert_eq!(digit(black_box(&n)), 8, "the digit");
+        }
+        "lower" => {
+            let five = black_box(5u32);
+            pause();
+            // Through a pointer, so that the optimiser does not know the 7 here.
+            let p = black_box(black_box(paired as fn(&u32) -> Pair)(&five));
+            assert_eq!(p.a, 0, "the lower half, beside {}", p.b);
+        }
+        "nextkind" => {
+            let length = black_box(40u32) + 2;
+            pause();
+            assert_eq!(unsafe { next_kind(black_box(&length)) }, 4, "the kind after");
+        }
+        "block" | "rest" => {
+            let (length, mut block) = (black_box(40u32) + 2, black_box([0u32, 9, 8, 7]));
+            unsafe { fill(&mut block[0], black_box(&length)) };
+            pause();
+            if mode == "block" { assert_eq!(unsafe { kind_after_a_copy(black_box(&block)) }, 4, "the kind after"); }
+            assert_eq!(unsafe { rest_after_a_copy(black_box(&block)) }, 4, "the number after");
+        }
+        "year" => {
+            pause();
+            let d = black_box(next_year(date_from));
+            assert_eq!(d.year, 2027, "the year, beside {} and {}", d.month, d.day);
+        }
+        "years" | "months" => {
+            let epoch = black_box(Date { year: 1970, month: 1, day: 2 });
+            pause();
+            let d = black_box(since(date_from, epoch));
+            if mode == "months" { assert_eq!(d.month, 6, "the month, beside {} and {}", d.year, d.day); }
+            assert_eq!(d.year, 2025, "the year, beside {} and {}", d.month, d.day);
+        }
+        "major" | "minor" => {
+            pause();
+            // Through a pointer, so that the optimiser does not know the sums.
+            let v = black_box(black_box(both as fn(Version, Version) -> Version)(Version { major: 4, minor: 11, patch: 0 }, Version { major: 1, minor: 2, patch: 0 }));
+            if mode == "major" { assert_eq!(v.major, 6, "the major version, beside {}", v.minor); }
+            assert_eq!(v.minor, 12, "the minor version, beside {} and {}", v.major, v.patch);
+        }
+        _ => panic!("no such mode: {}", mode),
+    }
+}
