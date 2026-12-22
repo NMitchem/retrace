@@ -445,8 +445,12 @@ pub enum Walk {
 }
 
 /// The register, and byte within it, that holds the value being followed.
-#[derive(Clone, Copy)]
-struct Loc { reg: Reg, off: u64 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Loc { pub reg: Reg, pub off: u64 }
+
+/// Where the value being followed lay just before a step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Spot { Mem(u64), Reg(Loc) }
 
 /// The registers of a load or store with the byte offset of each from the first one's address.
 pub(crate) fn laid_out(regs: &[(Reg, u8)]) -> Vec<(Reg, u64, u64)> {
@@ -497,9 +501,10 @@ pub(crate) fn loads_x(word: u32, r: u8) -> bool {
 /// copies and moves to the memory they were read from, or to the instruction that computed them. The window's
 /// instructions all ran on one thread, in order.
 ///
-/// `places` gets the memory it followed the value through, last first: the step that read it there, and the address. What nothing in the window wrote is not
-/// among them.
-pub fn walk(steps: &[Step], s: usize, a0: u64, size: u64, places: &mut Vec<(usize, u64)>) -> Result<Walk, String> {
+/// `spots` gets where it followed the value through, last first, each with the step before which it lay there: the memory that a load read, a register that
+/// a move copied, and the register that the instruction which computed it left it in. The memory that the walk ends at, which nothing in the window wrote,
+/// is not among them.
+pub fn walk(steps: &[Step], s: usize, a0: u64, size: u64, spots: &mut Vec<(usize, Spot)>) -> Result<Walk, String> {
     let Insn::Store { regs, .. } = decode(steps[s].word) else { return Err("the write is not a store retrace decodes".into()) };
     let ea = effective_address(&decode(steps[s].word), &steps[s].x).ok_or("a store's address could not be formed")?;
     let mut loc = None;
@@ -512,6 +517,10 @@ pub fn walk(steps: &[Step], s: usize, a0: u64, size: u64, places: &mut Vec<(usiz
     // was written, if what follows it turns out to be computed rather than copied again.
     let mut first: Option<(u64, usize)> = None;
     let end = |first: Option<(u64, usize)>, w: Walk| match first { Some((addr, at)) => Walk::Mem { addr, at }, None => w };
+    let computed = |spots: &mut Vec<(usize, Spot)>, first, loc: Loc, at: usize| {
+        spots.push((at + 1, Spot::Reg(loc)));
+        Ok(end(first, Walk::Computed { at }))
+    };
     let mut i = s;
     while i > 0 {
         i -= 1;
@@ -519,7 +528,7 @@ pub fn walk(steps: &[Step], s: usize, a0: u64, size: u64, places: &mut Vec<(usiz
         match &insn {
             Insn::Load { regs, base, .. } => {
                 if let Some(&(_, o, b)) = laid_out(regs).iter().find(|(r, _, _)| *r == loc.reg && *r != Reg::X(31)) {
-                    if loc.off + size > b { return Ok(end(first, Walk::Computed { at: i })); }
+                    if loc.off + size > b { return computed(spots, first, loc, i); }
                     let ea = effective_address(&insn, &steps[i].x).ok_or("a load's address could not be formed")?;
                     let a = ea + o + loc.off;
                     // The latest earlier store to those bytes: a spill or a copy, followed; a partial one, stopped at.
@@ -553,7 +562,7 @@ pub fn walk(steps: &[Step], s: usize, a0: u64, size: u64, places: &mut Vec<(usiz
                             let fp = st.x[29];
                             let local = sp <= sea && fp >= sp && sea < fp.saturating_add(16);
                             if first.is_none() && !local { first = Some((a, i)); }
-                            places.push((i, a));
+                            spots.push((i, Spot::Mem(a)));
                             if l.reg == Reg::X(31) { return Ok(end(first, Walk::Computed { at: j })); }
                             (i, loc) = (j, l);
                         }
@@ -561,19 +570,23 @@ pub fn walk(steps: &[Step], s: usize, a0: u64, size: u64, places: &mut Vec<(usiz
                     }
                     continue;
                 }
-                if writes_back(&insn) && loc.reg == Reg::X(*base) { return Ok(end(first, Walk::Computed { at: i })); }
+                if writes_back(&insn) && loc.reg == Reg::X(*base) { return computed(spots, first, loc, i); }
             }
             Insn::Store { base, .. } => {
-                if writes_back(&insn) && loc.reg == Reg::X(*base) { return Ok(end(first, Walk::Computed { at: i })); }
+                if writes_back(&insn) && loc.reg == Reg::X(*base) { return computed(spots, first, loc, i); }
             }
             Insn::Mov { rd, rm, bytes } => {
                 // Register 31 is the stack pointer here, whose value is an address, or the zero register, which made a float's 0: neither is a copy. Nor are
                 // the bytes above the ones that a narrower move copies: it made them, and they are 0.
-                if *rd == loc.reg { if *rm == Reg::X(31) || loc.off + size > u64::from(*bytes) { return Ok(end(first, Walk::Computed { at: i })); } loc.reg = *rm; }
+                if *rd == loc.reg {
+                    if *rm == Reg::X(31) || loc.off + size > u64::from(*bytes) { return computed(spots, first, loc, i); }
+                    loc.reg = *rm;
+                    spots.push((i, Spot::Reg(loc)));
+                }
             }
             Insn::Other => match loc.reg {
-                Reg::X(r) => if steps[i].x[r as usize] != steps[i + 1].x[r as usize] || computes_x(steps[i].word, r) || loads_x(steps[i].word, r) { return Ok(end(first, Walk::Computed { at: i })); },
-                Reg::V(r) => if written_v(steps[i].word, r) & span(loc.off, loc.off + size) != 0 { return Ok(end(first, Walk::Computed { at: i })); },
+                Reg::X(r) => if steps[i].x[r as usize] != steps[i + 1].x[r as usize] || computes_x(steps[i].word, r) || loads_x(steps[i].word, r) { return computed(spots, first, loc, i); },
+                Reg::V(r) => if written_v(steps[i].word, r) & span(loc.off, loc.off + size) != 0 { return computed(spots, first, loc, i); },
             },
         }
     }
@@ -844,12 +857,18 @@ mod tests {
     }
 
     #[test]
-    fn walk_places_are_the_reads_the_value_was_followed_through() {
+    fn walk_spots_are_where_the_value_was_followed_through() {
         // ldrb w0, [x8]; strb w0, [sp, #8]; ldrb w1, [sp, #8]; strb w1, [x1]; ldrb w2, [x1]; strb w2, [x0]
         let w = steps(&[0x3940_0100, 0x3900_23e0, 0x3940_23e1, 0x3900_0021, 0x3940_0022, 0x3900_0002], |_, _| {});
-        let mut places = Vec::new();
-        assert_eq!(super::walk(&w, 5, 0x7000, 1, &mut places), Ok(Walk::Mem { addr: 0x9000, at: 0 }));
-        assert_eq!(places, [(4, 0x5000), (2, 0x2_0008)], "each the step that read it and the address, last first; not what nothing in the window wrote");
+        let mut spots = Vec::new();
+        assert_eq!(super::walk(&w, 5, 0x7000, 1, &mut spots), Ok(Walk::Mem { addr: 0x9000, at: 0 }));
+        assert_eq!(spots, [(4, Spot::Mem(0x5000)), (2, Spot::Mem(0x2_0008))], "each the step that read it and the address, last first; not what nothing in the window wrote");
+        // add x9, x9, #1; mov x3, x9; fmov d1, x3; str d1, [x0]: the register each move copied from, and the one that was computed, after the step that did
+        let w = steps(&[0x9100_0529, 0xaa09_03e3, 0x9e67_0061, 0xfd00_0001], |_, _| {});
+        let in_x = |r, off| Spot::Reg(Loc { reg: Reg::X(r), off });
+        let mut spots = Vec::new();
+        assert_eq!(super::walk(&w, 3, 0x7004, 4, &mut spots), Ok(Walk::Computed { at: 0 }));
+        assert_eq!(spots, [(2, in_x(3, 4)), (1, in_x(9, 4)), (1, in_x(9, 4))]);
     }
 
     #[test]

@@ -265,6 +265,7 @@ pub const CARVEOUT: &str = concat!(env!("OUT_DIR"), "/carveout");
 pub const SPINLOOP: &str = concat!(env!("OUT_DIR"), "/spinloop");
 pub const WATCHLOOP: &str = concat!(env!("OUT_DIR"), "/watchloop");
 pub const WATCHSWEEP: &str = concat!(env!("OUT_DIR"), "/watchsweep");
+pub const COPYCHAIN: &str = concat!(env!("OUT_DIR"), "/copychain");
 pub const LLSC: &str = concat!(env!("OUT_DIR"), "/llsc");
 /// M42 final-review F1: a load-exclusive left by a branch, then more than 16 instructions before a
 /// breakpoint target. The witness for `run()`'s 16-step pair prologue; behaviour is `llsc_e2e`'s.
@@ -730,6 +731,12 @@ mod tests {
     #[test]
     fn watchloop_guest_parses() {
         let l = parse_macho(&std::fs::read(WATCHLOOP).unwrap());
+        assert!(l.segments.iter().any(|s| l.entry >= s.vaddr && l.entry < s.vaddr + s.memsz as u64));
+    }
+
+    #[test]
+    fn copychain_guest_parses() {
+        let l = parse_macho(&std::fs::read(COPYCHAIN).unwrap());
         assert!(l.segments.iter().any(|s| l.entry >= s.vaddr && l.entry < s.vaddr + s.memsz as u64));
     }
 

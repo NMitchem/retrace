@@ -1,0 +1,165 @@
+//! What `explain`'s chase of a copy checks of itself. A value that was only copied is equal wherever it was, so the bytes that are followed must be in every
+//! place the chase says they came from. Where they are not, a rule of ours read an instruction wrongly: nothing is said of that place, and the chase ends.
+//!
+//! It is a net and not a rule. A place that holds the same bytes by chance passes.
+
+use super::*;
+use crate::explain::{Spot, bytes_of_hex, get, get_str};
+use crate::a64::Reg;
+
+/// Why a chase ended where a place did not hold what was followed, or something may have written it that nothing says did.
+pub(super) const MAY_NOT_BE: &str = "it may have come from an instruction retrace does not follow";
+
+/// Whether the last write `lw` left the bytes `held`: its `value after`, where it has one. The search was for fewer of them where only the first is followed.
+fn leaves(lw: &J, held: &[u8]) -> bool {
+    get_str(lw, "value_after").and_then(bytes_of_hex).is_none_or(|after| !after.is_empty() && held.starts_with(&after))
+}
+
+/// Whether the reason a leg ended is printed under its last write `lw`: always when it was that a place did not hold the value, and else where the write has
+/// no source line to go by.
+pub(super) fn says_why(why: &str, lw: &J) -> bool { why == MAY_NOT_BE || get(lw, "file").is_none_or(|f| *f == J::Null) }
+
+impl Exec {
+    /// Err, with the reason to stop, unless the last write `lw` left the bytes `held` and, for a read of what this program itself sent, they were there to
+    /// be sent. Moves the cursor.
+    pub(super) fn holds(&mut self, lw: &J, held: &[u8]) -> Result<(), String> {
+        if !leaves(lw, held) { return Err(MAY_NOT_BE.into()); }
+        match (get(lw, "sent"), get(lw, "sender_last_write")) {
+            (Some(sent), Some(before)) if get_str(lw, "kind") == Some("received") => self.held_at_send(sent, before, held),
+            _ => Ok(()),
+        }
+    }
+
+    /// The same of a send in this recording, `sent`: the bytes at its source, and the last write to them before it, `before`.
+    pub(super) fn held_at_send(&mut self, sent: &J, before: &J, held: &[u8]) -> Result<(), String> {
+        let held = if get(sent, "whole") == Some(&J::Bool(false)) { &held[..1] } else { held };
+        let ((n, _), addr) = position_of(sent).zip(address_of(sent, "source_address")).ok_or_else(|| bug("a send has no position or no source"))?;
+        self.park_before_event(n as usize)?;
+        let there = self.sess().read_mem(addr, held.len());
+        if leaves(before, held) && there.as_deref() == Some(held) { Ok(()) } else { Err(MAY_NOT_BE.into()) }
+    }
+
+    /// The same of `spots`, where a walk over the window of thread `t` that starts at `(n, k0)` followed the value through. One pass over the window.
+    pub(super) fn held_at(&mut self, (n, k0, t): (usize, u64, u32), spots: impl Iterator<Item = (usize, Spot)>, held: &[u8]) -> Result<(), String> {
+        let mut spots: Vec<(usize, Spot)> = spots.collect();
+        spots.sort_by_key(|(i, _)| *i);
+        let mut here = None;
+        for (i, spot) in spots {
+            let k = k0 + i as u64;
+            match here { None => self.reseek(n, k)?, Some(at) if at < k => self.sess_mut().step_insns(k - at)?, Some(_) => {} }
+            // The session was stepped, and the cursor goes with it.
+            self.k = k;
+            here = Some(k);
+            let there = match spot {
+                Spot::Mem(addr) => self.sess().read_mem(addr, held.len()),
+                Spot::Reg(loc) => self.sess().thread_ctx(t as usize).map(|ctx| {
+                    let register = match loc.reg { Reg::X(31) => 0, Reg::X(r) => u128::from(ctx.regs.x[r as usize]), Reg::V(r) => ctx.fp[r as usize] };
+                    register.to_le_bytes().into_iter().skip(loc.off as usize).take(held.len()).collect()
+                }),
+            };
+            if there.as_deref() != Some(held) { return Err(MAY_NOT_BE.into()); }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::explain::Loc;
+
+    /// The value that `copychain` copies, and what it is not: its halves the other way round.
+    const VALUE: [u8; 8] = [0, 0, 0, 0, 5, 0, 0, 0];
+    const OTHER: [u8; 8] = [5, 0, 0, 0, 0, 0, 0, 0];
+
+    /// A debugger on a recording of `copychain`, and the address of the last copy, which it writes out. The first is 8 bytes before that, and the
+    /// value was 16 before.
+    fn copychain(tag: &str) -> (Exec, u64) {
+        let loaded = retrace_guest::parse_macho(&std::fs::read(retrace_guest::COPYCHAIN).unwrap());
+        let trace = std::env::temp_dir().join(format!("retrace-held-{tag}-{}.bin", std::process::id()));
+        retrace_core::record(&loaded, &trace).expect("record copychain");
+        let mut e = Exec::new(&trace).unwrap();
+        let (_, args) = e.syscall_event(1).unwrap();
+        (e, args[1])
+    }
+
+    fn not_held(r: Result<(), String>) -> bool { r == Err(MAY_NOT_BE.to_string()) }
+
+    /// Each place that a walk can say the value was in, by its step in `copychain`, with the value and with another.
+    #[test]
+    fn a_spot_holds_the_value_or_the_chase_ends() {
+        let (mut e, last) = copychain("spots");
+        let reg = |reg, off| Spot::Reg(Loc { reg, off });
+        for (i, spot, what) in [
+            (7, Spot::Mem(last - 16), "the value, as the first load read it"), (8, reg(Reg::X(9), 0), "a general register that a move copied"),
+            (9, reg(Reg::X(3), 0), "the one it was moved to"), (10, reg(Reg::V(1), 0), "a SIMD&FP register"), (11, Spot::Mem(last - 8), "the first copy"),
+        ] {
+            assert_eq!(e.held_at((1, 0, 0), [(i, spot)].into_iter(), &VALUE), Ok(()), "{what}");
+            assert!(not_held(e.held_at((1, 0, 0), [(i, spot)].into_iter(), &OTHER)), "{what}");
+        }
+        // From a byte within, and before the instruction that put it there.
+        assert_eq!(e.held_at((1, 0, 0), [(8, reg(Reg::X(9), 4))].into_iter(), &[5, 0, 0, 0]), Ok(()));
+        assert!(not_held(e.held_at((1, 0, 0), [(10, reg(Reg::V(1), 4))].into_iter(), &[0, 0, 0, 0])));
+        assert!(not_held(e.held_at((1, 0, 0), [(9, Spot::Mem(last - 8))].into_iter(), &VALUE)), "before the first copy");
+        // One of several, in whatever order they come.
+        let spots = [(11, Spot::Mem(last - 8)), (8, reg(Reg::X(9), 0)), (7, Spot::Mem(last - 16))];
+        assert_eq!(e.held_at((1, 0, 0), spots.into_iter(), &VALUE), Ok(()));
+        assert!(not_held(e.held_at((1, 0, 0), spots.into_iter().chain([(6, Spot::Mem(last - 16))]), &VALUE)), "before it was stored");
+    }
+
+    /// The chase from the last copy goes back to the first store of the value, and nowhere when what it is told to follow is not what was copied.
+    #[test]
+    fn a_chase_of_what_was_not_copied_says_nothing() {
+        let (mut e, last) = copychain("chase");
+        let Chase::Origin(o) = e.chase_value(1, 12, 0, last, &VALUE, 0) else { panic!("the value was copied") };
+        assert_eq!((o.address, position_of(&o.last_write), o.stopped), (last - 16, Some((1, 6)), None));
+        assert!(matches!(e.chase_value(1, 12, 0, last, &OTHER, 0), Chase::Stuck(why) if why == MAY_NOT_BE));
+        // The store of the value itself: the register that it was computed in.
+        assert!(matches!(e.chase_value(1, 6, 0, last - 16, &VALUE, 0), Chase::Computed { pos: (1, 5), .. }));
+        assert!(matches!(e.chase_value(1, 6, 0, last - 16, &OTHER, 0), Chase::Stuck(why) if why == MAY_NOT_BE));
+        // The next copy is of what nothing wrote: only the place that the walk ends at says what it was.
+        let Chase::Origin(o) = e.chase_value(1, 14, 0, last + 8, &[7, 0, 0, 0, 0, 0, 0, 0], 0) else { panic!("the number was copied") };
+        assert_eq!((o.address, get(&o.last_write, "found")), (last + 16, Some(&J::Bool(false))));
+        assert!(matches!(e.chase_value(1, 14, 0, last + 8, &VALUE, 0), Chase::Stuck(why) if why == MAY_NOT_BE));
+    }
+
+    /// The last write must have left the value: all of it, or as much as was asked about. One with no `value after` says nothing against it.
+    #[test]
+    fn a_last_write_left_the_value_or_was_not_the_last() {
+        let lw = |after: J| J::Obj(vec![("kind", J::Str("store".into())), ("value_after", after)]);
+        let hex = |s: &str| J::Str(s.into());
+        assert!(leaves(&lw(hex("0000000005000000")), &VALUE) && leaves(&lw(hex("00")), &VALUE) && leaves(&lw(J::Null), &VALUE) && leaves(&J::Null, &VALUE));
+        assert!(!leaves(&lw(hex("0500000000000000")), &VALUE) && !leaves(&lw(hex("05")), &VALUE) && !leaves(&lw(hex("")), &VALUE));
+        assert!(!leaves(&lw(hex("0000000005000000")), &VALUE[..4]), "more than is followed");
+    }
+
+    /// What was sent lay at the send's source: `copychain`'s write is the send.
+    #[test]
+    fn what_was_sent_was_there_to_be_sent() {
+        let (mut e, last) = copychain("sent");
+        let sent = |addr: u64, whole: bool| {
+            let mut v = vec![("position", J::Arr(vec![J::UInt(2), J::UInt(0)])), ("source_address", J::Str(format!("{addr:#x}")))];
+            if !whole { v.push(("whole", J::Bool(false))); }
+            J::Obj(v)
+        };
+        let before = |after: &str| J::Obj(vec![("kind", J::Str("store".into())), ("value_after", J::Str(after.into()))]);
+        let (right, wrong) = (before("0000000005000000"), before("0500000000000000"));
+        assert_eq!(e.held_at_send(&sent(last, true), &right, &VALUE), Ok(()));
+        assert!(not_held(e.held_at_send(&sent(last + 4, true), &right, &VALUE)), "another place");
+        assert!(not_held(e.held_at_send(&sent(last, true), &wrong, &VALUE)), "another write");
+        assert_eq!(e.held_at_send(&sent(last + 4, false), &before("05"), &OTHER), Ok(()), "of what more than one send sent, the first byte");
+        // Through the report of the read that got it. Another program's send is in another recording, where this one's memory says nothing.
+        let read = |kind: &str, sent: J| J::Obj(vec![("kind", J::Str(kind.into())), ("value_after", J::Str("0000000005000000".into())), ("sent", sent), ("sender_last_write", right.clone())]);
+        assert_eq!(e.holds(&read("received", sent(last, true)), &VALUE), Ok(()));
+        assert!(not_held(e.holds(&read("received", sent(last + 4, true)), &VALUE)) && not_held(e.holds(&read("received", sent(last, true)), &OTHER)));
+        assert_eq!(e.holds(&read("syscall", sent(last + 4, true)), &VALUE), Ok(()));
+        assert!(not_held(e.holds(&read("syscall", sent(last, true)), &OTHER)), "but the read left the value");
+    }
+
+    #[test]
+    fn why_a_leg_ended_is_said_where_there_is_no_line_and_wherever_the_value_was_not() {
+        let lw = |file: J| J::Obj(vec![("file", file)]);
+        assert!(says_why("any", &lw(J::Null)) && says_why("any", &J::Null) && !says_why("any", &lw(J::Str("a.rs".into()))));
+        assert!(says_why(MAY_NOT_BE, &lw(J::Str("a.rs".into()))));
+    }
+}

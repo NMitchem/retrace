@@ -10,6 +10,11 @@ use std::path::PathBuf;
 mod compute;
 use compute::{Followed, Point, Turn};
 
+#[path = "held.rs"]
+mod held;
+use held::{MAY_NOT_BE, says_why};
+use crate::explain::Spot;
+
 /// How many instructions back `explain` follows a value before it gives up on the window.
 const CHASE_WINDOW: u64 = 8192;
 /// How many copies of a value `explain` follows.
@@ -277,7 +282,7 @@ fn print_later_leg<W: Write>(out: &mut W, o: &Origin, ty: &str) -> Result<(), St
     } else {
         line(out, format_args!("retrace:   no earlier write to it: it holds what it held when the program started"))?;
     }
-    if let Some(why) = o.stopped.as_ref().filter(|_| get_of(&o.last_write, "file").is_none_or(|f| *f == J::Null)) {
+    if let Some(why) = o.stopped.as_ref().filter(|why| says_why(why, &o.last_write)) {
         line(out, format_args!("retrace:   could not follow it further: {why}"))?;
     }
     Ok(())
@@ -341,7 +346,10 @@ fn follow<W: Write>(visit: &mut Visit, asked: (usize, u64), first: &Origin, mut 
         followed = followed.after_sign(digit);
         let here = visit.here();
         let beside = here.written_before(asked.0, asked.1, addr, 1)?;
-        let leg = here.leg(beside, addr, 1)?;
+        if let Err(why) = here.holds(&beside, followed.bytes()) { went.stop(why, out)?; return Ok(went); }
+        let leg = here.leg(beside, addr, followed.bytes())?;
+        // The leg is not printed, so where it stopped nothing else would say so.
+        if let Some(why) = leg.stopped.filter(|why| says_why(why, &leg.last_write)) { went.stop(why, out)?; return Ok(went); }
         (lw, point, seen) = (leg.last_write, leg.point, leg.seen);
     }
     // The earliest position the chase has reached in each recording. A value moves backwards in time, so a recording it comes back to is
@@ -360,7 +368,7 @@ fn follow<W: Write>(visit: &mut Visit, asked: (usize, u64), first: &Origin, mut 
             let here = visit.here();
             let Turn::On { n, k, addr, size } = here.compute(p, &seen, &mut followed, &mut went, out)? else { return Ok(went) };
             match here.wrote(n, k, addr, size, &mut followed) {
-                Ok((found, size)) => (here.leg(found, addr, size)?, (n as u64, k), addr),
+                Ok((found, _)) => (here.leg(found, addr, followed.bytes())?, (n as u64, k), addr),
                 Err(why) => { went.stop(why, out)?; return Ok(went); }
             }
         } else { return Ok(went) };
@@ -384,6 +392,11 @@ fn cross<W: Write>(visit: &mut Visit, x: &Crossing, read: J, lw: &J, reached: &B
     if went.crossings >= CROSSINGS_MAX {
         went.stop(format!("it crossed from one program to another more than {CROSSINGS_MAX} times"), out)?;
         return Ok(None);
+    }
+    // The bytes were there to be sent, or it is not where they came from.
+    let entered = visit.enter(&x.recording);
+    if let (Ok(()), Some(sl)) = (&entered, get_of(lw, "sender_last_write")) {
+        if let Err(why) = visit.here().held_at_send(&x.sent, sl, followed.bytes()) { went.stop(why, out)?; return Ok(None); }
     }
     let call = get_of(&x.sent, "syscall");
     let name = call.and_then(|s| get_str(s, "name")).unwrap_or("a send");
@@ -418,13 +431,13 @@ fn cross<W: Write>(visit: &mut Visit, x: &Crossing, read: J, lw: &J, reached: &B
     if stores || relay {
         let key = crate::recordings::key_of(&x.recording);
         if let Some(&before) = reached.get(&key) { met_earlier(&x.recording, start, before)?; }
-        if let Err(e) = visit.enter(&x.recording) {
+        if let Err(e) = entered {
             went.stop(format!("the recording {} could not be opened: {e}", x.recording.display()), out)?;
             return Ok(None);
         }
     }
     Ok(Some(if stores {
-        visit.here().leg(sl, x.source, follow)?
+        visit.here().leg(sl, x.source, followed.bytes())?
     } else if relay {
         // The recording was found good when the send was; a search in it that fails now is retrace's fault, as it is in the store branch.
         let here = visit.here();
@@ -639,9 +652,9 @@ impl Exec {
     /// M62 T3b: follow the value the store at `(n, k)` on thread `t` wrote to `addr` (`size` bytes) back to the
     /// memory it was read from, through registers, spills, copies and `memcpy`, and name that memory's writer; and
     /// again from that writer if it too only copied the value, up to `CHASE_HOPS` times. Leaves the cursor at the
-    /// last writer it found.
-    fn chase_value(&mut self, n: usize, k: u64, t: u32, addr: u64, size: u64, hop0: usize) -> Chase {
-        let (mut at, mut a) = ((n, k, t), addr);
+    /// last writer it found. `held` is what those bytes are, which every place it goes back to must hold.
+    fn chase_value(&mut self, n: usize, k: u64, t: u32, addr: u64, held: &[u8], hop0: usize) -> Chase {
+        let (mut at, mut a, size) = ((n, k, t), addr, held.len() as u64);
         let mut spent = 0u64;
         let mut last: Option<Origin> = None;
         let mut seen: Vec<Seen> = Vec::new();
@@ -652,9 +665,12 @@ impl Exec {
             };
             let walked = self.chase_window(at.0, at.1, at.2, &mut spent).and_then(|(k0, steps)| {
                 let s = steps.len() - 1;
-                let mut places = Vec::new();
-                let w = crate::explain::walk(&steps, s, a, size, &mut places)?;
-                seen.extend(places.into_iter().map(|(i, addr)| Seen { n: at.0, k: k0 + i as u64, addr, block: self.block_copied(at.0, &steps, i) }));
+                let mut spots = Vec::new();
+                let w = crate::explain::walk(&steps, s, a, size, &mut spots)?;
+                let read = match w { crate::explain::Walk::Mem { addr, at } => Some((at, Spot::Mem(addr))), _ => None };
+                self.held_at((at.0, k0, at.2), spots.iter().copied().chain(read), held)?;
+                let places = spots.into_iter().filter_map(|(i, spot)| match spot { Spot::Mem(addr) => Some((i, addr)), Spot::Reg(_) => None });
+                seen.extend(places.map(|(i, addr)| Seen { n: at.0, k: k0 + i as u64, addr, block: self.block_copied(at.0, &steps, i) }));
                 Ok((k0, steps, w))
             });
             let (k0, steps, w) = match walked { Ok(r) => r, Err(e) => return stuck(last, e) };
@@ -680,6 +696,7 @@ impl Exec {
                                          self.cmd_last_write(&Operand::Addr(from), Some(size), &mut std::io::sink()).map(|e| (load, e)) });
                     let (load, extra) = match moved { Ok(r) => r, Err(e) => return stuck(last, e) };
                     let mut lw = J::Obj(overlay(self.state_fields(), extra));
+                    if let Err(why) = self.holds(&lw, held) { return stuck(last, why); }
                     // M65 D9: a byte a read took from a stream the program wrote is followed across to the send's buffer: the
                     // chase goes on from the store that filled it, as one more hop. A relay (the sender's own bytes were
                     // received) is crossed too, each crossing counted against the hop limit.
@@ -697,7 +714,10 @@ impl Exec {
                                 relays += 1;
                                 crossed.push(entry(&lw));
                                 match self.relay(&sl, size) {
-                                    Ok(next) => lw = next,
+                                    Ok(next) => {
+                                        if let Err(why) = self.holds(&next, held) { return stuck(last, why); }
+                                        lw = next;
+                                    }
                                     // A relay search that fails is a bug to report, not a place to stop quietly.
                                     Err(e) => return Chase::Bug(format!("following a relayed send: {e}")),
                                 }
@@ -733,15 +753,15 @@ impl Exec {
         Chase::Stuck("the hop limit".into())
     }
 
-    /// The leg that starts at `lw`, the last write to the `size` bytes at `addr`: the chase from there when it is a store or a read of what the program
+    /// The leg that starts at `lw`, the last write to the bytes `held` at `addr`: the chase from there when it is a store or a read of what the program
     /// itself sent, and `lw` alone when it is anything else, which is where the leg ends.
-    fn leg(&mut self, lw: J, addr: u64, size: u64) -> Result<Origin, String> {
+    fn leg(&mut self, lw: J, addr: u64, held: &[u8]) -> Result<Origin, String> {
         use crate::explain::{get_str, get_u64, own_copy};
         if get_str(&lw, "kind") != Some("store") {
-            return match self.chase_received(&lw, addr, size) { Some(Chase::Origin(o)) => Ok(o), Some(Chase::Bug(e)) => Err(e), _ => Ok(Origin::at(addr, lw)) };
+            return match self.chase_received(&lw, addr, held) { Some(Chase::Origin(o)) => Ok(o), Some(Chase::Bug(e)) => Err(e), _ => Ok(Origin::at(addr, lw)) };
         }
         let (n, k) = need_position(&lw, "a store")?;
-        let mut o = match self.chase_value(n as usize, k, get_u64(&lw, "thread").unwrap_or(0) as u32, addr, size, 0) {
+        let mut o = match self.chase_value(n as usize, k, get_u64(&lw, "thread").unwrap_or(0) as u32, addr, held, 0) {
             Chase::Origin(o) => o,
             Chase::Computed { by, point, .. } => Origin { point: Some(point), ..Origin::at(addr, with_computed(lw.clone(), &by)) },
             Chase::Stuck(why) => Origin { stopped: Some(why), ..Origin::at(addr, lw.clone()) },
@@ -758,7 +778,7 @@ impl Exec {
     /// The chase of a value in a receive buffer, whose last write `lw` is a read of what the program itself sent: it starts at the sender's store, as it
     /// does after a copy on the receiver's side, and the read is its first crossing (one hop). `None` when `lw` is no such read, or the sender's last write
     /// is not a store.
-    fn chase_received(&mut self, lw: &J, addr: u64, size: u64) -> Option<Chase> {
+    fn chase_received(&mut self, lw: &J, addr: u64, held: &[u8]) -> Option<Chase> {
         use crate::explain::{get_str, get_u64};
         if get_str(lw, "kind") != Some("received") { return None; }
         let sl = get_of(lw, "sender_last_write").cloned()?;
@@ -768,7 +788,7 @@ impl Exec {
         let th = get_u64(&sl, "thread").unwrap_or(0) as u32;
         let entry = J::Obj(vec![("address", hex(addr)), ("load", J::Null), ("last_write", without(lw, "sender_last_write"))]);
         let sender_copy = crate::explain::own_copy(&sl);
-        Some(match self.chase_value(n as usize, k, th, src, size, 1) {
+        Some(match self.chase_value(n as usize, k, th, src, held, 1) {
             Chase::Origin(mut o) => {
                 o.via.insert(0, entry);
                 o.seen.splice(0..0, sent_from(lw));
@@ -978,23 +998,23 @@ impl Exec {
                         let found = self.cmd_goto(n as usize, k, &mut std::io::sink()).and_then(|()| {
                             let message = messages.get(pi).and_then(Option::as_deref);
                             let followed = followed.unwrap_or_else(|| Followed::operand(t, self.sess().read_mem_prefix(faddr, size as usize), message));
-                            self.cmd_last_write(&Operand::Addr(faddr), Some(size), &mut std::io::sink()).map(|extra| (extra, followed))
+                            let extra = self.cmd_last_write(&Operand::Addr(faddr), Some(size), &mut std::io::sink())?;
+                            let lw = J::Obj(overlay(self.state_fields(), extra));
+                            self.holds(&lw, followed.bytes()).map(|()| (lw, followed))
                         });
                         match found {
-                            Ok((extra, followed)) => {
-                                let lw = J::Obj(overlay(self.state_fields(), extra));
+                            Ok((lw, followed)) => {
                                 let temporary = get(&lw, "kind") == Some(&J::Str("store".into())) && own.as_ref().is_some_and(|o|
                                     get(o, "function") == get(&lw, "function") && get(o, "function").is_some_and(|f| *f != J::Null)
                                     && get(o, "file") == get(&lw, "file") && get(o, "line") == get(&lw, "line"));
                                 let (sn, sk) = pos_of(&lw);
                                 let stored = get(&lw, "found") == Some(&J::Bool(true)) && get_str(&lw, "kind") == Some("store");
                                 // A store's value is followed back to the memory it was copied or read from.
-                                let mut chase = if stored { Some(self.chase_value(sn as usize, sk, get_u64(&lw, "thread").unwrap_or(0) as u32, faddr, size, 0)) } else { None };
+                                let mut chase = if stored { Some(self.chase_value(sn as usize, sk, get_u64(&lw, "thread").unwrap_or(0) as u32, faddr, followed.bytes(), 0)) } else { None };
                                 // The operand is itself in a receive buffer.
-                                if !stored { chase = self.chase_received(&lw, faddr, size); }
+                                if !stored { chase = self.chase_received(&lw, faddr, followed.bytes()); }
                                 if let Some(Chase::Bug(e)) = &chase { return Err(e.clone()); }
                                 let tyname = ty.as_ref().map(String::as_str).unwrap_or("");
-                                let no_source = |w: &J| get(w, "file").is_none_or(|f| *f == J::Null);
                                 match chase {
                                     Some(Chase::Origin(o)) => {
                                         // Across a connection the read that took the bytes is the program's own: it is named first, the
@@ -1028,7 +1048,7 @@ impl Exec {
                                         } else {
                                             line(out, format_args!("retrace:   no earlier write to it: it holds what it held when the program started"))?;
                                         }
-                                        if let Some(why) = o.stopped.as_ref().filter(|_| no_source(&o.last_write)) {
+                                        if let Some(why) = o.stopped.as_ref().filter(|why| says_why(why, &o.last_write)) {
                                             line(out, format_args!("retrace:   could not follow it further: {why}"))?;
                                         }
                                         // The bytes came from another recorded program, or were computed: the chase goes on in its recording, and back, and
@@ -1060,8 +1080,11 @@ impl Exec {
                                             _ => lw,
                                         };
                                         if temporary {
-                                            let loc = own.as_ref().and_then(frame_loc).unwrap_or_default();
-                                            line(out, format_args!("retrace:   left is a value computed on the assert line ({loc}), not stored elsewhere: ask: {}", ask_of(sn, sk)))?;
+                                            // Not where a place did not hold the value, which is only said below: nothing says that it was computed here.
+                                            if !matches!(&other, Some(Chase::Stuck(why)) if why == MAY_NOT_BE) {
+                                                let loc = own.as_ref().and_then(frame_loc).unwrap_or_default();
+                                                line(out, format_args!("retrace:   left is a value computed on the assert line ({loc}), not stored elsewhere: ask: {}", ask_of(sn, sk)))?;
+                                            }
                                         } else if get(&lw, "found") == Some(&J::Bool(true)) {
                                             answer = ((sn, sk), thread_of(&lw));
                                             print_writer(out, &lw, tyname, (sn, sk))?;
@@ -1073,7 +1096,7 @@ impl Exec {
                                         let direct = other.is_none() && !temporary && crossing_of(&lw).is_some();
                                         let point = match &other { Some(Chase::Computed { point, .. }) => Some(*point), _ => None };
                                         if let Some(Chase::Stuck(why)) = other {
-                                            if temporary || no_source(&lw) { line(out, format_args!("retrace:   could not follow it further: {why}"))?; }
+                                            if temporary || says_why(&why, &lw) { line(out, format_args!("retrace:   could not follow it further: {why}"))?; }
                                         }
                                         // The operand is in the buffer a read of another recorded program's bytes filled, and the chase starts at the
                                         // crossing; or the store that is its last write is of a value that was computed.

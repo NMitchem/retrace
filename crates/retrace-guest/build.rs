@@ -1123,6 +1123,16 @@ fn main() {
         .status().expect("clang watchsweep");
     assert!(status.success(), "watchsweep guest build failed");
 
+    // copychain (M67): one value copied from memory to memory through registers of both kinds, an instruction at a time, then write(1, &the last copy, 8)
+    // and exit(0). What `explain`'s chase of a copy checks at each step is tested on it.
+    let src = format!("{}/asm/copychain.s", env!("CARGO_MANIFEST_DIR"));
+    let bin = format!("{out}/copychain");
+    println!("cargo:rerun-if-changed={src}");
+    let status = Command::new("clang")
+        .args(["-arch","arm64","-nostdlib","-static","-Wl,-e,_start","-o",&bin,&src])
+        .status().expect("clang copychain");
+    assert!(status.success(), "copychain guest build failed");
+
     // llsc (M42): exclusive (LL/SC) pairs under stepping and debug stops. t0's four shapes verbatim,
     // then clrex / a trapped timebase read / a syscall between the halves, a branch-out, and a
     // retry loop in the exit window. Each shape publishes its outcome in the next syscall's args.

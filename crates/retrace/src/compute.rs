@@ -103,6 +103,9 @@ impl Followed {
 
     pub(super) fn size(&self) -> u64 { self.bytes.len() as u64 }
 
+    /// The bytes that are followed, as they lie in memory.
+    pub(super) fn bytes(&self) -> &[u8] { &self.bytes }
+
     fn is_text(&self) -> bool { matches!(self.what, What::Text { .. }) }
 
     /// The value for the judge. A float is the number its bits are, which a copy of it holds.
@@ -409,7 +412,7 @@ impl Exec {
                 let (at, said) = match why {
                     Why::Window => return self.stop(went, w.short.take().unwrap_or_else(|| "the value came from before the last system call".into()), None, out),
                     Why::StackAddress { .. } => return self.stop(went, "it is an address on the stack".into(), None, out),
-                    Why::Unknown => return self.stop(went, "it may have come from an instruction retrace does not follow".into(), None, out),
+                    Why::Unknown => return self.stop(went, MAY_NOT_BE.into(), None, out),
                     Why::Comparison { at } => (at, "it was decided by a comparison"),
                     Why::Instruction { at, float: true } => (at, "it was computed in floating point"),
                     Why::Instruction { at, float: false } => (at, "it came from an instruction retrace does not follow,"),
@@ -668,7 +671,7 @@ impl Exec {
                 },
                 None => true,
             };
-            if whole { f.narrowed(size); return Ok((found, size)); }
+            if whole { f.narrowed(size); return self.holds(&found, &f.bytes).map(|()| (found, size)); }
             refused = Some("the store does not cover the value".into());
         }
         Err(refused.unwrap_or_else(|| "the store does not cover the value".into()))
