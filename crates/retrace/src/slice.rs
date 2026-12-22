@@ -914,9 +914,10 @@ impl Walk<'_> {
         let width = width_of(self.steps[j].word);
         let trace = |r: u8| trace_back(self.steps, j, &[Live { reg: Reg::X(r), lo: 0, hi: width }]);
         let (theirs, ours) = (trace(other), trace(reg));
+        let known = self.made(j, other, 8 * width as u32).is_some();
         let plain = by_the_code(&theirs);
         // `made` has no answer for a zero of the zero register: with nothing of data in a finished trace, and no step, that is what it is.
-        let known = self.made(j, other, 8 * width as u32).is_some() || plain && theirs.end == End::Done && theirs.trail.is_empty();
+        let zero = plain && theirs.end == End::Done && theirs.trail.is_empty();
         let through = match self.made(j, reg, 8 * width as u32) {
             Some(Held::Step(k)) => theirs.trail.contains(&k),
             made => made.is_some(),
@@ -924,7 +925,7 @@ impl Walk<'_> {
         let bytes = joined(&ours.inputs);
         let of_ours = theirs.inputs.iter().all(|i| bytes.iter().any(|&(addr, size)| addr <= i.addr && i.addr + i.size <= addr + size))
             && theirs.others.iter().all(|i| ours.others.contains(i)) && theirs.bases.iter().all(|i| ours.bases.contains(i));
-        let ok = known && (plain || through && of_ours);
+        let ok = zero || known && (plain || through && of_ours);
         self.neutral.insert((j, reg, other), ok);
         ok
     }
