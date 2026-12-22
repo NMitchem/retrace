@@ -382,6 +382,21 @@ pub const OUTCHASE: &str = concat!(env!("OUT_DIR"), "/outchase");
 pub const CROSSCHASE: &str = concat!(env!("OUT_DIR"), "/crosschase");
 /// M67: `CROSSCHASE` built `-g -O`, the code a release build runs.
 pub const CROSSCHASE_O: &str = concat!(env!("OUT_DIR"), "/crosschase_o");
+/// M67: `CROSSCHASE` built without `-g`.
+pub const CROSSCHASE_S: &str = concat!(env!("OUT_DIR"), "/crosschase_s");
+/// M67: `CROSSCHASE` built from a changed source: what a rebuild leaves at its path.
+pub const CROSSCHASE_R: &str = concat!(env!("OUT_DIR"), "/crosschase_r");
+/// M67: the addresses of a failed assert's operands, built `-g`.
+pub const OPERAND: &str = concat!(env!("OUT_DIR"), "/operand");
+/// M67: asserts under fat LTO, all `assert_eq!`.
+pub const LTO: &str = concat!(env!("OUT_DIR"), "/lto");
+/// M67: the same source with an `assert_ne!` alone.
+pub const LTO_NE: &str = concat!(env!("OUT_DIR"), "/lto_ne");
+/// M67: `OPERAND` built `-g -C opt-level=3`, which passes `assert_failed` only the addresses it does not know.
+pub const OPERAND_O: &str = concat!(env!("OUT_DIR"), "/operand_o");
+/// M67: a program whose failing assert is on a value whose past holds something `explain` does not follow, by mode: `ones`, `drifted`, `beside`, `lane` and
+/// `part` (see the source's header).
+pub const UNFOLLOWED: &str = concat!(env!("OUT_DIR"), "/unfollowed");
 /// M65: the process outside the program for `tcp_dyn`'s child modes.
 pub const TCP_PEER_DYN: &str = concat!(env!("OUT_DIR"), "/tcp_peer_dyn");
 /// M66: a program that waits on another program (`TCP_PEER_DYN`, its path the next argument), by mode: `ctlshape`, `pumpread`,

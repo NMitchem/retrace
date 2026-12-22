@@ -1,0 +1,8 @@
+# A small HTTP server and its test, the README's second example. No dependencies.
+[package]
+name = "orders"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]

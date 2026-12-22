@@ -759,16 +759,29 @@ fn explain(exe: &Path, trace: &Path) {
     let secs = env_secs("RETRACE_EXPLAIN_SECS", DEFAULT_EXPLAIN);
     let mut cmd = Command::new(exe);
     cmd.arg("debug").arg(trace).args(["--script", "explain"]);
-    match crate::tool::run(&mut cmd, None, secs) {
-        Ok(o) => {
+    match crate::tool::run_keeping(&mut cmd, secs) {
+        Ok(crate::tool::Ran::Ended(o)) => {
             let text = String::from_utf8_lossy(&o.stdout);
             let mut any = false;
             for l in text.lines().filter(|l| l.starts_with("retrace:")) { say(l); any = true; }
             if !any { say(&format!("retrace: no explanation: ask retrace debug {}", trace.display())); }
         }
-        Err(crate::tool::ToolError::TimedOut) => say(&format!("retrace: no explanation within {secs} s: ask retrace debug {}", trace.display())),
-        Err(crate::tool::ToolError::Spawn(e)) => say(&format!("retrace: could not run explain ({e}): ask retrace debug {}", trace.display())),
+        Ok(crate::tool::Ran::TimedOut { stdout }) => {
+            for l in complete_retrace_lines(&stdout) { say(&l); }
+            say(&format!("retrace: no explanation within {secs} s: ask retrace debug {}", trace.display()));
+        }
+        Err(e) => {
+            let e = match e { crate::tool::ToolError::Spawn(e) => e, crate::tool::ToolError::TimedOut => "timed out".to_string() };
+            say(&format!("retrace: could not run explain ({e}): ask retrace debug {}", trace.display()));
+        }
     }
+}
+
+/// The `retrace:` lines of an `explain` that was killed: only those it finished, a last one without its newline being
+/// cut off wherever it happened to be.
+fn complete_retrace_lines(stdout: &[u8]) -> Vec<String> {
+    let whole = stdout.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    String::from_utf8_lossy(&stdout[..whole]).lines().filter(|l| l.starts_with("retrace:")).map(str::to_string).collect()
 }
 
 /// M63c: the test names of the last `failures:` list in libtest's output (read lossily) that a `test result: ` line
@@ -796,6 +809,14 @@ mod tests {
     use super::*;
 
     fn p(s: &str) -> PathBuf { PathBuf::from(s) }
+
+    #[test]
+    fn a_line_cut_off_by_the_deadline_is_dropped() {
+        let out = b"> explain\nretrace: ended: exited with 101\nretrace:   in a::b at x.rs:3\nretrace:   last wri";
+        assert_eq!(complete_retrace_lines(out), vec!["retrace: ended: exited with 101", "retrace:   in a::b at x.rs:3"]);
+        assert!(complete_retrace_lines(b"retrace: half a li").is_empty());
+        assert!(complete_retrace_lines(b"").is_empty());
+    }
 
     #[test]
     fn libtest_failures_reads_the_last_list() {

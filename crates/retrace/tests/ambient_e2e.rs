@@ -7,7 +7,7 @@
 mod util;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use util::cargo::{cargo_path, copy_fixture, LEDGER_BAD_STORE, LEDGER_MANIFEST};
+use util::cargo::{cargo_path, copy_fixture, GETTER_MANIFEST, LEDGER_BAD_STORE, LEDGER_MANIFEST};
 use util::Bounded;
 
 const BOUND: u64 = 300;
@@ -170,6 +170,54 @@ fn explain_past_its_bound_keeps_the_exit_status() {
     assert_eq!(r.code, Some(101), "stderr: {}", r.stderr);
     assert!(r.stderr.contains("no explanation within 0 s"), "{}", r.stderr);
     assert_eq!(recordings(dir).len(), 1);
+}
+
+/// The getter fixture's test `getter_fails` made to write one value 1,638,400 times and then fail on it: `explain` prints the
+/// panic and the operand at once, and its search for the last write, which steps through all of those writes, takes much
+/// longer. A write to stdout after the loop, a system call that libtest's capture does not catch, keeps the panic's own window
+/// short, so that its lines come early. The test binary, or `None` (announced) without cargo or lldb.
+fn long_chase_binary() -> Option<PathBuf> {
+    let Some(cargo) = cargo_path().filter(|_| Path::new("/usr/bin/lldb").exists()) else {
+        util::announce("SKIPPED: ambient_e2e out_of_time_prints_what_was_found needs cargo and lldb. This gate did NOT run.");
+        return None;
+    };
+    let dir = copy_fixture(GETTER_MANIFEST, "ambient-long-chase");
+    let lib = dir.join("src/lib.rs");
+    let src = std::fs::read_to_string(&lib).unwrap();
+    let edited = src.replace("        assert_eq!(acct.balance(), 100);", "        let mut total = 0u64;\n        \
+        unsafe { std::arch::asm!(\"2:\", \"str {i}, [{p}]\", \"add {i}, {i}, #1\", \"cmp {i}, #400, lsl #12\", \"b.lo 2b\", i = inout(reg) 0u64 => _, p = in(reg) &mut total) };\n        \
+        let _ = std::io::Write::write_all(&mut std::io::stdout(), b\"written\\n\");\n        assert_eq!(total, 100);");
+    assert_ne!(src, edited, "the fixture's text moved");
+    std::fs::write(&lib, edited).unwrap();
+    let mut env: Vec<(String, String)> = env_with(&[]);
+    for k in ["CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"] {
+        if let Ok(v) = std::env::var(k) { env.push((k.into(), v)); }
+    }
+    let envr: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let r = util::run_bounded(&cargo, &["test", "--offline", "--lib", "--no-run", "--message-format=json", "--manifest-path",
+        dir.join("Cargo.toml").to_str().unwrap(), "--target-dir", dir.join("target").to_str().unwrap()], &envr, 600);
+    assert_eq!(r.code, Some(0), "building the getter fixture: {}", r.stderr);
+    Some(String::from_utf8_lossy(&r.stdout).lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find_map(|v| v["executable"].as_str().map(PathBuf::from))
+        .expect("the getter's unit-test executable in cargo's JSON"))
+}
+
+/// The deadline is set between `explain`'s first lines and its end, measured on a busy machine (load 7) with the debug build
+/// at 6 s and 74 s.
+#[test]
+fn out_of_time_prints_what_was_found() {
+    let Some(exe) = long_chase_binary() else { return };
+    let dir = scratch("ambient-out-of-time");
+    let r = retrace_test(exe.to_str().unwrap(), &["getter_fails"], &[("RETRACE_DIR", dir.to_str().unwrap()), ("RETRACE_EXPLAIN_SECS", "25")]);
+    println!("{}", r.stderr);
+    assert_eq!(r.code, Some(101), "stderr: {}", r.stderr);
+    let at = |needle: &str| r.stderr.lines().position(|l| l.starts_with(needle)).unwrap_or_else(|| panic!("no `{needle}` line:\n{}", r.stderr));
+    let out_of_time = at("retrace: no explanation within 25 s: ask retrace debug ");
+    for l in ["retrace: ended: exited with 101", "retrace: panic on thread ", "retrace:   left: 1638399", "retrace:   in getter::tests::getter_fails at ", "retrace:   left is an integer at "] {
+        assert!(at(l) < out_of_time, "`{l}` comes first:\n{}", r.stderr);
+    }
+    assert!(!r.stderr.contains("retrace:   last write: "), "the deadline fell before the end, or this case is no longer long:\n{}", r.stderr);
+    assert!(!r.stderr.contains("retrace:   ask: "), "{}", r.stderr);
 }
 
 #[test]

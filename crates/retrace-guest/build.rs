@@ -940,7 +940,9 @@ fn main() {
 
     // crosschase: M67 — a client and a server that are two programs (the same binary), for `explain` to follow a wrong value from the client's
     // assert into the server's recording. Built twice, `-g` and `-g -O`, because optimised code is what a release build runs and its lines differ.
-    for (name, flags) in [("crosschase", &["-g"][..]), ("crosschase_o", &["-g", "-O"][..])] {
+    // `crosschase_s` has no line information, and `crosschase_r` is another program of the same name, as after a rebuild.
+    for (name, flags) in [("crosschase", &["-g"][..]), ("crosschase_o", &["-g", "-O"][..]), ("crosschase_s", &[][..]),
+                          ("crosschase_r", &["-g", "--cfg", "changed"][..])] {
         let src = format!("{}/rs/crosschase.rs", env!("CARGO_MANIFEST_DIR"));
         let bin = format!("{out}/{name}");
         println!("cargo:rerun-if-changed={src}");
@@ -950,6 +952,41 @@ fn main() {
             .status().unwrap_or_else(|e| panic!("rustc {name}: {e}"));
         assert!(status.success(), "{name} guest build failed");
     }
+
+    // operand: M67 — where an optimised build leaves the address of a failed assert's operand. Opt level 3, which drops the arguments it knows.
+    for (name, flags) in [("operand", &["-g"][..]), ("operand_o", &["-g", "-C", "opt-level=3"][..])] {
+        let src = format!("{}/rs/operand.rs", env!("CARGO_MANIFEST_DIR"));
+        let bin = format!("{out}/{name}");
+        println!("cargo:rerun-if-changed={src}");
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+        let status = Command::new(rustc)
+            .args(["--target", "aarch64-apple-darwin"]).args(flags).args(["-o", &bin, &src])
+            .status().unwrap_or_else(|e| panic!("rustc {name}: {e}"));
+        assert!(status.success(), "{name} guest build failed");
+    }
+
+    // lto: M67 — asserts under fat LTO, which drops the kind from `assert_failed_inner` where all of a program's asserts are of one kind.
+    for (name, flags) in [("lto", &[][..]), ("lto_ne", &["--cfg", "ne"][..])] {
+        let src = format!("{}/rs/lto.rs", env!("CARGO_MANIFEST_DIR"));
+        let bin = format!("{out}/{name}");
+        println!("cargo:rerun-if-changed={src}");
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+        let status = Command::new(rustc)
+            .args(["--target", "aarch64-apple-darwin", "-g", "-C", "opt-level=3", "-C", "lto=fat", "-C", "codegen-units=1"])
+            .args(flags).args(["-o", &bin, &src])
+            .status().unwrap_or_else(|e| panic!("rustc {name}: {e}"));
+        assert!(status.success(), "{name} guest build failed");
+    }
+
+    // unfollowed: M67 — numbers and texts whose past holds an instruction `explain` does not follow. `-g` for file and line.
+    let src = format!("{}/rs/unfollowed.rs", env!("CARGO_MANIFEST_DIR"));
+    let bin = format!("{out}/unfollowed");
+    println!("cargo:rerun-if-changed={src}");
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+    let status = Command::new(rustc)
+        .args(["--target", "aarch64-apple-darwin", "-g", "-o", &bin, &src])
+        .status().expect("rustc unfollowed");
+    assert!(status.success(), "unfollowed guest build failed");
 
     // clockreads: M52 §3h — a full-std Rust binary that reads Instant::now() 4 000 000 times and
     // prints whether its own first and last readings are under one second apart. Same rustc recipe

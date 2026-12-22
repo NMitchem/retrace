@@ -89,10 +89,12 @@ pub fn is_runtime_frame(frame: &J) -> bool {
 /// The program's own line that made the copy a found store `lw` is: the store's own function when that is the program's
 /// code with a line, else the first frame of its backtrace that is (a `memmove` called from `push_str`, say). Code in
 /// the Rust distribution and in a dependency is never the program's. `{function, file, line, thread, position}`.
+/// Of a program with no line information (`lw` has the note that says so) the function alone is named.
 pub fn own_copy(lw: &J) -> Option<J> {
     if get(lw, "found") != Some(&J::Bool(true)) || get_str(lw, "kind") != Some("store") { return None; }
-    let ok = |f: &J| is_own_frame(f) && get_u64(f, "line").is_some()
-        && get_str(f, "file").is_some_and(|p| !p.contains("/rustc/") && !p.contains("/rustlib/"));
+    let no_lines = matches!(get_str(lw, "source_note"), Some(crate::source::NO_LINE | crate::source::REBUILT));
+    let ok = |f: &J| is_own_frame(f) && (no_lines || get_u64(f, "line").is_some()
+        && get_str(f, "file").is_some_and(|p| !p.contains("/rustc/") && !p.contains("/rustlib/")));
     // Walking up from the store may pass only Rust's runtime and system libraries (a `memmove` under `push_str`). The first
     // other frame decides: the program's own line is the copy, a dependency's or anything else is not.
     let hit = if ok(lw) { Some(lw.clone()) } else {
@@ -106,19 +108,27 @@ pub fn own_copy(lw: &J) -> Option<J> {
         ("thread", get(lw, "thread").cloned().unwrap_or(J::Null)), ("position", get(lw, "position").cloned().unwrap_or(J::Null))]))
 }
 
-/// Whether a type from the debug info is a string: `str`, `String`, or a box or `Cow` of `str`, behind any references.
+/// Whether a type from the debug info is a string: `str`, `String`, or a box or `Cow` of `str`, behind any references, in an `Option` or not.
 pub fn is_str_type(t: &str) -> bool {
-    let mut t = t.trim();
-    while let Some(r) = t.strip_prefix('&') { t = r.trim_start().strip_prefix("mut ").unwrap_or(r.trim_start()); }
+    let bare = |mut t: &str| {
+        t = t.trim();
+        while let Some(r) = t.strip_prefix('&') { t = r.trim_start().strip_prefix("mut ").unwrap_or(r.trim_start()); }
+        t.to_string()
+    };
+    let t = bare(t);
+    let inner = ["Option<", "core::option::Option<"].iter().find_map(|p| t.strip_prefix(p)?.strip_suffix('>'));
+    let t = match inner { Some(i) => bare(i), None => t };
+    let t = t.as_str();
     matches!(t, "str" | "String" | "alloc::string::String")
         || ["Box<str", "alloc::boxed::Box<str", "Cow<str", "alloc::borrow::Cow<str"].iter().any(|p| t.starts_with(p))
 }
 
 /// The string in the panic message's `left:` or `right:` line (`key` includes the colon), when it is a quoted Rust
-/// string as `Debug` prints it, unescaped. The last such line: a custom assert message comes before the real one and
+/// string as `Debug` prints it, or `Some` of one, unescaped. The last such line: a custom assert message comes before the real one and
 /// may hold a `left:` line of its own.
 pub fn quoted_value(message: &str, key: &str) -> Option<Vec<u8>> {
     let v = message.lines().rev().find_map(|l| l.trim().strip_prefix(key))?.trim();
+    let v = v.strip_prefix("Some(").and_then(|v| v.strip_suffix(')')).unwrap_or(v);
     let inner = v.strip_prefix('"')?.strip_suffix('"')?;
     let mut out = String::new();
     let mut it = inner.chars();
@@ -136,6 +146,32 @@ pub fn quoted_value(message: &str, key: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out.into_bytes())
+}
+
+/// Whether an address that nothing vouches for is left's: there is a message, it shows the two sides differently, and `holds` says that the bytes
+/// there are exactly what it shows for left. Then they are not right's. It is asked only with the left side's text.
+pub fn confirms_left(message: Option<&str>, holds: impl FnOnce(&str) -> bool) -> bool {
+    let Some(message) = message else { return false };
+    let right = message.lines().rev().find_map(|l| l.trim().strip_prefix("right:")).map(str::trim);
+    match (shown_left(message), right) {
+        (Some(left), Some(right)) if left != right => holds(left),
+        _ => false,
+    }
+}
+
+/// Whether the string `want` is held at `addr` as `&str` and `String` hold one, a pointer to these bytes followed by their count, among the first three
+/// words there or in what one of those points at. A string that only begins as `want` does, as the other side of an assert may, has another count.
+pub fn holds_string(read: &mut dyn FnMut(u64, usize) -> Vec<u8>, addr: u64, want: &[u8]) -> bool {
+    let words = |bytes: Vec<u8>| -> Vec<u64> { bytes.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().expect("8 bytes"))).collect() };
+    let held = |read: &mut dyn FnMut(u64, usize) -> Vec<u8>, w: &[u64]| w.windows(2).any(|p| p[1] == want.len() as u64 && p[0] != 0 && read(p[0], want.len()) == want);
+    if want.is_empty() { return false; }
+    let first = words(read(addr, 32));
+    if held(read, &first) { return true; }
+    for &w in first.iter().take(3).filter(|&&w| w != 0) {
+        let next = words(read(w, 32));
+        if held(read, &next) { return true; }
+    }
+    false
 }
 
 /// Where a string's bytes `want` are, given its address `addr`: a word among the first three there that points at
@@ -214,6 +250,47 @@ pub fn decode_value(bytes: &[u8], rust_type: &str) -> Option<String> {
     })
 }
 
+/// What a panic message shows for the left side: the rest of its last `left:` line, since a custom message comes before the real one.
+pub fn shown_left(message: &str) -> Option<&str> {
+    message.lines().rev().find_map(|l| l.trim().strip_prefix("left:")).map(str::trim)
+}
+
+/// Whether the value in `bytes`, of the Rust type `ty`, is the one `shown`, as `Debug` prints it. `None` for a type whose text does not give the
+/// value back exactly, and for too few bytes to read one.
+pub fn shows(bytes: &[u8], ty: &str, shown: &str) -> Option<bool> {
+    let t = ty.trim();
+    // A float's text is the shortest that reads back to its bits; of a NaN it gives no bits.
+    let same_float = |a: u64, b: u64, both_nan: bool| both_nan || a == b;
+    match t {
+        "f32" => {
+            let have = f32::from_le_bytes(bytes.get(..4)?.try_into().ok()?);
+            Some(shown.parse::<f32>().is_ok_and(|s| same_float(u64::from(s.to_bits()), u64::from(have.to_bits()), s.is_nan() && have.is_nan())))
+        }
+        "f64" => {
+            let have = f64::from_le_bytes(bytes.get(..8)?.try_into().ok()?);
+            Some(shown.parse::<f64>().is_ok_and(|s| same_float(s.to_bits(), have.to_bits(), s.is_nan() && have.is_nan())))
+        }
+        // A bool is 0 or 1: another byte is not one, whatever it decodes to.
+        "bool" if bytes.first().is_some_and(|&b| b > 1) => Some(false),
+        "bool" | "char" | "u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16" | "i32" | "i64" | "isize" => Some(decode_value(bytes, t)? == shown),
+        _ => None,
+    }
+}
+
+/// The sentence that says how to get the lines of `program`, for a note of `source.rs` that says why there are none; `None` for another note.
+pub fn missing_lines(program: &std::path::Path, note: &str) -> Option<String> {
+    let name = program.file_name().unwrap_or(program.as_os_str()).to_string_lossy();
+    match note {
+        crate::source::NO_LINE => Some(if program.components().any(|c| c.as_os_str() == "release") {
+            format!("{name} has no line information here: build it with debug = \"line-tables-only\" under [profile.release] in Cargo.toml, or set CARGO_PROFILE_RELEASE_DEBUG=line-tables-only for one run")
+        } else {
+            format!("{name} has no line information here: build it with -g")
+        }),
+        crate::source::REBUILT => Some(format!("{name} was rebuilt after this recording, so its lines are not known: record it again")),
+        _ => None,
+    }
+}
+
 /// The value on a panic message's `left:` line, when it is a decimal integer.
 pub fn left_value(message: &str) -> Option<String> {
     let v = message.lines().find_map(|l| l.trim().strip_prefix("left:"))?.trim();
@@ -261,6 +338,24 @@ pub fn left_type(lldb_text: &str) -> Option<String> {
         let t = rest.split("type = \"").nth(1)?.split('"').next()?;
         Some(t.strip_prefix('&').unwrap_or(t).trim().to_string())
     })
+}
+
+/// The type of the left operand by the instantiation's own name, `core::panicking::assert_failed::<T, U>`, which takes `&T` and `&U`: for where the
+/// debug info does not list it and the name has its types (v0 mangling).
+pub fn left_type_of_name(name: &str) -> Option<String> {
+    let args = name.strip_prefix("core::panicking::assert_failed::<")?.strip_suffix('>')?;
+    let (mut depth, mut last) = (0i32, ' ');
+    for (i, c) in args.char_indices() {
+        match c {
+            '<' | '(' | '[' => depth += 1,
+            '>' if last == '-' => {} // a function type's arrow
+            '>' | ')' | ']' => depth -= 1,
+            ',' if depth == 0 => return Some(args[..i].trim().to_string()),
+            _ => {}
+        }
+        last = c;
+    }
+    None
 }
 
 /// The panic messages libtest printed, one block per `panicked at` line, in order: that line's `file:line` and its
@@ -919,5 +1014,122 @@ mod tests {
         assert_eq!(left_value("left: -7\nright: 1").as_deref(), Some("-7"));
         assert_eq!(left_value("left: \"a\"\nright: \"b\""), None);
         assert_eq!(left_value("left: 1.5"), None);
+    }
+
+    #[test]
+    fn an_option_of_a_string_is_a_string() {
+        for t in ["core::option::Option<&str>", "Option<alloc::string::String>", "&core::option::Option<&str>", "core::option::Option<&mut str>"] {
+            assert!(is_str_type(t), "{t}");
+        }
+        for t in ["Option<u16>", "core::option::Option<&[u8]>", "Option<Option<&str>>"] { assert!(!is_str_type(t), "{t}"); }
+        assert_eq!(quoted_value("left: Some(\"tru3\")\nright: Some(\"true\")", "left:"), Some(b"tru3".to_vec()));
+        assert_eq!(quoted_value("left: None", "left:"), None);
+        assert_eq!(quoted_value("left: Some(7)", "left:"), None);
+    }
+
+    #[test]
+    fn missing_lines_says_how_to_get_them() {
+        use std::path::Path;
+        let none = "no line information at this address";
+        assert_eq!(missing_lines(Path::new("/x/target/release/node"), none).as_deref(),
+                   Some("node has no line information here: build it with debug = \"line-tables-only\" under [profile.release] in Cargo.toml, or set CARGO_PROFILE_RELEASE_DEBUG=line-tables-only for one run"));
+        assert_eq!(missing_lines(Path::new("/x/target/debug/node"), none).as_deref(), Some("node has no line information here: build it with -g"));
+        assert_eq!(missing_lines(Path::new("/x/releases/node"), none).as_deref(), Some("node has no line information here: build it with -g"));
+        assert_eq!(missing_lines(Path::new("/x/target/release/node"), "the binary changed since the recording").as_deref(),
+                   Some("node was rebuilt after this recording, so its lines are not known: record it again"));
+        assert_eq!(missing_lines(Path::new("/x/node"), "atos timed out after 10 s"), None);
+    }
+
+    #[test]
+    fn the_name_of_an_instantiation_carries_its_left_type() {
+        let of = |args: &str| left_type_of_name(&format!("core::panicking::assert_failed::<{args}>"));
+        assert_eq!(of("u64, u64").as_deref(), Some("u64"));
+        assert_eq!(of("&str, &str").as_deref(), Some("&str"));
+        assert_eq!(of("core::result::Result<u8, ()>, bool").as_deref(), Some("core::result::Result<u8, ()>"));
+        assert_eq!(of("[u8; 4], (u8, u8)").as_deref(), Some("[u8; 4]"));
+        assert_eq!(of("fn(u8, u8) -> u8, u8").as_deref(), Some("fn(u8, u8) -> u8"));
+        assert_eq!(left_type_of_name("core::panicking::assert_failed"), None, "a legacy name has no types");
+    }
+
+    #[test]
+    fn a_value_is_compared_with_what_the_message_shows_of_it() {
+        assert_eq!(shows(&2.5f32.to_le_bytes(), "f32", "2.5"), Some(true));
+        assert_eq!(shows(&201.5f32.to_le_bytes(), "f32", "2.5"), Some(false));
+        assert_eq!(shows(&0.1f64.to_le_bytes(), "f64", "0.1"), Some(true));
+        assert_eq!(shows(&(-0.0f64).to_le_bytes(), "f64", "0.0"), Some(false), "another value, though they are equal");
+        assert_eq!(shows(&f64::NAN.to_le_bytes(), "f64", "NaN"), Some(true));
+        assert_eq!(shows(&1.0f64.to_le_bytes(), "f64", "NaN"), Some(false));
+        assert_eq!(shows(&f32::NEG_INFINITY.to_le_bytes(), "f32", "-inf"), Some(true));
+        assert_eq!(shows(&[1], "bool", "true"), Some(true));
+        assert_eq!(shows(&[5], "bool", "true"), Some(false), "no bool");
+        assert_eq!(shows(&[0x61, 0, 0, 0], "char", "'z'"), Some(false));
+        assert_eq!(shows(&200u16.to_le_bytes(), "u16", "200"), Some(true));
+        assert_eq!(shows(&[0; 8], "&u64", "200"), None);
+        assert_eq!(shows(&[], "u16", "200"), None);
+    }
+
+    #[test]
+    fn an_unconfirmed_address_needs_a_message() {
+        assert!(!confirms_left(None, |_| true));
+        assert!(!confirms_left(Some("boom"), |_| true), "a message that shows no sides");
+        assert!(confirms_left(Some("assertion\n  left: 201\n right: 200"), |shown| shown == "201"));
+    }
+
+    #[test]
+    fn an_unconfirmed_address_needs_the_sides_to_differ() {
+        for message in ["  left: 200\n right: 200", "  left: NaN\n right: NaN", "  left: \"a\"\n right: \"a\""] {
+            assert!(!confirms_left(Some(message), |_| true), "{message}");
+        }
+        assert!(!confirms_left(Some("  left: 200"), |_| true), "one side");
+        // The last lines are the assert's own: an earlier `right:` is the custom message's.
+        assert!(!confirms_left(Some("right: 1\n  left: 2\n right: 2"), |_| true));
+    }
+
+    #[test]
+    fn an_unconfirmed_address_needs_left_s_value_there() {
+        assert!(!confirms_left(Some("  left: 201\n right: 200"), |_| false));
+    }
+
+    #[test]
+    fn a_string_is_held_by_a_pointer_and_its_count() {
+        let mut memory = vec![0u8; 0x100];
+        let mut put = |at: usize, words: &[u64]| for (i, w) in words.iter().enumerate() { memory[at + 8 * i..at + 8 * i + 8].copy_from_slice(&w.to_le_bytes()); };
+        put(0x08, &[0x80, 3]); // &str "abc"
+        put(0x20, &[16, 0x80, 3]); // String: capacity, pointer, count
+        put(0x40, &[0x08]); // &&str
+        put(0x60, &[0x80, 4]); // &str "abcd", which begins as "abc" does
+        memory[0x80..0x84].copy_from_slice(b"abcd");
+        let mut read = |va: u64, len: usize| memory.get(va as usize..).map_or(Vec::new(), |m| m[..len.min(m.len())].to_vec());
+        for at in [0x08, 0x20, 0x40] { assert!(holds_string(&mut read, at, b"abc"), "{at:#x}"); }
+        assert!(!holds_string(&mut read, 0x60, b"abc"), "another string that begins the same");
+        assert!(!holds_string(&mut read, 0x08, b""), "the empty string is held anywhere");
+        assert!(!holds_string(&mut read, 0x1000, b"abc"), "nothing readable");
+    }
+
+    #[test]
+    fn the_left_side_a_message_shows() {
+        assert_eq!(shown_left("custom left: 1\n  left: 2\nassertion\n  left: 201\n right: 200"), Some("201"));
+        assert_eq!(shown_left("boom"), None);
+    }
+
+    #[test]
+    fn a_copy_in_a_program_without_lines_is_named_by_its_function() {
+        let frame = |function: &str, library: bool| {
+            let mut v = vec![("function", J::Str(function.into())), ("file", J::Null), ("line", J::Null)];
+            if library { v.push(("library", J::Str("libsystem_platform.dylib".into()))); }
+            J::Obj(v)
+        };
+        let store = |note: Option<&str>| {
+            let mut v = vec![("found", J::Bool(true)), ("kind", J::Str("store".into())), ("function", J::Str("_platform_memmove".into())),
+                ("library", J::Str("libsystem_platform.dylib".into())), ("thread", J::UInt(0)), ("position", J::Arr(vec![J::UInt(1), J::UInt(2)])),
+                ("frames", J::Arr(vec![frame("_platform_memmove", true), frame("alloc::string::String::push_str", false), frame("p::serve", false)]))];
+            if let Some(n) = note { v.push(("source_note", J::Str(n.into()))); }
+            J::Obj(v)
+        };
+        for note in [crate::source::NO_LINE, crate::source::REBUILT] {
+            let c = own_copy(&store(Some(note))).expect("named");
+            assert_eq!(get_str(&c, "function"), Some("p::serve"), "{note}");
+        }
+        assert!(own_copy(&store(None)).is_none(), "a program that has lines: a frame without one is not named");
     }
 }

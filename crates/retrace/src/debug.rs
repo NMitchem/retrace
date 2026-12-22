@@ -494,6 +494,9 @@ pub(crate) struct Exec {
     /// M58 B3: file and line, one lazy `SourceMap` per epoch, built on the first pc that needs one so a session
     /// that never asks for a line never runs `atos`. Host-derived and never written into a trace.
     sources: std::cell::RefCell<Vec<Option<crate::source::SourceMap>>>,
+    /// Of each panic of the last `summary` (in its order): where `assert_failed_inner` without its kind would have left's address, for `explain` to
+    /// confirm against the panic's message. `summary` itself prints none of these.
+    unconfirmed: Vec<Option<u64>>,
     /// M58 B3: epoch 0's candidate paths for its program, read from the opening start stack.
     start_cands: Vec<String>,
     /// M63b: the recording's recorded children (direct ones), read on the first `summary` or `explain` and kept.
@@ -570,7 +573,7 @@ impl Exec {
         Ok(Exec {
             trace, run, session: Some(session), n: 1, k: 0,
             breakpoints: Vec::new(), watches: Vec::new(), phase: Phase::Bp, cache, readables, epochs,
-            sources, start_cands, children: None, killed: None, nested: false, beside: false,
+            sources, start_cands, unconfirmed: Vec::new(), children: None, killed: None, nested: false, beside: false,
         })
     }
 
@@ -2040,8 +2043,8 @@ impl Exec {
     }
 }
 
-/// M58 B6: a hit of `summary`'s scans. `pc` is the breakpoint's address.
-struct SumHit { pos: (usize, u64), thread: u32, pc: u64, x1: u64, x2: u64, text: Vec<String>, frames: J }
+/// M58 B6: a hit of `summary`'s scans. `operands` are what `assert_failed_inner` was given, of a hit there.
+struct SumHit { pos: (usize, u64), thread: u32, lr: u64, operands: Option<Operands>, text: Vec<String>, frames: J }
 
 const SUMMARY_PANIC_CAP: usize = 16;
 const SUMMARY_TAIL_LINES: usize = 20;
@@ -2051,6 +2054,12 @@ const SUMMARY_TAIL_LINES: usize = 20;
 /// `assert_failed_inner`, the non-generic function it calls.
 fn is_assert_failed(name: &str) -> bool {
     name == "core::panicking::assert_failed" || name.starts_with("core::panicking::assert_failed::")
+}
+
+/// The readable name of the `assert_failed` instantiation in a panic's backtrace.
+fn assert_failed_name(frames: &J) -> Option<&str> {
+    let J::Arr(fs) = frames else { return None };
+    fs.iter().find_map(|f| crate::explain::get_str(f, "function").filter(|n| is_assert_failed(n)))
 }
 
 /// M58 final review: the start of the `assert_failed` instantiation in a panic's backtrace (`bt`'s frames, as JSON):
@@ -2066,6 +2075,28 @@ fn assert_failed_start(frames: &J) -> Option<u64> {
         let (Some(J::Str(pc)), Some(J::UInt(off))) = (get("pc"), get("offset")) else { return None };
         u64::from_str_radix(pc.trim_start_matches("0x"), 16).ok()?.checked_sub(*off)
     })
+}
+
+/// The function every `assert_failed` instantiation hands its operands to, `assert_failed_inner(kind, &&T, &&U, ..)`: each `&T` as a pointer and a
+/// vtable. It is one precompiled function, so the optimiser drops none of its arguments, as it does those of an instantiation in the program's own
+/// code, a constant side and the kind among them; except under fat LTO, which compiles std with the program and there drops the kind when every
+/// assert has the same one.
+const ASSERT_FAILED_INNER: &str = "core::panicking::assert_failed_inner";
+
+/// What the registers at the entry of `assert_failed_inner` give of the operands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Operands {
+    /// The addresses of left and right.
+    Both(u64, u64),
+    /// x0 is no kind, as under fat LTO where the kind is gone and left comes first: what would then be left's address. Nothing here says it is.
+    Unconfirmed(u64),
+}
+
+/// The operands by those registers: the kind (Eq, Ne or Match) in x0, and in x1 and x3 where each operand's address is, which `read` follows; without
+/// the kind, left's is where x0 says. `None` when an address cannot be read.
+fn inner_operands(x: &[u64], read: impl Fn(u64) -> Option<u64>) -> Option<Operands> {
+    if x[0] > 2 { return Some(Operands::Unconfirmed(read(x[0])?)); }
+    Some(Operands::Both(read(x[1])?, read(x[3])?))
 }
 
 impl Exec {
@@ -2099,15 +2130,17 @@ impl Exec {
                         self.breakpoints.clear();
                         continue;
                     }
-                    let (thread, pc) = (self.sess().current_thread(), self.sess().pc());
-                    let (x1, x2) = self.sess().thread_ctx(thread as usize).map_or((0, 0), |c| (c.regs.x[1], c.regs.x[2]));
+                    let thread = self.sess().current_thread();
+                    let x = self.sess().thread_ctx(thread as usize).map_or([0; 31], |c| c.regs.x);
+                    let sess = self.sess();
+                    let operands = inner_operands(&x, |va| sess.read_mem(va, 8).and_then(|b| Some(u64::from_le_bytes(b.try_into().ok()?))));
                     let (text, fr) = if frames {
                         let mut buf = Vec::new();
                         let f = self.cmd_bt(None, &mut buf)?;
                         let text = String::from_utf8_lossy(&buf).lines().filter(|l| l.starts_with('#')).map(str::to_string).collect();
                         (text, f.into_iter().find(|(k, _)| *k == "frames").map_or(J::Arr(Vec::new()), |(_, v)| v))
                     } else { (Vec::new(), J::Null) };
-                    hits.push(SumHit { pos: (self.n, self.k), thread, pc, x1, x2, text, frames: fr });
+                    hits.push(SumHit { pos: (self.n, self.k), thread, lr: x[30], operands, text, frames: fr });
                 }
                 // The addresses are the first image's: past an exec they name whatever the new image holds there, so
                 // nothing stays armed and an exec'd program never shows a false panic.
@@ -2144,36 +2177,39 @@ impl Exec {
         }
         let (mut panics, truncated, mut report) = self.scan_hits(&panic_at, SUMMARY_PANIC_CAP, true)?;
         let mut asserts: Vec<Option<(u64, u64)>> = vec![None; panics.len()];
-        // Each panic's own `assert_failed`, from its backtrace. A test binary has one instantiation per type pair it
-        // asserts on, so arming every symbol of that name (the first six by address) missed the failing one, and under
-        // v0 mangling no symbol has the bare name at all; both silently.
+        // Each panic's own `assert_failed`, from its backtrace: the instantiation that says its operand types. Its operands are read where it hands them
+        // on, in `assert_failed_inner`.
         let starts: Vec<Option<u64>> = panics.iter().map(|p| assert_failed_start(&p.frames)).collect();
-        let mut assert_at: Vec<u64> = starts.iter().flatten().copied().collect();
-        assert_at.sort_unstable();
-        assert_at.dedup();
-        if assert_at.len() > 6 {
-            notes.push(format!("{} assert_failed instantiations among the panics; only the first 6 by address are armed, so the panics in the others have no operands", assert_at.len()));
-            assert_at.truncate(6);
-        }
-        if !assert_at.is_empty() {
-            // `scan_hits`'s truncated flag is dropped: 256 hits is enough. Only the panics' own instantiations are
-            // armed, and `assert_failed` never returns (it panics), so each hit is followed on its thread by a
-            // `rust_panic` hit. The panics listed are the first SUMMARY_PANIC_CAP, so the hits they pair with are among
-            // the first SUMMARY_PANIC_CAP plus one per other thread inside a failing assert at that moment.
-            let (ahits, _, r) = self.scan_hits(&assert_at, 256, false)?;
+        let mut unconfirmed: Vec<Option<u64>> = vec![None; panics.len()];
+        let mut inner_at = self.exe_addrs("assert_failed_inner", |r| r == ASSERT_FAILED_INNER);
+        inner_at.truncate(6);
+        if starts.iter().any(Option::is_some) && !inner_at.is_empty() {
+            // `scan_hits`'s truncated flag is dropped: 256 hits is enough. `assert_failed_inner` never returns (it panics), so each hit is followed on
+            // its thread by a `rust_panic` hit. The panics listed are the first SUMMARY_PANIC_CAP, so the hits they pair with are among the first
+            // SUMMARY_PANIC_CAP plus one per other thread inside a failing assert at that moment.
+            let (ahits, _, r) = self.scan_hits(&inner_at, 256, false)?;
             report = r;
+            // The instantiation a hit was called from: the function of the instruction before the one it returns to.
+            let syms = self.syms_at(1);
+            let callers: Vec<Option<u64>> = ahits.iter().map(|h| { let call = h.lr.checked_sub(4)?; syms.resolve(call).map(|(_, off)| call - off) }).collect();
             let mut used = vec![false; ahits.len()];
             for (pi, p) in panics.iter().enumerate() {
-                let Some(start) = starts[pi].filter(|s| assert_at.contains(s)) else { continue };
-                // The latest unused entry of this panic's own assert_failed on its thread before the panic.
+                let Some(start) = starts[pi] else { continue };
+                // The latest unused hit from this panic's own assert_failed on its thread before the panic.
                 if let Some(ai) = (0..ahits.len()).rev()
-                    .find(|&i| !used[i] && ahits[i].pc == start && ahits[i].thread == p.thread && ahits[i].pos <= p.pos) {
+                    .find(|&i| !used[i] && callers[i] == Some(start) && ahits[i].thread == p.thread && ahits[i].pos <= p.pos) {
                     used[ai] = true;
-                    asserts[pi] = Some((ahits[ai].x1, ahits[ai].x2));
+                    match ahits[ai].operands {
+                        Some(Operands::Both(l, r)) => asserts[pi] = Some((l, r)),
+                        Some(Operands::Unconfirmed(l)) => unconfirmed[pi] = Some(l),
+                        None => {}
+                    }
                 }
             }
         }
         panics.truncate(SUMMARY_PANIC_CAP);
+        unconfirmed.truncate(SUMMARY_PANIC_CAP);
+        self.unconfirmed = unconfirmed;
 
         // The cursor is at the terminal. M66 (D9): or at the last record of a recording without an ending, which
         // `ended` describes in place of `ending`, and whose end has no crash to show a backtrace of.
@@ -2467,6 +2503,26 @@ impl Exec {
         crate::image::resolve_for_source(&cands, &trace_dir, crate::image::recorded_uuid(self.sess()))
     }
 
+    /// The path of the cursor's program as the recording has it, whatever is at it now.
+    fn program_path(&self) -> Option<std::path::PathBuf> {
+        let e = self.epoch_index();
+        let path = if e == 0 { self.start_cands.first().cloned() } else { self.epochs.get(e).map(|(ep, _)| String::from_utf8_lossy(&ep.path).into_owned()) };
+        path.filter(|p| !p.is_empty()).map(std::path::PathBuf::from)
+    }
+
+    /// The sentence saying how to get the program's lines, when the frames that `thread` (default: the one running) has in the program's own binary at
+    /// `(n, k)` have none. The cursor is left as it was.
+    pub(crate) fn missing_lines_at(&mut self, (n, k): (u64, u64), thread: Option<u32>) -> Result<Option<String>, String> {
+        let at = self.cursor();
+        let said = self.cmd_goto(n as usize, k, &mut std::io::sink()).and_then(|()| self.cmd_bt(thread, &mut std::io::sink())).map(|bt| {
+            let note = bt.iter().find_map(|(key, v)| match v { J::Str(s) if *key == "source_note" => Some(s.as_str()), _ => None });
+            crate::explain::missing_lines(&self.program_path()?, note?)
+        });
+        self.recover(at)?;
+        // A position that could not be looked at says nothing: the sentence is advice, and no reason to fail `explain`.
+        Ok(said.unwrap_or(None))
+    }
+
     pub(crate) fn source_lines(&self, pcs: &[u64]) -> (Vec<Option<(String, u32)>>, Option<String>) {
         self.with_sources(|m| m.lines(pcs)).unwrap_or((vec![None; pcs.len()], None))
     }
@@ -2544,6 +2600,17 @@ mod tests {
         assert_eq!(assert_failed_start(&plain), None);
         assert_eq!(assert_failed_start(&J::Arr(Vec::new())), None);
         assert!(!is_assert_failed("core::panicking::assert_failed_inner"));
+    }
+
+    #[test] fn the_operands_are_read_where_assert_failed_inner_is_given_them() {
+        let memory = |va: u64| match va { 0x100 => Some(0x1111), 0x108 => Some(0x2222), _ => None };
+        let regs = |kind, left, right| [kind, left, 7, right];
+        for kind in 0..=2 { assert_eq!(inner_operands(&regs(kind, 0x100, 0x108), memory), Some(Operands::Both(0x1111, 0x2222))); }
+        assert_eq!(inner_operands(&regs(0, 0x200, 0x108), memory), None, "left's address is not there");
+        assert_eq!(inner_operands(&regs(0, 0x100, 0x200), memory), None, "nor right's");
+        // No kind in x0: what it points at may be left's address, and no other register is taken.
+        assert_eq!(inner_operands(&regs(0x100, 0x500, 0x108), memory), Some(Operands::Unconfirmed(0x1111)));
+        assert_eq!(inner_operands(&regs(3, 0x100, 0x108), memory), None, "x0 points at nothing");
     }
 
     #[test] fn parses_commands() {

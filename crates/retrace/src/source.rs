@@ -155,7 +155,7 @@ fn dsym_matches(bundle: &Path, want: Option<[u8; 16]>) -> bool {
 fn make_dsym(image: &Path, want: Option<[u8; 16]>) -> Result<Dsym, String> {
     let bytes = std::fs::read(image).map_err(|_| format!("{} was not found", image.display()))?;
     if want.is_some() && retrace_guest::file_uuid(&bytes) != want {
-        return Err("the binary changed since the recording".into());
+        return Err(REBUILT.into());
     }
     let arch = arch_of(&bytes).ok_or_else(|| format!("{} is not an arm64 Mach-O", image.display()))?;
     let mut beside = image.as_os_str().to_owned();
@@ -187,7 +187,7 @@ fn make_dsym_with(dsymutil: &Path, image: &Path, want: Option<[u8; 16]>, arch: &
     }
     if !dsym_matches(&bundle, want) {
         // The file changed between the UUID check and dsymutil's read, or dsymutil wrote nothing.
-        return Err(if bundle.exists() { "the binary changed since the recording".into() }
+        return Err(if bundle.exists() { REBUILT.into() }
             else { "dsymutil failed: it wrote no dSYM".into() });
     }
     Ok(Dsym { bundle, arch, _scratch: Some(scratch) })
@@ -195,7 +195,9 @@ fn make_dsym_with(dsymutil: &Path, image: &Path, want: Option<[u8; 16]>, arch: &
 
 /// Ruling P12: the note when the image is trusted and atos ran but gave no `(file:line)` for any queried pc.
 /// Rust's std is linked into the executable's text, so this never claims the binary lacks debug info.
-const NO_LINE: &str = "no line information at this address";
+pub const NO_LINE: &str = "no line information at this address";
+/// The note when the file at the recorded path is another program now.
+pub const REBUILT: &str = "the binary changed since the recording";
 
 /// Map atos's output lines to the `inside` slots of `out` by order; the note is `NO_LINE` when none got a location.
 /// The match is by position alone, so output with another line count than the pcs asked for is dropped whole,
@@ -212,7 +214,7 @@ fn assign(inside: &[usize], text: &str, out: &mut [Option<(String, u32)>]) -> Op
 
 /// `resolve_image`'s stderr line, as the note of a session that has no trusted image.
 fn note_of(line: &str) -> Option<String> {
-    if line.contains("its UUID differs") { return Some("the binary changed since the recording".into()); }
+    if line.contains("its UUID differs") { return Some(REBUILT.into()); }
     if let Some(i) = line.find(" was not found") {
         return Some(format!("{} was not found", line["retrace: ".len().min(i)..i].trim()));
     }

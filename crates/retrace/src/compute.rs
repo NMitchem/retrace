@@ -456,6 +456,7 @@ impl Exec {
             v.extend(self.whereabouts(w, at));
             went.stopped_at = Some(J::Obj(v));
             went.ask = Some((self.trace.clone(), (w.n as u64, at.k)));
+            went.thread = Some(w.thread);
         }
         Ok(Turn::End)
     }
@@ -474,6 +475,7 @@ impl Exec {
         v.push(("lines", J::Arr(lines)));
         went.steps.push(J::Obj(v));
         went.ask = Some((self.trace.clone(), (w.n as u64, at.k)));
+        went.thread = Some(w.thread);
     }
 
     /// The line under an answer: the function, thread and position of the step it names.
