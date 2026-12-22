@@ -504,11 +504,11 @@ fn two_members_of_a_word_that_are_added_are_two_inputs() {
     }
 }
 
-/// The other bits of a byte were changed twice before it was copied. The bit came out of the number that the byte was at first, which became another at the first
-/// change. Optimised, the code has the byte in a word of four.
+/// The other bits of a byte were changed twice before it was copied. No line of those is one that the bit was taken out at, or was made at, and none is named.
+/// Optimised, the code has the byte in a word of four.
 #[test]
-fn a_bit_is_of_the_number_that_was_first_changed_round_it() {
-    let changed = [("1 is bit 0 of 253", Some((RS, "LASTBIT"))), ("last write: fields::main", Some((RS, "FLIPCOPY"))), ("1 is bit 0 of 255", Some((RS, "FLIPPED")))];
+fn a_change_of_the_other_bits_of_a_number_is_not_named() {
+    let changed = [("1 is bit 0 of 253", Some((RS, "LASTBIT"))), ("last write: fields::main", Some((RS, "FLIPCOPY")))];
     let from: [&[Said]; 2] = [&[("last write: fields::main", Some((RS, "FLIPPEDFROM"))), ("1 is bit 0 of 255, a constant in the code of fields::main", None)],
                               &[("1 is bit 8 of 151518981, a constant in the code of fields::main", None)]];
     for ((build, program), from) in BOTH.into_iter().zip(from) {
@@ -538,4 +538,15 @@ fn a_byte_of_a_number_that_was_read_twice_has_one_input() {
 #[test]
 fn a_remainder_of_a_negative_number_is_no_part_of_it() {
     says("modulo", &[("-1 was computed from -1888569993", Some((RS, "MODULO"))), ("last write: fields::main", Some((RS, "MODULOFROM"))), ("-1888569993 is a constant in the code of fields::main", None)]);
+}
+
+/// A constant whose address was read from memory: nothing says which function has it, and it is a constant all the same, as the program can't write to its code.
+/// Optimised, the function that is handed the address is handed the number instead, and the one that calls it reads it.
+#[test]
+fn a_constant_whose_address_came_from_memory_is_a_constant_that_was_read() {
+    for (program, reader) in [(retrace_guest::FIELDS, "fields::same"), (retrace_guest::FIELDS_O, "fields::main")] {
+        let Some(a) = explained(program, "handed") else { return };
+        assert_eq!(a.steps(), ["constant 201"], "{}", a.text());
+        a.is_in_the_code_of("constant", reader, Some(reader), &format!("retrace:   201 is a constant, read in {reader}"));
+    }
 }

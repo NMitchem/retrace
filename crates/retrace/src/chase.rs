@@ -161,6 +161,8 @@ pub(crate) struct Went {
     quiet: usize,
     /// The steps that took the value out of a word, whole bytes of it, until it is known whether the word is named.
     taken: Vec<compute::Taken>,
+    /// The last number that was said to be a part of a word: it, the word, and the bit of the word that it starts at.
+    named: Option<(String, String, u32)>,
 }
 
 impl Went {
@@ -269,7 +271,17 @@ fn program_line(sent: &J) -> Option<String> {
 fn print_copy<W: Write>(out: &mut W, c: &J) -> Result<(), String> {
     let th = crate::explain::get_u64(c, "thread").unwrap_or(0);
     let (cn, ck) = position_of(c).unwrap_or((0, 0));
-    line(out, format_args!("retrace:   copied by {} on thread {th}, ({cn}, {ck})", loc_text(c)))
+    line(out, format_args!("retrace:   copied by {} on thread {th}, ({cn}, {ck})", loc_text(c)))?;
+    print_shared(out, c)
+}
+
+/// Under the line of the store `lw`: that it may be the neighbour's, where the store wrote more than was asked about.
+fn print_shared<W: Write>(out: &mut W, lw: &J) -> Result<(), String> {
+    use crate::explain::{get, get_str, get_u64};
+    match get(lw, "store").and_then(|s| get_str(s, "address").zip(get_u64(s, "size"))) {
+        Some((at, size)) => line(out, format_args!("retrace:     {}", super::neighbours_text(size, at))),
+        None => Ok(()),
+    }
 }
 
 /// The copies a leg after the first shows: the program's own, from where the leg started back, without the leg's own writer, which is the
@@ -1383,11 +1395,7 @@ pub(super) fn print_writer<W: Write>(out: &mut W, lw: &J, ty: &str, (sn, sk): (u
                 let before = dec("value_before").map_or(String::new(), |b| format!(" (before: {b})"));
                 line(out, format_args!("retrace:     value after: {after}{before}"))?;
             }
-            if let Some(s) = get(lw, "store") {
-                if let (Some(at), Some(size)) = (get_str(s, "address"), get_u64(s, "size")) {
-                    line(out, format_args!("retrace:     {}", super::neighbours_text(size, at)))?;
-                }
-            }
+            print_shared(out, lw)?;
             if let Some(c) = get(lw, "computed") {
                 match (get_str(c, "function"), crate::explain::frame_loc(c)) {
                     (Some(func), Some(at)) => line(out, format_args!("retrace:     computed in {func} at {at}"))?,

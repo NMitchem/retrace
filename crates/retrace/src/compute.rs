@@ -9,7 +9,7 @@ use super::*;
 use crate::bits::low;
 use crate::explain::Step;
 use crate::made::{self, Given, Made, Num, Source, Value, Why, Word};
-use crate::slice::{self, address_seed, trace_back, trace_some, Bits, Cause, Constant, Take, End, Held, Input, Live, Of, OfWord, Part, Trace};
+use crate::slice::{self, address_seed, trace_back, trace_by_code, trace_some, Bits, Cause, Constant, Take, End, Held, Input, Live, Of, OfWord, Part, Trace};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// The most times one `explain` says that a value was computed.
@@ -378,14 +378,14 @@ fn of_word(word: Option<&Word>) -> Vec<(&'static str, J)> {
 }
 
 /// That a value was taken out of a word, as text and as a step of the JSON, to be said now or when the word is named.
-pub(super) struct Taken { text: String, step: J, ask: (Rc<Path>, (u64, u64)), thread: u32 }
+pub(super) struct Taken { text: String, step: J, ask: (Rc<Path>, (u64, u64)), thread: u32, named: (String, String, u32) }
 
 impl Went {
     pub(super) fn say_taken<W: Write>(&mut self, out: &mut W) -> Result<(), String> {
         for taken in std::mem::take(&mut self.taken) {
             for l in taken.text.lines() { line(out, format_args!("{l}"))?; }
             self.steps.push(taken.step);
-            (self.ask, self.thread) = (Some(taken.ask), Some(taken.thread));
+            (self.ask, self.thread, self.named) = (Some(taken.ask), Some(taken.thread), Some(taken.named));
         }
         Ok(())
     }
@@ -465,15 +465,18 @@ impl Exec {
     }
 
     /// The load at `p` read the value from memory that nothing wrote. A table's entry is the answer. A literal is one, which the copies already named for a
-    /// byte of text; and where a pointer led to the memory, what it holds is not explained, as it never was.
+    /// byte of text. Where a pointer led to the memory, no function is known to have the value, and what it holds is a constant only in the program's own
+    /// `__TEXT`, which nothing can write: elsewhere it is not explained, as it never was.
     fn read_from_nowhere<W: Write>(&mut self, w: &mut Window, p: Point, f: &Followed, went: &mut Went, out: &mut W) -> Result<Turn, String> {
         let (address, what) = self.address(w, p.k)?;
+        let handed = what == Address::Pointer && self.in_the_code(w.n).contains(&p.addr);
+        let bases = if handed { &Vec::new() } else { &address.bases };
         // The part was followed by itself, and the code has all that the load read.
         let block = in_a_block(&w.steps[w.at(p.k)], p.addr, f.size());
-        let word = if what == Address::Pointer || f.is_text() { None } else if block { f.cut.as_ref().and_then(|(there, bits)| Word::new(there, *bits, f.signed, false)) } else { self.read_with(w, p, f)? };
+        let word = if what == Address::Pointer && !handed || f.is_text() { None } else if block { f.cut.as_ref().and_then(|(there, bits)| Word::new(there, *bits, f.signed, false)) } else { self.read_with(w, p, f)? };
         match what {
             Address::Table => self.say(w, p.k, "table", Some(&address.bases), word.as_ref(), false, f, went, out),
-            Address::Literal if !f.is_text() => self.say(w, p.k, "constant", Some(&address.bases), word.as_ref(), block, f, went, out),
+            Address::Literal | Address::Pointer if !f.is_text() && (handed || what == Address::Literal) => self.say(w, p.k, "constant", Some(bases), word.as_ref(), block, f, went, out),
             // Where the window could not be made long enough to tell, that is said.
             _ => match w.short.take() { Some(why) => self.stop(went, why, None, out), None => Ok(Turn::End) },
         }
@@ -509,7 +512,7 @@ impl Exec {
                 // With no step that made it, it is a zero above what a step copied or loaded, or the zero register's, where it was stored.
                 let k = at.or_else(|| s.trace.cleared.first().copied()).map_or(end.min(w.k(w.steps.len() - 1)), |i| w.k(i));
                 let word = s.words.iter().find(|(source, _)| matches!(source, Source::Constant { at: of, .. } if Some(*of) == at)).map(|(_, word)| word);
-                if let Some(word) = word { went.taken = self.taken_out(&w, &s, word, true, f)?; went.say_taken(out)?; }
+                if let Some(word) = word { went.taken = self.taken_out(&w, &s, word, true, f, went.named.as_ref())?; went.say_taken(out)?; }
                 self.say(&w, k, "constant", at.and_then(|i| s.bases.get(&i)), word, at.is_some_and(|i| s.blocks.contains(&i)), f, went, out)
             }
             Made::Same(input) => {
@@ -518,7 +521,7 @@ impl Exec {
                 let there = s.inputs.iter().position(|(i, _)| *i == input).map(|i| s.there[i].clone()).unwrap_or_default();
                 if let Some((_, word)) = s.words.iter().find(|(source, _)| *source == Source::Memory(input)) {
                     // Whole bytes are followed in memory by themselves, and are said to be a part once what comes next names the word.
-                    went.taken = self.taken_out(&w, &s, word, false, f)?;
+                    went.taken = self.taken_out(&w, &s, word, false, f, went.named.as_ref())?;
                     if input.cut.is_some() { went.say_taken(out)?; }
                 }
                 if !f.is_text() {
@@ -545,10 +548,14 @@ impl Exec {
             }
             Made::From(given) => {
                 if let Some(end) = self.one_more(went, out)? { return Ok(end); }
-                let trail = if s.through.len() == s.trace.inputs.len() { s.trace.trail.clone() }
+                // A number that the code has in memory went through none of the program's, and `changed_at` asks each step whether it is of it.
+                let trail = if s.through.len() == s.trace.inputs.len() || matches!(given.source, Source::Constant { .. }) { s.trace.trail.clone() }
                             else { s.trace.trail.iter().copied().filter(|&i| slice::came_from(&w.steps, i, &s.trace.parts, &s.through)).collect() };
-                // A step that only handed the bits on changed the word they are in, and not them.
-                let in_place = |i: &usize| s.trace.stays.contains(i) && s.trace.parts.get(i).is_some_and(|part| part & 1 == 0);
+                // A step that only handed the bits on changed the word they are in, and not them; one that set or cleared some of them itself made another number.
+                let in_place = |i: &usize| s.trace.stays.contains(i) && s.trace.parts.get(i).is_some_and(|part| {
+                    let handed = s.trace.passed.iter().filter(|t| t.at == *i).fold(0, |bits, t| bits | t.bits);
+                    part & 1 == 0 && part & !handed == 0
+                });
                 let trail: Vec<usize> = trail.into_iter().filter(|i| !s.trace.kept.contains(i) && !in_place(i)).collect();
                 let changed = |cause| slice::changed_at(&w.steps, &trail, &s.trace.parts, made::le(&given.bytes).unwrap_or(0), f.word() & low(f.width()), f.bytes.len() as u64, cause);
                 let changed = match &given.source {
@@ -566,6 +573,7 @@ impl Exec {
                 let input = self.input(&w, &s, &given)?.1;
                 let lines = self.lines(&w, &s, &computing, &at);
                 self.step(went, "computed", vec![("value", J::Str(f.shown.clone())), ("inputs", J::Arr(vec![input]))], &w, &at, lines);
+                went.named = s.words.iter().find(|(source, _)| *source == given.source).map(|(_, word)| (given.shown.clone(), word.value.clone(), word.bits.first));
                 let Source::Memory(input) = given.source else { return Ok(Turn::End) };
                 // The input was right and the value is wrong: this is where it went wrong, and what made the input is not the answer.
                 if given.expected { return Ok(Turn::End); }
@@ -628,7 +636,7 @@ impl Exec {
     /// The value was handed on out of a `word` that it is a part of, and nothing was computed: where it became another number than the one it was read of. Each is the number that
     /// the first of the instructions of a line had, as a shift and a mask are one expression. The line nearest to the value is one, and the one that took it
     /// out of `word` itself is another. The code has a constant for itself, with no line, so `constant` leaves only the last of those.
-    fn taken_out(&mut self, w: &Window, s: &Settled, word: &Word, constant: bool, f: &Followed) -> Result<Vec<Taken>, String> {
+    fn taken_out(&mut self, w: &Window, s: &Settled, word: &Word, constant: bool, f: &Followed, named: Option<&(String, String, u32)>) -> Result<Vec<Taken>, String> {
         let mut found: Vec<(Place, Word)> = Vec::new();
         // A number that was loaded into a wider register is still the number that was loaded: 253 there is an `i8` of -3.
         let had = |take: &Take| {
@@ -637,7 +645,10 @@ impl Exec {
             if loaded && made::show(&of[..size], f.signed, false, false) == word.value { of.truncate(size); }
             Some(of)
         };
-        for take in &s.trace.taken {
+        for take in &s.trace.passed {
+            // An instruction that only moved the bits is one of the line's where a later one took them out: a number is shifted up and down again.
+            let took = s.trace.taken.iter().any(|t| (t.at, t.reg) == (take.at, take.reg));
+            if !took && found.is_empty() { continue; }
             // Bits that are not the value's were changed after they were taken out.
             let bits = Bits::of(take.bits);
             let is_value = |of: &Vec<u8>| made::le(of).is_some_and(|of| (bits.from(of) ^ f.word()) & low(bits.width) == 0);
@@ -645,16 +656,24 @@ impl Exec {
             let at = self.place(w, w.k(take.at))?;
             match found.last_mut() {
                 Some(last) if last.0.line == at.line && last.0.function == at.function => *last = (at, of),
-                _ => found.push((at, of)),
+                _ if took => found.push((at, of)),
+                _ => {}
             }
         }
         let is_word = |of: &Word| of.value == word.value;
         let last = found.iter().rposition(|(_, of)| is_word(of)).filter(|&i| i > 0 || constant);
         let mut said: Vec<(Place, Word)> = found.into_iter().enumerate().filter(|(i, _)| *i == 0 && !constant || Some(*i) == last).map(|(_, x)| x).collect();
-        // It became another where its other bits were changed, or it lost them where a part of it was stored or loaded.
-        if said.is_empty() && !constant {
+        // It became another where its other bits were changed, or it lost them where a part of it was stored or loaded. The same bits of the same number are no news.
+        let same = f.cut.as_ref().is_some_and(|(of, bits)| *bits == word.bits && made::show(of, f.signed, false, false) == word.value)
+            || named.is_some_and(|(part, of, first)| (part, of, *first) == (&f.shown, &word.value, word.bits.first));
+        if said.is_empty() && !constant && !same {
             let changed = |t: &&Take| had(t).and_then(|of| Word::new(&of, Bits::of(t.bits), f.signed, false)).is_some_and(|of| is_word(&of));
-            let at = match s.trace.passed.iter().rfind(changed) { Some(t) => self.place(w, w.k(t.at))?, None => self.made_at(w, s, &[])? };
+            let at = match s.trace.passed.iter().rfind(changed) {
+                // What changed the others where they are is a statement about them, and not about the value.
+                Some(t) if s.trace.stays.contains(&t.at) => return Ok(Vec::new()),
+                Some(t) => self.place(w, w.k(t.at))?,
+                None => self.made_at(w, s, &[])?,
+            };
             said.push((at, word.clone()));
         }
         Ok(said.into_iter().map(|(at, of)| {
@@ -663,7 +682,7 @@ impl Exec {
             fields.extend(of_word(Some(&of)));
             fields.extend(self.whereabouts(w, &at));
             fields.push(("lines", J::Arr(at.line.iter().cloned().collect())));
-            Taken { text, step: J::Obj(fields), ask: (self.trace.clone(), (w.n as u64, at.k)), thread: w.thread }
+            Taken { text, step: J::Obj(fields), ask: (self.trace.clone(), (w.n as u64, at.k)), thread: w.thread, named: (f.shown.clone(), of.value, of.bits.first) }
         }).collect())
     }
 
@@ -881,14 +900,35 @@ impl Exec {
         Ok((t, what))
     }
 
+    /// Whether the code put a number of its own in the `size` bytes at `addr`, where they were last written before `(n, k)`: a mask that a build without optimisation
+    /// keeps in the function's frame over a call.
+    fn put_by_the_code(&mut self, n: usize, k: u64, addr: u64, size: u64) -> Result<bool, String> {
+        let lw = self.written_before(n, k, addr, size)?;
+        let (Some((n, k)), Some(thread), Some("store")) = (position_of(&lw), thread_of(&lw), crate::explain::get_str(&lw, "kind")) else { return Ok(false) };
+        let (step, word) = self.step_here(thread)?;
+        let Some(live) = slice::stored(&Step { word: word.unwrap_or(0), ..step }, addr, size) else { return Ok(false) };
+        let (mut k0, mut steps) = self.chase_window(n as usize, k, thread)?;
+        loop {
+            let t = trace_back(&steps, (k - k0) as usize, &[live]);
+            match t.end {
+                End::Done => return Ok(slice::by_the_code(&t)),
+                End::Window(_) if k0 > 0 => self.grow_window(n as usize, thread, &mut k0, &mut steps)?,
+                _ => return Ok(false),
+            }
+        }
+    }
+
+    /// Where the program's own `__TEXT` is: its code, and the constants in it.
+    fn in_the_code(&mut self, n: usize) -> std::ops::Range<u64> { retrace_core::EXE_BASE..self.syms_at(n).exe().map_or(0, |t| t.text_end()) }
+
     /// Whether nothing wrote the `size` bytes at `addr` before the step at `k`, so that they are as the program was loaded. The program's own `__TEXT` is
     /// never written; anything else is searched, in pieces a watchpoint can hold.
     fn unwritten(&mut self, w: &mut Window, k: u64, addr: u64, size: u64) -> Result<bool, String> {
         if let Some(&known) = w.unwritten.get(&(addr, size)) { return Ok(known); }
-        let text = self.syms_at(w.n).exe().map_or(0, |t| t.text_end());
+        let text = self.in_the_code(w.n);
         let mut unwritten = true;
         let mut at = addr;
-        while unwritten && at < addr + size && !(retrace_core::EXE_BASE..text).contains(&at) {
+        while unwritten && at < addr + size && !text.contains(&at) {
             let piece = [8, 4, 2, 1].into_iter().find(|&p| at.is_multiple_of(p) && at + p <= addr + size).unwrap_or(1);
             unwritten = get_of(&self.written_before(w.n, k, at, piece)?, "found") == Some(&J::Bool(false));
             at += piece;
@@ -962,11 +1002,22 @@ impl Exec {
     /// Trace `live` back from just before the step at `end`, and settle each input: read what its load read; take memory that nothing wrote at an address
     /// from the code for the constant it is; and put in the place of an entry of a table the trace of its index, which chose it.
     fn settle(&mut self, w: &mut Window, end: u64, live: Live, f: &Followed) -> Result<Settled, String> {
+        // The loads, by their step in the landmark, that read a mask of the code's, and those that were asked about.
+        let (mut by_code, mut asked): (HashSet<u64>, HashSet<u64>) = (HashSet::new(), HashSet::new());
         'longer: loop {
             let mut trace = match f.cut {
-                None => self.trace(w, end, &[live])?,
-                Some(_) => self.trace_by(w, end, |steps, end| trace_some(steps, end, live.reg, f.bits_in(live)))?,
+                None if by_code.is_empty() => self.trace(w, end, &[live])?,
+                _ if by_code.is_empty() => self.trace_by(w, end, |steps, end| trace_some(steps, end, live.reg, f.bits_in(live)))?,
+                _ => self.trace_by(w, end, |steps, at| trace_by_code(steps, at, live.reg, f.bits_in(live), by_code.iter().filter_map(|k| (at as u64).checked_sub(end - k)).map(|i| i as usize).collect()))?,
             };
+            if trace.end == End::Done {
+                let mut found = false;
+                for &(i, addr, size) in &trace.masks {
+                    let k = w.k(i);
+                    if asked.insert(k) && self.put_by_the_code(w.n, k, addr, size)? { found = by_code.insert(k); }
+                }
+                if found { continue; }
+            }
             let mut s = Settled { inputs: vec![], there: vec![], constants: vec![], words: vec![], through: vec![], table: None, bases: HashMap::new(), blocks: HashSet::new(), trace: trace.clone() };
             if trace.end != End::Done { return Ok(s); }
             let mut words = Self::words_of(w, &trace);
@@ -1010,14 +1061,14 @@ impl Exec {
                 if literals.contains(i) && in_a_block(&w.steps[i.at], *addr, *size) { s.blocks.insert(i.at); }
                 let first = i.cut.map_or(0, |c| c.first);
                 let bits = Bits { first: 8 * (i.addr - addr) as u32 + first, width: i.width() };
-                let source = if literals.contains(i) { Source::Constant { at: i.at, first: bits.first } } else { Source::Memory(*i) };
+                let source = if literals.contains(i) { Source::Constant { at: i.at, first: 8 * addr + u64::from(bits.first) } } else { Source::Memory(*i) };
                 s.words.extend(Word::new(&word, bits, f.signed, *float).map(|word| (source, word)));
-                if let (Source::Constant { .. }, Some(value)) = (source, made::le(&word)) { s.constants.push(Constant { at: i.at, value: bits.from(value), size: bits.bytes(), float: false, of: Some(OfWord { value, size: word.len() as u64, bits }) }); }
+                if let (Source::Constant { .. }, Some(value)) = (source, made::le(&word)) { s.constants.push(Constant { at: i.at, value: bits.from(value), size: bits.bytes(), float: false, place: 8 * addr, of: Some(OfWord { value, size: word.len() as u64, bits }) }); }
             }
             for c in slice::constants(&w.steps, &trace) {
                 if let Some(of) = c.of.filter(|_| !f.is_text()) {
                     let word = Word::new(&of.value.to_le_bytes()[..of.size as usize], of.bits, f.signed, false);
-                    s.words.extend(word.map(|word| (Source::Constant { at: c.at, first: of.bits.first }, word)));
+                    s.words.extend(word.map(|word| (Source::Constant { at: c.at, first: of.bits.first.into() }, word)));
                 }
                 s.constants.push(c);
             }
@@ -1026,10 +1077,10 @@ impl Exec {
                 if words.iter().any(|(of, _)| of == i) { continue; }
                 if in_a_block(&w.steps[i.at], i.addr, i.size) { s.blocks.insert(i.at); }
                 let b = i.value(b);
-                s.constants.push(Constant { at: i.at, value: made::le(&b).unwrap_or(0), size: b.len() as u64, float: i.float, of: None });
+                s.constants.push(Constant { at: i.at, value: made::le(&b).unwrap_or(0), size: b.len() as u64, float: i.float, place: 8 * i.addr, of: None });
             }
             if let (true, Some(at)) = (s.constants.is_empty(), slice::literal(&w.steps, &trace)) {
-                s.constants.push(Constant { at, value: f.word(), size: f.bytes.len() as u64, float: f.what == What::Float, of: None });
+                s.constants.push(Constant { at, value: f.word(), size: f.bytes.len() as u64, float: f.what == What::Float, place: 0, of: None });
             }
             s.constants.sort_by_key(|c| (c.at, c.of.map(|of| of.bits.first)));
             // An entry whose index came from memory is on the way of that memory to the value.
@@ -1077,7 +1128,7 @@ mod tests {
     /// The letter of a capital was read from the program's data, by a load, and the mask beside it was not.
     #[test]
     fn of_the_constants_of_a_byte_of_text_the_bytes_that_were_read_are_what_it_was_made_of() {
-        let constant = |at, value, size| Constant { at, value, size, float: false, of: None };
+        let constant = |at, value, size| Constant { at, value, size, float: false, place: 0, of: None };
         let (mask, letter, tens) = (constant(1, 32, 4), constant(2, 0x6f, 1), constant(3, 10_000_000, 8));
         let bases = HashMap::from([(2, vec![0]), (3, vec![0])]);
         let (text, number) = (Followed::byte(b'O', None), Followed::number(vec![79, 0, 0, 0], None, false));

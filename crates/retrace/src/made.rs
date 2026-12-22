@@ -47,8 +47,8 @@ impl Num {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     Memory(Input),
-    /// The constant that step `at` made, or the part of it from bit `first` up.
-    Constant { at: usize, first: u32 },
+    /// The constant that step `at` made, or the part of it from bit `first` up; and of one that it loaded, the bit of memory that it is from.
+    Constant { at: usize, first: u64 },
     /// The number that was put together of several places in memory: the one of `Trace::joined` with this index.
     Joined(usize),
 }
@@ -151,7 +151,7 @@ pub fn judge(trace: &Trace, inputs: &[(Input, Vec<u8>)], constants: &[Constant],
         let bytes = c.value.to_le_bytes()[..(c.size as usize).min(8)].to_vec();
         // A constant that can be a character (`'b'` for 98) is shown as one where the value traced is a byte of text.
         let shown_bytes = if text_byte && !c.float && c.value <= 0xff { &bytes[..1] } else { &bytes[..] };
-        let first = c.of.map_or(0, |of| of.bits.first);
+        let first = c.place + c.of.map_or(0, |of| u64::from(of.bits.first));
         Given { source: Source::Constant { at: c.at, first }, shown: show(shown_bytes, signed, c.float, text_byte), expected: !c.float && is_expected(Some(c.value), 8 * c.size as u32), bytes }
     };
 
@@ -343,12 +343,12 @@ mod tests {
 
     fn input(addr: u64, size: u64, at: usize) -> Input { Input { addr, size, at, float: false, cut: None } }
 
-    fn constant(at: usize, value: u64, size: u64) -> Constant { Constant { at, value, size, float: false, of: None } }
+    fn constant(at: usize, value: u64, size: u64) -> Constant { Constant { at, value, size, float: false, place: 0, of: None } }
 
     fn done() -> Trace {
         Trace {
             inputs: vec![], trail: vec![], bases: vec![], others: vec![], compared: vec![], zeros: vec![], cleared: vec![], float: false, seed: vec![], from: 0, end: End::Done,
-            parts: Default::default(), fixed: vec![], packed: vec![], kept: vec![], taken: vec![], passed: vec![], stays: vec![], aside: vec![], cut: vec![], joined: vec![], apart: Default::default(), memory: Default::default(), words: vec![],
+            parts: Default::default(), fixed: vec![], packed: vec![], kept: vec![], taken: vec![], passed: vec![], stays: vec![], masks: vec![], aside: vec![], cut: vec![], joined: vec![], apart: Default::default(), memory: Default::default(), words: vec![],
         }
     }
 
@@ -553,9 +553,13 @@ mod tests {
         t.inputs = vec![x.0];
         assert_eq!(judge(&t, std::slice::from_ref(&x), &[constant(1, 10, 4), constant(2, 3, 4)], &number(20), None), Made::From(given_memory(x, "200", false)));
         // a float constant is never the value, and is shown as a float
-        let f = Constant { at: 0, value: 7.0f64.to_bits(), size: 8, float: true, of: None };
+        let f = Constant { at: 0, value: 7.0f64.to_bits(), size: 8, float: true, place: 0, of: None };
         let Made::From(g) = judge(&done(), &[], &[f], &number(7), Some(&num(7))) else { panic!() };
         assert_eq!((g.shown.as_str(), g.expected), ("7.0", false));
+        // two that one load read, side by side
+        let read = |value, place| Constant { place, ..constant(4, value, 1) };
+        let Made::Several(both) = judge(&t, &[], &[read(81, 8 * 0x5004), read(217, 8 * 0x5000)], &number(298), None) else { panic!("two constants") };
+        assert_eq!(both.iter().map(|g| g.source).collect::<Vec<_>>(), [Source::Constant { at: 4, first: 8 * 0x5004 }, Source::Constant { at: 4, first: 8 * 0x5000 }]);
     }
 
     #[test]
@@ -625,7 +629,7 @@ mod tests {
         let signed = Value::Number { num: num(5), size: 4, signed: Some(true) };
         let Made::From(g) = judge(&done(), &[], &[constant(2, 200, 4)], &signed, None) else { panic!("not the number") };
         assert_eq!(g.shown, "200");
-        let float = Constant { at: 2, value: 0x62, size: 4, float: true, of: None };
+        let float = Constant { at: 2, value: 0x62, size: 4, float: true, place: 0, of: None };
         assert_eq!(shown(float, b'b'), float_text(&format!("{:?}", f32::from_bits(0x62))), "a float is no character");
     }
 
@@ -640,7 +644,7 @@ mod tests {
         let seed = Live { reg: Reg::X(9), lo: 0, hi: 1 };
         let t = trace_back(&window, 1, &[seed]);
         let found = constants(&window, &t);
-        assert_eq!(found, vec![Constant { at: 0, value: 0x62, size: 4, float: false, of: None }]);
+        assert_eq!(found, vec![Constant { at: 0, value: 0x62, size: 4, float: false, place: 0, of: None }]);
         assert_eq!(judge(&t, &[], &found, &Value::Byte(b'b'), None), Made::Constant { at: Some(0) });
         // A different byte was made from it, and the constant is shown as the character the code names.
         let Made::From(g) = judge(&t, &[], &found, &Value::Byte(b'c'), None) else { panic!("not the byte") };
@@ -697,7 +701,7 @@ mod tests {
         t.inputs = vec![f.0];
         let Made::From(g) = judge(&t, std::slice::from_ref(&f), &[], &number(bits), Some(&num(bits))) else { panic!("an input that is a float is not the same integer") };
         assert_eq!((g.shown.as_str(), g.expected), ("7.0", false));
-        let c = Constant { at: 3, value: 7.0f64.to_bits(), size: 8, float: true, of: None };
+        let c = Constant { at: 3, value: 7.0f64.to_bits(), size: 8, float: true, place: 0, of: None };
         let bits = 7.0f64.to_bits() as i64;
         let Made::From(g) = judge(&done(), &[], &[c], &number(bits), Some(&num(bits))) else { panic!("a float constant is not the same integer") };
         assert_eq!((g.shown.as_str(), g.expected, g.source), ("7.0", false, Source::Constant { at: 3, first: 0 }));

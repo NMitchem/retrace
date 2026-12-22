@@ -43,6 +43,7 @@
 //   fields words    one more (AFTERWORD) than the third of eight numbers of the code (WORDS), with a system call before that
 //   fields thrice   the second byte of three times a number (THRICE), the same
 //   fields modulo   the remainder of a negative number by 8 (MODULO), the same
+//   fields handed   the number of `same`, whose address was in memory over a system call
 use std::hint::black_box;
 use std::net::Ipv4Addr;
 
@@ -299,6 +300,14 @@ fn modulo(n: &i32) -> i32 {
     *n % 8 // MODULO
 }
 
+/// The reference that it was given, with a system call before it is handed on.
+#[inline(never)]
+fn handed(x: &i64) -> &i64 {
+    let kept = black_box(x);
+    println!("."); // a system call
+    black_box(kept)
+}
+
 fn main() {
     let mode = std::env::args().nth(1).unwrap_or_default();
     let mut status_from = Status { code: 0, level: 0, kind: 0 };
@@ -500,6 +509,7 @@ fn main() {
             pause();
             assert_eq!(modulo(black_box(&n)), 7, "the remainder");
         }
+        "handed" => assert_eq!(same(handed(&201)), 200, "the number"), // HANDED
         _ => panic!("no such mode: {}", mode),
     }
 }

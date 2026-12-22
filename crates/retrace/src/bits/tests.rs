@@ -7,7 +7,7 @@
 //!
 //! Which side a select took is no part of what its result is made of, so a change that makes one take the other side says nothing.
 //!
-//! `SEED=<n>` in the environment tries other windows. Of a hundred seeds about three report a wanted bit that can matter and was not seen to: it takes two
+//! `SEED=<n>` in the environment tries other windows. Of a hundred seeds about twelve report a wanted bit that can matter and was not seen to: it takes two
 //! long carries at once, and the search aims at one.
 use crate::explain::Step;
 use crate::slice::{constants, trace_bits, wanted_at_start};
@@ -426,7 +426,6 @@ fn a_bit_that_is_wanted_through_several_words_can_change_the_wanted_part() {
     assert_none_idle(&foreign);
 }
 
-/// How far a sign is shifted does not matter to it: `asr x0, x1, x2` and `asr w0, w1, w2`, of which the last bit is wanted, or that and the one below it.
 /// The same of a value that is made of numbers of the code alone: each that a trace lists has a 1 in the bits it is listed for that can change the wanted part, for
 /// some values of the others. One that has none there is not listed where an `orr` or `eor` puts it beside another number.
 #[test]
@@ -478,6 +477,7 @@ fn a_constant_that_is_listed_can_change_the_wanted_part() {
     assert!(listed > 5_000, "only {listed} constants were listed");
 }
 
+/// How far a sign is shifted does not matter to it: `asr x0, x1, x2` and `asr w0, w1, w2`, of which the last bit is wanted, or that and the one below it.
 #[test]
 fn the_sign_of_an_arithmetic_shift_does_not_need_its_amount() {
     let mut x = [0; 32];
@@ -559,4 +559,23 @@ fn an_instruction_that_sets_bits_in_a_cleared_place_has_them() {
     let fixed = |known: &dyn Fn(u8) -> super::Known| super::needs(0x520d_0908, 0, &[0; 32], 0x7f_8000, &mut |r| known(r)).unwrap().fixed;
     let set = |_| super::Known { zeros: 0x7f_0000, ones: 0x8000 };
     assert_eq!([fixed(&cleared), fixed(&set), fixed(&|_| super::Known::default())], [true, true, false], "eor w8, w8, #0x380000");
+}
+
+/// What a select takes is no doing of the code's, whatever it takes: the 0 that `csel w0, w8, w9, ne` took is there by the comparison.
+#[test]
+fn what_a_select_took_is_not_known_by_the_code() {
+    let zero = &mut |_: u8| super::Known::word(0);
+    for nzcv in [0, 4] { assert_eq!(super::known_of(0x1a89_1100, nzcv, zero).all(), super::Known::default().within(32).all()); }
+    // orr w0, w8, w9
+    assert_eq!(super::known_of(0x2a09_0100, 0, zero).all(), !0);
+}
+
+/// The first of the copies of a sign is one like the others.
+#[test]
+fn a_copy_of_a_sign_is_made_of_the_sign() {
+    // sxtb w0, w1
+    for wanted in [1 << 7, 1 << 8, 1 << 31, 3 << 8] {
+        let made = super::needs(0x1300_1c20, 0, &[0; 32], wanted, &mut |_| super::Known::default()).unwrap();
+        assert_eq!(made.reads.iter().map(|r| (r.reg, r.bits)).collect::<Vec<_>>(), [(1, 0x80)], "{wanted:#x}");
+    }
 }

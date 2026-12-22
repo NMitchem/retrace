@@ -109,6 +109,8 @@ pub struct Trace {
     pub taken: Vec<Take>,
     /// Those that read one register, whether they can or not.
     pub passed: Vec<Take>,
+    /// The loads from the function's own frame of a number that an `and` had as a mask and that took nothing out, and where: a mask that the code has, which was kept there.
+    pub masks: Vec<(usize, u64, u64)>,
     /// Steps that left the bits where they were in their register, whatever they did to the others: a mask that clears those.
     pub stays: Vec<usize>,
     /// Steps of `trail` that computed bits which are not the lowest, and made them of none below: a member of a struct in the register, and not a number.
@@ -310,15 +312,33 @@ pub fn changed_at(steps: &[Step], trail: &[usize], parts: &HashMap<usize, u64>, 
         let of = |first: u32| all.checked_shr(first).unwrap_or(0) & mask;
         // The value's own bits, where they are one of the two; and else all that is from its first byte on.
         let own = (all & part).checked_shr(part.trailing_zeros()).unwrap_or(0) & mask;
+        // Those of an input's bits that a mask cleared or set later are not used, and not in `own`: it is the input by the others, if its first and last are of them.
+        let used = part.checked_shr(part.trailing_zeros()).unwrap_or(0);
+        let of_input = matches!(source, Cause::Input(i) if used.checked_shr(i.width() - 1).is_some_and(|last| last & 1 == 1));
+        let own = if of_input && own == expected & used { expected } else { own };
         let value = if part != 0 && (own == expected || own == followed) { own } else if part != 0 { of(part.trailing_zeros() & !7) } else { of(0) };
+        // Beside another number of the value's in the register, the input is at a place of its own.
+        let beside = |input: &Input| {
+            let width = input.width().min(64);
+            let at = |p: &u32| {
+                let of = part >> p & low(width);
+                of & 1 == 1 && of >> (width - 1) & 1 == 1 && (all >> p) & of == expected & of
+            };
+            (0..=64 - width).filter(at).take(BESIDE_MAX).any(|p| came_from(steps, i, &HashMap::from([(i, low(width) << p)]), std::slice::from_ref(input)))
+        };
+        let holds = value != followed && value != expected && matches!(source, Cause::Input(input) if beside(input));
+        let value = if holds { expected } else { value };
         if value != followed && value != expected && changer.is_some() && !after_holder { continue; }
-        if !depends(i, rd) { continue; }
+        if !holds && !depends(i, rd) { continue; }
         if after_holder || changer.is_none() { changer = Some(i); }
         if value == followed { return changer; }
         after_holder = value == expected;
     }
     None
 }
+
+/// The places in a register that `changed_at` asks about, where each has the bits of the input.
+const BESIDE_MAX: usize = 8;
 
 /// What the change that `changed_at` looks for was made to: any constant or any memory that the trace found, or one of them.
 #[derive(Clone, Copy, Debug)]
@@ -414,6 +434,13 @@ pub fn trace_bits(steps: &[Step], end: usize, reg: u8, bits: u64) -> Trace { tra
 /// The same of any register.
 pub fn trace_some(steps: &[Step], end: usize, reg: Reg, bits: u128) -> Trace {
     let mut s = Slice::default();
+    s.want_all(reg, bits);
+    s.back(steps, end)
+}
+
+/// The same, where the loads at the steps `by_code` read what the code had put there before the window.
+pub fn trace_by_code(steps: &[Step], end: usize, reg: Reg, bits: u128, by_code: HashSet<usize>) -> Trace {
+    let mut s = Slice { by_code, ..Slice::default() };
     s.want_all(reg, bits);
     s.back(steps, end)
 }
@@ -540,6 +567,9 @@ struct Slice {
     either: Vec<Either>,
     /// Those whose bits were another's too, and were not followed for themselves.
     absorbed: Vec<usize>,
+    /// Those that were all ones where an `and` had them as one of its two.
+    ones: Vec<usize>,
+    by_code: HashSet<usize>,
     /// The steps that filled a SIMD&FP register with a constant, and the operands that it is.
     filled: Vec<(usize, Vec<usize>)>,
     /// The bits of memory that a store explained, by the first of them, and the step.
@@ -595,7 +625,7 @@ impl Slice {
             None => End::Window(self.live.iter().flat_map(|(&k, wanted)| runs(all(wanted)).into_iter().map(move |(lo, hi)| Live { reg: reg(k), lo, hi })).collect()),
         };
         let float = matches!(how, End::Unfollowed { at } if scalar_float(steps[at].word));
-        Trace { float, from: end.min(steps.len()), ..self.finish(how) }
+        Trace { float, from: end.min(steps.len()), ..self.finish(steps, how) }
     }
 
     /// One more operand: `bits` of `reg` are one number. `read`: the step that read them.
@@ -792,10 +822,11 @@ impl Slice {
                             return Err(Stop::Wrote);
                         }
                     } else if computes_x(w, k) {
-                        let mut known = once(|r| known_before(steps, i, r, KNOWN_DEPTH));
+                        let mut known = once(|r| known_before(steps, i, r, KNOWN_DEPTH, &self.by_code));
                         // What each operand of a later step that is in the result was made of, by itself.
                         let mut made = Vec::with_capacity(of.len());
                         for p in &of { made.push(needs(w, step.nzcv, &step.x, p.bits as u64, &mut known).ok_or(Stop::Wrote)?); }
+                        drop(known);
                         self.live.remove(&k);
                         let (stack, flag) = (reads_stack_pointer(w), select_of_flag(w));
                         self.selected |= w & 0x1fe0_0000 == 0x1a80_0000;
@@ -820,13 +851,16 @@ impl Slice {
                         if made.iter().all(|m| matches!(m.reads.as_slice(), [r] if r.moved == Some(0))) { self.stays.push(i); }
                         if stack || flag { self.others.push(i); }
                         if flag { self.compared.push(i); }
+                        let and = w >> 24 & 0x1f == 0x0a && matches!(w >> 29 & 3, 0 | 3) && w >> 21 & 1 == 0;
                         for (p, m) in of.iter().zip(made) {
+                            let two = and && m.reads.len() == 2;
                             for r in m.reads {
                                 match r.moved {
                                     Some(up) => self.want(r.reg, Piece { bits: r.bits.into(), up: p.up + up, ..*p }),
                                     None => {
                                         let it = self.operands.len();
                                         self.of.insert(it, p.of);
+                                        if two && step.x[usize::from(r.reg)] & r.bits == r.bits { self.ones.push(it); }
                                         if let Some(up) = r.alone { self.either.push(Either { at: i, of: p.of, it, up: p.up + up + r.bits.trailing_zeros() as i32, value: u128::from((step.x[usize::from(r.reg)] & r.bits) >> r.bits.trailing_zeros()) }); }
                                         self.want_operand(Reg::X(r.reg), r.bits.into(), Some((i, r.reg, r.bits)));
                                     }
@@ -896,7 +930,9 @@ impl Slice {
         for list in [&mut self.trail, &mut self.fixed] { list.retain(|i| if self.parts.contains_key(i) { made.contains_key(i) } else { !of_none(i) }); }
     }
 
-    fn finish(mut self, end: End) -> Trace {
+    fn finish(mut self, steps: &[Step], end: End) -> Trace {
+        let in_frame = |m: &&Pend| self.ones.contains(&m.of.of) && !self.absorbed.contains(&m.of.of) && matches!(decode(steps[m.at].word), Insn::Load { base: 29 | 31, .. });
+        let masks = self.mem.iter().filter(in_frame).map(|m| (m.at, m.addr, m.size)).collect();
         if end == End::Done { self.beside(); }
         let mut memory = HashMap::new();
         for (at, bits) in self.mem.iter().flat_map(|m| (0..m.size).map(|b| (m.addr.wrapping_add(b), (m.of.bits >> (8 * b)) as u8))) {
@@ -932,7 +968,7 @@ impl Slice {
             (each.len() > 1).then(|| (i, each.into_values().collect()))
         }).collect();
         let Slice { trail, parts, fixed, packed, kept, taken, passed, stays, aside, words, bases, others, compared, zeros, cleared, .. } = self;
-        Trace { inputs: found.iter().map(|p| p.input).collect(), cut, joined, apart, memory, trail, parts, fixed, packed, kept, taken, passed, stays, aside, words, bases, others, compared, zeros, cleared, float: false, seed: Vec::new(), from: 0, end }
+        Trace { inputs: found.iter().map(|p| p.input).collect(), cut, joined, apart, memory, trail, parts, fixed, packed, kept, taken, passed, stays, masks, aside, words, bases, others, compared, zeros, cleared, float: false, seed: Vec::new(), from: 0, end }
     }
 }
 
@@ -983,7 +1019,7 @@ fn once(mut of: impl FnMut(u8) -> Known) -> impl FnMut(u8) -> Known {
 
 /// What the code makes of general register `r` just before step `i`: a mask that was put in it, the zeros above a byte that was loaded. Nothing where what
 /// filled it is not near, or not known.
-fn known_before(steps: &[Step], i: usize, r: u8, depth: usize) -> Known {
+fn known_before(steps: &[Step], i: usize, r: u8, depth: usize, by_code: &HashSet<usize>) -> Known {
     let unknown = Known::default();
     if depth == 0 { return unknown; }
     for j in (i.saturating_sub(KNOWN_STEPS)..i).rev() {
@@ -994,15 +1030,16 @@ fn known_before(steps: &[Step], i: usize, r: u8, depth: usize) -> Known {
         match &insn {
             Insn::Load { base, .. } | Insn::Store { base, .. } if writes_back(&insn) && *base == r => return unknown,
             Insn::Load { regs, .. } => if let Some(&(_, bytes)) = regs.iter().find(|(x, _)| *x == Reg::X(r)) {
-                return unknown.within(8 * sign_extended_width(w).unwrap_or(u64::from(bytes)) as u32);
+                let there = if by_code.contains(&j) { Known::word(steps[j + 1].x[usize::from(r)]) } else { unknown };
+                return there.within(8 * sign_extended_width(w).unwrap_or(u64::from(bytes)) as u32);
             },
             Insn::Store { .. } => {}
             Insn::Mov { rd, rm, bytes } => if *rd == Reg::X(r) {
-                let from = match rm { Reg::X(m) if *m != 31 => known_before(steps, j, *m, depth - 1), _ => unknown };
+                let from = match rm { Reg::X(m) if *m != 31 => known_before(steps, j, *m, depth - 1, by_code), _ => unknown };
                 return from.within(8 * u32::from(*bytes));
             },
             Insn::Other if lane_move(w).is_some_and(|m| m.rd == Reg::X(r)) => return unknown,
-            Insn::Other if computes_x(w, r) => return known_of(w, step.nzcv, &mut once(|m| known_before(steps, j, m, depth - 1))),
+            Insn::Other if computes_x(w, r) => return known_of(w, step.nzcv, &mut once(|m| known_before(steps, j, m, depth - 1, by_code))),
             Insn::Other => if written_otherwise(steps, j, r) { return unknown; },
         }
     }
@@ -1164,8 +1201,10 @@ fn memory_effect(step: &Step, next: Option<&Step>) -> Effect {
 /// of the register it was made in. `float`: a scalar `fmov` of a literal, whose `value` is the float's bits (4 bytes for `s`, 8
 /// for `d`). The value comes from the window, so the step after `at` must be in it, as it is in a window that ends at the step
 /// that reads the value: the last step of a window is never in a trail, and so is never a constant here.
+///
+/// `place`: where the code has it, in bits from address 0, when a load read it, as one can read several; and 0 for a constant that an instruction makes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Constant { pub at: usize, pub value: u64, pub size: u64, pub float: bool, pub of: Option<OfWord> }
+pub struct Constant { pub at: usize, pub value: u64, pub size: u64, pub float: bool, pub place: u64, pub of: Option<OfWord> }
 
 /// The constant that the code has, `value` in `size` bytes, where only some `bits` of it are the value's: 0x601f4, of which the lowest 2 bytes are 500.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1196,7 +1235,7 @@ pub fn constants(steps: &[Step], trace: &Trace) -> Vec<Constant> {
             // Only a word with a number in it: a shift that leaves the bits empty has none.
             let own = (word & 0x1f80_0000 == 0x1200_0000).then(|| logical_immediate(word));
             let of = own.filter(|own| own & part == v & part && *own != bits.from(v)).map(|value| OfWord { value, size, bits });
-            out.push(Constant { at, value: (v & part) >> part.trailing_zeros(), size, float: false, of });
+            out.push(Constant { at, value: (v & part) >> part.trailing_zeros(), size, float: false, place: 0, of });
         }
     }
     if out.is_empty() { out = trace.zeros.iter().map(|&at| zero_of(steps, at)).collect(); }
@@ -1226,8 +1265,8 @@ fn parts_of(steps: &[Step], trace: &Trace, c: Constant) -> Vec<Constant> {
 /// The 0 that the zero register wrote at step `at` (`Trace::zeros`), as wide as the store or the move.
 fn zero_of(steps: &[Step], at: usize) -> Constant {
     match decode(steps[at].word) {
-        Insn::Store { regs, .. } => Constant { at, value: 0, size: regs.iter().filter(|(r, _)| *r == Reg::X(31)).map(|(_, b)| u64::from(*b)).max().unwrap_or(8), float: false, of: None },
-        _ => Constant { at, value: 0, size: width_of(steps[at].word), float: true, of: None },
+        Insn::Store { regs, .. } => Constant { at, value: 0, size: regs.iter().filter(|(r, _)| *r == Reg::X(31)).map(|(_, b)| u64::from(*b)).max().unwrap_or(8), float: false, place: 0, of: None },
+        _ => Constant { at, value: 0, size: width_of(steps[at].word), float: true, place: 0, of: None },
     }
 }
 
@@ -1264,12 +1303,12 @@ fn constant_chain(steps: &[Step], i: usize) -> Option<(Constant, Vec<usize>)> {
         // fmov s, #imm and fmov d, #imm
         let double = match (w >> 22) & 3 { 0 => false, 1 => true, _ => return None };
         let value = vfp_expand((w >> 13) & 0xff, double);
-        return Some((Constant { at: i, value, size: if double { 8 } else { 4 }, float: true, of: None }, Vec::new()));
+        return Some((Constant { at: i, value, size: if double { 8 } else { 4 }, float: true, place: 0, of: None }, Vec::new()));
     }
     let rd = destination(w)?;
     let size = width_of(w);
     let value = result(steps, i)? & byte_mask(size);
-    let made = Constant { at: i, value, size, float: false, of: None };
+    let made = Constant { at: i, value, size, float: false, place: 0, of: None };
     if constant_word(w, step.nzcv) { return Some((made, Vec::new())); }
     if !is_movk(w) { return None; }
     let before = trace_back(steps, i, &[Live { reg: Reg::X(rd), lo: 0, hi: size }]);
@@ -1499,7 +1538,7 @@ fn divides_by_ten(num: u128, den: u128, e: u32) -> bool {
 }
 
 /// Whether nothing of what a finished trace followed is data: an input, a comparison's answer, the stack pointer or an address.
-fn by_the_code(t: &Trace) -> bool { t.inputs.is_empty() && t.others.is_empty() && t.bases.is_empty() }
+pub fn by_the_code(t: &Trace) -> bool { t.inputs.is_empty() && t.others.is_empty() && t.bases.is_empty() }
 
 struct Walk<'a> {
     steps: &'a [Step],
@@ -3157,7 +3196,7 @@ mod tests {
         let (kind, at) = (w.origin.0.as_str(), w.origin.1);
         let at = usize::try_from(at).ok()?;
         match kind {
-            "const" => Some(Held::Constant(Constant { at, value: w.n.abs, size: 4, float: false, of: None })),
+            "const" => Some(Held::Constant(Constant { at, value: w.n.abs, size: 4, float: false, place: 0, of: None })),
             "mem" => {
                 let insn = decode(w.steps[at].word);
                 Some(Held::Input(Input { addr: effective_address(&insn, &w.steps[at].x)?, size: 4, at, float: false, cut: None }))
@@ -3215,7 +3254,7 @@ mod tests {
         constants(&w, &t)
     }
 
-    fn constant(at: usize, value: u64, size: u64) -> Constant { Constant { at, value, size, float: false, of: None } }
+    fn constant(at: usize, value: u64, size: u64) -> Constant { Constant { at, value, size, float: false, place: 0, of: None } }
 
     #[test]
     fn constants_are_what_the_code_alone_makes() {
@@ -3232,12 +3271,12 @@ mod tests {
         assert_eq!(constants_of(&long, X(0), 8), vec![constant(3, 0x0002_0001_ffff_ffff, 8)]);
         // fmov d0, #7.0: the bits of the float, marked
         let float = constants_of(&[(0x1e639000, &[]), (NOP, &[])], Reg::V(0), 8);
-        assert_eq!(float, vec![Constant { at: 0, value: 7.0f64.to_bits(), size: 8, float: true, of: None }]);
+        assert_eq!(float, vec![Constant { at: 0, value: 7.0f64.to_bits(), size: 8, float: true, place: 0, of: None }]);
         // fmov d0, #-7.0 and fmov s0, #1.5: sign and fraction
         let minus = constants_of(&[(0x1e739000, &[]), (NOP, &[])], Reg::V(0), 8);
-        assert_eq!(minus, vec![Constant { at: 0, value: (-7.0f64).to_bits(), size: 8, float: true, of: None }]);
+        assert_eq!(minus, vec![Constant { at: 0, value: (-7.0f64).to_bits(), size: 8, float: true, place: 0, of: None }]);
         let single = constants_of(&[(0x1e2f1000, &[]), (NOP, &[])], Reg::V(0), 4);
-        assert_eq!(single, vec![Constant { at: 0, value: u64::from(1.5f32.to_bits()), size: 4, float: true, of: None }]);
+        assert_eq!(single, vec![Constant { at: 0, value: u64::from(1.5f32.to_bits()), size: 4, float: true, place: 0, of: None }]);
         // Two constants are listed in the order they ran: movz w8, #5; movz w9, #7; add w0, w8, w9
         let both = [(mov(8, 5), &[][..]), (mov(9, 7), &[(8, 5)]), (0x0b090100, &[(9, 7)]), (NOP, &[(0, 12)])];
         assert_eq!(constants_of(&both, X(0), 8), vec![constant(0, 5, 4), constant(1, 7, 4)]);
@@ -4618,7 +4657,7 @@ mod tests {
     fn a_select_between_two_constants_hands_on_the_one_it_takes() {
         // movz w8, #503; movz w9, #200; csel x8, x9, x8, ne and eq; nop, with the flags clear
         let taken = |select: u32| constants_of(&[(0x5280_3ee8, &[]), (0x5280_1909, &[(8, 503)]), (select, &[(9, 200)]), (0xd503_201f, &[])], X(8), 8);
-        let constant = |at, value| vec![Constant { at, value, size: 4, float: false, of: None }];
+        let constant = |at, value| vec![Constant { at, value, size: 4, float: false, place: 0, of: None }];
         assert_eq!((taken(0x9a88_1128), taken(0x9a88_0128)), (constant(1, 200), constant(0, 503)));
     }
 
@@ -4635,7 +4674,7 @@ mod tests {
         assert_eq!(values_of(&[(0xf900_003f, &[(1, 0x9000)]), (0xf940_0020, &[]), (0xd503_201f, &[(0, 0)])], X(0)), (vec![(0, 0)], End::Done));
         // str wzr, [x1]; ldr w0, [x1]; nop: as wide as the store
         let w = win(&[(0xb900_003f, &[(1, 0x9000)]), (0xb940_0020, &[]), (0xd503_201f, &[])]);
-        assert_eq!(constants(&w, &trace_back(&w, 2, &[Live { reg: X(0), lo: 0, hi: 4 }])), vec![Constant { at: 0, value: 0, size: 4, float: false, of: None }]);
+        assert_eq!(constants(&w, &trace_back(&w, 2, &[Live { reg: X(0), lo: 0, hi: 4 }])), vec![Constant { at: 0, value: 0, size: 4, float: false, place: 0, of: None }]);
         // str xzr, [x1]; ldr x0, [x1]; add x0, x0, #5; nop: what was added to the 0 is in the code of the add, and the 0 is what it was added to
         assert_eq!(values_of(&[(0xf900_003f, &[(1, 0x9000)]), (0xf940_0020, &[]), (0x9100_1400, &[(0, 0)]), (0xd503_201f, &[(0, 5)])], X(0)), (vec![(0, 0)], End::Done));
         // str xzr, [x1]; mov w9, #7; str w9, [x1]; ldr x0, [x1]; nop: a 7 in a zeroed word is 7, and the zeros above it are no second constant
@@ -4673,7 +4712,7 @@ mod tests {
         let w = win(&[(0x9e67_03e0, &[(1, 0x9000)]), (0xfd00_0020, &[]), (0xd503_201f, &[])]);
         let t = trace_back(&w, 1, &[Live { reg: Reg::V(0), lo: 0, hi: 8 }]);
         assert_eq!((&t.others, &t.end), (&vec![], &End::Done));
-        assert_eq!(constants(&w, &t), vec![Constant { at: 0, value: 0, size: 8, float: true, of: None }]);
+        assert_eq!(constants(&w, &t), vec![Constant { at: 0, value: 0, size: 8, float: true, place: 0, of: None }]);
         // add x0, sp, #0; nop: the stack pointer still is
         let w = win(&[(0x9100_03e0, &[]), (0xd503_201f, &[(0, SP)])]);
         assert_eq!(trace_back(&w, 1, &[live(0)]).others, vec![0]);
@@ -4876,7 +4915,7 @@ mod tests {
         let t = trace_back(&w, 4, &[live(0)]);
         assert_eq!((&t.inputs, &t.end), (&vec![], &End::Done), "nothing of the word that was there");
         let of = OfWord { value: 0x40, size: 4, bits: Bits { first: 4, width: 8 } };
-        assert_eq!(constants(&w, &t), [Constant { at: 2, value: 4, size: 4, float: false, of: Some(of) }]);
+        assert_eq!(constants(&w, &t), [Constant { at: 2, value: 4, size: 4, float: false, place: 0, of: Some(of) }]);
         // The member below it was in memory: ubfx w0, w8, #0, #4
         let w = win(&[(0xb940_0028, &[(1, 0x9000)]), (0x1214_5d08, &[(8, 0x2_9991)]), (0x321a_0108, &[(8, 0x2_9001)]), (0x5300_0d00, &[(8, 0x2_9041)]), (0xd503_201f, &[(0, 1)])]);
         let t = trace_back(&w, 4, &[live(0)]);
@@ -4984,15 +5023,15 @@ mod tests {
         // mov w0, #0x194; movk w0, #0x206, lsl #16: a struct of 404, 6 and 2, or the number 33948052
         let w = win(&[(0x5280_3280, &[]), (0x72a0_40c0, &[(0, 0x194)]), (NOP, &[(0, 0x0206_0194)])]);
         let of = |lo, hi| constants(&w, &trace_back(&w, 2, &[Live { reg: X(0), lo, hi }]));
-        let part = |value, size, first, width| Constant { at: 1, value, size, float: false, of: Some(OfWord { value: 0x0206_0194, size: 4, bits: Bits { first, width } }) };
+        let part = |value, size, first, width| Constant { at: 1, value, size, float: false, place: 0, of: Some(OfWord { value: 0x0206_0194, size: 4, bits: Bits { first, width } }) };
         assert_eq!([of(2, 3), of(3, 4), of(0, 2)], [[part(6, 1, 16, 8)], [part(2, 1, 24, 8)], [part(404, 2, 0, 16)]]);
-        assert_eq!(of(0, 4), [Constant { at: 1, value: 0x0206_0194, size: 4, float: false, of: None }]);
+        assert_eq!(of(0, 4), [Constant { at: 1, value: 0x0206_0194, size: 4, float: false, place: 0, of: None }]);
         // Two of its members that are added are two constants: ubfx w8, w0, #16, #8; add w0, w8, w0, lsr #24
         let w = win(&[(0x5280_3280, &[]), (0x72a0_40c0, &[(0, 0x194)]), (0x5310_5c08, &[(0, 0x0206_0194)]), (0x0b40_6100, &[(8, 6)]), (NOP, &[(0, 8)])]);
         assert_eq!(constants(&w, &trace_back(&w, 4, &[live(0)])), [part(6, 1, 16, 8), part(2, 1, 24, 8)]);
         // Nothing but zeros is left out of a constant that is the whole of what the code has: mov w0, #201, of which the low byte is followed
         let w = win(&[(0x5280_1920, &[]), (NOP, &[(0, 201)])]);
-        assert_eq!(constants(&w, &trace_back(&w, 1, &[Live { reg: X(0), lo: 0, hi: 1 }])), [Constant { at: 0, value: 201, size: 4, float: false, of: None }]);
+        assert_eq!(constants(&w, &trace_back(&w, 1, &[Live { reg: X(0), lo: 0, hi: 1 }])), [Constant { at: 0, value: 201, size: 4, float: false, place: 0, of: None }]);
     }
 
     #[test]
@@ -5202,5 +5241,52 @@ mod tests {
         for w in [0x6b08_03e9, 0x7100_011f, 0xb100_0420, 0x7200_0820, 0x6a02_003f, 0x6a22_0020, 0x3a02_0020, 0x7a02_0020, 0x7a42_1020, 0x3a43_0820, 0x1e21_2000, 0x1e60_2008, 0x1e21_1400] { assert!(sets_flags(w), "{w:#010x}"); }
         // neg; add; and; bic; adc; csel; fcsel; fadd; movz; ldr
         for w in [0x4b08_03e9, 0x0b02_0020, 0x1200_0820, 0x0a22_0020, 0x1a02_0020, 0x1a82_1020, 0x1e22_1c20, 0x1e22_2820, 0x5280_0020, 0xb940_0020] { assert!(!sets_flags(w), "{w:#010x}"); }
+    }
+
+    #[test]
+    fn the_change_of_a_number_is_known_by_the_bits_of_it_that_were_used() {
+        // ldr w1, [x1] (361); and w9, w1, #0x3fff; orr w8, w8, w9, lsl #9, beside others; ubfx w8, w8, #9, #14; mov w9, #0x5c; and w0, w8, w9, which leaves bit 5 out
+        let others = 0x2d00_001fu64;
+        let w = win(&[(0xb940_0021, &[(1, 0x9000), (8, others)]), (0x1200_3429, &[(1, 361)]), (0x2a09_2508, &[(9, 361)]), (0x5309_5908, &[(8, others | 361 << 9)]),
+                      (0x5280_0b89, &[(8, 361)]), (0x0a09_0100, &[(9, 0x5c)]), (NOP, &[(0, 72)])]);
+        let t = trace_back(&w, 6, &[live(0)]);
+        assert_eq!((t.inputs.as_slice(), t.parts[&2]), (&[bits(0x9000, 1, 0, 2, 5)][..], 0x5c << 9));
+        assert_eq!(changed_at(&w, &t.trail, &t.parts, 26, 72, 4, Cause::Input(&t.inputs[0])), Some(5));
+    }
+
+    #[test]
+    fn a_mask_that_was_kept_in_the_frame_is_an_input_until_the_code_is_known_to_have_put_it_there() {
+        // ldr w10, [sp, #12] (31); ldrb w8, [sp, #24]; and w8, w8, w10; ubfx w0, w8, #1, #4: bits 1 to 4 of the byte
+        let regs: &[(u8, u64)] = &[(31, 0x8000)];
+        let w = win(&[(0xb940_0fea, regs), (0x3940_63e8, &[(31, 0x8000), (10, 31)]), (0x0a0a_0108, &[(8, 0xc7)]), (0x5301_1100, &[(8, 7)]), (NOP, &[(0, 3)])]);
+        let t = trace_back(&w, 4, &[live(0)]);
+        assert_eq!((t.inputs.len(), t.masks), (2, vec![(0, 0x800c, 4)]));
+        let t = trace_by_code(&w, 4, Reg::X(0), 0xffff_ffff, HashSet::from([0]));
+        assert_eq!((t.inputs, t.masks), (vec![bits(0x8018, 1, 1, 1, 4)], vec![]));
+        // One that is not in the frame, ldr w10, [x1], is the program's, and so is one that takes a bit out.
+        let w = win(&[(0xb940_002a, &[(1, 0x9000), (31, 0x8000)]), (0x3940_63e8, &[(10, 31)]), (0x0a0a_0108, &[(8, 0xc7)]), (0x5301_1100, &[(8, 7)]), (NOP, &[(0, 3)])]);
+        assert_eq!(trace_back(&w, 4, &[live(0)]).masks, []);
+        let w = win(&[(0xb940_0fea, regs), (0x3940_63e8, &[(31, 0x8000), (10, 29)]), (0x0a0a_0108, &[(8, 0xc7)]), (0x5301_1100, &[(8, 5)]), (NOP, &[(0, 2)])]);
+        assert_eq!(trace_back(&w, 4, &[live(0)]).masks, []);
+    }
+
+    #[test]
+    fn a_step_that_put_a_number_beside_another_did_not_change_it() {
+        // ldrb w0, [x1] (3); lsl x0, x0, #32: 0 at bit 16 and the number at bit 32; ubfx x8, x0, #32, #16; ubfx x9, x0, #16, #8; add w9, w9, #7; add x0, x8, x9
+        let w = win(&[(0x3940_0020, &[(1, 0x9000)]), (0xd360_7c00, &[(0, 3)]), (0xd360_bc08, &[(0, 3 << 32)]), (0xd350_5c09, &[(8, 3)]), (0x1100_1d29, &[(9, 0)]),
+                      (0x8b09_0100, &[(9, 7), (8, 3)]), (NOP, &[(0, 10)])]);
+        let t = trace_back(&w, 6, &[live(0)]);
+        assert_eq!((t.inputs.len(), t.parts[&1]), (1, 0xffff_00ff_0000));
+        let trail: Vec<usize> = t.trail.iter().copied().filter(|i| !t.kept.contains(i)).collect();
+        assert_eq!(changed_at(&w, &trail, &t.parts, 3, 10, 4, Cause::Input(&t.inputs[0])), Some(5));
+    }
+
+    #[test]
+    fn a_move_of_the_lower_half_of_a_register_makes_the_upper_half_zeros() {
+        // orr x9, xzr, #0x100000001; mov w8, w9; and mov x8, x9
+        for (word, value) in [(0x2a09_03e8, 1), (0xaa09_03e8, 0x1_0000_0001)] {
+            let w = win(&[(0xb200_03e9, &[]), (word, &[(9, 0x1_0000_0001)]), (NOP, &[(8, value)])]);
+            assert_eq!(known_before(&w, 2, 8, KNOWN_DEPTH, &HashSet::new()), Known::word(value));
+        }
     }
 }
