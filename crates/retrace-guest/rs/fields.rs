@@ -19,6 +19,7 @@
 //   fields cast     a sum (TOTAL) that loses its upper bytes (CAST), with a system call before that
 //   fields digit    the last hexadecimal digit (DIGIT) of a number that was read from text
 //   fields lower    `a` of a struct of two that is returned in one register: it is 7, and `b` is a sum
+//   fields nextkind one more (NEXTKIND) than a member of the bitfield of `kind`, which is 1
 use std::hint::black_box;
 use std::net::Ipv4Addr;
 
@@ -27,6 +28,7 @@ extern "C" {
     fn fill(h: *mut u32, length: *const u32);
     fn kind_in(h: *const u32) -> u32;
     fn eighth_of(n: *const u32) -> u32;
+    fn next_kind(length: *const u32) -> u32;
     fn pick(s: *mut Picked, a: i64, b: i64, c: i64);
 }
 
@@ -192,6 +194,11 @@ fn main() {
             // Through a pointer, so that the optimiser does not know the 7 here.
             let p = black_box(black_box(paired as fn(&u32) -> Pair)(&five));
             assert_eq!(p.a, 0, "the lower half, beside {}", p.b);
+        }
+        "nextkind" => {
+            let length = black_box(40u32) + 2;
+            pause();
+            assert_eq!(unsafe { next_kind(black_box(&length)) }, 4, "the kind after");
         }
         _ => panic!("no such mode: {}", mode),
     }

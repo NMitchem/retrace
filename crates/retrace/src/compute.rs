@@ -807,7 +807,10 @@ impl Exec {
     /// The part of constant `c` that the value was made of, where the code can have put several values in it: 500 of the 0x601f4 that is a struct of two. `None`
     /// where it shares a byte with bits that can be another value's.
     fn part_of(&self, w: &Window, trace: &Trace, c: Constant) -> Option<Constant> {
-        let Some(part) = trace.parts.get(&c.at).map(|p| p & low(8 * c.size as u32)).filter(|&p| p != 0 && !c.float) else { return Some(c) };
+        let word = low(8 * c.size as u32);
+        // What an instruction set in its place (`orr w8, w8, #0x50`) is the part already, and not all that is in the register.
+        let whole = !c.float && slice::result(&w.steps, c.at).is_some_and(|v| v & word == c.value);
+        let Some(part) = trace.parts.get(&c.at).map(|p| p & word).filter(|&p| p != 0 && whole) else { return Some(c) };
         let first = part.trailing_zeros();
         if c.value & !part == 0 && first == 0 { return Some(c); }
         let taken = |bits: u64| {

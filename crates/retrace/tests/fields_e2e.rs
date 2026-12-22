@@ -267,3 +267,14 @@ fn bits_that_rust_takes_out_of_a_number_are_computed_from_it() {
         assert_eq!(a.lines_of_steps()[0], [marker_line("rs/fields.rs", "DIGIT")], "{build}: {}", a.text());
     }
 }
+
+/// A member that one instruction set in its place, `orr w8, w8, #0x10` for 1 at bit 4, is the 1 that the program has, wherever in the word it is.
+#[test]
+fn a_member_that_was_set_in_its_place_is_the_number_the_program_has() {
+    for (build, program) in BOTH {
+        let Some(a) = explained(program, "nextkind") else { return };
+        assert_eq!(a.steps(), ["computed 2 from 1"], "{build}: {}", a.text());
+        assert_eq!(a.lines_of_steps(), [["ONEKIND", "NEXTKIND"].map(|l| marker_line("c/fields_kind.c", l))], "{build}: {}", a.text());
+        assert_eq!(a.lines_of("fields_kind.c"), [marker_line("c/fields_kind.c", "NEXTKIND"); 2], "{build}: {}", a.text());
+    }
+}
