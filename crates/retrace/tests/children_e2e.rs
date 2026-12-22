@@ -755,11 +755,14 @@ fn a_plain_record_says_a_child_was_still_running_and_leaves_it() {
     let dir = fresh_dir("plain-orphan");
     let trace = dir.join("t.bin");
     let a = ["record", "--children", "-o", trace.to_str().unwrap(), &f.cli, "--exact", "orphan", "--test-threads=1"];
-    let b = util::run_bounded(util::bin(), &a, &[("CLITOOL_SPINS", "1000000")], BOUND);
+    let stop = dir.join("stop");
+    let env = [("CLITOOL_SPINS", "100000000"), ("CLITOOL_UNTIL", stop.to_str().unwrap())];
+    let b = util::run_bounded(util::bin(), &a, &env, BOUND);
     assert_eq!(b.code, Some(0), "{}", b.stderr);
     assert!(b.stderr.lines().any(|l| l.starts_with("retrace: child ") && l.ends_with(
         "clitool) was not fully recorded: it was still running when the program that started it ended")), "{}", b.stderr);
     assert!(running_with(&dir) > 0, "the child goes on: {:?}", names_in(&dir));
+    std::fs::write(&stop, b"").unwrap();
     for _ in 0..3000 {
         if running_with(&dir) == 0 { break; }
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -849,13 +852,16 @@ fn a_plain_record_to_a_hidden_partial_name_stops_nothing() {
     let dir = fresh_dir("plain-hidden");
     let trace = dir.join(".x.retrace.partial");
     let a = ["record", "--children", "-o", trace.to_str().unwrap(), &f.cli, "--exact", "orphan", "--test-threads=1"];
-    let b = util::run_bounded(util::bin(), &a, &[("CLITOOL_SPINS", "1000000")], BOUND);
+    let stop = dir.join("stop");
+    let env = [("CLITOOL_SPINS", "100000000"), ("CLITOOL_UNTIL", stop.to_str().unwrap())];
+    let b = util::run_bounded(util::bin(), &a, &env, BOUND);
     assert_eq!(b.code, Some(0), "{}", b.stderr);
     assert!(b.stderr.lines().any(|l| l.ends_with("it was still running when the program that started it ended")), "{}", b.stderr);
     let ps = std::process::Command::new("ps").args(["-axo", "state=,command="]).output().expect("run ps");
     let states: Vec<String> = String::from_utf8_lossy(&ps.stdout).lines().filter(|l| l.contains(dir.to_str().unwrap()))
         .map(str::to_string).collect();
     assert!(!states.is_empty() && states.iter().all(|l| !l.trim_start().starts_with('T')), "the child goes on: {states:?}");
+    std::fs::write(&stop, b"").unwrap();
     for _ in 0..3000 {
         if running_with(&dir) == 0 { break; }
         std::thread::sleep(std::time::Duration::from_millis(100));

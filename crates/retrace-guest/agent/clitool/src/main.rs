@@ -41,10 +41,15 @@ fn main() {
         }
         // A child that stays alive in real time: CLITOOL_SPINS (default 1000) `stat` calls. Under recording a
         // `thread::sleep` is a jump of the synthetic clock and takes no time, and a forwarded call takes real time,
-        // so this is what the runner's budget and interrupt rows wait on. Natively it ends at once.
+        // so this is what the runner's budget and interrupt rows wait on. Natively it ends at once. It ends sooner once
+        // the file CLITOOL_UNTIL names is there, for a row that has to say how long the child lives.
         "sleep" => {
             let n: u64 = std::env::var("CLITOOL_SPINS").ok().and_then(|v| v.parse().ok()).unwrap_or(1000);
-            for _ in 0..n { let _ = std::fs::metadata("/"); }
+            let until = std::env::var_os("CLITOOL_UNTIL");
+            for _ in 0..n {
+                let _ = std::fs::metadata("/");
+                if until.as_ref().is_some_and(|p| std::path::Path::new(p).exists()) { break; }
+            }
             println!("slept");
         }
         // Starts `clitool sleep` and exits without waiting: a child that outlives its parent.
