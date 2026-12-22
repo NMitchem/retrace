@@ -329,7 +329,7 @@ fn explain_follows_a_string_operand() {
 
 /// `explain`'s operand for `tcpchase <mode>`, whose assert fails, and its text.
 fn tcpchase(mode: &str) -> (serde_json::Value, String) {
-    let (rec, trace) = util::record_dynamic_args(retrace_guest::TCPCHASE, &[mode]);
+    let (rec, trace) = util::record_dynamic_args(retrace_guest::TCPCHASE, &mode.split(' ').collect::<Vec<_>>());
     assert_eq!(rec.code, 101, "record: {}", rec.stderr);
     let (code, js, err) = debug(trace.to_str().unwrap(), &["--json", "--script", "explain"]);
     assert_eq!(code, 0, "{err}");
@@ -374,6 +374,19 @@ fn a_byte_at_the_end_of_a_long_copy_is_the_programs_constant() {
     assert!(text.lines().any(|l| l == said), "{said}:\n{text}");
 }
 
+/// The C library's functions that copy a string find its end first, and read its last bytes at an address made of that length. The byte is the program's
+/// constant whichever of them copied it.
+#[test]
+fn a_byte_copied_by_the_c_library_is_the_programs_constant() {
+    if !lldb_runs() { util::announce("SKIPPED a_byte_copied_by_the_c_library_is_the_programs_constant: lldb did not run. This gate did NOT run."); return; }
+    for function in ["strcpy", "strncpy", "strlcpy", "memccpy"] {
+        let (op, text) = tcpchase(&format!("copied {function}"));
+        assert_eq!(steps_of(&op), ["constant 88"], "{function}:\n{text}");
+        assert!(text.contains(&format!("retrace:   88 is a constant in the code of _platform_{function}, called from tcpchase::copy_by at ")), "{function}:\n{text}");
+        assert_eq!(op["origin"]["steps"][0]["lines"][0]["line"].as_u64(), Some(tcpchase_line("// COPIED")), "{function}:\n{text}");
+    }
+}
+
 /// The same copy into memory that a system call gave in between: the data's address was put away before the call and read back after it, and the chase does
 /// not go after an address. It says what it knows, the line that copied the byte, and claims nothing about where the byte is from.
 #[test]
@@ -408,15 +421,29 @@ fn a_lone_digit_is_one_of_the_number_that_was_written() {
 }
 
 /// The program writes 107 as text with a table of its own, and nothing copies the text in one piece, so the number is in no block that says where it ends: it is
-/// in the text itself, whether the character was read there, or was read one byte at a time from a pipe that the text was written to.
+/// in the text itself, whether the character was read there, or was read one byte at a time from a pipe that the text was written to. `strcpy`, which copied it in the last, has no length among its arguments.
 #[test]
 fn a_lone_digit_is_one_of_the_number_in_the_text_it_was_written_in() {
     if !lldb_runs() { util::announce("SKIPPED a_lone_digit_is_one_of_the_number_in_the_text_it_was_written_in: lldb did not run. This gate did NOT run."); return; }
-    for mode in ["digitown", "digitsent", "digitsentcopy"] {
+    for mode in ["digitown", "digitsent", "digitsentcopy", "digitcopied"] {
         let (op, text) = tcpchase(mode);
         assert_eq!(steps_of(&op), ["formatted 107", "constant 107"], "{mode}:\n{text}");
         assert_eq!(op["origin"]["steps"][0]["lines"][0]["line"].as_u64(), Some(tcpchase_line("// DIGITOWN")), "{mode}:\n{text}");
     }
+}
+
+/// A float that integer instructions put together leaves them in a floating-point register, where no step of theirs made it: the last to compute is named, and
+/// not the store of what the function gave.
+#[test]
+fn a_float_made_of_two_is_computed_where_they_were_put_together() {
+    if !lldb_runs() { util::announce("SKIPPED a_float_made_of_two_is_computed_where_they_were_put_together: lldb did not run. This gate did NOT run."); return; }
+    let (op, text) = tcpchase("sign");
+    assert_eq!(steps_of(&op), ["computed -2.25"], "{text}");
+    let step = &op["origin"]["steps"][0];
+    assert_eq!(step["inputs"].as_array().unwrap().iter().map(|i| i["value"].as_str().unwrap()).collect::<Vec<_>>(), ["2.25", "-1.0"], "{step}");
+    let line = tcpchase_line("// SIGNED");
+    assert_eq!(step["lines"].as_array().unwrap().iter().map(|l| l["line"].as_u64().unwrap()).collect::<Vec<_>>(), [line], "{step}");
+    assert!(text.lines().any(|l| l.starts_with("retrace:   -2.25 was computed from 2 values at ") && l.ends_with(&format!("tcpchase.rs:{line}:"))), "{text}");
 }
 
 /// A byte of a file that was read into the program's data, and found there by an index: the read is the answer, and it is no table of the program's.

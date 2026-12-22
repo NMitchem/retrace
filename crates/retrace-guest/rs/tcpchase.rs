@@ -28,12 +28,16 @@
 //   tcpchase digitown   107 is written as text (DIGITOWN) by the program's own code, and the last character masked, which changes nothing
 //   tcpchase digitsent  the same text goes through a pipe in the program, and is read one byte at a time; the assert is on the last
 //   tcpchase digitsentcopy  as digitsent, with a copy of the last
+//   tcpchase digitcopied  as digitown, but the text ends a longer one, which is copied by strcpy, and the assert is on the last character of the copy
+//   tcpchase copied <function>  a string of the program's data is copied by that function of the C library (COPIED), and an assert is on its last character
 //   tcpchase inbox      the first byte of this program's file is read into the program's data, and found there by an index
 //   tcpchase part       a byte of a wider number (PART)
 //   tcpchase positive   a float (POSITIVEOF) whose sign bit is cleared, which it was already
 //   tcpchase rate       a float that is a constant
+//   tcpchase sign       a float is put together of one's magnitude and another's sign (SIGNED)
 //   tcpchase rates      as positive, of an entry of a table of floats
 //   tcpchase wide       a character that was held in four bytes (WIDE) is put in a string
+use std::convert::TryInto;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
@@ -130,6 +134,28 @@ fn low(b: &u8) -> u8 {
     *b & 0x7f
 }
 
+extern "C" {
+    fn strcpy();
+    fn strncpy();
+    fn strlcpy();
+    fn memccpy();
+}
+
+/// `from`, which ends with a 0, copied to `to` by `function`. The third argument is not a length for all of them: strcpy has none, which is 0 here, and
+/// memccpy has the byte to stop after, which is 0.
+#[inline(never)]
+fn copy_by(function: &str, to: &mut [u8; 40], from: &[u8]) {
+    type Copier = unsafe extern "C" fn(*mut u8, *const u8, usize, usize) -> usize;
+    let (f, third): (unsafe extern "C" fn(), usize) = match function {
+        "strcpy" => (strcpy, 0),
+        "strncpy" => (strncpy, 40),
+        "strlcpy" => (strlcpy, 40),
+        "memccpy" => (memccpy, 0),
+        other => panic!("no such function: {}", other),
+    };
+    unsafe { std::mem::transmute::<unsafe extern "C" fn(), Copier>(f)(to.as_mut_ptr(), from.as_ptr(), third, 40) }; // COPIED
+}
+
 static INBOX: [AtomicU8; 8] = [const { AtomicU8::new(0) }; 8];
 
 #[inline(never)]
@@ -150,6 +176,12 @@ fn positive(x: &f64) -> f64 {
 #[inline(never)]
 fn rate() -> f64 {
     7.25
+}
+
+#[inline(never)]
+fn with_sign(x: &f64, of: &f64) -> f64 {
+    let sign = 1 << 63;
+    f64::from_bits(x.to_bits() & !sign | of.to_bits() & sign) // SIGNED
 }
 
 static RATES: [f64; 3] = [1.5, 7.25, 9.5];
@@ -223,6 +255,19 @@ fn main() {
             let copy = std::hint::black_box(one[0]);
             assert_eq!(copy, b'3', "the last character");
         }
+        "digitcopied" => {
+            let (mut text, mut to) = (*b"the number that was written as text: 000\0", [0; 40]);
+            write_digits(std::hint::black_box(107), (&mut text[29..32]).try_into().unwrap());
+            println!(".");
+            text[32] = 0;
+            copy_by("strcpy", &mut to, &text);
+            assert_eq!(to[31], b'3', "the last character");
+        }
+        "copied" => {
+            let mut to = [0; 40];
+            copy_by(&std::env::args().nth(2).unwrap(), &mut to, b"0123456789abcdefghijklmnopqrstuvwX\0");
+            assert_eq!(to[33], b'x', "the last character");
+        }
         "inbox" => {
             let mut file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
             file.read_exact(unsafe { std::slice::from_raw_parts_mut(INBOX.as_ptr() as *mut u8, 8) }).unwrap();
@@ -233,6 +278,11 @@ fn main() {
             let x = std::hint::black_box(2.25f64); // POSITIVEOF
             println!(".");
             assert_eq!(positive(&x), 2.5, "the size");
+        }
+        "sign" => {
+            let (x, of) = std::hint::black_box((2.25f64, -1.0f64));
+            println!(".");
+            assert_eq!(with_sign(&x, &of), 2.25, "the size");
         }
         "rate" => assert_eq!(rate(), 7.5, "the rate"),
         "rates" => assert_eq!(rate_of(std::hint::black_box(1)), 7.5, "the rate"),

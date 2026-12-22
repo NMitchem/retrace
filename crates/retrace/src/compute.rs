@@ -204,8 +204,9 @@ impl Place {
     }
 }
 
-/// Functions of the C library that copy a string or a block from the address in their second argument to the one in their first.
-const COPIERS: [&str; 8] = ["memmove", "memcpy", "memccpy", "strcpy", "stpcpy", "strncpy", "stpncpy", "strlcpy"];
+/// Functions of the C library that copy a string or a block from the address in their second argument to the one in their first, with loads of their own.
+/// (`stpcpy` and `stpncpy` call `memmove`.)
+const COPIERS: [&str; 6] = ["memmove", "memcpy", "memccpy", "strcpy", "strncpy", "strlcpy"];
 
 /// The name of a function of the C library without what its variants have before and after it: `memmove` for `_platform_memmove`.
 fn bare_name(function: &str) -> &str {
