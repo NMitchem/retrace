@@ -1086,6 +1086,21 @@ fn a_rerun_whose_child_left_nothing_to_open_does_not_say_it_started_none() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The same when the test killed and collected the child before its recorder had made a file.
+#[test]
+fn a_rerun_whose_child_was_killed_before_it_had_a_file_does_not_say_it_started_none() {
+    let Some(f) = have("a_rerun_whose_child_was_killed_before_it_had_a_file_does_not_say_it_started_none") else { return };
+    let dir = fresh_dir("rr-killstalled");
+    let r = retrace_test_raw(f, "killstalled", &dir, &[]);
+    assert_eq!(r.code, Some(101), "{}", r.stderr);
+    assert_eq!(rerun_lines(&r.stderr), vec![format!("{BEFORE}killstalled"),
+        "retrace: failed again: killstalled, but no recording of its child processes could be kept; the recording kept is the first run's".to_string()],
+        "{}", r.stderr);
+    assert_eq!(running_with(&dir), 0);
+    nothing_left(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The budget kills the whole group: the test's child recorder dies with the recorder, and no file is left.
 #[test]
 fn the_budget_kill_leaves_no_recorder_and_no_file() {

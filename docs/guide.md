@@ -361,9 +361,10 @@ The second line names the tests that failed again. A test that failed the first 
 named after them: `failed again: panic (<test> passed this time); …`.
 
 If the test fails again with a child recorded, that recording is kept. If it doesn't, the first run's recording
-is kept and a line says why: the rerun passed (a test that fails only after other tests, or a flaky one), or it
-started none of the program's own binaries. A passing suite costs nothing more, and the exit status and the
-native confirmation run are the same. `RETRACE_CHILDREN=1` records children in every run, with no second run,
+is kept and a line says why: the rerun passed (a test that fails only after other tests, or a flaky one), it
+started none of the program's own binaries, or no recording of its child processes could be kept. A passing suite
+costs nothing more, and the exit status and the native confirmation run are the same. `RETRACE_CHILDREN=1` records
+children in every run, with no second run,
 and `RETRACE_CHILDREN=0` never records them. The failure output names the child: `retrace: child <pid>
 (<program>) panicked at <file>:<line>: <message>`, or how it exited or which signal killed it and what it wrote
 to stderr, then an `ask:` line with the `retrace debug` command for the child's trace. When the wrong value came

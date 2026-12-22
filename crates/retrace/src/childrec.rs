@@ -141,6 +141,11 @@ pub fn children_stem(trace: &Path) -> PathBuf {
 }
 
 /// A diagnostic on stderr under RETRACE_VERBOSE only.
+fn say(msg: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "retrace: {msg}");
+}
+
 fn note(msg: &str) {
     if retrace_arch::verbose() {
         use std::io::Write;
@@ -337,6 +342,14 @@ fn below(dir: &Path, name: &str, pid: i32) -> Vec<(i32, PathBuf, PathBuf)> {
     v
 }
 
+/// What is said of the recording of `under`, a program that the server `server` started, when its crash or fatal
+/// signal was torn.
+fn torn_below_line(trace: &Path, under: i32, server: i32, program: &str) -> Option<String> {
+    let why = cut_reason(trace).filter(|_| shape(trace) == Shape::Cut)?;
+    let name = Path::new(program).file_name().map_or_else(|| program.into(), |n| n.to_string_lossy());
+    Some(format!("child {under} of child {server} ({name}) was {}; its recording is not kept", why.strip_prefix("it was ").unwrap_or(&why)))
+}
+
 /// Why a status says its recording is not the whole run.
 fn not_whole(s: &crate::runner::Status) -> Option<String> {
     match s.kind.as_str() {
@@ -398,7 +411,13 @@ pub fn finish_children(out: &Path, children: &[retrace_core::RecordedChild], end
                 if !in_our_group(pid) && shape(&trace) == Shape::Cut {
                     // Below a server left running, one it killed (or that died) in its final snapshot costs the run
                     // nothing: an exit is cut back, and a crash's file is not one the runner keeps.
-                    if !ends_with_the_run { under = true; } else if !status.exists() { cut_back(&trace); }
+                    if !ends_with_the_run {
+                        under = true;
+                    } else if !status.exists() {
+                        cut_back(&trace);
+                        // What is still cut is a crash, which is not kept. It costs the run nothing, so this says it.
+                        if let Some(l) = torn_below_line(&trace, pid, c.pid, &c.program) { say(&l); }
+                    }
                 }
             }
         }
@@ -406,7 +425,7 @@ pub fn finish_children(out: &Path, children: &[retrace_core::RecordedChild], end
         let (written, status) = status_at(&c.status);
         // The runner tells a child whose file does not open from a test that started none, so a child ended before its
         // recorder had made a file is given an empty one.
-        if ends_with_the_run && !written && !c.trace.exists() {
+        if last && !written && !c.trace.exists() {
             if let Err(e) = std::fs::File::create(&c.trace) { note(&format!("cannot create {}: {e}", c.trace.display())); }
         }
         let why = match (written, &status) {
@@ -912,6 +931,28 @@ mod tests {
         std::fs::remove_file(&kids[0].trace).unwrap();
         assert_eq!(finish_children(&run_partial(&d), &kids, run_end()), vec![]);
         assert!(kids[0].trace.exists() && !keepable(&kids[0].trace));
+        // And one that the program killed and collected.
+        let mut kids = [child(&d, 999_001, None)];
+        kids[0].killed = true;
+        std::fs::remove_file(&kids[0].trace).unwrap();
+        assert_eq!(finish_children(&run_partial(&d), &kids, run_end()), vec![]);
+        assert!(kids[0].trace.exists() && !keepable(&kids[0].trace), "{:?}", names(&d));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A crash torn below a server left running is not kept and is no gap, so a line is all that says so. An exit,
+    /// which is cut back and kept, gets none.
+    #[test]
+    fn a_crash_torn_below_a_server_is_said() {
+        use retrace_trace::Event;
+        let d = tmpdir("torn-said");
+        let trace = d.join(".t.child-7.child-8.retrace.partial");
+        write_trace(&trace, &[Event::Crash { pc: 0, esr: 0, far: 0, sig: 11, thread: 0 }]);
+        assert_eq!(torn_below_line(&trace, 8, 7, "/x/kid").as_deref(),
+            Some("child 8 of child 7 (kid) was killed while its crash (SIGSEGV) was being recorded; its recording is not kept"));
+        write_trace(&trace, &[exit()]);
+        cut_back(&trace);
+        assert_eq!(torn_below_line(&trace, 8, 7, "/x/kid"), None);
         let _ = std::fs::remove_dir_all(&d);
     }
 

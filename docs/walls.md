@@ -394,7 +394,9 @@ A child that was ending by itself when the `kill` landed, such as a server that 
 that kills it a moment later, may have been writing the last part of its recording, the memory it ended with. Its
 recording is then cut back to before its exit and reads as killed, like any other. Only an exit is cut back. A child
 whose crash or fatal signal was being written down is not kept: the run is reported as not fully recorded, `it was
-killed while its crash (SIGSEGV) was being recorded`.
+killed while its crash (SIGSEGV) was being recorded`. When the process is one that a server started, and the server
+was still running when its test ended, the rest of the run is kept and one line says so: `child <pid> of child <pid>
+(<the server's program>) was killed while its crash (SIGSEGV) was being recorded; its recording is not kept`.
 
 A child process that is still running when the program that started it ends, a server a test never stopped for one,
 leaves such a recording under `retrace test`, which ends what still runs: it is kept with the others and stops where the

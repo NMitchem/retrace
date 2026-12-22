@@ -250,3 +250,13 @@ fn leftstalled() {
         .stderr(Stdio::null()).spawn().unwrap();
     panic!("leftstalled");
 }
+
+/// The same with the child killed and collected before the test fails, as a guard that stops its server does.
+#[test]
+fn killstalled() {
+    let mut c = tool().arg("ok").env("RETRACE_DEBUG_CHILD_STALL", "1").stdin(Stdio::null()).stdout(Stdio::null())
+        .stderr(Stdio::null()).spawn().unwrap();
+    c.kill().unwrap();
+    c.wait().unwrap();
+    panic!("killstalled");
+}
