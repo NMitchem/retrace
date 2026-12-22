@@ -140,12 +140,12 @@ pub fn children_stem(trace: &Path) -> PathBuf {
     trace.with_file_name(stem)
 }
 
-/// A diagnostic on stderr under RETRACE_VERBOSE only.
 fn say(msg: &str) {
     use std::io::Write;
     let _ = writeln!(std::io::stderr(), "retrace: {msg}");
 }
 
+/// A diagnostic on stderr under RETRACE_VERBOSE only.
 fn note(msg: &str) {
     if retrace_arch::verbose() {
         use std::io::Write;
@@ -443,8 +443,9 @@ pub fn finish_children(out: &Path, children: &[retrace_core::RecordedChild], end
         // killed. Only an exit: a crash stays in the file and makes it a gap that names the crash. A recorder that failed
         // says so in its status, and one nothing killed stays a gap.
         if torn_by_parent && !written && !running { cut_back(&c.trace); }
-        // However it came about, a recording with an ending and no final snapshot replays to a divergence.
-        let cut = || (!running && shape(&c.trace) == Shape::Cut)
+        // However it came about, a recording with an ending and no final snapshot replays to a divergence. A recorder
+        // writes its status last, so once that is there the file is final, though the recorder may not have exited.
+        let cut = || ((written || !running) && shape(&c.trace) == Shape::Cut)
             .then(|| cut_reason(&c.trace).filter(|_| torn_by_parent).unwrap_or_else(|| CUT_OFF.to_string()));
         if let Some(reason) = why.filter(|_| !torn_by_parent).or_else(cut) {
             gaps.push(Gap { pid: c.pid, program: c.program.clone(), reason });
@@ -635,12 +636,16 @@ mod tests {
     }
     /// The run's own recording under `retrace test`.
     fn run_partial(d: &Path) -> PathBuf { d.join(".t.retrace.partial") }
+    /// The shell words that write `text` as the status.
+    fn says(text: &str, status: &Path) -> String { format!("printf '{text}' > '{0}.tmp'; mv '{0}.tmp' '{0}'", status.display()) }
+
     /// A script that, a second on, appends the final snapshot to `trace` and writes `status`, and stays.
     /// `trace` is a shell word: a script may name it by its own pid.
+    /// Every script here puts its status in place by a rename, as a recorder does, so that none is read half written.
     fn ends_well(d: &Path, trace: &str, status: &Path) -> String {
         let whole = d.join("whole");
         write_trace(&whole, &[exit(), snapshot()]);
-        format!("sleep 1; cp '{}' {trace}; printf '{EXITED}' > '{}'; exec sleep 60", whole.display(), status.display())
+        format!("sleep 1; cp '{}' {trace}; {}; exec sleep 60", whole.display(), says(EXITED, status))
     }
 
     #[test]
@@ -742,11 +747,14 @@ mod tests {
         let (late, c) = kid(&script);
         assert_eq!(finish_children(&out, &[c], run_end()), vec![]);
         assert_eq!(shape(&trace(late.pid())), Shape::Whole, "it was let finish");
-        let (_late, c) = kid(&format!("sleep 1; printf '{{\"kind\":\"wall\",\"line\":\"late\"}}' > '{}'; exec sleep 60", status.display()));
+        let (_late, c) = kid(&format!("sleep 1; {}; exec sleep 60", says(r#"{"kind":"wall","line":"late"}"#, &status)));
         assert_eq!(reasons(&finish_children(&out, &[c], run_end())), vec!["late"]);
         let (_late, c) = kid("sleep 1; exit 2");
         assert_eq!(reasons(&finish_children(&out, &[c], run_end())), vec![GONE]);
-        let (_late, c) = kid(&format!("sleep 1; printf '{EXITED}' > '{}'", status.display()));
+        let (_late, c) = kid(&format!("sleep 1; {}", says(EXITED, &status)));
+        assert_eq!(reasons(&finish_children(&out, &[c], run_end())), vec![CUT]);
+        // One that has written its status and has not exited: the file is final already.
+        let (_late, c) = kid(&format!("sleep 1; {}; exec sleep 60", says(EXITED, &status)));
         assert_eq!(reasons(&finish_children(&out, &[c], run_end())), vec![CUT]);
         let _ = std::fs::remove_dir_all(&d);
     }
