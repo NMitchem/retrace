@@ -89,8 +89,8 @@ fn explain_on_a_crash() {
 }
 
 /// A scratch crate whose failing assert compares a computed value: its left operand is a temporary, and the last
-/// write to it is on the assert's own line, in the test itself. Adding 0 made it of one value that it equals, so the chase goes on with that one, to
-/// the store that made it.
+/// write to it is on the assert's own line, in the test itself. Adding 0 made it of one value that it equals, which is no step: the answer goes on to the
+/// line that made the 99, 0 + 500 - (400 + 1), and to what it was made of.
 #[test]
 fn explain_says_a_temporary_is_a_temporary() {
     if skip("explain_says_a_temporary_is_a_temporary") { return; }
@@ -109,13 +109,15 @@ fn explain_says_a_temporary_is_a_temporary() {
     // The chase finds the sum was computed in the test itself, on the assert's line.
     assert!(text.contains("left was computed in ") && text.contains("tests::settling_four_hundred_leaves_the_rest at "), "{text}");
     assert!(text.contains("lib.rs:63"), "the assert's line:\n{text}");
-    // The balance held the 99 already: the step says nothing, and the store in `charge` comes after the assert's line, with what it was made of.
-    let bad = format!("fees.rs:{}", line_of("fees.rs", LEDGER_BAD_STORE));
-    let at = |p: &str| text.lines().position(|l| l.starts_with(p)).unwrap_or_else(|| panic!("no {p:?}:\n{text}"));
-    let (temporary, store) = (at("retrace:   left was computed in "), at("retrace:   last write: ledger::fees::charge at "));
-    assert!(temporary < store && text.lines().nth(store).unwrap().contains(&bad), "{text}");
-    assert_eq!(text.matches(" was computed from ").count(), 1, "adding 0 is no step:\n{text}");
-    assert!(text.lines().any(|l| l.starts_with("retrace:   99 was computed from ") && l.ends_with(&format!("{bad}:"))), "{text}");
+    let (made, bad) = (" was computed from ", format!("fees.rs:{}:", line_of("fees.rs", LEDGER_BAD_STORE)));
+    let lines: Vec<&str> = text.lines().collect();
+    let at = lines.iter().position(|l| l.contains(made)).unwrap_or_else(|| panic!("nothing was computed:\n{text}"));
+    assert_eq!(text.matches(made).count(), 1, "adding 0 is no step:\n{text}");
+    assert!(lines[at].starts_with("retrace:   99 was computed from 4 values at ") && lines[at].ends_with(&bad), "{text}");
+    let test = "tests::settling_four_hundred_leaves_the_rest";
+    let parts = [("0", "Ledger::new"), ("500", test), ("400", test), ("1", "fees::fee_for")].map(|(value, function)| format!("retrace:     {value}, a constant in the code of ledger::{function}"));
+    assert_eq!(lines[at + 1..at + 5], parts, "{text}");
+    assert!(lines[at + 5].starts_with("retrace:     in ledger::fees::charge on thread "), "{text}");
     let (_, js, _) = debug(trace, &["--json", "--script", "explain"]);
     let o: serde_json::Value = serde_json::from_str(js.lines().next().unwrap()).unwrap();
     assert_eq!(o["panics"][0]["operand"]["temporary"], true, "{o}");
@@ -244,28 +246,19 @@ fn explain_names_a_user_copy() {
     assert!(out.lines().any(|l| l.starts_with("retrace:   last write: ") && l.contains(&want)), "the writer {want}:\n{out}");
 }
 
-/// The line of `text` in the test `name` of the getter fixture's lib.rs.
-fn getter_line_in(name: &str, text: &str) -> u64 {
-    let src = std::fs::read_to_string(Path::new(GETTER_MANIFEST).parent().unwrap().join("src/lib.rs")).unwrap();
-    let from = src.lines().position(|l| l.contains(&format!("fn {name}()"))).unwrap_or_else(|| panic!("{name} not in lib.rs"));
-    1 + (from + src.lines().skip(from).position(|l| l.contains(text)).unwrap_or_else(|| panic!("{text} not in {name}"))) as u64
-}
-
-/// 99 is what 500, 400 and a fee of 1 made: `out` lists the three after the line that computed it, `at` (`FILE:LINE`), each with the line of the
-/// getter fixture that holds it in the test `name`, and the JSON has the same. Neither says which of them is wrong.
-fn made_of_three_constants(out: &str, op: &serde_json::Value, at: &str, name: &str) {
+/// 99 is what 500, 400 and a fee of 1 made: `out` lists the three after the line that computed it, `at` (`FILE:LINE`), each with the function whose code
+/// it is in (`amount`, that of the first two), and the JSON has the same. Neither says which of them is wrong, or names a line for a constant.
+fn made_of_three_constants(out: &str, op: &serde_json::Value, at: &str, amount: &str) {
     let steps = op["origin"]["steps"].as_array().unwrap_or_else(|| panic!("no steps: {op}"));
     let [step] = steps.as_slice() else { panic!("one step: {op}") };
     assert_eq!((step["kind"].as_str(), step["value"].as_str()), (Some("computed"), Some("99")), "{step}");
-    let want = [("500", "lib.rs", getter_line_in(name, "500")), ("400", "lib.rs", getter_line_in(name, "400")), ("1", "fees.rs", getter_line("fees.rs", "        1"))];
     let inputs = step["inputs"].as_array().unwrap();
     assert_eq!(inputs.len(), 3, "{step}");
     let lines: Vec<&str> = out.lines().collect();
     let head = lines.iter().position(|l| l.starts_with("retrace:   99 was computed from 3 values at ") && l.ends_with(&format!("{at}:"))).unwrap_or_else(|| panic!("no list at {at}:\n{out}"));
-    for (i, (value, file, line)) in want.iter().enumerate() {
-        assert!(inputs[i]["constant"] == true && inputs[i]["value"] == *value && inputs[i]["expected"] == false, "{step}");
-        assert!(inputs[i]["line"].as_u64() == Some(*line) && inputs[i]["file"].as_str().is_some_and(|f| f.ends_with(file)), "{value} is at {file}:{line}: {step}");
-        assert_eq!(lines[head + 1 + i], format!("retrace:     {value}, a constant in the code at {}:{line}", inputs[i]["file"].as_str().unwrap()), "{out}");
+    for (i, (value, function)) in [("500", amount), ("400", amount), ("1", "getter::fees::fee_for")].into_iter().enumerate() {
+        assert_eq!(inputs[i], serde_json::json!({"constant": true, "value": value, "expected": false, "function": function}), "{step}");
+        assert_eq!(lines[head + 1 + i], format!("retrace:     {value}, a constant in the code of {function}"), "{out}");
     }
 }
 
@@ -284,11 +277,11 @@ fn explain_names_where_a_stored_value_was_computed() {
     let lw = &o["panics"][0]["operand"]["origin"]["last_write"];
     let lw = if lw.is_null() { &o["panics"][0]["operand"]["last_write"] } else { lw };
     assert_eq!(lw["computed"]["line"].as_u64(), Some(getter_line("fees.rs", "balance: acct.balance - amount - fee,")), "{o}");
-    made_of_three_constants(&out, &o["panics"][0]["operand"], &want, "literal_fails");
+    made_of_three_constants(&out, &o["panics"][0]["operand"], &want, "getter::tests::literal_fails");
 }
 
 /// A multi-line `assert_eq!` on a getter that returns a sum: the sum was computed inside the getter, a different
-/// function from the one that stored it, and explain names that function and line.
+/// function from the one that stored it, and explain names that function and line. What the getter adds is 0, so the 99 was made before, in `charge`.
 #[test]
 fn explain_names_the_callee_that_computed_a_value() {
     if skip("explain_names_the_callee_that_computed_a_value") { return; }
@@ -302,7 +295,7 @@ fn explain_names_the_callee_that_computed_a_value() {
     let op = &o["panics"][0]["operand"];
     let lw = if op["origin"]["last_write"].is_null() { &op["last_write"] } else { &op["origin"]["last_write"] };
     assert!(lw["computed"]["function"].as_str().unwrap().contains("total"), "{o}");
-    made_of_three_constants(&out, op, &at, "total_fails");
+    made_of_three_constants(&out, op, &format!("fees.rs:{}", getter_line("fees.rs", GETTER_BAD_STORE)), "getter::tests::total_fails");
 }
 
 /// The counter was bumped by `fetch_add` (an atomic that is not a decoded store) in another function; the older
@@ -334,23 +327,170 @@ fn explain_follows_a_string_operand() {
     let _ = std::fs::remove_file(&trace);
 }
 
-/// The literal is copied by `memmove`, which counts down the copy's length as it goes, so the address of the byte it reads is the literal's plus a number
-/// that came from that length. The length is no index into a table, and the answer stays the line that copied the literal.
-#[test]
-fn a_literals_length_is_not_an_index() {
-    if !lldb_runs() { util::announce("SKIPPED a_literals_length_is_not_an_index: lldb did not run. This gate did NOT run."); return; }
-    let (rec, trace) = util::record_dynamic_args(retrace_guest::TCPCHASE, &["plain"]);
+/// `explain`'s operand for `tcpchase <mode>`, whose assert fails, and its text.
+fn tcpchase(mode: &str) -> (serde_json::Value, String) {
+    let (rec, trace) = util::record_dynamic_args(retrace_guest::TCPCHASE, &mode.split(' ').collect::<Vec<_>>());
     assert_eq!(rec.code, 101, "record: {}", rec.stderr);
     let (code, js, err) = debug(trace.to_str().unwrap(), &["--json", "--script", "explain"]);
     assert_eq!(code, 0, "{err}");
-    let o: serde_json::Value = serde_json::from_str(js.lines().next().unwrap()).unwrap();
-    let origin = &o["panics"][0]["operand"]["origin"];
-    let src = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../retrace-guest/rs/tcpchase.rs")).unwrap();
-    let wrong = 1 + src.lines().position(|l| l.contains("// WRONG")).unwrap() as u64;
-    assert_eq!(origin["load"]["function"], "_platform_memmove", "the copy that this is about: {origin}");
-    let copies = origin["copies"].as_array().unwrap_or_else(|| panic!("no copies: {origin}"));
-    assert_eq!(copies.last().unwrap()["line"].as_u64(), Some(wrong), "{origin}");
-    assert_eq!(origin["last_write"]["found"], false, "the literal: {origin}");
-    for key in ["steps", "stopped", "stopped_at"] { assert!(origin.get(key).is_none(), "{key}: {origin}"); }
     let _ = std::fs::remove_file(&trace);
+    let o: serde_json::Value = serde_json::from_str(js.lines().next().unwrap()).unwrap();
+    let text = o["output"].as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect::<Vec<_>>().join("\n");
+    (o["panics"][0]["operand"].clone(), text)
+}
+
+/// The line of tcpchase.rs that ends with `marker`.
+fn tcpchase_line(marker: &str) -> u64 {
+    let src = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../retrace-guest/rs/tcpchase.rs")).unwrap();
+    1 + src.lines().position(|l| l.ends_with(marker)).unwrap_or_else(|| panic!("{marker} not in tcpchase.rs")) as u64
+}
+
+/// A literal is copied by `memmove`, which steps through a short one, and reads the last bytes of a long one at an address that it makes of the copy's length:
+/// the address of the wrong byte is the literal's plus a number that came from there. The length is no index into a table, and the answer stays the line that
+/// copied the literal.
+#[test]
+fn a_literals_length_is_not_an_index() {
+    if !lldb_runs() { util::announce("SKIPPED a_literals_length_is_not_an_index: lldb did not run. This gate did NOT run."); return; }
+    for (mode, marker) in [("plain", "// WRONG"), ("tail", "// WRONGTAIL")] {
+        let (op, _) = tcpchase(mode);
+        let origin = &op["origin"];
+        assert_eq!(origin["load"]["function"], "_platform_memmove", "the copy that this is about: {origin}");
+        let copies = origin["copies"].as_array().unwrap_or_else(|| panic!("no copies: {origin}"));
+        assert_eq!(copies.last().unwrap()["line"].as_u64(), Some(tcpchase_line(marker)), "{origin}");
+        assert_eq!(origin["last_write"]["found"], false, "the literal: {origin}");
+        for key in ["steps", "stopped", "stopped_at"] { assert!(origin.get(key).is_none(), "{mode}: {key}: {origin}"); }
+    }
+}
+
+/// A copy of 100,000 bytes runs more instructions than a window holds, so the window is made longer until it has the call, whose second argument says that the
+/// byte is in the program's data.
+#[test]
+fn a_byte_at_the_end_of_a_long_copy_is_the_programs_constant() {
+    if !lldb_runs() { util::announce("SKIPPED a_byte_at_the_end_of_a_long_copy_is_the_programs_constant: lldb did not run. This gate did NOT run."); return; }
+    let (op, text) = tcpchase("block");
+    let [step] = op["origin"]["steps"].as_array().unwrap_or_else(|| panic!("no steps:\n{text}")).as_slice() else { panic!("one step:\n{text}") };
+    assert_eq!((step["kind"].as_str(), step["value"].as_str(), step["function"].as_str()), (Some("constant"), Some("9"), Some("_platform_memmove")), "{step}");
+    assert_eq!(step["lines"][0]["line"].as_u64(), Some(tcpchase_line("// BLOCK")), "{step}");
+    let said = format!("retrace:   9 is a constant in the code of _platform_memmove, called from tcpchase::main at {}:{}", step["lines"][0]["file"].as_str().unwrap(), tcpchase_line("// BLOCK"));
+    assert!(text.lines().any(|l| l == said), "{said}:\n{text}");
+}
+
+/// The byte is the program's constant whichever of the C library's functions that copy a string copied it.
+#[test]
+fn a_byte_copied_by_the_c_library_is_the_programs_constant() {
+    if !lldb_runs() { util::announce("SKIPPED a_byte_copied_by_the_c_library_is_the_programs_constant: lldb did not run. This gate did NOT run."); return; }
+    for function in ["strcpy", "strncpy", "strlcpy", "memccpy"] {
+        let (op, text) = tcpchase(&format!("copied {function}"));
+        assert_eq!(steps_of(&op), ["constant 88"], "{function}:\n{text}");
+        assert!(text.contains(&format!("retrace:   88 is a constant in the code of _platform_{function}, called from tcpchase::copy_by at ")), "{function}:\n{text}");
+        assert_eq!(op["origin"]["steps"][0]["lines"][0]["line"].as_u64(), Some(tcpchase_line("// COPIED")), "{function}:\n{text}");
+    }
+}
+
+/// The same copy into memory that a system call gave in between: the data's address was put away before the call and read back after it, and the chase does
+/// not go after an address. It says what it knows, the line that copied the byte, and claims nothing about where the byte is from.
+#[test]
+fn a_long_copy_whose_address_was_put_away_names_the_copy_only() {
+    if !lldb_runs() { util::announce("SKIPPED a_long_copy_whose_address_was_put_away_names_the_copy_only: lldb did not run. This gate did NOT run."); return; }
+    let (op, text) = tcpchase("blockvec");
+    let origin = &op["origin"];
+    assert_eq!(origin["copies"].as_array().unwrap().last().unwrap()["line"].as_u64(), Some(tcpchase_line("// BLOCKVEC")), "{text}");
+    assert_eq!(origin["last_write"]["found"], false, "{text}");
+    for key in ["steps", "stopped", "stopped_at"] { assert!(origin.get(key).is_none(), "{key}: {origin}"); }
+}
+
+/// `origin.steps` of an operand in words: each step's kind and value, and what it was computed from when that is one value.
+fn steps_of(op: &serde_json::Value) -> Vec<String> {
+    op["origin"]["steps"].as_array().into_iter().flatten().map(|s| {
+        let mut said = format!("{} {}", s["kind"].as_str().unwrap(), s["value"].as_str().unwrap());
+        if let Some([from]) = s["inputs"].as_array().map(Vec::as_slice) { said += &format!(" from {}{}", from["value"].as_str().unwrap(), if from["expected"] == true { ", expected" } else { "" }); }
+        said
+    }).collect()
+}
+
+/// A lone character is a digit of the number that was written as text there. The byte after the number is a digit too in the second, and is none of its; and in
+/// the first the assert expected the character `3`, 51, which the 51 that the number was made of is not.
+#[test]
+fn a_lone_digit_is_one_of_the_number_that_was_written() {
+    if !lldb_runs() { util::announce("SKIPPED a_lone_digit_is_one_of_the_number_that_was_written: lldb did not run. This gate did NOT run."); return; }
+    let (op, text) = tcpchase("digitsum");
+    assert_eq!(steps_of(&op), ["formatted 107", "computed 107 from 51"], "{text}");
+    assert_eq!(op["origin"]["steps"][1]["lines"][0]["line"].as_u64(), Some(tcpchase_line("// DIGITSUM")), "{text}");
+    let (op, text) = tcpchase("digitpad");
+    assert_eq!(steps_of(&op), ["formatted 107", "constant 107"], "{text}");
+}
+
+/// The program writes 107 as text with a table of its own, and nothing copies the text in one piece, so the number is in no block that says where it ends: it is
+/// in the text itself, whether the character was read there, or was read one byte at a time from a pipe that the text was written to. In the last mode `strcpy`
+/// copied the text, which has no length among its arguments.
+#[test]
+fn a_lone_digit_is_one_of_the_number_in_the_text_it_was_written_in() {
+    if !lldb_runs() { util::announce("SKIPPED a_lone_digit_is_one_of_the_number_in_the_text_it_was_written_in: lldb did not run. This gate did NOT run."); return; }
+    for mode in ["digitown", "digitsent", "digitsentcopy", "digitcopied"] {
+        let (op, text) = tcpchase(mode);
+        assert_eq!(steps_of(&op), ["formatted 107", "constant 107"], "{mode}:\n{text}");
+        assert_eq!(op["origin"]["steps"][0]["lines"][0]["line"].as_u64(), Some(tcpchase_line("// DIGITOWN")), "{mode}:\n{text}");
+    }
+}
+
+/// A float that integer instructions put together leaves them in a floating-point register, where no step of theirs made it: the last to compute is named, and
+/// not the store of what the function gave.
+#[test]
+fn a_float_made_of_two_is_computed_where_they_were_put_together() {
+    if !lldb_runs() { util::announce("SKIPPED a_float_made_of_two_is_computed_where_they_were_put_together: lldb did not run. This gate did NOT run."); return; }
+    let (op, text) = tcpchase("sign");
+    assert_eq!(steps_of(&op), ["computed -2.25"], "{text}");
+    let step = &op["origin"]["steps"][0];
+    assert_eq!(step["inputs"].as_array().unwrap().iter().map(|i| i["value"].as_str().unwrap()).collect::<Vec<_>>(), ["2.25", "-1.0"], "{step}");
+    let line = tcpchase_line("// SIGNED");
+    assert_eq!(step["lines"].as_array().unwrap().iter().map(|l| l["line"].as_u64().unwrap()).collect::<Vec<_>>(), [line], "{step}");
+    assert!(text.lines().any(|l| l.starts_with("retrace:   -2.25 was computed from 2 values at ") && l.ends_with(&format!("tcpchase.rs:{line}:"))), "{text}");
+}
+
+/// A byte of a file that was read into the program's data, and found there by an index: the read is the answer, and it is no table of the program's.
+#[test]
+fn a_byte_that_was_read_into_the_programs_data_is_no_table_entry() {
+    if !lldb_runs() { util::announce("SKIPPED a_byte_that_was_read_into_the_programs_data_is_no_table_entry: lldb did not run. This gate did NOT run."); return; }
+    let (op, text) = tcpchase("inbox");
+    assert!(steps_of(&op).is_empty(), "{text}");
+    assert_eq!(op["origin"]["last_write"]["syscall"]["name"], "read", "{text}");
+}
+
+/// What no instruction computed is not said to be computed: a byte of a constant, a float that is one, and what a mask left as it was, a float, an entry of a
+/// table of them, and a character that was held in four bytes.
+#[test]
+fn a_value_that_nothing_computed_is_what_it_was_read_from() {
+    if !lldb_runs() { util::announce("SKIPPED a_value_that_nothing_computed_is_what_it_was_read_from: lldb did not run. This gate did NOT run."); return; }
+    let explained = |mode: &str, step: &str, said: &str| {
+        let (op, text) = tcpchase(mode);
+        assert_eq!(steps_of(&op), [step], "{mode}:\n{text}");
+        assert!(text.contains(&format!("retrace:   {said}\n")), "{mode}: {said}\n{text}");
+        op["origin"]["last_write"].clone()
+    };
+    explained("part", "constant 7", "7 is a constant in the code of tcpchase::part");
+    explained("rate", "constant 7.25", "7.25 is a constant in the code of tcpchase::rate");
+    explained("rates", "table 7.25", "7.25 was read from a table in the code of tcpchase::rate_of");
+    let written = explained("positive", "constant 2.25", "2.25 is a constant in the code of tcpchase::main");
+    assert_eq!(written["line"].as_u64(), Some(tcpchase_line("// POSITIVEOF")), "{written}");
+    let written = explained("wide", "constant 'X'", "'X' is a constant in the code of tcpchase::main");
+    assert_eq!((written["line"].as_u64(), written["value_after"].as_str()), (Some(tcpchase_line("// WIDE")), Some("58")), "the one byte that is followed: {written}");
+}
+
+/// Two fields are set from constants on two lines. The debug info gives the instruction that makes the second constant the line of the first field's store,
+/// which the constant never passed through: the line named is the one of the store, and no line of the output has the first field's.
+#[test]
+fn a_constant_never_gets_its_neighbours_line() {
+    if !lldb_runs() { util::announce("SKIPPED a_constant_never_gets_its_neighbours_line: lldb did not run. This gate did NOT run."); return; }
+    let (op, out) = tcpchase("fields");
+    let text: Vec<&str> = out.lines().collect();
+    let line = tcpchase_line;
+    let lw = &op["last_write"];
+    assert_eq!((lw["function"].as_str(), lw["line"].as_u64()), (Some("tcpchase::choose"), Some(line("// PICKED"))), "{op}");
+    assert!(text.iter().any(|l| l.starts_with("retrace:   last write: tcpchase::choose at ") && l.contains(&format!("tcpchase.rs:{} ", line("// PICKED")))), "{out}");
+    assert!(!out.contains(&format!("tcpchase.rs:{}", line("// FLAG"))), "the first field's line:\n{out}");
+    assert!(!out.contains("computed at"), "{out}");
+    assert_eq!(lw["computed"], serde_json::json!({"file": null, "line": null}), "{op}");
+    let [step] = op["origin"]["steps"].as_array().unwrap().as_slice() else { panic!("one step: {op}") };
+    assert_eq!((step["kind"].as_str(), step["function"].as_str(), &step["lines"]), (Some("constant"), Some("tcpchase::choose"), &serde_json::json!([])), "{op}");
+    assert!(text.contains(&"retrace:   201 is a constant in the code of tcpchase::choose"), "{out}");
 }

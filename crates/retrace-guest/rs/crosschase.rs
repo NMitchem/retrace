@@ -32,6 +32,36 @@
 //   crosschase folded    the server makes a digit of `'0' + (x - 1 + f)` (FOLDED): an optimised build never has the number in a register
 //   crosschase copied    the server copies the start of a string of the code's, whose characters are two bytes each, by a counter (COUNTER) into
 //                        its reply (COPIED): the character it copies wrong is a '1', at index 1
+//   crosschase chosen    the server adds one to a stored number where two comparisons hold, and takes another number where not (CHOSEN)
+//   crosschase compared  the server sends whether two comparisons hold, as a number (COMPARED)
+//   crosschase wrapped   the server adds two stored numbers with a function of the standard library's (WRAPPED)
+//   crosschase inexact   as price, with factors whose product, 7.13, is not a number that a float holds exactly
+//   crosschase large     as id, but the number is sent as four bytes after a `#`, so its address in the server is odd (LARGE, LARGETEXT)
+//
+// In the modes below there is no server: the program computes a number and asserts on it. What it computes with was written before a system call, so the
+// computation reads it from memory.
+//
+//   crosschase drifted   12, which was right, is changed on two lines (DRIFTED, DRIFTEDON)
+//   crosschase counted <rounds>   a number is one more than the one before, <rounds> times (COUNTED), with a system call after each
+//   crosschase masked <rounds>    a wrong number (MASKEDWRONG) is masked <rounds> times (MASKED), which changes nothing, with a system call after each
+//   crosschase summed    ten numbers are added on ten lines (SUMMED1 to SUMMED10)
+//   crosschase far <rounds>       a number is computed (FAR) and used after a loop of <rounds> rounds with no system call
+//   crosschase halves <upper>     a 64-bit number is written as two of 32 bits, 201 (LOWER) and then <upper> (UPPER), and one is added
+//   crosschase halfread  the lower half of a 64-bit number is written, 201 (LOWER), and then an upper one that is not 0; 0 is read over that from a pipe,
+//                        and one is added
+//   crosschase quietly   12, which was right, has one added (COUNTED), and is masked, which changes nothing
+//   crosschase straight  as drifted, with no system call before it: the 12 is a constant of the code
+//   crosschase beside    a number computed from the program's data (BESIDE) is added (ADDED) to 0, which was right
+//   crosschase scaled    a number of the program's data is multiplied by one of the code's (SCALED)
+//   crosschase tallied   a number is written to an entry of a table of the program's (TALLIED), and one is added
+//   crosschase adding    a number is added to one in memory by one atomic instruction (ADDING), and one is added
+//   crosschase pointed   one is added to a number of the program's data, whose address was in memory
+//   crosschase indexed   an index is computed (INDEXED), and one is added to the entry of the program's data it finds (ENTRYADDED)
+//   crosschase farindex <rounds>  as indexed, with a loop of <rounds> rounds between the two
+//   crosschase split     a 64-bit number across the boundary of two words: the lower half is the program's data, the upper one was written (SPLIT)
+//   crosschase paired    a sum (PAIRED) is returned as the upper half of a register
+//   crosschase sent      201 (SENT) goes through a pipe in the program, and one is added
+//   crosschase fresh     a function of the system's that did not run before runs between the 12 and the one that is added to it
 //
 //   crosschase option    the server sends a header whose value is a wrong literal (HEADER); the client takes it as an `Option<&str>` and compares it
 //                        with `Some("true")`
@@ -47,6 +77,7 @@ use std::hint::black_box;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicI64, AtomicU32, Ordering::Relaxed};
 
 /// A server of this binary, started as `serve <role> <extra>...`, and the port it printed.
 fn start(role: &str, extra: &[String]) -> (Child, u16) {
@@ -160,7 +191,7 @@ fn stored() -> Box<Stored> {
     s.price = black_box(12);
     s.count = black_box(11);
     s.discount = black_box(5);
-    s.flag = black_box(true);
+    s.flag = black_box(true); // FLAG
     s.picked = black_box(201); // PICKED
     s.other = black_box(200); // OTHER
     s.route = black_box(2);
@@ -189,6 +220,11 @@ fn next_id(s: &Stored) -> i64 {
 #[inline(never)]
 fn negative_id(s: &Stored) -> i64 {
     s.id - 6 // NEGATIVE
+}
+
+#[inline(never)]
+fn large(s: &Stored) -> u32 {
+    s.route as u32 + 258 // LARGE
 }
 
 #[inline(never)]
@@ -230,6 +266,22 @@ fn tagged(tag: &[u16], len: usize) -> String {
     text
 }
 
+#[inline(never)]
+fn chosen(s: &Stored) -> i64 {
+    let kept = s.discount ^ 1;
+    if s.id < s.price && s.count > 4 { s.count + 1 } else { kept } // CHOSEN
+}
+
+#[inline(never)]
+fn compared(s: &Stored) -> i64 {
+    i64::from(s.id < s.price && s.count > 4) // COMPARED
+}
+
+#[inline(never)]
+fn wrapped(s: &Stored) -> i64 {
+    s.id.wrapping_add(s.count) // WRAPPED
+}
+
 /// A reply with a status line, which the client reads the number of.
 #[inline(never)]
 fn status_line(status: u16) -> String {
@@ -239,7 +291,8 @@ fn status_line(status: u16) -> String {
 #[inline(never)]
 fn serve_computed(l: TcpListener, mode: &str) {
     let (mut s, _) = l.accept().unwrap();
-    let n = black_box(stored());
+    let mut n = black_box(stored());
+    if mode == "inexact" { (n.amount, n.rate) = (black_box(2.3), black_box(3.1)); }
     let mut req = [0u8; 8];
     let _ = s.read(&mut req).unwrap();
     let reply = match mode {
@@ -250,8 +303,12 @@ fn serve_computed(l: TcpListener, mode: &str) {
         "id" => format!("{{\"id\":\"{}\"}}", next_id(&n)), // IDTEXT
         "negative" => format!("{{\"id\":\"{}\"}}", negative_id(&n)), // NEGATIVETEXT
         "total" => format!("{{\"total\":{}}}", total(&n)), // TOTALTEXT
-        "price" => format!("{{\"price\":{:.2}}}", price(&n)), // PRICETEXT
+        "price" | "inexact" => format!("{{\"price\":{:.2}}}", price(&n)), // PRICETEXT
         "folded" => format!("n={}", digit(&n) as char), // FOLDEDTEXT
+        "chosen" => format!("n={}", chosen(&n)), // CHOSENTEXT
+        "compared" => format!("n={}", compared(&n)), // COMPAREDTEXT
+        "wrapped" => format!("n={}", wrapped(&n)), // WRAPPEDTEXT
+        "large" => String::from_utf8([&b"#"[..], &large(&n).to_le_bytes()].concat()).unwrap(), // LARGETEXT
         _ => tagged(black_box(TAG), black_box(2)),
     };
     s.write_all(reply.as_bytes()).unwrap(); // COMPUTEDSEND
@@ -276,6 +333,173 @@ fn fixed() {
     assert_eq!(black_box(&v)[0], 200);
 }
 
+#[inline(never)]
+fn drifted(n: &i64) -> i64 {
+    let mut n = *n;
+    n += 3; // DRIFTED
+    n -= 1; // DRIFTEDON
+    n
+}
+
+#[inline(never)]
+fn counted(n: &i64) -> i64 {
+    *n + 1 // COUNTED
+}
+
+#[inline(never)]
+fn masked(n: &i64) -> i64 {
+    *n & 0xfff // MASKED
+}
+
+#[inline(never)]
+fn summed(of: &[i64; 10]) -> i64 {
+    let mut n = of[0]; // SUMMED1
+    n += of[1]; // SUMMED2
+    n += of[2]; // SUMMED3
+    n += of[3]; // SUMMED4
+    n += of[4]; // SUMMED5
+    n += of[5]; // SUMMED6
+    n += of[6]; // SUMMED7
+    n += of[7]; // SUMMED8
+    n += of[8]; // SUMMED9
+    n += of[9]; // SUMMED10
+    n
+}
+
+#[inline(never)]
+fn far(n: &i64, rounds: u64) -> i64 {
+    let n = *n + 6; // FAR
+    for i in 0..rounds { black_box(i); }
+    n
+}
+
+#[inline(never)]
+fn halves(of: &mut [u32; 2], upper: u32) {
+    of[0] = 201; // LOWER
+    of[1] = upper; // UPPER
+}
+
+static STEP: i64 = 5;
+static CODES: [i64; 4] = [7, 70, 201, 700];
+static TALLIES: [AtomicI64; 4] = [const { AtomicI64::new(0) }; 4];
+#[repr(align(8))]
+struct Parts([AtomicU32; 4]);
+static PARTS: Parts = Parts([AtomicU32::new(0), AtomicU32::new(201), AtomicU32::new(0), AtomicU32::new(0)]);
+
+#[inline(never)]
+fn beside(n: &i64) -> i64 {
+    let by = STEP * 3; // BESIDE
+    *n + by // ADDED
+}
+
+#[inline(never)]
+fn scaled() -> i64 {
+    STEP * 3 // SCALED
+}
+
+#[inline(never)]
+fn tally(at: usize, n: i64) {
+    TALLIES[at].store(n, Relaxed); // TALLIED
+}
+
+#[inline(never)]
+fn adding(n: i64) {
+    TALLIES[1].fetch_add(n, Relaxed); // ADDING
+}
+
+#[inline(never)]
+fn indexed(i: &i64, rounds: u64) -> i64 {
+    let at = *i + 1; // INDEXED
+    for i in 0..rounds { black_box(i); }
+    CODES[at as usize] + 1 // ENTRYADDED
+}
+
+#[inline(never)]
+fn split() -> i64 {
+    unsafe { (&PARTS.0[1] as *const AtomicU32 as *const i64).read_unaligned() + 1 }
+}
+
+struct Pair { a: u32, b: u32 }
+
+#[inline(never)]
+fn paired(n: &i64, of: &[i64; 10]) -> Pair {
+    let b = *n as u32 + of[1] as u32; // PAIRED
+    Pair { a: 7, b }
+}
+
+extern "C" { fn cbrt(x: f64) -> f64; }
+
+/// A mode with no server: the number it computed, and what it should have been.
+#[inline(never)]
+fn alone(mode: &str, rounds: u64) -> Option<(i64, i64)> {
+    let pause = || println!("."); // a system call
+    let mut n = black_box(match mode { "drifted" | "quietly" => 12, "far" | "indexed" | "farindex" => 1, "masked" => 201, "paired" => 5, _ => 0 }); // MASKEDWRONG
+    let of = black_box([1, 20, 300, 4000, 50000, 6, 70, 800, 9000, 10000]);
+    let limit = black_box(&CODES[2]);
+    if mode == "fresh" {
+        let n = black_box(12);
+        black_box(unsafe { cbrt(black_box(2.0)) });
+        return Some((counted(&n), 12));
+    }
+    if mode == "straight" { return Some((drifted(&black_box(12)), 12)); }
+    pause();
+    match mode {
+        "drifted" => Some((drifted(&n), 12)),
+        "counted" => { for _ in 0..rounds { n = black_box(counted(&n)); pause(); } Some((n, 4)) }
+        "masked" => { for _ in 0..rounds { n = black_box(masked(&n)); pause(); } Some((n, 200)) }
+        "summed" => Some((summed(&of), 0)),
+        "far" => Some((far(&n, rounds), 1)),
+        "quietly" => {
+            n = black_box(counted(&n));
+            pause();
+            Some((masked(&n), 12))
+        }
+        "beside" => Some((beside(&n), 0)),
+        "scaled" => Some((scaled(), 0)),
+        "tallied" | "adding" => {
+            if mode == "adding" { adding(200); } else { tally(black_box(1), 200); }
+            pause();
+            Some((TALLIES[black_box(1)].load(Relaxed) + 1, 1)) // TALLIEDADDED
+        }
+        "pointed" => Some((counted(limit), 200)),
+        "indexed" | "farindex" => Some((indexed(&n, rounds), 200)),
+        "paired" => {
+            let p = black_box(paired(&n, &of));
+            pause();
+            black_box(p.a);
+            Some((p.b as i64, 0))
+        }
+        "sent" => {
+            let (mut from, mut to) = std::io::pipe().unwrap();
+            let out = black_box(201i64);
+            to.write_all(&out.to_le_bytes()).unwrap(); // SENT
+            let mut got = 0i64;
+            from.read_exact(unsafe { &mut *(&mut got as *mut i64 as *mut [u8; 8]) }).unwrap();
+            Some((counted(&got), 0))
+        }
+        "split" => {
+            PARTS.0[2].store(1, Relaxed); // SPLIT
+            pause();
+            Some((split(), 0))
+        }
+        "halves" | "halfread" => {
+            #[repr(align(8))]
+            struct Halves([u32; 2]);
+            let mut two = Halves([0; 2]);
+            halves(black_box(&mut two.0), if mode == "halfread" { 1 } else { rounds as u32 });
+            if mode == "halfread" {
+                let (mut from, mut to) = std::io::pipe().unwrap();
+                to.write_all(&[0; 4]).unwrap();
+                let upper = black_box(&mut two.0[1]) as *mut u32 as *mut [u8; 4];
+                from.read_exact(unsafe { &mut *upper }).unwrap();
+            }
+            pause();
+            Some((counted(unsafe { &*black_box(&two as *const Halves as *const i64) }), 200))
+        }
+        _ => None,
+    }
+}
+
 fn serve(role: &str, extra: &[String]) {
     let l = listen();
     match role {
@@ -288,7 +512,7 @@ fn serve(role: &str, extra: &[String]) {
         "pieces" => serve_pieces(l),
         "bounce" => serve_bounce(l),
         "option" => serve_option(l),
-        "status" | "conststatus" | "id" | "negative" | "total" | "pick" | "lookup" | "price" | "folded" | "copied" => serve_computed(l, role),
+        "status" | "conststatus" | "id" | "negative" | "total" | "pick" | "lookup" | "price" | "folded" | "copied" | "chosen" | "compared" | "wrapped" | "inexact" | "large" => serve_computed(l, role),
         other => panic!("no such server role: {other}"),
     }
 }
@@ -302,6 +526,13 @@ fn main() {
     match mode {
         "fixed" => return fixed(),
         _ => {}
+    }
+    let alone = ["drifted", "counted", "masked", "summed", "far", "halves", "halfread", "quietly", "straight", "beside", "scaled", "tallied", "adding", "pointed", "indexed",
+                 "farindex", "split", "paired", "sent", "fresh"];
+    if alone.contains(&mode) {
+        let (n, want) = self::alone(mode, args.get(2).map_or(0, |r| r.parse().unwrap())).unwrap();
+        assert_eq!(n, want, "the number");
+        return;
     }
     // The back server of a sibling pair is started first: the front server is told its port.
     let back = if mode == "sibling" { Some(start("back", &[])) } else { None };
@@ -375,7 +606,7 @@ fn main() {
             let status: u16 = reply.lines().next().unwrap().strip_prefix("HTTP/1.1 ").unwrap().parse().unwrap(); // PARSE
             assert_eq!(status, 200, "the server's status");
         }
-        "id" | "negative" | "total" | "price" | "folded" | "copied" => {
+        "id" | "negative" | "total" | "price" | "folded" | "copied" | "chosen" | "compared" | "wrapped" | "inexact" => {
             c.write_all(b"GET\n").unwrap();
             let mut reply = String::new();
             c.read_to_string(&mut reply).unwrap(); // RECV
@@ -384,8 +615,11 @@ fn main() {
             let want = match mode {
                 "id" | "negative" => "{\"id\":\"1\"}",
                 "total" => "{\"total\":130}",
-                "price" => "{\"price\":7.25}",
+                "price" | "inexact" => "{\"price\":7.25}",
                 "folded" => "n=6",
+                "chosen" => "n=4",
+                "compared" => "n=0",
+                "wrapped" => "n=13",
                 _ => "tag=v2",
             };
             assert_eq!(reply.as_str(), want, "the server's body");
@@ -398,6 +632,17 @@ fn main() {
             assert!(server.wait().unwrap().success(), "the server");
             let header: Option<&str> = reply.strip_prefix("h: ");
             assert_eq!(header, Some("true"), "the header");
+        }
+        "large" => {
+            c.write_all(b"GET\n").unwrap();
+            #[repr(align(8))]
+            struct Four([u8; 4]);
+            let (mut tag, mut four) = ([0u8; 1], Four([0; 4]));
+            c.read_exact(&mut tag).unwrap();
+            c.read_exact(&mut four.0).unwrap(); // RECV
+            drop(c);
+            assert!(server.wait().unwrap().success(), "the server");
+            assert_eq!(u32::from_le_bytes(four.0), 257, "the server's number");
         }
         // copystr and sibling: the client reads the whole reply, which is the server's close.
         _ => {

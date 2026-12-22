@@ -516,7 +516,10 @@ pub(crate) fn computes_v(word: u32, r: u8) -> bool {
 /// Follow the `size` bytes at `a0`, which the store at window index `s` wrote, backwards through registers, spills,
 /// copies and moves to the memory they were read from, or to the instruction that computed them. The window's
 /// instructions all ran on one thread, in order.
-pub fn walk(steps: &[Step], s: usize, a0: u64, size: u64) -> Result<Walk, String> {
+///
+/// `places` gets the memory it followed the value through, last first: the step that read it there, and the address. What nothing in the window wrote is not
+/// among them.
+pub fn walk(steps: &[Step], s: usize, a0: u64, size: u64, places: &mut Vec<(usize, u64)>) -> Result<Walk, String> {
     let Insn::Store { regs, .. } = decode(steps[s].word) else { return Err("the write is not a store retrace decodes".into()) };
     let ea = effective_address(&decode(steps[s].word), &steps[s].x).ok_or("a store's address could not be formed")?;
     let mut loc = None;
@@ -570,6 +573,7 @@ pub fn walk(steps: &[Step], s: usize, a0: u64, size: u64) -> Result<Walk, String
                             let fp = st.x[29];
                             let local = sp <= sea && fp >= sp && sea < fp.saturating_add(16);
                             if first.is_none() && !local { first = Some((a, i)); }
+                            places.push((i, a));
                             if l.reg == Reg::X(31) { return Ok(end(first, Walk::Computed { at: j })); }
                             (i, loc) = (j, l);
                         }
@@ -583,7 +587,8 @@ pub fn walk(steps: &[Step], s: usize, a0: u64, size: u64) -> Result<Walk, String
                 if writes_back(&insn) && loc.reg == Reg::X(*base) { return Ok(end(first, Walk::Computed { at: i })); }
             }
             Insn::Mov { rd, rm } => {
-                if *rd == loc.reg { loc.reg = *rm; }
+                // Register 31 is the stack pointer here, whose value is an address, or the zero register, which made a float's 0: neither is a copy.
+                if *rd == loc.reg { if *rm == Reg::X(31) { return Ok(end(first, Walk::Computed { at: i })); } loc.reg = *rm; }
             }
             Insn::Other => match loc.reg {
                 Reg::X(r) => if steps[i].x[r as usize] != steps[i + 1].x[r as usize] || computes_x(steps[i].word, r) || loads_x(steps[i].word, r) { return Ok(end(first, Walk::Computed { at: i })); },
@@ -597,6 +602,16 @@ pub fn walk(steps: &[Step], s: usize, a0: u64, size: u64) -> Result<Walk, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn walk(steps: &[Step], s: usize, a0: u64, size: u64) -> Result<Walk, String> { super::walk(steps, s, a0, size, &mut Vec::new()) }
+
+    #[test]
+    fn a_float_zero_was_made_by_the_zero_register_and_not_by_the_last_move_of_the_stack() {
+        // sub sp, sp, #32; fmov d0, xzr; str d0, [x1]
+        let step = |word, sp| { let mut x = [0u64; 32]; (x[1], x[31]) = (0x9000, sp); Step { pc: 0x4000, word, x, nzcv: 0 } };
+        let w = [step(0xd100_83ff, 0x2_0020), step(0x9e67_03e0, 0x2_0000), step(0xfd00_0020, 0x2_0000)];
+        assert_eq!(walk(&w, 2, 0x9000, 8), Ok(Walk::Computed { at: 1 }));
+    }
 
     #[test]
     fn a_quoted_value_is_unescaped_and_a_number_is_not_a_string() {
@@ -823,6 +838,18 @@ mod tests {
     }
 
     #[test]
+    fn right_value_is_the_number_on_the_last_right_line() {
+        let num = |neg, abs| Some(crate::made::Num { neg, abs });
+        assert_eq!(right_value("assertion `left == right` failed: the total\n  left: 99\n right: 100"), num(false, 100));
+        assert_eq!(right_value("a message with a line\n right: 7\n  left: 1\n right: -12"), num(true, 12), "the assert's own is the last");
+        assert_eq!(right_value(" right: 18446744073709551615"), num(false, u64::MAX));
+        for not in [" right: 18446744073709551616", " right: \"100\"", " right: 1.5", " right: -", " right:", " right: 5 apples", "  left: 100", ""] { assert_eq!(right_value(not), None, "{not:?}"); }
+        assert_eq!(right_value(" right: -0"), num(false, 0), "0 is never negative");
+        // The last line decides, and is not passed over for an earlier one
+        assert_eq!(right_value(" right: 7\n right: x"), None);
+    }
+
+    #[test]
     fn walk_follows_a_load_through_spills_and_moves() {
         // ldr x0, [x8, #24]; str x0, [sp, #8]
         let w = steps(&[0xf9400d00, 0xf90007e0], |_, _| {});
@@ -833,6 +860,15 @@ mod tests {
         // ldr x9, [x8, #24]; mov x0, x9; str x0, [sp, #8]
         let w = steps(&[0xf9400d09, 0xaa0903e0, 0xf90007e0], |_, _| {});
         assert_eq!(walk(&w, 2, 0x2_0008, 8), Ok(Walk::Mem { addr: 0x9000 + 24, at: 0 }));
+    }
+
+    #[test]
+    fn walk_places_are_the_reads_the_value_was_followed_through() {
+        // ldrb w0, [x8]; strb w0, [sp, #8]; ldrb w1, [sp, #8]; strb w1, [x1]; ldrb w2, [x1]; strb w2, [x0]
+        let w = steps(&[0x3940_0100, 0x3900_23e0, 0x3940_23e1, 0x3900_0021, 0x3940_0022, 0x3900_0002], |_, _| {});
+        let mut places = Vec::new();
+        assert_eq!(super::walk(&w, 5, 0x7000, 1, &mut places), Ok(Walk::Mem { addr: 0x9000, at: 0 }));
+        assert_eq!(places, [(4, 0x5000), (2, 0x2_0008)], "each the step that read it and the address, last first; not what nothing in the window wrote");
     }
 
     #[test]
