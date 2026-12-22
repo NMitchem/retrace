@@ -191,7 +191,9 @@ fn an_exchange_that_was_made_is_where_the_number_came_from() {
 fn a_text_that_two_numbers_found_is_of_neither_where_one_is_not_known() {
     for program in [retrace_guest::UNFOLLOWED, retrace_guest::UNFOLLOWED_O] {
         for mode in ["mixed", "mixedback"] {
-            let (said, named, origin) = explained_in(program, mode);
+            let (said, mut named, origin) = explained_in(program, mode);
+            // The optimised build copies the text in `mixed` itself, so the line is said of the read as well.
+            named.dedup();
             assert_eq!(named, marker_lines(&["MIXED"]), "{program}, {mode}: {said:#?}");
             assert!(said.iter().any(|l| l.starts_with("retrace:   '1' was read from a table in the code of ")), "{said:#?}");
             assert_eq!(origin["steps"].as_array().unwrap().iter().map(|s| &s["kind"]).collect::<Vec<_>>(), ["table"], "{program}, {mode}: {origin}");
