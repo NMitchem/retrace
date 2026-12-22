@@ -5430,7 +5430,7 @@ pub struct SessionCheckpoint {
 }
 
 impl SessionCheckpoint {
-    fn approx_bytes(&self) -> usize { self.box_state.mem.iter().map(|r| r.bytes.len()).sum() }
+    pub fn approx_bytes(&self) -> usize { self.box_state.mem.iter().map(|r| r.bytes.len()).sum() }
 }
 
 /// A session-scoped, single-trace cache of `SessionCheckpoint`s keyed by trace-execution-order
