@@ -36,7 +36,6 @@
 //   crosschase compared  the server sends whether two comparisons hold, as a number (COMPARED)
 //   crosschase wrapped   the server adds two stored numbers with a function of the standard library's (WRAPPED)
 //   crosschase inexact   as price, with factors whose product, 7.13, is not a number that a float holds exactly
-//
 //   crosschase large     as id, but the number is sent as four bytes after a `#`, so its address in the server is odd (LARGE, LARGETEXT)
 //
 // In the modes below there is no server: the program computes a number and asserts on it. What it computes with was written before a system call, so the
