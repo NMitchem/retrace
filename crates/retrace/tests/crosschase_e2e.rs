@@ -1322,15 +1322,3 @@ fn a_number_held_in_a_register_for_too_long_stops_and_says_so() {
         assert!(stopped(run).starts_with("too far into the run (") && stopped(run).ends_with(" instructions)"), "{mode}: {}", stopped(run));
     }
 }
-
-/// An optimised build puts both numbers in registers and takes one by a select, which hands on the constant: the comparison is not the answer, and nor is the
-/// other number.
-#[test]
-fn a_constant_that_a_select_took_is_the_answer() {
-    let Some((run, steps)) = alone("answered", Build::Optimised) else { return };
-    let text = run.text.join("\n");
-    let [step] = steps.as_slice() else { panic!("one step:\n{text}") };
-    assert_eq!((step["kind"].as_str(), step["value"].as_str(), step["function"].as_str(), &step["lines"]), (Some("constant"), Some("503"), Some("crosschase::answered"), &serde_json::json!([])), "{step}");
-    assert_eq!(run.text.iter().filter(|l| *l == "retrace:   503 is a constant in the code of crosschase::answered").count(), 1, "{text}");
-    assert!(!run.text.iter().any(|l| l.starts_with("retrace:   could not follow")), "{text}");
-}

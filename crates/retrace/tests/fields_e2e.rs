@@ -141,3 +141,13 @@ fn pending(program: &str) {
 }
 #[test] fn an_added_zero_of_an_array_the_code_cleared_is_no_computation_in_the_debug_build() { pending(retrace_guest::FIELDS); }
 #[test] fn an_added_zero_of_an_array_the_code_cleared_is_no_computation_in_the_optimised_build() { pending(retrace_guest::FIELDS_O); }
+
+/// An optimised build puts both numbers in registers and takes one by a select, which hands on the constant: the comparison is not the answer, and nor is the
+/// other number.
+#[test]
+fn a_constant_that_a_select_took_is_the_answer() {
+    let Some(a) = explained(retrace_guest::FIELDS_O, "answered") else { return };
+    assert_eq!(a.steps(), ["constant 503"], "{}", a.text());
+    a.is_in_the_code_of("constant", "fields::answered", None, "retrace:   503 is a constant in the code of fields::answered");
+    assert!(!a.text().contains("could not follow"), "{}", a.text());
+}

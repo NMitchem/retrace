@@ -12,6 +12,7 @@
 //   fields pending  a sum with an entry of an array of zeros (PENDING), which leaves the number that was computed (BALANCE)
 //   fields upper    a string's letters as capitals
 //   fields commas   the sum of the numbers in a text (COMMAS)
+//   fields answered one of two numbers of the code, which an optimised build takes by a select
 use std::hint::black_box;
 use std::net::Ipv4Addr;
 
@@ -73,6 +74,11 @@ fn sum_of(text: &str) -> u32 {
     text.split(',').filter_map(|word| word.parse::<u32>().ok()).sum() // COMMAS
 }
 
+#[inline(never)]
+fn answered(ok: &bool) -> i64 {
+    if *ok { 200 } else { 503 }
+}
+
 fn main() {
     let mode = std::env::args().nth(1).unwrap_or_default();
     let mut status_from = Status { code: 0, level: 0, kind: 0 };
@@ -121,6 +127,7 @@ fn main() {
             pause();
             assert_eq!(sum_of(&text), 51, "the sum");
         }
+        "answered" => assert_eq!(answered(&black_box(false)), 200, "the answer"),
         _ => panic!("no such mode: {}", mode),
     }
 }
