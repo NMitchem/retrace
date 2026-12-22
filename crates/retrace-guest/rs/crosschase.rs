@@ -62,6 +62,7 @@
 //   crosschase paired    a sum (PAIRED) is returned as the upper half of a register
 //   crosschase sent      201 (SENT) goes through a pipe in the program, and one is added
 //   crosschase fresh     a function of the system's that did not run before runs between the 12 and the one that is added to it
+//   crosschase answered  one of two numbers of the code (ANSWERED), which an optimised build takes by a select
 //
 //   crosschase option    the server sends a header whose value is a wrong literal (HEADER); the client takes it as an `Option<&str>` and compares it
 //                        with `Some("true")`
@@ -427,6 +428,11 @@ fn paired(n: &i64, of: &[i64; 10]) -> Pair {
     Pair { a: 7, b }
 }
 
+#[inline(never)]
+fn answered(ok: &bool) -> i64 {
+    if *ok { 200 } else { 503 } // ANSWERED
+}
+
 extern "C" { fn cbrt(x: f64) -> f64; }
 
 /// A mode with no server: the number it computed, and what it should have been.
@@ -478,6 +484,7 @@ fn alone(mode: &str, rounds: u64) -> Option<(i64, i64)> {
             from.read_exact(unsafe { &mut *(&mut got as *mut i64 as *mut [u8; 8]) }).unwrap();
             Some((counted(&got), 0))
         }
+        "answered" => Some((answered(&black_box(false)), 200)),
         "split" => {
             PARTS.0[2].store(1, Relaxed); // SPLIT
             pause();
@@ -529,7 +536,7 @@ fn main() {
         _ => {}
     }
     let alone = ["drifted", "counted", "masked", "summed", "far", "halves", "halfread", "quietly", "straight", "beside", "scaled", "tallied", "adding", "pointed", "indexed",
-                 "farindex", "split", "paired", "sent", "fresh"];
+                 "farindex", "split", "paired", "sent", "fresh", "answered"];
     if alone.contains(&mode) {
         let (n, want) = self::alone(mode, args.get(2).map_or(0, |r| r.parse().unwrap())).unwrap();
         assert_eq!(n, want, "the number");

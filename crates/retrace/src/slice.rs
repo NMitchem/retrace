@@ -3631,6 +3631,14 @@ mod tests {
         assert_eq!(copies(HELD_LOOKS + 1), None);
     }
 
+    #[test]
+    fn a_select_between_two_constants_hands_on_the_one_it_takes() {
+        // movz w8, #503; movz w9, #200; csel x8, x9, x8, ne and eq; nop, with the flags clear
+        let taken = |select: u32| constants_of(&[(0x5280_3ee8, &[]), (0x5280_1909, &[(8, 503)]), (select, &[(9, 200)]), (0xd503_201f, &[])], X(8), 8);
+        let constant = |at, value| vec![Constant { at, value, size: 4, float: false }];
+        assert_eq!((taken(0x9a88_1128), taken(0x9a88_0128)), (constant(1, 200), constant(0, 503)));
+    }
+
     /// `trace_back`'s constants of all 8 bytes of register `reg` after the whole window.
     fn values_of(spec: &[(u32, &[(u8, u64)])], reg: Reg) -> (Vec<(usize, u64)>, End) {
         let w = win(spec);
