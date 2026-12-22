@@ -921,16 +921,35 @@ impl Walk<'_> {
         found.or_else(|| self.kept_by_code(j).and_then(|reg| one(reg, 8 * read_width(word) as u32, 1, 1, 0))).into_iter().collect()
     }
 
-    /// The factors of the product in step `j` that are not the code's, each with the constant beside it. A number that is itself a constant leaves two.
+    /// The factors of the product in step `j` that are not the code's, each with the constant beside it. A number that is itself a constant leaves two,
+    /// and so does one beside a register that may be the formatter's constant (`put_away`).
     fn factors(&mut self, j: usize, bits: u32) -> Vec<(u8, u64)> {
         let word = self.steps[j].word;
         let (rn, rm) = (((word >> 5) & 31) as u8, ((word >> 16) & 31) as u8);
-        match (self.constant(j, rn, bits), self.constant(j, rm, bits)) {
-            (None, Some(c)) => vec![(rn, c)],
-            (Some(c), None) => vec![(rm, c)],
-            (Some(n), Some(m)) => vec![(rn, m), (rm, n)],
-            (None, None) => Vec::new(),
-        }
+        let (data, code, c) = match (self.constant(j, rn, bits), self.constant(j, rm, bits)) {
+            (None, Some(c)) => (rn, rm, c),
+            (Some(c), None) => (rm, rn, c),
+            (Some(n), Some(m)) => return vec![(rn, m), (rm, n)],
+            (None, None) => return Vec::new(),
+        };
+        let fits = (0..20).any(|from| self.some(j, code, bits, from).is_some());
+        let reloaded = (fits && self.put_away(j, data, bits)).then(|| (code, self.steps[j].x[usize::from(data)] & low(bits)));
+        [(data, c)].into_iter().chain(reloaded).collect()
+    }
+
+    /// Whether the low `bits` of `reg` were reloaded from the function's own stack, where nothing in the window wrote them, and only copied since. A constant
+    /// is put away there like any other value, so what a formatter multiplies by can be in such a register, and equal the number.
+    fn put_away(&mut self, at: usize, reg: u8, bits: u32) -> bool {
+        let Some(Held::Input(input)) = self.made(at, reg, bits) else { return false };
+        matches!(decode(self.steps[input.at].word), Insn::Load { base: 29 | 31, .. })
+    }
+
+    /// The digits by each factor of a product: all of them, or nothing where two factors have digits and it is not known where those of one were. What is
+    /// known of the other is then no answer. A constant that is not the number is known: it is what the number was multiplied by.
+    fn by_factor(&mut self, ways: Vec<Vec<Digits>>) -> Vec<Digits> {
+        let ways: Vec<_> = ways.into_iter().filter(|way| !way.is_empty()).collect();
+        let mut lost = |d: Digits| self.places(d).is_empty() && !matches!(self.made(d.at, d.reg, d.bits), Some(Held::Constant(_)));
+        if ways.len() > 1 && ways.iter().flatten().any(|&d| lost(d)) { Vec::new() } else { ways.concat() }
     }
 
     /// Whether two registers step `j` reads are one, or were made at one place.
@@ -1028,12 +1047,12 @@ impl Walk<'_> {
             let (Some(num), Some(den), 0) = (num.checked_mul(l.num), den.checked_mul(l.den), l.plus) else { continue };
             let divided = (1..=d.from.min(19)).find(|&e| divides_by_ten(num, den, e))
                 .and_then(|e| self.some(j, l.reg, l.bits, d.from - e));
-            match divided {
-                Some(m) => found.push(m),
-                None => if let Some(Held::Step(k)) = self.made(j, l.reg, l.bits) { found.extend(self.deeper(|w| w.quotient(k, d, num, den))); },
-            }
+            found.push(match divided {
+                Some(m) => vec![m],
+                None => if let Some(Held::Step(k)) = self.made(j, l.reg, l.bits) { self.deeper(|w| w.quotient(k, d, num, den)) } else { Vec::new() },
+            });
         }
-        found
+        self.by_factor(found)
     }
 
     /// The digits that step `j` made `d` of by taking away all but the last few: `m - q * 10^k`, where `q` is the quotient of `m`, the two made from
@@ -1156,9 +1175,9 @@ impl Walk<'_> {
         let mut found = Vec::new();
         for l in self.linear(j) {
             if l.den != 1 || l.plus > u64::from(!second) { continue; }
-            found.extend(self.deeper(|w| w.pair(Term { at: j, reg: l.reg, bits: l.bits, times: l.num as u64 }, second || l.plus == 1, place)));
+            found.push(self.deeper(|w| w.pair(Term { at: j, reg: l.reg, bits: l.bits, times: l.num as u64 }, second || l.plus == 1, place)));
         }
-        found
+        self.by_factor(found)
     }
 }
 
@@ -3295,6 +3314,125 @@ mod tests {
         };
         assert_eq!(tens(Seq::new(&[(1, 0x9000)]).then(0xb940_0020, &[(0, n)])), read(0x9000, 4, 0)); // ldr w0, [x1]
         assert_eq!(tens(Seq::new(&[]).then(0x5299_99a0, &[(0, 0xcccd)]).then(0x72b9_9980, &[(0, n)])), None); // movz w0, #0xcccd; movk w0, #0xcccc, lsl #16
+    }
+
+    /// Words, each with the registers it writes.
+    type Words<'a> = &'a [(u32, &'a [(u8, u64)])];
+
+    /// What the words of `made` do, after `v`, which the function had put away on its stack, is back in w10 by the words of `reload`.
+    fn beside_a_reload(reload: &[u32], v: u64, made: Words) -> Seq {
+        let s = Seq::new(&[(31, 0x8000), (29, 0x8030)]);
+        let s = reload.iter().fold(s, |s, &word| s.then(word, &[(10, v), (20, v)]));
+        made.iter().fold(s, |s, &(word, wrote)| s.then(word, wrote))
+    }
+
+    #[test]
+    fn a_multiplier_that_was_reloaded_from_the_stack_is_not_the_number_it_equals() {
+        // `n / 100` for a word below ten thousand is `n * 5243 >> 19`, and here n is 5243 as well. The formatter's 5243 comes back from the stack:
+        // ldr w10, [sp, #40]; ldr w10, [x29, #-8]; ldp x20, x10, [sp, #32]; ldr w20, [sp, #40] and mov w10, w20
+        let reloads: [&[u32]; 4] = [&[0xb940_2bea], &[0xb85f_83aa], &[0xa942_2bf4], &[0xb940_2bf4, 0x2a14_03ea]];
+        // The number is the code's: mov w8, #5243; or mov w1, #5244 and sub w8, w1, #1; or the upper half of a word that has another number beside it (mov
+        // w1, #1; movk w1, #0x147b, lsl #16; str w1, [sp, #8]; ldrh w8, [sp, #10]); or two bytes stored one by one (mov w1, #0x7b; mov w2, #0x14;
+        // strb w1, [sp, #8]; strb w2, [sp, #9]; ldrh w8, [sp, #8])
+        let numbers: [Words; 4] = [
+            &[(mov(8, 5243), &[(8, 5243)])],
+            &[(mov(1, 5244), &[(1, 5244)]), (0x5100_0428, &[(8, 5243)])],
+            &[(mov(1, 1), &[(1, 1)]), (0x72a2_8f61, &[(1, 0x147b_0001)]), (0xb900_0be1, &[]), (0x7940_17e8, &[(8, 5243)])],
+            &[(mov(1, 0x7b), &[(1, 0x7b)]), (mov(2, 0x14), &[(2, 0x14)]), (0x3900_23e1, &[]), (0x3900_27e2, &[]), (0x7940_13e8, &[(8, 5243)])],
+        ];
+        // mul w9, w8, w10; the factors the other way round; umull x9, w8, w10; and lsr by 19. Then mov w12, #10; udiv w11, w9, w12; orr w0, w11, #0x30
+        for (product, right) in [(0x1b0a_7d09, 0x5313_7d29), (0x1b08_7d49, 0x5313_7d29), (0x9baa_7d09, 0xd353_fd29)] {
+            for (r, reload) in reloads.iter().enumerate() {
+                for (k, number) in numbers.iter().enumerate() {
+                    let s = beside_a_reload(reload, 5243, number).then(product, &[(9, 5243 * 5243)]).then(right, &[(9, 52)]).then(0x5280_014c, &[(12, 10)]);
+                    assert_eq!(held_text(s.then(0x1acc_092b, &[(11, 5)]).then(0x321c_0560, &[(0, 0x35)]), 3, 5243), None, "{product:08x}, reload {r}, number {k}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_multiplier_is_not_the_number_it_equals_where_it_is_not_known_what_made_that() {
+        // mov w1, #1; movk w1, #0x147b, lsl #16; str w1, [sp, #8]; ldrh w8, [sp, #10]; mov w10, #5243; mul w9, w8, w10; lsr w9, w9, #19; mov w12, #10;
+        // udiv w11, w9, w12; orr w0, w11, #0x30: the number is a half of a wider constant, and the only 5243 that is a constant whole is the formatter's
+        let half = Seq::new(&[(31, 0x8000)]).then(mov(1, 1), &[(1, 1)]).then(0x72a2_8f61, &[(1, 0x147b_0001)]).then(0xb900_0be1, &[]).then(0x7940_17e8, &[(8, 5243)]);
+        let s = half.then(mov(10, 5243), &[(10, 5243)]).then(0x1b0a_7d09, &[(9, 5243 * 5243)]).then(0x5313_7d29, &[(9, 52)]).then(0x5280_014c, &[(12, 10)]);
+        assert_eq!(held_text(s.then(0x1acc_092b, &[(11, 5)]).then(0x321c_0560, &[(0, 0x35)]), 3, 5243), None);
+        // The 02 of 102 in a table of pairs, at twice the pair, by a multiplication: the 2 that it is multiplied by is not the number, and that is known. And
+        // the last 11 of 1111, of which the digit can be either 1.
+        // mov w0, #<n>; mov w9, #100; udiv w10, w0, w9; msub w8, w10, w9, w0; mov w11, #2; adrp x6; add x6, x6, #16; mul x9, x8, x11; ldrh w0, [x6, x9]
+        for (n, place) in [(102u64, 0), (1111, 1)] {
+            let s = Seq::new(&[]).then(mov(0, n as u32), &[(0, n)]).then(mov(9, 100), &[(9, 100)]).then(0x1ac9_080a, &[(10, n / 100)]).then(0x1b09_8148, &[(8, n % 100)])
+                .then(mov(11, 2), &[(11, 2)]).then(0x9000_0006, &[(6, 0x4000)]).then(0x9100_40c6, &[(6, 0x4010)]).then(0x9b0b_7d09, &[(9, 2 * (n % 100))]);
+            assert_eq!(held_pair(s.then(0x7869_68c0, &[(0, 0x3130)]), place, n as i64), Some(Held::Constant(constant(0, n, 4))), "{n}");
+        }
+    }
+
+    #[test]
+    fn a_1_or_a_2_that_was_reloaded_from_the_stack_is_not_the_number_it_is_multiplied_by() {
+        let reload: &[u32] = &[0xb940_2bea]; // ldr w10, [sp, #40]
+        let one = |v| beside_a_reload(reload, v, &[(mov(8, 1), &[(8, 1)])]);
+        // mul w9, w8, w10; orr w0, w9, #0x30, where w10 is a 1 in each of two bytes, and with the factors the other way round
+        for product in [0x1b0a_7d09, 0x1b08_7d49] {
+            assert_eq!(held_text(one(0x101).then(product, &[(9, 0x101)]).then(0x321c_0520, &[(0, 0x131)]), 0, 1), None, "{product:08x}");
+        }
+        // mov w13, #0x30; madd w0, w8, w10, w13, and the other way round
+        for madd in [0x1b0a_3500, 0x1b08_3540] { assert_eq!(held_text(one(1).then(mov(13, 0x30), &[(13, 0x30)]).then(madd, &[(0, 0x31)]), 0, 1), None, "{madd:08x}"); }
+        // The number 2, whose pair is at twice that, and a 2 from the stack: ldr x10, [sp, #40]; mov w8, #2; adrp x6; add x6, x6, #16
+        let two = || beside_a_reload(&[0xf940_17ea], 2, &[(mov(8, 2), &[(8, 2)]), (0x9000_0006, &[(6, 0x4000)]), (0x9100_40c6, &[(6, 0x4010)])]);
+        // mul x9, x8, x10; ldrh w0, [x6, x9]; and madd x7, x8, x10, x6, and with the factors the other way round, with ldrh w0, [x7]
+        assert_eq!(held_pair(two().then(0x9b0a_7d09, &[(9, 4)]).then(0x7869_68c0, &[(0, 0x3230)]), 0, 2), None);
+        for madd in [0x9b0a_1907, 0x9b08_1947] { assert_eq!(held_pair(two().then(madd, &[(7, 0x4014)]).then(0x7940_00e0, &[(0, 0x3230)]), 0, 2), None, "{madd:08x}"); }
+        // The number 2 as a half of a wider constant: ldr x10, [sp, #40]; mov w1, #1; movk w1, #2, lsl #16; str w1, [sp, #8]; ldrh w8, [sp, #10]
+        let half: Words = &[(mov(1, 1), &[(1, 1)]), (0x72a0_0041, &[(1, 0x2_0001)]), (0xb900_0be1, &[]), (0x7940_17e8, &[(8, 2)]), (0x9000_0006, &[(6, 0x4000)]), (0x9100_40c6, &[(6, 0x4010)])];
+        let s = beside_a_reload(&[0xf940_17ea], 2, half).then(0x9b0a_7d09, &[(9, 4)]);
+        assert_eq!(held_pair(s.then(0x7869_68c0, &[(0, 0x3230)]), 0, 2), None);
+    }
+
+    #[test]
+    fn a_number_that_was_reloaded_from_the_stack_is_known_beside_a_constant_that_it_does_not_have() {
+        // ldr w0, [sp, #40]: 10, 100 and 1010 by a formatter that divides by 10
+        for n in [10u64, 100, 1010, 57] { assert_eq!(printed(Seq::new(&[(31, 0x8000)]).then(0xb940_2be0, &[(0, n)]), n as i64), read(0x8028, 4, 0), "{n}"); }
+        // ldr w8, [sp, #40]; mov w10, #5243; mul w9, w8, w10; lsr w9, w9, #19; mov w12, #10; udiv w11, w9, w12; orr w0, w11, #0x30
+        let stack = |n: u64| {
+            let s = Seq::new(&[(31, 0x8000)]).then(0xb940_2be8, &[(8, n)]).then(mov(10, 5243), &[(10, 5243)]).then(0x1b0a_7d09, &[(9, n * 5243)]).then(0x5313_7d29, &[(9, (n * 5243) >> 19)]);
+            held_text(s.then(0x5280_014c, &[(12, 10)]).then(0x1acc_092b, &[(11, n / 1000)]).then(0x321c_0560, &[(0, 0x30 + n / 1000)]), 3, n as i64)
+        };
+        assert_eq!([5242, 5244, 1000, 9999].map(stack), [read(0x8028, 4, 0); 4]);
+        // Of 5243 itself nothing says which of the two it is.
+        assert_eq!(stack(5243), None);
+        // The pair 57 of 57, which is multiplied by the 2 that is the code's: ldr x8, [sp, #40]; mov w10, #2; adrp x6; add x6, x6, #16;
+        // madd x7, x8, x10, x6; ldrh w0, [x7]
+        let s = Seq::new(&[(31, 0x8000)]).then(0xf940_17e8, &[(8, 57)]).then(mov(10, 2), &[(10, 2)]).then(0x9000_0006, &[(6, 0x4000)]).then(0x9100_40c6, &[(6, 0x4010)]);
+        assert_eq!(held_pair(s.then(0x9b0a_1907, &[(7, 0x4010 + 114)]).then(0x7940_00e0, &[(0, 0x3735)]), 0, 57), read(0x8028, 8, 0));
+    }
+
+    #[test]
+    fn a_number_that_was_computed_of_what_was_reloaded_is_not_its_formatters_constant() {
+        // 5243 in w8, by the words of `made`; mov w10, #5243; mul w9, w8, w10; lsr w9, w9, #19; mov w12, #10; udiv w11, w9, w12; orr w0, w11, #0x30
+        let first_digit = |made: Seq| {
+            let s = made.then(mov(10, 5243), &[(10, 5243)]).then(0x1b0a_7d09, &[(9, 5243 * 5243)]).then(0x5313_7d29, &[(9, 52)]).then(0x5280_014c, &[(12, 10)]);
+            held_text(s.then(0x1acc_092b, &[(11, 5)]).then(0x321c_0560, &[(0, 0x35)]), 3, 5243)
+        };
+        // ldr w8, [sp, #40]; ldr w9, [sp, #44]; cmp w9, #0; cinc w8, w8, ne; and ldr w8, [sp, #40]; ldr w9, [x1]; add w8, w8, w9
+        let start = || Seq::new(&[(31, 0x8000), (1, 0x9000)]).then(0xb940_2be8, &[(8, 5242)]);
+        assert_eq!(first_digit(start().then(0xb940_2fe9, &[(9, 1)]).then(0x7100_013f, &[]).then(0x1a88_0508, &[(8, 5243)])), Some(Held::Step(3)));
+        assert_eq!(first_digit(start().then(0xb940_0029, &[(9, 1)]).then(0x0b09_0108, &[(8, 5243)])), Some(Held::Step(2)));
+    }
+
+    #[test]
+    fn a_number_that_is_the_codes_is_known_beside_a_multiplier_that_was_reloaded_and_is_another() {
+        // <w10 is 52429, to divide by 10>; mov w8, #5243; mul w9, w8, w10; lsr w9, w9, #19; mov w12, #100; udiv w11, w9, w12; orr w0, w11, #0x30
+        let first_digit = |multiplier: u32| {
+            let s = Seq::new(&[(31, 0x8000)]).then(multiplier, &[(10, 52429)]).then(mov(8, 5243), &[(8, 5243)]).then(0x1b0a_7d09, &[(9, 5243 * 52429)]).then(0x5313_7d29, &[(9, 524)]);
+            held_text(s.then(mov(12, 100), &[(12, 100)]).then(0x1acc_092b, &[(11, 5)]).then(0x321c_0560, &[(0, 0x35)]), 3, 5243)
+        };
+        assert_eq!(first_digit(0xb940_2bea), Some(Held::Constant(constant(1, 5243, 4)))); // ldr w10, [sp, #40]
+        assert_eq!(first_digit(0x1e38_000a), None, "fcvtzs w10, s0: nothing is known of what the number is multiplied by");
+        // 5243 as the first digits of 52430: ldr w10, [sp, #40]; mov w7, #52430; mov w6, #10; udiv w8, w7, w6; and the same from the mul on
+        let s = Seq::new(&[(31, 0x8000)]).then(0xb940_2bea, &[(10, 52429)]).then(mov(7, 52430), &[(7, 52430)]).then(mov(6, 10), &[(6, 10)]).then(0x1ac6_08e8, &[(8, 5243)])
+            .then(0x1b0a_7d09, &[(9, 5243 * 52429)]).then(0x5313_7d29, &[(9, 524)]).then(mov(12, 100), &[(12, 100)]).then(0x1acc_092b, &[(11, 5)]);
+        assert_eq!(held_text(s.then(0x321c_0560, &[(0, 0x35)]), 4, 52430), Some(Held::Constant(constant(1, 52430, 4))));
     }
 
     #[test]
