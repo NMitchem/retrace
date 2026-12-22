@@ -13,12 +13,16 @@
 //! This is the one host-derived field of `debug`'s output (it comes from the host's file and tools, not from
 //! the recording), and it is never written into a trace. Every failure degrades to "no file, no line" plus one
 //! note saying why; nothing here can fail a command, and every tool run is bounded (`tool.rs`).
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use retrace_core::EXE_BASE;
 use crate::tool::{self, ToolError};
+
+/// How long one `dwarfdump --lookup` may take, in seconds. It is a hundredth of one on a dSYM of 55 MB.
+const DWARFDUMP_SECS: u64 = 30;
 
 /// The executable of one epoch, as far as lines are concerned.
 pub struct SourceMap {
@@ -31,6 +35,8 @@ pub struct SourceMap {
     text_end: u64,
     /// The dSYM `atos` reads, made at the first lookup that needs one, or the note saying why there is none.
     dsym: OnceCell<Result<Dsym, String>>,
+    /// `optimised`'s answers.
+    optimised: RefCell<HashMap<u64, Option<bool>>>,
 }
 
 /// A dSYM for one image: where it is, the `-arch` of the slice, and the private directory to remove on drop when
@@ -69,7 +75,30 @@ impl Scratch {
 
 impl SourceMap {
     pub fn new(image: Result<String, String>, want: Option<[u8; 16]>, text_end: u64) -> SourceMap {
-        SourceMap { image: image.map(PathBuf::from), want, text_end, dsym: OnceCell::new() }
+        SourceMap { image: image.map(PathBuf::from), want, text_end, dsym: OnceCell::new(), optimised: RefCell::default() }
+    }
+
+    /// The dSYM, made at the first call, or the note saying why there is none.
+    fn dsym(&self) -> Result<&Dsym, Option<String>> {
+        let image = self.image.as_ref().map_err(|line| note_of(line))?;
+        self.dsym.get_or_init(|| make_dsym(image, self.want)).as_ref().map_err(|note| Some(note.clone()))
+    }
+
+    /// Whether the compile unit that holds `pc` was built with optimisation; `None` when that is not known: a pc outside the executable or in no unit, no
+    /// dSYM, or no `dwarfdump`. Of one program some units are and some are not: the standard library in a debug build is.
+    pub fn optimised(&self, pc: u64) -> Option<bool> {
+        if !(EXE_BASE..self.text_end).contains(&pc) { return None; }
+        if let Some(&known) = self.optimised.borrow().get(&pc) { return known; }
+        let ask = || {
+            let dsym = self.dsym().ok()?;
+            let mut cmd = Command::new("/usr/bin/dwarfdump");
+            cmd.arg(format!("--arch={}", dsym.arch)).arg(format!("--lookup={pc:#x}")).arg(&dsym.bundle);
+            let found = tool::run(&mut cmd, None, DWARFDUMP_SECS).ok().filter(|r| r.status.success())?;
+            unit_is_optimised(&String::from_utf8_lossy(&found.stdout))
+        };
+        let known = ask();
+        self.optimised.borrow_mut().insert(pc, known);
+        known
     }
 
     /// Per-pc `(absolute file, line)` for pcs inside the executable and `None` for the rest, plus at most one note
@@ -78,14 +107,7 @@ impl SourceMap {
         let mut out = vec![None; pcs.len()];
         let inside: Vec<usize> = (0..pcs.len()).filter(|&i| (EXE_BASE..self.text_end).contains(&pcs[i])).collect();
         if inside.is_empty() { return (out, None); }
-        let image = match &self.image {
-            Ok(p) => p,
-            Err(line) => return (out, note_of(line)),
-        };
-        let dsym = match self.dsym.get_or_init(|| make_dsym(image, self.want)) {
-            Ok(d) => d,
-            Err(note) => return (out, Some(note.clone())),
-        };
+        let dsym = match self.dsym() { Ok(d) => d, Err(note) => return (out, note) };
         let mut cmd = Command::new("/usr/bin/atos");
         cmd.args(["-fullPath", "-o"]).arg(&dsym.bundle).args(["-arch", dsym.arch, "-l", &format!("{EXE_BASE:#x}")]);
         for &i in &inside { cmd.arg(format!("{:#x}", pcs[i])); }
@@ -98,6 +120,17 @@ impl SourceMap {
         let note = assign(&inside, &String::from_utf8_lossy(&res.stdout), &mut out);
         (out, note)
     }
+}
+
+/// Whether the compile unit in what `dwarfdump --lookup` printed for an address was built with optimisation, which clang and rustc write in the unit. `None`
+/// when no unit has a line for the address, and when there are two that differ.
+fn unit_is_optimised(text: &str) -> Option<bool> {
+    if !text.lines().any(|l| l.starts_with("Line info:")) { return None; }
+    // Each entry starts at its `DW_TAG_` line. A function has the flag too, and is another entry.
+    let mut units = text.split("DW_TAG_").filter(|entry| entry.starts_with("compile_unit"))
+        .map(|unit| unit.lines().any(|l| l.trim_start().starts_with("DW_AT_APPLE_optimized") && l.ends_with("(true)")));
+    let first = units.next()?;
+    units.all(|other| other == first).then_some(first)
 }
 
 /// The `-arch` name of the slice `resolve_image` checked (`try_slice_native`: arm64e when the file has one, else
@@ -292,5 +325,39 @@ mod tests {
         assert!(!dir.exists(), "{} outlived its map", dir.display());
         // Another image's UUID is refused, before dsymutil runs.
         assert_eq!(make_dsym(Path::new(retrace_guest::HELLO_DYN), want).err().as_deref(), Some("the binary changed since the recording"));
+    }
+
+    /// What `dwarfdump --lookup` prints for an address in a function of a unit that was built with (`flag`) or without optimisation.
+    fn looked_up(flag: &str) -> String {
+        format!("x.dSYM/Contents/Resources/DWARF/x:\tfile format Mach-O arm64\n0x00000000: Compile Unit: length = 0x000181bf, format = DWARF32, version = 0x0004\n\n\
+                 0x0000000b: DW_TAG_compile_unit\n              DW_AT_name\t(\"/w/a.rs/@/a.40902bcfe13f7884-cgu.0\")\n{flag}              DW_AT_low_pc\t(0x0000000100000888)\n\n\
+                 0x00014ec8:   DW_TAG_subprogram\n                DW_AT_name\t(\"pick\")\n                DW_AT_APPLE_optimized\t(true)\n\
+                 Line info: file 'a.rs', line 193, column 5, start file 'a.rs', start line 192\n")
+    }
+    #[test]
+    fn a_unit_is_optimised_when_it_says_so_and_unknown_when_it_is_not_there() {
+        const FLAG: &str = "              DW_AT_APPLE_optimized\t(true)\n";
+        assert_eq!(unit_is_optimised(&looked_up(FLAG)), Some(true));
+        // The flag of a function in it is not the unit's.
+        assert_eq!(unit_is_optimised(&looked_up("")), Some(false));
+        assert_eq!(unit_is_optimised("x.dSYM/Contents/Resources/DWARF/x:\tfile format Mach-O arm64\n"), None, "no unit holds the address");
+        assert_eq!(unit_is_optimised(&looked_up("").replace("Line info:", "")), None, "a unit without a line for it");
+        assert_eq!(unit_is_optimised(&format!("{}{}", looked_up(""), looked_up(FLAG))), None, "two units that differ");
+    }
+    #[test]
+    fn whether_an_address_is_in_optimised_code_is_its_units_and_not_the_images() {
+        let ask = |program: &str, function: &str| {
+            let bytes = std::fs::read(program).unwrap();
+            let syms = retrace_core::symbols::Symbols::from_exec(&bytes, &[]);
+            let (pc, _) = syms.iter_all().find(|(_, name)| name.contains(function)).unwrap_or_else(|| panic!("no {function} in {program}"));
+            let m = SourceMap::new(Ok(program.to_string()), retrace_guest::file_uuid(&bytes), u64::MAX);
+            (m.optimised(pc), m.optimised(pc), m.optimised(0x1000))
+        };
+        assert_eq!(ask(retrace_guest::CROSSCHASE, "10crosschase4pick17h"), (Some(false), Some(false), None));
+        assert_eq!(ask(retrace_guest::CROSSCHASE_O, "10crosschase4pick17h"), (Some(true), Some(true), None));
+        // The standard library in a debug build is optimised.
+        assert_eq!(ask(retrace_guest::CROSSCHASE, "flt2dec8strategy5grisu19format_shortest_opt").0, Some(true));
+        let m = SourceMap::new(Err(String::new()), None, u64::MAX);
+        assert_eq!(m.optimised(EXE_BASE), None, "no image");
     }
 }

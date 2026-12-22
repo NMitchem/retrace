@@ -2468,16 +2468,28 @@ impl Exec {
     }
 
     pub(crate) fn source_lines(&self, pcs: &[u64]) -> (Vec<Option<(String, u32)>>, Option<String>) {
+        self.with_sources(|m| m.lines(pcs)).unwrap_or((vec![None; pcs.len()], None))
+    }
+
+    /// Whether the code at `pc`, in the cursor's epoch, was built with optimisation; `None` when that is not known. A function is compiled whole in one unit,
+    /// so its first instruction answers for all of it.
+    pub(crate) fn optimised(&self, pc: u64) -> Option<bool> {
+        let start = pc - self.pc_name(self.n, pc).offset?;
+        self.with_sources(|m| m.optimised(start)).flatten()
+    }
+
+    /// `ask` the `SourceMap` of the cursor's epoch, which is made at the first call.
+    fn with_sources<T>(&self, ask: impl FnOnce(&crate::source::SourceMap) -> T) -> Option<T> {
         let e = self.epoch_index();
         let mut maps = self.sources.borrow_mut();
-        let Some(slot) = maps.get_mut(e) else { return (vec![None; pcs.len()], None) };
+        let slot = maps.get_mut(e)?;
         if slot.is_none() {
             let want = crate::image::recorded_uuid(self.sess());
             let image = self.epoch_image();
             let text_end = self.syms_at(self.n).exe().map_or(0, |t| t.text_end());
             *slot = Some(crate::source::SourceMap::new(image, want, text_end));
         }
-        slot.as_ref().map_or((vec![None; pcs.len()], None), |m| m.lines(pcs))
+        slot.as_ref().map(ask)
     }
 }
 

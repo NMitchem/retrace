@@ -468,7 +468,7 @@ impl Exec {
 
     /// `{function, file, line}` of the program for each of `at`'s instructions that is in the program's own code and has a line to go by, by its pc.
     fn own_lines(&self, w: &Window, at: &[usize]) -> HashMap<u64, J> {
-        let pcs: Vec<u64> = at.iter().filter(|&&i| self.has_line(w, i)).map(|&i| w.steps[i].pc).collect::<BTreeSet<_>>().into_iter().collect();
+        let pcs: Vec<u64> = at.iter().filter(|&&i| self.has_line(&w.steps, i)).map(|&i| w.steps[i].pc).collect::<BTreeSet<_>>().into_iter().collect();
         let (located, _) = self.source_lines(&pcs);
         let frames: Vec<J> = pcs.iter().zip(located).map(|(&pc, loc)| {
             let name = self.pc_name(w.n, pc);
@@ -487,12 +487,15 @@ impl Exec {
         frames.iter().zip(files).map(|(f, file)| programs(f, file.as_ref().map(|(file, _)| file.as_str()))).collect()
     }
 
-    /// Whether the line that the debug info gives for the instruction of step `i` is one to go by. It has none of its own for one that makes a constant.
-    fn has_line(&self, w: &Window, i: usize) -> bool { !slice::makes_constant(&w.steps, i) }
+    /// Whether the line that the debug info gives for the instruction of step `i` is one to go by. It has none of its own for one that makes a constant, and one
+    /// that compares or selects has its own only in code that was not optimised.
+    pub(super) fn has_line(&self, steps: &[Step], i: usize) -> bool {
+        !slice::makes_constant(steps, i) && (!slice::is_comparison(steps[i].word) || self.optimised(steps[i].pc) == Some(false))
+    }
 
     /// Where the step at `k` is. Leaves the cursor there.
     fn place(&mut self, w: &Window, k: u64) -> Result<Place, String> {
-        let lined = self.has_line(w, w.at(k));
+        let lined = self.has_line(&w.steps, w.at(k));
         self.place_with(w, k, lined)
     }
 
@@ -700,7 +703,7 @@ impl Exec {
                 }
                 entries.push((input, address.inputs.clone()));
                 for i in address.inputs { if !seen.contains(&i) { seen.push(i); todo.push(i); } }
-                for (all, more) in [(&mut trace.trail, address.trail), (&mut trace.bases, address.bases), (&mut trace.others, address.others), (&mut trace.compared, address.compared)] {
+                for (all, more) in [(&mut trace.trail, address.trail), (&mut trace.bases, address.bases), (&mut trace.others, address.others), (&mut trace.compared, address.compared), (&mut trace.zeros, address.zeros)] {
                     for i in more { if !all.contains(&i) { all.push(i); } }
                     all.sort_unstable_by(|a, b| b.cmp(a));
                 }

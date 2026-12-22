@@ -32,6 +32,9 @@
 //   crosschase folded    the server makes a digit of `'0' + (x - 1 + f)` (FOLDED): an optimised build never has the number in a register
 //   crosschase copied    the server copies the start of a string of the code's, whose characters are two bytes each, by a counter (COUNTER) into
 //                        its reply (COPIED): the character it copies wrong is a '1', at index 1
+//   crosschase chosen    the server adds one to a stored number where two comparisons hold, and takes another number where not (CHOSEN)
+//   crosschase compared  the server sends whether two comparisons hold, as a number (COMPARED)
+//   crosschase wrapped   the server adds two stored numbers with a function of the standard library's (WRAPPED)
 //
 //   crosschase serve <role> [<port>]   a server: roles are the modes above, and `back` and `front <back's port>` for sibling. It listens on
 //                        127.0.0.1:0, prints the port and a newline, and serves one connection.
@@ -222,6 +225,22 @@ fn tagged(tag: &[u16], len: usize) -> String {
     text
 }
 
+#[inline(never)]
+fn chosen(s: &Stored) -> i64 {
+    let kept = s.discount ^ 1;
+    if s.id < s.price && s.count > 4 { s.count + 1 } else { kept } // CHOSEN
+}
+
+#[inline(never)]
+fn compared(s: &Stored) -> i64 {
+    i64::from(s.id < s.price && s.count > 4) // COMPARED
+}
+
+#[inline(never)]
+fn wrapped(s: &Stored) -> i64 {
+    s.id.wrapping_add(s.count) // WRAPPED
+}
+
 /// A reply with a status line, which the client reads the number of.
 #[inline(never)]
 fn status_line(status: u16) -> String {
@@ -244,6 +263,9 @@ fn serve_computed(l: TcpListener, mode: &str) {
         "total" => format!("{{\"total\":{}}}", total(&n)), // TOTALTEXT
         "price" => format!("{{\"price\":{:.2}}}", price(&n)), // PRICETEXT
         "folded" => format!("n={}", digit(&n) as char), // FOLDEDTEXT
+        "chosen" => format!("n={}", chosen(&n)), // CHOSENTEXT
+        "compared" => format!("n={}", compared(&n)), // COMPAREDTEXT
+        "wrapped" => format!("n={}", wrapped(&n)), // WRAPPEDTEXT
         _ => tagged(black_box(TAG), black_box(2)),
     };
     s.write_all(reply.as_bytes()).unwrap(); // COMPUTEDSEND
@@ -260,7 +282,7 @@ fn serve(role: &str, extra: &[String]) {
         "second" => serve_second(l),
         "pieces" => serve_pieces(l),
         "bounce" => serve_bounce(l),
-        "status" | "conststatus" | "id" | "negative" | "total" | "pick" | "lookup" | "price" | "folded" | "copied" => serve_computed(l, role),
+        "status" | "conststatus" | "id" | "negative" | "total" | "pick" | "lookup" | "price" | "folded" | "copied" | "chosen" | "compared" | "wrapped" => serve_computed(l, role),
         other => panic!("no such server role: {other}"),
     }
 }
@@ -341,7 +363,7 @@ fn main() {
             let status: u16 = reply.lines().next().unwrap().strip_prefix("HTTP/1.1 ").unwrap().parse().unwrap(); // PARSE
             assert_eq!(status, 200, "the server's status");
         }
-        "id" | "negative" | "total" | "price" | "folded" | "copied" => {
+        "id" | "negative" | "total" | "price" | "folded" | "copied" | "chosen" | "compared" | "wrapped" => {
             c.write_all(b"GET\n").unwrap();
             let mut reply = String::new();
             c.read_to_string(&mut reply).unwrap(); // RECV
@@ -352,6 +374,9 @@ fn main() {
                 "total" => "{\"total\":130}",
                 "price" => "{\"price\":7.25}",
                 "folded" => "n=6",
+                "chosen" => "n=4",
+                "compared" => "n=0",
+                "wrapped" => "n=13",
                 _ => "tag=v2",
             };
             assert_eq!(reply.as_str(), want, "the server's body");

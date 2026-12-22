@@ -39,8 +39,8 @@ pub(crate) enum Chase {
     Bug(String),
 }
 
-/// The instruction that computed a value: `at`, its function, file and line as the debug info has them, and whether that line is one to go by, which that of
-/// one that made a constant is not (`slice::makes_constant`).
+/// The instruction that computed a value: `at`, its function, file and line as the debug info has them, and whether that line is one to go by
+/// (`has_line`).
 pub(crate) struct Computed { at: J, lined: bool }
 
 impl Computed {
@@ -593,7 +593,7 @@ impl Exec {
             let stored = Point { n: at.0, k: at.1, thread: at.2, addr: a, size, read: false };
             match w {
                 crate::explain::Walk::Computed { at: i } => {
-                    let by = Computed { at: self.chase_loc(steps[i].pc), lined: !crate::slice::makes_constant(&steps, i) };
+                    let by = Computed { at: self.chase_loc(steps[i].pc), lined: self.has_line(&steps, i) };
                     return match last {
                         // The value the last writer stored was made here: its line, when that is not the store's own.
                         Some(o) => Chase::Origin(Origin { last_write: with_computed(o.last_write, &by), point: Some(stored), ..o }),

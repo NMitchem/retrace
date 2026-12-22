@@ -229,6 +229,18 @@ pub fn makes_constant(steps: &[Step], i: usize) -> bool {
     add && rn != 31 && { let t = before(rn); t.end == End::Done && by_the_code_but_for_its_base(&t) }
 }
 
+/// Whether the word compares or selects by a comparison: `cmp`, `cmn` and `tst` (which write only the flags), `ccmp` and `ccmn`, `csel` and its family with
+/// `cset` and `cinc`, and the scalar float compares and select. A subtraction that sets the flags too is arithmetic.
+///
+/// An optimising compiler makes one of these of several statements, and gives it the line of any of them.
+pub fn is_comparison(word: u32) -> bool {
+    let flags_only = word & 31 == 31
+        && (word & 0x3f80_0000 == 0x3100_0000 || word & 0x3f00_0000 == 0x2b00_0000 || word & 0x7f80_0000 == 0x7200_0000 || word & 0x7f00_0000 == 0x6a00_0000);
+    let select = word & 0x3fe0_0800 == 0x1a80_0000 || word & 0x3fe0_0000 == 0x3a40_0000;
+    let float = word & 0xff20_fc07 == 0x1e20_2000 || matches!(word & 0xff20_0c00, 0x1e20_0400 | 0x1e20_0c00);
+    flags_only || select || float
+}
+
 /// Whether a finished trace is of an address in the code: `adrp`, and nothing of data.
 fn by_the_code_but_for_its_base(t: &Trace) -> bool { !t.bases.is_empty() && t.inputs.is_empty() && t.others.is_empty() }
 
@@ -3388,5 +3400,22 @@ mod tests {
         let w = win(&[(0x6f00_e400, &[]), (0x9e66_0008, &[]), (0x9100_0508, &[(8, 0)]), (0xd503_201f, &[(8, 1)])]);
         let t = trace_back(&w, 3, &[live(8)]);
         assert_eq!((arithmetic(&w, &t), literal(&w, &t)), (vec![2], None));
+    }
+
+    #[test]
+    fn what_compares_or_selects_and_what_does_not() {
+        for (word, name) in [
+            (0x6b09_011fu32, "cmp w8, w9"), (0xf100_111f, "cmp x8, #4"), (0xeb29_411f, "cmp x8, w9, uxtw"), (0x3100_051f, "cmn w8, #1"), (0xab09_011f, "cmn x8, x9"),
+            (0x7200_011f, "tst w8, #1"), (0xea09_011f, "tst x8, x9"), (0x7a49_8102, "ccmp w8, w9, #2, hi"), (0xba44_0904, "ccmn x8, #4, #4, eq"),
+            (0x1a89_0108, "csel w8, w8, w9, eq"), (0x1a8a_2568, "csinc w8, w11, w10, hs"), (0xda89_1108, "csinv x8, x8, x9, ne"), (0x5a89_4508, "csneg w8, w8, w9, mi"),
+            (0x1a9f_97e8, "cset w8, hi"), (0x5a9f_03e8, "csetm w8, ne"), (0x1a88_1508, "cinc w8, w8, eq"),
+            (0x1e61_2000, "fcmp d0, d1"), (0x1e20_2008, "fcmp s0, #0.0"), (0x1e61_2010, "fcmpe d0, d1"), (0x1e61_0400, "fccmp d0, d1, #0, eq"), (0x1e61_0c00, "fcsel d0, d0, d1, eq"),
+        ] { assert!(is_comparison(word), "{name}"); }
+        for (word, name) in [
+            (0x6b09_0108u32, "subs w8, w8, w9: a difference too"), (0x4b09_0108, "sub w8, w8, w9"), (0x1100_0508, "add w8, w8, #1"), (0xf100_0508, "subs x8, x8, #1"),
+            (0x7200_0108, "ands w8, w8, #1"), (0x1200_0108, "and w8, w8, #1"), (0x1b09_7d08, "mul w8, w8, w9"), (0x1ac9_0908, "udiv w8, w8, w9"), (0x1ac9_2108, "lsl w8, w8, w9"),
+            (0x9100_43ff, "add sp, sp, #16"), (0x2a09_0108, "orr w8, w8, w9"), (0xb900_0028, "str w8, [x1]"), (0x1e61_2800, "fadd d0, d0, d1"), (0x1e61_0800, "fmul d0, d0, d1"),
+            (0x5280_1928, "mov w8, #201"), (0x1a09_0108, "adc w8, w8, w9"),
+        ] { assert!(!is_comparison(word), "{name}"); }
     }
 }
