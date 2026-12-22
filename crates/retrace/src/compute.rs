@@ -50,6 +50,8 @@ pub(crate) struct Followed {
     /// For the sign of a number in a text: where its first digit is, and that digit. No digit's arithmetic made the sign, so the chase goes on with the
     /// digit, from the text itself.
     pub(super) sign: Option<(u64, u8)>,
+    /// The number of a text, whose type nothing said: the bytes are those that a load read, and some of them can be another value's.
+    of_text: bool,
 }
 
 impl Followed {
@@ -62,7 +64,7 @@ impl Followed {
         let integer = matches!(ty.trim().as_bytes(), [b'i' | b'u', rest @ ..] if rest == b"size" || rest.iter().all(u8::is_ascii_digit));
         let shown = if integer || what == What::Float { made::show(&bytes, signed, what == What::Float, false) } else { crate::explain::decode_value(&bytes, ty).unwrap_or_default() };
         let expected = message.filter(|_| integer).and_then(crate::explain::right_value).filter(|e| Num::read(&bytes, signed) != Some(*e));
-        Followed { bytes, shown, ty: ty.to_string(), signed, what, expected, sign: None }
+        Followed { bytes, shown, ty: ty.to_string(), signed, what, expected, sign: None, of_text: false }
     }
 
     /// Byte `i` of the text `left`, at `addr`, which the assert compared with `right`.
@@ -74,7 +76,7 @@ impl Followed {
     }
 
     fn byte(b: u8, digit: Option<(Num, u32)>) -> Self {
-        Followed { bytes: vec![b], shown: made::show(&[b], None, false, true), ty: "u8".into(), signed: None, what: What::Text { digit }, expected: None, sign: None }
+        Followed { bytes: vec![b], shown: made::show(&[b], None, false, true), ty: "u8".into(), signed: None, what: What::Text { digit }, expected: None, sign: None, of_text: false }
     }
 
     /// The number after its sign, which `sign` said where to find.
@@ -88,7 +90,7 @@ impl Followed {
 
     /// The value in `bytes`, an input's or a constant's.
     fn number(bytes: Vec<u8>, signed: Option<bool>, float: bool) -> Self {
-        let mut f = Followed { shown: made::show(&bytes, signed, float, false), bytes, ty: String::new(), signed, what: if float { What::Float } else { What::Number }, expected: None, sign: None };
+        let mut f = Followed { shown: made::show(&bytes, signed, float, false), bytes, ty: String::new(), signed, what: if float { What::Float } else { What::Number }, expected: None, sign: None, of_text: false };
         f.ty = f.type_of(f.bytes.len());
         f
     }
@@ -97,7 +99,7 @@ impl Followed {
     fn held(num: &Num, bytes: &[u8]) -> Self {
         let signed = Num::read(bytes, Some(true)).is_some_and(|n| n.neg);
         let sign = match (signed, num.neg && num.holds(made::le(bytes).unwrap_or(0), bytes.len() as u64)) { (true, holds) => Some(holds), _ => None };
-        Self::number(bytes.to_vec(), sign, false)
+        Followed { of_text: true, ..Self::number(bytes.to_vec(), sign, false) }
     }
 
     /// The Rust type of `size` bytes that hold the value.
@@ -112,6 +114,9 @@ impl Followed {
 
     /// The bytes that are followed, as they lie in memory.
     pub(super) fn bytes(&self) -> &[u8] { &self.bytes }
+
+    /// The same, for the chase of its copies.
+    pub(super) fn kept(&self) -> Kept<'_> { Kept { bytes: &self.bytes, of_text: self.of_text.then_some(self.signed == Some(true)) } }
 
     fn is_text(&self) -> bool { matches!(self.what, What::Text { .. }) }
 
@@ -432,7 +437,7 @@ impl Exec {
                 if went.quiet >= CHASE_HOPS { return self.stop(went, format!("it was copied more than {CHASE_HOPS} times"), None, out); }
                 went.quiet += 1;
                 let bytes = s.inputs.iter().find(|(i, _)| *i == input).map(|(_, b)| b.clone()).unwrap_or_default();
-                if !f.is_text() { *f = Followed { expected: f.expected, ..Followed::number(bytes, f.signed, f.what == What::Float) }; }
+                if !f.is_text() { *f = Followed { expected: f.expected, of_text: f.of_text, ..Followed::number(bytes, f.signed, f.what == What::Float) }; }
                 // Of a character held in more bytes than it has, the first is the byte that is followed.
                 Ok(Turn::On { n: w.n, k: w.k(input.at), addr: input.addr, size: if f.is_text() { f.size() } else { input.size } })
             }
@@ -783,7 +788,7 @@ impl Exec {
 
     /// Whether the instruction at the cursor, a store, writes all of the `size` bytes at `addr`. One that `decode` does not know is taken to: the chase
     /// from it stops there and says so.
-    fn covers(&mut self, addr: u64, size: u64) -> Result<bool, String> {
+    pub(super) fn covers(&mut self, addr: u64, size: u64) -> Result<bool, String> {
         let t = self.sess().current_thread();
         let (step, word) = self.step_here(t)?;
         let step = Step { word: word.unwrap_or(0), ..step };

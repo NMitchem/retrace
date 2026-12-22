@@ -1012,6 +1012,18 @@ fn main() {
         assert!(status.success(), "{name} guest build failed");
     }
 
+    // beside: M67 — numbers that lie with others in one register or one word, which can be 0. `-g` for file and line.
+    for (name, flags) in [("beside", &["-g"][..]), ("beside_o", &["-g", "-C", "opt-level=3"][..])] {
+        let src = format!("{}/rs/beside.rs", env!("CARGO_MANIFEST_DIR"));
+        let bin = format!("{out}/{name}");
+        println!("cargo:rerun-if-changed={src}");
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+        let status = Command::new(rustc)
+            .args(["--target", "aarch64-apple-darwin"]).args(flags).args(["-o", &bin, &src])
+            .status().unwrap_or_else(|e| panic!("rustc {name}: {e}"));
+        assert!(status.success(), "{name} guest build failed");
+    }
+
     // fields: M67 — values that share a register or a word with others. The C parts are objects beside the program, where their debug info stays: one is not
     // optimised, and one is, tuned for gdb, so that its compile unit does not say it.
     let mut objects = Vec::new();

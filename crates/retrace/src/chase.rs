@@ -12,7 +12,7 @@ use compute::{Followed, Point, Turn};
 
 #[path = "held.rs"]
 mod held;
-use held::MAY_NOT_BE;
+use held::{Kept, MAY_NOT_BE};
 use crate::explain::Spot;
 
 /// How many instructions back `explain` follows a value before it gives up on the window.
@@ -73,7 +73,7 @@ pub(crate) struct Origin {
 /// How a leg ended with fewer bytes of the value than it started with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Less {
-    /// The number was whole in this many of them before a step widened it.
+    /// The number was whole in this many of them before a step widened it, or what lies above them is another's.
     Whole(u64),
     /// Only the first was followed on: they were not sent together.
     First,
@@ -378,7 +378,7 @@ fn follow<W: Write>(visit: &mut Visit, asked: (usize, u64), first: &Origin, mut 
             Err(e) => return Err(e),
         };
         if let Err(why) = here.holds(&beside, followed.bytes()) { went.stop(why, out)?; return Ok(went); }
-        let leg = here.leg(beside, addr, followed.bytes())?;
+        let leg = here.leg(beside, addr, followed.kept())?;
         // The leg is not printed, so where it stopped nothing else would say so, and the sign before it was followed to its last write.
         if let Some(why) = leg.stopped.filter(|why| says_why(why, &leg.last_write)) {
             let why = if why.starts_with(TOO_FAR) { why } else { format!("the digit {:?} after the sign was followed, and {why}", digit as char) };
@@ -403,7 +403,7 @@ fn follow<W: Write>(visit: &mut Visit, asked: (usize, u64), first: &Origin, mut 
             let here = visit.here();
             let Turn::On { n, k, addr, size } = here.compute(p, &seen, &mut followed, &mut went, out)? else { return Ok(went) };
             match here.wrote(n, k, addr, size, &mut followed) {
-                Ok((found, _)) => (here.leg(found, addr, followed.bytes())?, (n as u64, k), addr),
+                Ok((found, _)) => (here.leg(found, addr, followed.kept())?, (n as u64, k), addr),
                 Err(why) => { went.stop(why, out)?; return Ok(went); }
             }
         } else { return Ok(went) };
@@ -471,7 +471,7 @@ fn cross<W: Write>(visit: &mut Visit, x: &Crossing, read: J, lw: &J, reached: &B
         }
     }
     Ok(Some(if stores {
-        visit.here().leg(sl, x.source, followed.bytes())?
+        visit.here().leg(sl, x.source, followed.kept())?
     } else if relay {
         // The recording was found good when the send was; a search in it that fails now is retrace's fault, as it is in the store branch, unless it is the
         // budget that has run out.
@@ -743,7 +743,8 @@ impl Exec {
     /// memory it was read from, through registers, spills, copies and `memcpy`, and name that memory's writer; and
     /// again from that writer if it too only copied the value, up to `CHASE_HOPS` times. Leaves the cursor at the
     /// last writer it found. `held` is what those bytes are, which every place it goes back to must hold.
-    fn chase_value(&mut self, n: usize, k: u64, t: u32, addr: u64, mut held: &[u8], hop0: usize) -> Chase {
+    fn chase_value<'a>(&mut self, n: usize, k: u64, t: u32, addr: u64, held: impl Into<Kept<'a>>, hop0: usize) -> Chase {
+        let Kept { bytes: mut held, of_text } = held.into();
         let (mut at, mut a, mut size, mut less) = ((n, k, t), addr, held.len() as u64, None);
         let mut last: Option<Origin> = None;
         let mut seen: Vec<Seen> = Vec::new();
@@ -755,22 +756,24 @@ impl Exec {
             let walked = self.chase_window(at.0, at.1, at.2).and_then(|(k0, steps)| {
                 let s = steps.len() - 1;
                 let mut spots = Vec::new();
-                let (w, whole) = crate::explain::walk(&steps, s, a, size, &mut spots)?;
+                let own = Kept { bytes: held, of_text }.own(&steps, a);
+                let (w, whole) = crate::explain::walk(&steps, s, a, own, &mut spots)?;
                 let read = match w { crate::explain::Walk::Mem { addr, at } => Some((at, Spot::Mem(addr), whole)), _ => None };
                 self.held_at((at.0, k0, at.2), spots.iter().copied().chain(read), held)?;
                 let places = spots.into_iter().filter_map(|(i, spot, _)| match spot { Spot::Mem(addr) => Some((i, addr)), Spot::Reg(_) => None });
                 seen.extend(places.map(|(i, addr)| Seen { n: at.0, k: k0 + i as u64, addr, block: self.block_copied(at.0, &steps, i) }));
-                Ok((k0, steps, w, whole))
+                Ok((k0, steps, w, own, whole))
             });
-            let (k0, steps, w, whole) = match walked { Ok(r) => r, Err(e) => return stuck(last, e) };
+            let (k0, steps, w, own, whole) = match walked { Ok(r) => r, Err(e) => return stuck(last, e) };
             // What stored the value the walk is of, for the chase to go on from when it was computed there.
-            let stored = Point { n: at.0, k: at.1, thread: at.2, addr: a, size, read: false };
+            let stored = Point { n: at.0, k: at.1, thread: at.2, addr: a, size: own, read: false };
+            if own < size { (size, held, less) = (own, &held[..own as usize], Some(Less::Whole(own))); }
             match w {
                 crate::explain::Walk::Computed { at: i } => {
                     let by = Computed { at: self.chase_loc(steps[i].pc), lined: self.has_line(&steps, i) };
                     return match last {
                         // The value the last writer stored was made here: its line, when that is not the store's own.
-                        Some(o) => Chase::Origin(Origin { last_write: with_computed(o.last_write, &by), point: Some(stored), ..o }),
+                        Some(o) => Chase::Origin(Origin { last_write: with_computed(o.last_write, &by), point: Some(stored), less: less.or(o.less), ..o }),
                         None => Chase::Computed { pos: (at.0 as u64, k0 + i as u64), by, point: stored },
                     };
                 }
@@ -781,11 +784,16 @@ impl Exec {
                 crate::explain::Walk::Mem { addr: from, at: i } => {
                     if hop == CHASE_HOPS { return stuck(last, format!("it was copied more than {CHASE_HOPS} times")); }
                     if whole < size { (size, held, less) = (whole, &held[..whole as usize], Some(Less::Whole(whole))); }
-                    let moved = self.cmd_goto(at.0, k0 + i as u64, &mut std::io::sink())
-                        .and_then(|()| { let load = self.chase_loc(steps[i].pc);
-                                         self.cmd_last_write(&Operand::Addr(from), Some(size), &mut std::io::sink()).map(|e| (load, e)) });
-                    let (load, extra) = match moved { Ok(r) => r, Err(e) => return stuck(last, e) };
-                    let mut lw = J::Obj(overlay(self.state_fields(), extra));
+                    let load = self.chase_loc(steps[i].pc);
+                    let mut found = self.last_writer(at.0, k0 + i as u64, from, size);
+                    // A store to what lies above the number of a text did not write it: the last write to fewer bytes that hold it is looked for then.
+                    for fewer in [4, 2, 1] {
+                        if of_text.is_none() || !matches!(&found, Ok((_, false))) { break; }
+                        if fewer >= size || !(Kept { bytes: held, of_text }).holds(fewer) { continue; }
+                        (size, held, less) = (fewer, &held[..fewer as usize], Some(Less::Whole(fewer)));
+                        found = self.last_writer(at.0, k0 + i as u64, from, size);
+                    }
+                    let mut lw = match found { Ok((found, _)) => found, Err(e) => return stuck(last, e) };
                     if let Err(why) = self.holds(&lw, held) { return stuck(last, why); }
                     // M65 D9: a byte a read took from a stream the program wrote is followed across to the send's buffer: the
                     // chase goes on from the store that filled it, as one more hop. A relay (the sender's own bytes were
@@ -846,9 +854,17 @@ impl Exec {
         Chase::Stuck("the hop limit".into())
     }
 
+    /// The last write to the `size` bytes at `addr` before `(n, k)`, where it leaves the cursor, and whether one store wrote all of them, or no store did.
+    fn last_writer(&mut self, n: usize, k: u64, addr: u64, size: u64) -> Result<(J, bool), String> {
+        let found = self.written_before(n, k, addr, size)?;
+        let all = crate::explain::get_str(&found, "kind") != Some("store") || self.covers(addr, size)?;
+        Ok((found, all))
+    }
+
     /// The leg that starts at `lw`, the last write to the bytes `held` at `addr`: the chase from there when it is a store or a read of what the program
     /// itself sent, and `lw` alone when it is anything else, which is where the leg ends.
-    fn leg(&mut self, lw: J, addr: u64, held: &[u8]) -> Result<Origin, String> {
+    fn leg<'a>(&mut self, lw: J, addr: u64, held: impl Into<Kept<'a>>) -> Result<Origin, String> {
+        let held = held.into();
         use crate::explain::{get_str, get_u64, own_copy};
         if get_str(&lw, "kind") != Some("store") {
             return match self.chase_received(&lw, addr, held) { Some(Chase::Origin(o)) => Ok(o), Some(Chase::Bug(e)) => Err(e), _ => Ok(Origin::at(addr, lw)) };
@@ -856,7 +872,7 @@ impl Exec {
         let (n, k) = need_position(&lw, "a store")?;
         let mut o = match self.chase_value(n as usize, k, get_u64(&lw, "thread").unwrap_or(0) as u32, addr, held, 0) {
             Chase::Origin(o) => o,
-            Chase::Computed { by, point, .. } => Origin { point: Some(point), ..Origin::at(addr, with_computed(lw.clone(), &by)) },
+            Chase::Computed { by, point, .. } => Origin { less: held.less(point.size), point: Some(point), ..Origin::at(addr, with_computed(lw.clone(), &by)) },
             Chase::Stuck(why) => Origin { stopped: Some(why), ..Origin::at(addr, lw.clone()) },
             Chase::Bug(e) => return Err(e),
         };
@@ -871,7 +887,8 @@ impl Exec {
     /// The chase of a value in a receive buffer, whose last write `lw` is a read of what the program itself sent: it starts at the sender's store, as it
     /// does after a copy on the receiver's side, and the read is its first crossing (one hop). `None` when `lw` is no such read, or the sender's last write
     /// is not a store.
-    fn chase_received(&mut self, lw: &J, addr: u64, held: &[u8]) -> Option<Chase> {
+    fn chase_received<'a>(&mut self, lw: &J, addr: u64, held: impl Into<Kept<'a>>) -> Option<Chase> {
+        let Kept { bytes: held, of_text } = held.into();
         use crate::explain::{get_str, get_u64};
         if get_str(lw, "kind") != Some("received") { return None; }
         let sl = get_of(lw, "sender_last_write").cloned()?;
@@ -883,6 +900,7 @@ impl Exec {
         let sender_copy = crate::explain::own_copy(&sl);
         let first = held.len() > 1 && get_of(lw, "sent").is_some_and(|sent| !sent_together(sent, held.len() as u64));
         let (held, less) = if first { (&held[..1], Some(Less::First)) } else { (held, None) };
+        let held = Kept { bytes: held, of_text };
         Some(match self.chase_value(n as usize, k, th, src, held, 1) {
             Chase::Origin(mut o) => {
                 o.less = less.or(o.less);
@@ -892,7 +910,7 @@ impl Exec {
                 if let Some(c) = sender_copy { o.copies.insert(0, (1, c)); }
                 Chase::Origin(o)
             }
-            Chase::Computed { by, point, .. } => Chase::Origin(Origin { via: vec![entry], point: Some(point), less, ..Origin::at(src, with_computed(sl, &by)) }),
+            Chase::Computed { by, point, .. } => Chase::Origin(Origin { via: vec![entry], less: less.or(held.less(point.size)), point: Some(point), ..Origin::at(src, with_computed(sl, &by)) }),
             Chase::Stuck(why) => Chase::Origin(Origin { stopped: Some(why), ..Origin::at(addr, lw.clone()) }),
             bug @ Chase::Bug(_) => bug,
         })

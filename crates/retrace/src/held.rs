@@ -6,6 +6,41 @@
 use super::*;
 use crate::explain::{Spot, bytes_of_hex, get, get_str};
 use crate::a64::Reg;
+use crate::made::Num;
+use crate::slice;
+
+/// What is followed, as it lies in memory.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Kept<'a> {
+    pub bytes: &'a [u8],
+    /// Of the number of a text, whether it is below zero. Nothing said its type: the bytes are those that a load read, and the ones above the fewest that hold
+    /// it can be another value.
+    pub of_text: Option<bool>,
+}
+
+impl<'a> From<&'a [u8]> for Kept<'a> { fn from(bytes: &'a [u8]) -> Self { Kept { bytes, of_text: None } } }
+impl<'a, const N: usize> From<&'a [u8; N]> for Kept<'a> { fn from(bytes: &'a [u8; N]) -> Self { Kept { bytes, of_text: None } } }
+
+impl Kept<'_> {
+    /// How many of its bytes are the number's, where the last of `steps` stored them at `addr`. One store can write the number of a text and what lies above
+    /// it: as much of that is the number's as was made or read with it.
+    pub fn own(self, steps: &[crate::explain::Step], addr: u64) -> u64 {
+        let (size, at) = (self.bytes.len() as u64, steps.len() - 1);
+        match self.of_text.and_then(|_| slice::stored(&steps[at], addr, size)) {
+            Some(slice::Live { reg: Reg::X(reg), lo, .. }) => slice::width_at(steps, at, reg, (lo, size), &|size| self.holds(size)).unwrap_or(size),
+            _ => size,
+        }
+    }
+
+    /// What is left of it to follow, where that is its first `size` bytes.
+    pub fn less(self, size: u64) -> Option<Less> { (size < self.bytes.len() as u64).then_some(Less::Whole(size)) }
+
+    /// Whether the first `size` bytes are what is followed as well.
+    pub fn holds(self, size: u64) -> bool {
+        let number = |size: usize| self.of_text.and_then(|neg| Num::read(self.bytes.get(..size)?, Some(neg)));
+        size as usize == self.bytes.len() || number(size as usize).is_some_and(|n| Some(n) == number(self.bytes.len()))
+    }
+}
 
 /// Why a chase ended where a place did not hold what was followed, or something may have written it that nothing says did.
 pub(super) const MAY_NOT_BE: &str = "it may have come from an instruction retrace does not follow";
@@ -97,6 +132,17 @@ mod tests {
         let mut e = Exec::new(&trace).unwrap();
         let (_, args) = e.syscall_event(1).unwrap();
         (e, args[1])
+    }
+
+    /// Of the number of a text, the bytes that hold it by themselves. Of any other value, all.
+    #[test]
+    fn the_first_bytes_of_a_number_can_hold_it() {
+        let holding = |bytes: &[u8], of_text| [1, 2, 4, 8].into_iter().filter(|&size| Kept { bytes, of_text }.holds(size)).collect::<Vec<_>>();
+        assert_eq!(holding(&5u64.to_le_bytes(), Some(false)), [1, 2, 4, 8]);
+        assert_eq!(holding(&300u32.to_le_bytes(), Some(false)), [2, 4], "and no more than there are");
+        assert_eq!(holding(&(-5i32).to_le_bytes(), Some(true)), [1, 2, 4]);
+        assert_eq!(holding(&200u32.to_le_bytes(), Some(true)), [2, 4], "whose first byte is -56");
+        assert_eq!(holding(&5u64.to_le_bytes(), None), [8]);
     }
 
     fn not_held(r: Result<(), String>) -> bool { r == Err(MAY_NOT_BE.to_string()) }

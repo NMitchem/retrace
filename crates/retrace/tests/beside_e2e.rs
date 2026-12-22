@@ -1,0 +1,116 @@
+//! M67: `explain` on a number that lies with others in one register or one word. How wide the number is comes from the code and never from what the bytes hold: a
+//! neighbour that is 0 looks like the upper half of the number, and what was computed for the neighbour was then said of it. The programs are the modes of
+//! `retrace-guest/rs/beside.rs`, in a build without optimisation and one with.
+mod util;
+
+/// The line of the fixture that has the comment `marker`.
+fn marker_line(marker: &str) -> u64 {
+    let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../retrace-guest/rs/beside.rs")).unwrap();
+    let found: Vec<usize> = source.lines().enumerate().filter(|(_, l)| l.ends_with(&format!("// {marker}"))).map(|(i, _)| i + 1).collect();
+    let &[line] = found.as_slice() else { panic!("{marker} is on lines {found:?}") };
+    line as u64
+}
+
+/// What `explain` says of the failing assert: the text, and `origin` of its left operand.
+fn explained(program: &str, args: &[&str]) -> (String, serde_json::Value) {
+    let (run, trace) = util::record_dynamic_args(program, args);
+    assert_eq!(run.code, 101, "the assert fails: {}", run.stderr);
+    let debug = |extra: &[&str]| {
+        let mut args = vec!["debug", trace.to_str().unwrap()];
+        args.extend_from_slice(extra);
+        let r = util::run_bounded(util::bin(), &args, &[], 300);
+        assert_eq!(r.code, Some(0), "{}", r.stderr);
+        String::from_utf8_lossy(&r.stdout).into_owned()
+    };
+    let text = debug(&["--script", "explain"]);
+    let json: serde_json::Value = serde_json::from_str(debug(&["--json", "--script", "explain"]).lines().next().unwrap()).unwrap();
+    std::fs::remove_file(&trace).unwrap();
+    let origin = json["panics"][0]["operand"]["origin"].clone();
+    assert!(origin.is_object(), "{json}");
+    (text, origin)
+}
+
+/// What the number that is written as text was computed from, the number first.
+fn computed(origin: &serde_json::Value) -> Option<(String, Vec<String>)> {
+    let step = origin["steps"].as_array()?.iter().find(|s| s["kind"] == "computed")?;
+    let of = |v: &serde_json::Value| v["value"].as_str().unwrap().to_string();
+    Some((of(step), step["inputs"].as_array().unwrap().iter().map(of).collect()))
+}
+
+/// Whether `text` has a line that starts with `start` and names the fixture's line `marker`.
+fn says(text: &str, start: &str, marker: &str) -> bool {
+    let place = format!("beside.rs:{}", marker_line(marker));
+    text.lines().any(|l| l.trim_start_matches("retrace:").trim_start().starts_with(start) && l.split(' ').any(|word| word.trim_end_matches(':').ends_with(&place)))
+}
+
+/// In the build `program`, the number that is written as text was computed at `marker` from `inputs`. Returns the text.
+fn is_from(program: &str, args: &str, marker: &str, value: &str, inputs: &[&str]) -> String {
+    let (text, origin) = explained(program, &args.split(' ').collect::<Vec<_>>());
+    assert_eq!(computed(&origin), Some((value.to_string(), inputs.iter().map(|i| i.to_string()).collect())), "{program} {args}\n{text}");
+    assert!(says(&text, &format!("{value} was computed from "), marker), "{program} {args}: at {marker}\n{text}");
+    text
+}
+
+const BUILDS: [&str; 2] = [retrace_guest::BESIDE, retrace_guest::BESIDE_O];
+
+/// Four `u16` in one register, the first of them made of `v[0]` alone. The optimised build said `5 was computed from 3 values: 4, 0, 0` for `4 0 0`, at the
+/// line that put the four together.
+#[test]
+fn the_first_of_four_numbers_is_not_made_of_the_others() {
+    for program in BUILDS {
+        for (numbers, value, input) in [("4 3 2", "5", "4"), ("4 0 0", "5", "4"), ("0 0 0", "1", "0")] {
+            is_from(program, &format!("quad {numbers}"), "FIRST", value, &[input]);
+            // With a system call between the store and the read, the chase goes through memory, and the store is one of all four.
+            let text = is_from(program, &format!("quadkept {numbers}"), "FIRST", value, &[input]);
+            assert!(says(&text, "computed in beside::first ", "FIRST"), "{program} {numbers}\n{text}");
+        }
+    }
+}
+
+/// Two `u32` in one register, the second of them. Its inputs are those of the second, whatever the first is.
+#[test]
+fn the_second_of_two_numbers_is_not_made_of_the_first() {
+    for program in BUILDS {
+        for mode in ["pair", "pairkept"] {
+            for (numbers, value, inputs) in [("4294967295 0 0", "0", ["0", "0"]), ("4294967295 6 7", "13", ["6", "7"]), ("4 0 0", "0", ["0", "0"])] {
+                let (text, origin) = explained(program, &[&[mode], numbers.split(' ').collect::<Vec<_>>().as_slice()].concat());
+                let (of, from) = computed(&origin).unwrap_or_else(|| panic!("{program} {mode} {numbers}: nothing was computed\n{text}"));
+                assert_eq!((of.as_str(), from), (value, inputs.map(String::from).to_vec()), "{program} {mode} {numbers}\n{text}");
+            }
+        }
+    }
+}
+
+/// The same where the optimised build has the formatter shift the second number down from the register that holds both. Of a part that doesn't start at the
+/// lowest bit nothing is said. Before, `0 was computed from 3 values: -1, 0, 0`, of which the first is the other number's.
+#[test]
+fn of_the_upper_part_of_a_register_nothing_is_said() {
+    is_from(retrace_guest::BESIDE, "pairread 4294967295 0 0", "SECOND", "0", &["0", "0"]);
+    let (text, origin) = explained(retrace_guest::BESIDE_O, &["pairread", "4294967295", "0", "0"]);
+    assert_eq!(computed(&origin), None, "{text}");
+}
+
+/// Two `u32` that were stored one by one and copied as one word, whose last write is the second's. The optimised build named the line of that one's store, and
+/// nothing the first was made of.
+#[test]
+fn the_last_write_of_a_number_is_not_that_of_the_one_above_it() {
+    for program in BUILDS {
+        for numbers in ["4 0", "4 3"] {
+            let text = is_from(program, &format!("copied {numbers}"), "FIRST", "5", &["4"]);
+            assert!(says(&text, "last write: beside::fill ", "FILLED"), "{program} {numbers}\n{text}");
+            assert!(!text.contains("so the line may be the neighbour's"), "the store wrote the number and no more: {program} {numbers}\n{text}");
+        }
+    }
+}
+
+/// A number made of the two halves of a word is made where they come together, and not where the word was. One that is a word is made where that was.
+#[test]
+fn two_halves_of_a_word_are_two_numbers() {
+    for program in BUILDS {
+        is_from(program, "aligned", "ALIGNED", "12", &["17179869195", "1"]);
+        is_from(program, "scaled", "SCALED", "12", &["55834574859", "1"]);
+        is_from(program, "apart", "APART", "12", &["11", "1", "4"]);
+        is_from(program, "plus", "PLUS", "12", &["17179869195", "1"]);
+        is_from(program, "rounded", "NEXT", "12", &["11", "1"]);
+    }
+}
