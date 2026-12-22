@@ -19,6 +19,9 @@
 //   tcpchase plain      no sockets: a String built by push_str of a wrong literal, then an assert on it
 //   tcpchase fields     no sockets: two fields of a struct are set from constants on two lines (FLAG, PICKED), and an assert on the second, which is wrong
 //   tcpchase digit      no sockets: 107 is written as text (DIGITTEXT), and an assert on its last character alone, as a byte
+//   tcpchase tail       as plain, but the literal is 39 bytes long and wrong at its end (WRONGTAIL)
+//   tcpchase block      no sockets: 100,000 bytes of the program's data are copied (BLOCK), and an assert on the last, which is wrong
+//   tcpchase blockvec   as block, into memory that is allocated after the data's address was taken (BLOCKVEC)
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 
@@ -93,6 +96,12 @@ fn choose(s: &mut Choice) {
     s.picked = std::hint::black_box(201); // PICKED
 }
 
+static BLOCK: [u8; 100_000] = {
+    let mut b = [1; 100_000];
+    b[99_999] = 9;
+    b
+};
+
 fn main() {
     let mode = std::env::args().nth(1).unwrap_or_else(|| "copy".into());
     if mode == "plain" {
@@ -106,6 +115,23 @@ fn main() {
         let mut s = Choice { flag: false, picked: 0 };
         choose(&mut s);
         assert_eq!(s.picked, 200, "the field, with the flag {}", s.flag);
+        return;
+    }
+    if mode == "tail" {
+        let mut built = String::new();
+        built.push_str(std::hint::black_box("0123456789abcdefghijklmnopqrstuvwxyzXYZ")); // WRONGTAIL
+        assert_eq!(built, "0123456789abcdefghijklmnopqrstuvwxyzxyz", "the built string");
+        return;
+    }
+    if mode == "block" {
+        let mut copy = std::hint::black_box(vec![0u8; 100_000]);
+        copy.copy_from_slice(std::hint::black_box(&BLOCK)); // BLOCK
+        assert_eq!(copy[99_999], 1, "the last byte");
+        return;
+    }
+    if mode == "blockvec" {
+        let copy = std::hint::black_box(&BLOCK).to_vec(); // BLOCKVEC
+        assert_eq!(copy[99_999], 1, "the last byte");
         return;
     }
     if mode == "digit" {

@@ -698,14 +698,12 @@ impl Exec {
     }
 
     /// Where the number `n` was held, whose digit at `place` the load at `load` read at `addr`, when that is an entry of a table of digits in the code. The
-    /// table's own bytes say what it is a table of.
+    /// table's own bytes say what it is a table of, and `held` whether the code has its address.
     fn held_entry(&mut self, w: &mut Window, load: u64, addr: u64, n: &Num, place: u32) -> Result<Option<Held>, String> {
         let short = w.short.take();
         let seed = address_seed(&w.steps[w.at(load)]);
         let t = self.trace(w, load, &seed)?;
         w.short = short;
-        // A pointer read from memory is not a table's address in the code, whatever it leads to.
-        if t.end != End::Done || t.bases.is_empty() { return Ok(None); }
         self.reseek(w.n, load)?;
         let sess = self.sess();
         let of = slice::table_of(&mut |va, len| sess.read_mem(va, len), addr, n, place);

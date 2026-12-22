@@ -327,25 +327,63 @@ fn explain_follows_a_string_operand() {
     let _ = std::fs::remove_file(&trace);
 }
 
-/// The literal is copied by `memmove`, which counts down the copy's length as it goes, so the address of the byte it reads is the literal's plus a number
-/// that came from that length. The length is no index into a table, and the answer stays the line that copied the literal.
-#[test]
-fn a_literals_length_is_not_an_index() {
-    if !lldb_runs() { util::announce("SKIPPED a_literals_length_is_not_an_index: lldb did not run. This gate did NOT run."); return; }
-    let (rec, trace) = util::record_dynamic_args(retrace_guest::TCPCHASE, &["plain"]);
+/// `explain`'s operand for `tcpchase <mode>`, whose assert fails, and its text.
+fn tcpchase(mode: &str) -> (serde_json::Value, String) {
+    let (rec, trace) = util::record_dynamic_args(retrace_guest::TCPCHASE, &[mode]);
     assert_eq!(rec.code, 101, "record: {}", rec.stderr);
     let (code, js, err) = debug(trace.to_str().unwrap(), &["--json", "--script", "explain"]);
     assert_eq!(code, 0, "{err}");
-    let o: serde_json::Value = serde_json::from_str(js.lines().next().unwrap()).unwrap();
-    let origin = &o["panics"][0]["operand"]["origin"];
-    let src = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../retrace-guest/rs/tcpchase.rs")).unwrap();
-    let wrong = 1 + src.lines().position(|l| l.contains("// WRONG")).unwrap() as u64;
-    assert_eq!(origin["load"]["function"], "_platform_memmove", "the copy that this is about: {origin}");
-    let copies = origin["copies"].as_array().unwrap_or_else(|| panic!("no copies: {origin}"));
-    assert_eq!(copies.last().unwrap()["line"].as_u64(), Some(wrong), "{origin}");
-    assert_eq!(origin["last_write"]["found"], false, "the literal: {origin}");
-    for key in ["steps", "stopped", "stopped_at"] { assert!(origin.get(key).is_none(), "{key}: {origin}"); }
     let _ = std::fs::remove_file(&trace);
+    let o: serde_json::Value = serde_json::from_str(js.lines().next().unwrap()).unwrap();
+    let text = o["output"].as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect::<Vec<_>>().join("\n");
+    (o["panics"][0]["operand"].clone(), text)
+}
+
+/// The line of tcpchase.rs that ends with `marker`.
+fn tcpchase_line(marker: &str) -> u64 {
+    let src = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../retrace-guest/rs/tcpchase.rs")).unwrap();
+    1 + src.lines().position(|l| l.ends_with(marker)).unwrap_or_else(|| panic!("{marker} not in tcpchase.rs")) as u64
+}
+
+/// A literal is copied by `memmove`, which reads the end of a block of 39 bytes at the block's end less 32: the address of the wrong byte is the literal's
+/// plus a number that came from the copy's length. The length is no index into a table, and the answer stays the line that copied the literal.
+#[test]
+fn a_literals_length_is_not_an_index() {
+    if !lldb_runs() { util::announce("SKIPPED a_literals_length_is_not_an_index: lldb did not run. This gate did NOT run."); return; }
+    for (mode, marker) in [("plain", "// WRONG"), ("tail", "// WRONGTAIL")] {
+        let (op, _) = tcpchase(mode);
+        let origin = &op["origin"];
+        assert_eq!(origin["load"]["function"], "_platform_memmove", "the copy that this is about: {origin}");
+        let copies = origin["copies"].as_array().unwrap_or_else(|| panic!("no copies: {origin}"));
+        assert_eq!(copies.last().unwrap()["line"].as_u64(), Some(tcpchase_line(marker)), "{origin}");
+        assert_eq!(origin["last_write"]["found"], false, "the literal: {origin}");
+        for key in ["steps", "stopped", "stopped_at"] { assert!(origin.get(key).is_none(), "{mode}: {key}: {origin}"); }
+    }
+}
+
+/// A copy of 100,000 bytes runs more instructions than a window holds, so the window is made longer until it has the call, whose second argument says that the
+/// byte is in the program's data.
+#[test]
+fn a_byte_at_the_end_of_a_long_copy_is_the_programs_constant() {
+    if !lldb_runs() { util::announce("SKIPPED a_byte_at_the_end_of_a_long_copy_is_the_programs_constant: lldb did not run. This gate did NOT run."); return; }
+    let (op, text) = tcpchase("block");
+    let [step] = op["origin"]["steps"].as_array().unwrap_or_else(|| panic!("no steps:\n{text}")).as_slice() else { panic!("one step:\n{text}") };
+    assert_eq!((step["kind"].as_str(), step["value"].as_str(), step["function"].as_str()), (Some("constant"), Some("9"), Some("_platform_memmove")), "{step}");
+    assert_eq!(step["lines"][0]["line"].as_u64(), Some(tcpchase_line("// BLOCK")), "{step}");
+    let said = format!("retrace:   9 is a constant in the code of _platform_memmove, called from tcpchase::main at {}:{}", step["lines"][0]["file"].as_str().unwrap(), tcpchase_line("// BLOCK"));
+    assert!(text.lines().any(|l| l == said), "{said}:\n{text}");
+}
+
+/// The same copy into memory that a system call gave in between: the data's address was put away before the call and read back after it, and the chase does
+/// not go after an address. It says what it knows, the line that copied the byte, and claims nothing about where the byte is from.
+#[test]
+fn a_long_copy_whose_address_was_put_away_names_the_copy_only() {
+    if !lldb_runs() { util::announce("SKIPPED a_long_copy_whose_address_was_put_away_names_the_copy_only: lldb did not run. This gate did NOT run."); return; }
+    let (op, text) = tcpchase("blockvec");
+    let origin = &op["origin"];
+    assert_eq!(origin["copies"].as_array().unwrap().last().unwrap()["line"].as_u64(), Some(tcpchase_line("// BLOCKVEC")), "{text}");
+    assert_eq!(origin["last_write"]["found"], false, "{text}");
+    for key in ["steps", "stopped", "stopped_at"] { assert!(origin.get(key).is_none(), "{key}: {origin}"); }
 }
 
 /// Two fields are set from constants on two lines. The debug info gives the instruction that makes the second constant the line of the first field's store,
@@ -353,16 +391,9 @@ fn a_literals_length_is_not_an_index() {
 #[test]
 fn a_constant_never_gets_its_neighbours_line() {
     if !lldb_runs() { util::announce("SKIPPED a_constant_never_gets_its_neighbours_line: lldb did not run. This gate did NOT run."); return; }
-    let (rec, trace) = util::record_dynamic_args(retrace_guest::TCPCHASE, &["fields"]);
-    assert_eq!(rec.code, 101, "record: {}", rec.stderr);
-    let (code, js, err) = debug(trace.to_str().unwrap(), &["--json", "--script", "explain"]);
-    assert_eq!(code, 0, "{err}");
-    let o: serde_json::Value = serde_json::from_str(js.lines().next().unwrap()).unwrap();
-    let text: Vec<&str> = o["output"].as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect();
-    let out = text.join("\n");
-    let src = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../retrace-guest/rs/tcpchase.rs")).unwrap();
-    let line = |marker: &str| 1 + src.lines().position(|l| l.ends_with(marker)).unwrap_or_else(|| panic!("{marker} not in tcpchase.rs")) as u64;
-    let op = &o["panics"][0]["operand"];
+    let (op, out) = tcpchase("fields");
+    let text: Vec<&str> = out.lines().collect();
+    let line = tcpchase_line;
     let lw = &op["last_write"];
     assert_eq!((lw["function"].as_str(), lw["line"].as_u64()), (Some("tcpchase::choose"), Some(line("// PICKED"))), "{op}");
     assert!(text.iter().any(|l| l.starts_with("retrace:   last write: tcpchase::choose at ") && l.contains(&format!("tcpchase.rs:{} ", line("// PICKED")))), "{out}");
@@ -372,5 +403,4 @@ fn a_constant_never_gets_its_neighbours_line() {
     let [step] = op["origin"]["steps"].as_array().unwrap().as_slice() else { panic!("one step: {op}") };
     assert_eq!((step["kind"].as_str(), step["function"].as_str(), &step["lines"]), (Some("constant"), Some("tcpchase::choose"), &serde_json::json!([])), "{op}");
     assert!(text.contains(&"retrace:   201 is a constant in the code of tcpchase::choose"), "{out}");
-    let _ = std::fs::remove_file(&trace);
 }

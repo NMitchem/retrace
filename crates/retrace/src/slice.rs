@@ -3496,4 +3496,17 @@ mod tests {
         let w = win(&ten_less_five);
         for seed in [Live { reg: X(8), lo: 4, hi: 8 }, Live { reg: Reg::V(0), lo: 0, hi: 4 }] { assert_eq!(maker(&w, &trace_back(&w, 4, &[seed])), None); }
     }
+
+    #[test]
+    fn a_table_found_through_a_pointer_or_not_found_is_no_table_of_the_codes() {
+        // The 7 of 57 as `left_by` leaves it, then ldrb w0, [x6, w12, uxtw], with x6 from adrp and add; from ldr x6, [x1, #8]; and from before the window
+        let digit = |from: &[(u32, u64)]| {
+            let left = less_one_plus_flag(57).then(0x2a00_03e8, &[(8, 57)]).then(mov(10, 10), &[(10, 10)]).then(0x1aca_090b, &[(11, 5)]).then(0x1b0a_a16c, &[(12, 7)]);
+            from.iter().fold(left, |s, &(word, x6)| s.then(word, &[(6, x6)])).then(0x386c_48c0, &[(0, 0x37)]).end()
+        };
+        let asked = |w: &[Step]| { let load = w.len() - 2; held(w, &trace_back(w, load, &address_seed(&w[load])), &num(57), 0, Of::Digits) };
+        assert!(asked(&digit(&[(0x9000_0006, 0x4000), (0x9100_40c6, 0x4010)])).is_some());
+        assert_eq!(asked(&digit(&[(0xf940_0426, 0x4010)])), None, "a pointer in memory");
+        assert_eq!(asked(&digit(&[])), None, "not known");
+    }
 }
