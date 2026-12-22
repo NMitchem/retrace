@@ -44,6 +44,7 @@
 //   fields thrice   the second byte of three times a number (THRICE), the same
 //   fields modulo   the remainder of a negative number by 8 (MODULO), the same
 //   fields handed   the number of `same`, whose address was in memory over a system call
+//   fields negated  a number (NEGATEDFROM) with its sign turned round (NEGATED), with a system call before that
 use std::hint::black_box;
 use std::net::Ipv4Addr;
 
@@ -300,6 +301,21 @@ fn modulo(n: &i32) -> i32 {
     *n % 8 // MODULO
 }
 
+/// A number (NEGATED) with its sign turned round, which was made of another (NEGATEDFROM) before a system call. An array is cleared by a call that is handed a 0, and
+/// a build without optimisation keeps that 0 in the frame for the negation, as no branch lies between them.
+#[inline(never)]
+fn negated(n: &u8) -> u32 {
+    let mut s = (0u8, [0u32; 15]);
+    more(&mut s, n);
+    (s.0 as u32).wrapping_neg() // NEGATED
+}
+
+#[inline(never)]
+fn more(s: &mut (u8, [u32; 15]), n: &u8) {
+    s.0 = *n + 3; // NEGATEDFROM
+    println!("."); // a system call
+}
+
 /// The reference that it was given, with a system call before it is handed on.
 #[inline(never)]
 fn handed(x: &i64) -> &i64 {
@@ -510,6 +526,7 @@ fn main() {
             assert_eq!(modulo(black_box(&n)), 7, "the remainder");
         }
         "handed" => assert_eq!(same(handed(&201)), 200, "the number"), // HANDED
+        "negated" => assert_eq!(negated(black_box(&80)), 7, "the number"),
         _ => panic!("no such mode: {}", mode),
     }
 }

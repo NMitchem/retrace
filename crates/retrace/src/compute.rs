@@ -900,8 +900,8 @@ impl Exec {
         Ok((t, what))
     }
 
-    /// Whether the code put a number of its own in the `size` bytes at `addr`, where they were last written before `(n, k)`: a mask that a build without optimisation
-    /// keeps in the function's frame over a call.
+    /// Whether the code put a number of its own in the `size` bytes at `addr`, where they were last written before `(n, k)`: a mask, or the 0 of a negation, that a
+    /// build without optimisation keeps in the function's frame over a call.
     fn put_by_the_code(&mut self, n: usize, k: u64, addr: u64, size: u64) -> Result<bool, String> {
         let lw = self.written_before(n, k, addr, size)?;
         let (Some((n, k)), Some(thread), Some("store")) = (position_of(&lw), thread_of(&lw), crate::explain::get_str(&lw, "kind")) else { return Ok(false) };
@@ -1002,19 +1002,19 @@ impl Exec {
     /// Trace `live` back from just before the step at `end`, and settle each input: read what its load read; take memory that nothing wrote at an address
     /// from the code for the constant it is; and put in the place of an entry of a table the trace of its index, which chose it.
     fn settle(&mut self, w: &mut Window, end: u64, live: Live, f: &Followed) -> Result<Settled, String> {
-        // The loads, by their step in the landmark, that read a mask of the code's, and those that were asked about.
-        let (mut by_code, mut asked): (HashSet<u64>, HashSet<u64>) = (HashSet::new(), HashSet::new());
+        // The loads, by their step in the landmark and their register, that read a number of the code's own, and those that were asked about.
+        let (mut by_code, mut asked) = (HashSet::<(u64, u8)>::new(), HashSet::<(u64, u8)>::new());
         'longer: loop {
             let mut trace = match f.cut {
                 None if by_code.is_empty() => self.trace(w, end, &[live])?,
                 _ if by_code.is_empty() => self.trace_by(w, end, |steps, end| trace_some(steps, end, live.reg, f.bits_in(live)))?,
-                _ => self.trace_by(w, end, |steps, at| trace_by_code(steps, at, live.reg, f.bits_in(live), by_code.iter().filter_map(|k| (at as u64).checked_sub(end - k)).map(|i| i as usize).collect()))?,
+                _ => self.trace_by(w, end, |steps, at| trace_by_code(steps, at, live.reg, f.bits_in(live), by_code.iter().filter_map(|&(k, reg)| (at as u64).checked_sub(end - k).map(|i| (i as usize, reg))).collect()))?,
             };
-            if trace.end == End::Done {
+            if trace.end == End::Done && trace.masks.len() < trace.inputs.len() {
                 let mut found = false;
-                for &(i, addr, size) in &trace.masks {
-                    let k = w.k(i);
-                    if asked.insert(k) && self.put_by_the_code(w.n, k, addr, size)? { found = by_code.insert(k); }
+                for m in &trace.masks {
+                    let load = (w.k(m.at), m.reg);
+                    if asked.insert(load) && self.put_by_the_code(w.n, load.0, m.addr, m.size)? { found = by_code.insert(load); }
                 }
                 if found { continue; }
             }

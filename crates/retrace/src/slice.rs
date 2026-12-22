@@ -88,6 +88,10 @@ pub enum End {
     Unknown { at: usize },
 }
 
+/// A load, by its step and the register that it filled, of the `size` bytes at `addr` in the function's own frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Spilled { pub at: usize, pub reg: u8, pub addr: u64, pub size: u64 }
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Trace {
     /// Last loaded first; one entry for memory loaded twice with nothing written between.
@@ -109,8 +113,9 @@ pub struct Trace {
     pub taken: Vec<Take>,
     /// Those that read one register, whether they can or not.
     pub passed: Vec<Take>,
-    /// The loads from the function's own frame of a number that an `and` had as a mask and that took nothing out, and where: a mask that the code has, which was kept there.
-    pub masks: Vec<(usize, u64, u64)>,
+    /// The loads from the function's own frame of a number that an `and` had as a mask and that took nothing out, or of the 0 that a negation is a subtraction from, and
+    /// where: either can be a number of the code's that was kept there.
+    pub masks: Vec<Spilled>,
     /// Steps that left the bits where they were in their register, whatever they did to the others: a mask that clears those.
     pub stays: Vec<usize>,
     /// Steps of `trail` that computed bits which are not the lowest, and made them of none below: a member of a struct in the register, and not a number.
@@ -438,8 +443,8 @@ pub fn trace_some(steps: &[Step], end: usize, reg: Reg, bits: u128) -> Trace {
     s.back(steps, end)
 }
 
-/// The same, where the loads at the steps `by_code` read what the code had put there before the window.
-pub fn trace_by_code(steps: &[Step], end: usize, reg: Reg, bits: u128, by_code: HashSet<usize>) -> Trace {
+/// The same, where the loads `by_code`, each a step and a register, read what the code had put there before the window.
+pub fn trace_by_code(steps: &[Step], end: usize, reg: Reg, bits: u128, by_code: HashSet<(usize, u8)>) -> Trace {
     let mut s = Slice { by_code, ..Slice::default() };
     s.want_all(reg, bits);
     s.back(steps, end)
@@ -567,9 +572,10 @@ struct Slice {
     either: Vec<Either>,
     /// Those whose bits were another's too, and were not followed for themselves.
     absorbed: Vec<usize>,
-    /// Those that were all ones where an `and` had them as one of its two.
-    ones: Vec<usize>,
-    by_code: HashSet<usize>,
+    /// Those that were all ones where an `and` had them as one of its two, and 0 where a subtraction took the other from them.
+    neutral: Vec<usize>,
+    /// The loads, and the register of each, that read what the code had put there.
+    by_code: HashSet<(usize, u8)>,
     /// The steps that filled a SIMD&FP register with a constant, and the operands that it is.
     filled: Vec<(usize, Vec<usize>)>,
     /// The bits of memory that a store explained, by the first of them, and the step.
@@ -745,6 +751,7 @@ impl Slice {
                         self.given_word(i, r, b);
                         let Some((wanted, of)) = self.take(key(r)) else { continue };
                         let number = self.number.remove(&key(r)) && matches!(r, Reg::V(_));
+                        if self.by_code.contains(&(i, key(r))) { continue; }
                         self.zeros_above(wanted, signed.unwrap_or(b), i);
                         // Above the bytes the load fills are zeros, or for a sign-extending load copies of the last bit, up to the width of the register it
                         // fills (a `w` register is 4 bytes, and its upper half is zero).
@@ -852,15 +859,17 @@ impl Slice {
                         if stack || flag { self.others.push(i); }
                         if flag { self.compared.push(i); }
                         let and = w >> 24 & 0x1f == 0x0a && matches!(w >> 29 & 3, 0 | 3) && w >> 21 & 1 == 0;
+                        let minus = w >> 24 & 0x5f == 0x4b && (w >> 21 & 1 == 0 || w >> 22 & 3 == 0);
                         for (p, m) in of.iter().zip(made) {
-                            let two = and && m.reads.len() == 2;
+                            let two = m.reads.len() == 2;
                             for r in m.reads {
                                 match r.moved {
                                     Some(up) => self.want(r.reg, Piece { bits: r.bits.into(), up: p.up + up, ..*p }),
                                     None => {
                                         let it = self.operands.len();
                                         self.of.insert(it, p.of);
-                                        if two && step.x[usize::from(r.reg)] & r.bits == r.bits { self.ones.push(it); }
+                                        let had = step.x[usize::from(r.reg)] & r.bits;
+                                        if two && (and && had == r.bits || minus && had == 0 && u32::from(r.reg) == w >> 5 & 31) { self.neutral.push(it); }
                                         if let Some(up) = r.alone { self.either.push(Either { at: i, of: p.of, it, up: p.up + up + r.bits.trailing_zeros() as i32, value: u128::from((step.x[usize::from(r.reg)] & r.bits) >> r.bits.trailing_zeros()) }); }
                                         self.want_operand(Reg::X(r.reg), r.bits.into(), Some((i, r.reg, r.bits)));
                                     }
@@ -931,8 +940,13 @@ impl Slice {
     }
 
     fn finish(mut self, steps: &[Step], end: End) -> Trace {
-        let in_frame = |m: &&Pend| self.ones.contains(&m.of.of) && !self.absorbed.contains(&m.of.of) && matches!(decode(steps[m.at].word), Insn::Load { base: 29 | 31, .. });
-        let masks = self.mem.iter().filter(in_frame).map(|m| (m.at, m.addr, m.size)).collect();
+        let in_frame = |m: &&Pend| self.neutral.contains(&m.of.of) && !self.absorbed.contains(&m.of.of) && matches!(decode(steps[m.at].word), Insn::Load { base: 29 | 31, .. });
+        let register = |m: &Pend| {
+            let insn = decode(steps[m.at].word);
+            let (Insn::Load { regs, .. }, ea) = (&insn, effective_address(&insn, &steps[m.at].x)?) else { return None };
+            laid_out(regs).into_iter().find(|&(_, o, b)| (ea.wrapping_add(o), b) == (m.addr, m.size)).map(|(r, ..)| Spilled { at: m.at, reg: key(r), addr: m.addr, size: m.size })
+        };
+        let masks = self.mem.iter().filter(in_frame).filter_map(register).collect();
         if end == End::Done { self.beside(); }
         let mut memory = HashMap::new();
         for (at, bits) in self.mem.iter().flat_map(|m| (0..m.size).map(|b| (m.addr.wrapping_add(b), (m.of.bits >> (8 * b)) as u8))) {
@@ -1019,7 +1033,7 @@ fn once(mut of: impl FnMut(u8) -> Known) -> impl FnMut(u8) -> Known {
 
 /// What the code makes of general register `r` just before step `i`: a mask that was put in it, the zeros above a byte that was loaded. Nothing where what
 /// filled it is not near, or not known.
-fn known_before(steps: &[Step], i: usize, r: u8, depth: usize, by_code: &HashSet<usize>) -> Known {
+fn known_before(steps: &[Step], i: usize, r: u8, depth: usize, by_code: &HashSet<(usize, u8)>) -> Known {
     let unknown = Known::default();
     if depth == 0 { return unknown; }
     for j in (i.saturating_sub(KNOWN_STEPS)..i).rev() {
@@ -1030,7 +1044,7 @@ fn known_before(steps: &[Step], i: usize, r: u8, depth: usize, by_code: &HashSet
         match &insn {
             Insn::Load { base, .. } | Insn::Store { base, .. } if writes_back(&insn) && *base == r => return unknown,
             Insn::Load { regs, .. } => if let Some(&(_, bytes)) = regs.iter().find(|(x, _)| *x == Reg::X(r)) {
-                let there = if by_code.contains(&j) { Known::word(steps[j + 1].x[usize::from(r)]) } else { unknown };
+                let there = if by_code.contains(&(j, r)) { Known::word(steps[j + 1].x[usize::from(r)]) } else { unknown };
                 return there.within(8 * sign_extended_width(w).unwrap_or(u64::from(bytes)) as u32);
             },
             Insn::Store { .. } => {}
@@ -5260,8 +5274,8 @@ mod tests {
         let regs: &[(u8, u64)] = &[(31, 0x8000)];
         let w = win(&[(0xb940_0fea, regs), (0x3940_63e8, &[(31, 0x8000), (10, 31)]), (0x0a0a_0108, &[(8, 0xc7)]), (0x5301_1100, &[(8, 7)]), (NOP, &[(0, 3)])]);
         let t = trace_back(&w, 4, &[live(0)]);
-        assert_eq!((t.inputs.len(), t.masks), (2, vec![(0, 0x800c, 4)]));
-        let t = trace_by_code(&w, 4, Reg::X(0), 0xffff_ffff, HashSet::from([0]));
+        assert_eq!((t.inputs.len(), t.masks), (2, vec![Spilled { at: 0, reg: 10, addr: 0x800c, size: 4 }]));
+        let t = trace_by_code(&w, 4, Reg::X(0), 0xffff_ffff, HashSet::from([(0, 10)]));
         assert_eq!((t.inputs, t.masks), (vec![bits(0x8018, 1, 1, 1, 4)], vec![]));
         // One that is not in the frame, ldr w10, [x1], is the program's, and so is one that takes a bit out.
         let w = win(&[(0xb940_002a, &[(1, 0x9000), (31, 0x8000)]), (0x3940_63e8, &[(10, 31)]), (0x0a0a_0108, &[(8, 0xc7)]), (0x5301_1100, &[(8, 7)]), (NOP, &[(0, 3)])]);
@@ -5288,5 +5302,20 @@ mod tests {
             let w = win(&[(0xb200_03e9, &[]), (word, &[(9, 0x1_0000_0001)]), (NOP, &[(8, value)])]);
             assert_eq!(known_before(&w, 2, 8, KNOWN_DEPTH, &HashSet::new()), Known::word(value));
         }
+    }
+
+    #[test]
+    fn a_zero_that_was_kept_in_the_frame_for_a_negation_is_an_input_until_the_code_is_known_to_have_put_it_there() {
+        // ldr w8, [sp, #12] (0); ldrb w9, [sp, #24] (83); subs w0, w8, w9, uxth; and subs w0, w8, w9
+        for word in [0x6b29_2100, 0x6b09_0100] {
+            let w = win(&[(0xb940_0fe8, &[(31, 0x8000)]), (0x3940_63e9, &[(31, 0x8000), (8, 0)]), (word, &[(9, 83)]), (NOP, &[(0, 0xffff_ffad)])]);
+            let t = trace_back(&w, 3, &[live(0)]);
+            assert_eq!((t.inputs.len(), t.masks), (2, vec![Spilled { at: 0, reg: 8, addr: 0x800c, size: 4 }]), "{word:#x}");
+            let t = trace_by_code(&w, 3, Reg::X(0), 0xffff_ffff, HashSet::from([(0, 8)]));
+            assert_eq!((t.inputs, t.masks, t.end), (vec![input(0x8018, 1, 1)], vec![], End::Done), "{word:#x}");
+        }
+        // Any other number that something is taken away from is one of the two.
+        let w = win(&[(0xb940_0fe8, &[(31, 0x8000)]), (0x3940_63e9, &[(31, 0x8000), (8, 90)]), (0x6b09_0100, &[(9, 83)]), (NOP, &[(0, 7)])]);
+        assert_eq!(trace_back(&w, 3, &[live(0)]).masks, []);
     }
 }

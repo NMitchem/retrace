@@ -550,3 +550,14 @@ fn a_constant_whose_address_came_from_memory_is_a_constant_that_was_read() {
         a.is_in_the_code_of("constant", reader, Some(reader), &format!("retrace:   201 is a constant, read in {reader}"));
     }
 }
+
+/// A build without optimisation can keep the 0 that a negation is a subtraction from in the function's frame. It is a number of the code's, and the negation has one
+/// input, which is followed.
+#[test]
+fn a_negation_has_one_input() {
+    for (build, program) in BOTH {
+        let Some(a) = explained(program, "negated") else { return };
+        assert_eq!(a.steps(), ["computed 4294967213 from 83", "computed 83 from 80"], "{build}: {}", a.text());
+        ends_with(&a, build, &[("4294967213 was computed from 83", Some((RS, "NEGATED"))), ("last write: fields::more", Some((RS, "NEGATEDFROM"))), ("83 was computed from 80", Some((RS, "NEGATEDFROM")))]);
+    }
+}
