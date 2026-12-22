@@ -5430,7 +5430,7 @@ pub struct SessionCheckpoint {
 }
 
 impl SessionCheckpoint {
-    fn approx_bytes(&self) -> usize { self.box_state.mem.iter().map(|r| r.bytes.len()).sum() }
+    pub fn approx_bytes(&self) -> usize { self.box_state.mem.iter().map(|r| r.bytes.len()).sum() }
 }
 
 /// A session-scoped, single-trace cache of `SessionCheckpoint`s keyed by trace-execution-order
@@ -5530,7 +5530,7 @@ impl CheckpointCache {
 
     /// Record `steps_paid` toward the running total, and — only if it clears the cost gate — store
     /// `checkpoint` at `(n, k)`, evicting least-recently-used entries first while over budget.
-    fn record_and_maybe_insert(&mut self, n: usize, k: u64, steps_paid: u64, checkpoint: Rc<SessionCheckpoint>) {
+    pub fn record_and_maybe_insert(&mut self, n: usize, k: u64, steps_paid: u64, checkpoint: Rc<SessionCheckpoint>) {
         self.total_single_steps += steps_paid;
         if steps_paid < self.cost_gate_steps { return; }
         let bytes = checkpoint.approx_bytes();
