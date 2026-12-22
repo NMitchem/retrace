@@ -10,16 +10,24 @@ const MAY_NOT_BE: &str = "it may have come from an instruction retrace does not 
 const NOT_WRITTEN: &str = "retrace:   no earlier write to it: it holds what it held when the program started";
 
 /// The line of the fixture that has the comment `marker`.
-fn marker_line(marker: &str) -> u64 {
+fn marker_line(marker: &str) -> u64 { line_with(marker, |l| l.ends_with(&format!("// {marker}"))) }
+
+/// The line of the fixture's assert for `mode`.
+fn assert_line(mode: &str) -> u64 { line_with(mode, |l| l.trim_start().starts_with(&format!("\"{mode}\" => assert_eq!("))) }
+
+fn line_with(what: &str, is: impl Fn(&str) -> bool) -> u64 {
     let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../retrace-guest/rs/unfollowed.rs")).unwrap();
-    let found: Vec<usize> = source.lines().enumerate().filter(|(_, l)| l.ends_with(&format!("// {marker}"))).map(|(i, _)| i + 1).collect();
-    let &[line] = found.as_slice() else { panic!("{marker} is on lines {found:?}") };
+    let found: Vec<usize> = source.lines().enumerate().filter(|(_, l)| is(l)).map(|(i, _)| i + 1).collect();
+    let &[line] = found.as_slice() else { panic!("{what} is on lines {found:?}") };
     line as u64
 }
 
 /// What `explain` says of the failing assert of `mode` after the line that says what left is, the lines of the program it names there, and `origin`.
-fn explained(mode: &str) -> (Vec<String>, Vec<u64>, serde_json::Value) {
-    let (run, trace) = util::record_dynamic_args(retrace_guest::UNFOLLOWED, &[mode]);
+fn explained(mode: &str) -> (Vec<String>, Vec<u64>, serde_json::Value) { explained_in(retrace_guest::UNFOLLOWED, mode) }
+
+/// The same of the build `program` of the fixture.
+fn explained_in(program: &str, mode: &str) -> (Vec<String>, Vec<u64>, serde_json::Value) {
+    let (run, trace) = util::record_dynamic_args(program, &[mode]);
     assert_eq!(run.code, 101, "the assert fails: {}", run.stderr);
     let debug = |extra: &[&str]| {
         let mut args = vec!["debug", trace.to_str().unwrap()];
@@ -52,6 +60,24 @@ fn ends_honestly(mode: &str, markers: &[&str], end: &str) -> serde_json::Value {
     if end == NOT_FOLLOWED { assert!(last.ends_with(&format!("unfollowed.rs:{}", marker_line(markers.last().unwrap()))), "{said:#?}"); }
     assert!(origin["steps"].as_array().is_none_or(Vec::is_empty), "no step was followed: {origin}");
     origin
+}
+
+/// What each build says of `mode`: `check` gets what was said and `origin`. The lines of `markers` are named and no other. The optimised build says first that
+/// the number was last written in `main`, for the assert.
+fn in_both_builds(mode: &str, markers: &[&str], check: impl Fn(&[String], &serde_json::Value)) {
+    for (program, before) in [(retrace_guest::UNFOLLOWED, vec![]), (retrace_guest::UNFOLLOWED_O, vec![assert_line(mode)])] {
+        let (said, named, origin) = explained_in(program, mode);
+        assert_eq!(named, [before, marker_lines(markers)].concat(), "{program}: the lines of {markers:?}: {said:#?}");
+        check(&said, &origin);
+    }
+}
+
+/// One was added to 48 in one step, and that is all that is said of how 49 was made.
+fn one_was_added(said: &[String], origin: &serde_json::Value) {
+    assert!(said.iter().any(|l| l.starts_with("retrace:   49 was computed from 48")), "{said:#?}");
+    let steps = origin["steps"].as_array().unwrap();
+    assert_eq!(steps.iter().map(|s| (&s["kind"], &s["inputs"][0]["value"])).collect::<Vec<_>>(), [(&"computed".into(), &"48".into())], "{origin}");
+    assert!(origin["stopped"].is_null() && origin["stopped_at"].is_null(), "{origin}");
 }
 
 /// The count was right, and `n + 3` made it wrong. Printed before anything answered over an unfinished trace, and now:
@@ -118,6 +144,40 @@ fn a_store_beside_the_number_is_passed_by_on_the_way_to_what_it_was_computed_fro
 fn a_store_that_may_not_have_been_made_is_not_named() {
     let origin = ends_honestly("swapped", &["PLUS"], &format!("retrace:   could not follow it further: {MAY_NOT_BE}"));
     assert_eq!((&origin["stopped"], &origin["stopped_at"]), (&MAY_NOT_BE.into(), &serde_json::Value::Null), "{origin}");
+}
+
+/// The struct that holds the number is copied through a vector register, and between the load and the store an instruction writes something else: the general
+/// register of the same number, a lane of the register before it, another lane of the same register. Printed now, of the first:
+///   left was computed in unfollowed::converted at unfollowed.rs:MADE
+///   49 was computed from 48, the value the assert expected, at unfollowed.rs:MADE
+/// Before, the first of the two was at unfollowed.rs:CONVERTED, where the number was copied and nothing was computed.
+#[test]
+fn a_copy_through_a_vector_register_is_not_where_the_number_was_computed() {
+    in_both_builds("converted", &["MADE", "MADE"], one_was_added);
+    in_both_builds("filled", &["SET", "SET"], one_was_added);
+    in_both_builds("replaced", &["WHOLE", "WHOLE"], one_was_added);
+}
+
+/// A `compare_exchange` that finds another number than it asks for writes nothing. Printed now:
+///   left was computed in unfollowed::refused at unfollowed.rs:ADDED
+///   49 was computed from 48, the value the assert expected, at unfollowed.rs:ADDED
+/// Before a stop named an instruction only when it wrote the value, the build with `cas` went on to
+/// `could not follow it further: it came from an instruction retrace does not follow, at unfollowed.rs:REFUSED`.
+#[test]
+fn an_exchange_that_was_refused_is_not_where_the_number_came_from() {
+    in_both_builds("refused", &["ADDED", "ADDED"], one_was_added);
+}
+
+/// One that finds the number it asks for wrote the other there, and is named:
+///   left was computed in unfollowed::exchanged at unfollowed.rs:AFTER
+///   could not follow it further: it came from an instruction retrace does not follow, at unfollowed.rs:EXCHANGED
+#[test]
+fn an_exchange_that_was_made_is_where_the_number_came_from() {
+    in_both_builds("exchanged", &["AFTER", "EXCHANGED"], |said, origin| {
+        let at = format!("unfollowed.rs:{}", marker_line("EXCHANGED"));
+        assert!(said.last().is_some_and(|l| l.starts_with(NOT_FOLLOWED) && l.ends_with(&at)), "{said:#?}");
+        assert!(origin["steps"].as_array().is_none_or(Vec::is_empty), "no step was followed: {origin}");
+    });
 }
 
 /// Four digits of the string of all ten are copied. Printed before and now:

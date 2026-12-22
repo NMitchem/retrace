@@ -17,7 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::a64::{decode, effective_address, lane_move, sext, structures, writes_back, Addr, Fills, Insn, LaneMove, Reg};
-use crate::explain::{computes_v, computes_x, laid_out, loads_v, loads_x, Step};
+use crate::explain::{computes_x, laid_out, loads_x, Step};
 use crate::made::Num;
 
 /// Bytes `lo..hi` of `reg`.
@@ -301,7 +301,7 @@ fn key(r: Reg) -> u8 { match r { Reg::X(n) => n, Reg::V(n) => 32 + n } }
 fn reg(k: u8) -> Reg { if k < 32 { Reg::X(k) } else { Reg::V(k - 32) } }
 
 /// Bytes `lo..hi` of a register, a bit for each.
-fn span(lo: u64, hi: u64) -> u16 { if lo >= hi || lo >= 16 { 0 } else { (((1u32 << hi.min(16)) - 1) >> lo << lo) as u16 } }
+pub(crate) fn span(lo: u64, hi: u64) -> u16 { if lo >= hi || lo >= 16 { 0 } else { (((1u32 << hi.min(16)) - 1) >> lo << lo) as u16 } }
 
 /// The runs of bytes in `bytes`, from the lowest.
 fn runs(bytes: u16) -> Vec<(u64, u64)> {
@@ -561,15 +561,21 @@ fn links(word: u32) -> bool {
 /// Whether the word is `fcvtzs` or `fcvtzu` to a fixed-point number in a general register, which `computes_x` does not know.
 fn to_fixed_point(w: u32) -> bool { w & 0x7f3e_0000 == 0x1e18_0000 }
 
-/// The bytes of SIMD&FP register `r` that a word nothing here follows writes, a bit for each: the bytes it leaves as they were are not its.
-fn written_v(w: u32, r: u8) -> u16 {
+/// The bytes of SIMD&FP register `r` that a word writes which `decode` does not know, a bit for each: the bytes it leaves as they were are not its.
+pub(crate) fn written_v(w: u32, r: u8) -> u16 {
+    let lane = |first: u8, size: u8| span(first.into(), u64::from(first) + u64::from(size));
     if let Some(s) = structures(w) {
         if !s.load || r.wrapping_sub((w & 31) as u8) & 31 >= s.regs { return 0; }
-        return s.lane.map_or(span(0, 16), |(first, size)| span(first.into(), u64::from(first) + u64::from(size)));
+        return s.lane.map_or(span(0, 16), |(first, size)| lane(first, size));
     }
-    // A conversion to an integer or a fixed-point number names a general register where the others name a SIMD&FP one.
-    let computed = computes_v(w, r) && !computes_x(w, r) && !to_fixed_point(w);
-    if !computed && !loads_v(w, r) { return 0; }
+    if (w & 31) as u8 != r { return 0; }
+    if let Some(LaneMove { rd: Reg::V(_), fills: Fills::Lane(first), size, .. }) = lane_move(w) { return lane(first, size); }
+    // A literal load, or data processing. fcmp and fccmp have flag bits where the others name a register, and a conversion to an integer or a fixed-point
+    // number names a general one.
+    let literal = w & 0x3f00_0000 == 0x1c00_0000;
+    let compares = w & 0xff20_fc07 == 0x1e20_2000 || w & 0xff20_0c00 == 0x1e20_0400;
+    let computes = (w >> 25) & 7 == 7 && !compares && !computes_x(w, r) && !to_fixed_point(w);
+    if !literal && !computes { return 0; }
     // The narrowing words fill the lower half and zero the upper, or with bit 30 set (`xtn2`) fill the upper and leave the lower: xtn, sqxtun, sqxtn and
     // uqxtn, fcvtn, fcvtxn and bfcvtn; addhn, raddhn, subhn and rsubhn; and the shifts right by an immediate (`shrn`) that narrow.
     let narrows = w & 0x9f3e_0c00 == 0x0e20_0800 && matches!((w >> 12) & 0x1f, 0b10010 | 0b10100 | 0b10110)
@@ -1947,6 +1953,7 @@ mod tests {
             (0x0d409040u32, 0, 4, 8, "ld1 {v0.s}[1], [x2]"), (0x0d409040, 0, 0, 16, "the same, with other bytes of v0"), (0x0d60105f, 0, 4, 5, "ld2 {v31.b, v0.b}[4], [x2]"),
             (0x4d40c840, 0, 12, 16, "ld1r {v0.4s}, [x2]"), (0x0d60c040, 1, 0, 1, "ld2r {v0.8b, v1.8b}, [x2]"), (0x0d60c040, 1, 8, 16, "which zeroes the upper half"),
             (0x0c407040, 0, 8, 16, "ld1 {v0.8b}, [x2] does too"), (0x4c400840, 3, 0, 4, "ld4 {v0.4s, v1.4s, v2.4s, v3.4s}, [x2]"),
+            (0x4c40a040, 1, 0, 16, "ld1 {v0.16b, v1.16b}, [x2]"),
             (0x4e212820, 0, 8, 16, "xtn2 v0.16b, v1.8h"), (0x4e212820, 0, 0, 16, "the same, with the lower half"), (0x0e212820, 0, 0, 8, "xtn v0.8b, v1.8h"),
             (0x6e213820, 0, 0, 8, "shll2 v0.8h, v1.16b, #8"), (0x6e220020, 0, 0, 8, "uaddl2 v0.8h, v1.16b, v2.16b"), (0x4e22e020, 0, 0, 8, "pmull2 v0.8h, v1.16b, v2.16b"),
             (0x4f09a420, 0, 0, 8, "sshll2 v0.8h, v1.16b, #1"), (0x4e617820, 0, 0, 8, "fcvtl2 v0.2d, v1.4s"), (0x9e42f020, 0, 0, 8, "scvtf d0, x1, #4"),
@@ -1956,6 +1963,7 @@ mod tests {
             (0x0d409040u32, 0, 0, 4, "ld1 {v0.s}[1], [x2]"), (0x0d409040, 0, 8, 16, "the same, above the lane"), (0x0d409040, 1, 0, 16, "the same, in the next register"),
             (0x0d60105f, 0, 5, 6, "ld2 {v31.b, v0.b}[4], [x2]"), (0x0d60105f, 1, 0, 16, "the same, past the second register"), (0x4d40c840, 1, 0, 16, "ld1r {v0.4s}, [x2]"),
             (0x0d60c040, 2, 0, 16, "ld2r {v0.8b, v1.8b}, [x2]"), (0x0c407040, 1, 0, 16, "ld1 {v0.8b}, [x2]"), (0x4c007040, 0, 0, 16, "st1 {v0.16b}, [x2]"),
+            (0x4c400840, 4, 0, 16, "ld4 {v0.4s, v1.4s, v2.4s, v3.4s}, [x2]"), (0x4c40a040, 2, 0, 16, "ld1 {v0.16b, v1.16b}, [x2]"),
             // the narrowing words that fill the upper half
             (0x4e212820, 0, 0, 8, "xtn2 v0.16b, v1.8h"), (0x6e612820, 0, 0, 8, "sqxtun2 v0.8h, v1.4s"), (0x4ea14820, 0, 0, 8, "sqxtn2 v0.4s, v1.2d"), (0x4e616820, 0, 0, 8, "fcvtn2 v0.4s, v1.2d"),
             (0x6e616820, 0, 0, 8, "fcvtxn2 v0.4s, v1.2d"), (0x4f1d8420, 0, 0, 8, "shrn2 v0.8h, v1.4s, #3"), (0x6f0e9c20, 0, 0, 8, "uqrshrn2 v0.16b, v1.8h, #2"),
@@ -3849,6 +3857,19 @@ mod tests {
         let half: Words = &[(mov(1, 1), &[(1, 1)]), (0x72a0_0041, &[(1, 0x2_0001)]), (0xb900_0be1, &[]), (0x7940_17e8, &[(8, 2)]), (0x9000_0006, &[(6, 0x4000)]), (0x9100_40c6, &[(6, 0x4010)])];
         let s = beside_a_reload(&[0xf940_17ea], 2, half).then(0x9b0a_7d09, &[(9, 4)]);
         assert_eq!(held_pair(s.then(0x7869_68c0, &[(0, 0x3230)]), 0, 2), None);
+    }
+
+    #[test]
+    fn a_register_that_arithmetic_made_is_no_reload_and_the_number_is_the_other_factor() {
+        // The number 2, whose entry in a table of pairs is at twice 2, and a formatter that divides by 100 the long way, with the 100 put away on the stack:
+        // mov w11, #39323; mov w13, #2; mov w10, #41; ldr w22, [sp, #32]; ubfx w14, w22, #0, #16; mov w12, #10; mov w8, #2 (the number);
+        // mul w9, w10, w8; lsr w9, w9, #12; msub w7, w9, w14, w8; adrp x6; add x6, x6, #16; mul w19, w7, w13; ldrh w0, [x6, x19]
+        let s = Seq::new(&[(31, 0x8000)]).then(mov(11, 39323), &[(11, 39323)]).then(mov(13, 2), &[(13, 2)]).then(mov(10, 41), &[(10, 41)])
+            .then(0xb940_23f6, &[(22, 100)]).then(0x5300_3ece, &[(14, 100)]).then(mov(12, 10), &[(12, 10)]).then(mov(8, 2), &[(8, 2)])
+            .then(0x1b08_7d49, &[(9, 82)]).then(0x530c_7d29, &[(9, 0)]).then(0x1b0e_a127, &[(7, 2)]).then(0x9000_0006, &[(6, 0x4000)]).then(0x9100_40c6, &[(6, 0x4010)])
+            .then(0x1b0d_7cf3, &[(19, 4)]).then(0x7873_68c0, &[(0, 0x3230)]);
+        // The 2 that scales the pair equals the number too, and w7 beside it is what the division left: the number is the 2 that the division was of.
+        assert_eq!(held_pair(s, 0, 2), Some(Held::Constant(constant(6, 2, 4))));
     }
 
     #[test]

@@ -4,6 +4,7 @@
 
 use crate::a64::{decode, effective_address, writes_back, Insn, Reg};
 use crate::json::J;
+use crate::slice::{span, written_v};
 
 /// The size of a value of a primitive Rust type, as a last-write watch needs it; `None` for anything else.
 pub fn primitive_size(rust_type: &str) -> Option<u64> {
@@ -492,27 +493,6 @@ pub(crate) fn loads_x(word: u32, r: u8) -> bool {
     word & 0x3b00_0000 == 0x1800_0000 && (word >> 26) & 1 == 0 && rt == r
 }
 
-/// Whether an instruction retrace does not decode loads into SIMD&FP register `r`: structure loads (`ld1`..`ld4`,
-/// `ld1r`), which fill up to four registers from `Rt`, and literal loads.
-pub(crate) fn loads_v(word: u32, r: u8) -> bool {
-    let rt = word & 31 == u32::from(r);
-    let multiple = word & 0xbf40_0000 == 0x0c40_0000;
-    let structure = multiple || word & 0xbf40_0000 == 0x0d40_0000;
-    // How many registers from Rt: by the opcode for the multiple-structure forms, at most four for the others.
-    let count = if multiple { match (word >> 12) & 0xf { 0b0111 => 1, 0b1010 | 0b1000 => 2, 0b0110 | 0b0100 => 3, _ => 4 } } else { 4 };
-    let filled = u32::from(r).wrapping_sub(word & 31) & 31 < count;
-    let literal = word & 0x3b00_0000 == 0x1800_0000 && (word >> 26) & 1 == 1;
-    (rt && literal) || (structure && filled)
-}
-
-/// Whether the instruction names SIMD&FP register `r` as its destination: a SIMD or FP data-processing word whose
-/// `Rd` field is `r`.
-pub(crate) fn computes_v(word: u32, r: u8) -> bool {
-    // fcmp and fccmp have flag bits where a destination would be.
-    let compare = word & 0xff20_fc07 == 0x1e20_2000 || word & 0xff20_0c00 == 0x1e20_0400;
-    (word >> 25) & 7 == 7 && !compare && word & 31 == u32::from(r)
-}
-
 /// Follow the `size` bytes at `a0`, which the store at window index `s` wrote, backwards through registers, spills,
 /// copies and moves to the memory they were read from, or to the instruction that computed them. The window's
 /// instructions all ran on one thread, in order.
@@ -592,7 +572,7 @@ pub fn walk(steps: &[Step], s: usize, a0: u64, size: u64, places: &mut Vec<(usiz
             }
             Insn::Other => match loc.reg {
                 Reg::X(r) => if steps[i].x[r as usize] != steps[i + 1].x[r as usize] || computes_x(steps[i].word, r) || loads_x(steps[i].word, r) { return Ok(end(first, Walk::Computed { at: i })); },
-                Reg::V(r) => if computes_v(steps[i].word, r) || loads_v(steps[i].word, r) { return Ok(end(first, Walk::Computed { at: i })); },
+                Reg::V(r) => if written_v(steps[i].word, r) & span(loc.off, loc.off + size) != 0 { return Ok(end(first, Walk::Computed { at: i })); },
             },
         }
     }
@@ -957,6 +937,28 @@ mod tests {
     }
 
     #[test]
+    fn walk_passes_a_word_that_left_the_followed_lanes_as_they_were() {
+        // ldr q1, [x8]; <word>; str q1, [x0], followed from each of the four lanes, and which of them the word writes, a bit each
+        for (word, written, asm) in [
+            (0x1e38_0041u32, 0u32, "fcvtzs w1, s2"), (0x9e59_f041, 0, "fcvtzu x1, d2, #4"), (0x0e04_3c41, 0, "umov w1, v2.s[0]"),
+            (0x0d40_8040, 0, "ld1 {v0.s}[0], [x2]"), (0x4c40_7040, 0, "ld1 {v0.16b}, [x2]"), (0x0d00_8041, 0, "st1 {v1.s}[0], [x2]"), (0x1e21_2040, 0, "fcmp s2, s1"),
+            (0x1800_0101, 0, "ldr w1, <literal>"),
+            (0x0d40_8041, 0b0001, "ld1 {v1.s}[0], [x2]"), (0x0d40_9041, 0b0010, "ld1 {v1.s}[1], [x2]"), (0x4e04_1c41, 0b0001, "ins v1.s[0], w2"),
+            (0x6e1c_0441, 0b1000, "ins v1.s[3], v2.s[0]"), (0x9eaf_0041, 0b1100, "fmov v1.d[1], x2"), (0x4ea1_2841, 0b1100, "xtn2 v1.4s, v2.2d"),
+            (0x0ea1_2841, 0b1111, "xtn v1.2s, v2.2d"), (0x4e04_0c41, 0b1111, "dup v1.4s, w2"), (0x4d40_c841, 0b1111, "ld1r {v1.4s}, [x2]"),
+            (0x9c00_0101, 0b1111, "ldr q1, <literal>"), (0x4ea2_8421, 0b1111, "add v1.4s, v1.4s, v2.4s"),
+        ] {
+            let w = steps(&[0x3dc0_0101, word, 0x3d80_0001], |_, _| {});
+            for lane in 0..4 {
+                let there = Walk::Mem { addr: 0x9000 + 4 * lane, at: 0 };
+                assert_eq!(walk(&w, 2, 0x7000 + 4 * lane, 4), Ok(if written >> lane & 1 == 1 { Walk::Computed { at: 1 } } else { there }), "{asm}: lane {lane}");
+            }
+            // Eight bytes, of which the word may have written half
+            assert_eq!(walk(&w, 2, 0x7000, 8), Ok(if written & 3 != 0 { Walk::Computed { at: 1 } } else { Walk::Mem { addr: 0x9000, at: 0 } }), "{asm}: the lower half");
+        }
+    }
+
+    #[test]
     fn the_writers_that_are_not_arithmetic_are_named() {
         // Each word beside the assembly that clang produced it from.
         assert!(computes_x(0x9e780000, 0)); // fcvtzs x0, d0
@@ -983,10 +985,6 @@ mod tests {
         assert!(loads_x(0xc8a07c41, 0) && !loads_x(0xc8a07c41, 1), "cas x0, x1, [x2] writes x0 and reads x1");
         assert!(loads_x(0xc8250440, 5) && !loads_x(0xc8250440, 1), "stxp w5, x0, x1, [x2] reports a status in w5");
         assert!(!loads_x(0xc89f7c20, 0), "stllr x0, [x1] writes no register");
-        // ld1 { v0.16b, v1.16b }, [x1] fills v0 and v1; the single-register form fills v0; ld4 fills v0 to v3.
-        assert!(loads_v(0x4c40a020, 0) && loads_v(0x4c40a020, 1) && !loads_v(0x4c40a020, 2));
-        assert!(loads_v(0x4c407020, 0) && !loads_v(0x4c407020, 1));
-        assert!(loads_v(0x4c400020, 3) && !loads_v(0x4c400020, 4));
     }
 
     #[test]

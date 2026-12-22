@@ -394,9 +394,10 @@ pub const LTO: &str = concat!(env!("OUT_DIR"), "/lto");
 pub const LTO_NE: &str = concat!(env!("OUT_DIR"), "/lto_ne");
 /// M67: `OPERAND` built `-g -C opt-level=3`, which passes `assert_failed` only the addresses it does not know.
 pub const OPERAND_O: &str = concat!(env!("OUT_DIR"), "/operand_o");
-/// M67: a program whose failing assert is on a value whose past holds something `explain` does not follow, by mode: `ones`, `drifted`, `beside`, `lane` and
-/// `part` (see the source's header).
+/// M67: a program whose failing assert is on a value whose past holds something `explain` does not follow, by mode (see the source's header).
 pub const UNFOLLOWED: &str = concat!(env!("OUT_DIR"), "/unfollowed");
+/// M67: `UNFOLLOWED` built `-g -O` and without the `cas` instructions.
+pub const UNFOLLOWED_O: &str = concat!(env!("OUT_DIR"), "/unfollowed_o");
 /// M65: the process outside the program for `tcp_dyn`'s child modes.
 pub const TCP_PEER_DYN: &str = concat!(env!("OUT_DIR"), "/tcp_peer_dyn");
 /// M66: a program that waits on another program (`TCP_PEER_DYN`, its path the next argument), by mode: `ctlshape`, `pumpread`,

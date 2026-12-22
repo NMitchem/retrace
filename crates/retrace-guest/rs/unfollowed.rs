@@ -10,13 +10,25 @@
 //   unfollowed below     the same (HELD, BELOW), and then one is added to the field (ONEMORE)
 //   unfollowed swapped   the field (KEPT) is compared with 0 by an instruction that would have put a 7 there (SWAP), and does not say whether it did; then
 //                        one is added (PLUS)
+//   unfollowed converted one is added (MADE), and the struct is copied through a vector register; between the load and the store of it, a number is converted
+//                        to an integer in the general register of the same number (CONVERTED)
+//   unfollowed filled    the same (SET), and one lane of the vector register before it is loaded (FILLED)
+//   unfollowed replaced  the same (WHOLE), and another lane of the same register is replaced (REPLACED)
+//   unfollowed refused   a `compare_exchange` finds another number than it asks for (REFUSED) and leaves the one that is there; then one is added (ADDED)
+//   unfollowed exchanged a `compare_exchange` finds the number it asks for and puts another there (EXCHANGED); then one is added (AFTER)
 //   unfollowed part      a part of the string "0123456789", whose address is read from memory, is copied (COPIED); it reads as a table of digits does
 use std::hint::black_box;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 struct Reply { status: u32, items: usize }
 
 #[repr(C)]
 struct Row { lanes: [u32; 8], count: u32 }
+
+/// The size of a vector register, with the number in its first lane.
+#[repr(C)]
+#[derive(Default)]
+struct Quad { count: u32, rest: [u32; 3] }
 
 #[inline(never)]
 fn ones(mask: u64) -> String {
@@ -73,9 +85,47 @@ fn below(n: u32) -> u32 {
 fn swapped(n: u32) -> u32 {
     let mut r = Row { lanes: [0; 8], count: 0 };
     r.count = n; // KEPT
-    unsafe { std::arch::asm!("cas wzr, {v:w}, [{to}]", v = in(reg) 7u32, to = in(reg) &raw mut r.count) } // SWAP
+    unsafe { std::arch::asm!(".arch_extension lse", "cas wzr, {v:w}, [{to}]", v = in(reg) 7u32, to = in(reg) &raw mut r.count) } // SWAP
     let r = black_box(&r);
     r.count + 1 // PLUS
+}
+
+#[inline(never)]
+fn converted(n: u32) -> u32 {
+    let (mut from, mut to) = (Quad::default(), Quad::default());
+    from.count = n + 1; // MADE
+    unsafe { std::arch::asm!("ldr q1, [{f}]", "fcvtzs w1, s2", "str q1, [{t}]", f = in(reg) &raw const from, t = in(reg) &raw mut to, in("s2") 3f32, out("x1") _, out("v1") _) } // CONVERTED
+    black_box(&to).count
+}
+
+#[inline(never)]
+fn filled(n: u32) -> u32 {
+    let (mut from, mut to) = (Quad::default(), Quad::default());
+    from.count = n + 1; // SET
+    unsafe { std::arch::asm!("ldr q1, [{f}]", "ld1 {{v0.s}}[0], [{o}]", "str q1, [{t}]", f = in(reg) &raw const from, o = in(reg) &7u32, t = in(reg) &raw mut to, out("v0") _, out("v1") _) } // FILLED
+    black_box(&to).count
+}
+
+#[inline(never)]
+fn replaced(n: u32) -> u32 {
+    let (mut from, mut to) = (Quad::default(), Quad::default());
+    from.count = n + 1; // WHOLE
+    unsafe { std::arch::asm!("ldr q1, [{f}]", "mov v1.s[2], {v:w}", "str q1, [{t}]", f = in(reg) &raw const from, v = in(reg) 7u32, t = in(reg) &raw mut to, out("v1") _) } // REPLACED
+    black_box(&to).count
+}
+
+#[inline(never)]
+fn refused(n: u32) -> u32 {
+    let count = AtomicU32::new(n);
+    let _ = black_box(&count).compare_exchange(5, 7, Relaxed, Relaxed); // REFUSED
+    count.load(Relaxed) + 1 // ADDED
+}
+
+#[inline(never)]
+fn exchanged(n: u32) -> u32 {
+    let count = AtomicU32::new(5);
+    let _ = black_box(&count).compare_exchange(5, n, Relaxed, Relaxed); // EXCHANGED
+    count.load(Relaxed) + 1 // AFTER
 }
 
 #[inline(never)]
@@ -96,6 +146,11 @@ fn main() {
         "lane" => assert_eq!(lane(black_box(49)), "s=48"),
         "below" => assert_eq!(below(black_box(48)), 48),
         "swapped" => assert_eq!(swapped(black_box(48)), 48),
+        "converted" => assert_eq!(converted(black_box(48)), 48),
+        "filled" => assert_eq!(filled(black_box(48)), 48),
+        "replaced" => assert_eq!(replaced(black_box(48)), 48),
+        "refused" => assert_eq!(refused(black_box(48)), 48),
+        "exchanged" => assert_eq!(exchanged(black_box(48)), 48),
         "part" => assert_eq!(part(black_box(&texts)[0]), "s=1235"),
         _ => panic!("unknown mode"),
     }
