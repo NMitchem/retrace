@@ -51,6 +51,35 @@ for the 16-byte field. `last-write` finds `app.insert` by name because the progr
 The loop is cheap. A recorded run of `visits` takes 0.33 s, so at 1 crash in 5 it catches one in under 2
 seconds, on average. Then the failing run stays on disk, and you can ask it anything, as often as you like.
 
+## Example: a wrong status from a server
+
+[`examples/orders`](examples/orders) is a small HTTP server in Rust and a test that starts it, posts one order and
+expects status 200. The test gets 201, and all `cargo test` can say is `left: 201`, `right: 200`. The number was
+made in the server, a different process from the test. Run the test under `retrace test`:
+
+```console
+$ cp -R "$(brew --prefix)/share/retrace/examples/orders" . && cd orders
+$ CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER="retrace test" cargo test
+...
+retrace: panic on thread 1 at (462, 12277)
+retrace:   left: 201
+retrace:   right: 200
+...
+retrace:   parsed from the text "201" in core::num::<impl u16>::from_ascii_radix, called from orders::an_order_is_accepted at /Users/you/orders/tests/orders.rs:26
+...
+retrace:   it came from another program over 127.0.0.1:55536 <-> 127.0.0.1:55535, byte 11 of what it sent; its recording is /Users/you/orders/target/retrace/orders-3aa8dd4e8f1b7fdf.24139.child-24209.retrace
+retrace:   in that recording: sent by sendto (133) on thread 0, (434, 0) at /Users/you/orders/src/main.rs:29
+...
+retrace:   201 was written as text in <u16 as core::fmt::Display>::fmt, called from orders::handle at /Users/you/orders/src/main.rs:28
+retrace:   201 was computed from 200, the value the assert expected, at /Users/you/orders/src/main.rs:24
+retrace:     in orders::handle on thread 0, (433, 6724)
+...
+```
+
+Line 24 of the server is `reply.status += 1;`. It was meant to count the item, and it adds to the status. retrace
+recorded the test and the server the test started, then followed the 201 from the failed assert over the connection
+to that addition.
+
 ## Install
 
 ```sh
@@ -58,7 +87,7 @@ brew install nmitchem/retrace/retrace
 ```
 
 You'll need macOS 26 or 27 on Apple Silicon and the Command Line Tools (`xcode-select --install`). No root, and
-SIP stays on. The demo above is installed in `$(brew --prefix)/share/retrace/examples`.
+SIP stays on. Both examples above are installed in `$(brew --prefix)/share/retrace/examples`.
 
 To teach Claude Code when to reach for retrace, and how:
 
@@ -76,7 +105,7 @@ lines to paste into `AGENTS.md`.
 retrace record ./prog args        # run it once, recorded, into prog.retrace
 retrace debug prog.retrace        # how it ended: the crash or panic, its thread and backtrace
 retrace debug prog.retrace --script 'last-write counter'   # which line last wrote a global (or an address)
-retrace debug prog.retrace --script explain                 # a failed assert: the line that wrote the bad value
+retrace debug prog.retrace --script explain                 # a failed assert: the line that wrote or computed the bad value
 retrace lldb prog.retrace         # lldb, with reverse-continue and reverse-step
 CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER="retrace record" cargo test   # record every test binary
 CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER="retrace test" cargo test   # record every test; a failure explains itself
