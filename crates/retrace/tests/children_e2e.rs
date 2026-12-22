@@ -1008,6 +1008,8 @@ fn has_exit(path: &std::path::Path, at: &mut u64) -> bool {
     assert!(!events.iter().any(|e| matches!(e, retrace_trace::Event::Exit { .. })), "its ending is cut off");
     let v = summary_json(&child);
     assert_eq!(v["ended"]["kind"], "killed", "the kill landed in the final snapshot: {v}");
+    let listed = summary_json(&parent);
+    assert!(listed["children"][0]["ended"].as_str().unwrap().starts_with("killed by the program that started it"), "{listed}");
     let replayed = replay(&child);
     assert_eq!(replayed.code, Some(4), "{}", replayed.stderr);
     assert!(replayed.stderr.contains(&format!("where its process was killed by the program that started it ({}", parents[0])),
