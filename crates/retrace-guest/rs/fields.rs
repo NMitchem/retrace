@@ -22,6 +22,11 @@
 //   fields nextkind one more (NEXTKIND) than a member of the bitfield of `kind`, which is 1
 //   fields block    one more than a member of the bitfield of `kind`, which is copied with 12 bytes beside it before that
 //   fields rest     one more (REST) than the first four of those 12 bytes
+//   fields year     a struct of three fields that is passed in one register: 1 is added to a year (YEAR), which is the lower half of it
+//   fields years    the same, where the years of two structs are added
+//   fields months   the same, and the assert is on the month
+//   fields major    a sum of the lower of two bytes that an optimised build has in one constant of the code (0xb04)
+//   fields minor    the same of the higher
 use std::hint::black_box;
 use std::net::Ipv4Addr;
 
@@ -114,6 +119,25 @@ struct Pair { a: u32, b: u32 }
 fn paired(n: &u32) -> Pair {
     let b = *n + 20;
     Pair { a: 7, b }
+}
+
+#[inline(never)]
+fn next_year(from: Date) -> Date {
+    let year = from.year + 1; // YEAR
+    Date { year, month: from.month, day: from.day }
+}
+
+#[inline(never)]
+fn since(by: Date, from: Date) -> Date {
+    let year = by.year + from.year;
+    Date { year, month: by.month + from.month, day: by.day + from.day }
+}
+
+struct Version { major: u8, minor: u8, patch: u8 }
+
+#[inline(never)]
+fn both(a: Version, b: Version) -> Version {
+    Version { major: a.major + b.major, minor: a.minor + b.minor, patch: a.patch + b.patch }
 }
 
 fn main() {
@@ -210,6 +234,25 @@ fn main() {
             pause();
             if mode == "block" { assert_eq!(unsafe { kind_after_a_copy(black_box(&block)) }, 4, "the kind after"); }
             assert_eq!(unsafe { rest_after_a_copy(black_box(&block)) }, 4, "the number after");
+        }
+        "year" => {
+            pause();
+            let d = black_box(next_year(date_from));
+            assert_eq!(d.year, 2027, "the year, beside {} and {}", d.month, d.day);
+        }
+        "years" | "months" => {
+            let epoch = black_box(Date { year: 1970, month: 1, day: 2 });
+            pause();
+            let d = black_box(since(date_from, epoch));
+            if mode == "months" { assert_eq!(d.month, 6, "the month, beside {} and {}", d.year, d.day); }
+            assert_eq!(d.year, 2025, "the year, beside {} and {}", d.month, d.day);
+        }
+        "major" | "minor" => {
+            pause();
+            // Through a pointer, so that the optimiser does not know the sums.
+            let v = black_box(black_box(both as fn(Version, Version) -> Version)(Version { major: 4, minor: 11, patch: 0 }, Version { major: 1, minor: 2, patch: 0 }));
+            if mode == "major" { assert_eq!(v.major, 6, "the major version, beside {}", v.minor); }
+            assert_eq!(v.minor, 12, "the minor version, beside {} and {}", v.major, v.patch);
         }
         _ => panic!("no such mode: {}", mode),
     }

@@ -8,7 +8,7 @@
 use super::*;
 use crate::bits::low;
 use crate::explain::Step;
-use crate::made::{self, Given, Made, Num, Source, Value, Why};
+use crate::made::{self, Bottom, Given, Made, Num, Source, Value, Why};
 use crate::slice::{self, address_seed, trace_back, trace_bits, Constant, End, Held, Input, Live, Of, Part, Trace, Whole};
 use std::collections::{BTreeSet, HashMap};
 
@@ -172,6 +172,8 @@ struct Settled {
     trace: Trace,
     inputs: Vec<(Input, Vec<u8>)>,
     constants: Vec<Constant>,
+    /// Of each input that is the lowest bytes of a word that is not known to have been one number: the word.
+    bottoms: Vec<(Source, Bottom)>,
     /// The inputs of the trace that came from `inputs`: those, and the entries of tables whose index did.
     through: Vec<Input>,
     /// The value is an entry of a table in the code, which the load at this step read.
@@ -180,6 +182,27 @@ struct Settled {
     bases: HashMap<usize, Vec<usize>>,
     /// Bits of the value share a byte with others, and whether those are of the same number is not known: nothing is said of what it was made of.
     shared: bool,
+}
+
+impl Settled {
+    /// The word that `given` is the lowest bytes of. Two constants that one instruction loaded are not told apart, and then neither is said to be of one.
+    fn bottom(&self, given: &Given) -> Option<&Bottom> {
+        if let Source::Constant { at } = given.source { if self.constants.iter().filter(|c| c.at == at).count() > 1 { return None; } }
+        self.bottoms.iter().find(|(source, _)| *source == given.source).map(|(_, b)| b)
+    }
+
+    /// What the text says of an input after its value. What the assert expected comes first, as it is said of the input and not of the word it is in.
+    fn notes(&self, given: &Given) -> String {
+        let expected = if given.expected { ", the value the assert expected" } else { "" };
+        format!("{expected}{}", self.bottom(given).map_or(String::new(), |b| format!(", {}", b.said())))
+    }
+}
+
+/// The value that `c` has in `bits`, which are not none, and how many of its lowest bytes those are, where they are those.
+fn taken(c: Constant, bits: u64) -> (Constant, Option<usize>) {
+    let (first, last) = (bits.trailing_zeros(), 64 - bits.leading_zeros());
+    let part = Constant { value: (c.value & bits) >> first, size: u64::from((last - first).div_ceil(8)).next_power_of_two(), ..c };
+    (part, (bits == low(last) && last % 8 == 0).then_some(last as usize / 8))
 }
 
 /// Where a step of the answer is.
@@ -407,9 +430,8 @@ impl Exec {
                 let constant = matches!(given.source, Source::Constant { .. });
                 let changed = slice::changed_at(&w.steps, &trail, &s.trace.parts, made::le(&given.bytes).unwrap_or(0), f.word(), f.bytes.len() as u64, constant);
                 let at = match changed { Some(i) => { let k = w.k(i); self.place(&w, k)? } None => self.made_at(&w, &s, &computing)? };
-                let (a, b, l) = (&f.shown, &given.shown, at.at());
-                if given.expected { line(out, format_args!("retrace:   {a} was computed from {b}, the value the assert expected,{l}"))?; }
-                else { line(out, format_args!("retrace:   {a} was computed from {b}{l}"))?; }
+                let notes = s.notes(&given);
+                line(out, format_args!("retrace:   {} was computed from {}{notes}{}{}", f.shown, given.shown, if notes.is_empty() { "" } else { "," }, at.at()))?;
                 self.under(&w, &at, out)?;
                 let input = self.input(&w, &s, &given)?.1;
                 let lines = self.lines(&w, &s, &computing, &at);
@@ -428,7 +450,7 @@ impl Exec {
                 for (i, given) in givens.iter().enumerate() {
                     if i == INPUTS_SHOWN { line(out, format_args!("retrace:     and {} more", givens.len() - INPUTS_SHOWN))?; }
                     let (said, input) = self.input(&w, &s, given)?;
-                    if i < INPUTS_SHOWN { line(out, format_args!("retrace:     {said}{}", if given.expected { ", the value the assert expected" } else { "" }))?; }
+                    if i < INPUTS_SHOWN { line(out, format_args!("retrace:     {said}{}", s.notes(given)))?; }
                     inputs.push(input);
                 }
                 self.under(&w, &at, out)?;
@@ -530,6 +552,7 @@ impl Exec {
     /// An input as the text lists it and as the JSON does.
     fn input(&mut self, w: &Window, s: &Settled, given: &Given) -> Result<(String, J), String> {
         let mut v = vec![("value", J::Str(given.shown.clone())), ("expected", J::Bool(given.expected))];
+        if let Some(b) = s.bottom(given) { v.push(("of", J::Obj(vec![("value", J::Str(b.value.clone())), ("size", J::UInt(b.size))]))); }
         match given.source {
             Source::Memory(i) => {
                 v.splice(0..0, [("address", hex(i.addr)), ("size", J::UInt(i.size))]);
@@ -785,8 +808,9 @@ impl Exec {
     }
 
     /// Make the inputs of `trace` that are less than their load read what they are of: all of the word where that was one number (a sum that was made shorter by
-    /// `as u16`), and otherwise the part. `false` where a part shares a byte with bits that can be another value's.
-    fn uncut(&mut self, w: &mut Window, trace: &mut Trace) -> Result<bool, String> {
+    /// `as u16`), and otherwise the part. `false` where a part shares a byte with bits that can be another value's. The parts that are the lowest bytes of their
+    /// word go to `bottoms`, with its size.
+    fn uncut(&mut self, w: &mut Window, trace: &mut Trace, bottoms: &mut Vec<(Input, u64)>) -> Result<bool, String> {
         // Looking into what a word was takes nothing from what the trace itself may go back.
         let (mut spent, mut looked) = (0, 0);
         for part in std::mem::take(&mut trace.cut) {
@@ -802,6 +826,7 @@ impl Exec {
             let number = input.float || looked < CUT_MAX && { looked += 1; self.was_a_number(&mut spent, (w.n, w.k(input.at)), (addr, size), bits as u64)? };
             if !number && !apart { return Ok(false); }
             if number { for have in trace.inputs.iter_mut().filter(|have| **have == input) { (have.addr, have.size) = (addr, size); } }
+            else if input.addr == addr { bottoms.push((input, size)); }
         }
         let mut seen = std::collections::HashSet::new();
         trace.inputs.retain(|i| seen.insert((i.addr, i.size)));
@@ -809,25 +834,21 @@ impl Exec {
     }
 
     /// The part of constant `c` that the value was made of, where the code can have put several values in it: 500 of the 0x601f4 that is a struct of two. `None`
-    /// where it shares a byte with bits that can be another value's.
-    fn part_of(&self, w: &Window, trace: &Trace, c: Constant) -> Option<Constant> {
+    /// where it shares a byte with bits that can be another value's. With it, how many of the lowest bytes of `c` it is, where it is those.
+    fn part_of(&self, w: &Window, trace: &Trace, c: Constant) -> Option<(Constant, Option<usize>)> {
         let word = low(8 * c.size as u32);
         // What an instruction set in its place (`orr w8, w8, #0x50`) is the part already, and not all that is in the register.
         let whole = !c.float && slice::result(&w.steps, c.at).is_some_and(|v| v & word == c.value);
-        let Some(part) = trace.parts.get(&c.at).map(|p| p & word).filter(|&p| p != 0 && whole) else { return Some(c) };
+        let Some(part) = trace.parts.get(&c.at).map(|p| p & word).filter(|&p| p != 0 && whole) else { return Some((c, None)) };
         let first = part.trailing_zeros();
-        if c.value & !part == 0 && first == 0 { return Some(c); }
-        let taken = |bits: u64| {
-            let (first, last) = (bits.trailing_zeros(), 64 - bits.leading_zeros());
-            Constant { value: (c.value & bits) >> first, size: u64::from((last - first).div_ceil(8)).next_power_of_two(), ..c }
-        };
+        if c.value & !part == 0 && first == 0 { return Some((c, None)); }
         let pc = w.steps[c.at].pc;
         let bytes = (0..8).map(|b| 0xff << (8 * b)).filter(|b| part & b != 0).sum::<u64>();
         let rust = self.is_rust(w.n, pc);
         // It was put beside others on its way, and is a member of a struct or, but for Rust, of a bitfield.
-        if (part == bytes || !rust) && !trace.packed.is_empty() { return Some(taken(part)); }
-        if self.optimised(pc) == Some(false) { return Some(c); }
-        (part == bytes || rust).then(|| taken(bytes))
+        if (part == bytes || !rust) && !trace.packed.is_empty() { return Some(taken(c, part)); }
+        if self.optimised(pc) == Some(false) { return Some((c, None)); }
+        (part == bytes || rust).then(|| taken(c, bytes))
     }
 
     /// Trace `live` back from just before the step at `end`, and settle each input: read what its load read; take memory that nothing wrote at an address
@@ -835,9 +856,10 @@ impl Exec {
     fn settle(&mut self, w: &mut Window, end: u64, live: Live, f: &Followed) -> Result<Settled, String> {
         'longer: loop {
             let mut trace = self.trace(w, end, &[live])?;
-            let mut s = Settled { inputs: vec![], constants: vec![], through: vec![], table: None, bases: HashMap::new(), shared: false, trace: trace.clone() };
+            let mut s = Settled { inputs: vec![], constants: vec![], bottoms: vec![], through: vec![], table: None, bases: HashMap::new(), shared: false, trace: trace.clone() };
             if trace.end != End::Done { return Ok(s); }
-            if !self.uncut(w, &mut trace)? { return Ok(Settled { shared: true, ..s }); }
+            let mut bottoms = Vec::new();
+            if !self.uncut(w, &mut trace, &mut bottoms)? { return Ok(Settled { shared: true, ..s }); }
             let k0 = w.k0;
             let alone = trace.inputs.len() == 1;
             let mut todo = trace.inputs.clone();
@@ -860,7 +882,7 @@ impl Exec {
                         return Ok(s);
                     }
                 }
-                if !self.uncut(w, &mut address)? { return Ok(Settled { shared: true, ..s }); }
+                if !self.uncut(w, &mut address, &mut bottoms)? { return Ok(Settled { shared: true, ..s }); }
                 entries.push((input, address.inputs.clone()));
                 for (i, bits) in address.parts { *trace.parts.entry(i).or_insert(0) |= bits; }
                 for i in address.inputs { if !seen.contains(&i) { seen.push(i); todo.push(i); } }
@@ -870,11 +892,18 @@ impl Exec {
                 }
             }
             memory.sort_by_key(|i| (i.at, i.addr));
-            let reads: Vec<(u64, u64, u64)> = memory.iter().chain(&literals).map(|i| (w.k(i.at), i.addr, i.size)).collect();
+            bottoms.retain(|(i, _)| memory.contains(i) || literals.contains(i));
+            let reads: Vec<(u64, u64, u64)> = memory.iter().chain(&literals).map(|i| (i, i.size)).chain(bottoms.iter().map(|(i, size)| (i, *size))).map(|(i, size)| (w.k(i.at), i.addr, size)).collect();
             let mut bytes = self.read_there(w, &reads)?;
+            for ((i, _), word) in bottoms.iter().zip(bytes.split_off(memory.len() + literals.len())) {
+                let source = if literals.contains(i) { Source::Constant { at: i.at } } else { Source::Memory(*i) };
+                s.bottoms.extend(Bottom::new(&word, i.size as usize, f.signed).map(|b| (source, b)));
+            }
             for c in slice::constants(&w.steps, &trace) {
-                let Some(part) = self.part_of(w, &trace, c) else { return Ok(Settled { shared: true, ..s }) };
+                let Some((part, lowest)) = self.part_of(w, &trace, c) else { return Ok(Settled { shared: true, ..s }) };
                 s.constants.push(part);
+                let word = &c.value.to_le_bytes()[..c.size as usize];
+                s.bottoms.extend(lowest.and_then(|low| Bottom::new(word, low, f.signed)).map(|b| (Source::Constant { at: c.at }, b)));
             }
             for (i, b) in literals.iter().zip(bytes.split_off(memory.len())) {
                 s.constants.push(Constant { at: i.at, value: made::le(&b).unwrap_or(0), size: i.size, float: i.float });
@@ -1030,5 +1059,15 @@ mod tests {
         let mut f = Followed::operand("u64", vec![201, 0, 0, 0, 0, 0, 0, 0], None);
         f.narrowed(4);
         assert_eq!((f.bytes.as_slice(), f.ty.as_str(), f.shown.as_str()), (&[201u8, 0, 0, 0][..], "u32", "201"));
+    }
+
+    /// Four bytes that one constant fills: only what starts at its first byte, and is whole bytes, is the bottom of it.
+    #[test]
+    fn a_part_of_a_constant_is_its_lowest_bytes_only_where_it_starts_there() {
+        let c = Constant { at: 3, value: 0x0b04_07e9, size: 4, float: false };
+        let of = |bits| { let (part, lowest) = taken(c, bits); (part.value, part.size, lowest) };
+        assert_eq!([of(0xff), of(0xffff), of(0xff_ffff)], [(0xe9, 1, Some(1)), (0x7e9, 2, Some(2)), (0x4_07e9, 4, Some(3))]);
+        assert_eq!([of(0xff00), of(0xff_0000), of(0xffff_0000)], [(7, 1, None), (4, 1, None), (0xb04, 2, None)]);
+        assert_eq!([of(0xf), of(0xff_00ff)], [(9, 1, None), (0x4_00e9, 4, None)], "a member of a bitfield, and two bytes that are not beside each other");
     }
 }

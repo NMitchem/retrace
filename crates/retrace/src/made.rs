@@ -46,6 +46,25 @@ pub enum Source { Memory(Input), Constant { at: usize } }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Given { pub source: Source, pub bytes: Vec<u8>, pub shown: String, pub expected: bool }
 
+/// The word that an input is the `low` lowest bytes of, where that is not known to have been one number: it can be a number that lost the rest (`500 as u8`),
+/// and it can be a struct that is held in a register. `value` is the word as a number, and `size` its bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bottom { pub value: String, pub size: u64, pub low: u64 }
+
+impl Bottom {
+    /// `None` where the word is the same number as its `low` first bytes, which then is all there is to show.
+    pub fn new(word: &[u8], low: usize, signed: Option<bool>) -> Option<Bottom> {
+        let part = word.get(..low).filter(|part| part.len() < word.len())?;
+        if le(part) == le(word) || Num::read(part, signed) == Num::read(word, signed) { return None; }
+        Some(Bottom { value: show(word, signed, false, false), size: word.len() as u64, low: low as u64 })
+    }
+
+    /// `the low byte of 500`.
+    pub fn said(&self) -> String {
+        match self.low { 1 => format!("the low byte of {}", self.value), n => format!("the low {n} bytes of {}", self.value) }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Made {
     /// The value itself is in the code: the step that makes it, `None` for the zero register.
@@ -687,5 +706,29 @@ mod tests {
         assert_eq!(of(&[(b"7.50", 2), (b"5", 0)]), None, "a digit of a fraction is no digit of a number, though alone it looks like one");
         assert_eq!(of(&[(b"abc", 1)]), None);
         assert_eq!(of(&[]), None);
+    }
+
+    /// 244 of 500 in one byte, 2025 of a date in two, and half of 8 bytes in four.
+    #[test]
+    fn an_input_is_the_low_bytes_of_the_word_it_was_in() {
+        let of = |word: u64, size: usize, low: usize, signed| Bottom::new(&word.to_le_bytes()[..size], low, signed);
+        let said = |word, size, low| of(word, size, low, None).map(|b| b.said());
+        assert_eq!(said(500, 4, 1).as_deref(), Some("the low byte of 500"));
+        assert_eq!(said(0x0b04_07e9, 4, 2).as_deref(), Some("the low 2 bytes of 184813545"));
+        assert_eq!(said(0x7_0000_0005, 8, 4).as_deref(), Some("the low 4 bytes of 30064771077"));
+        assert_eq!([said(500, 2, 1), said(500, 8, 1)], [Some("the low byte of 500".to_string()), Some("the low byte of 500".to_string())]);
+        // The word has the sign that the value has, and where that is not known 4 and 8 bytes can be negative, as an input that is a word is.
+        let minus = 0xffff_fe0c;
+        assert_eq!([None, Some(true), Some(false)].map(|signed| of(minus, 4, 1, signed).unwrap().value), ["-500", "-500", "4294966796"]);
+        assert_eq!(of(500, 4, 1, None), Some(Bottom { value: "500".into(), size: 4, low: 1 }));
+    }
+
+    /// Where the part is all that the word holds, there is one number to show.
+    #[test]
+    fn an_input_that_is_the_number_in_its_word_is_not_said_to_be_the_bottom_of_it() {
+        let of = |word: u64, size: usize, low: usize, signed| Bottom::new(&word.to_le_bytes()[..size], low, signed);
+        assert_eq!([of(244, 4, 1, None), of(2025, 8, 2, None), of(0, 4, 1, None), of(500, 4, 4, None)], [None, None, None, None]);
+        assert_eq!([of(0xffff_fff4, 4, 1, Some(true)), of(0xffff_fff4, 8, 4, None)], [None, None], "-12 in both, and the same bits with zeros above them");
+        assert!(of(0xffff_fff4, 4, 1, Some(false)).is_some(), "244 and 4294967284 are two numbers");
     }
 }

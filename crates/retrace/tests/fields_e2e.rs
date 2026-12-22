@@ -4,7 +4,7 @@
 //! Each row pins all of the answer that follows the copies: `origin.steps`, and every line of a source file that the text names.
 mod util;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 /// What `explain` says of the failing assert of a mode: the text from the line that says what `left` is, and the operand of the JSON.
 struct Answer { text: Vec<String>, op: Value }
@@ -245,27 +245,33 @@ fn an_octet_was_parsed_from_its_own_digits() {
     assert_eq!(line(&a).as_deref(), Some("retrace:   parsed from the text \"44\" in fields::main"), "{}", a.text());
 }
 
+/// The first step of a mode is `value`, computed from one input at the first of `lines`, which are all the step has in either build. Of the input in the debug build, and in the optimised one: its value, how the text has
+/// it, and what the JSON says it is the bottom of.
+fn computed_from(mode: &str, value: &str, lines: [&[&str]; 2], inputs: [(&str, &str, Value); 2]) {
+    for (((build, program), lines), (input, said, of)) in BOTH.into_iter().zip(lines).zip(inputs) {
+        let Some(a) = explained(program, mode) else { return };
+        assert_eq!(a.steps()[0], format!("computed {value} from {input}"), "{build}: {}", a.text());
+        let lines: Vec<u64> = lines.iter().map(|l| marker_line("rs/fields.rs", l)).collect();
+        assert_eq!(a.lines_of_steps()[0], lines, "{build}: {}", a.text());
+        let (start, end) = (format!("retrace:   {value} was computed from {said} at "), format!("rs/fields.rs:{}", lines[0]));
+        assert_eq!(a.text.iter().filter(|l| l.starts_with(&start) && l.ends_with(&end)).count(), 1, "{build}: {start}..{end}: {}", a.text());
+        assert_eq!(a.op["origin"]["steps"][0]["inputs"][0]["of"], of, "{build}: {}", a.op);
+    }
+}
+
 /// A sum of which only the lowest byte is followed, 201 of 457, is made of 500 less 43. An input is as wide as what is followed of it, unless something shows
 /// that all of the word it was in is one number: the 500 was stored by itself in the debug build, and was copied with others in the optimised one, where its
-/// lowest byte, 244, is the input.
+/// lowest byte, 244, is the input, and is said to be that of the 500.
 #[test]
 fn a_number_that_was_made_shorter_is_followed_to_the_sum_it_was() {
-    for ((build, program), of) in BOTH.into_iter().zip(["500", "244"]) {
-        let Some(a) = explained(program, "cast") else { return };
-        assert_eq!(a.steps()[0], format!("computed 201 from {of}"), "{build}: {}", a.text());
-        assert_eq!(a.lines_of_steps()[0], [marker_line("rs/fields.rs", "TOTAL")], "{build}: {}", a.text());
-    }
+    computed_from("cast", "201", [&["TOTAL"]; 2], [("500", "500", Value::Null), ("244", "244, the low byte of 500,", json!({"value": "500", "size": 8}))]);
 }
 
 /// Rust has no field of less than a byte, so four bits of a word are the program's arithmetic on it. Optimised, the word was put together of digits by an `orr`,
 /// as a struct is of its fields, and the input is the byte that has the four bits: 201, of 457.
 #[test]
 fn bits_that_rust_takes_out_of_a_number_are_computed_from_it() {
-    for ((build, program), of) in BOTH.into_iter().zip(["457", "201"]) {
-        let Some(a) = explained(program, "digit") else { return };
-        assert_eq!(a.steps()[0], format!("computed 9 from {of}"), "{build}: {}", a.text());
-        assert_eq!(a.lines_of_steps()[0], [marker_line("rs/fields.rs", "DIGIT")], "{build}: {}", a.text());
-    }
+    computed_from("digit", "9", [&["DIGIT"]; 2], [("457", "457", Value::Null), ("201", "201, the low byte of 457,", json!({"value": "457", "size": 4}))]);
 }
 
 /// A member that one instruction set in its place, `orr w8, w8, #0x10` for 1 at bit 4, is the 1 that the program has, wherever in the word it is.
@@ -289,5 +295,66 @@ fn a_member_of_a_bitfield_in_a_block_that_was_copied_stops_and_says_so() {
         let Some(a) = explained(program, "rest") else { return };
         assert_eq!(a.steps()[0], "computed 10 from 9", "{build}: {}", a.text());
         assert_eq!(a.lines_of_steps()[0], [marker_line("c/fields_kind.c", "REST")], "{build}: {}", a.text());
+    }
+}
+
+/// A struct that is passed in one register looks the same as a number that loses its upper half, so its lowest field is said to be the low bytes of the word:
+/// 2025, the 11th of April. Both builds pass it so.
+#[test]
+fn the_lowest_field_of_a_struct_in_a_register_is_said_to_be_the_low_bytes_of_it() {
+    let word = (11 << 24 | 4 << 16 | 2025).to_string();
+    let input = ("2025", format!("2025, the low 2 bytes of {word},"), json!({"value": word, "size": 4}));
+    computed_from("year", "2026", [&["YEAR"]; 2], [(input.0, &input.1, input.2.clone()), (input.0, &input.1, input.2.clone())]);
+}
+
+/// And so is each of several inputs, where the text lists them. That the assert expected 2025 is said of the year, before the word it is in; nothing knows what
+/// it expected in the optimised build.
+#[test]
+fn each_of_several_inputs_is_said_to_be_the_low_bytes_of_its_word() {
+    let words = [11 << 24 | 4 << 16 | 2025, 2 << 24 | 1 << 16 | 1970].map(|w: u32| w.to_string());
+    for (build, program) in BOTH {
+        let Some(a) = explained(program, "years") else { return };
+        assert_eq!(a.steps()[0], "computed 3995 from 2025, 1970", "{build}: {}", a.text());
+        let inputs = a.op["origin"]["steps"][0]["inputs"].as_array().unwrap();
+        for ((input, value), word) in inputs.iter().zip(["2025", "1970"]).zip(&words) {
+            assert_eq!(input["of"], json!({"value": word, "size": 4}), "{build}: {input}");
+            let is_expected = build == "debug" && value == "2025";
+            assert_eq!(input["expected"], is_expected, "{build}: {input}");
+            let expected = if is_expected { ", the value the assert expected" } else { "" };
+            let said = format!("retrace:     {value} (2 bytes at {}){expected}, the low 2 bytes of {word}", input["address"].as_str().unwrap());
+            assert_eq!(a.text.iter().filter(|l| **l == said).count(), 1, "{build}: {said}: {}", a.text());
+        }
+    }
+}
+
+/// A field that is higher up in the register is shown by itself, as nothing takes it for a number that lost bits.
+#[test]
+fn a_field_that_is_not_the_lowest_in_a_register_is_shown_by_itself() {
+    for (build, program) in BOTH {
+        let Some(a) = explained(program, "months") else { return };
+        assert_eq!(a.steps()[0], "computed 5 from 4, 1", "{build}: {}", a.text());
+        for input in a.op["origin"]["steps"][0]["inputs"].as_array().unwrap() {
+            assert_eq!(input["of"], Value::Null, "{build}: {input}");
+            let said = format!("retrace:     {} (1 bytes at {})", input["value"].as_str().unwrap(), input["address"].as_str().unwrap());
+            assert_eq!(a.text.iter().filter(|l| **l == said).count(), 1, "{build}: {said}: {}", a.text());
+        }
+    }
+}
+
+/// Two fields in one constant, 0xb04 for 4 and 11: the lower one is said to be the low byte of it, and the higher one is shown by itself. The debug build stores
+/// each by itself.
+#[test]
+fn a_field_of_a_constant_is_said_to_be_the_low_byte_of_it_where_it_is() {
+    for (mode, step, inputs) in [("major", "computed 5 from 4, 1", [("4", Some("2820")), ("1", Some("513"))]), ("minor", "computed 13 from 11, 2", [("11", None), ("2", None)])] {
+        for (build, program) in BOTH {
+            let Some(a) = explained(program, mode) else { return };
+            assert_eq!(a.steps(), [step], "{mode} {build}: {}", a.text());
+            for (input, (value, word)) in a.op["origin"]["steps"][0]["inputs"].as_array().unwrap().iter().zip(inputs) {
+                let word = word.filter(|_| build == "optimised");
+                assert_eq!(input["of"], word.map_or(Value::Null, |w| json!({"value": w, "size": 4})), "{mode} {build}: {input}");
+                let said = format!("retrace:     {value}, a constant in the code of fields::main{}", word.map_or(String::new(), |w| format!(", the low byte of {w}")));
+                assert_eq!(a.text.iter().filter(|l| **l == said).count(), 1, "{mode} {build}: {said}: {}", a.text());
+            }
+        }
     }
 }
