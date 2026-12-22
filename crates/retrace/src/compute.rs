@@ -599,7 +599,11 @@ impl Exec {
         let mut here = None;
         for i in order {
             let (k, addr, len) = reads[i];
-            match here { None => self.reseek(w.n, k)?, Some(at) if at < k => self.sess_mut().step_insns(k - at)?, Some(_) => {} }
+            match here {
+                None => self.reseek(w.n, k)?,
+                Some(at) if at < k => { self.sess_mut().step_insns(k - at)?; self.budget.borrow_mut().charge(k - at); }
+                Some(_) => {}
+            }
             here = Some(k);
             found[i] = self.sess().read_mem(addr, len as usize).ok_or_else(|| bug(format_args!("the {len} bytes at {addr:#x} that a load read are not readable")))?;
         }

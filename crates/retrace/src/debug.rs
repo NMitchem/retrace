@@ -320,12 +320,16 @@ enum HitKind<'a> { Watch(&'a [(u64, u64)]), Break(&'a [u64]) }
 /// resolved to an earlier run that never wrote the watched range (t0 M6/M7: rung 8's `continue`
 /// landed 1.7 M instructions early). Deterministic; runs on its own transient session, so the
 /// caller must hold NO other live session (one VM per process).
-fn resolve_nth(trace: &Path, cache: &mut CheckpointCache, n: usize, from_k: u64, kind: HitKind,
+#[allow(clippy::too_many_arguments)]
+fn resolve_nth(trace: &Path, cache: &mut CheckpointCache, budget: &RefCell<chase::Budget>, n: usize, from_k: u64, kind: HitKind,
                ordinal: u64, expect_pc: u64) -> Result<u64, String> {
     debug_assert!(ordinal >= 1, "ordinals are 1-based");
+    let before = cache.total_single_steps();
     let mut s = checkpointed_seek(trace, cache, n, from_k)?;
+    budget.borrow_mut().charge(cache.total_single_steps() - before);
     let (mut k, mut seen) = (from_k, 0u64);
     let found = |s: &ReplaySession, k: u64| -> Result<u64, String> {
+        budget.borrow_mut().charge(k - from_k);
         if s.pc() == expect_pc { Ok(k) } else { Err(format!(
             "resolve hit #{ordinal} in window {n}: the scan saw pc {expect_pc:#x}, the resolver reached {:#x} at K={k}",
             s.pc())) }
@@ -698,7 +702,9 @@ impl Exec {
     /// it after.
     fn reseek(&mut self, n: usize, k: u64) -> Result<(), String> {
         self.session = None; // free the old VM BEFORE opening a new one
+        let before = self.cache.total_single_steps();
         self.session = Some(checkpointed_seek(&self.trace, &mut self.cache, n, k)?);
+        self.budget.borrow_mut().charge(self.cache.total_single_steps() - before);
         self.n = n;
         self.k = k;
         self.phase = Phase::Bp; // an arrival (R4); a hit's or a terminal's park sets its phase after
@@ -743,7 +749,10 @@ impl Exec {
     /// `reseek`.
     fn probe_window_len(&mut self, n: usize) -> Result<u64, String> {
         self.session = None; // free the live VM before any probe (one VM per process)
-        self.cache.window_len(&self.trace, n)
+        let before = self.cache.window_probe_steps();
+        let len = self.cache.window_len(&self.trace, n);
+        self.budget.borrow_mut().charge(self.cache.window_probe_steps() - before);
+        len
     }
 
     fn exec<W: Write>(&mut self, cmd: &Cmd, out: &mut W) -> Result<(), String> {
@@ -1089,7 +1098,8 @@ impl Exec {
         if self.watches.iter().any(|&(a, _, _)| a == addr) {
             return Err(format!("{addr:#x} is already watched; `unwatch {addr:#x}` before `last-write`"));
         }
-        if self.nested { self.budget.borrow_mut().nested_search() } else { self.budget.borrow_mut().search()? }
+        // A search inside another is for the sender of a byte, and the answer around it is already found.
+        if !self.nested { self.budget.borrow().may_search()?; }
         let at = (self.n, self.k, self.phase);
         let (bps, ws) = (std::mem::take(&mut self.breakpoints), std::mem::take(&mut self.watches));
         // Nothing comes before the start of the recording, so from there the search runs back from its end.
@@ -1360,6 +1370,7 @@ impl Exec {
     pub(crate) fn cmd_stepi<W: Write>(&mut self, count: u64, out: &mut W) -> Result<Halt, String> {
         if count > 0 { if let Some(h) = self.step_at_pending_terminal(out)? { return Ok(h); } }
         let res = self.sess_mut().step_insns(count);
+        if res.is_ok() { self.budget.borrow_mut().charge(count); }
         match res {
             // An arrival (R4) only if it moved: `stepi 0` stands still, so the cursor stays (§3b).
             Ok(()) => { self.k += count; if count > 0 { self.phase = Phase::Bp; } Ok(Halt::Stepped) }
@@ -1621,7 +1632,7 @@ impl Exec {
                         // (n, 0) is found rather than skipped.
                         let kctx = if n == start_n { start_k } else { 0 };
                         self.session = None; // free the VM before the resolution seek
-                        let k = resolve_nth(&self.trace, &mut self.cache, n, kctx, HitKind::Break(&[p_hit]), 1, p_hit)?;
+                        let k = resolve_nth(&self.trace, &mut self.cache, &self.budget, n, kctx, HitKind::Break(&[p_hit]), 1, p_hit)?;
                         line(out, format_args!("resolved ({n}, {k})"))?;
                         self.reseek(n, k)?; // phase Bp
                         return Ok(Halt::Break);
@@ -1669,7 +1680,7 @@ impl Exec {
                         // the vCPU is physically parked pre-retire at the store either way.
                         let kctx = if n == start_n { start_k } else { 0 };
                         self.session = None; // free the VM before the resolution seek
-                        let k = resolve_nth(&self.trace, &mut self.cache, n, kctx, HitKind::Watch(&ws), 1, p_hit)?;
+                        let k = resolve_nth(&self.trace, &mut self.cache, &self.budget, n, kctx, HitKind::Watch(&ws), 1, p_hit)?;
                         if matched {
                             line(out, format_args!("resolved ({n}, {k})"))?;
                         }
@@ -1907,6 +1918,7 @@ impl Exec {
                                 }
                                 s.clear_watchpoints();
                                 s.step_insns(1)?;
+                                self.budget.borrow_mut().charge(1);
                                 s.arm_watchpoints(&ws);
                                 s.arm_breakpoints(&bps);
                             }
@@ -1931,6 +1943,7 @@ impl Exec {
                         s.clear_breakpoints();
                         s.clear_watchpoints();
                         s.step_insns(1)?;
+                        self.budget.borrow_mut().charge(1);
                         s.arm_breakpoints(&bps);
                         s.arm_watchpoints(&ws);
                     }
@@ -1982,6 +1995,7 @@ impl Exec {
                             "reverse-continue: window {pn} ended after {k} instruction(s), before P's {pk}")),
                     }
                 }
+                self.budget.borrow_mut().charge(k);
                 // M41 §3d: at K = pk itself, a breakpoint comes before a cursor that is ON the
                 // store's watch (t0 M4). The pc is read before any step, as the loop above does.
                 if pphase == Phase::Watch {
@@ -2013,7 +2027,7 @@ impl Exec {
         match last {
             Some((n, RHit::Exec)) => exec_hit(self, n, out),
             Some((n, RHit::Bp { pc, ord })) => {
-                let k = resolve_nth(&self.trace, &mut self.cache, n, 0, HitKind::Break(&bps), ord, pc)?;
+                let k = resolve_nth(&self.trace, &mut self.cache, &self.budget, n, 0, HitKind::Break(&bps), ord, pc)?;
                 before_p(n, k, Phase::Bp)?;
                 if k == 0 && self.exec_at(n).is_some() { return exec_hit(self, n, out); }
                 let a = self.annot(n, pc);
@@ -2022,7 +2036,7 @@ impl Exec {
                 Ok(Halt::Break)
             }
             Some((n, RHit::Watch { watched, pc, ord })) => {
-                let k = resolve_nth(&self.trace, &mut self.cache, n, 0, HitKind::Watch(&ws), ord, pc)?;
+                let k = resolve_nth(&self.trace, &mut self.cache, &self.budget, n, 0, HitKind::Watch(&ws), ord, pc)?;
                 before_p(n, k, Phase::Watch)?;
                 let a = self.annot(n, pc);
                 line(out, format_args!("hit watch {watched:#x} (write at {pc:#x}) at ({n}, {k}){a}"))?;

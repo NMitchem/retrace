@@ -189,9 +189,8 @@ struct Hop { offset: u64, send: &'static str, parked: bool }
 enum Stop {
     /// `origin.stopped` is absent.
     No,
-    /// The instruction budget of one leg ran out in the leg that named the answer: the known limit of the late byte of `pieces`, which is
-    /// the line of the store all the same.
-    Budget,
+    /// The value that the store at the end wrote is a constant in the code of this function, which the chase says in a step after the crossings.
+    Constant(&'static str, &'static str),
     /// The chase crossed as often as it may and refused one more: the last leg is in `end`'s recording at the read of the next crossing,
     /// and its copy at `end` is the last one in that recording.
     Crossings,
@@ -212,7 +211,14 @@ fn check_with(mode: &str, build: Build, hops: &[Hop], end: &str, stop: Stop) {
     let Some(run) = explained(mode, build) else { return };
     let (o, text) = (&run.json["panics"][0]["operand"]["origin"], &run.text);
     let steps = o["steps"].as_array().unwrap_or_else(|| panic!("no steps in the answer:\n{}", text.join("\n")));
-    assert_eq!(steps.len(), hops.len(), "the crossings:\n{}", text.join("\n"));
+    let past = usize::from(matches!(stop, Stop::Constant(..)));
+    assert_eq!(steps.len(), hops.len() + past, "the crossings:\n{}", text.join("\n"));
+    if let Stop::Constant(value, function) = stop {
+        let made = &steps[hops.len()];
+        assert_eq!((made["kind"].as_str(), made["value"].as_str(), made["function"].as_str()), (Some("constant"), Some(value), Some(function)), "{made}");
+        let said = format!("retrace:   {value} is a constant in the code of {function}");
+        assert_eq!(text.iter().filter(|l| **l == said).count(), 1, "{said}:\n{}", text.join("\n"));
+    }
     // The recordings, in order, from the recordings' own landmarks: each crossing's reader is where the one before went.
     let mut reader = run.root.clone();
     let mut at_text = 0;
@@ -262,8 +268,7 @@ fn check_with(mode: &str, build: Build, hops: &[Hop], end: &str, stop: Stop) {
     assert!(text[at_text..].iter().any(|l| l.starts_with("retrace:   ") && l.contains(&format!("crosschase.rs:{line}"))), "the text names {end}'s line {line} after the last crossing:\n{}", text.join("\n"));
     // Why it stopped, if it did: what the known limit of the row says, in the JSON and in the text, and nothing else crossed.
     match (stop, o.get("stopped")) {
-        (Stop::No, None) => {}
-        (Stop::Budget, Some(why)) => assert!(why.as_str().is_some_and(|w| w.starts_with("too far into the run")), "{why}"),
+        (Stop::No | Stop::Constant(..), None) => {}
         (Stop::Crossings, Some(why)) => {
             let want = format!("it crossed from one program to another more than {CROSSINGS_MAX} times");
             assert_eq!(why, &want, "{o}");
@@ -272,7 +277,7 @@ fn check_with(mode: &str, build: Build, hops: &[Hop], end: &str, stop: Stop) {
             assert_eq!(o["last_write"]["kind"], "syscall", "the leg ended at the read the next crossing would have been made at: {}", o["last_write"]);
             assert!(o["last_write"]["received"]["outside"] == true && o["last_write"].get("sent").is_some_and(|s| !s.is_null()), "{}", o["last_write"]);
         }
-        (_, found) => panic!("origin.stopped is {found:?} where the row expects {}", match stop { Stop::No => "none", Stop::Budget => "the budget", Stop::Crossings => "the limit on crossings" }),
+        (_, found) => panic!("origin.stopped is {found:?} where the row expects {}", match stop { Stop::No | Stop::Constant(..) => "none", Stop::Crossings => "the limit on crossings" }),
     }
     // `ask:` is the command, as printed, that opens the last recording at the answer: the copy or write where the program made the value, or, for
     // a chase that was cut short, the read where it stopped.
@@ -281,7 +286,7 @@ fn check_with(mode: &str, build: Build, hops: &[Hop], end: &str, stop: Stop) {
     let words = ask.strip_prefix("retrace:   ask: retrace debug ").unwrap_or_else(|| panic!("{ask}"));
     let (path, script) = words.split_once(" --script ").unwrap_or_else(|| panic!("{ask}"));
     assert_eq!(path, last_s, "{ask}");
-    let (n, k) = if matches!(stop, Stop::Crossings) { position(&o["last_write"]) } else { position(holder) };
+    let (n, k) = match stop { Stop::Crossings => position(&o["last_write"]), Stop::Constant(..) => position(&steps[hops.len()]), Stop::No => position(holder) };
     let script = script.trim_matches('\'');
     assert_eq!(script, format!("goto {n} {k}; bt"), "the answer's own position");
     let (code, out, err) = debug(Path::new(path), &["--script", script]);
@@ -315,10 +320,10 @@ rows! {
     killed_in_the_optimised_build: "killed", Build::Optimised, [hop(5, "COPYSEND")], "WRONGSTR";
 }
 
-// `pieces` names the store of the late byte, but the leg that found it ran out of its instruction budget on the way (the store is 328,281
-// instructions into the call), so `origin.stopped` says so. That is the limit as it is; a larger budget changes this assertion and nothing else.
-#[test] fn pieces_in_the_debug_build() { check_with("pieces", Build::Debug, &[piece(3 << 20, "PIECESEND")], "LATEBYTE", Stop::Budget); }
-#[test] fn pieces_in_the_optimised_build() { check_with("pieces", Build::Optimised, &[piece(3 << 20, "PIECESEND")], "LATEBYTE", Stop::Budget); }
+// `pieces` follows the late byte to the store that wrote it, 328,281 instructions into the call, and says that what was stored, 'z', is a constant.
+const LATE: Stop = Stop::Constant("122", "crosschase::serve_pieces");
+#[test] fn pieces_in_the_debug_build() { check_with("pieces", Build::Debug, &[piece(3 << 20, "PIECESEND")], "LATEBYTE", LATE); }
+#[test] fn pieces_in_the_optimised_build() { check_with("pieces", Build::Optimised, &[piece(3 << 20, "PIECESEND")], "LATEBYTE", LATE); }
 
 /// The crossings of `bounce <rounds>` that `explain` makes, newest first: each round trip is the server's send of the name (the client reads
 /// it) and the client's send of it before that (the server reads it), both at the same byte of their direction of the stream, `11 * round + 5`.
@@ -1307,13 +1312,44 @@ fn a_number_held_in_a_register_for_long_is_followed_to_its_line() {
     assert_eq!((step["value"].as_str(), step["inputs"][0]["value"].as_str(), lines_of(step)), (Some("7"), Some("1"), vec![marker_line("FAR")]), "{step}");
 }
 
-/// The same with 140,000 of them, which is more than the chase steps through, and with 80,000, which is less but leaves too little to make the window as long
-/// as that: it stops, and says why.
+/// The same with 80,000 and 140,000 of them, which the longest window, of 524,288, still holds.
+#[test]
+fn a_number_held_in_a_register_for_longer_is_followed_to_its_line() {
+    for mode in ["far 20000", "far 35000"] {
+        let Some((run, steps)) = alone(mode, Build::Optimised) else { return };
+        let text = run.text.join("\n");
+        let [step] = steps.as_slice() else { panic!("one step:\n{text}") };
+        assert_eq!((step["value"].as_str(), step["inputs"][0]["value"].as_str(), lines_of(step)), (Some("7"), Some("1"), vec![marker_line("FAR")]), "{step}");
+    }
+}
+
+/// With a million of them, more than the longest window holds: it stops, and says why.
 #[test]
 fn a_number_held_in_a_register_for_too_long_stops_and_says_so() {
-    for mode in ["far 35000", "far 20000"] {
-        let Some((run, steps)) = alone(mode, Build::Optimised) else { return };
-        assert!(steps.is_empty(), "{steps:?}");
-        assert!(stopped(run).starts_with("too far into the run (") && stopped(run).ends_with(" instructions)"), "{mode}: {}", stopped(run));
+    let Some((run, steps)) = alone("far 250000", Build::Optimised) else { return };
+    assert!(steps.is_empty(), "{steps:?}");
+    assert!(stopped(run).starts_with("too far into the run (") && stopped(run).ends_with(" instructions)"), "{}", stopped(run));
+}
+
+/// The children are summarised, which can take half of the time, only after the lines that do not need them: a child's recording that appears once
+/// the panic's lines are out is still listed.
+#[test]
+fn the_panics_lines_come_before_the_children_are_summarised() {
+    use std::io::BufRead;
+    if !lldb_runs() { return util::announce("SKIPPED crosschase the_panics_lines_come_before_the_children: lldb did not run. This gate did NOT run."); }
+    let (dir, root, kids) = record("far 5000", Build::Optimised, false, "latechild");
+    assert!(kids.is_empty(), "{kids:?}");
+    let mut c = std::process::Command::new(util::bin());
+    c.args(["debug", root.to_str().unwrap(), "--script", "explain"]).env_clear().stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::inherit());
+    let mut child = c.spawn().expect("spawn");
+    let mut said = Vec::new();
+    for l in std::io::BufReader::new(child.stdout.take().unwrap()).lines() {
+        let l = l.unwrap();
+        if l.starts_with("retrace:   in ") && said.iter().all(|s: &String| !s.starts_with("retrace:   in ")) {
+            std::fs::copy(&root, dir.join("t.bin.child-99999.retrace")).unwrap();
+        }
+        said.push(l);
     }
+    assert!(child.wait().unwrap().success(), "{said:?}");
+    assert!(said.iter().any(|l| l.starts_with("retrace: child 99999 ")), "{}", said.join("\n"));
 }

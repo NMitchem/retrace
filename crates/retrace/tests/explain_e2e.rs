@@ -217,19 +217,62 @@ fn edited_getter_trace(name: &str, from: &str, to: &str) -> String {
     saved.clone()
 }
 
-/// Millions of instructions between the writer and the assert, in one stretch with no system call: the chase gives
-/// up with a line saying so, keeps what explain already said, and finishes well inside the runner's bound.
+/// A number held in a register while a loop runs, more instructions than the longest window `explain` makes: the chase gives up with a line saying
+/// so, and keeps what it already said. It does so within seconds.
 #[test]
 fn explain_gives_up_far_into_the_run() {
     if skip("explain_gives_up_far_into_the_run") { return; }
     let trace = edited_getter_trace("getter_fails", "        assert_eq!(acct.balance(), 100);",
-        "        for i in 0..5_000u64 { std::hint::black_box(i); }\n        assert_eq!(acct.balance(), 100);");
+        "        let mut total = 0u64;\n        \
+        unsafe { std::arch::asm!(\"mov {a}, #93\", \"2:\", \"add {i}, {i}, #1\", \"cmp {i}, #44, lsl #12\", \"b.lo 2b\", \"add {v}, {a}, #6\", \"str {v}, [{p}]\",
+            a = out(reg) _, i = inout(reg) 0u64 => _, v = out(reg) _, p = in(reg) &mut total) };\n        \
+        assert_eq!(total, 100);");
     let r = util::run_bounded(util::bin(), &["debug", &trace, "--script", "explain"], &[], 55);
     assert_eq!(r.code, Some(0), "explain within 55 s: {}", r.stderr);
     let out = String::from_utf8_lossy(&r.stdout).into_owned();
-    assert!(out.contains("could not follow it further: too far into the run ("), "{out}");
-    assert!(out.contains("left is a value of type i64 at 0x"), "the earlier lines stay:\n{out}");
+    assert!(out.lines().any(|l| l.starts_with("retrace:   could not follow it further: too far into the run (")), "{out}");
+    assert!(out.contains("retrace:   left is an integer at 0x"), "the earlier lines stay:\n{out}");
+    assert!(out.lines().any(|l| l.starts_with("retrace:   last write: ")), "{out}");
     assert!(out.lines().any(|l| l.starts_with("retrace:   ask: retrace debug ")), "{out}");
+}
+
+/// Three tests that fail alike, each with a loop of 100,000 instructions before the store it asserts on, and a budget, set by the seam, that the first
+/// one's chase nearly spends: the first is answered in full, the second has its last write and stops in its chase, and the third has its panic and
+/// operand and says why it has no last write.
+#[test]
+fn the_first_of_three_panics_is_answered_in_full() {
+    if skip("the_first_of_three_panics_is_answered_in_full") { return; }
+    let test = |name: &str| format!("    #[test]\n    fn {name}() {{\n        \
+        unsafe {{ std::arch::asm!(\"2:\", \"add {{i}}, {{i}}, #1\", \"cmp {{i}}, #8, lsl #12\", \"b.lo 2b\", i = inout(reg) 0u64 => _) }};\n        \
+        let mut acct = Account::new(500);\n        fees::charge(&mut acct, 400);\n        assert_eq!(acct.balance, 100);\n    }}\n");
+    let module = format!("#[cfg(test)]\nmod slow {{\n    use super::*;\n{}{}{}}}\n#[cfg(test)]\nmod tests {{", test("slow_a"), test("slow_b"), test("slow_c"));
+    let dir = copy_fixture(GETTER_MANIFEST, "explain-three");
+    let lib = dir.join("src/lib.rs");
+    let src = std::fs::read_to_string(&lib).unwrap();
+    let edited = src.replace("#[cfg(test)]\nmod tests {", &module);
+    assert_ne!(src, edited, "the fixture's text moved");
+    std::fs::write(&lib, edited).unwrap();
+    let (code, out) = cargo_in(&dir, &["test", "--offline", "--no-fail-fast", "--lib", "--", "slow", "--test-threads=1"], &[]);
+    assert_eq!(code, Some(101), "cargo's failing exit:\n{out}");
+    let pairs = saved_after_running(&out);
+    let (_, trace) = pairs.iter().find(|(r, _)| r.contains("unittests")).unwrap_or_else(|| panic!("{pairs:?}\n{out}"));
+    let r = util::run_bounded(util::bin(), &["debug", trace, "--script", "explain"], &[("RETRACE_EXPLAIN_STEPS", "300000")], 200);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    let text = String::from_utf8_lossy(&r.stdout).into_owned();
+    let blocks: Vec<&str> = text.split("retrace: panic on thread ").skip(1).collect();
+    assert_eq!(blocks.len(), 3, "{text}");
+    let want = format!("fees.rs:{}", getter_line("fees.rs", GETTER_BAD_STORE));
+    for (i, block) in blocks.iter().enumerate() {
+        for line in ["retrace:   in getter::slow::slow_", "retrace:   left is a value of type i64 at 0x"] {
+            assert!(block.lines().any(|l| l.starts_with(line)), "panic {i} has `{line}`:\n{text}");
+        }
+        let count = |start: &str| block.lines().filter(|l| l.starts_with(start)).count();
+        let written = block.lines().filter(|l| l.starts_with("retrace:   last write: ") && l.contains(&want)).count();
+        let stopped = count("retrace:   could not follow it further: too far into the run (");
+        let unsearched = count("retrace:   could not find the last write: too far into the run (");
+        assert_eq!((written, stopped, unsearched), [(1, 0, 0), (1, 1, 0), (0, 0, 1)][i], "panic {i}:\n{text}");
+        if i == 0 { assert!(block.contains("retrace:   99 was computed from 3 values at "), "{text}"); }
+    }
 }
 
 /// The program's own copy (`snapshot` copies the balance field by field): its line is printed before the origin,
