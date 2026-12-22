@@ -109,6 +109,21 @@ fn remove_reports(names: &[String]) {
     for n in names { let _ = std::fs::remove_file(Path::new(&home).join("Library/Logs/DiagnosticReports").join(n)); }
 }
 
+/// A run that crashed natively leaves a report that macOS writes a moment later, or much later under load, when it
+/// would fall into the next row's "no new crash report". Wait for this fixture's new reports, then remove them: until
+/// `want` have come, or none has come for 10 s after the first (macOS does not report every crash), 30 s at most.
+/// It asserts nothing, since macOS may write none for a program that has crashed often.
+fn remove_native_reports(before: &Option<Vec<String>>, want: usize) {
+    let (mut seen, mut quiet) = (0, 0);
+    for _ in 0..300 {
+        let n = new_reports(before).iter().filter(|n| n.starts_with("clitool")).count();
+        if n > seen { (seen, quiet) = (n, 0); } else { quiet += 1; }
+        if n >= want || (seen > 0 && quiet >= 100) { break; }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    remove_reports(&new_reports(before));
+}
+
 fn replay(trace: &Path) -> util::Bounded {
     util::run_bounded(util::bin(), &["replay", trace.to_str().unwrap()], &[], BOUND)
 }
@@ -124,11 +139,7 @@ fn check(mode: &str, want: Want, nested: bool) {
     // recorded run adds is the difference.
     let before_native = reports();
     let nat = util::run_bounded(&f.cli, &["--exact", mode, "--test-threads=1"], &[], BOUND);
-    // macOS writes the report a moment after the crash.
-    if matches!(mode, "segv" | "abort") {
-        std::thread::sleep(std::time::Duration::from_secs(4));
-        remove_reports(&new_reports(&before_native));
-    }
+    if matches!(mode, "segv" | "abort") { remove_native_reports(&before_native, 1); }
     let before = reports();
     let dir = fresh_dir(mode);
     let trace = dir.join("t.bin");
@@ -1231,7 +1242,11 @@ fn explain_names_a_childs_exit_and_its_stderr() {
 fn explain_names_a_childs_signal() {
     let Some(f) = have("explain_names_a_childs_signal") else { return };
     let dir = fresh_dir("ex-segv");
+    // Its child crashes natively twice: in the first run, which counts it without recording it,
+    // and in the native run that confirms the failure.
+    let before = reports();
     let (r, _parent, _kids) = failing(f, "segv", &dir);
+    remove_native_reports(&before, 2);
     let lines = child_lines(&r.stderr);
     assert!(lines[0].starts_with("retrace: child ") && lines[0].ends_with(" (clitool) was killed by SIGSEGV"), "{lines:?}");
     let _ = std::fs::remove_dir_all(&dir);
@@ -1510,8 +1525,8 @@ fn at_most_three_failing_tests_run_again() {
     let before = reports();
     let dir = fresh_dir("rr-three");
     let r = retrace_test_with(&f.cli, &["--exact", "abort", "exit2", "panic", "segv", "--test-threads=1"], &dir, &[]);
-    std::thread::sleep(std::time::Duration::from_secs(4));
-    remove_reports(&new_reports(&before));
+    // The abort and segv children run natively in the first run and again in the native run that confirms.
+    remove_native_reports(&before, 4);
     assert_eq!(r.code, Some(101), "{}", r.stderr);
     assert_eq!(rerun_lines(&r.stderr), vec![
         format!("{BEFORE}abort, exit2, panic (1 more failed, not run again)"), after_kept(": abort, exit2, panic")], "{}", r.stderr);
