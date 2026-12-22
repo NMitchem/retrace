@@ -563,6 +563,8 @@ fn parsed(a: &Answer) {
     let end = format!(" at {}:{want}", step["lines"][0]["file"].as_str().unwrap());
     let said: Vec<usize> = (0..a.run.text.len()).filter(|&i| a.run.text[i].starts_with("retrace:   parsed from the text \"201\" in ") && a.run.text[i].ends_with(&end)).collect();
     let came = a.run.text.iter().position(|l| l.starts_with("retrace:   it came from another program over ")).unwrap();
+    // Of 201 and the 200 that was expected, the last digit is the one that differs: byte 11 of `HTTP/1.1 201`.
+    assert!(a.run.text[came].contains(", byte 11 of what it sent"), "{}", a.text());
     assert!(said.len() == 1 && said[0] < came, "the parse, then the connection its text came over:\n{}", a.text());
 }
 
@@ -705,7 +707,11 @@ fn folded(build: Build) {
     let mut from: Vec<&str> = step["inputs"].as_array().unwrap().iter().map(|i| i["value"].as_str().unwrap()).collect();
     from.sort_unstable();
     match build {
-        Build::Debug => { a.kinds(&[], &["formatted", "computed"]); assert_eq!((step["value"].as_str(), from), (Some("7"), vec!["3", "5"]), "{step}"); }
+        Build::Debug => {
+            a.kinds(&[], &["formatted", "computed"]);
+            assert_eq!((step["value"].as_str(), from), (Some("7"), vec!["3", "5"]), "{step}");
+            assert_eq!(lines_of(&a.after[0]), [marker_line("FOLDED")], "where the character was made, not where it was stored: {}", a.after[0]);
+        }
         Build::Optimised => { a.kinds(&[], &["computed"]); assert_eq!((step["value"].as_str(), from), (Some("'7'"), vec!["'\\u{3}'", "'\\u{5}'"]), "{step}"); }
     }
     a.names_only(&["FOLDED", "FOLDEDTEXT"]);
@@ -891,6 +897,104 @@ fn a_number_that_needs_both_halves_names_neither() {
     for marker in ["LOWER", "UPPER"] { assert!(!text.contains(&format!("crosschase.rs:{} ", marker_line(marker))), "{marker}:\n{text}"); }
 }
 
+/// The same with the upper half read from a pipe: the last write to the eight bytes is a system call's, and it did not write the 201 either.
+fn halfread(build: Build) {
+    let Some((run, steps)) = alone("halfread", build) else { return };
+    let text = run.text.join("\n");
+    let [_, constant] = steps.as_slice() else { panic!("two steps:\n{text}") };
+    assert_eq!((constant["kind"].as_str(), constant["value"].as_str(), constant["function"].as_str()), (Some("constant"), Some("201"), Some("crosschase::halves")), "{text}");
+    assert_eq!(run.json["panics"][0]["operand"]["origin"]["last_write"]["line"].as_u64(), Some(marker_line("LOWER")), "{text}");
+}
+#[test] fn a_number_half_read_is_its_stores_in_the_debug_build() { halfread(Build::Debug); }
+#[test] fn a_number_half_read_is_its_stores_in_the_optimised_build() { halfread(Build::Optimised); }
+
+/// The one step of `mode`: its value, its one input, whether that was expected, and its lines by their markers.
+fn one_step(mode: &str, build: Build, want: (&str, &str, bool), at: &str, markers: &[&str]) {
+    let Some((run, steps)) = alone(mode, build) else { return };
+    let text = run.text.join("\n");
+    let step = &steps[0];
+    assert_eq!((step["kind"].as_str(), step["inputs"].as_array().map(Vec::len)), (Some("computed"), Some(1)), "{text}");
+    assert_eq!((step["value"].as_str(), step["inputs"][0]["value"].as_str(), &step["inputs"][0]["expected"]), (Some(want.0), Some(want.1), &serde_json::json!(want.2)), "{step}");
+    let said = format!("retrace:   {} was computed from {}{} at {}:{}", want.0, want.1, if want.2 { ", the value the assert expected," } else { "" }, step["lines"][0]["file"].as_str().unwrap(), marker_line(at));
+    assert_eq!(run.text.iter().filter(|l| **l == said).count(), 1, "{said}:\n{text}");
+    assert_eq!(lines_of(step), markers.iter().map(|m| marker_line(m)).collect::<Vec<_>>(), "{step}");
+    if want.2 { assert_eq!(steps.len(), 1, "nothing is followed past the number that was right:\n{text}"); }
+}
+
+/// The number was right, was made wrong, and was then masked, which changed nothing: what the assert expected is still what the masked number is compared with.
+#[test]
+fn a_right_number_is_known_through_a_step_that_changes_nothing() { one_step("quietly", Build::Debug, ("13", "12", true), "COUNTED", &["COUNTED"]); }
+
+/// As `drifted`, with the right number a constant of the code and nothing in memory.
+#[test]
+fn the_first_line_that_changed_a_right_constant_is_the_answer() { one_step("straight", Build::Debug, ("14", "12", true), "DRIFTED", &["DRIFTED", "DRIFTEDON"]); }
+
+/// The 15 that is added to the 0 is made of the program's data on another line, which holds the value the assert saw and did not change the number.
+#[test]
+fn a_line_that_made_what_was_added_is_not_named() { one_step("beside", Build::Debug, ("15", "0", true), "ADDED", &["ADDED"]); }
+
+/// An entry of a table of the program's data, found by an index from memory: the lines of the index and of the sum are both the value's.
+fn indexed(mode: &str, build: Build) { one_step(mode, build, ("202", "1", false), "INDEXED", &["INDEXED", "ENTRYADDED"]); }
+#[test] fn a_number_by_an_index_is_followed_to_the_index_in_the_debug_build() { indexed("indexed", Build::Debug); }
+#[test] fn a_number_by_an_index_is_followed_to_the_index_in_the_optimised_build() { indexed("indexed", Build::Optimised); }
+/// The index is held in a register through more instructions than a window has, which only the trace of the entry's address needs.
+#[test] fn an_index_held_for_long_is_followed() { indexed("farindex 5000", Build::Optimised); }
+
+/// Of a number of the program's data and one of the code's, both are listed, in the order they were read.
+#[test]
+fn a_product_of_constants_lists_them() {
+    let Some((run, steps)) = alone("scaled", Build::Debug) else { return };
+    let text = run.text.join("\n");
+    let [step] = steps.as_slice() else { panic!("one step:\n{text}") };
+    assert_eq!((step["value"].as_str(), lines_of(step)), (Some("15"), vec![marker_line("SCALED")]), "{step}");
+    let inputs: Vec<_> = step["inputs"].as_array().unwrap().iter().map(|i| (i["value"].as_str().unwrap(), i["constant"] == true, i["function"].as_str().unwrap())).collect();
+    assert_eq!(inputs, [("5", true, "crosschase::scaled"), ("3", true, "crosschase::scaled")], "{step}");
+}
+
+/// An entry of a table that the program wrote is no constant: the number is followed to the store.
+fn tallied(build: Build) {
+    let Some((run, steps)) = alone("tallied", build) else { return };
+    let text = run.text.join("\n");
+    let sum = &steps[0];
+    assert_eq!((sum["value"].as_str(), sum["inputs"][0]["value"].as_str(), lines_of(sum)), (Some("201"), Some("200"), vec![marker_line("TALLIEDADDED")]), "{sum}");
+    assert!(sum["inputs"][0]["address"].is_string(), "{sum}");
+    // The store is the standard library's in the debug build, which the program's line called.
+    let store = run.text.iter().filter(|l| l.contains(" crosschase::tally at ") && l.contains(&format!("crosschase.rs:{}", marker_line("TALLIED")))).count();
+    assert_eq!(store, 1, "{text}");
+}
+#[test] fn an_entry_that_was_written_is_followed_to_its_store_in_the_debug_build() { tallied(Build::Debug); }
+#[test] fn an_entry_that_was_written_is_followed_to_its_store_in_the_optimised_build() { tallied(Build::Optimised); }
+
+/// The last write is an instruction whose store `explain` cannot read: its line is named, and the chase stops there. The JSON says why, and the text does not, as
+/// everywhere that the last write's line is the answer.
+#[test]
+fn a_number_written_by_an_atomic_addition_names_it_and_stops() {
+    let Some((run, steps)) = alone("adding", Build::Debug) else { return };
+    let text = run.text.join("\n");
+    assert_eq!((steps.len(), run.json["panics"][0]["operand"]["origin"]["stopped"].as_str()), (1, Some("the write is not a store retrace decodes")), "{text}");
+    assert_eq!(run.text.iter().filter(|l| l.contains(" crosschase::adding at ") && l.ends_with(&format!("crosschase.rs:{}", marker_line("ADDING")))).count(), 1, "{text}");
+}
+
+/// The number's address was in memory, so it is not the code's to say what it is an address of: no constant and no table, though nothing wrote it.
+#[test]
+fn a_number_behind_a_pointer_is_not_called_a_constant() {
+    let Some((run, steps)) = alone("pointed", Build::Debug) else { return };
+    let text = run.text.join("\n");
+    let [sum] = steps.as_slice() else { panic!("one step:\n{text}") };
+    assert!(sum["value"] == "202" && sum["inputs"][0]["value"] == "201" && sum["inputs"][0]["address"].is_string(), "{sum}");
+    assert_eq!(run.text.iter().filter(|l| *l == "retrace:   no earlier write to it: it holds what it held when the program started").count(), 1, "{text}");
+}
+
+/// Half of the number is the program's data and half was written: it is no constant, and no one store wrote it.
+#[test]
+fn a_number_written_in_part_is_not_called_a_constant() {
+    let Some((run, steps)) = alone("split", Build::Debug) else { return };
+    let text = run.text.join("\n");
+    let [sum] = steps.as_slice() else { panic!("one step:\n{text}") };
+    assert!(sum["value"] == "4294967498" && sum["inputs"][0]["value"] == "4294967497" && sum["inputs"][0]["address"].is_string(), "{sum}");
+    stopped(run);
+}
+
 /// A sum of ten numbers on ten lines: the text lists eight of them and says how many more there are, the JSON lists all; and the step has the last four lines.
 #[test]
 fn a_long_sum_lists_its_first_numbers_and_its_last_lines() {
@@ -928,10 +1032,13 @@ fn a_number_held_in_a_register_for_long_is_followed_to_its_line() {
     assert_eq!((step["value"].as_str(), step["inputs"][0]["value"].as_str(), lines_of(step)), (Some("7"), Some("1"), vec![marker_line("FAR")]), "{step}");
 }
 
-/// The same with 140,000 of them, which is more than the chase steps through: it stops, and says why.
+/// The same with 140,000 of them, which is more than the chase steps through, and with 80,000, which is less but leaves too little to make the window as long
+/// as that: it stops, and says why.
 #[test]
 fn a_number_held_in_a_register_for_too_long_stops_and_says_so() {
-    let Some((run, steps)) = alone("far 35000", Build::Optimised) else { return };
-    assert!(steps.is_empty(), "{steps:?}");
-    assert!(stopped(run).starts_with("too far into the run (") && stopped(run).ends_with(" instructions)"), "{}", stopped(run));
+    for mode in ["far 35000", "far 20000"] {
+        let Some((run, steps)) = alone(mode, Build::Optimised) else { return };
+        assert!(steps.is_empty(), "{steps:?}");
+        assert!(stopped(run).starts_with("too far into the run (") && stopped(run).ends_with(" instructions)"), "{mode}: {}", stopped(run));
+    }
 }

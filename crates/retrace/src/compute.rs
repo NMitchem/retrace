@@ -337,8 +337,8 @@ impl Exec {
         if let Some(i) = s.table { let k = w.k(i); return self.say_table(&mut w, k, f, went, out); }
         let made = made::judge(&s.trace, &s.inputs, &s.constants, &f.value(), f.expected.as_ref());
         let computing = slice::arithmetic(&w.steps, &s.trace);
-        // Nothing computed: the value is a part of the one place it came from, whose other bytes are not its. And a float the judge calls by its bits.
-        let copied = |g: &Given| computing.is_empty() || f.what == What::Float && g.bytes == f.bytes;
+        // A constant that nothing computed with is the value's, which can be a part of it. And a float is its input when the bits are the same.
+        let copied = |g: &Given| g.bytes == f.bytes || computing.is_empty() && matches!(g.source, Source::Constant { .. });
         let made = match made {
             Made::From(g) if copied(&g) => match g.source { Source::Memory(i) => Made::Same(i), Source::Constant { at } => Made::Constant { at: Some(at) } },
             made => made,
@@ -349,8 +349,8 @@ impl Exec {
         }
         match made {
             Made::Constant { at } => {
-                // The zero register made it where it was stored, or the arithmetic that made nothing of it.
-                let k = at.or(s.trace.trail.first().copied()).map_or(end.min(w.k(w.steps.len() - 1)), |i| w.k(i));
+                // With no step that made it, it is the zero register's, where it was stored.
+                let k = at.map_or(end.min(w.k(w.steps.len() - 1)), |i| w.k(i));
                 self.say_constant(&mut w, k, f, went, out)
             }
             Made::Same(input) => {
@@ -620,10 +620,7 @@ impl Exec {
                 }
             }
         };
-        // A trace that found no more window for an address has not run out of it for the value.
-        let short = w.short.take();
         let t = self.trace(w, end, &seed)?;
-        w.short = short;
         let what = address_of_what(&w.steps, &t);
         Ok((t, what))
     }
@@ -686,27 +683,18 @@ impl Exec {
         Ok(!matches!(crate::a64::decode(step.word), crate::a64::Insn::Store { .. }) || slice::stored(&step, addr, size).is_some())
     }
 
-    /// Where the number `n` was held, whose digit at `place` the store at `end` wrote from `live`, and the step that made the character.
+    /// Where the number `n` was held, whose digit at `place` the store at `end` wrote from `live`, and the step that made the character. A character that the
+    /// store had from a table is not among them: the copies end at the table, which `held_entry` is asked about.
     fn held_character(&mut self, w: &mut Window, end: u64, live: Live, n: &Num, place: u32) -> Result<Option<(Held, u64)>, String> {
-        let short = w.short.take();
         let t = self.trace(w, end, &[live])?;
-        w.short = short;
-        if let Some(held) = slice::held(&w.steps, &t, n, place, Of::Character) {
-            return Ok(Some((held, w.k(slice::maker(&w.steps, &t).unwrap_or(t.from)))));
-        }
-        // The character came whole from memory: from a table of digits, or of pairs of them.
-        let (End::Done, [], [one]) = (&t.end, t.trail.as_slice(), t.inputs.as_slice()) else { return Ok(None) };
-        let load = w.k(one.at);
-        Ok(self.held_entry(w, load, one.addr, n, place)?.map(|h| (h, load)))
+        Ok(slice::held(&w.steps, &t, n, place, Of::Character).map(|held| (held, w.k(slice::maker(&w.steps, &t).unwrap_or(t.from)))))
     }
 
     /// Where the number `n` was held, whose digit at `place` the load at `load` read at `addr`, when that is an entry of a table of digits in the code. The
     /// table's own bytes say what it is a table of, and `held` whether the code has its address.
     fn held_entry(&mut self, w: &mut Window, load: u64, addr: u64, n: &Num, place: u32) -> Result<Option<Held>, String> {
-        let short = w.short.take();
         let seed = address_seed(&w.steps[w.at(load)]);
         let t = self.trace(w, load, &seed)?;
-        w.short = short;
         self.reseek(w.n, load)?;
         let sess = self.sess();
         let of = slice::table_of(&mut |va, len| sess.read_mem(va, len), addr, n, place);
@@ -735,8 +723,8 @@ impl Exec {
                 if what == Address::Literal { memory.push(input); continue; }
                 if alone {
                     let bytes = self.read_there(w, &[(load, input.addr, input.size)])?.remove(0);
-                    // The value is the entry: the table is the answer, and its index is not followed.
-                    if slice::arithmetic(&w.steps, &trace).is_empty() || matches!(made::judge(&trace, &[(input, bytes)], &[], &f.value(), None), Made::Same(_)) {
+                    // The value is the entry, by its bits: the table is the answer, and its index is not followed.
+                    if matches!(made::judge(&trace, &[(Input { float: false, ..input }, bytes)], &[], &f.value(), None), Made::Same(_)) {
                         s.table = Some(input.at);
                         return Ok(s);
                     }

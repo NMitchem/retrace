@@ -22,6 +22,13 @@
 //   tcpchase tail       as plain, but the literal is 39 bytes long and wrong at its end (WRONGTAIL)
 //   tcpchase block      no sockets: 100,000 bytes of the program's data are copied (BLOCK), and an assert on the last, which is wrong
 //   tcpchase blockvec   as block, into memory that is allocated after the data's address was taken (BLOCKVEC)
+// In the modes below, too, there are no sockets, and an assert on what one function gave.
+//   tcpchase digitsum   107 is computed from 51 and written as text (DIGITSUM); the last character is a byte, 55, and 51 is what it should be
+//   tcpchase digitpad   107 is written as text (DIGITPAD) into a buffer that holds nothing but the digit 0
+//   tcpchase part       a byte of a wider number (PART)
+//   tcpchase positive   a float (POSITIVEOF) whose sign bit is cleared, which it was already
+//   tcpchase rate       a float that is a constant
+//   tcpchase wide       a character that was held in four bytes (WIDE) is put in a string
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 
@@ -102,6 +109,26 @@ static BLOCK: [u8; 100_000] = {
     b
 };
 
+#[inline(never)]
+fn part() -> u8 {
+    0x107u32.to_le_bytes()[0] // PART
+}
+
+#[inline(never)]
+fn positive(x: &f64) -> f64 {
+    f64::from_bits(x.to_bits() & !(1 << 63))
+}
+
+#[inline(never)]
+fn rate() -> f64 {
+    7.25
+}
+
+#[inline(never)]
+fn ascii(c: &char) -> u8 {
+    (*c as u32 & 0x7f) as u8
+}
+
 fn main() {
     let mode = std::env::args().nth(1).unwrap_or_else(|| "copy".into());
     if mode == "plain" {
@@ -133,6 +160,31 @@ fn main() {
         let copy = std::hint::black_box(&BLOCK).to_vec(); // BLOCKVEC
         assert_eq!(copy[99_999], 1, "the last byte");
         return;
+    }
+    match mode.as_str() {
+        "digitsum" => {
+            let text = format!("{}", std::hint::black_box(51u32) + 56); // DIGITSUM
+            assert_eq!(text.as_bytes()[2], 51, "the last character");
+        }
+        "digitpad" => {
+            let mut text = [b'0'; 8];
+            write!(&mut text[..], "{}", std::hint::black_box(107u32)).unwrap(); // DIGITPAD
+            assert_eq!(text[2], b'3', "the last character");
+        }
+        "part" => assert_eq!(part(), 8, "the byte"),
+        "positive" => {
+            let x = std::hint::black_box(2.25f64); // POSITIVEOF
+            println!(".");
+            assert_eq!(positive(&x), 2.5, "the size");
+        }
+        "rate" => assert_eq!(rate(), 7.5, "the rate"),
+        "wide" => {
+            let c = std::hint::black_box('X'); // WIDE
+            println!(".");
+            let text = format!("ab{}", ascii(&c) as char);
+            assert_eq!(text, "abc", "the text");
+        }
+        _ => {}
     }
     if mode == "digit" {
         let n = std::hint::black_box(107u32);

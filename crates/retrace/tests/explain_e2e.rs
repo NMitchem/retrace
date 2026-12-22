@@ -386,6 +386,40 @@ fn a_long_copy_whose_address_was_put_away_names_the_copy_only() {
     for key in ["steps", "stopped", "stopped_at"] { assert!(origin.get(key).is_none(), "{key}: {origin}"); }
 }
 
+/// `origin.steps` of an operand in words: each step's kind and value, and what it was computed from when that is one value.
+fn steps_of(op: &serde_json::Value) -> Vec<String> {
+    op["origin"]["steps"].as_array().into_iter().flatten().map(|s| {
+        let mut said = format!("{} {}", s["kind"].as_str().unwrap(), s["value"].as_str().unwrap());
+        if let Some([from]) = s["inputs"].as_array().map(Vec::as_slice) { said += &format!(" from {}{}", from["value"].as_str().unwrap(), if from["expected"] == true { ", expected" } else { "" }); }
+        said
+    }).collect()
+}
+
+/// A lone character is a digit of the number that was written as text there. The byte after the number is a digit too in the second, and is none of its; and in
+/// the first the assert expected the character `3`, 51, which the 51 that the number was made of is not.
+#[test]
+fn a_lone_digit_is_one_of_the_number_that_was_written() {
+    if !lldb_runs() { util::announce("SKIPPED a_lone_digit_is_one_of_the_number_that_was_written: lldb did not run. This gate did NOT run."); return; }
+    let (op, text) = tcpchase("digitsum");
+    assert_eq!(steps_of(&op), ["formatted 107", "computed 107 from 51"], "{text}");
+    assert_eq!(op["origin"]["steps"][1]["lines"][0]["line"].as_u64(), Some(tcpchase_line("// DIGITSUM")), "{text}");
+    let (op, text) = tcpchase("digitpad");
+    assert_eq!(steps_of(&op), ["formatted 107", "constant 107"], "{text}");
+}
+
+/// What no instruction computed is not said to be computed: a byte of a constant, a float that is one, and what a mask left as it was, a float and a character
+/// that was held in four bytes.
+#[test]
+fn a_value_that_nothing_computed_is_what_it_was_read_from() {
+    if !lldb_runs() { util::announce("SKIPPED a_value_that_nothing_computed_is_what_it_was_read_from: lldb did not run. This gate did NOT run."); return; }
+    for (mode, value, function, written) in [("part", "7", "part", None), ("rate", "7.25", "rate", None), ("positive", "2.25", "main", Some("// POSITIVEOF")), ("wide", "'X'", "main", Some("// WIDE"))] {
+        let (op, text) = tcpchase(mode);
+        assert_eq!(steps_of(&op), [format!("constant {value}")], "{mode}:\n{text}");
+        assert!(text.contains(&format!("retrace:   {value} is a constant in the code of tcpchase::{function}\n")), "{mode}:\n{text}");
+        if let Some(marker) = written { assert_eq!(op["origin"]["last_write"]["line"].as_u64(), Some(tcpchase_line(marker)), "{mode}:\n{text}"); }
+    }
+}
+
 /// Two fields are set from constants on two lines. The debug info gives the instruction that makes the second constant the line of the first field's store,
 /// which the constant never passed through: the line named is the one of the store, and no line of the output has the first field's.
 #[test]

@@ -46,6 +46,17 @@
 //   crosschase summed    ten numbers are added on ten lines (SUMMED1 to SUMMED10)
 //   crosschase far <rounds>       a number is computed (FAR) and used after a loop of <rounds> rounds with no system call
 //   crosschase halves <upper>     a 64-bit number is written as two of 32 bits, 201 (LOWER) and then <upper> (UPPER), and one is added
+//   crosschase halfread  the lower half of a 64-bit number is written, 201 (LOWER), and the upper one read from a pipe, 0, and one is added
+//   crosschase quietly   12, which was right, has one added (COUNTED), and is masked, which changes nothing
+//   crosschase straight  as drifted, with no system call before it: the 12 is a constant of the code
+//   crosschase beside    a number computed from the program's data (BESIDE) is added (ADDED) to 0, which was right
+//   crosschase scaled    a number of the program's data is multiplied by one of the code's (SCALED)
+//   crosschase tallied   a number is written to an entry of a table of the program's (TALLIED), and one is added
+//   crosschase adding    a number is added to one in memory by one atomic instruction (ADDING), and one is added
+//   crosschase pointed   one is added to a number of the program's data, whose address was in memory
+//   crosschase indexed   an index is computed (INDEXED), and one is added to the entry of the program's data it finds (ENTRYADDED)
+//   crosschase farindex <rounds>  as indexed, with a loop of <rounds> rounds between the two
+//   crosschase split     a 64-bit number across the boundary of two words: the lower half is the program's data, the upper one was written (SPLIT)
 //
 //   crosschase serve <role> [<port>]   a server: roles are the modes above, and `back` and `front <back's port>` for sibling. It listens on
 //                        127.0.0.1:0, prints the port and a newline, and serves one connection.
@@ -53,6 +64,7 @@ use std::hint::black_box;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicI64, AtomicU32, Ordering::Relaxed};
 
 /// A server of this binary, started as `serve <role> <extra>...`, and the port it printed.
 fn start(role: &str, extra: &[String]) -> (Child, u16) {
@@ -329,12 +341,49 @@ fn halves(of: &mut [u32; 2], upper: u32) {
     of[1] = upper; // UPPER
 }
 
+static STEP: i64 = 5;
+static CODES: [i64; 4] = [7, 70, 201, 700];
+static TALLIES: [AtomicI64; 4] = [const { AtomicI64::new(0) }; 4];
+#[repr(align(8))]
+struct Parts([AtomicU32; 4]);
+static PARTS: Parts = Parts([AtomicU32::new(0), AtomicU32::new(201), AtomicU32::new(0), AtomicU32::new(0)]);
+
+#[inline(never)]
+fn beside(n: &i64) -> i64 {
+    let by = STEP * 3; // BESIDE
+    *n + by // ADDED
+}
+
+#[inline(never)]
+fn scaled() -> i64 {
+    STEP * 3 // SCALED
+}
+
+#[inline(never)]
+fn tally(at: usize, n: i64) {
+    TALLIES[at].store(n, Relaxed); // TALLIED
+}
+
+#[inline(never)]
+fn adding(n: i64) {
+    TALLIES[1].fetch_add(n, Relaxed); // ADDING
+}
+
+#[inline(never)]
+fn indexed(i: &i64, rounds: u64) -> i64 {
+    let at = *i + 1; // INDEXED
+    for i in 0..rounds { black_box(i); }
+    CODES[at as usize] + 1 // ENTRYADDED
+}
+
 /// A mode with no server: the number it computed, and what it should have been.
 #[inline(never)]
 fn alone(mode: &str, rounds: u64) -> Option<(i64, i64)> {
     let pause = || println!("."); // a system call
-    let mut n = black_box(match mode { "drifted" => 12, "far" => 1, "masked" => 201, _ => 0 }); // MASKEDWRONG
+    let mut n = black_box(match mode { "drifted" | "quietly" => 12, "far" | "indexed" | "farindex" => 1, "masked" => 201, _ => 0 }); // MASKEDWRONG
     let of = black_box([1, 20, 300, 4000, 50000, 6, 70, 800, 9000, 10000]);
+    let limit = black_box(&CODES[2]);
+    if mode == "straight" { return Some((drifted(&black_box(12)), 12)); }
     pause();
     match mode {
         "drifted" => Some((drifted(&n), 12)),
@@ -342,11 +391,36 @@ fn alone(mode: &str, rounds: u64) -> Option<(i64, i64)> {
         "masked" => { for _ in 0..rounds { n = black_box(masked(&n)); pause(); } Some((n, 200)) }
         "summed" => Some((summed(&of), 0)),
         "far" => Some((far(&n, rounds), 1)),
-        "halves" => {
+        "quietly" => {
+            n = black_box(counted(&n));
+            pause();
+            Some((masked(&n), 12))
+        }
+        "beside" => Some((beside(&n), 0)),
+        "scaled" => Some((scaled(), 0)),
+        "tallied" | "adding" => {
+            if mode == "adding" { adding(200); } else { tally(black_box(1), 200); }
+            pause();
+            Some((TALLIES[black_box(1)].load(Relaxed) + 1, 1)) // TALLIEDADDED
+        }
+        "pointed" => Some((counted(limit), 200)),
+        "indexed" | "farindex" => Some((indexed(&n, rounds), 200)),
+        "split" => {
+            PARTS.0[2].store(1, Relaxed); // SPLIT
+            pause();
+            Some((unsafe { (&PARTS.0[1] as *const AtomicU32 as *const i64).read_unaligned() } + 1, 0))
+        }
+        "halves" | "halfread" => {
             #[repr(align(8))]
             struct Halves([u32; 2]);
             let mut two = Halves([0; 2]);
             halves(black_box(&mut two.0), rounds as u32);
+            if mode == "halfread" {
+                let (mut from, mut to) = std::io::pipe().unwrap();
+                to.write_all(&[0; 4]).unwrap();
+                let upper = black_box(&mut two.0[1]) as *mut u32 as *mut [u8; 4];
+                from.read_exact(unsafe { &mut *upper }).unwrap();
+            }
             pause();
             Some((counted(unsafe { &*black_box(&two as *const Halves as *const i64) }), 200))
         }
@@ -374,8 +448,10 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("serve") { return serve(&args[2], &args[3..]); }
     let mode = args.get(1).map(String::as_str).unwrap_or("copystr");
-    if ["drifted", "counted", "masked", "summed", "far", "halves"].contains(&mode) {
-        let (n, want) = alone(mode, args.get(2).map_or(0, |r| r.parse().unwrap())).unwrap();
+    let alone = ["drifted", "counted", "masked", "summed", "far", "halves", "halfread", "quietly", "straight", "beside", "scaled", "tallied", "adding", "pointed", "indexed",
+                 "farindex", "split"];
+    if alone.contains(&mode) {
+        let (n, want) = self::alone(mode, args.get(2).map_or(0, |r| r.parse().unwrap())).unwrap();
         assert_eq!(n, want, "the number");
         return;
     }

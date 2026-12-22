@@ -309,6 +309,9 @@ fn explain_stops_at_computed_bytes_and_says_so() {
     assert!(frames.iter().any(|f| f.starts_with("core::fmt::")), "called from core::fmt: {frames:?}");
     assert!(text.lines().any(|l| l.starts_with("retrace:   received from sendto (133) on thread 1, (")), "{text}");
     assert!(text.contains("last write: core::num::flt2dec"), "{text}");
+    // Arithmetic made the character, not a table: it is the byte 55, and not a digit of a number that a formatter held.
+    let step = &op["origin"]["steps"][0];
+    assert_eq!((step["kind"].as_str(), step["value"].as_str()), (Some("computed"), Some("55")), "{text}");
     names_the_float(&o, &text, "tcpchase::serve_computed");
     let _ = std::fs::remove_file(&trace);
 }
