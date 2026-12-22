@@ -2597,7 +2597,7 @@ mod tests {
         // Either field of the two, and one byte in the middle.
         for (addr, len) in [(0x1000, 4), (0x1004, 4), (0x1003, 1)] { assert_eq!(neighbours_line(true, STP, addr, len, optimised), STP, "{addr:#x} {len}"); }
         // As many bytes as were written, or more than it wrote: nothing is beside what was asked about.
-        for (addr, len) in [(0x1000, 8), (0x1000, 16), (0xff8, 16)] { assert_eq!(neighbours_line(true, STP, addr, len, optimised), None, "{addr:#x} {len}"); }
+        for (addr, len) in [(0x1000, 8), (0x1000, 16), (0xff8, 16)] { assert_eq!(neighbours_line(true, STP, addr, len, || panic!("asked")), None, "{addr:#x} {len}"); }
         // Part of what was asked about, and bytes outside it.
         assert_eq!(neighbours_line(true, STP, 0x1004, 8, optimised), STP);
         assert_eq!(neighbours_line(true, STP, 0xffc, 8, optimised), STP);
@@ -2605,7 +2605,8 @@ mod tests {
 
     #[test]
     fn a_store_says_nothing_of_its_neighbour_when_no_line_of_the_programs_is_shown() {
-        assert_eq!(neighbours_line(false, STP, 0x1000, 4, || Some(true)), None);
+        // Nor is the unit's debug info read for it.
+        assert_eq!(neighbours_line(false, STP, 0x1000, 4, || panic!("asked")), None);
     }
 
     #[test]

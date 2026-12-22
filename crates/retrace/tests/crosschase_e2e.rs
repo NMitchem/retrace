@@ -1041,6 +1041,11 @@ fn large(build: Build) {
     a.in_the_code(&a.after[1], "2", "is a constant", "stored");
     // The optimised build's text is written four bytes at once, of which one was asked about, and `stored`'s `route`, four bytes, with four beside it.
     assert_eq!(shared_lines(&a.run.text), if build == Build::Debug { vec![] } else { vec![4, 8] }, "{}", a.text());
+    // The last write the chase ended at is in the server's recording, and its JSON has the fields there as the text has the line.
+    let lw = &a.run.json["panics"][0]["operand"]["origin"]["last_write"];
+    assert_ne!(lw["recording"], serde_json::Value::Null, "in the server's recording: {lw}");
+    let want = (build == Build::Optimised).then(|| (serde_json::json!(8), serde_json::json!(true)));
+    assert_eq!(lw.get("store").map(|s| (s["size"].clone(), lw["line_shared"].clone())), want, "{lw}");
 }
 #[test] fn a_number_at_an_odd_address_is_followed_by_its_first_byte_in_the_debug_build() { large(Build::Debug); }
 #[test] fn a_number_at_an_odd_address_is_followed_by_its_first_byte_in_the_optimised_build() { large(Build::Optimised); }

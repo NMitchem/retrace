@@ -529,3 +529,57 @@ fn explain_says_a_store_of_two_fields_may_have_its_neighbours_line() {
         let _ = std::fs::remove_file(&trace);
     }
 }
+
+/// `explain` of `SHAREDLINE_O <mode>`: its JSON, its text, and the recording.
+fn sharedline(mode: &str) -> (serde_json::Value, Vec<String>, std::path::PathBuf) {
+    let (rec, trace) = util::record_dynamic_args(retrace_guest::SHAREDLINE_O, &[mode]);
+    assert_eq!(rec.code, 101, "record: {}", rec.stderr);
+    let (code, js, err) = debug(trace.to_str().unwrap(), &["--json", "--script", "explain"]);
+    assert_eq!(code, 0, "{err}");
+    let o: serde_json::Value = serde_json::from_str(js.lines().next().unwrap()).unwrap();
+    let text = o["output"].as_array().unwrap().iter().map(|l| l.as_str().unwrap().to_string()).collect();
+    (o, text, trace)
+}
+
+/// Whether a last write of the JSON says that its line may be a neighbour's: both fields, or neither.
+fn says_shared(lw: &serde_json::Value) -> bool {
+    assert!(lw.is_object(), "no last write: {lw}");
+    assert_eq!(lw.get("store").is_some(), lw.get("line_shared").is_some(), "{lw}");
+    lw.get("store").is_some()
+}
+
+/// A temporary of the assert's own is stored beside the other side's, by one instruction, and `explain` names no last write for it: its JSON says nothing
+/// of a neighbour either. `last-write` on the same bytes does name that store, and says so, in the text and in the JSON.
+#[test]
+fn explain_says_nothing_of_a_neighbour_in_the_json_of_a_temporary() {
+    if !lldb_runs() { util::announce("SKIPPED explain_says_nothing_of_a_neighbour_in_the_json_of_a_temporary: lldb did not run. This gate did NOT run."); return; }
+    let (o, text, trace) = sharedline("temporary");
+    let (op, all) = (&o["panics"][0]["operand"], text.join("\n"));
+    assert_eq!(op["temporary"], true, "{op}\n{all}");
+    assert!(!all.contains("beside it") && !all.contains("retrace:   last write: "), "{all}");
+    assert!(!says_shared(&op["last_write"]), "no line is printed for the temporary: {op}\n{all}");
+    assert!(!says_shared(&op["origin"]["last_write"]), "no line is printed for the temporary: {op}\n{all}");
+    let at = &o["panics"][0]["position"];
+    let script = format!("goto {} {}; last-write {} 4", at[0], at[1], op["address"].as_str().unwrap());
+    let (code, js, err) = debug(trace.to_str().unwrap(), &["--json", "--script", &script]);
+    assert_eq!(code, 0, "{err}");
+    let lw: serde_json::Value = serde_json::from_str(js.lines().last().unwrap()).unwrap();
+    assert!(says_shared(&lw), "the store is a wide one: {lw}");
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// The operand is a field of a copy made sixteen bytes at once: `explain` names that store as a copy, with no word of a neighbour, and its JSON has none.
+/// Behind the copy is the `stp` of the two fields, which is the last write it names, with the line and the fields.
+#[test]
+fn explain_says_nothing_of_a_neighbour_in_the_json_of_a_copy() {
+    if !lldb_runs() { util::announce("SKIPPED explain_says_nothing_of_a_neighbour_in_the_json_of_a_copy: lldb did not run. This gate did NOT run."); return; }
+    let (o, text, trace) = sharedline("copied");
+    let _ = std::fs::remove_file(&trace);
+    let (op, all) = (&o["panics"][0]["operand"], text.join("\n"));
+    assert!(text.iter().any(|l| l.starts_with("retrace:   copied by sharedline::keep ")), "{all}");
+    assert_eq!(op["last_write"]["function"], "sharedline::keep", "{op}\n{all}");
+    assert!(!says_shared(&op["last_write"]), "no line is printed for the copy: {op}\n{all}");
+    assert_eq!(op["origin"]["last_write"]["function"], "sharedline::fill", "{op}\n{all}");
+    assert!(says_shared(&op["origin"]["last_write"]), "{op}\n{all}");
+    assert_eq!(text.iter().filter(|l| l.contains("beside it")).count(), 1, "{all}");
+}
