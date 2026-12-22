@@ -44,6 +44,7 @@
 //   fields thrice   the second byte of three times a number (THRICE), the same
 //   fields modulo   the remainder of a negative number by 8 (MODULO), the same
 //   fields handed   the number of `same`, whose address was in memory over a system call
+//   fields repeated the last bit of a number (REPEATED), which was one of four that are the same
 //   fields negated  a number (NEGATEDFROM) with its sign turned round (NEGATED), with a system call before that
 use std::hint::black_box;
 use std::net::Ipv4Addr;
@@ -316,6 +317,27 @@ fn more(s: &mut (u8, [u32; 15]), n: &u8) {
     println!("."); // a system call
 }
 
+/// Eight numbers, of which the first four are the same: an optimised build has those as one that it repeats.
+#[inline(never)]
+fn eight() -> [u32; 8] {
+    black_box([76, 76, 76, 76, 30, 76, 40, 47])
+}
+
+/// A struct of a byte from the first of them, with another beside it.
+#[inline(never)]
+fn bytes_of(eight: &[u32; 8]) -> [u8; 2] {
+    let two = [eight[0] as u8 ^ 5, eight[1] as u8];
+    println!("."); // a system call
+    two
+}
+
+/// The last bit of a number (REPEATED), which was one of four that are the same.
+#[inline(never)]
+fn repeated(n: &u8) -> u32 {
+    let turned = black_box(*n ^ 69); // REPEATED
+    turned as u32 & 1
+}
+
 /// The reference that it was given, with a system call before it is handed on.
 #[inline(never)]
 fn handed(x: &i64) -> &i64 {
@@ -527,6 +549,10 @@ fn main() {
         }
         "handed" => assert_eq!(same(handed(&201)), 200, "the number"), // HANDED
         "negated" => assert_eq!(negated(black_box(&80)), 7, "the number"),
+        "repeated" => {
+            let two = black_box(bytes_of(&eight()));
+            assert_eq!(repeated(&two[1]), 7, "the last bit");
+        }
         _ => panic!("no such mode: {}", mode),
     }
 }

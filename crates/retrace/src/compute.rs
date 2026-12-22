@@ -513,7 +513,11 @@ impl Exec {
                 let k = at.or_else(|| s.trace.cleared.first().copied()).map_or(end.min(w.k(w.steps.len() - 1)), |i| w.k(i));
                 let word = s.words.iter().find(|(source, _)| matches!(source, Source::Constant { at: of, .. } if Some(*of) == at)).map(|(_, word)| word);
                 if let Some(word) = word { went.taken = self.taken_out(&w, &s, word, true, f, went.named.as_ref())?; went.say_taken(out)?; }
-                self.say(&w, k, "constant", at.and_then(|i| s.bases.get(&i)), word, at.is_some_and(|i| s.blocks.contains(&i)), f, went, out)
+                // Of a literal of a SIMD&FP register nothing says how the code has it, and a part that was followed is of the bytes that it was a part of.
+                let literal = at.filter(|&i| slice::literal(&w.steps, &s.trace) == Some(i) && word.is_none());
+                let part = literal.and(f.cut.as_ref()).and_then(|(there, bits)| Word::new(there, *bits, f.signed, false));
+                let block = part.is_some() || at.is_some_and(|i| s.blocks.contains(&i));
+                self.say(&w, k, "constant", at.and_then(|i| s.bases.get(&i)), part.as_ref().or(word), block, f, went, out)
             }
             Made::Same(input) => {
                 if went.quiet >= CHASE_HOPS { return self.stop(went, format!("it was copied more than {CHASE_HOPS} times"), None, out); }

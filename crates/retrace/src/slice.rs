@@ -104,6 +104,8 @@ pub struct Trace {
     /// Steps, last to first, whose instruction itself made some of those bits 1 (`orr w8, w8, #0x50`), or made all of them what they are (a mask that
     /// clears them): where nothing else is reached the value is a constant of the code, in parts.
     pub fixed: Vec<usize>,
+    /// Those of them that read no register for the bits.
+    pub whole: Vec<usize>,
     /// Steps, last to first, that handed those bits on into a register that others were put in beside them, as a member of a bitfield is. Not in `trail`.
     pub packed: Vec<usize>,
     /// Steps, last to first, that handed the bits on as they were, wherever in its register they went: a shift by a number of the code, a mask, an insertion,
@@ -590,6 +592,7 @@ struct Slice {
     trail: Vec<usize>,
     parts: HashMap<usize, u64>,
     fixed: Vec<usize>,
+    whole: Vec<usize>,
     packed: Vec<usize>,
     kept: Vec<usize>,
     taken: Vec<Take>,
@@ -844,7 +847,10 @@ impl Slice {
                         // An address built from a constant in the code is not arithmetic on a value, and nor is an instruction that did nothing to the bits
                         // that are followed: it changed another field of the register.
                         if is_base(w) { self.bases.push(i); } else if !straight { self.trail.push(i); self.parts.insert(i, wanted as u64); self.made.insert(i, of.clone()); }
-                        if made.iter().any(|m| m.fixed) && !stack && !flag { self.fixed.push(i); }
+                        if made.iter().any(|m| m.fixed) && !stack && !flag {
+                            self.fixed.push(i);
+                            if made.iter().all(|m| m.regs.is_empty()) { self.whole.push(i); }
+                        }
                         if packed { self.packed.push(i); }
                         let handed: Vec<Option<i32>> = of.iter().zip(&made).map(|(p, m)| m.handed(p.bits as u64)).collect();
                         if handed.iter().all(Option::is_some) {
@@ -992,8 +998,8 @@ impl Slice {
             for p in of { *each.entry(p.of).or_insert(0) |= p.bits as u64; }
             (each.len() > 1).then(|| (i, each.into_values().collect()))
         }).collect();
-        let Slice { trail, parts, fixed, packed, kept, taken, passed, stays, sets, aside, words, bases, others, compared, zeros, cleared, .. } = self;
-        Trace { inputs: found.iter().map(|p| p.input).collect(), cut, joined, apart, memory, trail, parts, fixed, packed, kept, taken, passed, stays, sets, masks, aside, words, bases, others, compared, zeros, cleared, float: false, seed: Vec::new(), from: 0, end }
+        let Slice { trail, parts, fixed, whole, packed, kept, taken, passed, stays, sets, aside, words, bases, others, compared, zeros, cleared, .. } = self;
+        Trace { inputs: found.iter().map(|p| p.input).collect(), cut, joined, apart, memory, trail, parts, fixed, whole, packed, kept, taken, passed, stays, sets, masks, aside, words, bases, others, compared, zeros, cleared, float: false, seed: Vec::new(), from: 0, end }
     }
 }
 
@@ -1251,21 +1257,25 @@ pub fn constants(steps: &[Step], trace: &Trace) -> Vec<Constant> {
         trace.trail.iter().filter(|i| !trace.others.contains(i)).filter_map(|&i| constant_chain(steps, i)).collect();
     let consumed: HashSet<usize> = chains.iter().flat_map(|(_, made)| made.iter().copied()).collect();
     let mut out: Vec<Constant> = chains.into_iter().map(|(c, _)| c).filter(|c| !consumed.contains(&c.at)).flat_map(|c| parts_of(steps, trace, c)).collect();
+    // An instruction that made all the bits of a part itself, in a place that was cleared, has a number there as a `mov` has.
+    out.extend(trace.whole.iter().filter_map(|&at| own_of(steps, trace, at)).filter(|c| c.value != 0 && c.of.is_some()));
     let alone = out.is_empty() && trace.inputs.is_empty() && trace.others.is_empty() && trace.bases.is_empty() && trace.end == End::Done;
-    if let (true, Some(&at)) = (alone, trace.fixed.first()) {
-        let (part, made) = (trace.parts.get(&at).copied().unwrap_or(u64::MAX), result(steps, at));
-        if let (Some(v), true) = (made, part != 0) {
-            // The code has the bits in their place: 80 for a 5 that is put in from bit 4 up.
-            let (word, size, bits) = (steps[at].word, width_of(steps[at].word), Bits::of(part));
-            // Only a word with a number in it: a shift that leaves the bits empty has none.
-            let own = (word & 0x1f80_0000 == 0x1200_0000).then(|| logical_immediate(word));
-            let of = own.filter(|own| own & part == v & part && *own != bits.from(v)).map(|value| OfWord { value, size, bits });
-            out.push(Constant { at, value: (v & part) >> part.trailing_zeros(), size, float: false, place: 0, of });
-        }
-    }
+    if let (true, Some(&at)) = (alone, trace.fixed.first()) { out.extend(own_of(steps, trace, at)); }
     if out.is_empty() { out = trace.zeros.iter().map(|&at| zero_of(steps, at)).collect(); }
     out.sort_by_key(|c| c.at);
     out
+}
+
+/// What step `at` made of the bits of the value, by a number of its own or by what the code made of the others.
+fn own_of(steps: &[Step], trace: &Trace, at: usize) -> Option<Constant> {
+    let (part, v) = (trace.parts.get(&at).copied().unwrap_or(u64::MAX), result(steps, at)?);
+    if part == 0 { return None; }
+    // The code has the bits in their place: 80 for a 5 that is put in from bit 4 up.
+    let (word, size, bits) = (steps[at].word, width_of(steps[at].word), Bits::of(part));
+    // Only a word with a number in it: a shift that leaves the bits empty has none.
+    let own = (word & 0x1f80_0000 == 0x1200_0000).then(|| logical_immediate(word));
+    let of = own.filter(|own| own & part == v & part && *own != bits.from(v)).map(|value| OfWord { value, size, bits });
+    Some(Constant { at, value: (v & part) >> part.trailing_zeros(), size, float: false, place: 0, of })
 }
 
 /// The parts of constant `c` that the value was made of: one, or one for each operand that the code put in it side by side.
@@ -5351,5 +5361,15 @@ mod tests {
         let w = win(&[(0x7940_0020, &[(1, 0x9000)]), (0x1300_3c08, &[(0, 0x9f0c)]), (0x531c_7900, &[(8, 0xffff_9f0c)]), (NOP, &[(0, 7)])]);
         let t = trace_back(&w, 3, &[live(0)]);
         assert_eq!((t.stays, t.sets), (vec![1], vec![]));
+    }
+
+    #[test]
+    fn a_number_that_an_instruction_put_in_a_cleared_place_is_a_constant_beside_another() {
+        // ldrh w8, [x1]; and w8, w8, #0x1fff; orr w8, w8, #0x2000: a 1 from bit 13 up; mov w9, #0; sub w0, w9, w8, lsr #13
+        let w = win(&[(0x7940_0028, &[(1, 0x9000)]), (0x1200_3108, &[(8, 7)]), (0x3213_0108, &[(8, 7)]), (0x5280_0009, &[(8, 0x2007)]), (0x4b48_3520, &[(9, 0)]), (NOP, &[(0, 0xffff_ffff)])]);
+        let t = trace_back(&w, 5, &[Live { reg: Reg::X(0), lo: 0, hi: 4 }]);
+        assert_eq!(t.inputs, []);
+        let one = OfWord { value: 0x2000, size: 4, bits: Bits { first: 13, width: 19 } };
+        assert_eq!(constants(&w, &t).iter().map(|c| (c.at, c.value, c.of)).collect::<Vec<_>>(), [(2, 1, Some(one)), (3, 0, None)]);
     }
 }

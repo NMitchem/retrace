@@ -561,3 +561,13 @@ fn a_negation_has_one_input() {
         ends_with(&a, build, &[("4294967213 was computed from 83", Some((RS, "NEGATED"))), ("last write: fields::more", Some((RS, "NEGATEDFROM"))), ("83 was computed from 80", Some((RS, "NEGATEDFROM")))]);
     }
 }
+
+/// A bit of a number that an optimised build repeats over sixteen bytes by one instruction: 0 is no constant of the code's, and the number that it is a bit of is.
+#[test]
+fn a_bit_of_a_number_that_the_code_repeats_is_said_to_be_of_it() {
+    for ((build, program), last) in BOTH.into_iter().zip(["0 is bit 0 of 76, a constant in the code of fields::eight", "0 is bit 0 of 76, in a block of constants in the code of fields::eight"]) {
+        let Some(a) = explained(program, "repeated") else { return };
+        assert_eq!(a.steps().last().map(String::as_str), Some("constant 0"), "{build}: {}", a.text());
+        assert!(a.text.iter().any(|l| l == &format!("retrace:   {last}")), "{build}: {}", a.text());
+    }
+}
