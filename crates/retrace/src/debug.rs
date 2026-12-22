@@ -1134,6 +1134,8 @@ impl Exec {
                 let (n, k) = (self.n, self.k);
                 let (pc, thread) = (self.sess().pc(), self.sess().current_thread());
                 let before = self.sess().read_mem(addr, len as usize);
+                // Where the store writes is in its registers before it runs.
+                let written = self.step_here(thread).ok().and_then(|(step, word)| crate::slice::written(&crate::explain::Step { word: word?, ..step }));
                 // One step of the writing thread retires the store; a window end leaves `value_after` null.
                 let after = match self.cmd_stepi(1, &mut std::io::sink())? {
                     Halt::Stepped => self.sess().read_mem(addr, len as usize),
@@ -1145,6 +1147,10 @@ impl Exec {
                 let (lines, _) = self.source_lines(&[pc]);
                 let loc = lines.into_iter().next().flatten();
                 let mut text = format!("last write to {addr:#x} ({len} bytes): store at {pc:#x}{}", name.text());
+                let text_of = |s: &Option<String>| s.clone().map_or(J::Null, J::Str);
+                let here = J::Obj(vec![("function", text_of(&name.function)), ("library", text_of(&name.library)),
+                    ("file", loc.as_ref().map_or(J::Null, |(file, _)| J::Str(file.clone()))),
+                    ("line", loc.as_ref().map_or(J::Null, |(_, l)| J::UInt(u64::from(*l))))]);
                 if let Some((file, l)) = &loc { text += &format!(" at {file}:{l}"); }
                 text += &format!(" on thread {thread}, ({n}, {k})");
                 line(out, format_args!("{text}"))?;
@@ -1153,6 +1159,11 @@ impl Exec {
                 f.push(("value_before", hex_of(before)));
                 f.push(("value_after", hex_of(after)));
                 f.extend(self.cmd_bt(None, out)?);
+                if let Some((at, size)) = neighbours_line(crate::explain::is_own_line(&here), written, addr, len, || self.optimised(pc)) {
+                    line(out, format_args!("{}", neighbours_text(size, &format!("{at:#x}"))))?;
+                    f.push(("store", J::Obj(vec![("address", hex(at)), ("size", J::UInt(size))])));
+                    f.push(("line_shared", J::Bool(true)));
+                }
             }
             Halt::WatchSys { thread, .. } => {
                 let n = self.n;
@@ -2329,6 +2340,21 @@ impl Exec {
     }
 }
 
+/// Whether the line of a store may be a neighbouring statement's, for a question about the `len` bytes at `addr`. An optimised build writes several
+/// fields with one instruction, and the debug info gives that the line of one of them. The answer is what the store wrote, `written` (its address
+/// and size), when the line shown is the program's own (`own_line`), it wrote a byte that was not asked about, and its compile unit is optimised or
+/// that cannot be told.
+fn neighbours_line(own_line: bool, written: Option<(u64, u64)>, addr: u64, len: u64, optimised: impl FnOnce() -> Option<bool>) -> Option<(u64, u64)> {
+    let (at, size) = written?;
+    let beside = at < addr || at.saturating_add(size) > addr.saturating_add(len);
+    (own_line && beside && optimised() != Some(false)).then_some((at, size))
+}
+
+/// What `last-write` and `explain` say under a store for which `neighbours_line` answers.
+fn neighbours_text(size: u64, at: &str) -> String {
+    format!("one instruction wrote this and what is beside it ({size} bytes at {at}), so the line may be the neighbour's")
+}
+
 fn get_of<'a>(j: &'a J, key: &str) -> Option<&'a J> { crate::explain::get(j, key) }
 
 /// `extra` laid over `base`: a field of a name `base` has replaces it.
@@ -2561,6 +2587,49 @@ mod tests {
 
     use super::*;
     use super::chase::{child_list, other_threads_line, print_writer};
+
+    /// What a store wrote, asked about: 8 bytes at 0x1000, as an `stp` of two words writes them.
+    const STP: Option<(u64, u64)> = Some((0x1000, 8));
+
+    #[test]
+    fn a_store_of_more_than_was_asked_may_have_its_neighbours_line() {
+        let optimised = || Some(true);
+        // Either field of the two, and one byte in the middle.
+        for (addr, len) in [(0x1000, 4), (0x1004, 4), (0x1003, 1)] { assert_eq!(neighbours_line(true, STP, addr, len, optimised), STP, "{addr:#x} {len}"); }
+        // As many bytes as were written, or more than it wrote: nothing is beside what was asked about.
+        for (addr, len) in [(0x1000, 8), (0x1000, 16), (0xff8, 16)] { assert_eq!(neighbours_line(true, STP, addr, len, optimised), None, "{addr:#x} {len}"); }
+        // Part of what was asked about, and bytes outside it.
+        assert_eq!(neighbours_line(true, STP, 0x1004, 8, optimised), STP);
+        assert_eq!(neighbours_line(true, STP, 0xffc, 8, optimised), STP);
+    }
+
+    #[test]
+    fn a_store_says_nothing_of_its_neighbour_when_no_line_of_the_programs_is_shown() {
+        assert_eq!(neighbours_line(false, STP, 0x1000, 4, || Some(true)), None);
+    }
+
+    #[test]
+    fn a_store_that_is_not_decoded_says_nothing_of_its_neighbour() {
+        assert_eq!(neighbours_line(true, None, 0x1000, 4, || Some(true)), None);
+    }
+
+    /// An optimised unit, and one that cannot be told apart from one; a unit that is not optimised has a line for each store.
+    #[test]
+    fn a_store_says_nothing_of_its_neighbour_in_code_that_is_not_optimised() {
+        assert_eq!(neighbours_line(true, STP, 0x1000, 4, || Some(false)), None);
+        assert_eq!(neighbours_line(true, STP, 0x1000, 4, || None), STP);
+    }
+
+    #[test]
+    fn explain_says_under_a_stores_value_that_its_line_may_be_the_neighbours() {
+        let lw = J::Obj(vec![("kind", J::Str("store".into())), ("thread", J::UInt(0)), ("function", J::Str("f".into())), ("file", J::Str("/w/a.rs".into())),
+            ("line", J::UInt(9)), ("value_after", J::Str("05000000".into())), ("store", J::Obj(vec![("address", J::Str("0x1000".into())), ("size", J::UInt(8))]))]);
+        let mut out = Vec::new();
+        print_writer(&mut out, &lw, "u32", (1, 2)).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "retrace:   last write: f at /w/a.rs:9 on thread 0, (1, 2)\n\
+            retrace:     value after: 5\n\
+            retrace:     one instruction wrote this and what is beside it (8 bytes at 0x1000), so the line may be the neighbour's\n");
+    }
 
     fn frame(function: Option<&str>, pc: u64, offset: Option<u64>) -> J {
         J::Obj(vec![("pc", hex(pc)), ("function", function.map_or(J::Null, |f| J::Str(f.into()))),

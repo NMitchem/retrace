@@ -621,7 +621,7 @@ impl Exec {
     fn word_at(&self, pc: u64) -> Option<u32> { self.sess().read_mem(pc, 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])) }
 
     /// The registers of thread `t` before the instruction it is at, and the instruction's word, which is not in the `Step` because it may not be readable.
-    fn step_here(&self, t: u32) -> Result<(crate::explain::Step, Option<u32>), String> {
+    pub(super) fn step_here(&self, t: u32) -> Result<(crate::explain::Step, Option<u32>), String> {
         let ctx = self.sess().thread_ctx(t as usize).ok_or_else(|| format!("no such thread: {t}"))?;
         let mut x = [0u64; 32];
         x[..31].copy_from_slice(&ctx.regs.x);
@@ -1225,6 +1225,11 @@ pub(super) fn print_writer<W: Write>(out: &mut W, lw: &J, ty: &str, (sn, sk): (u
             if let Some(after) = dec("value_after") {
                 let before = dec("value_before").map_or(String::new(), |b| format!(" (before: {b})"));
                 line(out, format_args!("retrace:     value after: {after}{before}"))?;
+            }
+            if let Some(s) = get(lw, "store") {
+                if let (Some(at), Some(size)) = (get_str(s, "address"), get_u64(s, "size")) {
+                    line(out, format_args!("retrace:     {}", super::neighbours_text(size, at)))?;
+                }
             }
             if let Some(c) = get(lw, "computed") {
                 match (get_str(c, "function"), crate::explain::frame_loc(c)) {

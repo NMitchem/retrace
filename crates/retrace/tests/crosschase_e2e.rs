@@ -721,6 +721,8 @@ fn folded(build: Build) {
         Build::Optimised => { a.kinds(&[], &["computed"]); assert_eq!((step["value"].as_str(), from), (Some("'7'"), vec!["'\\u{3}'", "'\\u{5}'"]), "{step}"); }
     }
     a.names_only(&["FOLDED", "FOLDEDTEXT"]);
+    // The optimised build writes the four bytes of the text at once, and one of them was asked about.
+    assert_eq!(shared_lines(&a.run.text), if build == Build::Debug { vec![] } else { vec![4] }, "{}", a.text());
     assert_eq!(a.run.text.iter().filter(|l| l.contains("computed from") && l.ends_with(&format!("crosschase.rs:{}:", marker_line("FOLDED")))).count(), 1, "{}", a.text());
 }
 #[test] fn a_digit_that_no_register_held_in_the_debug_build() { folded(Build::Debug); }
@@ -1037,6 +1039,8 @@ fn large(build: Build) {
     let at = a.at_line(step, "LARGE", "4 was computed from 2", "");
     a.under(at + 1, step, "large");
     a.in_the_code(&a.after[1], "2", "is a constant", "stored");
+    // The optimised build's text is written four bytes at once, of which one was asked about, and `stored`'s `route`, four bytes, with four beside it.
+    assert_eq!(shared_lines(&a.run.text), if build == Build::Debug { vec![] } else { vec![4, 8] }, "{}", a.text());
 }
 #[test] fn a_number_at_an_odd_address_is_followed_by_its_first_byte_in_the_debug_build() { large(Build::Debug); }
 #[test] fn a_number_at_an_odd_address_is_followed_by_its_first_byte_in_the_optimised_build() { large(Build::Optimised); }
@@ -1054,6 +1058,18 @@ fn stopped(run: &Run) -> &str {
     let why = run.json["panics"][0]["operand"]["origin"]["stopped"].as_str().unwrap_or_else(|| panic!("it did not stop:\n{}", run.text.join("\n")));
     assert_eq!(run.text.iter().filter(|l| **l == format!("retrace:   could not follow it further: {why}")).count(), 1, "{}", run.text.join("\n"));
     why
+}
+
+/// The stores that `text` says may have a neighbour's line, by how many bytes each wrote: each is said under the value of a last write. Only the
+/// optimised build writes more than the chase asked about with one instruction.
+fn shared_lines(text: &[String]) -> Vec<u64> {
+    text.iter().enumerate().filter(|(_, l)| l.contains("what is beside it")).map(|(i, l)| {
+        assert!(text[i - 1].starts_with("retrace:     value after: "), "not under a value:\n{}", text.join("\n"));
+        let said = l.strip_prefix("retrace:     one instruction wrote this and what is beside it (").and_then(|r| r.strip_suffix("), so the line may be the neighbour's"));
+        let (size, at) = said.and_then(|r| r.split_once(" bytes at 0x")).unwrap_or_else(|| panic!("{l}"));
+        assert!(u64::from_str_radix(at, 16).is_ok(), "{l}");
+        size.parse().unwrap_or_else(|_| panic!("{l}"))
+    }).collect()
 }
 
 /// The lines of `step`'s JSON.
@@ -1127,6 +1143,8 @@ fn halves(build: Build) {
     assert_eq!((constant["kind"].as_str(), constant["value"].as_str(), constant["function"].as_str()), (Some("constant"), Some("201"), Some("crosschase::halves")), "{text}");
     assert_eq!(run.json["panics"][0]["operand"]["origin"]["last_write"]["line"].as_u64(), Some(marker_line("LOWER")), "{text}");
     assert!(!text.contains(&format!("crosschase.rs:{} ", marker_line("UPPER"))), "{text}");
+    // The optimised build writes both halves with one instruction.
+    assert_eq!(shared_lines(&run.text), if build == Build::Debug { vec![] } else { vec![8] }, "{text}");
 }
 #[test] fn a_number_written_in_halves_is_its_lower_halfs_in_the_debug_build() { halves(Build::Debug); }
 #[test] fn a_number_written_in_halves_is_its_lower_halfs_in_the_optimised_build() { halves(Build::Optimised); }
@@ -1149,6 +1167,7 @@ fn halfread(build: Build) {
     let [_, constant] = steps.as_slice() else { panic!("two steps:\n{text}") };
     assert_eq!((constant["kind"].as_str(), constant["value"].as_str(), constant["function"].as_str()), (Some("constant"), Some("201"), Some("crosschase::halves")), "{text}");
     assert_eq!(run.json["panics"][0]["operand"]["origin"]["last_write"]["line"].as_u64(), Some(marker_line("LOWER")), "{text}");
+    assert_eq!(shared_lines(&run.text), if build == Build::Debug { vec![] } else { vec![8] }, "{text}");
 }
 #[test] fn a_number_half_read_is_its_stores_in_the_debug_build() { halfread(Build::Debug); }
 #[test] fn a_number_half_read_is_its_stores_in_the_optimised_build() { halfread(Build::Optimised); }

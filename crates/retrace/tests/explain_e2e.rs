@@ -494,3 +494,38 @@ fn a_constant_never_gets_its_neighbours_line() {
     assert_eq!((step["kind"].as_str(), step["function"].as_str(), &step["lines"]), (Some("constant"), Some("tcpchase::choose"), &serde_json::json!([])), "{op}");
     assert!(text.contains(&"retrace:   201 is a constant in the code of tcpchase::choose"), "{out}");
 }
+
+/// The optimised build of `s.w2 = c; s.w3 = a + b;` writes both fields with one `stp` that has the first statement's line. `explain` of the
+/// assert on the second names that line, which is not the one that wrote it, and says after the value that it may be the neighbour's. The
+/// build that is not optimised names the second statement and says nothing of the kind.
+#[test]
+fn explain_says_a_store_of_two_fields_may_have_its_neighbours_line() {
+    if !lldb_runs() { util::announce("SKIPPED explain_says_a_store_of_two_fields_may_have_its_neighbours_line: lldb did not run. This gate did NOT run."); return; }
+    let src = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../retrace-guest/rs/sharedline.rs")).unwrap();
+    let line_of = |marker: &str| 1 + src.lines().position(|l| l.ends_with(marker)).unwrap_or_else(|| panic!("{marker} not in sharedline.rs"));
+    for (program, optimised) in [(retrace_guest::SHAREDLINE_O, true), (retrace_guest::SHAREDLINE, false)] {
+        let (rec, trace) = util::record_dynamic(program);
+        assert_eq!(rec.code, 101, "record: {}", rec.stderr);
+        let (code, js, err) = debug(trace.to_str().unwrap(), &["--json", "--script", "explain"]);
+        assert_eq!(code, 0, "{err}");
+        let o: serde_json::Value = serde_json::from_str(js.lines().next().unwrap()).unwrap();
+        let lines: Vec<&str> = o["output"].as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect();
+        let text = lines.join("\n");
+        let at = lines.iter().position(|l| l.starts_with("retrace:   last write: ")).unwrap_or_else(|| panic!("no last write:\n{text}"));
+        let want = format!("sharedline.rs:{}", line_of(if optimised { "// FIRST" } else { "// SECOND" }));
+        assert!(lines[at].contains(&want), "{want}:\n{text}");
+        assert_eq!(lines[at + 1], "retrace:     value after: 5 (before: 0)", "{text}");
+        let lw = &o["panics"][0]["operand"]["last_write"];
+        if optimised {
+            let w2 = lw["store"]["address"].as_str().unwrap_or_else(|| panic!("no store: {o}"));
+            assert_eq!(lw["store"]["size"], 8, "{o}");
+            assert_eq!(lw["line_shared"], true, "{o}");
+            assert_eq!(lines[at + 2], format!("retrace:     one instruction wrote this and what is beside it (8 bytes at {w2}), so the line may be the neighbour's"), "{text}");
+            assert_eq!(text.matches("beside it").count(), 1, "{text}");
+        } else {
+            assert!(lw.get("store").is_none() && lw.get("line_shared").is_none(), "{o}");
+            assert!(!text.contains("beside it"), "{text}");
+        }
+        let _ = std::fs::remove_file(&trace);
+    }
+}

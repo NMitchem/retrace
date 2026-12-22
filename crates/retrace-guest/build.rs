@@ -953,6 +953,18 @@ fn main() {
         assert!(status.success(), "{name} guest build failed");
     }
 
+    // sharedline: M67 — two statements that an optimised build writes with one store, `-g` and `-g -O`.
+    for (name, flags) in [("sharedline", &["-g"][..]), ("sharedline_o", &["-g", "-O"][..])] {
+        let src = format!("{}/rs/sharedline.rs", env!("CARGO_MANIFEST_DIR"));
+        let bin = format!("{out}/{name}");
+        println!("cargo:rerun-if-changed={src}");
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+        let status = Command::new(rustc)
+            .args(["--target", "aarch64-apple-darwin"]).args(flags).args(["-o", &bin, &src])
+            .status().unwrap_or_else(|e| panic!("rustc {name}: {e}"));
+        assert!(status.success(), "{name} guest build failed");
+    }
+
     // operand: M67 — where an optimised build leaves the address of a failed assert's operand. Opt level 3, which drops the arguments it knows.
     for (name, flags) in [("operand", &["-g"][..]), ("operand_o", &["-g", "-C", "opt-level=3"][..])] {
         let src = format!("{}/rs/operand.rs", env!("CARGO_MANIFEST_DIR"));
