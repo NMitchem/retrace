@@ -386,13 +386,13 @@ says so:
 
     retrace: incomplete recording: it ends at landmark 422, where its process was killed by the program that started it (t.bin.child-60062.retrace at landmark 433) - see https://github.com/NMitchem/retrace/blob/main/docs/walls.md#incomplete-recordings
 
-A child that was ending by itself when the `kill` landed, such as a server that exits after one request and a test
-that kills it a moment later, may have been writing the last part of its recording, the memory it ended with. Its
-recording is then cut back to before its ending and reads as killed, like any other.
-
 The first landmark is where the child's own recording ends, and the one in parentheses is where the parent's recording
 has its `kill`. A recording moved away from its parent's, or one the parent's recording shows no kill for, gets the first
 form.
+
+A child that was ending by itself when the `kill` landed, such as a server that exits after one request and a test
+that kills it a moment later, may have been writing the last part of its recording, the memory it ended with. Its
+recording is then cut back to before its ending and reads as killed, like any other.
 
 A child process that is still running when the program that started it ends, a server a test never stopped for one,
 leaves such a recording under `retrace test`, which ends what still runs: it is kept with the others and stops where the
