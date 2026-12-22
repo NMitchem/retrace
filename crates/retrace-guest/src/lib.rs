@@ -382,8 +382,8 @@ pub const OUTCHASE: &str = concat!(env!("OUT_DIR"), "/outchase");
 pub const CROSSCHASE: &str = concat!(env!("OUT_DIR"), "/crosschase");
 /// M67: `CROSSCHASE` built `-g -O`, the code a release build runs.
 pub const CROSSCHASE_O: &str = concat!(env!("OUT_DIR"), "/crosschase_o");
-/// M67: a program whose failing assert is on a text that `explain` cannot follow all the way, by mode: `ones`, `bare`, `scaled`, `packed`, `masked`,
-/// `literal` and `alphabet` (see the source's header).
+/// M67: a program whose failing assert is on a value whose past holds something `explain` does not follow, by mode: `ones`, `drifted`, `beside`, `lane` and
+/// `part` (see the source's header).
 pub const UNFOLLOWED: &str = concat!(env!("OUT_DIR"), "/unfollowed");
 /// M65: the process outside the program for `tcp_dyn`'s child modes.
 pub const TCP_PEER_DYN: &str = concat!(env!("OUT_DIR"), "/tcp_peer_dyn");

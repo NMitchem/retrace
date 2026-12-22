@@ -1,15 +1,12 @@
-//! M67: `explain` on a text whose past holds something it does not follow. What it did follow is said, and then where and why it stopped: it never ends
-//! at a table of digits without a word. The programs are the modes of `retrace-guest/rs/unfollowed.rs`.
+//! M67: `explain` on a value whose past holds something it does not follow. It ends there, and names no line that the value was not in: an answer over a
+//! trace that did not finish named such lines, and was taken back. The programs are the modes of `retrace-guest/rs/unfollowed.rs`.
 //!
-//! - A number that an instruction nobody follows made (a count of bits) is named as the number that was written as text, with the arithmetic done on it
-//!   since, and the chase stops at that instruction's line.
-//! - Where the digits were looked up in a table of digits by code that is not followed, or that never had the number in a register, the reason is that.
-//! - A text that was copied from the code is no number that was written: the answer is the line that copied it, and nothing is said of a formatter.
+//! Each row says what is printed after the line that says what left is, and is held to it by three things: the lines of the program that are named, which
+//! are all of them and in this order; the last thing said; and that `origin` has no steps.
 mod util;
 
-const STOP: &str = "retrace:   could not follow it further: ";
-const NOT_A_FORMATTER: &str = "the code that wrote the number as text is not one retrace follows";
-const NOT_FOLLOWED: &str = "it came from an instruction retrace does not follow, at ";
+const NOT_FOLLOWED: &str = "retrace:   could not follow it further: it came from an instruction retrace does not follow, at ";
+const NOT_WRITTEN: &str = "retrace:   no earlier write to it: it holds what it held when the program started";
 
 /// The line of the fixture that has the comment `marker`.
 fn marker_line(marker: &str) -> u64 {
@@ -19,10 +16,9 @@ fn marker_line(marker: &str) -> u64 {
     line as u64
 }
 
-/// The text lines and `origin` of `explain` on the failing assert of `mode`.
-struct Answer { text: Vec<String>, origin: serde_json::Value }
-
-fn explained(mode: &str) -> Answer {
+/// `explain` on the failing assert of `mode`: it names the lines of `markers` and no other, and the last thing it says starts with `end`, which names the
+/// last of them where it is a stop.
+fn ends_honestly(mode: &str, markers: &[&str], end: &str) {
     let (run, trace) = util::record_dynamic_args(retrace_guest::UNFOLLOWED, &[mode]);
     assert_eq!(run.code, 101, "the assert fails: {}", run.stderr);
     let debug = |extra: &[&str]| {
@@ -32,80 +28,62 @@ fn explained(mode: &str) -> Answer {
         assert_eq!(r.code, Some(0), "{}", r.stderr);
         String::from_utf8_lossy(&r.stdout).into_owned()
     };
-    let text = debug(&["--script", "explain"]).lines().map(str::to_string).collect();
+    let text = debug(&["--script", "explain"]);
     let json: serde_json::Value = serde_json::from_str(debug(&["--json", "--script", "explain"]).lines().next().unwrap()).unwrap();
     std::fs::remove_file(&trace).unwrap();
-    Answer { text, origin: json["panics"][0]["operand"]["origin"].clone() }
+    let said: Vec<&str> = text.lines().skip_while(|l| !l.starts_with("retrace:   left is ")).skip(1).filter(|l| !l.starts_with("retrace:   ask: ")).collect();
+    let named: Vec<u64> = said.iter().flat_map(|l| l.split("unfollowed.rs:").skip(1))
+        .map(|after| after.chars().take_while(char::is_ascii_digit).collect::<String>().parse().unwrap()).collect();
+    assert_eq!(named, markers.iter().map(|m| marker_line(m)).collect::<Vec<_>>(), "the lines of {markers:?}:\n{text}");
+    let last = said.last().unwrap_or_else(|| panic!("nothing was said:\n{text}"));
+    assert!(last.starts_with(end), "the last thing said is {end:?}:\n{text}");
+    if end == NOT_FOLLOWED { assert!(last.ends_with(&format!("unfollowed.rs:{}", marker_line(markers.last().unwrap()))), "{text}"); }
+    let origin = &json["panics"][0]["operand"]["origin"];
+    assert!(origin.is_object() && origin["steps"].as_array().is_none_or(Vec::is_empty), "no step was followed: {origin}");
 }
 
-impl Answer {
-    fn kinds(&self) -> Vec<&str> { self.origin["steps"].as_array().map(|v| v.iter().map(|s| s["kind"].as_str().unwrap()).collect()).unwrap_or_default() }
-
-    /// Where the line that starts with `said` is, which is the only one, and it ends with the line of `marker`.
-    fn at_line(&self, said: &str, marker: &str) -> usize {
-        let found: Vec<usize> = (0..self.text.len()).filter(|&i| self.text[i].starts_with(said)).collect();
-        let &[at] = found.as_slice() else { panic!("{said:?} is said once:\n{}", self.text.join("\n")) };
-        assert!(self.text[at].ends_with(&format!("unfollowed.rs:{}", marker_line(marker))), "the line of {marker}, {}:\n{}", marker_line(marker), self.text.join("\n"));
-        at
-    }
-}
-
+/// The count was right, and `n + 3` made it wrong. Printed before anything answered over an unfinished trace, and now:
+///   left was computed in unfollowed::drifted at unfollowed.rs:DRIFTED
+///   could not follow it further: it came from an instruction retrace does not follow, at unfollowed.rs:COUNTED
+/// What was taken back said `49 was computed from 47, the value the assert expected, at unfollowed.rs:DRIFTED`, where it was computed from 50.
 #[test]
-fn a_number_made_by_an_instruction_nobody_follows_is_named_and_so_is_what_was_added_to_it() {
-    let a = explained("ones");
-    let text = a.text.join("\n");
-    assert_eq!(a.kinds(), ["formatted", "computed"], "{text}");
-    let written = a.at_line("retrace:   49 was written as text in <u32 as core::fmt::Display>::fmt, called from unfollowed::ones at ", "ONESTEXT");
-    let added = a.at_line("retrace:   49 was computed from 48 at ", "PLUSONE");
-    let stopped = a.at_line(&format!("{STOP}{NOT_FOLLOWED}"), "ONES");
-    assert!(written < added && added < stopped, "{text}");
-    assert_eq!((a.origin["stopped_at"]["line"].as_u64(), a.origin["last_write"]["line"].as_u64()), (Some(marker_line("ONES")), Some(marker_line("ONES"))), "{}", a.origin);
+fn a_number_that_was_counted_is_not_said_to_be_made_wrong_by_the_last_line_that_changed_it() {
+    ends_honestly("drifted", &["DRIFTED", "COUNTED"], NOT_FOLLOWED);
 }
 
+/// The count is multiplied by what a loop in another function made. Printed before and now:
+///   left was computed in unfollowed::beside at unfollowed.rs:PRODUCT
+///   could not follow it further: it came from an instruction retrace does not follow, at unfollowed.rs:ONE
+/// What was taken back said `49 was computed from 1 at unfollowed.rs:PRICE`, `in unfollowed::price`, where the 1 never was.
 #[test]
-fn a_number_written_as_it_was_made_stops_where_it_was_made() {
-    let a = explained("bare");
-    let text = a.text.join("\n");
-    assert_eq!(a.kinds(), ["formatted"], "{text}");
-    let written = a.at_line("retrace:   48 was written as text in <u32 as core::fmt::Display>::fmt, called from unfollowed::bare at ", "BARETEXT");
-    assert_eq!(a.at_line(&format!("{STOP}{NOT_FOLLOWED}"), "BARE"), written + 1, "{text}");
-    assert_eq!(a.origin["stopped_at"]["line"].as_u64(), Some(marker_line("BARE")), "{}", a.origin);
+fn a_function_that_made_what_the_number_was_multiplied_by_is_not_named() {
+    ends_honestly("beside", &["PRODUCT", "ONE"], NOT_FOLLOWED);
 }
 
-/// Each digit of the program's own formatter is at an index that was computed in floating point.
+/// A count in a text. Printed before and now:
+///   copied by unfollowed::ones at unfollowed.rs:ONESTEXT
+///   left came from ... (read in <u32 as core::fmt::Display>::fmt)
+///   no earlier write to it: it holds what it held when the program started
 #[test]
-fn digits_looked_up_by_code_that_is_not_followed_end_with_the_reason() {
-    let a = explained("scaled");
-    let text = a.text.join("\n");
-    assert_eq!(a.kinds(), Vec::<&str>::new(), "{text}");
-    assert_eq!(a.text.iter().filter(|l| **l == format!("{STOP}{NOT_A_FORMATTER}")).count(), 1, "{text}");
-    assert_eq!(a.origin["stopped"], NOT_A_FORMATTER, "{}", a.origin);
+fn a_counted_number_that_was_written_as_text_ends_at_the_table_of_digits() {
+    ends_honestly("ones", &["ONESTEXT"], NOT_WRITTEN);
 }
 
-/// The digits of a packed decimal are at indices that are followed, and no register held the number they spell: the read is the answer there is, and
-/// the reason says why it is the last.
+/// Beside the number, an instruction wrote one lane of a vector register, which is taken for a longer store. Printed before and now: as for `ones`, with
+/// the line LANETEXT.
+/// What was taken back went on to `could not follow it further: it came from an instruction retrace does not follow, at unfollowed.rs:LANE`, where the
+/// number never was.
 #[test]
-fn digits_of_a_number_that_no_register_held_end_with_the_read_and_the_reason() {
-    for mode in ["packed", "masked"] {
-        let a = explained(mode);
-        let text = a.text.join("\n");
-        assert_eq!(a.kinds(), ["table"], "{mode}:\n{text}");
-        let read = a.text.iter().position(|l| l.starts_with("retrace:   '5' was read from a table")).unwrap_or_else(|| panic!("{mode}:\n{text}"));
-        let stopped = a.text.iter().position(|l| *l == format!("{STOP}{NOT_A_FORMATTER}")).unwrap_or_else(|| panic!("{mode}:\n{text}"));
-        assert!(read < stopped, "{mode}:\n{text}");
-        assert_eq!(a.origin["stopped"], NOT_A_FORMATTER, "{mode}: {}", a.origin);
-    }
+fn a_store_beside_the_number_is_not_named() {
+    ends_honestly("lane", &["LANETEXT"], NOT_WRITTEN);
 }
 
-/// The string of the ten digits reads as a table of digits does, and its copy is a copy all the same.
+/// Four digits of the string of all ten are copied. Printed before and now:
+///   copied by unfollowed::part at unfollowed.rs:COPIED
+///   left came from ... (read in _platform_memmove)
+///   no earlier write to it: it holds what it held when the program started
+/// What was taken back added `the code that wrote the number as text is not one retrace follows`, and no number was written.
 #[test]
-fn a_text_that_was_copied_from_the_code_is_no_number_that_was_written() {
-    for mode in ["literal", "alphabet"] {
-        let a = explained(mode);
-        let text = a.text.join("\n");
-        assert!(a.text.iter().any(|l| l.starts_with("retrace:   copied by unfollowed::copied at ")), "{mode}:\n{text}");
-        assert!(a.text.iter().any(|l| l.contains("no earlier write to it")), "{mode}: the chase came to the string in the code:\n{text}");
-        assert!(!a.text.iter().any(|l| l.contains("could not follow") || l.contains("was written as text")), "{mode}:\n{text}");
-        assert!(a.kinds().is_empty() && a.origin.get("stopped").is_none(), "{mode}: {}", a.origin);
-    }
+fn a_part_of_a_string_of_digits_that_was_copied_is_no_number_that_was_written() {
+    ends_honestly("part", &["COPIED"], NOT_WRITTEN);
 }
