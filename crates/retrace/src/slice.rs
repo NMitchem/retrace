@@ -995,6 +995,23 @@ impl Walk<'_> {
         found.or_else(|| self.kept_by_code(j).and_then(|reg| one(reg, 8 * read_width(word) as u32, 1, 1, 0))).into_iter().collect()
     }
 
+    /// `linear`, for whoever takes the register it names for the one that has the digits: nothing for a product in which the other factor may be.
+    fn of_one_factor(&mut self, j: usize) -> Vec<Linear> { if self.is_either_factor(j) { Vec::new() } else { self.linear(j) } }
+
+    /// Whether step `j` multiplies a register of which it is not known what made it by one of the code's that leads to a place where the number was held.
+    /// `factors` takes the first for the data. But a number can be the code's (`5244 - 1`), and what is not known can be what a formatter multiplies by
+    /// (5243, to divide by 100), so nothing says which of the two the digits were made of.
+    fn is_either_factor(&mut self, j: usize) -> bool {
+        let word = self.steps[j].word;
+        if (word >> 24) & 0x1f != 0b11011 { return false; }
+        let (rn, rm, form) = (((word >> 5) & 31) as u8, ((word >> 16) & 31) as u8, (word >> 21) & 7);
+        let bits = if matches!(form, 1 | 5) { 32 } else { 8 * width_of(word) as u32 };
+        [(rn, rm), (rm, rn)].into_iter().any(|(one, other)| {
+            let digits: Vec<Digits> = (0..20).filter_map(|from| self.some(j, one, bits, from)).collect();
+            !digits.is_empty() && self.constant(j, one, bits).is_some() && !self.is_known(j, other, bits) && digits.into_iter().any(|d| !self.places(d).is_empty())
+        })
+    }
+
     /// The factors of the product in step `j` that are not the code's, each with the constant beside it. A number that is itself a constant leaves two.
     fn factors(&mut self, j: usize, bits: u32) -> Vec<(u8, u64)> {
         let word = self.steps[j].word;
@@ -1104,7 +1121,7 @@ impl Walk<'_> {
     /// through the shifts and the product a compiler makes a division by a constant of, to the register they lead to.
     fn quotient(&mut self, j: usize, d: Digits, num: u128, den: u128) -> Vec<Digits> {
         let mut found = Vec::new();
-        for l in self.linear(j) {
+        for l in self.of_one_factor(j) {
             let (Some(num), Some(den), 0) = (num.checked_mul(l.num), den.checked_mul(l.den), l.plus) else { continue };
             let divided = (1..=d.from.min(19)).find(|&e| divides_by_ten(num, den, e))
                 .and_then(|e| self.some(j, l.reg, l.bits, d.from - e));
@@ -1219,6 +1236,7 @@ impl Walk<'_> {
             0b11011 if matches!((word >> 21) & 7, 0 | 1 | 5) && (word >> 15) & 1 == 0 => {
                 let bits = if (word >> 21) & 7 == 0 { 64 } else { 32 };
                 let &[(reg, times)] = self.factors(j, bits).as_slice() else { return None };
+                if self.is_either_factor(j) { return None; }
                 vec![whole(ra), Term { at: j, reg, bits, times }]
             }
             _ => vec![whole(self.kept_by_code(j)?)],
@@ -1234,7 +1252,7 @@ impl Walk<'_> {
         }
         let Some(Held::Step(j)) = self.made(t.at, t.reg, t.bits) else { return Vec::new() };
         let mut found = Vec::new();
-        for l in self.linear(j) {
+        for l in self.of_one_factor(j) {
             if l.den != 1 || l.plus > u64::from(!second) { continue; }
             found.extend(self.deeper(|w| w.pair(Term { at: j, reg: l.reg, bits: l.bits, times: l.num as u64 }, second || l.plus == 1, place)));
         }
@@ -2932,6 +2950,58 @@ mod tests {
         // and from what the same register held before a later step wrote it: fcvtzs w3, s0 (57); mov w10, #100; udiv w2, w3, w10; fcvtzs w3, s0 (57); add w0, w3, w2
         let earlier = Seq::new(&[]).then(0x1e38_0003, &[(3, 57)]).then(0x5280_0c8a, &[(10, 100)]).then(0x1aca_0862, &[(2, 0)]).then(0x1e38_0003, &[(3, 57)]).then(0x0b02_0060, &[(0, 57)]);
         assert_eq!(printed(earlier, 57), None);
+    }
+
+    #[test]
+    fn a_factor_that_nothing_is_known_of_is_not_the_number_where_the_other_may_be() {
+        // `n / 100` for a word below ten thousand is `n * 5243 >> 19`, and the number is 5243 as well. fcvtzs w10, s0 leaves the 5243 that the formatter
+        // multiplies by, or the number; mov w1, #5244; sub w0, w1, #1 makes the other by the code. mov w8, w0; the product; lsr w9, w9, #19 (52);
+        // mov w12, #10; udiv w11, w9, w12 (5); orr w0, w11, #0x30
+        let first_digit = |n: u64, product: u32, right: u32| {
+            let s = Seq::new(&[]).then(mov(1, n as u32 + 1), &[(1, n + 1)]).then(0x5100_0420, &[(0, n)]).then(0x2a00_03e8, &[(8, n)]).then(0x1e38_000a, &[(10, 5243)])
+                .then(product, &[(9, n * 5243)]).then(right, &[(9, (n * 5243) >> 19)]).then(0x5280_014c, &[(12, 10)]).then(0x1acc_092b, &[(11, n / 1000)]);
+            held_text(s.then(0x321c_0560, &[(0, 0x30 + n / 1000)]), 3, n as i64)
+        };
+        // mul w9, w8, w10; the factors the other way round; umull x9, w8, w10 and lsr x9, x9, #19
+        for (product, right) in [(0x1b0a_7d09, 0x5313_7d29), (0x1b08_7d49, 0x5313_7d29), (0x9baa_7d09, 0xd353_fd29)] {
+            assert_eq!(first_digit(5243, product, right), None, "{product:08x}");
+            assert_eq!(first_digit(5244, product, right), None, "nothing says that what multiplies it is the code's");
+        }
+        // The long product reads a word of each. The register that has the code's was loaded whole, with four bytes above it that something else left there:
+        // mov w8, #5243; str w8, [sp, #8]; ldr x8, [sp, #8]; fcvtzs w10, s0; umull; lsr; mov w12, #10; udiv; orr
+        let wide = Seq::new(&[]).then(mov(8, 5243), &[(8, 5243)]).then(0xb900_0be8, &[]).then(0xf940_07e8, &[]).then(0x1e38_000a, &[(10, 5243)]).then(0x9baa_7d09, &[(9, 5243 * 5243)])
+            .then(0xd353_fd29, &[(9, 52)]).then(0x5280_014c, &[(12, 10)]).then(0x1acc_092b, &[(11, 5)]).then(0x321c_0560, &[(0, 0x35)]);
+        assert_eq!(held_text(wide, 3, 5243), None);
+        // The number is the one that nothing is known of, and the 5243 the code's: known for every number but that one, also for one that ends in it.
+        // fcvtzs w8, s0; mov w10, #5243; and the first digit by a division by 10 or 100
+        let unknown = |(n, by, place): (u64, u32, u32)| {
+            let digit = ((n * 5243) >> 19) / u64::from(by);
+            let s = Seq::new(&[]).then(0x1e38_0008, &[(8, n)]).then(mov(10, 5243), &[(10, 5243)]).then(0x1b0a_7d09, &[(9, n * 5243)]).then(0x5313_7d29, &[(9, (n * 5243) >> 19)])
+                .then(mov(12, by), &[(12, by.into())]).then(0x1acc_092b, &[(11, digit)]);
+            beyond_of(held_text(s.then(0x321c_0560, &[(0, 0x30 + digit)]), place, n as i64))
+        };
+        assert_eq!([(5242, 10, 3), (5243, 10, 3), (5244, 10, 3), (1000, 10, 3), (15243, 100, 4)].map(unknown), [in_x(1, 8), None, in_x(1, 8), in_x(1, 8), in_x(1, 8)]);
+        // A reciprocal put together of two halves is the code's all the same: ldr w8, [x4] (57); mov w2, #0xcccd; mov w3, #0xcccc; strh w2, [sp, #8];
+        // strh w3, [sp, #10]; ldr w9, [sp, #8]; umull x9, w8, w9; lsr x9, x9, #35; orr w0, w9, #0x30
+        let halves = Seq::new(&[(4, 0x9000)]).then(0xb940_0088, &[(8, 57)]).then(mov(2, 0xcccd), &[(2, 0xcccd)]).then(mov(3, 0xcccc), &[(3, 0xcccc)]).then(0x7900_13e2, &[])
+            .then(0x7900_17e3, &[]).then(0xb940_0be9, &[(9, 0xcccc_cccd)]).then(0x9ba9_7d09, &[(9, 57 * 0xcccc_cccd)]).then(0xd363_fd29, &[(9, 5)]).then(0x321c_0520, &[(0, 0x35)]);
+        assert_eq!(held_text(halves, 1, 57), read(0x9000, 4, 0));
+        // and the 10 and the 100 of a formatter that divides are no numbers in doubt
+        for n in [10, 100, 1010] { assert_eq!(beyond_of(printed(Seq::new(&[]).then(0x1e38_0000, &[(0, n)]), n as i64)), in_x(1, 0), "{n}"); }
+    }
+
+    #[test]
+    fn a_scale_that_nothing_is_known_of_is_not_the_index_of_a_pair() {
+        // The number 2 by the code, whose pair is at twice that, and a 2 that nothing is known of: mov w8, #2; fcvtzs x10, d0; adrp x6; add x6, x6, #16
+        let start = || Seq::new(&[]).then(0x5280_0048, &[(8, 2)]).then(0x9e78_000a, &[(10, 2)]).then(0x9000_0006, &[(6, 0x4000)]).then(0x9100_40c6, &[(6, 0x4010)]);
+        let of_entry = |s: Seq| {
+            let w = s.end();
+            let load = w.len() - 2;
+            held(&w, &trace_back(&w, load, &address_seed(&w[load])), &num(2), 0, Of::Pairs)
+        };
+        // mul x9, x8, x10; ldrh w0, [x6, x9]; and madd x7, x8, x10, x6, and with the factors the other way round, with ldrh w0, [x7]
+        assert_eq!(of_entry(start().then(0x9b0a_7d09, &[(9, 4)]).then(0x7869_68c0, &[(0, 0x3230)])), None);
+        for madd in [0x9b0a_1907, 0x9b08_1947] { assert_eq!(of_entry(start().then(madd, &[(7, 0x4014)]).then(0x7940_00e0, &[(0, 0x3230)])), None, "{madd:08x}"); }
     }
 
     #[test]
