@@ -3,10 +3,11 @@
 //!
 //! - a plain `cargo test` fails with `left: 201` and `right: 200` and nothing about the server;
 //! - the README's command, read from the README, prints every `retrace:` line the README shows, the last of which names
-//!   the server's line, the one that carries its `// one more item` comment;
+//!   the server's line, the one that carries its `// one more item` comment, and the prose under the block names that line;
 //! - no server is left running;
-//! - the answer is the same line when the installed `stable` toolchain builds the example, which is what a reader has: another compiler lays the same
-//!   source out in other instructions. That run skips loudly where there is no such toolchain or it is the pinned one.
+//! - all of the same when the installed `stable` toolchain builds the example, which is what a reader has: another compiler lays the same
+//!   source out in other instructions and spells std's names its own way. That run skips loudly where there is no such toolchain or it
+//!   is the pinned one.
 //!
 //! The crate is copied to a scratch directory, as a reader copies the installed example. It skips loudly without cargo.
 mod util;
@@ -86,16 +87,31 @@ fn assert_no_server(dir: &Path) {
     assert!(left.is_empty(), "left running: {left:?}");
 }
 
-/// The README's command that records.
-fn cargo_test(commands: &[String]) -> &String {
-    commands.iter().find(|c| c.contains("cargo test")).unwrap_or_else(|| panic!("no cargo test in {commands:?}"))
+/// The server's wrong line: the one that carries the marker comment.
+fn marked_line(dir: &Path) -> usize {
+    let source = std::fs::read_to_string(dir.join("src/main.rs")).unwrap();
+    1 + source.lines().position(|l| l.contains("// one more item")).expect("the marker comment")
 }
 
-/// The end of the line that names the server's line, `normal`.
-fn answer(dir: &Path) -> String {
-    let source = std::fs::read_to_string(dir.join("src/main.rs")).unwrap();
-    let line = 1 + source.lines().position(|l| l.contains("// one more item")).expect("the marker comment");
-    format!("201 was computed from 200, the value the assert expected, at main.rs:{line}")
+/// Run the README's command in `dir` with `toolchain`: every `retrace:` line that the README shows is printed, in that
+/// order, the line that names the server's line among them.
+fn assert_prints_the_readme(dir: &Path, toolchain: Option<&str>, who: &str) {
+    let (commands, shown) = readme_block();
+    let command = commands.iter().find(|c| c.contains("cargo test")).unwrap_or_else(|| panic!("no cargo test in {commands:?}"));
+    let answer = format!("201 was computed from 200, the value the assert expected, at main.rs:{}", marked_line(dir));
+    assert!(shown.iter().any(|l| normal(l).ends_with(&answer)), "the README shows `{answer}`: {shown:#?}");
+
+    let run = shell_with(dir, command, toolchain);
+    // Before the lines are compared: a server left running also changes what is printed.
+    assert_no_server(dir);
+    let out = format!("{}{}", String::from_utf8_lossy(&run.stdout), run.stderr);
+    assert_eq!(run.code, Some(101), "{who}:\n{out}");
+    let printed: Vec<String> = out.lines().filter(|l| l.starts_with("retrace:")).map(normal).collect();
+    let mut rest = printed.iter();
+    for want in &shown {
+        let want_normal = normal(want);
+        assert!(rest.any(|l| *l == want_normal), "{who}: the README shows, in this order, a line that is not printed:\n  {want}\n{out}");
+    }
 }
 
 #[test]
@@ -104,13 +120,12 @@ fn the_readme_demo_names_the_servers_line() {
         util::announce("SKIPPED the_readme_demo_names_the_servers_line: cargo is not runnable. This gate did NOT run.");
         return;
     }
-    let (commands, shown) = readme_block();
+    let (commands, _) = readme_block();
     assert!(commands.iter().any(|c| c.contains("share/retrace/examples/orders")), "the README copies the installed example: {commands:?}");
-    let command = cargo_test(&commands);
 
     let dir = copy_fixture(MANIFEST, "orders");
-    let answer = answer(&dir);
-    assert!(shown.iter().any(|l| normal(l).ends_with(&answer)), "the README shows `{answer}`: {shown:#?}");
+    let line = format!("Line {} of the server", marked_line(&dir));
+    assert!(std::fs::read_to_string(README).unwrap().contains(&line), "the README's prose says `{line}`");
 
     let plain = shell(&dir, "cargo test");
     let out = format!("{}{}", String::from_utf8_lossy(&plain.stdout), plain.stderr);
@@ -119,17 +134,7 @@ fn the_readme_demo_names_the_servers_line() {
     assert!(!out.contains("retrace:") && !out.contains("main.rs:"), "a plain run says nothing about the server:\n{out}");
     assert_no_server(&dir);
 
-    let run = shell(&dir, command);
-    let out = format!("{}{}", String::from_utf8_lossy(&run.stdout), run.stderr);
-    assert_eq!(run.code, Some(101), "{out}");
-    let printed: Vec<String> = out.lines().filter(|l| l.starts_with("retrace:")).map(normal).collect();
-    let mut rest = printed.iter();
-    for want in &shown {
-        let want_normal = normal(want);
-        assert!(rest.any(|l| *l == want_normal), "the README shows, in this order, a line that is not printed:\n  {want}\n{out}");
-    }
-    assert!(printed.iter().any(|l| l.ends_with(&answer)), "{out}");
-    assert_no_server(&dir);
+    assert_prints_the_readme(&dir, std::env::var("RUSTUP_TOOLCHAIN").ok().as_deref(), "the toolchain this test runs with");
     remove_fixture_copy(&dir);
 }
 
@@ -159,16 +164,7 @@ fn the_demo_names_the_servers_line_when_the_stable_toolchain_builds_it() {
             return;
         }
     };
-    let (commands, _) = readme_block();
     let dir = copy_fixture(MANIFEST, "orders-stable");
-    let run = shell_with(&dir, cargo_test(&commands), Some("stable"));
-    let out = format!("{}{}", String::from_utf8_lossy(&run.stdout), run.stderr);
-    assert_eq!(run.code, Some(101), "{stable}:\n{out}");
-    let printed: Vec<String> = out.lines().filter(|l| l.starts_with("retrace:")).map(normal).collect();
-    let (written, answer) = ("retrace:   201 was written as text in ", answer(&dir));
-    let at = |said: &dyn Fn(&String) -> bool| printed.iter().position(said);
-    let (written, answer) = (at(&|l| l.starts_with(written)), at(&|l| l.ends_with(&answer)));
-    assert!(written.is_some() && written < answer, "{stable}: the number was written as text, and the server's line made it:\n{out}");
-    assert_no_server(&dir);
+    assert_prints_the_readme(&dir, Some("stable"), &stable);
     remove_fixture_copy(&dir);
 }

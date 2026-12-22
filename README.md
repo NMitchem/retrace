@@ -61,18 +61,17 @@ made in the server, a different process from the test. Run the test under `retra
 $ cp -R "$(brew --prefix)/share/retrace/examples/orders" . && cd orders
 $ CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER="retrace test" cargo test
 ...
-retrace: panic on thread 1 at (462, 12277)
+retrace: panic on thread 1 at (466, 11645)
+...
 retrace:   left: 201
 retrace:   right: 200
 ...
-retrace:   parsed from the text "201" in core::num::<impl u16>::from_ascii_radix, called from orders::an_order_is_accepted at /Users/you/orders/tests/orders.rs:26
-...
-retrace:   it came from another program over 127.0.0.1:55536 <-> 127.0.0.1:55535, byte 11 of what it sent; its recording is /Users/you/orders/target/retrace/orders-3aa8dd4e8f1b7fdf.24139.child-24209.retrace
-retrace:   in that recording: sent by sendto (133) on thread 0, (434, 0) at /Users/you/orders/src/main.rs:29
+retrace:   it came from another program over 127.0.0.1:63200 <-> 127.0.0.1:63199, byte 11 of what it sent; its recording is /Users/you/orders/target/retrace/orders-3fb9e5b9f644a834.72644.child-72649.retrace
+retrace:   in that recording: sent by sendto (133) on thread 0, (432, 0) at /Users/you/orders/src/main.rs:29
 ...
 retrace:   201 was written as text in <u16 as core::fmt::Display>::fmt, called from orders::handle at /Users/you/orders/src/main.rs:28
 retrace:   201 was computed from 200, the value the assert expected, at /Users/you/orders/src/main.rs:24
-retrace:     in orders::handle on thread 0, (433, 6724)
+retrace:     in orders::handle on thread 0, (431, 6762)
 ...
 ```
 
