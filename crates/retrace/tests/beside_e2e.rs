@@ -67,6 +67,15 @@ fn the_first_of_four_numbers_is_not_made_of_the_others() {
     }
 }
 
+/// The same four in a struct whose other numbers are what the first of them is, moved whole before and after a system call: no instruction has the number
+/// alone but the formatter's. Without optimisation the answer ended at the table of digits.
+#[test]
+fn a_number_that_was_moved_with_its_struct_is_followed_to_where_it_was_made() {
+    for program in BUILDS {
+        for (numbers, value, input) in [("4 3 2", "5", "4"), ("4 0 0", "5", "4"), ("299 5 0", "300", "299")] { is_from(program, &format!("quadmoved {numbers}"), "FIRST", value, &[input]); }
+    }
+}
+
 /// Two `u32` in one register, the second of them. Its inputs are those of the second, whatever the first is.
 #[test]
 fn the_second_of_two_numbers_is_not_made_of_the_first() {

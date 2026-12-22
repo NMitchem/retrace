@@ -24,6 +24,8 @@
 //   crosschase status    the server adds one to a stored 200 (STATUS) and sends it as `HTTP/1.1 201`; the client parses it as a number
 //   crosschase codestatus   as status, but the status line is written as the `http` and `hyper` crates write one: its three digits are copied (CODETEXT) from
 //                        a table of those of each number from 100 to 999
+//   crosschase movedstatus   as codestatus, but the status is moved about with the reply it belongs to, 112 bytes, before it is written (ROUTED, DATED,
+//                        QUEUED), and the server asks the time in between, as one built with `hyper` and without optimisation does
 //   crosschase conststatus   the handler returns 201 (CONSTSTATUS)
 //   crosschase id        the server adds 6 to a stored 1 (ID) and sends it in a JSON body, on which the client asserts as a string
 //   crosschase negative  as id, but it takes 6 from it (NEGATIVE), and the number it sends is negative
@@ -331,6 +333,31 @@ fn code_line(status: u16) -> String {
     String::from_utf8(line).unwrap()
 }
 
+/// A reply as a server hands it about, with its status among the rest.
+struct Reply { headers: [u64; 8], length: u64, version: u16, status: StatusCode, flags: u32, body: [u64; 4] }
+
+#[inline(never)]
+fn reply(status: u16) -> Reply {
+    Reply { headers: black_box([7; 8]), length: 5, version: 11, status: StatusCode(NonZeroU16::new(status).unwrap()), flags: 3, body: black_box([9; 4]) }
+}
+#[inline(never)]
+fn routed(r: Reply) -> Reply { black_box(r) } // ROUTED
+/// As `hyper` asks it for the `date` header: from here on no instruction has the status alone in a register.
+#[inline(never)]
+fn dated(r: Reply) -> Reply {
+    black_box(std::time::SystemTime::now());
+    black_box(r) // DATED
+}
+#[inline(never)]
+fn queued(r: Reply) -> Box<Reply> { Box::new(black_box(r)) } // QUEUED
+
+#[inline(never)]
+fn moved(status: u16) -> u16 {
+    let r = black_box(queued(dated(routed(reply(status)))));
+    assert_eq!(r.headers[7] + r.length + u64::from(r.version) + u64::from(r.flags) + r.body[3], 35, "the rest of the reply");
+    r.status.0.get()
+}
+
 #[inline(never)]
 fn serve_computed(l: TcpListener, mode: &str) {
     let (mut s, _) = l.accept().unwrap();
@@ -341,6 +368,7 @@ fn serve_computed(l: TcpListener, mode: &str) {
     let reply = match mode {
         "status" => status_line(next_status(&n)),
         "codestatus" => code_line(next_status(&n)),
+        "movedstatus" => code_line(moved(next_status(&n))),
         "conststatus" => status_line(const_status()),
         "lookup" => status_line(status_of_route(&n)),
         "pick" => status_line(pick(n.flag, n.picked, n.other)),
@@ -557,7 +585,7 @@ fn serve(role: &str, extra: &[String]) {
         "pieces" => serve_pieces(l),
         "bounce" => serve_bounce(l),
         "option" => serve_option(l),
-        "status" | "codestatus" | "conststatus" | "id" | "negative" | "total" | "pick" | "lookup" | "price" | "folded" | "copied" | "chosen" | "compared" | "wrapped" | "inexact" | "large" => serve_computed(l, role),
+        "status" | "codestatus" | "movedstatus" | "conststatus" | "id" | "negative" | "total" | "pick" | "lookup" | "price" | "folded" | "copied" | "chosen" | "compared" | "wrapped" | "inexact" | "large" => serve_computed(l, role),
         other => panic!("no such server role: {other}"),
     }
 }
@@ -642,7 +670,7 @@ fn main() {
             let got = std::str::from_utf8(&reply).unwrap();
             assert_eq!(got, "user=eve", "the server's reply");
         }
-        "status" | "codestatus" | "conststatus" | "pick" | "lookup" => {
+        "status" | "codestatus" | "movedstatus" | "conststatus" | "pick" | "lookup" => {
             c.write_all(b"GET\n").unwrap();
             let mut reply = String::new();
             c.read_to_string(&mut reply).unwrap(); // RECV

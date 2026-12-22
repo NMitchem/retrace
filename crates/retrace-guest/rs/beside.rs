@@ -4,6 +4,7 @@
 //! - `quad`, `pair`: four `u16`, or two `u32`, that come in one register, and the first, or the second, is written as text.
 //! - `pairread`: the same `pair`, that is stored and read again before the second is taken out of it.
 //! - `quadkept`, `pairkept`: the same, where a system call came between the store and the read.
+//! - `quadmoved`: the same `quad` in a struct of 104 bytes, that is moved whole before and after a system call.
 //! - `copied`: two `u32`, each stored by itself and copied together, the first of which is written as text.
 //! - `aligned`, `scaled`, `apart`, `plus`: a number is made of the two halves of a word that one addition made. `apart` has the upper from somewhere else.
 //! - `rounded`: one number of 64 bits, of which the low half is used.
@@ -48,6 +49,13 @@ fn quad_text(q: Quad) -> String { q.n.to_string() }
 #[allow(improper_ctypes_definitions)]
 #[inline(never)]
 extern "C" fn pair_text(p: Pair) -> String { p.m.to_string() }
+
+/// Every other number of it is 5 as well, which is what the first of `q` is when `v` starts with 4.
+#[allow(dead_code)]
+struct Wide { before: [u64; 8], q: Quad, after: [u32; 8] }
+
+#[inline(never)]
+fn handed(w: Wide) -> Wide { black_box(w) }
 
 #[inline(never)]
 fn fill(p: &mut Pair, v: &[u32]) {
@@ -107,6 +115,12 @@ fn main() {
     match mode.as_str() {
         "quad" => assert_eq!(quad_text(quad(&v)), "9"),
         "quadkept" => { let q = quad(&v); println!("kept"); assert_eq!(quad_text(*black_box(&q)), "9") }
+        "quadmoved" => {
+            let w = handed(Wide { before: black_box([5; 8]), q: quad(&v), after: black_box([5; 8]) });
+            println!("kept");
+            let w = black_box(handed(w));
+            assert_eq!(quad_text(*black_box(&w.q)), "9")
+        }
         "pair" => assert_eq!(pair_text(pair(&v)), "9"),
         "pairread" => { let p = pair(&v); let p = *black_box(&p); assert_eq!(p.m.to_string(), "9") }
         "pairkept" => { let p = pair(&v); println!("kept"); assert_eq!(pair_text(*black_box(&p)), "9") }

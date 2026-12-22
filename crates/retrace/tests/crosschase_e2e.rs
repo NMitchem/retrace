@@ -7,7 +7,7 @@
 //! and back as many times as asked: in the `-g` build only, with a count under the limit on crossings and one over it). Each other mode runs in
 //! its `-g` build and in its `-g -O` build, the code a release build runs.
 //!
-//! In the other modes the server computed a number and wrote it as text (`status`, `codestatus`, `id`, `negative`, `total`, `pick`, `lookup`, `price`, `folded`,
+//! In the other modes the server computed a number and wrote it as text (`status`, `codestatus`, `movedstatus`, `id`, `negative`, `total`, `pick`, `lookup`, `price`, `folded`,
 //! `copied`): `explain` goes on from the text to the number, and from the number to the server's line that computed it and what it computed it from.
 //! It names no line that the number did not pass through, and the last three are there for that.
 //!
@@ -610,8 +610,17 @@ fn status(build: Build) {
 
 /// The same with a status line written as the `http` and `hyper` crates write one: three digits are copied from a table of those of each number from 100 to
 /// 999, at three times what is left of the status when 100 is taken from it. It ended at `'1' was read from a table in the code of ...`.
-fn codestatus(build: Build) {
-    let Some(a) = computed("codestatus", build) else { return };
+fn codestatus(build: Build) { written_by_code("codestatus", build); }
+
+/// The same where the status is moved about with the rest of its reply before it is written, as `hyper` does without optimisation. No load of it into a
+/// general register is left but the last. It ended at the same `'1' was read from a table`.
+fn movedstatus(build: Build) { written_by_code("movedstatus", build); }
+#[test] fn a_status_that_was_moved_with_its_reply_in_the_debug_build() { movedstatus(Build::Debug); }
+#[test] fn a_status_that_was_moved_with_its_reply_in_the_optimised_build() { movedstatus(Build::Optimised); }
+
+/// `mode` writes its status by the table of three digits.
+fn written_by_code(mode: &str, build: Build) {
+    let Some(a) = computed(mode, build) else { return };
     a.kinds(&["parsed"], &["formatted", "computed"]);
     parsed(&a);
     let written = a.after[0].clone();

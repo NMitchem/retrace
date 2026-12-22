@@ -1029,13 +1029,20 @@ pub fn width_at(steps: &[Step], at: usize, reg: u8, (lo, most): (u64, u64), hold
 
 /// Where a trace held a number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Held { Step(usize), Input(Input), Constant(Constant) }
+pub enum Held {
+    Step(usize),
+    Input(Input),
+    Constant(Constant),
+    /// The number was read by a load that moved it with what lies beside it, so no general register had it alone then. `reg` has it, as step `at` reads it.
+    Moved { at: usize, reg: u8, input: Input },
+}
 
 impl Held {
     /// What to trace to go on from there: the step after the one that put the number in a register, and the bytes of the register that hold `n`, or its
     /// magnitude where a formatter had only that, as many as `width_at` says.
     pub fn seed(&self, steps: &[Step], n: &Num) -> Option<(usize, Live)> {
         let (at, reg, lo, bytes) = match self {
+            Held::Moved { at, reg, input } => (at.checked_sub(1)?, *reg, 0, input.size),
             Held::Step(at) | Held::Constant(Constant { at, .. }) => (*at, destination(steps.get(*at)?.word)?, 0, width_of(steps[*at].word)),
             Held::Input(input) => {
                 let load = steps.get(input.at)?;
@@ -1178,7 +1185,7 @@ fn same_place(a: &Held, b: &Held) -> bool {
     match (a, b) {
         (Held::Step(x), Held::Step(y)) => x == y,
         (Held::Constant(x), Held::Constant(y)) => x.at == y.at,
-        (Held::Input(x), Held::Input(y)) => x.addr == y.addr,
+        (Held::Input(x) | Held::Moved { input: x, .. }, Held::Input(y) | Held::Moved { input: y, .. }) => x.addr == y.addr,
         _ => false,
     }
 }
@@ -1276,8 +1283,12 @@ impl Walk<'_> {
         let whole = |v: u64| first && (v ^ here) & low(bits) == 0;
         match (t.trail.first(), t.inputs.as_slice()) {
             (Some(&j), _) if result(self.steps, j).is_some_and(whole) => Some(constant_chain(self.steps, j).map_or(Held::Step(j), |(c, _)| Held::Constant(c))),
-            // Above the bytes that were read are what the loads made of them: zeros, or the sign.
-            (None, [one]) if t.zeros.is_empty() && one.size.is_power_of_two() && input_register(self.steps, one).is_some_and(|v| (v ^ here) & low(bits) & byte_mask(one.size) == 0) => Some(Held::Input(*one)),
+            (None, [one]) if t.zeros.is_empty() && !one.float => match input_register(self.steps, one) {
+                // Above the bytes that were read are what the loads made of them: zeros, or the sign.
+                Some(v) => ((v ^ here) & low(bits) & byte_mask(one.size) == 0).then_some(Held::Input(*one)),
+                // No register that it was read into had it at its start, so no value confirms it: the trace says where these very bytes were.
+                None => Some(Held::Moved { at, reg, input: *one }),
+            },
             _ => None,
         }
     }
@@ -1470,7 +1481,7 @@ impl Walk<'_> {
             let j = match made {
                 Some(Held::Step(j)) => j,
                 Some(Held::Constant(c)) if whole && self.n.holds(c.value, c.size) => return made.into_iter().collect(),
-                Some(Held::Input(i)) if whole && self.n.holds(self.steps[d.at].x[usize::from(d.reg)], i.size) => return made.into_iter().collect(),
+                Some(Held::Input(i) | Held::Moved { input: i, .. }) if whole && self.n.holds(self.steps[d.at].x[usize::from(d.reg)], i.size) => return made.into_iter().collect(),
                 _ => return Vec::new(),
             };
             if whole && result(self.steps, j).is_some_and(|v| self.n.holds(v, width_of(self.steps[j].word))) {
@@ -3242,8 +3253,83 @@ mod tests {
             }
             held_text(s.then(0x321c_0580, &[(0, 0x30 + v % 10)]), place, n)
         }).collect();
-        assert!(by_digit.iter().all(|d| *d == by_digit[0]), "{n}: {by_digit:?}");
+        let alike = |d: &Option<Held>| match (d, &by_digit[0]) { (Some(d), Some(first)) => same_place(d, first), (d, first) => d == first };
+        assert!(by_digit.iter().all(alike), "{n}: {by_digit:?}");
         by_digit[0]
+    }
+
+    /// Where `held` says the number `n` was read to be moved, by each digit of its text: `moves` takes a block from 0x9000 to 0xa000, and `load` reads the
+    /// number there.
+    fn moved_from(moves: &[(u32, &[(u8, u64)])], load: u32, n: i64) -> Option<Input> {
+        let s = moves.iter().fold(Seq::new(&[(1, 0x9000), (2, 0xa000)]), |s, (word, wrote)| s.then(*word, wrote));
+        match printed(s.then(load, &[(0, n as u64)]), n) { Some(Held::Moved { input, .. }) => Some(input), None => None, other => panic!("{n}: {other:?}") }
+    }
+
+    /// Of a block whose every number is the same, the one that was read is named, and its address is of that number alone.
+    #[test]
+    fn a_number_is_where_it_was_read_to_be_moved_with_what_lies_beside_it() {
+        // stp q0, q1, [x2]; str q0, [x2, #16]; stp q2, q3, [x2, #32]; stp q2, q3, [x2, #96]
+        let (stp, stp32, stp96) = (0xad00_0440, 0xad01_0c42, 0xad03_0c42);
+        // ldr w0, [x2, #..]
+        let word = |at: u32| 0xb940_0040 | (at / 4) << 10;
+        for n in [5, 57, 201, 70_000] {
+            let both = (n as u64) << 32 | n as u64;
+            let found = |moves: &[(u32, &[(u8, u64)])], at: u32, step: usize| assert_eq!(moved_from(moves, word(at), n), Some(input(0x9000 + u64::from(at), 4, step)), "{n} at {at} of {moves:x?}");
+            for at in [0, 4, 20, 28] { found(&[(0xad40_0420, &[]), (stp, &[])], at, 0); } // ldp q0, q1, [x1]
+            for at in [0, 4] { found(&[(0xfd40_0020, &[]), (0xfd00_0040, &[])], at, 0); } // ldr d0, [x1]; str d0, [x2]
+            for at in [16, 28] { found(&[(0x3dc0_0420, &[]), (0x3d80_0440, &[])], at, 0); } // ldr q0, [x1, #16]
+            // 64 bytes: ldnp q2, q3, [x1]; ldnp q0, q1, [x1, #32]; stnp q2, q3, [x2]; stnp q0, q1, [x2, #32]
+            for (at, step) in [(12, 0), (52, 1)] { found(&[(0xac40_0c22, &[]), (0xac41_0420, &[]), (0xac00_0c42, &[]), (0xac01_0440, &[])], at, step); }
+            // 128 bytes, of which the last 32 come first: ldp q2, q3, [x1, #96]; ldp q0, q1, [x1]; stp q2, q3, [x2, #96]; stp q0, q1, [x2]; ldp q2, q3, [x1, #32]
+            for (at, step) in [(100, 0), (124, 0), (4, 1), (52, 4)] { found(&[(0xad43_0c22, &[]), (0xad40_0420, &[]), (stp96, &[]), (stp, &[]), (0xad41_0c22, &[]), (stp32, &[])], at, step); }
+            // by 8 bytes in a general register: ldr x6, [x1], #8; str x6, [x2], #8, and ldp x6, x7, [x1, #16]; stp x6, x7, [x2, #16]
+            let eight: [(u32, &[(u8, u64)]); 2] = [(0xf840_8426, &[(6, both), (1, 0x9008)]), (0xf800_8446, &[(2, 0xa008)])];
+            assert_eq!(moved_from(&eight, 0xb85f_c040, n), Some(input(0x9004, 4, 0)), "{n}: ldur w0, [x2, #-4]");
+            for at in [20, 28] { found(&[(0xa941_1c26, &[(6, both), (7, both)]), (0xa901_1c46, &[])], at, 0); }
+        }
+        // a u16 of the 16 bytes that ldur q0, [x1, #6] read: stur q0, [x2, #6]; ldrh w0, [x2, #22 - 2]
+        assert_eq!(moved_from(&[(0x3cc0_6020, &[]), (0x3c80_6040, &[])], 0x7940_2840, 201), Some(input(0x9014, 2, 0)));
+    }
+
+    #[test]
+    fn a_number_that_was_moved_from_two_places_is_not_known() {
+        // ldr q0, [x1, #16]; ldur q1, [x1, #6]; str q0, [x2, #16]; stur q1, [x2, #6]; ldr w0, [x2, #20]: its lower half came with q1, its upper with q0
+        assert_eq!(moved_from(&[(0x3dc0_0420, &[]), (0x3cc0_6021, &[]), (0x3d80_0440, &[]), (0x3c80_6041, &[])], 0xb940_1440, 70_000), None);
+        // the bits of a double are no number of a text: ldr d0, [x1]; fmov x0, d0
+        assert_eq!(printed(Seq::new(&[(1, 0x9000)]).then(0xfd40_0020, &[]).then(0x9e66_0000, &[(0, 57)]), 57), None);
+        // the same where q1 was read from elsewhere: ldur q1, [x1, #0x26]
+        assert_eq!(moved_from(&[(0x3dc0_0420, &[]), (0x3cc2_6021, &[]), (0x3d80_0440, &[]), (0x3c80_6041, &[])], 0xb940_1440, 70_000), None);
+    }
+
+    /// What made all 32 bits of w0, after a block was moved: ldr q0, [x1, #16]; str q0, [x2, #16]; `then`.
+    #[test]
+    fn a_word_that_was_moved_is_known_where_all_of_it_was_read_at_once() {
+        let made = |then: &[(u32, &[(u8, u64)])]| {
+            let s = Seq::new(&[(1, 0x9000), (2, 0xa000)]).then(0x3dc0_0420, &[]).then(0x3d80_0440, &[]);
+            let (w, n) = (then.iter().fold(s, |s, (word, wrote)| s.then(*word, wrote)).end(), num(0));
+            let mut walk = Walk { steps: &w, n: &n, looks: 0, depth: 0, done: HashMap::new(), made: HashMap::new(), neutral: HashMap::new() };
+            let held = walk.made(w.len() - 1, 0, 32);
+            (held, held.and_then(|h| h.seed(&w, &n)))
+        };
+        // ldr w0, [x2, #20]: x0 is traced on from where it is read
+        let load: (u32, &[(u8, u64)]) = (0xb940_1440, &[(0, 0)]);
+        let moved = Held::Moved { at: 3, reg: 0, input: input(0x9014, 4, 0) };
+        assert_eq!(made(&[load]), (Some(moved), Some((3, Live { reg: X(0), lo: 0, hi: 4 }))));
+        // strh wzr, [x2, #20] first: the code zeroed the lower half, and the upper is all that was read
+        assert_eq!(made(&[(0x7900_285f, &[]), load]), (None, None));
+        // ldur q1, [x1, #6]; stur q1, [x2, #6] first: the lower half came with q1
+        assert_eq!(made(&[(0x3cc0_6021, &[]), (0x3c80_6041, &[]), load]), (None, None));
+    }
+
+    #[test]
+    fn the_answer_of_a_comparison_above_a_number_is_no_part_of_it() {
+        // cmp w3, #1; cset w9, eq; bfi w0, w9, #16, #1
+        let beside = |s: Seq| printed(s.then(0x7100_047f, &[]).then(0x1a9f_17e9, &[(9, 0)]).then(0x3310_0120, &[(0, 5)]), 5);
+        let start = || Seq::new(&[(1, 0x9000), (2, 0xa000), (3, 7)]);
+        assert_eq!(beside(start().then(0x7940_0020, &[(0, 5)])), read(0x9000, 2, 0)); // ldrh w0, [x1]
+        // ldr q0, [x1, #16]; str q0, [x2, #16]; ldrh w0, [x2, #20]
+        let moved = beside(start().then(0x3dc0_0420, &[]).then(0x3d80_0440, &[]).then(0x7940_2840, &[(0, 5)]));
+        assert!(matches!(moved, Some(Held::Moved { input: i, .. }) if i == input(0x9014, 2, 0)), "{moved:?}");
     }
 
     /// x + (y != 0) in w8, x read from 0x9000 and y (1) from 0x9008: ldr w8, [x19]; ldr w9, [x19, #8]; cmp w9, #0; cinc w8, w8, ne.
