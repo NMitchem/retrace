@@ -204,9 +204,9 @@ impl Place {
     }
 }
 
-/// Whether a function, by its name in the C library or a variant's (`_platform_memmove`, `memcpy$VARIANT$Zva`), copies a block: from the address in its second
-/// argument, as many bytes as its third says, which it also makes the addresses it reads at from. Those that copy a string (`strcpy`, `memccpy`) step
-/// through it, or call `memmove`.
+/// Whether a function, by its name in the C library or a variant's (`_platform_memmove`, `memcpy$VARIANT$Zva`), copies a block: as many bytes as its third
+/// argument says, from the address in its second. It reads some of them at an address that it makes of that number. The functions that copy a string
+/// (`strcpy`, `memccpy`) do not: they step through it, or call `memmove`.
 fn copies_a_block(function: &str) -> bool {
     let bare = function.trim_start_matches('_');
     let bare = bare.strip_prefix("platform_").unwrap_or(bare);
