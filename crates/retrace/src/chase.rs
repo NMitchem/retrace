@@ -612,9 +612,11 @@ impl Exec {
         // The furthest first, one pass. The older ones that are not kept go once it has started from the nearest of them.
         starts.reverse();
         for (i, &s) in starts.iter().enumerate() {
-            self.reach(n, s)?;
+            let stepped = self.reach(n, s)?;
             if i == 0 { self.pins.retain(|p| p.0 == n && older.contains(&p.1)); }
             let checkpoint = Rc::new(self.sess().checkpoint());
+            // The cache has it too, as it has what a seek steps to: what seeks on its own, as a search does, then starts from it.
+            if stepped > 0 { self.cache.record_and_maybe_insert(n, s, stepped, checkpoint.clone()); }
             self.pins.push((n, s, checkpoint));
         }
         let steps = self.stepped(n, t, k0, k)?;
@@ -640,15 +642,15 @@ impl Exec {
     }
 
     /// The cursor at `(n, k)`, from a checkpoint kept for a window when there is one, so that what `fits` was asked about is the most that is stepped.
-    /// The cache may have let go of its own.
-    fn reach(&mut self, n: usize, k: u64) -> Result<(), String> {
-        let Some((p, checkpoint)) = self.pinned(n, k) else { return self.reseek(n, k) };
+    /// The cache may have let go of its own. The steps run from such a checkpoint are returned: what a seek without one runs, the cache has seen.
+    fn reach(&mut self, n: usize, k: u64) -> Result<u64, String> {
+        let Some((p, checkpoint)) = self.pinned(n, k) else { return self.reseek(n, k).map(|()| 0) };
         self.session = None; // one VM per process
         let mut session = ReplaySession::from_checkpoint_decoded(&self.cache.decoded(&self.trace)?, &checkpoint)?;
         session.step_insns(k - p)?;
         self.budget.borrow_mut().charge(k - p);
         (self.session, self.n, self.k, self.phase) = (Some(session), n, k, Phase::Bp);
-        Ok(())
+        Ok(k - p)
     }
 
     /// Make the window that starts at `(n, k0)` longer, from the landmark's start at the most and to `WINDOW_MAX` at the longest: only the steps before
@@ -1551,6 +1553,21 @@ mod window_tests {
 
     #[test]
     fn a_window_with_room_for_three_checkpoints_keeps_all() { a_window_with_room_for(3, "room3"); }
+
+    /// The windows' checkpoints are in the cache too, so that a search made after a window, which seeks to near its end, starts near its end and
+    /// steps no more than it did before there were kept checkpoints.
+    #[test]
+    fn the_end_of_a_grown_window_is_sought_again_from_near_it() {
+        let trace = longspin("sought");
+        let mut e = Exec::new(&trace).unwrap();
+        give(&e, 10_000_000);
+        let (mut k0, mut steps) = e.chase_window(2, LATE, 0).unwrap();
+        e.grow_window(2, 0, &mut k0, &mut steps).unwrap();
+        let before = spent(&e);
+        assert_eq!(before, LATE + (65_536 - 8_192 - 1));
+        e.reseek(2, LATE).unwrap();
+        assert_eq!(spent(&e) - before, 8_192);
+    }
 
     /// Every debugger a command opens draws on the one budget.
     #[test]
