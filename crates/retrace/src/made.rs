@@ -348,7 +348,7 @@ mod tests {
     fn done() -> Trace {
         Trace {
             inputs: vec![], trail: vec![], bases: vec![], others: vec![], compared: vec![], zeros: vec![], cleared: vec![], float: false, seed: vec![], from: 0, end: End::Done,
-            parts: Default::default(), fixed: vec![], packed: vec![], kept: vec![], taken: vec![], passed: vec![], stays: vec![], masks: vec![], aside: vec![], cut: vec![], joined: vec![], apart: Default::default(), memory: Default::default(), words: vec![],
+            parts: Default::default(), fixed: vec![], packed: vec![], kept: vec![], taken: vec![], passed: vec![], stays: vec![], sets: vec![], masks: vec![], aside: vec![], cut: vec![], joined: vec![], apart: Default::default(), memory: Default::default(), words: vec![],
         }
     }
 

@@ -552,10 +552,7 @@ impl Exec {
                 let trail = if s.through.len() == s.trace.inputs.len() || matches!(given.source, Source::Constant { .. }) { s.trace.trail.clone() }
                             else { s.trace.trail.iter().copied().filter(|&i| slice::came_from(&w.steps, i, &s.trace.parts, &s.through)).collect() };
                 // A step that only handed the bits on changed the word they are in, and not them; one that set or cleared some of them itself made another number.
-                let in_place = |i: &usize| s.trace.stays.contains(i) && s.trace.parts.get(i).is_some_and(|part| {
-                    let handed = s.trace.passed.iter().filter(|t| t.at == *i).fold(0, |bits, t| bits | t.bits);
-                    part & 1 == 0 && part & !handed == 0
-                });
+                let in_place = |i: &usize| s.trace.stays.contains(i) && !s.trace.sets.contains(i) && s.trace.parts.get(i).is_some_and(|part| part & 1 == 0);
                 let trail: Vec<usize> = trail.into_iter().filter(|i| !s.trace.kept.contains(i) && !in_place(i)).collect();
                 let changed = |cause| slice::changed_at(&w.steps, &trail, &s.trace.parts, made::le(&given.bytes).unwrap_or(0), f.word() & low(f.width()), f.bytes.len() as u64, cause);
                 let changed = match &given.source {

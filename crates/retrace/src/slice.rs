@@ -118,6 +118,8 @@ pub struct Trace {
     pub masks: Vec<Spilled>,
     /// Steps that left the bits where they were in their register, whatever they did to the others: a mask that clears those.
     pub stays: Vec<usize>,
+    /// Those of them that set or cleared some of the bits themselves.
+    pub sets: Vec<usize>,
     /// Steps of `trail` that computed bits which are not the lowest, and made them of none below: a member of a struct in the register, and not a number.
     pub aside: Vec<usize>,
     /// Inputs that are less than their load read.
@@ -593,6 +595,7 @@ struct Slice {
     taken: Vec<Take>,
     passed: Vec<Take>,
     stays: Vec<usize>,
+    sets: Vec<usize>,
     aside: Vec<usize>,
     words: Vec<(usize, u8, u64)>,
     bases: Vec<usize>,
@@ -852,10 +855,18 @@ impl Slice {
                             if made.iter().all(|m| m.takes) && handed.iter().flatten().all(|&up| up <= 0) { self.taken.extend(one); }
                         } else if handed.iter().zip(&made).all(|(up, m)| up.is_some() || m.joined()) {
                             self.kept.push(i);
+                        } else if handed.iter().any(Option::is_some) && handed.iter().zip(&made).all(|(up, m)| up.is_some() || m.regs.is_empty()) {
+                            // It handed one number on and cleared the place of another beside it.
+                            self.kept.push(i);
                         } else if of.iter().zip(&made).all(|(p, m)| p.bits & 1 == 0 && m.reads.iter().all(|r| r.bits.trailing_zeros() >= p.bits.trailing_zeros())) {
                             self.aside.push(i);
                         }
-                        if made.iter().all(|m| matches!(m.reads.as_slice(), [r] if r.moved == Some(0))) { self.stays.push(i); }
+                        if made.iter().all(|m| matches!(m.reads.as_slice(), [r] if r.moved == Some(0))) {
+                            self.stays.push(i);
+                            // The copies of a sign are no bits of `sbfm`'s own.
+                            let read = made.iter().flat_map(|m| &m.reads).fold(0, |all, r| all | r.bits);
+                            if wanted as u64 & !read != 0 && w >> 23 & 0xff != 0b0010_0110 { self.sets.push(i); }
+                        }
                         if stack || flag { self.others.push(i); }
                         if flag { self.compared.push(i); }
                         let and = w >> 24 & 0x1f == 0x0a && matches!(w >> 29 & 3, 0 | 3) && w >> 21 & 1 == 0;
@@ -981,8 +992,8 @@ impl Slice {
             for p in of { *each.entry(p.of).or_insert(0) |= p.bits as u64; }
             (each.len() > 1).then(|| (i, each.into_values().collect()))
         }).collect();
-        let Slice { trail, parts, fixed, packed, kept, taken, passed, stays, aside, words, bases, others, compared, zeros, cleared, .. } = self;
-        Trace { inputs: found.iter().map(|p| p.input).collect(), cut, joined, apart, memory, trail, parts, fixed, packed, kept, taken, passed, stays, masks, aside, words, bases, others, compared, zeros, cleared, float: false, seed: Vec::new(), from: 0, end }
+        let Slice { trail, parts, fixed, packed, kept, taken, passed, stays, sets, aside, words, bases, others, compared, zeros, cleared, .. } = self;
+        Trace { inputs: found.iter().map(|p| p.input).collect(), cut, joined, apart, memory, trail, parts, fixed, packed, kept, taken, passed, stays, sets, masks, aside, words, bases, others, compared, zeros, cleared, float: false, seed: Vec::new(), from: 0, end }
     }
 }
 
@@ -5317,5 +5328,28 @@ mod tests {
         // Any other number that something is taken away from is one of the two.
         let w = win(&[(0xb940_0fe8, &[(31, 0x8000)]), (0x3940_63e9, &[(31, 0x8000), (8, 90)]), (0x6b09_0100, &[(9, 83)]), (NOP, &[(0, 7)])]);
         assert_eq!(trace_back(&w, 3, &[live(0)]).masks, []);
+    }
+
+    #[test]
+    fn a_mask_that_cleared_what_lies_beside_a_number_did_not_make_it() {
+        // ldrh w0, [x1] (4); mov w9, #2; udiv w8, w0, w9; and w8, w8, #0xffffffc7; mov w10, #0; orr w8, w8, w10; strb w8, [x2]; ldrb w8, [x2]; and w8, w8, #7;
+        // ldrb w9, [x2]; lsl w9, w9, #2; sbfx w9, w9, #5, #3; add w0, w8, w9, sxtb
+        let w = win(&[(0x7940_0020, &[(1, 0x9000), (2, 0x9100)]), (0x5280_0049, &[(0, 4)]), (0x1ac9_0808, &[(9, 2)]), (0x121a_7108, &[(8, 2)]), (0x5280_000a, &[(8, 2)]), (0x2a0a_0108, &[(10, 0)]),
+                      (0x3900_0048, &[(8, 2)]), (0x3940_0048, &[(8, 2)]), (0x1200_0908, &[(8, 2)]), (0x3940_0049, &[(8, 2)]), (0x531e_7529, &[(9, 2)]), (0x1305_1d29, &[(9, 8)]),
+                      (0x0b29_8100, &[(9, 0)]), (NOP, &[(0, 2)])]);
+        let t = trace_back(&w, 13, &[Live { reg: Reg::X(0), lo: 0, hi: 1 }]);
+        assert_eq!(maker(&w, &t), Some(2));
+    }
+
+    #[test]
+    fn an_instruction_that_sets_a_bit_of_a_number_in_its_place_is_told_from_one_that_copies_its_sign() {
+        // ldr w8, [x1]; orr w8, w8, #8; lsr w0, w8, #3
+        let w = win(&[(0xb940_0028, &[(1, 0x9000)]), (0x321d_0108, &[(8, 0x5a)]), (0x5303_7d00, &[(8, 0x5a)]), (NOP, &[(0, 11)])]);
+        let t = trace_back(&w, 3, &[live(0)]);
+        assert_eq!((t.stays, t.sets), (vec![1], vec![1]));
+        // ldrh w0, [x1]; sxth w8, w0; ubfx w0, w8, #28, #3
+        let w = win(&[(0x7940_0020, &[(1, 0x9000)]), (0x1300_3c08, &[(0, 0x9f0c)]), (0x531c_7900, &[(8, 0xffff_9f0c)]), (NOP, &[(0, 7)])]);
+        let t = trace_back(&w, 3, &[live(0)]);
+        assert_eq!((t.stays, t.sets), (vec![1], vec![]));
     }
 }
