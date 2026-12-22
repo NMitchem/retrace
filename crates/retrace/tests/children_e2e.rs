@@ -984,7 +984,7 @@ fn has_ending(path: &std::path::Path, at: &mut u64) -> bool {
 }
 "#);
     std::fs::write(&test, text).unwrap();
-    let o = std::process::Command::new(&cargo).args(["build", "--offline", "--tests", "--message-format=json"]).current_dir(&src)
+    let o = std::process::Command::new(cargo).args(["build", "--offline", "--tests", "--message-format=json"]).current_dir(&src)
         .output().expect("run cargo");
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let binary = String::from_utf8_lossy(&o.stdout).lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
