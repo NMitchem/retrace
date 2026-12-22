@@ -1,4 +1,4 @@
-// M67: three fields in one word, two of them in the same bytes. Built `-g -O0`, for the mode `kind` of rs/fields.rs.
+// M67: three fields in one word, two of them in the same bytes. Built `-g -O0`, for the modes `kind`, `crossed` and `eighth` of rs/fields.rs.
 #include <stdint.h>
 
 struct Header { uint32_t version : 4, kind : 8, length : 20; };
@@ -9,4 +9,18 @@ uint32_t kind_of(const uint32_t *length) {
     h.kind = 5;          // KIND
     h.length = *length;  // LENGTH
     return h.kind;
+}
+
+void fill(struct Header *h, const uint32_t *length) {
+    h->version = 1;
+    h->kind = 5;
+    h->length = *length;
+}
+
+uint32_t kind_in(const struct Header *h) {
+    return h->kind;
+}
+
+uint32_t eighth_of(const uint32_t *n) {
+    return *n >> 3; // EIGHTH
 }

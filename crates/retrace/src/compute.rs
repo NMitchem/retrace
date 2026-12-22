@@ -6,15 +6,18 @@
 //! A child of `chase`, whose legs it goes between, in a file of its own because it needs only a leg's end and gives back only a place.
 
 use super::*;
+use crate::bits::low;
 use crate::explain::Step;
 use crate::made::{self, Given, Made, Num, Source, Value, Why};
-use crate::slice::{self, address_seed, trace_back, Constant, End, Held, Input, Live, Of, Trace};
+use crate::slice::{self, address_seed, trace_back, trace_bits, Constant, End, Held, Input, Live, Of, Part, Trace, Whole};
 use std::collections::{BTreeSet, HashMap};
 
 /// The most times one `explain` says that a value was computed.
 const COMPUTED_MAX: usize = 8;
 /// The most inputs the text lists.
 const INPUTS_SHOWN: usize = 8;
+/// The most words, of which only a part is followed, that are looked into for what they were.
+const CUT_MAX: usize = 8;
 /// The most lines of the program that a step of the JSON lists.
 const LINES_MAX: usize = 4;
 
@@ -117,10 +120,11 @@ impl Followed {
     fn word(&self) -> u64 { made::le(&self.bytes).unwrap_or(0) }
 
     /// The sizes the value can be looked for in, from `size` bytes that hold it down to the fewest that do.
+    /// A part of a word can be 3 bytes, which is no size to look for.
     fn sizes(&self, size: u64) -> Vec<u64> {
         let whole = Num::read(&self.bytes, self.signed);
         let narrower = |s: u64| self.what == What::Number && whole.is_some() && Num::read(&self.bytes[..s as usize], self.signed) == whole;
-        std::iter::once(size).chain([4, 2, 1].into_iter().filter(|&s| s < size && narrower(s))).collect()
+        std::iter::once(size).filter(|s| s.is_power_of_two()).chain([4, 2, 1].into_iter().filter(|&s| s < size && narrower(s))).collect()
     }
 
     /// The value in the `size` first of its bytes.
@@ -174,6 +178,8 @@ struct Settled {
     table: Option<usize>,
     /// For the load of each constant and of `table`: the steps that made its address of the code's (`adrp`).
     bases: HashMap<usize, Vec<usize>>,
+    /// Bits of the value share a byte with others, and whether those are of the same number is not known: nothing is said of what it was made of.
+    shared: bool,
 }
 
 /// Where a step of the answer is.
@@ -355,6 +361,7 @@ impl Exec {
     /// Say what the settled trace `s` of the value, in a register just before the step at `end`, was made of.
     fn tell<W: Write>(&mut self, mut w: Window, end: u64, s: Settled, f: &mut Followed, went: &mut Went, out: &mut W) -> Result<Turn, String> {
         if let Some(i) = s.table { return self.say(&w, w.k(i), "table", s.bases.get(&i), f, went, out); }
+        if s.shared { return self.stop(went, "it shares a byte with another value".into(), None, out); }
         let read = bytes_read(f, &s.constants, &s.bases);
         let made = made::judge(&s.trace, &s.inputs, if read.is_empty() { &s.constants } else { &read }, &f.value(), f.expected.as_ref());
         let computing = slice::arithmetic(&w.steps, &s.trace);
@@ -396,9 +403,9 @@ impl Exec {
             Made::From(given) => {
                 if let Some(end) = self.one_more(went, out)? { return Ok(end); }
                 let trail = if s.through.len() == s.trace.inputs.len() { s.trace.trail.clone() }
-                            else { s.trace.trail.iter().copied().filter(|&i| slice::came_from(&w.steps, i, &s.through)).collect() };
+                            else { s.trace.trail.iter().copied().filter(|&i| slice::came_from(&w.steps, i, &s.trace.parts, &s.through)).collect() };
                 let constant = matches!(given.source, Source::Constant { .. });
-                let changed = slice::changed_at(&w.steps, &trail, made::le(&given.bytes).unwrap_or(0), f.word(), f.bytes.len() as u64, constant);
+                let changed = slice::changed_at(&w.steps, &trail, &s.trace.parts, made::le(&given.bytes).unwrap_or(0), f.word(), f.bytes.len() as u64, constant);
                 let at = match changed { Some(i) => { let k = w.k(i); self.place(&w, k)? } None => self.made_at(&w, &s, &computing)? };
                 let (a, b, l) = (&f.shown, &given.shown, at.at());
                 if given.expected { line(out, format_args!("retrace:   {a} was computed from {b}, the value the assert expected,{l}"))?; }
@@ -606,7 +613,7 @@ impl Exec {
         for &i in computing {
             if found.len() >= LINES_MAX { break; }
             let Some(l) = own.get(&w.steps[i].pc) else { continue };
-            if found.iter().any(|(_, have)| have == l) || !(s.through.is_empty() || slice::came_from(&w.steps, i, &s.through)) { continue; }
+            if found.iter().any(|(_, have)| have == l) || !(s.through.is_empty() || slice::came_from(&w.steps, i, &s.trace.parts, &s.through)) { continue; }
             found.push((w.k(i), l.clone()));
         }
         found.sort_by_key(|(k, _)| *k);
@@ -615,9 +622,11 @@ impl Exec {
 
     /// `seed` traced back from just before the step at `end`, over a window made longer, from the start of the landmark at the most, until every register is
     /// accounted for. A window that could not be made as long as the trace wanted says why in `short`.
-    fn trace(&mut self, w: &mut Window, end: u64, seed: &[Live]) -> Result<Trace, String> {
+    fn trace(&mut self, w: &mut Window, end: u64, seed: &[Live]) -> Result<Trace, String> { self.trace_by(w, end, |steps, end| trace_back(steps, end, seed)) }
+
+    fn trace_by(&mut self, w: &mut Window, end: u64, trace: impl Fn(&[Step], usize) -> Trace) -> Result<Trace, String> {
         loop {
-            let t = trace_back(&w.steps, w.at(end), seed);
+            let t = trace(&w.steps, w.at(end));
             if !matches!(t.end, End::Window(_)) || w.k0 == 0 || w.short.is_some() { return Ok(t); }
             if let Err(why) = self.grow_window(w.n, w.thread, &mut w.k0, &mut w.steps, &mut w.spent) { w.short = Some(why); }
         }
@@ -707,7 +716,7 @@ impl Exec {
             if whole { f.narrowed(size); return Ok((found, size)); }
             refused = Some("the store does not cover the value".into());
         }
-        Err(refused.unwrap_or_else(|| "the store does not cover the value".into()))
+        Err(refused.unwrap_or_else(|| format!("it is {size} bytes long, and a write is looked for by 1, 2, 4 or 8")))
     }
 
     /// Whether the instruction at the cursor, a store, writes all of the `size` bytes at `addr`. One that `decode` does not know is taken to: the chase
@@ -737,13 +746,91 @@ impl Exec {
         Ok(of.and_then(|of| slice::held(&w.steps, &t, n, place, of)))
     }
 
+    /// Whether the word of `size` bytes at `addr`, of which `bits` are followed, is known to have been one number just before `(n, k)`, and not several values
+    /// side by side: one instruction computed all of it, or it was made longer from no more than those bits. A constant is one in code that was not optimised,
+    /// where each member of a struct is stored by itself. A word that was copied is what it was copied from.
+    fn was_a_number(&mut self, spent: &mut u64, (mut n, mut k): (usize, u64), (mut addr, mut size): (u64, u64), mut bits: u64) -> Result<bool, String> {
+        for _ in 0..CHASE_HOPS {
+            let Ok(found) = self.written_before(n, k, addr, size) else { break };
+            let (Some("store"), Some((at, last)), Some(thread)) = (crate::explain::get_str(&found, "kind"), position_of(&found), crate::explain::get_u64(&found, "thread")) else { break };
+            (n, k) = (at as usize, last);
+            let mut w = Window { n, thread: thread as u32, k0: 0, steps: Vec::new(), spent: *spent, short: None, unwritten: HashMap::new() };
+            let made = self.chase_window(n, k, w.thread, &mut w.spent).map(|(k0, steps)| (w.k0, w.steps) = (k0, steps));
+            *spent = w.spent;
+            if made.is_err() { break; }
+            let Some(Live { reg: crate::a64::Reg::X(reg), lo, .. }) = slice::stored(&w.steps[w.at(k)], addr, size) else { break };
+            // All of it is 0, whatever it holds.
+            if reg == 31 { return Ok(true); }
+            let [word, part] = [low(8 * size as u32), bits].map(|b| b << (8 * lo));
+            let traced = self.trace_by(&mut w, k, |steps, end| trace_bits(steps, end, reg, word));
+            *spent = w.spent;
+            if traced?.end != End::Done { break; }
+            match slice::whole(&w.steps, w.at(k), reg, word, part, &|i| !self.is_rust(n, w.steps[i].pc)) {
+                Whole::Number => return Ok(true),
+                Whole::Constant(i) => return Ok(self.optimised(w.steps[i].pc) == Some(false)),
+                Whole::Copied(of) => (k, addr, size, bits) = (w.k(of.input.at), of.addr, of.size, of.bits as u64),
+                Whole::Unknown => break,
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether the instruction at `pc`, run after `n` landmarks, is of Rust, which has no member of a struct that is less than a byte: bits taken out of one are
+    /// the program's arithmetic. By the file its line is in, or its function's symbol where it has no line.
+    fn is_rust(&self, n: usize, pc: u64) -> bool {
+        match self.source_lines(&[pc]).0.first() {
+            Some(Some((file, _))) => file.ends_with(".rs"),
+            _ => self.syms_at(n).resolve(pc).is_some_and(|(raw, _)| crate::demangle::is_rust(raw)),
+        }
+    }
+
+    /// Make the inputs of `trace` that are less than their load read what they are of: all of the word where that was one number (a sum that was made shorter by
+    /// `as u16`), and otherwise the part. `false` where a part shares a byte with bits that can be another value's.
+    fn uncut(&mut self, w: &mut Window, trace: &mut Trace) -> Result<bool, String> {
+        // Looking into what a word was takes nothing from what the trace itself may go back.
+        let (mut spent, mut looked) = (0, 0);
+        for Part { input, addr, size, bits } in std::mem::take(&mut trace.cut) {
+            if size > 8 { continue; }
+            let bytes = u128::from(low(8 * input.size as u32)) << (8 * (input.addr - addr));
+            let apart = bits == bytes || self.is_rust(w.n, w.steps[input.at].pc);
+            if apart && input.size == size { continue; }
+            // A register that arithmetic read as a float has one, whichever bits of it are followed: the sign of `copysign`.
+            let number = input.float || looked < CUT_MAX && { looked += 1; self.was_a_number(&mut spent, (w.n, w.k(input.at)), (addr, size), bits as u64)? };
+            if !number && !apart { return Ok(false); }
+            if number { for have in trace.inputs.iter_mut().filter(|have| **have == input) { (have.addr, have.size) = (addr, size); } }
+        }
+        let mut seen = std::collections::HashSet::new();
+        trace.inputs.retain(|i| seen.insert((i.addr, i.size)));
+        Ok(true)
+    }
+
+    /// The part of constant `c` that the value was made of, where the code can have put several values in it: 500 of the 0x601f4 that is a struct of two. `None`
+    /// where it shares a byte with bits that can be another value's.
+    fn part_of(&self, w: &Window, trace: &Trace, c: Constant) -> Option<Constant> {
+        let Some(part) = trace.parts.get(&c.at).map(|p| p & low(8 * c.size as u32)).filter(|&p| p != 0 && !c.float) else { return Some(c) };
+        let first = part.trailing_zeros();
+        if c.value & !part == 0 && first == 0 { return Some(c); }
+        let taken = |bits: u64| {
+            let (first, last) = (bits.trailing_zeros(), 64 - bits.leading_zeros());
+            Constant { value: (c.value & bits) >> first, size: u64::from((last - first).div_ceil(8)).next_power_of_two(), ..c }
+        };
+        let pc = w.steps[c.at].pc;
+        let bytes = (0..8).map(|b| 0xff << (8 * b)).filter(|b| part & b != 0).sum::<u64>();
+        let rust = self.is_rust(w.n, pc);
+        // It was put beside others on its way, and is a member of a struct or, but for Rust, of a bitfield.
+        if (part == bytes || !rust) && !trace.packed.is_empty() { return Some(taken(part)); }
+        if self.optimised(pc) == Some(false) { return Some(c); }
+        (part == bytes || rust).then(|| taken(bytes))
+    }
+
     /// Trace `live` back from just before the step at `end`, and settle each input: read what its load read; take memory that nothing wrote at an address
     /// from the code for the constant it is; and put in the place of an entry of a table the trace of its index, which chose it.
     fn settle(&mut self, w: &mut Window, end: u64, live: Live, f: &Followed) -> Result<Settled, String> {
         'longer: loop {
             let mut trace = self.trace(w, end, &[live])?;
-            let mut s = Settled { inputs: vec![], constants: vec![], through: vec![], table: None, bases: HashMap::new(), trace: trace.clone() };
+            let mut s = Settled { inputs: vec![], constants: vec![], through: vec![], table: None, bases: HashMap::new(), shared: false, trace: trace.clone() };
             if trace.end != End::Done { return Ok(s); }
+            if !self.uncut(w, &mut trace)? { return Ok(Settled { shared: true, ..s }); }
             let k0 = w.k0;
             let alone = trace.inputs.len() == 1;
             let mut todo = trace.inputs.clone();
@@ -751,7 +838,7 @@ impl Exec {
             let (mut memory, mut literals, mut entries) = (Vec::new(), Vec::new(), Vec::new());
             while let Some(input) = todo.pop() {
                 let load = w.k(input.at);
-                let (address, what) = self.address(w, load)?;
+                let (mut address, what) = self.address(w, load)?;
                 // The indices of `trace` are those of the window it was made over.
                 if w.k0 != k0 { continue 'longer; }
                 if what == Address::Pointer || !self.unwritten(w, load, input.addr, input.size)? { memory.push(input); continue; }
@@ -766,7 +853,9 @@ impl Exec {
                         return Ok(s);
                     }
                 }
+                if !self.uncut(w, &mut address)? { return Ok(Settled { shared: true, ..s }); }
                 entries.push((input, address.inputs.clone()));
+                for (i, bits) in address.parts { *trace.parts.entry(i).or_insert(0) |= bits; }
                 for i in address.inputs { if !seen.contains(&i) { seen.push(i); todo.push(i); } }
                 for (all, more) in [(&mut trace.trail, address.trail), (&mut trace.bases, address.bases), (&mut trace.others, address.others), (&mut trace.compared, address.compared), (&mut trace.zeros, address.zeros)] {
                     for i in more { if !all.contains(&i) { all.push(i); } }
@@ -776,7 +865,10 @@ impl Exec {
             memory.sort_by_key(|i| (i.at, i.addr));
             let reads: Vec<(u64, u64, u64)> = memory.iter().chain(&literals).map(|i| (w.k(i.at), i.addr, i.size)).collect();
             let mut bytes = self.read_there(w, &reads)?;
-            s.constants = slice::constants(&w.steps, &trace);
+            for c in slice::constants(&w.steps, &trace) {
+                let Some(part) = self.part_of(w, &trace, c) else { return Ok(Settled { shared: true, ..s }) };
+                s.constants.push(part);
+            }
             for (i, b) in literals.iter().zip(bytes.split_off(memory.len())) {
                 s.constants.push(Constant { at: i.at, value: made::le(&b).unwrap_or(0), size: i.size, float: i.float });
             }

@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::exit;
 
 mod a64;
+mod bits;
 mod cargo_layout;
 mod childrec;
 mod childsum;

@@ -42,7 +42,7 @@ impl Answer {
     fn steps(&self) -> Vec<String> {
         self.op["origin"]["steps"].as_array().into_iter().flatten().map(|s| {
             let from: Vec<&str> = s["inputs"].as_array().into_iter().flatten().map(|i| i["value"].as_str().unwrap()).collect();
-            format!("{} {}{}", s["kind"].as_str().unwrap(), s["value"].as_str().unwrap(), if from.is_empty() { String::new() } else { format!(" from {}", from.join(", ")) })
+            format!("{} {}{}", s["kind"].as_str().unwrap(), s["value"].as_str().or(s["text"].as_str()).unwrap(), if from.is_empty() { String::new() } else { format!(" from {}", from.join(", ")) })
         }).collect()
     }
 
@@ -51,6 +51,11 @@ impl Answer {
         let named = format!("{file}:");
         self.text.iter().filter(|l| !l.starts_with("retrace:   ask: ")).flat_map(|l| l.split(named.as_str()).skip(1))
             .map(|after| after.chars().take_while(char::is_ascii_digit).collect::<String>().parse().unwrap()).collect()
+    }
+
+    /// The lines of each of `origin.steps`, which are of rs/fields.rs or of its parts in C.
+    fn lines_of_steps(&self) -> Vec<Vec<u64>> {
+        self.op["origin"]["steps"].as_array().into_iter().flatten().map(|s| s["lines"].as_array().unwrap().iter().map(|l| l["line"].as_u64().unwrap()).collect()).collect()
     }
 
     /// That the last step is of `kind` and in `function`, with `read_in`, where it is given, as the function that read it there; and that the text says `line`,
@@ -150,4 +155,115 @@ fn a_constant_that_a_select_took_is_the_answer() {
     assert_eq!(a.steps(), ["constant 503"], "{}", a.text());
     a.is_in_the_code_of("constant", "fields::answered", None, "retrace:   503 is a constant in the code of fields::answered");
     assert!(!a.text().contains("could not follow"), "{}", a.text());
+}
+
+const BOTH: [(&str, &str); 2] = [("debug", retrace_guest::FIELDS), ("optimised", retrace_guest::FIELDS_O)];
+
+/// A member of a C bitfield, which shares both of its bytes with the members beside it: those were made of other numbers, and none of them is named.
+#[test]
+fn a_member_of_a_bitfield_is_followed_without_those_beside_it() {
+    for (build, program) in BOTH {
+        let Some(a) = explained(program, "kind") else { return };
+        assert_eq!(a.steps(), ["constant 5"], "{build}: {}", a.text());
+        a.is_in_the_code_of("constant", "_kind_of", None, "retrace:   5 is a constant in the code of _kind_of");
+    }
+}
+
+/// With a system call between its store and its load the word has to be followed through memory, where a write of a member is a write of the whole word. Nothing
+/// says that the bits taken out of it are a member and not those of one number, so no line is named.
+#[test]
+fn a_member_of_a_bitfield_that_was_in_memory_stops_and_says_so() {
+    for (build, program) in BOTH {
+        let Some(a) = explained(program, "crossed") else { return };
+        assert_eq!((a.steps(), a.op["origin"]["stopped"].as_str()), (vec![], Some("it shares a byte with another value")), "{build}: {}", a.text());
+        assert_eq!(a.text.iter().filter(|l| *l == "retrace:   could not follow it further: it shares a byte with another value").count(), 1, "{build}: {}", a.text());
+    }
+}
+
+/// A number that C takes the lowest bits off is one number, which one addition made, and is followed as one.
+#[test]
+fn a_number_that_loses_bits_is_not_taken_for_a_bitfield() {
+    for (build, program) in BOTH {
+        let Some(a) = explained(program, "eighth") else { return };
+        assert_eq!(a.steps()[..2], ["computed 5 from 42", "computed 42 from 40"], "{build}: {}", a.text());
+        assert_eq!(a.lines_of_steps()[..2], [[marker_line("c/fields_kind.c", "EIGHTH")], [marker_line("rs/fields.rs", "EIGHTHFROM")]], "{build}: {}", a.text());
+    }
+}
+
+/// A struct of three fields in one register: the field beside `code` was computed from a 6, which is not what 500 was made of.
+#[test]
+fn a_field_is_not_made_of_the_field_beside_it_in_a_register() {
+    for (build, program) in BOTH {
+        let Some(a) = explained(program, "status") else { return };
+        assert_eq!(a.steps(), ["constant 500"], "{build}: {}", a.text());
+        a.is_in_the_code_of("constant", "fields::status", None, "retrace:   500 is a constant in the code of fields::status");
+    }
+}
+
+/// The same of two halves of a register: the sum in the upper one is no part of the 7 in the lower one.
+#[test]
+fn a_constant_in_the_lower_half_of_a_register_is_not_the_sum_beside_it() {
+    for (build, program) in BOTH {
+        let Some(a) = explained(program, "lower") else { return };
+        assert_eq!(a.steps(), ["constant 7"], "{build}: {}", a.text());
+        a.is_in_the_code_of("constant", "fields::paired", None, "retrace:   7 is a constant in the code of fields::paired");
+    }
+}
+
+/// A field that was computed in its own place of a register: 1 was added at bit 16. The addition is the step that the text names. An optimised build gives that
+/// instruction the line of the function's end, where the struct is put together, and the lines of the step have the statement's as well.
+fn computed_in_its_place(mode: &str, steps: &[&str], value: &str, line: &str, end: &str) {
+    for ((build, program), lines) in BOTH.into_iter().zip([&[line][..], &[line, end]]) {
+        let Some(a) = explained(program, mode) else { return };
+        assert_eq!(a.steps(), steps, "{build}: {}", a.text());
+        assert_eq!(a.lines_of_steps()[0], lines.iter().map(|l| marker_line("rs/fields.rs", l)).collect::<Vec<_>>(), "{build}: {}", a.text());
+        assert_eq!(a.op["origin"]["steps"][0]["inputs"][0]["size"].as_u64().unwrap_or(1), 1, "{build}: the field is a byte");
+        let (said, line) = (format!("retrace:   {value} at "), format!("rs/fields.rs:{}", marker_line("rs/fields.rs", lines[lines.len() - 1])));
+        assert_eq!(a.text.iter().filter(|l| l.starts_with(&said) && l.ends_with(&line)).count(), 1, "{build}: {said}..{line}: {}", a.text());
+    }
+}
+
+/// And the other field of that struct, through memory: 7 is made of the 6, and not of the 500.
+#[test]
+fn a_field_that_was_computed_is_made_of_its_own_input() { computed_in_its_place("level", &["computed 7 from 6"], "7 was computed from 6", "LEVEL", "STATED"); }
+
+/// The month is put in one word with the year and the day, which are no inputs of it.
+#[test]
+fn a_field_that_was_added_to_in_its_word_has_one_input() { computed_in_its_place("date", &["computed 6 from 4", "constant 4"], "6 was computed from 4", "MONTH", "DATED"); }
+
+/// One of the four numbers of an address, all of which are put in one register: it was parsed from its own two digits, and the other numbers' are not its. In
+/// the optimised build the standard library's code is a part of `main`, and has no line of the program's.
+#[test]
+fn an_octet_was_parsed_from_its_own_digits() {
+    let line = |a: &Answer| a.text.iter().find(|l| l.starts_with("retrace:   parsed from the text ")).cloned();
+    let Some(a) = explained(retrace_guest::FIELDS, "octet") else { return };
+    assert_eq!(a.steps(), ["parsed 44"], "{}", a.text());
+    let said = line(&a).unwrap();
+    assert!(said.starts_with("retrace:   parsed from the text \"44\" in fields::main at ") && said.ends_with(&format!("rs/fields.rs:{}", marker_line("rs/fields.rs", "OCTET"))), "{said}");
+    let Some(a) = explained(retrace_guest::FIELDS_O, "octet") else { return };
+    assert_eq!(a.steps(), ["parsed 44", "constant '4'"], "{}", a.text());
+    assert_eq!(line(&a).as_deref(), Some("retrace:   parsed from the text \"44\" in fields::main"), "{}", a.text());
+}
+
+/// A sum of which only the lowest byte is followed, 201 of 457, is made of 500 less 43. An input is as wide as what is followed of it, unless something shows
+/// that all of the word it was in is one number: the 500 was stored by itself in the debug build, and was copied with others in the optimised one, where its
+/// lowest byte, 244, is the input.
+#[test]
+fn a_number_that_was_made_shorter_is_followed_to_the_sum_it_was() {
+    for ((build, program), of) in BOTH.into_iter().zip(["500", "244"]) {
+        let Some(a) = explained(program, "cast") else { return };
+        assert_eq!(a.steps()[0], format!("computed 201 from {of}"), "{build}: {}", a.text());
+        assert_eq!(a.lines_of_steps()[0], [marker_line("rs/fields.rs", "TOTAL")], "{build}: {}", a.text());
+    }
+}
+
+/// Rust has no field of less than a byte, so four bits of a word are the program's arithmetic on it. Optimised, the word was put together of digits by an `orr`,
+/// as a struct is of its fields, and the input is the byte that has the four bits: 201, of 457.
+#[test]
+fn bits_that_rust_takes_out_of_a_number_are_computed_from_it() {
+    for ((build, program), of) in BOTH.into_iter().zip(["457", "201"]) {
+        let Some(a) = explained(program, "digit") else { return };
+        assert_eq!(a.steps()[0], format!("computed 9 from {of}"), "{build}: {}", a.text());
+        assert_eq!(a.lines_of_steps()[0], [marker_line("rs/fields.rs", "DIGIT")], "{build}: {}", a.text());
+    }
 }

@@ -3,7 +3,7 @@
 //
 //   fields kind     a bitfield of C's, 5 (KIND), in the same bytes as the fields beside it, which are of other numbers
 //   fields pick     a value that a comparison of C's chose, in a compile unit that is optimised and does not say so
-//   fields status   a struct of three fields that is returned in one register: `code` is 500 (STATUS), `level` was computed (LEVEL)
+//   fields status   a struct of three fields that is returned in one register: `code` is 500, `level` was computed (LEVEL)
 //   fields octet    the last number of an address that the standard library parsed from text
 //   fields date     a struct of three fields that is returned in one register: 2 is added to a month (MONTH)
 //   fields same     201, behind a reference that the caller made (SAME)
@@ -13,11 +13,20 @@
 //   fields upper    a string's letters as capitals
 //   fields commas   the sum of the numbers in a text (COMMAS)
 //   fields answered one of two numbers of the code, which an optimised build takes by a select
+//   fields crossed  the bitfield of `kind`, with a system call between the function that fills it in and the one that reads it
+//   fields eighth   a number (EIGHTHFROM) that C shifts right (EIGHTH), with a system call before that
+//   fields level    `level` of the struct of `status`, with a system call after it is returned
+//   fields cast     a sum (TOTAL) that loses its upper bytes (CAST), with a system call before that
+//   fields digit    the last hexadecimal digit (DIGIT) of a number that was read from text
+//   fields lower    `a` of a struct of two that is returned in one register: it is 7, and `b` is a sum
 use std::hint::black_box;
 use std::net::Ipv4Addr;
 
 extern "C" {
     fn kind_of(length: *const u32) -> u32;
+    fn fill(h: *mut u32, length: *const u32);
+    fn kind_in(h: *const u32) -> u32;
+    fn eighth_of(n: *const u32) -> u32;
     fn pick(s: *mut Picked, a: i64, b: i64, c: i64);
 }
 
@@ -29,8 +38,8 @@ struct Status { code: u16, level: u8, kind: u8 }
 #[inline(never)]
 fn status(from: &Status) -> Status {
     let level = from.level + 1; // LEVEL
-    Status { code: 500, level, kind: 0 } // STATUS
-}
+    Status { code: 500, level, kind: 0 }
+} // STATED
 
 struct Date { year: u16, month: u8, day: u8 }
 
@@ -38,7 +47,7 @@ struct Date { year: u16, month: u8, day: u8 }
 fn later(from: &Date) -> Date {
     let month = from.month + 2; // MONTH
     Date { year: from.year, month, day: from.day }
-}
+} // DATED
 
 #[inline(never)]
 fn same(x: &i64) -> i64 {
@@ -77,6 +86,28 @@ fn sum_of(text: &str) -> u32 {
 #[inline(never)]
 fn answered(ok: &bool) -> i64 {
     if *ok { 200 } else { 503 }
+}
+
+#[inline(never)]
+fn total(of: &[i64; 6]) -> u32 {
+    (of[0] - 43) as u32 // TOTAL
+}
+
+#[inline(never)]
+fn cast(n: &u32) -> u8 {
+    *n as u8 // CAST
+}
+
+#[inline(never)]
+fn digit(n: &u32) -> u32 {
+    *n & 15 // DIGIT
+}
+
+struct Pair { a: u32, b: u32 }
+
+fn paired(n: &u32) -> Pair {
+    let b = *n + 20;
+    Pair { a: 7, b }
 }
 
 fn main() {
@@ -128,6 +159,40 @@ fn main() {
             assert_eq!(sum_of(&text), 51, "the sum");
         }
         "answered" => assert_eq!(answered(&black_box(false)), 200, "the answer"),
+        "crossed" => {
+            let (length, mut h) = (black_box(40u32) + 2, 0u32);
+            unsafe { fill(&mut h, black_box(&length)) };
+            pause();
+            assert_eq!(unsafe { kind_in(black_box(&h)) }, 4, "the kind");
+        }
+        "eighth" => {
+            let length = black_box(40u32) + 2; // EIGHTHFROM
+            pause();
+            assert_eq!(unsafe { eighth_of(black_box(&length)) }, 6, "an eighth of the length");
+        }
+        "level" => {
+            let s = black_box(status(black_box(&status_from)));
+            pause();
+            let level = black_box(&s).level;
+            assert_eq!(level, 8, "the level, beside {} and {}", s.code, s.kind);
+        }
+        "cast" => {
+            let n = total(&numbers);
+            pause();
+            assert_eq!(cast(black_box(&n)), 200, "the number");
+        }
+        "digit" => {
+            let n = u32::from_str_radix(&black_box(String::from("1c9")), 16).unwrap();
+            pause();
+            assert_eq!(digit(black_box(&n)), 8, "the digit");
+        }
+        "lower" => {
+            let five = black_box(5u32);
+            pause();
+            // Through a pointer, so that the optimiser does not know the 7 here.
+            let p = black_box(black_box(paired as fn(&u32) -> Pair)(&five));
+            assert_eq!(p.a, 0, "the lower half, beside {}", p.b);
+        }
         _ => panic!("no such mode: {}", mode),
     }
 }
