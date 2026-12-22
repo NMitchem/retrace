@@ -1145,10 +1145,12 @@ fn masked(build: Build) {
     let text = run.text.join("\n");
     let [step] = steps.as_slice() else { panic!("one step:\n{text}") };
     assert_eq!((step["kind"].as_str(), step["value"].as_str(), step["function"].as_str()), (Some("constant"), Some("201"), Some("crosschase::alone")), "{step}");
+    // The mask reads two bytes of the number, and the store of all eight could have been one of two fields: the optimised build's says so.
+    assert_eq!(shared_lines(&run.text), if build == Build::Debug { vec![] } else { vec![8] }, "{text}");
     // What `explain` says of each copy, as it always did, and of the constant; nothing of the mask.
     let of_a_copy = ["  left ", "  copied by ", "  last write: ", "    computed in ", "    called from ", "    value after: ", "  ask: "];
     let of_the_operand = run.text.iter().skip_while(|l| !l.starts_with("retrace:   left is ")).map(|l| l.strip_prefix("retrace: ").unwrap());
-    let said: Vec<&str> = of_the_operand.filter(|l| !of_a_copy.iter().any(|c| l.starts_with(c))).collect();
+    let said: Vec<&str> = of_the_operand.filter(|l| !of_a_copy.iter().any(|c| l.starts_with(c)) && !l.contains("what is beside it")).collect();
     assert!(matches!(said.as_slice(), [constant, at] if *constant == "  201 is a constant in the code of crosschase::alone" && at.starts_with("    in crosschase::alone on thread 0, (")), "{said:?}\n{text}");
     assert_eq!(run.json["panics"][0]["operand"]["origin"]["last_write"]["line"].as_u64(), Some(marker_line("MASKEDWRONG")), "{text}");
 }
