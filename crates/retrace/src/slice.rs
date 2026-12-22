@@ -766,6 +766,24 @@ pub fn held(steps: &[Step], trace: &Trace, n: &Num, place: u32, of: Of) -> Optio
     places.first().filter(|one| places.iter().all(|p| same_place(p, one))).copied()
 }
 
+/// The step that made the value which `trace` is of, where arithmetic did: the one that wrote the register the value was in, or, where that step was handed the
+/// value in another register and only passed it on by the code (`passed_on`), the one that wrote that register, and so on back. `None` where no step computed the value, and for one that is not in the low bytes of
+/// a general register.
+///
+/// What a step leaves in its register says nothing by itself: the 5 of `10 - b` is made by the subtraction, though the step that made `b` left a 5 too.
+pub fn maker(steps: &[Step], trace: &Trace) -> Option<usize> {
+    let &[Live { reg: Reg::X(mut reg), lo: 0, hi }] = trace.seed.as_slice() else { return None };
+    let (bits, mut at, mut maker) = (8 * hi as u32, trace.from, None);
+    // The number is asked for by no rule used here.
+    let mut walk = Walk { steps, n: &Num { neg: false, abs: 0 }, looks: 0, depth: 0, done: HashMap::new(), made: HashMap::new(), neutral: HashMap::new() };
+    while let Some(Held::Step(j)) = walk.made(at, reg, bits) {
+        maker = Some(j);
+        let Some(earlier) = walk.passed_on(j, bits) else { break };
+        (at, reg) = earlier;
+    }
+    maker
+}
+
 /// Memory read twice with nothing written between is one place, however many loads read it and however much of it each did.
 fn same_place(a: &Held, b: &Held) -> bool {
     match (a, b) {
@@ -950,6 +968,21 @@ impl Walk<'_> {
             _ => None,
         };
         found.or_else(|| self.kept_by_code(j).and_then(|reg| one(reg, 8 * read_width(word) as u32, 1, 1, 0))).into_iter().collect()
+    }
+
+    /// The register, and the step that reads it, whose low `bits` step `j` only passed on, by the code: a copy, a change of width, a mask or a shift left and
+    /// as far right again (`lsl #16`, `lsr #16`) that leaves those bits, or an operand beside it that is 0 or 1 in the code.
+    fn passed_on(&mut self, j: usize, bits: u32) -> Option<(usize, u8)> {
+        let (at, reg) = match *self.linear(j) {
+            [Linear { reg, bits: read, num, den, plus: 0 }] if num == den && read >= bits => (j, reg),
+            [Linear { reg, num: 1, den: back, plus: 0, .. }] if back > 1 => {
+                let Held::Step(k) = self.made(j, reg, 8 * width_of(self.steps[j].word) as u32)? else { return None };
+                match *self.linear(k) { [Linear { reg, bits: read, num, den: 1, plus: 0 }] if num == back && read >= bits => (k, reg), _ => return None }
+            }
+            _ => (j, self.kept_by_code(j)?),
+        };
+        // `linear` has an addition of the sign bit as the division it rounds, and that one changes a negative number.
+        ((result(self.steps, j)? ^ self.steps[at].x[usize::from(reg)]) & low(bits) == 0).then_some((at, reg))
     }
 
     /// The factors of the product in step `j` that are not the code's, each with the constant beside it. A number that is itself a constant leaves two.
@@ -3417,5 +3450,50 @@ mod tests {
             (0x9100_43ff, "add sp, sp, #16"), (0x2a09_0108, "orr w8, w8, w9"), (0xb900_0028, "str w8, [x1]"), (0x1e61_2800, "fadd d0, d0, d1"), (0x1e61_0800, "fmul d0, d0, d1"),
             (0x5280_1928, "mov w8, #201"), (0x1a09_0108, "adc w8, w8, w9"),
         ] { assert!(!is_comparison(word), "{name}"); }
+    }
+
+    /// `maker` of the low `bits` of w8, just before the last step of the window.
+    fn maker_of(spec: &[(u32, &[(u8, u64)])], bits: u32) -> Option<usize> {
+        let w = win(spec);
+        maker(&w, &trace_back(&w, w.len() - 1, &[Live { reg: X(8), lo: 0, hi: u64::from(bits / 8) }]))
+    }
+
+    #[test]
+    fn the_maker_is_the_step_that_made_the_value_and_not_one_that_was_handed_it() {
+        const NOP: u32 = 0xd503_201f;
+        // ldr w10, [x1]; add w9, w10, #1 (5); ldr w8, [x1, #4] (10); sub w8, w8, w9 (5): 10 - 5 was made by the sub, though the add's result is 5 too
+        let ten_less_five = [(0xb940_002a, &[(1u8, 0x9000u64)][..]), (0x1100_0549, &[(10, 4)]), (0xb940_0428, &[(9, 5)]), (0x4b09_0108, &[(8, 10)]), (NOP, &[(8, 5)])];
+        assert_eq!(maker_of(&ten_less_five, 32), Some(3));
+        // ldr w9, [x1, #4]; ldr w8, [x1]; add w8, w8, w9; and w8, w8, #0xffff; sxtw x8, w8; add x8, x8, xzr: changes of width and a 0 of the code's hand it on
+        let widened = [(0xb940_0429, &[(1, 0x9000)][..]), (0xb940_0028, &[(9, 3)]), (0x0b09_0108, &[(8, 4)]), (0x1200_3d08, &[(8, 7)]), (0x9340_7d08, &[]), (0x8b1f_0108, &[]), (NOP, &[])];
+        assert_eq!(maker_of(&widened, 32), Some(2));
+        // The same of a sum past 16 bits: the mask cuts the register, and the two bytes that are the value it hands on
+        let wrapped = [(0xb940_0429, &[(1, 0x9000)][..]), (0xb940_0028, &[(9, 0xffff)]), (0x0b09_0108, &[(8, 8)]), (0x1200_3d08, &[(8, 0x1_0007)]), (NOP, &[(8, 7)])];
+        assert_eq!((maker_of(&wrapped, 16), maker_of(&wrapped, 32)), (Some(2), Some(3)));
+        // str w8, [x2]; ldr w8, [x2]: through memory
+        let stored = [(0xb940_0429, &[(1, 0x9000), (2, 0xa000)][..]), (0xb940_0028, &[(9, 3)]), (0x0b09_0108, &[(8, 4)]), (0xb900_0048, &[(8, 7)]), (0xb940_0048, &[]), (0x1200_3d08, &[]), (NOP, &[])];
+        assert_eq!(maker_of(&stored, 32), Some(2));
+        // ldr w9, [x1, #4] (1); mul w8, w8, w9: a 1 read from memory made it as much as the other factor
+        let by_one = [(0xb940_0028, &[(1, 0x9000)][..]), (0x1100_0508, &[(8, 6)]), (0xb940_0429, &[(8, 7)]), (0x1b09_7d08, &[(9, 1)]), (NOP, &[])];
+        assert_eq!(maker_of(&by_one, 32), Some(3));
+        // add w8, w8, w8, lsr #31 rounds a negative number: of 7 it hands on what it read, of -7 it made -6
+        let rounded = |v: u64, to: u64| maker_of(&[(0xb940_0028, &[(1, 0x9000)][..]), (0x1100_0508, &[(8, v - 1)]), (0x0b48_7d08, &[(8, v)]), (NOP, &[(8, to)])], 32);
+        assert_eq!((rounded(7, 7), rounded(0xffff_fff9, 0xffff_fffa)), (Some(1), Some(2)));
+        // orr w8, w8, #0x30: a digit's character is made there, and not where the digit was
+        assert_eq!(maker_of(&[(0xb940_0028, &[(1, 0x9000)][..]), (0x1100_0508, &[(8, 6)]), (0x321c_0508, &[(8, 7)]), (NOP, &[(8, 0x37)])], 8), Some(2));
+        // Nothing computed it: ldr w8, [x1]
+        assert_eq!(maker_of(&[(0xb940_0028, &[(1, 0x9000)][..]), (NOP, &[(8, 7)])], 32), None);
+        // add w10, w10, #1 (201); lsl w8, w10, #16; lsr w8, w8, #16: two shifts that cut a register to 16 bits hand the 16 on. Other shifts do not
+        let shifted = |right: u32, bits: u32, before: u64, to: u64| {
+            maker_of(&[(0xb940_002a, &[(1, 0x9000)][..]), (0x1100_054a, &[(10, before - 1)]), (0x5310_3d48, &[(10, before)]), (right, &[(8, before << 16 & 0xffff_ffff)]), (NOP, &[(8, to)])], bits)
+        };
+        assert_eq!(shifted(0x5310_7d08, 16, 201, 201), Some(1));
+        assert_eq!(shifted(0x5310_7d08, 32, 201, 201), Some(3), "32 bits are not handed on: the upper ones were cut");
+        assert_eq!(shifted(0x5311_7d08, 16, 402, 201), Some(3), "lsr w8, w8, #17: half of it");
+        // lsr w8, w8, #1 is a computation of another number
+        assert_eq!(maker_of(&[(0xb940_0028, &[(1, 0x9000)][..]), (0x5301_7d08, &[(8, 14)]), (NOP, &[(8, 7)])], 32), Some(1));
+        // A value in a register's upper half, or in a SIMD&FP register, is not known.
+        let w = win(&ten_less_five);
+        for seed in [Live { reg: X(8), lo: 4, hi: 8 }, Live { reg: Reg::V(0), lo: 0, hi: 4 }] { assert_eq!(maker(&w, &trace_back(&w, 4, &[seed])), None); }
     }
 }

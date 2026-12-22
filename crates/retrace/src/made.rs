@@ -247,6 +247,20 @@ pub fn digit_to_follow(text: &[u8], i: usize) -> Option<(usize, Num, u32)> {
     Some((digit, num, (end - 1 - digit) as u32))
 }
 
+/// The number that a byte is a digit of, and its place in it, counted from the number's last: `texts` are the memory around the byte where it lay on its way,
+/// each with the byte's index. The longest run of digits says, as the byte may have been copied on alone or read while the number was being written; and
+/// nothing does when two runs of that length differ.
+pub fn longest_number(texts: &[(Vec<u8>, usize)]) -> Option<(Num, u32)> {
+    let run = |(text, i): &(Vec<u8>, usize)| {
+        let digits = |b: &&u8| b.is_ascii_digit();
+        if text.get(*i).is_some_and(u8::is_ascii_digit) { text[..*i].iter().rev().take_while(digits).count() + text[*i..].iter().take_while(digits).count() } else { 0 }
+    };
+    let longest = texts.iter().map(run).max().filter(|&n| n > 0)?;
+    let mut found = texts.iter().filter(|t| run(t) == longest).map(|(text, i)| digit_to_follow(text, *i).map(|(_, num, place)| (num, place)));
+    let first = found.next()??;
+    found.all(|other| other == Some(first)).then_some(first)
+}
+
 /// The number the right side of an assert has where the left side's digits are: the text of `right` that starts where the one
 /// around byte `i` of `left` does. `7` against `x`, which has no digits there, gives `None`.
 pub fn expected_in(left: &[u8], right: &[u8], i: usize) -> Option<Num> {
@@ -640,5 +654,19 @@ mod tests {
         let wide = (input(0x9000, 1, 0), b"2010".to_vec());
         t.inputs = vec![wide.0];
         assert_eq!(judge(&t, &[wide], &[], &number(2), None), Made::Parsed { text: "2".into(), addr: 0x9000 });
+    }
+
+    #[test]
+    fn the_longest_number_a_byte_is_a_digit_of_is_the_one_it_was_written_for() {
+        let of = |texts: &[(&[u8], usize)]| longest_number(&texts.iter().map(|&(t, i)| (t.to_vec(), i)).collect::<Vec<_>>());
+        assert_eq!(of(&[(b"n=107;", 4)]), Some((num(107), 0)));
+        // Alone in one place, and half written in another
+        assert_eq!(of(&[(b"\0\x017\0", 2), (b"\x00\x00\x0007", 4), (b"n=107;", 4)]), Some((num(107), 0)));
+        assert_eq!(of(&[(b"x-57 ", 2), (b"7", 0)]), Some((num(57), 1)));
+        assert_eq!(of(&[(b"n=107", 4), (b"107", 2)]), Some((num(107), 0)), "one number in two places");
+        assert_eq!(of(&[(b"107", 2), (b"177", 2)]), None, "two of a length that differ");
+        assert_eq!(of(&[(b"7.50", 2), (b"5", 0)]), None, "a digit of a fraction is no digit of a number, though alone it looks like one");
+        assert_eq!(of(&[(b"abc", 1)]), None);
+        assert_eq!(of(&[]), None);
     }
 }

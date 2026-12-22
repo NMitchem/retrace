@@ -1001,3 +1001,13 @@ fn an_unrecorded_peer_has_no_sent() {
     assert!(!text.contains("received from") && !text.contains("sent from"), "{text}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A byte copied out of a text alone: it is the 7 of 107, which the text it was copied from says and nothing beside the byte does. The table that it was read
+/// from has the pair `07`, so a 7 taken for the whole number would be found there too, and would be wrong.
+#[test]
+fn explain_takes_a_digit_for_part_of_the_text_it_was_copied_from() {
+    let Some((trace, o, text)) = chase("digit") else { return };
+    names_the_number(&o, &text, ("107", "u32"), "tcpchase::main", source_line("rs/tcpchase.rs", "// DIGITTEXT"));
+    assert_eq!(o["panics"][0]["operand"]["origin"]["last_write"]["found"], false, "{o}");
+    let _ = std::fs::remove_file(&trace);
+}

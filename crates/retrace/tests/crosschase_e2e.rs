@@ -672,23 +672,26 @@ fn lookup(build: Build) {
 #[test] fn a_status_from_a_table_in_the_debug_build() { lookup(Build::Debug); }
 #[test] fn a_status_from_a_table_in_the_optimised_build() { lookup(Build::Optimised); }
 
-/// The digits of a float are made by the library's integer arithmetic, and the float by the processor's, which is not followed: the answer is the line that
-/// computed it, in a step or as the place the chase stopped at, and of the program's other lines only the one that wrote it as text may be named.
+/// `explain` of `mode` ends at a stop that says `why` and then the line of `marker`, which is in the program's `function`, and names no line of the program's
+/// but that one.
+fn stops_at(a: &Answer, why: &str, marker: &str, function: &str) {
+    let (o, line) = (a.origin(), marker_line(marker));
+    let at = &o["stopped_at"];
+    assert!(is_fixture(at) && at["line"].as_u64() == Some(line) && at["thread"].is_u64(), "the line of {marker}, {line}: {o}");
+    assert_eq!((at["recording"].as_str(), at["function"].as_str()), (a.server.to_str(), Some(format!("crosschase::{function}").as_str())), "{o}");
+    let said = format!("{why} at {}:{line}", at["file"].as_str().unwrap());
+    assert_eq!(o["stopped"], said, "{o}");
+    assert_eq!(a.run.text.iter().filter(|l| **l == format!("retrace:   could not follow it further: {said}")).count(), 1, "{}", a.text());
+    a.names_only(&[marker]);
+}
+
+/// 5.0 * 1.5 is 7.5, which a float holds exactly, and the library writes such a number's digits by comparing and subtracting: nothing of the number is in a
+/// digit but which branches ran.
 fn price(build: Build) {
     let Some(a) = computed("price", build) else { return };
-    let line = marker_line("PRICE");
-    let named = |j: &serde_json::Value| j["line"].as_u64() == Some(line) && is_fixture(j);
-    let o = a.origin();
-    let in_a_step = a.after.iter().any(|s| s["lines"].as_array().unwrap().iter().any(named));
-    assert!(in_a_step || named(&o["stopped_at"]), "the line of PRICE, {line}, in a step or where it stopped:\n{}", a.text());
-    if let Some(why) = o.get("stopped") {
-        let at = &o["stopped_at"];
-        assert_eq!(why, &format!("it was computed in floating point at {}:{line}", at["file"].as_str().unwrap()), "{o}");
-        assert_eq!(at["recording"], a.server.to_str().unwrap(), "{o}");
-        assert!(at["thread"].is_u64() && at["function"].as_str().is_some_and(|f| f.ends_with("::price")), "{o}");
-        assert_eq!(a.run.text.iter().filter(|l| **l == format!("retrace:   could not follow it further: {}", why.as_str().unwrap())).count(), 1, "{}", a.text());
-    }
-    a.names_only(&["PRICETEXT", "PRICE"]);
+    a.kinds(&[], &[]);
+    stops_at(&a, "it was decided by which branches ran,", "PRICETEXT", "serve_computed");
+    assert!(!a.text().contains("computed from"), "no constant of the library's is called its source:\n{}", a.text());
 }
 #[test] fn a_float_with_two_decimals_in_the_debug_build() { price(Build::Debug); }
 #[test] fn a_float_with_two_decimals_in_the_optimised_build() { price(Build::Optimised); }
@@ -776,3 +779,13 @@ fn wrapped(build: Build) {
 }
 #[test] fn a_librarys_arithmetic_is_the_programs_call_in_the_debug_build() { wrapped(Build::Debug); }
 #[test] fn a_librarys_arithmetic_is_the_programs_call_in_the_optimised_build() { wrapped(Build::Optimised); }
+
+/// 2.3 * 3.1 is not a number that a float holds exactly. The library makes its digits by integer arithmetic on the float's bits, and the float was made by the
+/// processor's floating-point arithmetic, which is not followed: the line that multiplied.
+fn inexact(build: Build) {
+    let Some(a) = computed("inexact", build) else { return };
+    a.kinds(&[], &[]);
+    stops_at(&a, "it was computed in floating point", "PRICE", "price");
+}
+#[test] fn a_float_that_is_not_exact_in_the_debug_build() { inexact(Build::Debug); }
+#[test] fn a_float_that_is_not_exact_in_the_optimised_build() { inexact(Build::Optimised); }

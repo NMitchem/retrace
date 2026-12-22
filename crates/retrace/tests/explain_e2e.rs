@@ -89,8 +89,8 @@ fn explain_on_a_crash() {
 }
 
 /// A scratch crate whose failing assert compares a computed value: its left operand is a temporary, and the last
-/// write to it is on the assert's own line, in the test itself. Adding 0 made it of one value that it equals, so the chase goes on with that one, to
-/// the store that made it.
+/// write to it is on the assert's own line, in the test itself. Adding 0 made it of one value that it equals, which is no step: the answer goes on to the
+/// line that made the 99, 0 + 500 - (400 + 1), and to what it was made of.
 #[test]
 fn explain_says_a_temporary_is_a_temporary() {
     if skip("explain_says_a_temporary_is_a_temporary") { return; }
@@ -109,13 +109,15 @@ fn explain_says_a_temporary_is_a_temporary() {
     // The chase finds the sum was computed in the test itself, on the assert's line.
     assert!(text.contains("left was computed in ") && text.contains("tests::settling_four_hundred_leaves_the_rest at "), "{text}");
     assert!(text.contains("lib.rs:63"), "the assert's line:\n{text}");
-    // The balance held the 99 already: the step says nothing, and the store in `charge` comes after the assert's line, with what it was made of.
-    let bad = format!("fees.rs:{}", line_of("fees.rs", LEDGER_BAD_STORE));
-    let at = |p: &str| text.lines().position(|l| l.starts_with(p)).unwrap_or_else(|| panic!("no {p:?}:\n{text}"));
-    let (temporary, store) = (at("retrace:   left was computed in "), at("retrace:   last write: ledger::fees::charge at "));
-    assert!(temporary < store && text.lines().nth(store).unwrap().contains(&bad), "{text}");
-    assert_eq!(text.matches(" was computed from ").count(), 1, "adding 0 is no step:\n{text}");
-    assert!(text.lines().any(|l| l.starts_with("retrace:   99 was computed from ") && l.ends_with(&format!("{bad}:"))), "{text}");
+    let (made, bad) = (" was computed from ", format!("fees.rs:{}:", line_of("fees.rs", LEDGER_BAD_STORE)));
+    let lines: Vec<&str> = text.lines().collect();
+    let at = lines.iter().position(|l| l.contains(made)).unwrap_or_else(|| panic!("nothing was computed:\n{text}"));
+    assert_eq!(text.matches(made).count(), 1, "adding 0 is no step:\n{text}");
+    assert!(lines[at].starts_with("retrace:   99 was computed from 4 values at ") && lines[at].ends_with(&bad), "{text}");
+    let test = "tests::settling_four_hundred_leaves_the_rest";
+    let parts = [("0", "Ledger::new"), ("500", test), ("400", test), ("1", "fees::fee_for")].map(|(value, function)| format!("retrace:     {value}, a constant in the code of ledger::{function}"));
+    assert_eq!(lines[at + 1..at + 5], parts, "{text}");
+    assert!(lines[at + 5].starts_with("retrace:     in ledger::fees::charge on thread "), "{text}");
     let (_, js, _) = debug(trace, &["--json", "--script", "explain"]);
     let o: serde_json::Value = serde_json::from_str(js.lines().next().unwrap()).unwrap();
     assert_eq!(o["panics"][0]["operand"]["temporary"], true, "{o}");

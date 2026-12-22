@@ -18,6 +18,7 @@
 //                       message holds the header/body blank line before its `left:` and `right:` lines
 //   tcpchase plain      no sockets: a String built by push_str of a wrong literal, then an assert on it
 //   tcpchase fields     no sockets: two fields of a struct are set from constants on two lines (FLAG, PICKED), and an assert on the second, which is wrong
+//   tcpchase digit      no sockets: 107 is written as text (DIGITTEXT), and an assert on its last character alone, as a byte
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 
@@ -105,6 +106,13 @@ fn main() {
         let mut s = Choice { flag: false, picked: 0 };
         choose(&mut s);
         assert_eq!(s.picked, 200, "the field, with the flag {}", s.flag);
+        return;
+    }
+    if mode == "digit" {
+        let n = std::hint::black_box(107u32);
+        let text = format!("{}", n); // DIGITTEXT
+        let last = text.as_bytes()[2];
+        assert_eq!(last, b'3', "the last digit");
         return;
     }
     let l = TcpListener::bind("127.0.0.1:0").unwrap();

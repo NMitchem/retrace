@@ -35,6 +35,7 @@
 //   crosschase chosen    the server adds one to a stored number where two comparisons hold, and takes another number where not (CHOSEN)
 //   crosschase compared  the server sends whether two comparisons hold, as a number (COMPARED)
 //   crosschase wrapped   the server adds two stored numbers with a function of the standard library's (WRAPPED)
+//   crosschase inexact   as price, with factors whose product, 7.13, is not a number that a float holds exactly
 //
 //   crosschase serve <role> [<port>]   a server: roles are the modes above, and `back` and `front <back's port>` for sibling. It listens on
 //                        127.0.0.1:0, prints the port and a newline, and serves one connection.
@@ -250,7 +251,8 @@ fn status_line(status: u16) -> String {
 #[inline(never)]
 fn serve_computed(l: TcpListener, mode: &str) {
     let (mut s, _) = l.accept().unwrap();
-    let n = black_box(stored());
+    let mut n = black_box(stored());
+    if mode == "inexact" { (n.amount, n.rate) = (black_box(2.3), black_box(3.1)); }
     let mut req = [0u8; 8];
     let _ = s.read(&mut req).unwrap();
     let reply = match mode {
@@ -261,7 +263,7 @@ fn serve_computed(l: TcpListener, mode: &str) {
         "id" => format!("{{\"id\":\"{}\"}}", next_id(&n)), // IDTEXT
         "negative" => format!("{{\"id\":\"{}\"}}", negative_id(&n)), // NEGATIVETEXT
         "total" => format!("{{\"total\":{}}}", total(&n)), // TOTALTEXT
-        "price" => format!("{{\"price\":{:.2}}}", price(&n)), // PRICETEXT
+        "price" | "inexact" => format!("{{\"price\":{:.2}}}", price(&n)), // PRICETEXT
         "folded" => format!("n={}", digit(&n) as char), // FOLDEDTEXT
         "chosen" => format!("n={}", chosen(&n)), // CHOSENTEXT
         "compared" => format!("n={}", compared(&n)), // COMPAREDTEXT
@@ -282,7 +284,7 @@ fn serve(role: &str, extra: &[String]) {
         "second" => serve_second(l),
         "pieces" => serve_pieces(l),
         "bounce" => serve_bounce(l),
-        "status" | "conststatus" | "id" | "negative" | "total" | "pick" | "lookup" | "price" | "folded" | "copied" | "chosen" | "compared" | "wrapped" => serve_computed(l, role),
+        "status" | "conststatus" | "id" | "negative" | "total" | "pick" | "lookup" | "price" | "folded" | "copied" | "chosen" | "compared" | "wrapped" | "inexact" => serve_computed(l, role),
         other => panic!("no such server role: {other}"),
     }
 }
@@ -363,7 +365,7 @@ fn main() {
             let status: u16 = reply.lines().next().unwrap().strip_prefix("HTTP/1.1 ").unwrap().parse().unwrap(); // PARSE
             assert_eq!(status, 200, "the server's status");
         }
-        "id" | "negative" | "total" | "price" | "folded" | "copied" | "chosen" | "compared" | "wrapped" => {
+        "id" | "negative" | "total" | "price" | "folded" | "copied" | "chosen" | "compared" | "wrapped" | "inexact" => {
             c.write_all(b"GET\n").unwrap();
             let mut reply = String::new();
             c.read_to_string(&mut reply).unwrap(); // RECV
@@ -372,7 +374,7 @@ fn main() {
             let want = match mode {
                 "id" | "negative" => "{\"id\":\"1\"}",
                 "total" => "{\"total\":130}",
-                "price" => "{\"price\":7.25}",
+                "price" | "inexact" => "{\"price\":7.25}",
                 "folded" => "n=6",
                 "chosen" => "n=4",
                 "compared" => "n=0",

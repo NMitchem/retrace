@@ -421,7 +421,10 @@ pub(crate) fn computes_v(word: u32, r: u8) -> bool {
 /// Follow the `size` bytes at `a0`, which the store at window index `s` wrote, backwards through registers, spills,
 /// copies and moves to the memory they were read from, or to the instruction that computed them. The window's
 /// instructions all ran on one thread, in order.
-pub fn walk(steps: &[Step], s: usize, a0: u64, size: u64) -> Result<Walk, String> {
+///
+/// `places` gets the memory it followed the value through, last first: the step that read it there, and the address. What nothing in the window wrote is not
+/// among them.
+pub fn walk(steps: &[Step], s: usize, a0: u64, size: u64, places: &mut Vec<(usize, u64)>) -> Result<Walk, String> {
     let Insn::Store { regs, .. } = decode(steps[s].word) else { return Err("the write is not a store retrace decodes".into()) };
     let ea = effective_address(&decode(steps[s].word), &steps[s].x).ok_or("a store's address could not be formed")?;
     let mut loc = None;
@@ -475,6 +478,7 @@ pub fn walk(steps: &[Step], s: usize, a0: u64, size: u64) -> Result<Walk, String
                             let fp = st.x[29];
                             let local = sp <= sea && fp >= sp && sea < fp.saturating_add(16);
                             if first.is_none() && !local { first = Some((a, i)); }
+                            places.push((i, a));
                             if l.reg == Reg::X(31) { return Ok(end(first, Walk::Computed { at: j })); }
                             (i, loc) = (j, l);
                         }
@@ -503,6 +507,8 @@ pub fn walk(steps: &[Step], s: usize, a0: u64, size: u64) -> Result<Walk, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn walk(steps: &[Step], s: usize, a0: u64, size: u64) -> Result<Walk, String> { super::walk(steps, s, a0, size, &mut Vec::new()) }
 
     #[test]
     fn a_float_zero_was_made_by_the_zero_register_and_not_by_the_last_move_of_the_stack() {
@@ -747,6 +753,15 @@ mod tests {
         // ldr x9, [x8, #24]; mov x0, x9; str x0, [sp, #8]
         let w = steps(&[0xf9400d09, 0xaa0903e0, 0xf90007e0], |_, _| {});
         assert_eq!(walk(&w, 2, 0x2_0008, 8), Ok(Walk::Mem { addr: 0x9000 + 24, at: 0 }));
+    }
+
+    #[test]
+    fn walk_places_are_the_reads_the_value_was_followed_through() {
+        // ldrb w0, [x8]; strb w0, [sp, #8]; ldrb w1, [sp, #8]; strb w1, [x1]; ldrb w2, [x1]; strb w2, [x0]
+        let w = steps(&[0x3940_0100, 0x3900_23e0, 0x3940_23e1, 0x3900_0021, 0x3940_0022, 0x3900_0002], |_, _| {});
+        let mut places = Vec::new();
+        assert_eq!(super::walk(&w, 5, 0x7000, 1, &mut places), Ok(Walk::Mem { addr: 0x9000, at: 0 }));
+        assert_eq!(places, [(4, 0x5000), (2, 0x2_0008)], "each the step that read it and the address, last first; not what nothing in the window wrote");
     }
 
     #[test]
