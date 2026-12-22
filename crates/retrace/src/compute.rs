@@ -268,6 +268,12 @@ fn address_of_what(steps: &[Step], t: &Trace) -> Address {
     if t.inputs.is_empty() && t.compared.is_empty() && slice::constants(steps, t).is_empty() { Address::Literal } else { Address::Table }
 }
 
+/// Of the `constants` of a byte of text, the bytes that a load read from the program's data (`bases` has those): the text was made of them, as a capital is of its
+/// letter, and the constants beside them are masks. Empty for a number, whose constants are all alike.
+fn bytes_read(f: &Followed, constants: &[Constant], bases: &HashMap<usize, Vec<usize>>) -> Vec<Constant> {
+    constants.iter().filter(|c| f.is_text() && c.size == 1 && bases.contains_key(&c.at)).copied().collect()
+}
+
 /// Whether a byte of text was `made` of constants alone, by arithmetic, and none of them is the byte. No number went into it, then: which of the constants
 /// were added was decided by the branches that ran, as where a digit is found by taking 8, 4, 2 and 1 times a power of ten away.
 fn by_branches(f: &Followed, made: &Made) -> bool {
@@ -349,7 +355,8 @@ impl Exec {
     /// Say what the settled trace `s` of the value, in a register just before the step at `end`, was made of.
     fn tell<W: Write>(&mut self, mut w: Window, end: u64, s: Settled, f: &mut Followed, went: &mut Went, out: &mut W) -> Result<Turn, String> {
         if let Some(i) = s.table { return self.say(&w, w.k(i), "table", s.bases.get(&i), f, went, out); }
-        let made = made::judge(&s.trace, &s.inputs, &s.constants, &f.value(), f.expected.as_ref());
+        let read = bytes_read(f, &s.constants, &s.bases);
+        let made = made::judge(&s.trace, &s.inputs, if read.is_empty() { &s.constants } else { &read }, &f.value(), f.expected.as_ref());
         let computing = slice::arithmetic(&w.steps, &s.trace);
         // A constant that nothing computed with is the value's, which can be a part of it. And a float is its input when the bits are the same.
         let copied = |g: &Given| g.bytes == f.bytes || computing.is_empty() && matches!(g.source, Source::Constant { .. });
@@ -357,7 +364,7 @@ impl Exec {
             Made::From(g) if copied(&g) => match g.source { Source::Memory(i) => Made::Same(i), Source::Constant { at } => Made::Constant { at: Some(at) } },
             made => made,
         };
-        if by_branches(f, &made) {
+        if read.is_empty() && by_branches(f, &made) {
             let at = self.made_at(&w, &s, &computing)?;
             return self.stop(went, format!("it was decided by which branches ran,{}", at.at()), Some((&w, &at)), out);
         }
@@ -816,6 +823,18 @@ mod tests {
             assert!(!programs(&frame("write", of_the_instruction, Some("libsystem_kernel.dylib")), Some(own)), "another image");
         }
         assert!(!programs(&J::Obj(vec![("function", J::Null)]), Some(own)), "no symbol");
+    }
+
+    /// The letter of a capital was read from the program's data, by a load, and the mask beside it was not.
+    #[test]
+    fn of_the_constants_of_a_byte_of_text_the_bytes_that_were_read_are_what_it_was_made_of() {
+        let constant = |at, value, size| Constant { at, value, size, float: false };
+        let (mask, letter, tens) = (constant(1, 32, 4), constant(2, 0x6f, 1), constant(3, 10_000_000, 8));
+        let bases = HashMap::from([(2, vec![0]), (3, vec![0])]);
+        let (text, number) = (Followed::byte(b'O', None), Followed::number(vec![79, 0, 0, 0], None, false));
+        assert_eq!(bytes_read(&text, &[mask, letter, tens], &bases), [letter], "a power of ten is no byte of a text");
+        assert!(bytes_read(&text, &[mask, letter], &HashMap::new()).is_empty(), "an instruction made it");
+        assert!(bytes_read(&number, &[mask, letter], &bases).is_empty());
     }
 
     /// A byte of text with nothing but constants behind it, none the byte itself, was put together by the branches that ran.

@@ -117,3 +117,16 @@ fn a_character_is_not_the_number_the_assert_expected() {
     assert!(!a.text().contains("the value the assert expected"), "{}", a.text());
     assert!(a.op["origin"]["steps"][0]["inputs"].as_array().unwrap().iter().all(|i| i["expected"] == false), "{}", a.op);
 }
+
+/// A letter that was made a capital was made of the letter, which is in the program's own string: no branch decided it.
+fn upper(program: &str) {
+    let Some(a) = explained(program, "upper") else { return };
+    assert_eq!(a.steps(), ["computed 'O' from 'o'"], "{}", a.text());
+    let line = marker_line("rs/fields.rs", "UPPER");
+    let said: Vec<&String> = a.text.iter().filter(|l| l.starts_with("retrace:   'O' was computed from 'o' at ")).collect();
+    assert!(matches!(said.as_slice(), [l] if l.ends_with(&format!("rs/fields.rs:{line}"))), "{}", a.text());
+    let input = &a.op["origin"]["steps"][0]["inputs"][0];
+    assert_eq!((&input["constant"], input["function"].as_str(), input["read_in"].as_str()), (&Value::Bool(true), Some("fields::main"), Some("<str>::to_uppercase")), "{input}");
+}
+#[test] fn a_capital_was_made_of_the_letter_in_the_debug_build() { upper(retrace_guest::FIELDS); }
+#[test] fn a_capital_was_made_of_the_letter_in_the_optimised_build() { upper(retrace_guest::FIELDS_O); }

@@ -115,7 +115,7 @@ fn main() {
             let a = charge(&numbers[0], &numbers[1]);
             assert_eq!(left(black_box(&a), black_box(2)), 100, "what is left");
         }
-        "upper" => assert_eq!(black_box("hello").to_uppercase(), "HELLo", "the capitals"),
+        "upper" => assert_eq!(black_box("hello").to_uppercase(), "HELLo", "the capitals"), // UPPER
         "commas" => {
             let text = black_box(String::from("a,b,17,33")); // COMMASTEXT
             pause();
