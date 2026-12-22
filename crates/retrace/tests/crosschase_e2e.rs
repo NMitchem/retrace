@@ -847,7 +847,11 @@ fn masked(build: Build) {
     let text = run.text.join("\n");
     let [step] = steps.as_slice() else { panic!("one step:\n{text}") };
     assert_eq!((step["kind"].as_str(), step["value"].as_str(), step["function"].as_str()), (Some("constant"), Some("201"), Some("crosschase::alone")), "{step}");
-    assert!(!text.contains("was computed from"), "{text}");
+    // What `explain` says of each copy, as it always did, and of the constant; nothing of the mask.
+    let of_a_copy = ["  left ", "  copied by ", "  last write: ", "    computed in ", "    called from ", "    value after: ", "  ask: "];
+    let of_the_operand = run.text.iter().skip_while(|l| !l.starts_with("retrace:   left is ")).map(|l| l.strip_prefix("retrace: ").unwrap());
+    let said: Vec<&str> = of_the_operand.filter(|l| !of_a_copy.iter().any(|c| l.starts_with(c))).collect();
+    assert!(matches!(said.as_slice(), [constant, at] if *constant == "  201 is a constant in the code of crosschase::alone" && at.starts_with("    in crosschase::alone on thread 0, (")), "{said:?}\n{text}");
     assert_eq!(run.json["panics"][0]["operand"]["origin"]["last_write"]["line"].as_u64(), Some(marker_line("MASKEDWRONG")), "{text}");
 }
 #[test] fn a_step_that_changes_nothing_says_nothing_in_the_debug_build() { masked(Build::Debug); }
@@ -859,6 +863,32 @@ fn a_number_handed_on_more_often_than_the_limit_stops_and_says_so() {
     let Some((run, steps)) = alone("masked 10", Build::Optimised) else { return };
     assert!(steps.is_empty(), "{steps:?}");
     assert_eq!(stopped(run), "it was copied more than 8 times");
+    assert_eq!(run.text.iter().filter(|l| l.starts_with("retrace:   last write: ")).count(), 9, "the first, and one for each time:\n{}", run.text.join("\n"));
+}
+
+/// 201 is written as the lower half of a 64-bit number, then the upper half, and then 1 is added to it. The last write to the eight bytes that the sum read is
+/// the upper half's, which did not write the 201 when it is 0: the lower half's did.
+fn halves(build: Build) {
+    let Some((run, steps)) = alone("halves 0", build) else { return };
+    let text = run.text.join("\n");
+    let [sum, constant] = steps.as_slice() else { panic!("two steps:\n{text}") };
+    assert_eq!((sum["value"].as_str(), sum["inputs"][0]["value"].as_str(), lines_of(sum)), (Some("202"), Some("201"), vec![marker_line("COUNTED")]), "{sum}");
+    assert_eq!((constant["kind"].as_str(), constant["value"].as_str(), constant["function"].as_str()), (Some("constant"), Some("201"), Some("crosschase::halves")), "{text}");
+    assert_eq!(run.json["panics"][0]["operand"]["origin"]["last_write"]["line"].as_u64(), Some(marker_line("LOWER")), "{text}");
+    assert!(!text.contains(&format!("crosschase.rs:{} ", marker_line("UPPER"))), "{text}");
+}
+#[test] fn a_number_written_in_halves_is_its_lower_halfs_in_the_debug_build() { halves(Build::Debug); }
+#[test] fn a_number_written_in_halves_is_its_lower_halfs_in_the_optimised_build() { halves(Build::Optimised); }
+
+/// The same with an upper half that is not 0: neither store wrote the number, so neither is named for it, and the chase says why it ends.
+#[test]
+fn a_number_that_needs_both_halves_names_neither() {
+    let Some((run, steps)) = alone("halves 1", Build::Debug) else { return };
+    let text = run.text.join("\n");
+    let [sum] = steps.as_slice() else { panic!("one step:\n{text}") };
+    assert_eq!((sum["value"].as_str(), sum["inputs"][0]["value"].as_str()), (Some("4294967498"), Some("4294967497")), "{sum}");
+    assert_eq!(stopped(run), "the store does not cover the value");
+    for marker in ["LOWER", "UPPER"] { assert!(!text.contains(&format!("crosschase.rs:{} ", marker_line(marker))), "{marker}:\n{text}"); }
 }
 
 /// A sum of ten numbers on ten lines: the text lists eight of them and says how many more there are, the JSON lists all; and the step has the last four lines.

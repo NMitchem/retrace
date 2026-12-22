@@ -45,6 +45,7 @@
 //   crosschase masked <rounds>    a wrong number (MASKEDWRONG) is masked <rounds> times (MASKED), which changes nothing, with a system call after each
 //   crosschase summed    ten numbers are added on ten lines (SUMMED1 to SUMMED10)
 //   crosschase far <rounds>       a number is computed (FAR) and used after a loop of <rounds> rounds with no system call
+//   crosschase halves <upper>     a 64-bit number is written as two of 32 bits, 201 (LOWER) and then <upper> (UPPER), and one is added
 //
 //   crosschase serve <role> [<port>]   a server: roles are the modes above, and `back` and `front <back's port>` for sibling. It listens on
 //                        127.0.0.1:0, prints the port and a newline, and serves one connection.
@@ -322,6 +323,12 @@ fn far(n: &i64, rounds: u64) -> i64 {
     n
 }
 
+#[inline(never)]
+fn halves(of: &mut [u32; 2], upper: u32) {
+    of[0] = 201; // LOWER
+    of[1] = upper; // UPPER
+}
+
 /// A mode with no server: the number it computed, and what it should have been.
 #[inline(never)]
 fn alone(mode: &str, rounds: u64) -> Option<(i64, i64)> {
@@ -335,6 +342,14 @@ fn alone(mode: &str, rounds: u64) -> Option<(i64, i64)> {
         "masked" => { for _ in 0..rounds { n = black_box(masked(&n)); pause(); } Some((n, 200)) }
         "summed" => Some((summed(&of), 0)),
         "far" => Some((far(&n, rounds), 1)),
+        "halves" => {
+            #[repr(align(8))]
+            struct Halves([u32; 2]);
+            let mut two = Halves([0; 2]);
+            halves(black_box(&mut two.0), rounds as u32);
+            pause();
+            Some((counted(unsafe { &*black_box(&two as *const Halves as *const i64) }), 200))
+        }
         _ => None,
     }
 }
@@ -359,7 +374,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("serve") { return serve(&args[2], &args[3..]); }
     let mode = args.get(1).map(String::as_str).unwrap_or("copystr");
-    if ["drifted", "counted", "masked", "summed", "far"].contains(&mode) {
+    if ["drifted", "counted", "masked", "summed", "far", "halves"].contains(&mode) {
         let (n, want) = alone(mode, args.get(2).map_or(0, |r| r.parse().unwrap())).unwrap();
         assert_eq!(n, want, "the number");
         return;

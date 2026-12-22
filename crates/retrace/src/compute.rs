@@ -86,6 +86,13 @@ impl Followed {
         f
     }
 
+    /// The number `num` of a text, in the `bytes` of the register that a formatter held it in. One that had only the magnitude goes on with that.
+    fn held(num: &Num, bytes: &[u8]) -> Self {
+        let signed = Num::read(bytes, Some(true)).is_some_and(|n| n.neg);
+        let sign = match (signed, num.neg && num.holds(made::le(bytes).unwrap_or(0), bytes.len() as u64)) { (true, holds) => Some(holds), _ => None };
+        Self::number(bytes.to_vec(), sign, false)
+    }
+
     /// The Rust type of `size` bytes that hold the value.
     fn type_of(&self, size: usize) -> String {
         let letter = match self.what { What::Float => 'f', _ if self.shown.starts_with('-') => 'i', _ => 'u' };
@@ -280,14 +287,10 @@ impl Exec {
                 line(out, format_args!("retrace:   {} was written as text{}", num.text(), at.within("in")))?;
                 let lines = at.line.iter().cloned().collect();
                 self.step(went, "formatted", vec![("value", J::Str(num.text()))], &w, &at, lines);
-                // The number in as many bytes as the register held it in. A formatter that had only the magnitude goes on with that.
                 let bits = w.steps[next].x[match live.reg { crate::a64::Reg::X(r) => usize::from(r), crate::a64::Reg::V(_) => return Ok(Turn::End) }] >> (8 * live.lo);
-                let size = live.hi - live.lo;
-                let signed = if num.neg && num.holds(bits, size) { Some(true) } else if num.abs > i64::MAX as u64 { Some(false) } else { None };
-                let signed = if signed.is_none() && Num::read(&bits.to_le_bytes()[..size as usize], None).is_some_and(|n| n.neg) { Some(false) } else { signed };
                 // What the assert expected of a lone character is a character, and not a number.
                 let expected = f.expected.filter(|_| f.is_text());
-                *f = Followed { expected, ..Followed::number(bits.to_le_bytes()[..size as usize].to_vec(), signed, false) };
+                *f = Followed { expected, ..Followed::held(&num, &bits.to_le_bytes()[..(live.hi - live.lo) as usize]) };
                 (end, seed) = (w.k(next), Some(live));
             }
         }
@@ -820,5 +823,75 @@ mod tests {
         assert_eq!(texts_of(&[alone, joined, at(20, None)]), [joined]);
         assert_eq!(texts_of(&[alone, at(20, None)]), [alone, at(20, None)]);
         assert_eq!([bare_name("_platform_memmove"), bare_name("memcpy$VARIANT$Zva"), bare_name("app::memcpy")], ["memmove", "memcpy", "app::memcpy"]);
+    }
+
+    /// `address_of_what` for the load that is the last of `words`, each with the registers that are not 0 before it.
+    fn what_was_read(words: &[(u32, &[(usize, u64)])]) -> Address {
+        let steps: Vec<Step> = words.iter().enumerate().map(|(i, &(word, regs))| {
+            let mut x = [0; 32];
+            for &(r, v) in regs { x[r] = v; }
+            Step { pc: 0x1_0000_0000 + 4 * i as u64, word, x, nzcv: 0 }
+        }).collect();
+        let load = steps.len() - 1;
+        address_of_what(&steps, &trace_back(&steps, load, &address_seed(&steps[load])))
+    }
+
+    #[test]
+    fn what_memory_that_nothing_wrote_is_goes_by_how_its_address_was_made() {
+        let (adrp, table) = (0x9000_0008, 0x1_0000_4000); // adrp x8
+        let (at, indexed) = (&[(8, table)][..], &[(8, table), (9, 2)][..]);
+        let (plain, entry) = (0xb940_0100, 0xb869_7900); // ldr w0, [x8]; ldr w0, [x8, x9, lsl #2]
+        let is = |what: Address, words: &[(u32, &[(usize, u64)])]| what_was_read(words) == what;
+        assert!(is(Address::Literal, &[(adrp, &[]), (0x9100_4108, at), (plain, &[(8, table + 16)])]), "adrp and add");
+        assert!(is(Address::Table, &[(adrp, &[]), (0x5280_0049, at), (entry, indexed)]), "an index the code has: mov w9, #2");
+        assert!(is(Address::Table, &[(adrp, &[]), (0x1a9f_17e9, at), (entry, indexed)]), "an index a comparison gave: cset w9, eq");
+        assert!(is(Address::Table, &[(adrp, &[]), (0xf940_0029, &[(8, table), (1, 0x9000)]), (entry, indexed)]), "an index from memory: ldr x9, [x1]");
+        assert!(is(Address::Pointer, &[(0xf940_0028, &[(1, 0x9000)]), (plain, at)]), "a pointer from memory: ldr x8, [x1]");
+        assert!(is(Address::Pointer, &[(adrp, &[]), (0x9100_03e9, &[(8, table), (31, 2)]), (entry, indexed)]), "the stack pointer went into it: add x9, sp, #0");
+        assert!(is(Address::Pointer, &[(adrp, &[]), (entry, indexed)]), "x9 is from before the window");
+    }
+
+    #[test]
+    fn what_the_assert_expected_is_known_only_of_an_integer_that_differs() {
+        let expected = |ty: &str, bytes: &[u8], right: &str| Followed::operand(ty, bytes.to_vec(), Some(&format!("assertion failed\n  left: x\n right: {right}"))).expected.map(|n| n.text());
+        assert_eq!(expected("u32", &[201, 0, 0, 0], "200").as_deref(), Some("200"));
+        assert_eq!(expected("i64", &[0xfb, 255, 255, 255, 255, 255, 255, 255], "-1").as_deref(), Some("-1"));
+        assert_eq!(expected("usize", &[9, 0, 0, 0, 0, 0, 0, 0], "10").as_deref(), Some("10"));
+        assert_eq!(expected("u32", &[200, 0, 0, 0], "200"), None, "assert_ne! prints two equal sides");
+        for ty in ["app::Cents", "bool", "f64", "char"] { assert_eq!(expected(ty, &[201, 0, 0, 0], "200"), None, "{ty}: what it prints need not be what it holds"); }
+        let text = |left: &str, right: &str, i| Followed::text(left.as_bytes(), right.as_bytes(), i, 0x9000).expected.map(|n| n.text());
+        assert_eq!(text("id=107", "id=101", 5).as_deref(), Some("101"));
+        assert_eq!(text("07", "7", 0), None, "the same number in other words");
+    }
+
+    #[test]
+    fn a_number_that_was_formatted_has_the_sign_its_text_has() {
+        let held = |n: &str, bytes: &[u8]| {
+            let num = Num { neg: n.starts_with('-'), abs: n.trim_start_matches('-').parse().unwrap() };
+            let f = Followed::held(&num, bytes);
+            (f.shown, f.ty)
+        };
+        let is = |n: &str, bytes: &[u8], shown: &str, ty: &str| assert_eq!(held(n, bytes), (shown.to_string(), ty.to_string()), "{n} in {bytes:?}");
+        is("107", &[107, 0, 0, 0], "107", "u32");
+        is("-5", &(-5i32).to_le_bytes(), "-5", "i32");
+        is("-5", &5u32.to_le_bytes(), "5", "u32"); // the magnitude
+        is("-2147483648", &0x8000_0000u32.to_le_bytes(), "-2147483648", "i32");
+        is("4294967291", &(-5i32).to_le_bytes(), "4294967291", "u32"); // the same bits, not negative
+        is("18446744073709551615", &[255; 8], "18446744073709551615", "u64");
+        is("200", &[200], "200", "u8");
+    }
+
+    #[test]
+    fn a_value_is_looked_for_in_the_bytes_that_hold_it() {
+        let of = |ty: &str, bytes: &[u8]| Followed::operand(ty, bytes.to_vec(), None).sizes(bytes.len() as u64);
+        assert_eq!(of("u64", &[201, 0, 0, 0, 0, 0, 0, 0]), [8, 4, 2, 1]);
+        assert_eq!(of("u64", &[201, 0, 0, 0, 1, 0, 0, 0]), [8], "it needs them all");
+        assert_eq!(of("u64", &[0, 1, 0, 0, 0, 0, 0, 0]), [8, 4, 2]);
+        assert_eq!(of("i32", &[0xfb, 255, 255, 255]), [4, 2, 1], "-5 in every width");
+        assert_eq!(of("i32", &[201, 0, 0, 0]), [4, 2], "201 is no i8");
+        assert_eq!(of("f64", &[0, 0, 0, 0, 0, 0, 0x1c, 0x40]), [8], "a float is its bits");
+        let mut f = Followed::operand("u64", vec![201, 0, 0, 0, 0, 0, 0, 0], None);
+        f.narrowed(4);
+        assert_eq!((f.bytes.as_slice(), f.ty.as_str(), f.shown.as_str()), (&[201u8, 0, 0, 0][..], "u32", "201"));
     }
 }
