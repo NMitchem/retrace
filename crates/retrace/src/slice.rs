@@ -64,6 +64,9 @@ pub struct Trace {
     pub packed: Vec<usize>,
     /// Inputs that are less than their load read, or that share a byte with bits that are not wanted.
     pub cut: Vec<Part>,
+    /// Steps, last to first, that filled a general register from memory or a SIMD&FP register, where only some of its bits were wanted: the step, the
+    /// register, and how many bytes it was given.
+    pub words: Vec<(usize, u8, u64)>,
     /// `adr` and `adrp` steps reached, last to first: the address came from a constant in the code. They are not in
     /// `trail`.
     pub bases: Vec<usize>,
@@ -338,6 +341,21 @@ pub fn whole(steps: &[Step], end: usize, reg: u8, word: u64, part: u64, packs: &
     }
 }
 
+/// How many of the words that `word_of` can find are asked about.
+const WORDS_MAX: usize = 8;
+
+/// The word that `part`, an input of `trace`, was taken out of where a SIMD&FP register loaded it with what lies beside it, as one does to copy a block: the
+/// address and the size of what a general register was given of the block. `None` where none was, or where that was not all of one piece.
+pub fn word_of(steps: &[Step], trace: &Trace, part: &Part) -> Option<(u64, u64)> {
+    trace.words.iter().rev().take(WORDS_MAX).find_map(|&(i, r, bytes)| {
+        let t = trace_bits(steps, i + 1, r, low(8 * bytes as u32));
+        let copied = t.end == End::Done && [&t.trail, &t.packed, &t.fixed, &t.bases, &t.others, &t.zeros].iter().all(|made| made.is_empty());
+        let &[Input { addr, size, at, .. }] = t.inputs.as_slice() else { return None };
+        let holds = addr <= part.input.addr && part.input.addr + part.input.size <= addr + size;
+        (copied && size == bytes && at == part.input.at && holds).then_some((addr, size))
+    })
+}
+
 /// The bits of the general registers, and of the bytes of memory, that `trace_back` still wants at the window's start. `None` when it stopped.
 #[cfg(test)]
 #[allow(clippy::type_complexity)]
@@ -389,6 +407,7 @@ struct Slice {
     parts: HashMap<usize, u64>,
     fixed: Vec<usize>,
     packed: Vec<usize>,
+    words: Vec<(usize, u8, u64)>,
     bases: Vec<usize>,
     others: Vec<usize>,
     compared: Vec<usize>,
@@ -416,6 +435,13 @@ impl Slice {
     fn want(&mut self, k: u8, bits: u128) {
         let bits = if k < 32 { bits & span(0, 8) } else { bits };
         if k != 31 && bits != 0 { *self.live.entry(k).or_insert(0) |= bits; }
+    }
+
+    /// Step `i` gives register `r` a word of `bytes` bytes.
+    fn given_word(&mut self, i: usize, r: Reg, bytes: u64) {
+        let Reg::X(n) = r else { return };
+        let all = span(0, bytes);
+        if self.live.get(&n).is_some_and(|wanted| wanted & all != 0 && wanted & all != all) { self.words.push((i, n, bytes)); }
     }
 
     /// A lane is moved: what was wanted of the bytes it was written to is wanted of the ones it was read from, and what the instruction left as it was
@@ -476,6 +502,7 @@ impl Slice {
                     let ea = effective_address(&insn, &step.x).ok_or(Stop)?;
                     let signed = sign_extended_width(w);
                     for (r, o, b) in laid {
+                        self.given_word(i, r, b);
                         let Some(wanted) = self.live.remove(&key(r)) else { continue };
                         let number = self.number.remove(&key(r)) && matches!(r, Reg::V(_));
                         // Above the bytes the load fills are zeros, or for a sign-extending load copies of the last bit, up to the width of the register it
@@ -498,6 +525,7 @@ impl Slice {
                 self.base_updated(&insn, *base, i);
             }
             Insn::Mov { rd, rm } => {
+                if matches!(rm, Reg::V(_)) { self.given_word(i, *rd, moved_bytes(w)); }
                 if let Some(wanted) = self.live.remove(&key(*rd)) {
                     let number = self.number.remove(&key(*rd));
                     // Register 31 is the stack pointer in `add Rd, sp, #0`, and the zero register in `fmov d0, xzr`.
@@ -511,7 +539,7 @@ impl Slice {
                 }
             }
             Insn::Other => {
-                if let Some(m) = lane_move(w) { self.lane_moved(&m); return Ok(()); }
+                if let Some(m) = lane_move(w) { self.given_word(i, m.rd, m.size.into()); self.lane_moved(&m); return Ok(()); }
                 // A word that writes memory the trace is following cannot be stepped past: the bytes it wrote may be
                 // the ones a later load read. Memory the trace is not following is none of its business.
                 match memory_effect(w, &step.x) {
@@ -573,8 +601,8 @@ impl Slice {
                 inputs.push(input);
             }
         }
-        let Slice { trail, parts, fixed, packed, bases, others, compared, zeros, .. } = self;
-        Trace { inputs, cut, trail, parts, fixed, packed, bases, others, compared, zeros, float: false, seed: Vec::new(), from: 0, end }
+        let Slice { trail, parts, fixed, packed, words, bases, others, compared, zeros, .. } = self;
+        Trace { inputs, cut, trail, parts, fixed, packed, words, bases, others, compared, zeros, float: false, seed: Vec::new(), from: 0, end }
     }
 }
 
@@ -4017,5 +4045,25 @@ mod tests {
         assert_eq!((t.inputs.as_slice(), t.trail.as_slice()), (&[input(0x9002, 1, 0)][..], &[1][..]), "the byte of the word, and not the one beside it");
         assert_eq!(changed_at(&w, &t.trail, &t.parts, 4, 6, 1, false), Some(1));
         assert!(came_from(&w, 1, &t.parts, &[input(0x9002, 1, 0)]) && !came_from(&w, 1, &t.parts, &[input(0x9003, 1, 0)]));
+    }
+
+    /// A block of 16 bytes at 0x9000 is copied to 0xa000 by one register, and a word is read from the copy: 8 bits of it are followed.
+    #[test]
+    fn the_word_a_part_was_taken_from_is_what_a_general_register_had_of_a_copied_block() {
+        let at = &[(1, 0x9000), (2, 0xa000)][..];
+        let copy = [(0x3dc0_0020, at), (0x3d80_0040, &[][..])]; // ldr q0, [x1]; str q0, [x2]
+        let word = |read: &[(u32, &[(u8, u64)])], reg, bits| {
+            let w = win(&[&copy[..], read, &[(0xd503_201f, &[])]].concat());
+            let t = trace_bits(&w, w.len() - 1, reg, bits);
+            let &[part] = t.cut.as_slice() else { panic!("{t:?}") };
+            assert_eq!(part.size, 16);
+            word_of(&w, &t, &part)
+        };
+        let load = (0xb940_0448, &[][..]); // ldr w8, [x2, #4]
+        assert_eq!(word(&[load], 8, 0xff0), Some((0x9004, 4)));
+        assert_eq!(word(&[(0x0e0c_3c08, &[])], 8, 0xff0), Some((0x9004, 4)), "mov w8, v0.s[1]");
+        assert_eq!(word(&[load, (0x5304_2d00, &[])], 0, 0xff), Some((0x9004, 4)), "ubfx w0, w8, #4, #8");
+        assert_eq!(word(&[(0x3940_1048, &[])], 8, 0xff), None, "ldrb w8, [x2, #4], which has no more than the byte");
+        assert_eq!(word(&[(0xf840_c048, &[])], 8, 0xff), None, "ldur x8, [x2, #12], of which half lies past the block");
     }
 }

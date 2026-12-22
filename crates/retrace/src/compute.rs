@@ -789,11 +789,15 @@ impl Exec {
     fn uncut(&mut self, w: &mut Window, trace: &mut Trace) -> Result<bool, String> {
         // Looking into what a word was takes nothing from what the trace itself may go back.
         let (mut spent, mut looked) = (0, 0);
-        for Part { input, addr, size, bits } in std::mem::take(&mut trace.cut) {
-            if size > 8 { continue; }
-            let bytes = u128::from(low(8 * input.size as u32)) << (8 * (input.addr - addr));
-            let apart = bits == bytes || self.is_rust(w.n, w.steps[input.at].pc);
+        for part in std::mem::take(&mut trace.cut) {
+            let Part { input, .. } = part;
+            // A block that is copied by a SIMD&FP register is not a word: that is what a general register had of it, or else the input itself.
+            let (addr, size) = if part.size <= 8 { (part.addr, part.size) } else { slice::word_of(&w.steps, trace, &part).unwrap_or((input.addr, input.size)) };
+            let bits = part.bits >> (8 * (input.addr - part.addr)); // from the input's first
+            let apart = bits == u128::MAX >> (128 - 8 * input.size) || self.is_rust(w.n, w.steps[input.at].pc);
             if apart && input.size == size { continue; }
+            if size > 8 { return Ok(false); }
+            let bits = bits << (8 * (input.addr - addr));
             // A register that arithmetic read as a float has one, whichever bits of it are followed: the sign of `copysign`.
             let number = input.float || looked < CUT_MAX && { looked += 1; self.was_a_number(&mut spent, (w.n, w.k(input.at)), (addr, size), bits as u64)? };
             if !number && !apart { return Ok(false); }

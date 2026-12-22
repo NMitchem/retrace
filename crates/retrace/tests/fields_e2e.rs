@@ -278,3 +278,16 @@ fn a_member_that_was_set_in_its_place_is_the_number_the_program_has() {
         assert_eq!(a.lines_of("fields_kind.c"), [marker_line("c/fields_kind.c", "NEXTKIND"); 2], "{build}: {}", a.text());
     }
 }
+
+/// A block that one vector register copied is no word: a member of the bitfield in it was taken out of the 4 bytes that a general register had of it, and ends
+/// the chase as it does without the copy. What is a number of its own there is followed.
+#[test]
+fn a_member_of_a_bitfield_in_a_block_that_was_copied_stops_and_says_so() {
+    for (build, program) in BOTH {
+        let Some(a) = explained(program, "block") else { return };
+        assert_eq!((a.steps(), a.op["origin"]["stopped"].as_str()), (vec![], Some("it shares a byte with another value")), "{build}: {}", a.text());
+        let Some(a) = explained(program, "rest") else { return };
+        assert_eq!(a.steps()[0], "computed 10 from 9", "{build}: {}", a.text());
+        assert_eq!(a.lines_of_steps()[0], [marker_line("c/fields_kind.c", "REST")], "{build}: {}", a.text());
+    }
+}

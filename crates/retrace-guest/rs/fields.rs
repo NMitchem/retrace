@@ -20,6 +20,8 @@
 //   fields digit    the last hexadecimal digit (DIGIT) of a number that was read from text
 //   fields lower    `a` of a struct of two that is returned in one register: it is 7, and `b` is a sum
 //   fields nextkind one more (NEXTKIND) than a member of the bitfield of `kind`, which is 1
+//   fields block    one more than a member of the bitfield of `kind`, which is copied with 12 bytes beside it before that
+//   fields rest     one more (REST) than the first four of those 12 bytes
 use std::hint::black_box;
 use std::net::Ipv4Addr;
 
@@ -29,6 +31,8 @@ extern "C" {
     fn kind_in(h: *const u32) -> u32;
     fn eighth_of(n: *const u32) -> u32;
     fn next_kind(length: *const u32) -> u32;
+    fn kind_after_a_copy(from: *const [u32; 4]) -> u32;
+    fn rest_after_a_copy(from: *const [u32; 4]) -> u32;
     fn pick(s: *mut Picked, a: i64, b: i64, c: i64);
 }
 
@@ -199,6 +203,13 @@ fn main() {
             let length = black_box(40u32) + 2;
             pause();
             assert_eq!(unsafe { next_kind(black_box(&length)) }, 4, "the kind after");
+        }
+        "block" | "rest" => {
+            let (length, mut block) = (black_box(40u32) + 2, black_box([0u32, 9, 8, 7]));
+            unsafe { fill(&mut block[0], black_box(&length)) };
+            pause();
+            if mode == "block" { assert_eq!(unsafe { kind_after_a_copy(black_box(&block)) }, 4, "the kind after"); }
+            assert_eq!(unsafe { rest_after_a_copy(black_box(&block)) }, 4, "the number after");
         }
         _ => panic!("no such mode: {}", mode),
     }
