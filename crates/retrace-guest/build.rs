@@ -988,6 +988,29 @@ fn main() {
         .status().expect("rustc unfollowed");
     assert!(status.success(), "unfollowed guest build failed");
 
+    // fields: M67 — values that share a register or a word with others. The C parts are objects beside the program, where their debug info stays: one is not
+    // optimised, and one is, tuned for gdb, so that its compile unit does not say it.
+    let mut objects = Vec::new();
+    for (name, flags) in [("fields_kind", ["-g", "-O0"]), ("fields_pick", ["-ggdb", "-O2"])] {
+        let (src, object) = (format!("{}/c/{name}.c", env!("CARGO_MANIFEST_DIR")), format!("{out}/{name}.o"));
+        println!("cargo:rerun-if-changed={src}");
+        let status = Command::new("clang")
+            .args(["-target", "arm64-apple-macos", "-c"]).args(flags).args(["-o", &object, &src])
+            .status().unwrap_or_else(|e| panic!("clang {name}: {e}"));
+        assert!(status.success(), "{name} guest build failed");
+        objects.push(format!("link-arg={object}"));
+    }
+    for (name, flags) in [("fields", &["-g"][..]), ("fields_o", &["-g", "-O"][..])] {
+        let src = format!("{}/rs/fields.rs", env!("CARGO_MANIFEST_DIR"));
+        let bin = format!("{out}/{name}");
+        println!("cargo:rerun-if-changed={src}");
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+        let status = Command::new(rustc)
+            .args(["--target", "aarch64-apple-darwin"]).args(flags).args(["-C", &objects[0], "-C", &objects[1], "-o", &bin, &src])
+            .status().unwrap_or_else(|e| panic!("rustc {name}: {e}"));
+        assert!(status.success(), "{name} guest build failed");
+    }
+
     // clockreads: M52 §3h — a full-std Rust binary that reads Instant::now() 4 000 000 times and
     // prints whether its own first and last readings are under one second apart. Same rustc recipe
     // as yieldspin.
