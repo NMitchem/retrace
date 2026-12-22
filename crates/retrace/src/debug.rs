@@ -9,7 +9,7 @@ use crate::recordings::{Recordings, Shared};
 use std::path::Path;
 use std::rc::Rc;
 use std::cell::RefCell;
-use retrace_core::{checkpointed_seek, Advance, Armed, CheckpointCache, Outcome, ReplayReport, ReplaySession, Stepped, ThreadState};
+use retrace_core::{checkpointed_seek, Advance, Armed, CheckpointCache, Outcome, ReplayReport, ReplaySession, SessionCheckpoint, Stepped, ThreadState};
 use retrace_core::symbols::Symbols;
 use retrace_core::{exec_epochs, Epoch};
 
@@ -468,6 +468,9 @@ pub(crate) struct Exec {
     run: Shared,
     /// What is left of the instructions of the `explain` that is running, shared by every debugger it opens.
     budget: Rc<RefCell<chase::Budget>>,
+    /// The checkpoints kept for the windows of the chase in this recording, as `(landmark, step, checkpoint)`. Unlike the cache's, they stay until
+    /// the chase leaves the recording.
+    pins: Vec<(usize, u64, Rc<SessionCheckpoint>)>,
     session: Option<ReplaySession>,
     n: usize,
     k: u64,
@@ -579,7 +582,7 @@ impl Exec {
         let start_cands = crate::image::start_candidates(&session);
         let sources = std::cell::RefCell::new((0..epochs.len().max(1)).map(|_| None).collect());
         Ok(Exec {
-            trace, run, budget: Rc::new(RefCell::new(chase::Budget::unlimited())), session: Some(session), n: 1, k: 0,
+            trace, run, budget: Rc::new(RefCell::new(chase::Budget::unlimited())), pins: Vec::new(), session: Some(session), n: 1, k: 0,
             breakpoints: Vec::new(), watches: Vec::new(), phase: Phase::Bp, cache, readables, epochs,
             sources, start_cands, unconfirmed: Vec::new(), children: None, killed: None, nested: false, beside: false,
         })

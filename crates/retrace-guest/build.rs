@@ -55,6 +55,15 @@ fn main() {
         .status().expect("clang spinloop");
     assert!(status.success(), "spinloop guest build failed");
 
+    // longspin: two stores side by side and a `gettimeofday`, then 600,000 instructions with no system call (M67).
+    let src = format!("{}/asm/longspin.s", env!("CARGO_MANIFEST_DIR"));
+    let bin = format!("{out}/longspin");
+    println!("cargo:rerun-if-changed={src}");
+    let status = Command::new("clang")
+        .args(["-arch","arm64","-nostdlib","-static","-Wl,-e,_start","-o",&bin,&src])
+        .status().expect("clang longspin");
+    assert!(status.success(), "longspin guest build failed");
+
     // Fixture file with known contents.
     let fixture = format!("{out}/fixture.txt");
     std::fs::write(&fixture, b"retrace-m1-fixture\n").unwrap();

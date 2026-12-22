@@ -263,6 +263,8 @@ pub const RESERVECOMMIT: &str = concat!(env!("OUT_DIR"), "/reservecommit");
 pub const WILDSTORE: &str = concat!(env!("OUT_DIR"), "/wildstore");
 pub const CARVEOUT: &str = concat!(env!("OUT_DIR"), "/carveout");
 pub const SPINLOOP: &str = concat!(env!("OUT_DIR"), "/spinloop");
+/// M67: two stores, a `gettimeofday`, and 600,000 instructions with no system call.
+pub const LONGSPIN: &str = concat!(env!("OUT_DIR"), "/longspin");
 pub const WATCHLOOP: &str = concat!(env!("OUT_DIR"), "/watchloop");
 pub const WATCHSWEEP: &str = concat!(env!("OUT_DIR"), "/watchsweep");
 pub const LLSC: &str = concat!(env!("OUT_DIR"), "/llsc");

@@ -275,6 +275,22 @@ fn the_first_of_three_panics_is_answered_in_full() {
     }
 }
 
+/// A budget that the operand's first copy spends, in a program that relays the value through its own connections: the search at the relay is
+/// refused, and the chase stops with a line saying so, where it used to end the command as a bug of retrace's would. The budget is the least that
+/// gets the chase's first window made.
+#[test]
+fn a_budget_spent_at_a_relay_in_the_program_stops_the_chase_there() {
+    if !lldb_runs() { return util::announce("SKIPPED a_budget_spent_at_a_relay_in_the_program: lldb did not run. This gate did NOT run."); }
+    let (rec, trace) = util::record_dynamic_args(retrace_guest::TCPCHASE, &["relay"]);
+    assert_eq!(rec.code, 101, "record: {}", rec.stderr);
+    let trace = trace.to_str().unwrap();
+    let text = util::explain_under(trace, 500);
+    let at = text.iter().position(|l| l.starts_with("retrace:   last write: tcpchase::main at ")).unwrap_or_else(|| panic!("{}", text.join("\n")));
+    assert!(text[at..].iter().any(|l| l.starts_with(util::TOO_FAR_LINE)), "{}", text.join("\n"));
+    assert!(!text.iter().any(|l| l.starts_with("retrace:   received from ")), "{}", text.join("\n"));
+    let _ = std::fs::remove_file(trace);
+}
+
 /// The program's own copy (`snapshot` copies the balance field by field): its line is printed before the origin,
 /// and the chase goes on to the store in `charge`.
 #[test]

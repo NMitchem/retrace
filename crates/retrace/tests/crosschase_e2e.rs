@@ -1331,6 +1331,45 @@ fn a_number_held_in_a_register_for_too_long_stops_and_says_so() {
     assert!(stopped(run).starts_with("too far into the run (") && stopped(run).ends_with(" instructions)"), "{}", stopped(run));
 }
 
+/// A budget that runs out between two searches stops the chase with a line saying so, wherever the second search is made. Each row finds the budget
+/// that just gets as far as the step before, so that nothing is left for the search after it.
+///
+/// Here the search is the one made at a relay: the front server only sent on what the back server sent, so the chase into it has to ask again.
+#[test]
+fn a_budget_spent_at_a_relay_in_another_program_stops_the_chase_there() {
+    if !lldb_runs() { return util::announce("SKIPPED crosschase a_budget_spent_at_a_relay: lldb did not run. This gate did NOT run."); }
+    let (_dir, root, _kids) = record("sibling", Build::Debug, true, "spent-relay");
+    let root = root.to_str().unwrap();
+    let text = util::explain_under(root, util::budgets_around(root, "retrace:   in that recording: sent by ").1);
+    let at = text.iter().position(|l| l.starts_with("retrace:   in that recording: sent by ")).unwrap();
+    assert!(text[at + 1].starts_with(util::TOO_FAR_LINE), "{}", text.join("\n"));
+}
+
+/// Here it is the search for what stood where the sign of a number was read, made before the chase crosses.
+#[test]
+fn a_budget_spent_at_the_sign_of_a_number_stops_the_chase_there() {
+    if !lldb_runs() { return util::announce("SKIPPED crosschase a_budget_spent_at_the_sign: lldb did not run. This gate did NOT run."); }
+    let (_dir, root, _kids) = record("negative", Build::Optimised, true, "spent-sign");
+    let root = root.to_str().unwrap();
+    let text = util::explain_under(root, util::budgets_around(root, "retrace:   it came from another program over ").1);
+    let at = text.iter().position(|l| l.starts_with("retrace:   it came from another program over ")).unwrap();
+    assert!(text[at + 1].starts_with(util::TOO_FAR_LINE), "{}", text.join("\n"));
+    assert!(!text.iter().any(|l| l.starts_with("retrace:   in that recording")), "{}", text.join("\n"));
+}
+
+/// Here it is one of the searches that settle what a computed number was made from: an entry of a table that the program wrote.
+#[test]
+fn a_budget_spent_settling_what_a_number_was_made_from_stops_the_chase_there() {
+    if !lldb_runs() { return util::announce("SKIPPED crosschase a_budget_spent_settling: lldb did not run. This gate did NOT run."); }
+    let (_dir, root, _kids) = record("tallied", Build::Debug, false, "spent-settle");
+    let root = root.to_str().unwrap();
+    let said = "retrace:   201 was computed from 200 at ";
+    let text = util::explain_under(root, util::budgets_around(root, said).0);
+    assert!(!text.iter().any(|l| l.starts_with(said)), "{}", text.join("\n"));
+    let at = text.iter().position(|l| l.starts_with("retrace:   last write: ")).expect("the store of the number");
+    assert_eq!(text.iter().skip(at).filter(|l| l.starts_with(util::TOO_FAR_LINE)).count(), 1, "{}", text.join("\n"));
+}
+
 /// The children are summarised, which can take half of the time, only after the lines that do not need them: a child's recording that appears once
 /// the panic's lines are out is still listed.
 #[test]

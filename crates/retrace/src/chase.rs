@@ -96,11 +96,18 @@ impl<'e> Visit<'e> {
         match &self.at { None => &mut *self.root, Some(key) => self.others.get_mut(key).expect("a recording the chase entered") }
     }
 
+    /// Give up where the chase is: its session, and the checkpoints of its windows, which it does not come back to.
+    fn leave(&mut self) {
+        let here = self.here();
+        here.pins.clear();
+        here.release();
+    }
+
     /// Release where the chase is and go to `recording`, opened once: a recording the chase has been in before is resumed where it was left.
     /// The opened recording is its own: a crossing back into it goes on in the debugger the user's command holds.
     pub(crate) fn enter(&mut self, recording: &Path) -> Result<(), String> {
         let key = crate::recordings::key_of(recording);
-        self.here().release();
+        self.leave();
         if key == crate::recordings::key_of(&self.root.trace) {
             self.at = None;
             return self.root.resume();
@@ -117,7 +124,7 @@ impl<'e> Visit<'e> {
     /// Release where the chase is and put the opened recording back at the cursor it had when the visit began. A chase that came back into it
     /// ran on its own debugger, which moved it, so the cursor it holds now is the last leg's and not the one to resume.
     pub(crate) fn home(mut self) -> Result<(), String> {
-        self.here().release();
+        self.leave();
         self.root.recover(self.began)
     }
 }
@@ -591,12 +598,38 @@ impl Exec {
     /// included.
     fn chase_window(&mut self, n: usize, k: u64, t: u32) -> Result<(u64, Vec<crate::explain::Step>), String> {
         let k0 = k.saturating_sub(CHASE_WINDOW);
-        self.budget.borrow_mut().window(&self.trace, n, k0, k)?;
-        // Checkpoints are left where the window would start once grown, the furthest first, so that growing it steps only what is new.
-        let mut starts: Vec<u64> = window_starts(k).filter(|&from| from > 0 && from < k0).collect();
+        let from = self.pinned(n, k0).map_or(0, |(p, _)| p);
+        self.budget.borrow().fits(k - from)?;
+        // Checkpoints are kept where the window starts and would start once grown, the furthest first, so that growing it steps only what is new.
+        let mut starts: Vec<u64> = window_starts(k).filter(|&s| s > from && s <= k0).collect();
         starts.reverse();
-        for from in starts { self.reseek(n, from)?; }
+        for &s in &starts {
+            self.reach(n, s)?;
+            let checkpoint = Rc::new(self.sess().checkpoint());
+            self.pins.push((n, s, checkpoint));
+        }
+        // With them go the nearest of the older ones before them, `PINS` in all: each is the program's memory.
+        self.pins.retain(|p| p.0 == n && (p.1 <= from || starts.contains(&p.1)));
+        self.pins.sort_by_key(|p| std::cmp::Reverse(p.1));
+        self.pins.truncate(PINS);
         Ok((k0, self.stepped(n, t, k0, k)?))
+    }
+
+    /// The nearest checkpoint kept at or before step `k` of landmark `n`, and its step.
+    fn pinned(&self, n: usize, k: u64) -> Option<(u64, Rc<SessionCheckpoint>)> {
+        self.pins.iter().filter(|p| p.0 == n && p.1 <= k).max_by_key(|p| p.1).map(|p| (p.1, p.2.clone()))
+    }
+
+    /// The cursor at `(n, k)`, from a checkpoint kept for a window when there is one, so that what `fits` was asked about is the most that is stepped.
+    /// The cache may have let go of its own.
+    fn reach(&mut self, n: usize, k: u64) -> Result<(), String> {
+        let Some((p, checkpoint)) = self.pinned(n, k) else { return self.reseek(n, k) };
+        self.session = None; // one VM per process
+        let mut session = ReplaySession::from_checkpoint_decoded(&self.cache.decoded(&self.trace)?, &checkpoint)?;
+        session.step_insns(k - p)?;
+        self.budget.borrow_mut().charge(k - p);
+        (self.session, self.n, self.k, self.phase) = (Some(session), n, k, Phase::Bp);
+        Ok(())
     }
 
     /// Make the window that starts at `(n, k0)` longer, from the landmark's start at the most and to `WINDOW_MAX` at the longest: only the steps before
@@ -605,8 +638,9 @@ impl Exec {
         let end = *k0 + steps.len() as u64 - 1;
         // A window that may not be made longer has its whole landmark still to step.
         let Some(from) = grown(end, *k0) else { return Err(too_far(self.budget.borrow().spent.saturating_add(end))) };
-        self.budget.borrow().grow(*k0 - from)?;
+        self.budget.borrow().fits(*k0 - self.pinned(n, from).map_or(0, |(p, _)| p))?;
         let mut longer = self.stepped(n, t, from, *k0 - 1)?;
+        longer.reserve_exact(steps.len());
         longer.append(steps);
         (*k0, *steps) = (from, longer);
         Ok(())
@@ -614,7 +648,7 @@ impl Exec {
 
     /// The instructions of thread `t` from `(n, k0)` to `(n, k)`, the last not run.
     fn stepped(&mut self, n: usize, t: u32, k0: u64, k: u64) -> Result<Vec<crate::explain::Step>, String> {
-        self.reseek(n, k0)?;
+        self.reach(n, k0)?;
         if self.sess().current_thread() != t { return Err(format!("thread {t} is not the one running at ({n}, {k0})")); }
         let mut steps = Vec::with_capacity((k - k0 + 1) as usize);
         for j in k0..=k {
@@ -816,6 +850,7 @@ impl Exec {
         *self.budget.borrow_mut() = Budget::explain();
         let explained = self.explain_within_budget(out);
         *self.budget.borrow_mut() = Budget::unlimited();
+        self.pins.clear();
         explained
     }
 
@@ -1290,6 +1325,8 @@ fn get_str_of(fields: &[(&'static str, J)], key: &str) -> String {
     match fields.iter().find(|(k, _)| *k == key) { Some((_, J::Str(s))) => s.clone(), _ => String::new() }
 }
 
+/// The most checkpoints a debugger keeps for its windows: one where a window starts and one for each length it may grow to.
+const PINS: usize = 3;
 /// The longest a window grows: at about 280 bytes a step, 150 MB.
 const WINDOW_MAX: u64 = 524_288;
 /// How much longer a window is made each time it has to grow.
@@ -1316,13 +1353,14 @@ fn grown(k: u64, k0: u64) -> Option<u64> { window_starts(k).find(|&from| from < 
 /// second time when it is stepped a second time, because that takes the time again. Outside an `explain` there is no limit, so that `last-write` alone
 /// has none.
 ///
+/// Not counted, because each is one instruction or ends the command: the step off a breakpoint that `reverse-continue`'s and `continue`'s runs make,
+/// and the steps of a seek or a search that fails.
+///
 /// In a build with debug assertions, `RETRACE_EXPLAIN_STEPS` sets the budget of an `explain`, for the tests. A release build ignores it.
 pub(crate) struct Budget {
     left: u64,
     spent: u64,
     counting: bool,
-    /// For each recording and landmark, the steps a window has been reached from, where a checkpoint was left.
-    had: BTreeMap<(PathBuf, usize), BTreeSet<u64>>,
 }
 
 impl Budget {
@@ -1330,11 +1368,14 @@ impl Budget {
 
     pub(crate) fn explain() -> Budget {
         #[cfg(debug_assertions)]
-        if let Some(steps) = std::env::var("RETRACE_EXPLAIN_STEPS").ok().and_then(|v| v.parse().ok()) { return Budget::of(steps); }
+        if let Some(steps) = std::env::var_os("RETRACE_EXPLAIN_STEPS") {
+            let steps = steps.to_str().and_then(|v| v.parse().ok()).unwrap_or_else(|| panic!("RETRACE_EXPLAIN_STEPS is not a number of instructions: {steps:?}"));
+            return Budget::of(steps);
+        }
         Budget::of(EXPLAIN_BUDGET)
     }
 
-    fn of(total: u64) -> Budget { Budget { left: total, spent: 0, counting: false, had: BTreeMap::new() } }
+    fn of(total: u64) -> Budget { Budget { left: total, spent: 0, counting: false } }
 
     /// Count from here on: a panic's own question is answered, and what follows is its chase.
     pub(crate) fn begin(&mut self) { self.counting = true; }
@@ -1354,27 +1395,109 @@ impl Budget {
         if self.counting && self.left == 0 { Err(too_far(self.spent)) } else { Ok(()) }
     }
 
+    /// Whether a window, or its growth, that will step `need` instructions may be made. Its steps are charged as they are made.
     fn fits(&self, need: u64) -> Result<(), String> {
         if self.counting && need > self.left { Err(too_far(self.spent.saturating_add(need))) } else { Ok(()) }
     }
-
-    /// Whether the window of landmark `n` of `recording` from step `k0` to `k` may be made: it is stepped from the nearest step before `k0` that an
-    /// earlier window was reached from, else from the landmark's start. Its own steps are charged as they are made.
-    fn window(&mut self, recording: &Path, n: usize, k0: u64, k: u64) -> Result<(), String> {
-        let key = (recording.to_path_buf(), n);
-        let from = self.had.get(&key).and_then(|had| had.range(..=k0).next_back()).copied().unwrap_or(0);
-        self.fits(k - from)?;
-        self.had.entry(key).or_default().extend(window_starts(k));
-        Ok(())
-    }
-
-    /// Whether a window may grow by the `new` instructions before it.
-    fn grow(&self, new: u64) -> Result<(), String> { self.fits(new) }
 }
 
 /// Whether the line that says why the chase stopped is printed under a leg that ends at `lw`: where the last write has no source line to go by, and
 /// always where it was the budget, which the reader has to be told of.
 fn says_why(why: &str, lw: &J) -> bool { why.starts_with(TOO_FAR) || get_of(lw, "file").is_none_or(|f| *f == J::Null) }
+
+/// The windows and the budget over a recording: `longspin`, whose second landmark is 600,000 instructions.
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+
+    fn longspin(tag: &str) -> PathBuf {
+        let loaded = retrace_guest::parse_macho(&std::fs::read(retrace_guest::LONGSPIN).unwrap());
+        let trace = std::env::temp_dir().join(format!("retrace-m67-{tag}-{}.bin", std::process::id()));
+        retrace_core::record(&loaded, &trace).expect("record longspin");
+        trace
+    }
+
+    /// An `explain`'s budget with `left` instructions, counting.
+    fn give(e: &Exec, left: u64) {
+        let mut b = e.budget.borrow_mut();
+        *b = Budget::of(left);
+        b.begin();
+    }
+
+    fn spent(e: &Exec) -> u64 { e.budget.borrow().spent }
+
+    const AT: u64 = 500_000;
+
+    /// A debugger that has made no window at a landmark has to step to one from the landmark's start, whatever another one of the same recording made,
+    /// and is asked for that.
+    #[test]
+    fn a_second_debugger_on_a_landmark_is_asked_for_what_it_will_step() {
+        let trace = longspin("second");
+        let mut first = Exec::new(&trace).unwrap();
+        give(&first, 10_000_000);
+        first.chase_window(2, AT, 0).unwrap();
+        first.release();
+        let mut second = first.beside(&trace).unwrap();
+        second.budget.borrow_mut().left = 100_000;
+        let before = spent(&second);
+        assert!(second.chase_window(2, AT, 0).is_err(), "stepped {}", spent(&second) - before);
+        assert_eq!(spent(&second), before);
+    }
+
+    /// A window is made again, and grown, from checkpoints that are there: what the cache has evicted is not counted on. Its budget holds nothing.
+    #[test]
+    fn a_window_is_made_and_grown_again_though_the_cache_holds_nothing() {
+        let trace = longspin("evicted");
+        let mut e = Exec::open(&trace, Recordings::shared(), 0).unwrap();
+        give(&e, 10_000_000);
+        e.chase_window(2, AT, 0).unwrap();
+        // Something else is looked at, as a search between two windows looks.
+        e.reseek(1, 10).unwrap();
+        let before = spent(&e);
+        e.budget.borrow_mut().left = 80_000;
+        let (mut k0, mut steps) = e.chase_window(2, AT, 0).unwrap();
+        assert!(spent(&e) - before <= 8_192, "stepped {}", spent(&e) - before);
+        let before = spent(&e);
+        e.grow_window(2, 0, &mut k0, &mut steps).unwrap();
+        assert_eq!((k0, steps.len() as u64), (AT - 65_536, 65_537));
+        // All that is new but its last instruction, which the shorter window starts before.
+        assert_eq!(spent(&e) - before, 65_536 - 8_192 - 1);
+    }
+
+    /// Every debugger a command opens draws on the one budget.
+    #[test]
+    fn a_debugger_opened_beside_draws_on_the_same_budget() {
+        let trace = longspin("beside");
+        let mut first = Exec::new(&trace).unwrap();
+        give(&first, 10_000);
+        first.release();
+        let mut second = first.beside(&trace).unwrap();
+        second.reseek(2, 1_000).unwrap();
+        assert_eq!((spent(&first), first.budget.borrow().left), (1_000, 9_000));
+    }
+
+    /// The last write to a value is looked for in fewer bytes when the store found first does not cover it. A search refused on the way is the reason
+    /// given, and not that the store does not cover the value: after a store, and after a system call.
+    #[test]
+    fn a_refused_search_for_fewer_bytes_says_it_is_the_budget() {
+        let trace = longspin("wrote");
+        let mut e = Exec::new(&trace).unwrap();
+        let end = e.probe_window_len(1).unwrap();
+        let cell = {
+            e.reseek(1, end).unwrap();
+            e.sess().thread_ctx(0).unwrap().regs.x[0] - 8
+        };
+        for (n, k, addr) in [(1, end, cell), (2, 1_000, cell + 8)] {
+            e.cmd_goto(n, k, &mut std::io::sink()).unwrap();
+            let bytes = e.sess().read_mem(addr, 8).unwrap();
+            let mut f = compute::Followed::seen(vec![bytes[0], bytes[1], bytes[2], bytes[3], 0, 0, 0, 0]);
+            give(&e, 1);
+            let why = match e.wrote(n, k, addr, 8, &mut f) { Err(why) => why, Ok((found, size)) => panic!("{size} {found:?}") };
+            assert!(why.starts_with(TOO_FAR), "at ({n}, {k}): {why}");
+            *e.budget.borrow_mut() = Budget::unlimited();
+        }
+    }
+}
 
 #[cfg(test)]
 mod budget_tests {
@@ -1388,7 +1511,7 @@ mod budget_tests {
         let mut b = Budget::of(100);
         b.charge(1_000_000);
         b.may_search().unwrap();
-        b.window(Path::new("a"), 1, 0, 1_000_000).unwrap();
+        b.fits(1_000_000).unwrap();
         b.begin();
         b.charge(40);
         assert_eq!((b.left, b.spent), (60, 40));
@@ -1400,27 +1523,6 @@ mod budget_tests {
         b.begin();
         assert_eq!((b.left, b.spent), (0, 1_040));
         assert!(b.may_search().is_err());
-    }
-
-    /// A window is asked about before it is made: it needs what lies between it and the nearest place an earlier one was reached from, and one that
-    /// grows needs its new part only.
-    #[test]
-    fn a_window_that_grows_or_is_made_again_needs_the_new_part_only() {
-        let mut b = begun(1_000_000);
-        let a = Path::new("a");
-        b.window(a, 3, 600_000 - 8_192, 600_000).unwrap();
-        b.charge(600_000);
-        b.grow(65_536 - 8_192).unwrap();
-        b.charge(65_536 - 8_192);
-        assert_eq!(b.left, 342_656);
-        // The same window again is reached from where it was: it needs its own length.
-        b.window(a, 3, 600_000 - 8_192, 600_000).unwrap();
-        // Another landmark and another recording have to be stepped from their starts.
-        assert_eq!(b.window(a, 4, 600_000 - 8_192, 600_000), Err("too far into the run (1257344 instructions)".into()));
-        assert!(b.window(Path::new("z"), 3, 600_000 - 8_192, 600_000).is_err());
-        // One that does not fit takes nothing.
-        assert_eq!(b.left, 342_656);
-        assert!(b.grow(342_657).is_err());
     }
 
     /// What a search steps is not known before it, so it is refused only when nothing is left, and takes what it stepped, down to nothing.
@@ -1437,10 +1539,10 @@ mod budget_tests {
     #[test]
     fn one_budget_is_shared_by_two_chases() {
         let mut b = begun(EXPLAIN_BUDGET);
-        b.window(Path::new("a"), 1, 7_000_000 - 8_192, 7_000_000).unwrap();
+        b.fits(7_000_000).unwrap();
         b.charge(7_000_000);
-        assert_eq!(b.window(Path::new("z"), 9, 7_000_000 - 8_192, 7_000_000), Err("too far into the run (14000000 instructions)".into()));
-        b.window(Path::new("z"), 9, 5_000_000 - 8_192, 5_000_000).unwrap();
+        assert_eq!(b.fits(7_000_000), Err("too far into the run (14000000 instructions)".into()));
+        b.fits(5_000_000).unwrap();
     }
 
     /// A window starts where it would if it had grown, and the longest is `WINDOW_MAX`.

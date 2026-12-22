@@ -79,6 +79,10 @@ impl Followed {
         Followed { expected: self.expected, ..Self::byte(digit, self.digit()) }
     }
 
+    /// The number in `bytes`, for a test of what looks for its last write.
+    #[cfg(test)]
+    pub(super) fn seen(bytes: Vec<u8>) -> Self { Self::number(bytes, Some(false), false) }
+
     /// The value in `bytes`, an input's or a constant's.
     fn number(bytes: Vec<u8>, signed: Option<bool>, float: bool) -> Self {
         let mut f = Followed { shown: made::show(&bytes, signed, float, false), bytes, ty: String::new(), signed, what: if float { What::Float } else { What::Number }, expected: None, sign: None };
@@ -330,7 +334,8 @@ impl Exec {
         match self.address(w, p.k)?.1 {
             Address::Table => self.say_table(w, p.k, f, went, out),
             Address::Literal if !f.is_text() => self.say_constant(w, p.k, f, went, out),
-            _ => Ok(Turn::End),
+            // Where the window could not be made long enough to tell, that is said.
+            _ => match w.short.take() { Some(why) => self.stop(went, why, None, out), None => Ok(Turn::End) },
         }
     }
 
@@ -623,8 +628,11 @@ impl Exec {
                 let start = step.pc - offset;
                 loop {
                     if let Some(i) = (0..=w.at(load)).rev().find(|&i| w.steps[i].pc == start) { break (w.k(i), vec![Live { reg: crate::a64::Reg::X(1), lo: 0, hi: 8 }]); }
-                    let more = if w.k0 == 0 { Err(String::new()) } else { self.grow_window(w.n, w.thread, &mut w.k0, &mut w.steps) };
-                    if more.is_err() { return Ok((trace_back(&w.steps, 0, &[]), Address::Pointer)); }
+                    let more = if w.k0 == 0 { Err(None) } else { self.grow_window(w.n, w.thread, &mut w.k0, &mut w.steps).map_err(Some) };
+                    if let Err(why) = more {
+                        w.short = why.or(w.short.take());
+                        return Ok((trace_back(&w.steps, 0, &[]), Address::Pointer));
+                    }
                 }
             }
         };
@@ -665,13 +673,19 @@ impl Exec {
         for &size in &sizes {
             let found = match self.written_before(n, k, addr, size) {
                 Ok(found) => found,
+                // The budget is the reason there is, whatever a search before this one found.
+                Err(why) if why.starts_with(super::TOO_FAR) => return Err(why),
                 Err(why) => { refused.get_or_insert(why); continue }
             };
             let whole = match crate::explain::get_str(&found, "kind") {
                 Some("store") => self.covers(addr, size)?,
                 // How much a system call wrote is not known here: it wrote the value when the fewest bytes that hold it have the same last write.
                 Some(_) => match sizes.last() {
-                    Some(&least) if least < size => self.written_before(n, k, addr, least).is_ok_and(|l| position_of(&l) == position_of(&found)),
+                    Some(&least) if least < size => match self.written_before(n, k, addr, least) {
+                        Ok(l) => position_of(&l) == position_of(&found),
+                        Err(why) if why.starts_with(super::TOO_FAR) => return Err(why),
+                        Err(_) => false,
+                    },
                     _ => true,
                 },
                 None => true,
