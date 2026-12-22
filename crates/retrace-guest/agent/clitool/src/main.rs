@@ -96,6 +96,33 @@ fn main() {
             let n: u64 = std::env::var("CLITOOL_SPINS").ok().and_then(|v| v.parse().ok()).unwrap_or(1000);
             for _ in 0..n { let _ = std::fs::metadata("/"); }
         }
+        // `chroot` is a call retrace does not record: a recording of this mode stops there, and replay does not meet it.
+        "chroot" => {
+            extern "C" { fn chroot(path: *const u8) -> i32; }
+            // SAFETY: a NUL-terminated path; natively the call fails for any user but root and changes nothing.
+            println!("chroot: {}", unsafe { chroot(c"/".as_ptr().cast()) });
+        }
+        // Starts `clitool chroot`, reads it to the end and exits without collecting it.
+        "leavewalled" => {
+            let me = std::env::current_exe().expect("current_exe");
+            let mut c = Command::new(me).arg("chroot").stdout(std::process::Stdio::piped()).spawn().expect("spawn clitool chroot");
+            let mut s = Vec::new();
+            c.stdout.take().expect("the child's stdout").read_to_end(&mut s).expect("read the child");
+            for _ in 0..20000 { let _ = std::fs::metadata("/"); }
+            println!("left");
+        }
+        // Starts `clitool spin`, has `/bin/kill` end it, and exits without collecting it.
+        "leavekilled" => {
+            let me = std::env::current_exe().expect("current_exe");
+            let mut c = Command::new(me).arg("spin").env("CLITOOL_SPINS", "3000000").stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped()).spawn().expect("spawn clitool spin");
+            let mut first = String::new();
+            std::io::BufReader::new(c.stdout.take().expect("the child's stdout")).read_line(&mut first).expect("read the child's line");
+            let kill = Command::new("/bin/kill").args(["-9", &c.id().to_string()]).status().expect("run /bin/kill");
+            assert!(kill.success());
+            for _ in 0..20000 { let _ = std::fs::metadata("/"); }
+            println!("left");
+        }
         "argv0" => println!("{}", std::env::args().next().unwrap_or_default()),
         "env" => println!("{}", std::env::var("CLITOOL_X").unwrap_or_default()),
         other => { eprintln!("unknown mode {other:?}"); std::process::exit(64); }

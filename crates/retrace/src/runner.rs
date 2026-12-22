@@ -32,6 +32,8 @@ pub struct Status {
     pub children_incomplete: bool,
     /// The first entry of `children_incomplete`: its program and why (empty when the list is).
     pub gap: Option<(String, String)>,
+    /// M67: the list is non-empty and every entry says only that something was still running.
+    pub only_still_running: bool,
     /// M63c: children `--children` would have recorded, started natively under `--count-children` (0 when absent).
     pub children_skipped: u64,
     /// M63c: libtest's failing test names, in the listed order (empty when absent).
@@ -125,6 +127,7 @@ pub fn parse_status(json: &str) -> Option<Status> {
     i += 1;
     let (mut kind, mut code, mut signal, mut line, mut gaps, mut gap) = (None, None, None, String::new(), false, None);
     let (mut skipped, mut failed_tests) = (0u64, Vec::new());
+    let mut only_still_running = false;
     loop {
         ws(&mut i);
         match b.get(i)? {
@@ -161,6 +164,8 @@ pub fn parse_status(json: &str) -> Option<Status> {
                 // The first entry's `program` and `line` values: the string after each key's first mention.
                 let after = |k: &str| strs.iter().position(|x| x == k).and_then(|j| strs.get(j + 1)).cloned().unwrap_or_default();
                 if gaps { gap = Some((after("program"), after("line"))); }
+                let mut reasons = strs.windows(2).filter(|w| w[0] == "line").map(|w| w[1].as_str()).peekable();
+                only_still_running = reasons.peek().is_some() && reasons.all(crate::childrec::only_still_running);
             }
         } else {
             let st = i;
@@ -170,7 +175,7 @@ pub fn parse_status(json: &str) -> Option<Status> {
             match key.as_str() { "code" => code = n, "signal" => signal = n, "children_skipped" => skipped = n.unwrap_or(0).max(0) as u64, _ => {} }
         }
     }
-    Some(Status { kind: kind?, code, signal, line, children_incomplete: gaps, gap, children_skipped: skipped, failed_tests })
+    Some(Status { kind: kind?, code, signal, line, children_incomplete: gaps, gap, only_still_running, children_skipped: skipped, failed_tests })
 }
 
 /// Is `p` a cargo test binary: `.../deps/<name>-<16 lowercase hex digits>`, or, in the layout cargo 1.100 uses,
@@ -521,6 +526,8 @@ fn record_run(exe: &Path, flags: &[&str], (status_path, partial): (&Path, &Path)
     let mut cmd = Command::new(exe);
     cmd.arg("record").arg("--status").arg(status_path).arg("-o").arg(partial).args(flags);
     cmd.arg(program).args(args).env("RETRACE_STALL_ENDS", "1").env("RETRACE_FORK_ENDS", "1").process_group(0);
+    // What tells the recorder that this process will kill its group when it ends.
+    cmd.env("RETRACE_RUNNER", std::process::id().to_string());
     if quiet { cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()); }
     let restore = install_forwarding();
     let restore_all = |restore: Vec<(i32, libc::sighandler_t)>| for (sig, prev) in restore {
@@ -679,7 +686,8 @@ pub fn run(a: &[String]) -> i32 {
                     let n = again_names(ran.as_deref(), st2.as_ref().map_or(&[][..], |x| x.failed_tests.as_slice()));
                     match classify(&r.waited, &st2, budget) {
                         Class::Failure => {
-                            if hidden_family(&dir, &rstem).iter().any(|p| p.file_name().and_then(OsStr::to_str).is_some_and(|named| named.contains(".child-") && named.ends_with(".retrace.partial"))) {
+                            if hidden_family(&dir, &rstem).iter().any(|p| p.file_name().and_then(OsStr::to_str).is_some_and(|named| named.contains(".child-") && named.ends_with(".retrace.partial"))
+                                && crate::childrec::keepable(p)) {
                                 say(&format!("retrace: failed again{n}; the recording kept has its child processes"));
                                 let _ = std::fs::remove_file(&partial);
                                 for f in hidden_family(&dir, &stem) { let _ = std::fs::remove_file(f); }
@@ -726,7 +734,9 @@ pub fn run(a: &[String]) -> i32 {
             let ykept = trace.file_name().and_then(OsStr::to_str).and_then(|n| n.strip_suffix(".retrace")).unwrap_or("").to_string();
             for f in hidden_family(&dir, &kept_stem) {
                 let n = f.file_name().and_then(OsStr::to_str).unwrap_or("").to_string();
-                if let Some(rest) = n.strip_prefix(&format!(".{kept_stem}")).and_then(|r| r.strip_suffix(".partial")).filter(|r| r.ends_with(".retrace")) {
+                // A recorder the kill above stopped before it had written anything leaves nothing to open.
+                if let Some(rest) = n.strip_prefix(&format!(".{kept_stem}")).and_then(|r| r.strip_suffix(".partial")).filter(|r| r.ends_with(".retrace"))
+                    .filter(|_| crate::childrec::keepable(&f)) {
                     let _ = std::fs::hard_link(&f, dir.join(format!("{ykept}{rest}")));
                 }
                 let _ = std::fs::remove_file(&f);
@@ -1005,7 +1015,7 @@ mod tests {
     #[test]
     fn status_parses() {
         assert_eq!(parse_status("{\"kind\":\"exit\",\"code\":101,\"line\":\"\"}\n"),
-            Some(Status { kind: "exit".into(), code: Some(101), signal: None, line: String::new(), children_incomplete: false, gap: None, children_skipped: 0, failed_tests: vec![] }));
+            Some(Status { kind: "exit".into(), code: Some(101), signal: None, line: String::new(), children_incomplete: false, gap: None, only_still_running: false, children_skipped: 0, failed_tests: vec![] }));
         let s = parse_status("{\"kind\":\"wall\",\"line\":\"retrace: unsupported: \\\"x\\\" - see u\"}").unwrap();
         assert_eq!((s.kind.as_str(), s.line.as_str()), ("wall", "retrace: unsupported: \"x\" - see u"));
         assert_eq!(parse_status("{\"kind\":\"crash\",\"signal\":11,\"line\":\"l\"}").unwrap().signal, Some(11));

@@ -227,3 +227,16 @@ fn recorderdies() {
     // The pipe closes a moment before the process has ended; `stat` calls take real time under recording.
     for _ in 0..20000 { let _ = std::fs::metadata("/"); }
 }
+
+/// A child retrace cannot record (`clitool bind`) beside one that is still running (`clitool spin`): the run falls back
+/// while a child recorder is at work.
+#[test]
+#[allow(clippy::zombie_processes)]
+fn wallbeside() {
+    let mut c = tool().arg("spin").env("CLITOOL_SPINS", "3000000").stdin(Stdio::null()).stdout(Stdio::piped())
+        .stderr(Stdio::null()).spawn().unwrap();
+    let mut first = String::new();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(c.stdout.take().unwrap()), &mut first).unwrap();
+    let o = tool().arg("bind").output().unwrap();
+    assert!(o.status.success());
+}

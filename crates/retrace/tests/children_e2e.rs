@@ -12,8 +12,8 @@
 // root, and a sibling given descriptor 3, run natively with their reasons. Every CLI run is bounded; each test
 // removes its own trace directory. Skips loudly without cargo.
 // A child still running when the program that started it ends (a server std's `Child` never stopped): under `retrace
-// test` it is no gap and its recording is kept and says so; under plain `record --children` it goes on and is said to be
-// still running.
+// test` it is no gap and its recording is kept, and says that its parent's program ended without stopping or collecting
+// it; under plain `record --children` it goes on and `record` says it was still running.
 // M66 (D9): a child its program killed after it had recorded something keeps its recording under its final name, and
 // `debug` opens it, saying that the program that started it killed it and where (the parent's landmark), as `replay`'s
 // incomplete line does; the same recording copied away from its parent says only that it stops without an ending.
@@ -755,7 +755,7 @@ fn a_plain_record_says_a_child_was_still_running_and_leaves_it() {
     let dir = fresh_dir("plain-orphan");
     let trace = dir.join("t.bin");
     let a = ["record", "--children", "-o", trace.to_str().unwrap(), &f.cli, "--exact", "orphan", "--test-threads=1"];
-    let b = util::run_bounded(util::bin(), &a, &[("CLITOOL_SPINS", "200000")], BOUND);
+    let b = util::run_bounded(util::bin(), &a, &[("CLITOOL_SPINS", "1000000")], BOUND);
     assert_eq!(b.code, Some(0), "{}", b.stderr);
     assert!(b.stderr.lines().any(|l| l.starts_with("retrace: child ") && l.ends_with(
         "clitool) was not fully recorded: it was still running when the program that started it ended")), "{}", b.stderr);
@@ -788,19 +788,81 @@ fn end_native_leftovers(program: &str) -> Vec<String> {
     ended
 }
 
-/// What a kept child of a test that failed with it left running says, from the three commands that say how it ended.
-fn assert_left_running(parent: &Path, child: &Path) {
+/// What a child that its parent's program ended without stopping or collecting says, from the three commands that say how
+/// a recording ended.
+fn assert_uncollected(parent: &Path, child: &Path) {
     let parent_name = parent.file_name().unwrap().to_str().unwrap();
-    let said = format!("still running when the program that started it ended ({parent_name})");
+    let said = format!("the program that started it ({parent_name}) ended without stopping it or collecting its exit");
     let v = summary_json(child);
-    assert_eq!(v["ended"]["kind"], "left_running", "{v}");
+    assert_eq!(v["ended"]["kind"], "stopped", "{v}");
     assert_eq!(v["ended"]["parent"], parent_name, "{v}");
     let landmark = v["ended"]["landmark"].as_u64().unwrap_or_else(|| panic!("no landmark in {v}"));
     let r = replay(child);
     assert_eq!(r.code, Some(4), "{}", r.stderr);
-    assert!(r.stderr.contains(&format!("it ends at landmark {landmark}, where its process was {said}")), "{}", r.stderr);
+    let replayed = format!("it ends at landmark {landmark}, where its process stops: the program that started it ({parent_name}) \
+        ended without stopping it or collecting its exit");
+    assert!(r.stderr.contains(&replayed), "{}", r.stderr);
     let p = summary_json(parent);
-    assert_eq!(p["children"][0]["ended"], said.as_str(), "{p}");
+    assert_eq!(p["children"][0]["ended"], format!("stops without an ending: {said}").as_str(), "{p}");
+}
+
+/// A child that had stopped before its parent ended looks, in the parent's recording, like one that was still running:
+/// nothing that opens it says it was. One stopped at a wall replay does not meet, one ended by another program.
+#[test]
+fn a_child_that_had_already_stopped_is_not_said_to_be_running() {
+    let Some(f) = have("a_child_that_had_already_stopped_is_not_said_to_be_running") else { return };
+    let tool = Path::new(&f.cli).parent().unwrap().parent().unwrap().join("clitool");
+    for (mode, why) in [("leavewalled", "retrace: unsupported: chroot"), ("leavekilled", "no status was written")] {
+        let dir = fresh_dir(mode);
+        let trace = dir.join("t.bin");
+        let b = util::run_bounded(util::bin(), &["record", "--children", "-o", trace.to_str().unwrap(), tool.to_str().unwrap(), mode], &[], BOUND);
+        assert_eq!(b.code, Some(0), "{mode}: {}", b.stderr);
+        assert!(b.stderr.lines().any(|l| l.starts_with("retrace: child ") && l.contains("was not fully recorded") && l.contains(why)),
+            "{mode}: {}", b.stderr);
+        let kids = child_traces(&dir);
+        assert_eq!(kids.len(), 1, "{mode}: {:?}", names_in(&dir));
+        assert_uncollected(&trace, &dir.join(&kids[0]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A run that falls back while another child recorder is still at work leaves nothing running and nothing on disk.
+#[test]
+fn a_run_that_falls_back_beside_a_running_child_leaves_nothing() {
+    let Some(f) = have("a_run_that_falls_back_beside_a_running_child_leaves_nothing") else { return };
+    let dir = fresh_dir("rt-wallbeside");
+    let r = retrace_test(f, "wallbeside", &dir, &[]);
+    let tool = Path::new(&f.cli).parent().unwrap().parent().unwrap().join("clitool");
+    end_native_leftovers(tool.to_str().unwrap());
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert!(r.stderr.lines().any(|l| l.starts_with("retrace: not recorded (a child process, clitool, stopped at: unsupported: bind")),
+        "{}", r.stderr);
+    assert_eq!(running_with(&dir), 0, "no recorder is left");
+    assert_eq!(names_in(&dir), Vec::<String>::new());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A name `retrace test` uses for its own recordings, given by hand: there is no runner, so nothing is stopped.
+#[test]
+fn a_plain_record_to_a_hidden_partial_name_stops_nothing() {
+    let Some(f) = have("a_plain_record_to_a_hidden_partial_name_stops_nothing") else { return };
+    let dir = fresh_dir("plain-hidden");
+    let trace = dir.join(".x.retrace.partial");
+    let a = ["record", "--children", "-o", trace.to_str().unwrap(), &f.cli, "--exact", "orphan", "--test-threads=1"];
+    let b = util::run_bounded(util::bin(), &a, &[("CLITOOL_SPINS", "1000000")], BOUND);
+    assert_eq!(b.code, Some(0), "{}", b.stderr);
+    assert!(b.stderr.lines().any(|l| l.ends_with("it was still running when the program that started it ended")), "{}", b.stderr);
+    let ps = std::process::Command::new("ps").args(["-axo", "state=,command="]).output().expect("run ps");
+    let states: Vec<String> = String::from_utf8_lossy(&ps.stdout).lines().filter(|l| l.contains(dir.to_str().unwrap()))
+        .map(str::to_string).collect();
+    assert!(!states.is_empty() && states.iter().all(|l| !l.trim_start().starts_with('T')), "the child goes on: {states:?}");
+    for _ in 0..3000 {
+        if running_with(&dir) == 0 { break; }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert_eq!(running_with(&dir), 0, "the child ends by itself");
+    assert!(!names_in(&dir).iter().any(|n| n.ends_with(".status")), "{:?}", names_in(&dir));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A server that is left running and had started a program of its own: both recordings are kept.
@@ -820,7 +882,7 @@ fn a_server_left_running_keeps_its_recording_and_its_childs() {
     assert_eq!((parents.len(), kids.len()), (1, 2), "{:?}", names_in(&dir));
     let server = kids.iter().find(|n| n.matches(".child-").count() == 1).unwrap_or_else(|| panic!("{kids:?}"));
     let under = kids.iter().find(|n| n.matches(".child-").count() == 2).unwrap_or_else(|| panic!("{kids:?}"));
-    assert_left_running(&dir.join(&parents[0]), &dir.join(server));
+    assert_uncollected(&dir.join(&parents[0]), &dir.join(server));
     // Its own child's parent has no ending, so nothing shows what became of it: today's words.
     let v = summary_json(&dir.join(under));
     assert_eq!(v["ended"]["kind"], "stopped", "{v}");
@@ -860,7 +922,7 @@ fn explain_names_the_line_of_a_server_that_was_left_running() {
     nothing_left(&dir);
     let (parents, kids) = families(&dir);
     assert_eq!((parents.len(), kids.len()), (1, 1), "{:?}", names_in(&dir));
-    assert_left_running(&dir.join(&parents[0]), &dir.join(&kids[0]));
+    assert_uncollected(&dir.join(&parents[0]), &dir.join(&kids[0]));
     let _ = std::fs::remove_dir_all(&dir);
     remove_fixture_copy(&src);
 }

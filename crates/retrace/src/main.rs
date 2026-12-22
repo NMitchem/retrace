@@ -526,7 +526,12 @@ fn record(a: &[String]) -> i32 {
             let code = finish(s.fall_throughs, &s.outcome, quiet);
             // M63b: read the children's statuses, keep their traces (unless this recording is itself a partial)
             // and say which were not fully recorded.
-            let gaps = childrec::finish_children(&abs_out, &s.children);
+            let gaps = childrec::finish_children(&abs_out, &s.children, childrec::End {
+                // Only the run's own recorder has the variable: it is not the program's, so no child recorder gets it.
+                runner: std::env::var("RETRACE_RUNNER").ok().and_then(|p| p.parse().ok()),
+                program_ended: matches!(s.outcome, retrace_core::Outcome::Exit { .. } | retrace_core::Outcome::Crash { .. }
+                    | retrace_core::Outcome::Signal { .. }),
+            });
             if !quiet { for g in &gaps { say(&g.line()); } }
             let skipped = s.unrecorded.iter().filter(|u| u.2 == "skipped").count();
             if r.child { childrec::exit_like(&s.outcome, r.status.as_deref(), &gaps) }
@@ -608,7 +613,7 @@ fn replay(a: &[String]) -> i32 {
     if let Err(code) = host_pin(trace) { return code; }
     match retrace_core::replay_opts(Path::new(trace), Some(Box::new(LiveOutput::default()))) {
         Ok(mut r) => {
-            // M66 (D9): the incomplete line of a process its parent killed, or left running, says so, in place of `landmark <n> (pc <hex>)`.
+            // M66 (D9): the incomplete line of a process its parent killed, or neither stopped nor collected, says so, in place of `landmark <n> (pc <hex>)`.
             // `ending::ended_with` decides, as it does for `debug` and the gdbserver.
             if let Some(at) = ending::replay_by_parent(Path::new(trace), &r.outcome) {
                 r.outcome = retrace_core::Outcome::Incomplete(at);
