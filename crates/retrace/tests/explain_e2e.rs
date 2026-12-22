@@ -375,8 +375,7 @@ fn a_byte_at_the_end_of_a_long_copy_is_the_programs_constant() {
     assert!(text.lines().any(|l| l == said), "{said}:\n{text}");
 }
 
-/// The C library's functions that copy a string find its end first, and read its last bytes at an address made of that length. The byte is the program's
-/// constant whichever of them copied it.
+/// The byte is the program's constant whichever of the C library's functions that copy a string copied it.
 #[test]
 fn a_byte_copied_by_the_c_library_is_the_programs_constant() {
     if !lldb_runs() { util::announce("SKIPPED a_byte_copied_by_the_c_library_is_the_programs_constant: lldb did not run. This gate did NOT run."); return; }
@@ -422,7 +421,8 @@ fn a_lone_digit_is_one_of_the_number_that_was_written() {
 }
 
 /// The program writes 107 as text with a table of its own, and nothing copies the text in one piece, so the number is in no block that says where it ends: it is
-/// in the text itself, whether the character was read there, or was read one byte at a time from a pipe that the text was written to. `strcpy`, which copied it in the last, has no length among its arguments.
+/// in the text itself, whether the character was read there, or was read one byte at a time from a pipe that the text was written to. In the last mode `strcpy`
+/// copied the text, which has no length among its arguments.
 #[test]
 fn a_lone_digit_is_one_of_the_number_in_the_text_it_was_written_in() {
     if !lldb_runs() { util::announce("SKIPPED a_lone_digit_is_one_of_the_number_in_the_text_it_was_written_in: lldb did not run. This gate did NOT run."); return; }
