@@ -294,6 +294,8 @@ pub struct Needs {
     pub regs: Vec<(u8, u64)>,
     /// They are all the same bits of one register, handed on as they were.
     pub straight: bool,
+    /// They are bits of one register, side by side as they were there, and nothing was computed from them: they were moved, to the same place or another.
+    pub moved: bool,
     /// The instruction itself makes some of them 1, or all of them what they are, though it may read registers.
     pub fixed: bool,
     /// They were handed on into a register that others were put in beside them, as a member of a bitfield is.
@@ -309,14 +311,14 @@ pub fn needs(word: u32, nzcv: u8, x: &[u64; 32], wanted: u64, of: &mut dyn FnMut
     let width = width_of(word);
     let bits = wanted & low(width);
     let mut regs: Vec<(u8, u64)> = Vec::new();
-    let (mut straight, mut fixed, mut packed) = (false, false, false);
+    let (mut straight, mut moved, mut fixed, mut packed) = (false, false, false, false);
     let op = op(word, nzcv, &mut |r| Some(if r == 31 { 0 } else { x[usize::from(r)] }))?;
     // The lowest bits of a sum are made of as many of its operands' whatever the code makes of those, and to find that out takes a look at the steps before.
     let number = matches!(op, Op::Sum { .. }) && bits & bits.wrapping_add(1) == 0;
     let mut nothing = |_| Known::default();
     let of: &mut dyn FnMut(u8) -> Known = if number { &mut nothing } else { of };
     match op {
-        Op::Code(_) => return Some(Needs { regs, straight, fixed, packed }),
+        Op::Code(_) => return Some(Needs { regs, straight, moved, fixed, packed }),
         Op::Logical { how, a, b, not } => {
             let (ka, kb) = (a.known(width, of), b.known(width, of));
             let kb = if not { kb.not() } else { kb };
@@ -333,6 +335,10 @@ pub fn needs(word: u32, nzcv: u8, x: &[u64; 32], wanted: u64, of: &mut dyn FnMut
             fixed = how == Logic::Or && matches!(b, Operand::Word(_)) && kb.ones & bits != 0;
             let (of_a, of_b) = (handed_on(a, left_a, wanted) && left_b & !nothing_b == 0, handed_on(b, left_b, wanted) && !not && left_a & !nothing_a == 0);
             straight = of_a || of_b;
+            // Of all that is wanted, and not of what is left of it: a 0 that the other operand is known to give is not this one's. A register beside itself is
+            // no other operand.
+            let apart = !matches!((a, b), (Operand::Field { reg: a, .. }, Operand::Field { reg: b, .. } | Operand::Turned { reg: b, .. }) if a == b);
+            moved = apart && (went_through(a, bits, wanted) && bits & !nothing_b == 0 || went_through(b, bits, wanted) && !not && bits & !nothing_a == 0);
             packed = how == Logic::Or && (of_a && nothing_b != low(width) || of_b && nothing_a != low(width));
         }
         Op::Sum { a, b, minus } => {
@@ -353,11 +359,13 @@ pub fn needs(word: u32, nzcv: u8, x: &[u64; 32], wanted: u64, of: &mut dyn FnMut
             field.reads(bits & !kept, width, of, &mut regs);
             fixed = matches!(field, Operand::Word(v) if v & bits & !kept != 0);
             straight = bits == wanted && bits & !kept == 0 || handed_on(field, bits & !kept, wanted);
+            moved = bits == wanted && bits & !kept == 0 || went_through(field, bits & !kept, wanted);
             packed = straight;
         }
         Op::Swap { reg, by } => regs.push((reg, by(bits) & low(width))),
-        Op::Taken { of: operand, by, .. } => {
+        Op::Taken { of: operand, by, not } => {
             operand.reads(bits, width, of, &mut regs);
+            moved = word >> 24 & 0x1f != 0b11010 && !not && went_through(operand, bits, wanted);
             // Which side a select takes, and how far a register shifts, is a choice: neither only hands bits on.
             straight = word >> 24 & 0x1f != 0b11010 && handed_on(operand, bits, wanted);
             // How far does not matter to the last bit of an arithmetic shift, which is the sign.
@@ -368,7 +376,7 @@ pub fn needs(word: u32, nzcv: u8, x: &[u64; 32], wanted: u64, of: &mut dyn FnMut
     regs.retain(|&(r, bits)| r != 31 && bits != 0);
     let mut one: Vec<(u8, u64)> = Vec::new();
     for (r, bits) in regs { match one.iter_mut().find(|(have, _)| *have == r) { Some((_, all)) => *all |= bits, None => one.push((r, bits)) } }
-    Some(Needs { fixed: fixed || one.is_empty(), straight: straight && one.len() == 1, packed, regs: one })
+    Some(Needs { fixed: fixed || one.is_empty(), straight: straight && one.len() == 1, moved: moved && one.len() == 1, packed, regs: one })
 }
 
 /// What is left to want of two operands: nothing of one that by the code adds nothing in the bits wanted of it, beside one that has data there. Of two that are
@@ -377,6 +385,9 @@ fn beside(a: u64, ka: Known, nothing_a: u64, b: u64, kb: Known, nothing_b: u64) 
     let data = |bits: u64, k: Known| bits & !k.all() != 0;
     if a & !nothing_a == 0 && data(b, kb) { (0, b) } else if b & !nothing_b == 0 && data(a, ka) { (a, 0) } else { (a, b) }
 }
+
+/// Whether the `wanted` bits of the result, all of them the operand's `bits`, are bits of its register, and none the copy of a sign.
+fn went_through(of: Operand, bits: u64, wanted: u64) -> bool { bits == wanted && bits != 0 && matches!(of, Operand::Field { len, to, .. } if bits & !up(low(len), to) == 0) }
 
 /// Whether the `wanted` bits of the result, all of them the operand's `bits`, are the same bits of its register.
 fn handed_on(of: Operand, bits: u64, wanted: u64) -> bool {

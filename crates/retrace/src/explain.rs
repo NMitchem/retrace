@@ -4,7 +4,7 @@
 
 use crate::a64::{decode, effective_address, writes_back, Insn, Reg};
 use crate::json::J;
-use crate::slice::{span, written_otherwise, written_v};
+use crate::slice::{moved, span, widened, written_otherwise, written_v};
 
 /// The size of a value of a primitive Rust type, as a last-write watch needs it; `None` for anything else.
 pub fn primitive_size(rust_type: &str) -> Option<u64> {
@@ -505,10 +505,12 @@ pub(crate) fn loads_x(word: u32, r: u8) -> bool {
 /// copies and moves to the memory they were read from, or to the instruction that computed them. The window's
 /// instructions all ran on one thread, in order.
 ///
-/// `spots` gets where it followed the value through, last first, each with the step before which it lay there: the memory that a load read, a register that
-/// a move copied, and the register that the instruction which computed it left it in. The memory that the walk ends at, which nothing in the window wrote,
-/// is not among them.
-pub fn walk(steps: &[Step], s: usize, a0: u64, size: u64, spots: &mut Vec<(usize, Spot)>) -> Result<Walk, String> {
+/// A number that a step widened is whole in fewer bytes before it, and is followed in those: the answer comes with how many bytes there are where it ends.
+///
+/// `spots` gets where it followed the value through, last first, each with the step before which it lay there and in how many bytes: the memory that a load
+/// read, a register that a move copied, and the register that the instruction which computed it left it in. The memory that the walk ends at, which nothing in
+/// the window wrote, is not among them.
+pub fn walk(steps: &[Step], s: usize, a0: u64, mut size: u64, spots: &mut Vec<(usize, Spot, u64)>) -> Result<(Walk, u64), String> {
     let Insn::Store { regs, .. } = decode(steps[s].word) else { return Err("the write is not a store retrace decodes".into()) };
     let ea = effective_address(&decode(steps[s].word), &steps[s].x).ok_or("a store's address could not be formed")?;
     let mut loc = None;
@@ -516,14 +518,14 @@ pub fn walk(steps: &[Step], s: usize, a0: u64, size: u64, spots: &mut Vec<(usize
         if ea + o <= a0 && a0 + size <= ea + o + b { loc = Some(Loc { reg: r, off: a0 - (ea + o) }); }
     }
     let Some(mut loc) = loc else { return Err("the store does not cover the value".into()) };
-    if loc.reg == Reg::X(31) { return Ok(Walk::Computed { at: s }); } // the zero register
+    if loc.reg == Reg::X(31) { return Ok((Walk::Computed { at: s }, size)); } // the zero register
     // The first earlier store to memory that is not a local slot of the storing function (a spill): where the value
     // was written, if what follows it turns out to be computed rather than copied again.
-    let mut first: Option<(u64, usize)> = None;
-    let end = |first: Option<(u64, usize)>, w: Walk| match first { Some((addr, at)) => Walk::Mem { addr, at }, None => w };
-    let computed = |spots: &mut Vec<(usize, Spot)>, first, loc: Loc, at: usize| {
-        spots.push((at + 1, Spot::Reg(loc)));
-        Ok(end(first, Walk::Computed { at }))
+    let mut first: Option<(u64, usize, u64)> = None;
+    let end = |first: Option<(u64, usize, u64)>, w: Walk, size: u64| match first { Some((addr, at, size)) => (Walk::Mem { addr, at }, size), None => (w, size) };
+    let computed = |spots: &mut Vec<(usize, Spot, u64)>, first, loc: Loc, size: u64, at: usize| {
+        spots.push((at + 1, Spot::Reg(loc), size));
+        Ok(end(first, Walk::Computed { at }, size))
     };
     let mut i = s;
     while i > 0 {
@@ -532,7 +534,9 @@ pub fn walk(steps: &[Step], s: usize, a0: u64, size: u64, spots: &mut Vec<(usize
         match &insn {
             Insn::Load { regs, base, .. } => {
                 if let Some(&(_, o, b)) = laid_out(regs).iter().find(|(r, _, _)| *r == loc.reg && *r != Reg::X(31)) {
-                    if loc.off + size > b { return computed(spots, first, loc, i); }
+                    let filled = b.saturating_sub(loc.off);
+                    if !widened(steps, i, loc, filled, size) { return computed(spots, first, loc, size, i); }
+                    size = size.min(filled);
                     let ea = effective_address(&insn, &steps[i].x).ok_or("a load's address could not be formed")?;
                     let a = ea + o + loc.off;
                     // The latest earlier store to those bytes: a spill or a copy, followed; a partial one, stopped at.
@@ -543,7 +547,7 @@ pub fn walk(steps: &[Step], s: usize, a0: u64, size: u64, spots: &mut Vec<(usize
                         // `st1`, `dc zva`) may have changed these bytes: stop, and let `last-write` decide.
                         let w = steps[j].word;
                         if matches!(prior, Insn::Other) && ((w >> 25) & 5 == 4 || w & 0xffff_ffe0 == 0xd50b_7420) {
-                            return Ok(Walk::Mem { addr: a, at: i });
+                            return Ok((Walk::Mem { addr: a, at: i }, size));
                         }
                         let Insn::Store { regs: sr, .. } = &prior else { continue };
                         let Some(sea) = effective_address(&prior, &steps[j].x) else { continue };
@@ -565,43 +569,41 @@ pub fn walk(steps: &[Step], s: usize, a0: u64, size: u64, spots: &mut Vec<(usize
                             };
                             let fp = st.x[29];
                             let local = sp <= sea && fp >= sp && sea < fp.saturating_add(16);
-                            if first.is_none() && !local { first = Some((a, i)); }
-                            spots.push((i, Spot::Mem(a)));
-                            if l.reg == Reg::X(31) { return Ok(end(first, Walk::Computed { at: j })); }
+                            if first.is_none() && !local { first = Some((a, i, size)); }
+                            spots.push((i, Spot::Mem(a), size));
+                            if l.reg == Reg::X(31) { return Ok(end(first, Walk::Computed { at: j }, size)); }
                             (i, loc) = (j, l);
                         }
-                        None => return Ok(Walk::Mem { addr: a, at: i }),
+                        None => return Ok((Walk::Mem { addr: a, at: i }, size)),
                     }
                     continue;
                 }
-                if writes_back(&insn) && loc.reg == Reg::X(*base) { return computed(spots, first, loc, i); }
+                if writes_back(&insn) && loc.reg == Reg::X(*base) { return computed(spots, first, loc, size, i); }
             }
             Insn::Store { base, .. } => {
-                if writes_back(&insn) && loc.reg == Reg::X(*base) { return computed(spots, first, loc, i); }
+                if writes_back(&insn) && loc.reg == Reg::X(*base) { return computed(spots, first, loc, size, i); }
             }
-            Insn::Mov { rd, rm, bytes } => {
-                // Register 31 is the stack pointer here, whose value is an address, or the zero register, which made a float's 0: neither is a copy. Nor are
-                // the bytes above the ones that a narrower move copies: it made them, and they are 0.
-                if *rd == loc.reg {
-                    if *rm == Reg::X(31) || loc.off + size > u64::from(*bytes) { return computed(spots, first, loc, i); }
-                    loc.reg = *rm;
-                    spots.push((i, Spot::Reg(loc)));
-                }
+            Insn::Mov { .. } | Insn::Other => {
+                let wrote = match (&insn, loc.reg) {
+                    (Insn::Mov { rd, .. }, reg) => *rd == reg,
+                    (_, Reg::X(r)) => computes_x(steps[i].word, r) || written_otherwise(steps, i, r),
+                    (_, Reg::V(r)) => written_v(steps[i].word, r) & span(loc.off, loc.off + size) != 0,
+                };
+                if !wrote { continue; }
+                let Some((from, whole)) = moved(steps, i, loc, size) else { return computed(spots, first, loc, size, i) };
+                (loc, size) = (from, whole);
+                spots.push((i, Spot::Reg(loc), size));
             }
-            Insn::Other => match loc.reg {
-                Reg::X(r) => if computes_x(steps[i].word, r) || written_otherwise(steps, i, r) { return computed(spots, first, loc, i); },
-                Reg::V(r) => if written_v(steps[i].word, r) & span(loc.off, loc.off + size) != 0 { return computed(spots, first, loc, i); },
-            },
         }
     }
-    Ok(end(first, Walk::Before))
+    Ok(end(first, Walk::Before, size))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn walk(steps: &[Step], s: usize, a0: u64, size: u64) -> Result<Walk, String> { super::walk(steps, s, a0, size, &mut Vec::new()) }
+    fn walk(steps: &[Step], s: usize, a0: u64, size: u64) -> Result<Walk, String> { super::walk(steps, s, a0, size, &mut Vec::new()).map(|(w, _)| w) }
 
     /// What is not followed wrote the register though it wrote what was there.
     #[test]
@@ -879,14 +881,19 @@ mod tests {
         // ldrb w0, [x8]; strb w0, [sp, #8]; ldrb w1, [sp, #8]; strb w1, [x1]; ldrb w2, [x1]; strb w2, [x0]
         let w = steps(&[0x3940_0100, 0x3900_23e0, 0x3940_23e1, 0x3900_0021, 0x3940_0022, 0x3900_0002], |_, _| {});
         let mut spots = Vec::new();
-        assert_eq!(super::walk(&w, 5, 0x7000, 1, &mut spots), Ok(Walk::Mem { addr: 0x9000, at: 0 }));
-        assert_eq!(spots, [(4, Spot::Mem(0x5000)), (2, Spot::Mem(0x2_0008))], "each the step that read it and the address, last first; not what nothing in the window wrote");
+        assert_eq!(super::walk(&w, 5, 0x7000, 1, &mut spots), Ok((Walk::Mem { addr: 0x9000, at: 0 }, 1)));
+        assert_eq!(spots, [(4, Spot::Mem(0x5000), 1), (2, Spot::Mem(0x2_0008), 1)], "each the step that read it and the address, last first; not what nothing in the window wrote");
         // add x9, x9, #1; mov x3, x9; fmov d1, x3; str d1, [x0]: the register each move copied from, and the one that was computed, after the step that did
         let w = steps(&[0x9100_0529, 0xaa09_03e3, 0x9e67_0061, 0xfd00_0001], |_, _| {});
         let in_x = |r, off| Spot::Reg(Loc { reg: Reg::X(r), off });
         let mut spots = Vec::new();
-        assert_eq!(super::walk(&w, 3, 0x7004, 4, &mut spots), Ok(Walk::Computed { at: 0 }));
-        assert_eq!(spots, [(2, in_x(3, 4)), (1, in_x(9, 4)), (1, in_x(9, 4))]);
+        assert_eq!(super::walk(&w, 3, 0x7004, 4, &mut spots), Ok((Walk::Computed { at: 0 }, 4)));
+        assert_eq!(spots, [(2, in_x(3, 4), 4), (1, in_x(9, 4), 4), (1, in_x(9, 4), 4)]);
+        // add w9, w9, #1; mov w3, w9; str x3, [x0]: the number is widened by the move, and is in four bytes before it
+        let w = steps(&[0x1100_0529, 0x2a09_03e3, 0xf900_0003], |i, x| if i > 0 { (x[9], x[3]) = (5, 5) });
+        let mut spots = Vec::new();
+        assert_eq!(super::walk(&w, 2, 0x7000, 8, &mut spots), Ok((Walk::Computed { at: 0 }, 4)));
+        assert_eq!(spots, [(1, in_x(9, 0), 4), (1, in_x(9, 0), 4)]);
     }
 
     #[test]
@@ -989,7 +996,9 @@ mod tests {
             let w = steps(&[0x3dc0_0101, word, 0x3d80_0001], |_, _| {});
             for lane in 0..4 {
                 let there = Walk::Mem { addr: 0x9000 + 4 * lane, at: 0 };
-                assert_eq!(walk(&w, 2, 0x7000 + 4 * lane, 4), Ok(if written >> lane & 1 == 1 { Walk::Computed { at: 1 } } else { there }), "{asm}: lane {lane}");
+                // A lane that was moved there came from a register that nothing in the window filled.
+                let wrote = if crate::a64::lane_move(word).is_some() { Walk::Before } else { Walk::Computed { at: 1 } };
+                assert_eq!(walk(&w, 2, 0x7000 + 4 * lane, 4), Ok(if written >> lane & 1 == 1 { wrote } else { there }), "{asm}: lane {lane}");
             }
             // Eight bytes, of which the word may have written half
             assert_eq!(walk(&w, 2, 0x7000, 8), Ok(if written & 3 != 0 { Walk::Computed { at: 1 } } else { Walk::Mem { addr: 0x9000, at: 0 } }), "{asm}: the lower half");
@@ -998,7 +1007,8 @@ mod tests {
 
     #[test]
     fn walk_follows_a_copy_only_through_the_bytes_that_it_copies() {
-        // How many bytes the word copies from x3 or v1, which were loaded from 0x9000, or from there itself; what it fills above them is its own: zeros, or a sign.
+        // How many bytes the word copies from x3 or v1, which were loaded from 0x9000, or from there itself; what it fills above them is its own: zeros, or a sign,
+        // here a 0 too. A number that is wider than that is whole in the bytes it copies.
         let (from_x, from_v) = (0xf940_0103u32, 0x3dc0_0101u32); // ldr x3, [x8]; ldr q1, [x8]
         for (first, word, copied, asm) in [
             (Some(from_x), 0xaa03_03e9u32, 8u64, "mov x9, x3"), (Some(from_x), 0x2a03_03e9, 4, "mov w9, w3"), (Some(from_x), 0x9100_0069, 8, "add x9, x3, #0"),
@@ -1014,11 +1024,55 @@ mod tests {
             let (w, at) = (steps(&words, |_, _| {}), words.len() - 2);
             for size in [1u64, 2, 4, 8] {
                 for off in (0..if to_v { 16 } else { 8 }).step_by(size as usize) {
-                    let expected = if off + size <= copied { Walk::Mem { addr: 0x9000 + off, at: 0 } } else { Walk::Computed { at } };
-                    assert_eq!(walk(&w, at + 1, 0x7000 + off, size), Ok(expected), "{asm}: {size} bytes from byte {off}");
+                    let expected = if off < copied { (Walk::Mem { addr: 0x9000 + off, at: 0 }, size.min(copied - off)) } else { (Walk::Computed { at }, size) };
+                    assert_eq!(super::walk(&w, at + 1, 0x7000 + off, size, &mut Vec::new()), Ok(expected), "{asm}: {size} bytes from byte {off}");
                 }
             }
         }
+    }
+
+    /// A step that widens a number, or puts it in a register beside another, does not compute it. One that cuts it does.
+    #[test]
+    fn walk_follows_a_number_that_was_widened_or_packed() {
+        const MINUS_7: u64 = -7i64 as u64;
+        // ldr x3, [x8]; <word>; str x9, [x0]: x3 before the word and x9 after it, the bytes followed, and where in x3 they were and how many of them
+        for (word, before, after, (off, size), there, asm) in [
+            (0x9340_7c69u32, 0xffff_fff9u64, MINUS_7, (0u64, 8u64), Some((0u64, 4u64)), "sxtw x9, w3"), (0x9340_7c69, MINUS_7, MINUS_7, (0, 8), Some((0, 4)), "sxtw x9, w3, of 64 bits"),
+            (0x9340_7c69, 7, 7, (0, 8), Some((0, 4)), "sxtw x9, w3, of 7"), (0x9340_7c69, 1 << 32 | 7, 7, (0, 8), None, "sxtw x9, w3, which cuts a number"),
+            (0x1300_1c69, 0xf9, 0xffff_fff9, (0, 4), Some((0, 1)), "sxtb w9, w3"), (0x1300_1c69, 0xf9, 0xffff_fff9, (0, 8), None, "sxtb w9, w3, as 64 bits, where it is 4294967289"),
+            (0x9240_1c69, 7, 7, (0, 8), Some((0, 1)), "and x9, x3, #0xff"), (0x9240_1c69, 0x107, 7, (0, 8), None, "and x9, x3, #0xff, which cuts a number"),
+            (0x2a03_03e9, 7, 7, (0, 8), Some((0, 4)), "mov w9, w3"), (0x2a03_03e9, 1 << 32 | 7, 7, (0, 8), None, "mov w9, w3, which cuts a number"),
+            (0x2a03_03e9, 1 << 32 | 7, 7, (0, 4), Some((0, 4)), "mov w9, w3, of a lower half"),
+            (0xaa04_8069, 7, 7, (0, 4), Some((0, 4)), "orr x9, x3, x4, lsl #32: the lower"), (0xaa03_8089, 7, 7 << 32, (4, 4), None, "orr x9, x4, x3, lsl #32: the upper, which could be of x4 too"),
+            (0xaa03_0089, 7, 7, (0, 4), None, "orr x9, x4, x3, which could be of both"),
+            (0xb360_7c69, 7, 7 << 32, (4, 4), Some((0, 4)), "bfi x9, x3, #32, #32"), (0xd360_fc69, 7 << 32, 7, (0, 4), None, "lsr x9, x3, #32, which takes a part out"),
+            (0x9100_0469, 6, 7, (0, 8), None, "add x9, x3, #1"), (0x9100_0469, 0x700, 0x701, (1, 1), None, "add x9, x3, #1, and a byte it left alone"),
+            (0x9b03_7c69, 1, 1, (0, 8), None, "mul x9, x3, x3"), (0xdac0_1069, 0, 64, (0, 8), None, "clz x9, x3"), (0xaa23_03e9, !7, 7, (0, 8), None, "mvn x9, x3"),
+            (0x9a84_0069, 7, 7, (0, 8), None, "csel x9, x3, x4, eq"), (0xdac0_0c69, 0, 0, (0, 8), None, "rev x9, x3"),
+        ] {
+            let w = steps(&[0xf940_0103, word, 0xf900_0009], |i, x| (x[3], x[9]) = (if i > 0 { before } else { 0 }, if i > 1 { after } else { 0 }));
+            let expected = there.map_or((Walk::Computed { at: 1 }, size), |(at, size)| (Walk::Mem { addr: 0x9000 + at, at: 0 }, size));
+            assert_eq!(super::walk(&w, 2, 0x7000 + off, size, &mut Vec::new()), Ok(expected), "{asm}");
+        }
+        // ldr x3, [x8]; mov w4, w5; orr x9, x4, x3, lsl #32; str x9, [x0]: the upper, where x4 has nothing
+        let w = steps(&[0xf940_0103, 0x2a05_03e4, 0xaa03_8089, 0xf900_0009], |i, x| (x[3], x[9]) = (if i > 0 { 7 } else { 0 }, if i > 2 { 7 << 32 } else { 0 }));
+        assert_eq!(super::walk(&w, 3, 0x7004, 4, &mut Vec::new()), Ok((Walk::Mem { addr: 0x9000, at: 0 }, 4)));
+        // ldr q1, [x8]; <word>; str q9 or x9, [x0]: lanes
+        for (word, (off, size), there, asm) in [
+            (0x6e0c_4429u32, (4u64, 4u64), Some((8u64, 4u64)), "mov v9.s[1], v1.s[2]"), (0x6e0c_4429, (5, 2), Some((9, 2)), "mov v9.s[1], v1.s[2], of a part"),
+            (0x6e0c_4429, (4, 8), None, "mov v9.s[1], v1.s[2], and a lane beside it"), (0x4e0c_0429, (8, 4), Some((4, 4)), "dup v9.4s, v1.s[1]"),
+            (0x4e0c_0429, (0, 8), None, "dup v9.4s, v1.s[1], two of them"), (0x0e0c_0429, (4, 4), Some((4, 4)), "dup v9.2s, v1.s[1]"), (0x0e0c_0429, (8, 4), None, "dup v9.2s, v1.s[1], above it"), (0x5e0c_0429, (0, 8), Some((4, 4)), "mov s9, v1.s[1]"),
+            (0x0e0c_3c29, (0, 8), Some((4, 4)), "umov w9, v1.s[1]"), (0x9eae_0029, (0, 8), Some((8, 8)), "fmov x9, v1.d[1]"), (0x0e0b_2c29, (0, 4), Some((5, 1)), "smov w9, v1.b[5]"),
+        ] {
+            let store = if matches!(crate::a64::lane_move(word).unwrap().rd, Reg::V(_)) { 0x3d80_0009 } else { 0xf900_0009 };
+            let w = steps(&[0x3dc0_0101, word, store], |_, _| {});
+            let expected = there.map_or((Walk::Computed { at: 1 }, size), |(at, size)| (Walk::Mem { addr: 0x9000 + at, at: 0 }, size));
+            assert_eq!(super::walk(&w, 2, 0x7000 + off, size, &mut Vec::new()), Ok(expected), "{asm}");
+        }
+        // ldrsb w9, [x8]; str x9, [x0]: below zero, a 32-bit number, which is not the byte's
+        let w = steps(&[0x39c0_0109, 0xf900_0009], |i, x| if i > 0 { x[9] = 0xffff_fff9 });
+        assert_eq!(super::walk(&w, 1, 0x7000, 8, &mut Vec::new()), Ok((Walk::Computed { at: 0 }, 8)));
+        assert_eq!(super::walk(&w, 1, 0x7000, 4, &mut Vec::new()), Ok((Walk::Mem { addr: 0x9000, at: 0 }, 1)));
     }
 
     #[test]

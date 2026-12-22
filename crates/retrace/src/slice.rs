@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::a64::{decode, effective_address, lane_move, sext, structures, writes_back, Addr, Fills, Insn, LaneMove, Reg};
 use crate::bits::{computes, holds, known_of, logical_immediate, low, needs, Known};
-use crate::explain::{computes_x, laid_out, loads_x, Step};
+use crate::explain::{computes_x, laid_out, loads_x, Loc, Step};
 use crate::made::Num;
 
 /// Bytes `lo..hi` of `reg`.
@@ -725,6 +725,65 @@ pub(crate) fn written_otherwise(steps: &[Step], i: usize, r: u8) -> bool {
     changed || loads_x(w, r) || to_fixed_point(w) && w & 31 == u32::from(r) || r == 30 && links(w)
 }
 
+/// Whether the `size` bytes at `at`, in a register that step `i` filled, are a number that is whole in the lowest `filled` of them: above those the step left
+/// zeros, or copies of the last bit.
+pub(crate) fn widened(steps: &[Step], i: usize, at: Loc, filled: u64, size: u64) -> bool {
+    if filled >= size { return true; }
+    if filled == 0 { return false; }
+    // Above what is moved or loaded into a SIMD&FP register are zeros.
+    let Reg::X(r) = at.reg else { return true };
+    let Some(left) = steps.get(i + 1).map(|next| next.x[usize::from(r)] >> (8 * at.off)) else { return false };
+    let above = (left & byte_mask(size)) >> (8 * filled);
+    above == 0 || above == byte_mask(size - filled) && left >> (8 * filled - 1) & 1 == 1
+}
+
+/// Where the `size` bytes at `to`, which step `i` wrote, were before it, when it only moved them, and how many of them: fewer where the step widened a number.
+/// `None` where it computed them, or cut the number that they were, or where they were not together.
+pub(crate) fn moved(steps: &[Step], i: usize, to: Loc, size: u64) -> Option<(Loc, u64)> {
+    let step = &steps[i];
+    let (from, filled) = if let Insn::Mov { rm, bytes, .. } = decode(step.word) {
+        (Loc { reg: rm, off: to.off }, u64::from(bytes).saturating_sub(to.off))
+    } else if let Some(m) = lane_move(step.word) {
+        let lane = u64::from(m.size);
+        let off = match m.fills {
+            Fills::Lane(at) => to.off.checked_sub(at.into())?,
+            Fills::Every(filled) => if to.off < filled.into() { to.off % lane } else { return None },
+            Fills::Low | Fills::Signed(_) => to.off,
+        };
+        let filled = lane.saturating_sub(off);
+        // What is above a lane that others lie beside is another's.
+        if filled < size && matches!(m.fills, Fills::Lane(_) | Fills::Every(_)) { return None; }
+        (Loc { reg: m.rn, off: u64::from(m.from) + off }, filled)
+    } else {
+        field_moved(steps, i, to, size)?
+    };
+    // Register 31 is the stack pointer here, whose value is an address, or the zero register.
+    if from.reg == Reg::X(31) || !widened(steps, i, to, filled, size) { return None; }
+    if filled >= size { return Some((from, size)); }
+    // What the step left behind above the bytes that it moved has to be the number's as well: zeros, or the sign of one that is still below zero. What a
+    // SIMD&FP register held is not known.
+    let negative = matches!(to.reg, Reg::X(r) if steps[i + 1].x[usize::from(r)] >> (8 * (to.off + size) - 1) & 1 == 1);
+    let left_behind = match from.reg { Reg::X(r) => (step.x[usize::from(r)] as i64).checked_shr(8 * (from.off + filled) as u32).unwrap_or(0), Reg::V(_) => 0 };
+    (left_behind == 0 || left_behind == -1 && negative).then_some((from, filled))
+}
+
+/// `moved` for a general register that integer data processing wrote: a field put beside others, or an extension. A field that is taken down out of a word is
+/// a step of its own, and so is what a comparison or a shift by a register chose.
+fn field_moved(steps: &[Step], i: usize, to: Loc, size: u64) -> Option<(Loc, u64)> {
+    let step = &steps[i];
+    if !matches!(to.reg, Reg::X(r) if computes_x(step.word, r)) { return None; }
+    let made_of = |lo, hi| needs(step.word, step.nzcv, &step.x, span(lo, hi) as u64, &mut |r| known_before(steps, i, r, KNOWN_DEPTH));
+    std::iter::once(size).chain([4, 2, 1].into_iter().filter(|&n| n < size)).find_map(|n| {
+        let of = made_of(to.off, to.off + n).filter(|of| of.moved)?;
+        let &[(reg, bits)] = of.regs.as_slice() else { return None };
+        let off = u64::from(bits.trailing_zeros() / 8);
+        if off > to.off || u128::from(bits) != span(off, off + n) { return None; }
+        // Above them the step makes zeros, or copies of the last bit.
+        let alone = n == size || made_of(to.off + n, to.off + size)?.regs.iter().all(|&of| of == (reg, 1 << (8 * (off + n) - 1)));
+        alone.then_some((Loc { reg: Reg::X(reg), off }, n))
+    })
+}
+
 /// The bits of SIMD&FP register `r` that a word writes which `decode` does not know: the bytes it leaves as they were are not its.
 pub(crate) fn written_v(w: u32, r: u8) -> u128 {
     let lane = |first: u8, size: u8| span(first.into(), u64::from(first) + u64::from(size));
@@ -1048,7 +1107,9 @@ pub fn maker(steps: &[Step], trace: &Trace) -> Option<usize> {
     let mut walk = Walk { steps, n: &Num { neg: false, abs: 0 }, looks: 0, depth: 0, done: HashMap::new(), made: HashMap::new(), neutral: HashMap::new() };
     while let Some(Held::Step(j)) = walk.made(at, reg, bits) {
         maker = Some(j);
-        let Some(earlier) = walk.passed_on(j, bits) else { break };
+        // An extension with the sign of a number below zero passes it on in more bits.
+        let extends = steps[j].word & 0xffc0_0000 == 0x9340_0000;
+        let Some(earlier) = walk.passed_on(j, bits).or_else(|| if extends { walk.kept_by_code(j).map(|reg| (j, reg)) } else { None }) else { break };
         (at, reg) = earlier;
     }
     maker
@@ -4373,6 +4434,12 @@ mod tests {
         // ldr w9, [x1, #4]; ldr w8, [x1]; add w8, w8, w9; and w8, w8, #0xffff; sxtw x8, w8; add x8, x8, xzr: changes of width and a 0 of the code's hand it on
         let widened = [(0xb940_0429, &[(1, 0x9000)][..]), (0xb940_0028, &[(9, 3)]), (0x0b09_0108, &[(8, 4)]), (0x1200_3d08, &[(8, 7)]), (0x9340_7d08, &[]), (0x8b1f_0108, &[]), (NOP, &[])];
         assert_eq!(maker_of(&widened, 32), Some(2));
+        // ldr w8, [x1]; sub w8, w8, #1; sxtw x8, w8: a number below zero in more bits; and one that the extension cut
+        let below_zero = |left: u64| [(0xb940_0028, &[(1, 0x9000)][..]), (0x5100_0508, &[(8, 0xffff_fffa)]), (0x9340_7d08, &[(8, left)]), (NOP, &[(8, -7i64 as u64)])].map(|(w, x)| (w, x.to_vec()));
+        for (left, made) in [(0xffff_fff9, 1), (0x5_ffff_fff9, 2)] {
+            let w = below_zero(left);
+            assert_eq!(maker_of(&w.iter().map(|(w, x)| (*w, x.as_slice())).collect::<Vec<_>>(), 64), Some(made), "{left:#x}");
+        }
         // The same of a sum past 16 bits: the mask cuts the register, and the two bytes that are the value it hands on
         let wrapped = [(0xb940_0429, &[(1, 0x9000)][..]), (0xb940_0028, &[(9, 0xffff)]), (0x0b09_0108, &[(8, 8)]), (0x1200_3d08, &[(8, 0x1_0007)]), (NOP, &[(8, 7)])];
         assert_eq!((maker_of(&wrapped, 16), maker_of(&wrapped, 32)), (Some(2), Some(3)));

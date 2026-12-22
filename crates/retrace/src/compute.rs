@@ -141,8 +141,13 @@ impl Followed {
         self.ty = self.type_of(size as usize);
     }
 
+    /// What is left of it to follow after a leg that ended with `less`.
+    pub(super) fn only(&mut self, less: Option<Less>) {
+        match less { Some(Less::Whole(size)) => self.narrowed(size), Some(Less::First) => self.first_byte(), None => {} }
+    }
+
     /// Only the first of its bytes is followed on, a number of its own, which is no longer the assert's.
-    pub(super) fn first_byte(&mut self) {
+    fn first_byte(&mut self) {
         if self.bytes.len() > 1 { *self = Self::number(vec![self.bytes[0]], Some(false), false); }
     }
 }
@@ -418,8 +423,9 @@ impl Exec {
         }
         match made {
             Made::Constant { at } => {
-                // With no step that made it, it is a zero above what a step copied or loaded, or the zero register's, where it was stored.
-                let k = at.or_else(|| s.trace.cleared.first().copied()).map_or(end.min(w.k(w.steps.len() - 1)), |i| w.k(i));
+                // With no constant that it is, it is what the last step that computed made of them; or a zero above what a step copied or loaded, or the zero
+                // register's, where it was stored.
+                let k = at.or_else(|| computing.first().or(s.trace.cleared.first()).copied()).map_or(end.min(w.k(w.steps.len() - 1)), |i| w.k(i));
                 self.say(&w, k, "constant", at.and_then(|i| s.bases.get(&i)), f, went, out)
             }
             Made::Same(input) => {
@@ -687,8 +693,9 @@ impl Exec {
                 Some(at) if at < k => { self.sess_mut().step_insns(k - at)?; self.budget.borrow_mut().charge(k - at); }
                 Some(_) => {}
             }
-            here = Some(k);
-            found[i] = self.sess().read_mem(addr, len as usize).ok_or_else(|| bug(format_args!("the {len} bytes at {addr:#x} that a load read are not readable")))?;
+            let (there, stepped) = self.loaded(addr, len as usize)?;
+            here = Some(here.map_or(k, |at: u64| at.max(k)) + stepped);
+            found[i] = there.ok_or_else(|| bug(format_args!("the {len} bytes at {addr:#x} that a load read are not readable")))?;
         }
         // The session was stepped, and the cursor says where it was sought to.
         if let Some(k) = here { self.reseek(w.n, k)?; }

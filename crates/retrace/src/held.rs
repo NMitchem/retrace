@@ -31,32 +31,49 @@ impl Exec {
         let held = if get(sent, "whole") == Some(&J::Bool(false)) { &held[..1] } else { held };
         let ((n, _), addr) = position_of(sent).zip(address_of(sent, "source_address")).ok_or_else(|| bug("a send has no position or no source"))?;
         self.park_before_event(n as usize)?;
-        let there = self.sess().read_mem(addr, held.len());
+        let mut there = self.sess().read_mem(addr, held.len());
+        // The send itself can be the first to read a page of a system library, which is in memory once it has.
+        if there.is_none() {
+            self.reseek(n as usize, 0)?;
+            there = self.sess().read_mem(addr, held.len());
+        }
         if leaves(before, held) && there.as_deref() == Some(held) { Ok(()) } else { Err(MAY_NOT_BE.into()) }
     }
 
-    /// The same of `spots`, where a walk over the window of thread `t` that starts at `(n, k0)` followed the value through. One pass over the window.
-    pub(super) fn held_at(&mut self, (n, k0, t): (usize, u64, u32), spots: impl Iterator<Item = (usize, Spot)>, held: &[u8]) -> Result<(), String> {
-        let mut spots: Vec<(usize, Spot)> = spots.collect();
-        spots.sort_by_key(|(i, _)| *i);
+    /// The `len` bytes at `addr` that the instruction at the cursor loads, and how many steps it took to have them. A page of a system library is in memory
+    /// once something has read it: where nothing had, the load is run first, which leaves the bytes as they were.
+    pub(super) fn loaded(&mut self, addr: u64, len: usize) -> Result<(Option<Vec<u8>>, u64), String> {
+        if let Some(there) = self.sess().read_mem(addr, len) { return Ok((Some(there), 0)); }
+        self.sess_mut().step_insns(1)?;
+        self.budget.borrow_mut().charge(1);
+        Ok((self.sess().read_mem(addr, len), 1))
+    }
+
+    /// The same of `spots`, where a walk over the window of thread `t` that starts at `(n, k0)` followed the value through, and in how many bytes. One pass
+    /// over the window.
+    pub(super) fn held_at(&mut self, (n, k0, t): (usize, u64, u32), spots: impl Iterator<Item = (usize, Spot, u64)>, held: &[u8]) -> Result<(), String> {
+        let mut spots: Vec<(usize, Spot, u64)> = spots.collect();
+        // At one step the registers come first, which are not there any more once a load has run.
+        spots.sort_by_key(|(i, spot, _)| (*i, matches!(spot, Spot::Mem(_))));
         let mut here = None;
-        for (i, spot) in spots {
+        for (i, spot, size) in spots {
+            let held = &held[..size as usize];
             let k = k0 + i as u64;
             match here {
                 None => { self.reach(n, k)?; }
                 Some(at) if at < k => { self.sess_mut().step_insns(k - at)?; self.budget.borrow_mut().charge(k - at); }
                 Some(_) => {}
             }
-            // The session was stepped, and the cursor goes with it.
-            self.k = k;
-            here = Some(k);
-            let there = match spot {
-                Spot::Mem(addr) => self.sess().read_mem(addr, held.len()),
-                Spot::Reg(loc) => self.sess().thread_ctx(t as usize).map(|ctx| {
+            let (there, stepped) = match spot {
+                Spot::Mem(addr) => self.loaded(addr, held.len())?,
+                Spot::Reg(loc) => (self.sess().thread_ctx(t as usize).map(|ctx| {
                     let register = match loc.reg { Reg::X(31) => 0, Reg::X(r) => u128::from(ctx.regs.x[r as usize]), Reg::V(r) => ctx.fp[r as usize] };
                     register.to_le_bytes().into_iter().skip(loc.off as usize).take(held.len()).collect()
-                }),
+                }), 0),
             };
+            // The session was stepped, and the cursor goes with it.
+            self.k = here.map_or(k, |at: u64| at.max(k)) + stepped;
+            here = Some(self.k);
             if there.as_deref() != Some(held) { return Err(MAY_NOT_BE.into()); }
         }
         Ok(())
@@ -94,17 +111,20 @@ mod tests {
             (7, Spot::Mem(last - 16), "the value, as the first load read it"), (8, reg(Reg::X(9), 0), "a general register that a move copied"),
             (9, reg(Reg::X(3), 0), "the one it was moved to"), (10, reg(Reg::V(1), 0), "a SIMD&FP register"), (11, Spot::Mem(last - 8), "the first copy"),
         ] {
-            assert_eq!(e.held_at((1, 0, 0), [(i, spot)].into_iter(), &VALUE), Ok(()), "{what}");
-            assert!(not_held(e.held_at((1, 0, 0), [(i, spot)].into_iter(), &OTHER)), "{what}");
+            assert_eq!(e.held_at((1, 0, 0), [(i, spot, 8)].into_iter(), &VALUE), Ok(()), "{what}");
+            assert!(not_held(e.held_at((1, 0, 0), [(i, spot, 8)].into_iter(), &OTHER)), "{what}");
         }
         // From a byte within, and before the instruction that put it there.
-        assert_eq!(e.held_at((1, 0, 0), [(8, reg(Reg::X(9), 4))].into_iter(), &[5, 0, 0, 0]), Ok(()));
-        assert!(not_held(e.held_at((1, 0, 0), [(10, reg(Reg::V(1), 4))].into_iter(), &[0, 0, 0, 0])));
-        assert!(not_held(e.held_at((1, 0, 0), [(9, Spot::Mem(last - 8))].into_iter(), &VALUE)), "before the first copy");
+        assert_eq!(e.held_at((1, 0, 0), [(8, reg(Reg::X(9), 4), 4)].into_iter(), &[5, 0, 0, 0]), Ok(()));
+        assert!(not_held(e.held_at((1, 0, 0), [(10, reg(Reg::V(1), 4), 4)].into_iter(), &[0, 0, 0, 0])));
+        assert!(not_held(e.held_at((1, 0, 0), [(9, Spot::Mem(last - 8), 8)].into_iter(), &VALUE)), "before the first copy");
         // One of several, in whatever order they come.
-        let spots = [(11, Spot::Mem(last - 8)), (8, reg(Reg::X(9), 0)), (7, Spot::Mem(last - 16))];
+        let spots = [(11, Spot::Mem(last - 8), 8), (8, reg(Reg::X(9), 0), 8), (7, Spot::Mem(last - 16), 8)];
         assert_eq!(e.held_at((1, 0, 0), spots.into_iter(), &VALUE), Ok(()));
-        assert!(not_held(e.held_at((1, 0, 0), spots.into_iter().chain([(6, Spot::Mem(last - 16))]), &VALUE)), "before it was stored");
+        assert!(not_held(e.held_at((1, 0, 0), spots.into_iter().chain([(6, Spot::Mem(last - 16), 8)]), &VALUE)), "before it was stored");
+        // In as many bytes as the walk says: it was widened after that.
+        assert_eq!(e.held_at((1, 0, 0), [(9, reg(Reg::X(3), 0), 4), (11, Spot::Mem(last - 8), 8)].into_iter(), &VALUE), Ok(()));
+        assert_eq!(e.held_at((1, 0, 0), [(8, reg(Reg::X(9), 0), 4)].into_iter(), &[0, 0, 0, 0, 9, 9, 9, 9]), Ok(()));
     }
 
     /// The chase from the last copy goes back to the first store of the value, and nowhere when what it is told to follow is not what was copied.

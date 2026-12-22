@@ -214,6 +214,101 @@ fn the_zeros_above_a_narrower_move_are_not_the_number_that_was_there() {
     assert_eq!(origin["steps"].as_array().unwrap().iter().map(|s| (&s["kind"], &s["value"])).collect::<Vec<_>>(), [(&"constant".into(), &"0".into())], "{origin}");
 }
 
+/// What is said of `mode` in both builds: the lines of the program that are named, those of the build without optimisation and those of the other, which come
+/// after the assert's. A line said twice in a row is here once.
+fn named_by_build(mode: &str, plain: &[&str], optimised: &[&str]) -> [(Vec<String>, serde_json::Value); 2] {
+    [(retrace_guest::UNFOLLOWED, plain, vec![]), (retrace_guest::UNFOLLOWED_O, optimised, vec![assert_line(mode)])].map(|(program, markers, before)| {
+        let (said, mut named, origin) = explained_in(program, mode);
+        named.dedup();
+        assert_eq!(named, [before, marker_lines(markers)].concat(), "{program}: the lines of {markers:?}: {said:#?}");
+        (said, origin)
+    })
+}
+
+/// A number is made in one function, and widened in another for a struct. Printed now by the optimised build, of the first:
+///   last write: unfollowed::main at unfollowed.rs:<the assert>
+///     computed in unfollowed::total at unfollowed.rs:SUMMED
+///   7 was computed from 4 values at unfollowed.rs:SUMMED:
+/// Before, the second line was `computed in unfollowed::widened at unfollowed.rs:WIDENED`; of a number below zero, in both builds, so was the third.
+#[test]
+fn a_number_that_was_widened_was_not_computed_there() {
+    named_by_build("widened", &["SUMMED"], &["SUMMED"]);
+    named_by_build("signed", &["TAKEN"], &["TAKEN"]);
+    // A field that was loaded and widened. The build without optimisation names the read at WIDER, and always did.
+    let (said, named, _) = explained_in(retrace_guest::UNFOLLOWED_O, "field");
+    assert_eq!(named, [vec![assert_line("field")], marker_lines(&["FIELD", "FIELD"])].concat(), "{said:#?}");
+}
+
+/// A number that a cast to 32 bits left as it was. Before, the optimised build's answer had `computed in unfollowed::cut at unfollowed.rs:CUT`.
+#[test]
+fn a_cast_that_lost_nothing_computed_nothing() {
+    for (said, _) in named_by_build("cut", &[], &[]) { assert!(said.iter().any(|l| l == "retrace:   77 is a constant in the code of unfollowed::main"), "{said:#?}"); }
+}
+
+/// Two numbers are returned in one register. The optimised build named unfollowed.rs:PACKED, where the second is put beside the first, before the line that made
+/// the first.
+#[test]
+fn a_number_that_was_put_beside_another_was_not_computed_there() {
+    for (said, _) in named_by_build("packed", &["ONEHIGH"], &["ONEHIGH"]) { assert!(said.iter().any(|l| l.starts_with("retrace:   6 was computed from 5")), "{said:#?}"); }
+}
+
+/// The byte is on a page of a system library that is not in memory before the load that read it, or before the send. `explain` ended with an error of its own at
+/// the load, and then stopped there. Printed now, of the first:
+///   left came from ... (read in unfollowed::page at unfollowed.rs:LOADED)
+///   no earlier write to it: it holds what it held when the program started
+#[test]
+fn a_page_that_nothing_read_before_is_read_after_the_load() {
+    for (said, origin) in named_by_build("page", &["LOADED"], &["LOADED"]) {
+        assert_eq!(said.last().map(String::as_str), Some(NOT_WRITTEN), "{said:#?}");
+        assert!(origin["stopped"].is_null(), "{origin}");
+    }
+    for program in [retrace_guest::UNFOLLOWED, retrace_guest::UNFOLLOWED_O] {
+        let (said, _, origin) = explained_in(program, "sentpage");
+        assert!(said.iter().any(|l| l.starts_with("retrace:   received from sendto (133) ")), "{said:#?}");
+        assert_eq!(said.last().map(String::as_str), Some("retrace:   no earlier write to the sent bytes: they held what they held when the program started"), "{said:#?}");
+        assert!(origin["stopped"].is_null(), "{origin}");
+    }
+}
+
+/// Of a number that was sent in two halves only the first byte is followed, as `last-write` says it is. Printed now:
+///   received from sendto (133) ...
+///   copied by unfollowed::halves at unfollowed.rs:FIRSTHALF
+///   9 is a constant in the code of unfollowed::main
+/// All eight bytes were looked for where the first half was sent from, and in the build without optimisation the last line was
+/// `could not follow it further: the store does not cover the value`. A relay that sends it on whole changes nothing.
+#[test]
+fn a_number_that_was_sent_in_two_halves_is_followed_by_its_first_byte() {
+    for program in [retrace_guest::UNFOLLOWED, retrace_guest::UNFOLLOWED_O] {
+        for mode in ["twosends", "relayed"] {
+            let (said, named, origin) = explained_in(program, mode);
+            assert!(named.contains(&marker_line("FIRSTHALF")) && !named.contains(&marker_line("REFILLED")), "{program}, {mode}: {said:#?}");
+            assert!(said.iter().any(|l| l == "retrace:   9 is a constant in the code of unfollowed::main"), "{program}, {mode}: {said:#?}");
+            assert!(said.iter().any(|l| l == "retrace:     value after: 9" || l.starts_with("retrace:     value after: 9 (")), "{program}, {mode}: {said:#?}");
+            assert!(origin["stopped"].is_null(), "{program}, {mode}: {origin}");
+        }
+    }
+}
+
+/// The sign of a number is a constant of the line that is named, and the digit after it came through a system call in a register. The stop is the digit's:
+///   last write: unfollowed::digit at unfollowed.rs:SIGN
+///   could not follow it further: the digit '5' after the sign was followed, and the value came from before the last system call
+#[test]
+fn a_stop_that_is_the_digits_says_so_after_the_line_of_the_sign() {
+    const STOP: &str = "the digit '5' after the sign was followed, and the value came from before the last system call";
+    for program in [retrace_guest::UNFOLLOWED, retrace_guest::UNFOLLOWED_O] {
+        let (said, named, origin) = explained_in(program, "digit");
+        assert_eq!(named.first(), Some(&marker_line("SIGN")), "{said:#?}");
+        assert_eq!(said.last(), Some(&format!("retrace:   could not follow it further: {STOP}")), "{said:#?}");
+        assert_eq!(origin["stopped"], STOP, "{origin}");
+    }
+}
+
+/// One function makes a 0, the next adds one, and a third shifts it away, which leaves a 0 again: that is the third's. It was said to be the first's.
+#[test]
+fn a_zero_that_was_computed_from_a_zero_is_not_that_zero() {
+    for (said, _) in named_by_build("cleared", &[], &[]) { assert!(said.iter().any(|l| l == "retrace:   0 is a constant in the code of _upper"), "{said:#?}"); }
+}
+
 /// Four digits of the string of all ten are copied. Printed before and now:
 ///   copied by unfollowed::part at unfollowed.rs:COPIED
 ///   left came from ... (read in _platform_memmove)
