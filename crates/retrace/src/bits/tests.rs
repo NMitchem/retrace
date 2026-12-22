@@ -358,3 +358,62 @@ fn the_sign_of_an_arithmetic_shift_does_not_need_its_amount() {
     assert_eq!([regs(0x9ac2_2820, 1 << 63), regs(0x1ac2_2820, 1 << 31)], [vec![(1, 1 << 63)], vec![(1, 1 << 31)]]);
     assert_eq!(regs(0x9ac2_2820, 3 << 62), [(1, 1 << 63), (2, 63)]);
 }
+
+/// Bits that a word hands on are those of its result, as many places higher as it says: with one of them flipped the result has that one flipped and no
+/// other. Where the word computes, its operands are numbers of their own, and their bits have no place in the result.
+#[test]
+fn bits_that_are_handed_on_are_where_they_are_said_to_be_in_the_result() {
+    let (mut cpu, mut g) = (Cpu::new(), Dice(seed(4)));
+    let kinds: Vec<(&str, Make)> = KINDS.iter().filter(|(kind, _)| !kind.contains("load") && !kind.contains("store") && !kind.contains("vector")).copied().collect();
+    let mut handed = std::collections::BTreeMap::new();
+    for round in 0..20_000 {
+        let words = window(&mut g, 1, &kinds, true);
+        cpu.load(&[words[0].word]);
+        let (from, to) = (state(&mut g), (words[0].word & 7) as usize);
+        let wanted = if round % 2 == 0 { some_bytes(&mut g) } else { some_bits(&mut g) };
+        let step = &steps(&cpu, &words, &from)[0];
+        let Some(made) = super::needs(step.word, step.nzcv, &step.x, wanted, &mut |_| super::Known::default()) else { continue };
+        for (read, by) in made.reads.iter().filter_map(|r| r.moved.map(|by| (r, by))) {
+            let is = part(&cpu, 1, &from, to, wanted);
+            for b in (0..64).filter(|b| read.bits >> b & 1 == 1) {
+                let mut s = from.clone();
+                flip(&mut s, (usize::from(read.reg), b));
+                let (changed, at) = (part(&cpu, 1, &s, to, wanted) ^ is, b as i32 + by);
+                // The last bit of a sign that is extended is in all of the places above it as well.
+                assert!(changed != 0 && (at > 63 || changed & (1u64 << at).wrapping_sub(1) == 0) && (at > 63 || changed >> at & 1 == 1 || wanted >> at & 1 == 0),
+                        "{}: bit {b} of x{} is said to be bit {at} and changes {changed:#x}", shown(&words, to, wanted), read.reg);
+                *handed.entry(words[0].kind).or_insert(0) += 1;
+            }
+        }
+    }
+    let kinds: Vec<&str> = handed.keys().copied().collect();
+    assert_eq!(kinds, ["add", "add extended", "add immediate", "bfm", "extr", "logical", "logical immediate", "movk", "multiply", "multiply long", "sbfm", "select", "shift", "ubfm"]);
+}
+
+/// Two members of a struct that lie in one register are two operands of a sum of them, and one number that was read in two halves is one.
+#[test]
+fn an_operand_is_what_a_word_computes_with_and_not_what_it_puts_together() {
+    let reads = |word: u32, wanted: u64, known: &dyn Fn(u8) -> super::Known| -> Vec<(u8, u64, Option<i32>)> {
+        super::needs(word, 0, &[0; 32], wanted, &mut |r| known(r)).unwrap().reads.iter().map(|r| (r.reg, r.bits, r.moved)).collect()
+    };
+    let nothing = |_| super::Known::default();
+    let bytes = |_| super::Known::default().within(8);
+    assert_eq!(reads(0x0b48_2100, 0xff, &nothing), [(8, 0xff, None), (8, 0xff00, None)], "add w0, w8, w8, lsr #8");
+    assert_eq!(reads(0x2a09_2100, 0xffff, &bytes), [(8, 0xff, Some(0)), (9, 0xff, Some(8))].map(|(r, _, m)| (r, if m == Some(0) { 0xffff } else { 0xff }, m)), "orr w0, w8, w9, lsl #8, of two bytes");
+    assert_eq!(reads(0x0b09_2100, 0xff00, &bytes), [(9, 0xff, Some(8))], "add w0, w8, w9, lsl #8 puts the byte there where nothing carries");
+    assert_eq!(reads(0x2a09_0100, 0xffff, &nothing), [(8, 0xffff, None), (9, 0xffff, None)], "orr w0, w8, w9, of two numbers");
+    assert_eq!(reads(0x5210_0500, 0xffff_ffff, &nothing), [(8, 0xffff_ffff, None)], "eor w0, w8, #0x30000");
+    // add w0, w8, #0x300, by the byte below what is added to, and by that byte
+    assert_eq!([reads(0x110c_0100, 0xff, &nothing), reads(0x110c_0100, 0xff00, &nothing)], [[(8, 0xff, Some(0))], [(8, 0xff00, None)]]);
+    // add w0, w8, w9 with 14 << 24 in w9: the low half of the sum is all w8's, and the last byte has both
+    let day = |r| if r == 9 { super::Known { zeros: !0xe00_0000, ones: 0xe00_0000 } } else { super::Known::default() };
+    assert_eq!([reads(0x0b09_0100, 0xffff, &day), reads(0x0b09_0100, 0xff00_0000, &day)], [vec![(8, 0xffff, Some(0))], vec![(8, 0xff00_0000, None), (9, 0xff00_0000, None)]]);
+    // and with the 0 that the code put in w9
+    let zero = |r| if r == 9 { super::Known { zeros: !0, ones: 0 } } else { super::Known::default() };
+    assert_eq!(reads(0x0b09_0100, 0xff, &zero), [(8, 0xff, Some(0)), (9, 0xff, None)]);
+    // mul w0, w8, w9 of a byte and 0x01010101 is four copies of the byte, and of a number that is no byte a product
+    let copies = |r| if r == 9 { super::Known { zeros: !0x0101_0101, ones: 0x0101_0101 } } else { super::Known::default().within(8) };
+    assert_eq!(reads(0x1b09_7d00, 0xff_0000, &copies), [(8, 0xff, Some(16))]);
+    let longer = |r| if r == 9 { copies(r) } else { super::Known::default().within(9) };
+    assert_eq!(reads(0x1b09_7d00, 0xff_0000, &longer), [(8, 0xff_ffff, None), (9, 0xff_ffff, None)]);
+}

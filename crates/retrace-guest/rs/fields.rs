@@ -29,6 +29,16 @@
 //   fields minor    the same of the higher
 //   fields risen    a member of a bitfield of C's that is passed in a register, changed there (RISEN) and multiplied; `kind` was set to 5 before that
 //   fields green    a struct of four bytes that is passed in one register, one of them changed there (GREENER), which is then multiplied
+//   fields teal     one less (BLUE) than the third of four bytes that are packed by hand in one constant of the code, with a system call after that
+//   fields due      a struct whose day is 14 later than another's (DUE), and then the year after it (YEAR), with a system call between
+//   fields gray     a byte (GRAY) four times in one register, and one more (BRIGHTER) than the third of them, with a system call between
+//   fields alpha    the last of four bytes in one register, which is 255 in the code, beside three that were computed
+//   fields red      bits 16 to 23 of a number (RED), with a system call before that
+//   fields hundreds a number divided by 256 (HUNDREDS), the same
+//   fields tall     the upper half of a number of 8 bytes (TALL), the same
+//   fields packed   four bits and eight that are packed by hand in one word, by setters: the eight (SETKIND), with a system call before they are read (GETKIND)
+//   fields tinted   the same of two bytes: the lower one (SETGREEN), where the other one was set after it (SETBLUE)
+//   fields added    the sum (ADDED) of the first two members of the bitfield of `kind`
 use std::hint::black_box;
 use std::net::Ipv4Addr;
 
@@ -41,6 +51,7 @@ extern "C" {
     fn kind_after_a_copy(from: *const [u32; 4]) -> u32;
     fn rest_after_a_copy(from: *const [u32; 4]) -> u32;
     fn risen_kind(v: *const [u32; 2]) -> u32;
+    fn version_and_kind(h: *const u32) -> u32;
     fn pick(s: *mut Picked, a: i64, b: i64, c: i64);
 }
 
@@ -168,6 +179,92 @@ fn wide(c: Rgba) -> u32 {
     u32::from(c.g) * 8 // WIDE
 }
 
+
+/// A word whose fields are packed by hand, as in a register's crate.
+struct Packed(u32);
+
+#[inline(never)]
+fn teal() -> Packed {
+    Packed(0xff81_8000)
+}
+
+#[inline(never)]
+fn blue(c: &Packed) -> u8 {
+    (c.0 >> 16) as u8 - 1 // BLUE
+}
+
+#[inline(never)]
+fn due(from: &Date) -> Date {
+    let day = from.day + 14; // DUE
+    Date { year: from.year, month: from.month, day }
+}
+
+#[inline(never)]
+fn gray(v: &u8) -> [u8; 4] {
+    let g = *v + 1; // GRAY
+    [g; 4]
+}
+
+#[inline(never)]
+fn brighter(p: [u8; 4]) -> u8 {
+    p[2] + 1 // BRIGHTER
+}
+
+#[inline(never)]
+fn opaque(v: &u8) -> [u8; 4] {
+    let g = *v + 1;
+    [g, g, g, 255]
+}
+
+#[inline(never)]
+fn alpha(p: [u8; 4]) -> u8 {
+    p[3]
+}
+
+#[inline(never)]
+fn red(c: &u32) -> u8 {
+    (*c >> 16) as u8 // RED
+}
+
+#[inline(never)]
+fn hundreds(n: &u32) -> u32 {
+    *n / 256 // HUNDREDS
+}
+
+#[inline(never)]
+fn tall(n: &u64) -> u32 {
+    (*n >> 32) as u32 // TALL
+}
+
+impl Packed {
+    fn kind(&self) -> u32 {
+        self.0 >> 4 & 0xff // GETKIND
+    }
+    fn green(&self) -> u8 {
+        (self.0 >> 8) as u8 // GETGREEN
+    }
+    #[inline(never)]
+    fn set_version(&mut self, v: &u32) {
+        self.0 = self.0 & !0xf | *v & 0xf; // SETVERSION
+    }
+    #[inline(never)]
+    fn set_kind(&mut self, v: &u32) {
+        self.0 = self.0 & !0xff0 | (*v & 0xff) << 4; // SETKIND
+    }
+    #[inline(never)]
+    fn set_length(&mut self, v: &u32) {
+        self.0 = self.0 & 0xfff | *v << 12; // SETLENGTH
+    }
+    #[inline(never)]
+    fn set_green(&mut self, v: &u8) {
+        self.0 = self.0 & !0xff00 | u32::from(*v) << 8; // SETGREEN
+    }
+    #[inline(never)]
+    fn set_blue(&mut self, v: &u8) {
+        self.0 = self.0 & !0xff_0000 | u32::from(*v) << 16; // SETBLUE
+    }
+}
+
 fn main() {
     let mode = std::env::args().nth(1).unwrap_or_default();
     let mut status_from = Status { code: 0, level: 0, kind: 0 };
@@ -292,6 +389,58 @@ fn main() {
             pause();
             // Each by itself, so that the optimiser does not make them bytes of one vector register.
             assert_eq!(wide(greener(rgba(black_box(&r), black_box(&g), black_box(&b), black_box(&a)))), 48, "eight times the green");
+        }
+        "teal" => {
+            let c = teal(); // TEAL
+            pause();
+            assert_eq!(blue(black_box(&c)), 130, "one less than the blue");
+        }
+        "due" => {
+            let d = black_box(due(&date_from));
+            pause();
+            assert_eq!(black_box(next_year(black_box(d))).year, 2030, "the year after");
+        }
+        "gray" => {
+            let p = black_box(gray(&black_box(6))); // GRAYS
+            pause();
+            assert_eq!(brighter(black_box(p)), 9, "the third of them");
+        }
+        "alpha" => assert_eq!(alpha(black_box(opaque(&black_box(6)))), 9, "the last of them"),
+        "red" => {
+            let c = black_box(0x33_6699u32); // REDFROM
+            pause();
+            assert_eq!(red(black_box(&c)), 9, "the red");
+        }
+        "hundreds" => {
+            let n = black_box(500u32); // HUNDREDSFROM
+            pause();
+            assert_eq!(hundreds(black_box(&n)), 9, "the number divided");
+        }
+        "tall" => {
+            let n = black_box(0x7_0000_0009u64); // TALLFROM
+            pause();
+            assert_eq!(tall(black_box(&n)), 9, "the upper half");
+        }
+        "packed" => {
+            let (version, kind, length, mut h) = (black_box(1u32), black_box(5u32), black_box(40u32) + 2, black_box(Packed(0)));
+            h.set_version(black_box(&version));
+            h.set_kind(black_box(&kind));
+            h.set_length(black_box(&length));
+            pause();
+            assert_eq!(black_box(&h).kind(), 4, "the kind");
+        }
+        "tinted" => {
+            let (g, b, mut h) = (black_box(6u8), black_box(7u8), black_box(Packed(0)));
+            h.set_green(black_box(&g));
+            h.set_blue(black_box(&b));
+            pause();
+            assert_eq!(black_box(&h).green(), 9, "the green");
+        }
+        "added" => {
+            let (length, mut h) = (black_box(40u32) + 2, 0u32);
+            unsafe { fill(&mut h, black_box(&length)) };
+            pause();
+            assert_eq!(unsafe { version_and_kind(black_box(&h)) }, 7, "the two together");
         }
         _ => panic!("no such mode: {}", mode),
     }

@@ -12,7 +12,9 @@ use compute::{Followed, Point, Turn};
 
 #[path = "held.rs"]
 mod held;
-use held::MAY_NOT_BE;
+use held::{Kept, MAY_NOT_BE};
+#[path = "writer.rs"]
+mod writer;
 use crate::explain::Spot;
 
 /// How many instructions back `explain` follows a value before it gives up on the window.
@@ -157,6 +159,8 @@ pub(crate) struct Went {
     computed: usize,
     /// The times the value came from one place that held it already, which no step says.
     quiet: usize,
+    /// The step that took the value out of a word, whole bytes of it, until it is known whether the word is named.
+    taken: Option<compute::Taken>,
 }
 
 impl Went {
@@ -382,7 +386,14 @@ fn follow<W: Write>(visit: &mut Visit, asked: (usize, u64), first: &Origin, mut 
             let here = visit.here();
             let Turn::On { n, k, addr, size } = here.compute(p, &seen, &mut followed, &mut went, out)? else { return Ok(went) };
             match here.wrote(n, k, addr, size, &mut followed) {
-                Ok((found, _)) => (here.leg(found, addr, followed.bytes())?, (n as u64, k), addr),
+                Ok(found) => {
+                    let mut leg = here.leg(found, addr, followed.bytes())?;
+                    leg.last_write = followed.written(leg.last_write);
+                    if let Some(taken) = went.taken.take() {
+                        if leg.point.map_or(Ok(false), |p| here.part_of_more(p))? { taken.say(&mut went, out)?; }
+                    }
+                    (leg, (n as u64, k), addr)
+                }
                 Err(why) => { went.stop(why, out)?; return Ok(went); }
             }
         } else { return Ok(went) };
@@ -723,8 +734,9 @@ impl Exec {
     /// memory it was read from, through registers, spills, copies and `memcpy`, and name that memory's writer; and
     /// again from that writer if it too only copied the value, up to `CHASE_HOPS` times. Leaves the cursor at the
     /// last writer it found. `held` is what those bytes are, which every place it goes back to must hold.
-    fn chase_value(&mut self, n: usize, k: u64, t: u32, addr: u64, held: &[u8], hop0: usize) -> Chase {
-        let (mut at, mut a, size) = ((n, k, t), addr, held.len() as u64);
+    fn chase_value<'a>(&mut self, n: usize, k: u64, t: u32, addr: u64, held: impl Into<Kept<'a>>, hop0: usize) -> Chase {
+        let held = held.into();
+        let (mut at, mut a, size) = ((n, k, t), addr, held.bytes.len() as u64);
         let mut last: Option<Origin> = None;
         let mut seen: Vec<Seen> = Vec::new();
         for hop in hop0..=CHASE_HOPS {
@@ -760,11 +772,8 @@ impl Exec {
                 }
                 crate::explain::Walk::Mem { addr: from, at: i } => {
                     if hop == CHASE_HOPS { return stuck(last, format!("it was copied more than {CHASE_HOPS} times")); }
-                    let moved = self.cmd_goto(at.0, k0 + i as u64, &mut std::io::sink())
-                        .and_then(|()| { let load = self.chase_loc(steps[i].pc);
-                                         self.cmd_last_write(&Operand::Addr(from), Some(size), &mut std::io::sink()).map(|e| (load, e)) });
-                    let (load, extra) = match moved { Ok(r) => r, Err(e) => return stuck(last, e) };
-                    let mut lw = J::Obj(overlay(self.state_fields(), extra));
+                    let load = self.chase_loc(steps[i].pc);
+                    let mut lw = match self.writer((at.0, k0 + i as u64), from, held) { Ok(lw) => lw, Err(e) => return stuck(last, e) };
                     if let Err(why) = self.holds(&lw, held) { return stuck(last, why); }
                     // M65 D9: a byte a read took from a stream the program wrote is followed across to the send's buffer: the
                     // chase goes on from the store that filled it, as one more hop. A relay (the sender's own bytes were
@@ -825,7 +834,8 @@ impl Exec {
 
     /// The leg that starts at `lw`, the last write to the bytes `held` at `addr`: the chase from there when it is a store or a read of what the program
     /// itself sent, and `lw` alone when it is anything else, which is where the leg ends.
-    fn leg(&mut self, lw: J, addr: u64, held: &[u8]) -> Result<Origin, String> {
+    fn leg<'a>(&mut self, lw: J, addr: u64, held: impl Into<Kept<'a>>) -> Result<Origin, String> {
+        let held = held.into();
         use crate::explain::{get_str, get_u64, own_copy};
         if get_str(&lw, "kind") != Some("store") {
             return match self.chase_received(&lw, addr, held) { Some(Chase::Origin(o)) => Ok(o), Some(Chase::Bug(e)) => Err(e), _ => Ok(Origin::at(addr, lw)) };
@@ -848,7 +858,8 @@ impl Exec {
     /// The chase of a value in a receive buffer, whose last write `lw` is a read of what the program itself sent: it starts at the sender's store, as it
     /// does after a copy on the receiver's side, and the read is its first crossing (one hop). `None` when `lw` is no such read, or the sender's last write
     /// is not a store.
-    fn chase_received(&mut self, lw: &J, addr: u64, held: &[u8]) -> Option<Chase> {
+    fn chase_received<'a>(&mut self, lw: &J, addr: u64, held: impl Into<Kept<'a>>) -> Option<Chase> {
+        let held = held.into();
         use crate::explain::{get_str, get_u64};
         if get_str(lw, "kind") != Some("received") { return None; }
         let sl = get_of(lw, "sender_last_write").cloned()?;
@@ -1684,16 +1695,16 @@ mod window_tests {
             let bytes = e.sess().read_mem(addr, 8).unwrap();
             let mut f = compute::Followed::seen(vec![bytes[0], bytes[1], bytes[2], bytes[3], 0, 0, 0, 0]);
             give(&e, 1);
-            let why = match e.wrote(n, k, addr, 8, &mut f) { Err(why) => why, Ok((found, size)) => panic!("{size} {found:?}") };
+            let why = match e.wrote(n, k, addr, 8, &mut f) { Err(why) => why, Ok(found) => panic!("{found:?}") };
             assert!(why.starts_with(TOO_FAR), "at ({n}, {k}): {why}");
             *e.budget.borrow_mut() = Budget::unlimited();
         }
     }
 
-    /// What a word was, of which a part is followed, is asked of the code that stored it. Where the budget refuses the search for that, the window at it or a
-    /// longer one, that is the reason given, and not that the word is not known to be one number.
+    /// A store of more than the value is asked whether it only put the value back. Where the budget refuses the search for it, the window at it or a longer
+    /// one, that is the reason given.
     #[test]
-    fn a_refusal_on_the_way_to_what_a_word_was_says_it_is_the_budget() {
+    fn a_refusal_on_the_way_to_what_a_store_did_says_it_is_the_budget() {
         let trace = longspin("word");
         let mut e = Exec::new(&trace).unwrap();
         let ends = [1, 2].map(|n| e.probe_window_len(n).unwrap());
@@ -1701,12 +1712,15 @@ mod window_tests {
         let cell = e.sess().thread_ctx(0).unwrap().regs.x[0] - 8;
         let mut found = Vec::new();
         for (at, addr, left, refused) in [((1, ends[0]), cell, 0, "the search"), ((1, ends[0]), cell, 1, "the window"), ((2, ends[1]), cell + 24, 10_000_000, "a longer window")] {
+            e.reseek(at.0, at.1).unwrap();
+            let held = e.sess().read_mem(addr, 1).unwrap();
             give(&e, left);
-            found.push((refused, e.was_a_number(at, (addr, 4), 0xff)));
+            found.push((refused, e.writer(at, addr, held.as_slice().into())));
             *e.budget.borrow_mut() = Budget::unlimited();
         }
         assert!(found.iter().all(|(_, f)| f.as_ref().is_err_and(|why| why.starts_with(TOO_FAR))), "{found:?}");
-        assert_eq!(e.was_a_number((1, ends[0]), (cell, 4), 0xff), Ok(true), "5, which one instruction made");
+        let lw = e.writer((1, ends[0]), cell, (&[5]).into()).unwrap();
+        assert_eq!((get_of(&lw, "kind"), get_of(&lw, "value_after")), (Some(&J::Str("store".into())), Some(&J::Str("05".into()))));
     }
 }
 
