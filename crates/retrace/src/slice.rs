@@ -914,8 +914,9 @@ impl Walk<'_> {
         let width = width_of(self.steps[j].word);
         let trace = |r: u8| trace_back(self.steps, j, &[Live { reg: Reg::X(r), lo: 0, hi: width }]);
         let (theirs, ours) = (trace(other), trace(reg));
-        let known = self.made(j, other, 8 * width as u32).is_some();
         let plain = by_the_code(&theirs);
+        // `made` has no answer for a zero of the zero register: with nothing of data in a finished trace, and no step, that is what it is.
+        let known = self.made(j, other, 8 * width as u32).is_some() || plain && theirs.end == End::Done && theirs.trail.is_empty();
         let through = match self.made(j, reg, 8 * width as u32) {
             Some(Held::Step(k)) => theirs.trail.contains(&k),
             made => made.is_some(),
@@ -3485,6 +3486,13 @@ mod tests {
         // ldr w9, [x1, #4] (1); mul w8, w8, w9: a 1 read from memory made it as much as the other factor
         let by_one = [(0xb940_0028, &[(1, 0x9000)][..]), (0x1100_0508, &[(8, 6)]), (0xb940_0429, &[(8, 7)]), (0x1b09_7d08, &[(9, 1)]), (NOP, &[])];
         assert_eq!(maker_of(&by_one, 32), Some(3));
+        // str wzr, [x1, #4]; ldr w8, [x1]; add w8, w8, #6; ldr w9, [x1, #4]; add w8, w8, w9: a 0 that the code stored hands it on. One that is data, without
+        // the store, does not, and one that a register held before the window is not known to be the code's
+        let by_zero = [(0xb900_043f, &[(1u8, 0x9000u64), (9, 0)][..]), (0xb940_0028, &[(1, 0x9000), (9, 0)]), (0x1100_1908, &[(8, 1)]), (0xb940_0429, &[(8, 7)]), (0x0b09_0108, &[(9, 0)]), (NOP, &[])];
+        assert_eq!((maker_of(&by_zero, 32), maker_of(&by_zero[1..], 32)), (Some(2), Some(3)));
+        let w = win(&[&by_zero[1..3], &by_zero[4..]].concat());
+        let n = Num { neg: false, abs: 0 };
+        assert_eq!(Walk { steps: &w, n: &n, looks: 0, depth: 0, done: HashMap::new(), made: HashMap::new(), neutral: HashMap::new() }.kept_by_code(2), None);
         // add w8, w8, w8, lsr #31 rounds a negative number: of 7 it hands on what it read, of -7 it made -6
         let rounded = |v: u64, to: u64| maker_of(&[(0xb940_0028, &[(1, 0x9000)][..]), (0x1100_0508, &[(8, v - 1)]), (0x0b48_7d08, &[(8, v)]), (NOP, &[(8, to)])], 32);
         assert_eq!((rounded(7, 7), rounded(0xffff_fff9, 0xffff_fffa)), (Some(1), Some(2)));
