@@ -776,6 +776,9 @@ pub enum Of {
     Digits,
     /// The address of an entry in a table of the pairs of digits from `00` to `99`, by the load that read the character or the pair it is in.
     Pairs,
+    /// The address of an entry in a table of the three digits of each number from 100 to 999, by the load that read the character or two of the three. The
+    /// `http` crate writes a status from one.
+    Triples,
 }
 
 /// `count` digits of the number, the last of them at place `from`.
@@ -784,9 +787,9 @@ fn digits(n: &Num, from: u32, count: u32) -> u64 {
 }
 
 /// Which table of digits the character at address `at`, the digit at `place` of `n`, is an entry of: `Of::Digits` where the ten bytes that have the
-/// digit there are `0123456789` (or, for a negative number, whose digits index a table backwards from its middle, `9876543210`), and `Of::Pairs` where
-/// the two hundred that have a pair with the digit there are `00` to `99`. `None` for every other place. `read` gives `len` bytes at an address, or
-/// nothing where they are not all there.
+/// digit there are `0123456789` (or, for a negative number, whose digits index a table backwards from its middle, `9876543210`), `Of::Pairs` where
+/// the two hundred that have a pair with the digit there are `00` to `99`, and `Of::Triples` where the 2,700 that have the number's three digits there are
+/// `100` to `999`. `None` for every other place. `read` gives `len` bytes at an address, or nothing where they are not all there.
 ///
 /// Only the table's own bytes say what an index means. A string that is copied by its index, and names whose code is their index, are read by the
 /// same instructions as digits are.
@@ -799,8 +802,14 @@ pub fn table_of(read: &mut dyn FnMut(u64, usize) -> Option<Vec<u8>>, at: u64, n:
     let pairs: Vec<u8> = (0..100u8).flat_map(|p| [b'0' + p / 10, b'0' + p % 10]).collect();
     // The digit is second in the pair that ends with it, or first in the one it starts.
     let second = has(2 * digits(n, place, 2) + 1, &pairs);
-    (second || place > 0 && has(2 * digits(n, place - 1, 2), &pairs)).then_some(Of::Pairs)
+    if second || place > 0 && has(2 * digits(n, place - 1, 2), &pairs) { return Some(Of::Pairs); }
+    let triples: Vec<u8> = (100..1000).flat_map(|t| [t / 100, t / 10 % 10, t % 10]).map(|d| b'0' + d as u8).collect();
+    let index = in_triples(n).filter(|_| place < 3)?;
+    has(3 * index + 2 - u64::from(place), &triples).then_some(Of::Triples)
 }
+
+/// Which entry of a table of the numbers from 100 to 999 is that of `n`.
+fn in_triples(n: &Num) -> Option<u64> { (!n.neg && n.abs < 1000).then(|| n.abs.checked_sub(100)).flatten() }
 
 /// The most registers `held` looks at before it gives up. A formatter's chain from a digit to its number is a few per digit.
 const HELD_LOOKS: usize = 4096;
@@ -813,7 +822,7 @@ const HELD_DEPTH: usize = 256;
 /// number never passed.
 ///
 /// `trace` is of one digit of the number's text, and `of` says what of it. For `Of::Character` its seed is the byte that holds the character, and that
-/// is the lowest of one general register: a character that arithmetic left higher up in one is not known. For `Of::Digits` and `Of::Pairs`, the character
+/// is the lowest of one general register: a character that arithmetic left higher up in one is not known. For the others, the character
 /// was read from a table of that kind, and the trace is of the load's address: its `from` is the load and its seed that load's `address_seed`. A
 /// trace that is not what `of` says is `None`. `place` is which digit it is, counted from the number's last one, which is 0: the `5` of `1057` is at
 /// place 1.
@@ -823,7 +832,8 @@ const HELD_DEPTH: usize = 256;
 /// digits of the number, each known by its place in the formatter:
 ///
 /// 1. The character is `'0'` added to or or-ed into a register that holds the digit, or the entry of a table: of digits, whose index is the digit a
-///    division left, or of pairs of digits, whose index, or half its byte offset, is the pair the digit is in.
+///    division left, or of pairs of digits, whose index, or half its byte offset, is the pair the digit is in. Or it is the entry of a table of triples,
+///    whose byte offset is three times what is left of the number when 100 is taken from it.
 /// 2. A register that holds digits of the number was made from another that holds them (a copy, a change of width, a step that hands it on by the
 ///    code (`kept_by_code`), or the negation of a negative number's), or is the quotient of one that holds more, by a power of ten, or the
 ///    remainder of one, less a power of ten times that quotient. The power is the code's (`linear`), and says which digits the other holds.
@@ -842,7 +852,7 @@ pub fn held(steps: &[Step], trace: &Trace, n: &Num, place: u32, of: Of) -> Optio
     let mut walk = Walk { steps, n, looks: 0, depth: 0, done: HashMap::new(), made: HashMap::new(), neutral: HashMap::new() };
     let digits = match (of, trace.seed.as_slice()) {
         (Of::Character, [Live { reg: Reg::X(reg), lo: 0, hi: 1 }]) => walk.character(trace.from, *reg, place).into_iter().collect(),
-        (Of::Digits | Of::Pairs, seed) if !seed.is_empty() && steps.get(trace.from).is_some_and(|load| address_seed(load) == seed) => walk.entry(trace.from, place, of),
+        (Of::Digits | Of::Pairs | Of::Triples, seed) if !seed.is_empty() && steps.get(trace.from).is_some_and(|load| address_seed(load) == seed) => walk.entry(trace.from, place, of),
         _ => return None,
     };
     // Two places are no answer.
@@ -900,6 +910,13 @@ fn logical_immediate(word: u32) -> u64 {
     let (rotate, run) = (rotate % size, low(ones % size + 1));
     let element = if rotate == 0 { run } else { (run >> rotate | run << (size - rotate)) & low(size) };
     (0..64 / size).fold(0, |all, k| all | element << (k * size)) & low(8 * width_of(word) as u32)
+}
+
+/// Of an addition of two registers, how many bits of the second are added, and how many times.
+fn adds(word: u32) -> Option<(u32, u64)> {
+    let amount = (word >> 10) & 0x3f;
+    if word & 0x5fe0_0000 == 0x0b00_0000 { return Some((8 * width_of(word) as u32, 1 << amount)); }
+    (word & 0x5fe0_0000 == 0x0b20_0000).then(|| (8 << ((word >> 13) & 3), 1 << (amount & 7)))
 }
 
 /// Whether multiplying by `num` and dividing by `den` divides by `10^e`: exactly, or as a compiler does it, by the least `num` that is a tenth, a
@@ -1267,6 +1284,10 @@ impl Walk<'_> {
         if let Addr::Reg { rm, shift, extend } = addr { terms.push(Term { at: from, reg: rm, bits: if extend == 2 || extend == 6 { 32 } else { 64 }, times: 1 << shift }); }
         let Some(&[index]) = self.beside_table(terms).as_deref() else { return Vec::new() };
         if of == Of::Pairs { return self.pair(index, false, place); }
+        if of == Of::Triples {
+            let three = in_triples(self.n).and_then(|i| self.less_100(index, i)).filter(|(times, _)| *times == 3);
+            return three.map_or(Vec::new(), |(_, numbers)| numbers);
+        }
         if index.times != 1 { return Vec::new(); }
         self.exactly(index.at, index.reg, index.bits, place, digits(self.n, place, 1)).filter(|&digit| self.is_digit(digit)).into_iter().collect()
     }
@@ -1302,13 +1323,14 @@ impl Walk<'_> {
         if t.trail.is_empty() && t.inputs.is_empty() { return Some(Vec::new()); }
         let Some(Held::Step(j)) = self.made(term.at, term.reg, 64) else { return None };
         let word = self.steps[j].word;
-        let (rn, rm, ra, amount) = (((word >> 5) & 31) as u8, ((word >> 16) & 31) as u8, ((word >> 10) & 31) as u8, (word >> 10) & 0x3f);
+        let (rn, rm, ra) = (((word >> 5) & 31) as u8, ((word >> 16) & 31) as u8, ((word >> 10) & 31) as u8);
         let whole = |reg| Term { at: j, reg, bits: 64, times: 1 };
         let terms = match (word >> 24) & 0x1f {
             0b10001 => vec![whole(rn)],
+            // the base of a load that moves it on, as the loop in which `memmove` copies the entry does
+            _ if matches!(decode(word), Insn::Load { base, addr: Addr::PostIndex(_), .. } if base == term.reg) => vec![whole(rn)],
             // add of a register, shifted left or extended
-            0b01011 if word & 0x40e0_0000 == 0 => vec![whole(rn), Term { times: 1 << amount, ..whole(rm) }],
-            0b01011 if word & 0x4020_0000 == 0x20_0000 => vec![whole(rn), Term { bits: 8 << ((word >> 13) & 3), times: 1 << (amount & 7), ..whole(rm) }],
+            _ if let Some((bits, times)) = adds(word) => vec![whole(rn), Term { bits, times, ..whole(rm) }],
             0b11011 if matches!((word >> 21) & 7, 0 | 1 | 5) && (word >> 15) & 1 == 0 => {
                 let bits = if (word >> 21) & 7 == 0 { 64 } else { 32 };
                 let &[(reg, times)] = self.factors(j, bits).as_slice() else { return None };
@@ -1317,6 +1339,29 @@ impl Walk<'_> {
             _ => vec![whole(self.kept_by_code(j)?)],
         };
         self.deeper(|w| w.beside_table(terms))
+    }
+
+    /// How many times `t` is `index`, the number less 100, and the registers that had the number where the 100 was taken from it. Three times a number is made
+    /// of sums, shifts and products, and each register on the way must hold as many times the index as the code says.
+    fn less_100(&mut self, t: Term, index: u64) -> Option<(u64, Vec<Digits>)> {
+        let Some(Held::Step(j)) = self.made(t.at, t.reg, t.bits) else { return None };
+        let word = self.steps[j].word;
+        let (rn, rm, natural) = (((word >> 5) & 31) as u8, ((word >> 16) & 31) as u8, 8 * width_of(word) as u32);
+        let mut part = |reg, bits, times| self.deeper(|w| w.less_100(Term { at: j, reg, bits, times }, index));
+        let (times, numbers) = if word & 0x5fff_fc00 == 0x5101_9000 {
+            // sub, subs of 100
+            (1, vec![self.exactly(j, rn, natural, 0, self.n.abs)?])
+        } else if let Some((bits, times)) = adds(word) {
+            let ((a, one), (b, other)) = (part(rn, natural, 1)?, part(rm, bits, times)?);
+            (a + b, [one, other].concat())
+        } else {
+            let ways = self.linear(j).into_iter().filter(|l| l.den == 1 && l.plus == 0);
+            let mut ways: Vec<_> = ways.filter_map(|l| self.deeper(|w| w.less_100(Term { at: j, reg: l.reg, bits: l.bits, times: l.num as u64 }, index))).collect();
+            if ways.len() != 1 { return None; }
+            ways.remove(0)
+        };
+        if self.steps[t.at].x[usize::from(t.reg)] & low(t.bits) != times * index { return None; }
+        times.checked_mul(t.times).filter(|&times| times <= 3).map(|times| (times, numbers))
     }
 
     /// The pair of digits in a pair table's index: the index itself, or half a byte offset that is twice the pair, or that and 1 (`second`).
@@ -3281,29 +3326,29 @@ mod tests {
 
     #[test]
     fn held_goes_by_what_it_is_told_the_trace_is_of() {
-        let kinds = [Of::Character, Of::Digits, Of::Pairs];
+        let kinds = [Of::Character, Of::Digits, Of::Pairs, Of::Triples];
         let asked = |w: &[Step], end: usize, seed: &[Live], n: i64, place: u32| kinds.map(|of| held(w, &trace_back(w, end, seed), &num(n), place, of));
         // Two digits of a day packed into one register by arithmetic, and beside them a name read from a table by the month, both 7: ldr w14, [x1, #4];
         // adrp x10; add x10, x10, #16; ldr w8, [x1]; lsl w13, w8, #8; orr w13, w13, #0x30303030; ldrh w14, [x10, x14, lsl #1]. The 7 is byte 1 of w13.
         let packed = Seq::new(&[(1, 0x9000)]).then(0xb940_042e, &[(14, 7)]).then(0x9000_000a, &[(10, 0x4000)]).then(0x9100_414a, &[(10, 0x4010)]).then(0xb940_0028, &[(8, 7)])
             .then(0x5318_5d0d, &[(13, 0x700)]).then(0x3204_c5ad, &[(13, 0x3030_3730)]).then(0x786e_794e, &[(14, 0x6c4a)]).end();
-        assert_eq!(asked(&packed, 6, &[Live { reg: X(13), lo: 1, hi: 2 }], 7, 0), [None; 3]);
-        assert_eq!(asked(&packed, 6, &address_seed(&packed[6]), 7, 0), [None, None, read(0x9004, 4, 0)], "the entry that the load reads is the month's");
-        // Each of the three asked about as each: a character in the low byte of w0, a digit's entry and a pair's.
+        assert_eq!(asked(&packed, 6, &[Live { reg: X(13), lo: 1, hi: 2 }], 7, 0), [None; 4]);
+        assert_eq!(asked(&packed, 6, &address_seed(&packed[6]), 7, 0), [None, None, read(0x9004, 4, 0), None], "the entry that the load reads is the month's");
+        // Each of these asked about as each kind: a character in the low byte of w0, a digit's entry and a pair's.
         let made = Some(Held::Step(4));
         let character = left_by(57, 10).then(0x321c_0580, &[(0, 0x37)]).end(); // orr w0, w12, #0x30
         let one = |reg, lo, hi| Live { reg, lo, hi };
-        assert_eq!(asked(&character, character.len() - 1, &[one(X(0), 0, 1)], 57, 0), [made, None, None]);
+        assert_eq!(asked(&character, character.len() - 1, &[one(X(0), 0, 1)], 57, 0), [made, None, None, None]);
         for seed in [&[one(X(0), 0, 2)][..], &[one(X(0), 1, 2)], &[one(Reg::V(0), 0, 1)], &[one(X(0), 0, 1), one(X(12), 0, 1)], &[]] {
-            assert_eq!(asked(&character, character.len() - 1, seed, 57, 0), [None; 3], "{seed:?}");
+            assert_eq!(asked(&character, character.len() - 1, seed, 57, 0), [None; 4], "{seed:?}");
         }
-        for (s, want) in [(left_by(57, 10).then(0x386c_48c0, &[(0, 0x37)]), [None, made, None]), (left_by(57, 100).then(0x786c_78c0, &[(0, 0x3735)]), [None, None, made])] {
+        for (s, want) in [(left_by(57, 10).then(0x386c_48c0, &[(0, 0x37)]), [None, made, None, None]), (left_by(57, 100).then(0x786c_78c0, &[(0, 0x3735)]), [None, None, made, None])] {
             let w = s.end();
             let load = w.len() - 2;
             assert_eq!(asked(&w, load, &address_seed(&w[load]), 57, 0), want);
             // the entry's own registers, or one byte of the register it was read into, asked about at the wrong step
-            assert_eq!(asked(&w, load + 1, &address_seed(&w[load]), 57, 0), [None; 3]);
-            assert_eq!(asked(&w, load, &[one(X(6), 0, 8)], 57, 0), [None; 3], "half of the address");
+            assert_eq!(asked(&w, load + 1, &address_seed(&w[load]), 57, 0), [None; 4]);
+            assert_eq!(asked(&w, load, &[one(X(6), 0, 8)], 57, 0), [None; 4], "half of the address");
         }
     }
 
@@ -3364,6 +3409,143 @@ mod tests {
         // an entry before address 0 and a table past the last address
         assert_eq!([table(3, 5, 0), table(0, 57, 0), table(u64::MAX - 1, -3, 0), table(u64::MAX - 2, 3, 0), table(0xdead_0000, 5, 0)], [None; 5]);
         assert_eq!(table(1, 0, 0), Some(Of::Pairs), "a table at address 0 is one");
+    }
+
+    #[test]
+    fn a_table_is_of_triples_by_all_of_its_bytes() {
+        let triples = (100..1000).map(|n| n.to_string()).collect::<String>().into_bytes();
+        let but = |i: usize, b: u8| { let mut t = triples.clone(); t[i] = b; t };
+        let memory: Vec<(u64, Vec<u8>)> = vec![
+            (0x1_0000, [b"x99", &triples[..], b"1000"].concat()), (0x2_0000, triples[..2699].to_vec()), (0x3_0000, but(0, b'0')), (0x4_0000, but(2699, b'8')), (0x5_0000, but(1500, b'9')),
+            (0x6_0000, (101..=1001).map(|n| n.to_string()).collect::<String>().into_bytes()), (0x7_0000, (0..1000).map(|n| format!("{n:03}")).collect::<String>().into_bytes()),
+            (0x8_0000, (100..1000).map(|n| format!("{n:04}")).collect::<String>().into_bytes()), (0, triples.clone()),
+        ];
+        let table = |at: u64, n: i64, place: u32| {
+            let mut read = |va: u64, len: usize| {
+                let end = va.checked_add(len as u64).expect("an address that wraps is not read");
+                memory.iter().find_map(|(a, b)| (*a <= va && end - a <= b.len() as u64).then(|| b[(va - a) as usize..(end - a) as usize].to_vec()))
+            };
+            table_of(&mut read, at, &num(n), place)
+        };
+        let entry = |start: u64, n: u64, place: u64| start + 3 * (n - 100) + 2 - place;
+        for n in 100..1000 {
+            for place in 0..3 {
+                assert_eq!(table(entry(0x1_0003, n, place), n as i64, place as u32), Some(Of::Triples), "{n}, {place}");
+                for off in [-3, -1, 1, 3] { assert_eq!(table(entry(0x1_0003, n, place).wrapping_add_signed(off), n as i64, place as u32), None, "{n}, {place}, {off}"); }
+                // cut short by the end of memory, and with one byte that is another: the first, the last and one between
+                for start in [0x2_0000, 0x3_0000, 0x4_0000, 0x5_0000] { assert_eq!(table(entry(start, n, place), n as i64, place as u32), None, "{n}, {place}, {start:#x}"); }
+            }
+        }
+        assert_eq!(table(entry(0, 201, 0), 201, 0), Some(Of::Triples), "a table at address 0 is one");
+        // a table that starts at 101, and one whose entries are of four digits
+        assert_eq!([table(0x6_0000 + 3 * 100, 201, 2), table(0x8_0000 + 4 * 101 + 1, 201, 2)], [None; 2]);
+        // one that starts at 0 has all of the bytes from its entry 100 on; the index is then another, which `held` sees
+        assert_eq!(table(0x7_0000 + 3 * 201, 201, 2), Some(Of::Triples));
+        // numbers that have no entry, at the first one and where theirs would be, before the table and after it; and a place a number of three digits does not have
+        assert_eq!([table(0x1_0003 + 2, 99, 0), table(0x1_0003 - 1, 99, 0), table(0x1_0003 + 2702, 1000, 0), table(0x1_0003 + 2699, 1000, 3), table(0x1_0003 + 305, -201, 0),
+                    table(0x1_0003 + 302, 201, 3)], [None; 6]);
+    }
+
+    /// `n - 100` as a status's: `less_one_plus_flag`, which leaves n in w0 at its step 4; then sub w8, w0, #100; and x9, x8, #0xffff.
+    fn less_100(n: u64) -> Seq { less_one_plus_flag(n).then(0x5101_9008, &[(8, n - 100)]).then(0x9240_3d09, &[(9, n - 100)]) }
+
+    /// `s`, then the table's address in x6 and the entry's in x8, of the offset in x8: adrp x6; add x6, x6, #16; add x8, x6, x8.
+    fn to_entry(s: Seq, offset: u64) -> Seq { s.then(0x9000_0026, &[(6, 0x4000)]).then(0x9100_40c6, &[(6, 0x4010)]).then(0x8b08_00c8, &[(8, 0x4010 + offset)]) }
+
+    /// The ways the two compilers have of three times `n - 100`, each with the entry's address in x8 at its end.
+    fn thrice(n: u64) -> Vec<Seq> {
+        let i = n - 100;
+        let taken = || less_one_plus_flag(n).then(0x7101_9009, &[(9, i), (29, 0x7100)]); // subs w9, w0, #100
+        vec![
+            to_entry(less_100(n).then(0x8b28_2528, &[(8, 3 * i)]), 3 * i), // add x8, x9, w8, uxth #1
+            to_entry(less_100(n).then(0xd37f_f929, &[(9, 2 * i)]).then(0x8b28_2128, &[(8, 3 * i)]), 3 * i), // lsl x9, x9, #1; add x8, x9, w8, uxth
+            // mov x8, x9; and x8, x8, #0xffff; mov w9, #3; umull x8, w8, w9
+            to_entry(taken().then(0xaa09_03e8, &[(8, i)]).then(0x9240_3d08, &[(8, i)]).then(mov(9, 3), &[(9, 3)]).then(0x9ba9_7d08, &[(8, 3 * i)]), 3 * i),
+            // the same with the difference put away and read back, and the factors the other way: stur w9, [x29, #-4]; ldur w9, [x29, #-4]; ...; umull x8, w9, w8
+            to_entry(taken().then(0xb81f_c3a9, &[(9, 0)]).then(0xb85f_c3a9, &[(9, i)]).then(0xaa09_03e8, &[(8, i)]).then(0x9240_3d08, &[(8, i)]).then(mov(9, 3), &[(9, 3)])
+                .then(0x9ba8_7d28, &[(8, 3 * i)]), 3 * i),
+        ]
+    }
+
+    #[test]
+    fn a_status_is_held_by_the_number_that_100_was_taken_from() {
+        let made = Some(Held::Step(4));
+        // Every number, 100 (whose index is 0), 101 and 102 (1 and 2), 103 (3, as is what it is multiplied by), 150 (whose offset is 150) and 200 (100) among them.
+        for n in 100..1000 {
+            for (k, way) in thrice(n).into_iter().enumerate() {
+                let entry = 0x4010 + 3 * (n - 100);
+                let triple = |s: Seq, place: u32| held_entry(Of::Triples, s, place, n as i64);
+                assert_eq!(triple(way.clone().then(0x7940_0100, &[(0, 0x3032)]), 2), made, "{n}, way {k}: ldrh w0, [x8]");
+                assert_eq!(triple(way.clone().then(0x7940_0100, &[(0, 0x3032)]), 1), made, "{n}, way {k}: ldrh w0, [x8]");
+                assert_eq!(triple(way.clone().then(0x3940_0900, &[(0, 0x31)]), 0), made, "{n}, way {k}: ldrb w0, [x8, #2]");
+                // as `memmove` copies three bytes: mov x1, x8; ldrb w0, [x1], #1; strb w0, [x3], #1, once for each
+                let mut s = way.then(0xaa08_03e1, &[(1, entry), (3, 0xa000)]);
+                for i in 0..3 {
+                    s = s.then(0x3840_1420, &[(0, 0x30), (1, entry + i + 1)]);
+                    assert_eq!(triple(s.clone(), 2 - i as u32), made, "{n}, way {k}: byte {i} of memmove's");
+                    s = s.then(0x3800_1460, &[(3, 0xa001 + i)]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_status_goes_on_to_where_it_was_read_or_the_constant_it_is() {
+        for n in [100u64, 103, 150, 200, 201, 300, 999] {
+            let i = n - 100;
+            let rest = |s: Seq| [
+                to_entry(s.clone().then(0x5101_9008, &[(8, i)]).then(0x9240_3d09, &[(9, i)]).then(0x8b28_2528, &[(8, 3 * i)]), 3 * i),
+                to_entry(s.then(0x5101_9008, &[(8, i)]).then(0x9240_3d08, &[(8, i)]).then(mov(9, 3), &[(9, 3)]).then(0x9ba9_7d08, &[(8, 3 * i)]), 3 * i),
+            ].map(|s| held_entry(Of::Triples, s.then(0x3940_0900, &[(0, 0x31)]), 0, n as i64));
+            // ldrh w0, [x4]; and mov w0, #n, of which every factor is the code's
+            assert_eq!(rest(Seq::new(&[(4, 0x9000)]).then(0x7940_0080, &[(0, n)])), [read(0x9000, 2, 0); 2], "{n}");
+            assert_eq!(rest(Seq::new(&[]).then(mov(0, n as u32), &[(0, n)])), [Some(Held::Constant(constant(0, n, 4))); 2], "{n}");
+        }
+    }
+
+    #[test]
+    fn an_index_that_is_not_three_times_what_100_was_taken_from_is_no_status() {
+        let last = |s: Seq, n: u64| held_entry(Of::Triples, s.then(0x3940_0900, &[(0, 0x31)]), 0, n as i64);
+        for n in [100u64, 101, 103, 150, 200, 201, 300, 356, 999] {
+            let i = n - 100;
+            // An index that has the value and that 100 was not taken from: ldrh w8, [x4]; and x9, x8, #0xffff; add x8, x9, w8, uxth #1. A counter's, say.
+            let counted = Seq::new(&[(4, 0x9000)]).then(0x7940_0088, &[(8, i)]).then(0x9240_3d09, &[(9, i)]).then(0x8b28_2528, &[(8, 3 * i)]);
+            assert_eq!(last(to_entry(counted, 3 * i), n), None, "{n}: no 100 taken away");
+            // The whole offset read from memory: ldrh w8, [x4]
+            assert_eq!(last(to_entry(Seq::new(&[(4, 0x9000)]).then(0x7940_0088, &[(8, 3 * i)]), 3 * i), n), None, "{n}: an offset that was read");
+            // One index, and twice another that is equal and was read: ldrh w7, [x5]; add x8, x9, x7, lsl #1
+            let both = less_one_plus_flag(n).then(0x5101_9008, &[(8, i)]).then(0x9240_3d09, &[(9, i), (5, 0xb000)]).then(0x7940_00a7, &[(7, i)]).then(0x8b07_0528, &[(8, 3 * i)]);
+            assert_eq!(last(to_entry(both, 3 * i), n), None, "{n}: two of the three from elsewhere");
+            // 101 taken from one more: sub w8, w0, #101; and x9, x8, #0xffff; add x8, x9, w8, uxth #1
+            let from = |of: u64, word: u32| to_entry(less_one_plus_flag(of).then(word, &[(8, i)]).then(0x9240_3d09, &[(9, i)]).then(0x8b28_2528, &[(8, 3 * i)]), 3 * i);
+            assert_eq!(last(from(n + 1, 0x5101_9408), n), None, "{n}: 101 taken away");
+            // and 100 added to 200 less: add w8, w0, #100
+            if n >= 200 { assert_eq!(last(from(n - 200, 0x1101_9008), n), None, "{n}: 100 added"); }
+        }
+        // Once, twice and four times the index: add x8, x6, x9; lsl x8, x9, #1; lsl x8, x9, #2
+        for (word, times) in [(0xaa09_03e8, 1), (0xd37f_f928, 2), (0xd37e_f528, 4)] {
+            for n in [100u64, 201] { assert_eq!(last(to_entry(less_100(n).then(word, &[(8, times * (n - 100))]), times * (n - 100)), n), None, "{n}, {times} times"); }
+        }
+        // Of 100 every multiple of the index is 0, and the code says which it is: twice, by add x8, x9, w8, uxth; five times, by uxth #2; three times the half, by lsr x9, x9, #1 and
+        // add x8, x9, x9, lsl #1; 2^64 times, by lsl x9, x9, #63 and add x8, x9, x9; and once less twice, by sub x8, x9, w8, uxth #1 and sub x8, x9, x8, lsl #1.
+        for words in [&[0x8b28_2128][..], &[0x8b28_2928], &[0xd341_fd29, 0x8b09_0528], &[0xd341_0129, 0x8b09_0128], &[0xcb28_2528], &[0xcb08_0528]] {
+            assert_eq!(last(to_entry(words.iter().fold(less_100(100), |s, &w| s.then(w, &[(w as u8 & 31, 0)])), 0), 100), None, "{words:08x?}");
+        }
+        // 100 taken from the number where it was read twice, in two places: ldrh w0, [x4]; ldrh w1, [x5]; sub w8, w0, #100; sub w9, w1, #100; add x8, x9, w8, uxth #1
+        let two = |n: u64| Seq::new(&[(4, 0x9000), (5, 0xa000)]).then(0x7940_0080, &[(0, n)]).then(0x7940_00a1, &[(1, n)]).then(0x5101_9008, &[(8, n - 100)])
+            .then(0x5101_9029, &[(9, n - 100)]).then(0x8b28_2528, &[(8, 3 * (n - 100))]);
+        for n in [100, 201] { assert_eq!(last(to_entry(two(n), 3 * (n - 100)), n), None, "{n}: two places"); }
+        // The low byte of an index that has more: and x9, x8, #0xff
+        let cut = |n: u64| to_entry(less_one_plus_flag(n).then(0x5101_9008, &[(8, n - 100)]).then(0x9240_1d09, &[(9, (n - 100) & 0xff)]).then(0x8b09_0528, &[(8, 3 * ((n - 100) & 0xff))]), 3 * ((n - 100) & 0xff));
+        assert_eq!([201, 355, 356, 457].map(|n| last(cut(n), n)), [Some(Held::Step(4)), Some(Held::Step(4)), None, None]);
+        // The table of 000 to 999: add x9, x0, x0, lsl #1, with nothing taken away
+        for n in [100u64, 150, 201] {
+            assert_eq!(last(to_entry(less_one_plus_flag(n).then(0x8b00_0408, &[(8, 3 * n)]), 3 * n), n), None, "{n}: an index that is the number");
+        }
+        // Numbers that are in no such table, asked about all the same, and the table asked about as one of digits and of pairs
+        let s = || to_entry(less_100(201).then(0x8b28_2528, &[(8, 303)]), 303).then(0x3940_0900, &[(0, 0x31)]);
+        assert_eq!([99, 1000, -201, 0, 202].map(|n| held_entry(Of::Triples, s(), 0, n)), [None; 5]);
+        assert_eq!([held_digit(s(), 0, 201), held_pair(s(), 0, 201)], [None; 2]);
     }
 
     #[test]

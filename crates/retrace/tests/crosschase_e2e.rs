@@ -7,7 +7,7 @@
 //! and back as many times as asked: in the `-g` build only, with a count under the limit on crossings and one over it). Each other mode runs in
 //! its `-g` build and in its `-g -O` build, the code a release build runs.
 //!
-//! In the other modes the server computed a number and wrote it as text (`status`, `id`, `negative`, `total`, `pick`, `lookup`, `price`, `folded`,
+//! In the other modes the server computed a number and wrote it as text (`status`, `codestatus`, `id`, `negative`, `total`, `pick`, `lookup`, `price`, `folded`,
 //! `copied`): `explain` goes on from the text to the number, and from the number to the server's line that computed it and what it computed it from.
 //! It names no line that the number did not pass through, and the last three are there for that.
 //!
@@ -597,6 +597,22 @@ fn status(build: Build) {
 }
 #[test] fn a_status_one_too_high_in_the_debug_build() { status(Build::Debug); }
 #[test] fn a_status_one_too_high_in_the_optimised_build() { status(Build::Optimised); }
+
+/// The same with a status line written as the `http` and `hyper` crates write one: three digits are copied from a table of those of each number from 100 to
+/// 999, at three times what is left of the status when 100 is taken from it. It ended at `'1' was read from a table in the code of ...`.
+fn codestatus(build: Build) {
+    let Some(a) = computed("codestatus", build) else { return };
+    a.kinds(&["parsed"], &["formatted", "computed"]);
+    parsed(&a);
+    let written = a.after[0].clone();
+    assert_eq!((written["value"].as_str(), lines_of(&written)), (Some("201"), vec![marker_line("CODETEXT")]), "{written}\n{}", a.text());
+    let said = format!(" at {}:{}", written["lines"][0]["file"].as_str().unwrap(), marker_line("CODETEXT"));
+    assert_eq!(a.run.text.iter().filter(|l| l.starts_with("retrace:   201 was written as text in ") && l.ends_with(&said)).count(), 1, "{}", a.text());
+    computed_from_the_expected(&a, "201", "200", "STATUS", "next_status");
+    a.names_only(&["PARSE", "CODETEXT", "STATUS"]);
+}
+#[test] fn a_status_from_a_table_of_three_digits_in_the_debug_build() { codestatus(Build::Debug); }
+#[test] fn a_status_from_a_table_of_three_digits_in_the_optimised_build() { codestatus(Build::Optimised); }
 
 fn conststatus(build: Build) {
     let Some(a) = computed("conststatus", build) else { return };

@@ -17,11 +17,13 @@
 //                        the client sends on a copy of what it got back (BOUNCECOPY), and so on for <rounds> round trips, so the value goes
 //                        out and back twice as many times as there are rounds and ends up in the client's assert
 //
-// In the modes below the server computes a number and writes it as text (at STATUSTEXT, IDTEXT, NEGATIVETEXT, TOTALTEXT and FOLDEDTEXT). The numbers it computes
+// In the modes below the server computes a number and writes it as text (at STATUSTEXT, CODETEXT, IDTEXT, NEGATIVETEXT, TOTALTEXT and FOLDEDTEXT). The numbers it computes
 // with are written before it reads the request and go through `black_box`, so a handler reads each from memory, as a server reads what it was asked
 // for or what it has stored. Each handler is one function with its marker on the line that computes.
 //
 //   crosschase status    the server adds one to a stored 200 (STATUS) and sends it as `HTTP/1.1 201`; the client parses it as a number
+//   crosschase codestatus   as status, but the status line is written as the `http` and `hyper` crates write one: its three digits are copied (CODETEXT) from
+//                        a table of those of each number from 100 to 999
 //   crosschase conststatus   the handler returns 201 (CONSTSTATUS)
 //   crosschase id        the server adds 6 to a stored 1 (ID) and sends it in a JSON body, on which the client asserts as a string
 //   crosschase negative  as id, but it takes 6 from it (NEGATIVE), and the number it sends is negative
@@ -76,6 +78,7 @@
 use std::hint::black_box;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::num::NonZeroU16;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicI64, AtomicU32, Ordering::Relaxed};
 
@@ -288,6 +291,46 @@ fn status_line(status: u16) -> String {
     format!("HTTP/1.1 {}\r\n\r\n", status) // STATUSTEXT
 }
 
+/// The digits of each number from 100 to 999, as the `http` crate has them in `status.rs`.
+const CODE_DIGITS: &str = {
+    const BYTES: [u8; 2700] = {
+        let (mut bytes, mut i) = ([0; 2700], 0);
+        while i < 900 {
+            let n = i + 100;
+            (bytes[3 * i], bytes[3 * i + 1], bytes[3 * i + 2]) = (b'0' + (n / 100) as u8, b'0' + (n / 10 % 10) as u8, b'0' + (n % 10) as u8);
+            i += 1;
+        }
+        bytes
+    };
+    match std::str::from_utf8(&BYTES) { Ok(digits) => digits, Err(_) => panic!() }
+};
+
+struct StatusCode(NonZeroU16);
+
+impl StatusCode {
+    /// The `http` crate's `StatusCode::as_str`.
+    #[inline]
+    fn as_str(&self) -> &str {
+        let offset = (self.0.get() - 100) as usize;
+        let offset = offset * 3;
+        #[cfg(debug_assertions)]
+        { &CODE_DIGITS[offset..offset + 3] }
+        #[cfg(not(debug_assertions))]
+        unsafe { CODE_DIGITS.get_unchecked(offset..offset + 3) }
+    }
+}
+
+/// As `status_line`, by the way `hyper` puts a status line together.
+#[inline(never)]
+fn code_line(status: u16) -> String {
+    let code = StatusCode(NonZeroU16::new(status).unwrap());
+    let mut line = Vec::with_capacity(64);
+    line.extend_from_slice(b"HTTP/1.1 ");
+    line.extend_from_slice(code.as_str().as_bytes()); // CODETEXT
+    line.extend_from_slice(b"\r\n\r\n");
+    String::from_utf8(line).unwrap()
+}
+
 #[inline(never)]
 fn serve_computed(l: TcpListener, mode: &str) {
     let (mut s, _) = l.accept().unwrap();
@@ -297,6 +340,7 @@ fn serve_computed(l: TcpListener, mode: &str) {
     let _ = s.read(&mut req).unwrap();
     let reply = match mode {
         "status" => status_line(next_status(&n)),
+        "codestatus" => code_line(next_status(&n)),
         "conststatus" => status_line(const_status()),
         "lookup" => status_line(status_of_route(&n)),
         "pick" => status_line(pick(n.flag, n.picked, n.other)),
@@ -512,7 +556,7 @@ fn serve(role: &str, extra: &[String]) {
         "pieces" => serve_pieces(l),
         "bounce" => serve_bounce(l),
         "option" => serve_option(l),
-        "status" | "conststatus" | "id" | "negative" | "total" | "pick" | "lookup" | "price" | "folded" | "copied" | "chosen" | "compared" | "wrapped" | "inexact" | "large" => serve_computed(l, role),
+        "status" | "codestatus" | "conststatus" | "id" | "negative" | "total" | "pick" | "lookup" | "price" | "folded" | "copied" | "chosen" | "compared" | "wrapped" | "inexact" | "large" => serve_computed(l, role),
         other => panic!("no such server role: {other}"),
     }
 }
@@ -597,7 +641,7 @@ fn main() {
             let got = std::str::from_utf8(&reply).unwrap();
             assert_eq!(got, "user=eve", "the server's reply");
         }
-        "status" | "conststatus" | "pick" | "lookup" => {
+        "status" | "codestatus" | "conststatus" | "pick" | "lookup" => {
             c.write_all(b"GET\n").unwrap();
             let mut reply = String::new();
             c.read_to_string(&mut reply).unwrap(); // RECV
