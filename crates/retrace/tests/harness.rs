@@ -33,3 +33,29 @@ fn bin_does_not_modify_the_shared_binary() {
     assert!(signed_meta.permissions().mode() & 0o111 != 0,
         "bin()'s returned path {signed} is not executable (mode {:o})", signed_meta.permissions().mode());
 }
+
+/// `bin()` clears the copies of test processes that are gone before it makes its own: 14 MB each, and nothing
+/// else removes them.
+#[test]
+fn the_signed_copies_of_dead_processes_are_removed() {
+    let dir = std::env::temp_dir().join(format!("retrace-harness-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+    let dead = child.id();
+    child.wait().unwrap();
+    let live = std::process::id();
+    let kept = [format!("retrace-signed-{live}"), "retrace".into(), "retrace-signed-".into(), format!("retrace-signed-{dead}.d"),
+        format!("other-signed-{dead}"), format!("retrace-signed-x{dead}")];
+    let gone = format!("retrace-signed-{dead}");
+    for n in kept.iter().chain([&gone]) { std::fs::write(dir.join(n), b"x").unwrap(); }
+
+    util::remove_dead_copies(&dir.join("retrace"));
+
+    let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    left.sort();
+    let mut want = kept.to_vec();
+    want.sort();
+    assert_eq!(left, want);
+    let _ = std::fs::remove_dir_all(&dir);
+}

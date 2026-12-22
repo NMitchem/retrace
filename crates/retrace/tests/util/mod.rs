@@ -26,14 +26,33 @@ pub mod conns;
 // one) could observe it briefly missing and fail with "No such file or directory". Instead,
 // copy it to a pid-unique path beside the original and sign the copy: two test processes can
 // never write the same path, so the race is eliminated by construction rather than narrowed.
-// The copy lives under `target/`, so `cargo clean` collects it and no caller's path
-// assumptions change. Signed once per process via OnceLock, since every caller in a process
-// wants the same signed copy.
+// The copy lives under `target/`, so no caller's path assumptions change. It is 14 MB and a gate
+// makes one per test process, so before a process makes its own it removes those of processes
+// that are gone (`remove_dead_copies`). Signed once per process via OnceLock, since every caller
+// in a process wants the same signed copy.
+/// Removes the signed copies of `binary` that test processes now gone left beside it: files named
+/// `<binary>-signed-<pid>` where no process has that number.
+pub fn remove_dead_copies(binary: &std::path::Path) {
+    let (Some(dir), Some(name)) = (binary.parent(), binary.file_name().and_then(|n| n.to_str())) else { return };
+    let prefix = format!("{name}-signed-");
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let n = e.file_name();
+        let Some(digits) = n.to_str().and_then(|n| n.strip_prefix(&prefix)) else { continue };
+        if !digits.bytes().all(|b| b.is_ascii_digit()) { continue; }
+        let Ok(pid) = digits.parse::<libc::pid_t>() else { continue };
+        // SAFETY: signal 0 sends nothing; it only asks whether there is such a process.
+        let gone = unsafe { libc::kill(pid, 0) } != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        // Another test process may remove the same file first.
+        if gone { let _ = std::fs::remove_file(e.path()); }
+    }
+}
+
 pub fn bin() -> &'static str {
     static SIGNED: OnceLock<String> = OnceLock::new();
     SIGNED.get_or_init(|| {
         let p = env!("CARGO_BIN_EXE_retrace");
         let ent = concat!(env!("CARGO_MANIFEST_DIR"), "/../../retrace.entitlements");
+        remove_dead_copies(std::path::Path::new(p));
         let copy = format!("{p}-signed-{}", std::process::id());
         std::fs::copy(p, &copy).unwrap_or_else(|e| panic!("copy {p} -> {copy}: {e}"));
         let out = Command::new("codesign")
