@@ -1179,14 +1179,21 @@ impl Walk<'_> {
         if let Some(known) = self.neutral.get(&(j, reg, other)) { return *known; }
         let width = width_of(self.steps[j].word);
         let trace = |r: u8| trace_back(self.steps, j, &[Live { reg: Reg::X(r), lo: 0, hi: width }]);
-        let (theirs, ours) = (trace(other), trace(reg));
+        let (theirs, mut ours) = (trace(other), trace(reg));
         let known = self.made(j, other, 8 * width as u32).is_some();
         let plain = by_the_code(&theirs);
         // `made` has no answer for the zero register's zero, or for the constant that an instruction filled a vector register with: with nothing of data in a
         // finished trace, and no other step, it is one of those.
         let zero = plain && theirs.end == End::Done && theirs.trail.iter().all(|&i| vector_constant(self.steps[i].word));
         let through = match self.made(j, reg, 8 * width as u32) {
-            Some(Held::Step(k)) => theirs.trail.contains(&k),
+            Some(Held::Step(k)) => {
+                // Step `j` can read less of what step `k` left than the other is made of: the low half, beside a quotient of all 64 bits. Bits that it does not
+                // read are of the same number where the other is made of some that it reads as well, and else they are another value.
+                if let (Some(&more), Some(&read), Some(rd)) = (theirs.parts.get(&k), ours.parts.get(&k), destination(self.steps[k].word)) {
+                    if more & !read != 0 && more & read != 0 { ours = trace_bits(self.steps, k + 1, rd, more | read); }
+                }
+                theirs.trail.contains(&k)
+            }
             made => made.is_some(),
         };
         let of_ours = theirs.memory.iter().all(|(at, bits)| bits & !ours.memory.get(at).copied().unwrap_or(0) == 0)
@@ -4384,6 +4391,13 @@ mod tests {
         assert_eq!(maker_of(&nibbles, 32), Some(4));
         // Without that half the 1 is made of the number alone, which the product hands on.
         assert_eq!(maker_of(&[&nibbles[..3], &nibbles[4..]].concat(), 32), Some(1));
+        // ldr x9, [x1]; add x8, x9, #1; lsr x10, x8, #4; add w8, w8, w10: the 0 is made of all of the sum, whose low half is what the last step reads
+        let halved = |sum: u64, right: u32, beside: u64, last: u32| {
+            maker_of(&[(0xf940_0029, &[(1, 0x9000)][..]), (0x9100_0528, &[(9, sum - 1)]), (0xd340_fd0a | right << 16, &[(8, sum)]), (last, &[(10, beside)]), (NOP, &[])], 32)
+        };
+        assert_eq!(halved(5, 4, 0, 0x0b0a_0108), Some(1));
+        // lsr x10, x8, #32; mul w8, w8, w10: a 1 that lay above the 5 in one register is another value
+        assert_eq!(halved(0x1_0000_0005, 32, 1, 0x1b0a_7d08), Some(3));
         // movi v0.2d, #0; str s0, [x1, #4]: the same, where the code stored it from a vector register. movi v0.2s, #1 is a 1, and a factor
         let from_vector = |movi: u32, last: u32, held: u64| {
             let cleared = [(movi, &[(1u8, 0x9000u64)][..]), (0xbd00_0420, &[(1, 0x9000)])];
