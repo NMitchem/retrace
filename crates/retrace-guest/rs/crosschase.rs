@@ -46,7 +46,8 @@
 //   crosschase summed    ten numbers are added on ten lines (SUMMED1 to SUMMED10)
 //   crosschase far <rounds>       a number is computed (FAR) and used after a loop of <rounds> rounds with no system call
 //   crosschase halves <upper>     a 64-bit number is written as two of 32 bits, 201 (LOWER) and then <upper> (UPPER), and one is added
-//   crosschase halfread  the lower half of a 64-bit number is written, 201 (LOWER), and the upper one read from a pipe, 0, and one is added
+//   crosschase halfread  the lower half of a 64-bit number is written, 201 (LOWER), and then an upper one that is not 0; 0 is read over that from a pipe,
+//                        and one is added
 //   crosschase quietly   12, which was right, has one added (COUNTED), and is masked, which changes nothing
 //   crosschase straight  as drifted, with no system call before it: the 12 is a constant of the code
 //   crosschase beside    a number computed from the program's data (BESIDE) is added (ADDED) to 0, which was right
@@ -376,6 +377,11 @@ fn indexed(i: &i64, rounds: u64) -> i64 {
     CODES[at as usize] + 1 // ENTRYADDED
 }
 
+#[inline(never)]
+fn split() -> i64 {
+    unsafe { (&PARTS.0[1] as *const AtomicU32 as *const i64).read_unaligned() + 1 }
+}
+
 /// A mode with no server: the number it computed, and what it should have been.
 #[inline(never)]
 fn alone(mode: &str, rounds: u64) -> Option<(i64, i64)> {
@@ -408,13 +414,13 @@ fn alone(mode: &str, rounds: u64) -> Option<(i64, i64)> {
         "split" => {
             PARTS.0[2].store(1, Relaxed); // SPLIT
             pause();
-            Some((unsafe { (&PARTS.0[1] as *const AtomicU32 as *const i64).read_unaligned() } + 1, 0))
+            Some((split(), 0))
         }
         "halves" | "halfread" => {
             #[repr(align(8))]
             struct Halves([u32; 2]);
             let mut two = Halves([0; 2]);
-            halves(black_box(&mut two.0), rounds as u32);
+            halves(black_box(&mut two.0), if mode == "halfread" { 1 } else { rounds as u32 });
             if mode == "halfread" {
                 let (mut from, mut to) = std::io::pipe().unwrap();
                 to.write_all(&[0; 4]).unwrap();

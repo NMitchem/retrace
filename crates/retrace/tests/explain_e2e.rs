@@ -407,17 +407,24 @@ fn a_lone_digit_is_one_of_the_number_that_was_written() {
     assert_eq!(steps_of(&op), ["formatted 107", "constant 107"], "{text}");
 }
 
-/// What no instruction computed is not said to be computed: a byte of a constant, a float that is one, and what a mask left as it was, a float and a character
-/// that was held in four bytes.
+/// What no instruction computed is not said to be computed: a byte of a constant, a float that is one, and what a mask left as it was, a float, an entry of a
+/// table of them, and a character that was held in four bytes.
 #[test]
 fn a_value_that_nothing_computed_is_what_it_was_read_from() {
     if !lldb_runs() { util::announce("SKIPPED a_value_that_nothing_computed_is_what_it_was_read_from: lldb did not run. This gate did NOT run."); return; }
-    for (mode, value, function, written) in [("part", "7", "part", None), ("rate", "7.25", "rate", None), ("positive", "2.25", "main", Some("// POSITIVEOF")), ("wide", "'X'", "main", Some("// WIDE"))] {
+    let explained = |mode: &str, step: &str, said: &str| {
         let (op, text) = tcpchase(mode);
-        assert_eq!(steps_of(&op), [format!("constant {value}")], "{mode}:\n{text}");
-        assert!(text.contains(&format!("retrace:   {value} is a constant in the code of tcpchase::{function}\n")), "{mode}:\n{text}");
-        if let Some(marker) = written { assert_eq!(op["origin"]["last_write"]["line"].as_u64(), Some(tcpchase_line(marker)), "{mode}:\n{text}"); }
-    }
+        assert_eq!(steps_of(&op), [step], "{mode}:\n{text}");
+        assert!(text.contains(&format!("retrace:   {said}\n")), "{mode}: {said}\n{text}");
+        op["origin"]["last_write"].clone()
+    };
+    explained("part", "constant 7", "7 is a constant in the code of tcpchase::part");
+    explained("rate", "constant 7.25", "7.25 is a constant in the code of tcpchase::rate");
+    explained("rates", "table 7.25", "7.25 was read from a table in the code of tcpchase::rate_of");
+    let written = explained("positive", "constant 2.25", "2.25 is a constant in the code of tcpchase::main");
+    assert_eq!(written["line"].as_u64(), Some(tcpchase_line("// POSITIVEOF")), "{written}");
+    let written = explained("wide", "constant 'X'", "'X' is a constant in the code of tcpchase::main");
+    assert_eq!((written["line"].as_u64(), written["value_after"].as_str()), (Some(tcpchase_line("// WIDE")), Some("58")), "the one byte that is followed: {written}");
 }
 
 /// Two fields are set from constants on two lines. The debug info gives the instruction that makes the second constant the line of the first field's store,

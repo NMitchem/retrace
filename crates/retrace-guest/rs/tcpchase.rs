@@ -28,6 +28,7 @@
 //   tcpchase part       a byte of a wider number (PART)
 //   tcpchase positive   a float (POSITIVEOF) whose sign bit is cleared, which it was already
 //   tcpchase rate       a float that is a constant
+//   tcpchase rates      as positive, of an entry of a table of floats
 //   tcpchase wide       a character that was held in four bytes (WIDE) is put in a string
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -124,6 +125,13 @@ fn rate() -> f64 {
     7.25
 }
 
+static RATES: [f64; 3] = [1.5, 7.25, 9.5];
+
+#[inline(never)]
+fn rate_of(i: usize) -> f64 {
+    f64::from_bits(RATES[i].to_bits() & !(1 << 63))
+}
+
 #[inline(never)]
 fn ascii(c: &char) -> u8 {
     (*c as u32 & 0x7f) as u8
@@ -178,6 +186,7 @@ fn main() {
             assert_eq!(positive(&x), 2.5, "the size");
         }
         "rate" => assert_eq!(rate(), 7.5, "the rate"),
+        "rates" => assert_eq!(rate_of(std::hint::black_box(1)), 7.5, "the rate"),
         "wide" => {
             let c = std::hint::black_box('X'); // WIDE
             println!(".");
