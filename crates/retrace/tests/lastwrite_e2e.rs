@@ -229,3 +229,50 @@ fn user_breakpoint_after_the_store_keeps_value_after() {
     assert_eq!(o["value_after"], want, "{o}");
     assert_eq!(o["position"], first["position"], "{o}");
 }
+
+/// The line of sharedline.rs whose end is the comment `// MARKER`.
+fn sharedline_line(marker: &str) -> u64 {
+    let src = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../retrace-guest/rs/sharedline.rs")).unwrap();
+    let tail = format!("// {marker}");
+    1 + src.lines().position(|l| l.ends_with(&tail)).unwrap_or_else(|| panic!("{tail} not in sharedline.rs")) as u64
+}
+
+/// `s.w2 = c;` and `s.w3 = a + b;`: an optimised build writes both with one `stp`, and the debug info gives it the line of the first, so
+/// that line follows a line saying it may be the neighbour's, whichever of the two is asked about. Asked about both at once, and in the
+/// build that is not optimised, where each has its own store and its own line, it says nothing of the kind.
+#[test]
+fn a_store_of_two_fields_says_its_line_may_be_the_neighbours() {
+    for (program, optimised) in [(retrace_guest::SHAREDLINE_O, true), (retrace_guest::SHAREDLINE, false)] {
+        let (rec, trace) = util::record_dynamic(program);
+        let printed = String::from_utf8_lossy(&rec.stdout).into_owned();
+        assert_eq!(rec.code, 101, "record: {}", rec.stderr);
+        let w2 = printed.lines().find_map(|l| l.strip_prefix("w2 at 0x")).and_then(|a| u64::from_str_radix(a, 16).ok()).unwrap_or_else(|| panic!("no address:\n{printed}"));
+        let trace_s = trace.to_str().unwrap();
+        // The field asked about, how much of it, and the statement that wrote it.
+        for (addr, len, marker) in [(w2 + 4, 4, "SECOND"), (w2, 4, "FIRST"), (w2, 8, "")] {
+            if !optimised && len == 8 { continue; }
+            let (code, out, err) = run(trace_s, &format!("break rust_panic; continue; last-write {addr:#x} {len}"), true);
+            assert_eq!(code, 0, "{err}");
+            let o = last(&json_lines(&out)).clone();
+            assert_eq!((o["found"].as_bool(), o["kind"].as_str()), (Some(true), Some("store")), "{o}");
+            assert!(o["file"].as_str().unwrap().ends_with("sharedline.rs"), "{o}");
+            // The optimised build's one store has the first statement's line, whichever field is asked about.
+            let want = sharedline_line(if optimised { "FIRST" } else { marker });
+            assert_eq!(o["line"].as_u64(), Some(want), "{program} {addr:#x} {len}: {o}");
+            let said = format!("one instruction wrote this and what is beside it (8 bytes at {w2:#x}), so the line may be the neighbour's");
+            let lines: Vec<&str> = o["output"].as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect();
+            if optimised && len == 4 {
+                assert_eq!(o["store"], serde_json::json!({"address": format!("{w2:#x}"), "size": 8}), "{o}");
+                assert_eq!(o["line_shared"], true, "{o}");
+                // After the last write and its frames, and once.
+                assert_eq!(lines.last().copied(), Some(said.as_str()), "{lines:?}");
+                assert_eq!(lines.iter().filter(|l| **l == said).count(), 1, "{lines:?}");
+                assert!(lines[0].starts_with("last write to ") && lines[1].contains("#0 "), "{lines:?}");
+            } else {
+                assert!(o.get("store").is_none() && o.get("line_shared").is_none(), "{program} {len}: {o}");
+                assert!(!lines.iter().any(|l| l.contains("beside it")), "{lines:?}");
+            }
+        }
+        let _ = std::fs::remove_file(&trace);
+    }
+}

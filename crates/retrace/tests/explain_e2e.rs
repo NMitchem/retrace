@@ -553,3 +553,92 @@ fn a_constant_never_gets_its_neighbours_line() {
     assert_eq!((step["kind"].as_str(), step["function"].as_str(), &step["lines"]), (Some("constant"), Some("tcpchase::choose"), &serde_json::json!([])), "{op}");
     assert!(text.contains(&"retrace:   201 is a constant in the code of tcpchase::choose"), "{out}");
 }
+
+/// The optimised build of `s.w2 = c; s.w3 = a + b;` writes both fields with one `stp` that has the first statement's line. `explain` of the
+/// assert on the second names that line, which is not the one that wrote it, and says after the value that it may be the neighbour's. The
+/// build that is not optimised names the second statement and says nothing of the kind.
+#[test]
+fn explain_says_a_store_of_two_fields_may_have_its_neighbours_line() {
+    if !lldb_runs() { util::announce("SKIPPED explain_says_a_store_of_two_fields_may_have_its_neighbours_line: lldb did not run. This gate did NOT run."); return; }
+    let src = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../retrace-guest/rs/sharedline.rs")).unwrap();
+    let line_of = |marker: &str| 1 + src.lines().position(|l| l.ends_with(marker)).unwrap_or_else(|| panic!("{marker} not in sharedline.rs"));
+    for (program, optimised) in [(retrace_guest::SHAREDLINE_O, true), (retrace_guest::SHAREDLINE, false)] {
+        let (rec, trace) = util::record_dynamic(program);
+        assert_eq!(rec.code, 101, "record: {}", rec.stderr);
+        let (code, js, err) = debug(trace.to_str().unwrap(), &["--json", "--script", "explain"]);
+        assert_eq!(code, 0, "{err}");
+        let o: serde_json::Value = serde_json::from_str(js.lines().next().unwrap()).unwrap();
+        let lines: Vec<&str> = o["output"].as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect();
+        let text = lines.join("\n");
+        let at = lines.iter().position(|l| l.starts_with("retrace:   last write: ")).unwrap_or_else(|| panic!("no last write:\n{text}"));
+        let want = format!("sharedline.rs:{}", line_of(if optimised { "// FIRST" } else { "// SECOND" }));
+        assert!(lines[at].contains(&want), "{want}:\n{text}");
+        assert_eq!(lines[at + 1], "retrace:     value after: 5 (before: 0)", "{text}");
+        let lw = &o["panics"][0]["operand"]["last_write"];
+        if optimised {
+            let w2 = lw["store"]["address"].as_str().unwrap_or_else(|| panic!("no store: {o}"));
+            assert_eq!(lw["store"]["size"], 8, "{o}");
+            assert_eq!(lw["line_shared"], true, "{o}");
+            assert_eq!(lines[at + 2], format!("retrace:     one instruction wrote this and what is beside it (8 bytes at {w2}), so the line may be the neighbour's"), "{text}");
+            assert_eq!(text.matches("beside it").count(), 1, "{text}");
+        } else {
+            assert!(lw.get("store").is_none() && lw.get("line_shared").is_none(), "{o}");
+            assert!(!text.contains("beside it"), "{text}");
+        }
+        let _ = std::fs::remove_file(&trace);
+    }
+}
+
+/// `explain` of `SHAREDLINE_O <mode>`: its JSON, its text, and the recording.
+fn sharedline(mode: &str) -> (serde_json::Value, Vec<String>, std::path::PathBuf) {
+    let (rec, trace) = util::record_dynamic_args(retrace_guest::SHAREDLINE_O, &[mode]);
+    assert_eq!(rec.code, 101, "record: {}", rec.stderr);
+    let (code, js, err) = debug(trace.to_str().unwrap(), &["--json", "--script", "explain"]);
+    assert_eq!(code, 0, "{err}");
+    let o: serde_json::Value = serde_json::from_str(js.lines().next().unwrap()).unwrap();
+    let text = o["output"].as_array().unwrap().iter().map(|l| l.as_str().unwrap().to_string()).collect();
+    (o, text, trace)
+}
+
+/// Whether a last write of the JSON says that its line may be a neighbour's: both fields, or neither.
+fn says_shared(lw: &serde_json::Value) -> bool {
+    assert!(lw.is_object(), "no last write: {lw}");
+    assert_eq!(lw.get("store").is_some(), lw.get("line_shared").is_some(), "{lw}");
+    lw.get("store").is_some()
+}
+
+/// A temporary of the assert's own is stored beside the other side's, by one instruction, and `explain` names no last write for it: its JSON says nothing
+/// of a neighbour either. `last-write` on the same bytes does name that store, and says so, in the text and in the JSON.
+#[test]
+fn explain_says_nothing_of_a_neighbour_in_the_json_of_a_temporary() {
+    if !lldb_runs() { util::announce("SKIPPED explain_says_nothing_of_a_neighbour_in_the_json_of_a_temporary: lldb did not run. This gate did NOT run."); return; }
+    let (o, text, trace) = sharedline("temporary");
+    let (op, all) = (&o["panics"][0]["operand"], text.join("\n"));
+    assert_eq!(op["temporary"], true, "{op}\n{all}");
+    assert!(!all.contains("beside it") && !all.contains("retrace:   last write: "), "{all}");
+    assert!(!says_shared(&op["last_write"]), "no line is printed for the temporary: {op}\n{all}");
+    assert!(!says_shared(&op["origin"]["last_write"]), "no line is printed for the temporary: {op}\n{all}");
+    let at = &o["panics"][0]["position"];
+    let script = format!("goto {} {}; last-write {} 4", at[0], at[1], op["address"].as_str().unwrap());
+    let (code, js, err) = debug(trace.to_str().unwrap(), &["--json", "--script", &script]);
+    assert_eq!(code, 0, "{err}");
+    let lw: serde_json::Value = serde_json::from_str(js.lines().last().unwrap()).unwrap();
+    assert!(says_shared(&lw), "the store is a wide one: {lw}");
+    let _ = std::fs::remove_file(&trace);
+}
+
+/// The operand is a field of a copy made sixteen bytes at once: `explain` names that store as a copy, with no word of a neighbour, and its JSON has none.
+/// Behind the copy is the `stp` of the two fields, which is the last write it names, with the line and the fields.
+#[test]
+fn explain_says_nothing_of_a_neighbour_in_the_json_of_a_copy() {
+    if !lldb_runs() { util::announce("SKIPPED explain_says_nothing_of_a_neighbour_in_the_json_of_a_copy: lldb did not run. This gate did NOT run."); return; }
+    let (o, text, trace) = sharedline("copied");
+    let _ = std::fs::remove_file(&trace);
+    let (op, all) = (&o["panics"][0]["operand"], text.join("\n"));
+    assert!(text.iter().any(|l| l.starts_with("retrace:   copied by sharedline::keep ")), "{all}");
+    assert_eq!(op["last_write"]["function"], "sharedline::keep", "{op}\n{all}");
+    assert!(!says_shared(&op["last_write"]), "no line is printed for the copy: {op}\n{all}");
+    assert_eq!(op["origin"]["last_write"]["function"], "sharedline::fill", "{op}\n{all}");
+    assert!(says_shared(&op["origin"]["last_write"]), "{op}\n{all}");
+    assert_eq!(text.iter().filter(|l| l.contains("beside it")).count(), 1, "{all}");
+}

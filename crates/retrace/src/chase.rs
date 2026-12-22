@@ -169,6 +169,11 @@ impl Went {
         self.legs.push(leg);
     }
 
+    /// The stores whose lines the legs' `last write:` lines printed.
+    fn said_by(&self, said: &mut Vec<StoreKey>) {
+        for leg in self.legs.iter().filter(|l| get_of(&l.last_write, "found") == Some(&J::Bool(true))) { said_by(&leg.last_write, said); }
+    }
+
     /// The chase ends here for a reason of its own, not a leg's: the line `explain` prints for every stop.
     fn stop<W: Write>(&mut self, why: String, out: &mut W) -> Result<(), String> {
         line(out, format_args!("retrace:   could not follow it further: {why}"))?;
@@ -665,7 +670,7 @@ impl Exec {
     fn word_at(&self, pc: u64) -> Option<u32> { self.sess().read_mem(pc, 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])) }
 
     /// The registers of thread `t` before the instruction it is at, and the instruction's word, which is not in the `Step` because it may not be readable.
-    fn step_here(&self, t: u32) -> Result<(crate::explain::Step, Option<u32>), String> {
+    pub(super) fn step_here(&self, t: u32) -> Result<(crate::explain::Step, Option<u32>), String> {
         let ctx = self.sess().thread_ctx(t as usize).ok_or_else(|| format!("no such thread: {t}"))?;
         let mut x = [0u64; 32];
         x[..31].copy_from_slice(&ctx.regs.x);
@@ -954,6 +959,8 @@ impl Exec {
             if let Some(addr) = left {
                 let ty = listed.clone();
                 let mut op = vec![("address", hex(addr))];
+                // The stores whose lines the text prints: only they keep `store` and `line_shared` in the JSON.
+                let mut said_stores: Vec<StoreKey> = Vec::new();
                 let orig_ty = ty.clone();
                 let mut ty = ty;
                 let mut size = ty.as_ref().ok().and_then(|t| primitive_size(t));
@@ -1078,6 +1085,7 @@ impl Exec {
                                         if get(&o.last_write, "found") == Some(&J::Bool(true)) {
                                             answer = ((wn, wk), thread_of(&o.last_write));
                                             print_writer(out, &o.last_write, tyname, (wn, wk))?;
+                                            said_by(&o.last_write, &mut said_stores);
                                             let children = self.children().to_vec();
                                             children_after_read(out, &o.last_write, &children, &threads, &trace, &mut children_listed)?;
                                             if pi == 0 { ask = ask_of(wn, wk); }
@@ -1090,6 +1098,7 @@ impl Exec {
                                         // The bytes came from another recorded program, or were computed: the chase goes on in its recording, and back, and
                                         // with what they were computed from.
                                         let went = if o.goes_on() { Some(go_on(self, (n as usize, k), &o, followed, out)?).filter(|w| !w.is_empty()) } else { None };
+                                        if let Some(w) = &went { w.said_by(&mut said_stores); }
                                         further = went.as_ref().filter(|w| w.ask.is_some()).map(|w| w.missing.clone());
                                         if let (0, Some(a)) = (pi, went.as_ref().and_then(Went::ask)) { ask = a; }
                                         op.push(("temporary", J::Bool(temporary)));
@@ -1103,6 +1112,7 @@ impl Exec {
                                         let first = Origin { point: Some(point), ..Origin::at(faddr, lw.clone()) };
                                         answer = (pos, panic_thread);
                                         let went = go_on(self, (n as usize, k), &first, followed, out)?;
+                                        went.said_by(&mut said_stores);
                                         further = went.ask.is_some().then(|| went.missing.clone());
                                         if let (0, Some(a)) = (pi, went.ask()) { ask = a; }
                                         let mut origin = vec![("computed", loc)];
@@ -1121,6 +1131,7 @@ impl Exec {
                                         } else if get(&lw, "found") == Some(&J::Bool(true)) {
                                             answer = ((sn, sk), thread_of(&lw));
                                             print_writer(out, &lw, tyname, (sn, sk))?;
+                                            said_by(&lw, &mut said_stores);
                                             let children = self.children().to_vec();
                                             children_after_read(out, &lw, &children, &threads, &trace, &mut children_listed)?;
                                             if pi == 0 { ask = ask_of(sn, sk); }
@@ -1137,6 +1148,7 @@ impl Exec {
                                         let crossed = if direct || point.is_some() {
                                             let first = Origin { point, ..Origin::at(faddr, lw.clone()) };
                                             let went = go_on(self, (n as usize, k), &first, followed, out)?;
+                                            went.said_by(&mut said_stores);
                                             further = went.ask.is_some().then(|| went.missing.clone());
                                             if let (0, Some(a)) = (pi, went.ask()) { ask = a; }
                                             (!went.is_empty()).then(|| origin_json(hex(faddr), first, vec![], Some(went)))
@@ -1163,7 +1175,7 @@ impl Exec {
                         notes.push(format!("the operand's type: {why}"));
                     }
                 } }
-                jp.push(("operand", J::Obj(op)));
+                jp.push(("operand", J::Obj(said_only(op, &said_stores))));
             } else if let Some(start) = start {
                 // The type is in the debug info whether or not left was found.
                 let ty = if listed.is_ok() { listed } else { self.assert_left_type(start) };
@@ -1266,6 +1278,38 @@ fn print_received<W: Write>(out: &mut W, lw: &J) -> Result<(), String> {
     line(out, format_args!("retrace:   received from {name}{num} on thread {}, ({}, {})", get_u64(sent, "thread").unwrap_or(0), pos.0, pos.1))
 }
 
+/// Which store a last write is: its position, and its recording when that is not the one the user opened.
+type StoreKey = (Option<J>, Option<J>);
+
+fn store_key(lw: &J) -> StoreKey { (get_of(lw, "position").cloned(), get_of(lw, "recording").cloned()) }
+
+/// Add to `said` the store whose line `print_writer(lw)` prints: `lw` itself, or, behind a `received`, the sender's.
+fn said_by(lw: &J, said: &mut Vec<StoreKey>) {
+    match crate::explain::get_str(lw, "kind") {
+        Some("store") => said.push(store_key(lw)),
+        Some("received") => if let Some(sl) = get_of(lw, "sender_last_write").filter(|sl| get_of(sl, "found") == Some(&J::Bool(true))) { said_by(sl, said) },
+        _ => {}
+    }
+}
+
+/// `lw`, a last write in `explain`'s JSON, without `store` and `line_shared` where the text does not say them: in it and in its `sender_last_write`,
+/// for every store that is not one of `said`.
+fn unsaid(lw: J, said: &[StoreKey]) -> J {
+    let keep = said.contains(&store_key(&lw));
+    let J::Obj(v) = lw else { return lw };
+    J::Obj(v.into_iter().filter(|(k, _)| keep || !matches!(*k, "store" | "line_shared"))
+        .map(|(k, x)| if k == "sender_last_write" { (k, unsaid(x, said)) } else { (k, x) }).collect())
+}
+
+/// The fields of the JSON's `operand`, with `unsaid` applied to its `last_write` and to its `origin`'s.
+fn said_only(op: Vec<(&'static str, J)>, said: &[StoreKey]) -> Vec<(&'static str, J)> {
+    op.into_iter().map(|(k, v)| match (k, v) {
+        ("last_write", lw) => (k, unsaid(lw, said)),
+        ("origin", J::Obj(origin)) => (k, J::Obj(origin.into_iter().map(|(k, v)| if k == "last_write" { (k, unsaid(v, said)) } else { (k, v) }).collect())),
+        (_, v) => (k, v),
+    }).collect()
+}
+
 /// `explain`'s lines for a found last write `lw`, at `(n, k)`: a store with its value and callers, or a system call.
 pub(super) fn print_writer<W: Write>(out: &mut W, lw: &J, ty: &str, (sn, sk): (u64, u64)) -> Result<(), String> {
     use crate::explain::{bytes_of_hex, callers, decode_value, frame_text, get, get_str, get_u64};
@@ -1283,6 +1327,11 @@ pub(super) fn print_writer<W: Write>(out: &mut W, lw: &J, ty: &str, (sn, sk): (u
             if let Some(after) = dec("value_after") {
                 let before = dec("value_before").map_or(String::new(), |b| format!(" (before: {b})"));
                 line(out, format_args!("retrace:     value after: {after}{before}"))?;
+            }
+            if let Some(s) = get(lw, "store") {
+                if let (Some(at), Some(size)) = (get_str(s, "address"), get_u64(s, "size")) {
+                    line(out, format_args!("retrace:     {}", super::neighbours_text(size, at)))?;
+                }
             }
             if let Some(c) = get(lw, "computed") {
                 match (get_str(c, "function"), crate::explain::frame_loc(c)) {
@@ -1602,6 +1651,33 @@ mod tests {
         assert_eq!(program_line(&sent(Some("/rustc/abc/library/std/src/net.rs"), "crosschase::serve")), None, "the standard library's line");
         assert_eq!(program_line(&sent(Some("/w/x.rs"), "std::net::tcp::write")), None, "the runtime's function");
         assert_eq!(program_line(&sent(Some("/Users/u/.cargo/registry/src/hyper/io.rs"), "hyper::io::write")), None, "a dependency's");
+    }
+
+    /// `store` and `line_shared` stay in the JSON of a store whose line was printed and of no other, which its position and its recording say: the last
+    /// write itself, and the sender's under a read of another program's bytes.
+    #[test]
+    fn the_json_says_of_a_neighbour_only_where_the_text_did() {
+        let store = |n: u64, recording: Option<&str>| {
+            let mut v = vec![("kind", J::Str("store".into())), ("found", J::Bool(true)), ("position", J::Arr(vec![J::UInt(n), J::UInt(1)])),
+                ("store", J::Obj(vec![("size", J::UInt(8))])), ("line_shared", J::Bool(true))];
+            if let Some(r) = recording { v.push(("recording", J::Str(r.into()))); }
+            J::Obj(v)
+        };
+        let read = |sender: J| J::Obj(vec![("kind", J::Str("syscall".into())), ("sender_last_write", sender)]);
+        let says = |j: &J| (get_of(j, "store").is_some(), get_of(j, "line_shared").is_some());
+        let sender = |j: &J| says(get_of(j, "sender_last_write").unwrap());
+        let mut said = Vec::new();
+        said_by(&store(5, Some("/w/server")), &mut said);
+        assert_eq!(says(&unsaid(store(5, Some("/w/server")), &said)), (true, true));
+        // The same position in another recording, and another position in the same one.
+        assert_eq!(says(&unsaid(store(5, None), &said)), (false, false));
+        assert_eq!(says(&unsaid(store(6, Some("/w/server")), &said)), (false, false));
+        assert_eq!(sender(&unsaid(read(store(5, Some("/w/server"))), &said)), (true, true));
+        assert_eq!(sender(&unsaid(read(store(6, Some("/w/server"))), &said)), (false, false));
+        // A `received` last write prints the sender's store under it.
+        let mut said = Vec::new();
+        said_by(&J::Obj(vec![("kind", J::Str("received".into())), ("sender_last_write", store(7, None))]), &mut said);
+        assert_eq!(says(&unsaid(store(7, None), &said)), (true, true));
     }
 
     /// An object holding a position names its recording once; a leg's copies, connections and last write are all tagged, and the first leg's are not.
