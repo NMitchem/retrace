@@ -743,6 +743,18 @@ mod tests {
     }
 
     #[test]
+    fn right_value_is_the_number_on_the_last_right_line() {
+        let num = |neg, abs| Some(crate::made::Num { neg, abs });
+        assert_eq!(right_value("assertion `left == right` failed: the total\n  left: 99\n right: 100"), num(false, 100));
+        assert_eq!(right_value("a message with a line\n right: 7\n  left: 1\n right: -12"), num(true, 12), "the assert's own is the last");
+        assert_eq!(right_value(" right: 18446744073709551615"), num(false, u64::MAX));
+        for not in [" right: 18446744073709551616", " right: \"100\"", " right: 1.5", " right: -", " right:", " right: 5 apples", "  left: 100", ""] { assert_eq!(right_value(not), None, "{not:?}"); }
+        assert_eq!(right_value(" right: -0"), num(false, 0), "0 is never negative");
+        // The last line decides, and is not passed over for an earlier one
+        assert_eq!(right_value(" right: 7\n right: x"), None);
+    }
+
+    #[test]
     fn walk_follows_a_load_through_spills_and_moves() {
         // ldr x0, [x8, #24]; str x0, [sp, #8]
         let w = steps(&[0xf9400d00, 0xf90007e0], |_, _| {});

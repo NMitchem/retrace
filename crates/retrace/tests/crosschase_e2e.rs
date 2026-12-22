@@ -789,3 +789,119 @@ fn inexact(build: Build) {
 }
 #[test] fn a_float_that_is_not_exact_in_the_debug_build() { inexact(Build::Debug); }
 #[test] fn a_float_that_is_not_exact_in_the_optimised_build() { inexact(Build::Optimised); }
+
+/// `explain` of a mode with no server: the steps, and the whole text.
+fn alone(mode: &str, build: Build) -> Option<(&'static Run, Vec<serde_json::Value>)> {
+    let run = explained(mode, build)?;
+    let steps = run.json["panics"][0]["operand"]["origin"]["steps"].as_array().cloned().unwrap_or_default();
+    for s in &steps { assert!(s["lines"].as_array().unwrap_or_else(|| panic!("no lines: {s}")).iter().all(is_fixture), "{s}"); }
+    Some((run, steps))
+}
+
+/// Where `run`'s chase stopped, and that the text says so once.
+fn stopped(run: &Run) -> &str {
+    let why = run.json["panics"][0]["operand"]["origin"]["stopped"].as_str().unwrap_or_else(|| panic!("it did not stop:\n{}", run.text.join("\n")));
+    assert_eq!(run.text.iter().filter(|l| **l == format!("retrace:   could not follow it further: {why}")).count(), 1, "{}", run.text.join("\n"));
+    why
+}
+
+/// The lines of `step`'s JSON.
+fn lines_of(step: &serde_json::Value) -> Vec<u64> { step["lines"].as_array().unwrap().iter().map(|l| l["line"].as_u64().unwrap()).collect() }
+
+/// The number was right, and two lines changed it: the answer is the first of them, and not the line that made what the assert saw.
+#[test]
+fn the_first_line_that_changed_a_right_number_is_the_answer() {
+    let Some((run, steps)) = alone("drifted", Build::Debug) else { return };
+    let (text, first, second) = (run.text.join("\n"), marker_line("DRIFTED"), marker_line("DRIFTEDON"));
+    let [step] = steps.as_slice() else { panic!("one step:\n{text}") };
+    assert_eq!((step["value"].as_str(), step["inputs"][0]["value"].as_str(), step["inputs"][0]["expected"].as_bool()), (Some("14"), Some("12"), Some(true)), "{step}");
+    let said = format!("retrace:   14 was computed from 12, the value the assert expected, at {}:{first}", step["lines"][0]["file"].as_str().unwrap());
+    assert_eq!(run.text.iter().filter(|l| **l == said).count(), 1, "{said}:\n{text}");
+    assert_eq!(lines_of(step), [first, second], "{step}");
+}
+
+/// The assert expected 4, the number is 6 and was a 4 two steps before: by chance, since what it came from in between was neither.
+fn counted(build: Build) {
+    let Some((run, steps)) = alone("counted 6", build) else { return };
+    let text = run.text.join("\n");
+    let made: Vec<(&str, &str)> = steps.iter().filter(|s| s["kind"] == "computed").map(|s| (s["value"].as_str().unwrap(), s["inputs"][0]["value"].as_str().unwrap())).collect();
+    assert_eq!(made, [("6", "5"), ("5", "4"), ("4", "3"), ("3", "2"), ("2", "1"), ("1", "0")], "{text}");
+    assert!(steps.iter().filter(|s| s["kind"] == "computed").all(|s| lines_of(s) == [marker_line("COUNTED")] && s["inputs"][0]["expected"] == false), "{steps:?}");
+    assert!(!text.contains("the value the assert expected"), "{text}");
+    assert_eq!((steps.last().unwrap()["kind"].as_str(), steps.last().unwrap()["value"].as_str()), (Some("constant"), Some("0")), "{text}");
+}
+#[test] fn a_number_that_equals_the_expected_one_further_back_is_not_called_it_in_the_debug_build() { counted(Build::Debug); }
+#[test] fn a_number_that_equals_the_expected_one_further_back_is_not_called_it_in_the_optimised_build() { counted(Build::Optimised); }
+
+/// An `explain` says at most 8 times that a number was computed.
+#[test]
+fn a_number_computed_more_often_than_the_limit_stops_and_says_so() {
+    let Some((run, steps)) = alone("counted 10", Build::Debug) else { return };
+    assert_eq!(steps.iter().map(|s| (s["kind"].as_str().unwrap(), s["value"].as_str().unwrap())).collect::<Vec<_>>(), ["10", "9", "8", "7", "6", "5", "4", "3"].map(|v| ("computed", v)), "{}", run.text.join("\n"));
+    assert_eq!(stopped(run), "it was computed more than 8 times");
+}
+
+/// A mask that clears nothing is no step: the answer goes on, without a word of it, to what the number was.
+fn masked(build: Build) {
+    let Some((run, steps)) = alone("masked 3", build) else { return };
+    let text = run.text.join("\n");
+    let [step] = steps.as_slice() else { panic!("one step:\n{text}") };
+    assert_eq!((step["kind"].as_str(), step["value"].as_str(), step["function"].as_str()), (Some("constant"), Some("201"), Some("crosschase::alone")), "{step}");
+    assert!(!text.contains("was computed from"), "{text}");
+    assert_eq!(run.json["panics"][0]["operand"]["origin"]["last_write"]["line"].as_u64(), Some(marker_line("MASKEDWRONG")), "{text}");
+}
+#[test] fn a_step_that_changes_nothing_says_nothing_in_the_debug_build() { masked(Build::Debug); }
+#[test] fn a_step_that_changes_nothing_says_nothing_in_the_optimised_build() { masked(Build::Optimised); }
+
+/// The steps that say nothing are counted all the same.
+#[test]
+fn a_number_handed_on_more_often_than_the_limit_stops_and_says_so() {
+    let Some((run, steps)) = alone("masked 10", Build::Optimised) else { return };
+    assert!(steps.is_empty(), "{steps:?}");
+    assert_eq!(stopped(run), "it was copied more than 8 times");
+}
+
+/// A sum of ten numbers on ten lines: the text lists eight of them and says how many more there are, the JSON lists all; and the step has the last four lines.
+#[test]
+fn a_long_sum_lists_its_first_numbers_and_its_last_lines() {
+    let Some((run, steps)) = alone("summed", Build::Debug) else { return };
+    let text = run.text.join("\n");
+    let [step] = steps.as_slice() else { panic!("one step:\n{text}") };
+    let numbers = ["1", "20", "300", "4000", "50000", "6", "70", "800", "9000", "10000"];
+    assert_eq!(step["inputs"].as_array().unwrap().iter().map(|i| i["value"].as_str().unwrap()).collect::<Vec<_>>(), numbers, "{step}");
+    let said = format!("retrace:   74197 was computed from 10 values at {}:{}:", step["lines"][3]["file"].as_str().unwrap(), marker_line("SUMMED10"));
+    let at = run.text.iter().position(|l| *l == said).unwrap_or_else(|| panic!("{said}:\n{text}"));
+    for (i, n) in numbers[..8].iter().enumerate() { assert!(run.text[at + 1 + i].starts_with(&format!("retrace:     {n} (8 bytes at 0x")), "{text}"); }
+    assert_eq!(run.text[at + 9], "retrace:     and 2 more", "{text}");
+    assert!(run.text[at + 10].starts_with("retrace:     in crosschase::summed on thread 0, ("), "{text}");
+    assert_eq!(lines_of(step), ["SUMMED7", "SUMMED8", "SUMMED9", "SUMMED10"].map(marker_line), "{step}");
+}
+
+/// The optimised build adds them in SIMD registers, which is not followed: the chase says so, at the line.
+#[test]
+fn a_sum_in_simd_registers_stops_and_says_so() {
+    let Some((run, steps)) = alone("summed", Build::Optimised) else { return };
+    assert!(steps.is_empty(), "{steps:?}");
+    let at = &run.json["panics"][0]["operand"]["origin"]["stopped_at"];
+    assert!(is_fixture(at) && at["function"] == "crosschase::summed", "{at}");
+    assert_eq!(stopped(run), format!("it came from an instruction retrace does not follow, at {}:{}", at["file"].as_str().unwrap(), at["line"]));
+    assert!((marker_line("SUMMED1")..=marker_line("SUMMED10")).contains(&at["line"].as_u64().unwrap()), "{at}");
+}
+
+/// 20,000 instructions run between the line that computed the number and the store of it, all that time in a register: more than one window holds, so the
+/// window is made longer until it has the line.
+#[test]
+fn a_number_held_in_a_register_for_long_is_followed_to_its_line() {
+    let Some((run, steps)) = alone("far 5000", Build::Optimised) else { return };
+    let text = run.text.join("\n");
+    let [step] = steps.as_slice() else { panic!("one step:\n{text}") };
+    assert_eq!((step["value"].as_str(), step["inputs"][0]["value"].as_str(), lines_of(step)), (Some("7"), Some("1"), vec![marker_line("FAR")]), "{step}");
+}
+
+/// The same with 140,000 of them, which is more than the chase steps through: it stops, and says why.
+#[test]
+fn a_number_held_in_a_register_for_too_long_stops_and_says_so() {
+    let Some((run, steps)) = alone("far 35000", Build::Optimised) else { return };
+    assert!(steps.is_empty(), "{steps:?}");
+    assert!(stopped(run).starts_with("too far into the run (") && stopped(run).ends_with(" instructions)"), "{}", stopped(run));
+}

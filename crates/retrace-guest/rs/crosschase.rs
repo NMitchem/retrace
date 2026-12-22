@@ -37,6 +37,15 @@
 //   crosschase wrapped   the server adds two stored numbers with a function of the standard library's (WRAPPED)
 //   crosschase inexact   as price, with factors whose product, 7.13, is not a number that a float holds exactly
 //
+// In the modes below there is no server: the program computes a number and asserts on it. What it computes with was written before a system call, so the
+// computation reads it from memory.
+//
+//   crosschase drifted   12, which was right, is changed on two lines (DRIFTED, DRIFTEDON)
+//   crosschase counted <rounds>   a number is one more than the one before, <rounds> times (COUNTED), with a system call after each
+//   crosschase masked <rounds>    a wrong number (MASKEDWRONG) is masked <rounds> times (MASKED), which changes nothing, with a system call after each
+//   crosschase summed    ten numbers are added on ten lines (SUMMED1 to SUMMED10)
+//   crosschase far <rounds>       a number is computed (FAR) and used after a loop of <rounds> rounds with no system call
+//
 //   crosschase serve <role> [<port>]   a server: roles are the modes above, and `back` and `front <back's port>` for sibling. It listens on
 //                        127.0.0.1:0, prints the port and a newline, and serves one connection.
 use std::hint::black_box;
@@ -273,6 +282,63 @@ fn serve_computed(l: TcpListener, mode: &str) {
     s.write_all(reply.as_bytes()).unwrap(); // COMPUTEDSEND
 }
 
+#[inline(never)]
+fn drifted(n: &i64) -> i64 {
+    let mut n = *n;
+    n += 3; // DRIFTED
+    n -= 1; // DRIFTEDON
+    n
+}
+
+#[inline(never)]
+fn counted(n: &i64) -> i64 {
+    *n + 1 // COUNTED
+}
+
+#[inline(never)]
+fn masked(n: &i64) -> i64 {
+    *n & 0xfff // MASKED
+}
+
+#[inline(never)]
+fn summed(of: &[i64; 10]) -> i64 {
+    let mut n = of[0]; // SUMMED1
+    n += of[1]; // SUMMED2
+    n += of[2]; // SUMMED3
+    n += of[3]; // SUMMED4
+    n += of[4]; // SUMMED5
+    n += of[5]; // SUMMED6
+    n += of[6]; // SUMMED7
+    n += of[7]; // SUMMED8
+    n += of[8]; // SUMMED9
+    n += of[9]; // SUMMED10
+    n
+}
+
+#[inline(never)]
+fn far(n: &i64, rounds: u64) -> i64 {
+    let n = *n + 6; // FAR
+    for i in 0..rounds { black_box(i); }
+    n
+}
+
+/// A mode with no server: the number it computed, and what it should have been.
+#[inline(never)]
+fn alone(mode: &str, rounds: u64) -> Option<(i64, i64)> {
+    let pause = || println!("."); // a system call
+    let mut n = black_box(match mode { "drifted" => 12, "far" => 1, "masked" => 201, _ => 0 }); // MASKEDWRONG
+    let of = black_box([1, 20, 300, 4000, 50000, 6, 70, 800, 9000, 10000]);
+    pause();
+    match mode {
+        "drifted" => Some((drifted(&n), 12)),
+        "counted" => { for _ in 0..rounds { n = black_box(counted(&n)); pause(); } Some((n, 4)) }
+        "masked" => { for _ in 0..rounds { n = black_box(masked(&n)); pause(); } Some((n, 200)) }
+        "summed" => Some((summed(&of), 0)),
+        "far" => Some((far(&n, rounds), 1)),
+        _ => None,
+    }
+}
+
 fn serve(role: &str, extra: &[String]) {
     let l = listen();
     match role {
@@ -293,6 +359,11 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("serve") { return serve(&args[2], &args[3..]); }
     let mode = args.get(1).map(String::as_str).unwrap_or("copystr");
+    if ["drifted", "counted", "masked", "summed", "far"].contains(&mode) {
+        let (n, want) = alone(mode, args.get(2).map_or(0, |r| r.parse().unwrap())).unwrap();
+        assert_eq!(n, want, "the number");
+        return;
+    }
     // The back server of a sibling pair is started first: the front server is told its port.
     let back = if mode == "sibling" { Some(start("back", &[])) } else { None };
     let (mut server, port) = match (&back, mode) {
