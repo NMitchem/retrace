@@ -70,6 +70,8 @@ pub enum Why {
     StackAddress { at: usize },
     /// The window ended before every register was accounted for.
     Window,
+    /// An instruction the trace does not follow may have made it, or have left it as it was.
+    Unknown,
 }
 
 /// What is followed: a number, or one byte of text; and whether the number is signed, when that is known.
@@ -86,6 +88,7 @@ pub fn judge(trace: &Trace, inputs: &[(Input, Vec<u8>)], constants: &[Constant],
     match &trace.end {
         End::Window(_) => return Made::Unfollowed(Why::Window),
         End::Unfollowed { at } => return Made::Unfollowed(Why::Instruction { at: *at, float: trace.float }),
+        End::Unknown { .. } => return Made::Unfollowed(Why::Unknown),
         End::Done => {}
     }
     let (number, signed, text_byte) = match value {
@@ -518,6 +521,9 @@ mod tests {
         assert_eq!(judge(&t, std::slice::from_ref(&x), &[], &number(200), None), Made::Unfollowed(Why::Instruction { at: 9, float: false }));
         t.float = true;
         assert_eq!(judge(&t, std::slice::from_ref(&x), &[], &number(200), None), Made::Unfollowed(Why::Instruction { at: 9, float: true }));
+        t.float = false;
+        t.end = End::Unknown { at: 9 };
+        assert_eq!(judge(&t, std::slice::from_ref(&x), &[], &number(200), None), Made::Unfollowed(Why::Unknown), "and names no step");
         t.end = End::Window(vec![]);
         assert_eq!(judge(&t, &[x], &[constant(1, 200, 4)], &number(200), None), Made::Unfollowed(Why::Window));
     }

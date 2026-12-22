@@ -2,10 +2,11 @@
 //! trace that did not finish named such lines, and was taken back. The programs are the modes of `retrace-guest/rs/unfollowed.rs`.
 //!
 //! Each row says what is printed after the line that says what left is, and is held to it by three things: the lines of the program that are named, which
-//! are all of them and in this order; the last thing said; and that `origin` has no steps.
+//! are all of them and in this order; the last thing said; and the steps in `origin`, of which there are none where the value was not followed.
 mod util;
 
 const NOT_FOLLOWED: &str = "retrace:   could not follow it further: it came from an instruction retrace does not follow, at ";
+const MAY_NOT_BE: &str = "it may have come from an instruction retrace does not follow";
 const NOT_WRITTEN: &str = "retrace:   no earlier write to it: it holds what it held when the program started";
 
 /// The line of the fixture that has the comment `marker`.
@@ -16,9 +17,8 @@ fn marker_line(marker: &str) -> u64 {
     line as u64
 }
 
-/// `explain` on the failing assert of `mode`: it names the lines of `markers` and no other, and the last thing it says starts with `end`, which names the
-/// last of them where it is a stop.
-fn ends_honestly(mode: &str, markers: &[&str], end: &str) {
+/// What `explain` says of the failing assert of `mode` after the line that says what left is, the lines of the program it names there, and `origin`.
+fn explained(mode: &str) -> (Vec<String>, Vec<u64>, serde_json::Value) {
     let (run, trace) = util::record_dynamic_args(retrace_guest::UNFOLLOWED, &[mode]);
     assert_eq!(run.code, 101, "the assert fails: {}", run.stderr);
     let debug = |extra: &[&str]| {
@@ -31,15 +31,27 @@ fn ends_honestly(mode: &str, markers: &[&str], end: &str) {
     let text = debug(&["--script", "explain"]);
     let json: serde_json::Value = serde_json::from_str(debug(&["--json", "--script", "explain"]).lines().next().unwrap()).unwrap();
     std::fs::remove_file(&trace).unwrap();
-    let said: Vec<&str> = text.lines().skip_while(|l| !l.starts_with("retrace:   left is ")).skip(1).filter(|l| !l.starts_with("retrace:   ask: ")).collect();
-    let named: Vec<u64> = said.iter().flat_map(|l| l.split("unfollowed.rs:").skip(1))
+    let said: Vec<String> = text.lines().skip_while(|l| !l.starts_with("retrace:   left is ")).skip(1).filter(|l| !l.starts_with("retrace:   ask: ")).map(String::from).collect();
+    assert!(!said.is_empty(), "nothing was said:\n{text}");
+    let named = said.iter().flat_map(|l| l.split("unfollowed.rs:").skip(1))
         .map(|after| after.chars().take_while(char::is_ascii_digit).collect::<String>().parse().unwrap()).collect();
-    assert_eq!(named, markers.iter().map(|m| marker_line(m)).collect::<Vec<_>>(), "the lines of {markers:?}:\n{text}");
-    let last = said.last().unwrap_or_else(|| panic!("nothing was said:\n{text}"));
-    assert!(last.starts_with(end), "the last thing said is {end:?}:\n{text}");
-    if end == NOT_FOLLOWED { assert!(last.ends_with(&format!("unfollowed.rs:{}", marker_line(markers.last().unwrap()))), "{text}"); }
-    let origin = &json["panics"][0]["operand"]["origin"];
-    assert!(origin.is_object() && origin["steps"].as_array().is_none_or(Vec::is_empty), "no step was followed: {origin}");
+    let origin = json["panics"][0]["operand"]["origin"].clone();
+    assert!(origin.is_object(), "{json}");
+    (said, named, origin)
+}
+
+fn marker_lines(markers: &[&str]) -> Vec<u64> { markers.iter().map(|m| marker_line(m)).collect() }
+
+/// `explain` on the failing assert of `mode`: it names the lines of `markers` and no other, and the last thing it says starts with `end`, which names the
+/// last of them where it is a stop at a line. Returns `origin`.
+fn ends_honestly(mode: &str, markers: &[&str], end: &str) -> serde_json::Value {
+    let (said, named, origin) = explained(mode);
+    assert_eq!(named, marker_lines(markers), "the lines of {markers:?}: {said:#?}");
+    let last = said.last().unwrap();
+    assert!(last.starts_with(end), "the last thing said is {end:?}: {said:#?}");
+    if end == NOT_FOLLOWED { assert!(last.ends_with(&format!("unfollowed.rs:{}", marker_line(markers.last().unwrap()))), "{said:#?}"); }
+    assert!(origin["steps"].as_array().is_none_or(Vec::is_empty), "no step was followed: {origin}");
+    origin
 }
 
 /// The count was right, and `n + 3` made it wrong. Printed before anything answered over an unfinished trace, and now:
@@ -69,13 +81,43 @@ fn a_counted_number_that_was_written_as_text_ends_at_the_table_of_digits() {
     ends_honestly("ones", &["ONESTEXT"], NOT_WRITTEN);
 }
 
-/// Beside the number, an instruction wrote one lane of a vector register, which is taken for a longer store. Printed before and now: as for `ones`, with
-/// the line LANETEXT.
+/// Beside the number, an instruction wrote one lane of a vector register. It was taken for a longer store that may have written the number, and the text was
+/// not followed to it. Printed now, after what is printed for `ones` with the line LANETEXT:
+///   49 was written as text in <u32 as core::fmt::Display>::fmt, called from unfollowed::lane at unfollowed.rs:LANETEXT
+///   49 is a constant in the code of unfollowed::main
 /// What was taken back went on to `could not follow it further: it came from an instruction retrace does not follow, at unfollowed.rs:LANE`, where the
 /// number never was.
 #[test]
-fn a_store_beside_the_number_is_not_named() {
-    ends_honestly("lane", &["LANETEXT"], NOT_WRITTEN);
+fn a_store_beside_the_number_is_passed_by_on_the_way_from_its_text() {
+    let (said, named, origin) = explained("lane");
+    assert_eq!(named, marker_lines(&["LANETEXT", "LANETEXT"]), "{said:#?}");
+    assert!(said.iter().any(|l| l == "retrace:   49 is a constant in the code of unfollowed::main"), "{said:#?}");
+    assert_eq!(origin["steps"].as_array().unwrap().iter().map(|s| (s["kind"].as_str().unwrap(), s["value"].as_str().unwrap())).collect::<Vec<_>>(),
+               [("formatted", "49"), ("constant", "49")], "{origin}");
+}
+
+/// The same store beside a number that is not written as text. Printed now:
+///   left was computed in unfollowed::below at unfollowed.rs:ONEMORE
+///   49 was computed from 48, the value the assert expected, at unfollowed.rs:ONEMORE
+/// Before, the second line was `could not follow it further: it came from an instruction retrace does not follow, at unfollowed.rs:BELOW`.
+#[test]
+fn a_store_beside_the_number_is_passed_by_on_the_way_to_what_it_was_computed_from() {
+    let (said, named, origin) = explained("below");
+    assert_eq!(named, marker_lines(&["ONEMORE", "ONEMORE"]), "{said:#?}");
+    assert!(said.iter().any(|l| l.starts_with("retrace:   49 was computed from 48, the value the assert expected, at ")), "{said:#?}");
+    let steps = origin["steps"].as_array().unwrap();
+    assert_eq!(steps.iter().map(|s| (&s["kind"], &s["inputs"][0]["value"], &s["inputs"][0]["expected"])).collect::<Vec<_>>(), [(&"computed".into(), &"48".into(), &true.into())], "{origin}");
+    assert!(origin["stopped"].is_null() && origin["stopped_at"].is_null(), "{origin}");
+}
+
+/// An instruction that puts a 7 in the field where it holds 0, and keeps no word of whether it did, may have made the number or not. Printed now:
+///   left was computed in unfollowed::swapped at unfollowed.rs:PLUS
+///   could not follow it further: it may have come from an instruction retrace does not follow
+/// Before, the stop was `it came from an instruction retrace does not follow, at unfollowed.rs:SWAP`, and the field had held 48 since KEPT.
+#[test]
+fn a_store_that_may_not_have_been_made_is_not_named() {
+    let origin = ends_honestly("swapped", &["PLUS"], &format!("retrace:   could not follow it further: {MAY_NOT_BE}"));
+    assert_eq!((&origin["stopped"], &origin["stopped_at"]), (&MAY_NOT_BE.into(), &serde_json::Value::Null), "{origin}");
 }
 
 /// Four digits of the string of all ten are copied. Printed before and now:

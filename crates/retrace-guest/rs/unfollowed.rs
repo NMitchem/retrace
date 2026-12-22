@@ -5,8 +5,11 @@
 //                        field is written as text (ONESTEXT)
 //   unfollowed drifted   the count was right, and one line made it wrong (DRIFT) before the next one changed it again (DRIFTED)
 //   unfollowed beside    the count is multiplied (PRODUCT) by a number that a loop in another function made (PRICE)
-//   unfollowed lane      a field (COUNT) is beside four bytes that an instruction writes from one lane of a vector register (LANE), which `explain` takes for
+//   unfollowed lane      a field (COUNT) is beside four bytes that an instruction writes from one lane of a vector register (LANE), which `explain` took for
 //                        a longer store; then it is written as text (LANETEXT)
+//   unfollowed below     the same (HELD, BELOW), and then one is added to the field (ONEMORE)
+//   unfollowed swapped   the field (KEPT) is compared with 0 by an instruction that would have put a 7 there (SWAP), and does not say whether it did; then
+//                        one is added (PLUS)
 //   unfollowed part      a part of the string "0123456789", whose address is read from memory, is copied (COPIED); it reads as a table of digits does
 use std::hint::black_box;
 
@@ -58,6 +61,24 @@ fn lane(n: u32) -> String {
 }
 
 #[inline(never)]
+fn below(n: u32) -> u32 {
+    let mut r = Row { lanes: [0; 8], count: 0 };
+    r.count = n; // HELD
+    unsafe { std::arch::asm!("dup v0.4s, {v:w}", "st1 {{v0.s}}[1], [{to}]", v = in(reg) 7u32, to = in(reg) r.lanes.as_mut_ptr(), out("v0") _) } // BELOW
+    let r = black_box(&r);
+    r.count + 1 // ONEMORE
+}
+
+#[inline(never)]
+fn swapped(n: u32) -> u32 {
+    let mut r = Row { lanes: [0; 8], count: 0 };
+    r.count = n; // KEPT
+    unsafe { std::arch::asm!("cas wzr, {v:w}, [{to}]", v = in(reg) 7u32, to = in(reg) &raw mut r.count) } // SWAP
+    let r = black_box(&r);
+    r.count + 1 // PLUS
+}
+
+#[inline(never)]
 fn part(text: &str) -> String {
     let mut s = String::from("s=");
     s.push_str(&text[1..5]); // COPIED
@@ -73,6 +94,8 @@ fn main() {
         "drifted" => assert_eq!(drifted(black_box(0x7fff_ffff_ffff)), 47),
         "beside" => assert_eq!(beside(black_box(4)), 48),
         "lane" => assert_eq!(lane(black_box(49)), "s=48"),
+        "below" => assert_eq!(below(black_box(48)), 48),
+        "swapped" => assert_eq!(swapped(black_box(48)), 48),
         "part" => assert_eq!(part(black_box(&texts)[0]), "s=1235"),
         _ => panic!("unknown mode"),
     }

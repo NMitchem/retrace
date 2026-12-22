@@ -31,7 +31,8 @@ pub enum Insn {
     Other,
 }
 
-fn sext(v: u32, bits: u32) -> i64 { (i64::from(v) << (64 - bits)) >> (64 - bits) }
+/// The low `bits` of `v` as a signed number.
+pub fn sext(v: u32, bits: u32) -> i64 { (i64::from(v) << (64 - bits)) >> (64 - bits) }
 
 pub fn decode(w: u32) -> Insn {
     if let Some(i) = decode_mov(w) { return i; }
@@ -198,6 +199,28 @@ pub fn lane_move(w: u32) -> Option<LaneMove> {
     Some(LaneMove { rd, rn, from, size, fills })
 }
 
+/// A load or store of structures: `regs` registers from `Rt` up, and `bytes` of memory at the base register's address. `lane`: the first byte and the size of
+/// the lane it loads or stores of each, with the rest of the register left as it was; without one it is the whole register, or its lower half and a load zeroes
+/// the upper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Structures { pub load: bool, pub regs: u8, pub lane: Option<(u8, u8)>, pub bytes: u8 }
+
+/// `ld1` to `ld4` and `st1` to `st4`, and `ld1r` to `ld4r`, which fill every lane. `decode` has none of them.
+pub fn structures(w: u32) -> Option<Structures> {
+    let (upper, op, size) = ((w >> 30) & 1, (w >> 12) & 0xf, (w >> 10) & 3);
+    let load = (w >> 22) & 1 == 1;
+    if w & 0xbf00_0000 == 0x0c00_0000 {
+        let regs = match op { 0b0111 => 1, 0b1000 | 0b1010 => 2, 0b0100 | 0b0110 => 3, 0b0000 | 0b0010 => 4, _ => return None };
+        return Some(Structures { load, regs, lane: None, bytes: regs << (3 + upper) });
+    }
+    if w & 0xbf00_0000 != 0x0d00_0000 { return None; }
+    let regs = ((op & 2) | ((w >> 21) & 1)) as u8 + 1;
+    // Q, S and the size field are the lane's number in bytes; a size that has no use for the lowest of them says more of itself there.
+    let (log, lane) = match op >> 2 { 2 if size & 1 == 1 => (3, true), 3 => (size, false), log => (log, true) };
+    let first = ((upper << 3 | (op & 1) << 2 | size) >> log << log) as u8;
+    Some(Structures { load, regs, lane: lane.then_some((first, 1 << log)), bytes: regs << log })
+}
+
 /// Whether the instruction also writes its base register.
 pub fn writes_back(i: &Insn) -> bool {
     matches!(i, Insn::Load { addr: Addr::PreIndex(_) | Addr::PostIndex(_), .. } | Insn::Store { addr: Addr::PreIndex(_) | Addr::PostIndex(_), .. })
@@ -347,6 +370,32 @@ mod tests {
             (0x4e001d00, "ins with no lane size"), (0x4e101d00, "ins of 16 bytes"), (0x0e080d00, "dup v0.1d, x8"), (0x0e180420, "dup v0.1d, v1.d[1]"), (0x0e183c20, "umov w0, v1.d[1]"),
             (0x4e143c20, "umov x0, v1.s[2]"), (0x0e142c20, "smov w0, v1.s[2]"), (0x4e182c20, "smov x0, v1.d[1]"),
         ] { assert_eq!(lane_move(w), None, "{asm}"); }
+    }
+
+    #[test]
+    fn loads_and_stores_of_structures() {
+        // Each word beside the assembly that clang produced it from.
+        let of = |load, regs, lane, bytes| Some(Structures { load, regs, lane, bytes });
+        for (w, want, asm) in [
+            (0x0d009040u32, of(false, 1, Some((4, 4)), 4), "st1 {v0.s}[1], [x2]"), (0x4d000c40, of(false, 1, Some((11, 1)), 1), "st1 {v0.b}[11], [x2]"),
+            (0x4d9f5040, of(false, 1, Some((12, 2)), 2), "st1 {v0.h}[6], [x2], #2"), (0x4d838440, of(false, 1, Some((8, 8)), 8), "st1 {v0.d}[1], [x2], x3"),
+            (0x4d209040, of(false, 2, Some((12, 4)), 8), "st2 {v0.s, v1.s}[3], [x2]"), (0x4d006840, of(false, 3, Some((10, 2)), 6), "st3 {v0.h, v1.h, v2.h}[5], [x2]"),
+            (0x4d203c40, of(false, 4, Some((15, 1)), 4), "st4 {v0.b, v1.b, v2.b, v3.b}[15], [x2]"),
+            (0x0dbfa440, of(false, 4, Some((0, 8)), 32), "st4 {v0.d, v1.d, v2.d, v3.d}[0], [x2], #32"),
+            (0x0c007040, of(false, 1, None, 8), "st1 {v0.8b}, [x2]"), (0x4c007040, of(false, 1, None, 16), "st1 {v0.16b}, [x2]"),
+            (0x4c9fa840, of(false, 2, None, 32), "st1 {v0.4s, v1.4s}, [x2], #32"), (0x0c006040, of(false, 3, None, 24), "st1 {v0.8b, v1.8b, v2.8b}, [x2]"),
+            (0x4c832c40, of(false, 4, None, 64), "st1 {v0.2d, v1.2d, v2.2d, v3.2d}, [x2], x3"), (0x4c008440, of(false, 2, None, 32), "st2 {v0.8h, v1.8h}, [x2]"),
+            (0x0c004840, of(false, 3, None, 24), "st3 {v0.2s, v1.2s, v2.2s}, [x2]"), (0x4c000040, of(false, 4, None, 64), "st4 {v0.16b, v1.16b, v2.16b, v3.16b}, [x2]"),
+            (0x0d409040, of(true, 1, Some((4, 4)), 4), "ld1 {v0.s}[1], [x2]"), (0x4ddf845f, of(true, 1, Some((8, 8)), 8), "ld1 {v31.d}[1], [x2], #8"),
+            (0x0d60105f, of(true, 2, Some((4, 1)), 2), "ld2 {v31.b, v0.b}[4], [x2]"), (0x4d40c840, of(true, 1, None, 4), "ld1r {v0.4s}, [x2]"),
+            (0x0d60c040, of(true, 2, None, 2), "ld2r {v0.8b, v1.8b}, [x2]"), (0x4d40e440, of(true, 3, None, 6), "ld3r {v0.8h, v1.8h, v2.8h}, [x2]"),
+            (0x4d60ec40, of(true, 4, None, 32), "ld4r {v0.2d, v1.2d, v2.2d, v3.2d}, [x2]"), (0x0c407040, of(true, 1, None, 8), "ld1 {v0.8b}, [x2]"),
+            (0x4c40a040, of(true, 2, None, 32), "ld1 {v0.16b, v1.16b}, [x2]"), (0x4c400840, of(true, 4, None, 64), "ld4 {v0.4s, v1.4s, v2.4s, v3.4s}, [x2]"),
+            (0xad000020, None, "stp q0, q0, [x1]"), (0x3c810440, None, "str q0, [x2], #16"), (0xc89ffc40, None, "stlr x0, [x2]"), (0x4e212820, None, "xtn2 v0.16b, v1.8h"),
+        ] {
+            assert_eq!(structures(w), want, "{asm}");
+            if want.is_some() { assert_eq!(decode(w), Insn::Other, "{asm}"); }
+        }
     }
 
     #[test]

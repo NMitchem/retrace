@@ -409,6 +409,7 @@ impl Exec {
                 let (at, said) = match why {
                     Why::Window => return self.stop(went, w.short.take().unwrap_or_else(|| "the value came from before the last system call".into()), None, out),
                     Why::StackAddress { .. } => return self.stop(went, "it is an address on the stack".into(), None, out),
+                    Why::Unknown => return self.stop(went, "it may have come from an instruction retrace does not follow".into(), None, out),
                     Why::Comparison { at } => (at, "it was decided by a comparison"),
                     Why::Instruction { at, float: true } => (at, "it was computed in floating point"),
                     Why::Instruction { at, float: false } => (at, "it came from an instruction retrace does not follow,"),
