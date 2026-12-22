@@ -3,7 +3,7 @@
 //! and symbols, which are `debug`'s private.
 
 use super::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 #[path = "compute.rs"]
@@ -23,6 +23,8 @@ enum StrOp {
     No,
     /// A string whose bytes could not be followed, and why.
     Missed(String),
+    /// A string whose bytes are not at the operand's address, and the note saying so.
+    Lost(String),
     /// A string of `len` bytes at `p`; byte `i`, `byte`, is the first that differs from the right side, and `followed` is what the chase of it knows.
     Found { p: u64, len: usize, i: usize, byte: u8, equal: bool, followed: Box<Followed> },
 }
@@ -116,6 +118,10 @@ pub(crate) struct Went {
     pub stopped_at: Option<J>,
     /// Where the last answer is: the recording and the position.
     pub ask: Option<(Rc<Path>, (u64, u64))>,
+    /// The thread of the last answer.
+    thread: Option<u32>,
+    /// How to get the lines of the program the last answer is in, when it has none there.
+    missing: Option<String>,
     crossings: usize,
     computed: usize,
     /// The times the value came from one place that held it already, which no step says.
@@ -130,7 +136,9 @@ impl Went {
 
     /// One more leg, in `recording`, which started from the read at `from`: the answer is its last write, or its last copy, or where it started.
     fn on(&mut self, recording: Rc<Path>, leg: Origin, from: (u64, u64)) {
-        self.ask = Some((recording, answer_of(&leg).unwrap_or(from)));
+        let at = answer_of(&leg);
+        self.thread = at.and_then(|at| std::iter::once(&leg.last_write).chain(leg.copies.iter().map(|(_, c)| c)).find(|j| position_of(j) == Some(at)).and_then(thread_of));
+        self.ask = Some((recording, at.unwrap_or(from)));
         self.stopped = leg.stopped.clone();
         self.legs.push(leg);
     }
@@ -145,6 +153,8 @@ impl Went {
 
 /// A last write that is a read of bytes another recorded program sent, when that program's send was found.
 struct Crossing { recording: PathBuf, conn: J, offset: J, sent: J, source: u64, send_at: (u64, u64) }
+
+fn thread_of(j: &J) -> Option<u32> { crate::explain::get_u64(j, "thread").map(|t| t as u32) }
 
 /// `j`'s `position` as `(landmark, step)`.
 fn position_of(j: &J) -> Option<(u64, u64)> {
@@ -280,7 +290,13 @@ fn origin_json(at: J, first: Origin, copies: Vec<(usize, J)>, went: Option<Went>
 /// first leg started from. The opened recording is back at the cursor it had when this returns, whatever happened.
 fn go_on<W: Write>(root: &mut Exec, asked: (usize, u64), first: &Origin, followed: Followed, out: &mut W) -> Result<Went, String> {
     let mut visit = Visit::new(root);
-    let went = follow(&mut visit, asked, first, followed, out);
+    let went = follow(&mut visit, asked, first, followed, out).and_then(|mut w| {
+        if let Some((recording, at)) = w.ask.clone() {
+            visit.enter(&recording)?;
+            w.missing = visit.here().missing_lines_at(at, w.thread)?;
+        }
+        Ok(w)
+    });
     let home = visit.home();
     // A debugger that could not be put back is reported before what the chase found: nothing after it can be trusted.
     match (went, home) { (_, Err(e)) | (Err(e), _) => Err(e), (Ok(w), Ok(())) => Ok(w) }
@@ -442,7 +458,9 @@ fn with_computed(lw: J, loc: Option<&J>) -> J {
 
 /// `c` at the end of `copies` after `crossings` crossings, unless the one before it is the same line on the same thread.
 fn push_copy(copies: &mut Vec<(usize, J)>, crossings: usize, c: J) {
-    let key = |j: &J| (get_of(j, "file").cloned(), get_of(j, "line").cloned(), get_of(j, "thread").cloned());
+    // Without a line, the function is all that tells one copy from the next.
+    let key = |j: &J| (get_of(j, "file").cloned(), get_of(j, "line").cloned(), get_of(j, "thread").cloned(),
+                       get_of(j, "line").is_none_or(|l| *l == J::Null).then(|| get_of(j, "function").cloned()));
     if copies.last().is_some_and(|(n, p)| *n == crossings && key(p) == key(&c)) { return; }
     copies.push((crossings, c));
 }
@@ -450,6 +468,14 @@ fn push_copy(copies: &mut Vec<(usize, J)>, crossings: usize, c: J) {
 /// `j`, an object, without its field `key`.
 fn without(j: &J, key: &str) -> J {
     match j { J::Obj(v) => J::Obj(v.iter().filter(|(k, _)| *k != key).cloned().collect()), other => other.clone() }
+}
+
+/// What `explain` says for an operand whose address does not hold the value the panic message shows.
+const NOT_FOUND: &str = "could not find where left is in memory";
+
+/// `retrace:   said`, unless it has been said.
+fn say_once<W: Write>(out: &mut W, done: &mut BTreeSet<String>, said: Option<String>) -> Result<(), String> {
+    match said { Some(s) if done.insert(s.clone()) => line(out, format_args!("retrace:   {s}")), _ => Ok(()) }
 }
 
 const EXPLAIN_PANIC_CAP: usize = 3;
@@ -480,6 +506,8 @@ impl Exec {
     fn string_operand(&mut self, n: usize, k: u64, addr: u64, ty: &Result<String, String>, message: Option<&str>) -> StrOp {
         use crate::explain::{find_string, first_difference, is_str_type, quoted_value};
         let left = message.and_then(|m| quoted_value(m, "left:"));
+        // `None` holds no bytes: it is told as any other type is.
+        if message.and_then(crate::explain::shown_left) == Some("None") { return StrOp::No; }
         let typed = ty.as_ref().is_ok_and(|t| is_str_type(t));
         if !(typed || ty.is_err() && left.is_some()) { return StrOp::No; }
         let missed = |why: &str| StrOp::Missed(format!("the operand is a string, but {why}"));
@@ -495,7 +523,7 @@ impl Exec {
         let sess = self.sess();
         match find_string(&mut |va, len| sess.read_mem_prefix(va, len), addr, &left) {
             Some(p) => StrOp::Found { p, len: left.len(), i, byte: left[i], equal, followed: Box::new(Followed::text(&left, &right, i, p + i as u64)) },
-            None => missed(&format!("its {} bytes were not found at {addr:#x} or one pointer away", left.len())),
+            None => StrOp::Lost(format!("the operand is a string, but its {} bytes were not found at {addr:#x} or one pointer away", left.len())),
         }
     }
 
@@ -749,6 +777,8 @@ impl Exec {
         };
         line(out, format_args!("retrace: ended: {ended}"))?;
         let mut ask = format!("retrace debug {trace} --script 'summary'");
+        // The sentences saying how to get a program's lines that have been said: once each.
+        let mut said: BTreeSet<String> = BTreeSet::new();
         let mut notes: Vec<String> = Vec::new();
         let mut jpanics: Vec<J> = Vec::new();
 
@@ -771,6 +801,7 @@ impl Exec {
                 }
             }
             ask = ask_of(n, k);
+            say_once(out, &mut said, self.missing_lines_at((n, k), Some(t as u32))?)?;
         }
 
         for (pi, p) in panics.iter().take(EXPLAIN_PANIC_CAP).enumerate() {
@@ -795,6 +826,10 @@ impl Exec {
             }
             let panic_ask = ask_of(n, k);
             if pi == 0 { ask = panic_ask.clone(); }
+            // Where this panic's answer is, for the lines it may be missing; `further` is the sentence for an answer the chase found beyond it.
+            let panic_thread = Some(t as u32);
+            let mut answer = ((n, k), panic_thread);
+            let mut further: Option<Option<String>> = None;
 
             // The left operand of a failing assert_eq!/assert_ne!.
             let left = get(p, "assert").and_then(|a| get_str(a, "left")).and_then(|l| u64::from_str_radix(l.trim_start_matches("0x"), 16).ok());
@@ -825,6 +860,8 @@ impl Exec {
                 let mut string: Option<(u64, usize, usize, u8, bool)> = None;
                 let mut string_note: Option<String> = None;
                 let mut followed: Option<Followed> = None;
+                // The address the panic passed does not hold what the message shows: nothing read from it is about left.
+                let mut lost = false;
                 if size.is_none() {
                     match self.string_operand(n as usize, k, addr, &orig_ty, messages.get(pi).and_then(Option::as_ref).map(String::as_str)) {
                         StrOp::Found { p, len, i, byte, equal, followed: f } => {
@@ -835,11 +872,24 @@ impl Exec {
                             ty = Ok("u8".to_string());
                         }
                         StrOp::Missed(why) => string_note = Some(why),
+                        StrOp::Lost(why) => { string_note = Some(why); lost = true; }
                         StrOp::No => {}
                     }
                 }
                 if let Some(why) = string_note { notes.push(why); }
-                match (&ty, size) {
+                // Compared only where the message shows the value exactly; a value found by the message itself was compared already.
+                if let (Ok(t), Some(size), None, None) = (&ty, size, &string, &from_value) {
+                    let exact = matches!(t.trim(), "bool" | "char" | "u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16" | "i32" | "i64" | "isize");
+                    let shown = messages.get(pi).and_then(Option::as_deref).and_then(crate::explain::shown_left);
+                    if let (true, Some(shown)) = (exact, shown) {
+                        lost = self.cmd_goto(n as usize, k, &mut std::io::sink()).is_ok()
+                            && crate::explain::decode_value(&self.sess().read_mem_prefix(addr, size as usize), t).as_deref() != Some(shown);
+                    }
+                }
+                if lost {
+                    line(out, format_args!("retrace:   {NOT_FOUND}"))?;
+                    op = vec![("stopped", J::Str(NOT_FOUND.into()))];
+                } else { match (&ty, size) {
                     (Ok(t), Some(size)) => {
                         if let Some((p, len, i, byte, equal)) = string {
                             let shown = if byte.is_ascii() { format!("{:?}", byte as char) } else { format!("{byte:#04x}") };
@@ -903,6 +953,7 @@ impl Exec {
                                             if let Some(r) = o.via.get(j).and_then(|v| get(v, "last_write")) { print_received(out, r)?; }
                                         }
                                         if get(&o.last_write, "found") == Some(&J::Bool(true)) {
+                                            answer = ((wn, wk), thread_of(&o.last_write));
                                             print_writer(out, &o.last_write, tyname, (wn, wk))?;
                                             children_after_read(out, &o.last_write, &children, &threads, &trace, &mut children_listed)?;
                                             if pi == 0 { ask = ask_of(wn, wk); }
@@ -915,6 +966,7 @@ impl Exec {
                                         // The bytes came from another recorded program, or were computed: the chase goes on in its recording, and back, and
                                         // with what they were computed from.
                                         let went = if o.goes_on() { Some(go_on(self, (n as usize, k), &o, followed, out)?).filter(|w| !w.is_empty()) } else { None };
+                                        further = went.as_ref().filter(|w| w.ask.is_some()).map(|w| w.missing.clone());
                                         if let (0, Some(a)) = (pi, went.as_ref().and_then(Went::ask)) { ask = a; }
                                         op.push(("temporary", J::Bool(temporary)));
                                         op.push(("origin", origin_json(hex(at), o, copies, went)));
@@ -924,7 +976,9 @@ impl Exec {
                                         line(out, format_args!("retrace:   left was computed in {}: ask: {}", loc_text(&loc), ask_of(pos.0, pos.1)))?;
                                         op.push(("temporary", J::Bool(true)));
                                         let first = Origin { point: Some(point), ..Origin::at(faddr, lw.clone()) };
+                                        answer = (pos, panic_thread);
                                         let went = go_on(self, (n as usize, k), &first, followed, out)?;
+                                        further = went.ask.is_some().then(|| went.missing.clone());
                                         if let (0, Some(a)) = (pi, went.ask()) { ask = a; }
                                         let mut origin = vec![("computed", loc)];
                                         if !went.is_empty() { if let J::Obj(v) = origin_json(hex(faddr), first, vec![], Some(went)) { origin.extend(v); } }
@@ -940,6 +994,7 @@ impl Exec {
                                             let loc = own.as_ref().and_then(frame_loc).unwrap_or_default();
                                             line(out, format_args!("retrace:   left is a value computed on the assert line ({loc}), not stored elsewhere: ask: {}", ask_of(sn, sk)))?;
                                         } else if get(&lw, "found") == Some(&J::Bool(true)) {
+                                            answer = ((sn, sk), thread_of(&lw));
                                             print_writer(out, &lw, tyname, (sn, sk))?;
                                             children_after_read(out, &lw, &children, &threads, &trace, &mut children_listed)?;
                                             if pi == 0 { ask = ask_of(sn, sk); }
@@ -956,6 +1011,7 @@ impl Exec {
                                         let crossed = if direct || point.is_some() {
                                             let first = Origin { point, ..Origin::at(faddr, lw.clone()) };
                                             let went = go_on(self, (n as usize, k), &first, followed, out)?;
+                                            further = went.ask.is_some().then(|| went.missing.clone());
                                             if let (0, Some(a)) = (pi, went.ask()) { ask = a; }
                                             (!went.is_empty()).then(|| origin_json(hex(faddr), first, vec![], Some(went)))
                                         } else { None };
@@ -980,9 +1036,11 @@ impl Exec {
                         line(out, format_args!("retrace:   left is a value of unknown type at {addr:#x}: watch one of its fields with last-write <field address> <size>"))?;
                         notes.push(format!("the operand's type: {why}"));
                     }
-                }
+                } }
                 jp.push(("operand", J::Obj(op)));
             }
+            let missing = match further { Some(m) => m, None => self.missing_lines_at(answer.0, answer.1)? };
+            say_once(out, &mut said, missing)?;
             jpanics.push(J::Obj(jp));
         }
         if panics.len() > EXPLAIN_PANIC_CAP {

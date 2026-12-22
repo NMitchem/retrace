@@ -33,6 +33,14 @@
 //   crosschase copied    the server copies the start of a string of the code's, whose characters are two bytes each, by a counter (COUNTER) into
 //                        its reply (COPIED): the character it copies wrong is a '1', at index 1
 //
+//   crosschase option    the server sends a header whose value is a wrong literal (HEADER); the client takes it as an `Option<&str>` and compares it
+//                        with `Some("true")`
+//
+// One mode starts no server, for a constant, which has no line:
+//   crosschase fixed     the number a function returns as a constant, stored and compared (FIXED)
+//
+// With `CROSSCHASE_SERVER` set, the server is the program at that path, as when a test starts the project's server, which is built by itself.
+//
 //   crosschase serve <role> [<port>]   a server: roles are the modes above, and `back` and `front <back's port>` for sibling. It listens on
 //                        127.0.0.1:0, prints the port and a newline, and serves one connection.
 use std::hint::black_box;
@@ -42,7 +50,7 @@ use std::process::{Child, Command, Stdio};
 
 /// A server of this binary, started as `serve <role> <extra>...`, and the port it printed.
 fn start(role: &str, extra: &[String]) -> (Child, u16) {
-    let exe = std::env::current_exe().unwrap();
+    let exe = std::env::var_os("CROSSCHASE_SERVER").map_or_else(|| std::env::current_exe().unwrap(), Into::into);
     let mut child = Command::new(exe).arg("serve").arg(role).args(extra).stdin(Stdio::null()).stdout(Stdio::piped()).spawn().unwrap();
     let mut line = String::new();
     BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
@@ -249,6 +257,25 @@ fn serve_computed(l: TcpListener, mode: &str) {
     s.write_all(reply.as_bytes()).unwrap(); // COMPUTEDSEND
 }
 
+#[inline(never)]
+fn serve_option(l: TcpListener) {
+    let (mut s, _) = l.accept().unwrap();
+    let mut req = [0u8; 8];
+    let _ = s.read(&mut req).unwrap();
+    let mut reply = String::from("h: ");
+    reply.push_str(black_box("tru3")); // HEADER
+    s.write_all(reply.as_bytes()).unwrap(); // HEADERSEND
+}
+
+#[inline(never)]
+fn fixed_number() -> u64 { 201 } // FIXED
+#[inline(never)]
+fn fixed() {
+    let mut v = [0u64; 2];
+    v[black_box(0)] = fixed_number();
+    assert_eq!(black_box(&v)[0], 200);
+}
+
 fn serve(role: &str, extra: &[String]) {
     let l = listen();
     match role {
@@ -260,6 +287,7 @@ fn serve(role: &str, extra: &[String]) {
         "second" => serve_second(l),
         "pieces" => serve_pieces(l),
         "bounce" => serve_bounce(l),
+        "option" => serve_option(l),
         "status" | "conststatus" | "id" | "negative" | "total" | "pick" | "lookup" | "price" | "folded" | "copied" => serve_computed(l, role),
         other => panic!("no such server role: {other}"),
     }
@@ -269,6 +297,12 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("serve") { return serve(&args[2], &args[3..]); }
     let mode = args.get(1).map(String::as_str).unwrap_or("copystr");
+    #[cfg(changed)]
+    eprintln!("changed");
+    match mode {
+        "fixed" => return fixed(),
+        _ => {}
+    }
     // The back server of a sibling pair is started first: the front server is told its port.
     let back = if mode == "sibling" { Some(start("back", &[])) } else { None };
     let (mut server, port) = match (&back, mode) {
@@ -355,6 +389,15 @@ fn main() {
                 _ => "tag=v2",
             };
             assert_eq!(reply.as_str(), want, "the server's body");
+        }
+        "option" => {
+            c.write_all(b"GET\n").unwrap();
+            let mut reply = String::new();
+            c.read_to_string(&mut reply).unwrap(); // RECV
+            drop(c);
+            assert!(server.wait().unwrap().success(), "the server");
+            let header: Option<&str> = reply.strip_prefix("h: ");
+            assert_eq!(header, Some("true"), "the header");
         }
         // copystr and sibling: the client reads the whole reply, which is the server's close.
         _ => {

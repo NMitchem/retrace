@@ -940,8 +940,22 @@ fn main() {
 
     // crosschase: M67 — a client and a server that are two programs (the same binary), for `explain` to follow a wrong value from the client's
     // assert into the server's recording. Built twice, `-g` and `-g -O`, because optimised code is what a release build runs and its lines differ.
-    for (name, flags) in [("crosschase", &["-g"][..]), ("crosschase_o", &["-g", "-O"][..])] {
+    // `crosschase_s` has no line information, and `crosschase_r` is another program of the same name, as after a rebuild.
+    for (name, flags) in [("crosschase", &["-g"][..]), ("crosschase_o", &["-g", "-O"][..]), ("crosschase_s", &[][..]),
+                          ("crosschase_r", &["-g", "--cfg", "changed"][..])] {
         let src = format!("{}/rs/crosschase.rs", env!("CARGO_MANIFEST_DIR"));
+        let bin = format!("{out}/{name}");
+        println!("cargo:rerun-if-changed={src}");
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+        let status = Command::new(rustc)
+            .args(["--target", "aarch64-apple-darwin"]).args(flags).args(["-o", &bin, &src])
+            .status().unwrap_or_else(|e| panic!("rustc {name}: {e}"));
+        assert!(status.success(), "{name} guest build failed");
+    }
+
+    // operand: M67 — where an optimised build leaves the address of a failed assert's operand. Opt level 3, which drops the arguments it knows.
+    for (name, flags) in [("operand", &["-g"][..]), ("operand_o", &["-g", "-C", "opt-level=3"][..])] {
+        let src = format!("{}/rs/operand.rs", env!("CARGO_MANIFEST_DIR"));
         let bin = format!("{out}/{name}");
         println!("cargo:rerun-if-changed={src}");
         let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());

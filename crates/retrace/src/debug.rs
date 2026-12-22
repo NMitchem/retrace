@@ -2041,7 +2041,7 @@ impl Exec {
 }
 
 /// M58 B6: a hit of `summary`'s scans. `pc` is the breakpoint's address.
-struct SumHit { pos: (usize, u64), thread: u32, pc: u64, x1: u64, x2: u64, text: Vec<String>, frames: J }
+struct SumHit { pos: (usize, u64), thread: u32, pc: u64, x0: u64, x1: u64, x2: u64, text: Vec<String>, frames: J }
 
 const SUMMARY_PANIC_CAP: usize = 16;
 const SUMMARY_TAIL_LINES: usize = 20;
@@ -2066,6 +2066,14 @@ fn assert_failed_start(frames: &J) -> Option<u64> {
         let (Some(J::Str(pc)), Some(J::UInt(off))) = (get("pc"), get("offset")) else { return None };
         u64::from_str_radix(pc.trim_start_matches("0x"), 16).ok()?.checked_sub(*off)
     })
+}
+
+/// The addresses of the left and right operands, from the first three registers at the entry of an `assert_failed` instantiation. Its
+/// arguments are the kind, `&left` and `&right`; an optimised build drops the ones it knows, the kind among them, and `&left` is then first.
+/// The kind is a small number, which no address is. Where it was left that was dropped, the first address is right's, which only the value
+/// there can tell (`explain` compares it).
+fn assert_operands(x0: u64, x1: u64, x2: u64) -> (u64, u64) {
+    if x0 < 0x1000 { (x1, x2) } else { (x0, x1) }
 }
 
 impl Exec {
@@ -2100,14 +2108,14 @@ impl Exec {
                         continue;
                     }
                     let (thread, pc) = (self.sess().current_thread(), self.sess().pc());
-                    let (x1, x2) = self.sess().thread_ctx(thread as usize).map_or((0, 0), |c| (c.regs.x[1], c.regs.x[2]));
+                    let (x0, x1, x2) = self.sess().thread_ctx(thread as usize).map_or((0, 0, 0), |c| (c.regs.x[0], c.regs.x[1], c.regs.x[2]));
                     let (text, fr) = if frames {
                         let mut buf = Vec::new();
                         let f = self.cmd_bt(None, &mut buf)?;
                         let text = String::from_utf8_lossy(&buf).lines().filter(|l| l.starts_with('#')).map(str::to_string).collect();
                         (text, f.into_iter().find(|(k, _)| *k == "frames").map_or(J::Arr(Vec::new()), |(_, v)| v))
                     } else { (Vec::new(), J::Null) };
-                    hits.push(SumHit { pos: (self.n, self.k), thread, pc, x1, x2, text, frames: fr });
+                    hits.push(SumHit { pos: (self.n, self.k), thread, pc, x0, x1, x2, text, frames: fr });
                 }
                 // The addresses are the first image's: past an exec they name whatever the new image holds there, so
                 // nothing stays armed and an exec'd program never shows a false panic.
@@ -2169,7 +2177,7 @@ impl Exec {
                 if let Some(ai) = (0..ahits.len()).rev()
                     .find(|&i| !used[i] && ahits[i].pc == start && ahits[i].thread == p.thread && ahits[i].pos <= p.pos) {
                     used[ai] = true;
-                    asserts[pi] = Some((ahits[ai].x1, ahits[ai].x2));
+                    asserts[pi] = Some(assert_operands(ahits[ai].x0, ahits[ai].x1, ahits[ai].x2));
                 }
             }
         }
@@ -2467,6 +2475,26 @@ impl Exec {
         crate::image::resolve_for_source(&cands, &trace_dir, crate::image::recorded_uuid(self.sess()))
     }
 
+    /// The path of the cursor's program as the recording has it, whatever is at it now.
+    fn program_path(&self) -> Option<std::path::PathBuf> {
+        let e = self.epoch_index();
+        let path = if e == 0 { self.start_cands.first().cloned() } else { self.epochs.get(e).map(|(ep, _)| String::from_utf8_lossy(&ep.path).into_owned()) };
+        path.filter(|p| !p.is_empty()).map(std::path::PathBuf::from)
+    }
+
+    /// The sentence saying how to get the program's lines, when the frames that `thread` (default: the one running) has in the program's own binary at
+    /// `(n, k)` have none. The cursor is left as it was.
+    pub(crate) fn missing_lines_at(&mut self, (n, k): (u64, u64), thread: Option<u32>) -> Result<Option<String>, String> {
+        let at = self.cursor();
+        let said = self.cmd_goto(n as usize, k, &mut std::io::sink()).and_then(|()| self.cmd_bt(thread, &mut std::io::sink())).map(|bt| {
+            let note = bt.iter().find_map(|(key, v)| match v { J::Str(s) if *key == "source_note" => Some(s.as_str()), _ => None });
+            crate::explain::missing_lines(&self.program_path()?, note?)
+        });
+        self.recover(at)?;
+        // A position that could not be looked at says nothing: the sentence is advice, and no reason to fail `explain`.
+        Ok(said.unwrap_or(None))
+    }
+
     pub(crate) fn source_lines(&self, pcs: &[u64]) -> (Vec<Option<(String, u32)>>, Option<String>) {
         let e = self.epoch_index();
         let mut maps = self.sources.borrow_mut();
@@ -2532,6 +2560,14 @@ mod tests {
         assert_eq!(assert_failed_start(&plain), None);
         assert_eq!(assert_failed_start(&J::Arr(Vec::new())), None);
         assert!(!is_assert_failed("core::panicking::assert_failed_inner"));
+    }
+
+    #[test] fn the_operands_of_an_assert_failed_are_where_its_arguments_are() {
+        // The kind is in w0: left and right follow it.
+        assert_eq!(assert_operands(0, 0x1000, 0x2000), (0x1000, 0x2000));
+        assert_eq!(assert_operands(2, 0x1000, 0x2000), (0x1000, 0x2000));
+        // An optimised build drops the kind it knows: left is first.
+        assert_eq!(assert_operands(0x16fdff000, 0x100044050, 0x33), (0x16fdff000, 0x100044050));
     }
 
     #[test] fn parses_commands() {

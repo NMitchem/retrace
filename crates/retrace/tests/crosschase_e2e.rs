@@ -710,3 +710,139 @@ fn copied(build: Build) {
 }
 #[test] fn a_string_copied_by_its_index_in_the_debug_build() { copied(Build::Debug); }
 #[test] fn a_string_copied_by_its_index_in_the_optimised_build() { copied(Build::Optimised); }
+
+// The operand: an `Option<&str>`, followed as the string it holds, and the address an optimised build leaves it at.
+
+rows! {
+    option_in_the_debug_build: "option", Build::Debug, [hop(6, "HEADERSEND")], "HEADER";
+    option_in_the_optimised_build: "option", Build::Optimised, [hop(6, "HEADERSEND")], "HEADER";
+}
+
+const NOT_FOUND: &str = "retrace:   could not find where left is in memory";
+
+/// The line of `operand.rs` that ends with `// MARKER`.
+fn operand_line(marker: &str) -> u64 {
+    let src = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../retrace-guest/rs/operand.rs")).unwrap();
+    1 + src.lines().position(|l| l.trim_end().ends_with(&format!("// {marker}"))).unwrap_or_else(|| panic!("{marker} not in operand.rs")) as u64
+}
+
+/// An optimised build passes the address of a left side whose right side is a constant in another register, and `explain` follows it there.
+fn direct(program: &str, tag: &str) {
+    let Some((j, text)) = explain_program(program, "direct", tag) else { return };
+    let shown = text.join("\n");
+    assert!(!text.iter().any(|l| l == NOT_FOUND), "{shown}");
+    let lw = &j["panics"][0]["operand"]["last_write"];
+    assert_eq!(lw["line"].as_u64(), Some(operand_line("STORE")), "{lw}\n{shown}");
+    assert_eq!(lw["computed"]["line"].as_u64(), Some(operand_line("DIRECT")), "{lw}\n{shown}");
+    assert!(text.iter().any(|l| l == "retrace:     value after: 201 (before: 0)"), "{shown}");
+}
+#[test] fn the_address_of_a_left_beside_a_constant_in_the_debug_build() { direct(retrace_guest::OPERAND, "direct"); }
+#[test] fn the_address_of_a_left_beside_a_constant_in_the_optimised_build() { direct(retrace_guest::OPERAND_O, "direct-o"); }
+
+/// The constant side first: an optimised build passes no address for left, and `explain` says so where it followed another value's.
+#[test]
+fn an_address_that_does_not_hold_left_is_not_followed() {
+    let Some((j, text)) = explain_program(retrace_guest::OPERAND_O, "swapped", "swapped") else { return };
+    let shown = text.join("\n");
+    assert_eq!(text.iter().filter(|l| *l == NOT_FOUND).count(), 1, "{shown}");
+    assert!(!text.iter().any(|l| l.contains("last write") || l.contains("left is a") || l.contains("left came from")), "{shown}");
+    let op = &j["panics"][0]["operand"];
+    assert_eq!(op["stopped"], "could not find where left is in memory", "{op}");
+    assert!(op.get("address").is_none() && op.get("last_write").is_none(), "{op}");
+}
+
+// Missing lines: what `explain` says when the program the answer is in has none.
+
+fn sentences(run_text: &[String]) -> Vec<&String> { run_text.iter().filter(|l| l.contains("has no line information here") || l.contains("was rebuilt after this recording")).collect() }
+
+/// The `-g` sentence for `name`, printed once, after the answer.
+fn assert_no_lines(text: &[String], name: &str) {
+    let want = format!("retrace:   {name} has no line information here: build it with -g");
+    assert_eq!(sentences(text), [&want], "{}", text.join("\n"));
+}
+
+/// `record --children` of `program`, which panics, and the text of its `explain`.
+fn explain_program(program: &str, mode: &str, tag: &str) -> Option<(serde_json::Value, Vec<String>)> { explain_with(program, mode, tag, &[]) }
+
+/// The same with `env` set for the recording.
+fn explain_with(program: &str, mode: &str, tag: &str, env: &[(&str, &str)]) -> Option<(serde_json::Value, Vec<String>)> {
+    if !lldb_runs() {
+        util::announce(&format!("SKIPPED crosschase {tag}: lldb did not run. This gate did NOT run."));
+        return None;
+    }
+    let dir = fresh_dir(tag);
+    let root = dir.join("t.bin");
+    let r = util::run_bounded(util::bin(), &["record", "--children", "-o", root.to_str().unwrap(), program, mode], env, 300);
+    assert_eq!(r.code, Some(101), "record {mode}: {}", r.stderr);
+    Some(debug_json(&root, "explain"))
+}
+
+/// The client has lines and the server it started has none, as when a test builds its server for release: the answer is in the server's recording,
+/// and the sentence is about the server.
+#[test]
+fn a_program_without_line_information_is_told_to_build_with_g() {
+    let server = [("CROSSCHASE_SERVER", retrace_guest::CROSSCHASE_S)];
+    let Some((_, text)) = explain_with(retrace_guest::CROSSCHASE, "copystr", "nolines", &server) else { return };
+    let shown = text.join("\n");
+    let at = text.iter().position(|l| l.contains("has no line information here")).unwrap_or_else(|| panic!("{shown}"));
+    assert!(text[..at].iter().any(|l| l.contains("in that recording")), "after the answer: {shown}");
+    assert!(text[..at].iter().any(|l| l.contains("serve_copystr")), "the function is named: {shown}");
+    assert_no_lines(&text, "crosschase_s");
+}
+
+/// A program with no line information has no message paired with its panic either, so nothing is followed: the sentence says what to do.
+#[test]
+fn a_panic_in_a_program_without_line_information_gets_the_sentence() {
+    let Some((_, text)) = explain_program(retrace_guest::CROSSCHASE_S, "copystr", "nolines-client") else { return };
+    assert!(text.iter().any(|l| l == "retrace:   in crosschase::main"), "{}", text.join("\n"));
+    assert_no_lines(&text, "crosschase_s");
+}
+
+/// A constant has no line in any build: the sentence is for a program that has none, not for an answer without one.
+#[test]
+fn a_constant_in_a_program_with_lines_gets_no_sentence() {
+    let Some(run) = explained("fixed", Build::Debug) else { return };
+    let text = run.text.join("\n");
+    assert!(run.text.iter().any(|l| l.contains("201 is a constant in the code")), "{text}");
+    assert!(sentences(&run.text).is_empty(), "{text}");
+}
+
+/// A constant in a server that has no lines is named by its function, and the sentence follows.
+#[test]
+fn a_constant_in_a_program_without_lines_gets_the_sentence() {
+    let server = [("CROSSCHASE_SERVER", retrace_guest::CROSSCHASE_S)];
+    let Some((_, text)) = explain_with(retrace_guest::CROSSCHASE, "conststatus", "nolines-const", &server) else { return };
+    let shown = text.join("\n");
+    assert!(text.iter().any(|l| l.contains("201 is a constant in the code")), "{shown}");
+    assert!(text.iter().any(|l| l.contains("const_status")), "{shown}");
+    assert_no_lines(&text, "crosschase_s");
+}
+
+/// The server at the recorded path is another program by the time `explain` runs.
+#[test]
+fn a_rebuilt_program_is_told_to_record_again() {
+    let dir = fresh_dir("rebuilt-server");
+    // Both beside each other: a child is recorded when it is one of the program's own binaries.
+    let (client, server) = (dir.join("client"), dir.join("crosschase"));
+    for p in [&client, &server] { std::fs::copy(retrace_guest::CROSSCHASE, p).unwrap(); }
+    // The client's lines are in the dSYM beside it, which goes with it.
+    let cp = std::process::Command::new("cp").arg("-R").arg(format!("{}.dSYM", retrace_guest::CROSSCHASE)).arg(dir.join("client.dSYM")).status().unwrap();
+    assert!(cp.success(), "the client's dSYM");
+    if !lldb_runs() {
+        util::announce("SKIPPED a_rebuilt_program_is_told_to_record_again: lldb did not run. This gate did NOT run.");
+        return;
+    }
+    let root = dir.join("t.bin");
+    let env = [("CROSSCHASE_SERVER", server.to_str().unwrap())];
+    let r = util::run_bounded(util::bin(), &["record", "--children", "-o", root.to_str().unwrap(), client.to_str().unwrap(), "copystr"], &env, 300);
+    assert_eq!(r.code, Some(101), "record: {}", r.stderr);
+    std::fs::remove_file(&server).unwrap();
+    std::fs::copy(retrace_guest::CROSSCHASE_R, &server).unwrap();
+    let (_, text) = debug_json(&root, "explain");
+    let shown = text.join("\n");
+    let want = "retrace:   crosschase was rebuilt after this recording, so its lines are not known: record it again".to_string();
+    assert_eq!(sentences(&text), [&want], "{shown}");
+    let at = text.iter().position(|l| *l == want).unwrap();
+    assert!(text[..at].iter().any(|l| l.contains("in that recording")), "after the answer: {shown}");
+    assert!(text[..at].iter().any(|l| l.contains("serve_copystr")), "the function is named: {shown}");
+}
