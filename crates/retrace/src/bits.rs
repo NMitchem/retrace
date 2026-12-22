@@ -101,19 +101,19 @@ impl Operand {
             Operand::Field { reg, from, len, to, signed } => {
                 let copies = signed && down(wanted, to + len) != 0;
                 let bits = up(down(wanted, to) & low(len) | if copies { 1 << (len - 1) } else { 0 }, from);
-                out.push(Read { reg, bits, moved: Some(to as i32 - from as i32) });
+                out.push(Read { reg, bits, moved: Some(to as i32 - from as i32), alone: None });
             }
-            Operand::Turned { reg, by } => out.push(Read { reg, bits: turned(wanted, (width - by) % width, width), moved: None }),
+            Operand::Turned { reg, by } => out.push(Read { reg, bits: turned(wanted, (width - by) % width, width), moved: None, alone: None }),
             Operand::Product { of: [a, b], .. } if a == 31 || b == 31 => {}
             Operand::Product { of: [a, b], bits } => {
                 if let Some((reg, places)) = copies(a, of(a), b, of(b), bits) {
                     let n = 64 - (of(reg).within(bits)).zeros.leading_ones();
-                    for to in places { let bits = down(wanted, to) & low(n); if bits != 0 { out.push(Read { reg, bits, moved: Some(to as i32) }); } }
+                    for to in places { let bits = down(wanted, to) & low(n); if bits != 0 { out.push(Read { reg, bits, moved: Some(to as i32), alone: None }); } }
                     return;
                 }
                 let highest = 64 - wanted.leading_zeros();
                 // A bit of a factor reaches the product as many places higher as the other factor has zeros at its bottom.
-                for (reg, other) in [(a, b), (b, a)] { out.push(Read { reg, bits: low(highest.saturating_sub(of(other).zeros.trailing_ones()).min(bits)), moved: None }); }
+                for (reg, other) in [(a, b), (b, a)] { out.push(Read { reg, bits: low(highest.saturating_sub(of(other).zeros.trailing_ones()).min(bits)), moved: None, alone: None }); }
             }
         }
     }
@@ -312,6 +312,8 @@ pub struct Read {
     /// They are bits of the result, each this many places higher in it than in the register (or, negative, lower). `None` where the result is computed
     /// from the operand, whose bits then are a number of their own.
     pub moved: Option<i32>,
+    /// What `moved` would be if the word's other operand had only zeros there, for one that then leaves this one as it is (`orr`, `eor`, `add`).
+    pub alone: Option<i32>,
 }
 
 /// What the wanted bits of a word's result are made of.
@@ -327,6 +329,8 @@ pub struct Needs {
     pub fixed: bool,
     /// They were handed on into a register that others were put in beside them, as a member of a bitfield is.
     pub packed: bool,
+    /// The word is a shift, a mask or their like, which takes some bits out of a number. An operation that leaves the wanted bits as they were does not.
+    pub takes: bool,
 }
 
 impl Needs {
@@ -338,6 +342,9 @@ impl Needs {
         let one_run = (bits >> first).wrapping_add(1) & (bits >> first) == 0;
         (!self.fixed && one_run && wanted != 0 && first as i32 + up == wanted.trailing_zeros() as i32).then_some(up)
     }
+
+    /// Whether the bits are those of two registers, put beside each other as they were: the halves of a number that was read in two.
+    pub fn joined(&self) -> bool { !self.fixed && self.reads.len() > 1 && self.reads.iter().all(|r| r.moved.is_some()) }
 }
 
 /// What the `wanted` bits of the register that `word` computes are made of. `x` is the registers before it, for the amount of a shift by a register, and `of`
@@ -348,8 +355,9 @@ pub fn needs(word: u32, nzcv: u8, x: &[u64; 32], wanted: u64, of: &mut dyn FnMut
     let mut reads: Vec<Read> = Vec::new();
     let (mut straight, mut fixed, mut packed) = (false, false, false);
     let op = op(word, nzcv, &mut |r| Some(if r == 31 { 0 } else { x[usize::from(r)] }))?;
+    let takes = matches!(op, Op::Taken { .. } | Op::Logical { how: Logic::And, .. });
     match op {
-        Op::Code(_) => return Some(Needs { regs: Vec::new(), reads, straight, fixed, packed }),
+        Op::Code(_) => return Some(Needs { regs: Vec::new(), reads, straight, fixed, packed, takes: false }),
         Op::Logical { how, a, b, not } => {
             let (ka, kb) = (a.known(width, of), b.known(width, of));
             let kb = if not { kb.not() } else { kb };
@@ -359,13 +367,18 @@ pub fn needs(word: u32, nzcv: u8, x: &[u64; 32], wanted: u64, of: &mut dyn FnMut
                 Logic::Or => ((ka.ones, kb.ones), (ka.zeros, kb.zeros)),
                 Logic::Eor => ((0, 0), (ka.zeros, kb.zeros)),
             };
-            let (from_a, from_b) = (bits & !(settles_b & !settles_a), bits & !settles_a);
-            let (left_a, left_b) = beside(from_a, ka, nothing_a, from_b, kb, nothing_b);
+            // What the instruction's own mask clears is its doing, whatever the operand has there.
+            let alone = if how == Logic::And && matches!(b, Operand::Word(_)) { 0 } else { settles_a };
+            let (from_a, from_b) = (bits & !(settles_b & !alone), bits & !settles_a);
+            let (left_a, left_b) = beside(from_a, ka, nothing_a, from_b, kb, nothing_b, how != Logic::And);
             // An operand's bits are the result's where the other one does nothing to them.
             let both = !nothing_a & !nothing_b;
             read(a, left_a, width, of, left_a & both == 0, &mut reads);
+            let of_b = reads.len();
             read(b, left_b, width, of, left_b & both == 0 && !not, &mut reads);
-            fixed = how == Logic::Or && matches!(b, Operand::Word(_)) && kb.ones & bits != 0;
+            for (i, r) in reads.iter_mut().enumerate() { if how == Logic::And || not && i >= of_b { r.alone = None; } }
+            // An `eor` of what the code made puts its own bits there as an `orr` does.
+            fixed = matches!(b, Operand::Word(_)) && kb.ones & bits != 0 && (how == Logic::Or || how == Logic::Eor && bits & !ka.all() == 0);
             let (of_a, of_b) = (handed_on(a, left_a, wanted) && left_b & !nothing_b == 0, handed_on(b, left_b, wanted) && !not && left_a & !nothing_a == 0);
             straight = of_a || of_b;
             packed = how == Logic::Or && (of_a && nothing_b != low(width) || of_b && nothing_a != low(width));
@@ -378,49 +391,65 @@ pub fn needs(word: u32, nzcv: u8, x: &[u64; 32], wanted: u64, of: &mut dyn FnMut
             for i in (1..width).rev() { reached |= ((reached & carried) >> i & 1) << (i - 1); }
             // A number that adds nothing there is none of it: 14 that is added at bit 24. One that the code made 0 is a 0 that is added.
             let nothing = |k: Known| if k.zeros & low(width) == low(width) { 0 } else { k.zeros };
-            let (left_a, left_b) = beside(reached, ka, if minus { 0 } else { nothing(ka) }, reached, kb, nothing(kb));
+            let (left_a, left_b) = beside(reached, ka, if minus { 0 } else { nothing(ka) }, reached, kb, nothing(kb), false);
             let (data_a, data_b) = (left_a & !ka.zeros, left_b & !kb.zeros);
             // Bits that a sum puts beside each other are handed on.
             read(a, left_a, width, of, data_a != 0 && if minus { data_b == 0 } else { data_a & data_b == 0 }, &mut reads);
             read(b, left_b, width, of, data_b != 0 && !minus && data_a & data_b == 0, &mut reads);
+            // What a number is subtracted from can be 0 without the number being handed on, and a carry into the wanted bits comes from others.
+            if minus || reached != bits { for r in &mut reads { r.alone = None; } }
+            // Half of a number with a sign is what is left of the number and its sign (`add w8, w8, w8, lsr #31`) without the lowest bit: one number.
+            if let (Operand::Field { reg, from: 0, len, to: 0, .. }, Operand::Field { reg: sign, from, len: 1, to: 0, .. }, 0) = (a, b, bits & 1) {
+                if reg == sign && len == width && from == width - 1 && reads.len() == 2 {
+                    reads = vec![Read { reg, bits: low(width) & !low(reads[0].bits.trailing_zeros()), moved: None, alone: None }];
+                }
+            }
             // Of two that the code made, neither is what it was handed: it is a sum all the same.
             straight = handed_on(a, left_a, wanted) && data_b == 0 && left_a & !ka.all() != 0 || !minus && handed_on(b, left_b, wanted) && data_a == 0 && left_b & !kb.all() != 0;
         }
         Op::Insert { reg, kept, of: field } => {
-            if bits & kept != 0 { reads.push(Read { reg, bits: bits & kept, moved: Some(0) }); }
+            if bits & kept != 0 { reads.push(Read { reg, bits: bits & kept, moved: Some(0), alone: None }); }
             field.reads(bits & !kept, width, of, &mut reads);
             fixed = matches!(field, Operand::Word(v) if v & bits & !kept != 0);
             straight = bits == wanted && bits & !kept == 0 || handed_on(field, bits & !kept, wanted);
             packed = straight;
         }
-        Op::Swap { reg, by } => reads.push(Read { reg, bits: by(bits) & low(width), moved: None }),
+        Op::Swap { reg, by } => reads.push(Read { reg, bits: by(bits) & low(width), moved: None, alone: None }),
         Op::Taken { of: operand, by, not } => {
             read(operand, bits, width, of, !not, &mut reads);
             // Which side a select takes, and how far a register shifts, is a choice: neither only hands bits on.
             straight = word >> 24 & 0x1f != 0b11010 && handed_on(operand, bits, wanted);
             // How far does not matter to the last bit of an arithmetic shift, which is the sign.
-            if bits != 0 && !((word >> 10) & 0x3f == 10 && bits == 1 << (width - 1)) { reads.extend(by.map(|(reg, bits)| Read { reg, bits, moved: None })); }
+            if bits != 0 && !((word >> 10) & 0x3f == 10 && bits == 1 << (width - 1)) { reads.extend(by.map(|(reg, bits)| Read { reg, bits, moved: None, alone: None })); }
         }
-        Op::Every { regs: all, bits: made } => if bits & low(made) != 0 { reads = all.into_iter().map(|(reg, bits)| Read { reg, bits, moved: None }).collect(); },
+        Op::Every { regs: all, bits: made } => if bits & low(made) != 0 { reads = all.into_iter().map(|(reg, bits)| Read { reg, bits, moved: None, alone: None }).collect(); },
     }
     reads.retain(|r| r.reg != 31 && r.bits != 0);
     let mut regs: Vec<(u8, u64)> = Vec::new();
     for r in &reads { match regs.iter_mut().find(|(have, _)| *have == r.reg) { Some((_, all)) => *all |= r.bits, None => regs.push((r.reg, r.bits)) } }
-    Some(Needs { fixed: fixed || regs.is_empty(), straight: straight && regs.len() == 1, packed, regs, reads })
+    Some(Needs { fixed: fixed || regs.is_empty(), straight: straight && regs.len() == 1, packed, takes, regs, reads })
 }
 
 /// The bits of the registers that `operand` is read for, which are the result's own (`handed`) or make a number of it.
 fn read(operand: Operand, bits: u64, width: u32, of: &mut dyn FnMut(u8) -> Known, handed: bool, out: &mut Vec<Read>) {
     let first = out.len();
     operand.reads(bits, width, of, out);
-    if !handed { for r in &mut out[first..] { r.moved = None; } }
+    if !handed { for r in &mut out[first..] { r.alone = r.moved.take(); } }
 }
 
-/// What is left to want of two operands: nothing of one that by the code adds nothing in the bits wanted of it, beside one that has data there. Of two that are
-/// both the code's, both stay: the value is made of them.
-fn beside(a: u64, ka: Known, nothing_a: u64, b: u64, kb: Known, nothing_b: u64) -> (u64, u64) {
-    let data = |bits: u64, k: Known| bits & !k.all() != 0;
-    if a & !nothing_a == 0 && data(b, kb) { (0, b) } else if b & !nothing_b == 0 && data(a, ka) { (a, 0) } else { (a, b) }
+/// What is left to want of two operands: nothing of one that by the code adds nothing in the bits wanted of it, beside one that has data there, or, with
+/// `apart`, that has anything. Of two others that are both the code's, both stay: the value is made of them.
+fn beside(a: u64, ka: Known, nothing_a: u64, b: u64, kb: Known, nothing_b: u64, apart: bool) -> (u64, u64) {
+    let data = |bits: u64, k: Known| bits & !k.all() != 0 || apart && bits & k.ones != 0;
+    // Of two zeros that are put together, one that is part of a number of the code's which is there for its other bits is not the one.
+    let number = |k: Known| k.all() == !0 && k.ones != 0;
+    match (a & !nothing_a == 0, b & !nothing_b == 0) {
+        (true, _) if data(b, kb) => (0, b),
+        (_, true) if data(a, ka) => (a, 0),
+        (true, true) if apart && number(kb) && !number(ka) => (a, 0),
+        (true, true) if apart && number(ka) && !number(kb) => (0, b),
+        _ => (a, b),
+    }
 }
 
 /// Whether the `wanted` bits of the result, all of them the operand's `bits`, are the same bits of its register.

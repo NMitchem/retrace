@@ -9,8 +9,8 @@ use super::*;
 use crate::bits::low;
 use crate::explain::Step;
 use crate::made::{self, Given, Made, Num, Source, Value, Why, Word};
-use crate::slice::{self, address_seed, trace_back, trace_some, Bits, Constant, End, Held, Input, Live, Of, OfWord, Part, Trace};
-use std::collections::{BTreeSet, HashMap};
+use crate::slice::{self, address_seed, trace_back, trace_some, Bits, Cause, Constant, Take, End, Held, Input, Live, Of, OfWord, Part, Trace};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// The most times one `explain` says that a value was computed.
 const COMPUTED_MAX: usize = 8;
@@ -135,8 +135,11 @@ impl Followed {
         // Three bytes are no number that a type has, and are shown as bits too.
         let odd = Some(Bits { first: 0, width: self.width() }).filter(|_| !self.bytes.len().is_power_of_two());
         let (Some(bits), J::Obj(v)) = (self.cut.as_ref().map(|(_, bits)| *bits).or(odd), &lw) else { return lw };
+        let below = self.shown.starts_with('-');
         let of = |s: &str| crate::explain::bytes_of_hex(s).and_then(|b| made::le(&b)).map_or(J::Null, |word| {
-            J::Str(bits.from(word).to_le_bytes()[..bits.bytes() as usize].iter().map(|b| format!("{b:02x}")).collect())
+            let part = bits.from(word);
+            let part = if below && part >> (bits.width - 1) == 1 { part | !low(bits.width) } else { part };
+            J::Str(part.to_le_bytes()[..bits.bytes() as usize].iter().map(|b| format!("{b:02x}")).collect())
         });
         let mut v: Vec<(&'static str, J)> = v.iter().map(|(key, value)| match (*key, value) { (key @ ("value_before" | "value_after"), J::Str(s)) => (key, of(s)), (key, value) => (key, value.clone()) }).collect();
         v.push(("bits", J::Arr(vec![J::UInt(bits.first.into()), J::UInt((bits.first + bits.width - 1).into())])));
@@ -223,7 +226,16 @@ struct Settled {
     table: Option<usize>,
     /// For the load of each constant and of `table`: the steps that made its address of the code's (`adrp`).
     bases: HashMap<usize, Vec<usize>>,
+    /// The loads of constants that are less than what the load read (`in_a_block`).
+    blocks: HashSet<usize>,
 }
+
+/// Whether the load at `step` read the `size` bytes at `addr` into a register that is wider than a number, with what lies beside them, as one that copies a
+/// struct or an array does. How many of the bytes are one number is then not known: they can be the upper ones of a longer one.
+fn in_a_block(step: &Step, addr: u64, size: u64) -> bool { size < 8 && slice::loaded_with(step, addr, size).is_some_and(|(_, bytes)| bytes > 8) }
+
+/// What the code has of a value, `a constant`, or `in a block of constants`.
+fn in_code(block: bool) -> &'static str { if block { "in a block of constants" } else { "a constant" } }
 
 impl Settled {
     /// The word that `given` is a part of.
@@ -368,11 +380,13 @@ fn of_word(word: Option<&Word>) -> Vec<(&'static str, J)> {
 /// That a value was taken out of a word, as text and as a step of the JSON, to be said now or when the word is named.
 pub(super) struct Taken { text: String, step: J, ask: (Rc<Path>, (u64, u64)), thread: u32 }
 
-impl Taken {
-    pub(super) fn say<W: Write>(self, went: &mut Went, out: &mut W) -> Result<(), String> {
-        for l in self.text.lines() { line(out, format_args!("{l}"))?; }
-        went.steps.push(self.step);
-        (went.ask, went.thread) = (Some(self.ask), Some(self.thread));
+impl Went {
+    pub(super) fn say_taken<W: Write>(&mut self, out: &mut W) -> Result<(), String> {
+        for taken in std::mem::take(&mut self.taken) {
+            for l in taken.text.lines() { line(out, format_args!("{l}"))?; }
+            self.steps.push(taken.step);
+            (self.ask, self.thread) = (Some(taken.ask), Some(taken.thread));
+        }
         Ok(())
     }
 }
@@ -454,17 +468,28 @@ impl Exec {
     /// byte of text; and where a pointer led to the memory, what it holds is not explained, as it never was.
     fn read_from_nowhere<W: Write>(&mut self, w: &mut Window, p: Point, f: &Followed, went: &mut Went, out: &mut W) -> Result<Turn, String> {
         let (address, what) = self.address(w, p.k)?;
+        // The part was followed by itself, and the code has all that the load read.
+        let block = in_a_block(&w.steps[w.at(p.k)], p.addr, f.size());
+        let word = if what == Address::Pointer || f.is_text() { None } else if block { f.cut.as_ref().and_then(|(there, bits)| Word::new(there, *bits, f.signed, false)) } else { self.read_with(w, p, f)? };
         match what {
-            Address::Table => self.say(w, p.k, "table", Some(&address.bases), None, f, went, out),
-            Address::Literal if !f.is_text() => self.say(w, p.k, "constant", Some(&address.bases), None, f, went, out),
+            Address::Table => self.say(w, p.k, "table", Some(&address.bases), word.as_ref(), false, f, went, out),
+            Address::Literal if !f.is_text() => self.say(w, p.k, "constant", Some(&address.bases), word.as_ref(), block, f, went, out),
             // Where the window could not be made long enough to tell, that is said.
             _ => match w.short.take() { Some(why) => self.stop(went, why, None, out), None => Ok(Turn::End) },
         }
     }
 
+    /// The word that the load at `p` read into one register, where what is followed is a part of it.
+    fn read_with(&mut self, w: &Window, p: Point, f: &Followed) -> Result<Option<Word>, String> {
+        let Some((lo, bytes)) = slice::loaded_with(&w.steps[w.at(p.k)], p.addr, f.size()).filter(|(_, bytes)| *bytes <= 8) else { return Ok(None) };
+        let word = self.read_there(w, &[(p.k, lo, bytes)])?.remove(0);
+        let bits = f.cut.as_ref().map_or(Bits { first: 0, width: f.width() }, |(_, bits)| *bits);
+        Ok(Word::new(&word, Bits { first: bits.first + 8 * (p.addr - lo) as u32, ..bits }, f.signed, false))
+    }
+
     /// Say what the settled trace `s` of the value, in a register just before the step at `end`, was made of.
     fn tell<W: Write>(&mut self, mut w: Window, end: u64, s: Settled, f: &mut Followed, went: &mut Went, out: &mut W) -> Result<Turn, String> {
-        if let Some(i) = s.table { return self.say(&w, w.k(i), "table", s.bases.get(&i), None, f, went, out); }
+        if let Some(i) = s.table { return self.say(&w, w.k(i), "table", s.bases.get(&i), None, false, f, went, out); }
         let read = bytes_read(f, &s.constants, &s.bases);
         let made = made::judge(&s.trace, &s.inputs, if read.is_empty() { &s.constants } else { &read }, &f.value(), f.expected.as_ref());
         let made = s.operands(&w.steps, made, f);
@@ -484,16 +509,25 @@ impl Exec {
                 // With no step that made it, it is a zero above what a step copied or loaded, or the zero register's, where it was stored.
                 let k = at.or_else(|| s.trace.cleared.first().copied()).map_or(end.min(w.k(w.steps.len() - 1)), |i| w.k(i));
                 let word = s.words.iter().find(|(source, _)| matches!(source, Source::Constant { at: of, .. } if Some(*of) == at)).map(|(_, word)| word);
-                self.say(&w, k, "constant", at.and_then(|i| s.bases.get(&i)), word, f, went, out)
+                if let Some(word) = word { went.taken = self.taken_out(&w, &s, word, true, f)?; went.say_taken(out)?; }
+                self.say(&w, k, "constant", at.and_then(|i| s.bases.get(&i)), word, at.is_some_and(|i| s.blocks.contains(&i)), f, went, out)
             }
             Made::Same(input) => {
                 if went.quiet >= CHASE_HOPS { return self.stop(went, format!("it was copied more than {CHASE_HOPS} times"), None, out); }
                 went.quiet += 1;
                 let there = s.inputs.iter().position(|(i, _)| *i == input).map(|i| s.there[i].clone()).unwrap_or_default();
-                if let Some((_, word)) = s.words.iter().find(|(source, _)| *source == Source::Memory(input)) { self.taken_out(&w, &s, word, input.cut.is_some(), f, went, out)?; }
+                if let Some((_, word)) = s.words.iter().find(|(source, _)| *source == Source::Memory(input)) {
+                    // Whole bytes are followed in memory by themselves, and are said to be a part once what comes next names the word.
+                    went.taken = self.taken_out(&w, &s, word, false, f)?;
+                    if input.cut.is_some() { went.say_taken(out)?; }
+                }
                 if !f.is_text() {
                     let float = f.what == What::Float && input.cut.is_none();
-                    *f = Followed { expected: f.expected, ..Followed::input(&Input { float, ..input }, there, f.signed) };
+                    let there = Followed::input(&Input { float, ..input }, there, f.signed);
+                    // The same bits, and a number that is below 0 is so by the last of them.
+                    let shown = if there.cut.is_some() && f.shown.starts_with('-') { f.shown.clone() } else { there.shown.clone() };
+                    *f = Followed { expected: f.expected, shown, ..there };
+                    f.ty = f.type_of(f.bytes.len());
                 }
                 // Of a character held in more bytes than it has, the first is the byte that is followed.
                 Ok(Turn::On { n: w.n, k: w.k(input.at), addr: input.addr, size: if f.is_text() { f.size() } else { input.size } })
@@ -513,9 +547,19 @@ impl Exec {
                 if let Some(end) = self.one_more(went, out)? { return Ok(end); }
                 let trail = if s.through.len() == s.trace.inputs.len() { s.trace.trail.clone() }
                             else { s.trace.trail.iter().copied().filter(|&i| slice::came_from(&w.steps, i, &s.trace.parts, &s.through)).collect() };
-                let constant = matches!(given.source, Source::Constant { .. });
-                let changed = slice::changed_at(&w.steps, &trail, &s.trace.parts, made::le(&given.bytes).unwrap_or(0), f.word() & low(f.width()), f.bytes.len() as u64, constant);
-                let at = match changed { Some(i) => { let k = w.k(i); self.place(&w, k)? } None => self.made_at(&w, &s, &computing)? };
+                // A step that only handed the bits on changed the word they are in, and not them.
+                let in_place = |i: &usize| s.trace.stays.contains(i) && s.trace.parts.get(i).is_some_and(|part| part & 1 == 0);
+                let trail: Vec<usize> = trail.into_iter().filter(|i| !s.trace.kept.contains(i) && !in_place(i)).collect();
+                let changed = |cause| slice::changed_at(&w.steps, &trail, &s.trace.parts, made::le(&given.bytes).unwrap_or(0), f.word() & low(f.width()), f.bytes.len() as u64, cause);
+                let changed = match &given.source {
+                    Source::Constant { at, .. } => changed(Cause::Constant(*at)).or_else(|| changed(Cause::Code)),
+                    // An index of a table is not what the value's own steps were traced to.
+                    Source::Memory(i) if s.trace.inputs.contains(i) => changed(Cause::Input(i)),
+                    _ => changed(Cause::Memory),
+                };
+                // Where nothing on the way changed it, it became another number by the place it was taken out at: a byte at bit 8 of a word, shifted down by 7, is twice the byte.
+                let by_place = || s.trace.taken.iter().rfind(|t| trail.is_empty() && !s.trace.stays.contains(&t.at)).map(|t| t.at);
+                let at = match changed.or_else(by_place) { Some(i) => { let k = w.k(i); self.place(&w, k)? } None => self.made_at(&w, &s, &computing)? };
                 let notes = s.notes(&given);
                 line(out, format_args!("retrace:   {} was computed from {}{notes}{}{}", f.shown, given.shown, if notes.is_empty() { "" } else { "," }, at.at()))?;
                 self.under(&w, &at, out)?;
@@ -564,35 +608,63 @@ impl Exec {
     /// The answer: the value is in the code, a `kind` ("constant" or "table"), a part of `word` where it is not all that the code has, and the function that has it is named and no line of its own. The step at `k` made it, or
     /// read it at an address that the steps `bases` made.
     #[allow(clippy::too_many_arguments)]
-    fn say<W: Write>(&mut self, w: &Window, k: u64, kind: &str, bases: Option<&Vec<usize>>, word: Option<&Word>, f: &Followed, went: &mut Went, out: &mut W) -> Result<Turn, String> {
+    fn say<W: Write>(&mut self, w: &Window, k: u64, kind: &str, bases: Option<&Vec<usize>>, word: Option<&Word>, block: bool, f: &Followed, went: &mut Went, out: &mut W) -> Result<Turn, String> {
         let home = self.home(w, k, bases)?;
         let (said, within) = match (kind, home.of.is_some()) {
-            ("table", true) => ("was read from a table".to_string(), "in the code of"),
-            ("table", false) => ("was read from a table".to_string(), "in"),
-            (_, known) => (format!("is {}a constant{}", word.map_or(String::new(), |w| format!("{}, ", w.said())), if known { "" } else { "," }), if known { "in the code of" } else { "read in" }),
+            ("table", known) => (format!("{}was read from a table", word.map_or(String::new(), |w| format!("is {}, and ", w.said()))), if known { "in the code of" } else { "in" }),
+            (_, known) => (format!("is {}{}{}", word.map_or(String::new(), |w| format!("{}, ", w.said())), in_code(block), if known { "" } else { "," }), if known { "in the code of" } else { "read in" }),
         };
         line(out, format_args!("retrace:   {} {said}{}", f.shown, home.place().within(within)))?;
         self.under(w, &home.read, out)?;
         let lines = home.place().line.iter().cloned().collect();
         let mut fields = vec![("value", J::Str(f.shown.clone()))];
         fields.extend(of_word(word));
+        if block { fields.push(("block", J::Bool(true))); }
         fields.extend(home.fields());
         self.step(went, kind, fields, w, &home.read, lines);
         Ok(Turn::End)
     }
 
-    /// The value was handed on out of a `word` that it is a part of, and nothing was computed: where that was done. Where the part is whole bytes, which
-    /// are followed in memory by themselves, that is kept until what comes next names the word (`Went::taken`).
-    #[allow(clippy::too_many_arguments)]
-    fn taken_out<W: Write>(&mut self, w: &Window, s: &Settled, word: &Word, now: bool, f: &Followed, went: &mut Went, out: &mut W) -> Result<(), String> {
-        let at = match (s.trace.taken.last(), now) { (Some(&i), _) => self.place(w, w.k(i))?, (None, true) => self.made_at(w, s, &[])?, (None, false) => return Ok(()) };
-        let text = format!("retrace:   {} is {}{}\nretrace:     in {} on thread {}, ({}, {})", f.shown, word.said(), at.at(), at.nearest, w.thread, w.n, at.k);
-        let mut fields = vec![("kind", J::Str("part".into())), ("value", J::Str(f.shown.clone()))];
-        fields.extend(of_word(Some(word)));
-        fields.extend(self.whereabouts(w, &at));
-        fields.push(("lines", J::Arr(at.line.iter().cloned().collect())));
-        let taken = Taken { text, step: J::Obj(fields), ask: (self.trace.clone(), (w.n as u64, at.k)), thread: w.thread };
-        if now { taken.say(went, out) } else { went.taken = Some(taken); Ok(()) }
+    /// The value was handed on out of a `word` that it is a part of, and nothing was computed: where it became another number than the one it was read of. Each is the number that
+    /// the first of the instructions of a line had, as a shift and a mask are one expression. The line nearest to the value is one, and the one that took it
+    /// out of `word` itself is another. The code has a constant for itself, with no line, so `constant` leaves only the last of those.
+    fn taken_out(&mut self, w: &Window, s: &Settled, word: &Word, constant: bool, f: &Followed) -> Result<Vec<Taken>, String> {
+        let mut found: Vec<(Place, Word)> = Vec::new();
+        // A number that was loaded into a wider register is still the number that was loaded: 253 there is an `i8` of -3.
+        let had = |take: &Take| {
+            let (mut of, bits, size) = (take.of(&w.steps)?, Bits::of(take.bits), word.size as usize);
+            let loaded = size < of.len() && (bits.first + bits.width) as usize <= 8 * size && of[size..].iter().all(|&b| b == 0);
+            if loaded && made::show(&of[..size], f.signed, false, false) == word.value { of.truncate(size); }
+            Some(of)
+        };
+        for take in &s.trace.taken {
+            // Bits that are not the value's were changed after they were taken out.
+            let bits = Bits::of(take.bits);
+            let is_value = |of: &Vec<u8>| made::le(of).is_some_and(|of| (bits.from(of) ^ f.word()) & low(bits.width) == 0);
+            let Some(of) = had(take).filter(is_value).and_then(|of| Word::new(&of, bits, f.signed, false)) else { continue };
+            let at = self.place(w, w.k(take.at))?;
+            match found.last_mut() {
+                Some(last) if last.0.line == at.line && last.0.function == at.function => *last = (at, of),
+                _ => found.push((at, of)),
+            }
+        }
+        let is_word = |of: &Word| of.value == word.value;
+        let last = found.iter().rposition(|(_, of)| is_word(of)).filter(|&i| i > 0 || constant);
+        let mut said: Vec<(Place, Word)> = found.into_iter().enumerate().filter(|(i, _)| *i == 0 && !constant || Some(*i) == last).map(|(_, x)| x).collect();
+        // It became another where its other bits were changed, or it lost them where a part of it was stored or loaded.
+        if said.is_empty() && !constant {
+            let changed = |t: &&Take| had(t).and_then(|of| Word::new(&of, Bits::of(t.bits), f.signed, false)).is_some_and(|of| is_word(&of));
+            let at = match s.trace.passed.iter().rfind(changed) { Some(t) => self.place(w, w.k(t.at))?, None => self.made_at(w, s, &[])? };
+            said.push((at, word.clone()));
+        }
+        Ok(said.into_iter().map(|(at, of)| {
+            let text = format!("retrace:   {} is {}{}\nretrace:     in {} on thread {}, ({}, {})", f.shown, of.said(), at.at(), at.nearest, w.thread, w.n, at.k);
+            let mut fields = vec![("kind", J::Str("part".into())), ("value", J::Str(f.shown.clone()))];
+            fields.extend(of_word(Some(&of)));
+            fields.extend(self.whereabouts(w, &at));
+            fields.push(("lines", J::Arr(at.line.iter().cloned().collect())));
+            Taken { text, step: J::Obj(fields), ask: (self.trace.clone(), (w.n as u64, at.k)), thread: w.thread }
+        }).collect())
     }
 
     /// Where the code has the value that the step at `k` made, or that it read at an address the steps `bases` made: in the function of those, when it is one.
@@ -667,9 +739,11 @@ impl Exec {
             }
             Source::Constant { at, .. } => {
                 let home = self.home(w, w.k(at), s.bases.get(&at))?;
+                let block = s.blocks.contains(&at);
                 v.insert(0, ("constant", J::Bool(true)));
+                if block { v.push(("block", J::Bool(true))); }
                 v.extend(home.fields());
-                Ok((format!("{}, a constant{}", given.shown, home.place().within(if home.of.is_some() { "in the code of" } else { "read in" })), J::Obj(v)))
+                Ok((format!("{}, {}{}", given.shown, in_code(block), home.place().within(if home.of.is_some() { "in the code of" } else { "read in" })), J::Obj(v)))
             }
         }
     }
@@ -893,7 +967,7 @@ impl Exec {
                 None => self.trace(w, end, &[live])?,
                 Some(_) => self.trace_by(w, end, |steps, end| trace_some(steps, end, live.reg, f.bits_in(live)))?,
             };
-            let mut s = Settled { inputs: vec![], there: vec![], constants: vec![], words: vec![], through: vec![], table: None, bases: HashMap::new(), trace: trace.clone() };
+            let mut s = Settled { inputs: vec![], there: vec![], constants: vec![], words: vec![], through: vec![], table: None, bases: HashMap::new(), blocks: HashSet::new(), trace: trace.clone() };
             if trace.end != End::Done { return Ok(s); }
             let mut words = Self::words_of(w, &trace);
             let k0 = w.k0;
@@ -932,7 +1006,8 @@ impl Exec {
             words.retain(|(i, _)| !f.is_text() && (memory.contains(i) || literals.contains(i)));
             let reads: Vec<(u64, u64, u64)> = memory.iter().chain(&literals).map(|i| (w.k(i.at), i.addr, i.size)).chain(words.iter().map(|(i, (addr, size, _))| (w.k(i.at), *addr, *size))).collect();
             let mut bytes = self.read_there(w, &reads)?;
-            for ((i, (addr, _, float)), word) in words.iter().zip(bytes.split_off(memory.len() + literals.len())) {
+            for ((i, (addr, size, float)), word) in words.iter().zip(bytes.split_off(memory.len() + literals.len())) {
+                if literals.contains(i) && in_a_block(&w.steps[i.at], *addr, *size) { s.blocks.insert(i.at); }
                 let first = i.cut.map_or(0, |c| c.first);
                 let bits = Bits { first: 8 * (i.addr - addr) as u32 + first, width: i.width() };
                 let source = if literals.contains(i) { Source::Constant { at: i.at, first: bits.first } } else { Source::Memory(*i) };
@@ -949,6 +1024,7 @@ impl Exec {
             for (i, b) in literals.iter().zip(bytes.split_off(memory.len())) {
                 // One that is a part of what its load read is among them already.
                 if words.iter().any(|(of, _)| of == i) { continue; }
+                if in_a_block(&w.steps[i.at], i.addr, i.size) { s.blocks.insert(i.at); }
                 let b = i.value(b);
                 s.constants.push(Constant { at: i.at, value: made::le(&b).unwrap_or(0), size: b.len() as u64, float: i.float, of: None });
             }

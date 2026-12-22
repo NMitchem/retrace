@@ -47,6 +47,13 @@ fn narrowed_to(lw: J, (at, size): (u64, u64), addr: u64, len: u64) -> J {
     }).collect())
 }
 
+/// Whether the write `lw` changed other bits of the bytes that the bits `held` lie in.
+fn changed_beside(lw: &J, held: Kept) -> bool {
+    let bytes = |key| crate::explain::get_str(lw, key).and_then(crate::explain::bytes_of_hex);
+    let (Some(before), Some(after)) = (bytes("value_before"), bytes("value_after")) else { return false };
+    before.iter().zip(&after).enumerate().any(|(i, (a, b))| (a ^ b) & !held.mask(i) != 0)
+}
+
 impl Exec {
     /// The last write before `(n, k)` to the bits `held` of the bytes at `addr`, as `written_before` has it. Leaves the cursor at it.
     pub(super) fn writer(&mut self, (n, mut k): (usize, u64), addr: u64, held: Kept) -> Result<J, String> {
@@ -75,8 +82,8 @@ impl Exec {
                 }
             };
             match did {
-                Did::Write if whole || !store => return Ok(lw),
-                Did::Write => { self.cmd_goto(wn as usize, wk, &mut std::io::sink())?; return Ok(self.beside_too(lw, addr, size)); }
+                Did::Write if !store || whole && held.all() => return Ok(lw),
+                Did::Write => { self.cmd_goto(wn as usize, wk, &mut std::io::sink())?; return Ok(self.beside_too(lw, addr, held)); }
                 Did::WriteSome => return Err("the store does not cover the value".into()),
                 // The value was there all the same.
                 Did::PutBack(load) => { self.holds(&lw, held)?; (n, k) = (wn as usize, load); }
@@ -86,10 +93,12 @@ impl Exec {
         Err(format!("the word it is in was written more than {CHASE_HOPS} times with it unchanged"))
     }
 
-    /// What `last-write` says of the line of a store that wrote more than was asked about, for a search that asked about more than the `size` bytes at `addr`.
-    fn beside_too(&mut self, lw: J, addr: u64, size: u64) -> J {
+    /// What `last-write` says of the line of a store that wrote more than was asked about, for a search that asked about more than the bits `held` of the bytes at
+    /// `addr`. A member of a bitfield has others in its own bytes: where those changed too, the store wrote more than this one.
+    fn beside_too(&mut self, lw: J, addr: u64, held: Kept) -> J {
         let written = self.step_here(self.sess().current_thread()).ok().and_then(|(step, word)| slice::written(&Step { word: word?, ..step }));
         let pc = address_of(&lw, "pc").unwrap_or(0);
+        let size = if changed_beside(&lw, held) { 0 } else { held.bytes.len() as u64 };
         match (super::super::neighbours_line(crate::explain::is_own_line(&lw), written, addr, size, || self.optimised(pc)), lw) {
             (Some((at, size)), J::Obj(v)) => J::Obj(overlay(v, vec![("store", J::Obj(vec![("address", hex(at)), ("size", J::UInt(size))])), ("line_shared", J::Bool(true))])),
             (_, lw) => lw,
@@ -145,6 +154,9 @@ mod tests {
     fn a_wider_search_says_what_the_value_was_before_and_after() {
         let lw = |before: &str, after: &str| J::Obj(vec![("kind", J::Str("store".into())), ("value_before", J::Str(before.into())), ("value_after", J::Str(after.into()))]);
         assert_eq!(narrowed_to(lw("00010203", "10111213"), (0x1000, 4), 0x1001, 2), lw("0102", "1112"));
+        // Bits 3 to 10 of two bytes, and the three below them.
+        let held = |lw: &J| changed_beside(lw, Kept { bytes: &[0xf8, 0x07], cut: Some(slice::Bits { first: 3, width: 8 }) });
+        assert_eq!([lw("0000", "f807"), lw("0000", "f907"), lw("0100", "f107"), lw("0010", "f807")].map(|lw| held(&lw)), [false, true, false, true]);
         let across = narrowed_to(lw("0001", "1011"), (0x1006, 2), 0x1006, 4);
         assert_eq!([get_of(&across, "value_before"), get_of(&across, "value_after")], [Some(&J::Null); 2]);
     }

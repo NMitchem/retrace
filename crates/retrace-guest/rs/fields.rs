@@ -39,6 +39,10 @@
 //   fields packed   four bits and eight that are packed by hand in one word, by setters: the eight (SETKIND), with a system call before they are read (GETKIND)
 //   fields tinted   the same of two bytes: the lower one (SETGREEN), where the other one was set after it (SETBLUE)
 //   fields added    the sum (ADDED) of the first two members of the bitfield of `kind`
+//   fields flipped  the last bit (LASTBIT) of a byte of which others were changed (FLIPPED, SETBIT) before it was copied, with a system call before each
+//   fields words    one more (AFTERWORD) than the third of eight numbers of the code (WORDS), with a system call before that
+//   fields thrice   the second byte of three times a number (THRICE), the same
+//   fields modulo   the remainder of a negative number by 8 (MODULO), the same
 use std::hint::black_box;
 use std::net::Ipv4Addr;
 
@@ -265,6 +269,36 @@ impl Packed {
     }
 }
 
+#[inline(never)]
+fn flip(s: &mut [u8; 4]) {
+    s[1] ^= 6; // FLIPPED
+}
+
+#[inline(never)]
+fn set(s: &mut [u8; 4]) {
+    s[1] |= 4; // SETBIT
+}
+
+#[inline(never)]
+fn last_bit(s: &[u8; 4]) -> u8 {
+    s[1] & 1 // LASTBIT
+}
+
+#[inline(never)]
+fn after_word(v: &[u64; 8]) -> u64 {
+    v[2] + 1 // AFTERWORD
+}
+
+#[inline(never)]
+fn thrice(n: &u32) -> u8 {
+    ((*n * 3) >> 8) as u8 // THRICE
+}
+
+#[inline(never)]
+fn modulo(n: &i32) -> i32 {
+    *n % 8 // MODULO
+}
+
 fn main() {
     let mode = std::env::args().nth(1).unwrap_or_default();
     let mut status_from = Status { code: 0, level: 0, kind: 0 };
@@ -441,6 +475,30 @@ fn main() {
             unsafe { fill(&mut h, black_box(&length)) };
             pause();
             assert_eq!(unsafe { version_and_kind(black_box(&h)) }, 7, "the two together");
+        }
+        "flipped" => {
+            let mut s = black_box([5u8, 255, 7, 9]); // FLIPPEDFROM
+            pause();
+            flip(black_box(&mut s));
+            set(black_box(&mut s));
+            let copy = black_box(s); // FLIPCOPY
+            pause();
+            assert_eq!(last_bit(black_box(&copy)), 0, "the last bit");
+        }
+        "words" => {
+            let v = black_box([101u64, 0x1_0000_0007, 71234, 5, 6, 7, 8, 9]); // WORDS
+            pause();
+            assert_eq!(after_word(black_box(&v)), 9, "the one after");
+        }
+        "thrice" => {
+            let n = black_box(1000u32); // THRICEFROM
+            pause();
+            assert_eq!(thrice(black_box(&n)), 9, "the second byte");
+        }
+        "modulo" => {
+            let n = black_box(-1888569993i32); // MODULOFROM
+            pause();
+            assert_eq!(modulo(black_box(&n)), 7, "the remainder");
         }
         _ => panic!("no such mode: {}", mode),
     }

@@ -159,8 +159,8 @@ pub(crate) struct Went {
     computed: usize,
     /// The times the value came from one place that held it already, which no step says.
     quiet: usize,
-    /// The step that took the value out of a word, whole bytes of it, until it is known whether the word is named.
-    taken: Option<compute::Taken>,
+    /// The steps that took the value out of a word, whole bytes of it, until it is known whether the word is named.
+    taken: Vec<compute::Taken>,
 }
 
 impl Went {
@@ -389,9 +389,8 @@ fn follow<W: Write>(visit: &mut Visit, asked: (usize, u64), first: &Origin, mut 
                 Ok(found) => {
                     let mut leg = here.leg(found, addr, followed.bytes())?;
                     leg.last_write = followed.written(leg.last_write);
-                    if let Some(taken) = went.taken.take() {
-                        if leg.point.map_or(Ok(false), |p| here.part_of_more(p))? { taken.say(&mut went, out)?; }
-                    }
+                    if !went.taken.is_empty() && leg.point.map_or(Ok(false), |p| here.part_of_more(p))? { went.say_taken(out)?; }
+                    went.taken.clear();
                     (leg, (n as u64, k), addr)
                 }
                 Err(why) => { went.stop(why, out)?; return Ok(went); }

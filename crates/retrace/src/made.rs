@@ -160,7 +160,7 @@ pub fn judge(trace: &Trace, inputs: &[(Input, Vec<u8>)], constants: &[Constant],
             if let Some((text, addr)) = parsed(inputs, num) { return Made::Parsed { text, addr }; }
         }
         return match inputs {
-            [(input, bytes)] if holds_input(value, input, bytes) => Made::Same(*input),
+            [(input, bytes)] if holds_input(value, input, bytes) && !signed_by_another(trace, value, input) => Made::Same(*input),
             [one] => Made::From(input_given(one)),
             many => Made::Several(many.iter().map(input_given).collect()),
         };
@@ -193,6 +193,12 @@ fn holds_input(value: &Value, input: &Input, bytes: &[u8]) -> bool {
         Value::Number { num, .. } => !input.float && le(bytes).is_some_and(|v| num.holds_bits(v, input.width())),
         Value::Byte(b) => !input.float && le(bytes) == Some(u64::from(*b)),
     }
+}
+
+/// Whether a number below 0 is in fewer bits than its own and was computed. They are it where an instruction extended their sign, which hands them on. After a
+/// computation that they can be read as it is no reason: `x % 8` negates the last bits of `-x`, and those of `x` can look the same.
+fn signed_by_another(trace: &Trace, value: &Value, input: &Input) -> bool {
+    matches!(value, Value::Number { num, size, .. } if num.neg && u64::from(input.width()) < 8 * size) && trace.trail.iter().any(|i| !trace.kept.contains(i))
 }
 
 /// A constant is a whole register, so one that makes a byte of text (`movz w9, #0x62`) is 4 or 8 bytes wide: it is that byte when its value is.
@@ -342,7 +348,7 @@ mod tests {
     fn done() -> Trace {
         Trace {
             inputs: vec![], trail: vec![], bases: vec![], others: vec![], compared: vec![], zeros: vec![], cleared: vec![], float: false, seed: vec![], from: 0, end: End::Done,
-            parts: Default::default(), fixed: vec![], packed: vec![], kept: vec![], taken: vec![], aside: vec![], cut: vec![], joined: vec![], apart: Default::default(), memory: Default::default(), words: vec![],
+            parts: Default::default(), fixed: vec![], packed: vec![], kept: vec![], taken: vec![], passed: vec![], stays: vec![], aside: vec![], cut: vec![], joined: vec![], apart: Default::default(), memory: Default::default(), words: vec![],
         }
     }
 
@@ -450,6 +456,16 @@ mod tests {
         assert!(matches!(judge(&t, &[int(0x9000, 4, 3, 201)], &[], &number(-55), None), Made::From(_)));
         // a negative value is held by its two's complement
         assert_eq!(judge(&t, &[int(0x9000, 4, 3, 0xffff_fffb)], &[], &number(-5), None), Made::Same(input(0x9000, 4, 3)));
+        // The last three bits of -9 are 7, which is -1 where the code extended their sign, and not where it computed a -1 (`x % 8`): a step that it kept, and one not
+        let seven = (Input { cut: Some(Bits { first: 0, width: 3 }), ..input(0x9000, 1, 0) }, vec![7]);
+        let mut by = done();
+        (by.trail, by.kept) = (vec![4], vec![4]);
+        assert!(matches!(judge(&by, std::slice::from_ref(&seven), &[], &number(-1), None), Made::Same(_)));
+        by.kept.clear();
+        assert!(matches!(judge(&by, std::slice::from_ref(&seven), &[], &number(-1), None), Made::From(_)));
+        assert!(matches!(judge(&by, &[seven], &[], &number(7), None), Made::Same(_)), "without a sign it is the number");
+        assert!(matches!(judge(&by, &[int(0x9000, 1, 0, 0xff)], &[], &number(-1), None), Made::From(_)), "the last byte of a longer number");
+        assert!(matches!(judge(&by, &[int(0x9000, 4, 3, 0xffff_ffff)], &[], &number(-1), None), Made::Same(_)));
         // a float whose bits are a byte's is not that character
         let bits = |float| (Input { float, ..input(0x9000, 4, 3) }, vec![7, 0, 0, 0]);
         assert!(matches!(judge(&t, &[bits(false)], &[], &Value::Byte(7), None), Made::Same(_)) && matches!(judge(&t, &[bits(true)], &[], &Value::Byte(7), None), Made::From(_)));

@@ -262,18 +262,17 @@ fn a_field_that_was_computed_is_made_of_its_own_input() { computed_in_its_place(
 #[test]
 fn a_field_that_was_added_to_in_its_word_has_one_input() { computed_in_its_place("date", &["computed 6 from 4", "constant 4"], "6 was computed from 4", "MONTH", "DATED"); }
 
-/// One of the four numbers of an address, all of which are put in one register: it was parsed from its own two digits, and the other numbers' are not its. In
-/// the optimised build the standard library's code is a part of `main`, and has no line of the program's.
+/// One of the four numbers of an address, all of which are put in one register: it was parsed from its own two digits, and the other numbers' are not its. The
+/// standard library made it, and what put it beside them later did not.
 #[test]
 fn an_octet_was_parsed_from_its_own_digits() {
-    let line = |a: &Answer| a.text.iter().find(|l| l.starts_with("retrace:   parsed from the text ")).cloned();
-    let Some(a) = explained(retrace_guest::FIELDS, "octet") else { return };
-    assert_eq!(a.steps(), ["parsed 44"], "{}", a.text());
-    let said = line(&a).unwrap();
-    assert!(said.starts_with("retrace:   parsed from the text \"44\" in fields::main at ") && said.ends_with(&format!("rs/fields.rs:{}", marker_line("rs/fields.rs", "OCTET"))), "{said}");
-    let Some(a) = explained(retrace_guest::FIELDS_O, "octet") else { return };
-    assert_eq!(a.steps(), ["parsed 44", "constant '4'"], "{}", a.text());
-    assert_eq!(line(&a).as_deref(), Some("retrace:   parsed from the text \"44\" in fields::main"), "{}", a.text());
+    for ((build, program), steps) in BOTH.into_iter().zip([&["parsed 44"][..], &["parsed 44", "constant '4'"]]) {
+        let Some(a) = explained(program, "octet") else { return };
+        assert_eq!(a.steps(), steps, "{build}: {}", a.text());
+        let said = a.text.iter().find(|l| l.starts_with("retrace:   parsed from the text ")).unwrap();
+        assert!(said.starts_with("retrace:   parsed from the text \"44\" in <core::net::parser::Parser>::read_ipv4_addr, called from fields::main at ")
+            && said.ends_with(&format!("/{RS}:{}", marker_line(RS, "OCTET"))), "{build}: {said}");
+    }
 }
 
 /// The first step of a mode is `value`, computed from one input at the first of `lines`, which are all the step has in either build. Of the input in the debug build, and in the optimised one: its value, how the text has
@@ -503,4 +502,40 @@ fn two_members_of_a_word_that_are_added_are_two_inputs() {
             assert_eq!((&input["of"], &input["bits"]), (&json!({"value": "172113", "size": 4}), &json!(bits)), "{build}: {input}");
         }
     }
+}
+
+/// The other bits of a byte were changed twice before it was copied. The bit came out of the number that the byte was at first, which became another at the first
+/// change. Optimised, the code has the byte in a word of four.
+#[test]
+fn a_bit_is_of_the_number_that_was_first_changed_round_it() {
+    let changed = [("1 is bit 0 of 253", Some((RS, "LASTBIT"))), ("last write: fields::main", Some((RS, "FLIPCOPY"))), ("1 is bit 0 of 255", Some((RS, "FLIPPED")))];
+    let from: [&[Said]; 2] = [&[("last write: fields::main", Some((RS, "FLIPPEDFROM"))), ("1 is bit 0 of 255, a constant in the code of fields::main", None)],
+                              &[("1 is bit 8 of 151518981, a constant in the code of fields::main", None)]];
+    for ((build, program), from) in BOTH.into_iter().zip(from) {
+        let Some(a) = explained(program, "flipped") else { return };
+        ends_with(&a, build, &[&changed[..], from].concat());
+    }
+}
+
+/// An optimised build copies numbers of the code sixteen bytes at a time, and the block has them side by side: what is known of one is that it is in there.
+#[test]
+fn a_number_that_was_copied_in_a_block_of_the_code_is_said_to_be_in_one() {
+    for ((build, program), last) in BOTH.into_iter().zip(["71234 is a constant in the code of fields::main", "71234 is in a block of constants in the code of fields::main"]) {
+        let Some(a) = explained(program, "words") else { return };
+        assert_eq!(a.steps(), ["computed 71235 from 71234", "constant 71234"], "{build}: {}", a.text());
+        assert!(a.text.iter().any(|l| l == &format!("retrace:   {last}")), "{build}: {}", a.text());
+        assert_eq!(a.op["origin"]["steps"][1]["block"], if build == "debug" { Value::Null } else { Value::Bool(true) }, "{build}: {}", a.op);
+    }
+}
+
+/// Three times a number is it and twice it, of one register: one input, of which all the bits were used up to the ones that are followed.
+#[test]
+fn a_byte_of_a_number_that_was_read_twice_has_one_input() {
+    says("thrice", &[("11 was computed from 1000", Some((RS, "THRICE"))), ("last write: fields::main", Some((RS, "THRICEFROM"))), ("1000 is a constant in the code of fields::main", None)]);
+}
+
+/// The remainder by 8 of a number below 0 is made of all of it. Optimised, the last three bits are taken of it and of what it negates to, and its sign says which.
+#[test]
+fn a_remainder_of_a_negative_number_is_no_part_of_it() {
+    says("modulo", &[("-1 was computed from -1888569993", Some((RS, "MODULO"))), ("last write: fields::main", Some((RS, "MODULOFROM"))), ("-1888569993 is a constant in the code of fields::main", None)]);
 }
