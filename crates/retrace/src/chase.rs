@@ -18,7 +18,7 @@ use crate::explain::Spot;
 /// How many instructions back `explain` follows a value before it gives up on the window.
 const CHASE_WINDOW: u64 = 8192;
 /// How many copies of a value `explain` follows.
-const CHASE_HOPS: usize = 8;
+const CHASE_HOPS: usize = 16;
 
 /// What `explain` made of a left operand that may be a string.
 enum StrOp {

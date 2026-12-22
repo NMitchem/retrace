@@ -26,6 +26,8 @@
 //                        a table of those of each number from 100 to 999
 //   crosschase movedstatus   as codestatus, but the status is moved about with the reply it belongs to, 112 bytes, before it is written (ROUTED, DATED,
 //                        QUEUED), and the server asks the time in between, as one built with `hyper` and without optimisation does
+//   crosschase onelayer      as movedstatus, and the reply goes through all of that twice more, as each layer of an `axum` server moves it again
+//   crosschase twolayers     and with two layers
 //   crosschase conststatus   the handler returns 201 (CONSTSTATUS)
 //   crosschase id        the server adds 6 to a stored 1 (ID) and sends it in a JSON body, on which the client asserts as a string
 //   crosschase negative  as id, but it takes 6 from it (NEGATIVE), and the number it sends is negative
@@ -352,8 +354,10 @@ fn dated(r: Reply) -> Reply {
 fn queued(r: Reply) -> Box<Reply> { Box::new(black_box(r)) } // QUEUED
 
 #[inline(never)]
-fn moved(status: u16) -> u16 {
-    let r = black_box(queued(dated(routed(reply(status)))));
+fn moved(status: u16, layers: usize) -> u16 {
+    let mut r = queued(dated(routed(reply(status))));
+    for _ in 0..black_box(layers) { r = queued(dated(*queued(dated(routed(*r))))); }
+    let r = black_box(r);
     assert_eq!(r.headers[7] + r.length + u64::from(r.version) + u64::from(r.flags) + r.body[3], 35, "the rest of the reply");
     r.status.0.get()
 }
@@ -368,7 +372,9 @@ fn serve_computed(l: TcpListener, mode: &str) {
     let reply = match mode {
         "status" => status_line(next_status(&n)),
         "codestatus" => code_line(next_status(&n)),
-        "movedstatus" => code_line(moved(next_status(&n))),
+        "movedstatus" => code_line(moved(next_status(&n), 0)),
+        "onelayer" => code_line(moved(next_status(&n), 1)),
+        "twolayers" => code_line(moved(next_status(&n), 2)),
         "conststatus" => status_line(const_status()),
         "lookup" => status_line(status_of_route(&n)),
         "pick" => status_line(pick(n.flag, n.picked, n.other)),
@@ -585,7 +591,7 @@ fn serve(role: &str, extra: &[String]) {
         "pieces" => serve_pieces(l),
         "bounce" => serve_bounce(l),
         "option" => serve_option(l),
-        "status" | "codestatus" | "movedstatus" | "conststatus" | "id" | "negative" | "total" | "pick" | "lookup" | "price" | "folded" | "copied" | "chosen" | "compared" | "wrapped" | "inexact" | "large" => serve_computed(l, role),
+        "status" | "codestatus" | "movedstatus" | "onelayer" | "twolayers" | "conststatus" | "id" | "negative" | "total" | "pick" | "lookup" | "price" | "folded" | "copied" | "chosen" | "compared" | "wrapped" | "inexact" | "large" => serve_computed(l, role),
         other => panic!("no such server role: {other}"),
     }
 }
@@ -670,7 +676,7 @@ fn main() {
             let got = std::str::from_utf8(&reply).unwrap();
             assert_eq!(got, "user=eve", "the server's reply");
         }
-        "status" | "codestatus" | "movedstatus" | "conststatus" | "pick" | "lookup" => {
+        "status" | "codestatus" | "movedstatus" | "onelayer" | "twolayers" | "conststatus" | "pick" | "lookup" => {
             c.write_all(b"GET\n").unwrap();
             let mut reply = String::new();
             c.read_to_string(&mut reply).unwrap(); // RECV

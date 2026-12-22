@@ -618,6 +618,12 @@ fn movedstatus(build: Build) { written_by_code("movedstatus", build); }
 #[test] fn a_status_that_was_moved_with_its_reply_in_the_debug_build() { movedstatus(Build::Debug); }
 #[test] fn a_status_that_was_moved_with_its_reply_in_the_optimised_build() { movedstatus(Build::Optimised); }
 
+/// A server's layers move the reply again each: with one or two of them the status is copied more often than the 8 times that `explain` once followed it.
+#[test]
+fn a_status_that_went_through_two_layers_is_followed() {
+    for (mode, build) in [("onelayer", Build::Debug), ("twolayers", Build::Debug), ("twolayers", Build::Optimised)] { written_by_code(mode, build); }
+}
+
 /// `mode` writes its status by the table of three digits.
 fn written_by_code(mode: &str, build: Build) {
     let Some(a) = computed(mode, build) else { return };
@@ -1169,10 +1175,13 @@ fn masked(build: Build) {
 /// The steps that say nothing are counted all the same.
 #[test]
 fn a_number_handed_on_more_often_than_the_limit_stops_and_says_so() {
-    let Some((run, steps)) = alone("masked 10", Build::Optimised) else { return };
+    let Some((run, steps)) = alone("masked 18", Build::Optimised) else { return };
     assert!(steps.is_empty(), "{steps:?}");
-    assert_eq!(stopped(run), "it was copied more than 8 times");
-    assert_eq!(run.text.iter().filter(|l| l.starts_with("retrace:   last write: ")).count(), 9, "the first, and one for each time:\n{}", run.text.join("\n"));
+    assert_eq!(stopped(run), "it was copied more than 16 times");
+    assert_eq!(run.text.iter().filter(|l| l.starts_with("retrace:   last write: ")).count(), 17, "the first, and one for each time:\n{}", run.text.join("\n"));
+    // 12 times are within it.
+    let Some((_, steps)) = alone("masked 12", Build::Optimised) else { return };
+    assert_eq!(steps.iter().map(|s| (s["kind"].as_str(), s["value"].as_str())).collect::<Vec<_>>(), [(Some("constant"), Some("201"))]);
 }
 
 /// 201 is written as the lower half of a 64-bit number, then the upper half, and then 1 is added to it. The last write to the eight bytes that the sum read is
