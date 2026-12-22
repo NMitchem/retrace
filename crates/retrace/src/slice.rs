@@ -719,7 +719,7 @@ fn links(word: u32) -> bool {
 fn to_fixed_point(w: u32) -> bool { w & 0x7f3e_0000 == 0x1e18_0000 }
 
 /// Whether step `i`, for which neither `decode` nor `computes_x` has a rule, wrote general register `r`: by its word, or because the register changed.
-fn written_otherwise(steps: &[Step], i: usize, r: u8) -> bool {
+pub(crate) fn written_otherwise(steps: &[Step], i: usize, r: u8) -> bool {
     let (step, w) = (&steps[i], steps[i].word);
     let changed = steps.get(i + 1).is_some_and(|next| next.x[usize::from(r)] != step.x[usize::from(r)]);
     changed || loads_x(w, r) || to_fixed_point(w) && w & 31 == u32::from(r) || r == 30 && links(w)

@@ -184,7 +184,7 @@ fn an_exchange_that_was_made_is_where_the_number_came_from() {
 ///   copied by unfollowed::mixed at unfollowed.rs:MIXED
 ///   left came from ... (read in _platform_memmove)
 ///   no earlier write to it: it holds what it held when the program started
-///   '1' was read from a table in the code of _platform_memmove, called from unfollowed::mixed at unfollowed.rs:MIXED
+///   '1' was read from a table in the code of unfollowed::mixed
 /// Before, the last was `201 was written as text` and then `201 was computed from 200, the value the assert expected, at unfollowed.rs:HALF`, though the index
 /// came from the other number too.
 #[test]
@@ -192,7 +192,7 @@ fn a_text_that_two_numbers_found_is_of_neither_where_one_is_not_known() {
     for program in [retrace_guest::UNFOLLOWED, retrace_guest::UNFOLLOWED_O] {
         for mode in ["mixed", "mixedback"] {
             let (said, named, origin) = explained_in(program, mode);
-            assert_eq!(named, marker_lines(&["MIXED", "MIXED"]), "{program}, {mode}: {said:#?}");
+            assert_eq!(named, marker_lines(&["MIXED"]), "{program}, {mode}: {said:#?}");
             assert!(said.iter().any(|l| l.starts_with("retrace:   '1' was read from a table in the code of ")), "{said:#?}");
             assert_eq!(origin["steps"].as_array().unwrap().iter().map(|s| &s["kind"]).collect::<Vec<_>>(), ["table"], "{program}, {mode}: {origin}");
         }

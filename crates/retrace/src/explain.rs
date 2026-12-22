@@ -4,7 +4,7 @@
 
 use crate::a64::{decode, effective_address, writes_back, Insn, Reg};
 use crate::json::J;
-use crate::slice::{span, written_v};
+use crate::slice::{span, written_otherwise, written_v};
 
 /// The size of a value of a primitive Rust type, as a last-write watch needs it; `None` for anything else.
 pub fn primitive_size(rust_type: &str) -> Option<u64> {
@@ -589,7 +589,7 @@ pub fn walk(steps: &[Step], s: usize, a0: u64, size: u64, spots: &mut Vec<(usize
                 }
             }
             Insn::Other => match loc.reg {
-                Reg::X(r) => if steps[i].x[r as usize] != steps[i + 1].x[r as usize] || computes_x(steps[i].word, r) || loads_x(steps[i].word, r) { return computed(spots, first, loc, i); },
+                Reg::X(r) => if computes_x(steps[i].word, r) || written_otherwise(steps, i, r) { return computed(spots, first, loc, i); },
                 Reg::V(r) => if written_v(steps[i].word, r) & span(loc.off, loc.off + size) != 0 { return computed(spots, first, loc, i); },
             },
         }
@@ -602,6 +602,20 @@ mod tests {
     use super::*;
 
     fn walk(steps: &[Step], s: usize, a0: u64, size: u64) -> Result<Walk, String> { super::walk(steps, s, a0, size, &mut Vec::new()) }
+
+    /// What is not followed wrote the register though it wrote what was there.
+    #[test]
+    fn a_register_that_was_written_with_what_it_held_is_no_copy_of_that() {
+        // ldr x9, [x2]; the word; str x9, [x1]
+        let end = |word: u32| {
+            let w = [0xf940_0049, word, 0xf900_0029].map(|word| { let mut x = [0u64; 32]; (x[1], x[2], x[9]) = (0x9000, 0xa000, 7); Step { pc: 0x4000, word, x, nzcv: 0 } });
+            walk(&w, 2, 0x9000, 8)
+        };
+        assert_eq!(end(0xd503_201f), Ok(Walk::Mem { addr: 0xa000, at: 0 }));
+        for (word, name) in [(0x9e58_c029u32, "fcvtzs x9, d1, #16"), (0x9e78_0029, "fcvtzs x9, d1"), (0xc85f_7c69, "ldxr x9, [x3]")] {
+            assert_eq!(end(word), Ok(Walk::Computed { at: 1 }), "{name}");
+        }
+    }
 
     #[test]
     fn a_float_zero_was_made_by_the_zero_register_and_not_by_the_last_move_of_the_stack() {
