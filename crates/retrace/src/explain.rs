@@ -229,6 +229,26 @@ pub fn shown_left(message: &str) -> Option<&str> {
     message.lines().rev().find_map(|l| l.trim().strip_prefix("left:")).map(str::trim)
 }
 
+/// Whether the value in `bytes`, of the Rust type `ty`, is the one `shown`, as `Debug` prints it. `None` for a type whose text does not give the
+/// value back exactly, and for too few bytes to read one.
+pub fn shows(bytes: &[u8], ty: &str, shown: &str) -> Option<bool> {
+    let t = ty.trim();
+    // A float's text is the shortest that reads back to its bits; of a NaN it gives no bits.
+    let same_float = |a: u64, b: u64, both_nan: bool| both_nan || a == b;
+    match t {
+        "f32" => {
+            let have = f32::from_le_bytes(bytes.get(..4)?.try_into().ok()?);
+            Some(shown.parse::<f32>().is_ok_and(|s| same_float(u64::from(s.to_bits()), u64::from(have.to_bits()), s.is_nan() && have.is_nan())))
+        }
+        "f64" => {
+            let have = f64::from_le_bytes(bytes.get(..8)?.try_into().ok()?);
+            Some(shown.parse::<f64>().is_ok_and(|s| same_float(s.to_bits(), have.to_bits(), s.is_nan() && have.is_nan())))
+        }
+        "bool" | "char" | "u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16" | "i32" | "i64" | "isize" => Some(decode_value(bytes, t)? == shown),
+        _ => None,
+    }
+}
+
 /// The sentence that says how to get the lines of `program`, for a note of `source.rs` that says why there are none; `None` for another note.
 pub fn missing_lines(program: &std::path::Path, note: &str) -> Option<String> {
     let name = program.file_name().unwrap_or(program.as_os_str()).to_string_lossy();
@@ -290,6 +310,24 @@ pub fn left_type(lldb_text: &str) -> Option<String> {
         let t = rest.split("type = \"").nth(1)?.split('"').next()?;
         Some(t.strip_prefix('&').unwrap_or(t).trim().to_string())
     })
+}
+
+/// The type of the left operand by the instantiation's own name, `core::panicking::assert_failed::<T, U>`, which takes `&T` and `&U`: for where the
+/// debug info does not list it and the name has its types (v0 mangling).
+pub fn left_type_of_name(name: &str) -> Option<String> {
+    let args = name.strip_prefix("core::panicking::assert_failed::<")?.strip_suffix('>')?;
+    let (mut depth, mut last) = (0i32, ' ');
+    for (i, c) in args.char_indices() {
+        match c {
+            '<' | '(' | '[' => depth += 1,
+            '>' if last == '-' => {} // a function type's arrow
+            '>' | ')' | ']' => depth -= 1,
+            ',' if depth == 0 => return Some(args[..i].trim().to_string()),
+            _ => {}
+        }
+        last = c;
+    }
+    None
 }
 
 /// The panic messages libtest printed, one block per `panicked at` line, in order: that line's `file:line` and its
@@ -936,6 +974,33 @@ mod tests {
         assert_eq!(missing_lines(Path::new("/x/target/release/node"), "the binary changed since the recording").as_deref(),
                    Some("node was rebuilt after this recording, so its lines are not known: record it again"));
         assert_eq!(missing_lines(Path::new("/x/node"), "atos timed out after 10 s"), None);
+    }
+
+    #[test]
+    fn the_name_of_an_instantiation_carries_its_left_type() {
+        let of = |args: &str| left_type_of_name(&format!("core::panicking::assert_failed::<{args}>"));
+        assert_eq!(of("u64, u64").as_deref(), Some("u64"));
+        assert_eq!(of("&str, &str").as_deref(), Some("&str"));
+        assert_eq!(of("core::result::Result<u8, ()>, bool").as_deref(), Some("core::result::Result<u8, ()>"));
+        assert_eq!(of("[u8; 4], (u8, u8)").as_deref(), Some("[u8; 4]"));
+        assert_eq!(of("fn(u8, u8) -> u8, u8").as_deref(), Some("fn(u8, u8) -> u8"));
+        assert_eq!(left_type_of_name("core::panicking::assert_failed"), None, "a legacy name has no types");
+    }
+
+    #[test]
+    fn a_value_is_compared_with_what_the_message_shows_of_it() {
+        assert_eq!(shows(&2.5f32.to_le_bytes(), "f32", "2.5"), Some(true));
+        assert_eq!(shows(&201.5f32.to_le_bytes(), "f32", "2.5"), Some(false));
+        assert_eq!(shows(&0.1f64.to_le_bytes(), "f64", "0.1"), Some(true));
+        assert_eq!(shows(&(-0.0f64).to_le_bytes(), "f64", "0.0"), Some(false), "another value, though they are equal");
+        assert_eq!(shows(&f64::NAN.to_le_bytes(), "f64", "NaN"), Some(true));
+        assert_eq!(shows(&1.0f64.to_le_bytes(), "f64", "NaN"), Some(false));
+        assert_eq!(shows(&f32::NEG_INFINITY.to_le_bytes(), "f32", "-inf"), Some(true));
+        assert_eq!(shows(&[1], "bool", "true"), Some(true));
+        assert_eq!(shows(&[0x61, 0, 0, 0], "char", "'z'"), Some(false));
+        assert_eq!(shows(&200u16.to_le_bytes(), "u16", "200"), Some(true));
+        assert_eq!(shows(&[0; 8], "&u64", "200"), None);
+        assert_eq!(shows(&[], "u16", "200"), None);
     }
 
     #[test]

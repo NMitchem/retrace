@@ -739,16 +739,42 @@ fn direct(program: &str, tag: &str) {
 #[test] fn the_address_of_a_left_beside_a_constant_in_the_debug_build() { direct(retrace_guest::OPERAND, "direct"); }
 #[test] fn the_address_of_a_left_beside_a_constant_in_the_optimised_build() { direct(retrace_guest::OPERAND_O, "direct-o"); }
 
-/// The constant side first: an optimised build passes no address for left, and `explain` says so where it followed another value's.
+/// A constant left, which an optimised build does not pass to `assert_failed`: left is the constant, read where it lies in the program's data,
+/// and nothing of right's history is said of it. The message shows `left`; `ty` is the operand's type.
+fn constant_left(program: &str, mode: &str, tag: &str, ty: &str, right_address_holds: &str) {
+    let Some((j, text)) = explain_program(program, mode, tag) else { return };
+    let shown = text.join("\n");
+    assert!(!text.iter().any(|l| l == NOT_FOUND), "{shown}");
+    let op = &j["panics"][0]["operand"];
+    assert!(text.iter().any(|l| l.starts_with(&format!("retrace:   left is a value of type {ty} at ")) || l.starts_with("retrace:   left is an integer at ")), "{shown}");
+    assert!(text.iter().any(|l| l == "retrace:   no earlier write to it: it holds what it held when the program started"), "{shown}");
+    assert!(!text.iter().any(|l| l.contains("last write") || l.contains("computed") || l.contains("is a constant in the code")), "{right_address_holds} is right's: {shown}");
+    assert_eq!(op["last_write"]["found"], false, "{op}");
+    // The address is left's own, not right's, which is in the stack: a constant's is in the program's data.
+    let address = u64::from_str_radix(op["address"].as_str().unwrap().trim_start_matches("0x"), 16).unwrap();
+    assert!((0x1_0000_0000..0x2_0000_0000).contains(&address), "{op}");
+}
+#[test] fn a_constant_left_in_the_optimised_build() { constant_left(retrace_guest::OPERAND_O, "swapped", "swapped", "i16", "201"); }
+#[test] fn a_constant_left_in_the_debug_build() { constant_left(retrace_guest::OPERAND, "swapped", "swapped-g", "i16", "201"); }
+#[test] fn a_constant_f32_left_is_not_given_right_s_history() { constant_left(retrace_guest::OPERAND_O, "f32", "f32", "f32", "201.5"); }
+#[test] fn a_constant_f64_left_is_not_given_right_s_history() { constant_left(retrace_guest::OPERAND_O, "f64", "f64", "f64", "301.5"); }
+#[test] fn a_constant_bool_left_is_followed_to_the_constant() { constant_left(retrace_guest::OPERAND_O, "bool", "bool", "bool", "false"); }
+#[test] fn a_constant_char_left_is_followed_to_the_constant() { constant_left(retrace_guest::OPERAND_O, "char", "char", "char", "'z'"); }
+#[test] fn a_constant_left_of_assert_ne_is_not_given_right_s_history() { constant_left(retrace_guest::OPERAND_O, "ne", "ne", "u32", "200"); }
+#[test] fn a_constant_left_with_no_message_to_compare_is_not_given_right_s_history() { constant_left(retrace_guest::OPERAND_O, "hook", "hook", "isize", "201"); }
+
+/// A message that shows another value than the one at left's address: nothing is followed, the address is not given as left's, and the type stays.
 #[test]
-fn an_address_that_does_not_hold_left_is_not_followed() {
-    let Some((j, text)) = explain_program(retrace_guest::OPERAND_O, "swapped", "swapped") else { return };
+fn a_string_whose_bytes_are_not_the_message_s_is_not_followed() {
+    let Some((j, text)) = explain_program(retrace_guest::OPERAND_O, "forged", "forged") else { return };
     let shown = text.join("\n");
     assert_eq!(text.iter().filter(|l| *l == NOT_FOUND).count(), 1, "{shown}");
     assert!(!text.iter().any(|l| l.contains("last write") || l.contains("left is a") || l.contains("left came from")), "{shown}");
     let op = &j["panics"][0]["operand"];
     assert_eq!(op["stopped"], "could not find where left is in memory", "{op}");
-    assert!(op.get("address").is_none() && op.get("last_write").is_none(), "{op}");
+    assert!(op["address"].is_null() && op.as_object().unwrap().contains_key("address"), "{op}");
+    assert_eq!(op["type"], "&str", "{op}");
+    assert!(op.get("last_write").is_none(), "{op}");
 }
 
 // Missing lines: what `explain` says when the program the answer is in has none.

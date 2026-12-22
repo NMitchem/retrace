@@ -473,6 +473,12 @@ fn without(j: &J, key: &str) -> J {
 /// What `explain` says for an operand whose address does not hold the value the panic message shows.
 const NOT_FOUND: &str = "could not find where left is in memory";
 
+/// Say that left's operand was not found, and give its JSON: no address, and the type when the debug info has it.
+fn not_found<W: Write>(out: &mut W, ty: &Result<String, String>) -> Result<Vec<(&'static str, J)>, String> {
+    line(out, format_args!("retrace:   {NOT_FOUND}"))?;
+    Ok(vec![("address", J::Null), ("type", ty.as_ref().map_or(J::Null, |t| J::Str(t.clone()))), ("stopped", J::Str(NOT_FOUND.into()))])
+}
+
 /// `retrace:   said`, unless it has been said.
 fn say_once<W: Write>(out: &mut W, done: &mut BTreeSet<String>, said: Option<String>) -> Result<(), String> {
     match said { Some(s) if done.insert(s.clone()) => line(out, format_args!("retrace:   {s}")), _ => Ok(()) }
@@ -855,6 +861,13 @@ impl Exec {
                         }
                     }
                 }
+                // Where neither gave a type, the instantiation's own name may.
+                let mut orig_ty = orig_ty;
+                if ty.is_err() {
+                    if let Some(t) = assert_failed_name(&frames).and_then(crate::explain::left_type_of_name) {
+                        (size, orig_ty, ty) = (primitive_size(&t), Ok(t.clone()), Ok(t));
+                    }
+                }
                 // A string: its first byte that differs from the right side is the value followed.
                 let mut faddr = addr;
                 let mut string: Option<(u64, usize, usize, u8, bool)> = None;
@@ -879,16 +892,16 @@ impl Exec {
                 if let Some(why) = string_note { notes.push(why); }
                 // Compared only where the message shows the value exactly; a value found by the message itself was compared already.
                 if let (Ok(t), Some(size), None, None) = (&ty, size, &string, &from_value) {
-                    let exact = matches!(t.trim(), "bool" | "char" | "u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16" | "i32" | "i64" | "isize");
-                    let shown = messages.get(pi).and_then(Option::as_deref).and_then(crate::explain::shown_left);
-                    if let (true, Some(shown)) = (exact, shown) {
-                        lost = self.cmd_goto(n as usize, k, &mut std::io::sink()).is_ok()
-                            && crate::explain::decode_value(&self.sess().read_mem_prefix(addr, size as usize), t).as_deref() != Some(shown);
+                    if let Some(shown) = messages.get(pi).and_then(Option::as_deref).and_then(crate::explain::shown_left) {
+                        // A position that cannot be reached leaves the value uncompared, so it is not followed.
+                        lost = self.cmd_goto(n as usize, k, &mut std::io::sink()).map_or(true, |()| {
+                            let bytes = self.sess().read_mem_prefix(addr, size as usize);
+                            bytes.len() < size as usize || crate::explain::shows(&bytes, t, shown) == Some(false)
+                        });
                     }
                 }
                 if lost {
-                    line(out, format_args!("retrace:   {NOT_FOUND}"))?;
-                    op = vec![("stopped", J::Str(NOT_FOUND.into()))];
+                    op = not_found(out, &orig_ty)?;
                 } else { match (&ty, size) {
                     (Ok(t), Some(size)) => {
                         if let Some((p, len, i, byte, equal)) = string {
@@ -1038,6 +1051,9 @@ impl Exec {
                     }
                 } }
                 jp.push(("operand", J::Obj(op)));
+            } else if let Some(start) = assert_failed_start(&frames) {
+                let ty = self.assert_left_type(start);
+                jp.push(("operand", J::Obj(not_found(out, &ty)?)));
             }
             let missing = match further { Some(m) => m, None => self.missing_lines_at(answer.0, answer.1)? };
             say_once(out, &mut said, missing)?;
