@@ -130,9 +130,9 @@ impl Followed {
         self.ty = self.type_of(size as usize);
     }
 
-    /// Only the first of its bytes is followed on: a byte of the value, which is no longer the number.
+    /// Only the first of its bytes is followed on, a number of its own, which is no longer the assert's.
     pub(super) fn first_byte(&mut self) {
-        if self.bytes.len() > 1 { *self = Self::byte(self.bytes[0], None); self.ty = "u8".into(); }
+        if self.bytes.len() > 1 { *self = Self::number(vec![self.bytes[0]], Some(false), false); }
     }
 }
 

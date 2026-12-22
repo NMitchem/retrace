@@ -25,6 +25,10 @@
 // In the modes below, too, there are no sockets, and an assert on what one function gave.
 //   tcpchase digitsum   107 is computed from 51 and written as text (DIGITSUM); the last character is a byte, 55, and 51 is what it should be
 //   tcpchase digitpad   107 is written as text (DIGITPAD) into a buffer that holds nothing but the digit 0
+//   tcpchase digitown   107 is written as text (DIGITOWN) by the program's own code, and the last character masked, which changes nothing
+//   tcpchase digitsent  the same text goes through a pipe in the program, and is read one byte at a time; the assert is on the last
+//   tcpchase digitsentcopy  as digitsent, with a copy of the last
+//   tcpchase inbox      the first byte of this program's file is read into the program's data, and found there by an index
 //   tcpchase part       a byte of a wider number (PART)
 //   tcpchase positive   a float (POSITIVEOF) whose sign bit is cleared, which it was already
 //   tcpchase rate       a float that is a constant
@@ -32,6 +36,7 @@
 //   tcpchase wide       a character that was held in four bytes (WIDE) is put in a string
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 struct Reply { field: u64 }
 
@@ -110,6 +115,28 @@ static BLOCK: [u8; 100_000] = {
     b
 };
 
+static DIGITS: [u8; 10] = *b"0123456789";
+
+#[inline(never)]
+fn write_digits(mut n: u32, to: &mut [u8; 3]) {
+    for i in (0..3).rev() {
+        to[i] = DIGITS[(n % 10) as usize]; // DIGITOWN
+        n /= 10;
+    }
+}
+
+#[inline(never)]
+fn low(b: &u8) -> u8 {
+    *b & 0x7f
+}
+
+static INBOX: [AtomicU8; 8] = [const { AtomicU8::new(0) }; 8];
+
+#[inline(never)]
+fn first_in_inbox(i: usize) -> u8 {
+    INBOX[i].load(Relaxed)
+}
+
 #[inline(never)]
 fn part() -> u8 {
     0x107u32.to_le_bytes()[0] // PART
@@ -178,6 +205,28 @@ fn main() {
             let mut text = [b'0'; 8];
             write!(&mut text[..], "{}", std::hint::black_box(107u32)).unwrap(); // DIGITPAD
             assert_eq!(text[2], b'3', "the last character");
+        }
+        "digitown" | "digitsent" | "digitsentcopy" => {
+            let mut text = [0; 3];
+            write_digits(std::hint::black_box(107), &mut text);
+            println!(".");
+            if mode == "digitown" {
+                assert_eq!(low(&text[2]), b'3', "the last character");
+            }
+            let (mut from, mut to) = std::io::pipe().unwrap();
+            to.write_all(&text).unwrap();
+            let mut one = [0u8; 1];
+            for _ in 0..3 { from.read_exact(&mut one).unwrap(); }
+            if mode == "digitsent" {
+                assert_eq!(one[0], b'3', "the last character");
+            }
+            let copy = std::hint::black_box(one[0]);
+            assert_eq!(copy, b'3', "the last character");
+        }
+        "inbox" => {
+            let mut file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+            file.read_exact(unsafe { std::slice::from_raw_parts_mut(INBOX.as_ptr() as *mut u8, 8) }).unwrap();
+            assert_eq!(first_in_inbox(std::hint::black_box(0)), 0, "the byte");
         }
         "part" => assert_eq!(part(), 8, "the byte"),
         "positive" => {

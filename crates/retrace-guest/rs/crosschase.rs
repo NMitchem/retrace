@@ -37,6 +37,8 @@
 //   crosschase wrapped   the server adds two stored numbers with a function of the standard library's (WRAPPED)
 //   crosschase inexact   as price, with factors whose product, 7.13, is not a number that a float holds exactly
 //
+//   crosschase large     as id, but the number is sent as four bytes after a `#`, so its address in the server is odd (LARGE, LARGETEXT)
+//
 // In the modes below there is no server: the program computes a number and asserts on it. What it computes with was written before a system call, so the
 // computation reads it from memory.
 //
@@ -58,6 +60,9 @@
 //   crosschase indexed   an index is computed (INDEXED), and one is added to the entry of the program's data it finds (ENTRYADDED)
 //   crosschase farindex <rounds>  as indexed, with a loop of <rounds> rounds between the two
 //   crosschase split     a 64-bit number across the boundary of two words: the lower half is the program's data, the upper one was written (SPLIT)
+//   crosschase paired    a sum (PAIRED) is returned as the upper half of a register
+//   crosschase sent      201 (SENT) goes through a pipe in the program, and one is added
+//   crosschase fresh     a function of the system's that did not run before runs between the 12 and the one that is added to it
 //
 //   crosschase serve <role> [<port>]   a server: roles are the modes above, and `back` and `front <back's port>` for sibling. It listens on
 //                        127.0.0.1:0, prints the port and a newline, and serves one connection.
@@ -211,6 +216,11 @@ fn negative_id(s: &Stored) -> i64 {
 }
 
 #[inline(never)]
+fn large(s: &Stored) -> u32 {
+    s.route as u32 + 258 // LARGE
+}
+
+#[inline(never)]
 fn total(s: &Stored) -> i64 {
     s.price * s.count - s.discount // TOTAL
 }
@@ -291,6 +301,7 @@ fn serve_computed(l: TcpListener, mode: &str) {
         "chosen" => format!("n={}", chosen(&n)), // CHOSENTEXT
         "compared" => format!("n={}", compared(&n)), // COMPAREDTEXT
         "wrapped" => format!("n={}", wrapped(&n)), // WRAPPEDTEXT
+        "large" => String::from_utf8([&b"#"[..], &large(&n).to_le_bytes()].concat()).unwrap(), // LARGETEXT
         _ => tagged(black_box(TAG), black_box(2)),
     };
     s.write_all(reply.as_bytes()).unwrap(); // COMPUTEDSEND
@@ -382,13 +393,28 @@ fn split() -> i64 {
     unsafe { (&PARTS.0[1] as *const AtomicU32 as *const i64).read_unaligned() + 1 }
 }
 
+struct Pair { a: u32, b: u32 }
+
+#[inline(never)]
+fn paired(n: &i64, of: &[i64; 10]) -> Pair {
+    let b = *n as u32 + of[1] as u32; // PAIRED
+    Pair { a: 7, b }
+}
+
+extern "C" { fn cbrt(x: f64) -> f64; }
+
 /// A mode with no server: the number it computed, and what it should have been.
 #[inline(never)]
 fn alone(mode: &str, rounds: u64) -> Option<(i64, i64)> {
     let pause = || println!("."); // a system call
-    let mut n = black_box(match mode { "drifted" | "quietly" => 12, "far" | "indexed" | "farindex" => 1, "masked" => 201, _ => 0 }); // MASKEDWRONG
+    let mut n = black_box(match mode { "drifted" | "quietly" => 12, "far" | "indexed" | "farindex" => 1, "masked" => 201, "paired" => 5, _ => 0 }); // MASKEDWRONG
     let of = black_box([1, 20, 300, 4000, 50000, 6, 70, 800, 9000, 10000]);
     let limit = black_box(&CODES[2]);
+    if mode == "fresh" {
+        let n = black_box(12);
+        black_box(unsafe { cbrt(black_box(2.0)) });
+        return Some((counted(&n), 12));
+    }
     if mode == "straight" { return Some((drifted(&black_box(12)), 12)); }
     pause();
     match mode {
@@ -411,6 +437,20 @@ fn alone(mode: &str, rounds: u64) -> Option<(i64, i64)> {
         }
         "pointed" => Some((counted(limit), 200)),
         "indexed" | "farindex" => Some((indexed(&n, rounds), 200)),
+        "paired" => {
+            let p = black_box(paired(&n, &of));
+            pause();
+            black_box(p.a);
+            Some((p.b as i64, 0))
+        }
+        "sent" => {
+            let (mut from, mut to) = std::io::pipe().unwrap();
+            let out = black_box(201i64);
+            to.write_all(&out.to_le_bytes()).unwrap(); // SENT
+            let mut got = 0i64;
+            from.read_exact(unsafe { &mut *(&mut got as *mut i64 as *mut [u8; 8]) }).unwrap();
+            Some((counted(&got), 0))
+        }
         "split" => {
             PARTS.0[2].store(1, Relaxed); // SPLIT
             pause();
@@ -445,7 +485,7 @@ fn serve(role: &str, extra: &[String]) {
         "second" => serve_second(l),
         "pieces" => serve_pieces(l),
         "bounce" => serve_bounce(l),
-        "status" | "conststatus" | "id" | "negative" | "total" | "pick" | "lookup" | "price" | "folded" | "copied" | "chosen" | "compared" | "wrapped" | "inexact" => serve_computed(l, role),
+        "status" | "conststatus" | "id" | "negative" | "total" | "pick" | "lookup" | "price" | "folded" | "copied" | "chosen" | "compared" | "wrapped" | "inexact" | "large" => serve_computed(l, role),
         other => panic!("no such server role: {other}"),
     }
 }
@@ -455,7 +495,7 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("serve") { return serve(&args[2], &args[3..]); }
     let mode = args.get(1).map(String::as_str).unwrap_or("copystr");
     let alone = ["drifted", "counted", "masked", "summed", "far", "halves", "halfread", "quietly", "straight", "beside", "scaled", "tallied", "adding", "pointed", "indexed",
-                 "farindex", "split"];
+                 "farindex", "split", "paired", "sent", "fresh"];
     if alone.contains(&mode) {
         let (n, want) = self::alone(mode, args.get(2).map_or(0, |r| r.parse().unwrap())).unwrap();
         assert_eq!(n, want, "the number");
@@ -550,6 +590,17 @@ fn main() {
                 _ => "tag=v2",
             };
             assert_eq!(reply.as_str(), want, "the server's body");
+        }
+        "large" => {
+            c.write_all(b"GET\n").unwrap();
+            #[repr(align(8))]
+            struct Four([u8; 4]);
+            let (mut tag, mut four) = ([0u8; 1], Four([0; 4]));
+            c.read_exact(&mut tag).unwrap();
+            c.read_exact(&mut four.0).unwrap(); // RECV
+            drop(c);
+            assert!(server.wait().unwrap().success(), "the server");
+            assert_eq!(u32::from_le_bytes(four.0), 257, "the server's number");
         }
         // copystr and sibling: the client reads the whole reply, which is the server's close.
         _ => {

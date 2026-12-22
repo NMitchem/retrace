@@ -472,6 +472,8 @@ fn computed(mode: &str, build: Build) -> Option<Answer> {
         let lines = step["lines"].as_array().unwrap_or_else(|| panic!("no lines: {step}"));
         assert!(lines.len() <= 4 && lines.iter().all(is_fixture), "{step}");
     }
+    let copied: Vec<&str> = run.text.iter().filter(|l| l.starts_with("retrace:   copied by ")).map(|l| l.rsplit_once(", (").unwrap().0).collect();
+    assert!(copied.windows(2).all(|w| w[0] != w[1]), "one copy said twice:\n{text}");
     let end = o.get("stopped_at").or(after.last()).unwrap_or_else(|| panic!("no step after the crossing, and no place where it stopped:\n{text}"));
     let (n, k) = position(end);
     assert_eq!(run.text.last().unwrap(), &format!("retrace:   ask: retrace debug {} --script 'goto {n} {k}; bt'", server.display()), "{text}");
@@ -536,6 +538,9 @@ impl Answer {
         let (by, file) = (step["lines"][0]["function"].as_str().unwrap(), step["lines"][0]["file"].as_str().unwrap());
         let said = format!("retrace:   {value} was written as text in <{ty} as core::fmt::Display>::fmt, called from {by} at {file}:{want}");
         assert_eq!(self.run.text.iter().filter(|l| **l == said).count(), 1, "{said}:\n{}", self.text());
+        // The text it was written into was copied into the reply, by the same line.
+        let copied = format!("retrace:   copied by {by} at {file}:{want} on thread {}, (", step["thread"]);
+        assert_eq!(self.run.text.iter().filter(|l| l.starts_with(&copied)).count(), 1, "{copied}:\n{}", self.text());
     }
 
     /// No step that says the value was computed, is a constant or was read names a line but those of `markers`, in the text or in the JSON.
@@ -796,6 +801,19 @@ fn inexact(build: Build) {
 #[test] fn a_float_that_is_not_exact_in_the_debug_build() { inexact(Build::Debug); }
 #[test] fn a_float_that_is_not_exact_in_the_optimised_build() { inexact(Build::Optimised); }
 
+/// The number is sent as four bytes at an odd address, where only one byte at a time is followed: the first, a number of its own, to the line that made it.
+fn large(build: Build) {
+    let Some(a) = computed("large", build) else { return };
+    a.kinds(&[], &["computed", "constant"]);
+    let step = &a.after[0];
+    assert_eq!((step["value"].as_str(), step["inputs"][0]["value"].as_str()), (Some("4"), Some("2")), "260 is 4 and 1: {step}");
+    let at = a.at_line(step, "LARGE", "4 was computed from 2", "");
+    a.under(at + 1, step, "large");
+    a.in_the_code(&a.after[1], "2", "is a constant", "stored");
+}
+#[test] fn a_number_at_an_odd_address_is_followed_by_its_first_byte_in_the_debug_build() { large(Build::Debug); }
+#[test] fn a_number_at_an_odd_address_is_followed_by_its_first_byte_in_the_optimised_build() { large(Build::Optimised); }
+
 /// `explain` of a mode with no server: the steps, and the whole text.
 fn alone(mode: &str, build: Build) -> Option<(&'static Run, Vec<serde_json::Value>)> {
     let run = explained(mode, build)?;
@@ -984,6 +1002,36 @@ fn a_number_behind_a_pointer_is_not_called_a_constant() {
     assert!(sum["value"] == "202" && sum["inputs"][0]["value"] == "201" && sum["inputs"][0]["address"].is_string(), "{sum}");
     assert_eq!(run.text.iter().filter(|l| *l == "retrace:   no earlier write to it: it holds what it held when the program started").count(), 1, "{text}");
 }
+
+/// The sum is the upper half of a register when it is returned and stored, in both builds, and no instruction left it alone in one for the store: the last
+/// to compute puts the two halves together, and the lines of the sum are the program's.
+fn paired(build: Build) {
+    let Some((run, steps)) = alone("paired", build) else { return };
+    let text = run.text.join("\n");
+    let [sum] = steps.as_slice() else { panic!("one step:\n{text}") };
+    let mut from: Vec<&str> = sum["inputs"].as_array().unwrap().iter().map(|i| i["value"].as_str().unwrap()).collect();
+    from.sort_unstable();
+    assert_eq!((sum["value"].as_str(), from, lines_of(sum)), (Some("25"), vec!["20", "5"], vec![marker_line("PAIRED")]), "{sum}");
+    let said = format!("retrace:   25 was computed from 2 values at {}:{}:", sum["lines"][0]["file"].as_str().unwrap(), marker_line("PAIRED"));
+    assert_eq!(run.text.iter().filter(|l| **l == said).count(), 1, "{said}:\n{text}");
+}
+#[test] fn a_sum_in_the_upper_half_of_a_register_is_followed_in_the_debug_build() { paired(Build::Debug); }
+#[test] fn a_sum_in_the_upper_half_of_a_register_is_followed_in_the_optimised_build() { paired(Build::Optimised); }
+
+/// What the sum was computed from came through a pipe that the program itself wrote: it goes on to the store of what was written.
+#[test]
+fn a_number_from_the_programs_own_pipe_is_followed_to_its_store() {
+    let Some((run, steps)) = alone("sent", Build::Debug) else { return };
+    let text = run.text.join("\n");
+    let [sum, constant] = steps.as_slice() else { panic!("two steps:\n{text}") };
+    assert_eq!((sum["value"].as_str(), sum["inputs"][0]["value"].as_str(), constant["kind"].as_str(), constant["value"].as_str()), (Some("202"), Some("201"), Some("constant"), Some("201")), "{text}");
+    assert_eq!(run.text.iter().filter(|l| l.starts_with("retrace:   received from write (4) on thread 0, (")).count(), 1, "{text}");
+    assert_eq!(run.json["panics"][0]["operand"]["origin"]["last_write"]["line"].as_u64(), Some(marker_line("SENT")), "{text}");
+}
+
+/// A function of the system's, in a page that no instruction ran in before, runs between the number and the sum: what ran there is read after it ran.
+#[test]
+fn a_number_is_followed_past_the_first_run_of_a_systems_function() { one_step("fresh", Build::Debug, ("13", "12", true), "COUNTED", &["COUNTED"]); }
 
 /// Half of the number is the program's data and half was written: it is no constant, and no one store wrote it.
 #[test]

@@ -407,6 +407,27 @@ fn a_lone_digit_is_one_of_the_number_that_was_written() {
     assert_eq!(steps_of(&op), ["formatted 107", "constant 107"], "{text}");
 }
 
+/// The program writes 107 as text with a table of its own, and nothing copies the text in one piece, so the number is in no block that says where it ends: it is
+/// in the text itself, whether the character was read there, or was read one byte at a time from a pipe that the text was written to.
+#[test]
+fn a_lone_digit_is_one_of_the_number_in_the_text_it_was_written_in() {
+    if !lldb_runs() { util::announce("SKIPPED a_lone_digit_is_one_of_the_number_in_the_text_it_was_written_in: lldb did not run. This gate did NOT run."); return; }
+    for mode in ["digitown", "digitsent", "digitsentcopy"] {
+        let (op, text) = tcpchase(mode);
+        assert_eq!(steps_of(&op), ["formatted 107", "constant 107"], "{mode}:\n{text}");
+        assert_eq!(op["origin"]["steps"][0]["lines"][0]["line"].as_u64(), Some(tcpchase_line("// DIGITOWN")), "{mode}:\n{text}");
+    }
+}
+
+/// A byte of a file that was read into the program's data, and found there by an index: the read is the answer, and it is no table of the program's.
+#[test]
+fn a_byte_that_was_read_into_the_programs_data_is_no_table_entry() {
+    if !lldb_runs() { util::announce("SKIPPED a_byte_that_was_read_into_the_programs_data_is_no_table_entry: lldb did not run. This gate did NOT run."); return; }
+    let (op, text) = tcpchase("inbox");
+    assert!(steps_of(&op).is_empty(), "{text}");
+    assert_eq!(op["origin"]["last_write"]["syscall"]["name"], "read", "{text}");
+}
+
 /// What no instruction computed is not said to be computed: a byte of a constant, a float that is one, and what a mask left as it was, a float, an entry of a
 /// table of them, and a character that was held in four bytes.
 #[test]

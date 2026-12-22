@@ -75,8 +75,9 @@ impl Origin {
         Origin { address, load: J::Null, last_write, stopped: None, via: vec![], copies: vec![], point: None, seen: vec![] }
     }
 
-    /// Whether the chase can go on from here, into another recording or through what computed the value.
-    fn goes_on(&self) -> bool { self.stopped.is_none() && (crossing_of(&self.last_write).is_some() || self.point.is_some()) }
+    /// Whether the chase can go on from here, into another recording or through what computed the value. It never can where the leg has `stopped`, which was at
+    /// a store that could not be followed.
+    fn goes_on(&self) -> bool { crossing_of(&self.last_write).is_some() || self.point.is_some() }
 }
 
 /// The most times one `explain` goes from one program's recording into another's.
@@ -325,7 +326,6 @@ fn follow<W: Write>(visit: &mut Visit, asked: (usize, u64), first: &Origin, mut 
         let here = visit.here();
         let beside = here.written_before(asked.0, asked.1, addr, 1)?;
         let leg = here.leg(beside, addr, 1)?;
-        if !leg.goes_on() { return Ok(went); }
         (lw, point, seen) = (leg.last_write, leg.point, leg.seen);
     }
     // The earliest position the chase has reached in each recording. A value moves backwards in time, so a recording it comes back to is
@@ -353,7 +353,7 @@ fn follow<W: Write>(visit: &mut Visit, asked: (usize, u64), first: &Origin, mut 
         if leg_in.is_some() { o_tag(&mut origin, &rec); }
         print_later_leg(out, &origin, &followed.ty)?;
         reached.insert(crate::recordings::key_of(&rec), earliest(&origin).unwrap_or(from));
-        (lw, point, seen) = (origin.last_write.clone(), origin.point.filter(|_| origin.stopped.is_none()), origin.seen.clone());
+        (lw, point, seen) = (origin.last_write.clone(), origin.point, origin.seen.clone());
         seen.insert(0, Seen { n: from.0 as usize, k: from.1, addr, block: None });
         went.on(rec, origin, from);
     }
