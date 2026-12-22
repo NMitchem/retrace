@@ -1031,7 +1031,8 @@ mod tests {
         }
     }
 
-    /// A step that widens a number, or puts it in a register beside another, does not compute it. One that cuts it does.
+    /// A step that widens a number, or puts it in a register beside another, does not compute it. One that cuts it does, and one that changes what lies above
+    /// the bytes that are followed.
     #[test]
     fn walk_follows_a_number_that_was_widened_or_packed() {
         const MINUS_7: u64 = -7i64 as u64;
@@ -1043,10 +1044,21 @@ mod tests {
             (0x9340_1c69, 0xf9, MINUS_7, (0, 4), Some((0, 1)), "sxtb x9, w3, of a lower half"), (0x1300_1c69, 0xf9, 0xffff_fff9, (0, 4), Some((0, 1)), "sxtb w9, w3"), (0x1300_1c69, 0xf9, 0xffff_fff9, (0, 8), None, "sxtb w9, w3, as 64 bits, where it is 4294967289"),
             (0x9240_1c69, 7, 7, (0, 8), Some((0, 1)), "and x9, x3, #0xff"), (0x9240_1c69, 0x107, 7, (0, 8), None, "and x9, x3, #0xff, which cuts a number"),
             (0x2a03_03e9, 7, 7, (0, 8), Some((0, 4)), "mov w9, w3"), (0x2a03_03e9, 1 << 32 | 7, 7, (0, 8), None, "mov w9, w3, which cuts a number"),
-            (0x2a03_03e9, 1 << 32 | 7, 7, (0, 4), Some((0, 4)), "mov w9, w3, of a lower half"),
+            (0x2a03_03e9, 1 << 32 | 7, 7, (0, 4), None, "mov w9, w3, which cuts a number, of a lower half"),
+            (0x2a03_03e9, MINUS_7, 0xffff_fff9, (0, 4), Some((0, 4)), "mov w9, w3, of -7"), (0x2a03_03e9, MINUS_7, 0xffff_fff9, (0, 8), None, "mov w9, w3, of -7 as 64 bits, where it is 4294967289"),
             (0xaa04_8069, 7, 7, (0, 4), Some((0, 4)), "orr x9, x3, x4, lsl #32: the lower"), (0xaa04_8069, 7, 7, (0, 8), None, "orr x9, x3, x4, lsl #32: both"), (0xaa03_8089, 7, 7 << 32, (4, 4), None, "orr x9, x4, x3, lsl #32: the upper, which could be of x4 too"),
             (0xaa03_0089, 7, 7, (0, 4), None, "orr x9, x4, x3, which could be of both"),
             (0xb360_7c69, 7, 7 << 32, (4, 4), Some((0, 4)), "bfi x9, x3, #32, #32"), (0xd360_fc69, 7 << 32, 7, (0, 4), None, "lsr x9, x3, #32, which takes a part out"),
+            (0xb260_7c69, 7, 0xffff_ffff_0000_0007, (0, 4), None, "orr x9, x3, #0xffffffff00000000, of a lower half"), (0x2a03_03e9, 0xffff_ffff_0000_0007, 7, (0, 4), None, "mov w9, w3, of what is no sign of 7"),
+            (0x9240_3c69, 210_003, 13395, (0, 2), None, "and x9, x3, #0xffff, of 210003"), (0x9240_3c69, 13395, 13395, (0, 2), Some((0, 2)), "and x9, x3, #0xffff, of 13395"),
+            (0x9240_1c69, 2100, 52, (0, 1), None, "and x9, x3, #0xff, of 2100"), (0x9240_1c69, 52, 52, (0, 1), Some((0, 1)), "and x9, x3, #0xff, of 52"), (0x9240_1c69, MINUS_7, 249, (0, 1), None, "and x9, x3, #0xff, of -7"),
+            (0x9240_2c69, 0x7834, 0x834, (0, 1), None, "and x9, x3, #0xfff"), (0x9240_2c69, 0x834, 0x834, (0, 1), Some((0, 1)), "and x9, x3, #0xfff, of less"),
+            (0xd274_0069, 4148, 52, (0, 1), None, "eor x9, x3, #0x1000"), (0xd274_0069, 52, 4148, (0, 1), None, "eor x9, x3, #0x1000, of 52"),
+            (0x9273_f869, 4148, 52, (0, 1), None, "and x9, x3, #~0x1000"), (0x9273_f869, 52, 52, (0, 1), Some((0, 1)), "and x9, x3, #~0x1000, of 52"),
+            (0xd140_0469, 4148, 52, (0, 1), None, "sub x9, x3, #1, lsl #12"), (0x9140_0469, 52, 4148, (0, 1), None, "add x9, x3, #1, lsl #12"),
+            (0x9340_7c69, 0xffff_fff9, MINUS_7, (0, 1), Some((0, 1)), "sxtw x9, w3, of its lowest byte"), (0x1300_1c69, 0x7f9, 0xffff_fff9, (0, 1), None, "sxtb w9, w3, which cuts a number"),
+            (0xaa04_8069, 7, 9 << 32 | 7, (0, 4), Some((0, 4)), "orr x9, x3, x4, lsl #32, of 7 and 9"), (0xaa04_8069, 1 << 32 | 7, 9 << 32 | 7, (0, 4), None, "orr x9, x3, x4, lsl #32, where x3 has more"),
+            (0x9340_7c69, 0xffff_f7cc, -2100i64 as u64, (0, 1), Some((0, 1)), "sxtw x9, w3, of the lowest byte of -2100"), (0xaa04_8069, 2100, 9 << 32 | 2100, (0, 1), Some((0, 1)), "orr x9, x3, x4, lsl #32, of the lowest byte of 2100"),
             (0x9100_0469, 6, 7, (0, 8), None, "add x9, x3, #1"), (0x9100_0469, 0x700, 0x701, (1, 1), None, "add x9, x3, #1, and a byte it left alone"),
             (0x9b03_7c69, 1, 1, (0, 8), None, "mul x9, x3, x3"), (0xdac0_1069, 0, 64, (0, 8), None, "clz x9, x3"), (0xaa23_03e9, !7, 7, (0, 8), None, "mvn x9, x3"),
             (0x9a84_0069, 7, 7, (0, 8), None, "csel x9, x3, x4, eq"), (0xdac0_0c69, 0, 0, (0, 8), None, "rev x9, x3"),
@@ -1055,6 +1067,34 @@ mod tests {
             let expected = there.map_or((Walk::Computed { at: 1 }, size), |(at, size)| (Walk::Mem { addr: 0x9000 + at, at: 0 }, size));
             assert_eq!(super::walk(&w, 2, 0x7000 + off, size, &mut Vec::new()), Ok(expected), "{asm}");
         }
+        // ldr x9, [x8]; <word>; str x9, [x0]: a 5 beside the followed 7 becomes a 9, and the 7 is not another number by that; the last makes it 0
+        for (word, after, there, asm) in [(0xb360_7c89u32, 9 << 32 | 7, Some(0), "bfi x9, x4, #32, #32"), (0xf2c0_0129, 9 << 32 | 7, Some(0), "movk x9, #9, lsl #32"), (0x9240_7d29, 7, None, "and x9, x9, #0xffffffff")] {
+            let w = steps(&[0xf940_0109, word, 0xf900_0009], |i, x| x[9] = [0, 5 << 32 | 7, after][i]);
+            let end = there.map_or(Walk::Computed { at: 1 }, |at| Walk::Mem { addr: 0x9000, at });
+            assert_eq!(super::walk(&w, 2, 0x7000, 4, &mut Vec::new()), Ok((end, 4)), "{asm}");
+        }
+        // ldr x3, [x8]; mov w4, #255 (mov x4, #4096); <word>; str x9, [x0]: what is above the 52 is from x4 too, and no number that was put there
+        for (constant, word, before, after, there, asm) in [
+            (0x5280_1fe4u32, 0x8a04_0069u32, 2100u64, 52u64, None, "and x9, x3, x4"), (0x5280_1fe4, 0x8a04_0069, 52, 52, Some(0), "and x9, x3, x4, of 52"),
+            (0xd282_0004, 0xca04_0069, 52, 4148, None, "eor x9, x3, x4"), (0xd282_0004, 0xaa04_0069, 52, 4148, None, "orr x9, x3, x4"),
+        ] {
+            let w = steps(&[0xf940_0103, constant, word, 0xf900_0009], |i, x| {
+                x[3] = if i > 0 { before } else { 0 };
+                x[4] = if i < 2 { 0 } else if constant == 0x5280_1fe4 { 255 } else { 4096 };
+                x[9] = if i > 2 { after } else { 0 };
+            });
+            let end = there.map_or(Walk::Computed { at: 2 }, |at| Walk::Mem { addr: 0x9000, at });
+            assert_eq!(super::walk(&w, 3, 0x7000, 1, &mut Vec::new()), Ok((end, 1)), "{asm}");
+        }
+        // ldr x3, [x8]; fmov s9, w3; str s9, [x0]
+        for (before, there) in [(7, Some(0)), (MINUS_7, Some(0)), (1 << 32 | 7, None)] {
+            let w = steps(&[0xf940_0103, 0x1e27_0069, 0xbd00_0009], |i, x| x[3] = if i > 0 { before } else { 0 });
+            let end = there.map_or(Walk::Computed { at: 1 }, |at| Walk::Mem { addr: 0x9000, at });
+            assert_eq!(super::walk(&w, 2, 0x7000, 4, &mut Vec::new()), Ok((end, 4)), "fmov s9, w3, of {before:#x}");
+        }
+        // ldrh w3, [x8]; orr x9, x3, x4, lsl #32; str x9, [x0]: the code has zeros between the two
+        let w = steps(&[0x7940_0103, 0xaa04_8069, 0xf900_0009], |i, x| (x[3], x[9]) = (if i > 0 { 7 } else { 0 }, if i > 1 { 9 << 32 | 7 } else { 0 }));
+        assert_eq!(super::walk(&w, 2, 0x7000, 4, &mut Vec::new()), Ok((Walk::Mem { addr: 0x9000, at: 0 }, 2)));
         // ldr x3, [x8]; mov w4, w5; orr x9, x4, x3, lsl #32; str x9, [x0]: the upper, where x4 has nothing
         let w = steps(&[0xf940_0103, 0x2a05_03e4, 0xaa03_8089, 0xf900_0009], |i, x| (x[3], x[9]) = (if i > 0 { 7 } else { 0 }, if i > 2 { 7 << 32 } else { 0 }));
         assert_eq!(super::walk(&w, 3, 0x7004, 4, &mut Vec::new()), Ok((Walk::Mem { addr: 0x9000, at: 0 }, 4)));

@@ -738,49 +738,81 @@ pub(crate) fn widened(steps: &[Step], i: usize, at: Loc, filled: u64, size: u64)
 }
 
 /// Where the `size` bytes at `to`, which step `i` wrote, were before it, when it only moved them, and how many of them: fewer where the step widened a number.
-/// `None` where it computed them, or cut the number that they were, or where they were not together.
+/// `None` where it computed them, where they were not together, or where the number that they are a part of was another before it: a mask and a sum can
+/// change that and leave them as they were.
 pub(crate) fn moved(steps: &[Step], i: usize, to: Loc, size: u64) -> Option<(Loc, u64)> {
     let step = &steps[i];
-    let (from, filled) = if let Insn::Mov { rm, bytes, .. } = decode(step.word) {
-        (Loc { reg: rm, off: to.off }, u64::from(bytes).saturating_sub(to.off))
+    let m = if let Insn::Mov { rm, bytes, .. } = decode(step.word) {
+        Move { from: Loc { reg: rm, off: to.off }, filled: u64::from(bytes).saturating_sub(to.off), beside: false }
     } else if let Some(m) = lane_move(step.word) {
         let lane = u64::from(m.size);
-        let off = match m.fills {
-            Fills::Lane(at) => to.off.checked_sub(at.into())?,
-            Fills::Every(filled) => if to.off < filled.into() { to.off % lane } else { return None },
-            Fills::Low | Fills::Signed(_) => to.off,
+        let (off, beside) = match m.fills {
+            Fills::Lane(at) => (to.off.checked_sub(at.into())?, true),
+            Fills::Every(filled) => if to.off < filled.into() { (to.off % lane, true) } else { return None },
+            Fills::Low | Fills::Signed(_) => (to.off, false),
         };
-        let filled = lane.saturating_sub(off);
-        // What is above a lane that others lie beside is another's.
-        if filled < size && matches!(m.fills, Fills::Lane(_) | Fills::Every(_)) { return None; }
-        (Loc { reg: m.rn, off: u64::from(m.from) + off }, filled)
+        Move { from: Loc { reg: m.rn, off: u64::from(m.from) + off }, filled: lane.saturating_sub(off), beside }
     } else {
         field_moved(steps, i, to, size)?
     };
     // Register 31 is the stack pointer here, whose value is an address, or the zero register.
-    if from.reg == Reg::X(31) || !widened(steps, i, to, filled, size) { return None; }
-    if filled >= size { return Some((from, size)); }
-    // What the step left behind above the bytes that it moved has to be the number's as well: zeros, or the sign of one that is still below zero. What a
-    // SIMD&FP register held is not known.
-    let negative = matches!(to.reg, Reg::X(r) if steps[i + 1].x[usize::from(r)] >> (8 * (to.off + size) - 1) & 1 == 1);
-    let left_behind = match from.reg { Reg::X(r) => (step.x[usize::from(r)] as i64).checked_shr(8 * (from.off + filled) as u32).unwrap_or(0), Reg::V(_) => 0 };
-    (left_behind == 0 || left_behind == -1 && negative).then_some((from, filled))
+    if m.from.reg == Reg::X(31) || !widened(steps, i, to, m.filled, size) || !m.same_number(steps, i, to, size) { return None; }
+    Some((m.from, size.min(m.filled)))
 }
 
-/// `moved` for a general register that integer data processing wrote: a field put beside others, or an extension. A field that is taken down out of a word is
-/// a step of its own, and so is what a comparison or a shift by a register chose.
-fn field_moved(steps: &[Step], i: usize, to: Loc, size: u64) -> Option<(Loc, u64)> {
+/// The bytes that a step moved together: where the lowest of them was, and how many there are. `beside`: what is above them came from elsewhere, so another
+/// number lies there.
+struct Move { from: Loc, filled: u64, beside: bool }
+
+impl Move {
+    /// Whether the number at `to` after step `i` was the same number before it.
+    fn same_number(&self, steps: &[Step], i: usize, to: Loc, size: u64) -> bool {
+        // What was above it can have been another number too, which this one replaced. Where more is followed than was moved, a part of that is another's.
+        if self.beside { return self.filled >= size; }
+        // What a SIMD&FP register held is not known.
+        let Reg::X(r) = self.from.reg else { return true };
+        let was = steps[i].x[usize::from(r)] >> (8 * self.from.off);
+        let is = match to.reg { Reg::X(r) => steps[i + 1].x[usize::from(r)] >> (8 * to.off), Reg::V(_) => was & byte_mask(self.filled) };
+        was == is || match (below_zero(was, self.from.off, self.filled), below_zero(is, to.off, self.filled)) {
+            (Some(false), Some(_)) | (Some(true), Some(true)) => true,
+            // A register's 32 bits, which are moved without the sign that was above them.
+            (Some(true), Some(false)) => size <= self.filled && to.off + self.filled == 4,
+            _ => false,
+        }
+    }
+}
+
+/// Whether the number in the lowest `filled` bytes of `n`, which starts at byte `off` of its register, is below zero there: copies of its last bit are above it,
+/// up to where 2, 4 or 8 bytes end. `Some(false)` where zeros are, and `None` for anything else.
+fn below_zero(n: u64, off: u64, filled: u64) -> Option<bool> {
+    let above = n & !byte_mask(filled);
+    if above == 0 { return Some(false); }
+    let copies = n >> (8 * filled - 1) & 1 == 1 && [2, 4, 8].iter().any(|end| *end > off + filled && above == byte_mask(end - off) & !byte_mask(filled));
+    copies.then_some(true)
+}
+
+/// `moved` for a general register that integer data processing wrote: a field put beside others, an extension, or a mask or a sum that leaves the lowest bytes as
+/// they are. A field that is taken down out of a word is a step of its own, and so is what a comparison or a shift by a register chose.
+fn field_moved(steps: &[Step], i: usize, to: Loc, size: u64) -> Option<Move> {
     let step = &steps[i];
     if !matches!(to.reg, Reg::X(r) if computes_x(step.word, r)) { return None; }
-    let made_of = |lo, hi| needs(step.word, step.nzcv, &step.x, span(lo, hi) as u64, &mut |r| known_before(steps, i, r, KNOWN_DEPTH));
-    std::iter::once(size).chain([4, 2, 1].into_iter().filter(|&n| n < size)).find_map(|n| {
+    let known = |r| known_before(steps, i, r, KNOWN_DEPTH);
+    let made_of = |lo, hi| needs(step.word, step.nzcv, &step.x, span(lo, hi) as u64, &mut |r| known(r));
+    // As many as it moved together, or where it widened the number 4, 2 or 1 of those that are followed.
+    (1..=8 - to.off).rev().filter(|n| *n >= size || [4, 2, 1].contains(n)).find_map(|n| {
         let of = made_of(to.off, to.off + n).filter(|of| of.moved)?;
         let &[(reg, bits)] = of.regs.as_slice() else { return None };
         let off = u64::from(bits.trailing_zeros() / 8);
         if off > to.off || u128::from(bits) != span(off, off + n) { return None; }
         // Above them the step makes zeros, or copies of the last bit.
-        let alone = n == size || made_of(to.off + n, to.off + size)?.regs.iter().all(|&of| of == (reg, 1 << (8 * (off + n) - 1)));
-        alone.then_some((Loc { reg: Reg::X(reg), off }, n))
+        if n < size && !made_of(to.off + n, to.off + size)?.regs.iter().all(|&of| of == (reg, 1 << (8 * (off + n) - 1))) { return None; }
+        let above = made_of(to.off + n, 8)?.regs;
+        let nothing = step.x[usize::from(reg)].checked_shr(8 * (off + n) as u32).unwrap_or(0) == 0;
+        // A mask or a constant in a register is no other number; the one that `movk` has is.
+        let another = |&(r, bits): &(u8, u64)| { let Known { zeros, ones } = known(r); r != reg && bits & !(zeros | ones) != 0 };
+        let movk = step.word & 0x7f80_0000 == 0x7280_0000;
+        let beside = movk || above.iter().any(another) && (nothing || above.iter().all(|(r, _)| *r != reg));
+        Some(Move { from: Loc { reg: Reg::X(reg), off }, filled: n, beside })
     })
 }
 

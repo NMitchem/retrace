@@ -22,6 +22,11 @@ fn line_with(what: &str, is: impl Fn(&str) -> bool) -> u64 {
     line as u64
 }
 
+/// The lines of the program that `said` names.
+fn lines_of(said: &str) -> Vec<u64> {
+    said.split("unfollowed.rs:").skip(1).map(|after| after.chars().take_while(char::is_ascii_digit).collect::<String>().parse().unwrap()).collect()
+}
+
 /// What `explain` says of the failing assert of `mode` after the line that says what left is, the lines of the program it names there, and `origin`.
 fn explained(mode: &str) -> (Vec<String>, Vec<u64>, serde_json::Value) { explained_in(retrace_guest::UNFOLLOWED, mode) }
 
@@ -41,8 +46,7 @@ fn explained_in(program: &str, mode: &str) -> (Vec<String>, Vec<u64>, serde_json
     std::fs::remove_file(&trace).unwrap();
     let said: Vec<String> = text.lines().skip_while(|l| !l.starts_with("retrace:   left is ")).skip(1).filter(|l| !l.starts_with("retrace:   ask: ")).map(String::from).collect();
     assert!(!said.is_empty(), "nothing was said:\n{text}");
-    let named = said.iter().flat_map(|l| l.split("unfollowed.rs:").skip(1))
-        .map(|after| after.chars().take_while(char::is_ascii_digit).collect::<String>().parse().unwrap()).collect();
+    let named = said.iter().flat_map(|l| lines_of(l)).collect();
     let origin = json["panics"][0]["operand"]["origin"].clone();
     assert!(origin.is_object(), "{json}");
     (said, named, origin)
@@ -243,6 +247,24 @@ fn a_number_that_was_widened_was_not_computed_there() {
 #[test]
 fn a_cast_that_lost_nothing_computed_nothing() {
     for (said, _) in named_by_build("cut", &[], &[]) { assert!(said.iter().any(|l| l == "retrace:   77 is a constant in the code of unfollowed::main"), "{said:#?}"); }
+}
+
+/// A line makes another number of a product, and leaves its lowest byte as it was, or its lowest two. The build without optimisation doesn't say what type the
+/// number has, so only those are followed, and the line was passed by: `left was computed in unfollowed::produce at unfollowed.rs:PRODUCED`, which never had a 52.
+#[test]
+fn a_line_that_changed_what_lies_above_the_followed_bytes_made_the_number() {
+    let (plain, optimised) = (retrace_guest::UNFOLLOWED, retrace_guest::UNFOLLOWED_O);
+    // Two are not here: `masked` without optimisation, which loads one byte of the product and has no step that changes it, and `mapped` with it, whose vector
+    // instructions are not followed.
+    for (program, mode, marker) in [
+        (plain, "cast", "CAST"), (plain, "flipped", "FLIPPED"), (plain, "unset", "UNSET"), (plain, "less", "LESS"), (plain, "mapped", "MAPPED"),
+        (optimised, "cast", "CAST"), (optimised, "masked", "MASKED"), (optimised, "flipped", "FLIPPED"), (optimised, "unset", "UNSET"), (optimised, "less", "LESS"),
+    ] {
+        let (said, _, _) = explained_in(program, mode);
+        // The function that computed it, or for `mapped`, where that is one of the library's, the one that called it.
+        let at = said.iter().position(|l| l.starts_with("retrace:     computed in ") || l.starts_with("retrace:   left was computed in ")).unwrap_or_else(|| panic!("{program} {mode}: {said:#?}"));
+        assert_eq!(said[at..].iter().flat_map(|l| lines_of(l)).next(), Some(marker_line(marker)), "{program} {mode}, {marker}: {said:#?}");
+    }
 }
 
 /// Two numbers are returned in one register. The optimised build named unfollowed.rs:PACKED, where the second is put beside the first, before the line that made

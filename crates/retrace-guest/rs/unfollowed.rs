@@ -29,6 +29,18 @@
 //   unfollowed field     one is added to a `u32` field (FIELD), which is widened for another struct (WIDER)
 //   unfollowed cut       a `u64` that is stored (WIDE) is cut to 32 bits and widened again (CUT), and lost nothing by it
 //   unfollowed packed    a number that is one too high (ONEHIGH) is returned in one register with another beside it (PACKED)
+//
+// And a product (PRODUCED) that another line makes another number, whose lowest byte is still the product's in all but the first:
+//
+//   unfollowed cast      210003 is cast to `u16` (CAST)
+//   unfollowed masked    the lowest byte of 2100 is kept (MASKED)
+//   unfollowed flipped   a bit of 4148 is flipped (FLIPPED)
+//   unfollowed unset     the same bit is cleared (UNSET)
+//   unfollowed less      4096 is taken from it (LESS)
+//   unfollowed mapped    the lowest byte of each number of a list is kept by a closure (MAPPED)
+//
+// And values that were moved by the system, or before it was asked for something:
+//
 //   unfollowed page      a byte is read (LOADED) from a page of a system library that nothing read before
 //   unfollowed sentpage  the same bytes are sent through a socket (SENTPAGE) and then read
 //   unfollowed twosends  a number goes through a socket in two sends from one buffer (FIRSTHALF), which is filled again between them (REFILLED)
@@ -258,6 +270,35 @@ fn cut(n: u64) -> Items {
 }
 
 #[inline(never)]
+fn produce(w: &mut Wide, a: u64, b: u64) { w.wide = a.wrapping_mul(b); } // PRODUCED
+
+fn product(a: u64, b: u64) -> Wide {
+    let mut w = Wide { id: 1, wide: 0 };
+    produce(black_box(&mut w), black_box(a), black_box(b));
+    w
+}
+
+#[inline(never)]
+fn cast(w: &Wide) -> Items { Items { id: w.id, items: w.wide as u16 as u64 } } // CAST
+
+#[inline(never)]
+fn masked(w: &Wide) -> Items { Items { id: w.id, items: w.wide & 0xff } } // MASKED
+
+#[inline(never)]
+fn flipped(w: &Wide) -> Items { Items { id: w.id, items: w.wide ^ 0x1000 } } // FLIPPED
+
+#[inline(never)]
+fn unset(w: &Wide) -> Items { Items { id: w.id, items: w.wide & !0x1000 } } // UNSET
+
+#[inline(never)]
+fn less(w: &Wide) -> Items { Items { id: w.id, items: w.wide.wrapping_sub(0x1000) } } // LESS
+
+#[inline(never)]
+fn mapped(w: &Wide) -> Vec<u64> {
+    [w.wide, w.wide + 1].iter().map(|n| n & 0xff).collect() // MAPPED
+}
+
+#[inline(never)]
 fn packed(n: u32, m: u32) -> Pair {
     let status = n + 1; // ONEHIGH
     Pair { status, errors: m } // PACKED
@@ -363,6 +404,12 @@ fn main() {
         "signed" => assert_eq!(black_box(signed(black_box(&[-1, -2, -3]))).by, -6),
         "field" => assert_eq!(black_box(field(black_box(12))).items, 12),
         "cut" => assert_eq!(black_box(cut(black_box(77))).items, 76),
+        "cast" => assert_eq!(black_box(cast(black_box(&product(70001, 3)))).items, 5),
+        "masked" => assert_eq!(black_box(masked(black_box(&product(700, 3)))).items, 5),
+        "flipped" => assert_eq!(black_box(flipped(black_box(&product(1037, 4)))).items, 5),
+        "unset" => assert_eq!(black_box(unset(black_box(&product(1037, 4)))).items, 5),
+        "less" => assert_eq!(black_box(less(black_box(&product(1037, 4)))).items, 5),
+        "mapped" => assert_eq!(black_box(mapped(black_box(&product(700, 3))))[0], 5),
         "packed" => assert_eq!(black_box(packed(black_box(5), black_box(9))).status, 5),
         "page" => assert_eq!(black_box(page()).by, 5),
         "sentpage" => assert_eq!(black_box(sentpage())[15], 5),
