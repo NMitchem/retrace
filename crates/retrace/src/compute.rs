@@ -145,7 +145,7 @@ pub(super) enum Turn {
 
 /// The instructions that ran on one thread up to a point, one landmark's at the most, and what was asked of the recording about them. A trace that wants
 /// more of them makes the window longer, so a step is known by its position and not by its index.
-struct Window { n: usize, thread: u32, k0: u64, steps: Vec<Step>, spent: u64, short: Option<String>, unwritten: HashMap<(u64, u64), bool> }
+struct Window { n: usize, thread: u32, k0: u64, steps: Vec<Step>, short: Option<String>, unwritten: HashMap<(u64, u64), bool> }
 
 impl Window {
     fn at(&self, k: u64) -> usize { (k - self.k0) as usize }
@@ -264,8 +264,8 @@ impl Exec {
     /// to go on from, where it was made of one value in memory or parsed from text. `f` becomes what is followed there. `seen` is where the value lay on
     /// its way from there.
     pub(super) fn compute<W: Write>(&mut self, p: Point, seen: &[Seen], f: &mut Followed, went: &mut Went, out: &mut W) -> Result<Turn, String> {
-        let mut w = Window { n: p.n, thread: p.thread, k0: 0, steps: Vec::new(), spent: 0, short: None, unwritten: HashMap::new() };
-        match self.chase_window(p.n, p.k, p.thread, &mut w.spent) {
+        let mut w = Window { n: p.n, thread: p.thread, k0: 0, steps: Vec::new(), short: None, unwritten: HashMap::new() };
+        match self.chase_window(p.n, p.k, p.thread) {
             Ok((k0, steps)) => (w.k0, w.steps) = (k0, steps),
             Err(why) => return self.stop(went, why, None, out),
         }
@@ -292,7 +292,12 @@ impl Exec {
             }
         }
         let Some(live) = seed else { return self.read_from_nowhere(&mut w, p, f, went, out) };
-        let s = self.settle(&mut w, end, live, f)?;
+        let s = match self.settle(&mut w, end, live, f) {
+            Ok(s) => s,
+            // Its searches are what can find the budget spent.
+            Err(e) if e.starts_with(super::TOO_FAR) => return self.stop(went, e, None, out),
+            Err(e) => return Err(e),
+        };
         self.tell(w, end, s, f, went, out)
     }
 
@@ -582,7 +587,7 @@ impl Exec {
         loop {
             let t = trace_back(&w.steps, w.at(end), seed);
             if !matches!(t.end, End::Window(_)) || w.k0 == 0 || w.short.is_some() { return Ok(t); }
-            if let Err(why) = self.grow_window(w.n, w.thread, &mut w.k0, &mut w.steps, &mut w.spent) { w.short = Some(why); }
+            if let Err(why) = self.grow_window(w.n, w.thread, &mut w.k0, &mut w.steps) { w.short = Some(why); }
         }
     }
 
@@ -614,7 +619,7 @@ impl Exec {
                 let start = step.pc - offset;
                 loop {
                     if let Some(i) = (0..=w.at(load)).rev().find(|&i| w.steps[i].pc == start) { break (w.k(i), vec![Live { reg: crate::a64::Reg::X(1), lo: 0, hi: 8 }]); }
-                    let more = if w.k0 == 0 { Err(String::new()) } else { self.grow_window(w.n, w.thread, &mut w.k0, &mut w.steps, &mut w.spent) };
+                    let more = if w.k0 == 0 { Err(String::new()) } else { self.grow_window(w.n, w.thread, &mut w.k0, &mut w.steps) };
                     if more.is_err() { return Ok((trace_back(&w.steps, 0, &[]), Address::Pointer)); }
                 }
             }

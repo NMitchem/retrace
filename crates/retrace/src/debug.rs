@@ -8,6 +8,7 @@ use crate::json::{hex, J};
 use crate::recordings::{Recordings, Shared};
 use std::path::Path;
 use std::rc::Rc;
+use std::cell::RefCell;
 use retrace_core::{checkpointed_seek, Advance, Armed, CheckpointCache, Outcome, ReplayReport, ReplaySession, Stepped, ThreadState};
 use retrace_core::symbols::Symbols;
 use retrace_core::{exec_epochs, Epoch};
@@ -461,6 +462,8 @@ pub(crate) struct Exec {
     trace: Rc<Path>,
     /// M67: the recordings of this run that the command has looked at: each decoded once, its stream index replayed once.
     run: Shared,
+    /// What is left of the instructions of the `explain` that is running, shared by every debugger it opens.
+    budget: Rc<RefCell<chase::Budget>>,
     session: Option<ReplaySession>,
     n: usize,
     k: u64,
@@ -524,6 +527,7 @@ impl Exec {
     pub(crate) fn beside(&self, trace: &Path) -> Result<Exec, String> {
         assert!(self.session.is_none(), "a recording was opened beside one that still holds its session");
         let mut other = Self::open(trace, self.run.clone(), BESIDE_CHECKPOINT_BYTE_BUDGET)?;
+        other.budget = self.budget.clone();
         other.beside = true;
         Ok(other)
     }
@@ -571,7 +575,7 @@ impl Exec {
         let start_cands = crate::image::start_candidates(&session);
         let sources = std::cell::RefCell::new((0..epochs.len().max(1)).map(|_| None).collect());
         Ok(Exec {
-            trace, run, session: Some(session), n: 1, k: 0,
+            trace, run, budget: Rc::new(RefCell::new(chase::Budget::unlimited())), session: Some(session), n: 1, k: 0,
             breakpoints: Vec::new(), watches: Vec::new(), phase: Phase::Bp, cache, readables, epochs,
             sources, start_cands, unconfirmed: Vec::new(), children: None, killed: None, nested: false, beside: false,
         })
@@ -1085,6 +1089,7 @@ impl Exec {
         if self.watches.iter().any(|&(a, _, _)| a == addr) {
             return Err(format!("{addr:#x} is already watched; `unwatch {addr:#x}` before `last-write`"));
         }
+        if self.nested { self.budget.borrow_mut().nested_search() } else { self.budget.borrow_mut().search()? }
         let at = (self.n, self.k, self.phase);
         let (bps, ws) = (std::mem::take(&mut self.breakpoints), std::mem::take(&mut self.watches));
         // Nothing comes before the start of the recording, so from there the search runs back from its end.
@@ -2155,14 +2160,21 @@ impl Exec {
     /// M58 B6: how the run ended and every Rust panic, from the recording's start. The user's breakpoints and
     /// watches are set aside for it and come back; the cursor is left at the recording's end.
     pub(crate) fn cmd_summary<W: Write>(&mut self, out: &mut W) -> Result<Vec<(&'static str, J)>, String> {
+        self.summary(out, true)
+    }
+
+    /// `summary` of the recording alone, with its children neither summarised nor listed.
+    fn summary_of_the_run<W: Write>(&mut self, out: &mut W) -> Result<Vec<(&'static str, J)>, String> { self.summary(out, false) }
+
+    fn summary<W: Write>(&mut self, out: &mut W, with_children: bool) -> Result<Vec<(&'static str, J)>, String> {
         let (bps, ws) = (std::mem::take(&mut self.breakpoints), std::mem::take(&mut self.watches));
-        let r = self.summary_inner(out);
+        let r = self.summary_inner(out, with_children);
         self.breakpoints = bps;
         self.watches = ws;
         r
     }
 
-    fn summary_inner<W: Write>(&mut self, out: &mut W) -> Result<Vec<(&'static str, J)>, String> {
+    fn summary_inner<W: Write>(&mut self, out: &mut W, with_children: bool) -> Result<Vec<(&'static str, J)>, String> {
         let mut programs: Vec<String> = Vec::new();
         for (i, (e, _)) in self.epochs.iter().enumerate() {
             programs.push(if i == 0 { self.start_cands.first().cloned().unwrap_or_default() } else { String::from_utf8_lossy(&e.path).into_owned() });
@@ -2276,7 +2288,7 @@ impl Exec {
         }
         line(out, format_args!("threads:"))?;
         for (t, s, cur) in &threads { line(out, format_args!("  {}thread {t}: {s}", if *cur { "* " } else { "  " }))?; }
-        let children = self.children();
+        let children: &[crate::childsum::Child] = if with_children { self.children() } else { &[] };
         if !children.is_empty() {
             line(out, format_args!("children:"))?;
             for c in children {
@@ -2306,7 +2318,7 @@ impl Exec {
             ("truncated", J::Bool(truncated)),
         ];
         if !notes.is_empty() { v.push(("notes", J::Arr(notes.into_iter().map(J::Str).collect()))); }
-        let children = self.children();
+        let children: &[crate::childsum::Child] = if with_children { self.children() } else { &[] };
         if !children.is_empty() { v.push(("children", J::Arr(children.iter().map(|c| c.to_json()).collect()))); }
         Ok(v)
     }

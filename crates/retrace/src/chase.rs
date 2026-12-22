@@ -14,8 +14,6 @@ use compute::{Followed, Point, Turn};
 const CHASE_WINDOW: u64 = 8192;
 /// How many copies of a value `explain` follows.
 const CHASE_HOPS: usize = 8;
-/// The most instructions, counted whole for every window, the chase steps before it gives up.
-const CHASE_BUDGET: u64 = 200_000;
 
 /// What `explain` made of a left operand that may be a string.
 enum StrOp {
@@ -277,7 +275,7 @@ fn print_later_leg<W: Write>(out: &mut W, o: &Origin, ty: &str) -> Result<(), St
     } else {
         line(out, format_args!("retrace:   no earlier write to it: it holds what it held when the program started"))?;
     }
-    if let Some(why) = o.stopped.as_ref().filter(|_| get_of(&o.last_write, "file").is_none_or(|f| *f == J::Null)) {
+    if let Some(why) = o.stopped.as_ref().filter(|why| says_why(why, &o.last_write)) {
         line(out, format_args!("retrace:   could not follow it further: {why}"))?;
     }
     Ok(())
@@ -340,7 +338,11 @@ fn follow<W: Write>(visit: &mut Visit, asked: (usize, u64), first: &Origin, mut 
     if let Some((addr, digit)) = followed.sign {
         followed = followed.after_sign(digit);
         let here = visit.here();
-        let beside = here.written_before(asked.0, asked.1, addr, 1)?;
+        let beside = match here.written_before(asked.0, asked.1, addr, 1) {
+            Ok(beside) => beside,
+            Err(e) if e.starts_with(TOO_FAR) => { went.stop(e, out)?; return Ok(went); }
+            Err(e) => return Err(e),
+        };
         let leg = here.leg(beside, addr, 1)?;
         (lw, point, seen) = (leg.last_write, leg.point, leg.seen);
     }
@@ -426,11 +428,16 @@ fn cross<W: Write>(visit: &mut Visit, x: &Crossing, read: J, lw: &J, reached: &B
     Ok(Some(if stores {
         visit.here().leg(sl, x.source, follow)?
     } else if relay {
-        // The recording was found good when the send was; a search in it that fails now is retrace's fault, as it is in the store branch.
+        // The recording was found good when the send was; a search in it that fails now is retrace's fault, as it is in the store branch, unless it is the
+        // budget that has run out.
         let here = visit.here();
         let asked = here.park_before_event(x.send_at.0 as usize)
-            .and_then(|()| here.cmd_last_write(&Operand::Addr(x.source), Some(follow), &mut std::io::sink()))
-            .map_err(|e| format!("following a relayed send into {}: {e}", x.recording.display()))?;
+            .and_then(|()| here.cmd_last_write(&Operand::Addr(x.source), Some(follow), &mut std::io::sink()));
+        let asked = match asked {
+            Ok(asked) => asked,
+            Err(e) if e.starts_with(TOO_FAR) => { went.stop(e, out)?; return Ok(None); }
+            Err(e) => return Err(format!("following a relayed send into {}: {e}", x.recording.display())),
+        };
         Origin::at(x.source, J::Obj(overlay(here.state_fields(), asked)))
     } else {
         // A file read, a write the index lacks, no earlier write: the leg is that write, as `explain` ends a chase at one today.
@@ -582,21 +589,18 @@ impl Exec {
     /// `(n, k)` itself.
     /// Returns the position of the first. Within one landmark only one thread runs, so these are its own, callees
     /// included.
-    fn chase_window(&mut self, n: usize, k: u64, t: u32, spent: &mut u64) -> Result<(u64, Vec<crate::explain::Step>), String> {
+    fn chase_window(&mut self, n: usize, k: u64, t: u32) -> Result<(u64, Vec<crate::explain::Step>), String> {
         let k0 = k.saturating_sub(CHASE_WINDOW);
         // Reaching (n, k0) steps up to k0 instructions from the landmark's start (a cached checkpoint may spare some),
-        // and the window steps the rest: k in all, counted whole so the worst case is bounded.
-        *spent += k;
-        if *spent > CHASE_BUDGET { return Err(format!("too far into the run ({} instructions)", *spent)); }
+        // and the window steps the rest: k in all.
+        self.budget.borrow_mut().window(&self.trace, n, k)?;
         Ok((k0, self.stepped(n, t, k0, k)?))
     }
 
-    /// Make the window that starts at `(n, k0)` twice as long, from the landmark's start at the most: only the steps before it are run, and counted as a
-    /// window's are.
-    fn grow_window(&mut self, n: usize, t: u32, k0: &mut u64, steps: &mut Vec<crate::explain::Step>, spent: &mut u64) -> Result<(), String> {
+    /// Make the window that starts at `(n, k0)` twice as long, from the landmark's start at the most: only the steps before it are run, and they were
+    /// paid for with the window, which was reached through them.
+    fn grow_window(&mut self, n: usize, t: u32, k0: &mut u64, steps: &mut Vec<crate::explain::Step>) -> Result<(), String> {
         let from = k0.saturating_sub(steps.len() as u64);
-        *spent += *k0;
-        if *spent > CHASE_BUDGET { return Err(format!("too far into the run ({} instructions)", *spent)); }
         let mut longer = self.stepped(n, t, from, *k0 - 1)?;
         longer.append(steps);
         (*k0, *steps) = (from, longer);
@@ -642,7 +646,6 @@ impl Exec {
     /// last writer it found.
     fn chase_value(&mut self, n: usize, k: u64, t: u32, addr: u64, size: u64, hop0: usize) -> Chase {
         let (mut at, mut a) = ((n, k, t), addr);
-        let mut spent = 0u64;
         let mut last: Option<Origin> = None;
         let mut seen: Vec<Seen> = Vec::new();
         for hop in hop0..=CHASE_HOPS {
@@ -650,7 +653,7 @@ impl Exec {
                 Some(o) => Chase::Origin(Origin { stopped: Some(why), ..o }),
                 None => Chase::Stuck(why),
             };
-            let walked = self.chase_window(at.0, at.1, at.2, &mut spent).and_then(|(k0, steps)| {
+            let walked = self.chase_window(at.0, at.1, at.2).and_then(|(k0, steps)| {
                 let s = steps.len() - 1;
                 let mut places = Vec::new();
                 let w = crate::explain::walk(&steps, s, a, size, &mut places)?;
@@ -698,6 +701,7 @@ impl Exec {
                                 crossed.push(entry(&lw));
                                 match self.relay(&sl, size) {
                                     Ok(next) => lw = next,
+                                    Err(e) if e.starts_with(TOO_FAR) => return stuck(last, e),
                                     // A relay search that fails is a bug to report, not a place to stop quietly.
                                     Err(e) => return Chase::Bug(format!("following a relayed send: {e}")),
                                 }
@@ -802,8 +806,16 @@ impl Exec {
     /// M62 T3: how the run ended, and for each of its first 3 panics the program's own frame, the left operand of a
     /// failing `assert_eq!` and the last write to it. Never fails for want of an operand: what it could not do it says.
     pub(crate) fn cmd_explain<W: Write>(&mut self, out: &mut W) -> Result<Vec<(&'static str, J)>, String> {
+        *self.budget.borrow_mut() = Budget::explain();
+        let explained = self.explain_within_budget(out);
+        *self.budget.borrow_mut() = Budget::unlimited();
+        explained
+    }
+
+    fn explain_within_budget<W: Write>(&mut self, out: &mut W) -> Result<Vec<(&'static str, J)>, String> {
         use crate::explain::{frame_loc, frame_text, get, get_str, get_u64, own_frame, pair_messages, panic_blocks, primitive_size};
-        let summary = self.cmd_summary(&mut std::io::sink())?;
+        // Without the children, which take long to summarise: they are asked for below, after the lines that do not need them.
+        let summary = self.summary_of_the_run(&mut std::io::sink())?;
         let field = |k: &str| summary.iter().find(|(key, _)| *key == k).map(|(_, v)| v.clone());
         let ending = field("ending").unwrap_or(J::Null);
         // M66 (D9): a recording without an ending has `ended` in its summary, and no crash or exit to explain.
@@ -817,7 +829,6 @@ impl Exec {
             Some((get_str(f, "file")?.to_string(), get_u64(f, "line")?))
         }).collect();
         let messages = pair_messages(&panic_blocks(&tails), &own_locs);
-        let children: Vec<crate::childsum::Child> = self.children().to_vec();
         let threads: Vec<u32> = panics.iter().take(EXPLAIN_PANIC_CAP).filter_map(|p| get_u64(p, "thread")).map(|t| t as u32).collect();
         let mut children_listed = false;
         let trace = self.trace.display().to_string();
@@ -994,7 +1005,6 @@ impl Exec {
                                 if !stored { chase = self.chase_received(&lw, faddr, size); }
                                 if let Some(Chase::Bug(e)) = &chase { return Err(e.clone()); }
                                 let tyname = ty.as_ref().map(String::as_str).unwrap_or("");
-                                let no_source = |w: &J| get(w, "file").is_none_or(|f| *f == J::Null);
                                 match chase {
                                     Some(Chase::Origin(o)) => {
                                         // Across a connection the read that took the bytes is the program's own: it is named first, the
@@ -1023,12 +1033,13 @@ impl Exec {
                                         if get(&o.last_write, "found") == Some(&J::Bool(true)) {
                                             answer = ((wn, wk), thread_of(&o.last_write));
                                             print_writer(out, &o.last_write, tyname, (wn, wk))?;
+                                            let children = self.children().to_vec();
                                             children_after_read(out, &o.last_write, &children, &threads, &trace, &mut children_listed)?;
                                             if pi == 0 { ask = ask_of(wn, wk); }
                                         } else {
                                             line(out, format_args!("retrace:   no earlier write to it: it holds what it held when the program started"))?;
                                         }
-                                        if let Some(why) = o.stopped.as_ref().filter(|_| no_source(&o.last_write)) {
+                                        if let Some(why) = o.stopped.as_ref().filter(|why| says_why(why, &o.last_write)) {
                                             line(out, format_args!("retrace:   could not follow it further: {why}"))?;
                                         }
                                         // The bytes came from another recorded program, or were computed: the chase goes on in its recording, and back, and
@@ -1065,6 +1076,7 @@ impl Exec {
                                         } else if get(&lw, "found") == Some(&J::Bool(true)) {
                                             answer = ((sn, sk), thread_of(&lw));
                                             print_writer(out, &lw, tyname, (sn, sk))?;
+                                            let children = self.children().to_vec();
                                             children_after_read(out, &lw, &children, &threads, &trace, &mut children_listed)?;
                                             if pi == 0 { ask = ask_of(sn, sk); }
                                         } else {
@@ -1073,7 +1085,7 @@ impl Exec {
                                         let direct = other.is_none() && !temporary && crossing_of(&lw).is_some();
                                         let point = match &other { Some(Chase::Computed { point, .. }) => Some(*point), _ => None };
                                         if let Some(Chase::Stuck(why)) = other {
-                                            if temporary || no_source(&lw) { line(out, format_args!("retrace:   could not follow it further: {why}"))?; }
+                                            if temporary || says_why(&why, &lw) { line(out, format_args!("retrace:   could not follow it further: {why}"))?; }
                                         }
                                         // The operand is in the buffer a read of another recorded program's bytes filled, and the chase starts at the
                                         // crossing; or the store that is its last write is of a value that was computed.
@@ -1120,6 +1132,7 @@ impl Exec {
             line(out, format_args!("retrace: {} more panics not explained: summary lists them", panics.len() - EXPLAIN_PANIC_CAP))?;
         }
         // A child that ended badly, unless the lines above already listed every child.
+        let children = self.children().to_vec();
         if !children_listed {
             let (bad, others) = crate::childsum::for_panics(&children, &threads, true);
             child_list(out, &bad, &trace)?;
@@ -1265,6 +1278,104 @@ pub(super) fn print_writer<W: Write>(out: &mut W, lw: &J, ty: &str, (sn, sk): (u
 /// A string field of a command's extra fields, or "".
 fn get_str_of(fields: &[(&'static str, J)], key: &str) -> String {
     match fields.iter().find(|(k, _)| *k == key) { Some((_, J::Str(s))) => s.clone(), _ => String::new() }
+}
+
+/// The instructions one whole `explain` may step, shared by its panics, its crossings and its arithmetic. Task 0 measured 510,000 instructions a second
+/// (a release build, a quiet Mac, small and large recordings alike), and 25 s of that is 12,750,000, taken to two digits. Nothing here may read a
+/// clock, so this is how all the chases of one `explain` end in time.
+const EXPLAIN_BUDGET: u64 = 12_000_000;
+/// What one `last-write` is charged: Task 0 measured a median of 0.23 s on the large recordings, about 117,000 instructions, rounded up.
+const SEARCH_COST: u64 = 150_000;
+/// How every refusal of the budget starts, which is how a stop it made is told from the others.
+const TOO_FAR: &str = "too far into the run";
+
+/// What is left of one `explain`'s instructions, and what it has had already. Outside an `explain` there is no limit, so that `last-write` alone has none.
+pub(crate) struct Budget {
+    left: u64,
+    total: u64,
+    /// For each recording and landmark, how far into the landmark a window has been paid for. A window is reached by stepping from the landmark's start,
+    /// so what was had is always the start of one, and one that grows backwards, overlaps or ends earlier has nothing more to pay. One thread runs in a
+    /// landmark.
+    had: BTreeMap<(PathBuf, usize), u64>,
+}
+
+impl Budget {
+    pub(crate) fn unlimited() -> Budget { Budget::of(u64::MAX) }
+    pub(crate) fn explain() -> Budget { Budget::of(EXPLAIN_BUDGET) }
+    fn of(total: u64) -> Budget { Budget { left: total, total, had: BTreeMap::new() } }
+
+    /// Take `insns`, or nothing: the error says how far into the run it would have gone.
+    pub(crate) fn spend(&mut self, insns: u64) -> Result<(), String> {
+        let needed = (self.total - self.left).saturating_add(insns);
+        self.left = self.left.checked_sub(insns).ok_or_else(|| format!("{TOO_FAR} ({needed} instructions)"))?;
+        Ok(())
+    }
+
+    /// Pay for the instructions of landmark `n` of `recording` up to step `k` that no window before had.
+    fn window(&mut self, recording: &Path, n: usize, k: u64) -> Result<(), String> {
+        let key = (recording.to_path_buf(), n);
+        let had = self.had.get(&key).copied().unwrap_or(0);
+        if k <= had { return Ok(()); }
+        self.spend(k - had)?;
+        self.had.insert(key, k);
+        Ok(())
+    }
+
+    /// Take what a `last-write` costs.
+    pub(crate) fn search(&mut self) -> Result<(), String> { self.spend(SEARCH_COST) }
+
+    /// A search made inside another one, for the sender of a byte: it is counted and not refused, because the answer around it is already found.
+    pub(crate) fn nested_search(&mut self) { self.left = self.left.saturating_sub(SEARCH_COST); }
+}
+
+/// Whether the line that says why the chase stopped is printed under a leg that ends at `lw`: where the last write has no source line to go by, and
+/// always where it was the budget, which the reader has to be told of.
+fn says_why(why: &str, lw: &J) -> bool { why.starts_with(TOO_FAR) || get_of(lw, "file").is_none_or(|f| *f == J::Null) }
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    /// A window costs the landmark's instructions up to its end, and one that grows backwards, overlaps or ends earlier costs only what no window of
+    /// that recording and landmark had. Another landmark, and another recording, have their own.
+    #[test]
+    fn windows_that_overlap_are_paid_once() {
+        let mut b = Budget::of(1_000);
+        let (a, z) = (Path::new("a"), Path::new("z"));
+        b.window(a, 3, 300).unwrap();
+        b.window(a, 3, 300).unwrap();
+        b.window(a, 3, 100).unwrap();
+        b.window(a, 3, 450).unwrap();
+        assert_eq!(b.left, 550);
+        b.window(a, 4, 100).unwrap();
+        b.window(z, 3, 100).unwrap();
+        assert_eq!(b.left, 350);
+        // A window there is no room for takes nothing, and what was had before stays had.
+        assert_eq!(b.window(a, 3, 900), Err("too far into the run (1100 instructions)".into()));
+        b.window(a, 3, 450).unwrap();
+        assert_eq!(b.left, 350);
+    }
+
+    #[test]
+    fn a_search_costs_what_it_was_measured_to() {
+        let mut b = Budget::of(400_000);
+        b.search().unwrap();
+        assert_eq!(b.left, 250_000);
+        b.search().unwrap();
+        assert_eq!(b.search(), Err("too far into the run (450000 instructions)".into()));
+        // The one that is made inside another is counted and never refused.
+        b.nested_search();
+        assert_eq!(b.left, 0);
+    }
+
+    #[test]
+    fn one_budget_is_shared_by_two_chases() {
+        let mut b = Budget::explain();
+        b.window(Path::new("a"), 1, 7_000_000).unwrap();
+        assert_eq!(b.window(Path::new("z"), 9, 7_000_000), Err("too far into the run (14000000 instructions)".into()));
+        b.window(Path::new("z"), 9, 5_000_000).unwrap();
+        assert_eq!(b.spend(1), Err("too far into the run (12000001 instructions)".into()));
+    }
 }
 
 #[cfg(test)]
