@@ -55,6 +55,15 @@ fn main() {
         .status().expect("clang spinloop");
     assert!(status.success(), "spinloop guest build failed");
 
+    // longspin: two stores side by side and a `gettimeofday`, then 600,000 instructions with no system call (M67).
+    let src = format!("{}/asm/longspin.s", env!("CARGO_MANIFEST_DIR"));
+    let bin = format!("{out}/longspin");
+    println!("cargo:rerun-if-changed={src}");
+    let status = Command::new("clang")
+        .args(["-arch","arm64","-nostdlib","-static","-Wl,-e,_start","-o",&bin,&src])
+        .status().expect("clang longspin");
+    assert!(status.success(), "longspin guest build failed");
+
     // Fixture file with known contents.
     let fixture = format!("{out}/fixture.txt");
     std::fs::write(&fixture, b"retrace-m1-fixture\n").unwrap();
@@ -944,6 +953,18 @@ fn main() {
     for (name, flags) in [("crosschase", &["-g"][..]), ("crosschase_o", &["-g", "-O"][..]), ("crosschase_s", &[][..]),
                           ("crosschase_r", &["-g", "--cfg", "changed"][..])] {
         let src = format!("{}/rs/crosschase.rs", env!("CARGO_MANIFEST_DIR"));
+        let bin = format!("{out}/{name}");
+        println!("cargo:rerun-if-changed={src}");
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+        let status = Command::new(rustc)
+            .args(["--target", "aarch64-apple-darwin"]).args(flags).args(["-o", &bin, &src])
+            .status().unwrap_or_else(|e| panic!("rustc {name}: {e}"));
+        assert!(status.success(), "{name} guest build failed");
+    }
+
+    // sharedline: M67 — two statements that an optimised build writes with one store, `-g` and `-g -O`.
+    for (name, flags) in [("sharedline", &["-g"][..]), ("sharedline_o", &["-g", "-O"][..])] {
+        let src = format!("{}/rs/sharedline.rs", env!("CARGO_MANIFEST_DIR"));
         let bin = format!("{out}/{name}");
         println!("cargo:rerun-if-changed={src}");
         let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());

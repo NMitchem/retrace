@@ -386,3 +386,27 @@ pub fn assert_trace_reproducible(guest: &str) {
 pub fn strip_annot(line: &str) -> &str {
     line.split("  in ").next().unwrap_or(line)
 }
+
+/// M67: `explain` of `trace` under a budget of `steps` instructions, which a debug build takes from the environment: its lines. It must not fail,
+/// whatever is refused.
+pub fn explain_under(trace: &str, steps: u64) -> Vec<String> {
+    let r = run_bounded(bin(), &["debug", trace, "--script", "explain"], &[("RETRACE_EXPLAIN_STEPS", &steps.to_string())], 300);
+    assert_eq!(r.code, Some(0), "explain under {steps} instructions: {}\n{}", r.stderr, String::from_utf8_lossy(&r.stdout));
+    String::from_utf8_lossy(&r.stdout).lines().map(str::to_string).collect()
+}
+
+/// M67: where `explain` of `trace` starts to say a line holding `said`: a budget, of up to 100,000 instructions, under which it does not, and one
+/// no more than 128 above it under which it does. A search costs far more than that, so under either of them a search made next has nothing left.
+pub fn budgets_around(trace: &str, said: &str) -> (u64, u64) {
+    let says = |steps| explain_under(trace, steps).iter().any(|l| l.contains(said));
+    let (mut without, mut with) = (0, 100_000);
+    assert!(says(with), "explain never says `{said}`");
+    while with - without > 128 {
+        let middle = (without + with) / 2;
+        if says(middle) { with = middle; } else { without = middle; }
+    }
+    (without, with)
+}
+
+/// M67: the line that says why a chase stopped for its budget.
+pub const TOO_FAR_LINE: &str = "retrace:   could not follow it further: too far into the run (";

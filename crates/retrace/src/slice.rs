@@ -151,6 +151,13 @@ pub fn stored(step: &Step, addr: u64, size: u64) -> Option<Live> {
     })
 }
 
+/// The address the store at `step` wrote to and how many bytes it wrote there, of all its registers. `None` when the word is not a store `decode` knows.
+pub fn written(step: &Step) -> Option<(u64, u64)> {
+    let insn = decode(step.word);
+    let Insn::Store { regs, .. } = &insn else { return None };
+    Some((effective_address(&insn, &step.x)?, laid_out(regs).iter().map(|&(_, _, bytes)| bytes).sum()))
+}
+
 /// The general register a word writes that `result` reads: the destination of an arithmetic word, a move or a single-register
 /// load; the base register of a load or store that updates it. `None` when it has no such register.
 fn destination(word: u32) -> Option<u8> {
@@ -1562,6 +1569,17 @@ mod tests {
     fn live(r: u8) -> Live { Live { reg: X(r), lo: 0, hi: 8 } }
 
     fn input(addr: u64, size: u64, at: usize) -> Input { Input { addr, size, at, float: false } }
+
+    #[test]
+    fn what_a_store_wrote() {
+        let at = |word: u32| written(&win(&[(word, &[(0, 0x1000), (1, 4)])])[0]);
+        assert_eq!(at(0x29012003), Some((0x1008, 8))); // stp w3, w8, [x0, #8]
+        assert_eq!(at(0xb9000c08), Some((0x100c, 4))); // str w8, [x0, #12]
+        assert_eq!(at(0x3d800000), Some((0x1000, 16))); // str q0, [x0]
+        assert_eq!(at(0x78216808), Some((0x1004, 2))); // strh w8, [x0, x1]
+        assert_eq!(at(0xa8c17bfd), None); // ldp x29, x30, [sp], #16
+        assert_eq!(at(0x0b010048), None); // add w8, w2, w1
+    }
 
     #[test]
     fn sources_of_each_class() {

@@ -8,7 +8,8 @@ use crate::json::{hex, J};
 use crate::recordings::{Recordings, Shared};
 use std::path::Path;
 use std::rc::Rc;
-use retrace_core::{checkpointed_seek, Advance, Armed, CheckpointCache, Outcome, ReplayReport, ReplaySession, Stepped, ThreadState};
+use std::cell::RefCell;
+use retrace_core::{checkpointed_seek, Advance, Armed, CheckpointCache, Outcome, ReplayReport, ReplaySession, SessionCheckpoint, Stepped, ThreadState};
 use retrace_core::symbols::Symbols;
 use retrace_core::{exec_epochs, Epoch};
 
@@ -319,12 +320,16 @@ enum HitKind<'a> { Watch(&'a [(u64, u64)]), Break(&'a [u64]) }
 /// resolved to an earlier run that never wrote the watched range (t0 M6/M7: rung 8's `continue`
 /// landed 1.7 M instructions early). Deterministic; runs on its own transient session, so the
 /// caller must hold NO other live session (one VM per process).
-fn resolve_nth(trace: &Path, cache: &mut CheckpointCache, n: usize, from_k: u64, kind: HitKind,
+#[allow(clippy::too_many_arguments)]
+fn resolve_nth(trace: &Path, cache: &mut CheckpointCache, budget: &RefCell<chase::Budget>, n: usize, from_k: u64, kind: HitKind,
                ordinal: u64, expect_pc: u64) -> Result<u64, String> {
     debug_assert!(ordinal >= 1, "ordinals are 1-based");
+    let before = cache.total_single_steps();
     let mut s = checkpointed_seek(trace, cache, n, from_k)?;
+    budget.borrow_mut().charge(cache.total_single_steps() - before);
     let (mut k, mut seen) = (from_k, 0u64);
     let found = |s: &ReplaySession, k: u64| -> Result<u64, String> {
+        budget.borrow_mut().charge(k - from_k);
         if s.pc() == expect_pc { Ok(k) } else { Err(format!(
             "resolve hit #{ordinal} in window {n}: the scan saw pc {expect_pc:#x}, the resolver reached {:#x} at K={k}",
             s.pc())) }
@@ -461,6 +466,11 @@ pub(crate) struct Exec {
     trace: Rc<Path>,
     /// M67: the recordings of this run that the command has looked at: each decoded once, its stream index replayed once.
     run: Shared,
+    /// What is left of the instructions of the `explain` that is running, shared by every debugger it opens.
+    budget: Rc<RefCell<chase::Budget>>,
+    /// The checkpoints kept for the windows of the chase in this recording, as `(landmark, step, checkpoint)`. Unlike the cache's, they stay until
+    /// the chase leaves the recording.
+    pins: Vec<(usize, u64, Rc<SessionCheckpoint>)>,
     session: Option<ReplaySession>,
     n: usize,
     k: u64,
@@ -524,6 +534,7 @@ impl Exec {
     pub(crate) fn beside(&self, trace: &Path) -> Result<Exec, String> {
         assert!(self.session.is_none(), "a recording was opened beside one that still holds its session");
         let mut other = Self::open(trace, self.run.clone(), BESIDE_CHECKPOINT_BYTE_BUDGET)?;
+        other.budget = self.budget.clone();
         other.beside = true;
         Ok(other)
     }
@@ -571,7 +582,7 @@ impl Exec {
         let start_cands = crate::image::start_candidates(&session);
         let sources = std::cell::RefCell::new((0..epochs.len().max(1)).map(|_| None).collect());
         Ok(Exec {
-            trace, run, session: Some(session), n: 1, k: 0,
+            trace, run, budget: Rc::new(RefCell::new(chase::Budget::unlimited())), pins: Vec::new(), session: Some(session), n: 1, k: 0,
             breakpoints: Vec::new(), watches: Vec::new(), phase: Phase::Bp, cache, readables, epochs,
             sources, start_cands, unconfirmed: Vec::new(), children: None, killed: None, nested: false, beside: false,
         })
@@ -694,7 +705,9 @@ impl Exec {
     /// it after.
     fn reseek(&mut self, n: usize, k: u64) -> Result<(), String> {
         self.session = None; // free the old VM BEFORE opening a new one
+        let before = self.cache.total_single_steps();
         self.session = Some(checkpointed_seek(&self.trace, &mut self.cache, n, k)?);
+        self.budget.borrow_mut().charge(self.cache.total_single_steps() - before);
         self.n = n;
         self.k = k;
         self.phase = Phase::Bp; // an arrival (R4); a hit's or a terminal's park sets its phase after
@@ -739,7 +752,10 @@ impl Exec {
     /// `reseek`.
     fn probe_window_len(&mut self, n: usize) -> Result<u64, String> {
         self.session = None; // free the live VM before any probe (one VM per process)
-        self.cache.window_len(&self.trace, n)
+        let before = self.cache.window_probe_steps();
+        let len = self.cache.window_len(&self.trace, n);
+        self.budget.borrow_mut().charge(self.cache.window_probe_steps() - before);
+        len
     }
 
     fn exec<W: Write>(&mut self, cmd: &Cmd, out: &mut W) -> Result<(), String> {
@@ -1085,6 +1101,8 @@ impl Exec {
         if self.watches.iter().any(|&(a, _, _)| a == addr) {
             return Err(format!("{addr:#x} is already watched; `unwatch {addr:#x}` before `last-write`"));
         }
+        // A search inside another is for the sender of a byte, and the answer around it is already found.
+        if !self.nested { self.budget.borrow().may_search()?; }
         let at = (self.n, self.k, self.phase);
         let (bps, ws) = (std::mem::take(&mut self.breakpoints), std::mem::take(&mut self.watches));
         // Nothing comes before the start of the recording, so from there the search runs back from its end.
@@ -1134,6 +1152,8 @@ impl Exec {
                 let (n, k) = (self.n, self.k);
                 let (pc, thread) = (self.sess().pc(), self.sess().current_thread());
                 let before = self.sess().read_mem(addr, len as usize);
+                // Where the store writes is in its registers before it runs.
+                let written = self.step_here(thread).ok().and_then(|(step, word)| crate::slice::written(&crate::explain::Step { word: word?, ..step }));
                 // One step of the writing thread retires the store; a window end leaves `value_after` null.
                 let after = match self.cmd_stepi(1, &mut std::io::sink())? {
                     Halt::Stepped => self.sess().read_mem(addr, len as usize),
@@ -1145,6 +1165,10 @@ impl Exec {
                 let (lines, _) = self.source_lines(&[pc]);
                 let loc = lines.into_iter().next().flatten();
                 let mut text = format!("last write to {addr:#x} ({len} bytes): store at {pc:#x}{}", name.text());
+                let text_of = |s: &Option<String>| s.clone().map_or(J::Null, J::Str);
+                let here = J::Obj(vec![("function", text_of(&name.function)), ("library", text_of(&name.library)),
+                    ("file", loc.as_ref().map_or(J::Null, |(file, _)| J::Str(file.clone()))),
+                    ("line", loc.as_ref().map_or(J::Null, |(_, l)| J::UInt(u64::from(*l))))]);
                 if let Some((file, l)) = &loc { text += &format!(" at {file}:{l}"); }
                 text += &format!(" on thread {thread}, ({n}, {k})");
                 line(out, format_args!("{text}"))?;
@@ -1153,6 +1177,11 @@ impl Exec {
                 f.push(("value_before", hex_of(before)));
                 f.push(("value_after", hex_of(after)));
                 f.extend(self.cmd_bt(None, out)?);
+                if let Some((at, size)) = neighbours_line(crate::explain::is_own_line(&here), written, addr, len, || self.optimised(pc)) {
+                    line(out, format_args!("{}", neighbours_text(size, &format!("{at:#x}"))))?;
+                    f.push(("store", J::Obj(vec![("address", hex(at)), ("size", J::UInt(size))])));
+                    f.push(("line_shared", J::Bool(true)));
+                }
             }
             Halt::WatchSys { thread, .. } => {
                 let n = self.n;
@@ -1355,6 +1384,7 @@ impl Exec {
     pub(crate) fn cmd_stepi<W: Write>(&mut self, count: u64, out: &mut W) -> Result<Halt, String> {
         if count > 0 { if let Some(h) = self.step_at_pending_terminal(out)? { return Ok(h); } }
         let res = self.sess_mut().step_insns(count);
+        if res.is_ok() { self.budget.borrow_mut().charge(count); }
         match res {
             // An arrival (R4) only if it moved: `stepi 0` stands still, so the cursor stays (§3b).
             Ok(()) => { self.k += count; if count > 0 { self.phase = Phase::Bp; } Ok(Halt::Stepped) }
@@ -1616,7 +1646,7 @@ impl Exec {
                         // (n, 0) is found rather than skipped.
                         let kctx = if n == start_n { start_k } else { 0 };
                         self.session = None; // free the VM before the resolution seek
-                        let k = resolve_nth(&self.trace, &mut self.cache, n, kctx, HitKind::Break(&[p_hit]), 1, p_hit)?;
+                        let k = resolve_nth(&self.trace, &mut self.cache, &self.budget, n, kctx, HitKind::Break(&[p_hit]), 1, p_hit)?;
                         line(out, format_args!("resolved ({n}, {k})"))?;
                         self.reseek(n, k)?; // phase Bp
                         return Ok(Halt::Break);
@@ -1664,7 +1694,7 @@ impl Exec {
                         // the vCPU is physically parked pre-retire at the store either way.
                         let kctx = if n == start_n { start_k } else { 0 };
                         self.session = None; // free the VM before the resolution seek
-                        let k = resolve_nth(&self.trace, &mut self.cache, n, kctx, HitKind::Watch(&ws), 1, p_hit)?;
+                        let k = resolve_nth(&self.trace, &mut self.cache, &self.budget, n, kctx, HitKind::Watch(&ws), 1, p_hit)?;
                         if matched {
                             line(out, format_args!("resolved ({n}, {k})"))?;
                         }
@@ -1902,6 +1932,7 @@ impl Exec {
                                 }
                                 s.clear_watchpoints();
                                 s.step_insns(1)?;
+                                self.budget.borrow_mut().charge(1);
                                 s.arm_watchpoints(&ws);
                                 s.arm_breakpoints(&bps);
                             }
@@ -1926,6 +1957,7 @@ impl Exec {
                         s.clear_breakpoints();
                         s.clear_watchpoints();
                         s.step_insns(1)?;
+                        self.budget.borrow_mut().charge(1);
                         s.arm_breakpoints(&bps);
                         s.arm_watchpoints(&ws);
                     }
@@ -1977,6 +2009,7 @@ impl Exec {
                             "reverse-continue: window {pn} ended after {k} instruction(s), before P's {pk}")),
                     }
                 }
+                self.budget.borrow_mut().charge(k);
                 // M41 §3d: at K = pk itself, a breakpoint comes before a cursor that is ON the
                 // store's watch (t0 M4). The pc is read before any step, as the loop above does.
                 if pphase == Phase::Watch {
@@ -2008,7 +2041,7 @@ impl Exec {
         match last {
             Some((n, RHit::Exec)) => exec_hit(self, n, out),
             Some((n, RHit::Bp { pc, ord })) => {
-                let k = resolve_nth(&self.trace, &mut self.cache, n, 0, HitKind::Break(&bps), ord, pc)?;
+                let k = resolve_nth(&self.trace, &mut self.cache, &self.budget, n, 0, HitKind::Break(&bps), ord, pc)?;
                 before_p(n, k, Phase::Bp)?;
                 if k == 0 && self.exec_at(n).is_some() { return exec_hit(self, n, out); }
                 let a = self.annot(n, pc);
@@ -2017,7 +2050,7 @@ impl Exec {
                 Ok(Halt::Break)
             }
             Some((n, RHit::Watch { watched, pc, ord })) => {
-                let k = resolve_nth(&self.trace, &mut self.cache, n, 0, HitKind::Watch(&ws), ord, pc)?;
+                let k = resolve_nth(&self.trace, &mut self.cache, &self.budget, n, 0, HitKind::Watch(&ws), ord, pc)?;
                 before_p(n, k, Phase::Watch)?;
                 let a = self.annot(n, pc);
                 line(out, format_args!("hit watch {watched:#x} (write at {pc:#x}) at ({n}, {k}){a}"))?;
@@ -2155,14 +2188,21 @@ impl Exec {
     /// M58 B6: how the run ended and every Rust panic, from the recording's start. The user's breakpoints and
     /// watches are set aside for it and come back; the cursor is left at the recording's end.
     pub(crate) fn cmd_summary<W: Write>(&mut self, out: &mut W) -> Result<Vec<(&'static str, J)>, String> {
+        self.summary(out, true)
+    }
+
+    /// `summary` of the recording alone, with its children neither summarised nor listed.
+    fn summary_of_the_run<W: Write>(&mut self, out: &mut W) -> Result<Vec<(&'static str, J)>, String> { self.summary(out, false) }
+
+    fn summary<W: Write>(&mut self, out: &mut W, with_children: bool) -> Result<Vec<(&'static str, J)>, String> {
         let (bps, ws) = (std::mem::take(&mut self.breakpoints), std::mem::take(&mut self.watches));
-        let r = self.summary_inner(out);
+        let r = self.summary_inner(out, with_children);
         self.breakpoints = bps;
         self.watches = ws;
         r
     }
 
-    fn summary_inner<W: Write>(&mut self, out: &mut W) -> Result<Vec<(&'static str, J)>, String> {
+    fn summary_inner<W: Write>(&mut self, out: &mut W, with_children: bool) -> Result<Vec<(&'static str, J)>, String> {
         let mut programs: Vec<String> = Vec::new();
         for (i, (e, _)) in self.epochs.iter().enumerate() {
             programs.push(if i == 0 { self.start_cands.first().cloned().unwrap_or_default() } else { String::from_utf8_lossy(&e.path).into_owned() });
@@ -2276,7 +2316,7 @@ impl Exec {
         }
         line(out, format_args!("threads:"))?;
         for (t, s, cur) in &threads { line(out, format_args!("  {}thread {t}: {s}", if *cur { "* " } else { "  " }))?; }
-        let children = self.children();
+        let children: &[crate::childsum::Child] = if with_children { self.children() } else { &[] };
         if !children.is_empty() {
             line(out, format_args!("children:"))?;
             for c in children {
@@ -2306,7 +2346,7 @@ impl Exec {
             ("truncated", J::Bool(truncated)),
         ];
         if !notes.is_empty() { v.push(("notes", J::Arr(notes.into_iter().map(J::Str).collect()))); }
-        let children = self.children();
+        let children: &[crate::childsum::Child] = if with_children { self.children() } else { &[] };
         if !children.is_empty() { v.push(("children", J::Arr(children.iter().map(|c| c.to_json()).collect()))); }
         Ok(v)
     }
@@ -2327,6 +2367,21 @@ impl Exec {
             kids
         })
     }
+}
+
+/// Whether the line of a store may be a neighbouring statement's, for a question about the `len` bytes at `addr`. An optimised build writes several
+/// fields with one instruction, and the debug info gives that the line of one of them. The answer is what the store wrote, `written` (its address
+/// and size), when the line shown is the program's own (`own_line`), it wrote a byte that was not asked about, and its compile unit is optimised or
+/// that cannot be told.
+fn neighbours_line(own_line: bool, written: Option<(u64, u64)>, addr: u64, len: u64, optimised: impl FnOnce() -> Option<bool>) -> Option<(u64, u64)> {
+    let (at, size) = written?;
+    let beside = at < addr || at.saturating_add(size) > addr.saturating_add(len);
+    (own_line && beside && optimised() != Some(false)).then_some((at, size))
+}
+
+/// What `last-write` and `explain` say under a store for which `neighbours_line` answers.
+fn neighbours_text(size: u64, at: &str) -> String {
+    format!("one instruction wrote this and what is beside it ({size} bytes at {at}), so the line may be the neighbour's")
 }
 
 fn get_of<'a>(j: &'a J, key: &str) -> Option<&'a J> { crate::explain::get(j, key) }
@@ -2561,6 +2616,50 @@ mod tests {
 
     use super::*;
     use super::chase::{child_list, other_threads_line, print_writer};
+
+    /// What a store wrote, asked about: 8 bytes at 0x1000, as an `stp` of two words writes them.
+    const STP: Option<(u64, u64)> = Some((0x1000, 8));
+
+    #[test]
+    fn a_store_of_more_than_was_asked_may_have_its_neighbours_line() {
+        let optimised = || Some(true);
+        // Either field of the two, and one byte in the middle.
+        for (addr, len) in [(0x1000, 4), (0x1004, 4), (0x1003, 1)] { assert_eq!(neighbours_line(true, STP, addr, len, optimised), STP, "{addr:#x} {len}"); }
+        // As many bytes as were written, or more than it wrote: nothing is beside what was asked about.
+        for (addr, len) in [(0x1000, 8), (0x1000, 16), (0xff8, 16)] { assert_eq!(neighbours_line(true, STP, addr, len, || panic!("asked")), None, "{addr:#x} {len}"); }
+        // Part of what was asked about, and bytes outside it.
+        assert_eq!(neighbours_line(true, STP, 0x1004, 8, optimised), STP);
+        assert_eq!(neighbours_line(true, STP, 0xffc, 8, optimised), STP);
+    }
+
+    #[test]
+    fn a_store_says_nothing_of_its_neighbour_when_no_line_of_the_programs_is_shown() {
+        // Nor is the unit's debug info read for it.
+        assert_eq!(neighbours_line(false, STP, 0x1000, 4, || panic!("asked")), None);
+    }
+
+    #[test]
+    fn a_store_that_is_not_decoded_says_nothing_of_its_neighbour() {
+        assert_eq!(neighbours_line(true, None, 0x1000, 4, || Some(true)), None);
+    }
+
+    /// An optimised unit, and one that cannot be told apart from one; a unit that is not optimised has a line for each store.
+    #[test]
+    fn a_store_says_nothing_of_its_neighbour_in_code_that_is_not_optimised() {
+        assert_eq!(neighbours_line(true, STP, 0x1000, 4, || Some(false)), None);
+        assert_eq!(neighbours_line(true, STP, 0x1000, 4, || None), STP);
+    }
+
+    #[test]
+    fn explain_says_under_a_stores_value_that_its_line_may_be_the_neighbours() {
+        let lw = J::Obj(vec![("kind", J::Str("store".into())), ("thread", J::UInt(0)), ("function", J::Str("f".into())), ("file", J::Str("/w/a.rs".into())),
+            ("line", J::UInt(9)), ("value_after", J::Str("05000000".into())), ("store", J::Obj(vec![("address", J::Str("0x1000".into())), ("size", J::UInt(8))]))]);
+        let mut out = Vec::new();
+        print_writer(&mut out, &lw, "u32", (1, 2)).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "retrace:   last write: f at /w/a.rs:9 on thread 0, (1, 2)\n\
+            retrace:     value after: 5\n\
+            retrace:     one instruction wrote this and what is beside it (8 bytes at 0x1000), so the line may be the neighbour's\n");
+    }
 
     fn frame(function: Option<&str>, pc: u64, offset: Option<u64>) -> J {
         J::Obj(vec![("pc", hex(pc)), ("function", function.map_or(J::Null, |f| J::Str(f.into()))),

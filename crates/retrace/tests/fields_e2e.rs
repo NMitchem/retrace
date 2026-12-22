@@ -9,10 +9,14 @@ use serde_json::{json, Value};
 /// What `explain` says of the failing assert of a mode: the text from the line that says what `left` is, and the operand of the JSON.
 struct Answer { text: Vec<String>, op: Value }
 
+fn lldb_runs() -> bool {
+    let lldb = std::process::Command::new("/usr/bin/lldb").arg("--version").stdin(std::process::Stdio::null()).output();
+    lldb.is_ok_and(|o| o.status.success() && o.stdout.starts_with(b"lldb-"))
+}
+
 /// `None`, with a line that says so, without an lldb, which `explain` asks for the operand's type.
 fn explained(program: &str, mode: &str) -> Option<Answer> {
-    let lldb = std::process::Command::new("/usr/bin/lldb").arg("--version").stdin(std::process::Stdio::null()).output();
-    if !lldb.is_ok_and(|o| o.status.success() && o.stdout.starts_with(b"lldb-")) {
+    if !lldb_runs() {
         util::announce(&format!("SKIPPED fields {mode}: lldb did not run. This gate did NOT run."));
         return None;
     }
@@ -356,5 +360,21 @@ fn a_field_of_a_constant_is_said_to_be_the_low_byte_of_it_where_it_is() {
                 assert_eq!(a.text.iter().filter(|l| **l == said).count(), 1, "{mode} {build}: {said}: {}", a.text());
             }
         }
+    }
+}
+
+/// Whether a word was one number is asked of the code that stored it. A budget that is spent on the way to that is the reason the chase stops, in C, where the
+/// word could have been a bitfield, and in Rust, where the part could have been shown.
+#[test]
+fn a_budget_spent_asking_what_a_word_was_stops_the_chase_there() {
+    if !lldb_runs() { return util::announce("SKIPPED fields a_budget_spent_asking_what_a_word_was: lldb did not run. This gate did NOT run."); }
+    for (mode, said) in [("eighth", "retrace:   5 was computed from 42 at "), ("digit", "retrace:   9 was computed from 457 at ")] {
+        let (run, trace) = util::record_dynamic_args(retrace_guest::FIELDS, &[mode]);
+        assert_eq!(run.code, 101, "the assert fails: {}", run.stderr);
+        let path = trace.to_str().unwrap();
+        let text = util::explain_under(path, util::budgets_around(path, said).0);
+        std::fs::remove_file(&trace).unwrap();
+        assert_eq!(text.iter().filter(|l| l.starts_with(util::TOO_FAR_LINE)).count(), 1, "{mode}: {}", text.join("\n"));
+        assert!(!text.iter().any(|l| l.contains("shares a byte") || l.contains(" was computed from ")), "{mode}: {}", text.join("\n"));
     }
 }

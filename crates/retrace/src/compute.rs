@@ -82,6 +82,10 @@ impl Followed {
         Followed { expected: self.expected, ..Self::byte(digit, self.digit()) }
     }
 
+    /// The number in `bytes`, for a test of what looks for its last write.
+    #[cfg(test)]
+    pub(super) fn seen(bytes: Vec<u8>) -> Self { Self::number(bytes, Some(false), false) }
+
     /// The value in `bytes`, an input's or a constant's.
     fn number(bytes: Vec<u8>, signed: Option<bool>, float: bool) -> Self {
         let mut f = Followed { shown: made::show(&bytes, signed, float, false), bytes, ty: String::new(), signed, what: if float { What::Float } else { What::Number }, expected: None, sign: None };
@@ -149,7 +153,7 @@ pub(super) enum Turn {
 
 /// The instructions that ran on one thread up to a point, one landmark's at the most, and what was asked of the recording about them. A trace that wants
 /// more of them makes the window longer, so a step is known by its position and not by its index.
-struct Window { n: usize, thread: u32, k0: u64, steps: Vec<Step>, spent: u64, short: Option<String>, unwritten: HashMap<(u64, u64), bool> }
+struct Window { n: usize, thread: u32, k0: u64, steps: Vec<Step>, short: Option<String>, unwritten: HashMap<(u64, u64), bool> }
 
 impl Window {
     fn at(&self, k: u64) -> usize { (k - self.k0) as usize }
@@ -196,6 +200,11 @@ impl Settled {
         let expected = if given.expected { ", the value the assert expected" } else { "" };
         format!("{expected}{}", self.bottom(given).map_or(String::new(), |b| format!(", {}", b.said())))
     }
+}
+
+/// What was found, or `None` where it could not be, unless the budget is why: then that is what the chase has to say.
+fn unless_refused<T>(found: Result<T, String>) -> Result<Option<T>, String> {
+    match found { Ok(found) => Ok(Some(found)), Err(why) if why.starts_with(super::TOO_FAR) => Err(why), Err(_) => Ok(None) }
 }
 
 /// The value that `c` has in `bits`, which are not none, and how many of its lowest bytes those are, where they are those.
@@ -315,8 +324,8 @@ impl Exec {
     /// to go on from, where it was made of one value in memory or parsed from text. `f` becomes what is followed there. `seen` is where the value lay on
     /// its way from there.
     pub(super) fn compute<W: Write>(&mut self, p: Point, seen: &[Seen], f: &mut Followed, went: &mut Went, out: &mut W) -> Result<Turn, String> {
-        let mut w = Window { n: p.n, thread: p.thread, k0: 0, steps: Vec::new(), spent: 0, short: None, unwritten: HashMap::new() };
-        match self.chase_window(p.n, p.k, p.thread, &mut w.spent) {
+        let mut w = Window { n: p.n, thread: p.thread, k0: 0, steps: Vec::new(), short: None, unwritten: HashMap::new() };
+        match self.chase_window(p.n, p.k, p.thread) {
             Ok((k0, steps)) => (w.k0, w.steps) = (k0, steps),
             Err(why) => return self.stop(went, why, None, out),
         }
@@ -343,7 +352,12 @@ impl Exec {
             }
         }
         let Some(live) = seed else { return self.read_from_nowhere(&mut w, p, f, went, out) };
-        let s = self.settle(&mut w, end, live, f)?;
+        let s = match self.settle(&mut w, end, live, f) {
+            Ok(s) => s,
+            // Its searches are what can find the budget spent.
+            Err(e) if e.starts_with(super::TOO_FAR) => return self.stop(went, e, None, out),
+            Err(e) => return Err(e),
+        };
         self.tell(w, end, s, f, went, out)
     }
 
@@ -377,7 +391,8 @@ impl Exec {
         match what {
             Address::Table => self.say(w, p.k, "table", Some(&address.bases), f, went, out),
             Address::Literal if !f.is_text() => self.say(w, p.k, "constant", Some(&address.bases), f, went, out),
-            _ => Ok(Turn::End),
+            // Where the window could not be made long enough to tell, that is said.
+            _ => match w.short.take() { Some(why) => self.stop(went, why, None, out), None => Ok(Turn::End) },
         }
     }
 
@@ -651,7 +666,7 @@ impl Exec {
         loop {
             let t = trace(&w.steps, w.at(end));
             if !matches!(t.end, End::Window(_)) || w.k0 == 0 || w.short.is_some() { return Ok(t); }
-            if let Err(why) = self.grow_window(w.n, w.thread, &mut w.k0, &mut w.steps, &mut w.spent) { w.short = Some(why); }
+            if let Err(why) = self.grow_window(w.n, w.thread, &mut w.k0, &mut w.steps) { w.short = Some(why); }
         }
     }
 
@@ -663,7 +678,11 @@ impl Exec {
         let mut here = None;
         for i in order {
             let (k, addr, len) = reads[i];
-            match here { None => self.reseek(w.n, k)?, Some(at) if at < k => self.sess_mut().step_insns(k - at)?, Some(_) => {} }
+            match here {
+                None => self.reseek(w.n, k)?,
+                Some(at) if at < k => { self.sess_mut().step_insns(k - at)?; self.budget.borrow_mut().charge(k - at); }
+                Some(_) => {}
+            }
             here = Some(k);
             found[i] = self.sess().read_mem(addr, len as usize).ok_or_else(|| bug(format_args!("the {len} bytes at {addr:#x} that a load read are not readable")))?;
         }
@@ -683,8 +702,11 @@ impl Exec {
                 let start = step.pc - offset;
                 loop {
                     if let Some(i) = (0..=w.at(load)).rev().find(|&i| w.steps[i].pc == start) { break (w.k(i), vec![Live { reg: crate::a64::Reg::X(1), lo: 0, hi: 8 }]); }
-                    let more = if w.k0 == 0 { Err(String::new()) } else { self.grow_window(w.n, w.thread, &mut w.k0, &mut w.steps, &mut w.spent) };
-                    if more.is_err() { return Ok((trace_back(&w.steps, 0, &[]), Address::Pointer)); }
+                    let more = if w.k0 == 0 { Err(None) } else { self.grow_window(w.n, w.thread, &mut w.k0, &mut w.steps).map_err(Some) };
+                    if let Err(why) = more {
+                        w.short = why.or(w.short.take());
+                        return Ok((trace_back(&w.steps, 0, &[]), Address::Pointer));
+                    }
                 }
             }
         };
@@ -725,13 +747,19 @@ impl Exec {
         for &size in &sizes {
             let found = match self.written_before(n, k, addr, size) {
                 Ok(found) => found,
+                // The budget is the reason there is, whatever a search before this one found.
+                Err(why) if why.starts_with(super::TOO_FAR) => return Err(why),
                 Err(why) => { refused.get_or_insert(why); continue }
             };
             let whole = match crate::explain::get_str(&found, "kind") {
                 Some("store") => self.covers(addr, size)?,
                 // How much a system call wrote is not known here: it wrote the value when the fewest bytes that hold it have the same last write.
                 Some(_) => match sizes.last() {
-                    Some(&least) if least < size => self.written_before(n, k, addr, least).is_ok_and(|l| position_of(&l) == position_of(&found)),
+                    Some(&least) if least < size => match self.written_before(n, k, addr, least) {
+                        Ok(l) => position_of(&l) == position_of(&found),
+                        Err(why) if why.starts_with(super::TOO_FAR) => return Err(why),
+                        Err(_) => false,
+                    },
                     _ => true,
                 },
                 None => true,
@@ -771,23 +799,23 @@ impl Exec {
 
     /// Whether the word of `size` bytes at `addr`, of which `bits` are followed, is known to have been one number just before `(n, k)`, and not several values
     /// side by side: one instruction computed all of it, or it was made longer from no more than those bits. A constant is one in code that was not optimised,
-    /// where each member of a struct is stored by itself. A word that was copied is what it was copied from.
-    fn was_a_number(&mut self, spent: &mut u64, (mut n, mut k): (usize, u64), (mut addr, mut size): (u64, u64), mut bits: u64) -> Result<bool, String> {
+    /// where each member of a struct is stored by itself. A word that was copied is what it was copied from. An error where the budget refused to look: that
+    /// says nothing of the word.
+    pub(super) fn was_a_number(&mut self, (mut n, mut k): (usize, u64), (mut addr, mut size): (u64, u64), mut bits: u64) -> Result<bool, String> {
         for _ in 0..CHASE_HOPS {
-            let Ok(found) = self.written_before(n, k, addr, size) else { break };
+            let Some(found) = unless_refused(self.written_before(n, k, addr, size))? else { break };
             let (Some("store"), Some((at, last)), Some(thread)) = (crate::explain::get_str(&found, "kind"), position_of(&found), crate::explain::get_u64(&found, "thread")) else { break };
             (n, k) = (at as usize, last);
-            let mut w = Window { n, thread: thread as u32, k0: 0, steps: Vec::new(), spent: *spent, short: None, unwritten: HashMap::new() };
-            let made = self.chase_window(n, k, w.thread, &mut w.spent).map(|(k0, steps)| (w.k0, w.steps) = (k0, steps));
-            *spent = w.spent;
-            if made.is_err() { break; }
+            let mut w = Window { n, thread: thread as u32, k0: 0, steps: Vec::new(), short: None, unwritten: HashMap::new() };
+            let Some((k0, steps)) = unless_refused(self.chase_window(n, k, w.thread))? else { break };
+            (w.k0, w.steps) = (k0, steps);
             let Some(Live { reg: crate::a64::Reg::X(reg), lo, .. }) = slice::stored(&w.steps[w.at(k)], addr, size) else { break };
             // All of it is 0, whatever it holds.
             if reg == 31 { return Ok(true); }
             let [word, part] = [low(8 * size as u32), bits].map(|b| b << (8 * lo));
-            let traced = self.trace_by(&mut w, k, |steps, end| trace_bits(steps, end, reg, word));
-            *spent = w.spent;
-            if traced?.end != End::Done { break; }
+            let traced = self.trace_by(&mut w, k, |steps, end| trace_bits(steps, end, reg, word))?;
+            // A window that could not be made long enough has the reason.
+            if traced.end != End::Done { return unless_refused(w.short.map_or(Ok(false), Err)).map(|_| false); }
             match slice::whole(&w.steps, w.at(k), reg, word, part, &|i| !self.is_rust(n, w.steps[i].pc)) {
                 Whole::Number => return Ok(true),
                 Whole::Constant(i) => return Ok(self.optimised(w.steps[i].pc) == Some(false)),
@@ -811,8 +839,7 @@ impl Exec {
     /// `as u16`), and otherwise the part. `false` where a part shares a byte with bits that can be another value's. The parts that are the lowest bytes of their
     /// word go to `bottoms`, with its size.
     fn uncut(&mut self, w: &mut Window, trace: &mut Trace, bottoms: &mut Vec<(Input, u64)>) -> Result<bool, String> {
-        // Looking into what a word was takes nothing from what the trace itself may go back.
-        let (mut spent, mut looked) = (0, 0);
+        let mut looked = 0;
         for part in std::mem::take(&mut trace.cut) {
             let Part { input, .. } = part;
             // A block that is copied by a SIMD&FP register is not a word: that is what a general register had of it, or else the input itself.
@@ -823,7 +850,7 @@ impl Exec {
             if size > 8 { return Ok(false); }
             let bits = bits << (8 * (input.addr - addr));
             // A register that arithmetic read as a float has one, whichever bits of it are followed: the sign of `copysign`.
-            let number = input.float || looked < CUT_MAX && { looked += 1; self.was_a_number(&mut spent, (w.n, w.k(input.at)), (addr, size), bits as u64)? };
+            let number = input.float || looked < CUT_MAX && { looked += 1; self.was_a_number((w.n, w.k(input.at)), (addr, size), bits as u64)? };
             if !number && !apart { return Ok(false); }
             if number { for have in trace.inputs.iter_mut().filter(|have| **have == input) { (have.addr, have.size) = (addr, size); } }
             else if input.addr == addr { bottoms.push((input, size)); }

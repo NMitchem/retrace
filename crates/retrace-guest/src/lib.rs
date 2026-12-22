@@ -263,6 +263,8 @@ pub const RESERVECOMMIT: &str = concat!(env!("OUT_DIR"), "/reservecommit");
 pub const WILDSTORE: &str = concat!(env!("OUT_DIR"), "/wildstore");
 pub const CARVEOUT: &str = concat!(env!("OUT_DIR"), "/carveout");
 pub const SPINLOOP: &str = concat!(env!("OUT_DIR"), "/spinloop");
+/// M67: two stores, a `gettimeofday`, and 600,000 instructions with no system call.
+pub const LONGSPIN: &str = concat!(env!("OUT_DIR"), "/longspin");
 pub const WATCHLOOP: &str = concat!(env!("OUT_DIR"), "/watchloop");
 pub const WATCHSWEEP: &str = concat!(env!("OUT_DIR"), "/watchsweep");
 pub const LLSC: &str = concat!(env!("OUT_DIR"), "/llsc");
@@ -386,6 +388,10 @@ pub const CROSSCHASE_O: &str = concat!(env!("OUT_DIR"), "/crosschase_o");
 pub const CROSSCHASE_S: &str = concat!(env!("OUT_DIR"), "/crosschase_s");
 /// M67: `CROSSCHASE` built from a changed source: what a rebuild leaves at its path.
 pub const CROSSCHASE_R: &str = concat!(env!("OUT_DIR"), "/crosschase_r");
+/// M67: two statements, `// FIRST` and `// SECOND`, that write two neighbouring fields.
+pub const SHAREDLINE: &str = concat!(env!("OUT_DIR"), "/sharedline");
+/// M67: `SHAREDLINE` built `-g -O`, where one `stp` writes both fields.
+pub const SHAREDLINE_O: &str = concat!(env!("OUT_DIR"), "/sharedline_o");
 /// M67: the addresses of a failed assert's operands, built `-g`.
 pub const OPERAND: &str = concat!(env!("OUT_DIR"), "/operand");
 /// M67: asserts under fat LTO, all `assert_eq!`.
