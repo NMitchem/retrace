@@ -472,8 +472,9 @@ fn computed(mode: &str, build: Build) -> Option<Answer> {
         let lines = step["lines"].as_array().unwrap_or_else(|| panic!("no lines: {step}"));
         assert!(lines.len() <= 4 && lines.iter().all(is_fixture), "{step}");
     }
-    let copied: Vec<&str> = run.text.iter().filter(|l| l.starts_with("retrace:   copied by ")).map(|l| l.rsplit_once(", (").unwrap().0).collect();
-    assert!(copied.windows(2).all(|w| w[0] != w[1]), "one copy said twice:\n{text}");
+    // Without the position, which is a memmove's in the one and its caller's in the other.
+    let copy = |l: &str| l.strip_prefix("retrace:   copied by ").map(|c| c.rsplit_once(", (").unwrap().0.to_string());
+    assert!(run.text.windows(2).all(|w| copy(&w[0]).is_none() || copy(&w[0]) != copy(&w[1])), "one copy said twice:\n{text}");
     let end = o.get("stopped_at").or(after.last()).unwrap_or_else(|| panic!("no step after the crossing, and no place where it stopped:\n{text}"));
     let (n, k) = position(end);
     assert_eq!(run.text.last().unwrap(), &format!("retrace:   ask: retrace debug {} --script 'goto {n} {k}; bt'", server.display()), "{text}");
