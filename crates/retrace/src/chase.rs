@@ -843,8 +843,13 @@ impl Exec {
                 }
                 crate::explain::Walk::Mem { addr: from, at: i } => {
                     if hop == CHASE_HOPS { return stuck(last, format!("it was copied more than {CHASE_HOPS} times")); }
-                    // Its bits are above what the number had before a step made it longer.
-                    if held.cut.is_some_and(|bits| u64::from(bits.first + bits.width) > 8 * whole) { return stuck(last, MAY_NOT_BE.into()); }
+                    // Some of its bits are above what the number had before a step made it longer: that step made them, and the arithmetic says of what.
+                    if held.cut.is_some_and(|bits| u64::from(bits.first + bits.width) > 8 * whole) {
+                        return match last {
+                            Some(o) => Chase::Origin(Origin { point: Some(stored), less: less.or(o.less), ..o }),
+                            None => Chase::Computed { pos: (at.0 as u64, k0 + i as u64), by: None, point: stored },
+                        };
+                    }
                     if whole < size { (size, held, less) = (whole, held.first(whole as usize), Some(Less::Whole(whole))); }
                     let load = self.chase_loc(steps[i].pc);
                     let mut found = self.last_to((at.0, k0 + i as u64), from, held);
@@ -1210,6 +1215,8 @@ impl Exec {
                                 // A store's value is followed back to the memory it was copied or read from.
                                 // One that wrote only a part of a number, where the type says how wide that is, is named with the store of the rest.
                                 let known = from_value.is_none() && string.is_none();
+                                // Where only the value says how wide it is, the store that wrote it can have written more of it.
+                                if from_value.is_some() && stored { followed = self.as_stored(followed, (sn as usize, sk), get_u64(&lw, "thread").unwrap_or(0) as u32, faddr)?; }
                                 let part = if known { self.wrote_some((n as usize, k), &lw, faddr, followed.bytes()).unwrap_or(None) } else { None };
                                 let in_parts = part.and_then(|part| self.in_parts(lw.clone(), part, faddr, followed.bytes()).unwrap_or(None));
                                 let parted = in_parts.is_some();
@@ -1218,8 +1225,12 @@ impl Exec {
                                 // The operand is itself in a receive buffer.
                                 if !stored && !parted { chase = self.chase_received(&lw, faddr, followed.bytes()); }
                                 if let Some(Chase::Bug(e)) = &chase { return Err(e.clone()); }
-                                if let Some(Chase::Origin(o)) = &chase { followed.only(o.less); }
-                                let tyname = followed.ty.clone();
+                                match &chase {
+                                    Some(Chase::Origin(o)) => followed.only(o.less),
+                                    Some(Chase::Computed { point, .. }) => followed.only(Some(Less::Whole(point.size))),
+                                    _ => {}
+                                }
+                                let tyname = if matches!(chase, Some(Chase::Origin(_))) { followed.ty.clone() } else { t.clone() };
                                 match chase {
                                     Some(Chase::Origin(o)) => {
                                         // Across a connection the read that took the bytes is the program's own: it is named first, the

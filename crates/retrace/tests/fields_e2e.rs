@@ -802,3 +802,9 @@ fn the_upper_part_of_a_number_that_was_changed_below_it_is_followed_to_the_numbe
         assert!(a.text().contains("8 is bits 8 to 31 of 2101 at "), "{build}: {}", a.text());
     }
 }
+
+/// A cast to half of the number's own width, and back: what it cut is said at its line.
+#[test]
+fn a_number_that_was_cast_to_half_of_its_width_is_followed_whole() {
+    cut("cast", &[("223695 is the low 4 bytes of 12885125583", Some((CUTS, "CAST"))), ("last write: cuts::fill", Some((CUTS, "FILL"))), ("12885125583 was computed from 2 values", Some((CUTS, "FILL")))]);
+}

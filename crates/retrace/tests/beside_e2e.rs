@@ -190,9 +190,9 @@ fn a_number_whose_lowest_bits_a_step_changed_is_followed() {
 #[test]
 fn a_number_is_made_of_all_of_the_parts_that_were_put_together() {
     for program in BUILDS {
-        for low in ["5", "300", "1000", "5000", "9998", "70000"] { is_from(program, &format!("joined 0 {low}"), "JOINED", low, &["0", low]); }
+        for low in ["5", "44", "300", "1000", "5000", "9998", "70000"] { is_from(program, &format!("joined 0 {low}"), "JOINED", low, &["0", low]); }
     }
-    for (bytes, value) in [("0 0 0 5", "5"), ("0 0 1 44", "300"), ("0 1 17 112", "70000")] {
+    for (bytes, value) in [("0 0 0 5", "5"), ("0 0 0 44", "44"), ("0 0 1 44", "300"), ("0 1 17 112", "70000")] {
         let (text, _) = explained(retrace_guest::BESIDE, &[&["turned"], bytes.split(' ').collect::<Vec<_>>().as_slice()].concat());
         assert!(says(&text, &format!("{value} was computed from "), "TURNED"), "{bytes}\n{text}");
         // One line for each of them, or for several that `explain` puts together.
@@ -213,7 +213,7 @@ fn a_comparison_of_all_that_a_register_holds_does_not_make_it_one_number() {
 #[test]
 fn a_number_that_was_written_in_parts_names_the_store_of_each() {
     for program in BUILDS {
-        for (numbers, value) in [("4 0 0", "5"), ("69999 0 0", "70000"), ("4 1 0", "4294967301")] {
+        for (numbers, value) in [("4 0 0", "5"), ("43 0 0", "44"), ("69999 0 0", "70000"), ("4 1 0", "4294967301")] {
             for mode in ["halves", "halvestyped", "halvescopied"] {
                 let (text, origin) = explained(program, &[&[mode], numbers.split(' ').collect::<Vec<_>>().as_slice()].concat());
                 assert_eq!((&origin["stopped"], chain(&origin)), (&serde_json::json!("it was written in parts"), vec![]), "{program} {mode} {value}\n{text}");
@@ -227,6 +227,31 @@ fn a_number_that_was_written_in_parts_names_the_store_of_each() {
                 assert!(lines[at + 1].starts_with("the low 4 bytes were last written by beside::set_low at "), "{program} {mode} {value}\n{text}");
                 assert!(lines.contains(&"could not follow it further: it was written in parts"), "{program} {mode} {value}\n{text}");
             }
+        }
+    }
+}
+
+/// The same number in an assert of whose operand the debug info has no type, as in the build without optimisation: only the value says how wide it is. The bytes
+/// that hold it are followed, and that a later store wrote the others is said. It wasn't.
+#[test]
+fn of_a_number_without_a_type_a_later_store_beside_it_is_said() {
+    for (numbers, value) in [("4 0 0", "5"), ("43 0 0", "44"), ("69999 0 0", "70000")] {
+        let (text, _) = explained(retrace_guest::BESIDE, &[&["halvesuntyped"], numbers.split(' ').collect::<Vec<_>>().as_slice()].concat());
+        assert!(text.contains("its type is not in the debug info"), "{value}\n{text}");
+        assert!(says(&text, "last write: beside::set_low ", "SET_LOW"), "{value}\n{text}");
+        assert!(text.lines().any(|l| l.contains("last write: beside::set_low ") && l.ends_with(", to the low 4 of the 8 bytes it was read with")), "{value}\n{text}");
+        assert!(says(&text, "computed in beside::first ", "FIRST"), "{value}\n{text}");
+    }
+}
+
+/// A question about a number that a compiler asks together with one about the number above it says nothing of how wide either is. In the optimised build the 5 of
+/// `4 0 0` was computed from 3 values, 4, 0 and 0, at the line that made the upper one.
+#[test]
+fn a_question_about_two_numbers_does_not_make_them_one() {
+    for program in BUILDS {
+        for mode in ["askboth", "askoctet", "askkey"] {
+            let text = is_from(program, &format!("{mode} 4 0 0"), "FIRST", "5", &["4"]);
+            assert!(!text.contains("beside::second"), "{program} {mode}\n{text}");
         }
     }
 }
@@ -245,9 +270,10 @@ fn a_number_that_was_cut_in_a_struct_and_moved_is_not_the_one_that_was_stored() 
     }
 }
 
-/// The function that the last write, or a temporary, is said to be computed in, where one is: `None`, or its name, which is empty where it is the store's own.
-fn maker(origin: &serde_json::Value) -> Option<&str> {
-    [&origin["last_write"]["computed"], &origin["computed"]].into_iter().find(|by| by.is_object()).map(|by| by["function"].as_str().unwrap_or(""))
+/// The function that is said to have computed the number itself, the first `computed in` before anything is said of what it was computed from.
+fn maker(text: &str) -> Option<&str> {
+    let (_, by) = text.split(" was computed from ").next()?.lines().find_map(|l| l.split_once("computed in "))?;
+    by.split(" at ").next()?.split(": ask").next()
 }
 
 /// The function that made a number is not said to have made a part of it. In the optimised build one instruction cuts the product and puts it beside another, and
@@ -257,17 +283,17 @@ fn maker(origin: &serde_json::Value) -> Option<&str> {
 fn a_part_of_a_number_was_not_computed_where_the_number_was() {
     for (mode, cut) in [("cutlow", "_beside_low"), ("cuthigh", "_beside_high"), ("cutthree", "_beside_three")] {
         for beside in ["0", "8"] {
-            let (text, origin) = explained(retrace_guest::BESIDE_O, &[mode, beside]);
-            assert_eq!(maker(&origin), Some(cut), "{mode} {beside}\n{text}");
-            let (text, origin) = explained(retrace_guest::BESIDE, &[mode, beside]);
-            assert_eq!(maker(&origin), None, "{mode} {beside}\n{text}");
+            let (text, _) = explained(retrace_guest::BESIDE_O, &[mode, beside]);
+            assert_eq!(maker(&text), Some(cut), "{mode} {beside}\n{text}");
+            let (text, _) = explained(retrace_guest::BESIDE, &[mode, beside]);
+            assert_eq!(maker(&text), None, "{mode} {beside}\n{text}");
         }
     }
     // 4294967289 is no difference of 3 and 10: the program had 18446744073709551609 for that.
-    let (text, origin) = explained(retrace_guest::BESIDE, &["below"]);
-    assert_eq!(maker(&origin), None, "{text}");
-    let (text, origin) = explained(retrace_guest::BESIDE_O, &["below"]);
-    assert_eq!(maker(&origin), Some("beside::widened"), "{text}");
+    let (text, _) = explained(retrace_guest::BESIDE, &["below"]);
+    assert_eq!(maker(&text), None, "{text}");
+    let (text, _) = explained(retrace_guest::BESIDE_O, &["below"]);
+    assert_eq!(maker(&text), Some("beside::widened"), "{text}");
 }
 
 /// What was above a number can be replaced, whatever it was, and the number is still that of the line that made it. The optimised build stores the lower half of a
@@ -277,8 +303,48 @@ fn a_number_whose_neighbour_was_replaced_is_the_one_that_was_made() {
     for (program, by) in [(retrace_guest::BESIDE, Some("beside::first")), (retrace_guest::BESIDE_O, None)] {
         for numbers in ["replaced 4 0 0", "replaced 4 3 2"] {
             let text = is_from(program, numbers, "FIRST", "5", &["4"]);
-            let (_, origin) = explained(program, &numbers.split(' ').collect::<Vec<_>>());
-            assert_eq!(maker(&origin), by, "{program} {numbers}\n{text}");
+            assert_eq!(maker(&text), by, "{program} {numbers}\n{text}");
         }
+    }
+}
+
+/// A function that sets the second of three numbers in a register made nothing of the first, whatever it put there: `bfi` for a number, and a mask for a 0. In the
+/// optimised build it was said to have computed the first.
+#[test]
+fn a_number_whose_neighbour_in_the_middle_was_replaced_was_not_computed_there() {
+    for program in BUILDS {
+        for mode in ["setmid", "ninemid", "zeromid"] {
+            for numbers in ["4 0 0", "4 3 2"] {
+                let text = is_from(program, &format!("{mode} {numbers}"), "FIRST", "5", &["4"]);
+                assert!(matches!(maker(&text), None | Some("beside::first")), "{program} {mode} {numbers}\n{text}");
+            }
+        }
+    }
+}
+
+/// The line that made a number did not make its upper part: 8 is no product of 700 and 3, which is 2100. The line that took the part is named with the number.
+#[test]
+fn the_upper_part_of_a_number_was_not_computed_where_the_number_was() {
+    for program in BUILDS {
+        for (args, value, of, marker) in [("high 700 3", "8", "bits 8 to 31 of 2100", "HIGH"), ("top 70001 700", "747", "bits 16 to 31 of 49000700", "TOP")] {
+            let (text, _) = explained(program, &args.split(' ').collect::<Vec<_>>());
+            assert_eq!(maker(&text), None, "{program} {args}\n{text}");
+            assert!(says(&text, &format!("{value} is {of} at "), marker), "{program} {args}\n{text}");
+        }
+    }
+}
+
+/// A function that takes the second of two numbers out of their register returns it as it was.
+#[test]
+fn a_number_that_was_taken_out_from_above_another_was_not_computed_there() {
+    for program in BUILDS {
+        for (numbers, value, inputs) in [("4 3 2", "5", ["3", "2"]), ("0 3 2", "5", ["3", "2"])] {
+            let text = is_from(program, &format!("got {numbers}"), "SECOND", value, &inputs);
+            assert_eq!(maker(&text), Some("beside::second"), "{program} {numbers}\n{text}");
+        }
+        // A 0 that another function put there: nothing was computed where it was taken out, and it is no part of the number that lies below it. The optimised
+        // build knows the 0, and `main` puts it there itself. It was said to be computed in the function that took it out.
+        let (text, _) = explained(program, &["gotzero", "4", "3", "2"]);
+        assert_eq!(maker(&text), (program == retrace_guest::BESIDE).then_some("_beside_empty"), "{program}\n{text}");
     }
 }

@@ -126,6 +126,12 @@ impl Followed {
         Followed { of_text: !told, ..Self::number(bytes.to_vec(), sign, false) }
     }
 
+    /// The same number in the `bytes`, of which its own are the first, where all of them are that number too.
+    pub(super) fn in_more(&self, bytes: &[u8]) -> Option<Self> {
+        let wide = Followed { of_text: true, ty: self.type_of(bytes.len()), bytes: bytes.to_vec(), ..self.clone() };
+        (bytes.starts_with(&self.bytes) && wide.bytes().holds(self.size())).then_some(wide)
+    }
+
     /// The Rust type of `size` bytes that hold the value.
     fn type_of(&self, size: usize) -> String {
         let letter = match self.what { What::Float => 'f', _ if self.shown.starts_with('-') => 'i', _ => 'u' };
@@ -1123,12 +1129,18 @@ impl Exec {
     }
 
     /// The program's own lines among the steps that computed the value, in the order they ran: those nearest to it, at most `LINES_MAX`, with the line of
-    /// `at`, which the text names. The steps beside the value, which made a number it was computed with, are not among them.
+    /// `at`, which the text names. The steps beside the value, which made a number it was computed with, are not among them, nor is one that took it out from above
+    /// another number as it was, which is a copy.
     fn lines(&self, w: &Window, s: &Settled, computing: &[usize], at: &Place) -> Vec<J> {
         let own = self.own_lines(w, computing);
         let mut found: Vec<(u64, J)> = at.line.iter().map(|l| (at.k, l.clone())).collect();
+        let copied = |i: usize| s.trace.taken.iter().filter(|t| t.at == i).any(|t| {
+            let first = Bits::of(t.bits).first;
+            first > 0 && cuts::made(&w.steps, i, t.reg, t.bits, low(first)) == cuts::How::Apart
+        });
         for &i in computing {
             if found.len() >= LINES_MAX { break; }
+            if copied(i) { continue; }
             let Some(l) = own.get(&w.steps[i].pc) else { continue };
             if found.iter().any(|(_, have)| have == l) || !(s.through.is_empty() || slice::came_from(&w.steps, i, &s.trace.parts, &s.through)) { continue; }
             found.push((w.k(i), l.clone()));

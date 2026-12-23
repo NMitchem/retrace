@@ -1272,7 +1272,7 @@ pub(crate) enum Moved {
     Computed,
     /// It cut them out of a number, and they are all that it kept of that.
     Cut,
-    /// It dropped what lay above them, and nothing says whether that was of one number with them, or it kept more of the number than they are.
+    /// It dropped or changed what lay beside them, and nothing says whether that was of one number with them, or it kept more of the number than they are.
     Unclear,
 }
 
@@ -1290,14 +1290,85 @@ pub(crate) fn moved(steps: &[Step], i: usize, to: Loc, size: u64, plain: bool) -
         };
         Move { from: Loc { reg: m.rn, off: u64::from(m.from) + off }, filled: lane.saturating_sub(off), beside, drops: true }
     } else {
-        let Some(m) = field_moved(steps, i, to, size) else { return Moved::Computed };
+        let Some(m) = field_moved(steps, i, to, size) else { return made(steps, i, to, size) };
         m
     };
     // Register 31 is the stack pointer here, whose value is an address, or the zero register.
-    if m.from.reg == Reg::X(31) || !widened(steps, i, to, m.filled, size) || m.beside && m.filled < size { return Moved::Computed; }
+    if m.from.reg == Reg::X(31) { return Moved::Computed; }
+    if !widened(steps, i, to, m.filled, size) || m.beside && m.filled < size { return made(steps, i, to, size); }
+    let (from, kept) = (m.from, size.min(m.filled));
     let plain = plain || zeros_above(steps, i, to, m.filled, size);
-    if m.same_number(steps, i, to, size, plain) { return Moved::From(m.from, size.min(m.filled)); }
-    if m.beside || m.drops { dropped(steps, i, m.from, to, (size.min(m.filled), m.filled), plain) } else { Moved::Computed }
+    // What lay below them. Of a step that took them down they are the upper part of a number, or one that lay above another.
+    let below = below(steps, i, from, kept).filter(|_| from.off > to.off);
+    match below { None | Some(Beside::Another) => {} Some(Beside::Same) => return Moved::Cut, _ => return Moved::Unclear }
+    if from.off == to.off {
+        let how = changed(steps, i, (from, to), kept, span(0, from.off) as u64);
+        if how != Moved::From(from, kept) { return how; }
+    }
+    if m.same_number(steps, i, to, size, plain) { return Moved::From(from, kept); }
+    if m.beside || m.drops { return dropped(steps, i, from, to, (kept, m.filled), plain); }
+    changed(steps, i, (from, to), kept, !(span(0, from.off + m.filled) as u64))
+}
+
+/// What step `i` did to the number in the `kept` bytes that it handed on from `from` to `to`, where it changed some of the bits `others` that lay beside those: it
+/// made another number where they are of one, and none where it changed another.
+fn changed(steps: &[Step], i: usize, (from, to): (Loc, Loc), kept: u64, others: u64) -> Moved {
+    let handed = Moved::From(from, kept);
+    let (Reg::X(r), Reg::X(rd)) = (from.reg, to.reg) else { return handed };
+    // Where it moved them, everything beside them is somewhere else.
+    let others = if from.off == to.off { others & (steps[i].x[usize::from(r)] ^ steps[i + 1].x[usize::from(rd)]) } else { others };
+    if others == 0 { return handed; }
+    let beside = if others < span(0, from.off + 1) as u64 { below(steps, i, from, kept) } else { Some(beside(steps, i, r, span(from.off, from.off + kept) as u64, others)) };
+    match beside {
+        None | Some(Beside::Another) => handed,
+        Some(Beside::Same) => Moved::Computed,
+        _ => if only_moves(steps, i) { Moved::Unclear } else { Moved::Computed },
+    }
+}
+
+/// What step `i` did where the `size` bytes that it left at `to` were not together before it, or not as they are. One that calculates made a number of them. So did
+/// one that only moves bits where it put them together, or moved them up; and where it took them out of a register that has more, only if that was one number.
+fn made(steps: &[Step], i: usize, to: Loc, size: u64) -> Moved {
+    let step = &steps[i];
+    let (Reg::X(rd), only_moves) = (to.reg, only_moves(steps, i)) else { return Moved::Computed };
+    let bits = span(to.off, to.off + size) as u64;
+    let made_of = |known: &mut dyn FnMut(u8) -> Known| needs(step.word, step.nzcv, &step.x, bits, known);
+    let Some(of) = made_of(&mut |r| known_near(steps, i, r)) else { return Moved::Computed };
+    // Zeros that the registers it read had by the code were there before it, and are its own only where it makes them whatever those hold.
+    let logical = step.word >> 24 & 0x1f == 0b0_1010;
+    let by_code = |&(r, bits): &(u8, u64)| { let Known { zeros, ones } = known_near(steps, i, r); bits & !(zeros | ones) == 0 };
+    if (only_moves || logical) && of.regs.iter().all(by_code) && steps.get(i + 1).is_some_and(|next| next.x[usize::from(rd)] & bits == 0)
+        && made_of(&mut |_| Known { zeros: 0, ones: 0 }).is_none_or(|of| !of.regs.is_empty()) { return Moved::Unclear; }
+    if !only_moves { return Moved::Computed; }
+    let (&[(r, own)], false) = (of.regs.as_slice(), of.fixed) else { return Moved::Computed };
+    let first = own.trailing_zeros();
+    if of.reads.iter().any(|read| read.moved.is_some_and(|up| i64::from(first) + i64::from(up) > 8 * to.off as i64)) { return Moved::Computed; }
+    // The lowest of them that lie together, and what lies below those and above them, in as many bits as the instruction has.
+    let end = first + (own >> first).trailing_ones();
+    let all = if step.word >> 31 == 1 { u64::MAX } else { u64::from(u32::MAX) };
+    let of = |others: u64| {
+        let t = trace_bits(steps, i, r, others);
+        let nothing = others == 0 || t.end == End::Done && by_the_code(&t) && step.x[usize::from(r)] & others == 0;
+        (!nothing).then(|| beside(steps, i, r, own & low(end), others))
+    };
+    match [of(all & low(first)), of(all & !own & !low(end))] {
+        [None, None] => Moved::Computed,
+        sides if sides.contains(&Some(Beside::Same)) => Moved::Computed,
+        _ => Moved::Unclear,
+    }
+}
+
+/// Whether step `i` only moves bits, masks them or puts them in: a bitfield instruction, `extr`, `movk`, a reversal, or `and`, `orr` or `bic` with a constant.
+fn only_moves(steps: &[Step], i: usize) -> bool {
+    let (w, both) = (steps[i].word, steps[i].word >> 29 & 3);
+    let constant = |at: u32| { let r = (w >> at & 31) as u8; r == 31 || { let Known { zeros, ones } = known_near(steps, i, r); zeros | ones == u64::MAX } };
+    match w >> 23 & 0x3f {
+        0b10_0100 => both != 2,
+        0b10_0101 => both == 3,
+        0b10_0110 | 0b10_0111 => true,
+        _ if w >> 24 & 0x1f == 0b0_1010 => both != 2 && (constant(5) || constant(16)),
+        _ => w & 0x7fff_f000 == 0x5ac0_0000,
+    }
 }
 
 /// The same for a step that handed the lowest `filled` bytes at `from` on to `to`, among them the `size` that are followed, and dropped what lay above those: a
@@ -1305,9 +1376,9 @@ pub(crate) fn moved(steps: &[Step], i: usize, to: Loc, size: u64, plain: bool) -
 fn dropped(steps: &[Step], i: usize, from: Loc, to: Loc, (size, filled): (u64, u64), plain: bool) -> Moved {
     let Reg::X(r) = from.reg else { return Moved::From(from, size) };
     let was = steps[i].x[usize::from(r)] >> (8 * from.off);
-    // Nothing was there to drop: it put bits of its own above the number.
-    if nothing_above(was, from.off, filled, plain) { return Moved::Computed; }
     let upper = !(span(0, from.off + filled) as u64);
+    // Nothing was there to drop: it put bits of its own above the number.
+    if nothing_above(was, from.off, filled, plain) { return changed(steps, i, (from, to), size, upper); }
     // What it kept are the same bits in both registers.
     let kept = was & byte_mask(filled);
     match beside(steps, i, r, span(from.off, from.off + size) as u64, upper) {
@@ -1318,17 +1389,26 @@ fn dropped(steps: &[Step], i: usize, from: Loc, to: Loc, (size, filled): (u64, u
 }
 
 /// Whether nothing says which step made the bytes that are followed, the `size` at `from`, of which the store at step `i` wrote a register's first `bytes`: that
-/// held more above them, of one number with them. A store of fewer bytes than the register has is as silent as a load that reads fewer than were stored: a cast
+/// held more beside them, of one number with them. A store of fewer bytes than the register has is as silent as a load that reads fewer than were stored: a cast
 /// and a sum that is too large for its type are the same instruction. What the store itself dropped has to be known to be another number.
 pub(crate) fn cut_in_memory(steps: &[Step], i: usize, from: Loc, (size, bytes): (u64, u64), plain: bool) -> bool {
     let more = |filled: u64| above_after(steps, i, from, (size, filled), plain);
-    more(bytes - from.off).is_some_and(|a| a != Beside::Another) || more(size) == Some(Beside::Same)
+    more(bytes - from.off).is_some_and(|a| a != Beside::Another) || more(size) == Some(Beside::Same) || below(steps, i, from, size) == Some(Beside::Same)
 }
 
-/// Whether the register that step `i - 1` left the `size` followed bytes at `at` in holds more above them that can be of one number with them: a step after it
-/// changed that number.
+/// Whether the register that step `i - 1` left the `size` followed bytes at `at` in holds more beside them that can be of one number with them: a step after it
+/// changed that number, or took a part of it.
 pub(crate) fn cut_later(steps: &[Step], i: usize, at: Loc, size: u64, plain: bool) -> bool {
-    i < steps.len() && above_after(steps, i, at, (size, size), plain).is_some_and(|a| a != Beside::Another)
+    i < steps.len() && [above_after(steps, i, at, (size, size), plain), below(steps, i, at, size)].iter().flatten().any(|a| *a != Beside::Another)
+}
+
+/// What lies below the `size` bytes at `at` of a register, just before step `i`, is of. `None` for the lowest of it, and for bytes that the code put there, a field
+/// that it set or the zeros above a number: the step that put them there made them, whatever lies below.
+fn below(steps: &[Step], i: usize, at: Loc, size: u64) -> Option<Beside> {
+    let (Reg::X(r), 1..) = (at.reg, at.off) else { return None };
+    let own = span(at.off, at.off + size) as u64;
+    let t = trace_bits(steps, i, r, own);
+    (t.end != End::Done || !by_the_code(&t)).then(|| beside(steps, i, r, own, span(0, at.off) as u64))
 }
 
 /// Whether the number in the `filled` bytes at `at`, which step `i` filled, has its highest bit set and zeros above it up to the `size` that are followed: it is no
@@ -1381,7 +1461,7 @@ fn below_zero(n: u64, off: u64, filled: u64) -> Option<bool> {
 fn nothing_above(n: u64, off: u64, filled: u64, plain: bool) -> bool { below_zero(n, off, filled).is_some_and(|below| !(below && plain)) }
 
 /// `moved` for a general register that integer data processing wrote: a field put beside others, an extension, or a mask or a sum that leaves the lowest bytes as
-/// they are. A field that is taken down out of a word is a step of its own, and so is what a comparison or a shift by a register chose.
+/// they are, or a part that is taken down out of the word. What a comparison or a shift by a register chose is a step of its own.
 fn field_moved(steps: &[Step], i: usize, to: Loc, size: u64) -> Option<Move> {
     let step = &steps[i];
     if !matches!(to.reg, Reg::X(r) if computes_x(step.word, r)) || step.word >> 24 & 0x1f == 0b1_1010 { return None; }
@@ -1392,7 +1472,7 @@ fn field_moved(steps: &[Step], i: usize, to: Loc, size: u64) -> Option<Move> {
         let of = made_of(to.off, to.off + n).filter(|of| of.handed(span(to.off, to.off + n) as u64).is_some())?;
         let &[(reg, bits)] = of.regs.as_slice() else { return None };
         let off = u64::from(bits.trailing_zeros() / 8);
-        if off > to.off || u128::from(bits) != span(off, off + n) { return None; }
+        if u128::from(bits) != span(off, off + n) { return None; }
         // Above them the step makes zeros, or copies of the last bit.
         if n < size && !made_of(to.off + n, to.off + size)?.regs.iter().all(|&of| of == (reg, 1 << (8 * (off + n) - 1))) { return None; }
         let above = made_of(to.off + n, 8)?.regs;
@@ -1401,7 +1481,7 @@ fn field_moved(steps: &[Step], i: usize, to: Loc, size: u64) -> Option<Move> {
         // A mask or a constant in a register is no other number; the one that `movk` has is.
         let another = |&(r, bits): &(u8, u64)| { let Known { zeros, ones } = known(r); r != reg && bits & !(zeros | ones) != 0 };
         let movk = step.word & 0x7f80_0000 == 0x7280_0000;
-        let beside = movk || above.iter().any(another) && (nothing || above.iter().all(|(r, _)| *r != reg));
+        let beside = (movk || above.iter().any(another)) && (nothing || above.iter().all(|(r, _)| *r != reg));
         Some(Move { from: Loc { reg: Reg::X(reg), off }, filled: n, beside, drops })
     })
 }
@@ -2371,20 +2451,41 @@ impl Walk<'_> {
         }
     }
 
-    /// The places of the number that `d` is, by the last ordered comparison of it with a constant before step `d.at`: how many digits it has decides how a
-    /// formatter goes on, and that asks for all of it. A division of a number that is known to be small reads fewer of its bits, and one digit needs none. A
-    /// comparison for equality says nothing: a compiler asks with one whether each of several numbers in a register is what it should be.
+    /// The places of the number that `d` is, by the ordered comparisons of it with powers of ten before step `d.at`: how many digits it has decides how a
+    /// formatter goes on, and that asks for all of it. A division of a number that is known to be small reads fewer of its bits, and one digit needs none. It takes
+    /// two with different powers, or one of a register that the code had narrowed. A comparison for equality says nothing: a compiler asks with one whether each
+    /// of several numbers in a register is what it should be.
     fn compared(&mut self, d: Digits) -> Option<Vec<HeldIn>> {
-        let (from, left) = self.handed_from(d.at, d.reg);
+        let (from, _) = self.handed_from(d.at, d.reg);
+        // The last such comparison: where, of what, in how many bits, and with which limit.
+        let mut last: Option<(Digits, u32, u64)> = None;
         for at in (d.at.saturating_sub(COMPARED_BEFORE)..d.at).rev() {
             let Some((reg, with)) = compares(self.steps[at].word) else { continue };
             let bits = 8 * width_of(self.steps[at].word) as u32;
             let Some(whole) = self.exactly(at, reg, bits, 0, d.value) else { continue };
+            let (came, left) = self.handed_from(at, reg);
             // One of another number that is as high says nothing of this one.
-            if !self.ordered(at, d.at) || self.handed_from(at, reg).0 != from || with.is_some_and(|rm| self.constant(at, rm, bits).is_none()) { continue; }
-            return Some(self.places(Digits { bits: bits.min(left), read: true, ..whole })).filter(|p| !p.is_empty());
+            if came != from || !self.ordered(at, d.at) { continue; }
+            let Some(limit) = self.count_of_digits(at, with, bits) else { continue };
+            // The code took a part of the register for it: that says how wide it is.
+            let narrowed = left < bits;
+            let bits = bits.min(left);
+            match last {
+                None if narrowed => return Some(self.places(Digits { bits, read: true, ..whole })).filter(|p| !p.is_empty()),
+                Some((whole, wide, other)) if other != limit => return Some(self.places(Digits { bits: bits.min(wide), read: true, ..whole })).filter(|p| !p.is_empty()),
+                Some(_) => {}
+                None => last = Some((whole, bits, limit)),
+            }
         }
         None
+    }
+
+    /// Which power of ten step `at` compares with, or with one less than which, as one does that counts digits. One such comparison can be two questions about two
+    /// numbers in a register, that a compiler asks as one; with two different powers it is one number.
+    fn count_of_digits(&mut self, at: usize, with: Option<u8>, bits: u32) -> Option<u64> {
+        let word = self.steps[at].word;
+        let limit = match with { Some(rm) => self.constant(at, rm, bits)?, None => u64::from(word >> 10 & 0xfff) << (12 * (word >> 22 & 1)) };
+        (1..=19).map(|e| 10u64.pow(e)).find(|&ten| limit == ten || limit == ten - 1)
     }
 
     /// Where the number in `reg` at step `at` was before the steps that only passed its low bits on: the step that wrote it there, none for one before the window,
@@ -5537,39 +5638,51 @@ mod tests {
     }
 
     #[test]
-    fn a_number_is_all_that_a_formatter_compared_before_it_took_a_digit() {
+    fn a_number_is_all_that_a_formatter_compared_with_two_powers_of_ten_before_it_took_a_digit() {
         // ldr w8, [x1]; ldr w9, [x1, #4]; orr x0, x8, x9, lsl #32: a number of 64 bits, put together of two, or two numbers in one register
         let two = |n: u64| Seq::new(&[(1, 0x9000)]).then(0xb940_0028, &[(8, n)]).then(0xb940_0429, &[(9, 0)]).then(0xaa09_8100, &[(0, n)]);
         // and w12, w0, #0xf; orr w0, w12, #0x30
         let digit = |s: Seq, n: u64| s.then(0x1200_0c0c, &[(12, n)]).then(0x321c_0580, &[(0, 0x30 | n)]);
         let from = |s: Seq| traced_on(digit(s, 5), 0, 5).map(|(at, live)| (at, live.hi));
         assert_eq!(from(two(5)), Some((1, 4)), "nothing says that it is one, and its lower half was loaded by itself");
+        // cmp x0, #999; b.hi, which is the first question of two.
+        let first = |n: u64| two(n).then(0xf10f_9c1f, &[]).then(0x5400_0048, &[]);
+        // One question can be about both numbers, as one of a compiler's for `m == 0 && n < 10` is.
+        assert_eq!(from(first(5)), Some((1, 4)));
         // cmp x0, #9 and cmp w0, #9, then b.ls, b.hi, b.lo, b.hs, b.lt, b.gt, or cset w3, hi
         for used in [0x5400_0049u32, 0x5400_0048, 0x5400_0043, 0x5400_0042, 0x5400_004b, 0x5400_004c, 0x1a9f_97e3] {
             let set: &[(u8, u64)] = if used == 0x1a9f_97e3 { &[(3, 0)] } else { &[] };
-            assert_eq!([0xf100_241fu32, 0x7100_241f].map(|cmp| from(two(5).then(cmp, &[]).then(used, set))), [Some((3, 8)), Some((1, 4))], "{used:08x}");
+            let asked = |s: Seq, cmp: u32| from(s.then(cmp, &[]).then(used, set));
+            assert_eq!([0xf100_241fu32, 0x7100_241f].map(|cmp| (asked(first(5), cmp), asked(two(5), cmp))), [(Some((3, 8)), Some((1, 4))), (Some((1, 4)), Some((1, 4)))], "{used:08x}");
         }
         // mov x9, #9; cmp x0, x9; b.hi
-        assert_eq!(from(two(5).then(0xd280_0129, &[(9, 9)]).then(0xeb09_001f, &[]).then(0x5400_0048, &[])), Some((3, 8)));
+        assert_eq!(from(first(5).then(0xd280_0129, &[(9, 9)]).then(0xeb09_001f, &[]).then(0x5400_0048, &[])), Some((3, 8)));
+        // It counts digits with two different powers of ten: not with cmp x0, #1000, which is the same one, nor with #7 or #0x2ff
+        for other in [0xf10f_a01fu32, 0xf100_1c1f, 0xf10b_fc1f] { assert_eq!(from(first(5).then(other, &[]).then(0x5400_0048, &[])), Some((1, 4)), "{other:08x}"); }
+        // mov x9, #-1; cmp x0, x9; b.hi
+        assert_eq!(from(first(5).then(0x9280_0009, &[(9, u64::MAX)]).then(0xeb09_001f, &[]).then(0x5400_0048, &[])), Some((1, 4)));
         // A comparison for equality is of all that lies in the register: cmp x0, #4 with b.eq, b.ne, cset w3, eq; and cbz x0; tst x0, x0 with b.eq
-        for equal in [&[(0xf100_101fu32, 0u64), (0x5400_0040, 0)][..], &[(0xf100_101f, 0), (0x5400_0041, 0)], &[(0xf100_101f, 0), (0x1a9f_17e3, 1)], &[(0xb400_0040, 0)], &[(0xea00_001f, 0), (0x5400_0040, 0)]] {
-            let s = equal.iter().fold(two(5), |s, &(word, sets)| s.then(word, if sets == 1 { &[(3, 0)] } else { &[] }));
+        for equal in [&[(0xf100_101fu32, 0u64), (0x5400_0040, 0)][..], &[(0xf100_101f, 0), (0x5400_0041, 0)], &[(0xf100_101f, 0), (0x1a9f_17e3, 1)], &[(0xb400_0040, 0)], &[(0xea00_001f, 0), (0x5400_0040, 0)],
+            // cmp x0, #10; b.eq, which is with a power of ten
+            &[(0xf100_281f, 0), (0x5400_0040, 0)]] {
+            let s = equal.iter().fold(first(5), |s, &(word, sets)| s.then(word, if sets == 1 { &[(3, 0)] } else { &[] }));
             assert_eq!(from(s), Some((1, 4)), "{equal:x?}");
         }
-        // The last one counts: cmp x0, #999; b.hi; cmp w0, #9; b.hi. And one of another number doesn't: cmp x9, #9; b.hi
-        assert_eq!(from(two(5).then(0xf10f_9c1f, &[]).then(0x5400_0048, &[]).then(0x7100_241f, &[]).then(0x5400_0048, &[])), Some((1, 4)));
-        assert_eq!(from(two(5).then(0xf100_253f, &[]).then(0x5400_0048, &[])), Some((1, 4)));
-        // What is taken of it afterwards narrows it: cmp x0, #9; b.hi; and w0, w0, #0xff or mov w0, w0
-        assert_eq!([0x1200_1c00u32, 0x2a00_03e0].map(|cut| from(two(5).then(0xf100_241f, &[]).then(0x5400_0048, &[]).then(cut, &[(0, 5)]))), [Some((1, 1)), Some((1, 4))]);
+        // One of another number is none of this one's, though it is as high: ldr w10, [x1, #8]; cmp x10, #9; b.hi
+        assert_eq!(from(first(5).then(0xb940_082a, &[(10, 5)]).then(0xf100_255f, &[]).then(0x5400_0048, &[])), Some((1, 4)));
+        // What the formatter takes of it afterwards says nothing: cmp x0, #9; b.hi; and w0, w0, #0xff, or #0xffff as it does to divide by 100, or mov w0, w0
+        for cut in [0x1200_1c00u32, 0x1200_3c00, 0x2a00_03e0] { assert_eq!(from(first(5).then(0xf100_241f, &[]).then(0x5400_0048, &[]).then(cut, &[(0, 5)])), Some((3, 8)), "{cut:08x}"); }
+        // What was taken of it before does, and then one is enough: and w0, w0, #0xffff; cmp x0, #9; b.hi
+        assert_eq!(from(two(5).then(0x1200_3c00, &[(0, 5)]).then(0xf100_241f, &[]).then(0x5400_0048, &[])), Some((1, 2)));
         for m in [0u64, 3] {
             // The formatter of a u16 compares what it masked, and takes the digit of what it was given: and w10, w0, #0xffff; mov x8, x0; cmp w10, #10; b.lo; and w12, w8, #0xf
             let up = m << 16;
             let s = packed(5, m).then(0x1200_3c0a, &[(10, 5)]).then(0xaa00_03e8, &[(8, up | 5)]).then(0x7100_295f, &[]).then(0x5400_0043, &[]);
             assert_eq!(traced_on(s.then(0x1200_0d0c, &[(12, 5)]).then(0x321c_0580, &[(0, 0x35)]), 0, 5), Some((2, Live { reg: X(8), lo: 0, hi: 2 })), "beside {m}");
         }
-        // Below 1000 the division of it reads 16 bits: cmp x0, #9; b.ls; ubfx w11, w0, #2, #14; mov w10, #5243; mul w11, w11, w10; lsr w11, w11, #17; mov w10, #100;
+        // Below 1000 the division of it reads 16 bits: cmp x0, #999; b.hi; cmp x0, #9; b.ls; ubfx w11, w0, #2, #14; mov w10, #5243; mul w11, w11, w10; lsr w11, w11, #17; mov w10, #100;
         // msub w12, w11, w10, w0; mov w10, #10; udiv w13, w12, w10; msub w12, w13, w10, w12; orr w0, w12, #0x30
-        let hundred = two(300).then(0xf100_241f, &[]).then(0x5400_0049, &[]).then(0x5302_3c0b, &[(11, 75)]).then(0x5282_8f6a, &[(10, 5243)]).then(0x1b0a_7d6b, &[(11, 393_225)]).then(0x5311_7d6b, &[(11, 3)])
+        let hundred = first(300).then(0xf100_241f, &[]).then(0x5400_0049, &[]).then(0x5302_3c0b, &[(11, 75)]).then(0x5282_8f6a, &[(10, 5243)]).then(0x1b0a_7d6b, &[(11, 393_225)]).then(0x5311_7d6b, &[(11, 3)])
             .then(mov(10, 100), &[(10, 100)]).then(0x1b0a_816c, &[(12, 0)]).then(mov(10, 10), &[(10, 10)]).then(0x1aca_098d, &[(13, 0)]).then(0x1b0a_b1ac, &[(12, 0)]).then(0x321c_0580, &[(0, 0x30)]);
         assert_eq!(traced_on(hundred, 0, 300), Some((3, Live { reg: X(0), lo: 0, hi: 8 })));
     }

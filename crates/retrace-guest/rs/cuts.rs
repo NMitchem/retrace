@@ -30,6 +30,7 @@
 //   cuts evenlow  the same (EVENLOW) of the first of two numbers in a register
 //   cuts amid     201, stored in 8 bytes (CODE) of which the ones above it were then written by themselves (REST), and moved as one word
 //   cuts odd      8, the upper part (UPPER) of 2101, which is 2100 with its lowest bit set (ODD): nothing says that it was one number
+//   cuts cast     223695, the lower half (CAST) of a product, in a u64
 use std::hint::black_box;
 
 #[repr(C)] #[derive(Clone, Copy)] struct Sum { all: u64, other: u64 }
@@ -76,11 +77,12 @@ fn pause() { println!("."); } // a system call
 #[inline(never)] fn rest(p: &mut Parts) { p.b = 2; p.c = 1; } // REST
 #[inline(never)] fn status(p: &Parts) -> u16 { p.a } // STATUS
 #[inline(never)] fn odd(n: &u32) -> u32 { *n | 1 } // ODD
+#[inline(never)] fn cast(s: &Sum) -> Row { Row { id: 1, n: s.all as u32 as u64 } } // CAST
 
 fn main() {
     let mode = std::env::args().nth(1).unwrap();
     let mut s = black_box(Sum { all: 0, other: 7 });
-    let (a, b) = match mode.as_str() { "short" | "parts" => (70001, 3), "masked" | "keep8" | "loaded" => (700, 3), "pack" | "packhi" | "over" | "written" => (4295041861, 3), "signed" => (8589934585, 1), _ => (1037, 4) };
+    let (a, b) = match mode.as_str() { "short" | "parts" => (70001, 3), "masked" | "keep8" | "loaded" => (700, 3), "pack" | "packhi" | "over" | "written" | "cast" => (4295041861, 3), "signed" => (8589934585, 1), _ => (1037, 4) };
     let (a, b) = (black_box(a), black_box(b));
     fill(&mut s, a, b);
     pause();
@@ -114,6 +116,7 @@ fn main() {
         "evenlow" => { let p = black_box(both(&black_box(6), &black_box(6))); pause(); let n = black_box(evenlow(*black_box(&p))); pause(); assert_eq!(n, 5, "the even one"); return }
         "amid" => { let mut p = black_box(Parts { a: 9, b: 9, c: 9 }); code(&mut p, &black_box(200)); rest(&mut p); pause(); let all = black_box([Parts { a: 1, b: 1, c: 1 }, p, Parts { a: 3, b: 3, c: 3 }, Parts { a: 4, b: 4, c: 4 }]); let all = black_box(all); let text = status(&all[1]).to_string(); pause(); assert_eq!(text, "x", "the first"); return }
         "odd" => { let n = black_box(times(black_box(700), black_box(3))); pause(); let n = black_box(odd(black_box(&n))); let n = black_box(upper(black_box(&n))); pause(); assert_eq!(n, 5, "without the byte"); return }
+        "cast" => cast(&s),
         _ => panic!("no such mode: {}", mode),
     };
     let row = black_box(row);

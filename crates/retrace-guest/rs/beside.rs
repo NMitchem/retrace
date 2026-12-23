@@ -11,13 +11,19 @@
 //! - `key`, `keyby`, `keykept`: a `u64` with a number in each half is added to, and its lower half is written as text.
 //! - `even`, `odd`, `flipped`, `fours`: a step changes only the lowest bits of a number.
 //! - `joined`: a `u64` that is put together of its two halves. `turned`: a `u32` of its four bytes.
-//! - `halves`, `halvestyped`, `halvescopied`: a `u64` that is written as two `u32`, the lower first.
+//! - `halves`, `halvestyped`, `halvescopied`: a number of 64 bits that is written as two `u32`, the lower first. `halvesuntyped`: the same for an assert of which
+//!   the debug info of the build without optimisation has no type.
+//! - `askboth`, `askoctet`, `askkey`: a digit is written by hand after a question about the number and the one above it, which an optimised build asks with one
+//!   comparison: of two `u32`, two `u8`, and a key of 64 bits with a limit.
 //! - `framed`: a number that is read one byte too early out of a block of 24, so that its lowest byte is the end of what lies before it.
 //! - `widened`: the upper half of an `i64` that an `i32` was widened to, which is its sign.
 //! - `copied`: two `u32`, each stored by itself and copied together, the first of which is written as text.
 //! - `aligned`, `scaled`, `apart`, `plus`: a number is made of the two halves of a word that one addition made. `apart` has the upper from somewhere else.
 //! - `cutlow`, `cuthigh`, `cutthree`: a product of 64 bits is cut and put in a struct with others, the lower of two, the upper, and the first of three.
 //! - `replaced`: the second of the `pair` is replaced by a 9.
+//! - `setmid`, `ninemid`, `zeromid`: the second of three numbers in one register is replaced, by another, by a 9 and by a 0, and the first is gone on with.
+//! - `high`, `top`: the upper 24 bits, or 16, of a product that is kept in memory.
+//! - `got`: the second of the `pair`, that a function takes out of the register and returns; `gotzero`: the same after another function has set it to 0.
 //! - `below`: a difference below zero, of 64 bits, is cut to 32 and widened again.
 //! - `rounded`: one number of 64 bits, of which the low half is used.
 use std::hint::black_box;
@@ -200,6 +206,31 @@ fn set_high(p: &mut Halves, v: &[u32]) {
 #[inline(never)]
 fn whole(p: &Halves) -> i64 { unsafe { *(p as *const Halves as *const i64) } }
 
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct TwoOctets { n: u8, m: u8 }
+
+#[inline(never)]
+extern "C" fn two_octets(v: &Vec<u32>) -> TwoOctets {
+    let (n, m) = (first(v) as u8, second(v) as u8);
+    TwoOctets { n, m }
+}
+
+#[inline(never)]
+extern "C" fn ask_both(p: Pair, to: &mut [u8; 8]) -> usize {
+    if p.m == 0 && p.n < 10 { to[0] = b'0' + p.n as u8; 1 } else { 0 }
+}
+
+#[inline(never)]
+extern "C" fn ask_octet(p: TwoOctets, to: &mut [u8; 8]) -> usize {
+    if p.m < 3 { to[0] = b'0' + p.n; 1 } else { 0 }
+}
+
+#[inline(never)]
+extern "C" fn ask_key(key: u64, to: &mut [u8; 8]) -> usize {
+    if key < 0x3_0000_0007 { to[0] = b'0' + key as u8; 1 } else { 0 }
+}
+
 #[inline(never)]
 fn frame(w: &mut [u8; 24], n: &u32, f: &[u8; 16]) {
     w[..8].copy_from_slice(&u64::from(*n).to_le_bytes());
@@ -266,6 +297,69 @@ extern "C" fn beside_three(n: u64, m: u16, o: u32) -> Three {
 #[inline(never)]
 extern "C" fn beside_replaced(mut p: Pair) -> Pair {
     p.m = 9; // REPLACED
+    p
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Mid { n: u32, m: u16, o: u16 }
+
+#[inline(never)]
+extern "C" fn mid(v: &Vec<u32>) -> Mid {
+    let n = first(v);
+    Mid { n, m: v[1] as u16, o: v[2] as u16 }
+}
+
+#[no_mangle]
+#[inline(never)]
+extern "C" fn beside_set(mut t: Mid, m: u16) -> Mid {
+    t.m = m; // SETMID
+    t
+}
+
+#[no_mangle]
+#[inline(never)]
+extern "C" fn beside_nine(mut t: Mid) -> Mid {
+    t.m = 9; // NINEMID
+    t
+}
+
+#[no_mangle]
+#[inline(never)]
+extern "C" fn beside_zero(mut t: Mid) -> Mid {
+    t.m = 0; // ZEROMID
+    t
+}
+
+#[inline(never)]
+fn product(a: u32, b: u32) -> u32 {
+    a.wrapping_mul(b) // PRODUCT
+}
+
+#[inline(never)]
+fn put(to: &mut u32, n: u32) { *to = n; }
+
+#[inline(never)]
+fn high(n: &u32) -> u32 {
+    *n >> 8 // HIGH
+}
+
+#[inline(never)]
+fn top(n: &u32) -> u16 {
+    (*n >> 16) as u16 // TOP
+}
+
+#[no_mangle]
+#[inline(never)]
+extern "C" fn beside_second(p: Pair) -> u64 {
+    u64::from(p.m) // GOT
+}
+
+/// Sets the second number to 0, in the optimised build with the instruction that widens the first.
+#[no_mangle]
+#[inline(never)]
+extern "C" fn beside_empty(mut p: Pair) -> Pair {
+    p.m = 0; // EMPTY
     p
 }
 
@@ -353,6 +447,22 @@ fn main() {
             assert_eq!(p.n, 5, "{} {}", p.m, p.o)
         }
         "replaced" => { let p = black_box(beside_replaced(pair(&v))); println!("kept"); assert_eq!(p.n, 99, "{}", p.m) }
+        "setmid" | "ninemid" | "zeromid" => {
+            let t = mid(&v);
+            let t = black_box(match mode.as_str() { "setmid" => beside_set(t, black_box(9)), "ninemid" => beside_nine(t), _ => beside_zero(t) });
+            println!("kept");
+            assert_eq!(t.n, 99, "{} {}", t.m, t.o)
+        }
+        "high" | "top" => {
+            let mut n = 0;
+            put(black_box(&mut n), product(v[0], v[1]));
+            println!("kept");
+            let part = black_box(if mode == "high" { high(black_box(&n)) } else { top(black_box(&n)).into() });
+            println!("taken");
+            assert_eq!(part, 99)
+        }
+        "got" => { let n = black_box(beside_second(pair(&v))); println!("kept"); assert_eq!(n, 99) }
+        "gotzero" => { let n = black_box(beside_second(black_box(beside_empty(pair(&v))))); println!("kept"); assert_eq!(n, 99) }
         "below" => { let n = black_box(widened(narrowed(taken(black_box(3), black_box(10))))); println!("kept"); assert_eq!(n, 5) }
         "inc" => assert_eq!(inc(quad(&v)), "99"),
         "inckept" => { let q = quad(&v); println!("kept"); assert_eq!(inc(*black_box(&q)), "99") }
@@ -371,7 +481,10 @@ fn main() {
         "fours" => assert_eq!(fours(&v), "99"),
         "joined" => assert_eq!(joined(&v), "99"),
         "turned" => { let b: Vec<u8> = black_box(v.iter().map(|&b| b as u8).collect()); println!("bytes"); assert_eq!(turned(&b), "99") }
-        "halves" | "halvestyped" | "halvescopied" => {
+        "askboth" => { let mut b = [0; 8]; let n = ask_both(pair(&v), &mut b); assert_eq!(String::from_utf8_lossy(&b[..n]).into_owned(), "9") }
+        "askoctet" => { let mut b = [0; 8]; let n = ask_octet(two_octets(&v), &mut b); assert_eq!(String::from_utf8_lossy(&b[..n]).into_owned(), "9") }
+        "askkey" => { let (mut b, p) = ([0; 8], pair(&v)); let n = ask_key(u64::from(p.m) << 32 | u64::from(p.n), &mut b); assert_eq!(String::from_utf8_lossy(&b[..n]).into_owned(), "9") }
+        "halves" | "halvestyped" | "halvesuntyped" | "halvescopied" => {
             let mut p = black_box(Halves([7; 2]));
             set_low(&mut p, &v);
             set_high(&mut p, &v);
@@ -380,6 +493,7 @@ fn main() {
             match mode.as_str() {
                 "halves" => assert_eq!(n.to_string(), "99"),
                 "halvestyped" => assert_eq!(n, 99),
+                "halvesuntyped" => assert_eq!(n as u64, 99),
                 _ => { let k = black_box(n); println!("copied"); assert_eq!(black_box(k).to_string(), "99") }
             }
         }

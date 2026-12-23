@@ -235,6 +235,8 @@ pub fn walk(steps: &[Step], end: usize, from: From, v: u64, bits: Bits, mut most
                     Insn::Load { regs, base, .. } => {
                         if let Some((_, o, b)) = laid_out(regs).into_iter().find(|&(r, ..)| r == Reg::X(reg)) {
                             let Some(ea) = effective_address(&insn, &step.x) else { return (None, None) };
+                            // Of a longer number the load left the lower part, and the zeros above it.
+                            if first == 0 && width > 8 * b as u32 && result & !low(8 * b as u32) == 0 { width = 8 * b as u32; }
                             if first + width > 8 * b as u32 { return (None, None); }
                             most = most.min(8 * b as u32 - first);
                             place = Place::Memory { addr: ea.wrapping_add(o) + u64::from(first / 8), bit: first % 8, read: Some((i, 8 * b as u32 - first)) };
@@ -246,6 +248,7 @@ pub fn walk(steps: &[Step], end: usize, from: From, v: u64, bits: Bits, mut most
                         if rm == 31 { return (None, None); }
                         let word = had(rm);
                         if *bytes == 4 {
+                            if first == 0 { width = width.min(32); }
                             if first + width > 32 { return (None, None); }
                             // The number alone was left of what the register had.
                             if first == 0 && same(v, width, result, 64) && !same(v, width, word, 64) {
@@ -319,6 +322,18 @@ mod tests {
     fn walk(steps: &[Step], end: usize, from: From, v: u64, width: u32, most: u32) -> (Option<Met>, Option<(usize, u32)>) { super::walk(steps, end, from, v, Bits { first: 0, width }, most) }
 
     const NOP: u32 = 0xd503_201f;
+    /// A number of 8 bytes that was cut to 4 of them on the way: `n as u32 as u64`, by a move and by a load, whose upper half is zeros and is of the number.
+    #[test]
+    fn a_number_that_was_cut_to_half_of_its_own_width_is_said_to_be() {
+        let word = 12_885_125_583;
+        let cut = |size| Some((size, word, 32, Did::Cut(How::One)));
+        let met = |w: &[Step], from| walk(w, w.len() - 1, from, 223_695, 64, 64).0.map(|m| (m.at, m.word, m.kept, m.did));
+        // mov w9, w8; and str x8, [x7]; ldr w9, [x7]
+        assert_eq!(met(&after(How::One, word, &[(0x2a08_03e9, Some((9, 223_695)))]), From::Register(9)), cut(At::Step(3)));
+        assert_eq!(met(&after(How::One, word, &[(0xf900_00e8, None), (0xb940_00e9, Some((9, 223_695)))]), From::Register(9)), cut(At::Step(4)));
+        assert_eq!(met(&after(How::Apart, 3 << 32 | 223_695, &[(0x2a08_03e9, Some((9, 223_695)))]), From::Register(9)), None, "the first of two members");
+    }
+
     /// ldr x1, [x6]; ldr x2, [x6, #8]; and then mul x8, x1, x2; or two sums side by side, add w4, w1, #1; add w5, w2, #1; orr x8, x4, x5, lsl #32; or ldr x8, [x6, #16].
     const OPERANDS: [(u32, Option<(u8, u64)>); 2] = [(0xf940_00c1, Some((1, 70001))), (0xf940_04c2, Some((2, 3)))];
     const MUL: u32 = 0x9b02_7c28;
