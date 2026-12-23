@@ -302,6 +302,27 @@ fn a_number_without_a_type_that_was_stored_byte_by_byte_names_the_stores() {
     }
 }
 
+/// Whether `text` names the fixture's line `marker` anywhere.
+fn names(text: &str, marker: &str) -> bool { text.contains(&format!("beside.rs:{}", marker_line(marker))) }
+
+/// A number that a mask took out of a word can have three bytes. The line that stored the 0 above them, the last of the four, wrote nothing of it: it was named as
+/// its last write, `to the high byte of the 4 bytes of the number`.
+#[test]
+fn a_number_of_three_bytes_was_not_written_by_the_line_that_stored_the_byte_above_it() {
+    for program in BUILDS {
+        for (mode, own, other) in [("packet", "PUT_LEN", "PUT_SEQ"), ("pixel", "COLOUR", "ALPHA")] {
+            for above in ["0", "5"] {
+                let (text, _) = said_of(program, &[mode, "70001", above]);
+                assert!(text.contains("70001") && !names(&text, other), "{program} {mode} {above}\n{text}");
+                assert!(above == "0" || names(&text, own), "{program} {mode} {above}\n{text}");
+            }
+        }
+        // A word that one line stored is followed through a socket all the same, however few of its bytes the number needs.
+        let (text, _) = said_of(program, &["masked", "70001"]);
+        assert!(says(&text, "copied by beside::set_colour ", "COLOUR") && text.contains("parsed from the text \"70001\""), "{program}\n{text}");
+    }
+}
+
 /// Where the chase stops before it knows what the assert line stored, that is all that is said: whether the value was computed there, or is in memory elsewhere too,
 /// is not known. Here it is what a system call returned.
 #[test]

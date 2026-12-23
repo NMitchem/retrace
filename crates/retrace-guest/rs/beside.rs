@@ -27,6 +27,9 @@
 //!   code.
 //! - `page`, `fraction`: what lies above zeros in a product, that a mask left there or a shift put there, and that is kept in memory.
 //! - `pushed`, `length`: a number that is read from bytes that were stored one by one, the lowest first, or the highest.
+//! - `packet`: the length of a packet, three bytes that another line's number follows, is read with that one as four and masked. `pixel`: the same of the colour of
+//!   a pixel, that is stored as four bytes before the fourth is stored again.
+//! - `masked`: a word that one line stored is sent through a socket, and its lower three bytes are written as text.
 //! - `parent`: the id of the parent process, which nothing in the program made.
 //! - `got`: the second of the `pair`, that a function takes out of the register and returns; `gotzero`: the same after another function has set it to 0.
 //! - `below`: a difference below zero, of 64 bits, is cut to 32 and widened again.
@@ -373,6 +376,42 @@ fn put_length(to: &mut [u8], n: u32) {
     to[1] = n as u8; // LENGTH_LOW
 }
 
+#[inline(never)]
+fn put_len(to: &mut Vec<u8>, n: u32) {
+    to.extend_from_slice(&[n as u8, (n >> 8) as u8, (n >> 16) as u8]); // PUT_LEN
+}
+
+#[inline(never)]
+fn put_seq(to: &mut Vec<u8>, n: u8) {
+    to.push(n); // PUT_SEQ
+}
+
+#[inline(never)]
+fn length(b: &[u8]) -> u32 {
+    use std::convert::TryInto;
+    u32::from_le_bytes(b[..4].try_into().unwrap()) & 0xff_ffff
+}
+
+#[inline(never)]
+fn set_colour(to: &mut [u8; 4], n: u32) {
+    *to = n.to_le_bytes(); // COLOUR
+}
+
+#[inline(never)]
+fn set_alpha(to: &mut [u8; 4], n: u8) {
+    to[3] = n; // ALPHA
+}
+
+#[repr(C, align(4))]
+struct Colour([u8; 4]);
+
+impl Colour {
+    fn word(&self) -> &u32 { unsafe { &*(self as *const Colour as *const u32) } }
+}
+
+#[inline(never)]
+fn colour(p: &u32) -> u32 { *p & 0xff_ffff }
+
 extern "C" {
     fn getppid() -> i32;
 }
@@ -549,6 +588,25 @@ fn main() {
         }
         "pushed" => { use std::convert::TryInto; let mut b = Vec::with_capacity(8); push_each(&mut b, v[0]); println!("kept"); assert_eq!(u64::from_le_bytes(b[..8].try_into().unwrap()), 99) }
         "length" => { let mut b = vec![0; 8]; put_length(&mut b, v[0]); println!("kept"); assert_eq!(u16::from_be_bytes([b[0], b[1]]) as usize, 99) }
+        "packet" => { let mut b = Vec::with_capacity(8); put_len(&mut b, v[0]); put_seq(&mut b, v[1] as u8); println!("kept"); assert_eq!(length(black_box(&b)).to_string(), "99") }
+        "pixel" => {
+            let mut p = black_box(Colour([0; 4]));
+            set_colour(&mut p.0, v[0]);
+            set_alpha(&mut p.0, v[1] as u8);
+            println!("kept");
+            assert_eq!(colour(p.word()).to_string(), "99")
+        }
+        "masked" => {
+            use std::io::{Read, Write};
+            let (mut from, mut to) = std::os::unix::net::UnixStream::pair().unwrap();
+            let mut b = black_box([0; 4]);
+            set_colour(&mut b, v[0]);
+            from.write_all(&b).unwrap();
+            let mut p = black_box(Colour([0; 4]));
+            to.read_exact(&mut p.0).unwrap();
+            println!("read");
+            assert_eq!(colour(p.word()).to_string(), "99")
+        }
         "parent" => assert_eq!(unsafe { getppid() }, 0), // PARENT
         "askoctet" => { let mut b = [0; 8]; let n = ask_octet(two_octets(&v), &mut b); assert_eq!(String::from_utf8_lossy(&b[..n]).into_owned(), "9") }
         "askkey" => { let (mut b, p) = ([0; 8], pair(&v)); let n = ask_key(u64::from(p.m) << 32 | u64::from(p.n), &mut b); assert_eq!(String::from_utf8_lossy(&b[..n]).into_owned(), "9") }

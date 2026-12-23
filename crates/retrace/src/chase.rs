@@ -835,10 +835,8 @@ impl Exec {
                     // A store to what can lie above the number did not write it, where nothing says how many of the bytes are its own: the last write to fewer that
                     // hold it is looked for then.
                     let (read, mut later) = (size, None);
-                    for fewer in [4, 2, 1] {
+                    for fewer in held.fewer() {
                         let Ok((lw, Some(_))) = &found else { break };
-                        if held.of_text.is_none() { break; }
-                        if fewer >= size || !held.holds(fewer) { continue; }
                         later = later.or(position_of(lw));
                         (size, held, less) = (fewer, held.first(fewer as usize), Some(Less::Whole(fewer)));
                         found = self.last_to((at.0, k0 + i as u64), from, held);

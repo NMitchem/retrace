@@ -62,6 +62,13 @@ impl<'a> Kept<'a> {
         size as usize == self.bytes.len() || number(size as usize).is_some_and(|n| Some(n) == number(self.bytes.len()))
     }
 
+    /// The counts below its own that hold the number too, largest first: those that a type has, and the fewest of all. That one can be three, or five to seven, where
+    /// the code took the number out of a word, and what is above it is another's then, a 0 too.
+    pub fn fewer(self) -> Vec<u64> {
+        let holding: Vec<u64> = (1..self.bytes.len() as u64).rev().filter(|&n| self.holds(n)).collect();
+        holding.iter().copied().filter(|n| n.is_power_of_two() || Some(n) == holding.last()).collect()
+    }
+
     /// Only its first `n` bytes.
     pub fn first(self, n: usize) -> Kept<'a> { Kept { bytes: &self.bytes[..n.min(self.bytes.len())], ..self } }
 
@@ -186,6 +193,27 @@ mod tests {
         assert_eq!(holding(&(-5i32).to_le_bytes(), Some(true)), [1, 2, 4]);
         assert_eq!(holding(&200u32.to_le_bytes(), Some(true)), [2, 4], "whose first byte is -56");
         assert_eq!(holding(&5u64.to_le_bytes(), None), [8]);
+    }
+
+    /// Among the counts that are tried is always the fewest that holds the number, whose highest byte is its own: a store that wrote only what is above that one is
+    /// another's. Of a number that needs three bytes four were the fewest that were tried, and the 0 in the fourth passed for a part of it.
+    #[test]
+    fn the_fewest_bytes_that_hold_a_number_are_among_those_tried() {
+        let fewer = |bytes: &[u8], of_text| Kept { bytes, cut: None, of_text, plain: false }.fewer();
+        assert_eq!(fewer(&70001u32.to_le_bytes(), Some(false)), [3]);
+        assert_eq!(fewer(&70001u64.to_le_bytes(), Some(false)), [4, 3]);
+        for need in 1..=8 {
+            let (least, most) = (1u64 << (8 * (need - 1)), u64::MAX >> (64 - 8 * need));
+            for n in [least, most] {
+                let tried = fewer(&n.to_le_bytes(), Some(false));
+                assert_eq!(tried.last().copied().unwrap_or(8), need, "{n:#x}");
+                assert!(tried.iter().all(|&n| n == need || n.is_power_of_two()), "{n:#x}: {tried:?}");
+            }
+        }
+        assert_eq!(fewer(&(-70001i64).to_le_bytes(), Some(true)), [4, 3]);
+        assert_eq!(fewer(&(-40000i32).to_le_bytes(), Some(true)), [3], "whose third byte is all sign, and in two it is 25536");
+        assert_eq!(fewer(&5u64.to_le_bytes(), Some(false)), [4, 2, 1]);
+        assert_eq!(fewer(&5u64.to_le_bytes(), None), [], "a type said how many it has");
     }
 
     fn not_held(r: Result<(), String>) -> bool { r == Err(MAY_NOT_BE.to_string()) }

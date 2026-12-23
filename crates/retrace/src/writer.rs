@@ -220,7 +220,7 @@ impl Exec {
     pub(super) fn in_parts(&mut self, lw: J, part: Bytes, addr: u64, held: Kept) -> Result<Option<J>, String> {
         let size = held.bytes.len() as u64;
         // The fewest bytes that hold it are its own, however wide it is.
-        let wide = held.of_text.is_none() || ![4, 2, 1].into_iter().any(|fewer| fewer < size && held.holds(fewer));
+        let wide = held.fewer().is_empty();
         let (Some((n, k)), true, true, Some((first, last))) = (position_of(&lw), held.all(), wide, part.run()) else { return Ok(None) };
         let mut rest: Option<((u64, u64), J, Vec<u64>)> = None;
         for (from, len) in part.others(size) {
