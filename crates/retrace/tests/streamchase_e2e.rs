@@ -730,15 +730,16 @@ fn stream_ops(trace: &Path) -> Vec<(u64, retrace_core::StreamOp, Vec<u8>)> {
 
 /// A run of `killchild`: the program kills its child as soon as it has read what the child sent. The kill can reach the child's recorder after the kernel took
 /// the bytes and before the send is in the recording, which then ends inside that write (once in 64 runs, four at a time). Nothing was recorded there that a
-/// chase could name, so such a run is made again.
+/// chase could name, so such a run is made again, and says so.
 fn record_a_killed_child(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
-    for _ in 0..5 {
+    for run in 1..=3 {
         let (dir, root, mut kids) = record_with_peers("killchild", tag);
         assert_eq!(kids.len(), 1, "the killed child's recording is kept: {kids:?}");
         if !only_connection(&kids[0]).writes.is_empty() { return (dir, root, kids.remove(0)); }
         let _ = std::fs::remove_dir_all(&dir);
+        util::announce(&format!("killchild ({tag}), run {run} of 3: the child was killed before its send was in its recording"));
     }
-    panic!("in five runs, no recording of the killed child holds its send")
+    panic!("in three runs, no recording of the killed child holds its send")
 }
 
 /// A child its program killed right after it sent: its recording is kept, its stream index holds the send at offset 0 with the bytes the

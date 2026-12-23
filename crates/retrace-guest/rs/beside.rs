@@ -349,6 +349,28 @@ fn top(n: &u32) -> u16 {
     (*n >> 16) as u16 // TOP
 }
 
+#[inline(never)]
+fn of_eight(n: &u32) -> u32 {
+    *n / 8 // OF_EIGHT
+}
+
+// Zeros below a number: a mask left them there, or a shift put them there.
+#[inline(never)]
+fn masked(n: u64) -> u64 { n & !0xffff }
+
+#[inline(never)]
+fn page(n: &u64) -> u64 {
+    *n >> 16 // PAGE
+}
+
+#[inline(never)]
+fn fixed(n: u64) -> u64 { n << 16 }
+
+#[inline(never)]
+fn fraction(n: &u64) -> u64 {
+    *n >> 8 // FRACTION
+}
+
 #[no_mangle]
 #[inline(never)]
 extern "C" fn beside_second(p: Pair) -> u64 {
@@ -453,11 +475,19 @@ fn main() {
             println!("kept");
             assert_eq!(t.n, 99, "{} {}", t.m, t.o)
         }
-        "high" | "top" => {
+        "high" | "highof" | "top" | "eight" => {
             let mut n = 0;
-            put(black_box(&mut n), product(v[0], v[1]));
+            put(black_box(&mut n), if mode == "highof" { product(700, 3) } else { product(v[0], v[1]) });
             println!("kept");
-            let part = black_box(if mode == "high" { high(black_box(&n)) } else { top(black_box(&n)).into() });
+            let part = black_box(match mode.as_str() { "top" => top(black_box(&n)).into(), "eight" => of_eight(black_box(&n)), _ => high(black_box(&n)) });
+            println!("taken");
+            assert_eq!(part, 99)
+        }
+        "page" | "fraction" => {
+            let (n, mut made) = (beside_made(v[0].into(), v[1].into()), 0);
+            *black_box(&mut made) = if mode == "page" { masked(n) } else { fixed(n) };
+            println!("kept");
+            let part = black_box(if mode == "page" { page(black_box(&made)) } else { fraction(black_box(&made)) });
             println!("taken");
             assert_eq!(part, 99)
         }

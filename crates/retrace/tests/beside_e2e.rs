@@ -280,10 +280,19 @@ fn a_number_that_was_cut_in_a_struct_and_moved_is_not_the_one_that_was_stored() 
     }
 }
 
-/// The function that is said to have computed the number itself, the first `computed in` before anything is said of what it was computed from.
+/// The function that is said to have computed the number itself, the first `computed in` before anything is said of what it was computed from, or the place
+/// where a `computed at` names no function.
 fn maker(text: &str) -> Option<&str> {
-    let (_, by) = text.split(" was computed from ").next()?.lines().find_map(|l| l.split_once("computed in "))?;
+    let by = text.split(" was computed from ").next()?.lines().find_map(|l| ["computed in ", "computed at "].iter().find_map(|form| Some(l.split_once(form)?.1)))?;
     by.split(" at ").next()?.split(": ask").next()
+}
+
+#[test]
+fn who_made_a_number_is_read_from_each_form_of_the_line() {
+    for (line, by) in [
+        ("retrace:     computed in a::b at /w/a.rs:3", Some("a::b")), ("retrace:     computed in a::b", Some("a::b")), ("retrace:     computed at /w/a.rs:3", Some("/w/a.rs:3")),
+        ("retrace:   left was computed in a::b at /w/a.rs:3: ask: retrace debug t", Some("a::b")), ("retrace:   5 was computed from 4 at /w/a.rs:3\nretrace:     computed in a::b", None),
+    ] { assert_eq!(maker(line), by, "{line}"); }
 }
 
 /// The function that made a number is not said to have made a part of it. In the optimised build one instruction cuts the product and puts it beside another, and
@@ -336,7 +345,29 @@ fn a_number_whose_neighbour_in_the_middle_was_replaced_was_not_computed_there() 
 #[test]
 fn the_upper_part_of_a_number_was_not_computed_where_the_number_was() {
     for program in BUILDS {
-        for (args, value, of, marker) in [("high 700 3", "8", "bits 8 to 31 of 2100", "HIGH"), ("top 70001 700", "747", "bits 16 to 31 of 49000700", "TOP")] {
+        for (args, value, of, marker) in [
+            ("high 700 3", "8", "bits 8 to 31 of 2100", "HIGH"), ("top 70001 700", "747", "bits 16 to 31 of 49000700", "TOP"),
+            // The same product of two numbers that are in the code: it was said to have made the 8.
+            ("highof 0", "8", "bits 8 to 31 of 2100", "HIGH"),
+        ] {
+            let (text, _) = explained(program, &args.split(' ').collect::<Vec<_>>());
+            assert_eq!(maker(&text), None, "{program} {args}\n{text}");
+            assert!(says(&text, &format!("{value} is {of} at "), marker), "{program} {args}\n{text}");
+        }
+    }
+    // A division by 8 is one of its own, or in the optimised build a shift by three bits, whose result begins inside the lowest byte: `product` was named for it.
+    let (text, _) = explained(retrace_guest::BESIDE, &["eight", "700", "3"]);
+    assert!(maker(&text) == Some("beside::of_eight") && says(&text, "262 was computed from 2100 ", "OF_EIGHT"), "{text}");
+    let (text, _) = explained(retrace_guest::BESIDE_O, &["eight", "700", "3"]);
+    assert!(maker(&text).is_none() && says(&text, "262 is bits 3 to 31 of 2100 at ", "OF_EIGHT"), "{text}");
+}
+
+/// Zeros below a number don't say that it was put up there. The function that left them there with a mask, or put them there by a shift of another length, was said
+/// to have made what a second one took out: 5 of 0x50000, and 5 * 256 of 5 << 16.
+#[test]
+fn a_part_above_zeros_was_not_computed_where_the_zeros_were_made() {
+    for program in BUILDS {
+        for (args, value, of, marker) in [("page 110779 3", "5", "bits 16 to 63 of 327680", "PAGE"), ("fraction 5 1", "1280", "bits 8 to 63 of 327680", "FRACTION")] {
             let (text, _) = explained(program, &args.split(' ').collect::<Vec<_>>());
             assert_eq!(maker(&text), None, "{program} {args}\n{text}");
             assert!(says(&text, &format!("{value} is {of} at "), marker), "{program} {args}\n{text}");

@@ -1296,6 +1296,14 @@ mod tests {
             let w = steps(&[0xf940_010a, made, word, 0xb900_0009], |i, x| (x[10], x[3], x[9]) = (0x52, if i > 1 { 0x53 } else { 0 }, if i > 2 { if word == 0x1200_0c69 { 3 } else { 5 } } else { 0 }));
             assert_eq!(super::walk(&w, 3, 0x7000, 4, &mut Vec::new()), Ok((expected, 4)), "{word:08x}, after {made:08x}");
         }
+        // By a constant that is in a register: ldr x3, [x8]; movn x11, #0xff, lsl #16; and x9, x3, x11; or movz x11, #0xff, lsl #16; bic x9, x3, x11; str x9, [x0]
+        for (movz, mask, word) in [(0x92a0_1febu32, !0xff_0000u64, 0x8a0b_0069u32), (0xd2a0_1feb, 0xff_0000, 0x8a2b_0069)] {
+            let w = steps(&[0xf940_0103, movz, word, 0xf900_0009], |i, x| (x[3], x[11], x[9]) = (if i > 0 { 0x5_0708 } else { 0 }, if i > 1 { mask } else { 0 }, if i > 2 { 0x0708 } else { 0 }));
+            assert_eq!(super::walk(&w, 3, 0x7000, 2, &mut Vec::new()), Ok((Walk::Unclear { at: 2 }, 2)), "{word:08x}");
+        }
+        // One byte of four that were read and turned round: ldr w3, [x8]; rev w9, w3
+        let w = steps(&[0xb940_0103, 0x5ac0_0869, 0xd503_201f], |i, x| (x[3], x[9]) = (if i > 0 { 0x0102_0300 } else { 0 }, if i > 1 { 0x0003_0201 } else { 0 }));
+        assert_eq!(crate::slice::moved(&w, 1, Loc { reg: Reg::X(9), off: 2 }, 1, false), crate::slice::Moved::Unclear);
         // ldr x10, [x8]; add x3, x10, #1, which is -7; <word>; <load>; str x9, [x0]: in 8 bytes it is 4294967289, which only the word made; a 4-byte number is -7
         for (word, load, plain) in [(0x2a03_03e9u32, 0xd503_201fu32, true), (0xb900_0be3, 0xb940_0be9, true), (0xb900_0be3, 0xb980_0be9, false)] {
             let minus_7 = -7i64 as u64;

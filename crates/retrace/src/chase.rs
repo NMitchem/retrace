@@ -812,7 +812,8 @@ impl Exec {
             if own < size { (size, held, less) = (own, held.first(own as usize), Some(Less::Whole(own))); }
             match w {
                 crate::explain::Walk::Computed { at: i } | crate::explain::Walk::Unclear { at: i } => {
-                    let sure = matches!(w, crate::explain::Walk::Computed { .. });
+                    // A step that made the whole number did not make the part of it that is followed.
+                    let sure = matches!(w, crate::explain::Walk::Computed { .. }) && held.all();
                     let by = sure.then(|| Computed { at: self.chase_loc(steps[i].pc), lined: self.has_line(&steps, i) });
                     return match last {
                         // The value the last writer stored was made here: its line, when that is not the store's own.
