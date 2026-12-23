@@ -4,7 +4,7 @@
 //! record runs natively after one line saying why.
 //!
 //! Every limit here is on the user's time, so it is measured on the monotonic clock (`tool::Since`), never by counting
-//! the short sleeps between two `try_wait` polls: macOS stretches those, at background priority more than 50 times. A
+//! the short sleeps between two `try_wait` polls: macOS stretches those, at background priority about 20 times. A
 //! recording's age is measured against the newest one, since clippy denies `SystemTime::now` (determinism).
 use std::ffi::OsStr;
 use std::os::unix::process::{CommandExt, ExitStatusExt};

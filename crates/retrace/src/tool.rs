@@ -3,9 +3,10 @@
 //! each run is bounded: on the deadline the child is killed and the caller degrades with `<tool> timed out after N s`.
 //!
 //! The deadline is a time on the monotonic clock (`Since`), looked at between `try_wait` polls with a short sleep
-//! between them. It was once a count of those sleeps, and macOS stretches a short sleep, a little on a busy Mac and more
-//! than 50 times for a process at background priority: 60 s came to about an hour. stdout and stderr are drained by their own threads, so a child that writes more than a pipe holds is never
-//! blocked by its own output. (`std::thread::Thread` is denied for the recorder; this is presentation code, and the
+//! between them. It was once a count of those sleeps, and macOS stretches a short sleep, a little on a busy Mac and about
+//! 20 times for a process at background priority (10 ms took 205 ms): 60 s came to 20 minutes. stdout and stderr are
+//! drained by their own threads, so a child that writes more than a pipe holds is never blocked by its own output.
+//! (`std::thread::Thread` is denied for the recorder; this is presentation code, and the
 //! spawn builder is not the denied type, as in `demangle.rs`.)
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
@@ -211,15 +212,15 @@ mod tests {
         }
     }
 
-    /// macOS stretches a short sleep, more than 50 times for a process at background priority. The limit is a time on
+    /// macOS stretches a short sleep, about 20 times for a process at background priority. The limit is a time on
     /// the clock, so a wait whose sleeps run over still ends at it. The clock and the sleep here are the test's own.
     #[test]
     fn a_wait_ends_at_its_limit_however_long_its_sleeps_take() {
         let now = std::cell::Cell::new(Duration::ZERO);
         let limit = Duration::from_secs(60);
-        let got: Option<()> = wait_until(limit, || now.get(), |d| now.set(now.get() + 50 * d), || None);
+        let got: Option<()> = wait_until(limit, || now.get(), |d| now.set(now.get() + 20 * d), || None);
         assert_eq!(got, None);
-        assert!(now.get() >= limit && now.get() <= limit + 50 * TICK, "{:?}", now.get());
+        assert!(now.get() >= limit && now.get() <= limit + 20 * TICK, "{:?}", now.get());
     }
 
     /// Told once when the run is still going after the given time, and not at all when it has ended by then.

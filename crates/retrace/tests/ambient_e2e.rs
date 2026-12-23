@@ -206,7 +206,7 @@ fn hung_explain(front: &[&str], secs: &str) -> Option<(Bounded, std::time::Durat
     Some((r, took))
 }
 
-/// A process at background priority has its short sleeps stretched more than 50 times over, so a limit counted in
+/// A process at background priority has its short sleeps stretched about 20 times over, so a limit counted in
 /// sleeps does not hold there: 5 s of them came to minutes.
 #[test]
 fn explain_at_background_priority_still_ends_at_its_limit() {
