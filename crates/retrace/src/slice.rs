@@ -37,6 +37,8 @@ impl Bits {
     pub fn from(self, word: u64) -> u64 { word.checked_shr(self.first).unwrap_or(0) & low(self.width) }
     /// The fewest bytes, of a size that a number has, that hold as many bits.
     pub fn bytes(self) -> u64 { u64::from(self.width.div_ceil(8)).next_power_of_two() }
+    /// Whether they are whole bytes.
+    pub fn is_bytes(self) -> bool { self.first.is_multiple_of(8) && self.width.is_multiple_of(8) }
 }
 
 /// Memory the value was computed from: loaded at step `at`. When the trace ends in `Done` or `Window`, no step before `at`
@@ -2045,6 +2047,18 @@ pub fn cleared_below(steps: &[Step], trace: &Trace, load: usize, (n, size): (u64
     trace.trail.iter().chain(&trace.kept).any(|&i| {
         let w = steps[i].word;
         i > load && w & 0x7f80_0000 == 0x1200_0000 && logical_immediate(w).trailing_zeros() == first && (steps[i].x[(w >> 5 & 31) as usize] ^ n) & byte_mask(size) == 0
+    })
+}
+
+/// Whether a sum, a product or the like on the way of the value had all of the number `n`, which the step `at` made or loaded, in a register: that is what it calculated with,
+/// however few of its bits went on.
+pub fn calculated_with(steps: &[Step], trace: &Trace, at: usize, n: u64) -> bool {
+    trace.trail.iter().filter(|&&i| i > at && adds_up(steps[i].word)).any(|&i| {
+        let (step, all) = (&steps[i], low(8 * width_of(steps[i].word) as u32));
+        sources(step.word, step.nzcv).is_some_and(|of| of.into_iter().any(|r| r != 31 && step.x[usize::from(r)] & all == n && {
+            let t = trace_bits(steps, i, r, all);
+            t.trail.contains(&at) || t.inputs.iter().any(|input| input.at == at)
+        }))
     })
 }
 

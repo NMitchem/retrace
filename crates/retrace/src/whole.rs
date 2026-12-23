@@ -2,7 +2,8 @@
 //!
 //! A value that is made of nothing but the code's own numbers is said to be `computed from` those only where the list has each of them. The number that an
 //! instruction has in itself (the 1 of `x + 1`) is not in a trace, and where it was used once the line shows it; in a loop it was used as often as that ran, and a
-//! list without it (`4 was computed from 0`) is wrong. What this does not know is not whole.
+//! list without it (`4 was computed from 0`) is wrong. What this does not know is not whole. It judges code that isn't optimised: an optimising compiler works some of the
+//! program's numbers out, and has others in their place, so no list of its constants is given at all.
 
 use std::collections::HashMap;
 
@@ -28,16 +29,13 @@ pub fn is_whole(steps: &[Step], trace: &Trace, listed: &[u64], zero: bool) -> bo
     // An address went into it, or it is made of zeros alone, and what an instruction added to them is all there is to say.
     if !trace.bases.is_empty() || !zero && listed.iter().all(|&v| v == 0) { return false; }
     let mut ran: HashMap<u64, usize> = HashMap::new();
-    let (mut long, mut upper) = (false, false);
     for i in arithmetic(steps, trace) {
         let word = steps[i].word;
-        // Division by a constant, as a compiler has it: the upper part of a product with a number that is not in the program.
-        long |= word & 0x7f60_0000 == 0x1b20_0000 && word >> 31 == 1;
-        upper |= word & 0xbfc0_fc00 == 0x9340_fc00 && word >> 16 & 0x3f >= 32;
         let own = match own(word) {
             Own::Unknown if !trace.kept.contains(&i) => return false,
             // Four equal bytes are made by one multiplication, by 0x01010101, and each is the byte as it was.
-            Own::Factor if trace.kept.contains(&i) => Own::None,
+            Own::Factor if trace.kept.contains(&i) && !shifts_by(word) => Own::None,
+            Own::Factor if shifts_by(word) => if amount(steps, i).is_none_or(|of| is_listed(steps, &of, listed)) { Own::None } else { return false },
             Own::Factor if left_out(steps, trace, i).is_some_and(|out| out.iter().all(|&(r, v)| v == 0 && (listed.contains(&0) || !is_the_codes(steps, i, r)) || v != 0 && listed.contains(&v))) => Own::None,
             Own::Factor => return false,
             own => own,
@@ -49,7 +47,7 @@ pub fn is_whole(steps: &[Step], trace: &Trace, listed: &[u64], zero: bool) -> bo
             if *times > 1 { return false; }
         }
     }
-    !(long && upper)
+    true
 }
 
 /// The class of `word`, an instruction of integer arithmetic.
@@ -73,12 +71,35 @@ fn own(word: u32) -> Own {
     }
 }
 
-/// The numbers that a product or a quotient has of the code and that `trace` leaves out: what is multiplied by a power of two is traced as if it were shifted.
+/// Whether the word shifts or turns a register by as many bits as another one says.
+fn shifts_by(word: u32) -> bool { word >> 24 & 0x1f == 0b1_1010 && word >> 21 & 7 == 0b110 && word >> 30 & 1 == 0 && word >> 10 & 0x3f >= 0b00_1000 }
+
+/// What the number that step `i` shifts by was made of; `None` where it shifts by nothing.
+fn amount(steps: &[Step], i: usize) -> Option<Trace> {
+    let (word, rm) = (steps[i].word, (steps[i].word >> 16 & 31) as u8);
+    (rm != 31 && steps[i].x[usize::from(rm)] & u64::from(bits_of(word) - 1) != 0).then(|| trace_bits(steps, i, rm, low(bits_of(word))))
+}
+
+/// The constants that a number of bits to shift by was made of. The 0 of 0 - 3, which is how the code turns to the left by 3, is none.
+fn amounts(steps: &[Step], trace: &Trace) -> Vec<Constant> { constants(steps, trace).into_iter().filter(|c| c.value != 0).collect() }
+
+/// Whether such a number is made of constants that are `listed`, and of nothing that an instruction has in itself but a mask, which can have left it as it was.
+fn is_listed(steps: &[Step], trace: &Trace, listed: &[u64]) -> bool {
+    let (found, own_of) = (amounts(steps, trace), |i: usize| own(steps[i].word));
+    by_the_code(trace) && !found.is_empty() && found.iter().all(|c| listed.contains(&c.value))
+        && arithmetic(steps, trace).into_iter().all(|i| own_of(i) == Own::None || own_of(i) == Own::Number && !changed(steps, trace, i))
+}
+
+/// The numbers that a product, a quotient or a shift has of the code and that `trace` leaves out: what is multiplied by a power of two is traced as if it were shifted.
 pub fn factors(steps: &[Step], trace: &Trace) -> Vec<Constant> {
-    let products = trace.trail.iter().filter(|&&i| !trace.kept.contains(&i) && own(steps[i].word) == Own::Factor);
+    let shifts = trace.trail.iter().filter(|&&i| shifts_by(steps[i].word)).filter_map(|&i| amount(steps, i)).filter_map(|of| match amounts(steps, &of).as_slice() { &[one] => Some(one), _ => None });
+    let products = trace.trail.iter().filter(|&&i| !trace.kept.contains(&i) && !shifts_by(steps[i].word) && own(steps[i].word) == Own::Factor);
     let of = |&i: &usize| left_out(steps, trace, i).into_iter().flatten().filter(|&(r, v)| v != 0 && r != 31).map(move |(r, _)| (i, r));
     let found = |(i, r): (usize, u8)| constants(steps, &trace_bits(steps, i, r, low(bits_of(steps[i].word))));
-    products.flat_map(of).filter_map(|of| match found(of).as_slice() { &[one] => Some(one), _ => None }).collect()
+    let mut all: Vec<Constant> = products.flat_map(of).filter_map(|of| match found(of).as_slice() { &[one] => Some(one), _ => None }).collect();
+    // One that a loop shifted by each time is one number of the code's, and one that was calculated with too is in the trace.
+    for c in shifts { if all.iter().chain(&constants(steps, trace)).all(|had| had.at != c.at) { all.push(c); } }
+    all
 }
 
 /// Whether the 0 in a register was put there by the code, and no step computed it.
@@ -263,13 +284,6 @@ mod tests {
         assert_eq!(whole(&[(0, mov(8, 5), Some((8, 5))), (4, 0xb900_03ff, None), (8, 0xb940_03e9, Some((9, 0))), (12, 0x1b09_7d00, Some((0, 0)))]), (vec![5], false));
         // mov w8, #5; mov w9, #3; lsl w0, w8, w9
         assert_eq!(whole(&[(0, mov(8, 5), Some((8, 5))), (4, mov(9, 3), Some((9, 3))), (8, 0x1ac9_2100, Some((0, 40)))]), (vec![5, 3], true));
-    }
-
-    #[test]
-    fn a_number_that_the_compiler_divides_by_is_none_of_the_programs() {
-        // mov w8, #700; mov w9, #0x4925; movk w9, #0x2492, lsl #16; umull x8, w8, w9; lsr x0, x8, #32
-        let nine = 0x2492_4925u64;
-        assert!(!whole(&[(0, mov(8, 700), Some((8, 700))), (4, mov(9, 0x4925), Some((9, 0x4925))), (8, 0x72a4_9249, Some((9, nine))), (12, 0x9ba9_7d08, Some((8, 700 * nine))), (16, 0xd360_fd00, Some((0, (700 * nine) >> 32)))]).1);
     }
 
     #[test]

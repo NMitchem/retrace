@@ -393,7 +393,7 @@ impl Settled {
                 }
                 // The code has an i16 of -29006 as 36530, and that can be what the program has: it is as wide as the number that was made of it, or as what went on of it.
                 let short = |own: u32| matches!(own, 8 | 16 | 32) && own < all && value >> (own - 1) == 1;
-                let went_on = self.trace.parts.get(&at).map(|&bits| Bits::of(bits)).filter(|bits| bits.first == 0).map(|bits| bits.width);
+                let went_on = self.trace.parts.get(&at).filter(|&&bits| bits != 0).map(|&bits| Bits::of(bits)).filter(|bits| bits.first == 0).map(|bits| bits.width);
                 if let Some(own) = [Some(f.width()).filter(|_| f.signed == Some(true)), went_on].into_iter().flatten().find(|&own| told.is_none() && short(own)) {
                     return Given { shown: made::show(&g.bytes[..own as usize / 8], None, false, false), ..g };
                 }
@@ -626,7 +626,7 @@ impl Exec {
                 Err(e) => return Err(e),
             };
             if s.trace.end != End::Done { return self.tell(w, end, s, f, went, out); }
-            match self.made_another(&w, text.take().unwrap_or((end, live, stored)), seen, f, went, out)? {
+            match self.made_another(&w, text.take().unwrap_or((end, live, stored)), s.inputs.is_empty(), seen, f, went, out)? {
                 Another::None => return self.tell(w, end, s, f, went, out),
                 Another::End => return Ok(Turn::End),
                 Another::Of { k, reg, size } => (end, live, stored) = (k, Live { reg: Reg::X(reg), lo: 0, hi: size }, None),
@@ -635,8 +635,10 @@ impl Exec {
     }
 
     /// The first step, going back from `end`, that made the number of another one whose lowest bits it handed on (`cuts::walk`): say so, and where the chase goes on
-    /// with that one. `f` becomes it. Of a number that was cut out of a word which was not one, or is not known to have been, what was cut out is followed on.
-    fn made_another<W: Write>(&mut self, w: &Window, (end, live, stored): (u64, Live, Option<u64>), seen: &[Seen], f: &mut Followed, went: &mut Went, out: &mut W) -> Result<Another, String> {
+    /// with that one. `f` becomes it. Of a number that was cut out of a word which was not one, or is not known to have been, what was cut out is followed on. `by_code`: no
+    /// memory went into it, and what it was divided by is as much of the answer as what was divided.
+    #[allow(clippy::too_many_arguments)]
+    fn made_another<W: Write>(&mut self, w: &Window, (end, live, stored): (u64, Live, Option<u64>), by_code: bool, seen: &[Seen], f: &mut Followed, went: &mut Went, out: &mut W) -> Result<Another, String> {
         let from = match (stored, live.reg) {
             (Some(addr), Reg::X(_)) => cuts::From::Memory { addr, narrow: true },
             (None, Reg::X(reg)) if live.lo == 0 => cuts::From::Register(reg),
@@ -664,7 +666,7 @@ impl Exec {
         f.most = f.most.and(loaded.map(|(_, most)| most));
         let Some(met) = met else { return Ok(Another::None) };
         let on = Another::Of { k: w.k(met.from), reg: met.reg, size: met.size };
-        if let cuts::Met { did: cuts::Did::Changed, at: cuts::At::Step(i), .. } = met { if cuts::divides(w.steps[i].word) && self.on_its_makers_line(w, &met, i)? { return Ok(Another::None); } }
+        if let cuts::Met { did: cuts::Did::Changed, at: cuts::At::Step(i), .. } = met { if cuts::divides(w.steps[i].word) && (by_code || self.on_its_makers_line(w, &met, i)?) { return Ok(Another::None); } }
         if met.did == cuts::Did::Changed {
             if self.one_more(went, out)?.is_some() { return Ok(Another::End); }
             let cuts::At::Step(i) = met.at else { return Ok(Another::None) };
@@ -918,7 +920,8 @@ impl Exec {
             let at = self.made_at(&w, &s, &computing)?;
             return self.stop(went, format!("it was decided by which branches ran,{}", at.at()), Some((&w, &at)), out);
         }
-        // Numbers of the code's own alone are listed where they are all.
+        // Numbers of the code's own alone are listed where they are all, and where they are the program's: an optimising compiler works some out, and divides by a product with
+        // others. The one that the assert expected is not of those.
         if !f.is_text() && s.inputs.is_empty() && !computing.is_empty() {
             let listed: Option<Vec<u64>> = match &made {
                 Made::From(given) => Some(std::slice::from_ref(given)),
@@ -928,7 +931,9 @@ impl Exec {
             }.map(|givens| givens.iter().map(|g| made::le(&g.bytes).unwrap_or(0)).chain(matches!(made, Made::Constant { .. }).then_some(f.word())).collect());
             // A 0 that is a part of a number says which.
             let parts = match &made { Made::From(given) => s.word(given).is_some(), Made::Several(givens) => givens.iter().any(|g| s.word(g).is_some()), _ => false };
-            if listed.is_some_and(|listed| !whole::is_whole(&w.steps, &s.trace, &listed, parts || f.word() == 0)) {
+            let known = match &made { Made::Constant { .. } => true, Made::From(given) if given.expected => true, _ => false };
+            let by_compiler = !known && listed.is_some() && computing.iter().any(|&i| self.optimised(w.steps[i].pc) != Some(false));
+            if by_compiler || listed.is_some_and(|listed| !whole::is_whole(&w.steps, &s.trace, &listed, parts || f.word() == 0)) {
                 let Some(made) = made_by(&w.steps, &s.trace, &computing) else { return self.stop(went, MAY_NOT_BE.into(), None, out) };
                 if let Some(end) = self.one_more(went, out)? { return Ok(end); }
                 let at = self.place(&w, w.k(made))?;
@@ -1645,6 +1650,12 @@ impl Exec {
             if let (true, Some(at)) = (s.constants.is_empty(), slice::literal(&w.steps, &trace)) {
                 s.constants.push(Constant { at, value: f.word(), size: f.bytes.len() as u64, float: f.what == What::Float, place: 0, of: None });
             }
+            // Some bits of a number that was calculated with are not what the program had: 13 in `(13 + 7) & !7`, of which the lowest three made the carry.
+            for c in s.constants.iter_mut().filter(|_| !f.is_text()) {
+                let Some(of) = c.of.filter(|of| !of.bits.is_bytes() && c.place == 0 && slice::calculated_with(&w.steps, &trace, c.at, of.value)) else { continue };
+                s.words.retain(|(source, _)| *source != Source::Constant { at: c.at, first: of.bits.first.into() });
+                *c = Constant { value: of.value, size: of.size, of: None, ..*c };
+            }
             s.constants.sort_by_key(|c| (c.at, c.of.map(|of| of.bits.first)));
             // An entry whose index came from memory is on the way of that memory to the value.
             s.through = memory.clone();
@@ -1656,6 +1667,20 @@ impl Exec {
             s.inputs = memory.iter().zip(&bytes).map(|(i, there)| (*i, i.value(there.clone()))).collect();
             s.there = bytes;
             s.trace = trace;
+            // The same of memory, where all of it was written as one number.
+            for n in 0..s.inputs.len() {
+                let input = s.inputs[n].0;
+                let Some(cut) = input.cut.filter(|cut| !cut.is_bytes() && !f.is_text() && s.trace.joined.iter().all(|j| !j.of.contains(&input))) else { continue };
+                let (addr, size) = words.iter().find(|(i, _)| *i == input).map_or((input.addr, input.size), |(_, (addr, size, _))| (*addr, *size));
+                let there = self.read_there(w, &[(w.k(input.at), addr, size)])?.remove(0);
+                if size > 8 || !made::le(&there).is_some_and(|number| slice::calculated_with(&w.steps, &s.trace, input.at, number)) { continue; }
+                if self.written_as((w.n, w.k(input.at)), (addr, size), cut.mask() << (8 * (input.addr - addr)))? == cuts::How::Apart { continue; }
+                let all = Input { addr, size, cut: None, ..input };
+                s.inputs[n] = (all, there.clone());
+                s.there[n] = there;
+                for i in s.trace.inputs.iter_mut().chain(&mut s.through) { if *i == input { *i = all; } }
+                s.words.retain(|(source, _)| *source != Source::Memory(input));
+            }
             // A mask that cleared the lowest bits of a number calculated with all of it.
             for n in 0..s.inputs.len() {
                 let (input, there) = (s.inputs[n].0, s.there[n].clone());
