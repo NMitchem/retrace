@@ -232,6 +232,19 @@ fn sent_together(sent: &J, size: u64) -> bool {
     get_of(sent, "whole") != Some(&J::Bool(false)) && address_of(sent, "source_address").is_none_or(fits)
 }
 
+/// `read`, a read of bytes that the program sent, for a value of `size` bytes of which only the first is followed on.
+fn first_of(read: J, size: u64) -> J { J::Obj(overlay(match read { J::Obj(v) => v, _ => Vec::new() }, vec![("first_byte_of", J::UInt(size))])) }
+
+/// That only the first of the bytes that `sent` sent is followed, `of` of them where it is known how many the value has. Nothing where all of them are.
+fn follows_the_first(sent: &J, of: Option<u64>) -> Option<String> {
+    let whole = get_of(sent, "whole") != Some(&J::Bool(false));
+    match of {
+        Some(n) if whole => Some(format!("following the first byte of the {n}")),
+        Some(n) => Some(format!("the {n} bytes came from more than one send; following the first byte")),
+        None => (!whole).then(|| "the bytes came from more than one send; following the first byte".into()),
+    }
+}
+
 fn crossing_of(lw: &J) -> Option<Crossing> {
     use crate::explain::get_str;
     if get_str(lw, "kind") != Some("syscall") { return None; }
@@ -465,16 +478,20 @@ fn cross<W: Write>(visit: &mut Visit, x: &Crossing, read: J, lw: &J, reached: &B
     let mut text = format!("in that recording: sent by {name}{num} on thread {thread}, ({}, {})", x.send_at.0, x.send_at.1);
     if let Some(at) = program_line(&x.sent) { text += &format!(" at {at}"); }
     line(out, format_args!("retrace:   {text}"))?;
+    let first = (!sent_together(&x.sent, followed.size())).then(|| followed.size());
+    if let Some(first) = first.and_then(|size| follows_the_first(&x.sent, Some(size))) { line(out, format_args!("retrace:     {first}"))?; }
     went.crossings += 1;
-    went.steps.push(J::Obj(vec![
+    let mut step = vec![
         ("kind", J::Str("crossing".into())),
         ("read", read),
         ("recording", J::Str(x.recording.to_string_lossy().into_owned())),
         ("connection", x.conn.clone()),
         ("offset", x.offset.clone()),
         ("sent", x.sent.clone()),
-    ]));
-    if !sent_together(&x.sent, followed.size()) { followed.only(Some(Less::First)); }
+    ];
+    step.extend(first.map(|size| ("first_byte_of", J::UInt(size))));
+    went.steps.push(J::Obj(step));
+    if first.is_some() { followed.only(Some(Less::First)); }
     let follow = followed.size();
     let Some(sl) = get_of(lw, "sender_last_write").cloned().filter(|s| *s != J::Null) else {
         went.stop("the other program's last write to the bytes it sent is not known".into(), out)?;
@@ -840,7 +857,10 @@ impl Exec {
                     while get_of(&lw, "kind") == Some(&J::Str("received".into())) {
                         let Some(sl) = get_of(&lw, "sender_last_write").cloned() else { break };
                         // The search for that write was for the first byte where the others were not sent with it.
-                        if size > 1 && get_of(&lw, "sent").is_some_and(|sent| !sent_together(sent, size)) { (size, held, less) = (1, held.first(1), Some(Less::First)); }
+                        if size > 1 && get_of(&lw, "sent").is_some_and(|sent| !sent_together(sent, size)) {
+                            lw = first_of(lw, size);
+                            (size, held, less) = (1, held.first(1), Some(Less::First));
+                        }
                         let entry = |lw: &J| J::Obj(vec![("address", hex(from)), ("load", load.clone()), ("last_write", without(lw, "sender_last_write"))]);
                         let source = get_of(&lw, "sent").and_then(|s| crate::explain::get_str(s, "source_address"))
                             .and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok());
@@ -926,9 +946,10 @@ impl Exec {
         if get_str(&sl, "kind") != Some("store") { return None; }
         let (n, k) = position_of(&sl).unwrap_or((1, 0));
         let th = get_u64(&sl, "thread").unwrap_or(0) as u32;
-        let entry = J::Obj(vec![("address", hex(addr)), ("load", J::Null), ("last_write", without(lw, "sender_last_write"))]);
         let sender_copy = crate::explain::own_copy(&sl);
         let first = held.bytes.len() > 1 && get_of(lw, "sent").is_some_and(|sent| !sent_together(sent, held.bytes.len() as u64));
+        let read = without(lw, "sender_last_write");
+        let entry = J::Obj(vec![("address", hex(addr)), ("load", J::Null), ("last_write", if first { first_of(read, held.bytes.len() as u64) } else { read })]);
         let (held, less) = if first { (held.first(1), Some(Less::First)) } else { (held, None) };
         Some(match self.chase_value(n as usize, k, th, src, held, 1) {
             Chase::Origin(mut o) => {
@@ -1400,7 +1421,8 @@ fn print_received<W: Write>(out: &mut W, lw: &J) -> Result<(), String> {
     let name = call.and_then(|s| get_str(s, "name")).unwrap_or("a send");
     let num = call.and_then(|s| get_u64(s, "number")).map_or(String::new(), |n| format!(" ({n})"));
     let pos = match get(sent, "position") { Some(J::Arr(p)) => match p[..] { [J::UInt(n), J::UInt(k)] => (n, k), _ => (0, 0) }, _ => (0, 0) };
-    line(out, format_args!("retrace:   received from {name}{num} on thread {}, ({}, {})", get_u64(sent, "thread").unwrap_or(0), pos.0, pos.1))
+    line(out, format_args!("retrace:   received from {name}{num} on thread {}, ({}, {})", get_u64(sent, "thread").unwrap_or(0), pos.0, pos.1))?;
+    match follows_the_first(sent, get_u64(lw, "first_byte_of")) { Some(first) => line(out, format_args!("retrace:     {first}")), None => Ok(()) }
 }
 
 /// Which store a last write is: its position, and its recording when that is not the one the user opened.

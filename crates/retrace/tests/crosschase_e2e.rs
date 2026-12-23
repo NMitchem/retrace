@@ -325,6 +325,23 @@ const LATE: Stop = Stop::Constant("122", "crosschase::serve_pieces");
 #[test] fn pieces_in_the_debug_build() { check_with("pieces", Build::Debug, &[piece(3 << 20, "PIECESEND")], "LATEBYTE", LATE); }
 #[test] fn pieces_in_the_optimised_build() { check_with("pieces", Build::Optimised, &[piece(3 << 20, "PIECESEND")], "LATEBYTE", LATE); }
 
+/// Another program sent a number of 8 bytes in two halves. Only the first byte is followed into it, which the text says where it says who sent them.
+#[test]
+fn a_number_that_another_program_sent_in_two_halves_is_followed_by_its_first_byte_and_that_is_said() {
+    for build in [Build::Debug, Build::Optimised] {
+        let Some(run) = explained("halved", build) else { return };
+        let text = run.text.join("\n");
+        let at = run.text.iter().position(|l| l.starts_with("retrace:   in that recording: sent by ")).unwrap_or_else(|| panic!("no crossing:\n{text}"));
+        assert!(run.text[at].ends_with(&format!("crosschase.rs:{}", marker_line("FIRSTSEND"))), "{text}");
+        assert_eq!(run.text[at + 1], "retrace:     the 8 bytes came from more than one send; following the first byte", "{text}");
+        assert_eq!(run.text.iter().filter(|l| l.contains("following the first byte")).count(), 1, "{text}");
+        let origin = &run.json["panics"][0]["operand"]["origin"];
+        assert_eq!(origin["steps"][0]["first_byte_of"].as_u64(), Some(8), "{origin}");
+        let line = |marker: &str| text.split_whitespace().any(|word| word.ends_with(&format!("crosschase.rs:{}", marker_line(marker))));
+        assert!(line("FIRSTHALF") && !line("REFILLED"), "{text}");
+    }
+}
+
 /// The crossings of `bounce <rounds>` that `explain` makes, newest first: each round trip is the server's send of the name (the client reads
 /// it) and the client's send of it before that (the server reads it), both at the same byte of their direction of the stream, `11 * round + 5`.
 fn bounce_hops(rounds: u64, crossings: usize) -> Vec<Hop> {

@@ -69,6 +69,8 @@
 //   crosschase sent      201 (SENT) goes through a pipe in the program, and one is added
 //   crosschase fresh     a function of the system's that did not run before runs between the 12 and the one that is added to it
 //
+//   crosschase halved    the server sends a 64-bit number in two halves (FIRSTHALF, REFILLED), each from the same buffer, and has ended when the client
+//                        reads it
 //   crosschase option    the server sends a header whose value is a wrong literal (HEADER); the client takes it as an `Option<&str>` and compares it
 //                        with `Some("true")`
 //
@@ -185,6 +187,19 @@ fn serve_pieces(l: TcpListener) {
     let mut body = vec![b'a'; 4 << 20];
     body[3 << 20] = b'z'; // LATEBYTE
     s.write_all(&body).unwrap(); // PIECESEND
+}
+
+#[inline(never)]
+fn serve_halved(l: TcpListener) {
+    let (mut s, _) = l.accept().unwrap();
+    let mut req = [0u8; 8];
+    let _ = s.read(&mut req).unwrap();
+    let n = black_box(12_884_901_897u64).to_le_bytes();
+    let mut half = [0; 4];
+    half.copy_from_slice(&n[..4]); // FIRSTHALF
+    s.write_all(black_box(&half)).unwrap(); // FIRSTSEND
+    half.copy_from_slice(&n[4..]); // REFILLED
+    s.write_all(black_box(&half)).unwrap();
 }
 
 /// What the handlers compute with.
@@ -589,6 +604,7 @@ fn serve(role: &str, extra: &[String]) {
         "front" => serve_front(l, extra[0].parse().unwrap()),
         "second" => serve_second(l),
         "pieces" => serve_pieces(l),
+        "halved" => serve_halved(l),
         "bounce" => serve_bounce(l),
         "option" => serve_option(l),
         "status" | "codestatus" | "movedstatus" | "onelayer" | "twolayers" | "conststatus" | "id" | "negative" | "total" | "pick" | "lookup" | "price" | "folded" | "copied" | "chosen" | "compared" | "wrapped" | "inexact" | "large" => serve_computed(l, role),
@@ -666,6 +682,14 @@ fn main() {
             assert!(server.wait().unwrap().success(), "the server");
             let got = body[3 << 20];
             assert_eq!(got, b'a', "the byte at 3 MiB");
+        }
+        "halved" => {
+            c.write_all(b"GET\n").unwrap();
+            // One read takes both halves.
+            assert!(server.wait().unwrap().success(), "the server");
+            let mut reply = [0u8; 8];
+            c.read_exact(&mut reply).unwrap(); // RECV
+            assert_eq!(u64::from_le_bytes(reply), 10, "the number");
         }
         "killed" => {
             c.write_all(b"GET\n").unwrap();

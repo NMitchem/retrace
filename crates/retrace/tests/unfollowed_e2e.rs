@@ -299,6 +299,7 @@ fn a_page_that_nothing_read_before_is_read_after_the_load() {
 
 /// Of a number that was sent in two halves only the first byte is followed, as `last-write` says it is. Printed now:
 ///   received from sendto (133) ...
+///     the 8 bytes came from more than one send; following the first byte
 ///   copied by unfollowed::halves at unfollowed.rs:FIRSTHALF
 ///   9 is the low byte of 12884901897, a constant in the code of unfollowed::main
 /// All eight bytes were looked for where the first half was sent from, and in the build without optimisation the last line was
@@ -313,6 +314,13 @@ fn a_number_that_was_sent_in_two_halves_is_followed_by_its_first_byte() {
             assert!(said.iter().any(|l| l == "retrace:   9 is the low byte of 12884901897, a constant in the code of unfollowed::main"), "{program}, {mode}: {said:#?}");
             assert!(said.iter().any(|l| l == "retrace:     value after: 9" || l.starts_with("retrace:     value after: 9 (")), "{program}, {mode}: {said:#?}");
             assert!(origin["stopped"].is_null(), "{program}, {mode}: {origin}");
+            // It is said once, of the read of what was sent in two.
+            const FIRST: &str = "retrace:     the 8 bytes came from more than one send; following the first byte";
+            let at: Vec<usize> = said.iter().enumerate().filter(|(_, l)| l.contains("following the first byte")).map(|(i, _)| i).collect();
+            let [at] = at.as_slice() else { panic!("{program}, {mode}: {said:#?}") };
+            assert!(said[*at] == FIRST && said[at - 1].starts_with("retrace:   received from "), "{program}, {mode}: {said:#?}");
+            let via = origin["via"].as_array().unwrap();
+            assert_eq!(via.iter().map(|v| v["last_write"]["first_byte_of"].as_u64()).collect::<Vec<_>>(), [vec![None; via.len() - 1], vec![Some(8)]].concat(), "{program}, {mode}: {origin}");
         }
     }
 }
