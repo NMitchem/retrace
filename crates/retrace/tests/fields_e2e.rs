@@ -15,20 +15,23 @@ fn lldb_runs() -> bool {
 }
 
 /// `None`, with a line that says so, without an lldb, which `explain` asks for the operand's type.
-fn explained(program: &str, mode: &str) -> Option<Answer> {
+fn explained(program: &str, mode: &str) -> Option<Answer> { explained_with(program, mode, &[]).map(|(a, _)| a) }
+
+/// The same with `env` for the debugger, and what that wrote to stderr.
+fn explained_with(program: &str, mode: &str, env: &[(&str, &str)]) -> Option<(Answer, String)> {
     if !lldb_runs() {
         util::announce(&format!("SKIPPED fields {mode}: lldb did not run. This gate did NOT run."));
         return None;
     }
     let (run, trace) = util::record_dynamic_args(program, &[mode]);
     assert_eq!(run.code, 101, "the assert fails: {}", run.stderr);
-    let r = util::run_bounded(util::bin(), &["debug", trace.to_str().unwrap(), "--json", "--script", "explain"], &[], 300);
+    let r = util::run_bounded(util::bin(), &["debug", trace.to_str().unwrap(), "--json", "--script", "explain"], env, 300);
     assert_eq!(r.code, Some(0), "{}", r.stderr);
     std::fs::remove_file(&trace).unwrap();
     let json: Value = serde_json::from_str(String::from_utf8_lossy(&r.stdout).lines().next().unwrap()).unwrap();
     let said = |l: &str| ["retrace:   left is ", "retrace:   left was "].iter().any(|s| l.starts_with(s));
     let text = json["output"].as_array().unwrap().iter().map(|l| l.as_str().unwrap().to_string()).skip_while(|l| !said(l)).collect();
-    Some(Answer { text, op: json["panics"][0]["operand"].clone() })
+    Some((Answer { text, op: json["panics"][0]["operand"].clone() }, r.stderr))
 }
 
 /// The line of `file`, a source of the fixture (`rs/fields.rs`), that has the comment `marker`.
@@ -1054,6 +1057,64 @@ fn a_number_that_was_stored_in_two_halves_is_one_when_it_is_read() {
     }
 }
 
+/// What the check asks of a step is what that step had: a number that a load read is not in the register that the same load updates with its address, one that four loads read is
+/// in none of them, a member of two bytes has lost the upper half that it was made with, and a mask makes the value on a line that adds, too, or a store of fewer bytes does.
+#[test]
+fn a_sentence_that_its_step_bears_out_is_printed() {
+    let line = |marker| marker_line(CUTS, marker);
+    for (build, program) in BOTH_CUTS {
+        if build == "debug" {
+            let Some(a) = explained(program, "upper16") else { return };
+            assert!(a.steps()[0] == "part 253" && !a.text().contains("253 was computed from"), "{}", a.text());
+            assert_eq!((a.line_said("253 is "), a.line_said("4294966576 (-720 as i32) was computed from ")), (line("UPPER16"), line("STEP16")), "{}", a.text());
+        }
+        for (mode, said, step, marker) in [("summed", "156 was computed from 3 values at ", "computed 156 from 30, 41, 85", "TOTAL"), ("quad", "309 was computed from 300 at ", "computed 309 from 300", "QUAD")] {
+            let Some(a) = explained(program, mode) else { return };
+            assert_eq!(sorted(&a.steps()[0]), sorted(step), "{mode} {build}: {}", a.text());
+            assert_eq!(a.line_said(said), line(marker), "{mode} {build}: {}", a.text());
+        }
+        // A store of fewer bytes cut the number, and a line that widened what was left made nothing of it.
+        for (mode, part, sum, put) in [("clip8", ("-56", "the low byte of 456"), ("456", "300, 156", "CLIP8"), "CLIP8"), ("clip16", ("-31072", "the low 2 bytes of 100000"), ("100000", "20000, 5", "CLIP16"), "CLIP16"),
+                                       ("clip1", ("-56", "the low byte of 456"), ("456", "152", "CLIP1"), "CLIP1"), ("clip8now", ("-56", "the low byte of 456"), ("456", "300, 156", "CLIP8"), "CLIP8"),
+                                       ("clip8far", ("-56", "the low byte of 456"), ("456", "300, 156", "CLIPSUM"), "CLIPPUT")] {
+            let Some(a) = explained(program, mode) else { return };
+            // The optimised build adds 4 bytes and stores one, and only that one is followed: of 300 the 44, and the 156.
+            let byte = build == "optimised" && mode.starts_with("clip8");
+            let sum = if byte { ("-56", "44, 156", sum.2) } else { sum };
+            assert_eq!((a.steps()[0].as_str(), sorted(&a.steps()[1])), (format!("part {}", part.0).as_str(), sorted(&format!("computed {} from {}", sum.0, sum.1))), "{mode} {build}: {}", a.text());
+            assert!(!a.text().contains("retrace:     -100"), "{mode} {build}: {}", a.text());
+            // It has one function for CLIP8 and for BYTEOF, whose code is the same.
+            if byte && put == "CLIP8" { continue; }
+            let lines = [format!("{} is {} at ", part.0, part.1), format!("{} was computed from ", sum.0)].map(|said| a.line_said(&said));
+            assert_eq!(lines, [line(put), line(sum.2)], "{mode} {build}: {}", a.text());
+            assert!(!a.lines_of(CUTS).contains(&line("WIDENED")), "{mode} {build}: {}", a.text());
+        }
+        // The lowest bits of a sum are said to be that, and then what the sum was.
+        for (mode, part, made, step, first) in [("ring", "3 is bits 0 to 2 of 11 at ", "11 was computed from 2 values at ", "computed 11 from 5, 6", "part 3"),
+                                                ("ring0", "0 is bits 0 to 2 of 8 at ", "8 was computed from 2 values at ", "computed 8 from 5, 3", "part 0")] {
+            let Some(a) = explained(program, mode) else { return };
+            assert_eq!((a.steps()[0].as_str(), sorted(&a.steps()[1])), (first, sorted(step)), "{mode} {build}: {}", a.text());
+            assert_eq!([part, made].map(|said| a.line_said(said)), [line("RING"); 2], "{mode} {build}: {}", a.text());
+        }
+    }
+    // An optimising compiler has one instruction that shifts and masks.
+    let Some(a) = explained(retrace_guest::CUTS_O, "middle3") else { return };
+    assert_eq!((sorted(&a.steps()[0]), a.line_said("5 was computed from 2 values at ")), (sorted("computed 5 from 300, 252"), line("MIDDLE3")), "{}", a.text());
+}
+
+/// What is said to be bits of a number are bits of one that the step had: an optimised build makes -720 and shifts it to its member by one product, and 253 is no part of a number of
+/// the program's there, but of 4247781376. The sentence was printed, and is taken back now where the step that it names does not bear it out. 268435448 is no part of 65411.
+#[test]
+fn a_sentence_that_its_step_does_not_bear_out_is_not_printed() {
+    for (build, program) in BOTH_CUTS {
+        let Some(a) = explained(program, "ones") else { return };
+        assert!(!a.text().contains(" of 65411"), "{build}: {}", a.text());
+        let Some((a, stderr)) = explained_with(program, "upper16", &[(util::SENTENCES, "1")]) else { return };
+        assert!(!a.text().contains("4247781376"), "{build}: {}\n{stderr}", a.text());
+        assert_eq!(stderr.contains(util::NOT_BORNE_OUT), build == "optimised", "{build}: {}\n{stderr}", a.text());
+    }
+}
+
 /// In a debug build the constants are the program's, and all of them are listed: a divisor of 4, which the code shifts by, too; and a number that was calculated with is named
 /// whole, whatever a mask left of the result. An optimised build has numbers of the compiler's, and gets the line without them.
 #[test]
@@ -1176,6 +1237,59 @@ fn bytes_that_a_block_copy_brought_were_stored_where_they_came_from() {
         assert_eq!(a.line_said("4485 was computed from 2 values at "), line("NET2"), "{build}: {}", a.text());
         for byte in [17, 133] { assert!(a.text().contains(&format!("retrace:     {byte} (1 bytes at ")), "{build}: {}", a.text()); }
         assert!(!a.text().contains("could not follow"), "{build}: {}", a.text());
+    }
+}
+
+/// A sum can be too long for its member of a word, or for a byte with a sign. The line that put it there cut it, also where one instruction does both, `bfi`, and the sum made the longer
+/// one. Where nothing was cut the sum made the value.
+#[test]
+fn a_sum_that_is_too_long_for_its_member_was_cut_by_the_line_that_put_it_there() {
+    let (line, in_c) = (|marker| marker_line(CUTS, marker), marker_line("c/cuts_c.c", "CBITS"));
+    for (build, program) in BOTH_CUTS {
+        let debug = build == "debug";
+        for (mode, said, at) in [("dayput", if debug { "8 is bits 0 to 4 of 456 at " } else { "8 was computed from 2 values at " }, line("DAYPUT")), ("tint", "132 is the low byte of 900 at ", line("TINT")),
+                                 ("tint", "900 was computed from 300 at ", line(if debug { "TINTSUM" } else { "TINT" })), ("fits", "16 was computed from 2 values at ", line("SUM6")),
+                                 ("c_bits0", "8 is bits 0 to 5 of 456 at ", in_c), ("c_bits0", "456 was computed from 2 values at ", in_c), ("c_bits2", "8 is bits 0 to 5 of 456 at ", in_c),
+                                 ("c_bits2", "456 was computed from 2 values at ", in_c), ("smallb", "-56 is the low byte of 456 at ", line("SMALL")), ("smallref", "-56 is the low byte of 456 at ", line("SMALL"))] {
+            let Some(a) = explained(program, mode) else { return };
+            assert_eq!(a.line_said(said), at, "{mode} {build}: {}", a.text());
+            // The sign is that of the byte, which was read with one, and not of what it is the lowest byte of.
+            if mode.starts_with("small") { assert!(a.text().contains("retrace:     156 ") && !a.text().contains("retrace:     -100"), "{mode} {build}: {}", a.text()); }
+        }
+        // Counted up in the register that has another one below it, the value lies in its upper half, which has room for 4 bytes of the 8 that go on.
+        let Some(a) = explained(program, "hilong") else { return };
+        let said = if debug { ("7 was computed from 6 at ", "HIUP") } else { ("7 is bits 32 to 63 of 30064771273 at ", "HILONG") };
+        assert_eq!(a.line_said(said.0), line(said.1), "{build}: {}", a.text());
+        // The debug build has the 456 in a register of its own.
+        let Some(a) = explained(program, "dayput") else { return };
+        if debug { assert_eq!(a.line_said("456 was computed from 2 values at "), line("DAYSUM"), "{}", a.text()); }
+    }
+}
+
+/// A member that was made in its place in a word was made there, whatever lies above it, and what took it out made nothing. One that the word had with more bits was cut by what took it
+/// out: the word was put together with the whole of it.
+#[test]
+fn a_member_was_made_where_it_was_put_in_a_word_but_for_one_that_was_too_long() {
+    for (build, program) in BOTH_CUTS {
+        for (mode, value, marker) in [("monthin", 4, "PACKEDDAY"), ("monthout", 3, "MONTH"), ("monthnext", 0, "MONTH"), ("monthup", 12, "NEXTMONTH")] {
+            // The debug build shifts the date down in a register before it masks it, and nothing says there whether that is one number.
+            if (mode, build) == ("monthup", "debug") { continue; }
+            let Some(a) = explained(program, mode) else { return };
+            // The debug build has the 8 in a register, and says of which bits of it the 0 is.
+            let said = format!("{value} {} ", if a.text().contains("0 is bits 0 to 2 of 8 at ") { "is bits 0 to 2 of 8" } else { "was computed from" });
+            assert_eq!(a.line_said(&said), marker_line(CUTS, marker), "{mode} {build}: {}", a.text());
+        }
+    }
+}
+
+/// `(ntohs(x) & 0x1fff) * 8` is one shift and one mask of a word that was turned round. What the shift leaves above the two bytes is the compiler's: 67016, eight times the 8377 with its
+/// flag, was said to be the program's.
+#[test]
+fn a_shift_out_of_a_turned_word_by_no_whole_bytes_makes_no_number_of_the_programs() {
+    for (build, program) in BOTH_CUTS {
+        let Some(a) = explained(program, "eighths") else { return };
+        assert!(!a.text().contains("67016"), "{build}: {}", a.text());
+        assert_eq!(a.line_said("1480 was computed from 8377, put together of 2 places in memory, at "), marker_line(CUTS, "EIGHTHS"), "{build}: {}", a.text());
     }
 }
 

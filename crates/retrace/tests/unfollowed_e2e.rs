@@ -339,10 +339,13 @@ fn a_stop_that_is_the_digits_says_so_after_the_line_of_the_sign() {
     }
 }
 
-/// One function makes a 0, the next adds one, and a third shifts it away, which leaves a 0 again: that is the third's. It was said to be the first's.
+/// One function makes a 0, the next adds one, and a third shifts it away, which leaves a 0 again: that is the upper half of the 1, as the third took it. It was said to be the
+/// first's.
 #[test]
 fn a_zero_that_was_computed_from_a_zero_is_not_that_zero() {
-    for (said, _) in named_by_build("cleared", &[], &[]) { assert!(said.iter().any(|l| l == "retrace:   0 is a constant in the code of _upper"), "{said:#?}"); }
+    for (said, _) in named_by_build("cleared", &[], &[]) {
+        assert!(said.iter().any(|l| l == "retrace:   0 is bits 32 to 63 of 1 in _upper") && !said.iter().any(|l| l.contains("_zero")), "{said:#?}");
+    }
 }
 
 /// Four digits of the string of all ten are copied. Printed before and now:

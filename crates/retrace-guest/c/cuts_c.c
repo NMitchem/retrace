@@ -17,3 +17,7 @@ uint16_t F(c_size)(const uint32_t *p) { return p[0] + p[1]; } // CSIZE
 void F(c_fill)(struct c_addr *a, uint16_t port) { a->port = htons(port); } // CFILL
 uint16_t F(c_port)(const struct c_addr *a) { return ntohs(a->port); }
 uint16_t F(c_raw)(const struct c_addr *a) { return a->port; }
+
+struct c_bits { unsigned a : 5, b : 6, c : 9, d : 12; };
+void F(c_bits)(struct c_bits *s, unsigned x, unsigned y) { s->b = x + y; } // CBITS
+unsigned F(c_bit6)(const struct c_bits *s) { return s->b; } // CBIT6

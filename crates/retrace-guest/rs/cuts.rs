@@ -92,6 +92,17 @@
 //   cuts inwire   112, the last byte of 70000 (WIRELEN) in network order, where it was put
 //   cuts counted  13631489, of 13 and 7020 (HIGH32, LOW32) that were stored side by side, and counted up as one number (PLUS5, SHIFT12)
 //   cuts round8   55834581872, the same number rounded up (ROUND8)
+//   cuts upper16  253, the upper byte (UPPER16) of -720 (STEP16), which is a member of two bytes between two others
+//   cuts summed   156, the sum (TOTAL) of three numbers in a vector
+//   cuts quad     309, 9 more (QUAD) than a number that is read as four bytes
+//   cuts ring     3, the lowest three bits of a sum (RING)
+//   cuts ring0    0, the same of another one
+//   cuts middle3  5, the three bits above those (MIDDLE3) of a sum
+//   cuts clip8    -56, the sum of 300 and 156 in a member of one byte (CLIP8), which is read and widened after that (WIDENED)
+//   cuts clip16   -31072, a product in a member of two bytes (CLIP16)
+//   cuts clip1    -56, of 152 alone (CLIP1)
+//   cuts clip8now the first of these, with no system call before it is read
+//   cuts clip8far the same, where the sum (CLIPSUM) and the store (CLIPPUT) have a line each
 //   cuts ones     268435448, of a number below 0 in two halves whose lowest bits were set after that (ONES)
 //   cuts recount  5, a 4 of a number that was parsed, as in locked, where one function counts it up (ADDREAD) and takes it out (TAKEREAD)
 //   cuts flagsoff 11, two more than 9 (FLAGSUM), of which a mask in a register clears nothing (FLAGSOFF)
@@ -101,6 +112,13 @@
 //   cuts lowbits  11 (LOWSUM), all in its lowest 8 bits (LOWBITS)
 //   cuts lowcut   3, its lowest 3 bits
 //   cuts addto    11, a 4 above another member (READERS) and a 7 that the sum shifted there itself (ADDTO); addto2 the same through memory
+//   cuts dayput   8, the lowest 5 bits of 456 (DAYSUM), which is too long for its member of a word (DAYPUT, DAYREAD)
+//   cuts tint     132, the lowest byte of 900 (TINTSUM) between two others (TINT, TINTREAD)
+//   cuts fits     16 (SUM6), which its member of 6 bits has room for (PUT6, GET6)
+//   cuts c_bits0  8, the lowest 6 bits of 456 in a bit field of C's (CBITS, CBIT6); c_bits2 the same in optimised C
+//   cuts hilong   7, one more than the second member of a struct in one register (HIUP), read in 8 bytes (HILONG)
+//   cuts smallb   -56, of 456 (SMALL), a member of one byte with a sign beside two others, in a register (SMALLB); smallref the same in memory (SMALLREF)
+//   cuts eighths  1480, eight times the lowest 13 bits (EIGHTHS) of two bytes in network order: the offset of a fragment in an IPv4 header
 //   cuts rounded  33, of 16 that is 16 once more on its way (ROUND1 to ROUND4)
 //   cuts undone   32, of 16 by one more, one less and twice (UNDO1 to UNDO3)
 //   cuts shifted3 522, of 1040, with a shift between two sums (SHR1 to SHR3)
@@ -146,6 +164,8 @@
 //   cuts pages2   512, of 300 in the code (PAGES1, PAGES2)
 //   cuts month    3, of a date that a function parsed and packed (PACKED3), whose month of 11 a mask then cut (MONTH)
 //   cuts month8   0, of a month of 8 by the same mask
+//   cuts monthin  4, a month that the same mask leaves as it is (PACKEDDAY); monthout 3, of 11, and monthnext 0, of one more than 7 (PACKEDNEXT), which it cuts (MONTH)
+//   cuts monthup  12, one more than 11, counted up in its place in a date (NEXTMONTH), all of which is taken out (WHOLEMONTH)
 //   cuts locked   5, a 4 that lies in a word above another member (LOCKED) and was counted up there (LOCKREAD)
 //   cuts strides  2999999979, of 3000000000, -7 and 3 (STRIDES)
 //   cuts strides2 3000000021, of the same (STRIDES2)
@@ -350,6 +370,23 @@ struct Framed { kind: u32, len_be: [u8; 4] }
     s >> 12 // SHIFT12
 }
 #[inline(never)] fn round8(w: &u64) -> u64 { (*w + 7) & !7 } // ROUND8
+#[inline(never)] fn step16(n: i32) -> [i16; 3] { [9, (n * -72) as i16, 4] } // STEP16
+#[inline(never)] fn upper16(d: [i16; 3]) -> u8 { (d[1] >> 8) as u8 } // UPPER16
+#[inline(never)] fn quad(b: &[u8]) -> u32 { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) + 9 } // QUAD
+#[inline(never)] fn ring(v: &[u32; 2]) -> u32 { (v[0] + v[1]) & 7 } // RING
+#[inline(never)] fn middle3(v: &[u32; 2]) -> u32 { ((v[0] + v[1]) >> 3) & 7 } // MIDDLE3
+struct Clipped { byte: i8, two: i16 }
+#[inline(never)] fn clip8(c: &mut Clipped, v: &[i32; 2]) { c.byte = (v[0] + v[1]) as i8; } // CLIP8
+#[inline(never)] fn clip16(c: &mut Clipped, v: &[i32; 2]) { c.two = (v[0] * v[1]) as i16; } // CLIP16
+#[inline(never)] fn clip1(c: &mut Clipped, n: &i32) { c.byte = (*n * 3) as i8; } // CLIP1
+#[inline(never)] fn clip8far(c: &mut Clipped, v: &[i32; 2]) {
+    let s = v[0] + v[1]; // CLIPSUM
+    black_box(0u8);
+    c.byte = s as i8; // CLIPPUT
+}
+#[inline(never)] fn byte_of(c: &Clipped) -> i32 { c.byte as i32 }
+#[inline(never)] fn two_of(c: &Clipped) -> i32 { c.two as i32 }
+#[inline(never)] fn widened(n: i32) -> i64 { n as i64 } // WIDENED
 #[inline(never)] fn ones(v: &[u32; 2]) -> u32 {
     let w = (high16(v) as u32) << 16 | low16(v) as u32;
     let t = w & !7 | 5;
@@ -375,6 +412,30 @@ struct Framed { kind: u32, len_be: [u8; 4] }
 }
 #[inline(never)] fn add_to(state: u32, n: u32) -> u32 { state + (n << 8) } // ADDTO
 #[inline(never)] fn readers(state: u32) -> u32 { (state >> 8) & 0xff } // READERS
+// Sums that are too long for their member of a word, and one that is not.
+#[inline(never)] fn set_day(w: &mut u32, v: &[u32; 2]) {
+    let d = v[0] + v[1]; // DAYSUM
+    *w = *w & !(31 << 3) | (d & 31) << 3; // DAYPUT
+}
+#[inline(never)] fn day_of(w: &u32) -> u32 { *w >> 3 & 31 } // DAYREAD
+#[inline(never)] fn tinted(r: u32, g: u32, b: u32) -> u32 {
+    let g = g * 3; // TINTSUM
+    (r & 0xff) << 16 | (g & 0xff) << 8 | b & 0xff // TINT
+}
+#[inline(never)] fn tint_green(c: u32) -> u32 { c >> 8 & 0xff } // TINTREAD
+#[inline(never)] fn put6(x: u32, y: u32) -> u32 {
+    let sum = (x + y) & 63; // SUM6
+    sum << 5 | x & 31 // PUT6
+}
+#[inline(never)] fn get6(w: u32) -> u32 { w >> 5 & 63 } // GET6
+#[inline(never)] extern "C" fn hi_up(p: Pair) -> Pair { Pair { lo: p.lo, hi: p.hi + 1 } } // HIUP
+#[inline(never)] extern "C" fn hi_long(p: Pair) -> u64 { p.hi as u64 } // HILONG
+#[derive(Clone, Copy)] struct Small { a: i8, b: i8, c: i16 }
+#[inline(never)] fn small(v: &[i32; 2]) -> Small { Small { a: v[0] as i8, b: (v[0] + v[1]) as i8, c: v[1] as i16 } } // SMALL
+#[inline(never)] fn eighths(b: &[u8; 4]) -> u16 { (u16::from_be_bytes([b[2], b[3]]) & 0x1fff) * 8 } // EIGHTHS
+#[inline(never)] fn small_b(s: Small) -> i32 { s.b as i32 } // SMALLB
+#[inline(never)] fn small_ref(s: &Small) -> i32 { s.b as i32 } // SMALLREF
+extern "C" { fn c_bits0(s: *mut u32, x: u32, y: u32); fn c_bit60(s: *const u32) -> u32; fn c_bits2(s: *mut u32, x: u32, y: u32); fn c_bit62(s: *const u32) -> u32; }
 #[inline(never)] fn rounded(n: &u32) -> u32 {
     let a = *n + 7; // ROUND1
     let b = a & !7; // ROUND2
@@ -530,6 +591,10 @@ impl Rgba {
     of[0] << 9 | of[1] << 5 | of[2] // PACKED3
 }
 #[inline(never)] fn month(date: u32) -> u32 { (date >> 5) & 7 } // MONTH
+#[inline(never)] fn packed_day(d: &[u32; 3]) -> u32 { d[0] << 9 | d[1] << 5 | d[2] } // PACKEDDAY
+#[inline(never)] fn packed_next(d: &[u32; 3]) -> u32 { d[0] << 9 | (d[1] + 1) << 5 | d[2] } // PACKEDNEXT
+#[inline(never)] fn next_month(date: &mut u32) { *date += 32; } // NEXTMONTH
+#[inline(never)] fn whole_month(date: u32) -> u32 { (date >> 5) & 15 } // WHOLEMONTH
 struct Lock { state: u32, other: u32 }
 impl Lock {
     #[inline(never)] fn read(&mut self) { self.state += 1 << 8; } // LOCKREAD
@@ -741,6 +806,14 @@ fn main() {
         }
         "pages2" => { let n = black_box(pages2(300)); pause(); assert_eq!(n, 5, "the pages"); return }
         "month" => { let n = black_box(month(packed3("2025-11-23"))); pause(); assert_eq!(n, 11, "the month"); return }
+        "monthin" | "monthout" | "monthnext" => {
+            let d = black_box([2025u32, match mode.as_str() { "monthin" => 4, "monthout" => 11, _ => 7 }, 23]); pause();
+            let n = black_box(month(black_box(if mode == "monthnext" { packed_next(&d) } else { packed_day(&d) }))); pause(); assert_eq!(n, 9, "the month"); return
+        }
+        "monthup" => {
+            let mut date = black_box(2025u32 << 9 | 11 << 5 | 23); pause(); next_month(&mut date);
+            let n = black_box(whole_month(black_box(date))); pause(); assert_eq!(n, 11, "the month"); return
+        }
         "month8" => { let n = black_box(month(packed3("2025-08-23"))); pause(); assert_eq!(n, 8, "the month"); return }
         "locked" => {
             let mut l = black_box(Lock { state: from_text("1027") as u32, other: 7 }); pause(); l.read();
@@ -786,6 +859,21 @@ fn main() {
         }
         "counted" => { let v = black_box([10u32, 20]); let mut w = black_box(0u64); side32(&v, &mut w); pause(); let n = black_box(counted(black_box(&w))); pause(); assert_eq!(n, 5, "the count"); return }
         "round8" => { let v = black_box([10u32, 20]); let mut w = black_box(0u64); side32(&v, &mut w); pause(); let n = black_box(round8(black_box(&w))); pause(); assert_eq!(n, 5, "the rounded"); return }
+        "upper16" => { let n = black_box(10i32); pause(); let n = black_box(upper16(step16(n))); pause(); assert_eq!(n, 5, "the upper byte"); return }
+        "summed" => { let v = black_box(vec![30u64, 41, 85]); pause(); let n = black_box(total(black_box(&v))); pause(); assert_eq!(n, 5, "the sum"); return }
+        "quad" => { let v = black_box(vec![44u8, 1, 0, 0]); pause(); let n = black_box(quad(black_box(&v))); pause(); assert_eq!(n, 5, "the count"); return }
+        "ring" | "ring0" => { let v = black_box([5u32, if mode == "ring" { 6 } else { 3 }]); pause(); let n = black_box(ring(&v)); pause(); assert_eq!(n, 5, "the slot"); return }
+        "middle3" => { let v = black_box([300u32, 252]); pause(); let n = black_box(middle3(&v)); pause(); assert_eq!(n, 20, "the middle"); return }
+        "clip8" | "clip16" | "clip1" => {
+            let (v, m, mut c) = (black_box([300i32, 156]), black_box([20_000i32, 5]), black_box(Clipped { byte: 1, two: 1 })); let one = black_box(152i32); pause();
+            match mode.as_str() { "clip8" => clip8(&mut c, &v), "clip16" => clip16(&mut c, &m), _ => clip1(&mut c, &one) }
+            pause(); let c = black_box(&c); let n = black_box(widened(if mode == "clip16" { two_of(c) } else { byte_of(c) })); pause(); assert_eq!(n, 5, "the clipped"); return
+        }
+        "clip8now" | "clip8far" => {
+            let (v, mut c) = (black_box([300i32, 156]), black_box(Clipped { byte: 1, two: 1 })); pause();
+            if mode == "clip8now" { clip8(&mut c, &v) } else { clip8far(&mut c, &v) }
+            let n = black_box(widened(byte_of(black_box(&c)))); pause(); assert_eq!(n, 5, "the clipped"); return
+        }
         "ones" => { let v = black_box([65532u32, 64711]); pause(); let n = black_box(ones(&v)); pause(); assert_eq!(n, 5, "the ones"); return }
         "recount" => {
             let mut l = black_box(Lock { state: from_text("1027") as u32, other: 7 }); pause();
@@ -807,6 +895,27 @@ fn main() {
             let of = black_box([from_text("1027") as u32, from_text("7") as u32]); pause();
             let n = if mode == "addto" { readers(add_to(of[0], of[1])) } else { readers(black_box(add_to(of[0], of[1]))) };
             assert_eq!(n, 4, "the readers"); return
+        }
+        "dayput" => {
+            let (v, mut w) = (black_box([300u32, 156]), black_box(1u32 << 20 | 5)); pause(); set_day(&mut w, &v);
+            let n = black_box(day_of(black_box(&w))); pause(); assert_eq!(n, 5, "the day"); return
+        }
+        "tint" => { let v = black_box([300u32, 2]); pause(); let c = black_box(tinted(1, v[0], v[1])); let n = black_box(tint_green(c)); pause(); assert_eq!(n, 5, "the green"); return }
+        "fits" => { let v = black_box([4u32, 12]); pause(); let w = black_box(put6(v[0], v[1])); let n = black_box(get6(w)); pause(); assert_eq!(n, 5, "the sum"); return }
+        "c_bits0" | "c_bits2" => {
+            let (v, mut w) = (black_box([300u32, 156]), black_box(1u32 << 20 | 5)); pause();
+            let n = black_box(unsafe { if mode == "c_bits0" { c_bits0(&mut w, v[0], v[1]); c_bit60(black_box(&w)) } else { c_bits2(&mut w, v[0], v[1]); c_bit62(black_box(&w)) } });
+            pause(); assert_eq!(n, 5, "the bits"); return
+        }
+        "hilong" => { let v = black_box([201u32, 6]); pause(); let n = black_box(hi_long(black_box(hi_up(Pair { lo: v[0], hi: v[1] })))); pause(); assert_eq!(n, 5, "the second"); return }
+        "smallb" | "smallref" => {
+            let v = black_box([300i32, 156]); pause(); let s = black_box(small(&v));
+            let n = black_box(if mode == "smallb" { small_b(s) } else { small_ref(black_box(&s)) }); pause(); assert_eq!(n, 5, "the second of {} and {}", s.a, s.c); return
+        }
+        "eighths" => {
+            let v = black_box([0x2000u32, 185]); pause();
+            let mut b = black_box([69u8, 0, 0, 0]); b[2..].copy_from_slice(&((v[0] | v[1]) as u16).to_be_bytes()); pause();
+            let n = black_box(eighths(black_box(&b))); pause(); assert_eq!(n, 5, "the offset"); return
         }
         _ => panic!("no such mode: {}", mode),
     };

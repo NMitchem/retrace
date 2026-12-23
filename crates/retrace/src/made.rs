@@ -64,9 +64,9 @@ pub enum Source {
 pub struct Given { pub source: Source, pub bytes: Vec<u8>, pub shown: String, pub expected: bool }
 
 /// The word that an input is some `bits` of, as the program had it in a register or in its code. Whether it was one number that lost the others (`500 as u8`) or
-/// a struct is not known, and not said. `value` is the word as a number, and `size` its bytes.
+/// a struct is not known, and not said. `value` is the word as a number, `all` its bits, and `size` its bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Word { pub value: String, pub size: u64, pub bits: Bits }
+pub struct Word { pub value: String, pub all: u64, pub size: u64, pub bits: Bits }
 
 impl Word {
     /// `None` where the word is the same number as the part, which then is all there is to show. Where nothing says that they have a sign, the lowest 4 bytes of -2 in 8
@@ -75,7 +75,7 @@ impl Word {
         let (all, part) = (le(word)?, bits.from(le(word)?));
         let bytes = bits.first == 0 && bits.width.is_multiple_of(8);
         let same = part == all || signed.is_some() && bytes && Num::read(&part.to_le_bytes()[..bits.width as usize / 8], signed) == Num::read(word, signed);
-        (!same || float).then(|| Word { value: show(word, signed, float, false), size: word.len() as u64, bits })
+        (!same || float).then(|| Word { value: show(word, signed, float, false), all, size: word.len() as u64, bits })
     }
 
     /// `the low byte of 500`, `bits 16 to 23 of 3368601`.
@@ -795,7 +795,7 @@ mod tests {
         // The word is shown with the sign that is known of it, and where none is, with both.
         let minus = 0xffff_fe0c;
         assert_eq!([None, Some(true), Some(false)].map(|signed| of(minus, 4, 1, signed).unwrap().value), ["4294966796 (-500 as i32)", "-500", "4294966796"]);
-        assert_eq!(of(500, 4, 1, None), Some(Word { value: "500".into(), size: 4, bits: Bits { first: 0, width: 8 } }));
+        assert_eq!(of(500, 4, 1, None), Some(Word { value: "500".into(), all: 500, size: 4, bits: Bits { first: 0, width: 8 } }));
     }
 
     /// Anywhere else it is some of the word's bits, by the first and the last of them.

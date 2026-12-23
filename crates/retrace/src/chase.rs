@@ -16,6 +16,7 @@ use held::{Kept, MAY_NOT_BE};
 #[path = "writer.rs"]
 mod writer;
 use writer::{of_the_low, part_of, rest_of, IN_PARTS, NOT_COVERED};
+use crate::check::{self, Number};
 use crate::explain::Spot;
 
 /// How many instructions back `explain` follows a value before it gives up on the window.
@@ -836,7 +837,13 @@ impl Exec {
                 crate::explain::Walk::Computed { at: i } | crate::explain::Walk::Unclear { at: i } => {
                     // A step that made the whole number did not make the part of it that is followed.
                     let sure = matches!(w, crate::explain::Walk::Computed { .. }) && held.all();
-                    let by = sure.then(|| Computed { at: self.chase_loc(steps[i].pc), lined: self.has_line(&steps, i) });
+                    // Nor is a step named for it that left another number.
+                    let number = crate::made::le(held.bytes).map(|n| Number::new(n, 8 * held.bytes.len() as u32));
+                    // A number is cut by two shifts, of which the second made what is left, with a store between them where the code is not optimised.
+                    let made = |i: usize| number.and_then(|n| check::made(&steps, i, n, None));
+                    let maker = if made(i) == Some(false) { (i + 1..steps.len() - 1).take(3).find(|&j| made(j) == Some(true)) } else { Some(i) };
+                    let sure = sure && check::stands(Some(maker.is_some()), || format!("computed at {:#x}, of {:x?}: {}", steps[i].pc, held.bytes, check::at(&steps, i)));
+                    let by = maker.filter(|_| sure).map(|made| Computed { at: self.chase_loc(steps[made].pc), lined: self.has_line(&steps, made) });
                     return match last {
                         // The value the last writer stored was made here: its line, when that is not the store's own.
                         Some(o) => Chase::Origin(Origin { last_write: with_computed(o.last_write, by.as_ref()), point: Some(stored), less: less.or(o.less), ..o }),
