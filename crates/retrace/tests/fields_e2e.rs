@@ -436,8 +436,8 @@ fn the_line_is_of_the_operation_that_changed_a_byte_among_others() {
 fn a_byte_of_a_constant_is_the_input_and_not_the_constant() {
     for ((build, program), function) in BOTH.into_iter().zip(["fields::teal", "fields::main"]) {
         let Some(a) = explained(program, "teal") else { return };
-        let constant = format!("129 is bits 16 to 23 of 4286676992, a constant in the code of {function}");
-        ends_with(&a, build, &[("128 was computed from 129, bits 16 to 23 of 4286676992,", Some((RS, "BLUE"))), ("last write: fields::main", Some((RS, "TEAL"))), (&constant, None)]);
+        let constant = format!("129 is bits 16 to 23 of 4286676992 (-8290304 as i32), a constant in the code of {function}");
+        ends_with(&a, build, &[("128 was computed from 129, bits 16 to 23 of 4286676992 (-8290304 as i32),", Some((RS, "BLUE"))), ("last write: fields::main", Some((RS, "TEAL"))), (&constant, None)]);
         assert_eq!(a.steps(), ["computed 128 from 129", "constant 129"], "{build}: {}", a.text());
         a.is_in_the_code_of("constant", function, None, &format!("retrace:   {constant}"));
     }
@@ -462,7 +462,7 @@ fn a_byte_that_was_put_in_a_word_four_times_is_that_byte() {
 /// The last of four bytes is a constant that an instruction set in its place. Optimised, that is an `orr` of 0xff000000.
 #[test]
 fn a_byte_that_the_code_set_beside_computed_ones_is_the_codes() {
-    for (program, said) in [(retrace_guest::FIELDS, "255 is a constant in the code of fields::opaque"), (retrace_guest::FIELDS_O, "255 is bits 24 to 31 of 4278190080, a constant in the code of fields::opaque")] {
+    for (program, said) in [(retrace_guest::FIELDS, "255 is a constant in the code of fields::opaque"), (retrace_guest::FIELDS_O, "255 is bits 24 to 31 of 4278190080 (-16777216 as i32), a constant in the code of fields::opaque")] {
         let Some(a) = explained(program, "alpha") else { return };
         assert_eq!(a.steps(), ["constant 255"], "{}", a.text());
         a.is_in_the_code_of("constant", "fields::opaque", None, &format!("retrace:   {said}"));
@@ -508,12 +508,13 @@ fn two_members_of_a_word_that_are_added_are_two_inputs() {
 /// Optimised, the code has the byte in a word of four.
 #[test]
 fn a_change_of_the_other_bits_of_a_number_is_not_named() {
-    let changed = [("1 is bit 0 of 253", Some((RS, "LASTBIT"))), ("last write: fields::main", Some((RS, "FLIPCOPY")))];
+    // The type of the bit is in the debug info of the optimised build alone, and says that the byte has no sign.
+    let changed = |byte| [(byte, Some((RS, "LASTBIT"))), ("last write: fields::main", Some((RS, "FLIPCOPY")))];
     let from: [&[Said]; 2] = [&[("last write: fields::main", Some((RS, "FLIPPEDFROM"))), ("1 is bit 0 of 255, a constant in the code of fields::main", None)],
                               &[("1 is bit 8 of 151518981, a constant in the code of fields::main", None)]];
     for ((build, program), from) in BOTH.into_iter().zip(from) {
         let Some(a) = explained(program, "flipped") else { return };
-        ends_with(&a, build, &[&changed[..], from].concat());
+        ends_with(&a, build, &[&changed(if build == "debug" { "1 is bit 0 of 253 (-3 as i8)" } else { "1 is bit 0 of 253" })[..], from].concat());
     }
 }
 
@@ -582,5 +583,105 @@ fn half_of_a_constant_is_said_at_the_line_that_took_it_out() {
         assert_eq!(a.lines_of_steps(), [[marker_line(RS, "TWICE")], [marker_line(RS, "HALFBELOW")]], "{build}: {}", a.text());
         let of: Vec<_> = a.op["origin"]["steps"].as_array().unwrap().iter().map(|s| s["inputs"][0]["of"]["value"].clone()).collect();
         assert_eq!(of, ["-28785", "-1886413407"], "{build}: {}", a.op);
+    }
+}
+
+const CUTS: &str = "rs/cuts.rs";
+const BOTH_CUTS: [(&str, &str); 2] = [("debug", retrace_guest::CUTS), ("optimised", retrace_guest::CUTS_O)];
+
+/// The statements that the answer of a mode of rs/cuts.rs ends with, the same in both builds.
+fn cut(mode: &str, said: &[Said]) {
+    for (build, program) in BOTH_CUTS {
+        let Some(a) = explained(program, mode) else { return };
+        ends_with(&a, &format!("{mode} {build}"), said);
+    }
+}
+
+/// A cast and a mask that dropped the upper bytes of a number: the part is said to be one of the number, at their own line, and the number is what the chase goes on with.
+#[test]
+fn a_number_that_a_cast_cut_is_said_at_the_cast_and_followed_whole() {
+    cut("short", &[("13395 is the low 2 bytes of 210003", Some((CUTS, "SHORT"))), ("last write: cuts::fill", Some((CUTS, "FILL"))), ("210003 was computed from 2 values", Some((CUTS, "FILL")))]);
+}
+#[test]
+fn a_number_that_a_mask_cut_is_said_at_the_mask_and_followed_whole() {
+    cut("masked", &[("52 is the low byte of 2100", Some((CUTS, "MASKED"))), ("last write: cuts::fill", Some((CUTS, "FILL"))), ("2100 was computed from 2 values", Some((CUTS, "FILL")))]);
+}
+
+/// 4148 and 52 have the same last byte, which is all that has to be followed of 52: the operation that made one of the other changed only what is above it.
+#[test]
+fn an_operation_that_changed_what_is_above_the_last_byte_made_the_number() {
+    for (mode, line) in [("flipped", "FLIPPED"), ("cleared", "CLEARED"), ("minus", "MINUS")] {
+        cut(mode, &[("52 was computed from 4148", Some((CUTS, line))), ("last write: cuts::fill", Some((CUTS, "FILL"))), ("4148 was computed from 2 values", Some((CUTS, "FILL")))]);
+    }
+}
+
+/// A cast that is put straight into a struct in a register: the instruction puts the neighbour in the place of the number's upper half.
+#[test]
+fn a_number_that_was_cut_as_it_was_put_in_a_struct_is_said_at_the_struct() {
+    for (mode, line) in [("pack", "PACK"), ("packhi", "PACKHI")] {
+        cut(mode, &[("223695 is the low 4 bytes of 12885125583", Some((CUTS, line))), ("12885125583 was computed from 2 values", Some((CUTS, "MADE")))]);
+    }
+    cut("parts", &[("13395 is the low 2 bytes of 210003", Some((CUTS, "PARTS"))), ("210003 was computed from 2 values", Some((CUTS, "MADE")))]);
+}
+
+/// The same instruction where the upper half was another member, made apart: that was replaced, and the number was copied.
+#[test]
+fn a_member_whose_neighbour_was_set_was_copied() {
+    for (build, program) in BOTH_CUTS {
+        let Some(a) = explained(program, "sethi") else { return };
+        assert_eq!(a.steps()[0], "computed 8 from 5", "{build}: {}", a.text());
+        assert_eq!(a.lines_of_steps()[0], [marker_line(CUTS, "BOTH")], "{build}: {}", a.text());
+        assert!(!a.lines_of(CUTS).contains(&marker_line(CUTS, "SETHI")), "{build}: {}", a.text());
+    }
+}
+
+/// A store of one byte, of a product and of a sum of two bytes: what it left out is said at its line, and what the number is, one or the other, is said after it.
+#[test]
+fn a_store_of_the_last_byte_is_said_to_have_stored_that() {
+    cut("keep8", &[("52 is the low byte of 2100", Some((CUTS, "KEEP8"))), ("2100 was computed from 2 values", Some((CUTS, "MADE")))]);
+    cut("sum8", &[("44 is the low byte of 300", Some((CUTS, "SUM8"))), ("300 was computed from 2 values", Some((CUTS, "SUM8")))]);
+}
+
+/// An input's value, and what it is as a number with a sign where nothing tells.
+type Signed = (String, Option<String>);
+
+/// The inputs of the first computed step of a mode of rs/cuts.rs.
+fn operands(program: &str, mode: &str, line: &str) -> Option<(Answer, Vec<Signed>)> {
+    let a = explained(program, mode)?;
+    let steps = a.op["origin"]["steps"].as_array().cloned().unwrap_or_default();
+    let step = steps.iter().find(|s| s["kind"] == "computed").unwrap_or_else(|| panic!("{}", a.text()));
+    assert_eq!(step["lines"][0]["line"], marker_line(CUTS, line), "{}", a.text());
+    let inputs = step["inputs"].as_array().unwrap().iter().map(|i| (i["value"].as_str().unwrap().to_string(), i["as_signed"].as_str().map(String::from))).collect();
+    Some((a, inputs))
+}
+
+/// A number of which the first bit is set is shown as the instruction took it, or both ways where nothing tells.
+#[test]
+fn an_operand_has_the_sign_that_the_instruction_gave_it() {
+    let one = |v: &str| (v.to_string(), None);
+    for (build, program) in BOTH_CUTS {
+        let Some((a, of)) = operands(program, "divu", "DIVU") else { return };
+        assert_eq!(of, [one("3000000000"), one("7")], "{build}: {}", a.text());
+        let Some((a, of)) = operands(program, "divi", "DIVI") else { return };
+        assert_eq!(of, [one("-1294967296"), one("-7")], "{build}: {}", a.text());
+        let Some((a, of)) = operands(program, "sum", "SUM") else { return };
+        // The type of the sum is in the debug info of the optimised build alone.
+        let (first, said) = if build == "debug" { (("3000000000".to_string(), Some("-1294967296".to_string())), "3000000000 (-1294967296 as i32)") } else { (one("-1294967296"), "-1294967296") };
+        assert_eq!(of, [first, one("2000000000")], "{build}: {}", a.text());
+        assert!(a.text().contains(&format!("{said} (4 bytes at ")), "{build}: {}", a.text());
+    }
+}
+
+/// Bytes that a program puts together in another order than they lie in: they are listed in the order of the number, and the word as an optimised build loads it, which
+/// nobody wrote, is not shown.
+#[test]
+fn a_number_of_bytes_in_another_order_was_computed_from_the_bytes() {
+    for (build, program) in BOTH_CUTS {
+        let Some((a, of)) = operands(program, "turned", "TURNED") else { return };
+        assert_eq!(of.iter().map(|(v, _)| v.as_str()).collect::<Vec<_>>(), ["0", "0", "1", "44"], "{build}: {}", a.text());
+        let Some((a, of)) = operands(program, "next", "NEXT") else { return };
+        assert_eq!(of, [("300".to_string(), None)], "{build}: {}", a.text());
+        assert!(a.text().contains("301 was computed from 300, put together of 4 places in memory, at "), "{build}: {}", a.text());
+        assert_eq!(a.op["origin"]["steps"][0]["inputs"][0]["pieces"].as_array().map(Vec::len), Some(4), "{build}: {}", a.op);
     }
 }

@@ -1,0 +1,82 @@
+// A dynamically-linked program whose failing assert is on a number that an instruction on the way only handed on in part, or that was changed above the bytes which hold
+// it: a cast, a mask, a member of a struct that is returned in a register. It is built both ways. A comment at a line's end is its name in tests/fields_e2e.rs.
+//
+//   cuts short    13395, the lower two bytes (SHORT) of the product 210003 (FILL), in a u64
+//   cuts masked   52, the last byte (MASKED) of the product 2100, by a mask
+//   cuts flipped  52, which is 4148 but for a bit (FLIPPED)
+//   cuts cleared  the same by a mask (CLEARED)
+//   cuts minus    4148 less 4096 (MINUS)
+//   cuts pack     the lower half (PACK) of a product (MADE), as the first member of a struct that is returned in a register
+//   cuts packhi   the same, as the second (PACKHI)
+//   cuts parts    the lower two bytes (PARTS), as the first of three members
+//   cuts sethi    the first member of a struct (BOTH), of which another function then set the second (SETHI)
+//   cuts over     the lower two bytes of a product, of which the two above them were replaced (OVER)
+//   cuts keep8    the last byte of a product, by a store of one byte (KEEP8)
+//   cuts sum8     a sum of two bytes that is more than a byte holds (SUM8)
+//   cuts divu     3000000000 divided by 7 (DIVU)
+//   cuts divi     -1294967296 divided by -7 (DIVI)
+//   cuts sum      -1294967296 and 2000000000, of which neither a type nor the instruction says that they have a sign (SUM)
+//   cuts turned   300, of four bytes in the order of the network (TURNED)
+//   cuts next     one more (NEXT) than such a number
+use std::hint::black_box;
+
+#[repr(C)] #[derive(Clone, Copy)] struct Sum { all: u64, other: u64 }
+#[derive(Clone, Copy)] struct Row { id: u64, n: u64 }
+#[repr(C)] #[derive(Clone, Copy)] struct Parts { a: u16, b: u16, c: u32 }
+#[repr(C)] #[derive(Clone, Copy)] struct Pair { lo: u32, hi: u32 }
+#[repr(C)] #[derive(Clone, Copy)] struct Bytes { before: u8, n: u8, after: u8, last: u8 }
+
+fn pause() { println!("."); } // a system call
+
+#[inline(never)] fn fill(s: &mut Sum, a: u64, b: u64) { s.all = a.wrapping_mul(b); } // FILL
+#[inline(never)] fn short(s: &Sum) -> Row { Row { id: 1, n: s.all as u16 as u64 } } // SHORT
+#[inline(never)] fn masked(s: &Sum) -> Row { Row { id: 1, n: s.all & 0xff } } // MASKED
+#[inline(never)] fn flipped(s: &Sum) -> Row { Row { id: 1, n: s.all ^ 0x1000 } } // FLIPPED
+#[inline(never)] fn cleared(s: &Sum) -> Row { Row { id: 1, n: s.all & !0x1000 } } // CLEARED
+#[inline(never)] fn minus(s: &Sum) -> Row { Row { id: 1, n: s.all - 0x1000 } } // MINUS
+#[inline(never)] extern "C" fn made(a: &u64, b: &u64) -> u64 { a.wrapping_mul(*b) } // MADE
+#[inline(never)] extern "C" fn pack(n: u64, m: u32) -> Pair { Pair { lo: n as u32, hi: m } } // PACK
+#[inline(never)] extern "C" fn packhi(m: u32, n: u64) -> Pair { Pair { lo: m, hi: n as u32 } } // PACKHI
+#[inline(never)] extern "C" fn parts(n: u64, m: u16, k: u32) -> Parts { Parts { a: n as u16, b: m, c: k } } // PARTS
+#[inline(never)] extern "C" fn both(a: &u32, b: &u32) -> Pair { Pair { lo: *a + 3, hi: *b + 1 } } // BOTH
+#[inline(never)] extern "C" fn sethi(p: Pair) -> Pair { Pair { hi: 9, ..p } } // SETHI
+#[inline(never)] extern "C" fn over(n: u64) -> u64 { n & 0xffff_ffff_0000_ffff | 0x9_0000 } // OVER
+#[inline(never)] fn keep8(r: &mut Bytes, n: u64) { r.n = n as u8; } // KEEP8
+#[inline(never)] fn sum8(r: &mut Bytes, a: &u8, b: &u8) { r.n = a.wrapping_add(*b); } // SUM8
+#[inline(never)] fn divu(a: &u32, b: &u32) -> u32 { *a / *b } // DIVU
+#[inline(never)] fn divi(a: &i32, b: &i32) -> i32 { *a / *b } // DIVI
+#[inline(never)] fn sum(a: &i32, b: &i32) -> i32 { a.wrapping_add(*b) } // SUM
+#[inline(never)] fn turned(b: &[u8; 4]) -> u32 { (b[0] as u32) << 24 | (b[1] as u32) << 16 | (b[2] as u32) << 8 | b[3] as u32 } // TURNED
+#[inline(never)] fn next(b: &[u8; 4]) -> u32 { ((b[0] as u32) << 24 | (b[1] as u32) << 16 | (b[2] as u32) << 8 | b[3] as u32) + 1 } // NEXT
+
+fn main() {
+    let mode = std::env::args().nth(1).unwrap();
+    let mut s = black_box(Sum { all: 0, other: 7 });
+    let (a, b) = match mode.as_str() { "short" | "parts" => (70001, 3), "masked" | "keep8" => (700, 3), "pack" | "packhi" | "over" => (4295041861, 3), _ => (1037, 4) };
+    let (a, b) = (black_box(a), black_box(b));
+    fill(&mut s, a, b);
+    pause();
+    let row = match mode.as_str() {
+        "short" => short(&s),
+        "masked" => masked(&s),
+        "flipped" => flipped(&s),
+        "cleared" => cleared(&s),
+        "minus" => minus(&s),
+        "pack" => { let p = black_box(pack(made(&a, &b), black_box(6))); pause(); assert_eq!(p.lo, 5, "the first"); return }
+        "packhi" => { let p = black_box(packhi(black_box(6), made(&a, &b))); pause(); assert_eq!(p.hi, 5, "the second"); return }
+        "parts" => { let p = black_box(parts(made(&a, &b), black_box(6), 9)); pause(); assert_eq!(p.a, 5, "the first"); return }
+        "sethi" => { let p = black_box(sethi(both(&black_box(5), &black_box(6)))); pause(); assert_eq!(p.lo, 4, "the first"); return }
+        "over" => { let p = black_box(over(made(&a, &b))); pause(); assert_eq!(p as u16, 6, "the lowest"); return }
+        "keep8" => { let mut r = black_box(Bytes { before: 1, n: 0, after: 2, last: 3 }); keep8(&mut r, made(&a, &b)); pause(); assert_eq!(black_box(r).n, 5, "the byte"); return }
+        "sum8" => { let mut r = black_box(Bytes { before: 1, n: 0, after: 2, last: 3 }); let of = black_box([200u8, 100]); pause(); sum8(&mut r, &of[0], &of[1]); pause(); assert_eq!(black_box(r).n, 5, "the byte"); return }
+        "divu" => { let of = black_box([3000000000u32, 7]); pause(); let n = black_box(divu(&of[0], &of[1])); pause(); assert_eq!(n, 5, "the quotient"); return }
+        "divi" => { let of = black_box([-1294967296i32, -7]); pause(); let n = black_box(divi(&of[0], &of[1])); pause(); assert_eq!(n, 5, "the quotient"); return }
+        "sum" => { let of = black_box([-1294967296i32, 2000000000]); pause(); let n = black_box(sum(&of[0], &of[1])); pause(); assert_eq!(n, 5, "the sum"); return }
+        "turned" => { let of = black_box([0u8, 0, 1, 44]); pause(); let n = black_box(turned(&of)); pause(); assert_eq!(n, 5, "the number"); return }
+        "next" => { let of = black_box([0u8, 0, 1, 44]); pause(); let n = black_box(next(&of)); pause(); assert_eq!(n, 5, "the next"); return }
+        _ => panic!("no such mode: {}", mode),
+    };
+    let row = black_box(row);
+    pause();
+    assert_eq!(row.n, 5, "the number of row {}", row.id);
+}

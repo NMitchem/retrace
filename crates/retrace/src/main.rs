@@ -6,6 +6,7 @@ mod bits;
 mod cargo_layout;
 mod childrec;
 mod childsum;
+mod cuts;
 mod debug;
 mod demangle;
 mod ending;

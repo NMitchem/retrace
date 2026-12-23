@@ -232,8 +232,7 @@ fn parsed(inputs: &[(Input, Vec<u8>)], num: &Num) -> Option<(String, u64)> {
     })
 }
 
-/// How a value is shown. An integer in its operand's signedness; where that is not known, 4 and 8 bytes with the top bit set as
-/// negative. A float always with a decimal point. One byte of text as the string line of `chase` shows it, so the two agree on the same byte.
+/// How a value is shown. An integer by its sign; where nothing tells whether it has one and the top bit is set, as both: `4294967291 (-5 as i32)`. A float always with a decimal point. One byte of text as the string line of `chase` shows it, so the two agree on the same byte.
 pub fn show(bytes: &[u8], signed: Option<bool>, float: bool, text_byte: bool) -> String {
     if text_byte && bytes.len() == 1 {
         let b = bytes[0];
@@ -245,8 +244,17 @@ pub fn show(bytes: &[u8], signed: Option<bool>, float: bool, text_byte: bool) ->
         raw.copy_from_slice(bytes);
         return float_text(&format!("{:?}", f64::from_le_bytes(raw)));
     }
+    if let (None, Some(plain), Some(below)) = (signed, Num::read(bytes, Some(false)), Num::read(bytes, Some(true)).filter(|n| n.neg && bytes.len().is_power_of_two())) {
+        return format!("{} ({} as i{})", plain.text(), below.text(), 8 * bytes.len());
+    }
     // Wider than a register, or nothing: the bytes as one hexadecimal number, the last in memory first.
     Num::read(bytes, signed).map_or_else(|| format!("{:#x}", bytes.iter().rev().fold(0u128, |v, &b| (v << 8) | u128::from(b))), |n| n.text())
+}
+
+/// `value` of the JSON for a number that is shown as `shown`, and `as_signed` where the text has both.
+pub fn values(shown: &str) -> (&str, Option<&str>) {
+    let both = shown.split_once(" (").and_then(|(plain, below)| Some((plain, below.split_once(" as i").filter(|(below, bits)| below.starts_with('-') && bits.ends_with(')'))?.0)));
+    both.map_or((shown, None), |(plain, below)| (plain, Some(below)))
 }
 
 /// A float's text with a decimal point: `7.0`, `1.0e21`. `NaN` and `inf` have none to give.
@@ -661,12 +669,14 @@ mod tests {
         assert_eq!(int(0x80, 1, Some(true)), "-128");
         assert_eq!(int(0x80, 1, Some(false)), "128");
         assert_eq!(int(7, 4, Some(true)), "7");
-        // where the type is not known, 4 and 8 bytes with the top bit set are negative, and other widths are not
-        assert_eq!(int(0xffff_fffe, 4, None), "-2");
-        assert_eq!(int(u64::MAX - 1, 8, None), "-2");
-        assert_eq!(int(0xfffe, 2, None), "65534");
-        assert_eq!(int(0x80, 1, None), "128");
+        // where nothing tells the sign and the top bit is set, both
+        assert_eq!(int(0xffff_fffe, 4, None), "4294967294 (-2 as i32)");
+        assert_eq!(int(u64::MAX - 1, 8, None), "18446744073709551614 (-2 as i64)");
+        assert_eq!(int(0xfffe, 2, None), "65534 (-2 as i16)");
+        assert_eq!(int(0x80, 1, None), "128 (-128 as i8)");
         assert_eq!(int(0x7fff_ffff, 4, None), "2147483647");
+        // and the JSON has them apart
+        assert_eq!([values("4294967294 (-2 as i32)"), values("-2"), values("'('"), values("7.0")], [("4294967294", Some("-2")), ("-2", None), ("'('", None), ("7.0", None)]);
         // wider than a register: hexadecimal
         let sixteen: Vec<u8> = (1..=16).collect();
         assert_eq!(show(&sixteen, None, false, false), "0x100f0e0d0c0b0a090807060504030201", "the last byte in memory first");
@@ -713,7 +723,7 @@ mod tests {
         let c = constant(2, 0xffff_fffb, 4);
         assert_eq!(judge(&done(), &[], &[c], &number(-5), None), Made::Constant { at: Some(2) });
         let Made::From(g) = judge(&done(), &[], &[c], &number(7), Some(&num(-5))) else { panic!() };
-        assert_eq!((g.shown.as_str(), g.expected), ("-5", true));
+        assert_eq!((g.shown.as_str(), g.expected), ("4294967291 (-5 as i32)", true));
         // and a constant of a byte is a byte of text
         assert_eq!(judge(&done(), &[], &[constant(2, 98, 1)], &Value::Byte(b'b'), None), Made::Constant { at: Some(2) });
     }
@@ -768,9 +778,9 @@ mod tests {
         assert_eq!(said(0x0b04_07e9, 4, 2).as_deref(), Some("the low 2 bytes of 184813545"));
         assert_eq!(said(0x7_0000_0005, 8, 4).as_deref(), Some("the low 4 bytes of 30064771077"));
         assert_eq!([said(500, 2, 1), said(500, 8, 1)], [Some("the low byte of 500".to_string()), Some("the low byte of 500".to_string())]);
-        // The word has the sign that the value has, and where that is not known 4 and 8 bytes can be negative, as an input that is a word is.
+        // The word is shown with the sign that is known of it, and where none is, with both.
         let minus = 0xffff_fe0c;
-        assert_eq!([None, Some(true), Some(false)].map(|signed| of(minus, 4, 1, signed).unwrap().value), ["-500", "-500", "4294966796"]);
+        assert_eq!([None, Some(true), Some(false)].map(|signed| of(minus, 4, 1, signed).unwrap().value), ["4294966796 (-500 as i32)", "-500", "4294966796"]);
         assert_eq!(of(500, 4, 1, None), Some(Word { value: "500".into(), size: 4, bits: Bits { first: 0, width: 8 } }));
     }
 

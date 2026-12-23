@@ -161,6 +161,8 @@ pub(crate) struct Went {
     quiet: usize,
     /// The steps that took the value out of a word, whole bytes of it, until it is known whether the word is named.
     taken: Vec<compute::Taken>,
+    /// The step that cut it out of a word that was read from memory, until it is known whether that was written as one number.
+    wider: Option<compute::Taken>,
     /// The last number that was said to be a part of a word: it, the word, and the bit of the word that it starts at.
     named: Option<(String, String, u32)>,
 }
@@ -410,6 +412,9 @@ fn follow<W: Write>(visit: &mut Visit, asked: (usize, u64), first: &Origin, mut 
                     leg.last_write = followed.written(leg.last_write);
                     if !went.taken.is_empty() && leg.point.map_or(Ok(false), |p| here.part_of_more(p))? { went.say_taken(out)?; }
                     went.taken.clear();
+                    if let Some(wider) = went.wider.take().filter(|wider| went.named.as_ref() != Some(wider.named())) {
+                        if leg.point.map_or(Ok(false), |p| here.wrote_as_one(p, 8 * followed.size() as u32))? { went.taken.push(wider); went.say_taken(out)?; }
+                    }
                     (leg, (n as u64, k), addr)
                 }
                 Err(why) => { went.stop(why, out)?; return Ok(went); }
@@ -1108,7 +1113,10 @@ impl Exec {
                         }
                         let found = self.cmd_goto(n as usize, k, &mut std::io::sink()).and_then(|()| {
                             let message = messages.get(pi).and_then(Option::as_deref);
-                            let followed = followed.unwrap_or_else(|| Followed::operand(t, self.sess().read_mem_prefix(faddr, size as usize), message));
+                            let followed = followed.unwrap_or_else(|| {
+                                let of = Followed::operand(t, self.sess().read_mem_prefix(faddr, size as usize), message);
+                                if from_value.is_some() { of.of_any_width() } else { of }
+                            });
                             let extra = self.cmd_last_write(&Operand::Addr(faddr), Some(size), &mut std::io::sink())?;
                             let lw = J::Obj(overlay(self.state_fields(), extra));
                             self.holds(&lw, followed.bytes()).map(|()| (lw, followed))

@@ -1035,6 +1035,18 @@ fn main() {
         assert!(status.success(), "{name} guest build failed");
     }
 
+    // cuts: M67 — numbers that a cast, a mask or a struct cut, and numbers that were changed above the bytes that hold them.
+    for (name, flags) in [("cuts", &["-g"][..]), ("cuts_o", &["-g", "-O"][..])] {
+        let src = format!("{}/rs/cuts.rs", env!("CARGO_MANIFEST_DIR"));
+        let bin = format!("{out}/{name}");
+        println!("cargo:rerun-if-changed={src}");
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+        let status = Command::new(rustc)
+            .args(["--target", "aarch64-apple-darwin"]).args(flags).args(["-o", &bin, &src])
+            .status().unwrap_or_else(|e| panic!("rustc {name}: {e}"));
+        assert!(status.success(), "{name} guest build failed");
+    }
+
     // clockreads: M52 §3h — a full-std Rust binary that reads Instant::now() 4 000 000 times and
     // prints whether its own first and last readings are under one second apart. Same rustc recipe
     // as yieldspin.
