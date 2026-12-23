@@ -360,8 +360,10 @@ impl Settled {
 
 /// Whether two numbers as they are shown, `-64314` and `4294902982 (-64314 as i32)`, are the same bits: one of them can be shown with a sign that it is known to have.
 fn same_bits(a: &str, b: &str) -> bool {
-    let read = |s: &str| -> Vec<i128> { s.split(|c: char| !c.is_ascii_digit() && c != '-').filter_map(|n| n.parse().ok()).collect() };
-    a == b || matches!((read(a).as_slice(), read(b).as_slice()), ([x, ..], [y, signed, ..]) | ([y, signed, ..], [x, ..]) if x == y || x == signed)
+    let read = |s: &str| -> Option<i128> { s.split(|c: char| !c.is_ascii_digit() && c != '-').find_map(|n| n.parse().ok()) };
+    // A width that both fit in, with a sign or without, and in which they are the same.
+    let same = |(x, y): (i128, i128)| [8, 16, 32, 64].iter().any(|n| (x - y) % (1 << n) == 0 && [x, y].iter().all(|v| (-(1 << (n - 1))..1 << n).contains(v)));
+    a == b || read(a).zip(read(b)).is_some_and(same)
 }
 
 /// Where a step of the answer is.
@@ -488,6 +490,8 @@ pub(super) struct Taken { text: String, step: J, ask: (Rc<Path>, (u64, u64)), th
 impl Taken {
     /// The part, the word, and the bit of the word that the part starts at.
     pub(super) fn named(&self) -> &(String, String, u32) { &self.named }
+    /// Whether it says what `named` does, of the same bits of the same word: with its sign or without.
+    pub(super) fn says(&self, (part, of, first): &(String, String, u32)) -> bool { (part, *first) == (&self.named.0, self.named.2) && same_bits(of, &self.named.1) }
     /// The bytes that the word has, and the bit of it that the part starts at.
     pub(super) fn place(&self) -> (u64, u32) { (self.size, self.named.2) }
 }
@@ -590,7 +594,7 @@ impl Exec {
         let said = |named: Option<&(String, String, u32)>, word: u64, size: u64, first: u32| Word::new(&word.to_le_bytes()[..size as usize], Bits { first, width: f.width() }, None, false)
             .zip(named).is_some_and(|(word, (part, of, at))| (part, *at) == (&f.shown, first) && same_bits(of, &word.value));
         if let (Some(cuts::Met { at: cuts::At::LaterLoad, word, size, first, .. }), Some(addr)) = (met, stored) {
-            narrow = self.narrow_load(seen, word, first, f.width())?;
+            narrow = self.narrow_load(seen, (word, size), first, f.width())?;
             // Where no load read fewer bytes, nothing above the number was dropped after the store.
             if first == 0 && narrow.is_none() && !said(went.named.as_ref(), word, size, 0) { (met, loaded) = walk(cuts::From::Memory { addr, narrow: false }); }
             // How much it left is known by the load itself.
@@ -620,7 +624,7 @@ impl Exec {
         }
         let cuts::Did::Cut(how) = met.did else { return Ok(Another::None) };
         let bytes = &met.word.to_le_bytes()[..met.size as usize];
-        let of = |kept: u32| Word::new(bytes, Bits { first: met.first, width: kept }, None, false);
+        let of = |kept: u32| Word::new(bytes, Bits { first: met.first, width: kept }, met.signed.then_some(true), false);
         let Some(word) = of(met.kept) else { return Ok(Another::None) };
         // What was kept, with its sign in more bits, is another number than that, which the step made of it.
         if met.kept < f.width() && f.word() >> met.kept != 0 && f.signed != Some(true) { return Ok(Another::None); }
@@ -674,8 +678,8 @@ impl Exec {
             return Ok(Another::Of { k: w.k(met.from), reg: met.reg, size: f.size() });
         }
         // A number that has another one above it in the word.
-        if met.bits < 8 * met.size as u32 {
-            *f = lowest(met.bits, None);
+        if met.bits < 8 * met.size as u32 || met.signed {
+            *f = lowest(met.bits, met.signed.then_some(true));
             return Ok(Another::Of { k: w.k(met.from), reg: met.reg, size: f.size() });
         }
         *f = Followed { expected: None, ..Followed::wide(met.word, met.size, None, None) };
@@ -690,19 +694,23 @@ impl Exec {
     }
 
     /// Of the loads that read the value on its way from where it was written (`seen`, the last first), the first in time that left out what `word` had above its `width` bits
-    /// from bit `first` on, or below them where there are any, and how many bits it read.
-    fn narrow_load(&mut self, seen: &[Seen], word: u64, first: u32, width: u32) -> Result<Option<Narrow>, String> {
+    /// from bit `first` on, or below them where there are any, and how many bits it read. `word` is that and its size. `None` once memory has another word there: a store
+    /// that left the part as it was has changed the rest of it.
+    fn narrow_load(&mut self, seen: &[Seen], (word, size): (u64, u64), first: u32, width: u32) -> Result<Option<Narrow>, String> {
         for s in seen.iter().rev() {
             self.reseek(s.n, s.k)?;
             let thread = self.sess().current_thread();
             let (step, insn) = self.step_here(thread)?;
             let step = Step { word: insn.unwrap_or(0), ..step };
             let Some((lo, bytes)) = slice::loaded_with(&step, s.addr, u64::from(width).div_ceil(8)) else { continue };
+            if self.sess().read_mem(s.addr.wrapping_sub(u64::from(first / 8)), size as usize).is_some_and(|there| made::le(&there) != Some(word)) { return Ok(None); }
             // It read what lies below the number too, and a step after it left that out. Some bits of a byte are never what a load leaves out.
             if !first.is_multiple_of(8) || first > 0 && lo < s.addr { continue; }
-            if first == 0 && s.addr == lo && word & low(8 * bytes as u32) == word { continue; }
+            // How many bits of the number it read, which can have another one below it.
+            let kept = 8 * (lo + bytes - s.addr) as u32;
+            if first == 0 && word & low(kept) == word { continue; }
             let w = Window { n: s.n, thread, k0: s.k, steps: vec![step], short: None, unwritten: HashMap::new() };
-            return Ok(Some(Narrow { n: s.n, thread, at: self.place(&w, s.k)?, kept: if s.addr == lo { 8 * bytes as u32 } else { width } }));
+            return Ok(Some(Narrow { n: s.n, thread, at: self.place(&w, s.k)?, kept: if first == 0 { kept } else { width } }));
         }
         Ok(None)
     }
@@ -738,9 +746,11 @@ impl Exec {
                     _ => return Ok(cuts::How::Unknown),
                 }
             };
-            // A constant of the code's was not put together, and nothing says that it is one number.
+            // Nothing says that a constant of the code's is one number. Two that an insert put into one word are not.
             let all = slice::trace_bits(&steps, i, reg, low(8 * bytes as u32));
-            if all.end == End::Done && slice::by_the_code(&all) { return Ok(cuts::How::Unknown); }
+            if all.end == End::Done && slice::by_the_code(&all) {
+                return Ok(if all.kept.iter().any(|&i| cuts::inserts(steps[i].word)) { cuts::How::Apart } else { cuts::How::Unknown });
+            }
             match cuts::made(&steps, i, reg, own, low(8 * bytes as u32) & !own) {
                 cuts::How::Loaded(load) => {
                     let of = slice::trace_bits(&steps, i, reg, own).inputs;
@@ -1013,13 +1023,15 @@ impl Exec {
         let mut said: Vec<(Place, Word)> = found.into_iter().enumerate().filter(|(i, _)| *i == 0 && !constant || Some(*i) == last).map(|(_, x)| x).collect();
         // It became another where its other bits were changed, or it lost them where a part of it was stored or loaded. The same bits of the same number are no news.
         let same = f.cut.as_ref().is_some_and(|(of, bits)| *bits == word.bits && made::show(of, f.signed_as(of.len()), false, false) == word.value)
-            || named.is_some_and(|(part, of, first)| (part, of, *first) == (&f.shown, &word.value, word.bits.first));
+            || named.is_some_and(|(part, of, first)| (part, *first) == (&f.shown, word.bits.first) && same_bits(of, &word.value));
         if said.is_empty() && !constant && !same {
             let changed = |t: &&Take| had(t).and_then(|of| Word::new(&of, Bits::of(t.bits), f.signed_as(of.len()), false)).is_some_and(|of| is_word(&of));
             let at = match s.trace.passed.iter().rfind(changed) {
                 // What changed the others where they are is a statement about them, and not about the value.
                 Some(t) if s.trace.stays.contains(&t.at) => return Ok(Vec::new()),
                 Some(t) => self.place(w, w.k(t.at))?,
+                // A load of fewer bytes took it out, and a line that then calculated with the number left the part as it was.
+                None if made_by(&w.steps, &s.trace, &[]).is_some() => Place { line: None, ..self.made_at(w, s, &[])? },
                 None => self.made_at(w, s, &[])?,
             };
             said.push((at, word.clone()));

@@ -467,6 +467,7 @@ fn sign_told(steps: &[Step], trace: &Trace, at: usize, of: &Whence) -> Option<(b
         Whence::Memory(own) => t.inputs.iter().map(bits_of).any(|b| b.start < own.end && own.start < b.end),
         Whence::Step(at) => t.trail.contains(at) || t.fixed.contains(at) || t.whole.contains(at),
     };
+    let has_lowest = |t: &Trace| match of { Whence::Memory(own) => t.inputs.iter().map(bits_of).any(|b| b.contains(&own.start)), Whence::Step(_) => is_of(t) };
     // It can have been stored on the way, and loaded with its sign for what used it.
     let used = trace.trail.iter().chain(&trace.fixed).copied().chain(trace.passed.iter().map(|t| t.at)).max().unwrap_or(at);
     let again = (at + 1..used).find_map(|i| match loads(i)? { (Reg::X(r), width) => is_of(&trace_bits(steps, i + 1, r, low(width))).then_some(width), _ => None });
@@ -475,6 +476,7 @@ fn sign_told(steps: &[Step], trace: &Trace, at: usize, of: &Whence) -> Option<(b
     let mut steps_on: Vec<usize> = trace.passed.iter().map(|t| t.at).chain(trace.trail.iter().copied()).filter(|&i| i > at).collect();
     steps_on.sort_unstable();
     steps_on.dedup();
+    let mut taken = None;
     for i in steps_on {
         let (w, whole) = (steps[i].word, 8 * width_of(steps[i].word) as u32);
         let of_result = destination(w).map(|rd| trace_bits(steps, i + 1, rd, trace.parts.get(&i).copied().unwrap_or(u64::MAX)));
@@ -482,6 +484,8 @@ fn sign_told(steps: &[Step], trace: &Trace, at: usize, of: &Whence) -> Option<(b
         let reads = |r: u32, bits: u32| is_of(&trace_bits(steps, i, (r & 31) as u8, low(bits)));
         // sbfm and ubfm: an extension, a field, or a shift right by a number. `lsl` is a ubfm too, and says nothing.
         let (immr, imms) = (w >> 16 & 63, w >> 10 & 63);
+        // A shift right by whole bytes that leaves out the first of them can only have moved the rest to where it is stored.
+        let dropped = immr > 0 && w >> 23 & 0xff == 0b1010_0110 && has_lowest(&trace_bits(steps, i, (w >> 5 & 31) as u8, low(immr)));
         let told = match w >> 23 & 0xff {
             0b0010_0110 if imms + 1 == whole || imms < immr => Some((true, whole)),
             // The sign is the last of the bits that it read, counted from where the number starts.
@@ -489,7 +493,11 @@ fn sign_told(steps: &[Step], trace: &Trace, at: usize, of: &Whence) -> Option<(b
                 let start = (0..=imms).find(|b| is_of(&trace_bits(steps, i, (w >> 5 & 31) as u8, 1 << b)));
                 start.map(|start| (true, imms + 1 - start))
             }
-            0b1010_0110 if imms + 1 != immr => Some((false, whole)),
+            0b1010_0110 if imms + 1 != immr && !(dropped && immr.is_multiple_of(8)) => {
+                // One that took all of the number out of a word leaves it to a later one to say more.
+                if immr > 0 && !dropped { taken = Some((false, whole)); continue; }
+                Some((false, whole))
+            }
             _ if w & 0x7fe0_f800 == 0x1ac0_0800 => Some((w >> 10 & 1 == 1, whole)),              // udiv, sdiv
             _ if w & 0x7fe0_f800 == 0x1ac0_2000 && w >> 10 & 1 == 1 => Some((false, whole)),     // lsrv
             _ if w & 0x7fe0_fc00 == 0x1ac0_2800 => Some((true, whole)),                          // asrv
@@ -501,7 +509,7 @@ fn sign_told(steps: &[Step], trace: &Trace, at: usize, of: &Whence) -> Option<(b
         };
         if told.is_some() { return told; }
     }
-    None
+    taken
 }
 
 /// Whether the word puts the bytes of a register in another order: `rev`, `rev16`, `rev32`.
@@ -1637,6 +1645,7 @@ pub fn constants(steps: &[Step], trace: &Trace) -> Vec<Constant> {
     let chains: Vec<(Constant, Vec<usize>)> =
         trace.trail.iter().filter(|i| !trace.others.contains(i)).filter_map(|&i| constant_chain(steps, i)).collect();
     let consumed: HashSet<usize> = chains.iter().flat_map(|(_, made)| made.iter().copied()).collect();
+    let chained: HashSet<usize> = chains.iter().map(|(c, _)| c.at).chain(consumed.iter().copied()).collect();
     let mut out: Vec<Constant> = chains.into_iter().map(|(c, _)| c).filter(|c| !consumed.contains(&c.at)).flat_map(|c| parts_of(steps, trace, c)).collect();
     // Beside another, an instruction that made all the bits of a part itself, in a place that was cleared, has a number there as a `mov` has. A later one that put
     // more bits in the same place has all of it.
@@ -1645,7 +1654,7 @@ pub fn constants(steps: &[Step], trace: &Trace) -> Vec<Constant> {
             let on_it = |&j: &usize| j == at || j > at && destination(steps[j].word).is_some_and(|rd| trace_bits(steps, j + 1, rd, trace.parts.get(&j).copied().unwrap_or(0)).trail.contains(&at));
             put_in(steps, trace, &trace.fixed.iter().copied().filter(on_it).collect::<Vec<_>>())
         };
-        let mut made: Vec<Constant> = trace.whole.iter().flat_map(|&at| with(at)).filter(|c| c.value != 0 && !consumed.contains(&c.at) && out.iter().all(|had| had.at != c.at)).collect();
+        let mut made: Vec<Constant> = trace.whole.iter().flat_map(|&at| with(at)).filter(|c| c.value != 0 && !chained.contains(&c.at) && out.iter().all(|had| had.at != c.at)).collect();
         made.sort_by_key(|c| c.at);
         made.dedup_by_key(|c| c.at);
         out.extend(made);
@@ -4112,6 +4121,9 @@ mod tests {
         // movz x0, #0xffff; movk x0, #0xffff, lsl #16; movk x0, #1, lsl #32; movk x0, #2, lsl #48
         let long = [(0xd29fffe0u32, &[][..]), (0xf2bfffe0, &[(0, 0xffff)]), (0xf2c00020, &[(0, 0xffff_ffff)]), (0xf2e00040, &[(0, 0x1_ffff_ffff)]), (NOP, &[(0, 0x0002_0001_ffff_ffff)])];
         assert_eq!(constants_of(&long, X(0), 8), vec![constant(3, 0x0002_0001_ffff_ffff, 8)]);
+        // Two bytes from the middle of it, which one `movk` put there: movz x8, #0xae; movk x8, #0x8952, lsl #16; movk x8, #0x8952, lsl #32; ubfx x9, x8, #17, #15
+        let middle = [(0xd280_15c8u32, &[][..]), (0xf2b1_2a48, &[(8, 0xae)]), (0xf2d1_2a48, &[(8, 0x8952_00ae)]), (0xd351_7d09, &[(8, 0x8952_8952_00ae)]), (NOP, &[(9, 17_577)])];
+        assert_eq!(constants_of(&middle, X(9), 8).iter().map(|c| (c.at, c.value, c.of.map(|of| of.value))).collect::<Vec<_>>(), [(2, 17_577, Some(0x8952_8952_00ae))]);
         // The lowest 4 bytes of mov w9, #-2 are all of it, and the lowest one is a u8 of 254. Those of mov x9, #-2 are of a number of 8 bytes.
         let minus = |word, v, hi| constants_of(&[(word, &[]), (NOP, &[(9, v)])], X(9), hi)[0].of.map(|of| (of.value, of.is_its_sign()));
         assert_eq!([minus(0x1280_0029, 0xffff_fffe, 4), minus(0x1280_0029, 0xffff_fffe, 1)], [None, Some((0xffff_fffe, true))]);
@@ -6640,7 +6652,7 @@ mod tests {
             spec.push((NOP, &[]));
             let w = win(&spec);
             let t = trace_back(&w, spec.len() - 1, &[Live { reg: X(0), lo: 0, hi: 4 }]);
-            let of = t.inputs.iter().find(|i| i.addr == 0x9000).unwrap_or_else(|| panic!("{t:?}"));
+            let of = t.inputs.iter().find(|i| i.addr & !3 == 0x9000).unwrap_or_else(|| panic!("{t:?}"));
             assert_eq!(of.size, size);
             signed_by(&w, &t, of.at, &Whence::Memory(bits_of(of)), wider)
         };
@@ -6655,6 +6667,12 @@ mod tests {
         // mov w8, #-5; sdiv w0, w8, w9: one of the code's
         let w = win(&[(0x1280_0088, &[]), (0x1ac9_0d00, &[(8, 0xffff_fffb), (9, 5)]), (NOP, &[])]);
         assert_eq!(signed_by(&w, &trace_back(&w, 2, &[Live { reg: X(0), lo: 0, hi: 4 }]), 0, &Whence::Step(0), false), Some(true));
+        // lsr w0, w8, #8 of it, and sxth w0, w0 after that: the member is of two bytes, and has a sign.
+        assert_eq!([(&[0x5308_7d00][..], 3), (&[0x5308_7d08, 0x1300_3d00][..], 2)].map(|(words, size)| told(word, words, size, false)), [Some(false), Some(true)]);
+        // The first byte of a number from one register and the rest from another, as a packed struct is passed: ldr w8, [x1]; lsr w9, w8, #8; strb w8, [x2]; stur w9, [x2, #1]; ldr w0, [x2]
+        let w = win(&[(0xb940_0028, &[(1, 0x9000), (2, 0xa000)]), (0x5308_7d09, &[(8, 0xb2d0_5e00)]), (0x3900_0048, &[(9, 0xb2_d05e)]), (0xb800_1049, &[]), (0xb940_0040, &[]), (NOP, &[(0, 0xb2d0_5e00)])]);
+        let t = trace_back(&w, 5, &[Live { reg: X(0), lo: 0, hi: 4 }]);
+        assert_eq!(signed_by(&w, &t, 0, &Whence::Memory(8 * 0x9000..8 * 0x9004), false), None, "{t:?}");
         // Half of an i16 in the optimised build, ldrh w8, [x1]; add w8, w8, w8, lsr #15; sxth w8, w8; lsr w0, w8, #1: the last shift is of the sum.
         assert_eq!(told(0x7940_0028, &[0x0b48_3d08, 0x1300_3d08, 0x5301_7d00], 2, true), Some(true));
         // A constant that was stored as a byte and loaded with its sign, mov w8, #236; strb w8, [x1]; ldrsb w8, [x1]; sub w0, w8, #1; and one that was loaded without

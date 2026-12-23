@@ -52,9 +52,9 @@ pub enum At {
 }
 
 /// A step that made another number: the number that it was before is `word`, the lowest `bits` of `reg` in `size` bytes, just before step `from`. A cut kept `kept` bits
-/// from bit `first` on.
+/// from bit `first` on. `signed`: the step took the sign of the number from the last of its bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Met { pub at: At, pub from: usize, pub reg: u8, pub word: u64, pub size: u64, pub bits: u32, pub first: u32, pub kept: u32, pub did: Did }
+pub struct Met { pub at: At, pub from: usize, pub reg: u8, pub word: u64, pub size: u64, pub bits: u32, pub first: u32, pub kept: u32, pub signed: bool, pub did: Did }
 
 /// Where the bits are: from bit `first` of a general register, or from bit `bit` of the byte at an address, which the load at this step read, that many bits from there on
 /// (`None`: one after the window).
@@ -90,8 +90,11 @@ fn same(v: u64, width: u32, all: u64, of: u32) -> bool {
     above == 0 || above == low(of - width) && v >> (width - 1) & 1 == 1
 }
 
-/// Whether the word puts bits in the place of others and leaves the rest of its register: `bfm`, `movk`.
-fn puts_in(w: u32) -> bool { matches!(w & 0x7f80_0000, 0x3300_0000 | 0x7280_0000) }
+/// Whether the word puts bits of another register in the place of its own (`bfm`), and leaves the rest of them.
+pub fn inserts(w: u32) -> bool { w & 0x7f80_0000 == 0x3300_0000 }
+
+/// The same, or with a constant (`movk`).
+fn puts_in(w: u32) -> bool { inserts(w) || w & 0x7f80_0000 == 0x7280_0000 }
 
 /// How the bits `own` and `others` of what step `i` made were made, where it made each of the upper ones by itself: `n ^ m`, or `n ^ 0x1000`, which left
 /// the lower ones as they were. They were one number if they were one in a register that it read, and are not known to be where the upper ones were empty there: then
@@ -120,6 +123,33 @@ fn bit_by_bit(steps: &[Step], i: usize, own: u64, others: u64) -> How {
     find(|how| *how == How::Apart).or_else(|| find(|how| *how == How::One)).or_else(|| find(|how| matches!(how, How::Counted { .. }))).unwrap_or(if own < others { How::Apart } else { How::Unknown })
 }
 
+/// How the bits `own` and `others` that the sum at step `i` made were made in a register that it read, where one had both: a word of members that a mask and an insert
+/// put together stays that when the compiler counts up two of them at once. `None` for another step, and where only the code's constants had both.
+fn summed(steps: &[Step], i: usize, own: u64, others: u64) -> Option<How> {
+    let (step, w) = (&steps[i], steps[i].word);
+    let (rn, rm) = ((w >> 5 & 31) as u8, (w >> 16 & 31) as u8);
+    let regs = match (w >> 24 & 0x1f, w >> 21 & 1, w >> 22 & 3) {
+        (0b1_0001, ..) => vec![(rn, 0)],
+        (0b0_1011, 0, 0) => vec![(rn, 0), (rm, w >> 10 & 63)],
+        (0b0_1011, 1, _) => vec![(rn, 0), (rm, w >> 10 & 7)],
+        _ => return None,
+    };
+    let regs = regs.into_iter().map(|(r, up)| (r, own >> up, others >> up)).filter(|&(r, own, others)| r != 31 && own != 0 && others != 0);
+    let (code, regs): (Vec<_>, Vec<_>) = regs.map(|(r, own, others)| (r, own, others, trace_bits(steps, i, r, own | others))).partition(|(.., t)| by_the_code(t));
+    if code.iter().any(|(r, own, others, t)| t.kept.iter().any(|&i| inserts(steps[i].word)) && [own, others].iter().all(|bits| step.x[usize::from(*r)] & **bits != 0)) { return Some(How::Apart); }
+    let regs: Vec<_> = regs.into_iter().map(|(r, own, others, _)| (r, own, others)).collect();
+    let hows: Vec<How> = regs.iter().map(|&(r, own, others)| match made(steps, i, r, own, others) {
+        How::Loaded(load) => trace_bits(steps, i, r, own).inputs.first().map_or(How::Unknown, |input| How::Counted { load, addr: input.addr, by: By::All }),
+        how => how,
+    }).collect();
+    if hows.contains(&How::Apart) { return Some(How::Apart); }
+    // What lies below the number, and comes from a constant alone, can be a member that was put there with it.
+    let made_of = destination(w).map_or(0, |rd| steps[i + 1].x[usize::from(rd)]);
+    let empty = |&(r, _, others): &(u8, u64, u64)| step.x[usize::from(r)] & others == 0;
+    if others < own && made_of & others != 0 && !regs.is_empty() && regs.iter().all(|r| empty(r) && by_the_code(&trace_bits(steps, i, r.0, r.2))) { return Some(How::Unknown); }
+    hows.iter().copied().find(|how| *how == How::One).or_else(|| regs.iter().position(|r| !empty(r)).map(|i| hows[i])).or_else(|| hows.first().copied())
+}
+
 /// How the bits `others` of `reg`, just before step `at`, came to be there with the bits `own` of a number, all below them or all above.
 pub fn made(steps: &[Step], at: usize, reg: u8, own: u64, others: u64) -> How {
     let (lower, upper) = if others < own { (others, own) } else { (own, others) };
@@ -137,6 +167,8 @@ pub fn made(steps: &[Step], at: usize, reg: u8, own: u64, others: u64) -> How {
             }
         };
         let made = over.parts.get(&i).copied().unwrap_or(upper);
+        // The same bits of what it made are in both: n | n << 16 has the number twice.
+        if made & bits != 0 { return How::Apart; }
         return if others < own { bit_by_bit(steps, i, made, bits) } else { bit_by_bit(steps, i, bits, made) };
     }
     let is = match beside(steps, at, reg, own, others) {
@@ -199,6 +231,16 @@ pub fn made(steps: &[Step], at: usize, reg: u8, own: u64, others: u64) -> How {
     });
     let by_one = of_below.first().filter(|&&i| of_over.first() == Some(&i) && adds_up(steps[i].word) && all_of(i));
     if let (Beside::Same | Beside::Read, Some(&i)) = (is, by_one) {
+        let part = |t: &Trace, bits: u64| t.parts.get(&i).copied().unwrap_or(bits);
+        let (low_part, high_part) = (part(&below, lower), part(&over, upper));
+        if others < own || !as_it_was(i) {
+            match (if others < own { summed(steps, i, high_part, low_part) } else { summed(steps, i, low_part, high_part) }, over.inputs.as_slice()) {
+                (Some(how @ (How::Apart | How::Unknown)), _) => return how,
+                // Two words that were read were added up: the one that has both says it.
+                (Some(how @ How::Counted { .. }), [_, _, ..]) if !as_it_was(i) => return how,
+                _ => {}
+            }
+        }
         return match over.inputs.as_slice() {
             // Whether all of a word that was read and calculated with was one number is asked of who wrote it.
             [read] if !as_it_was(i) && below.inputs.iter().any(|b| b.at == read.at) => How::Counted { load: read.at, addr: read.addr, by: By::All },
@@ -209,6 +251,11 @@ pub fn made(steps: &[Step], at: usize, reg: u8, own: u64, others: u64) -> How {
             _ => How::One,
         };
     }
+    // Above a number can be the rest of it and then another one.
+    let value = steps[at].x[usize::from(reg)];
+    let above = |is: Beside| (0..8).map(|b| 0xff << (8 * b) & others).filter(|bits| value & bits != 0).map(|bits| beside(steps, at, reg, own, bits)).fold(is, Beside::max);
+    let is = if is == Beside::Same && own < others { above(is) } else { is };
+    if is == Beside::Another { return How::Apart; }
     if is == Beside::Same { return How::One; }
     // What was computed by itself, of what was read with the other or not, was put beside it.
     let passed = |t: &Trace, i: &usize| t.trail.contains(i) || t.kept.contains(i);
@@ -287,7 +334,7 @@ pub fn walk(steps: &[Step], end: usize, from: From, v: u64, bits: Bits, mut most
         let word = steps[i].x[usize::from(reg)];
         let size = u64::from(of.div_ceil(8)).next_power_of_two();
         let word = word & low(of);
-        Some(Met { at, from: i, reg, word, size, bits: of, first, kept: if word >> first == v { of - first } else { width }, did: Did::Cut(how) })
+        Some(Met { at, from: i, reg, word, size, bits: of, first, kept: if word >> first == v { of - first } else { width }, signed: false, did: Did::Cut(how) })
     };
     for i in (0..end.min(steps.len())).rev() {
         let (step, w) = (&steps[i], steps[i].word);
@@ -310,12 +357,12 @@ pub fn walk(steps: &[Step], end: usize, from: From, v: u64, bits: Bits, mut most
                             let register = if all >> 32 == 0 && stored < 32 { 32 } else { 64 };
                             for (at, word, of) in [(read.map_or(At::LaterLoad, |(i, _)| At::Step(i)), all & low(stored), stored), (At::Step(i), all, register)] {
                                 let whole = match (read, from) { (Some((_, bits)), _) => bits >= stored, (None, From::Memory { narrow, .. }) => !narrow, _ => false };
-                                let nothing = if of == stored { whole } else { all & !low(stored) == 0 };
+                                let nothing = if of == stored { whole } else { same(all & low(stored), stored, all, register) };
                                 if same(v, width, word, of) || nothing { continue; }
                                 let kept = if most > width { most.min(stored) } else { width };
                                 match made(steps, i, reg, low(width), low(of) & !low(width)) {
                                     How::Apart => {}
-                                    how => return (Some(Met { at, from: i, reg, word, size: u64::from(of) / 8, bits: of, first: 0, kept, did: Did::Cut(how) }), loaded),
+                                    how => return (Some(Met { at, from: i, reg, word, size: u64::from(of) / 8, bits: of, first: 0, kept, signed: false, did: Did::Cut(how) }), loaded),
                                 }
                                 most = width;
                             }
@@ -368,7 +415,7 @@ pub fn walk(steps: &[Step], end: usize, from: From, v: u64, bits: Bits, mut most
                             if first == 0 && same(v, width, result, 64) && !same(v, width, word, 64) {
                                 match made(steps, i, rm, low(width), !low(width)) {
                                     How::Apart => {}
-                                    how => return (Some(Met { at: At::Step(i), from: i, reg: rm, word, size: 8, bits: 64, first: 0, kept: if most > width { 32 } else { width }, did: Did::Cut(how) }), None),
+                                    how => return (Some(Met { at: At::Step(i), from: i, reg: rm, word, size: 8, bits: 64, first: 0, kept: if most > width { 32 } else { width }, signed: false, did: Did::Cut(how) }), None),
                                 }
                                 most = width;
                             }
@@ -382,7 +429,7 @@ pub fn walk(steps: &[Step], end: usize, from: From, v: u64, bits: Bits, mut most
                         // A quotient by a power of two, which a trace takes for a shift, of a number that another step here made.
                         let (dividend, by) = ((w >> 5 & 31) as u8, had((w >> 16 & 31) as u8) & low(of_step));
                         if divides(w) && first == 0 && by.is_power_of_two() && by > 1 && dividend != 31 && same(v, width, result, of_step) && maker(steps, i, dividend, of_step).is_some() {
-                            return (Some(Met { at: At::Step(i), from: i, reg: dividend, word: had(dividend) & low(of_step), size: u64::from(of_step) / 8, bits: of_step, first: 0, kept: 0, did: Did::Changed }), None);
+                            return (Some(Met { at: At::Step(i), from: i, reg: dividend, word: had(dividend) & low(of_step), size: u64::from(of_step) / 8, bits: of_step, first: 0, kept: 0, signed: false, did: Did::Changed }), None);
                         }
                         let mut known = |r| known_near(steps, i, r);
                         let Some(of) = needs(w, step.nzcv, &step.x, low(width) << first, &mut known) else { return (None, None) };
@@ -391,7 +438,9 @@ pub fn walk(steps: &[Step], end: usize, from: From, v: u64, bits: Bits, mut most
                         if at as i32 + up != first as i32 { return (None, None); }
                         // What is above the number, in the register that was read and in the result.
                         let (was, is) = ((word >> at).checked_shr(wide).unwrap_or(0), (result >> first).checked_shr(wide).unwrap_or(0));
-                        let nothing = same(v, wide, word >> at, of_step - at);
+                        // An insert of a member that has more bits than are followed cut nothing off: they were taken out of the member after that.
+                        let member = if inserts(w) && at == 0 && read.reg != reg { (w >> 10 & 63) + 1 } else { wide };
+                        let nothing = same(v, wide, word >> at, of_step - at) || member > wide && !same(v, wide, word, member);
                         if at == 0 && !nothing && is != was {
                             // An instruction that has none of it in its result, but its own zeros or another register's bits, kept the lowest bits. They can be more than
                             // those that hold the number.
@@ -403,11 +452,20 @@ pub fn walk(steps: &[Step], end: usize, from: From, v: u64, bits: Bits, mut most
                             let kept = more.find(|&kept| same(v, wide, result >> first, kept) && dropped(kept)).or((of.packed && puts_in(w)).then_some(wide));
                             if let Some(kept) = kept {
                                 match made(steps, i, read.reg, low(kept), low(of_step) & !low(kept)) {
-                                    How::Apart => most = wide,
-                                    how => return (Some(Met { at: At::Step(i), from: i, reg: read.reg, word, size: u64::from(of_step) / 8, bits: of_step, first: 0, kept, did: Did::Cut(how) }), None),
+                                    How::Apart => {
+                                        // Another member lies above it, and it can have more bits than were kept: s.0 & 15 of a struct in one register.
+                                        let member = [32, 16, 8].into_iter().filter(|&bits| bits > kept && bits < of_step && !same(v, wide, word, bits)).find_map(|bits| {
+                                            Some((bits, made(steps, i, read.reg, low(kept), low(bits) & !low(kept)))).filter(|(_, how)| matches!(how, How::One | How::Counted { .. }))
+                                        });
+                                        if let Some((bits, how)) = member {
+                                            return (Some(Met { at: At::Step(i), from: i, reg: read.reg, word: word & low(bits), size: u64::from(bits) / 8, bits, first: 0, kept, signed: false, did: Did::Cut(how) }), None);
+                                        }
+                                        most = wide;
+                                    }
+                                    how => return (Some(Met { at: At::Step(i), from: i, reg: read.reg, word, size: u64::from(of_step) / 8, bits: of_step, first: 0, kept, signed: false, did: Did::Cut(how) }), None),
                                 }
                             } else if first == 0 && most > wide && same(v, wide, result, most) {
-                                return (Some(Met { at: At::Step(i), from: i, reg: read.reg, word: word & low(most), size: u64::from(most.min(of_step).div_ceil(8).next_power_of_two()), bits: most.min(of_step), first: 0, kept: 0, did: Did::Changed }), None);
+                                return (Some(Met { at: At::Step(i), from: i, reg: read.reg, word: word & low(most), size: u64::from(most.min(of_step).div_ceil(8).next_power_of_two()), bits: most.min(of_step), first: 0, kept: 0, signed: false, did: Did::Changed }), None);
                             } else { most = wide; }
                         } else if !same(v, wide, result >> first, most.min(64 - first)) { most = wide; }
                         if at == 0 { below = Below::None; }
@@ -415,7 +473,14 @@ pub fn walk(steps: &[Step], end: usize, from: From, v: u64, bits: Bits, mut most
                         else if !matches!(below, Below::Apart) && (at != first || (word ^ result) & low(at) != 0) {
                             let at_step = match below { Below::Dropped(at) => at, _ => At::Step(i) };
                             below = match both(steps, i, read.reg, (at, wide), of_step) {
-                                (how @ (How::One | How::Counted { .. }), of) => return (taken(how, at_step, of, wide), None),
+                                (how @ (How::One | How::Counted { .. }), of) => {
+                                    let met = taken(how, at_step, of, wide);
+                                    // `sbfx w0, w8, #1, #15` took the sign from bit 15: the number has 16 bits, and one.
+                                    let top = w >> 10 & 63;
+                                    let signed = |met: &Met| w & 0x7f80_0000 == 0x1300_0000 && at_step == At::Step(i) && met.from == i && matches!(top, 7 | 15 | 31) && met.bits > top + 1
+                                        && same(met.word & low(top + 1), top + 1, met.word, met.bits) && met.first < top;
+                                    return (met.map(|met| if signed(&met) { Met { word: met.word & low(top + 1), size: u64::from(top + 1) / 8, bits: top + 1, signed: true, ..met } } else { met }), None);
+                                }
                                 (How::Apart, _) => Below::Apart,
                                 _ => Below::Dropped(at_step),
                             };
@@ -552,6 +617,16 @@ mod tests {
         for upper in [!0xff, 0xffff_ff00] { assert_eq!(made(&[(0x2940_08c1, Some((1, 700))), (0x1b02_7c28, Some((8, 2100)))], 8, 0xff, upper), How::One, "a pair, {upper:#x}"); }
         // Asked of the bits below, a sum of 4 bytes is one number: it can carry into those above. ldrh w8, [x6, #16]; add w9, w8, #1: 10, of which the bits from bit 2 on are 2
         assert_eq!(made(&[(0x7940_20c8, Some((8, 9))), (0x1100_0509, Some((9, 10)))], 9, 0xfffc, 3), How::One);
+        // A number that was put in a register twice, and the second of them counted up: ldrh w8, [x6, #16]; orr w0, w8, w8, lsl #16; add w0, w0, #0xd0, lsl #12
+        let twice = [(0x7940_20c8, Some((8, 26_820))), (0x2a08_4100, Some((0, 26_820 << 16 | 26_820))), (0x1143_4000, Some((0, 26_833 << 16 | 26_820)))];
+        assert_eq!([made(&twice, 0, 0xffff_0000, 0xffff), made(&twice, 0, 0xfffe_0000, 0x1_ffff)], [How::Apart; 2]);
+        // Two members that an insert put side by side, both counted up by one sum: ldrh w8, [x6, #16]; ldr w1, [x6, #20]; bfi w8, w1, #16, #16; mov w9, #0x3b;
+        // movk w9, #0xd00, lsl #16; add w8, w8, w9. The first by itself, with nothing below it: lsl w8, w8, #16; and the same sum.
+        let k = [(0x5280_0769, Some((9, 0x3b))), (0x72a1_a009, Some((9, 0xd00_003b)))];
+        let members = [&[(0x7940_20c8, Some((8, 201))), (0xb940_14c1, Some((1, 7))), (0x3310_3c28, Some((8, 7 << 16 | 201)))], &k[..], &[(0x0b09_0108, Some((8, 0xd07_0104)))]].concat();
+        assert_eq!([made(&members, 8, 0xffff_0000, 0xffff), made(&members, 8, 0xffff, 0xffff_0000)], [How::Apart; 2]);
+        let above = [&[(0x7940_20c8, Some((8, 201))), (0x5310_3d08, Some((8, 201 << 16)))], &k[..], &[(0x0b09_0108, Some((8, 0xdc9_003b)))]].concat();
+        assert_ne!(made(&above, 8, 0xffff_0000, 0xffff), How::One);
         // Three members in memory: one that was read, a constant, and one that a step made which nothing here follows: ldrh w8, [x6, #16]; strh w8, [x7]; mov w9, #2;
         // strb w9, [x7, #2]; pacia1716; str w17, [x7, #4]; ldr x0, [x7]. And the last two by themselves.
         let three = [(0x7940_20c8, Some((8, 201))), (0x7900_00e8, None), (0x5280_0049, Some((9, 2))), (0x3900_08e9, None), (0xd503_211f, Some((17, 1))), (0xb900_04f1, None), (0xf940_00e0, Some((0, 1 << 32 | 2 << 16 | 201)))];
@@ -605,10 +680,17 @@ mod tests {
         let flipped = |how, word: u64, change: u32, to: u64| after(how, word, &[(change, Some((8, to))), (0x1200_1509, Some((9, to & 63)))]);
         assert_eq!(taken(&flipped(How::One, 17_178, 0x5214_0108, 21_274), From::Register(9), 26, 0, 8), Some((At::Step(4), 21_274, 0, 6, Did::Cut(How::One))));
         assert_eq!(taken(&flipped(How::One, 26, 0x3210_0108, 65_562), From::Register(9), 26, 0, 8), None, "26, and a second member that is 1");
-        // eor x8, x8, #0x100000000 changed the second member, and w9, w8, #0x3f read the first, and x9, x8, #0x3f both
+        // eor x8, x8, #0x100000000 changed the second member, and w9, w8, #0x3f read the first, and x9, x8, #0x3f both: the number is the first one
         let second = |and: u32| after(How::Apart, two, &[(0xd260_0108, Some((8, two ^ 1 << 32))), (and, Some((9, 15)))]);
-        assert_eq!(taken(&second(0x1200_1509), From::Register(9), 15, 0, 8), Some((At::Step(6), 223_695, 0, 6, Did::Cut(How::Counted { load: 0, addr: 0x9000, by: By::All }))));
-        assert_eq!(taken(&second(0x9240_1509), From::Register(9), 15, 0, 8), None);
+        for and in [0x1200_1509, 0x9240_1509] {
+            assert_eq!(taken(&second(and), From::Register(9), 15, 0, 8), Some((At::Step(6), 223_695, 0, 6, Did::Cut(How::Counted { load: 0, addr: 0x9000, by: By::All }))), "{and:#x}");
+        }
+        // sbfx w9, w8, #1, #15 took the sign of -28554 from its bit 15, and not of 36982 with another number above it.
+        let halved = |word: u64| {
+            let w = after(How::One, word, &[(0x1301_3d09, Some((9, 0xffff_c83b)))]);
+            super::walk(&w, 4, From::Register(9), 0xffff_c83b, Bits { first: 0, width: 32 }, 32).0.map(|m| (m.word, m.size, m.first, m.signed))
+        };
+        assert_eq!([halved(36_982), halved(0x3_9076)], [Some((36_982, 2, 1, true)), Some((0x3_9076, 4, 1, false))]);
         // strh w8, [x7] of -717 that was calculated in a `w` register: what it left out are copies of the sign, and none of 40004 in 374840388.
         let half = |word| taken(&after(How::One, word, &[(0x7900_00e8, None)]), From::Memory { addr: 0xa000, narrow: false }, word & 0xffff, 0, 16);
         assert_eq!((half(4_294_966_579), half(374_840_388)), (None, Some((At::Step(3), 374_840_388, 0, 16, Did::Cut(How::One)))));

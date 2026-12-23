@@ -448,12 +448,12 @@ fn follow<W: Write>(visit: &mut Visit, asked: (usize, u64), first: &Origin, mut 
                     leg.last_write = followed.written(leg.last_write);
                     let wider = went.wider.take();
                     // Where the step is known that took it, that one is named.
-                    if wider.as_ref().is_some_and(|wider| went.taken.iter().any(|taken| taken.named() == wider.named())) { went.taken.clear(); }
+                    if wider.as_ref().is_some_and(|wider| went.taken.iter().any(|taken| wider.says(taken.named()))) { went.taken.clear(); }
                     if let (Some(place), Some(stored)) = (went.taken.last().map(compute::Taken::place), leg.point) {
                         if here.part_of_more(stored, Point { n, k, addr, size, read: true, ..p }, place)? { went.say_taken(out)?; }
                     }
                     went.taken.clear();
-                    if let Some(wider) = wider.filter(|wider| went.named.as_ref() != Some(wider.named())) {
+                    if let Some(wider) = wider.filter(|wider| !went.named.as_ref().is_some_and(|named| wider.says(named))) {
                         if leg.point.map_or(Ok(false), |p| here.wrote_as_one(p, 8 * followed.size() as u32))? { went.taken.push(wider); went.say_taken(out)?; }
                     }
                     (leg, (n as u64, k), addr)
