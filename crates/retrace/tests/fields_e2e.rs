@@ -964,3 +964,13 @@ fn bits_across_two_fields_of_a_word_are_said_to_be_of_the_word() {
         assert_eq!(a.line_said("13132850 was computed from 3 values at "), marker_line(CUTS, "COLOUR"), "{build}: {}", a.text());
     }
 }
+
+/// A byte in the code that has its highest bit set is a number of four bytes to the compiler, 4294967240 for 200, which the program doesn't have. The optimised build has
+/// the 72 itself.
+#[test]
+fn a_byte_that_the_compiler_made_longer_is_shown_as_the_program_has_it() {
+    let Some(a) = explained(retrace_guest::CUTS, "blue") else { return };
+    assert_eq!(a.steps(), ["part 72", "constant 72"], "{}", a.text());
+    assert_eq!(a.line_said("72 is bits 0 to 6 of 200 (-56 as i8) at "), marker_line(CUTS, "BLUE"), "{}", a.text());
+    assert!(a.text().contains("retrace:   72 is bits 0 to 6 of 200 (-56 as i8), a constant in the code of cuts::main"), "{}", a.text());
+}

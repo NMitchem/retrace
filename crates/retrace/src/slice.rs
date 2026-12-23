@@ -1782,8 +1782,36 @@ fn parts_of(steps: &[Step], trace: &Trace, c: Constant) -> Vec<Constant> {
         let bits = Bits::of(part);
         // Nothing but zeros is left out above it: it is all of the constant.
         if bits.first == 0 && all.value & !bits.mask() == 0 { return all; }
+        // 200 of one byte, which the compiler has as -56 of four.
+        let short = used_as(steps, all.at).filter(|&n| n < all.size && bits.first + bits.width < 8 * n as u32 && all.value >> (8 * n - 1) == word >> (8 * n - 1));
+        let all = short.map_or(all, |n| Constant { value: all.value & byte_mask(n), size: n, ..all });
         Constant { value: bits.from(all.value), size: bits.bytes(), of: Some(OfWord { value: all.value, size: all.size, bits }), ..all }
     }).collect()
+}
+
+/// How many bytes the first instruction that uses the constant made at step `at` takes of it, which is how long the number is: a store, a mask or an insert of so many bits.
+fn used_as(steps: &[Step], at: usize) -> Option<u64> {
+    let mut reg = destination(steps[at].word)?;
+    for step in &steps[at + 1..] {
+        let w = step.word;
+        match decode(w) {
+            Insn::Store { regs, .. } => if let Some((_, bytes)) = regs.iter().find(|(r, _)| *r == Reg::X(reg)) { return Some((*bytes).into()); },
+            Insn::Mov { rd: Reg::X(rd), rm: Reg::X(rm), .. } if rm == reg => { reg = rd; continue; }
+            Insn::Other if sources(w, step.nzcv).is_some_and(|of| of.contains(&reg)) => {
+                let (first, last) = (w >> 16 & 63, w >> 10 & 63);
+                let kept = match w & 0x1f80_0000 {
+                    0x1200_0000 if w >> 29 & 3 == 0 => logical_immediate(w),
+                    // sxtb, ubfiz, and an insert.
+                    0x1300_0000 if first == 0 || last < first => low(last + 1),
+                    _ => return None,
+                };
+                return [1, 2].into_iter().find(|&bytes| kept == byte_mask(bytes));
+            }
+            _ => {}
+        }
+        if destination(w) == Some(reg) { return None; }
+    }
+    None
 }
 
 /// The 0 that the zero register wrote at step `at` (`Trace::zeros`), as wide as the store or the move.
@@ -4233,6 +4261,15 @@ mod tests {
         let minus = |word, v, hi| constants_of(&[(word, &[]), (NOP, &[(9, v)])], X(9), hi)[0].of.map(|of| (of.value, of.is_its_sign()));
         assert_eq!([minus(0x1280_0029, 0xffff_fffe, 4), minus(0x1280_0029, 0xffff_fffe, 1)], [None, Some((0xffff_fffe, true))]);
         assert_eq!(minus(0x9280_0029, !1, 4), Some((!1, false)));
+        // Fewer bits than that are of the number as its first use has it: mov w2, #-56; strb w2, [x7]; or and w9, w2, #0xff; or bfi w9, w2, #8, #8; and w9, w2, #0x7f
+        let part = |first: &[(u32, &[(u8, u64)])]| {
+            let made = [&[(0x1280_06e2u32, &[(7u8, 0x9000u64)][..])], first, &[(0x1200_1849, &[(2, 0xffff_ffc8)]), (NOP, &[(9, 72)])]].concat();
+            constants_of(&made, X(9), 4)[0].of.map(|of| (of.value, of.size))
+        };
+        let had = [(2, 0xffff_ffc8)];
+        assert_eq!([0x3900_00e2, 0x1200_1c49, 0x3318_1c49].map(|w| part(&[(w, &had)])), [Some((200, 1)); 3]);
+        // str w2, [x7]; and w9, w2, #0xf: nothing says that it has less than 4 bytes
+        assert_eq!([0xb900_00e2, 0x1200_0c49].map(|w| part(&[(w, &had)])), [Some((0xffff_ffc8, 4)); 2]);
         // No type has 5 bits: those of mov w9, #-13 in a bitfield are of -13.
         assert!(!OfWord { value: 0xffff_fff3, size: 4, bits: Bits { first: 0, width: 5 } }.is_its_sign());
         // orr x9, xzr, #0x300000003; eor x9, x9, #0x1fffffff8: one constant too, which takes more than two of `movz`, `movn` and `movk`. The program's 5 ^ 3 is of two.

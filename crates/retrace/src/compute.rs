@@ -1098,7 +1098,13 @@ impl Exec {
         let had = |take: &Take| {
             let (mut of, bits, size) = (take.of(&w.steps)?, Bits::of(take.bits), word.size as usize);
             let loaded = size < of.len() && (bits.first + bits.width) as usize <= 8 * size && of[size..].iter().all(|&b| b == 0);
-            if loaded && made::show(&of[..size], f.signed_as(size), false, false) == word.value { of.truncate(size); }
+            let is_word = size < of.len() && made::show(&of[..size], f.signed_as(size), false, false) == word.value;
+            if loaded && is_word { of.truncate(size); }
+            // A constant of one byte lies below others in its register, until a step leaves some of its bits out.
+            else if constant && is_word && bits == word.bits {
+                if slice::result(&w.steps, take.at).is_some_and(|after| after.to_le_bytes()[..size] == of[..size]) { return None; }
+                of.truncate(size);
+            }
             Some(of)
         };
         for take in &s.trace.passed {
