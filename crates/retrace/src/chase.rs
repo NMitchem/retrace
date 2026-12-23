@@ -39,8 +39,9 @@ enum StrOp {
 pub(crate) enum Chase {
     /// Read from `address`, whose last writer is `last_write`.
     Origin(Origin),
-    /// Computed by the instruction at this position, for the store the chase started from, which is `point`.
-    Computed { pos: (u64, u64), by: Computed, point: Point },
+    /// Computed by the instruction at this position, for the store the chase started from, which is `point`. No `by` where nothing says whether that computed it or
+    /// only took it from beside another.
+    Computed { pos: (u64, u64), by: Option<Computed>, point: Point },
     /// The chase could not start or go on, and why.
     Stuck(String),
     /// A search the chase relies on failed: retrace's own error, which `explain` returns.
@@ -542,9 +543,9 @@ fn o_tag(o: &mut Origin, rec: &Path) {
 
 /// `lw` with a `computed` field `{file, line}` for the instruction `by`, and its `function` when it is not in that of the store: when the debug info gives it a
 /// line that is not the store's. The two are null when that line is not one to go by.
-fn with_computed(lw: J, by: &Computed) -> J {
+fn with_computed(lw: J, by: Option<&Computed>) -> J {
     use crate::explain::{get, get_str, get_u64};
-    let J::Obj(mut v) = lw.clone() else { return lw };
+    let (J::Obj(mut v), Some(by)) = (lw.clone(), by) else { return lw };
     let loc = &by.at;
     let (file, line) = (get_str(loc, "file"), get_u64(loc, "line"));
     let named = get(loc, "function").is_some_and(|f| *f != J::Null);
@@ -781,7 +782,7 @@ impl Exec {
                 let s = steps.len() - 1;
                 let mut spots = Vec::new();
                 let own = held.own(&steps, a);
-                let (w, whole) = crate::explain::walk(&steps, s, a, own, &mut spots)?;
+                let (w, whole) = crate::explain::walk_from(&steps, s, a, (own, held.plain), &mut spots)?;
                 let read = match w { crate::explain::Walk::Mem { addr, at } => Some((at, Spot::Mem(addr), whole)), _ => None };
                 self.held_at((at.0, k0, at.2), spots.iter().copied().chain(read), held)?;
                 let places = spots.into_iter().filter_map(|(i, spot, _)| match spot { Spot::Mem(addr) => Some((i, addr)), Spot::Reg(_) => None });
@@ -793,11 +794,12 @@ impl Exec {
             let stored = Point { n: at.0, k: at.1, thread: at.2, addr: a, size: own, read: false };
             if own < size { (size, held, less) = (own, held.first(own as usize), Some(Less::Whole(own))); }
             match w {
-                crate::explain::Walk::Computed { at: i } => {
-                    let by = Computed { at: self.chase_loc(steps[i].pc), lined: self.has_line(&steps, i) };
+                crate::explain::Walk::Computed { at: i } | crate::explain::Walk::Unclear { at: i } => {
+                    let sure = matches!(w, crate::explain::Walk::Computed { .. });
+                    let by = sure.then(|| Computed { at: self.chase_loc(steps[i].pc), lined: self.has_line(&steps, i) });
                     return match last {
                         // The value the last writer stored was made here: its line, when that is not the store's own.
-                        Some(o) => Chase::Origin(Origin { last_write: with_computed(o.last_write, &by), point: Some(stored), less: less.or(o.less), ..o }),
+                        Some(o) => Chase::Origin(Origin { last_write: with_computed(o.last_write, by.as_ref()), point: Some(stored), less: less.or(o.less), ..o }),
                         None => Chase::Computed { pos: (at.0 as u64, k0 + i as u64), by, point: stored },
                     };
                 }
@@ -900,7 +902,7 @@ impl Exec {
         let (n, k) = need_position(&lw, "a store")?;
         let mut o = match self.chase_value(n as usize, k, get_u64(&lw, "thread").unwrap_or(0) as u32, addr, held, 0) {
             Chase::Origin(o) => o,
-            Chase::Computed { by, point, .. } => Origin { less: held.less(point.size), point: Some(point), ..Origin::at(addr, with_computed(lw.clone(), &by)) },
+            Chase::Computed { by, point, .. } => Origin { less: held.less(point.size), point: Some(point), ..Origin::at(addr, with_computed(lw.clone(), by.as_ref())) },
             Chase::Stuck(why) => Origin { stopped: Some(why), ..Origin::at(addr, lw.clone()) },
             Chase::Bug(e) => return Err(e),
         };
@@ -937,7 +939,7 @@ impl Exec {
                 if let Some(c) = sender_copy { o.copies.insert(0, (1, c)); }
                 Chase::Origin(o)
             }
-            Chase::Computed { by, point, .. } => Chase::Origin(Origin { via: vec![entry], less: less.or(held.less(point.size)), point: Some(point), ..Origin::at(src, with_computed(sl, &by)) }),
+            Chase::Computed { by, point, .. } => Chase::Origin(Origin { via: vec![entry], less: less.or(held.less(point.size)), point: Some(point), ..Origin::at(src, with_computed(sl, by.as_ref())) }),
             Chase::Stuck(why) => Chase::Origin(Origin { stopped: Some(why), ..Origin::at(addr, lw.clone()) }),
             bug @ Chase::Bug(_) => bug,
         })
@@ -1226,8 +1228,8 @@ impl Exec {
                                         op.push(("last_write", lw));
                                     }
                                     Some(Chase::Computed { pos, by, point }) if temporary => {
-                                        let loc = by.known();
-                                        line(out, format_args!("retrace:   left was computed in {}: ask: {}", loc_text(&loc), ask_of(pos.0, pos.1)))?;
+                                        let loc = by.as_ref().map(Computed::known);
+                                        if let Some(loc) = &loc { line(out, format_args!("retrace:   left was computed in {}: ask: {}", loc_text(loc), ask_of(pos.0, pos.1)))?; }
                                         op.push(("temporary", J::Bool(true)));
                                         let first = Origin { point: Some(point), ..Origin::at(faddr, lw.clone()) };
                                         answer = (pos, panic_thread);
@@ -1235,14 +1237,14 @@ impl Exec {
                                         went.said_by(&mut said_stores);
                                         further = went.ask.is_some().then(|| went.missing.clone());
                                         if let (0, Some(a)) = (pi, went.ask()) { ask = a; }
-                                        let mut origin = vec![("computed", loc)];
+                                        let mut origin: Vec<(&'static str, J)> = loc.map(|loc| ("computed", loc)).into_iter().collect();
                                         if !went.is_empty() { if let J::Obj(v) = origin_json(hex(faddr), first, vec![], Some(went)) { origin.extend(v); } }
                                         op.push(("origin", J::Obj(origin)));
                                         op.push(("last_write", lw));
                                     }
                                     other => {
                                         let lw = match &other {
-                                            Some(Chase::Computed { by, .. }) if !temporary => with_computed(lw, by),
+                                            Some(Chase::Computed { by, .. }) if !temporary => with_computed(lw, by.as_ref()),
                                             _ => lw,
                                         };
                                         if temporary {
@@ -2044,7 +2046,7 @@ mod tests {
 
     /// A store in `f` at line 30 of `/w/a.rs`, and the lines that `print_writer` says of it when `by` computed what it stored.
     fn store_with(by: &Computed) -> (J, Vec<String>) {
-        let lw = with_computed(J::Obj(vec![("kind", J::Str("store".into())), ("thread", J::UInt(0)), ("function", J::Str("f".into())), ("file", J::Str("/w/a.rs".into())), ("line", J::UInt(30))]), by);
+        let lw = with_computed(J::Obj(vec![("kind", J::Str("store".into())), ("thread", J::UInt(0)), ("function", J::Str("f".into())), ("file", J::Str("/w/a.rs".into())), ("line", J::UInt(30))]), Some(by));
         let mut out = Vec::new();
         print_writer(&mut out, &lw, "u8", (1, 2)).unwrap();
         let said = String::from_utf8(out).unwrap().lines().skip(1).map(|l| l.trim_start_matches("retrace:").trim().to_string()).collect();

@@ -12,7 +12,7 @@
 use crate::explain::Step;
 use crate::a64::{decode, Insn, Reg};
 use crate::explain::{computes_x, Loc};
-use crate::slice::{constants, moved, trace_bits, wanted_at_start};
+use crate::slice::{constants, moved, trace_bits, wanted_at_start, Moved};
 
 /// What a window starts with and leaves: registers x0 to x7, and 64 bytes of memory at x9.
 #[derive(Clone, PartialEq, Debug)]
@@ -451,7 +451,7 @@ fn what_a_word_only_moved_is_what_was_there() {
         let to = Loc { reg: Reg::X(r as u8), off: u64::from(g.below((9 - size) as u32)) };
         let mut from = numbers(&mut g);
         let ran = steps(&cpu, &words, &from);
-        let Some((Loc { reg: Reg::X(source), off }, n)) = moved(&ran, last, to, size) else { continue };
+        let Moved::From(Loc { reg: Reg::X(source), off }, n) = moved(&ran, last, to, size, false) else { continue };
         let (source, bytes) = (usize::from(source), |v: u64, off: u64, n: u64| v >> (8 * off) & (u64::MAX >> (64 - 8 * n)));
         let (before, after) = (ran[last].x[source], ran[last + 1].x[r]);
         let said = format!("{}: {n} bytes from byte {off} of x{source}, for {size} from byte {}, from {from:?}", shown(&words, r, 0), to.off);

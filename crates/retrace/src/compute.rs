@@ -125,7 +125,7 @@ impl Followed {
     pub(super) fn bytes(&self) -> Kept<'_> {
         match &self.cut {
             Some((there, bits)) => Kept { cut: Some(*bits), ..Kept::from(there.as_slice()) },
-            None => Kept { of_text: self.of_text.then_some(self.signed == Some(true)), ..Kept::from(self.bytes.as_slice()) },
+            None => Kept { of_text: self.of_text.then_some(self.signed == Some(true)), plain: self.what == What::Number && self.signed == Some(false), ..Kept::from(self.bytes.as_slice()) },
         }
     }
 

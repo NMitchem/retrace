@@ -244,3 +244,41 @@ fn a_number_that_was_cut_in_a_struct_and_moved_is_not_the_one_that_was_stored() 
         assert!(!text.contains(" was computed from "), "{program}\n{text}");
     }
 }
+
+/// The function that the last write, or a temporary, is said to be computed in, where one is: `None`, or its name, which is empty where it is the store's own.
+fn maker(origin: &serde_json::Value) -> Option<&str> {
+    [&origin["last_write"]["computed"], &origin["computed"]].into_iter().find(|by| by.is_object()).map(|by| by["function"].as_str().unwrap_or(""))
+}
+
+/// The function that made a number is not said to have made a part of it. In the optimised build one instruction cuts the product and puts it beside another, and
+/// the function it is in is named, whichever instruction it is. A store of fewer bytes than a register has, as in the other build, is as silent as a load of
+/// fewer, and there none is named. It was the product's for all of them but `cuthigh` in the optimised build.
+#[test]
+fn a_part_of_a_number_was_not_computed_where_the_number_was() {
+    for (mode, cut) in [("cutlow", "_beside_low"), ("cuthigh", "_beside_high"), ("cutthree", "_beside_three")] {
+        for beside in ["0", "8"] {
+            let (text, origin) = explained(retrace_guest::BESIDE_O, &[mode, beside]);
+            assert_eq!(maker(&origin), Some(cut), "{mode} {beside}\n{text}");
+            let (text, origin) = explained(retrace_guest::BESIDE, &[mode, beside]);
+            assert_eq!(maker(&origin), None, "{mode} {beside}\n{text}");
+        }
+    }
+    // 4294967289 is no difference of 3 and 10: the program had 18446744073709551609 for that.
+    let (text, origin) = explained(retrace_guest::BESIDE, &["below"]);
+    assert_eq!(maker(&origin), None, "{text}");
+    let (text, origin) = explained(retrace_guest::BESIDE_O, &["below"]);
+    assert_eq!(maker(&origin), Some("beside::widened"), "{text}");
+}
+
+/// What was above a number can be replaced, whatever it was, and the number is still that of the line that made it. The optimised build stores the lower half of a
+/// register that has the 9 above it, which can as well be one number of the two: the last write has no function that computed it there.
+#[test]
+fn a_number_whose_neighbour_was_replaced_is_the_one_that_was_made() {
+    for (program, by) in [(retrace_guest::BESIDE, Some("beside::first")), (retrace_guest::BESIDE_O, None)] {
+        for numbers in ["replaced 4 0 0", "replaced 4 3 2"] {
+            let text = is_from(program, numbers, "FIRST", "5", &["4"]);
+            let (_, origin) = explained(program, &numbers.split(' ').collect::<Vec<_>>());
+            assert_eq!(maker(&origin), by, "{program} {numbers}\n{text}");
+        }
+    }
+}

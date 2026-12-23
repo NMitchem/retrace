@@ -16,6 +16,9 @@
 //! - `widened`: the upper half of an `i64` that an `i32` was widened to, which is its sign.
 //! - `copied`: two `u32`, each stored by itself and copied together, the first of which is written as text.
 //! - `aligned`, `scaled`, `apart`, `plus`: a number is made of the two halves of a word that one addition made. `apart` has the upper from somewhere else.
+//! - `cutlow`, `cuthigh`, `cutthree`: a product of 64 bits is cut and put in a struct with others, the lower of two, the upper, and the first of three.
+//! - `replaced`: the second of the `pair` is replaced by a 9.
+//! - `below`: a difference below zero, of 64 bits, is cut to 32 and widened again.
 //! - `rounded`: one number of 64 bits, of which the low half is used.
 use std::hint::black_box;
 
@@ -230,6 +233,53 @@ fn fill(p: &mut Pair, v: &[u32]) {
 #[inline(never)]
 extern "C" fn get(p: &Pair) -> Pair { *p }
 
+#[no_mangle]
+#[inline(never)]
+extern "C" fn beside_made(a: u64, b: u64) -> u64 {
+    a.wrapping_mul(b) // MADE
+}
+
+// `bfi` in the optimised build, and `orr` with a shift in the next.
+#[no_mangle]
+#[inline(never)]
+extern "C" fn beside_low(n: u64, m: u32) -> Pair {
+    Pair { n: n as u32, m } // CUTLOW
+}
+
+#[no_mangle]
+#[inline(never)]
+extern "C" fn beside_high(n: u32, m: u64) -> Pair {
+    Pair { n, m: m as u32 } // CUTHIGH
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Three { n: u16, m: u16, o: u32 }
+
+#[no_mangle]
+#[inline(never)]
+extern "C" fn beside_three(n: u64, m: u16, o: u32) -> Three {
+    Three { n: n as u16, m, o } // CUTTHREE
+}
+
+#[no_mangle]
+#[inline(never)]
+extern "C" fn beside_replaced(mut p: Pair) -> Pair {
+    p.m = 9; // REPLACED
+    p
+}
+
+#[inline(never)]
+fn taken(a: u64, b: u64) -> u64 {
+    a.wrapping_sub(b) // TAKEN
+}
+
+#[inline(never)]
+fn narrowed(n: u64) -> u32 { n as u32 }
+
+#[inline(never)]
+fn widened(n: u32) -> u64 { n as u64 }
+
 #[inline(never)]
 fn next(raw: &u64, by: &u64) -> u64 {
     raw + by // NEXT
@@ -295,6 +345,15 @@ fn main() {
         "pair" => assert_eq!(pair_text(pair(&v)), "9"),
         "pairread" => { let p = pair(&v); let p = *black_box(&p); assert_eq!(p.m.to_string(), "9") }
         "pairkept" => { let p = pair(&v); println!("kept"); assert_eq!(pair_text(*black_box(&p)), "9") }
+        "cutlow" => { let p = black_box(beside_low(beside_made(black_box(0x1_0001_2345), 3), v[0])); println!("kept"); assert_eq!(p.n, 5, "{}", p.m) }
+        "cuthigh" => { let p = black_box(beside_high(v[0], beside_made(black_box(0x1_0001_2345), 3))); println!("kept"); assert_eq!(p.m, 5, "{}", p.n) }
+        "cutthree" => {
+            let p = black_box(beside_three(beside_made(black_box(70_001), 3), v[0] as u16, v[0]));
+            println!("kept");
+            assert_eq!(p.n, 5, "{} {}", p.m, p.o)
+        }
+        "replaced" => { let p = black_box(beside_replaced(pair(&v))); println!("kept"); assert_eq!(p.n, 99, "{}", p.m) }
+        "below" => { let n = black_box(widened(narrowed(taken(black_box(3), black_box(10))))); println!("kept"); assert_eq!(n, 5) }
         "inc" => assert_eq!(inc(quad(&v)), "99"),
         "inckept" => { let q = quad(&v); println!("kept"); assert_eq!(inc(*black_box(&q)), "99") }
         "thrice" => assert_eq!(thrice(quad(&v)), "99"),

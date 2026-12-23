@@ -21,10 +21,12 @@ pub(super) struct Kept<'a> {
     /// Of a number whose size nothing said (`Followed::of_text`), whether it is below zero: the bytes are those that a load read, and the ones above the fewest
     /// that hold it can be another value.
     pub of_text: Option<bool>,
+    /// Whether it is a number that is known to have no sign.
+    pub plain: bool,
 }
 
-impl<'a> From<&'a [u8]> for Kept<'a> { fn from(bytes: &'a [u8]) -> Self { Kept { bytes, cut: None, of_text: None } } }
-impl<'a, const N: usize> From<&'a [u8; N]> for Kept<'a> { fn from(bytes: &'a [u8; N]) -> Self { Kept { bytes, cut: None, of_text: None } } }
+impl<'a> From<&'a [u8]> for Kept<'a> { fn from(bytes: &'a [u8]) -> Self { Kept { bytes, cut: None, of_text: None, plain: false } } }
+impl<'a, const N: usize> From<&'a [u8; N]> for Kept<'a> { fn from(bytes: &'a [u8; N]) -> Self { Kept { bytes, cut: None, of_text: None, plain: false } } }
 
 impl<'a> Kept<'a> {
     /// Whether all of the bytes are.
@@ -164,7 +166,7 @@ mod tests {
     /// Of the number of a text, the bytes that hold it by themselves. Of any other value, all.
     #[test]
     fn the_first_bytes_of_a_number_can_hold_it() {
-        let holding = |bytes: &[u8], of_text| [1, 2, 4, 8].into_iter().filter(|&size| Kept { bytes, cut: None, of_text }.holds(size)).collect::<Vec<_>>();
+        let holding = |bytes: &[u8], of_text| [1, 2, 4, 8].into_iter().filter(|&size| Kept { bytes, cut: None, of_text, plain: false }.holds(size)).collect::<Vec<_>>();
         assert_eq!(holding(&5u64.to_le_bytes(), Some(false)), [1, 2, 4, 8]);
         assert_eq!(holding(&300u32.to_le_bytes(), Some(false)), [2, 4], "and no more than there are");
         assert_eq!(holding(&(-5i32).to_le_bytes(), Some(true)), [1, 2, 4]);
