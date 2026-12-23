@@ -272,6 +272,11 @@ fn destination(word: u32) -> Option<u8> {
     (rd != 31).then_some(rd)
 }
 
+/// Whether a word writes the general register `r`.
+fn writes(word: u32, r: u8) -> bool {
+    destination(word) == Some(r) || loads_x(word, r) || matches!(decode(word), Insn::Load { regs, .. } if regs.iter().any(|(reg, _)| *reg == Reg::X(r)))
+}
+
 /// What step `i` left in the register it wrote (`destination`). `None` when the step has no such register, or no step
 /// follows it.
 pub fn result(steps: &[Step], i: usize) -> Option<u64> {
@@ -1545,14 +1550,14 @@ pub enum Held {
     Moved { at: usize, reg: u8, input: Input },
 }
 
-/// Where a trace held a number, and in how many bits where the code says it: a division by a power of ten that a formatter made the number's digits by read
-/// all of the number, and nothing else.
+/// Where a trace held a number, and in how many bits where the code says it: a formatter divides all of the number by a power of ten, and nothing else, or
+/// compares all of it with a constant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HeldIn { pub held: Held, pub bits: Option<u32> }
 
 impl HeldIn {
     /// What to trace to go on from there: the step after the one that put the number in a register, and the bytes of the register that hold `n`, or its
-    /// magnitude where a formatter had only that: as many as the division read, and where there was none as many as `width_at` says.
+    /// magnitude where a formatter had only that: as many as the code says, and where it doesn't as many as `width_at` says.
     pub fn seed(&self, steps: &[Step], n: &Num) -> Option<(usize, Live)> {
         let (at, reg, lo, bytes) = match &self.held {
             Held::Moved { at, reg, input } => (at.checked_sub(1)?, *reg, 0, input.size),
@@ -1734,7 +1739,8 @@ fn same_place(a: &Held, b: &Held) -> bool {
 }
 
 /// A register that holds digits of the number, as step `at` reads it: its low `bits` are `value`, the digits from place `from` up or the last few
-/// of those, or for a negative number the negative of that. `read`: a division by a power of ten read those bits of it, and no more.
+/// of those, or for a negative number the negative of that. `read`: a division by a power of ten read those bits of it, and no more, or an ordered comparison
+/// did.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Digits { at: usize, reg: u8, bits: u32, from: u32, value: u64, read: bool }
 
@@ -1764,6 +1770,16 @@ pub fn by_the_code(t: &Trace) -> bool { t.inputs.is_empty() && t.others.is_empty
 
 /// Where a number was before the step that has it as its result.
 enum Origin { At(Digits), Found(Vec<HeldIn>), Here, Unknown }
+
+/// How many steps before a digit is taken a formatter can have asked how many the number has.
+const COMPARED_BEFORE: usize = 256;
+
+/// The register that `word` compares with an immediate, or with another register.
+fn compares(word: u32) -> Option<(u8, Option<u8>)> {
+    let (rn, rm) = ((word >> 5 & 31) as u8, (word >> 16 & 31) as u8);
+    if word & 0x7f80_001f == 0x7100_001f && rn != 31 { return Some((rn, None)); }
+    (word & 0x7fe0_fc1f == 0x6b00_001f && rn != 31 && rm != 31).then_some((rn, Some(rm)))
+}
 
 struct Walk<'a> {
     steps: &'a [Step],
@@ -2027,6 +2043,9 @@ impl Walk<'_> {
     }
 
     fn behind(&mut self, mut d: Digits) -> Vec<HeldIn> {
+        if d.from == 0 && d.value == self.n.abs && !d.read {
+            if let Some(places) = self.compared(d) { return places; }
+        }
         loop {
             let whole = d.from == 0 && d.value == self.n.abs;
             let bits = self.width(d);
@@ -2055,6 +2074,48 @@ impl Walk<'_> {
                 }
             }
         }
+    }
+
+    /// The places of the number that `d` is, by the last ordered comparison of it with a constant before step `d.at`: how many digits it has decides how a
+    /// formatter goes on, and that asks for all of it. A division of a number that is known to be small reads fewer of its bits, and one digit needs none. A
+    /// comparison for equality says nothing: a compiler asks with one whether each of several numbers in a register is what it should be.
+    fn compared(&mut self, d: Digits) -> Option<Vec<HeldIn>> {
+        let (from, left) = self.handed_from(d.at, d.reg);
+        for at in (d.at.saturating_sub(COMPARED_BEFORE)..d.at).rev() {
+            let Some((reg, with)) = compares(self.steps[at].word) else { continue };
+            let bits = 8 * width_of(self.steps[at].word) as u32;
+            let Some(whole) = self.exactly(at, reg, bits, 0, d.value) else { continue };
+            // One of another number that is as high says nothing of this one.
+            if !self.ordered(at, d.at) || self.handed_from(at, reg).0 != from || with.is_some_and(|rm| self.constant(at, rm, bits).is_none()) { continue; }
+            return Some(self.places(Digits { bits: bits.min(left), read: true, ..whole })).filter(|p| !p.is_empty());
+        }
+        None
+    }
+
+    /// Where the number in `reg` at step `at` was before the steps that only passed its low bits on: the step that wrote it there, none for one before the window,
+    /// and the register. And how many of its low bits those steps left; a mask of fewer than 8 takes a digit, and not a part of the number.
+    fn handed_from(&mut self, mut at: usize, mut reg: u8) -> ((Option<usize>, u8), u32) {
+        let mut left = 64;
+        loop {
+            let Some(j) = (0..at).rev().find(|&j| writes(self.steps[j].word, reg)) else { return ((None, reg), left) };
+            let passed = if computes_x(self.steps[j].word, reg) { self.linear(j) } else { Vec::new() };
+            let &[Linear { reg: from, bits, num, den, plus: 0 }] = passed.as_slice() else { return ((Some(j), reg), left) };
+            if num != den { return ((Some(j), reg), left); }
+            if bits >= 8 { left = left.min(bits); }
+            (at, reg) = (j, from);
+        }
+    }
+
+    /// Whether the flags that step `at` set are asked before step `end` for an order: lower, higher, less or greater.
+    fn ordered(&self, at: usize, end: usize) -> bool {
+        for step in &self.steps[at + 1..end] {
+            let w = step.word;
+            // b.cond; csel, csinc, csinv and csneg; ccmp and ccmn, which also set them
+            let asks = if w & 0xff00_0010 == 0x5400_0000 { Some(w & 0xf) } else if w & 0x1fe0_0000 == 0x1a80_0000 || w & 0x3fe0_0410 == 0x3a40_0000 { Some(w >> 12 & 0xf) } else { None };
+            if asks.is_some_and(|cond| matches!(cond, 2 | 3 | 8..=13)) { return true; }
+            if sets_flags(w) { return false; }
+        }
+        false
     }
 
     /// How many of the low bits of the register of `d` are the digits' own: those that a division read, or as many as were asked for and as the digits take, and
@@ -2141,7 +2202,7 @@ impl Walk<'_> {
         for l in self.linear(j) {
             let (Some(num), Some(den), 0) = (num.checked_mul(l.num), den.checked_mul(l.den), l.plus) else { continue };
             let divided = (1..=d.from.min(19)).find(|&e| divides_by_ten(num, den, e))
-                .and_then(|e| self.some(j, l.reg, l.bits, d.from - e)).map(|m| Digits { read: true, ..m });
+                .and_then(|e| self.some(j, l.reg, l.bits, d.from - e)).map(|m| Digits { read: l.bits >= 32, ..m });
             found.push(match divided {
                 Some(m) => vec![m],
                 None => if let Some(Held::Step(k)) = self.made(j, l.reg, l.bits) { self.deeper(|w| w.quotient(k, d, num, den)) } else { Vec::new() },
@@ -5159,6 +5220,44 @@ mod tests {
         let w = s.end();
         let t = trace_back(&w, w.len() - 1, &[Live { reg: X(0), lo: 0, hi: 1 }]);
         held(&w, &t, &num(n), place, Of::Character)?.seed(&w, &num(n))
+    }
+
+    #[test]
+    fn a_number_is_all_that_a_formatter_compared_before_it_took_a_digit() {
+        // ldr w8, [x1]; ldr w9, [x1, #4]; orr x0, x8, x9, lsl #32: a number of 64 bits, put together of two, or two numbers in one register
+        let two = |n: u64| Seq::new(&[(1, 0x9000)]).then(0xb940_0028, &[(8, n)]).then(0xb940_0429, &[(9, 0)]).then(0xaa09_8100, &[(0, n)]);
+        // and w12, w0, #0xf; orr w0, w12, #0x30
+        let digit = |s: Seq, n: u64| s.then(0x1200_0c0c, &[(12, n)]).then(0x321c_0580, &[(0, 0x30 | n)]);
+        let from = |s: Seq| traced_on(digit(s, 5), 0, 5).map(|(at, live)| (at, live.hi));
+        assert_eq!(from(two(5)), Some((1, 4)), "nothing says that it is one, and its lower half was loaded by itself");
+        // cmp x0, #9 and cmp w0, #9, then b.ls, b.hi, b.lo, b.hs, b.lt, b.gt, or cset w3, hi
+        for used in [0x5400_0049u32, 0x5400_0048, 0x5400_0043, 0x5400_0042, 0x5400_004b, 0x5400_004c, 0x1a9f_97e3] {
+            let set: &[(u8, u64)] = if used == 0x1a9f_97e3 { &[(3, 0)] } else { &[] };
+            assert_eq!([0xf100_241fu32, 0x7100_241f].map(|cmp| from(two(5).then(cmp, &[]).then(used, set))), [Some((3, 8)), Some((1, 4))], "{used:08x}");
+        }
+        // mov x9, #9; cmp x0, x9; b.hi
+        assert_eq!(from(two(5).then(0xd280_0129, &[(9, 9)]).then(0xeb09_001f, &[]).then(0x5400_0048, &[])), Some((3, 8)));
+        // A comparison for equality is of all that lies in the register: cmp x0, #4 with b.eq, b.ne, cset w3, eq; and cbz x0; tst x0, x0 with b.eq
+        for equal in [&[(0xf100_101fu32, 0u64), (0x5400_0040, 0)][..], &[(0xf100_101f, 0), (0x5400_0041, 0)], &[(0xf100_101f, 0), (0x1a9f_17e3, 1)], &[(0xb400_0040, 0)], &[(0xea00_001f, 0), (0x5400_0040, 0)]] {
+            let s = equal.iter().fold(two(5), |s, &(word, sets)| s.then(word, if sets == 1 { &[(3, 0)] } else { &[] }));
+            assert_eq!(from(s), Some((1, 4)), "{equal:x?}");
+        }
+        // The last one counts: cmp x0, #999; b.hi; cmp w0, #9; b.hi. And one of another number doesn't: cmp x9, #9; b.hi
+        assert_eq!(from(two(5).then(0xf10f_9c1f, &[]).then(0x5400_0048, &[]).then(0x7100_241f, &[]).then(0x5400_0048, &[])), Some((1, 4)));
+        assert_eq!(from(two(5).then(0xf100_253f, &[]).then(0x5400_0048, &[])), Some((1, 4)));
+        // What is taken of it afterwards narrows it: cmp x0, #9; b.hi; and w0, w0, #0xff or mov w0, w0
+        assert_eq!([0x1200_1c00u32, 0x2a00_03e0].map(|cut| from(two(5).then(0xf100_241f, &[]).then(0x5400_0048, &[]).then(cut, &[(0, 5)]))), [Some((1, 1)), Some((1, 4))]);
+        for m in [0u64, 3] {
+            // The formatter of a u16 compares what it masked, and takes the digit of what it was given: and w10, w0, #0xffff; mov x8, x0; cmp w10, #10; b.lo; and w12, w8, #0xf
+            let up = m << 16;
+            let s = packed(5, m).then(0x1200_3c0a, &[(10, 5)]).then(0xaa00_03e8, &[(8, up | 5)]).then(0x7100_295f, &[]).then(0x5400_0043, &[]);
+            assert_eq!(traced_on(s.then(0x1200_0d0c, &[(12, 5)]).then(0x321c_0580, &[(0, 0x35)]), 0, 5), Some((2, Live { reg: X(8), lo: 0, hi: 2 })), "beside {m}");
+        }
+        // Below 1000 the division of it reads 16 bits: cmp x0, #9; b.ls; ubfx w11, w0, #2, #14; mov w10, #5243; mul w11, w11, w10; lsr w11, w11, #17; mov w10, #100;
+        // msub w12, w11, w10, w0; mov w10, #10; udiv w13, w12, w10; msub w12, w13, w10, w12; orr w0, w12, #0x30
+        let hundred = two(300).then(0xf100_241f, &[]).then(0x5400_0049, &[]).then(0x5302_3c0b, &[(11, 75)]).then(0x5282_8f6a, &[(10, 5243)]).then(0x1b0a_7d6b, &[(11, 393_225)]).then(0x5311_7d6b, &[(11, 3)])
+            .then(mov(10, 100), &[(10, 100)]).then(0x1b0a_816c, &[(12, 0)]).then(mov(10, 10), &[(10, 10)]).then(0x1aca_098d, &[(13, 0)]).then(0x1b0a_b1ac, &[(12, 0)]).then(0x321c_0580, &[(0, 0x30)]);
+        assert_eq!(traced_on(hundred, 0, 300), Some((3, Live { reg: X(0), lo: 0, hi: 8 })));
     }
 
     #[test]

@@ -149,7 +149,7 @@ fn two_halves_of_a_word_are_two_numbers() {
 #[test]
 fn what_is_made_of_one_number_has_nothing_of_those_beside_it() {
     for program in BUILDS {
-        for beside in ["0 0"] {
+        for beside in ["0 0", "3 2"] {
             for (mode, by, marker, value, inputs) in [
                 ("inc", "", "FIRST", "6", &["4"][..]), ("thrice", "", "FIRST", "15", &["4"]), ("by", " 2", "BY", "7", &["4", "2"]), ("passed", "", "FIRST", "6", &["4"]),
                 ("octet", "", "FIRST", "6", &["4"]), ("key", "", "FIRST", "6", &["4"]), ("keyby", " 2", "RAISED", "7", &["4", "2"]),
@@ -162,7 +162,7 @@ fn what_is_made_of_one_number_has_nothing_of_those_beside_it() {
 #[test]
 fn a_number_that_was_read_back_is_made_of_nothing_beside_it() {
     for program in BUILDS {
-        for beside in ["0 0"] {
+        for beside in ["0 0", "3 2"] {
             for (mode, marker) in [("inckept", "INC"), ("octetkept", "OCTET"), ("keykept", "BUMPED")] {
                 let (text, origin) = explained(program, &[&[mode, "4"], beside.split(' ').collect::<Vec<_>>().as_slice()].concat());
                 let from = |of: &str, one: &str| (of.to_string(), vec![one.to_string()]);
@@ -186,10 +186,24 @@ fn a_number_whose_lowest_bits_a_step_changed_is_followed() {
 }
 
 /// Every part of a number that was put together is one of what it was made of, the zeros too: the formatter says how wide the number is. For 1000 there was no
-/// answer.
+/// answer, and of the four bytes of 300 two were named.
 #[test]
 fn a_number_is_made_of_all_of_the_parts_that_were_put_together() {
     for program in BUILDS {
-        for low in ["1000", "5000", "9998", "70000"] { is_from(program, &format!("joined 0 {low}"), "JOINED", low, &["0", low]); }
+        for low in ["5", "300", "1000", "5000", "9998", "70000"] { is_from(program, &format!("joined 0 {low}"), "JOINED", low, &["0", low]); }
     }
+    for (bytes, value) in [("0 0 0 5", "5"), ("0 0 1 44", "300"), ("0 1 17 112", "70000")] {
+        let (text, _) = explained(retrace_guest::BESIDE, &[&["turned"], bytes.split(' ').collect::<Vec<_>>().as_slice()].concat());
+        assert!(says(&text, &format!("{value} was computed from "), "TURNED"), "{bytes}\n{text}");
+        // One line for each of them, or for several that `explain` puts together.
+        let of = text.lines().skip_while(|l| !l.contains(" was computed from ")).skip(1).take_while(|l| !l.contains("  in "));
+        let places: usize = of.map(|l| l.split("put together of ").nth(1).map_or(1, |n| n.split(' ').next().unwrap().parse().unwrap())).sum();
+        assert_eq!(places, 4, "{bytes}\n{text}");
+    }
+}
+
+/// Four numbers that were compared all at once with four others are still four.
+#[test]
+fn a_comparison_of_all_that_a_register_holds_does_not_make_it_one_number() {
+    for program in BUILDS { is_from(program, "equal 4 0 0", "FIRST", "5", &["4"]); }
 }
