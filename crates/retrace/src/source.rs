@@ -93,7 +93,12 @@ impl SourceMap {
             let dsym = self.dsym().ok()?;
             let mut cmd = Command::new("/usr/bin/dwarfdump");
             cmd.arg(format!("--arch={}", dsym.arch)).arg(format!("--lookup={pc:#x}")).arg(&dsym.bundle);
-            let found = tool::run(&mut cmd, None, DWARFDUMP_SECS).ok().filter(|r| r.status.success())?;
+            let ran = tool::run(&mut cmd, None, DWARFDUMP_SECS);
+            if matches!(ran, Err(ToolError::TimedOut)) && retrace_arch::verbose() {
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr(), "retrace: {}", tool::no_answer("dwarfdump", DWARFDUMP_SECS));
+            }
+            let found = ran.ok().filter(|r| r.status.success())?;
             unit_is_optimised(&String::from_utf8_lossy(&found.stdout))
         };
         let known = ask();

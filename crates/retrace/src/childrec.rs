@@ -104,7 +104,7 @@ pub fn exec_native(program: &str, argv: &[String], envp: &[Vec<u8>], status: Opt
 pub fn exit_like(outcome: &retrace_core::Outcome, status: Option<&str>, gaps: &[Gap]) -> ! {
     use retrace_core::Outcome;
     if let Some(f) = status {
-        crate::write_status(f, outcome, gaps, 0, &[]);
+        crate::write_status(f, outcome, gaps, 0, &[], 0);
         // SAFETY: getppid(2) only reads.
         if TRACE.get().is_some_and(|t| orphaned(Path::new(t), unsafe { libc::getppid() })) { remove(Path::new(f)); }
     }
@@ -816,7 +816,7 @@ mod tests {
     fn what_was_only_still_running_below_a_child_is_no_gap_under_the_runner() {
         let d = tmpdir("still-below");
         let status = |lines: &[&str]| crate::status_json(&retrace_core::Outcome::Exit { code: 0 },
-            &lines.iter().map(|l| Gap { pid: 9, program: "p".into(), reason: l.to_string() }).collect::<Vec<_>>(), 0, &[]);
+            &lines.iter().map(|l| Gap { pid: 9, program: "p".into(), reason: l.to_string() }).collect::<Vec<_>>(), 0, &[], 0);
         let only = status(&[STILL, "a child process of it was still running"]);
         assert_eq!(finish_children(&run_partial(&d), &[child(&d, 999_001, Some(&only))], run_end()), vec![]);
         assert_eq!(reasons(&finish_children(&d.join("t.retrace"), &[child(&d, 999_001, Some(&only))], plain())),
@@ -1021,11 +1021,11 @@ mod tests {
     #[test]
     fn the_status_lists_the_gaps_only_when_there_are_some() {
         let out = retrace_core::Outcome::Exit { code: 0 };
-        assert_eq!(crate::status_json(&out, &[], 0, &[]), r#"{"kind":"exit","code":0,"line":""}"#);
+        assert_eq!(crate::status_json(&out, &[], 0, &[], 0), r#"{"kind":"exit","code":0,"line":""}"#);
         let g = [Gap { pid: 7, program: "/p".into(), reason: "r\"q".into() }];
-        assert_eq!(crate::status_json(&out, &g, 0, &[]),
+        assert_eq!(crate::status_json(&out, &g, 0, &[], 0),
             r#"{"kind":"exit","code":0,"line":"","children_incomplete":[{"pid":7,"program":"/p","line":"r\"q"}]}"#);
-        let parsed = crate::runner::parse_status(&crate::status_json(&out, &g, 0, &[])).unwrap();
+        let parsed = crate::runner::parse_status(&crate::status_json(&out, &g, 0, &[], 0)).unwrap();
         assert!(parsed.children_incomplete && parsed.code == Some(0));
     }
 

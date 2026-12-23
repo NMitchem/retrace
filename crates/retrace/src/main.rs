@@ -545,7 +545,10 @@ fn record(a: &[String]) -> i32 {
                 retrace_core::Outcome::Crash { .. } | retrace_core::Outcome::Signal { .. } => runner::libtest_failures(&s.stdout),
                 _ => Vec::new(),
             };
-            if let Some(f) = r.status.as_deref() { write_status(f, &s.outcome, &gaps, skipped, &failed); }
+            if let Some(f) = r.status.as_deref() {
+                let ran = if failed.is_empty() { 0 } else { runner::libtest_ran(&s.stdout) };
+                write_status(f, &s.outcome, &gaps, skipped, &failed, ran);
+            }
             if !named { say(&format!("retrace: saved the recording to {out}")); }
             code
         }
@@ -566,7 +569,7 @@ fn record(a: &[String]) -> i32 {
 /// `kind` (exit, crash, signal, wall, stall or incomplete), `code` for an exit, `signal` for a crash or a
 /// signal, and `line`, retrace's own closing line or empty. It is the only input of `retrace test`'s
 /// supervisor, so its keys and kind strings are a contract.
-fn status_json(outcome: &retrace_core::Outcome, gaps: &[childrec::Gap], skipped: usize, failed: &[String]) -> String {
+fn status_json(outcome: &retrace_core::Outcome, gaps: &[childrec::Gap], skipped: usize, failed: &[String], tests_ran: u64) -> String {
     use json::J;
     use retrace_core::Outcome;
     let mut o: Vec<(&'static str, J)> = Vec::new();
@@ -596,13 +599,14 @@ fn status_json(outcome: &retrace_core::Outcome, gaps: &[childrec::Gap], skipped:
     // M63c: the children a count-only recording ran natively, and libtest's failing tests; absent when empty.
     if skipped > 0 { o.push(("children_skipped", J::UInt(skipped as u64))); }
     if !failed.is_empty() { o.push(("failed_tests", J::Arr(failed.iter().map(|t| J::Str(t.clone())).collect()))); }
+    if tests_ran > 0 { o.push(("tests_ran", J::UInt(tests_ran))); }
     J::Obj(o).render()
 }
 
 /// Write the status file whole or not at all: to `<file>.tmp`, then a rename. A failure is retrace's own
 /// line on stderr and changes nothing else about the recording.
-fn write_status(file: &str, outcome: &retrace_core::Outcome, gaps: &[childrec::Gap], skipped: usize, failed: &[String]) {
-    write_status_text(file, &status_json(outcome, gaps, skipped, failed));
+fn write_status(file: &str, outcome: &retrace_core::Outcome, gaps: &[childrec::Gap], skipped: usize, failed: &[String], ran: u64) {
+    write_status_text(file, &status_json(outcome, gaps, skipped, failed, ran));
 }
 
 /// `write_status` for a status object already rendered (a child recorder's `kind: native`).
@@ -680,6 +684,8 @@ fn debug_cmd(a: &[String]) -> i32 {
             other => return unknown(other),
         }
     }
+    // Marked here, so that what this command starts later knows how much of its caller's limit is left.
+    tool::since_start();
     if let Err(e) = check_recording(trace) { return bad_input(&e); }
     if let Err(code) = vm_preflight() { return code; }
     if let Err(code) = host_pin(trace) { return code; }
@@ -693,6 +699,8 @@ fn debug_cmd(a: &[String]) -> i32 {
     // The control for an `explain` that runs past its limit, under `retrace test`; debug builds only, as above.
     #[cfg(debug_assertions)]
     if script == "explain" && std::env::var_os("RETRACE_DEBUG_EXPLAIN_HANG").is_some() {
+        // What a `dsymutil` at work leaves behind a killed `explain`.
+        let _ = std::fs::create_dir_all(std::env::temp_dir().join("retrace-dsym-hang"));
         std::thread::sleep(std::time::Duration::from_secs(600));
     }
     let mode = if json { debug::Mode::Json } else { debug::Mode::Text };
@@ -789,10 +797,10 @@ mod record_args_tests {
         assert!(record_wants_help(&v(&["retrace", "record", "--count-children", "--help"])));
         let out = retrace_core::Outcome::Exit { code: 101 };
         let failed = vec!["a".to_string(), "b\"c".to_string()];
-        assert_eq!(status_json(&out, &[], 2, &failed), r#"{"kind":"exit","code":101,"line":"","children_skipped":2,"failed_tests":["a","b\"c"]}"#);
-        assert_eq!(status_json(&out, &[], 0, &[]), r#"{"kind":"exit","code":101,"line":""}"#);
+        assert_eq!(status_json(&out, &[], 2, &failed, 0), r#"{"kind":"exit","code":101,"line":"","children_skipped":2,"failed_tests":["a","b\"c"]}"#);
+        assert_eq!(status_json(&out, &[], 0, &[], 0), r#"{"kind":"exit","code":101,"line":""}"#);
         let g = [childrec::Gap { pid: 7, program: "p".into(), reason: "r".into() }];
-        let s = status_json(&out, &g, 1, &failed);
+        let s = status_json(&out, &g, 1, &failed, 0);
         assert!(s.find("children_incomplete").unwrap() < s.find("children_skipped").unwrap());
     }
 

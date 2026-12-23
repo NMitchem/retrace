@@ -332,15 +332,16 @@ CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER="retrace test" cargo test
 A passing test binary leaves nothing. A failing one keeps its recording and prints `retrace:` lines under its
 failure: the panic, the program's own frame with its file and line, and for an `assert_eq!` on a primitive value
 the last write to the left operand, with its function, file and line, thread, the value after the write and its
-callers. An `ask:` line gives the command to go further, and names the recording. Explaining has 60 s by the clock
-(`RETRACE_EXPLAIN_SECS`): past 5 s one line says retrace is still looking, and at the limit the lines it has are
-printed with `no explanation within 60 s`. If the left operand is a getter's result or was moved, explain follows
-it to the field or the copy's source and names the store that wrote that. If the operand is a string (a response
-body asserted as a `&str` or `String`), explain follows its first byte that differs from the other side, and names
-that byte's index in a `left is a string` line. Every copy the program's own code made along the way is listed as
-`copied by`, in the order the chase met them, with the connections it crossed; a dependency's copies are not. In
-`--json` they are `origin.copies` and the byte is `string` in the operand. Where the value was computed instead
-(arithmetic in the assert's own function, say), the output says where, and the `ask:` command goes further.
+callers. An `ask:` line gives the command to go further, and names the recording. Explaining has 60 s by the clock,
+not counting time the Mac sleeps (`RETRACE_EXPLAIN_SECS`): past 5 s one line says retrace is still looking, and at
+the limit the lines it has are printed with `no explanation within 60 s`. Where that was a run of several tests,
+the line names a failing one to run by itself. If the left operand is a getter's result or was moved, explain
+follows it to the field or the copy's source and names the store that wrote that. If the operand is a string (a
+response body asserted as a `&str` or `String`), explain follows its first byte that differs from the other side,
+and names that byte's index in a `left is a string` line. Every copy the program's own code made along the way is
+listed as `copied by`, in the order the chase met them, with the connections it crossed; a dependency's copies are
+not. In `--json` they are `origin.copies` and the byte is `string` in the operand. Where the value was computed
+instead (arithmetic in the assert's own function, say), the output says where, and the `ask:` command goes further.
 
 Then retrace runs the binary again natively and prints one of two lines. `retrace: a native run fails too
 (exit <n>)` means the failure is real. `retrace: a native run passed; this failure happened only under

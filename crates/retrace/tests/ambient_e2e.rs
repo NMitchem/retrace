@@ -212,10 +212,64 @@ fn hung_explain(front: &[&str], secs: &str) -> Option<(Bounded, std::time::Durat
 fn explain_at_background_priority_still_ends_at_its_limit() {
     let Some((r, took)) = hung_explain(&["/usr/sbin/taskpolicy", "-b"], "5") else { return };
     assert_eq!(r.code, Some(101), "stderr: {}", r.stderr);
-    assert!(r.stderr.contains("retrace: no explanation within 5 s: ask retrace debug "), "{}", r.stderr);
+    assert!(r.stderr.contains(&long_run_line(5, "tests::settling_four_hundred_leaves_the_rest")), "{}", r.stderr);
     assert!(took < std::time::Duration::from_secs(20), "{took:?}: {}", r.stderr);
     // The limit is at 5 s, when the line about looking would come: it is not said of a wait that is over.
     assert_eq!(lines_of(&r.stderr, "retrace: looking for "), 0, "{}", r.stderr);
+}
+
+/// The line at the limit for a run of several tests, up to the recording's path.
+fn long_run_line(secs: u64, test: &str) -> String {
+    format!("retrace: no explanation within {secs} s: this run is long, so run one failing test by itself (cargo test {test}), or ask retrace debug ")
+}
+
+/// Whether a process whose command line has `needle` is running.
+fn running_with(needle: &str) -> bool {
+    let o = std::process::Command::new("pgrep").args(["-f", needle]).output().expect("run pgrep");
+    !o.stdout.is_empty()
+}
+
+/// An `explain` ended at its limit leaves none of the `dsymutil` output it was making.
+#[test]
+fn explain_at_its_limit_leaves_no_file() {
+    let Some((exe, _)) = ledger_binary() else { return };
+    let (dir, tmp) = (scratch("ambient-nofile"), scratch("ambient-nofile-tmp"));
+    let r = retrace_test(exe.to_str().unwrap(), &[], &[("RETRACE_DIR", dir.to_str().unwrap()), ("TMPDIR", tmp.to_str().unwrap()),
+        ("RETRACE_EXPLAIN_SECS", "3"), ("RETRACE_DEBUG_EXPLAIN_HANG", "1")]);
+    assert!(r.stderr.contains("no explanation within 3 s"), "{}", r.stderr);
+    let left: Vec<PathBuf> = recordings(&tmp);
+    assert!(left.is_empty(), "{left:?}");
+    let _ = (std::fs::remove_dir_all(&dir), std::fs::remove_dir_all(&tmp));
+}
+
+/// ^C while `explain` works: it is in a process group of its own, so the runner passes the signal on, and ends by it
+/// once nothing of the explanation is left.
+#[test]
+#[allow(clippy::disallowed_methods)] // the wait is bounded by the clock
+fn an_interrupt_while_explain_works_leaves_nothing_running() {
+    use std::os::unix::process::ExitStatusExt;
+    let Some((exe, _)) = ledger_binary() else { return };
+    let (dir, tmp) = (scratch("ambient-sigint"), scratch("ambient-sigint-tmp"));
+    let env = env_with(&[("RETRACE_DIR", dir.to_str().unwrap()), ("TMPDIR", tmp.to_str().unwrap()), ("RETRACE_DEBUG_EXPLAIN_HANG", "1")]);
+    let mut run = std::process::Command::new(util::bin()).arg("test").arg(exe).env_clear().envs(env)
+        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+    // The explaining process is the one that debugs a recording of this directory.
+    let explaining = format!("debug {}", dir.display());
+    let start = std::time::Instant::now();
+    while !running_with(&explaining) {
+        assert!(start.elapsed().as_secs() < BOUND && run.try_wait().unwrap().is_none(), "explain never started");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    // SAFETY: kill(2) of the runner this row started, not of its group.
+    unsafe { libc::kill(run.id() as i32, libc::SIGINT); }
+    let status = run.wait().unwrap();
+    let left = running_with(dir.to_str().unwrap());
+    // Whatever the row's run left goes, so that a failure leaves nothing running.
+    let _ = std::process::Command::new("pkill").args(["-9", "-f", dir.to_str().unwrap()]).status();
+    assert_eq!(status.signal(), Some(libc::SIGINT), "{status:?}");
+    assert!(!left, "explain is still running");
+    assert_eq!(recordings(&tmp), Vec::<PathBuf>::new());
+    let _ = (std::fs::remove_dir_all(&dir), std::fs::remove_dir_all(&tmp));
 }
 
 /// An `explain` that has run for 5 s says what it is doing, once, and how long it may take.

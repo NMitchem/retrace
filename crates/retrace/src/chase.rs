@@ -538,6 +538,12 @@ fn not_found<W: Write>(out: &mut W, ty: &Result<String, String>) -> Result<Vec<(
     Ok(vec![("address", J::Null), ("type", ty.as_ref().map_or(J::Null, |t| J::Str(t.clone()))), ("stopped", J::Str(NOT_FOUND.into()))])
 }
 
+/// Why the left operand's type is not known: the debug info does not have it, unless what kept lldb from telling was
+/// its limit.
+fn no_type_words(why: &str) -> String {
+    if crate::tool::is_no_answer(why) { format!("its type could not be read, since {why}") } else { "its type is not in the debug info".to_string() }
+}
+
 /// `retrace:   said`, unless it has been said.
 fn say_once<W: Write>(out: &mut W, done: &mut BTreeSet<String>, said: Option<String>) -> Result<(), String> {
     match said { Some(s) if done.insert(s.clone()) => line(out, format_args!("retrace:   {s}")), _ => Ok(()) }
@@ -559,7 +565,7 @@ impl Exec {
         cmd.args(["-x", "-b", "-a", arch, "-o", &format!("image lookup -v -a {start:#x}"), "--"]).arg(&image);
         let res = match crate::tool::run(&mut cmd, None, crate::tool::ATOS_SECS) {
             Ok(r) => r,
-            Err(crate::tool::ToolError::TimedOut) => return Err(format!("lldb timed out after {} s", crate::tool::ATOS_SECS)),
+            Err(crate::tool::ToolError::TimedOut) => return Err(crate::tool::no_answer("lldb", crate::tool::ATOS_SECS)),
             Err(e) => return Err(format!("lldb did not run: {e:?}")),
         };
         let text = format!("{}{}", String::from_utf8_lossy(&res.stdout), String::from_utf8_lossy(&res.stderr));
@@ -1009,11 +1015,12 @@ impl Exec {
                 // is told by the value the assert printed. The smallest size that holds it is the safe watch, since
                 // any store to the whole variable covers those bytes.
                 let mut from_value: Option<String> = None;
+                let mut no_type = String::new();
                 if let (Err(why), Some(v)) = (&ty, messages.get(pi).and_then(Option::as_ref).and_then(|m| crate::explain::left_value(m))) {
                     if self.cmd_goto(n as usize, k, &mut std::io::sink()).is_ok() {
                         let bytes = self.sess().read_mem_prefix(addr, 8);
                         if let Some((s, tn)) = crate::explain::integer_size(&v, &bytes) {
-                            let _ = why;
+                            no_type = no_type_words(why);
                             (ty, size, from_value) = (Ok(tn.to_string()), Some(s), Some(v));
                         }
                     }
@@ -1071,7 +1078,7 @@ impl Exec {
                             op.push(("type", J::Null));
                             op.push(("size", J::UInt(size)));
                             op.push(("size_from", J::Str("value".into())));
-                            line(out, format_args!("retrace:   left is an integer at {addr:#x} (its type is not in the debug info; watching the {} that {} {v})", if size == 1 { "byte" } else { "bytes" }, if size == 1 { "holds" } else { "hold" }))?;
+                            line(out, format_args!("retrace:   left is an integer at {addr:#x} ({no_type}; watching the {} that {} {v})", if size == 1 { "byte" } else { "bytes" }, if size == 1 { "holds" } else { "hold" }))?;
                         } else {
                             op.push(("type", J::Str(t.clone())));
                             op.push(("size", J::UInt(size)));
@@ -1958,5 +1965,16 @@ mod tests {
         assert_eq!(store_with(&by("g", 16, true)), (json(Some("g"), Some(16)), vec!["computed in g at /w/a.rs:16".to_string()]));
         assert_eq!(store_with(&by("g", 16, false)), (json(Some("g"), None), vec!["computed in g".to_string()]));
         assert_eq!(store_with(&by("f", 30, true)), (J::Bool(false), vec![]), "the store's own line says it");
+    }
+}
+
+#[cfg(test)]
+mod type_words_tests {
+    use super::*;
+
+    #[test]
+    fn a_type_lldb_did_not_tell_in_time_is_not_said_to_be_missing() {
+        assert_eq!(no_type_words(&crate::tool::no_answer("lldb", 30)), "its type could not be read, since lldb did not answer within 30 s");
+        assert_eq!(no_type_words("the debug info does not list the assert's left operand"), "its type is not in the debug info");
     }
 }

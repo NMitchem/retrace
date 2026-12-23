@@ -25,9 +25,26 @@ pub const CXXFILT_SECS: u64 = 30;
 /// The poll interval.
 const TICK: Duration = Duration::from_millis(10);
 
+/// What a tool that ran into its limit is said to have done, in place of whatever its failure would otherwise read as.
+pub fn no_answer(tool: &str, secs: u64) -> String { format!("{tool} did not answer within {secs} s") }
+
+/// Whether `why` is one of `no_answer`'s.
+pub fn is_no_answer(why: &str) -> bool { why.contains(" did not answer within ") }
+
+/// How long since this process first asked: `retrace debug` asks as it starts, so that what it starts later knows how
+/// much of its caller's limit is left.
+pub fn since_start() -> Duration {
+    static START: std::sync::OnceLock<Since> = std::sync::OnceLock::new();
+    START.get_or_init(Since::now).passed()
+}
+
 /// A moment on the monotonic clock, to measure from. clippy bans `Instant::now` in this workspace because what the
 /// program sees and what a replay does must not depend on the host's time. The limits here are on the user's own time,
 /// and only code outside record and replay may use this.
+///
+/// `Instant` on macOS leaves out the time the Mac sleeps, which is wanted: nothing that is being waited for works then,
+/// so a lid closed for five minutes must not end a recording. Do not put `CLOCK_MONOTONIC_RAW` in its place. It does
+/// count the time a job is stopped (Ctrl-Z), so a run continued past its limit ends at once.
 pub struct Since(std::time::Instant);
 
 impl Since {
@@ -73,20 +90,25 @@ pub enum Ran {
 
 /// Run `cmd` with `input` on its stdin (or `/dev/null`), killed after `secs` seconds.
 pub fn run(cmd: &mut Command, input: Option<String>, secs: u64) -> Result<Output, ToolError> {
-    ended(run_for(cmd, input, Duration::from_secs(secs), false, None))
+    ended(run_for(cmd, input, Duration::from_secs(secs), false, None, &mut |_| {}))
 }
 
-/// `run` with nothing on stdin, but the deadline gives back what stdout held. `tell` is called, once, if the tool is
-/// still running after `after` and the deadline is later than that.
-pub fn run_keeping(cmd: &mut Command, secs: u64, after: Duration, tell: impl FnOnce()) -> Result<Ran, ToolError> {
+/// `run` with nothing on stdin, the tool in a process group of its own, and what stdout held given back at the deadline.
+/// `spawned` is given the group's id. `tell` is called, once, if the tool is still running after `after` and the
+/// deadline is later than that.
+pub fn run_keeping(cmd: &mut Command, secs: u64, after: Duration, tell: impl FnOnce(), spawned: impl FnOnce(i32))
+    -> Result<Ran, ToolError>
+{
     let mut tell = Some(tell);
-    run_for(cmd, None, Duration::from_secs(secs), false, Some((after, &mut || if let Some(t) = tell.take() { t() })))
+    let mut spawned = Some(spawned);
+    run_for(cmd, None, Duration::from_secs(secs), true, Some((after, &mut || if let Some(t) = tell.take() { t() })),
+        &mut |g| if let Some(s) = spawned.take() { s(g) })
 }
 
 /// `run` with the tool in a process group of its own, which the deadline kills whole: a process the tool started
 /// (`dsymutil` under `retrace debug`) dies with it.
 pub fn run_in_group(cmd: &mut Command, input: Option<String>, secs: u64) -> Result<Output, ToolError> {
-    ended(run_for(cmd, input, Duration::from_secs(secs), true, None))
+    ended(run_for(cmd, input, Duration::from_secs(secs), true, None, &mut |_| {}))
 }
 
 fn ended(ran: Result<Ran, ToolError>) -> Result<Output, ToolError> {
@@ -126,10 +148,13 @@ fn drain_until(mut p: std::process::ChildStdout, stop: &AtomicBool) -> Vec<u8> {
 type Telling<'a> = Option<(Duration, &'a mut dyn FnMut())>;
 
 /// `run` with the deadline given as a `Duration`.
-fn run_for(cmd: &mut Command, input: Option<String>, limit: Duration, group: bool, mut telling: Telling) -> Result<Ran, ToolError> {
+fn run_for(cmd: &mut Command, input: Option<String>, limit: Duration, group: bool, mut telling: Telling,
+    spawned: &mut dyn FnMut(i32)) -> Result<Ran, ToolError>
+{
     if group { std::os::unix::process::CommandExt::process_group(cmd, 0); }
     cmd.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| ToolError::Spawn(e.to_string()))?;
+    spawned(child.id() as i32);
     if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
         // Fed from a thread: a large batch must not deadlock against the pipe's capacity.
         std::thread::spawn(move || { let _ = stdin.write_all(text.as_bytes()); });
@@ -188,7 +213,7 @@ mod tests {
     #[test]
     fn a_tool_past_its_deadline_is_killed() {
         // 50 ms against a 30 s sleep: the run must come back long before the sleep would end.
-        assert!(matches!(run_for(Command::new("/bin/sleep").arg("30"), None, Duration::from_millis(50), false, None), Ok(Ran::TimedOut { .. })));
+        assert!(matches!(run_for(Command::new("/bin/sleep").arg("30"), None, Duration::from_millis(50), false, None, &mut |_| {}), Ok(Ran::TimedOut { .. })));
     }
 
     /// The `sleep` the shell starts holds the pipe open long after the shell is killed. A run that waited for the pipe's end would
@@ -199,7 +224,7 @@ mod tests {
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", "echo $$ > \"$0\"; (sleep 20; echo two) & echo one; sleep 30"]).arg(&pid);
         std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-        let got = run_keeping(&mut cmd, 3, Duration::from_secs(5), || panic!("a deadline of 3 s is over before 5 s"));
+        let got = run_keeping(&mut cmd, 3, Duration::from_secs(5), || panic!("a deadline of 3 s is over before 5 s"), |_| {});
         // The shell led a group of its own: the sleeps it left behind go with it.
         if let Some(g) = std::fs::read_to_string(&pid).ok().and_then(|t| t.trim().parse::<i32>().ok()) {
             // SAFETY: kill(2) of that group.
@@ -227,10 +252,10 @@ mod tests {
     #[test]
     fn a_long_run_is_told_of_once_and_a_quick_one_not() {
         let mut told = 0;
-        let ran = run_keeping(Command::new("/bin/sleep").arg("1"), 30, Duration::from_millis(100), || told += 1);
+        let ran = run_keeping(Command::new("/bin/sleep").arg("1"), 30, Duration::from_millis(100), || told += 1, |_| {});
         assert!(matches!(ran, Ok(Ran::Ended(_))), "{ran:?}");
         assert_eq!(told, 1);
-        let ran = run_keeping(&mut Command::new("/usr/bin/true"), 30, Duration::from_secs(5), || told += 1);
+        let ran = run_keeping(&mut Command::new("/usr/bin/true"), 30, Duration::from_secs(5), || told += 1, |_| {});
         assert!(matches!(ran, Ok(Ran::Ended(_))), "{ran:?}");
         assert_eq!(told, 1);
     }

@@ -232,3 +232,19 @@ fn a_temp_directory_with_a_space_still_loads_the_script() {
     let left: Vec<_> = std::fs::read_dir(&tmp).unwrap().map(|e| e.unwrap().file_name()).collect();
     assert!(left.is_empty(), "retrace removes the directory it made: {left:?}");
 }
+
+/// An lldb that does not answer is not one that is not installed.
+#[test]
+fn an_lldb_that_does_not_answer_is_said_so() {
+    use std::os::unix::fs::PermissionsExt;
+    need_lldb!("an_lldb_that_does_not_answer_is_said_so");
+    let d = scratch("slow-lldb");
+    record_crashy(&d);
+    let script = d.join("slow-lldb");
+    std::fs::write(&script, "#!/bin/sh\nexec sleep 40\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let r = util::run_in(&d, &["lldb", "crashy.retrace"], &[("RETRACE_LLDB", script.to_str().unwrap())], BOUND);
+    assert_eq!(r.code, Some(2), "{}", r.stderr);
+    assert!(r.stderr.contains("lldb did not answer within 20 s"), "{}", r.stderr);
+    assert!(!r.stderr.contains("not installed"), "{}", r.stderr);
+}

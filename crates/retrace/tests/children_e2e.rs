@@ -1101,6 +1101,52 @@ fn a_rerun_whose_child_was_killed_before_it_had_a_file_does_not_say_it_started_n
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A child summary still at work when `explain`'s time runs low is given only what is left, says so, and is gone when
+/// `retrace test` returns. `explain` is held for 6 s of its 10 before the summaries start, where half of 10 s would
+/// have outlived it.
+#[test]
+fn a_child_summary_gets_what_is_left_of_explains_time() {
+    let Some(f) = have("a_child_summary_gets_what_is_left_of_explains_time") else { return };
+    let dir = fresh_dir("sum-left");
+    let r = retrace_test(f, "panic", &dir, &[("RETRACE_EXPLAIN_SECS", "10"), ("RETRACE_DEBUG_GATHER_WAIT", "6"),
+        ("RETRACE_DEBUG_CHILD_SUMMARY_HANG", "120")]);
+    let left = running_with(&dir);
+    let _ = std::process::Command::new("pkill").args(["-9", "-f", dir.to_str().unwrap()]).status();
+    assert!(r.stderr.contains("could not be read (no summary within "), "{}", r.stderr);
+    assert!(!r.stderr.contains("retrace: no explanation within "), "the explanation itself is whole: {}", r.stderr);
+    assert_eq!(left, 0, "{}", r.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A child summary under way when the limit ends `explain` ends with it.
+#[test]
+fn a_child_summary_under_way_at_the_limit_is_ended_with_explain() {
+    let Some(f) = have("a_child_summary_under_way_at_the_limit_is_ended_with_explain") else { return };
+    let dir = fresh_dir("sum-killed");
+    // A limit of 3 s has no time to spare: whatever the summary was given, the limit comes while `explain` is held.
+    let r = retrace_test(f, "panic", &dir, &[("RETRACE_EXPLAIN_SECS", "8"), ("RETRACE_DEBUG_GATHER_WAIT", "2"),
+        ("RETRACE_DEBUG_CHILD_SUMMARY_HANG", "120"), ("RETRACE_DEBUG_SUMMARY_UNBOUNDED", "1")]);
+    let left = running_with(&dir);
+    let _ = std::process::Command::new("pkill").args(["-9", "-f", dir.to_str().unwrap()]).status();
+    assert!(r.stderr.contains("retrace: no explanation within 8 s"), "{}", r.stderr);
+    assert_eq!(left, 0, "{}", r.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Where the limit ends the explanation of a run of several tests, the line names one failing test to run by itself.
+#[test]
+fn the_line_at_the_limit_names_a_failing_test() {
+    let Some(f) = have("the_line_at_the_limit_names_a_failing_test") else { return };
+    let dir = fresh_dir("rt-long");
+    let before = reports();
+    let r = retrace_test_with(&f.cli, &["--exact", "exit2", "panic", "--test-threads=1"], &dir,
+        &[("RETRACE_CHILDREN", "0"), ("RETRACE_EXPLAIN_SECS", "3"), ("RETRACE_DEBUG_EXPLAIN_HANG", "1")]);
+    assert_eq!(new_reports(&before), Vec::<String>::new());
+    assert!(r.stderr.contains("retrace: no explanation within 3 s: this run is long, so run one failing test by itself \
+        (cargo test exit2), or ask retrace debug "), "{}", r.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The budget kills the whole group: the test's child recorder dies with the recorder, and no file is left.
 #[test]
 fn the_budget_kill_leaves_no_recorder_and_no_file() {

@@ -43,6 +43,8 @@ pub struct Status {
     pub children_skipped: u64,
     /// M63c: libtest's failing test names, in the listed order (empty when absent).
     pub failed_tests: Vec<String>,
+    /// M67: how many tests libtest said it ran (0 when absent).
+    pub tests_ran: u64,
 }
 
 /// M63c: what `RETRACE_CHILDREN` asks of `retrace test`: unset or any other value than `0` and `1` records the
@@ -132,6 +134,7 @@ pub fn parse_status(json: &str) -> Option<Status> {
     i += 1;
     let (mut kind, mut code, mut signal, mut line, mut gaps, mut gap) = (None, None, None, String::new(), false, None);
     let (mut skipped, mut failed_tests) = (0u64, Vec::new());
+    let mut ran = 0u64;
     let mut only_still_running = false;
     loop {
         ws(&mut i);
@@ -177,10 +180,11 @@ pub fn parse_status(json: &str) -> Option<Status> {
             while i < b.len() && !matches!(b[i], ',' | '}') { i += 1; }
             let t: String = b[st..i].iter().collect();
             let n = t.trim().parse::<i64>().ok();
-            match key.as_str() { "code" => code = n, "signal" => signal = n, "children_skipped" => skipped = n.unwrap_or(0).max(0) as u64, _ => {} }
+            match key.as_str() { "code" => code = n, "signal" => signal = n, "children_skipped" => skipped = n.unwrap_or(0).max(0) as u64,
+                "tests_ran" => ran = n.unwrap_or(0).max(0) as u64, _ => {} }
         }
     }
-    Some(Status { kind: kind?, code, signal, line, children_incomplete: gaps, gap, only_still_running, children_skipped: skipped, failed_tests })
+    Some(Status { kind: kind?, code, signal, line, children_incomplete: gaps, gap, only_still_running, children_skipped: skipped, failed_tests, tests_ran: ran })
 }
 
 /// Is `p` a cargo test binary: `.../deps/<name>-<16 lowercase hex digits>`, or, in the layout cargo 1.100 uses,
@@ -740,7 +744,16 @@ pub fn run(a: &[String]) -> i32 {
                 let _ = std::fs::remove_file(&f);
             }
             apply_retention(&dir, &trace, young_secs(budget));
-            explain(&exe, &trace);
+            // Where the limit ends the explanation of a run of several tests, one of the failing ones by itself is
+            // the quicker question.
+            let alone = status.as_ref().filter(|s| s.tests_ran != 1).and_then(|s| s.failed_tests.first())
+                .filter(|t| !t.contains(char::is_whitespace));
+            let sig = explain(&exe, &trace, alone.map(String::as_str));
+            if sig != 0 {
+                // SAFETY: as above.
+                unsafe { libc::signal(sig, libc::SIG_DFL); libc::raise(sig); }
+                return 128 + sig;
+            }
             // The recorded run's own status: what the program did, and what we exit with if a native run cannot tell.
             let recorded = status.as_ref().map(|s| match (s.kind.as_str(), s.code, s.signal) {
                 ("exit", Some(c), _) => c as i32,
@@ -762,13 +775,40 @@ pub fn run(a: &[String]) -> i32 {
     }
 }
 
-/// `retrace debug <trace> --script explain`, its `retrace:` lines on our stderr, bounded.
-fn explain(exe: &Path, trace: &Path) {
+/// `retrace debug <trace> --script explain`, its `retrace:` lines on our stderr, bounded. It runs in a process group
+/// of its own, with a `TMPDIR` of its own: however it ends, what it started is killed and what it made there removed.
+/// The signals the runner gets meanwhile go to that group; the one that came is returned (0 for none). `alone` is a
+/// failing test to name where the limit ends it.
+fn explain(exe: &Path, trace: &Path, alone: Option<&str>) -> i32 {
+    use std::sync::atomic::Ordering::SeqCst;
     let secs = env_secs("RETRACE_EXPLAIN_SECS", DEFAULT_EXPLAIN);
     let mut cmd = Command::new(exe);
     cmd.arg("debug").arg(trace).args(["--script", "explain"]);
+    // What tells it that its caller keeps this limit, and that this process kills its group when it ends.
+    cmd.env("RETRACE_EXPLAIN_LIMIT", secs.to_string());
+    let scratch = std::env::temp_dir().join(format!("retrace-explain-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    if std::fs::create_dir_all(&scratch).is_ok() { cmd.env("TMPDIR", &scratch); }
+    let restore = install_forwarding();
+    let mut group = 0;
     let looking = || say(&format!("retrace: looking for the line that wrote the value (at most {secs} s); RETRACE_EXPLAIN_SECS changes that"));
-    match crate::tool::run_keeping(&mut cmd, secs, EXPLAIN_TELL, looking) {
+    let ran = crate::tool::run_keeping(&mut cmd, secs, EXPLAIN_TELL, looking, |g| {
+        group = g;
+        GROUP.store(g, SeqCst);
+        // A signal that arrived before the group id was published.
+        let early = GOT.load(SeqCst);
+        if early != 0 { kill_group(g, early); }
+    });
+    kill_group(group, libc::SIGKILL);
+    GROUP.store(0, SeqCst);
+    for (sig, prev) in restore {
+        // SAFETY: restores the disposition read by `install_forwarding`.
+        unsafe { libc::signal(sig, prev); }
+    }
+    let _ = std::fs::remove_dir_all(&scratch);
+    let got = GOT.load(SeqCst);
+    if got != 0 { return got; }
+    match ran {
         Ok(crate::tool::Ran::Ended(o)) => {
             let text = String::from_utf8_lossy(&o.stdout);
             let mut any = false;
@@ -777,12 +817,23 @@ fn explain(exe: &Path, trace: &Path) {
         }
         Ok(crate::tool::Ran::TimedOut { stdout }) => {
             for l in complete_retrace_lines(&stdout) { say(&l); }
-            say(&format!("retrace: no explanation within {secs} s: ask retrace debug {}", trace.display()));
+            say(&limit_line(secs, alone, trace));
         }
         Err(e) => {
             let e = match e { crate::tool::ToolError::Spawn(e) => e, crate::tool::ToolError::TimedOut => "timed out".to_string() };
             say(&format!("retrace: could not run explain ({e}): ask retrace debug {}", trace.display()));
         }
+    }
+    0
+}
+
+/// What is said when the limit ends an explanation. Where a recording is too long to be explained in any limit, a run
+/// of one failing test by itself still is.
+fn limit_line(secs: u64, alone: Option<&str>, trace: &Path) -> String {
+    let ask = format!("ask retrace debug {}", trace.display());
+    match alone {
+        Some(t) => format!("retrace: no explanation within {secs} s: this run is long, so run one failing test by itself (cargo test {t}), or {ask}"),
+        None => format!("retrace: no explanation within {secs} s: {ask}"),
     }
 }
 
@@ -791,6 +842,13 @@ fn explain(exe: &Path, trace: &Path) {
 fn complete_retrace_lines(stdout: &[u8]) -> Vec<String> {
     let whole = stdout.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
     String::from_utf8_lossy(&stdout[..whole]).lines().filter(|l| l.starts_with("retrace:")).map(str::to_string).collect()
+}
+
+/// M67: how many tests libtest said it ran: the sum of its `running N tests` lines.
+pub fn libtest_ran(stdout: &[u8]) -> u64 {
+    String::from_utf8_lossy(stdout).lines()
+        .filter_map(|l| l.strip_prefix("running ").and_then(|r| r.strip_suffix(" tests").or_else(|| r.strip_suffix(" test"))))
+        .filter_map(|n| n.parse::<u64>().ok()).sum()
 }
 
 /// M63c: the test names of the last `failures:` list in libtest's output (read lossily) that a `test result: ` line
@@ -818,6 +876,16 @@ mod tests {
     use super::*;
 
     fn p(s: &str) -> PathBuf { PathBuf::from(s) }
+
+    #[test]
+    fn the_line_at_the_limit_names_a_test_only_where_there_is_one_to_name() {
+        let t = Path::new("/r/t.retrace");
+        assert_eq!(limit_line(60, Some("a::b"), t), "retrace: no explanation within 60 s: this run is long, so run one failing test by itself \
+            (cargo test a::b), or ask retrace debug /r/t.retrace");
+        assert_eq!(limit_line(60, None, t), "retrace: no explanation within 60 s: ask retrace debug /r/t.retrace");
+        assert_eq!(libtest_ran(b"\nrunning 1 test\ntest a ... ok\n"), 1);
+        assert_eq!(libtest_ran(b"running 139 tests\nrunning away\nrunning 2 tests\n"), 141);
+    }
 
     #[test]
     fn a_line_cut_off_by_the_deadline_is_dropped() {
@@ -1014,7 +1082,7 @@ mod tests {
     #[test]
     fn status_parses() {
         assert_eq!(parse_status("{\"kind\":\"exit\",\"code\":101,\"line\":\"\"}\n"),
-            Some(Status { kind: "exit".into(), code: Some(101), signal: None, line: String::new(), children_incomplete: false, gap: None, only_still_running: false, children_skipped: 0, failed_tests: vec![] }));
+            Some(Status { kind: "exit".into(), code: Some(101), signal: None, line: String::new(), children_incomplete: false, gap: None, only_still_running: false, children_skipped: 0, failed_tests: vec![], tests_ran: 0 }));
         let s = parse_status("{\"kind\":\"wall\",\"line\":\"retrace: unsupported: \\\"x\\\" - see u\"}").unwrap();
         assert_eq!((s.kind.as_str(), s.line.as_str()), ("wall", "retrace: unsupported: \"x\" - see u"));
         assert_eq!(parse_status("{\"kind\":\"crash\",\"signal\":11,\"line\":\"l\"}").unwrap().signal, Some(11));
