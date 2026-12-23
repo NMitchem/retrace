@@ -15,6 +15,7 @@
 //!   the debug info of the build without optimisation has no type.
 //! - `askboth`, `askoctet`, `askkey`: a digit is written by hand after a question about the number and the one above it, which an optimised build asks with one
 //!   comparison: of two `u32`, two `u8`, and a key of 64 bits with a limit.
+//! - `keptboth`, `keptset`: the same `askboth` of a pair that is kept in memory over a system call; in `keptset` its second number is stored once more there.
 //! - `framed`: a number that is read one byte too early out of a block of 24, so that its lowest byte is the end of what lies before it.
 //! - `widened`: the upper half of an `i64` that an `i32` was widened to, which is its sign.
 //! - `copied`: two `u32`, each stored by itself and copied together, the first of which is written as text.
@@ -22,7 +23,11 @@
 //! - `cutlow`, `cuthigh`, `cutthree`: a product of 64 bits is cut and put in a struct with others, the lower of two, the upper, and the first of three.
 //! - `replaced`: the second of the `pair` is replaced by a 9.
 //! - `setmid`, `ninemid`, `zeromid`: the second of three numbers in one register is replaced, by another, by a 9 and by a 0, and the first is gone on with.
-//! - `high`, `top`: the upper 24 bits, or 16, of a product that is kept in memory.
+//! - `high`, `top`, `eight`: the upper 24 bits, or 16, of a product that is kept in memory, or an eighth of it. `highof`: the same as `high`, of two numbers in the
+//!   code.
+//! - `page`, `fraction`: what lies above zeros in a product, that a mask left there or a shift put there, and that is kept in memory.
+//! - `pushed`, `length`: a number that is read from bytes that were stored one by one, the lowest first, or the highest.
+//! - `parent`: the id of the parent process, which nothing in the program made.
 //! - `got`: the second of the `pair`, that a function takes out of the register and returns; `gotzero`: the same after another function has set it to 0.
 //! - `below`: a difference below zero, of 64 bits, is cut to 32 and widened again.
 //! - `rounded`: one number of 64 bits, of which the low half is used.
@@ -222,6 +227,11 @@ extern "C" fn ask_both(p: Pair, to: &mut [u8; 8]) -> usize {
 }
 
 #[inline(never)]
+fn set_upper(p: &mut Pair, v: &[u32]) {
+    p.m = second(v); // SET_UPPER
+}
+
+#[inline(never)]
 extern "C" fn ask_octet(p: TwoOctets, to: &mut [u8; 8]) -> usize {
     if p.m < 3 { to[0] = b'0' + p.n; 1 } else { 0 }
 }
@@ -349,6 +359,46 @@ fn top(n: &u32) -> u16 {
     (*n >> 16) as u16 // TOP
 }
 
+// Bytes that are written one by one, and read as a number.
+#[inline(never)]
+fn push_each(to: &mut Vec<u8>, n: u32) {
+    to.push(n as u8); // PUSH_LOW
+    to.push((n >> 8) as u8); // PUSH_HIGH
+    to.extend([0; 6]);
+}
+
+#[inline(never)]
+fn put_length(to: &mut [u8], n: u32) {
+    to[0] = (n >> 8) as u8; // LENGTH_HIGH
+    to[1] = n as u8; // LENGTH_LOW
+}
+
+extern "C" {
+    fn getppid() -> i32;
+}
+
+#[inline(never)]
+fn of_eight(n: &u32) -> u32 {
+    *n / 8 // OF_EIGHT
+}
+
+// Zeros below a number: a mask left them there, or a shift put them there.
+#[inline(never)]
+fn masked(n: u64) -> u64 { n & !0xffff }
+
+#[inline(never)]
+fn page(n: &u64) -> u64 {
+    *n >> 16 // PAGE
+}
+
+#[inline(never)]
+fn fixed(n: u64) -> u64 { n << 16 }
+
+#[inline(never)]
+fn fraction(n: &u64) -> u64 {
+    *n >> 8 // FRACTION
+}
+
 #[no_mangle]
 #[inline(never)]
 extern "C" fn beside_second(p: Pair) -> u64 {
@@ -453,11 +503,19 @@ fn main() {
             println!("kept");
             assert_eq!(t.n, 99, "{} {}", t.m, t.o)
         }
-        "high" | "top" => {
+        "high" | "highof" | "top" | "eight" => {
             let mut n = 0;
-            put(black_box(&mut n), product(v[0], v[1]));
+            put(black_box(&mut n), if mode == "highof" { product(700, 3) } else { product(v[0], v[1]) });
             println!("kept");
-            let part = black_box(if mode == "high" { high(black_box(&n)) } else { top(black_box(&n)).into() });
+            let part = black_box(match mode.as_str() { "top" => top(black_box(&n)).into(), "eight" => of_eight(black_box(&n)), _ => high(black_box(&n)) });
+            println!("taken");
+            assert_eq!(part, 99)
+        }
+        "page" | "fraction" => {
+            let (n, mut made) = (beside_made(v[0].into(), v[1].into()), 0);
+            *black_box(&mut made) = if mode == "page" { masked(n) } else { fixed(n) };
+            println!("kept");
+            let part = black_box(if mode == "page" { page(black_box(&made)) } else { fraction(black_box(&made)) });
             println!("taken");
             assert_eq!(part, 99)
         }
@@ -482,6 +540,16 @@ fn main() {
         "joined" => assert_eq!(joined(&v), "99"),
         "turned" => { let b: Vec<u8> = black_box(v.iter().map(|&b| b as u8).collect()); println!("bytes"); assert_eq!(turned(&b), "99") }
         "askboth" => { let mut b = [0; 8]; let n = ask_both(pair(&v), &mut b); assert_eq!(String::from_utf8_lossy(&b[..n]).into_owned(), "9") }
+        "keptboth" | "keptset" => {
+            let (mut b, mut p) = ([0; 8], black_box(pair(&v)));
+            println!("kept");
+            if mode == "keptset" { set_upper(&mut p, &v); println!("set"); }
+            let n = ask_both(*black_box(&p), &mut b);
+            assert_eq!(String::from_utf8_lossy(&b[..n]).into_owned(), "9")
+        }
+        "pushed" => { use std::convert::TryInto; let mut b = Vec::with_capacity(8); push_each(&mut b, v[0]); println!("kept"); assert_eq!(u64::from_le_bytes(b[..8].try_into().unwrap()), 99) }
+        "length" => { let mut b = vec![0; 8]; put_length(&mut b, v[0]); println!("kept"); assert_eq!(u16::from_be_bytes([b[0], b[1]]) as usize, 99) }
+        "parent" => assert_eq!(unsafe { getppid() }, 0), // PARENT
         "askoctet" => { let mut b = [0; 8]; let n = ask_octet(two_octets(&v), &mut b); assert_eq!(String::from_utf8_lossy(&b[..n]).into_owned(), "9") }
         "askkey" => { let (mut b, p) = ([0; 8], pair(&v)); let n = ask_key(u64::from(p.m) << 32 | u64::from(p.n), &mut b); assert_eq!(String::from_utf8_lossy(&b[..n]).into_owned(), "9") }
         "halves" | "halvestyped" | "halvesuntyped" | "halvescopied" => {

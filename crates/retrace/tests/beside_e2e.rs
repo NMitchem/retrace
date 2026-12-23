@@ -13,6 +13,13 @@ fn marker_line(marker: &str) -> u64 {
 
 /// What `explain` says of the failing assert: the text, and `origin` of its left operand.
 fn explained(program: &str, args: &[&str]) -> (String, serde_json::Value) {
+    let (text, operand) = said_of(program, args);
+    assert!(operand["origin"].is_object(), "{operand}");
+    (text, operand["origin"].clone())
+}
+
+/// The same where its left operand may not have been followed: the text, and all of the operand.
+fn said_of(program: &str, args: &[&str]) -> (String, serde_json::Value) {
     let (run, trace) = util::record_dynamic_args(program, args);
     assert_eq!(run.code, 101, "the assert fails: {}", run.stderr);
     let debug = |extra: &[&str]| {
@@ -25,9 +32,7 @@ fn explained(program: &str, args: &[&str]) -> (String, serde_json::Value) {
     let text = debug(&["--script", "explain"]);
     let json: serde_json::Value = serde_json::from_str(debug(&["--json", "--script", "explain"]).lines().next().unwrap()).unwrap();
     std::fs::remove_file(&trace).unwrap();
-    let origin = json["panics"][0]["operand"]["origin"].clone();
-    assert!(origin.is_object(), "{json}");
-    (text, origin)
+    (text, json["panics"][0]["operand"].clone())
 }
 
 /// What each number that was computed was computed from, from the one that is written as text back.
@@ -266,6 +271,49 @@ fn a_question_about_two_numbers_does_not_make_them_one() {
     }
 }
 
+/// The same of a pair that was kept in memory over a system call, and that one load took into the register: nothing but the question says how wide the number is, and
+/// it says nothing. Where the upper number was stored once more, that store is not one to the number.
+#[test]
+fn a_question_about_two_numbers_that_were_read_together_does_not_make_them_one() {
+    for program in BUILDS {
+        for mode in ["keptboth", "keptset"] {
+            let text = is_from(program, &format!("{mode} 4 0 0"), "FIRST", "5", &["4"]);
+            assert!(!text.contains("beside::second") && !text.contains("beside::set_upper"), "{program} {mode}\n{text}");
+            let store = text.lines().find(|l| l.contains("last write: beside::main at ")).unwrap_or_else(|| panic!("{program} {mode}\n{text}"));
+            assert_eq!(store.ends_with(", to the low 4 of the 8 bytes it was read with"), mode == "keptset" && program == retrace_guest::BESIDE_O, "{program} {mode}\n{text}");
+        }
+    }
+}
+
+const NOT_FOLLOWED: [&str; 2] = ["not stored elsewhere", "left is a value that the assert line itself stored"];
+
+/// Bytes that were stored one by one and read as a number, whose type the assert does not say: 300 takes two of them, however many the number has. Neither store
+/// was named, and the number was said to be computed on the assert line and not stored elsewhere.
+#[test]
+fn a_number_without_a_type_that_was_stored_byte_by_byte_names_the_stores() {
+    for program in BUILDS {
+        let (text, _) = said_of(program, &["pushed", "300"]);
+        assert!(text.contains("its type is not in the debug info") && NOT_FOLLOWED.iter().all(|said| !text.contains(said)), "{program}\n{text}");
+        assert!(text.contains(", to the high byte of the 2 bytes of the number") && text.contains("the low byte was last written by "), "{program}\n{text}");
+        assert!(text.contains("beside::push_each at ") && text.contains(&format!("beside.rs:{}", marker_line("PUSH_HIGH"))), "{program}\n{text}");
+        let (text, _) = said_of(program, &["length", "300"]);
+        assert!(NOT_FOLLOWED.iter().all(|said| !text.contains(said)), "{program}\n{text}");
+        assert!(says(&text, "last write: beside::put_length ", "LENGTH_LOW") && says(&text, "the low byte was last written by beside::put_length ", "LENGTH_HIGH"), "{program}\n{text}");
+    }
+}
+
+/// Where the chase stops before it knows what the assert line stored, that is all that is said: whether the value was computed there, or is in memory elsewhere too,
+/// is not known. Here it is what a system call returned.
+#[test]
+fn a_value_that_could_not_be_followed_is_not_said_to_be_computed_on_the_assert_line() {
+    let place = format!("beside.rs:{}): ask: retrace debug ", marker_line("PARENT"));
+    for program in BUILDS {
+        let (text, _) = said_of(program, &["parent", "0"]);
+        assert!(text.lines().any(|l| l.contains("left is a value that the assert line itself stored (") && l.contains(&place)) && !text.contains("computed"), "{program}\n{text}");
+        assert!(text.contains("could not follow it further: the value came from before the last system call"), "{program}\n{text}");
+    }
+}
+
 /// 457 was stored, its upper byte was cleared, and the struct that it is in was moved. The 201 that was written as text is no number of the line that made the
 /// 457, and the line that cleared the byte is named.
 #[test]
@@ -280,10 +328,19 @@ fn a_number_that_was_cut_in_a_struct_and_moved_is_not_the_one_that_was_stored() 
     }
 }
 
-/// The function that is said to have computed the number itself, the first `computed in` before anything is said of what it was computed from.
+/// The function that is said to have computed the number itself, the first `computed in` before anything is said of what it was computed from, or the place
+/// where a `computed at` names no function.
 fn maker(text: &str) -> Option<&str> {
-    let (_, by) = text.split(" was computed from ").next()?.lines().find_map(|l| l.split_once("computed in "))?;
+    let by = text.split(" was computed from ").next()?.lines().find_map(|l| ["computed in ", "computed at "].iter().find_map(|form| Some(l.split_once(form)?.1)))?;
     by.split(" at ").next()?.split(": ask").next()
+}
+
+#[test]
+fn who_made_a_number_is_read_from_each_form_of_the_line() {
+    for (line, by) in [
+        ("retrace:     computed in a::b at /w/a.rs:3", Some("a::b")), ("retrace:     computed in a::b", Some("a::b")), ("retrace:     computed at /w/a.rs:3", Some("/w/a.rs:3")),
+        ("retrace:   left was computed in a::b at /w/a.rs:3: ask: retrace debug t", Some("a::b")), ("retrace:   5 was computed from 4 at /w/a.rs:3\nretrace:     computed in a::b", None),
+    ] { assert_eq!(maker(line), by, "{line}"); }
 }
 
 /// The function that made a number is not said to have made a part of it. In the optimised build one instruction cuts the product and puts it beside another, and
@@ -336,7 +393,29 @@ fn a_number_whose_neighbour_in_the_middle_was_replaced_was_not_computed_there() 
 #[test]
 fn the_upper_part_of_a_number_was_not_computed_where_the_number_was() {
     for program in BUILDS {
-        for (args, value, of, marker) in [("high 700 3", "8", "bits 8 to 31 of 2100", "HIGH"), ("top 70001 700", "747", "bits 16 to 31 of 49000700", "TOP")] {
+        for (args, value, of, marker) in [
+            ("high 700 3", "8", "bits 8 to 31 of 2100", "HIGH"), ("top 70001 700", "747", "bits 16 to 31 of 49000700", "TOP"),
+            // The same product of two numbers that are in the code: it was said to have made the 8.
+            ("highof 0", "8", "bits 8 to 31 of 2100", "HIGH"),
+        ] {
+            let (text, _) = explained(program, &args.split(' ').collect::<Vec<_>>());
+            assert_eq!(maker(&text), None, "{program} {args}\n{text}");
+            assert!(says(&text, &format!("{value} is {of} at "), marker), "{program} {args}\n{text}");
+        }
+    }
+    // A division by 8 is one of its own, or in the optimised build a shift by three bits, whose result begins inside the lowest byte: `product` was named for it.
+    let (text, _) = explained(retrace_guest::BESIDE, &["eight", "700", "3"]);
+    assert!(maker(&text) == Some("beside::of_eight") && says(&text, "262 was computed from 2100 ", "OF_EIGHT"), "{text}");
+    let (text, _) = explained(retrace_guest::BESIDE_O, &["eight", "700", "3"]);
+    assert!(maker(&text).is_none() && says(&text, "262 is bits 3 to 31 of 2100 at ", "OF_EIGHT"), "{text}");
+}
+
+/// Zeros below a number don't say that it was put up there. The function that left them there with a mask, or put them there by a shift of another length, was said
+/// to have made what a second one took out: 5 of 0x50000, and 5 * 256 of 5 << 16.
+#[test]
+fn a_part_above_zeros_was_not_computed_where_the_zeros_were_made() {
+    for program in BUILDS {
+        for (args, value, of, marker) in [("page 110779 3", "5", "bits 16 to 63 of 327680", "PAGE"), ("fraction 5 1", "1280", "bits 8 to 63 of 327680", "FRACTION")] {
             let (text, _) = explained(program, &args.split(' ').collect::<Vec<_>>());
             assert_eq!(maker(&text), None, "{program} {args}\n{text}");
             assert!(says(&text, &format!("{value} is {of} at "), marker), "{program} {args}\n{text}");

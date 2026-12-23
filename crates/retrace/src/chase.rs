@@ -829,7 +829,8 @@ impl Exec {
             if own < size { (size, held, less) = (own, held.first(own as usize), Some(Less::Whole(own))); }
             match w {
                 crate::explain::Walk::Computed { at: i } | crate::explain::Walk::Unclear { at: i } => {
-                    let sure = matches!(w, crate::explain::Walk::Computed { .. });
+                    // A step that made the whole number did not make the part of it that is followed.
+                    let sure = matches!(w, crate::explain::Walk::Computed { .. }) && held.all();
                     let by = sure.then(|| Computed { at: self.chase_loc(steps[i].pc), lined: self.has_line(&steps, i) });
                     return match last {
                         // The value the last writer stored was made here: its line, when that is not the store's own.
@@ -1304,11 +1305,9 @@ impl Exec {
                                             _ => lw,
                                         };
                                         if temporary {
-                                            // Not where a place did not hold the value, which is only said below: nothing says that it was computed here.
-                                            if !matches!(&other, Some(Chase::Stuck(why)) if why == MAY_NOT_BE) {
-                                                let loc = own.as_ref().and_then(frame_loc).unwrap_or_default();
-                                                line(out, format_args!("retrace:   left is a value computed on the assert line ({loc}), not stored elsewhere: ask: {}", ask_of(sn, sk)))?;
-                                            }
+                                            // Whether it was computed there or copied from another place is not known where the chase stopped.
+                                            let loc = own.as_ref().and_then(frame_loc).unwrap_or_default();
+                                            line(out, format_args!("retrace:   left is a value that the assert line itself stored ({loc}): ask: {}", ask_of(sn, sk)))?;
                                         } else if get(&lw, "found") == Some(&J::Bool(true)) {
                                             answer = ((sn, sk), thread_of(&lw));
                                             print_writer(out, &lw, &tyname, (sn, sk))?;

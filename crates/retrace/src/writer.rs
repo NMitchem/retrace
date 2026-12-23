@@ -216,10 +216,12 @@ impl Exec {
     }
 
     /// `lw`, the last write to the number `held` at `addr`, which wrote only its bytes `part`, with those and with the last write before it to the others. `None`
-    /// where nothing says how wide the number is, where it is some bits of a word, and where nothing is known of the other write.
+    /// where nothing says how wide the number is and fewer of the bytes hold it too, where it is some bits of a word, and where nothing is known of the other write.
     pub(super) fn in_parts(&mut self, lw: J, part: Bytes, addr: u64, held: Kept) -> Result<Option<J>, String> {
         let size = held.bytes.len() as u64;
-        let (Some((n, k)), true, None, Some((first, last))) = (position_of(&lw), held.all(), held.of_text, part.run()) else { return Ok(None) };
+        // The fewest bytes that hold it are its own, however wide it is.
+        let wide = held.of_text.is_none() || ![4, 2, 1].into_iter().any(|fewer| fewer < size && held.holds(fewer));
+        let (Some((n, k)), true, true, Some((first, last))) = (position_of(&lw), held.all(), wide, part.run()) else { return Ok(None) };
         let mut rest: Option<((u64, u64), J, Vec<u64>)> = None;
         for (from, len) in part.others(size) {
             let left: Kept = held.bytes[from as usize..(from + len) as usize].into();
