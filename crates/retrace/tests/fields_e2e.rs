@@ -819,3 +819,16 @@ fn a_number_that_was_cut_and_widened_takes_nothing_from_the_field_above_it() {
         assert_eq!(a.lines_of_steps()[1], [marker_line(CUTS, "BUMP")], "{build}: {}", a.text());
     }
 }
+
+/// The numbers of an array that is written in the code are what a sum over it is made of, whether a `for` loop goes through them or an iterator counts up to each. It was
+/// said to be made of the 0 that the sum starts with. An optimised build adds them up itself.
+#[test]
+fn a_sum_over_an_array_in_the_code_is_made_of_its_numbers() {
+    for (mode, sum, of, line) in [("total", "156", "30, 41, 85", "TOTAL"), ("cost", "3900", "2, 450, 3, 1000", "COST")] {
+        let Some(a) = explained(retrace_guest::CUTS, mode) else { return };
+        assert_eq!(a.steps(), [format!("computed {sum} from {of}")], "{}", a.text());
+        assert_eq!(a.lines_of_steps(), [[marker_line(CUTS, line)]], "{}", a.text());
+        let Some(a) = explained(retrace_guest::CUTS_O, mode) else { return };
+        assert_eq!(a.steps(), [format!("constant {sum}")], "{}", a.text());
+    }
+}

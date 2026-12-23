@@ -1413,7 +1413,7 @@ impl Exec {
     }
 
     /// Trace `live` back from just before the step at `end`, and settle each input: read what its load read; take memory that nothing wrote at an address
-    /// from the code for the constant it is; and put in the place of an entry of a table the trace of its index, which chose it.
+    /// from the code for the constant it is; and put in the place of an entry of a table the trace of its index, which chose it, where that came from memory.
     fn settle(&mut self, w: &mut Window, end: u64, live: Live, f: &Followed) -> Result<Settled, String> {
         // The loads, by their step in the landmark and their register, that read a number of the code's own, and those that were asked about.
         let (mut by_code, mut asked) = (HashSet::<(u64, u8)>::new(), HashSet::<(u64, u8)>::new());
@@ -1456,6 +1456,8 @@ impl Exec {
                         return Ok(s);
                     }
                 }
+                // Nothing that the program read chose this one: a loop over the numbers of a literal array counted up to it. It is a constant like the first of them.
+                if !f.is_text() && address.inputs.is_empty() && address.compared.is_empty() && input.size <= 8 { s.bases.insert(input.at, address.bases); literals.push(input); continue; }
                 words.extend(Self::words_of(w, &address));
                 entries.push((input, address.inputs.clone()));
                 for (i, bits) in address.parts { *trace.parts.entry(i).or_insert(0) |= bits; }

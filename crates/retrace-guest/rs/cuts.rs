@@ -79,6 +79,11 @@ fn pause() { println!("."); } // a system call
 #[inline(never)] fn odd(n: &u32) -> u32 { *n | 1 } // ODD
 #[inline(never)] fn cast(s: &Sum) -> Row { Row { id: 1, n: s.all as u32 as u64 } } // CAST
 #[inline(never)] extern "C" fn wide(key: u64) -> u64 { key as u32 as u64 } // WIDE
+#[inline(never)] fn argb(rgb: u32, a: u32) -> u32 { a << 24 | rgb } // ARGB
+#[inline(never)] fn rgb(p: &u32) -> u32 { *p & 0xff_ffff } // RGB
+#[inline(never)] fn length(h: &[u8; 4]) -> u32 { u32::from_be_bytes(*h) & 0xff_ffff } // LENGTH
+#[inline(never)] fn total(v: &[u64]) -> u64 { v.iter().sum() } // TOTAL
+#[inline(never)] fn cost(v: &[(u64, u64)]) -> u64 { v.iter().map(|(n, each)| n * each).sum() } // COST
 
 fn main() {
     let mode = std::env::args().nth(1).unwrap();
@@ -119,6 +124,10 @@ fn main() {
         "odd" => { let n = black_box(times(black_box(700), black_box(3))); pause(); let n = black_box(odd(black_box(&n))); let n = black_box(upper(black_box(&n))); pause(); assert_eq!(n, 5, "without the byte"); return }
         "cast" => cast(&s),
         "wide" => { let key = black_box(black_box(0u64) << 32 | black_box(298)); pause(); let text = wide(bump(key)).to_string(); pause(); assert_eq!(text, "x", "the first"); return }
+        "argb" => { let p = black_box(argb(times(black_box(700), black_box(3)), black_box(0))); pause(); let text = rgb(black_box(&p)).to_string(); pause(); assert_eq!(text, "x", "the colour"); return }
+        "length" => { let h = black_box([7u8, 0, 1, 44]); pause(); let text = length(black_box(&h)).to_string(); pause(); assert_eq!(text, "x", "the length"); return }
+        "total" => { let n = black_box(total(&[30, 41, 85])); pause(); assert_eq!(n, 5, "the total"); return }
+        "cost" => { let n = black_box(cost(&[(2, 450), (3, 1000)])); pause(); assert_eq!(n, 5, "the cost"); return }
         _ => panic!("no such mode: {}", mode),
     };
     let row = black_box(row);
