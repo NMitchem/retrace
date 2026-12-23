@@ -405,7 +405,7 @@ fn a_field_that_is_not_the_lowest_in_a_register_is_said_by_its_bits() {
 /// Two fields in one constant, 0xb04 for 4 and 11, which the optimised build has: neither the word nor the fields are named where they were calculated with. The debug build
 /// stores each by itself, and has them all.
 #[test]
-fn a_field_of_a_constant_is_said_to_be_the_part_of_it_that_it_is() {
+fn a_field_of_a_constant_is_no_part_of_a_word_that_the_program_has() {
     for (mode, step, inputs) in [("major", "computed 5 from [4, 1]", ["4", "1"]), ("minor", "computed 13 from [11, 2]", ["11", "2"])] {
         for (build, program) in BOTH {
             let Some(a) = explained(program, mode) else { return };
@@ -983,6 +983,24 @@ fn a_byte_that_the_compiler_made_longer_is_shown_as_the_program_has_it() {
     assert_eq!(a.steps(), ["part 72", "constant 72"], "{}", a.text());
     assert_eq!(a.line_said("72 is bits 0 to 6 of 200 (-56 as i8) at "), marker_line(CUTS, "BLUE"), "{}", a.text());
     assert!(a.text().contains("retrace:   72 is bits 0 to 6 of 200 (-56 as i8), a constant in the code of cuts::main"), "{}", a.text());
+    // One that a sum had whole, of which all of the result was followed, or its upper five bits.
+    for (mode, value, marker) in [("later", "212", "LATER"), ("eighth8", "208", "EIGHTH8")] {
+        let Some(a) = explained(retrace_guest::CUTS, mode) else { return };
+        assert_eq!(a.steps(), [format!("computed {value} from 205")], "{mode}: {}", a.text());
+        assert_eq!(a.line_said(&format!("{value} was computed from 205")), marker_line(CUTS, marker), "{mode}: {}", a.text());
+    }
+}
+
+/// A product of two numbers of 4 bytes in 8 reads the sign of each at its own last bit, and an optimised build divides by 10 with one: -70 was said to be 4294967226.
+#[test]
+fn a_number_that_a_long_product_read_has_its_sign() {
+    for (build, program) in BOTH_CUTS {
+        let Some(a) = explained(program, "tenth") else { return };
+        assert_eq!(a.steps()[0], "computed -7 from -70", "{build}: {}", a.text());
+        let Some(a) = explained(program, "long") else { return };
+        assert_eq!(a.steps()[0], "computed -21 from -7, 3", "{build}: {}", a.text());
+        assert!(!a.text().contains("42949672"), "{build}: {}", a.text());
+    }
 }
 
 /// In a debug build the constants are the program's, and all of them are listed: a divisor of 4, which the code shifts by, too; and a number that was calculated with is named
@@ -990,7 +1008,9 @@ fn a_byte_that_the_compiler_made_longer_is_shown_as_the_program_has_it() {
 #[test]
 fn constants_are_listed_whole_or_not_at_all() {
     let line = |marker| marker_line(CUTS, marker);
-    let listed = [("share", "42", "4, 30, 41, 85, 12", "SHARE"), ("aligned", "16", "13", "ALIGNED"), ("midpoint", "18", "11, 25, 2", "MIDPOINT")];
+    // The bits that a mask or a shift left out made the carry: 300 is what 512 was computed from, and not `1, bits 8 to 63 of 300`. A part and the whole of it are one number.
+    let listed = [("share", "42", "4, 30, 41, 85, 12", "SHARE"), ("aligned", "16", "13", "ALIGNED"), ("midpoint", "18", "11, 25, 2", "MIDPOINT"), ("pages", "512", "300", "PAGES"),
+                  ("carry", "1", "200, 100", "CARRY"), ("twice", "21", "13", "TWOFOLD")];
     for (mode, value, from, marker) in listed {
         let Some(a) = explained(retrace_guest::CUTS, mode) else { return };
         assert_eq!(a.steps(), [format!("computed {value} from {from}")], "{mode}: {}", a.text());
@@ -1002,7 +1022,9 @@ fn constants_are_listed_whole_or_not_at_all() {
         assert_eq!(a.steps(), [format!("computed {value} from constants")], "{mode}: {}", a.text());
         assert_eq!(a.line_said(&format!("{value} was computed from constants in the code at ")), line(marker), "{mode}: {}", a.text());
     }
-    for (mode, value, marker) in [("share", "42", "SHARE"), ("dotted", "167772423", "DOTTED")] {
+    // 225 is 250 less a tenth, which an optimised build has as a product with 3435973837. Characters are no exception.
+    for (mode, value, marker) in [("share", "42", "SHARE"), ("dotted", "167772423", "DOTTED"), ("pages", "512", "PAGES"), ("carry", "1", "CARRY"), ("twice", "21", "TWOFOLD"), ("disc", "225", "DISC"),
+                                  ("rest", "88", "LEFTOVER"), ("clear", "52", "CLEAR"), ("split", "42", "SPLIT"), ("rot", "'O'", "ROT"), ("mix", "')'", "MIX")] {
         let Some(a) = explained(retrace_guest::CUTS_O, mode) else { return };
         assert_eq!(a.steps(), [format!("computed {value} from constants")], "optimised {mode}: {}", a.text());
         assert_eq!(a.line_said(&format!("{value} was computed from constants in the code at ")), line(marker), "optimised {mode}: {}", a.text());
@@ -1024,5 +1046,61 @@ fn a_byte_of_a_number_in_network_order_is_one_of_it() {
         let Some(a) = explained(program, "highest") else { return };
         assert_eq!(a.steps()[0], "part 6", "{build}: {}", a.text());
         assert_eq!(a.line_said("6 is bits 24 to 31 of 112000000 at "), read, "{build}: {}", a.text());
+    }
+}
+
+/// The lines that a number went through on its way to the value: the first that changed it and the last, which made the value, and how many more are between them. A line of a
+/// loop counts once, and so does one that calls the library, whichever instruction there did it.
+#[test]
+fn the_lines_that_a_number_passed_through_are_said() {
+    let line = |marker| marker_line(CUTS, marker);
+    // What follows ` at `, without the folders that the files are in.
+    let said = |a: &Answer, value: &str, from: &str| {
+        let start = format!("retrace:   {value} was computed from {from} at ");
+        let rest = a.text.iter().find_map(|l| l.strip_prefix(&start)).unwrap_or_else(|| panic!("{start}: {}", a.text()));
+        rest.split(' ').map(|w| w.find(CUTS).map_or(w, |i| &w[i..])).collect::<Vec<_>>().join(" ")
+    };
+    for (build, program) in BOTH_CUTS {
+        let Some(a) = explained(program, "folded") else { return };
+        assert_eq!(said(&a, "237", "4"), format!("{CUTS}:{}, through 2 more lines, to {CUTS}:{}", line("TRIPLE"), line("LESS")), "{build}: {}", a.text());
+        assert_eq!((&a.op["origin"]["steps"][0]["made_at"]["line"], &a.op["origin"]["steps"][0]["made_at"]["lines_between"]), (&json!(line("LESS")), &json!(2)), "{build}: {}", a.op);
+    }
+    let Some(a) = explained(retrace_guest::CUTS, "thrice") else { return };
+    assert_eq!(said(&a, "72", "9"), format!("{CUTS}:{}, through 1 more line, to {CUTS}:{}", line("ONCE"), line("THRICE")), "{}", a.text());
+    // 170 as an `i8`: the sum changed 70, and the cast made the value.
+    let Some(a) = explained(retrace_guest::CUTS, "shrunk") else { return };
+    assert_eq!(said(&a, "-86", "70"), format!("{CUTS}:{} and then {CUTS}:{}", line("HUNDRED"), line("SHRUNK")), "{}", a.text());
+}
+
+/// Of a number that was made of constants alone, the second operand of each step is as much of the answer as the first: 512 in `600 - 512`, whose low byte is that of 600, and the
+/// 4 in `168 / 4`. Where the assert expected 168, that is what it was computed from: the line turned the right number into another one.
+#[test]
+fn a_number_in_a_register_is_not_left_out() {
+    let line = |marker| marker_line(CUTS, marker);
+    for (mode, value, all, marker) in [("rest", "88", vec!["100", "200", "300", "512"], "LEFTOVER"), ("clear", "52", vec!["100", "18446744073709547519", "4000", "48"], "CLEAR"), ("split", "42", vec!["12", "30", "4", "41", "85"], "SPLIT")] {
+        let Some(a) = explained(retrace_guest::CUTS, mode) else { return };
+        let steps = a.steps();
+        let mut from: Vec<&str> = steps[0].strip_prefix(&format!("computed {value} from ")).unwrap_or_else(|| panic!("{mode}: {}", a.text())).split(", ").collect();
+        from.sort_unstable();
+        assert_eq!((from, steps.len()), (all, 1), "{mode}: {}", a.text());
+        assert_eq!(a.line_said(&format!("{value} was computed from ")), line(marker), "{mode}: {}", a.text());
+    }
+    for (build, program) in BOTH_CUTS {
+        let Some(a) = explained(program, "splitx") else { return };
+        assert_eq!(a.steps(), ["computed 42 from 168"], "{build}: {}", a.text());
+        assert_eq!(a.line_said("42 was computed from 168, the value the assert expected, at "), line("SPLIT"), "{build}: {}", a.text());
+    }
+}
+
+/// An entry of a table is that also where an instruction then cleared some of its bits, and what chose it is followed on.
+#[test]
+fn an_entry_that_lost_bits_is_one_of_its_table() {
+    for (build, program) in BOTH_CUTS {
+        for (mode, value, marker) in [("slot", "16", "SLOT"), ("masked8", "8", "MASKED8")] {
+            let Some(a) = explained(program, mode) else { return };
+            let said = format!("retrace:   {value} was computed from 13, an entry of a table in the code of cuts::{}, chosen by 1 (8 bytes at ", mode);
+            assert_eq!(a.text.iter().filter(|l| l.starts_with(&said) && l.ends_with(&format!("{CUTS}:{}", marker_line(CUTS, marker)))).count(), 1, "{mode} {build}: {}", a.text());
+            assert_eq!(a.steps(), [format!("computed {value} from 13"), "constant 1".into()], "{mode} {build}: {}", a.text());
+        }
     }
 }

@@ -57,6 +57,24 @@
 //   cuts rotated  40, 5 turned by 3 bits (ROTATED)
 //   cuts dotted   167772423, the four numbers of a text in the code (DOTTED)
 //   cuts repeated 213, the low byte (REPEATED) of 213 * 257 (DOUBLED), as an i32
+//   cuts pages    512, 300 rounded up to a multiple of 256 (PAGES)
+//   cuts carry    1, the second byte of the sum of 200 and 100 (CARRY)
+//   cuts rest     88, a sum over three numbers in the code (TOTAL) less 512 (LEFTOVER)
+//   cuts clear    52, 4148 of such a sum but for one bit (CLEAR)
+//   cuts twice    21, 13 rounded up to a multiple of 8 and its lowest three bits (TWOFOLD)
+//   cuts slot     16, an entry of a table and 8, without its lowest three bits (SLOT)
+//   cuts masked8  8, the entry without them (MASKED8)
+//   cuts split    42, a sum of 168 (TOTAL) divided by a 4 that the compiler doesn't know (SPLIT)
+//   cuts splitx   the same, where 168 was expected
+//   cuts rot      "O", a letter that was moved by 3 (ROT)
+//   cuts mix      ")", of a letter of each of two texts in the code (MIX)
+//   cuts disc     225, of 250 less a tenth (DISC)
+//   cuts folded   237, of 4 by a loop of three lines (TRIPLE, SEVEN, FLIP) and a last one (LESS)
+//   cuts thrice   72, of 9 by a function of the library that turns it, called on three lines (ONCE, TWICE, THRICE)
+//   cuts later    212, of a byte of 205 (LATER)
+//   cuts eighth8  208, the same without its lowest three bits (EIGHTH8)
+//   cuts tenth    -7, of -70 (TENTH)
+//   cuts long     -21 in 8 bytes, of -7 and 3 in 4 (LONG)
 use std::hint::black_box;
 
 #[repr(C)] #[derive(Clone, Copy)] struct Sum { all: u64, other: u64 }
@@ -154,6 +172,36 @@ impl Rgb {
 }
 #[inline(never)] fn doubled(n: &u32) -> u32 { (*n + 3) * 257 } // DOUBLED
 #[inline(never)] fn repeated(n: &u32) -> i32 { doubled(n) as u8 as i32 } // REPEATED
+#[inline(never)] fn folded(n: &u32) -> u32 {
+    let mut all = *n;
+    for _ in 0..3 {
+        all *= 3; // TRIPLE
+        all += 7; // SEVEN
+        all ^= 5; // FLIP
+    }
+    all - 1 // LESS
+}
+#[inline(never)] fn thrice(n: &u32) -> u32 {
+    let one = n.rotate_left(1); // ONCE
+    let two = one.rotate_left(1); // TWICE
+    two.rotate_left(1) // THRICE
+}
+#[inline(never)] fn pages(n: u64) -> u64 { (n + 255) & !255 } // PAGES
+#[inline(never)] fn carry(a: u32, b: u32) -> u32 { (a + b) >> 8 } // CARRY
+#[inline(never)] fn leftover(all: u64, used: u64) -> u64 { all - used } // LEFTOVER
+#[inline(never)] fn clear(n: u64, mask: u64) -> u64 { n & mask } // CLEAR
+#[inline(never)] fn twofold(n: u64) -> u64 { ((n + 7) & !7) + (n & 7) } // TWOFOLD
+static STEPS: [u64; 4] = [12, 13, 40, 8];
+#[inline(never)] fn slot(k: &usize) -> u64 { (STEPS[*k] + 8) & !7 } // SLOT
+#[inline(never)] fn masked8(k: &usize) -> u64 { STEPS[*k] & !7 } // MASKED8
+#[inline(never)] fn split(all: u64, n: u64) -> u64 { all / n } // SPLIT
+#[inline(never)] fn rot(c: u8, by: u8) -> u8 { (c - b'A' + by) % 26 + b'A' } // ROT
+#[inline(never)] fn mix(a: &[u8; 2], b: &[u8; 2]) -> [u8; 2] { [a[0] ^ b[0], a[1] ^ b[1]] } // MIX
+#[inline(never)] fn disc(p: u32) -> u32 { p - p / 10 } // DISC
+#[inline(never)] fn later(n: u8) -> u8 { n.wrapping_add(7) } // LATER
+#[inline(never)] fn eighth8(n: u8) -> u8 { n.wrapping_add(7) & !7 } // EIGHTH8
+#[inline(never)] fn tenth(n: &i32) -> i32 { *n / 10 } // TENTH
+#[inline(never)] fn long(v: &[i32; 2]) -> i64 { v[0] as i64 * v[1] as i64 } // LONG
 static PRICES: [u64; 4] = [30, 41, 85, 12];
 static PACKS: [u32; 3] = [257, 515, 772];
 #[inline(never)] fn packed(kind: &usize) -> u32 { (black_box(PACKS[*kind]) & 0xff) * 3 } // PACKED
@@ -222,6 +270,24 @@ fn main() {
         "rotated" => { let n = black_box(rotated(5, 3)); pause(); assert_eq!(n, 80, "the turned one"); return }
         "dotted" => { let n = black_box(dotted(black_box("10.0.1.7"))); pause(); assert_eq!(n, 5, "the address"); return }
         "repeated" => { let n = black_box(210u32); pause(); let n = black_box(repeated(&n)); pause(); assert_eq!(n, 5, "the byte"); return }
+        "folded" => { let v = black_box(4u32); pause(); let n = black_box(folded(&v)); pause(); assert_eq!(n, 5, "the fold"); return }
+        "thrice" => { let v = black_box(9u32); pause(); let n = black_box(thrice(&v)); pause(); assert_eq!(n, 5, "the turns"); return }
+        "pages" => { let n = black_box(pages(300)); pause(); assert_eq!(n, 5, "the pages"); return }
+        "carry" => { let n = black_box(carry(200, 100)); pause(); assert_eq!(n, 5, "the carry"); return }
+        "rest" => { let n = black_box(leftover(total(black_box(&[100, 200, 300])), 512)); pause(); assert_eq!(n, 5, "what is left"); return }
+        "clear" => { let n = black_box(clear(total(black_box(&[4000, 100, 48])), !4096)); pause(); assert_eq!(n, 5, "the rest"); return }
+        "twice" => { let n = black_box(twofold(13)); pause(); assert_eq!(n, 5, "the two"); return }
+        "slot" => { let k = black_box(1usize); pause(); let n = black_box(slot(&k)); pause(); assert_eq!(n, 5, "the slot"); return }
+        "masked8" => { let k = black_box(1usize); pause(); let n = black_box(masked8(&k)); pause(); assert_eq!(n, 5, "the entry"); return }
+        "split" => { let n = black_box(split(total(black_box(&[30, 41, 85, 12])), black_box(4))); pause(); assert_eq!(n, 5, "the share"); return }
+        "splitx" => { let n = black_box(split(total(black_box(&[30, 41, 85, 12])), black_box(4))); pause(); assert_eq!(n, 168, "the sum"); return }
+        "rot" => { let t = black_box([rot(b'L', 3), rot(b'M', 3)]); pause(); assert_eq!(std::str::from_utf8(&t).unwrap(), "NO", "the letters"); return }
+        "mix" => { let t = black_box(mix(black_box(b"Hi"), black_box(b"ab"))); pause(); assert_eq!(std::str::from_utf8(&t).unwrap(), "NO", "the letters"); return }
+        "disc" => { let n = black_box(disc(250)); pause(); assert_eq!(n, 5, "the price"); return }
+        "later" => { let n = black_box(later(205)); pause(); assert_eq!(n, 5, "the byte"); return }
+        "eighth8" => { let n = black_box(eighth8(205)); pause(); assert_eq!(n, 5, "the byte"); return }
+        "tenth" => { let v = black_box(-70i32); pause(); let n = black_box(tenth(&v)); pause(); assert_eq!(n, 5, "the tenth"); return }
+        "long" => { let v = black_box([-7i32, 3]); pause(); let n = black_box(long(&v)); pause(); assert_eq!(n, 5, "the product"); return }
         _ => panic!("no such mode: {}", mode),
     };
     let row = black_box(row);
