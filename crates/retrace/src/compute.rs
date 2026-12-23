@@ -705,7 +705,17 @@ impl Exec {
             let word = w.steps[i].word;
             // What it was divided by, or what was taken from it, is in a register.
             let second = by_code && !expected && slice::sources(word, w.steps[i].nzcv).is_none_or(|of| of.iter().filter(|r| **r != 31).count() > 1);
-            if second || cuts::divides(word) && self.on_its_makers_line(w, &met, i)? { return Ok(Another::None); }
+            if second {
+                // The value can be followed by the fewest bytes that hold it, 88 of 600 - 512 by one. What it was made of is all of what the step read, for all that it made:
+                // by that one byte, 300 would be 44, and the 512 nothing.
+                let (size, rd) = (met.size, slice::destination(word));
+                if let (true, Some(left), Some(reg)) = (f.cut.is_none() && 8 * size as u32 > f.width(), slice::result(&w.steps, i), rd) {
+                    *f = Followed { shown: f.shown.clone(), expected: f.expected, ..Followed::wide(left & low(8 * size as u32), size, None, f.signed.filter(|&signed| signed || !f.guessed)) };
+                    return Ok(Another::Of { k: w.k(i + 1), reg, size });
+                }
+                return Ok(Another::None);
+            }
+            if cuts::divides(word) && self.on_its_makers_line(w, &met, i)? { return Ok(Another::None); }
         }
         if met.did == cuts::Did::Changed {
             if self.one_more(went, out)?.is_some() { return Ok(Another::End); }
