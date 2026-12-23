@@ -609,7 +609,7 @@ impl Exec {
         let Some((mut lo, mut bytes)) = slice::loaded_with(&Step { word: word.unwrap_or(0), ..step }, load.addr, 1) else { return Ok(true) };
         if bytes > 8 { (lo, bytes) = (load.addr - u64::from(first / 8), size); }
         if !(load.size + 1..=8).contains(&bytes) { return Ok(true); }
-        Ok(self.written_as((load.n, load.k), (lo, bytes), low(8 * load.size as u32) << (8 * (load.addr - lo)))? != cuts::How::Apart)
+        Ok(self.written_as((load.n, load.k), (lo, bytes), low(8 * load.size as u32) << (8 * (load.addr - lo)), 64)? != cuts::How::Apart)
     }
 
     /// The value `f` was computed at `p`, or read there from memory that nothing wrote: say what it was made of, put that in `went`, and give the place
@@ -741,7 +741,7 @@ impl Exec {
         if met.kept < f.width() && f.word() >> met.kept != 0 && f.signed != Some(true) { return Ok(Another::None); }
         let how = match how {
             // Two numbers of which the word was counted up are named with it, but the second of them is no part of that.
-            cuts::How::Counted { load, addr, by } => match (self.was_one(w, load, addr, if met.first > 0 { met.first } else { met.kept })?, by) {
+            cuts::How::Counted { load, addr, by } => match (self.was_one(w, load, addr, if met.first > 0 { met.first } else { met.kept }, met.bits)?, by) {
                 (cuts::How::One, _) => cuts::How::One,
                 // Two numbers of which the word was counted up are named with it, but the second of them is no part of that.
                 (cuts::How::Apart, cuts::By::Sum) if met.first == 0 => cuts::How::Unknown,
@@ -753,6 +753,7 @@ impl Exec {
             },
             how => how,
         };
+        let how = if how == cuts::How::Unknown && met.first == 0 && self.is_a_sum(w, &met)? { cuts::How::One } else { how };
         // So did a division by a constant, which is a product and a shift.
         if let (cuts::At::Step(i), false) = (met.at, met.first == 0 || said) { if self.on_its_makers_line(w, &met, i)? { return Ok(Another::None); } }
         let place = match met.at {
@@ -801,6 +802,25 @@ impl Exec {
         Ok(on)
     }
 
+    /// Whether the word that `met` is in was one number, which a sum had made. A compiler can count up one of two members in the register that has both, unless how that was written
+    /// says that it was one. Code that is not optimised does so only where a function was given both in one register: it loads a number of 4 bytes by itself, and stores one of 2.
+    fn is_a_sum(&mut self, w: &Window, met: &cuts::Met) -> Result<bool, String> {
+        let made = cuts::maker(&w.steps, met.from, met.reg, met.bits).filter(|&i| slice::calculates(w.steps[i].word));
+        let Some(i) = made.filter(|&i| slice::result(&w.steps, i).is_some_and(|all| (all ^ met.word) & low(met.bits) == 0)) else { return Ok(false) };
+        let plain = self.optimised(w.steps[i].pc) == Some(false);
+        if plain && met.size == 2 && met.at != cuts::At::Step(met.from) && matches!(decode(w.steps[met.from].word), Insn::Store { .. }) { return Ok(true); }
+        Ok(match cuts::added_to(&w.steps, met.from, met.reg, met.kept, met.bits) {
+            Some(cuts::How::One) => true,
+            Some(cuts::How::Counted { load, addr, .. }) => {
+                let function = |i: usize| self.pc_name(w.n, w.steps[i].pc).function;
+                // Not from the frame of the function, where a register is put away with all that it has.
+                let itself = matches!(decode(w.steps[load].word), Insn::Load { base: 0..=28 | 30, .. }) && slice::loaded_with(&w.steps[load], addr, 1).is_some_and(|(_, bytes)| bytes == 4);
+                plain && itself && function(load) == function(i) || self.was_one(w, load, addr, met.kept, met.bits)? == cuts::How::One
+            }
+            _ => false,
+        })
+    }
+
     /// Whether step `i` is on the line that made the number it had: one line that calculates and then takes a part, as `(a + b) >> 1` does, computed the part.
     fn on_its_makers_line(&mut self, w: &Window, met: &cuts::Met, i: usize) -> Result<bool, String> {
         let Some(maker) = cuts::maker(&w.steps, met.from, met.reg, 8 * met.size as u32) else { return Ok(false) };
@@ -830,15 +850,17 @@ impl Exec {
         Ok(None)
     }
 
-    /// How the word that the load at step `load` read, some of it at `addr`, was written: its lowest `width` bits and what is above them. As one number is by one store of
+    /// How the word that the load at step `load` read, some of it at `addr`, was written: its lowest `width` bits and what is above them, up to bit `of`. As one number is by one store of
     /// a register in which one instruction had made both.
-    fn was_one(&mut self, w: &Window, load: usize, addr: u64, width: u32) -> Result<cuts::How, String> {
+    fn was_one(&mut self, w: &Window, load: usize, addr: u64, width: u32, of: u32) -> Result<cuts::How, String> {
         let Some(lo) = slice::loaded_with(&w.steps[load], addr, 1).filter(|(_, bytes)| *bytes <= 8) else { return Ok(cuts::How::Unknown) };
-        self.written_as((w.n, w.k(load)), lo, low(width))
+        self.written_as((w.n, w.k(load)), lo, low(width), of)
     }
 
-    /// How the word that was loaded at `at`, so many bytes from an address on, was made: the bits `own` of it and the others. It was stored in parts, or by one store of a register.
-    fn written_as(&mut self, mut at: (usize, u64), (mut lo, bytes): (u64, u64), own: u64) -> Result<cuts::How, String> {
+    /// How the word that was loaded at `at`, so many bytes from an address on, was made: the bits `own` of it and the others of its lowest `of`. It was
+    /// stored in parts, or by one store of a register.
+    fn written_as(&mut self, mut at: (usize, u64), (mut lo, bytes): (u64, u64), own: u64, of: u32) -> Result<cuts::How, String> {
+        let others = low(of.min(8 * bytes as u32)) & !own;
         self.reseek(at.0, at.1)?;
         let Some(word) = self.sess().read_mem(lo, bytes as usize) else { return Ok(cuts::How::Unknown) };
         // Through the copies of it.
@@ -853,24 +875,26 @@ impl Exec {
             let (k0, steps) = self.chase_window(n as usize, k, thread)?;
             let i = (k - k0) as usize;
             let live = slice::stored(&steps[i], lo, bytes);
-            let Some(Live { reg: Reg::X(reg), lo: 0, .. }) = live else {
+            let Some(Live { reg: Reg::X(reg), lo: up, .. }) = live else {
                 // A copy by way of a SIMD&FP register, as one of a long struct is.
-                match live.map(|live| slice::word_in(&steps, i, live, own, low(8 * bytes as u32) & !own)) {
+                match live.map(|live| slice::word_in(&steps, i, live, own, others)) {
                     Some(slice::WordIn::Loaded(load, from)) => { (at, lo) = ((n as usize, k0 + load as u64), from); continue; }
                     Some(slice::WordIn::Apart) => return Ok(cuts::How::Apart),
                     _ => return Ok(cuts::How::Unknown),
                 }
             };
             // Nothing says that a constant of the code's is one number. Two that an insert put into one word are not.
-            let all = slice::trace_bits(&steps, i, reg, low(8 * bytes as u32));
+            // It can be the upper half of a register: `parse` gives a number of 4 bytes back there, with whether it is one in the lower half.
+            let (own, others) = (own << (8 * up), others << (8 * up));
+            let all = slice::trace_bits(&steps, i, reg, low(8 * bytes as u32) << (8 * up));
             if all.end == End::Done && slice::by_the_code(&all) {
                 return Ok(if all.kept.iter().any(|&i| cuts::inserts(steps[i].word)) { cuts::How::Apart } else { cuts::How::Unknown });
             }
-            match cuts::made(&steps, i, reg, own, low(8 * bytes as u32) & !own) {
+            match cuts::made(&steps, i, reg, own, others) {
                 cuts::How::Loaded(load) => {
                     let of = slice::trace_bits(&steps, i, reg, own).inputs;
-                    let Some((from, _)) = of.first().and_then(|input| slice::loaded_with(&steps[load], input.addr, 1)).filter(|(_, read)| *read == bytes) else { return Ok(cuts::How::Unknown) };
-                    (at, lo) = ((n as usize, k0 + load as u64), from);
+                    let Some((from, _)) = of.first().and_then(|input| slice::loaded_with(&steps[load], input.addr, 1)).filter(|(_, read)| up + bytes == *read || up == 0 && bytes <= *read) else { return Ok(cuts::How::Unknown) };
+                    (at, lo) = ((n as usize, k0 + load as u64), from + up);
                 }
                 how => return Ok(how),
             }
@@ -1777,7 +1801,7 @@ impl Exec {
                 if !all_of_it && !slice::calculated_with(&w.steps, &s.trace, input.at, (number, size)) { continue; }
                 // What was only turned is one number to the code that turned it.
                 let turned = all_of_it && !s.trace.trail.iter().any(|&i| slice::calculates(w.steps[i].word));
-                match self.written_as((w.n, w.k(input.at)), (addr, size), place(&input, cut))? { _ if turned => {} cuts::How::One => {} cuts::How::Apart => continue, _ if all_of_it || cut.is_bytes() => continue, _ => {} }
+                match self.written_as((w.n, w.k(input.at)), (addr, size), place(&input, cut), 64)? { _ if turned => {} cuts::How::One => {} cuts::How::Apart => continue, _ if all_of_it || cut.is_bytes() => continue, _ => {} }
                 let all = Input { addr, size, cut: None, ..input };
                 if s.inputs.iter().any(|(i, _)| *i == all) { s.leave_out(&input); } else { s.take_as(&input, all, there); }
                 for piece in pieces.iter().filter(|&piece| all_of_it && *piece != input) { s.leave_out(piece); }

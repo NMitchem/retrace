@@ -7,7 +7,7 @@
 use crate::a64::{decode, effective_address, lane_move, writes_back, Insn, Reg};
 use crate::bits::{low, needs};
 use crate::explain::{computes_x, laid_out, Step};
-use crate::slice::{adds_up, beside, by_the_code, destination, known_near, makes_constant, memory_effect, put_together, loaded_with, trace_bits, turns_round, width_of, word_in, Beside, Bits, Effect, End, Live, Trace, WordIn};
+use crate::slice::{adds_up, beside, by_the_code, destination, known_near, flags_are_read, makes_constant, memory_effect, put_together, loaded_with, trace_bits, turns_round, width_of, word_in, Beside, Bits, Effect, End, Live, Trace, WordIn};
 
 /// How the bits beside a number, above it or below it, came to be in its register.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,7 +187,7 @@ pub fn made(steps: &[Step], at: usize, reg: u8, own: u64, others: u64) -> How {
     let (lower, upper) = if others < own { (others, own) } else { (own, others) };
     let over = trace_bits(steps, at, reg, upper);
     // A step that computed what is above of nothing below it computed a member of a struct, or every bit of a number by itself.
-    if let Some(&i) = over.trail.iter().find(|i| over.aside.contains(i) && !over.kept.contains(i) && !makes_constant(steps, **i)) {
+    if let Some(&i) = over.trail.iter().find(|i| !over.kept.contains(i) && !makes_constant(steps, **i)).filter(|i| over.aside.contains(i)) {
         let below = trace_bits(steps, at, reg, lower);
         let bits = match below.parts.get(&i) {
             Some(&bits) => bits,
@@ -281,8 +281,9 @@ pub fn made(steps: &[Step], at: usize, reg: u8, own: u64, others: u64) -> How {
             // Whether all of a word that was read and calculated with was one number is asked of who wrote it.
             [read] if !as_it_was(i) && below.inputs.iter().any(|b| b.at == read.at) => How::Counted { load: read.at, addr: read.addr, by: By::All },
             _ if !as_it_was(i) => How::One,
-            // In 4 bytes the compiler counts up a shorter number too, whatever lies above it. What lies below a number can carry into it.
-            _ if steps[i].word >> 31 == 0 => if others < own { How::One } else { How::Unknown },
+            // In 4 bytes the compiler counts up a shorter number too, whatever lies above it, unless the code asked whether the sum fits in them. What lies below a number can
+            // carry into it. What it added to can have been one number, as what a loop made of the digits before is.
+            _ if steps[i].word >> 31 == 0 => if others < own || flags_are_read(steps, i) || summed(steps, i, low_part, high_part) == Some(How::One) { How::One } else { How::Unknown },
             [read] => How::Counted { load: read.at, addr: read.addr, by: By::Sum },
             _ => How::One,
         };
@@ -311,6 +312,14 @@ pub fn made(steps: &[Step], at: usize, reg: u8, own: u64, others: u64) -> How {
         // Shifted down, the word that was read is no number yet, and the part is said to be some bits of that word.
         Some(_) => How::Apart,
     }
+}
+
+/// How the lowest `of` bits of `reg`, just before step `at`, came to be, where one sum in 4 bytes made them that left the bits above the lowest `width` as they were: as what it
+/// added to had both.
+pub fn added_to(steps: &[Step], at: usize, reg: u8, width: u32, of: u32) -> Option<How> {
+    let t = trace_bits(steps, at, reg, low(of));
+    let i = t.trail.iter().copied().find(|i| !t.kept.contains(i)).filter(|&i| steps[i].word >> 31 == 0 && t.parts.get(&i) == Some(&low(of)))?;
+    summed(steps, i, low(width), low(of) & !low(width))
 }
 
 /// The step that made the lowest `of` bits of `reg`, just before step `at`, where one computed them last.
@@ -751,6 +760,26 @@ mod tests {
         assert_eq!(made(&[(0xb940_10c8, Some((8, 0x0b04_07ea))), (0x3200_0109, Some((9, 0x0b04_07eb)))], 9, 0xffff, 0xffff_0000), How::Unknown);
         assert_eq!(made(&[(0xf940_08c8, Some((8, 5 << 32 | 7))), (0x9100_0509, Some((9, 5 << 32 | 8)))], 9, 0xffff_ffff, 0xffff_ffff_0000_0000), How::Counted { load: 2, addr: 0x9010, by: By::Sum });
         assert_eq!(made(&[(0xb940_10c8, Some((8, 0x0b04_07ea))), (0x1100_0509, Some((9, 0x0b04_07eb)))], 9, 0xffff, 0xffff_0000), How::Unknown);
+        // What it added to says it: ldp w1, w2, [x6]; add w8, w2, w1, of 300 and 156. A product, mul w1, w1, w2, is one: 300, and add w8, w1, w2 of it.
+        let of_sum = |s: &[(u32, Option<(u8, u64)>)]| { let w = win(s); super::added_to(&w, w.len() - 1, 8, 8, 32) };
+        assert_eq!(of_sum(&[(0x2940_08c1, Some((1, 300))), (0x0b01_0048, Some((8, 456)))]), Some(How::Counted { load: 2, addr: 0x9000, by: By::All }));
+        assert_eq!(of_sum(&[(0x1b02_7c21, Some((1, 300))), (0x0b02_0028, Some((8, 456)))]), Some(How::One));
+        assert_eq!(of_sum(&[(0xb940_10c8, Some((8, 456)))]), None);
+        // A digit that a number was made of has its own bits, and those are not what lies above the number: ldrb w9, [x6]; sub w9, w9, #0x30; ldrb w11, [x6, #1]; sub w11, w11, #0x30;
+        // mov w12, #10; madd w9, w9, w12, w11, of '3', '0' and then of 30 and '0'; lsl x8, x9, #32; lsr x8, x8, #32
+        let parsed = [(0x3940_00c9, Some((9, 0x33))), (0x5100_c129, Some((9, 3))), (0x3940_04cb, Some((11, 0x30))), (0x5100_c16b, Some((11, 0))), (0x5280_014c, Some((12, 10))), (0x1b0c_2d29, Some((9, 30))),
+                      (0x3940_08cb, Some((11, 0x30))), (0x5100_c16b, Some((11, 0))), (0x1b0c_2d29, Some((9, 300))), (0xd360_7d28, Some((8, 300 << 32))), (0xd360_fd08, Some((8, 300)))];
+        assert_eq!(made(&parsed, 8, 0xff, 0xffff_ff00), How::One);
+        // The same with mul w9, w9, w12 and add w9, w9, w11 for the last two
+        let parsed = [&parsed[..8], &[(0x1b0c_7d29, Some((9, 300))), (0x0b0b_0129, Some((9, 300)))]].concat();
+        assert_eq!(made(&parsed, 9, 0xff, 0xffff_ff00), How::One);
+        // The same sum, where the code asks whether it was too big for 4 bytes: adds w9, w8, #1; str w9, [x7]; cset w10, hs. Not where a compare has set the flags since: cmp w8, #1
+        let asked = |more: &[(u32, Option<(u8, u64)>)]| made(&[&[(0xb940_10c8, Some((8, 0x0b04_07ea))), (0x3100_0509, Some((9, 0x0b04_07eb)))][..], more].concat(), 9, 0xffff, 0xffff_0000);
+        let cset = (0x1a9f_37ea, Some((10, 0)));
+        assert_eq!([asked(&[(0xb900_00e9, None), cset]), asked(&[(0x7100_051f, None), cset]), asked(&[])], [How::One, How::Unknown, How::Unknown]);
+        // A debug build compares the sum with what it added to: add w9, w8, #1; str w9, [x7]; cmp w9, w8; b.lo. With the lowest byte of that, cmp w9, w8, uxtb, it is one of a byte.
+        let compared = |by: u32| made(&[(0xb940_10c8, Some((8, 0x0b04_07ea))), (0x1100_0509, Some((9, 0x0b04_07eb))), (0xb900_00e9, None), (by, None), (0x5400_0003, None)], 9, 0xffff, 0xffff_0000);
+        assert_eq!([compared(0x6b08_013f), compared(0x6b28_013f)], [How::One, How::Unknown]);
         // A product of two words, mul w8, w1, w2, with zeros in the upper half of the register: of what the register had above a byte, and of the word alone.
         for upper in [!0xff, 0xffff_ff00] { assert_eq!(made(&[(0x1b02_7c28, Some((8, 210_003)))], 8, 0xff, upper), How::One, "{upper:#x}"); }
         // Of the operands loaded as a pair, ldp w1, w2, [x6]

@@ -1047,14 +1047,25 @@ fn main() {
         assert!(status.success(), "{name} guest build failed");
     }
 
-    // cuts: M67 — numbers that a cast, a mask or a struct cut, and numbers that were changed above the bytes that hold them.
+    // cuts: M67 — numbers that a cast, a mask or a struct cut, and numbers that were changed above the bytes that hold them. The parts in C are not optimised in one object, and
+    // are in the other.
+    let src = format!("{}/c/cuts_c.c", env!("CARGO_MANIFEST_DIR"));
+    println!("cargo:rerun-if-changed={src}");
+    let objects = [("cuts_c0", &["-g", "-O0"][..]), ("cuts_c2", &["-g", "-O2", "-DFAST"][..])].map(|(name, flags)| {
+        let object = format!("{out}/{name}.o");
+        let status = Command::new("clang")
+            .args(["-target", "arm64-apple-macos", "-c"]).args(flags).args(["-o", &object, &src])
+            .status().unwrap_or_else(|e| panic!("clang {name}: {e}"));
+        assert!(status.success(), "{name} guest build failed");
+        format!("link-arg={object}")
+    });
     for (name, flags) in [("cuts", &["-g"][..]), ("cuts_o", &["-g", "-O"][..])] {
         let src = format!("{}/rs/cuts.rs", env!("CARGO_MANIFEST_DIR"));
         let bin = format!("{out}/{name}");
         println!("cargo:rerun-if-changed={src}");
         let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
         let status = Command::new(rustc)
-            .args(["--target", "aarch64-apple-darwin"]).args(flags).args(["-o", &bin, &src])
+            .args(["--target", "aarch64-apple-darwin"]).args(flags).args(["-C", &objects[0], "-C", &objects[1], "-o", &bin, &src])
             .status().unwrap_or_else(|e| panic!("rustc {name}: {e}"));
         assert!(status.success(), "{name} guest build failed");
     }

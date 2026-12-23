@@ -1110,6 +1110,37 @@ fn the_expected_value_is_named_where_an_optimised_build_divided_it() {
     is_split_from_the_expected(&a);
 }
 
+/// The words of a step, in an order that doesn't go by which instruction ran first.
+fn sorted(step: &str) -> Vec<String> {
+    let mut words: Vec<String> = step.split([' ', ',']).filter(|w| !w.is_empty()).map(str::to_string).collect();
+    words.sort_unstable();
+    words
+}
+
+/// A number of two bytes whose last byte is kept: after that is said, the number is followed, and not its last byte. The sum that made it left the byte above that as it was, as
+/// one of a shorter number does.
+#[test]
+fn a_number_is_followed_after_its_low_byte_was_kept() {
+    for (mode, made) in [("lowest", "AGAIN"), ("lowest2", "AGAIN2")] {
+        let Some(a) = explained(retrace_guest::CUTS, mode) else { return };
+        assert_eq!(a.steps()[..2], ["part 201", "computed 457 from 456"], "{mode}: {}", a.text());
+        assert_eq!(a.line_said("201 is the low byte of 457 at "), marker_line(CUTS, "LOWEST"), "{mode}: {}", a.text());
+        assert_eq!(a.line_said("457 was computed from 456 at "), marker_line(CUTS, made), "{mode}: {}", a.text());
+    }
+    // Where the 300 comes from says that it is one number, in an optimised build too. Nobody had a -100.
+    for (build, program) in BOTH_CUTS {
+        let Some(a) = explained(program, "byteof") else { return };
+        assert_eq!((a.steps()[0].as_str(), sorted(&a.steps()[1])), ("part -56", sorted("computed 456 from 300, 156")), "{build}: {}", a.text());
+        assert_eq!([a.line_said("-56 is the low byte of 456 at "), a.line_said("456 was computed from 2 values at ")], [marker_line(CUTS, "BYTEOF"); 2], "{build}: {}", a.text());
+        // The same in C, which looks for no overflow.
+        for mode in ["c_byte0", "c_byte2"] {
+            let Some(a) = explained(program, mode) else { return };
+            assert_eq!((a.steps()[0].as_str(), sorted(&a.steps()[1])), ("part -56", sorted("computed 456 from 300, 156")), "{mode} {build}: {}", a.text());
+            assert_eq!([a.line_said("-56 is the low byte of 456 at "), a.line_said("456 was computed from 2 values at ")], [marker_line("c/cuts_c.c", "CBYTE"); 2], "{mode} {build}: {}", a.text());
+        }
+    }
+}
+
 /// An entry of a table is that also where an instruction then cleared some of its bits, and what chose it is followed on.
 #[test]
 fn an_entry_that_lost_bits_is_one_of_its_table() {

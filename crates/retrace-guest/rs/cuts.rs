@@ -74,7 +74,11 @@
 //   cuts later    212, of a byte of 205 (LATER)
 //   cuts eighth8  208, the same without its lowest three bits (EIGHTH8)
 //   cuts tenth    -7, of -70 (TENTH)
+//   cuts c_byte0  -56, the lowest byte of the sum of two numbers that were read from text, in C (CBYTE in c/cuts_c.c); c_byte2 the same in optimised C
 //   cuts long     -21 in 8 bytes, of -7 and 3 in 4 (LONG)
+//   cuts lowest   201, the low byte (LOWEST) of a sum (AGAIN), where the number that the sum is one more than has the same upper byte
+//   cuts lowest2  the same of a sum that is not checked (AGAIN2)
+//   cuts byteof   -56, the low byte of a sum (BYTEOF) of 300 and 156, which come from text
 use std::hint::black_box;
 
 #[repr(C)] #[derive(Clone, Copy)] struct Sum { all: u64, other: u64 }
@@ -202,6 +206,13 @@ static STEPS: [u64; 4] = [12, 13, 40, 8];
 #[inline(never)] fn eighth8(n: u8) -> u8 { n.wrapping_add(7) & !7 } // EIGHTH8
 #[inline(never)] fn tenth(n: &i32) -> i32 { *n / 10 } // TENTH
 #[inline(never)] fn long(v: &[i32; 2]) -> i64 { v[0] as i64 * v[1] as i64 } // LONG
+struct Header { len: u16, id: u32 }
+#[inline(never)] fn again2(n: u32) -> u32 { n.wrapping_add(1) } // AGAIN2
+struct Signed { byte: i8, two: i16 }
+#[inline(never)] fn byte_of_sum(s: &mut Signed, v: &[i32; 2]) { s.byte = (v[0] + v[1]) as i8; } // BYTEOF
+#[inline(never)] fn from_text(text: &str) -> i32 { let Ok(n) = black_box(text).parse() else { panic!("a number") }; pause(); n }
+extern "C" { fn c_byte0(p: *mut i8, x: i32, y: i32); fn c_byte2(p: *mut i8, x: i32, y: i32); }
+#[inline(never)] fn lowest(h: &mut Header) { h.len = u16::from(h.len as u8); } // LOWEST
 static PRICES: [u64; 4] = [30, 41, 85, 12];
 static PACKS: [u32; 3] = [257, 515, 772];
 #[inline(never)] fn packed(kind: &usize) -> u32 { (black_box(PACKS[*kind]) & 0xff) * 3 } // PACKED
@@ -286,6 +297,19 @@ fn main() {
         "disc" => { let n = black_box(disc(black_box(250))); pause(); assert_eq!(n, 5, "the price"); return }
         "later" => { let n = black_box(later(205)); pause(); assert_eq!(n, 5, "the byte"); return }
         "eighth8" => { let n = black_box(eighth8(205)); pause(); assert_eq!(n, 5, "the byte"); return }
+        "c_byte0" | "c_byte2" => {
+            let (x, y, mut byte) = (from_text("300"), from_text("156"), black_box(1i8)); unsafe { if mode == "c_byte0" { c_byte0(&mut byte, x, y) } else { c_byte2(&mut byte, x, y) } } pause();
+            let n = black_box(&byte); assert_eq!(*n as i32, 5, "the byte"); return
+        }
+        "byteof" => {
+            let v = [from_text("300"), from_text("156")]; let mut s = black_box(Signed { byte: 1, two: 1 }); byte_of_sum(&mut s, black_box(&v)); pause();
+            let s = black_box(&s); assert_eq!(s.byte as i32, 5, "the byte beside {}", s.two); return
+        }
+        "lowest" | "lowest2" => {
+            let v = black_box(456u32); pause();
+            let n = if mode == "lowest" { again(v) } else { again2(v) };
+            let mut h = black_box(Header { len: n as u16, id: 7 }); pause(); lowest(&mut h); let h = black_box(h); pause(); assert_eq!(h.len, 5, "the length of {}", h.id); return
+        }
         "tenth" => { let v = black_box(-70i32); pause(); let n = black_box(tenth(&v)); pause(); assert_eq!(n, 5, "the tenth"); return }
         "long" => { let v = black_box([-7i32, 3]); pause(); let n = black_box(long(&v)); pause(); assert_eq!(n, 5, "the product"); return }
         _ => panic!("no such mode: {}", mode),

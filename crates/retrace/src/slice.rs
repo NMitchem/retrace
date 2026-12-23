@@ -1327,6 +1327,28 @@ fn sets_flags(w: u32) -> bool {
     sum && w >> 29 & 1 == 1 || logical && w >> 29 & 3 == 3 || w & 0x3fe0_0410 == 0x3a40_0000 || w & 0xff20_fc07 == 0x1e20_2000 || w & 0xff20_0c10 == 0x1e20_0400
 }
 
+/// Whether the word reads the condition flags: a branch or a select by one, a compare that is made by one, and a sum with the carry.
+fn reads_flags(w: u32) -> bool {
+    w & 0xff00_0010 == 0x5400_0000 || w & 0x1fe0_0000 == 0x1a80_0000 || w & 0x3fe0_0410 == 0x3a40_0000 || w & 0x1fe0_fc00 == 0x1a00_0000
+}
+
+/// The steps after a sum among which one that asks for its flags is looked for.
+const FLAGS_NEAR: usize = 4;
+
+/// Whether the code asked for the flags that step `i` set beside the number that it computed: whether that was more than the register holds, or 0. Or it compared all of the
+/// register with what it had added to: a sum of 4 bytes that is less was more than those hold. All of the register is the number then, as the flags go by all of it.
+pub(crate) fn flags_are_read(steps: &[Step], i: usize) -> bool {
+    let near = steps.iter().skip(i + 1).take(FLAGS_NEAR);
+    let (word, is) = (steps[i].word, |s: &Step, r: u32, n: u64| r != 31 && (s.x[r as usize] ^ n) & low(32) == 0);
+    // subs w8, w8, w9 of the sum w8 and the w9 that it added to, and then b.lo or b.hs
+    let compared = near.clone().zip(steps.iter().skip(i + 2)).any(|(s, then)| {
+        s.word & 0xffe0_fc00 == 0x6b00_0000 && then.word & 0xff00_001e == 0x5400_0002 && result(steps, i).is_some_and(|sum| is(s, s.word >> 5 & 31, sum))
+            && is(s, s.word >> 16 & 31, steps[i].x[(word >> 5 & 31) as usize])
+    });
+    if compared && word >> 31 == 0 && adds_up(word) && word >> 5 & 31 != 31 { return true; }
+    sets_flags(steps[i].word) && destination(steps[i].word).is_some() && near.map(|s| s.word).find(|&w| sets_flags(w) || reads_flags(w)).is_some_and(reads_flags)
+}
+
 /// Whether the word is a conditional select of two zero registers, whose 0, 1 or -1 is the flag and no register (`cset`,
 /// `csetm`, `cneg x0, xzr`).
 fn select_of_flag(word: u32) -> bool {
