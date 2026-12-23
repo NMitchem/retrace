@@ -991,7 +991,7 @@ impl Slice {
                             return Err(Stop::Wrote);
                         }
                     } else if computes_x(w, k) {
-                        let mut known = once(|r| known_before(steps, i, r, KNOWN_DEPTH, &self.by_code));
+                        let mut known = once(|r| known_at(steps, i, r, &self.by_code));
                         // What each operand of a later step that is in the result was made of, by itself.
                         let mut made = Vec::with_capacity(of.len());
                         for p in &of { made.push(needs(w, step.nzcv, &step.x, p.bits as u64, &mut known).ok_or(Stop::Wrote)?); }
@@ -1236,8 +1236,25 @@ fn known_before(steps: &[Step], i: usize, r: u8, depth: usize, by_code: &HashSet
     unknown
 }
 
+/// The same for an operand of step `i`. A mask that a build without optimisation made in more steps, and kept in the frame between them, is traced: it says how wide the
+/// number is that it took out (`u64::MAX >> (64 - BITS)`).
+fn known_at(steps: &[Step], i: usize, r: u8, by_code: &HashSet<(usize, u8)>) -> Known {
+    let known = known_before(steps, i, r, KNOWN_DEPTH, by_code);
+    let (word, bits) = (steps[i].word, 8 * width_of(steps[i].word) as u32);
+    let is_mask = || and_of_two(word).is_some_and(|(rn, rm)| r == rn || r == rm) && is_cut(steps[i].x[usize::from(r)] & low(bits), bits).is_some();
+    if known.zeros | known.ones == u64::MAX || !is_mask() { return known; }
+    let mask = trace_bits(steps, i, r, low(bits));
+    if mask.end == End::Done && by_the_code(&mask) { Known::word(steps[i].x[usize::from(r)]) } else { known }
+}
+
 /// The same, with no load whose number is known to be the code's.
-pub(crate) fn known_near(steps: &[Step], i: usize, r: u8) -> Known { known_before(steps, i, r, KNOWN_DEPTH, &HashSet::new()) }
+pub(crate) fn known_near(steps: &[Step], i: usize, r: u8) -> Known { known_at(steps, i, r, &HashSet::new()) }
+
+/// The registers of an `and` or `ands` of two, as they are.
+fn and_of_two(word: u32) -> Option<(u8, u8)> {
+    let (rn, rm) = ((word >> 5 & 31) as u8, (word >> 16 & 31) as u8);
+    (word & 0x1fe0_fc00 == 0x0a00_0000 && matches!(word >> 29 & 3, 0 | 3) && rn != rm && rn != 31 && rm != 31).then_some((rn, rm))
+}
 
 /// For a load that fills the bytes above those it reads with the sign of the value (`ldrsb`, `ldrsh`, `ldrsw`, `ldpsw`),
 /// how many bytes the register it fills has: 4 for a `w` register, whose upper half is zero, and 8 for an `x` register.
@@ -2212,6 +2229,12 @@ struct Linear { reg: u8, bits: u32, num: u128, den: u128, plus: u64 }
 #[derive(Clone, Copy)]
 struct Term { at: usize, reg: u8, bits: u32, times: u64 }
 
+/// How many whole bytes, in bits, a mask of the lowest ones leaves of `bits`, where it leaves fewer.
+fn is_cut(mask: u64, bits: u32) -> Option<u32> {
+    let own = mask.trailing_ones();
+    (own >= 8 && own < bits && own.is_multiple_of(8) && mask == low(own)).then_some(own)
+}
+
 /// Of an addition of two registers, how many bits of the second are added, and how many times.
 fn adds(word: u32) -> Option<(u32, u64)> {
     let amount = (word >> 10) & 0x3f;
@@ -2509,14 +2532,13 @@ impl Walk<'_> {
         if d.from == 0 && d.value == self.n.abs && !d.read {
             if let Some(places) = self.compared(d) { return places; }
         }
-        let told = d.read;
         loop {
             let whole = d.from == 0 && d.value == self.n.abs;
             if whole && near.is_none() { *near = Some((d.at, d.reg)); }
             let mut bits = self.width(d);
             let made = self.made(d.at, d.reg, bits);
-            // A copy of 4 bytes made the zeros above them itself: what was there before is not the number's, and can have been 0 too.
-            if matches!(made, Some(Held::Step(j)) if self.cut_to_a_word(j, d, bits)) { (bits, d) = (32, Digits { bits: 32, read: true, ..d }); }
+            // A copy of 4 bytes made the zeros above them itself, and so did a mask: what was there before is not the number's, and can have been 0 too.
+            if let Some(own) = match made { Some(Held::Step(j)) => self.cut_to(j, d, bits), _ => None } { (bits, d) = (own, Digits { bits: own, read: true, ..d }); }
             let here = |held| vec![HeldIn { held, bits: d.read.then_some(bits), near: None }];
             // The number is somewhere only as whole bytes.
             let whole = whole && bits.is_multiple_of(8);
@@ -2528,8 +2550,7 @@ impl Walk<'_> {
             };
             if whole && self.is_result(j, bits, d.read) {
                 match self.origin(j, d) {
-                    // Of fewer than those 4 bytes the code has not said that they are all of the number.
-                    Origin::At(earlier) => d = Digits { read: earlier.read && (told || earlier.bits >= 32), ..earlier },
+                    Origin::At(earlier) => d = earlier,
                     Origin::Found(places) => return places,
                     Origin::Here => return here(Held::Step(j)),
                     Origin::Unknown => return Vec::new(),
@@ -2633,9 +2654,18 @@ impl Walk<'_> {
         self.n.holds(v, size) || own < size && self.n.holds(v, own) && (read || destination(self.steps[j].word).is_some_and(|rd| !self.goes_on(j + 1, rd, bits)))
     }
 
-    /// Whether only the low 4 bytes of what step `j` left are in the low `bits` of the register of `d`, and all of the number in those.
-    fn cut_to_a_word(&self, j: usize, d: Digits, bits: u32) -> bool {
-        bits > 32 && d.value <= low(32) && trace_bits(self.steps, d.at, d.reg, low(bits)).parts.get(&j) == Some(&low(32))
+    /// How many of the lowest bits of what step `j` left are in the low `bits` of the register of `d`, where they are fewer: whole bytes, with all of the number.
+    fn cut_to(&self, j: usize, d: Digits, bits: u32) -> Option<u32> {
+        let handed = *trace_bits(self.steps, d.at, d.reg, low(bits)).parts.get(&j)?;
+        is_cut(handed, bits).filter(|_| d.value <= handed)
+    }
+
+    /// The same of the register `reg` that step `j` handed on: by the mask that the instruction has, or the other register, and by what an extension reads.
+    fn masked_to(&self, j: usize, reg: u8) -> Option<u32> {
+        let (word, x) = (self.steps[j].word, &self.steps[j].x);
+        let bits = 8 * width_of(word) as u32;
+        let mask = and_of_two(word).map_or(low(read_bits(word)), |(rn, rm)| x[usize::from(if reg == rn { rm } else { rn })]);
+        is_cut(mask & low(bits), bits)
     }
 
     /// The register that step `j` left some of the low bits of, which are the number, where it cut off another that lies above it. A step that cut the number
@@ -2657,6 +2687,7 @@ impl Walk<'_> {
             return if self.made_here(j, d) { Origin::Here } else { Origin::Unknown };
         };
         let earlier = Digits { at: j, reg, bits: d.bits.min(read_bits(self.steps[j].word)), ..d };
+        if let Some(bits) = self.masked_to(j, reg) { return Origin::At(Digits { bits: if d.read { d.bits.min(bits) } else { bits }, read: true, ..earlier }); }
         if !d.read || matches!(earlier.bits, 8 | 16 | 32 | 64) { return Origin::At(earlier); }
         // A mask of some other bits left the number, and what it left out above them can be of the same one or another's.
         let of_one = Digits { read: false, ..earlier };
@@ -4629,7 +4660,7 @@ mod tests {
     fn a_number_handed_on_by_the_code_is_where_it_came_from() {
         // ldr w1, [x4]; and w2, w1, #0xffff; sxth w0, w2
         let extended = Seq::new(&[(4, 0x9000)]).then(0xb940_0081, &[(1, 57)]).then(0x1200_3c22, &[(2, 57)]).then(0x1300_3c40, &[(0, 57)]);
-        assert_eq!(printed(extended, 57), read(0x9000, 4, 0));
+        assert_eq!(printed(extended, 57), read(0x9000, 2, 0), "the mask leaves two bytes");
         // `x % 60` of 35: mov w8, #35; mov w10, #60; udiv w11, w8, w10; msub w0, w11, w10, w8
         let minutes = Seq::new(&[]).then(mov(8, 35), &[(8, 35)]).then(0x5280_078a, &[(10, 60)]).then(0x1aca_090b, &[(11, 0)]).then(0x1b0a_a160, &[(0, 35)]);
         assert_eq!(printed(minutes, 35), Some(Held::Constant(constant(0, 35, 4))));
@@ -5679,6 +5710,22 @@ mod tests {
                 .then(0x1b0a_810a, &[(10, m << 16 | 12)]).then(0xb000_000b, &[(11, 0x5000)]).then(0x9104_016b, &[(11, 0x5100)]).then(0x8b2a_256b, &[(11, 0x5118)]);
             assert_eq!([(0x3940_056a, 0), (0x3940_016a, 1)].map(|(load, place)| held_pair(two.clone().then(load, &[]), place, 12)), [Some(Held::Step(1)); 2], "12 beside {m}");
         }
+    }
+
+    /// mov x9, #-1; mov w8, #40; str x8, [sp, #8]; ldr x8, [sp, #8]; lsr x9, x9, x8; ldr x10, [x1]; and x0, x10, x9: the lowest three bytes, by a mask that took more steps
+    /// than are looked at one by one.
+    #[test]
+    fn a_mask_that_was_made_in_the_frame_says_which_bits_it_took() {
+        let of = |shift: Seq| {
+            let mut s = shift;
+            for _ in 0..=KNOWN_DEPTH { s = s.then(0xf900_07e8, &[]).then(0xf940_07e8, &[(8, 40)]); }
+            s.then(0x9ac8_2529, &[(9, low(24))]).then(0xf940_002a, &[(10, 5 << 24 | 70_001)]).then(0x8a09_0140, &[(0, 70_001)]).end()
+        };
+        let mask = || Seq::new(&[(1, 0x9000), (31, 0x8000)]).then(0x9280_0009, &[(9, u64::MAX)]);
+        let read = |w: &[Step]| { let t = trace_back(w, w.len() - 1, &[Live { reg: X(0), lo: 0, hi: 8 }]); t.inputs.iter().map(|i| (i.addr, i.size)).collect::<Vec<_>>() };
+        assert_eq!(read(&of(mask().then(mov(8, 40), &[(8, 40)]))), [(0x9000, 3)]);
+        // ldr x8, [x1, #8]: a shift that was read is data, and so is the mask
+        assert_eq!(read(&of(mask().then(0xf940_0428, &[(8, 40)]))).len(), 2);
     }
 
     #[test]

@@ -820,6 +820,16 @@ fn a_number_that_was_cut_and_widened_takes_nothing_from_the_field_above_it() {
     }
 }
 
+/// A mask says how wide the number is whatever it cut off, and here that was a 0: the line that put the number below it calculated nothing.
+#[test]
+fn a_number_that_a_mask_took_out_takes_nothing_from_the_field_above_it() {
+    for (build, program) in BOTH_CUTS {
+        let Some(a) = explained(program, "argb") else { return };
+        assert_eq!(a.steps()[..2], ["formatted 2100", "computed 2100 from 700, 3"], "{build}: {}", a.text());
+        assert_eq!(a.lines_of_steps()[1], [marker_line(CUTS, "TIMES")], "{build}: {}", a.text());
+    }
+}
+
 /// The numbers of an array that is written in the code are what a sum over it is made of, whether a `for` loop goes through them or an iterator counts up to each. It was
 /// said to be made of the 0 that the sum starts with. An optimised build adds them up itself.
 #[test]
