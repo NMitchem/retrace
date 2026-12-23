@@ -158,6 +158,16 @@ fn what_is_made_of_one_number_has_nothing_of_those_beside_it() {
     }
 }
 
+/// However many digits it has: the formatter asks for them, or divides by 10000, in other steps for each. Of four there was no answer without optimisation.
+#[test]
+fn a_number_below_another_is_followed_with_one_to_five_digits() {
+    for program in BUILDS {
+        for (from, value) in [("4", "6"), ("43", "45"), ("299", "301"), ("6103", "6105"), ("70000", "70002")] {
+            for beside in ["0 0", "3 2"] { is_from(program, &format!("key {from} {beside}"), "FIRST", value, &[from]); }
+        }
+    }
+}
+
 /// The same where a system call came between: the number is read back from memory, and what it was made of there has nothing of the others either.
 #[test]
 fn a_number_that_was_read_back_is_made_of_nothing_beside_it() {

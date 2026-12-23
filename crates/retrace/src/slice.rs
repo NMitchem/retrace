@@ -2624,7 +2624,7 @@ impl Walk<'_> {
     fn remainder(&mut self, j: usize, d: Digits) -> Option<Vec<HeldIn>> {
         let (m, taken) = self.taken(j, d)?;
         let of: Vec<HeldIn> = taken.into_iter().flat_map(|q| self.places(q)).collect();
-        let more = of.iter().filter_map(|p| p.bits).max().filter(|&bits| bits > m.bits && self.holds(m.at, m.reg, bits, m.value)).map(|bits| Digits { bits, ..m });
+        let more = of.iter().filter_map(|p| p.bits).max().filter(|&bits| bits > m.bits && self.holds(m.at, m.reg, bits, m.value)).map(|bits| Digits { bits, read: true, ..m });
         [Some(m), more].into_iter().flatten().find_map(|m| {
             let mut places = self.places(m);
             let mut known = false;
@@ -5697,6 +5697,17 @@ mod tests {
         let hundred = first(300).then(0xf100_241f, &[]).then(0x5400_0049, &[]).then(0x5302_3c0b, &[(11, 75)]).then(0x5282_8f6a, &[(10, 5243)]).then(0x1b0a_7d6b, &[(11, 393_225)]).then(0x5311_7d6b, &[(11, 3)])
             .then(mov(10, 100), &[(10, 100)]).then(0x1b0a_816c, &[(12, 0)]).then(mov(10, 10), &[(10, 10)]).then(0x1aca_098d, &[(13, 0)]).then(0x1b0a_b1ac, &[(12, 0)]).then(0x321c_0580, &[(0, 0x30)]);
         assert_eq!(traced_on(hundred, 0, 300), Some((3, Live { reg: X(0), lo: 0, hi: 8 })));
+        // Of four digits it asks once before it takes the first two, and divides by 10000 in 32 bits: so many are the number's, though one sum made what lies above
+        // them too. ldr x8, [x1]; add x0, x8, #2; cmp w0, #1000; b.lo; mov w12, #0x1759; movk w12, #0xd1b7, lsl #16; mov w13, #10000; umull x10, w0, w12;
+        // lsr x10, x10, #45; msub w4, w10, w13, w0; then the division of w4 by 100 as above
+        for m in [0u64, 5] {
+            let up = m << 32;
+            let four = Seq::new(&[(1, 0x9000)]).then(0xf940_0028, &[(8, up | 6103)]).then(0x9100_0900, &[(0, up | 6105)]).then(0x710f_a01f, &[]).then(0x5400_0043, &[])
+                .then(0x5282_eb2c, &[(12, 0x1759)]).then(0x72ba_36ec, &[(12, 0xd1b7_1759)]).then(mov(13, 10_000), &[(13, 10_000)]).then(0x9bac_7c0a, &[(10, 6105 * 0xd1b7_1759)]).then(0xd36d_fd4a, &[(10, 0)])
+                .then(0x1b0d_8144, &[(4, 6105)]).then(0x5302_3c8b, &[(11, 1526)]).then(0x5282_8f6a, &[(10, 5243)]).then(0x1b0a_7d6b, &[(11, 1526 * 5243)]).then(0x5311_7d6b, &[(11, 61)])
+                .then(mov(10, 100), &[(10, 100)]).then(0x1b0a_916c, &[(12, 5)]).then(mov(10, 10), &[(10, 10)]).then(0x1aca_098d, &[(13, 0)]).then(0x1b0a_b1ac, &[(12, 5)]).then(0x321c_0580, &[(0, 0x35)]);
+            assert_eq!(traced_on(four, 0, 6105), Some((2, Live { reg: X(0), lo: 0, hi: 4 })), "below {m}");
+        }
     }
 
     #[test]
