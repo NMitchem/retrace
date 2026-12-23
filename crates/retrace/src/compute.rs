@@ -712,8 +712,10 @@ impl Exec {
             if second {
                 // The value can be followed by the fewest bytes that hold it, 88 of 600 - 512 by one. What it was made of is all of what the step read, for all that it made:
                 // by that one byte, 300 would be 44, and the 512 nothing.
-                let (size, rd) = (met.size, slice::destination(word));
+                let (size, rd, all) = (met.size, slice::destination(word), 8 * slice::width_of(word) as u32);
                 if let (true, Some(left), Some(reg)) = (f.cut.is_none() && 8 * size as u32 > f.width(), slice::result(&w.steps, i), rd) {
+                    // All that it made has to be the value: of a longer number, 344 for one, no line made 88 before something cut it.
+                    if !f.is_all_of(left & low(all), all) { self.stop(went, MAY_NOT_BE.into(), None, out)?; return Ok(Another::End); }
                     *f = Followed { shown: f.shown.clone(), expected: f.expected, ..Followed::wide(left & low(8 * size as u32), size, None, f.signed.filter(|&signed| signed || !f.guessed)) };
                     return Ok(Another::Of { k: w.k(i + 1), reg, size });
                 }

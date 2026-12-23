@@ -130,6 +130,8 @@
 //   cuts turn17   585105410, of 70000 that is turned by hand (TURN17)
 //   cuts turn33   the same of a number of 8 bytes (TURN33)
 //   cuts mixed3   645, of 5, 60 and 700 by an exclusive or (MIXED3), which are members of 4, 8 and 20 bits of one word (PACKED20)
+//   cuts apart2   88, of 300 and 212 in a constant array (APART2)
+//   cuts apart4   the same of 400, 100 and 212 in 4 bytes each (APART4)
 //   cuts lowest   201, the low byte (LOWEST) of a sum (AGAIN), where the number that the sum is one more than has the same upper byte
 //   cuts lowest2  the same of a sum that is not checked (AGAIN2)
 //   cuts byteof   -56, the low byte of a sum (BYTEOF) of 300 and 156, which come from text
@@ -426,6 +428,8 @@ impl Lock {
 #[inline(never)] fn turn33(x: u64) -> u64 { (x << 33) | (x >> 31) } // TURN33
 #[inline(never)] fn packed20(v: &[u32; 3]) -> u32 { v[0] & 15 | (v[1] & 255) << 4 | v[2] << 12 } // PACKED20
 #[inline(never)] fn mixed3(w: u32) -> u32 { (w & 15) ^ (w >> 4 & 255) ^ (w >> 12) } // MIXED3
+#[inline(never)] fn apart2(v: &[u64; 2]) -> u64 { v[0] - v[1] } // APART2
+#[inline(never)] fn apart4(v: &[u32; 3]) -> u32 { v[0] - v[1] - v[2] } // APART4
 struct Header { len: u16, id: u32 }
 #[inline(never)] fn again2(n: u32) -> u32 { n.wrapping_add(1) } // AGAIN2
 struct Signed { byte: i8, two: i16 }
@@ -620,6 +624,8 @@ fn main() {
         "turn33" => { let x = black_box(5_000_000_000u64); pause(); let n = black_box(turn33(x)); pause(); assert_eq!(n, 5, "the turn"); return }
         "turn2" => { let t = black_box([5u32, 7]); pause(); let n = black_box(turn2(t)); pause(); assert_eq!(n, 5, "the turn"); return }
         "mixed3" => { let v = black_box([5u32, 60, 700]); let w = black_box(packed20(&v)); pause(); let n = black_box(mixed3(w)); pause(); assert_eq!(n, 9, "the mix"); return }
+        "apart2" => { let n = black_box(apart2(black_box(&[300, 212]))); pause(); assert_eq!(n, 5, "the distance"); return }
+        "apart4" => { let n = black_box(apart4(black_box(&[400, 100, 212]))); pause(); assert_eq!(n, 5, "the distance"); return }
         "lowest" | "lowest2" => {
             let v = black_box(456u32); pause();
             let n = if mode == "lowest" { again(v) } else { again2(v) };

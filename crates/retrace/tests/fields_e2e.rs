@@ -1214,6 +1214,18 @@ fn the_members_of_a_bitfield_are_not_one_number() {
     }
 }
 
+/// Of 300 less 212, which the code has in an array, both numbers are shown whole, though one byte holds the 88 and lldb gives it no type here.
+#[test]
+fn numbers_of_an_array_in_the_code_are_shown_whole() {
+    for (mode, all, marker) in [("apart2", "300, 212", "APART2"), ("apart4", "400, 100, 212", "APART4")] {
+        for (build, program) in BOTH_CUTS {
+            let Some(a) = explained(program, mode) else { return };
+            assert_eq!(a.steps(), steps_in(build, [&format!("computed 88 from [{all}]")]), "{mode} {build}: {}", a.text());
+            assert_eq!(a.line_said("88 was computed from "), marker_line(CUTS, marker), "{mode} {build}: {}", a.text());
+        }
+    }
+}
+
 /// The words of a step, in an order that doesn't go by which instruction ran first.
 fn sorted(step: &str) -> Vec<String> {
     let mut words: Vec<String> = step.split([' ', ',']).filter(|w| !w.is_empty()).map(str::to_string).collect();
