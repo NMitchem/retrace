@@ -728,17 +728,29 @@ fn stream_ops(trace: &Path) -> Vec<(u64, retrace_core::StreamOp, Vec<u8>)> {
     }
 }
 
+/// A run of `killchild`: the program kills its child as soon as it has read what the child sent. The kill can reach the child's recorder after the kernel took
+/// the bytes and before the send is in the recording, which then ends inside that write (once in 64 runs, four at a time). Nothing was recorded there that a
+/// chase could name, so such a run is made again.
+fn record_a_killed_child(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+    for _ in 0..5 {
+        let (dir, root, mut kids) = record_with_peers("killchild", tag);
+        assert_eq!(kids.len(), 1, "the killed child's recording is kept: {kids:?}");
+        if !only_connection(&kids[0]).writes.is_empty() { return (dir, root, kids.remove(0)); }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    panic!("in five runs, no recording of the killed child holds its send")
+}
+
 /// A child its program killed right after it sent: its recording is kept, its stream index holds the send at offset 0 with the bytes the
 /// parent read, on the connection the parent holds the other end of, and the parent's chase at the first byte it read names that recording.
 #[test]
 fn a_killed_childs_send_is_found_in_its_recording() {
-    let (dir, root, kids) = record_with_peers("killchild", "killed");
-    assert_eq!(kids.len(), 1, "the killed child's recording is kept: {kids:?}");
-    let (parent, child) = (only_connection(&root), only_connection(&kids[0]));
+    let (dir, root, kid) = record_a_killed_child("killed");
+    let (parent, child) = (only_connection(&root), only_connection(&kid));
     let heard = parent.reads.iter().map(|r| r.ret).sum::<u64>();
     assert_eq!(heard, 6, "\"alive\\n\"");
     // The child's stream index: one send, at offset 0, of the bytes the parent read, on the connection the parent holds the other end of.
-    let sends: Vec<_> = stream_ops(&kids[0]).into_iter().filter(|(_, op, _)| op.write && matches!(op.key, Some(retrace_core::StreamKey::Outside { write: true, .. }))).collect();
+    let sends: Vec<_> = stream_ops(&kid).into_iter().filter(|(_, op, _)| op.write && matches!(op.key, Some(retrace_core::StreamKey::Outside { write: true, .. }))).collect();
     assert_eq!(sends.len(), 1, "{sends:?}");
     let (_, op, bytes) = &sends[0];
     assert_eq!(op.offset, 0);
@@ -749,7 +761,7 @@ fn a_killed_childs_send_is_found_in_its_recording() {
     // The parent's chase at the first byte it read.
     let first = &parent.reads[0];
     assert_eq!(first.offset, 0);
-    assert_names(&root, &parent, first, &format!("; its recording is {}", kids[0].display()), Some(&kids[0]));
+    assert_names(&root, &parent, first, &format!("; its recording is {}", kid.display()), Some(&kid));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -773,15 +785,15 @@ fn with_connection(src: &Path, dst: &Path, conn: &retrace_trace::ConnAddrs) {
 /// same connection by its addresses and sent only 5 bytes on it: the `exchange` child's recording, made in another run and rewritten to the
 /// first run's addresses. Returns the directory, the parent's recording, the real child's, the short one's and the parent's connection.
 fn run_with_a_short_peer(tag: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf, Conn) {
-    let (dir, root, kids) = record_with_peers("killchild", tag);
+    let (dir, root, kid) = record_a_killed_child(tag);
     let (other, _, other_kids) = record_with_peers("exchange", &format!("{tag}-short"));
-    let (parent, child, short) = (only_connection(&root), only_connection(&kids[0]), only_connection(&other_kids[0]));
+    let (parent, child, short) = (only_connection(&root), only_connection(&kid), only_connection(&other_kids[0]));
     let (heard, sent) = (parent.reads.iter().map(|r| r.ret).sum::<u64>(), short.writes.iter().map(|w| w.2).sum::<u64>());
     assert_eq!((heard, sent), (6, 5), "\"alive\\n\" heard, \"ping\\n\" sent");
     let short_path = dir.join("t.bin.child-77777.retrace");
     with_connection(&other_kids[0], &short_path, &child.conn);
     let _ = std::fs::remove_dir_all(&other);
-    (dir, root, kids[0].clone(), short_path, parent)
+    (dir, root, kid, short_path, parent)
 }
 
 /// A recording that holds the other end of the connection, by its addresses, but never sent the byte is not where the byte came from: the
