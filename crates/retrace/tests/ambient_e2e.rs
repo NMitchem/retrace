@@ -220,7 +220,7 @@ fn explain_at_background_priority_still_ends_at_its_limit() {
 
 /// The line at the limit for a run of several tests, up to the recording's path.
 fn long_run_line(secs: u64, test: &str) -> String {
-    format!("retrace: no explanation within {secs} s: this run is long, so run one failing test by itself (cargo test {test}), or ask retrace debug ")
+    format!("retrace: no explanation within {secs} s: this run is long, so run one failing test by itself ({test}), or ask retrace debug ")
 }
 
 /// Whether a process whose command line has `needle` is running.

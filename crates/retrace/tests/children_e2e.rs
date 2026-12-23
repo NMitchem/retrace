@@ -1143,8 +1143,76 @@ fn the_line_at_the_limit_names_a_failing_test() {
         &[("RETRACE_CHILDREN", "0"), ("RETRACE_EXPLAIN_SECS", "3"), ("RETRACE_DEBUG_EXPLAIN_HANG", "1")]);
     assert_eq!(new_reports(&before), Vec::<String>::new());
     assert!(r.stderr.contains("retrace: no explanation within 3 s: this run is long, so run one failing test by itself \
-        (cargo test exit2), or ask retrace debug "), "{}", r.stderr);
+        (exit2), or ask retrace debug "), "{}", r.stderr);
+    // No command: `cargo test <name>` runs nothing, and says ok, for some tests.
+    assert!(!r.stderr.contains("cargo test"), "{}", r.stderr);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `retrace test` of `tests`, the explanation held past its limit of 3 s, with the second run that records children.
+fn hung_after_rerun(name: &str, tests: &[&str], extra: &[(&str, &str)]) -> Option<(util::Bounded, PathBuf)> {
+    let f = have(name)?;
+    let dir = fresh_dir("rt-kept");
+    let mut args = vec!["--exact"];
+    args.extend_from_slice(tests);
+    args.push("--test-threads=1");
+    let mut env = vec![("RETRACE_EXPLAIN_SECS", "3"), ("RETRACE_DEBUG_EXPLAIN_HANG", "1")];
+    env.extend_from_slice(extra);
+    Some((retrace_test_with(&f.cli, &args, &dir, &env), dir))
+}
+
+/// The recording kept is the second run's, which holds the failing test alone: there is nothing to run by itself.
+#[test]
+fn the_line_at_the_limit_speaks_of_the_run_whose_recording_is_kept() {
+    let name = "the_line_at_the_limit_speaks_of_the_run_whose_recording_is_kept";
+    let Some((r, dir)) = hung_after_rerun(name, &["ok", "exit2"], &[]) else { return };
+    assert!(r.stderr.contains("retrace: failed again: exit2; the recording kept has its child processes"), "{}", r.stderr);
+    assert!(r.stderr.contains("retrace: no explanation within 3 s: ask retrace debug "), "{}", r.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A test that failed the first time and passed in the run whose recording is kept is not the one to run.
+#[test]
+fn the_line_at_the_limit_never_names_a_test_that_passed_in_the_kept_run() {
+    let name = "the_line_at_the_limit_never_names_a_test_that_passed_in_the_kept_run";
+    let once = fresh_dir("rt-once").join("once");
+    let Some((r, dir)) = hung_after_rerun(name, &["fails_once", "panic"], &[("CLITOOL_ONCE", once.to_str().unwrap())]) else { return };
+    assert!(r.stderr.contains("(fails_once passed this time); the recording kept has its child processes"), "{}", r.stderr);
+    assert!(r.stderr.contains("so run one failing test by itself (panic), or ask retrace debug "), "{}", r.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A tool that kills the runner's whole group at its own time limit leaves `explain`, in a group of its own, with
+/// nothing to end it: it ends itself a little after the limit its runner would have kept.
+#[test]
+#[allow(clippy::disallowed_methods)] // the wait is bounded by the clock
+fn an_explain_whose_runner_was_killed_ends_by_itself() {
+    use std::os::unix::process::CommandExt;
+    let Some(f) = have("an_explain_whose_runner_was_killed_ends_by_itself") else { return };
+    let (dir, tmp) = (fresh_dir("rt-groupkill"), fresh_dir("rt-groupkill-tmp"));
+    let env = runner_env(dir.to_str().unwrap(), &[("TMPDIR", tmp.to_str().unwrap()), ("RETRACE_CHILDREN", "0"),
+        ("RETRACE_EXPLAIN_SECS", "3"), ("RETRACE_DEBUG_EXPLAIN_HANG", "1")]);
+    let mut run = std::process::Command::new(util::bin()).args(["test", &f.cli, "--exact", "exit2", "--test-threads=1"])
+        .env_clear().envs(env).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null()).process_group(0).spawn().expect("spawn the runner");
+    let explaining = || {
+        let o = std::process::Command::new("pgrep").args(["-f", &format!("debug {}", dir.display())]).output().expect("run pgrep");
+        !o.stdout.is_empty()
+    };
+    let start = std::time::Instant::now();
+    while !explaining() {
+        assert!(start.elapsed().as_secs() < BOUND && run.try_wait().unwrap().is_none(), "explain never started");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    // SAFETY: kill(2) of the group this row made for the runner it started.
+    unsafe { libc::kill(-(run.id() as i32), libc::SIGKILL); }
+    let _ = run.wait();
+    let killed = std::time::Instant::now();
+    while explaining() && killed.elapsed().as_secs() < 20 { std::thread::sleep(std::time::Duration::from_millis(100)); }
+    let left = explaining();
+    let _ = std::process::Command::new("pkill").args(["-9", "-f", dir.to_str().unwrap()]).status();
+    assert!(!left, "explain runs on 20 s after its runner was killed");
+    let _ = (std::fs::remove_dir_all(&dir), std::fs::remove_dir_all(&tmp));
 }
 
 /// The budget kills the whole group: the test's child recorder dies with the recorder, and no file is left.

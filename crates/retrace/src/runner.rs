@@ -652,6 +652,8 @@ pub fn run(a: &[String]) -> i32 {
     let reason: Option<String> = match &class { Class::Pass => None, Class::Unusable(r) => Some(r.clone()), Class::Failure | Class::Gap(..) => Some(String::new()) };
     // M63c: a failure whose run started programs `--children` would have recorded is run again with them recorded.
     let (mut kept_partial, mut kept_stem) = (partial.clone(), stem.clone());
+    // The status of the second run, where its recording is the one kept.
+    let mut kept_status: Option<Status> = None;
     if let (Class::Failure, ChildMode::Rerun, Some(s)) = (&class, mode, &status) {
         if s.children_skipped > 0 {
             let (rargs, left) = rerun_args(args, &s.failed_tests);
@@ -693,6 +695,7 @@ pub fn run(a: &[String]) -> i32 {
                                 for f in hidden_family(&dir, &stem) { let _ = std::fs::remove_file(f); }
                                 kept_partial = rpartial.clone();
                                 kept_stem = rstem.clone();
+                                kept_status = st2;
                             } else if !children.is_empty() {
                                 say(&format!("retrace: failed again{n}, but no recording of its child processes could be kept; the recording kept is the first run's"));
                             } else {
@@ -745,9 +748,8 @@ pub fn run(a: &[String]) -> i32 {
             }
             apply_retention(&dir, &trace, young_secs(budget));
             // Where the limit ends the explanation of a run of several tests, one of the failing ones by itself is
-            // the quicker question.
-            let alone = status.as_ref().filter(|s| s.tests_ran != 1).and_then(|s| s.failed_tests.first())
-                .filter(|t| !t.contains(char::is_whitespace));
+            // the quicker question. The run spoken of is the one whose recording is kept and explained.
+            let alone = kept_status.as_ref().or(status.as_ref()).filter(|s| s.tests_ran != 1).and_then(|s| s.failed_tests.first());
             let sig = explain(&exe, &trace, alone.map(String::as_str));
             if sig != 0 {
                 // SAFETY: as above.
@@ -784,7 +786,8 @@ fn explain(exe: &Path, trace: &Path, alone: Option<&str>) -> i32 {
     let secs = env_secs("RETRACE_EXPLAIN_SECS", DEFAULT_EXPLAIN);
     let mut cmd = Command::new(exe);
     cmd.arg("debug").arg(trace).args(["--script", "explain"]);
-    // What tells it that its caller keeps this limit, and that this process kills its group when it ends.
+    // What tells it that its caller keeps this limit, and that this process kills its group when it ends. Should this
+    // process be killed first, it ends itself a little later.
     cmd.env("RETRACE_EXPLAIN_LIMIT", secs.to_string());
     let scratch = std::env::temp_dir().join(format!("retrace-explain-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&scratch);
@@ -809,6 +812,11 @@ fn explain(exe: &Path, trace: &Path, alone: Option<&str>) -> i32 {
     let got = GOT.load(SeqCst);
     if got != 0 { return got; }
     match ran {
+        // Its own alarm ends it only where this process was not there to: stopped with its job, say.
+        Ok(crate::tool::Ran::Ended(o)) if o.status.signal() == Some(libc::SIGALRM) => {
+            for l in complete_retrace_lines(&o.stdout) { say(&l); }
+            say(&limit_line(secs, alone, trace));
+        }
         Ok(crate::tool::Ran::Ended(o)) => {
             let text = String::from_utf8_lossy(&o.stdout);
             let mut any = false;
@@ -828,11 +836,12 @@ fn explain(exe: &Path, trace: &Path, alone: Option<&str>) -> i32 {
 }
 
 /// What is said when the limit ends an explanation. Where a recording is too long to be explained in any limit, a run
-/// of one failing test by itself still is.
+/// of one failing test by itself still is. No command is given: `cargo test <name>` runs nothing, and says `ok`, for an
+/// ignored test and for one in a member of a workspace with a root package.
 fn limit_line(secs: u64, alone: Option<&str>, trace: &Path) -> String {
     let ask = format!("ask retrace debug {}", trace.display());
     match alone {
-        Some(t) => format!("retrace: no explanation within {secs} s: this run is long, so run one failing test by itself (cargo test {t}), or {ask}"),
+        Some(t) => format!("retrace: no explanation within {secs} s: this run is long, so run one failing test by itself ({t}), or {ask}"),
         None => format!("retrace: no explanation within {secs} s: {ask}"),
     }
 }
@@ -881,7 +890,7 @@ mod tests {
     fn the_line_at_the_limit_names_a_test_only_where_there_is_one_to_name() {
         let t = Path::new("/r/t.retrace");
         assert_eq!(limit_line(60, Some("a::b"), t), "retrace: no explanation within 60 s: this run is long, so run one failing test by itself \
-            (cargo test a::b), or ask retrace debug /r/t.retrace");
+            (a::b), or ask retrace debug /r/t.retrace");
         assert_eq!(limit_line(60, None, t), "retrace: no explanation within 60 s: ask retrace debug /r/t.retrace");
         assert_eq!(libtest_ran(b"\nrunning 1 test\ntest a ... ok\n"), 1);
         assert_eq!(libtest_ran(b"running 139 tests\nrunning away\nrunning 2 tests\n"), 141);

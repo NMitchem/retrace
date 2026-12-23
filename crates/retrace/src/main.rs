@@ -31,6 +31,9 @@ const USAGE: &str = "usage: retrace <record [-o <trace>] <program> [<args>...] |
                      | lldb <trace> [--exe <path>] [-- <lldb args>...] | debug <trace> [--json] [--script '...'] \
                      | gdbserver <trace> [--port <n>] [--exe <path>]>";
 const RECORD_USAGE: &str = "usage: retrace record [-o <trace>] <program> [<args>...]";
+/// How long after its caller's limit a `debug` that `retrace test` started ends itself: the caller speaks first.
+const ALARM_AFTER_SECS: u32 = 5;
+
 /// The text of `--help`, and of `retrace` with no command.
 fn help() -> String {
     format!("usage: retrace <command>
@@ -686,6 +689,12 @@ fn debug_cmd(a: &[String]) -> i32 {
     }
     // Marked here, so that what this command starts later knows how much of its caller's limit is left.
     tool::since_start();
+    // Started by `retrace test`, whose limit ends this process and what it started. A runner killed with its group keeps
+    // no limit, so this ends itself a little after it; a command typed by hand has none.
+    if let Some(limit) = std::env::var("RETRACE_EXPLAIN_LIMIT").ok().and_then(|v| v.parse::<u32>().ok()) {
+        // SAFETY: alarm(2); SIGALRM keeps its default, which ends the process.
+        unsafe { libc::alarm(limit.saturating_add(ALARM_AFTER_SECS)); }
+    }
     if let Err(e) = check_recording(trace) { return bad_input(&e); }
     if let Err(code) = vm_preflight() { return code; }
     if let Err(code) = host_pin(trace) { return code; }
