@@ -331,6 +331,39 @@ fn a_number_of_three_bytes_that_came_through_a_socket_is_followed_to_its_sender(
     }
 }
 
+/// A number that lies across a multiple of 8 is more than one watchpoint can hold, so its last write is looked for in two pieces. Of one whose halves two lines
+/// wrote, the upper first, the store that was named had the place of one and the bytes of the other: `put_lower, to the high 2 of the 4 bytes of the number`, and
+/// the low two were the line's that had filled the buffer before.
+#[test]
+fn of_a_number_across_two_words_each_half_is_named_with_the_line_that_wrote_it() {
+    for program in BUILDS {
+        for at in ["5", "6", "7"] {
+            let (text, _) = said_of(program, &["astride", at, "305419896"]);
+            assert!(names(&text, "PUT_LOWER") && !names(&text, "BLANK"), "{program} at {at}\n{text}");
+            // Without optimisation each byte is stored by itself, and at 5 and 7 one of the halves lies across the two words too.
+            if at != "6" || program != retrace_guest::BESIDE_O { continue; }
+            let lines: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("retrace:")).map(str::trim).collect();
+            let last = lines.iter().position(|l| l.starts_with("last write: beside::put_lower ")).unwrap_or_else(|| panic!("{program} at {at}\n{text}"));
+            assert!(lines[last].ends_with(", to the low 2 of the 4 bytes of the number"), "{program} at {at}\n{text}");
+            assert!(lines[last + 1].starts_with("the high 2 bytes were last written by beside::put_upper at "), "{program} at {at}\n{text}");
+        }
+    }
+}
+
+/// The three bytes of a packet's length, where the packet starts six bytes into its buffer. One line writes them, in the optimised build with two stores, the third
+/// byte first. The later one was named with that third byte, and for the other two the function of `malloc` that had used the memory before.
+#[test]
+fn of_a_number_of_three_bytes_across_two_words_only_its_own_line_is_named() {
+    for program in BUILDS {
+        for above in ["0", "5"] {
+            let (text, _) = said_of(program, &["packetat", "6", "70001", above]);
+            assert!(names(&text, "PUT_THREE") && !names(&text, "PUT_SEQ"), "{program} {above}\n{text}");
+            let by = if program == retrace_guest::BESIDE_O { " last written by beside::put_three at " } else { " last written by _platform_memmove " };
+            assert!(text.lines().filter(|l| l.contains(" last written by ")).all(|l| l.contains(by)), "{program} {above}\n{text}");
+        }
+    }
+}
+
 /// Where the line that stored the number wrote the byte above it too, and another line that byte once more, the first of them is the one that the number is from.
 /// Both answers ended with `the store does not cover the value`.
 #[test]

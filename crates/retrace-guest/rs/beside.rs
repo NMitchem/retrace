@@ -30,6 +30,8 @@
 //! - `packet`: the length of a packet, three bytes that another line's number follows, is read with that one as four and masked. `pixel`: the same of the colour of
 //!   a pixel, that is stored as four bytes before the fourth is stored again. `shifted`: the same, that two shifts take out of the word.
 //! - `masked`: a word that one line stored is sent through a socket, and its lower three bytes are written as text.
+//! - `astride`: a `u32` in a buffer of bytes, so many bytes in, that one line writes the upper half of and then another the lower. `packetat`: the `packet`, so many
+//!   bytes into its buffer, is copied before it is read.
 //! - `parent`: the id of the parent process, which nothing in the program made. `early`, `made`: the same, and a product, each kept in a variable
 //!   before the assert.
 //! - `got`: the second of the `pair`, that a function takes out of the register and returns; `gotzero`: the same after another function has set it to 0.
@@ -388,6 +390,40 @@ fn put_seq(to: &mut Vec<u8>, n: u8) {
 }
 
 #[inline(never)]
+fn put_three(to: &mut Vec<u8>, n: u32) {
+    to.extend_from_slice(&n.to_le_bytes()[..3]); // PUT_THREE
+}
+
+#[inline(never)]
+fn blank(to: &mut [u8]) {
+    for b in to { *b = 3; } // BLANK
+}
+
+#[inline(never)]
+fn put_upper(to: &mut [u8], n: u32) {
+    to[2..4].copy_from_slice(&((n >> 16) as u16).to_le_bytes()); // PUT_UPPER
+}
+
+#[inline(never)]
+fn put_lower(to: &mut [u8], n: u32) {
+    to[..2].copy_from_slice(&(n as u16).to_le_bytes()); // PUT_LOWER
+}
+
+// Read as they lie: without optimisation `try_into` makes a copy of its own, in two parts.
+#[inline(never)]
+fn four(b: &[u8]) -> u32 {
+    assert!(b.len() >= 4);
+    unsafe { std::ptr::read_unaligned(b.as_ptr() as *const u32) }
+}
+
+// Each of these asserts is in a function of its own: the compiler makes one of two that are alike in one function, and that has the line of neither.
+#[inline(never)]
+fn four_is_wrong(b: &[u8]) { assert_eq!(four(b), 99) }
+
+#[inline(never)]
+fn length_is_wrong(b: &[u8]) { assert_eq!((four(b) & 0xff_ffff).to_string(), "99") }
+
+#[inline(never)]
 fn length(b: &[u8]) -> u32 {
     use std::convert::TryInto;
     u32::from_le_bytes(b[..4].try_into().unwrap()) & 0xff_ffff
@@ -621,6 +657,26 @@ fn main() {
             to.read_exact(&mut p.0).unwrap();
             println!("read");
             assert_eq!(colour(p.word()).to_string(), "99")
+        }
+        "astride" => {
+            let (at, mut b) = (v[0] as usize, vec![0; 32]);
+            blank(&mut b);
+            println!("blank");
+            put_upper(&mut b[at..], v[1]);
+            put_lower(&mut b[at..], v[1]);
+            println!("put");
+            four_is_wrong(&black_box(b)[at..])
+        }
+        "packetat" => {
+            let (at, mut b) = (v[0] as usize, Vec::with_capacity(32));
+            b.resize(at, 3);
+            put_three(&mut b, v[1]);
+            put_seq(&mut b, v[2] as u8);
+            b.extend([0; 12]);
+            println!("put");
+            let b = black_box(&b[at..]).to_vec();
+            println!("copied");
+            length_is_wrong(&black_box(b))
         }
         "parent" => assert_eq!(unsafe { getppid() }, 0), // PARENT
         "early" | "made" => early(&mode, &v),

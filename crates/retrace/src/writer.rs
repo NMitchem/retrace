@@ -147,7 +147,7 @@ impl Exec {
     }
 
     /// The last write before `(n, k)` to the bits `held` of the bytes at `addr`, as `written_before` has it, and where it did not write all of those bits, in
-    /// which of the bytes it did. Leaves the cursor at it.
+    /// which of the bytes it did. Moves the cursor.
     pub(super) fn last_to(&mut self, (n, mut k): (usize, u64), addr: u64, held: Kept) -> Result<(J, Option<Bytes>), String> {
         let (mut n, size) = (n, held.bytes.len() as u64);
         if size > 8 { return Ok((self.written_before(n, k, addr, size)?, None)); }
@@ -163,6 +163,8 @@ impl Exec {
             let lw = if whole { lw } else { narrowed_to(lw, piece, addr, size) };
             let Some((wn, wk)) = at else { return Ok((lw, None)) };
             let store = crate::explain::get_str(&lw, "kind") == Some("store");
+            // The search for the other piece left the cursor at the last write to that one.
+            if !whole { self.cmd_goto(wn as usize, wk, &mut std::io::sink())?; }
             let did = match thread_of(&lw) {
                 Some(thread) if store => self.what_it_did((wn as usize, wk), thread, addr, held)?,
                 _ if whole => self.a_call_wrote((n, k), &lw, addr, held)?.map_or(Did::Write, Did::WriteSome),
