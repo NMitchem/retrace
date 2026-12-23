@@ -1,0 +1,222 @@
+//! Whether the constants that a trace found are all the numbers of the code that a value was made of.
+//!
+//! A value that is made of nothing but the code's own numbers is said to be `computed from` those only where the list has each of them. The number that an
+//! instruction has in itself (the 1 of `x + 1`) is not in a trace, and where it was used once the line shows it; in a loop it was used as often as that ran, and a
+//! list without it (`4 was computed from 0`) is wrong. What this does not know is not whole.
+
+use std::collections::HashMap;
+
+use crate::bits::{self, low};
+use crate::explain::Step;
+use crate::slice::{arithmetic, by_the_code, constants, destination, known_near, result, trace_bits, Constant, Trace};
+
+/// What an instruction does with numbers that no trace lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Own {
+    /// It has none: what it computes is made of its registers.
+    None,
+    /// It has a number of its own: an amount to add, to shift by or to mask with.
+    Number,
+    /// It multiplies, divides or shifts by a register, whose number a trace leaves out where the code has it and it is a power of two.
+    Factor,
+    Unknown,
+}
+
+/// Whether `listed`, the constants that `trace` found, are all the numbers of the code that the value was made of, but for those that an instruction which ran once has
+/// in itself. `zero`: the value is 0.
+pub fn is_whole(steps: &[Step], trace: &Trace, listed: &[u64], zero: bool) -> bool {
+    // An address went into it, or it is made of zeros alone, and what an instruction added to them is all there is to say.
+    if !trace.bases.is_empty() || !zero && listed.iter().all(|&v| v == 0) { return false; }
+    let mut ran: HashMap<u64, usize> = HashMap::new();
+    let (mut long, mut upper) = (false, false);
+    for i in arithmetic(steps, trace) {
+        let word = steps[i].word;
+        // Division by a constant, as a compiler has it: the upper part of a product with a number that is not in the program.
+        long |= word & 0x7f60_0000 == 0x1b20_0000 && word >> 31 == 1;
+        upper |= word & 0xbfc0_fc00 == 0x9340_fc00 && word >> 16 & 0x3f >= 32;
+        let own = match own(word) {
+            Own::Unknown if !trace.kept.contains(&i) => return false,
+            // Four equal bytes are made by one multiplication, by 0x01010101, and each is the byte as it was.
+            Own::Factor if trace.kept.contains(&i) => Own::None,
+            Own::Factor if left_out(steps, trace, i).is_some_and(|out| out.iter().all(|&(r, v)| v == 0 && (listed.contains(&0) || !is_the_codes(steps, i, r)) || v != 0 && listed.contains(&v))) => Own::None,
+            Own::Factor => return false,
+            own => own,
+        };
+        if own == Own::Number && is_a_digit(steps, i, listed) { return false; }
+        if own == Own::Number && changed(steps, trace, i) {
+            let times = ran.entry(steps[i].pc).or_default();
+            *times += 1;
+            if *times > 1 { return false; }
+        }
+    }
+    !(long && upper)
+}
+
+/// The class of `word`, an instruction of integer arithmetic.
+fn own(word: u32) -> Own {
+    let number = |is: bool| if is { Own::Number } else { Own::None };
+    let (amount, extended) = (word >> 10 & 0x3f, word >> 21 & 1 == 1);
+    match word >> 24 & 0x1f {
+        0b1_0001 => number(word >> 10 & 0xfff != 0),
+        0b1_0010 | 0b1_0011 => Own::Number,
+        0b0_1010 => number(amount != 0),
+        0b0_1011 => number(if extended { word >> 10 & 7 != 0 } else { amount != 0 }),
+        // adc and csel; csinc adds 1.
+        0b1_1010 => match word >> 21 & 7 {
+            0b100 => number(word >> 30 & 1 == 0 && word >> 10 & 1 == 1),
+            0b110 if word >> 30 & 1 == 1 => if word >> 16 & 0x1f == 0 { Own::None } else { Own::Unknown },
+            0b110 => match amount { 0b00_0010 | 0b00_0011 | 0b00_1000..=0b00_1011 => Own::Factor, _ => Own::Unknown },
+            _ => Own::Unknown,
+        },
+        0b1_1011 => match word >> 21 & 7 { 0b000 | 0b001 | 0b101 => Own::Factor, _ => Own::Unknown },
+        _ => Own::Unknown,
+    }
+}
+
+/// The numbers that a product or a quotient has of the code and that `trace` leaves out: what is multiplied by a power of two is traced as if it were shifted.
+pub fn factors(steps: &[Step], trace: &Trace) -> Vec<Constant> {
+    let products = trace.trail.iter().filter(|&&i| !trace.kept.contains(&i) && own(steps[i].word) == Own::Factor);
+    let of = |&i: &usize| left_out(steps, trace, i).into_iter().flatten().filter(|&(r, v)| v != 0 && r != 31).map(move |(r, _)| (i, r));
+    let found = |(i, r): (usize, u8)| constants(steps, &trace_bits(steps, i, r, low(bits_of(steps[i].word))));
+    products.flat_map(of).filter_map(|of| match found(of).as_slice() { &[one] => Some(one), _ => None }).collect()
+}
+
+/// Whether the 0 in a register was put there by the code, and no step computed it.
+fn is_the_codes(steps: &[Step], i: usize, r: u8) -> bool {
+    let t = trace_bits(steps, i, r, low(bits_of(steps[i].word)));
+    r == 31 || by_the_code(&t) && arithmetic(steps, &t).is_empty()
+}
+
+fn bits_of(word: u32) -> u32 { if word >> 31 == 1 { 64 } else { 32 } }
+
+/// The registers of a product, a quotient or a shift by a register whose numbers it used and that are not in the trace, or are 0, each with its number. `None` for
+/// an instruction that is not followed.
+fn left_out(steps: &[Step], trace: &Trace, i: usize) -> Option<Vec<(u8, u64)>> {
+    let (word, x) = (steps[i].word, &steps[i].x);
+    let width = bits_of(word);
+    let part = trace.parts.get(&i).copied().unwrap_or(low(width));
+    let (rn, rm) = ((word >> 5 & 31) as u8, (word >> 16 & 31) as u8);
+    let shift = word >> 24 & 0x1f == 0b1_1010 && word >> 10 & 0x3f >= 0b00_1000;
+    let needs = bits::needs(word, steps[i].nzcv, x, part, &mut |r| known_near(steps, i, r))?;
+    Some([rn, rm].into_iter().filter_map(|r| {
+        let v = if r == 31 { 0 } else { x[usize::from(r)] & low(width) };
+        let read = needs.regs.iter().any(|(reg, _)| *reg == r);
+        // Nothing is shifted, and nothing is multiplied by 1.
+        let nothing = if shift && r == rm { v & u64::from(width - 1) == 0 } else { v == 1 };
+        (!nothing && (v == 0 || !read)).then_some((r, v))
+    }).collect())
+}
+
+/// Whether the step made its number of a character of a text, `'7' - '0'`: a list with 55 in it says neither what the text was nor that it was one.
+fn is_a_digit(steps: &[Step], i: usize, listed: &[u64]) -> bool {
+    let c = steps[i].x[(steps[i].word >> 5 & 31) as usize] & low(32);
+    (0x30..=0x39).contains(&c) && listed.contains(&c) && result(steps, i).is_some_and(|n| n & low(32) == c - 0x30)
+}
+
+/// Whether the instruction's own number did something to the bits of the value: a mask can have left them as they were, and a shift can have moved one member of a
+/// struct to where the other was.
+fn changed(steps: &[Step], trace: &Trace, i: usize) -> bool {
+    let word = steps[i].word;
+    let part = trace.parts.get(&i).copied().unwrap_or(u64::MAX);
+    if trace.packed.contains(&i) { return false; }
+    if word & 0x1f80_0000 != 0x1300_0000 && word & 0x1f80_0000 != 0x1200_0000 { return true; }
+    let (first, last) = (word >> 16 & 0x3f, word >> 10 & 0x3f);
+    if word & 0x1f80_0000 == 0x1300_0000 {
+        // An extension of the sign, and the half of a register.
+        if word & 0x6000_0000 == 0 && first == 0 { return false; }
+        if word >> 31 == 1 && trace.kept.contains(&i) && first == 32 && matches!(last, 63 | 31) { return false; }
+    }
+    let before = steps[i].x[(word >> 5 & 31) as usize] & if word >> 31 == 1 { u64::MAX } else { low(32) };
+    destination(word).is_none() || result(steps, i).is_none_or(|after| (after ^ before) & part != 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::a64::Reg;
+    use crate::slice::{trace_back, Live};
+
+    /// A register and what an instruction left in it.
+    type Set = Option<(usize, u64)>;
+
+    /// The steps of `words`, each with what it leaves in a register, and w0 of the end traced back: the constants found, and whether they are all.
+    fn whole(words: &[(u64, u32, Set)]) -> (Vec<u64>, bool) {
+        let mut x = [0u64; 32];
+        x[31] = 0x8000;
+        let mut steps = Vec::new();
+        for &(pc, word, set) in words {
+            steps.push(Step { pc, word, x, nzcv: 0 });
+            if let Some((r, v)) = set { x[r] = v; }
+        }
+        steps.push(Step { pc: 0x5000, word: 0xb900_0020, x, nzcv: 0 }); // str w0, [x1]
+        let t = trace_back(&steps, steps.len() - 1, &[Live { reg: Reg::X(0), lo: 0, hi: 4 }]);
+        let listed: Vec<u64> = constants(&steps, &t).iter().chain(&factors(&steps, &t)).map(|c| c.value).collect();
+        let is = is_whole(&steps, &t, &listed, x[0] & low(32) == 0);
+        (listed, is)
+    }
+
+    fn mov(rd: u32, n: u32) -> u32 { 0x5280_0000 | n << 5 | rd }
+
+    #[test]
+    fn a_number_that_an_instruction_added_once_is_not_missing() {
+        // mov w8, #5; add w0, w8, #1
+        assert_eq!(whole(&[(0, mov(8, 5), Some((8, 5))), (4, 0x1100_0500, Some((0, 6)))]), (vec![5], true));
+        // mov w8, #30; mov w9, #41; add w0, w8, w9
+        assert_eq!(whole(&[(0, mov(8, 30), Some((8, 30))), (4, mov(9, 41), Some((9, 41))), (8, 0x0b09_0100, Some((0, 71)))]), (vec![30, 41], true));
+    }
+
+    #[test]
+    fn a_number_that_an_instruction_added_again_is_missing() {
+        // mov w0, #5; add w0, w0, #1, twice by one instruction, and once by each of two
+        let add = |pc, v| (pc, 0x1100_0400, Some((0, v)));
+        assert_eq!(whole(&[(0, mov(0, 5), Some((0, 5))), add(4, 6), add(4, 7)]), (vec![5], false));
+        assert_eq!(whole(&[(0, mov(0, 5), Some((0, 5))), add(4, 6), add(8, 7)]), (vec![5], true));
+        // lsl w0, w0, #1, which is `* 2`; cinc w0, w0, ne
+        for (word, one, two) in [(0x531f_7800, 10, 20), (0x1a80_0400, 6, 7)] {
+            assert_eq!(whole(&[(0, mov(0, 5), Some((0, 5))), (4, word, Some((0, one))), (4, word, Some((0, two)))]), (vec![5], false), "{word:#x}");
+        }
+        // and w0, w0, #0xff, which did nothing: mov w8, #7; add w0, w0, w8, twice
+        let (mask, sum) = (|v| (4, 0x1200_1c00, Some((0, v))), |v| (8, 0x0b08_0000, Some((0, v))));
+        assert_eq!(whole(&[(0, mov(0, 5), Some((0, 5))), (1, mov(8, 7), Some((8, 7))), mask(5), sum(12), mask(12), sum(19)]), (vec![5, 7], true));
+        // lsr w0, w0, #1, twice: 20 / 2 / 2
+        assert!(!whole(&[(0, mov(0, 20), Some((0, 20))), (4, 0x5301_7c00, Some((0, 10))), (4, 0x5301_7c00, Some((0, 5)))]).1);
+    }
+
+    #[test]
+    fn a_character_of_a_number_is_none() {
+        // mov w8, #55; sub w0, w8, #48: '7' - '0'; and of 58, which is no digit
+        assert_eq!([55, 58].map(|c| whole(&[(0, mov(8, c), Some((8, c.into()))), (4, 0x5100_c100, Some((0, u64::from(c) - 48)))]).1), [false, true]);
+    }
+
+    #[test]
+    fn a_list_of_zeros_says_nothing_of_a_number() {
+        // mov w0, #0; add w0, w0, #1
+        assert_eq!(whole(&[(0, mov(0, 0), Some((0, 0))), (4, 0x1100_0400, Some((0, 1)))]), (vec![0], false));
+    }
+
+    #[test]
+    fn a_factor_that_no_trace_lists_is_listed_or_missing() {
+        // mov w8, #640; mov w9, #480; mul w8, w8, w9; mov w9, #4; mul w0, w8, w9: by a power of two, it is traced as a shift
+        let of = |m: u64| whole(&[(0, mov(8, 640), Some((8, 640))), (4, mov(9, 480), Some((9, 480))), (8, 0x1b09_7d08, Some((8, 307200))), (12, mov(9, m as u32), Some((9, m))), (16, 0x1b09_7d00, Some((0, 307200 * m)))]);
+        assert_eq!([of(3), of(4), of(1)], [(vec![640, 480, 3], true), (vec![640, 480, 4], true), (vec![640, 480], true)]);
+        // mov w8, #5; str wzr, [sp]; ldr w9, [sp]; mul w0, w8, w9: 0 was not computed from 5
+        assert_eq!(whole(&[(0, mov(8, 5), Some((8, 5))), (4, 0xb900_03ff, None), (8, 0xb940_03e9, Some((9, 0))), (12, 0x1b09_7d00, Some((0, 0)))]), (vec![5], false));
+        // mov w8, #5; mov w9, #3; lsl w0, w8, w9
+        assert_eq!(whole(&[(0, mov(8, 5), Some((8, 5))), (4, mov(9, 3), Some((9, 3))), (8, 0x1ac9_2100, Some((0, 40)))]), (vec![5, 3], true));
+    }
+
+    #[test]
+    fn a_number_that_the_compiler_divides_by_is_none_of_the_programs() {
+        // mov w8, #700; mov w9, #0x4925; movk w9, #0x2492, lsl #16; umull x8, w8, w9; lsr x0, x8, #32
+        let nine = 0x2492_4925u64;
+        assert!(!whole(&[(0, mov(8, 700), Some((8, 700))), (4, mov(9, 0x4925), Some((9, 0x4925))), (8, 0x72a4_9249, Some((9, nine))), (12, 0x9ba9_7d08, Some((8, 700 * nine))), (16, 0xd360_fd00, Some((0, (700 * nine) >> 32)))]).1);
+    }
+
+    #[test]
+    fn what_is_not_known_is_not_whole() {
+        assert_eq!([0x1a08_0108, 0x9bc9_7d08, 0x1ac9_4108, 0xf840_8420].map(own), [Own::Unknown; 4], "adc, umulh, crc32b, ldr with a new base");
+        assert_eq!([0x0b09_0108, 0x4b09_0108, 0x5ac0_1108, 0x1a89_1108].map(own), [Own::None; 4], "add, sub, clz, csel");
+        assert_eq!([0x0b08_0508, 0x0b29_4108, 0x0b29_4508, 0x1a89_1508].map(own), [Own::Number, Own::None, Own::Number, Own::Number], "add of w8 * 2, add of w9, of w9 * 2, csinc");
+        assert_eq!([0x1b09_2908, 0x1b09_a908, 0x1ac9_0908, 0x1ac9_2508].map(own), [Own::Factor; 4], "madd, msub, udiv, lsr");
+    }
+}

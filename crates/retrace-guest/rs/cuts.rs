@@ -31,6 +31,18 @@
 //   cuts amid     201, stored in 8 bytes (CODE) of which the ones above it were then written by themselves (REST), and moved as one word
 //   cuts odd      8, the upper part (UPPER) of 2101, which is 2100 with its lowest bit set (ODD): nothing says that it was one number
 //   cuts cast     223695, the lower half (CAST) of a product, in a u64
+//   cuts wide     298 (WIDE), the first of two numbers in a register, as text
+//   cuts argb     2100 (TIMES), put below another byte (ARGB) and taken out by a mask (RGB), as text
+//   cuts length   300, the last three of four bytes in the order of the network (LENGTH), as text
+//   cuts total    156, the sum (TOTAL) of an array in the code
+//   cuts cost     3900, of pairs of numbers in the code (COST)
+//   cuts hidden   the same sum, where the compiler does not see the array
+//   cuts mean     5, the mean (MEAN) of three numbers in the code
+//   cuts tries    4, counted up by a function that ran four times (AGAIN)
+//   cuts parsed   30, of a text in the code (PARSED)
+//   cuts price    255, an entry of a table that a number in memory chose, three times (PRICE)
+//   cuts packed   9, the last byte of an entry of a table, three times (PACKED)
+//   cuts above    100, a number in memory and one of an array in the code (ABOVE)
 use std::hint::black_box;
 
 #[repr(C)] #[derive(Clone, Copy)] struct Sum { all: u64, other: u64 }
@@ -84,6 +96,14 @@ fn pause() { println!("."); } // a system call
 #[inline(never)] fn length(h: &[u8; 4]) -> u32 { u32::from_be_bytes(*h) & 0xff_ffff } // LENGTH
 #[inline(never)] fn total(v: &[u64]) -> u64 { v.iter().sum() } // TOTAL
 #[inline(never)] fn cost(v: &[(u64, u64)]) -> u64 { v.iter().map(|(n, each)| n * each).sum() } // COST
+#[inline(never)] fn mean(v: &[u64]) -> u64 { v.iter().sum::<u64>() / v.len() as u64 } // MEAN
+#[inline(never)] fn again(n: u32) -> u32 { n + 1 } // AGAIN
+#[inline(never)] fn parsed(s: &str) -> u32 { s.parse().unwrap() } // PARSED
+#[inline(never)] fn price(kind: &usize, n: u64) -> u64 { PRICES[*kind] * n } // PRICE
+#[inline(never)] fn above(n: &u64, v: &[u64]) -> u64 { *n + v[0] } // ABOVE
+static PRICES: [u64; 4] = [30, 41, 85, 12];
+static PACKS: [u32; 3] = [257, 515, 772];
+#[inline(never)] fn packed(kind: &usize) -> u32 { (black_box(PACKS[*kind]) & 0xff) * 3 } // PACKED
 
 fn main() {
     let mode = std::env::args().nth(1).unwrap();
@@ -128,6 +148,13 @@ fn main() {
         "length" => { let h = black_box([7u8, 0, 1, 44]); pause(); let text = length(black_box(&h)).to_string(); pause(); assert_eq!(text, "x", "the length"); return }
         "total" => { let n = black_box(total(&[30, 41, 85])); pause(); assert_eq!(n, 5, "the total"); return }
         "cost" => { let n = black_box(cost(&[(2, 450), (3, 1000)])); pause(); assert_eq!(n, 5, "the cost"); return }
+        "hidden" => { let n = black_box(total(black_box(&[30, 41, 85]))); pause(); assert_eq!(n, 5, "the total"); return }
+        "mean" => { let n = black_box(mean(black_box(&[3, 4, 8]))); pause(); assert_eq!(n, 6, "the mean"); return }
+        "tries" => { let mut n = black_box(0); for _ in 0..black_box(4) { n = again(n); } let n = black_box(n); pause(); assert_eq!(n, 5, "the tries"); return }
+        "parsed" => { let n = black_box(parsed(black_box("timeout=30").split('=').nth(1).unwrap())); pause(); assert_eq!(n, 5, "the timeout"); return }
+        "price" => { let kind = black_box(2); pause(); let n = black_box(price(&kind, 3)); pause(); assert_eq!(n, 5, "the price"); return }
+        "packed" => { let kind = black_box(1); pause(); let n = black_box(packed(&kind)); pause(); assert_eq!(n, 5, "the pack"); return }
+        "above" => { let n = black_box(10); pause(); let n = black_box(above(&n, black_box(&[90, 1]))); pause(); assert_eq!(n, 5, "the sum"); return }
         _ => panic!("no such mode: {}", mode),
     };
     let row = black_box(row);

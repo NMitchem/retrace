@@ -24,6 +24,7 @@ mod tool;
 mod runner;
 mod slice;
 mod unwind;
+mod whole;
 mod lldbcmd;
 
 /// Where the bug banner sends a report.

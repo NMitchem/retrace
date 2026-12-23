@@ -218,7 +218,7 @@ pub fn le(bytes: &[u8]) -> Option<u64> {
 
 /// The run of text among the inputs that spells `num`, and the address of its first byte. The inputs must be one contiguous run of
 /// memory: text beside an unrelated input is a number computed from both, not a parse.
-fn parsed(inputs: &[(Input, Vec<u8>)], num: &Num) -> Option<(String, u64)> {
+pub fn parsed(inputs: &[(Input, Vec<u8>)], num: &Num) -> Option<(String, u64)> {
     let runs = joined(&inputs.iter().map(|(i, _)| *i).collect::<Vec<_>>());
     let &[(start, len)] = runs.as_slice() else { return None };
     if len > 4096 { return None; }

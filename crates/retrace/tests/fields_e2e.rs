@@ -42,10 +42,11 @@ fn marker_line(file: &str, marker: &str) -> u64 {
 impl Answer {
     fn text(&self) -> String { self.text.join("\n") }
 
-    /// `origin.steps` in words: the kind and the value of each, and what it was computed from.
+    /// `origin.steps` in words: the kind and the value of each, and what it was computed from, with `constants` last where there were some that are not listed.
     fn steps(&self) -> Vec<String> {
         self.op["origin"]["steps"].as_array().into_iter().flatten().map(|s| {
-            let from: Vec<&str> = s["inputs"].as_array().into_iter().flatten().map(|i| i["value"].as_str().unwrap()).collect();
+            let unlisted = (s["unlisted_constants"] == true).then_some("constants");
+            let from: Vec<&str> = s["inputs"].as_array().into_iter().flatten().map(|i| i["value"].as_str().unwrap()).chain(unlisted).collect();
             format!("{} {}{}", s["kind"].as_str().unwrap(), s["value"].as_str().or(s["text"].as_str()).unwrap(), if from.is_empty() { String::new() } else { format!(" from {}", from.join(", ")) })
         }).collect()
     }
@@ -844,15 +845,73 @@ fn a_number_in_three_bytes_that_were_turned_round_is_made_of_those() {
     }
 }
 
+/// The first step of a mode in each build is `steps`, at `line`.
+fn listed(mode: &str, steps: [&str; 2], line: &str) -> Vec<(&'static str, Answer)> {
+    let answers: Vec<_> = BOTH_CUTS.into_iter().filter_map(|(build, program)| Some((build, explained(program, mode)?))).collect();
+    for ((build, a), step) in answers.iter().zip(steps) {
+        assert_eq!(a.steps()[0], step, "{build}: {}", a.text());
+        assert_eq!(a.lines_of_steps()[0], [marker_line(CUTS, line)], "{build}: {}", a.text());
+    }
+    answers
+}
+
 /// The numbers of an array that is written in the code are what a sum over it is made of, whether a `for` loop goes through them or an iterator counts up to each. It was
-/// said to be made of the 0 that the sum starts with. An optimised build adds them up itself.
+/// said to be made of the 0 that the sum starts with, which the optimised build has in its list too. That adds up a sum over an array that it knows by itself. The length
+/// of the array went into a mean.
 #[test]
 fn a_sum_over_an_array_in_the_code_is_made_of_its_numbers() {
-    for (mode, sum, of, line) in [("total", "156", "30, 41, 85", "TOTAL"), ("cost", "3900", "2, 450, 3, 1000", "COST")] {
-        let Some(a) = explained(retrace_guest::CUTS, mode) else { return };
-        assert_eq!(a.steps(), [format!("computed {sum} from {of}")], "{}", a.text());
-        assert_eq!(a.lines_of_steps(), [[marker_line(CUTS, line)]], "{}", a.text());
-        let Some(a) = explained(retrace_guest::CUTS_O, mode) else { return };
-        assert_eq!(a.steps(), [format!("constant {sum}")], "{}", a.text());
+    let Some(a) = explained(retrace_guest::CUTS, "cost") else { return };
+    assert_eq!((a.steps(), a.lines_of_steps()), (vec!["computed 3900 from 2, 450, 3, 1000".into()], vec![vec![marker_line(CUTS, "COST")]]), "{}", a.text());
+    let Some(a) = explained(retrace_guest::CUTS_O, "cost") else { return };
+    assert_eq!(a.steps(), ["constant 3900"], "{}", a.text());
+    for mode in ["total", "hidden"] { listed(mode, ["computed 156 from 30, 41, 85", "computed 156 from 0, 30, 41, 85"], "TOTAL"); }
+    listed("mean", ["computed 5 from 3, 3, 4, 8", "computed 5 from 3, 0, 3, 4, 8"], "MEAN");
+}
+
+/// What an instruction adds is in no list, and one that ran four times added 4: a list of the 0 that it was added to was no answer. A list of constants is given only
+/// where it is whole.
+#[test]
+fn a_number_that_was_counted_up_has_no_list() {
+    for (build, a) in listed("tries", ["computed 4 from constants"; 2], "AGAIN") {
+        assert!(a.text().contains("retrace:   4 was computed from constants in the code at "), "{build}: {}", a.text());
+        assert_eq!(a.op["origin"]["steps"][0]["inputs"], serde_json::json!([]), "{build}: {}", a.op);
+    }
+}
+
+/// A number of a text in the code is of its digits, as one of a text in memory is, and not of the 10 that it was multiplied by. The text was written by nothing.
+#[test]
+fn a_number_of_a_text_in_the_code_was_parsed() {
+    for (build, a) in listed("parsed", ["parsed 30"; 2], "PARSED") {
+        assert!(a.text().contains("retrace:   parsed from the text \"30\" in "), "{build}: {}", a.text());
+        assert_eq!(a.steps().len(), 1, "{build}: {}", a.text());
+    }
+}
+
+/// An index is none of the numbers that a number was made of: the entry of the table is, with what chose it. The chase goes on with the index, which is as often what
+/// was wrong.
+#[test]
+fn an_entry_of_a_table_is_listed_with_what_chose_it() {
+    for (build, a) in listed("price", ["computed 255 from 85"; 2], "PRICE") {
+        let entry = &a.op["origin"]["steps"][0]["inputs"][0];
+        assert_eq!((&entry["table"], entry["function"].as_str(), entry["chosen_by"][0]["value"].as_str()), (&serde_json::json!(true), Some("cuts::price"), Some("2")), "{build}: {entry}");
+        let said = format!("255 was computed from 85, an entry of a table in the code of cuts::price, chosen by 2 (8 bytes at {}), at ", entry["chosen_by"][0]["address"].as_str().unwrap());
+        assert!(a.text().contains(&said), "{build}: {said}\n{}", a.text());
+        assert_eq!(a.steps()[1..], ["constant 2"], "{build}: {}", a.text());
+    }
+}
+
+/// What an entry is a part of is said right after it: `3, the low byte of 515, an entry of a table`, and not after its index.
+#[test]
+fn an_entry_that_is_a_part_says_so_before_its_index() {
+    for (build, a) in listed("packed", ["computed 9 from 3"; 2], "PACKED") {
+        assert!(a.text().contains("9 was computed from 3, the low byte of 515, an entry of a table in the code of cuts::packed, chosen by 1 ("), "{build}: {}", a.text());
+    }
+}
+
+/// Beside a number from memory the code's own are not listed, and where one was loaded from an array the line says that there was one.
+#[test]
+fn a_number_that_was_loaded_from_the_code_is_said_to_be_beside_one_from_memory() {
+    for (build, a) in listed("above", ["computed 100 from 10, constants"; 2], "ABOVE") {
+        assert!(a.text().contains("retrace:   100 was computed from 10, and constants in the code, at "), "{build}: {}", a.text());
     }
 }
