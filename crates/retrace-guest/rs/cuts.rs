@@ -78,6 +78,7 @@ fn pause() { println!("."); } // a system call
 #[inline(never)] fn status(p: &Parts) -> u16 { p.a } // STATUS
 #[inline(never)] fn odd(n: &u32) -> u32 { *n | 1 } // ODD
 #[inline(never)] fn cast(s: &Sum) -> Row { Row { id: 1, n: s.all as u32 as u64 } } // CAST
+#[inline(never)] extern "C" fn wide(key: u64) -> u64 { key as u32 as u64 } // WIDE
 
 fn main() {
     let mode = std::env::args().nth(1).unwrap();
@@ -117,6 +118,7 @@ fn main() {
         "amid" => { let mut p = black_box(Parts { a: 9, b: 9, c: 9 }); code(&mut p, &black_box(200)); rest(&mut p); pause(); let all = black_box([Parts { a: 1, b: 1, c: 1 }, p, Parts { a: 3, b: 3, c: 3 }, Parts { a: 4, b: 4, c: 4 }]); let all = black_box(all); let text = status(&all[1]).to_string(); pause(); assert_eq!(text, "x", "the first"); return }
         "odd" => { let n = black_box(times(black_box(700), black_box(3))); pause(); let n = black_box(odd(black_box(&n))); let n = black_box(upper(black_box(&n))); pause(); assert_eq!(n, 5, "without the byte"); return }
         "cast" => cast(&s),
+        "wide" => { let key = black_box(black_box(0u64) << 32 | black_box(298)); pause(); let text = wide(bump(key)).to_string(); pause(); assert_eq!(text, "x", "the first"); return }
         _ => panic!("no such mode: {}", mode),
     };
     let row = black_box(row);

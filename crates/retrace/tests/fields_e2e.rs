@@ -809,3 +809,13 @@ fn the_upper_part_of_a_number_that_was_changed_below_it_is_followed_to_the_numbe
 fn a_number_that_was_cast_to_half_of_its_width_is_followed_whole() {
     cut("cast", &[("223695 is the low 4 bytes of 12885125583", Some((CUTS, "CAST"))), ("last write: cuts::fill", Some((CUTS, "FILL"))), ("12885125583 was computed from 2 values", Some((CUTS, "FILL")))]);
 }
+
+/// A number that was cut out of a sum of 8 bytes and widened again, with a 0 above it before the cut: the cut made the zeros of the wider one, and not what lay there.
+#[test]
+fn a_number_that_was_cut_and_widened_takes_nothing_from_the_field_above_it() {
+    for (build, program) in BOTH_CUTS {
+        let Some(a) = explained(program, "wide") else { return };
+        assert_eq!(a.steps()[..2], ["formatted 299", "computed 299 from 298"], "{build}: {}", a.text());
+        assert_eq!(a.lines_of_steps()[1], [marker_line(CUTS, "BUMP")], "{build}: {}", a.text());
+    }
+}

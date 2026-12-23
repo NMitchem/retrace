@@ -2509,11 +2509,14 @@ impl Walk<'_> {
         if d.from == 0 && d.value == self.n.abs && !d.read {
             if let Some(places) = self.compared(d) { return places; }
         }
+        let told = d.read;
         loop {
             let whole = d.from == 0 && d.value == self.n.abs;
             if whole && near.is_none() { *near = Some((d.at, d.reg)); }
-            let bits = self.width(d);
+            let mut bits = self.width(d);
             let made = self.made(d.at, d.reg, bits);
+            // A copy of 4 bytes made the zeros above them itself: what was there before is not the number's, and can have been 0 too.
+            if matches!(made, Some(Held::Step(j)) if self.cut_to_a_word(j, d, bits)) { (bits, d) = (32, Digits { bits: 32, read: true, ..d }); }
             let here = |held| vec![HeldIn { held, bits: d.read.then_some(bits), near: None }];
             // The number is somewhere only as whole bytes.
             let whole = whole && bits.is_multiple_of(8);
@@ -2525,7 +2528,8 @@ impl Walk<'_> {
             };
             if whole && self.is_result(j, bits, d.read) {
                 match self.origin(j, d) {
-                    Origin::At(earlier) => d = earlier,
+                    // Of fewer than those 4 bytes the code has not said that they are all of the number.
+                    Origin::At(earlier) => d = Digits { read: earlier.read && (told || earlier.bits >= 32), ..earlier },
                     Origin::Found(places) => return places,
                     Origin::Here => return here(Held::Step(j)),
                     Origin::Unknown => return Vec::new(),
@@ -2627,6 +2631,11 @@ impl Walk<'_> {
         let (Some(v), size) = (result(self.steps, j), width_of(self.steps[j].word)) else { return false };
         let own = u64::from(bits / 8);
         self.n.holds(v, size) || own < size && self.n.holds(v, own) && (read || destination(self.steps[j].word).is_some_and(|rd| !self.goes_on(j + 1, rd, bits)))
+    }
+
+    /// Whether only the low 4 bytes of what step `j` left are in the low `bits` of the register of `d`, and all of the number in those.
+    fn cut_to_a_word(&self, j: usize, d: Digits, bits: u32) -> bool {
+        bits > 32 && d.value <= low(32) && trace_bits(self.steps, d.at, d.reg, low(bits)).parts.get(&j) == Some(&low(32))
     }
 
     /// The register that step `j` left some of the low bits of, which are the number, where it cut off another that lies above it. A step that cut the number
@@ -5670,6 +5679,22 @@ mod tests {
                 .then(0x1b0a_810a, &[(10, m << 16 | 12)]).then(0xb000_000b, &[(11, 0x5000)]).then(0x9104_016b, &[(11, 0x5100)]).then(0x8b2a_256b, &[(11, 0x5118)]);
             assert_eq!([(0x3940_056a, 0), (0x3940_016a, 1)].map(|(load, place)| held_pair(two.clone().then(load, &[]), place, 12)), [Some(Held::Step(1)); 2], "12 beside {m}");
         }
+    }
+
+    #[test]
+    fn a_cut_to_4_bytes_leaves_the_zeros_that_were_above_them_behind() {
+        // ldr w8, [x1]; ldr w9, [x1, #4]; orr x0, x8, x9, lsl #32; add x0, x0, #2
+        let sum = Seq::new(&[(1, 0x9000)]).then(0xb940_0028, &[(8, 55)]).then(0xb940_0429, &[(9, 0)]).then(0xaa09_8100, &[(0, 55)]).then(0x9100_0800, &[(0, 57)]);
+        // mov x8, x0; mov w10, #10; udiv x11, x8, x10; msub x12, x11, x10, x8; orr w0, w12, #0x30: the last digit of a u64
+        let digit = |s: Seq| {
+            let s = s.then(0xaa00_03e8, &[(8, 57)]).then(0x5280_014a, &[(10, 10)]).then(0x9aca_090b, &[(11, 5)]).then(0x9b0a_a16c, &[(12, 7)]).then(0x321c_0580, &[(0, 0x37)]);
+            let w = s.end();
+            let t = trace_back(&w, w.len() - 1, &[Live { reg: X(0), lo: 0, hi: 1 }]);
+            held(&w, &t, &num(57), 0, Of::Character).map(|p| (p.held, p.bits))
+        };
+        assert_eq!(digit(sum.clone()), Some((Held::Step(3), Some(64))));
+        // mov w0, w0; and x0, x0, #0xffffffff
+        for cut in [0x2a00_03e0, 0x9240_7c00] { assert_eq!(digit(sum.clone().then(cut, &[(0, 57)])), Some((Held::Step(3), Some(32))), "{cut:#x}"); }
     }
 
     #[test]
