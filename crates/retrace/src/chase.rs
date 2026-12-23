@@ -448,6 +448,8 @@ fn follow<W: Write>(visit: &mut Visit, asked: (usize, u64), first: &Origin, mut 
                 Ok(found) => {
                     let mut leg = here.leg(found, addr, followed.bytes())?;
                     leg.last_write = followed.written(leg.last_write);
+                    // The bytes in their other order are no number, which could be followed on.
+                    if followed.is_round() { leg.point = None; }
                     let wider = went.wider.take();
                     // Where the step is known that took it, that one is named.
                     if wider.as_ref().is_some_and(|wider| went.taken.iter().any(|taken| wider.says(taken.named()))) { went.taken.clear(); }
@@ -1536,7 +1538,8 @@ pub(super) fn print_writer<W: Write>(out: &mut W, lw: &J, ty: &str, (sn, sk): (u
             let at = stored_at(lw);
             line(out, format_args!("retrace:   last write: {at} on thread {thread}, ({sn}, {sk}){}{}", low_of(lw), part_of(lw)))?;
             print_rest(out, lw)?;
-            let dec = |key: &str| get_str(lw, key).and_then(bytes_of_hex).and_then(|b| decode_value(&b, ty));
+            let in_order = |mut bytes: Vec<u8>| { if writer::in_network_order(lw) { bytes.reverse(); } bytes };
+            let dec = |key: &str| get_str(lw, key).and_then(bytes_of_hex).and_then(|b| decode_value(&in_order(b), ty));
             if let Some(after) = dec("value_after") {
                 let before = dec("value_before").map_or(String::new(), |b| format!(" (before: {b})"));
                 line(out, format_args!("retrace:     value after: {after}{before}"))?;

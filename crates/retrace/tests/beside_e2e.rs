@@ -298,7 +298,9 @@ fn a_number_without_a_type_that_was_stored_byte_by_byte_names_the_stores() {
         assert!(text.contains("beside::push_each at ") && text.contains(&format!("beside.rs:{}", marker_line("PUSH_HIGH"))), "{program}\n{text}");
         let (text, _) = said_of(program, &["length", "300"]);
         assert!(NOT_FOLLOWED.iter().all(|said| !text.contains(said)), "{program}\n{text}");
-        assert!(says(&text, "last write: beside::put_length ", "LENGTH_LOW") && says(&text, "the low byte was last written by beside::put_length ", "LENGTH_HIGH"), "{program}\n{text}");
+        assert!(says(&text, "last write: beside::put_length ", "LENGTH_LOW") && says(&text, "the high byte was last written by beside::put_length ", "LENGTH_HIGH"), "{program}\n{text}");
+        // They lie in memory with the highest first, so the last one that was stored is the low byte, and before it the number was 256.
+        assert!(text.contains(", to the low byte of the 2 bytes of the number") && text.contains("value after: 300 (before: 256)"), "{program}\n{text}");
     }
 }
 
