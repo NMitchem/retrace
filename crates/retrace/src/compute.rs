@@ -322,7 +322,7 @@ impl Settled {
         let shown = |g: Given| match g.source {
             // Its sign is the expected number's.
             _ if g.expected => g,
-            Source::Memory(input) if !f.is_text() => Given { shown: made::show(&g.bytes, self.sign_of(steps, &input, f), input.float, false), ..g },
+            Source::Memory(input) if !f.is_text() => Given { shown: made::show(&g.bytes, self.sign_of(steps, &input, f).or(self.word(&g).map(|_| false)), input.float, false), ..g },
             Source::Constant { at, .. } if !f.is_text() && f.what != What::Float && !self.constants.iter().any(|c| c.at == at && c.float) => {
                 let told = slice::signed_by(steps, &self.trace, at, &self.origin(steps, &g), false);
                 Given { shown: made::show(&g.bytes, told.or(f.signed_as(g.bytes.len())).or(self.word(&g).map(|_| false)), false, false), ..g }
@@ -588,6 +588,12 @@ impl Exec {
         let bytes = &met.word.to_le_bytes()[..met.size as usize];
         let of = |kept: u32| Word::new(bytes, Bits { first: 0, width: kept }, None, false);
         let Some(word) = of(met.kept) else { return Ok(Another::None) };
+        // What was kept, with its sign in more bits, is another number than that, which the step made of it.
+        if met.kept < f.width() && f.word() >> met.kept != 0 && f.signed != Some(true) { return Ok(Another::None); }
+        let how = match how {
+            cuts::How::Counted { load, addr } => if self.put_together(w, load, addr, met.kept)? { cuts::How::Unknown } else { cuts::How::One },
+            how => how,
+        };
         let place = match met.at {
             _ if said => None,
             cuts::At::LaterLoad => narrow,
@@ -598,7 +604,7 @@ impl Exec {
             cuts::How::Apart => return Ok(Another::None),
             // How the word was written says whether it was one number.
             cuts::How::Loaded(_) => { went.wider = taken; return Ok(Another::None); }
-            cuts::How::One | cuts::How::Unknown => if let Some(taken) = taken { went.taken = vec![taken]; went.say_taken(out)?; }
+            _ => if let Some(taken) = taken { went.taken = vec![taken]; went.say_taken(out)?; }
         }
         if how == cuts::How::Unknown {
             // What was kept can be fewer bits than its bytes have, or more than the number needs.
@@ -627,6 +633,24 @@ impl Exec {
             return Ok(Some(Narrow { n: s.n, thread, at: self.place(&w, s.k)?, kept: if s.addr == lo { 8 * bytes as u32 } else { width } }));
         }
         Ok(None)
+    }
+
+    /// Whether the word that the load at step `load` read, some of it at `addr`, was written as two numbers: by more than one store, or by one of a register in which
+    /// the lowest `width` bits and what is above them were put together.
+    fn put_together(&mut self, w: &Window, load: usize, addr: u64, width: u32) -> Result<bool, String> {
+        let Some((lo, bytes)) = slice::loaded_with(&w.steps[load], addr, 1).filter(|(_, bytes)| *bytes <= 8) else { return Ok(false) };
+        let word = self.read_there(w, &[(w.k(load), lo, bytes)])?.remove(0);
+        let (lw, part) = match self.last_to((w.n, w.k(load)), lo, super::Kept::from(word.as_slice())) {
+            Ok(found) => found,
+            Err(why) if why.starts_with(super::TOO_FAR) => return Err(why),
+            Err(_) => return Ok(false),
+        };
+        if part.is_some() { return Ok(true); }
+        let (Some("store"), Some((n, k)), Some(thread)) = (crate::explain::get_str(&lw, "kind"), position_of(&lw), thread_of(&lw)) else { return Ok(false) };
+        let (k0, steps) = self.chase_window(n as usize, k, thread)?;
+        let i = (k - k0) as usize;
+        let Some(Live { reg: Reg::X(reg), lo: 0, .. }) = slice::stored(&steps[i], lo, bytes) else { return Ok(false) };
+        Ok(cuts::made(&steps, i, reg, low(width), low(8 * bytes as u32) & !low(width)) == cuts::How::Apart)
     }
 
     /// Whether the store at `p` wrote the `width` bits that are followed with more above them, which were not put there apart from them.

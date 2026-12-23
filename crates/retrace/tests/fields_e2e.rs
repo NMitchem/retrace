@@ -289,8 +289,8 @@ fn computed_from(mode: &str, value: &str, lines: [&[&str]; 2], inputs: [(&str, &
     }
 }
 
-/// A sum of which only the lowest byte was kept, 201 of 457, is said to be that, and 457 is 500 less 43. In the optimised build the 500 was copied with what lies
-/// beside it, sixteen bytes at a time, so nothing says that all of the 457 is one number: its lowest byte is followed on, to that of the 500, which is 244.
+/// A sum of which only the lowest byte was kept, 201 of 457, is said to be that, and 457 is 500 less 43. The optimised build subtracts in four bytes, as it does
+/// where a shorter number lies beside others, so nothing says that all of the 457 is one number: its lowest byte is followed on, to that of the 500, which is 244.
 #[test]
 fn a_number_that_was_made_shorter_is_said_to_be_the_low_byte_of_the_sum() {
     let sums = [("457 was computed from 500", "computed 457 from 500"), ("201 was computed from 244, the low byte of 500,", "computed 201 from 244")];
@@ -715,4 +715,30 @@ fn a_load_of_the_last_byte_is_said_to_have_read_that() {
 #[test]
 fn a_number_in_a_text_that_was_cut_is_said_at_the_cut_and_followed_whole() {
     cut("written", &[("223695 is the low 4 bytes of 12885125583", Some((CUTS, "PACK"))), ("12885125583 was computed from 2 values", Some((CUTS, "MADE")))]);
+}
+
+/// The last byte of a product of four bytes, whose operands were read whole: the product is what is followed.
+#[test]
+fn a_byte_of_a_product_of_four_bytes_is_one_of_it() {
+    cut("byte", &[("52 is the low byte of 2100", Some((CUTS, "BYTE"))), ("2100 was computed from 2 values", Some((CUTS, "TIMES")))]);
+}
+
+/// A lower half that was widened with its sign is another number than the half: only the half is said to be one.
+#[test]
+fn a_half_that_was_widened_with_its_sign_is_the_one_that_is_a_part() {
+    for (build, program) in BOTH_CUTS {
+        let Some(a) = explained(program, "signed") else { return };
+        assert!(a.text().contains("18446744073709551609 was computed from -7, the low 4 bytes of 8589934585, at "), "{build}: {}", a.text());
+        assert!(!a.text().contains("18446744073709551609 is the low"), "{build}: {}", a.text());
+    }
+}
+
+/// A word of two numbers that was counted up is not said to be one: its lower half is followed, with the word beside it. A part has no sign.
+#[test]
+fn a_word_that_was_counted_up_can_be_two_numbers() {
+    for (build, program) in BOTH_CUTS {
+        let Some(a) = explained(program, "bumped") else { return };
+        assert!(a.text().contains("retrace:   5 was computed from 4, the low 4 bytes of 12884901892, at "), "{build}: {}", a.text());
+        assert!(!a.text().contains("12884901893 was computed"), "{build}: {}", a.text());
+    }
 }

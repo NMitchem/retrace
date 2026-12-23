@@ -265,7 +265,7 @@ pub fn written(step: &Step) -> Option<(u64, u64)> {
 
 /// The general register a word writes that `result` reads: the destination of an arithmetic word, a move or a single-register
 /// load; the base register of a load or store that updates it. `None` when it has no such register.
-fn destination(word: u32) -> Option<u8> {
+pub(crate) fn destination(word: u32) -> Option<u8> {
     let insn = decode(word);
     let rd = match &insn {
         Insn::Load { base, .. } | Insn::Store { base, .. } if writes_back(&insn) => *base,
@@ -1764,7 +1764,10 @@ fn above_in(steps: &[Step], at: usize, reg: u8, (lower, upper): (u64, u64), dept
 }
 
 /// Whether the word is a sum, a product, a quotient or a shift by a register in 8 bytes, which a compiler has only for a number of as many.
-fn calculates(word: u32) -> bool { word >> 31 == 1 && (matches!(word >> 24 & 0x1f, 0b1_0001 | 0b0_1011 | 0b1_1011) || word & 0x5fe0_0000 == 0x1ac0_0000) }
+fn calculates(word: u32) -> bool { word >> 31 == 1 && arithmetic_word(word) }
+
+/// The same in 4 bytes or 8.
+pub(crate) fn arithmetic_word(word: u32) -> bool { matches!(word >> 24 & 0x1f, 0b1_0001 | 0b0_1011 | 0b1_1011) || word & 0x5fe0_0000 == 0x1ac0_0000 }
 
 /// How many of the `most` bytes from byte `lo` of `reg` on, just before step `at`, a number is in that `holds` says a size holds: the fewest that do, whose
 /// bits are its own, and those above that can be of one number with them (`one_with`). `None` where no size does.

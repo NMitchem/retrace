@@ -7,7 +7,7 @@
 use crate::a64::{decode, effective_address, lane_move, writes_back, Insn, Reg};
 use crate::bits::{low, needs};
 use crate::explain::{computes_x, laid_out, Step};
-use crate::slice::{above, known_near, makes_constant, memory_effect, trace_bits, width_of, Above, Effect, End, Trace};
+use crate::slice::{above, arithmetic_word, destination, known_near, makes_constant, memory_effect, trace_bits, width_of, Above, Effect, End, Trace};
 
 /// How the bits above a number came to be in its register.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,6 +18,8 @@ pub enum How {
     Apart,
     /// Read from memory with it, by the load at this step. How that was written says more.
     Loaded(usize),
+    /// By a sum in 8 bytes of the word that this load read at `addr`, which left what is above as it was there. They were one number, unless two were put together there.
+    Counted { load: usize, addr: u64 },
     Unknown,
 }
 
@@ -72,13 +74,27 @@ pub fn made(steps: &[Step], at: usize, reg: u8, lower: u64, upper: u64) -> How {
     let is = above(steps, at, reg, lower, upper);
     if is == Above::Another { return How::Apart; }
     let below = trace_bits(steps, at, reg, lower);
-    if is == Above::Same {
-        // A sum in the width of a word that was read leaves what is above as it was where no bit was carried, and the first of two members is counted up like that too.
-        let as_read = |load: usize| matches!(decode(steps[load].word), Insn::Load { regs, .. } if regs.iter().any(|(r, _)| matches!(r, Reg::X(r) if (steps[load + 1].x[usize::from(*r)] ^ steps[at].x[usize::from(reg)]) & upper == 0)));
-        return if below.inputs.iter().any(|b| over.inputs.iter().any(|a| a.at == b.at) && as_read(b.at)) { How::Unknown } else { How::One };
-    }
     let computed = |t: &Trace| t.trail.iter().filter(|&&i| !t.kept.contains(&i) && !makes_constant(steps, i)).copied().collect::<Vec<_>>();
     let (of_below, of_over) = (computed(&below), computed(&over));
+    // One instruction calculated all of it. A sum that left what is above as it was in an operand says nothing: the first of two members is counted up like that too.
+    let as_it_was = |i: usize| {
+        if !matches!(steps[i].word >> 24 & 0x1f, 0b1_0001 | 0b0_1011) { return false; }
+        let bits = over.parts.get(&i).copied().unwrap_or(upper);
+        let of = needs(steps[i].word, steps[i].nzcv, &steps[i].x, bits, &mut |r| known_near(steps, i, r));
+        let left = destination(steps[i].word).map(|rd| steps[i + 1].x[usize::from(rd)]);
+        of.zip(left).is_none_or(|(of, left)| left & bits != 0 && of.regs.iter().any(|&(r, _)| (steps[i].x[usize::from(r)] ^ left) & bits == 0))
+    };
+    let by_one = of_below.first().filter(|&i| of_over.first() == Some(i) && arithmetic_word(steps[*i].word));
+    if let (Above::Same | Above::Read, Some(&i)) = (is, by_one) {
+        return match over.inputs.as_slice() {
+            _ if !as_it_was(i) => How::One,
+            // In 4 bytes the compiler counts up a shorter number too.
+            _ if steps[i].word >> 31 == 0 => How::Unknown,
+            [read] => How::Counted { load: read.at, addr: read.addr },
+            _ => How::One,
+        };
+    }
+    if is == Above::Same { return How::One; }
     // What was computed by itself, of what was read with the other or not, was put beside it.
     let passed = |t: &Trace, i: &usize| t.trail.contains(i) || t.kept.contains(i);
     let together = of_below.is_empty() && of_over.is_empty() || of_below.iter().any(|i| passed(&over, i)) || of_over.iter().any(|i| passed(&below, i));
@@ -299,9 +315,14 @@ mod tests {
         assert_eq!(made(&[&[(0xb940_10c8, Some((8, 0x0b04_07e9)))], &added[..]].concat(), 9, 0xffff, 0xffff_0000), How::Apart);
         // A member of a bitfield that the code sets in its place, and the word shifted down to it: ldr w8, [x6, #16]; and w8, w8, #0xfffff00f; mov w9, #0x50; orr w8, w8, w9; lsr w9, w8, #4
         assert_eq!(made(&[(0xb940_10c8, Some((8, 0x2_a330))), (0x1214_5d08, Some((8, 0x2_a000))), (0x5280_0a09, Some((9, 0x50))), (0x2a09_0108, Some((8, 0x2_a050))), (0x5304_7d09, Some((9, 0x2a05)))], 9, 0xff, 0xff00), How::Apart);
-        // A word of which an instruction changed the lowest bits alone is one number, or two: orr w9, w8, #1; and with ldr x8, [x6, #16], add x9, x8, #1
+        // A word of which an instruction changed the lowest bits alone is one number, or two: orr w9, w8, #1; with ldr x8, [x6, #16], add x9, x8, #1; and add w9, w8, #1
         assert_eq!(made(&[(0xb940_10c8, Some((8, 0x0b04_07ea))), (0x3200_0109, Some((9, 0x0b04_07eb)))], 9, 0xffff, 0xffff_0000), How::Unknown);
-        assert_eq!(made(&[(0xf940_08c8, Some((8, 5 << 32 | 7))), (0x9100_0509, Some((9, 5 << 32 | 8)))], 9, 0xffff_ffff, 0xffff_ffff_0000_0000), How::Unknown);
+        assert_eq!(made(&[(0xf940_08c8, Some((8, 5 << 32 | 7))), (0x9100_0509, Some((9, 5 << 32 | 8)))], 9, 0xffff_ffff, 0xffff_ffff_0000_0000), How::Counted { load: 2, addr: 0x9010 });
+        assert_eq!(made(&[(0xb940_10c8, Some((8, 0x0b04_07ea))), (0x1100_0509, Some((9, 0x0b04_07eb)))], 9, 0xffff, 0xffff_0000), How::Unknown);
+        // A product of two words, mul w8, w1, w2, with zeros in the upper half of the register: of what the register had above a byte, and of the word alone.
+        for upper in [!0xff, 0xffff_ff00] { assert_eq!(made(&[(0x1b02_7c28, Some((8, 210_003)))], 8, 0xff, upper), How::One, "{upper:#x}"); }
+        // Of the operands loaded as a pair, ldp w1, w2, [x6]
+        for upper in [!0xff, 0xffff_ff00] { assert_eq!(made(&[(0x2940_08c1, Some((1, 700))), (0x1b02_7c28, Some((8, 2100)))], 8, 0xff, upper), How::One, "a pair, {upper:#x}"); }
         // One of which the sum carried into what is above is one: 5 << 32 | 0xffffffff
         assert_eq!(made(&[(0xf940_08c8, Some((8, 5 << 32 | 0xffff_ffff))), (0x9100_0509, Some((9, 6 << 32)))], 9, 0xffff_ffff, 0xffff_ffff_0000_0000), How::One);
     }
