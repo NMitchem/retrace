@@ -13,6 +13,7 @@ mod ending;
 mod explain;
 mod json;
 mod made;
+mod parsed;
 mod peers;
 mod recordings;
 mod rsp;

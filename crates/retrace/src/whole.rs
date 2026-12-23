@@ -42,7 +42,7 @@ pub fn is_whole(steps: &[Step], trace: &Trace, listed: &[u64], zero: bool) -> bo
             Own::Factor => return false,
             own => own,
         };
-        if own == Own::Number && is_a_digit(steps, i, listed) { return false; }
+        if is_a_character(steps, i, listed) { return false; }
         if own == Own::Number && changed(steps, trace, i) {
             let times = ran.entry(steps[i].pc).or_default();
             *times += 1;
@@ -107,10 +107,15 @@ fn left_out(steps: &[Step], trace: &Trace, i: usize) -> Option<Vec<(u8, u64)>> {
     }).collect())
 }
 
-/// Whether the step made its number of a character of a text, `'7' - '0'`: a list with 55 in it says neither what the text was nor that it was one.
-fn is_a_digit(steps: &[Step], i: usize, listed: &[u64]) -> bool {
-    let c = steps[i].x[(steps[i].word >> 5 & 31) as usize] & low(32);
-    (0x30..=0x39).contains(&c) && listed.contains(&c) && result(steps, i).is_some_and(|n| n & low(32) == c - 0x30)
+/// Whether the step made its number of a character of a text, as `'7' - '0'`, and as 10 of the `a` of a hex number and 0 of that of an alphabet: a list with 55 in it
+/// says neither what the text was nor that it was one. Either operand can be the character: a build without optimisation adds 208 to a byte from a register.
+fn is_a_character(steps: &[Step], i: usize, listed: &[u64]) -> bool {
+    let Some(made) = result(steps, i).map(|n| n as u8) else { return false };
+    [5, 16].iter().map(|at| (steps[i].word >> at & 31) as usize).filter(|&r| r != 31).any(|r| {
+        let c = steps[i].x[r] as u8;
+        let from: &[u8] = match c { b'0'..=b'9' => b"0", b'a'..=b'z' => &[b'a', b'a' - 10], b'A'..=b'Z' => &[b'A', b'A' - 10], _ => &[] };
+        listed.contains(&c.into()) && from.iter().any(|from| c - from == made)
+    })
 }
 
 /// Whether the instruction's own number did something to the bits of the value: a mask can have left them as they were, and a shift can have moved one member of a

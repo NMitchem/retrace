@@ -156,6 +156,10 @@ pub struct Trace {
     pub zeros: Vec<usize>,
     /// Steps, last to first, that filled bytes the trace reached with zeros, above the narrower value that they copied or loaded (`mov w0, w9`, `ldr w0`).
     pub cleared: Vec<usize>,
+    /// The steps that the trace was told to stop at (`trace_to`) and that it reached, last to first, with the bits of their results that the value was made of.
+    pub numbers: Vec<Take>,
+    /// The loads that read some of the value, last to first.
+    pub loads: Vec<usize>,
     /// The trace ended `Unfollowed` at a scalar floating-point instruction: arithmetic, a conversion or a compare, and not a move.
     pub float: bool,
     /// What the trace was asked about, and the step whose operands those were: `trace_back`'s `seed` and `end`. `held` starts from them.
@@ -622,6 +626,25 @@ pub fn trace_by_code(steps: &[Step], end: usize, reg: Reg, bits: u128, by_code: 
     s.back(steps, end)
 }
 
+/// Where a trace ends before memory that nothing in the window wrote: at what the steps `numbers` left in their registers, each a number that the value was made of, and
+/// at the memory that the loads `entries` read, whatever wrote it.
+#[derive(Clone, Default)]
+pub struct Ends { pub numbers: HashSet<usize>, pub entries: HashSet<usize> }
+
+/// `trace_by_code` that ends at `ends` too.
+pub fn trace_to(steps: &[Step], end: usize, reg: Reg, bits: u128, by_code: HashSet<(usize, u8)>, ends: Ends) -> Trace {
+    let mut s = Slice { by_code, ends, ..Slice::default() };
+    s.want_all(reg, bits);
+    s.back(steps, end)
+}
+
+/// `trace_back` that ends at `ends` too.
+pub fn trace_back_to(steps: &[Step], end: usize, seed: &[Live], ends: Ends) -> Trace {
+    let mut s = Slice { ends, ..Slice::default() };
+    for l in seed { s.want_all(l.reg, span(l.lo, l.hi)); }
+    Trace { seed: seed.to_vec(), ..s.back(steps, end) }
+}
+
 /// Whether the `bits` of `reg` just before step `end`, which a store then wrote at `place`, had been read from there and were not changed since: the step of
 /// the load that read them. Otherwise how their trace ended, which is `Done` where they were made on the way or came from another place.
 pub fn put_back(steps: &[Step], end: usize, reg: Reg, bits: u128, place: &Input) -> Result<usize, End> {
@@ -748,6 +771,12 @@ struct Slice {
     neutral: Vec<usize>,
     /// The loads, and the register of each, that read what the code had put there.
     by_code: HashSet<(usize, u8)>,
+    /// Where it ends early (`trace_to`), the numbers that were reached and the operands that they are, and the memory of the entries.
+    ends: Ends,
+    numbers: Vec<Take>,
+    given: Vec<usize>,
+    entries: Vec<Pend>,
+    loads: Vec<usize>,
     /// The steps that filled a SIMD&FP register with a constant, and the operands that it is.
     filled: Vec<(usize, Vec<usize>)>,
     /// The bits of memory that a store explained, by the first of them, and the step.
@@ -915,12 +944,19 @@ impl Slice {
         let step = &steps[i];
         let w = step.word;
         let insn = decode(w);
+        if let Some(reg) = destination(w).filter(|_| self.ends.numbers.contains(&i)) {
+            if let Some((bits, of)) = self.take(reg) {
+                self.numbers.push(Take { at: i, reg, bits: bits as u64 });
+                self.given.extend(of.iter().map(|p| p.of));
+            }
+        }
         match &insn {
             Insn::Load { regs, base, .. } => {
                 let laid = laid_out(regs);
                 if laid.iter().any(|&(r, _, _)| self.live.contains_key(&key(r))) {
                     let ea = effective_address(&insn, &step.x).ok_or(Stop::Wrote)?;
                     let signed = sign_extended_width(w);
+                    self.loads.push(i);
                     for (r, o, b) in laid {
                         self.given_word(i, r, b);
                         let Some((wanted, of)) = self.take(key(r)) else { continue };
@@ -936,7 +972,8 @@ impl Slice {
                                 // The last store that explained these bits put them back where this read them, and what was done to the others in between took nothing out.
                                 let (first, read) = in_memory(ea.wrapping_add(o), of.bits);
                                 if let Some(&(put, ..)) = self.puts.iter().rfind(|p| (p.1, p.2) == (first, read)) { self.taken.retain(|t| t.at > put); }
-                                self.mem.push(Pend { addr: ea.wrapping_add(o), size: b, at: i, of, gone: 0, number });
+                                let read = Pend { addr: ea.wrapping_add(o), size: b, at: i, of, gone: 0, number };
+                                if self.ends.entries.contains(&i) { self.entries.push(read); } else { self.mem.push(read); }
                             }
                         }
                     }
@@ -1082,7 +1119,7 @@ impl Slice {
         let of = std::mem::take(&mut self.of);
         // An operand that has data in it, or in what it was made of.
         let mut data: HashSet<usize> = HashSet::new();
-        for mut o in self.mem.iter().map(|m| m.of.of).chain(self.absorbed.iter().copied()) { while data.insert(o) { match of.get(&o) { Some(&p) => o = p, None => break } } }
+        for mut o in self.mem.iter().map(|m| m.of.of).chain(self.absorbed.iter().chain(&self.given).copied()) { while data.insert(o) { match of.get(&o) { Some(&p) => o = p, None => break } } }
         let mut pairs: HashMap<(usize, usize), Vec<Either>> = HashMap::new();
         for e in &self.either { pairs.entry((e.at, e.of)).or_default().push(*e); }
         // The bits of one that was loaded and is as it was, where they are in the number that the two make. All others of its bits are 0.
@@ -1128,6 +1165,7 @@ impl Slice {
     }
 
     fn finish(mut self, steps: &[Step], end: End) -> Trace {
+        self.mem.append(&mut self.entries);
         let in_frame = |m: &&Pend| self.neutral.contains(&m.of.of) && !self.absorbed.contains(&m.of.of) && matches!(decode(steps[m.at].word), Insn::Load { base: 29 | 31, .. });
         let register = |m: &Pend| {
             let insn = decode(steps[m.at].word);
@@ -1169,8 +1207,8 @@ impl Slice {
             for p in of { *each.entry(p.of).or_insert(0) |= p.bits as u64; }
             (each.len() > 1).then(|| (i, each.into_values().collect()))
         }).collect();
-        let Slice { trail, parts, fixed, whole, packed, kept, taken, passed, stays, sets, aside, words, bases, others, compared, zeros, cleared, .. } = self;
-        Trace { inputs: found.iter().map(|p| p.input).collect(), cut, joined, apart, memory, trail, parts, fixed, whole, packed, kept, taken, passed, stays, sets, masks, aside, words, bases, others, compared, zeros, cleared, float: false, seed: Vec::new(), from: 0, end }
+        let Slice { trail, parts, fixed, whole, packed, kept, taken, passed, stays, sets, aside, words, bases, others, compared, zeros, cleared, numbers, loads, .. } = self;
+        Trace { inputs: found.iter().map(|p| p.input).collect(), cut, joined, apart, memory, trail, parts, fixed, whole, packed, kept, taken, passed, stays, sets, masks, aside, words, bases, others, compared, zeros, cleared, numbers, loads, float: false, seed: Vec::new(), from: 0, end }
     }
 }
 
@@ -1205,7 +1243,7 @@ const KNOWN_STEPS: usize = 64;
 
 /// Whether the word can write general register `r`, by the places it names registers in: most words cannot, and need not be decoded to know it. Data processing
 /// writes the first of them, and a load or a store of a pair can write the register after one that it names.
-fn names(w: u32, r: u8) -> bool {
+pub(crate) fn names(w: u32, r: u8) -> bool {
     let named = |at: u32| (w >> at & 31) as u8;
     match w >> 25 & 0xf {
         0b1000 | 0b1001 | 0b0101 | 0b1101 | 0b0111 | 0b1111 => named(0) == r,
@@ -1270,7 +1308,7 @@ fn and_of_two(word: u32) -> Option<(u8, u8)> {
 
 /// For a load that fills the bytes above those it reads with the sign of the value (`ldrsb`, `ldrsh`, `ldrsw`, `ldpsw`),
 /// how many bytes the register it fills has: 4 for a `w` register, whose upper half is zero, and 8 for an `x` register.
-fn sign_extended_width(word: u32) -> Option<u64> {
+pub(crate) fn sign_extended_width(word: u32) -> Option<u64> {
     let simd = (word >> 26) & 1 == 1;
     let opc = (word >> 22) & 3;
     match (word >> 27) & 7 {

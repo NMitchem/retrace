@@ -1,0 +1,282 @@
+//! M67: numbers that a program reads from text and computes with, and the tables of constants that such a number chooses from. `parsed MODE TEXT`.
+use std::hint::black_box;
+
+const PRICES: [u32; 4] = [120, 350, 80, 999];
+static RATES: [u32; 4] = [15, 25, 35, 45];
+
+/// The text as it is in memory that the program wrote, and a system call after that.
+fn read(text: &str) -> String {
+    let text = black_box(text.to_string());
+    pause();
+    text
+}
+
+fn pause() { println!("-"); }
+
+#[inline(never)]
+fn number(word: &str) -> u32 {
+    word.parse().unwrap() // NUMBER
+}
+
+#[inline(never)]
+fn two(text: &str, by: char) -> (u32, u32) {
+    let (a, b) = text.split_once(by).unwrap();
+    (number(a), number(b))
+}
+
+#[inline(never)]
+fn order(text: &str) -> u32 {
+    let (kind, count) = two(text, ' ');
+    PRICES[kind as usize] * count // ORDER
+}
+
+#[inline(never)]
+fn rate(text: &str) -> u32 {
+    let (kind, count) = two(text, ' ');
+    RATES[kind as usize] * count // RATE
+}
+
+#[inline(never)]
+fn minutes(text: &str) -> u32 {
+    let (hours, minutes) = two(text, ':');
+    hours * 60 + minutes // MINUTES
+}
+
+#[inline(never)]
+fn eightfold(text: &str) -> u32 {
+    let n = number(text);
+    n * 8 // EIGHTFOLD
+}
+
+#[inline(never)]
+fn after(text: &str) -> u32 {
+    let kind = number(text);
+    PRICES[kind as usize] + 1 // AFTER
+}
+
+#[inline(never)]
+fn next(text: &str) -> u32 {
+    let n = number(text);
+    n + 1 // NEXT
+}
+
+#[inline(never)]
+fn below(text: &str) -> i32 {
+    let n: i32 = text.parse().unwrap();
+    n * 2 // BELOW
+}
+
+#[inline(never)]
+fn month(text: &str) -> u32 {
+    let (month, day) = two(text, ' ');
+    let date = month << 5 | day; // DATE
+    (date >> 5) & 7 // MONTH
+}
+
+#[inline(never)]
+fn cast(text: &str) -> u8 {
+    let n = number(text);
+    n as u8 // CAST
+}
+
+#[inline(never)]
+fn both(text: &str) -> u32 {
+    let n = number(text);
+    n * 2 + u32::from(text.as_bytes()[0]) // BOTH
+}
+
+#[inline(never)]
+fn digit(text: &str) -> u32 {
+    let n = u32::from(text.as_bytes()[1] - b'0'); // DIGIT
+    n * 80 // DIGITS
+}
+
+#[inline(never)]
+fn added(n: &u8) -> u32 {
+    u32::from(*n) + 200 // ADDED
+}
+
+#[inline(never)]
+fn folded(text: &str) -> u32 {
+    RATES[usize::from(text.as_bytes()[0] - b'1')] * 3 // FOLDED
+}
+
+/// The digits of a text, read one by one, whatever lies between them.
+#[inline(never)]
+fn digits(text: &str) -> u32 {
+    let mut n = 0;
+    for b in text.bytes() {
+        if b.is_ascii_digit() { n = n * 10 + u32::from(b - b'0'); } // EACH
+    }
+    n
+}
+
+#[inline(never)]
+fn clock(text: &str) -> u32 {
+    let (mut all, mut n) = (0, 0);
+    for b in text.bytes() {
+        if b == b':' { (all, n) = (n * 60, 0); } else { n = n * 10 + u32::from(b - b'0'); } // CLOCK
+    }
+    all + n // SUM
+}
+
+#[inline(never)]
+fn masked(at: &usize) -> u32 {
+    static RING: [u32; 8] = [11, 12, 13, 14, 15, 16, 17, 18];
+    RING[*at & 7] * 3 // MASKED
+}
+
+#[inline(never)]
+fn among(text: &str, own: &u32) -> u32 {
+    let (kind, count) = two(text, ' ');
+    let of = [7, *own, 9]; // AMONG
+    of[kind as usize] * count // CHOSEN
+}
+
+/// The entry was right where it came from, or it was not: that is where the chase goes on.
+#[inline(never)]
+fn picked(text: &str, own: &u32) -> u32 {
+    let kind = number(text);
+    let of = [7, *own, 9]; // FILLED
+    of[kind as usize] + 1 // PICKED
+}
+
+#[inline(never)]
+fn version(text: &str) -> u32 {
+    let (major, minor) = two(text, '.');
+    let packed = major << 16 | minor; // PACKED
+    packed >> 8 // MAJOR
+}
+
+/// Read twice, and each time all of it.
+#[inline(never)]
+fn twice(text: &str) -> u32 {
+    let (a, b) = (number(text), number(text));
+    a + b // TWICE
+}
+
+/// An entry before the one of its number.
+#[inline(never)]
+fn before(text: &str) -> u32 {
+    let kind = number(text);
+    RATES[kind as usize - 1] * 3 // BEFORE
+}
+
+/// Each letter and digit is worth its place in the alphabet of hex numbers.
+#[inline(never)]
+fn hex(text: &str) -> u32 {
+    let mut n = 0;
+    for b in text.bytes() {
+        n = n * 16 + match b { b'0'..=b'9' => u32::from(b - b'0'), _ => u32::from(b - b'a') + 10 }; // HEX
+    }
+    n
+}
+
+#[inline(never)]
+fn nibble(b: &u8) -> u32 {
+    static WORTH: [u32; 16] = [20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35];
+    WORTH[usize::from(*b >> 4)] * 3 // NIBBLE
+}
+
+const PLANS: [(u32, u32); 3] = [(100, 5), (250, 12), (600, 30)];
+
+/// Two numbers of one entry, and one of the caller's.
+#[inline(never)]
+fn plan(kind: &str, seats: u32) -> u32 {
+    let (base, each) = PLANS[number(kind) as usize];
+    base + each * seats // PLAN
+}
+
+/// The index is some bits of a number of the text.
+#[inline(never)]
+fn ringed(text: &str) -> u32 {
+    let of = number(text);
+    RATES[of as usize & 3] * 3 // RINGED
+}
+
+/// No part of a number is the index here, and no multiple of it.
+#[inline(never)]
+fn scattered(at: &usize) -> u32 {
+    static WORTH: [u32; 8] = [20, 21, 22, 23, 24, 25, 26, 27];
+    WORTH[(at.wrapping_mul(*at) >> 3) & 7] * 3 // SCATTERED
+}
+
+/// An array whose entries the code stores one by one.
+#[inline(never)]
+fn own(text: &str) -> u32 {
+    let kind = number(text);
+    let of = [7u32, 11, 13];
+    of[kind as usize] * 3 // OWN
+}
+
+struct Size { wide: u32, high: u32, deep: u32, far: u32, all: u32 }
+const SIZE: Size = Size { wide: 30, high: 41, deep: 52, far: 63, all: 74 };
+
+/// A number of a struct in the code, which no number chose.
+#[inline(never)]
+fn sized(text: &str) -> u32 {
+    let n = number(text);
+    let size = black_box(SIZE);
+    size.high * n + (size.wide + size.deep + size.far + size.all) / 1000 // SIZED
+}
+
+/// The digits of a number that are added up are no number that the text spells.
+#[inline(never)]
+fn crossfoot(text: &str) -> u32 {
+    let sum: u32 = text.bytes().map(|b| u32::from(b - b'0')).sum(); // CROSSFOOT
+    sum * 3 // THREEFOLD
+}
+
+/// `n` is wrong. The system call before keeps what comes out of the function apart from the assert.
+#[inline(never)]
+fn check<T: PartialEq + std::fmt::Debug>(n: T, right: T) {
+    let n = black_box(n);
+    pause();
+    assert_eq!(n, right, "the number");
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let text = read(args.get(2).map_or("", String::as_str));
+    let (byte, at, forty) = (black_box(51u8), black_box(13usize), black_box(40u32));
+    pause();
+    match args[1].as_str() {
+        "order" => check(order(&text), 5),
+        "rate" => check(rate(&text), 5),
+        "minutes" => check(minutes(&text), 5),
+        "eightfold" => check(eightfold(&text), 5),
+        "after" => check(after(&text), 5),
+        "next" => check(next(&text), 3),
+        "below" => check(below(&text), 5),
+        "month" => check(month(&text), 11),
+        "cast" => check(cast(&text), 5),
+        "both" => check(both(&text), 5),
+        "digit" => check(digit(&text), 5),
+        "added" => check(added(&byte), 5),
+        "folded" => check(folded(&text), 5),
+        "digits" => check(digits(&text), 5),
+        "clock" => check(clock(&text), 5),
+        "masked" => check(masked(&at), 5),
+        "nibble" => check(nibble(&byte), 5),
+        "ringed" => check(ringed(&text), 5),
+        "scattered" => check(scattered(&at), 5),
+        "among" => check(among(&text, &forty), 5),
+        "picked" => check(picked(&text, &forty), 5),
+        "own" => check(own(&text), 5),
+        "sized" => check(sized(&text), 5),
+        "twice" => check(twice(&text), 5),
+        "before" => check(before(&text), 5),
+        "hex" => check(hex(&text), 5),
+        "crossfoot" => check(crossfoot(&text), 5),
+        "itself" => check(number(&text), 5),
+        // The same of text that the code has.
+        "version" => check(version(black_box("3.7")), 3),
+        "comma" => check(digits(black_box("1,234")), 5),
+        "hours" => check(clock(black_box("12:34")), 5),
+        "color" => check(hex(black_box("1f")), 5),
+        "sum" => check(crossfoot(black_box("05")), 5),
+        "plan" => check(plan(black_box("1"), 4), 5),
+        "dozen" => check(eightfold(black_box("12")), 5),
+        mode => panic!("no such mode: {mode}"),
+    }
+}
