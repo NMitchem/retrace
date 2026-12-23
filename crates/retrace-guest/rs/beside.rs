@@ -32,6 +32,7 @@
 //! - `masked`: a word that one line stored is sent through a socket, and its lower three bytes are written as text.
 //! - `astride`: a `u32` in a buffer of bytes, so many bytes in, that one line writes the upper half of and then another the lower. `packetat`: the `packet`, so many
 //!   bytes into its buffer, is copied before it is read.
+//! - `tagged`: a `u32` is sent with a tag of one byte before it, that another line stored after it, and lies one byte into the buffer it is received in.
 //! - `parent`: the id of the parent process, which nothing in the program made. `early`, `made`: the same, and a product, each kept in a variable
 //!   before the assert.
 //! - `got`: the second of the `pair`, that a function takes out of the register and returns; `gotzero`: the same after another function has set it to 0.
@@ -424,6 +425,16 @@ fn four_is_wrong(b: &[u8]) { assert_eq!(four(b), 99) }
 fn length_is_wrong(b: &[u8]) { assert_eq!((four(b) & 0xff_ffff).to_string(), "99") }
 
 #[inline(never)]
+fn put_number(to: &mut [u8; 8], n: u32) {
+    to[4..].copy_from_slice(&n.to_le_bytes()); // PUT_NUMBER
+}
+
+#[inline(never)]
+fn put_tag(to: &mut [u8; 8], tag: u8) {
+    to[3] = tag; // PUT_TAG
+}
+
+#[inline(never)]
 fn length(b: &[u8]) -> u32 {
     use std::convert::TryInto;
     u32::from_le_bytes(b[..4].try_into().unwrap()) & 0xff_ffff
@@ -677,6 +688,19 @@ fn main() {
             let b = black_box(&b[at..]).to_vec();
             println!("copied");
             length_is_wrong(&black_box(b))
+        }
+        "tagged" => {
+            use std::io::{Read, Write};
+            #[repr(C, align(8))]
+            struct Record([u8; 8]);
+            let (mut to, mut from) = std::os::unix::net::UnixStream::pair().unwrap();
+            let (mut a, mut b) = black_box((Record([0; 8]), Record([0; 8])));
+            put_number(&mut a.0, v[0]);
+            put_tag(&mut a.0, v[1] as u8);
+            to.write_all(&a.0[3..]).unwrap();
+            from.read_exact(&mut b.0[..5]).unwrap();
+            println!("read");
+            four_is_wrong(&black_box(&b.0)[1..])
         }
         "parent" => assert_eq!(unsafe { getppid() }, 0), // PARENT
         "early" | "made" => early(&mode, &v),

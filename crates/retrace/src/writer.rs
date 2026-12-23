@@ -123,6 +123,22 @@ fn narrowed_to(lw: J, (at, size): (u64, u64), addr: u64, len: u64) -> J {
     }).collect())
 }
 
+/// `lw`, a system call that wrote to a piece of memory with others in it than the bytes that are followed, for those: `by_it` are they, with what a search for each
+/// says. Where what it wrote there was sent from is where the first of them was, and not where the piece begins. None where it did not write them all.
+fn sent_from_there(lw: J, by_it: &[(u64, J)]) -> J {
+    const OF_A_SEND: [&str; 3] = ["received", "sent", "sender_last_write"];
+    let J::Obj(v) = lw else { return lw };
+    let mut v: Vec<(&'static str, J)> = v.into_iter().filter(|(key, _)| !OF_A_SEND.contains(key)).collect();
+    v = overlay(v, vec![("kind", J::Str("syscall".into()))]);
+    let (Some((0, first)), Some((last, end))) = (by_it.first(), by_it.last()) else { return J::Obj(v) };
+    v = overlay(v, ["kind"].iter().chain(&OF_A_SEND).filter_map(|&key| Some((key, get_of(first, key)?.clone()))).collect());
+    // As one it came where the first and the last byte were in one send, as far apart as here.
+    let from = |lw: &J| get_of(lw, "sent").map(|sent| (position_of(sent), get_of(sent, "recording").cloned(), address_of(sent, "source_address")));
+    let together = match (from(first), from(end)) { (Some((n, there, Some(a))), Some((m, too, Some(b)))) => (n, there) == (m, too) && b.checked_sub(a) == Some(*last), _ => false };
+    if let (false, Some((_, J::Obj(sent)))) = (together, v.iter_mut().find(|(key, _)| *key == "sent")) { sent.push(("whole", J::Bool(false))); }
+    J::Obj(v)
+}
+
 /// `lw`, the last write to the first `size` bytes of a number, whose size nothing said, where `later` wrote some of the `read` that it was read with: how many
 /// of them it is of.
 pub(super) fn of_the_low(lw: J, later: Option<(u64, u64)>, size: u64, read: u64) -> J {
@@ -160,7 +176,7 @@ impl Exec {
             }
             let Found { at, lw, piece } = last.expect("a value has at least one byte");
             let whole = piece == (addr, size);
-            let lw = if whole { lw } else { narrowed_to(lw, piece, addr, size) };
+            let mut lw = if whole { lw } else { narrowed_to(lw, piece, addr, size) };
             let Some((wn, wk)) = at else { return Ok((lw, None)) };
             let store = crate::explain::get_str(&lw, "kind") == Some("store");
             // The search for the other piece left the cursor at the last write to that one.
@@ -170,7 +186,9 @@ impl Exec {
                 _ if whole => self.a_call_wrote((n, k), &lw, addr, held)?.map_or(Did::Write, Did::WriteSome),
                 _ => {
                     let by_it = self.each_wrote((n, k), at, addr, held)?;
-                    if by_it.iter().all(|b| b.1) { Did::Write } else if by_it.iter().any(|b| b.1) { Did::WriteSome(Bytes::of(by_it.iter().filter(|b| b.1).map(|b| b.0))) } else { Did::Nothing }
+                    let all = by_it.len() == (0..size as usize).filter(|&i| held.mask(i) != 0).count();
+                    lw = sent_from_there(lw, if all { &by_it[..] } else { &[] });
+                    if by_it.is_empty() { Did::Nothing } else if all { Did::Write } else { Did::WriteSome(Bytes::of(by_it.iter().map(|b| b.0))) }
                 }
             };
             match did {
@@ -185,10 +203,15 @@ impl Exec {
         Err(format!("it was copied more than {CHASE_HOPS} times"))
     }
 
-    /// Which of the bytes that `held` has a part in at `addr` the write at `at` was the last to before `(n, k)`. How much a system call wrote is not known here,
-    /// so each is asked about.
-    fn each_wrote(&mut self, (n, k): (usize, u64), at: Option<(u64, u64)>, addr: u64, held: Kept) -> Result<Vec<(u64, bool)>, String> {
-        (0..held.bytes.len() as u64).filter(|&i| held.mask(i as usize) != 0).map(|i| Ok((i, position_of(&self.written_before(n, k, addr + i, 1)?) == at))).collect()
+    /// Those of the bytes that `held` has a part in at `addr` that the write at `at` was the last to before `(n, k)`, each with what the search for it says. How
+    /// much a system call wrote is not known here, so each is asked about.
+    fn each_wrote(&mut self, (n, k): (usize, u64), at: Option<(u64, u64)>, addr: u64, held: Kept) -> Result<Vec<(u64, J)>, String> {
+        let mut by_it = Vec::new();
+        for i in (0..held.bytes.len() as u64).filter(|&i| held.mask(i as usize) != 0) {
+            let lw = self.written_before(n, k, addr + i, 1)?;
+            if position_of(&lw) == at { by_it.push((i, lw)); }
+        }
+        Ok(by_it)
     }
 
     /// Which of the bytes `held` at `addr` the system call wrote whose write `lw` is the last to them before `(n, k)`, where that is not all. What came through
@@ -200,7 +223,7 @@ impl Exec {
         let mut ends = true;
         for i in [0, size - 1] { ends &= position_of(&self.written_before(n, k, addr + i, 1)?) == at; }
         if ends { return Ok(None); }
-        let part = Bytes::of(self.each_wrote((n, k), at, addr, held)?.into_iter().filter(|b| b.1).map(|b| b.0));
+        let part = Bytes::of(self.each_wrote((n, k), at, addr, held)?.iter().map(|b| b.0));
         Ok((part.count() < size).then_some(part))
     }
 
@@ -330,6 +353,32 @@ mod tests {
         assert_eq!(said(&[4, 5, 6, 7], &[3], 8), words("the high 4 of the 8", "1 of the other 4 bytes was"));
         assert_eq!((part_of(&J::Obj(vec![])), rest_of(&J::Obj(vec![]))), (String::new(), None));
         assert_eq!([0b1111_0000u8, 0b0000_1100, 0].map(|b| Bytes(b).others(8)), [vec![(0, 4)], vec![(0, 2), (4, 4)], vec![(0, 8)]]);
+    }
+
+    /// A number at the third byte of a piece that a read wrote: what it was sent from is two bytes after what the piece was, and it came as one where its last byte
+    /// did from as much further on in the same send.
+    #[test]
+    fn a_read_of_more_than_a_number_says_where_the_number_was_sent_from() {
+        let sent = |n: u64, from: u64| J::Obj(vec![("position", J::Arr(vec![J::UInt(n), J::UInt(0)])), ("source_address", J::Str(format!("{from:#x}")))]);
+        let read = |kind: &str, sent: Option<J>| {
+            let of = sent.map(|sent| vec![("sent", sent), ("sender_last_write", J::Str("its own".into()))]).unwrap_or_default();
+            J::Obj([vec![("kind", J::Str(kind.into())), ("value_after", J::Str("0a0b".into()))], of].concat())
+        };
+        let piece = || read("received", Some(sent(7, 0x2000)));
+        let from = |by_it: &[(u64, J)]| {
+            let lw = sent_from_there(piece(), by_it);
+            let of = get_of(&lw, "sent").map(|sent| (address_of(sent, "source_address").unwrap(), get_of(sent, "whole").cloned()));
+            assert_eq!((get_of(&lw, "value_after"), get_of(&lw, "sender_last_write").is_some()), (Some(&J::Str("0a0b".into())), of.is_some()));
+            (crate::explain::get_str(&lw, "kind").unwrap().to_string(), of)
+        };
+        let (received, call, apart) = (String::from("received"), String::from("syscall"), Some(J::Bool(false)));
+        let byte = |n, from| read("received", Some(sent(n, from)));
+        assert_eq!(from(&[(0, byte(7, 0x2002)), (1, byte(7, 0x2003)), (2, byte(7, 0x2004))]), (received.clone(), Some((0x2002, None))));
+        assert_eq!(from(&[(0, byte(7, 0x2002)), (1, byte(9, 0x2003))]), (received.clone(), Some((0x2002, apart.clone()))), "two sends");
+        assert_eq!(from(&[(0, byte(7, 0x2002)), (1, byte(7, 0x3000))]), (received, Some((0x2002, apart))), "two buffers of one send");
+        // The number did not come through a stream though what lies before it did, and the read did not write all of it.
+        assert_eq!(from(&[(0, read("syscall", None)), (1, read("syscall", None))]), (call.clone(), None));
+        assert_eq!(from(&[]), (call, None));
     }
 
     #[test]

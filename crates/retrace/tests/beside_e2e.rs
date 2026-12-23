@@ -364,6 +364,19 @@ fn of_a_number_of_three_bytes_across_two_words_only_its_own_line_is_named() {
     }
 }
 
+/// A number that lies at an odd place in the buffer it was received in is looked for with what lies before it, as many bytes as a watchpoint holds. Where it was sent
+/// from was taken to be where that was. Mostly the bytes there are not the number's, and there was no answer. Where they are the same, the line that stored the tag
+/// before it was named.
+#[test]
+fn a_number_received_at_an_odd_place_was_sent_from_its_own_place() {
+    for program in BUILDS {
+        for (number, tag) in [("305419896", "2"), ("16843009", "1")] {
+            let (text, _) = said_of(program, &["tagged", number, tag]);
+            assert!(text.contains("received from ") && names(&text, "PUT_NUMBER") && !names(&text, "PUT_TAG"), "{program} {number} {tag}\n{text}");
+        }
+    }
+}
+
 /// Where the line that stored the number wrote the byte above it too, and another line that byte once more, the first of them is the one that the number is from.
 /// Both answers ended with `the store does not cover the value`.
 #[test]
