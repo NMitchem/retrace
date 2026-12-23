@@ -317,9 +317,17 @@ fn a_number_of_three_bytes_was_not_written_by_the_line_that_stored_the_byte_abov
                 assert!(above == "0" || names(&text, own), "{program} {mode} {above}\n{text}");
             }
         }
-        // A word that one line stored is followed through a socket all the same, however few of its bytes the number needs.
+    }
+}
+
+/// Four bytes that one line stored were sent through a socket, read with one call and masked, and the number needs three of them. How much a call wrote is asked of a
+/// watch, which holds no three bytes: a search that asks it for the fewest that hold the number can't tell that the read brought all of it, and the answer ends there.
+#[test]
+fn a_number_of_three_bytes_that_came_through_a_socket_is_followed_to_its_sender() {
+    for program in BUILDS {
         let (text, _) = said_of(program, &["masked", "70001"]);
-        assert!(says(&text, "copied by beside::set_colour ", "COLOUR") && text.contains("parsed from the text \"70001\""), "{program}\n{text}");
+        assert!(text.contains("received from ") && says(&text, "copied by beside::set_colour ", "COLOUR"), "{program}\n{text}");
+        assert!(text.contains("parsed from the text \"70001\"") && !text.contains("could not follow it further"), "{program}\n{text}");
     }
 }
 
