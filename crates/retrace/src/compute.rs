@@ -345,9 +345,10 @@ impl Settled {
                 if let Some(width) = slice::sign_width(steps, &self.trace, at, &self.origin(steps, &g)).filter(|&width| width < all && value >> (width - 1) == 1) {
                     return Given { shown: made::show(&(value | !low(width)).to_le_bytes()[..g.bytes.len()], Some(true), false, false), ..g };
                 }
-                // The code has an i16 of -29006 as 36530, and that can be what the program has.
-                let own = f.width();
-                if told.is_none() && f.signed == Some(true) && matches!(own, 8 | 16 | 32) && own < all && value >> (own - 1) == 1 {
+                // The code has an i16 of -29006 as 36530, and that can be what the program has: it is as wide as the number that was made of it, or as what went on of it.
+                let short = |own: u32| matches!(own, 8 | 16 | 32) && own < all && value >> (own - 1) == 1;
+                let went_on = self.trace.parts.get(&at).map(|&bits| Bits::of(bits)).filter(|bits| bits.first == 0).map(|bits| bits.width);
+                if let Some(own) = [Some(f.width()).filter(|_| f.signed == Some(true)), went_on].into_iter().flatten().find(|&own| told.is_none() && short(own)) {
                     return Given { shown: made::show(&g.bytes[..own as usize / 8], None, false, false), ..g };
                 }
                 Given { shown: made::show(&g.bytes, told.or(f.signed_as(g.bytes.len())).or(self.word(&g).map(|_| false)), false, false), ..g }
