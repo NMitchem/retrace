@@ -1210,9 +1210,9 @@ fn dropped(steps: &[Step], i: usize, from: Loc, to: Loc, (size, filled): (u64, u
     let upper = !(span(0, from.off + filled) as u64);
     // What it kept are the same bits in both registers.
     let kept = was & byte_mask(filled);
-    match above(steps, i, r, span(from.off, from.off + size) as u64, upper) {
-        Above::Another => Moved::From(from, size),
-        Above::Same if nothing_above(kept, to.off, size, plain) => Moved::Cut,
+    match beside(steps, i, r, span(from.off, from.off + size) as u64, upper) {
+        Beside::Another => Moved::From(from, size),
+        Beside::Same if nothing_above(kept, to.off, size, plain) => Moved::Cut,
         _ => Moved::Unclear,
     }
 }
@@ -1222,13 +1222,13 @@ fn dropped(steps: &[Step], i: usize, from: Loc, to: Loc, (size, filled): (u64, u
 /// and a sum that is too large for its type are the same instruction. What the store itself dropped has to be known to be another number.
 pub(crate) fn cut_in_memory(steps: &[Step], i: usize, from: Loc, (size, bytes): (u64, u64), plain: bool) -> bool {
     let more = |filled: u64| above_after(steps, i, from, (size, filled), plain);
-    more(bytes - from.off).is_some_and(|a| a != Above::Another) || more(size) == Some(Above::Same)
+    more(bytes - from.off).is_some_and(|a| a != Beside::Another) || more(size) == Some(Beside::Same)
 }
 
 /// Whether the register that step `i - 1` left the `size` followed bytes at `at` in holds more above them that can be of one number with them: a step after it
 /// changed that number.
 pub(crate) fn cut_later(steps: &[Step], i: usize, at: Loc, size: u64, plain: bool) -> bool {
-    i < steps.len() && above_after(steps, i, at, (size, size), plain).is_some_and(|a| a != Above::Another)
+    i < steps.len() && above_after(steps, i, at, (size, size), plain).is_some_and(|a| a != Beside::Another)
 }
 
 /// Whether the number in the `filled` bytes at `at`, which step `i` filled, has its highest bit set and zeros above it up to the `size` that are followed: it is no
@@ -1240,10 +1240,10 @@ pub(crate) fn zeros_above(steps: &[Step], i: usize, at: Loc, filled: u64, size: 
 
 /// What lies above the `filled` bytes at `at` of a register, just before step `i`, is of, for the lowest `size` of those. `None` where it is nothing: zeros, or
 /// the number's sign.
-fn above_after(steps: &[Step], i: usize, at: Loc, (size, filled): (u64, u64), plain: bool) -> Option<Above> {
+fn above_after(steps: &[Step], i: usize, at: Loc, (size, filled): (u64, u64), plain: bool) -> Option<Beside> {
     let Reg::X(r) = at.reg else { return None };
     if r == 31 || at.off + filled >= 8 || nothing_above(steps[i].x[usize::from(r)] >> (8 * at.off), at.off, filled, plain) { return None; }
-    Some(above(steps, i, r, span(at.off, at.off + size) as u64, !(span(0, at.off + filled) as u64)))
+    Some(beside(steps, i, r, span(at.off, at.off + size) as u64, !(span(0, at.off + filled) as u64)))
 }
 
 /// The bytes that a step moved together: where the lowest of them was, and how many there are. `beside`: what is above them came from elsewhere, so another
@@ -1555,10 +1555,10 @@ fn copies_the_last(steps: &[Step], up: &Trace, last: &Trace) -> bool {
 /// How many instructions that only move bits `one_with` looks through.
 const MOVED_DEPTH: usize = 16;
 
-/// What the bits above some lower ones in a register are of.
+/// What other bits of a register are of, asked of those of a number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Above {
-    /// Of one number with those: one instruction computed both, or the code makes them zeros.
+pub(crate) enum Beside {
+    /// Of one number with those: one instruction computed both, or the code makes the upper ones zeros.
     Same,
     /// Of what was read from memory together with those, or a constant of the code's: nothing says that it isn't one number.
     Read,
@@ -1570,28 +1570,33 @@ pub(crate) enum Above {
 /// Whether the bits `upper` of `reg`, just before step `at`, can be of one number with the bits `lower` below them: the code makes them what they are, they were
 /// read from memory with those, or one instruction made them of registers in each of which they were one number with those. Not where they were made apart, or
 /// where it is not known. It never goes by what they hold: the zeros of a neighbour are zeros too.
-fn one_with(steps: &[Step], at: usize, reg: u8, lower: u64, upper: u64) -> bool { above(steps, at, reg, lower, upper) <= Above::Read }
+fn one_with(steps: &[Step], at: usize, reg: u8, lower: u64, upper: u64) -> bool { beside(steps, at, reg, lower, upper) <= Beside::Read }
 
-/// What the bits `upper` of `reg`, just before step `at`, are of, where the bits `lower` below them are of a number.
-pub(crate) fn above(steps: &[Step], at: usize, reg: u8, lower: u64, upper: u64) -> Above {
-    let data = trace_bits(steps, at, reg, lower).inputs;
-    above_in(steps, at, reg, (lower, upper), MOVED_DEPTH, &data)
+/// What the bits `others` of `reg`, just before step `at`, are of, where its bits `own` are of a number. The others lie above those or below them, all on one side.
+///
+/// Zeros that the code put below a number are no part of it: it was put up there, and is taken down again as it was.
+pub(crate) fn beside(steps: &[Step], at: usize, reg: u8, own: u64, others: u64) -> Beside {
+    let (lower, upper) = if others < own { (others, own) } else { (own, others) };
+    let below = trace_bits(steps, at, reg, lower);
+    let zeros = steps[at].x[usize::from(reg)] & lower == 0;
+    if lower == others && zeros && below.end == End::Done && by_the_code(&below) { return Beside::Another; }
+    beside_in(steps, at, reg, (lower, upper), MOVED_DEPTH, &below.inputs)
 }
 
-/// `above`, for a number whose lowest bits were made of `data`.
-fn above_in(steps: &[Step], at: usize, reg: u8, (lower, upper): (u64, u64), depth: usize, data: &[Input]) -> Above {
+/// What the bits `upper` are of where the ones below them are of a number, or the other way round. `data`: what the lowest of them all were made of.
+fn beside_in(steps: &[Step], at: usize, reg: u8, (lower, upper): (u64, u64), depth: usize, data: &[Input]) -> Beside {
     let made_of = |i: usize, bits: u64| Some(needs(steps[i].word, steps[i].nzcv, &steps[i].x, bits, &mut |r| known_near(steps, i, r))?.regs);
     let of = |bits| Some(trace_bits(steps, at, reg, bits)).filter(|t| t.end == End::Done);
-    let (Some(low), Some(up), Some(last)) = (of(lower), of(upper), of(lower & !(lower >> 1))) else { return Above::Unknown };
+    let (Some(low), Some(up), Some(last)) = (of(lower), of(upper), of(lower & !(lower >> 1))) else { return Beside::Unknown };
     // An address of the code's or the stack's is no neighbour's number either.
     let by_code = up.inputs.is_empty() && up.others.is_empty();
-    if by_code && steps[at].x[usize::from(reg)] & upper == 0 { return Above::Same; }
+    if by_code && steps[at].x[usize::from(reg)] & upper == 0 { return Beside::Same; }
     // A constant can lie beside a number, and one instruction can have calculated both of constants.
     let calculated = low.trail.first() == up.trail.first() && up.trail.first().is_some_and(|&i| calculates(steps[i].word));
-    if by_code && !calculated { return Above::Read; }
-    if copies_the_last(steps, &up, &last) { return Above::Same; }
+    if by_code && !calculated { return Beside::Read; }
+    if copies_the_last(steps, &up, &last) { return Beside::Same; }
     // `n << 8` in `(n << 8) - (n << 1)` has zeros of the code below bits of the number itself.
-    if !by_code && by_the_code(&low) && up.others.is_empty() && up.inputs.iter().all(|i| data.iter().any(|d| (d.at, d.addr) == (i.at, i.addr))) { return Above::Read; }
+    if !by_code && by_the_code(&low) && up.others.is_empty() && up.inputs.iter().all(|i| data.iter().any(|d| (d.at, d.addr) == (i.at, i.addr))) { return Beside::Read; }
     let read = |t: &Trace| t.inputs.iter().map(|i| i.at).collect::<Vec<_>>();
     // Two that nothing went into both of: a number that is taken apart and put together again is still one.
     let apart = || {
@@ -1599,7 +1604,7 @@ fn above_in(steps: &[Step], at: usize, reg: u8, (lower, upper): (u64, u64), dept
         // A pair of registers is two numbers.
         let word = |i: &Input| (i.at, loaded_with(&steps[i.at], i.addr, i.size).map_or(i.addr, |(lo, _)| lo));
         let together = low.inputs.iter().any(|a| up.inputs.iter().any(|b| word(a) == word(b)));
-        if together || shared(&low.trail, &up.trail) || shared(&low.others, &up.others) { Above::Unknown } else { Above::Another }
+        if together || shared(&low.trail, &up.trail) || shared(&low.others, &up.others) { Beside::Unknown } else { Beside::Another }
     };
     // Whether step `i` left the `bits` that `t` is of where they are, and only passed them on.
     let through = |i: usize, bits: u64, t: &Trace| destination(steps[i].word).is_some_and(|rd| {
@@ -1607,9 +1612,9 @@ fn above_in(steps: &[Step], at: usize, reg: u8, (lower, upper): (u64, u64), dept
         there.end == End::Done && (&there.trail, &there.memory) == (&t.trail, &t.memory)
     });
     let i = match (low.trail.first(), up.trail.first()) {
-        (None, None) if low.others.is_empty() && up.others.is_empty() && read(&low) == read(&up) => return Above::Read,
+        (None, None) if low.others.is_empty() && up.others.is_empty() && read(&low) == read(&up) => return Beside::Read,
         (None, None) => return apart(),
-        _ if depth == 0 => return Above::Unknown,
+        _ if depth == 0 => return Beside::Unknown,
         (Some(i), Some(j)) if i == j => *i,
         // One that made the lower bits what they are and passed the upper on, or the other way round.
         (Some(&i), j) if j.is_none_or(|&j| j < i) && low.parts.get(&i) == Some(&lower) && through(i, upper, &up) => i,
@@ -1617,18 +1622,18 @@ fn above_in(steps: &[Step], at: usize, reg: u8, (lower, upper): (u64, u64), dept
         _ => return apart(),
     };
     let part = |t: &Trace, all: u64| made_of(i, t.parts.get(&i).copied().unwrap_or(all));
-    let (Some(below), Some(over)) = (part(&low, lower), part(&up, upper)) else { return Above::Unknown };
+    let (Some(below), Some(over)) = (part(&low, lower), part(&up, upper)) else { return Beside::Unknown };
     // Each register that the upper bits were made of has to be one that the lower were made of, and to have one number there, whatever the step did with it.
     let each = |&(r, bits): &(u8, u64)| match below.iter().find(|(l, _)| *l == r) {
-        Some(&(_, below)) if bits & !below == 0 => Above::Same,
-        Some(&(_, below)) => above_in(steps, i, r, (below, bits & !below), depth - 1, data),
+        Some(&(_, below)) if bits & !below == 0 => Beside::Same,
+        Some(&(_, below)) => beside_in(steps, i, r, (below, bits & !below), depth - 1, data),
         None => apart(),
     };
-    match over.iter().map(each).max().unwrap_or(Above::Same) {
+    match over.iter().map(each).max().unwrap_or(Beside::Same) {
         // What was read as 8 bytes and calculated with as such is one number.
-        Above::Read if calculates(steps[i].word) => Above::Same,
+        Beside::Read if calculates(steps[i].word) => Beside::Same,
         // `movk` put bits of its own there.
-        Above::Same if up.fixed.contains(&i) => Above::Read,
+        Beside::Same if up.fixed.contains(&i) => Beside::Read,
         worst => worst,
     }
 }
@@ -5611,6 +5616,35 @@ mod tests {
     fn maker_of(spec: &[(u32, &[(u8, u64)])], bits: u32) -> Option<usize> {
         let w = win(spec);
         maker(&w, &trace_back(&w, w.len() - 1, &[Live { reg: X(8), lo: 0, hi: u64::from(bits / 8) }]))
+    }
+
+    #[test]
+    fn what_lies_beside_a_number_is_asked_alike_above_it_and_below_it() {
+        const NOP: u32 = 0xd503_201f;
+        let (low, high) = (0xffff_ffff_u64, 0xffff_ffff_0000_0000);
+        // Of x8 before the last step: what its upper half is, asked of the lower, and the lower, asked of the upper.
+        let both = |spec: &[(u32, &[(u8, u64)])]| { let w = win(spec); (super::beside(&w, w.len() - 1, 8, low, high), super::beside(&w, w.len() - 1, 8, high, low)) };
+        let word = 6 << 32 | 201;
+        // ldr x8, [x1]
+        assert_eq!(both(&[(0xf940_0028, &[(1, 0x9000)]), (NOP, &[(8, word)])]), (Beside::Read, Beside::Read));
+        // ldr x8, [x1]; add x8, x8, #1
+        assert_eq!(both(&[(0xf940_0028, &[(1, 0x9000)]), (0x9100_0508, &[(8, word - 1)]), (NOP, &[(8, word)])]), (Beside::Same, Beside::Same));
+        // ldr w8, [x1]; ldr w9, [x2]; bfi x8, x9, #32, #32
+        let put = [(0xb940_0028, &[(1, 0x9000), (2, 0x9100)][..]), (0xb940_0049, &[(8, 201)]), (0xb360_7d28, &[(9, 6)]), (NOP, &[(8, word)])];
+        assert_eq!(both(&put), (Beside::Another, Beside::Another));
+        // ldp w8, w9, [x1]; bfi x8, x9, #32, #32: a pair of registers is two numbers
+        let pair = [(0x2940_2428, &[(1, 0x9000)][..]), (0xb360_7d28, &[(8, 201), (9, 6)]), (NOP, &[(8, word)])];
+        assert_eq!(both(&pair), (Beside::Another, Beside::Another));
+        // ldr w9, [x1]; lsl x8, x9, #32: nothing lies below it, and all of it is the number
+        let up = [(0xb940_0029, &[(1, 0x9000)][..]), (0xd360_7d28, &[(9, 6)]), (NOP, &[(8, 6 << 32)])];
+        assert_eq!(both(&up).1, Beside::Another);
+        // ldr w9, [x1]; sxtw x8, w9; and mov w8, w9: the sign of a number, and the zeros above it
+        let sign = [(0xb940_0029, &[(1, 0x9000)][..]), (0x9340_7d28, &[(9, 0xffff_fffb)]), (NOP, &[(8, -5i64 as u64)])];
+        assert_eq!(both(&sign), (Beside::Same, Beside::Same));
+        let zeros = [(0xb940_0029, &[(1, 0x9000)][..]), (0x2a09_03e8, &[(9, 5)]), (NOP, &[(8, 5)])];
+        assert_eq!(both(&zeros), (Beside::Same, Beside::Same));
+        // The register is as it was before the window: nothing says what is in it.
+        assert_eq!(both(&[(NOP, &[(8, word)]), (NOP, &[])]), (Beside::Unknown, Beside::Unknown));
     }
 
     #[test]
