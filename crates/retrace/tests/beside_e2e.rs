@@ -245,9 +245,10 @@ fn a_number_that_was_cut_in_a_struct_and_moved_is_not_the_one_that_was_stored() 
     }
 }
 
-/// The function that the last write, or a temporary, is said to be computed in, where one is: `None`, or its name, which is empty where it is the store's own.
-fn maker(origin: &serde_json::Value) -> Option<&str> {
-    [&origin["last_write"]["computed"], &origin["computed"]].into_iter().find(|by| by.is_object()).map(|by| by["function"].as_str().unwrap_or(""))
+/// The function that is said to have computed the number itself, the first `computed in` before anything is said of what it was computed from.
+fn maker(text: &str) -> Option<&str> {
+    let (_, by) = text.split(" was computed from ").next()?.lines().find_map(|l| l.split_once("computed in "))?;
+    by.split(" at ").next()
 }
 
 /// The function that made a number is not said to have made a part of it. In the optimised build one instruction cuts the product and puts it beside another, and
@@ -257,17 +258,17 @@ fn maker(origin: &serde_json::Value) -> Option<&str> {
 fn a_part_of_a_number_was_not_computed_where_the_number_was() {
     for (mode, cut) in [("cutlow", "_beside_low"), ("cuthigh", "_beside_high"), ("cutthree", "_beside_three")] {
         for beside in ["0", "8"] {
-            let (text, origin) = explained(retrace_guest::BESIDE_O, &[mode, beside]);
-            assert_eq!(maker(&origin), Some(cut), "{mode} {beside}\n{text}");
-            let (text, origin) = explained(retrace_guest::BESIDE, &[mode, beside]);
-            assert_eq!(maker(&origin), None, "{mode} {beside}\n{text}");
+            let (text, _) = explained(retrace_guest::BESIDE_O, &[mode, beside]);
+            assert_eq!(maker(&text), Some(cut), "{mode} {beside}\n{text}");
+            let (text, _) = explained(retrace_guest::BESIDE, &[mode, beside]);
+            assert_eq!(maker(&text), None, "{mode} {beside}\n{text}");
         }
     }
     // 4294967289 is no difference of 3 and 10: the program had 18446744073709551609 for that.
-    let (text, origin) = explained(retrace_guest::BESIDE, &["below"]);
-    assert_eq!(maker(&origin), None, "{text}");
-    let (text, origin) = explained(retrace_guest::BESIDE_O, &["below"]);
-    assert_eq!(maker(&origin), Some("beside::widened"), "{text}");
+    let (text, _) = explained(retrace_guest::BESIDE, &["below"]);
+    assert_eq!(maker(&text), None, "{text}");
+    let (text, _) = explained(retrace_guest::BESIDE_O, &["below"]);
+    assert_eq!(maker(&text), Some("beside::widened"), "{text}");
 }
 
 /// What was above a number can be replaced, whatever it was, and the number is still that of the line that made it. The optimised build stores the lower half of a
@@ -277,8 +278,44 @@ fn a_number_whose_neighbour_was_replaced_is_the_one_that_was_made() {
     for (program, by) in [(retrace_guest::BESIDE, Some("beside::first")), (retrace_guest::BESIDE_O, None)] {
         for numbers in ["replaced 4 0 0", "replaced 4 3 2"] {
             let text = is_from(program, numbers, "FIRST", "5", &["4"]);
-            let (_, origin) = explained(program, &numbers.split(' ').collect::<Vec<_>>());
-            assert_eq!(maker(&origin), by, "{program} {numbers}\n{text}");
+            assert_eq!(maker(&text), by, "{program} {numbers}\n{text}");
+        }
+    }
+}
+
+/// A function that sets the second of three numbers in a register made nothing of the first, whatever it put there: `bfi` for a number, and a mask for a 0. In the
+/// optimised build it was said to have computed the first.
+#[test]
+fn a_number_whose_neighbour_in_the_middle_was_replaced_was_not_computed_there() {
+    for program in BUILDS {
+        for mode in ["setmid", "ninemid", "zeromid"] {
+            for numbers in ["4 0 0", "4 3 2"] {
+                let text = is_from(program, &format!("{mode} {numbers}"), "FIRST", "5", &["4"]);
+                assert!(matches!(maker(&text), None | Some("beside::first")), "{program} {mode} {numbers}\n{text}");
+            }
+        }
+    }
+}
+
+/// The line that made a number did not make its upper part: 8 is no product of 700 and 3, which is 2100. The line that took the part is named with the number.
+#[test]
+fn the_upper_part_of_a_number_was_not_computed_where_the_number_was() {
+    for program in BUILDS {
+        for (args, value, of, marker) in [("high 700 3", "8", "bits 8 to 31 of 2100", "HIGH"), ("top 70001 700", "747", "bits 16 to 31 of 49000700", "TOP")] {
+            let (text, _) = explained(program, &args.split(' ').collect::<Vec<_>>());
+            assert_eq!(maker(&text), None, "{program} {args}\n{text}");
+            assert!(says(&text, &format!("{value} is {of} at "), marker), "{program} {args}\n{text}");
+        }
+    }
+}
+
+/// A function that takes the second of two numbers out of their register returns it as it was.
+#[test]
+fn a_number_that_was_taken_out_from_above_another_was_not_computed_there() {
+    for program in BUILDS {
+        for (numbers, value, inputs) in [("4 3 2", "5", ["3", "2"]), ("0 3 2", "5", ["3", "2"])] {
+            let text = is_from(program, &format!("got {numbers}"), "SECOND", value, &inputs);
+            assert_eq!(maker(&text), Some("beside::second"), "{program} {numbers}\n{text}");
         }
     }
 }

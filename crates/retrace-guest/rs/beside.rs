@@ -18,6 +18,9 @@
 //! - `aligned`, `scaled`, `apart`, `plus`: a number is made of the two halves of a word that one addition made. `apart` has the upper from somewhere else.
 //! - `cutlow`, `cuthigh`, `cutthree`: a product of 64 bits is cut and put in a struct with others, the lower of two, the upper, and the first of three.
 //! - `replaced`: the second of the `pair` is replaced by a 9.
+//! - `setmid`, `ninemid`, `zeromid`: the second of three numbers in one register is replaced, by another, by a 9 and by a 0, and the first is gone on with.
+//! - `high`, `top`: the upper 24 bits, or 16, of a product that is kept in memory.
+//! - `got`: the second of the `pair`, that a function takes out of the register and returns.
 //! - `below`: a difference below zero, of 64 bits, is cut to 32 and widened again.
 //! - `rounded`: one number of 64 bits, of which the low half is used.
 use std::hint::black_box;
@@ -269,6 +272,61 @@ extern "C" fn beside_replaced(mut p: Pair) -> Pair {
     p
 }
 
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Mid { n: u32, m: u16, o: u16 }
+
+#[inline(never)]
+extern "C" fn mid(v: &Vec<u32>) -> Mid {
+    let n = first(v);
+    Mid { n, m: v[1] as u16, o: v[2] as u16 }
+}
+
+#[no_mangle]
+#[inline(never)]
+extern "C" fn beside_set(mut t: Mid, m: u16) -> Mid {
+    t.m = m; // SETMID
+    t
+}
+
+#[no_mangle]
+#[inline(never)]
+extern "C" fn beside_nine(mut t: Mid) -> Mid {
+    t.m = 9; // NINEMID
+    t
+}
+
+#[no_mangle]
+#[inline(never)]
+extern "C" fn beside_zero(mut t: Mid) -> Mid {
+    t.m = 0; // ZEROMID
+    t
+}
+
+#[inline(never)]
+fn product(a: u32, b: u32) -> u32 {
+    a.wrapping_mul(b) // PRODUCT
+}
+
+#[inline(never)]
+fn put(to: &mut u32, n: u32) { *to = n; }
+
+#[inline(never)]
+fn high(n: &u32) -> u32 {
+    *n >> 8 // HIGH
+}
+
+#[inline(never)]
+fn top(n: &u32) -> u16 {
+    (*n >> 16) as u16 // TOP
+}
+
+#[no_mangle]
+#[inline(never)]
+extern "C" fn beside_second(p: Pair) -> u64 {
+    u64::from(p.m) // GOT
+}
+
 #[inline(never)]
 fn taken(a: u64, b: u64) -> u64 {
     a.wrapping_sub(b) // TAKEN
@@ -353,6 +411,21 @@ fn main() {
             assert_eq!(p.n, 5, "{} {}", p.m, p.o)
         }
         "replaced" => { let p = black_box(beside_replaced(pair(&v))); println!("kept"); assert_eq!(p.n, 99, "{}", p.m) }
+        "setmid" | "ninemid" | "zeromid" => {
+            let t = mid(&v);
+            let t = black_box(match mode.as_str() { "setmid" => beside_set(t, black_box(9)), "ninemid" => beside_nine(t), _ => beside_zero(t) });
+            println!("kept");
+            assert_eq!(t.n, 99, "{} {}", t.m, t.o)
+        }
+        "high" | "top" => {
+            let mut n = 0;
+            put(black_box(&mut n), product(v[0], v[1]));
+            println!("kept");
+            let part = black_box(if mode == "high" { high(black_box(&n)) } else { top(black_box(&n)).into() });
+            println!("taken");
+            assert_eq!(part, 99)
+        }
+        "got" => { let n = black_box(beside_second(pair(&v))); println!("kept"); assert_eq!(n, 99) }
         "below" => { let n = black_box(widened(narrowed(taken(black_box(3), black_box(10))))); println!("kept"); assert_eq!(n, 5) }
         "inc" => assert_eq!(inc(quad(&v)), "99"),
         "inckept" => { let q = quad(&v); println!("kept"); assert_eq!(inc(*black_box(&q)), "99") }
