@@ -2,9 +2,9 @@
 //! tools is that they degrade and never fail a command, and a tool that hangs would fail it by never returning, so
 //! each run is bounded: on the deadline the child is killed and the caller degrades with `<tool> timed out after N s`.
 //!
-//! clippy denies `Instant::now` and `SystemTime::now` in this workspace (determinism), so the deadline is a count of
-//! short sleeps between `try_wait` polls, not a clock read. It can only overshoot, by the time the polls themselves
-//! take. stdout and stderr are drained by their own threads, so a child that writes more than a pipe holds is never
+//! The deadline is a time on the monotonic clock (`Since`), looked at between `try_wait` polls with a short sleep
+//! between them. It was once a count of those sleeps, and macOS stretches a short sleep, a little on a busy Mac and more
+//! than 50 times for a process at background priority: 60 s came to about an hour. stdout and stderr are drained by their own threads, so a child that writes more than a pipe holds is never
 //! blocked by its own output. (`std::thread::Thread` is denied for the recorder; this is presentation code, and the
 //! spawn builder is not the denied type, as in `demangle.rs`.)
 use std::io::{Read, Write};
@@ -23,6 +23,35 @@ pub const CXXFILT_SECS: u64 = 30;
 
 /// The poll interval.
 const TICK: Duration = Duration::from_millis(10);
+
+/// A moment on the monotonic clock, to measure from. clippy bans `Instant::now` in this workspace because what the
+/// program sees and what a replay does must not depend on the host's time. The limits here are on the user's own time,
+/// and only code outside record and replay may use this.
+pub struct Since(std::time::Instant);
+
+impl Since {
+    #[allow(clippy::disallowed_methods)] // a limit on the user's time, see above
+    pub fn now() -> Since { Since(std::time::Instant::now()) }
+
+    pub fn passed(&self) -> Duration { self.0.elapsed() }
+}
+
+/// Look, then sleep `TICK`, until `look` gives a value or `limit` has passed by `passed`. The sleeps only space the
+/// looks: how long one takes says nothing about the time.
+pub fn wait_until<T>(limit: Duration, mut passed: impl FnMut() -> Duration, mut sleep: impl FnMut(Duration),
+    mut look: impl FnMut() -> Option<T>) -> Option<T> {
+    loop {
+        if let Some(v) = look() { return Some(v); }
+        if passed() >= limit { return None; }
+        sleep(TICK);
+    }
+}
+
+/// `wait_until` from now, on the clock.
+pub fn poll_for<T>(limit: Duration, look: impl FnMut() -> Option<T>) -> Option<T> {
+    let start = Since::now();
+    wait_until(limit, || start.passed(), std::thread::sleep, look)
+}
 
 /// Why a bounded run gave no output.
 #[derive(Debug, PartialEq, Eq)]
@@ -43,21 +72,21 @@ pub enum Ran {
 
 /// Run `cmd` with `input` on its stdin (or `/dev/null`), killed after `secs` seconds.
 pub fn run(cmd: &mut Command, input: Option<String>, secs: u64) -> Result<Output, ToolError> {
-    ended(run_ticks(cmd, input, ticks_of(secs), false))
+    ended(run_for(cmd, input, Duration::from_secs(secs), false, None))
 }
 
-/// `run` with nothing on stdin, but the deadline gives back what stdout held.
-pub fn run_keeping(cmd: &mut Command, secs: u64) -> Result<Ran, ToolError> {
-    run_ticks(cmd, None, ticks_of(secs), false)
+/// `run` with nothing on stdin, but the deadline gives back what stdout held. `tell` is called, once, if the tool is
+/// still running after `after` and the deadline is later than that.
+pub fn run_keeping(cmd: &mut Command, secs: u64, after: Duration, tell: impl FnOnce()) -> Result<Ran, ToolError> {
+    let mut tell = Some(tell);
+    run_for(cmd, None, Duration::from_secs(secs), false, Some((after, &mut || if let Some(t) = tell.take() { t() })))
 }
 
 /// `run` with the tool in a process group of its own, which the deadline kills whole: a process the tool started
 /// (`dsymutil` under `retrace debug`) dies with it.
 pub fn run_in_group(cmd: &mut Command, input: Option<String>, secs: u64) -> Result<Output, ToolError> {
-    ended(run_ticks(cmd, input, ticks_of(secs), true))
+    ended(run_for(cmd, input, Duration::from_secs(secs), true, None))
 }
-
-fn ticks_of(secs: u64) -> u64 { secs.saturating_mul(1000 / TICK.as_millis() as u64) }
 
 fn ended(ran: Result<Ran, ToolError>) -> Result<Output, ToolError> {
     match ran? { Ran::Ended(o) => Ok(o), Ran::TimedOut { .. } => Err(ToolError::TimedOut) }
@@ -92,8 +121,11 @@ fn drain_until(mut p: std::process::ChildStdout, stop: &AtomicBool) -> Vec<u8> {
     buf
 }
 
-/// `run` with the deadline given as a count of `TICK`s.
-fn run_ticks(cmd: &mut Command, input: Option<String>, ticks: u64, group: bool) -> Result<Ran, ToolError> {
+/// What a run says of itself when it has taken this long.
+type Telling<'a> = Option<(Duration, &'a mut dyn FnMut())>;
+
+/// `run` with the deadline given as a `Duration`.
+fn run_for(cmd: &mut Command, input: Option<String>, limit: Duration, group: bool, mut telling: Telling) -> Result<Ran, ToolError> {
     if group { std::os::unix::process::CommandExt::process_group(cmd, 0); }
     cmd.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| ToolError::Spawn(e.to_string()))?;
@@ -110,14 +142,18 @@ fn run_ticks(cmd: &mut Command, input: Option<String>, ticks: u64, group: bool) 
         if let Some(p) = stderr.as_mut() { let _ = p.read_to_end(&mut buf); }
         buf
     });
-    for _ in 0..=ticks {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                return Ok(Ran::Ended(Output { status, stdout: out(), stderr: err.join().unwrap_or_default() }));
-            }
-            Ok(None) => std::thread::sleep(TICK),
-            Err(e) => { let _ = child.kill(); let _ = child.wait(); return Err(ToolError::Spawn(e.to_string())); }
+    let start = Since::now();
+    let ended = wait_until(limit, || start.passed(), std::thread::sleep, || {
+        let looked = child.try_wait().transpose();
+        if looked.is_none() && telling.as_ref().is_some_and(|(after, _)| *after < limit && start.passed() >= *after) {
+            if let Some((_, tell)) = telling.take() { tell(); }
         }
+        looked
+    });
+    match ended {
+        Some(Ok(status)) => return Ok(Ran::Ended(Output { status, stdout: out(), stderr: err.join().unwrap_or_default() })),
+        Some(Err(e)) => { let _ = child.kill(); let _ = child.wait(); return Err(ToolError::Spawn(e.to_string())); }
+        None => {}
     }
     if group {
         // SAFETY: kill(2) of the process group the child leads (`process_group(0)` made it one).
@@ -150,8 +186,8 @@ mod tests {
 
     #[test]
     fn a_tool_past_its_deadline_is_killed() {
-        // 5 ticks of 10 ms against a 30 s sleep: the run must come back long before the sleep would end.
-        assert!(matches!(run_ticks(Command::new("/bin/sleep").arg("30"), None, 5, false), Ok(Ran::TimedOut { .. })));
+        // 50 ms against a 30 s sleep: the run must come back long before the sleep would end.
+        assert!(matches!(run_for(Command::new("/bin/sleep").arg("30"), None, Duration::from_millis(50), false, None), Ok(Ran::TimedOut { .. })));
     }
 
     /// The `sleep` the shell starts holds the pipe open long after the shell is killed. A run that waited for the pipe's end would
@@ -162,7 +198,7 @@ mod tests {
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", "echo $$ > \"$0\"; (sleep 20; echo two) & echo one; sleep 30"]).arg(&pid);
         std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-        let got = run_keeping(&mut cmd, 3);
+        let got = run_keeping(&mut cmd, 3, Duration::from_secs(5), || panic!("a deadline of 3 s is over before 5 s"));
         // The shell led a group of its own: the sleeps it left behind go with it.
         if let Some(g) = std::fs::read_to_string(&pid).ok().and_then(|t| t.trim().parse::<i32>().ok()) {
             // SAFETY: kill(2) of that group.
@@ -173,6 +209,29 @@ mod tests {
             Ok(Ran::TimedOut { stdout }) => assert_eq!(stdout, b"one\n"),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// macOS stretches a short sleep, more than 50 times for a process at background priority. The limit is a time on
+    /// the clock, so a wait whose sleeps run over still ends at it. The clock and the sleep here are the test's own.
+    #[test]
+    fn a_wait_ends_at_its_limit_however_long_its_sleeps_take() {
+        let now = std::cell::Cell::new(Duration::ZERO);
+        let limit = Duration::from_secs(60);
+        let got: Option<()> = wait_until(limit, || now.get(), |d| now.set(now.get() + 50 * d), || None);
+        assert_eq!(got, None);
+        assert!(now.get() >= limit && now.get() <= limit + 50 * TICK, "{:?}", now.get());
+    }
+
+    /// Told once when the run is still going after the given time, and not at all when it has ended by then.
+    #[test]
+    fn a_long_run_is_told_of_once_and_a_quick_one_not() {
+        let mut told = 0;
+        let ran = run_keeping(Command::new("/bin/sleep").arg("1"), 30, Duration::from_millis(100), || told += 1);
+        assert!(matches!(ran, Ok(Ran::Ended(_))), "{ran:?}");
+        assert_eq!(told, 1);
+        let ran = run_keeping(&mut Command::new("/usr/bin/true"), 30, Duration::from_secs(5), || told += 1);
+        assert!(matches!(ran, Ok(Ran::Ended(_))), "{ran:?}");
+        assert_eq!(told, 1);
     }
 
     #[test]

@@ -3,8 +3,9 @@
 //! test leaves nothing, a failing one keeps its recording and prints `explain`'s lines, and anything retrace cannot
 //! record runs natively after one line saying why.
 //!
-//! clippy denies `Instant::now` and `SystemTime::now` here (determinism), so every bound is a count of short
-//! sleeps between `try_wait` polls, as in `tool.rs`, and a recording's age is measured against the newest one.
+//! Every limit here is on the user's time, so it is measured on the monotonic clock (`tool::Since`), never by counting
+//! the short sleeps between two `try_wait` polls: macOS stretches those, at background priority more than 50 times. A
+//! recording's age is measured against the newest one, since clippy denies `SystemTime::now` (determinism).
 use std::ffi::OsStr;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
@@ -12,8 +13,12 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, SystemTime};
 
 use crate::cargo_layout::{build_layout_target, hashed_name, target_dir};
+use crate::tool::{poll_for, Since};
 
-const TICK: Duration = Duration::from_millis(10);
+/// How long a recorder is given to end after a signal forwarded to it.
+const SIGNAL_GRACE: Duration = Duration::from_secs(3);
+/// `explain` says what it is doing when it has run this long.
+const EXPLAIN_TELL: Duration = Duration::from_secs(5);
 const MIN_FREE_GIB: f64 = 2.0;
 /// At most this many kept recordings per directory (a recording with its children counts once).
 const KEEP: usize = 8;
@@ -312,13 +317,7 @@ fn code_of(st: ExitStatus) -> i32 { st.code().unwrap_or_else(|| 128 + st.signal(
 
 /// Wait for `child` for `secs` seconds; on the bound, SIGKILL it. `None` is the bound.
 fn wait_bounded(child: &mut Child, secs: u64) -> Option<ExitStatus> {
-    for _ in 0..=secs.saturating_mul(100) {
-        match child.try_wait() {
-            Ok(Some(st)) => return Some(st),
-            Ok(None) => std::thread::sleep(TICK),
-            Err(_) => break,
-        }
-    }
+    if let Some(Ok(st)) = poll_for(Duration::from_secs(secs), || child.try_wait().transpose()) { return Some(st); }
     let _ = child.kill();
     let _ = child.wait();
     None
@@ -385,18 +384,14 @@ fn wait_group(child: &mut Child, secs: u64, g: i32) -> Option<ExitStatus> {
     // A signal that arrived before the group id was published.
     let early = GOT.load(SeqCst);
     if early != 0 { kill_group(g, early); }
-    let mut since_signal = 0u32;
-    for _ in 0..=secs.saturating_mul(100) {
-        match child.try_wait() {
-            Ok(Some(st)) => return if GOT.load(SeqCst) != 0 { None } else { Some(st) },
-            Ok(None) => std::thread::sleep(TICK),
-            Err(_) => break,
-        }
-        if GOT.load(SeqCst) != 0 {
-            since_signal += 1;
-            if since_signal > 300 { break; }
-        }
-    }
+    let mut signalled: Option<Since> = None;
+    let ended = poll_for(Duration::from_secs(secs), || match child.try_wait() {
+        Ok(Some(st)) => Some(Some(st)),
+        Err(_) => Some(None),
+        Ok(None) if GOT.load(SeqCst) != 0 && signalled.get_or_insert_with(Since::now).passed() > SIGNAL_GRACE => Some(None),
+        Ok(None) => None,
+    });
+    if let Some(Some(st)) = ended { return if GOT.load(SeqCst) != 0 { None } else { Some(st) }; }
     kill_group(g, libc::SIGKILL);
     let _ = child.kill();
     let _ = child.wait();
@@ -772,7 +767,8 @@ fn explain(exe: &Path, trace: &Path) {
     let secs = env_secs("RETRACE_EXPLAIN_SECS", DEFAULT_EXPLAIN);
     let mut cmd = Command::new(exe);
     cmd.arg("debug").arg(trace).args(["--script", "explain"]);
-    match crate::tool::run_keeping(&mut cmd, secs) {
+    let looking = || say(&format!("retrace: looking for the line that wrote the value (at most {secs} s); RETRACE_EXPLAIN_SECS changes that"));
+    match crate::tool::run_keeping(&mut cmd, secs, EXPLAIN_TELL, looking) {
         Ok(crate::tool::Ran::Ended(o)) => {
             let text = String::from_utf8_lossy(&o.stdout);
             let mut any = false;

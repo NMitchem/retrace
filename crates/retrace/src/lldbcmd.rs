@@ -48,13 +48,9 @@ pub(crate) fn lldb_usable() -> Result<PathBuf, String> {
     let Ok(mut child) = Command::new(&path).arg("--version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
     else { return unusable() };
     // The version line is tiny, so it fits the pipe and the child never blocks on it.
-    let mut waited = Duration::ZERO;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break s,
-            Ok(None) if waited < VERSION_BOUND => { std::thread::sleep(POLL); waited += POLL; }
-            _ => { let _ = child.kill(); let _ = child.wait(); return unusable(); }
-        }
+    let status = match crate::tool::poll_for(VERSION_BOUND, || child.try_wait().transpose()) {
+        Some(Ok(s)) => s,
+        _ => { let _ = child.kill(); let _ = child.wait(); return unusable(); }
     };
     let mut out = Vec::new();
     if let Some(mut p) = child.stdout.take() { let _ = std::io::Read::read_to_end(&mut p, &mut out); }

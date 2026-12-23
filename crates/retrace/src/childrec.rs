@@ -272,8 +272,8 @@ const STILL_RUNNING_AT_STOP: &str = "it was still running when the recording of 
 const STILL_BELOW: &str = "a child process of it was still running";
 const NOT_BELOW: &str = "a child process of it was not fully recorded";
 const CUT_OFF: &str = "its recording was cut off before its final snapshot";
-/// How many `TICK`s a killed recorder that is still writing its end is given to be gone: 30 s.
-const DYING_TICKS: u32 = 3000;
+/// How long a killed recorder that is still writing its end is given to be gone.
+const DYING: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Whether a reason in a child's status says only that something was still running.
 pub fn only_still_running(reason: &str) -> bool {
@@ -395,10 +395,7 @@ pub fn finish_children(out: &Path, children: &[retrace_core::RecordedChild], end
         }
         // A `kill` that the program did not wait for may not have landed yet.
         if running && c.killed && shape(&c.trace) == Shape::Cut {
-            for _ in 0..DYING_TICKS {
-                if c.status.exists() || !still_running(c.pid) { break; }
-                std::thread::sleep(TICK);
-            }
+            crate::tool::poll_for(DYING, || (c.status.exists() || !still_running(c.pid)).then_some(()));
             running = still_running(c.pid);
         }
         let ends_with_the_run = running && last && in_our_group(c.pid);

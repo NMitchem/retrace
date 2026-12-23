@@ -172,6 +172,62 @@ fn explain_past_its_bound_keeps_the_exit_status() {
     assert_eq!(recordings(dir).len(), 1);
 }
 
+/// A failing run whose `explain` never finishes, with its limit at `secs`: what it printed, and how long it went on by
+/// the clock after its recording was kept, which is where `explain` starts. The recording itself is left out of the
+/// time: at background priority the debug build takes half a minute to write it. `front` comes before `retrace` on the
+/// command line.
+#[allow(clippy::disallowed_methods)] // the row is about the user's time, so it reads the clock
+fn hung_explain(front: &[&str], secs: &str) -> Option<(Bounded, std::time::Duration)> {
+    let (exe, _) = ledger_binary()?;
+    let dir = scratch(&format!("ambient-hang-{secs}"));
+    let env = env_with(&[("RETRACE_DIR", dir.to_str().unwrap()), ("RETRACE_EXPLAIN_SECS", secs), ("RETRACE_DEBUG_EXPLAIN_HANG", "1")]);
+    let envr: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let mut a: Vec<&str> = front.to_vec();
+    a.extend([util::bin(), "test", exe.to_str().unwrap()]);
+    let over = std::sync::atomic::AtomicBool::new(false);
+    let (r, took) = std::thread::scope(|s| {
+        let kept = s.spawn(|| {
+            while !over.load(std::sync::atomic::Ordering::SeqCst) {
+                let named = |p: &PathBuf| p.file_name().is_some_and(|n| !n.to_string_lossy().starts_with('.'))
+                    && p.extension().is_some_and(|e| e == "retrace");
+                if recordings(&dir).iter().any(named) { return Some(std::time::Instant::now()); }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            None
+        });
+        let r = util::run_bounded(a[0], &a[1..], &envr, BOUND);
+        let end = std::time::Instant::now();
+        over.store(true, std::sync::atomic::Ordering::SeqCst);
+        let kept = kept.join().unwrap().unwrap_or_else(|| panic!("no recording was kept: {}", r.stderr));
+        (r, end.saturating_duration_since(kept))
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    println!("{took:?}\n{}", r.stderr);
+    Some((r, took))
+}
+
+/// A process at background priority has its short sleeps stretched more than 50 times over, so a limit counted in
+/// sleeps does not hold there: 5 s of them came to minutes.
+#[test]
+fn explain_at_background_priority_still_ends_at_its_limit() {
+    let Some((r, took)) = hung_explain(&["/usr/sbin/taskpolicy", "-b"], "5") else { return };
+    assert_eq!(r.code, Some(101), "stderr: {}", r.stderr);
+    assert!(r.stderr.contains("retrace: no explanation within 5 s: ask retrace debug "), "{}", r.stderr);
+    assert!(took < std::time::Duration::from_secs(20), "{took:?}: {}", r.stderr);
+    // The limit is at 5 s, when the line about looking would come: it is not said of a wait that is over.
+    assert_eq!(lines_of(&r.stderr, "retrace: looking for "), 0, "{}", r.stderr);
+}
+
+/// An `explain` that has run for 5 s says what it is doing, once, and how long it may take.
+#[test]
+fn a_long_explain_says_that_it_is_working() {
+    let Some((r, _)) = hung_explain(&[], "9") else { return };
+    let at = |needle: &str| r.stderr.lines().position(|l| l.starts_with(needle)).unwrap_or_else(|| panic!("no `{needle}`:\n{}", r.stderr));
+    let said = at("retrace: looking for the line that wrote the value (at most 9 s); RETRACE_EXPLAIN_SECS changes that");
+    assert!(said < at("retrace: no explanation within 9 s: "), "{}", r.stderr);
+    assert_eq!(lines_of(&r.stderr, "retrace: looking for "), 1, "{}", r.stderr);
+}
+
 /// The getter fixture's test `getter_fails` made to write one value 1,638,400 times and then fail on it: `explain` prints the
 /// panic and the operand at once, and its search for the last write, which steps through all of those writes, takes much
 /// longer. A write to stdout after the loop, a system call that libtest's capture does not catch, keeps the panic's own window

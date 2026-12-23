@@ -690,6 +690,11 @@ fn debug_cmd(a: &[String]) -> i32 {
         let _ = std::fs::create_dir_all(std::env::temp_dir().join("retrace-dsym-hang"));
         std::thread::sleep(std::time::Duration::from_secs(n));
     }
+    // The control for an `explain` that runs past its limit, under `retrace test`; debug builds only, as above.
+    #[cfg(debug_assertions)]
+    if script == "explain" && std::env::var_os("RETRACE_DEBUG_EXPLAIN_HANG").is_some() {
+        std::thread::sleep(std::time::Duration::from_secs(600));
+    }
     let mode = if json { debug::Mode::Json } else { debug::Mode::Text };
     match debug::run_script_mode(Path::new(trace), script, mode, &mut std::io::stdout()) {
         Ok(()) => 0,
