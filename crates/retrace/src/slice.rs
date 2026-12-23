@@ -519,9 +519,13 @@ pub fn set_in(steps: &[Step], trace: &Trace, i: usize, of: &Whence) -> bool {
 /// extension or a shift right after that; or a division or a long product of it. `wider`: more bits were made of all of it than it has, so that the zeros above it were
 /// used too.
 pub fn signed_by(steps: &[Step], trace: &Trace, at: usize, of: &Whence, wider: bool) -> Option<bool> {
+    signed_in(steps, trace, at, of, match of { Whence::Memory(bits) => (bits.end - bits.start) as u32, Whence::Step(_) => u32::MAX }, wider)
+}
+
+/// The same of a number that has `own` bits: a constant's step says nothing of that.
+pub fn signed_in(steps: &[Step], trace: &Trace, at: usize, of: &Whence, own: u32, wider: bool) -> Option<bool> {
     let zeros = || wider && match of { Whence::Memory(bits) => zeros_read(steps, trace, at, of, (bits.end - bits.start) as u32), Whence::Step(_) => true };
-    // Above a number from memory that has fewer bits than were taken for one there are zeros.
-    let own = match of { Whence::Memory(bits) => (bits.end - bits.start) as u32, Whence::Step(_) => u32::MAX };
+    // Above a number that has fewer bits than were taken for one there are zeros.
     sign_told(steps, trace, at, of).map(|(signed, width)| signed && width <= own).or_else(|| zeros().then_some(false))
 }
 
@@ -594,7 +598,8 @@ fn sign_told(steps: &[Step], trace: &Trace, at: usize, of: &Whence) -> Option<(b
             _ if w & 0x7fe0_f800 == 0x1ac0_0800 => Some((w >> 10 & 1 == 1, whole)),              // udiv, sdiv
             _ if w & 0x7fe0_f800 == 0x1ac0_2000 && w >> 10 & 1 == 1 => Some((false, whole)),     // lsrv
             _ if w & 0x7fe0_fc00 == 0x1ac0_2800 => Some((true, whole)),                          // asrv
-            _ if w >> 21 & 0x7ff == 0x4d9 => Some((true, 32)),                                   // smaddl, smsubl: of words
+            // smaddl, smsubl: a product of two words, and all of a third register.
+            _ if w >> 21 & 0x7ff == 0x4d9 => Some((true, if reads(w >> 5, 32) || reads(w >> 16, 32) { 32 } else { whole })),
             _ if w >> 21 & 0x7ff == 0x4da => Some((true, whole)),                                // smulh
             _ if matches!(w >> 21 & 0x7ff, 0x4dd | 0x4de) => Some((false, whole)),               // umaddl, umsubl, umulh
             _ if w & 0x1fe0_0000 == 0x0b20_0000 && w >> 15 & 1 == 1 && reads(w >> 16, 8 << (w >> 13 & 3)) => Some((true, 8 << (w >> 13 & 3))), // add, sub of sxtb, sxth, sxtw
@@ -1778,6 +1783,10 @@ impl OfWord {
         self.bits.first == 0 && up < all && self.value >> (up - 1) & low(all - up + 1) == low(all - up + 1)
     }
 }
+
+/// Whether the constant that step `at` made, of which `of` is a part, is only as long as that part, and what is above it is how the compiler has its sign
+/// (`OfWord::is_its_sign`). One that the code then takes 4 bytes of is a number of 4: -30, of which a cast keeps 65506.
+pub fn is_shortened(steps: &[Step], at: usize, of: &OfWord) -> bool { of.is_its_sign() && used_as(steps, at) != Some(4) }
 
 /// The constants `trace` reached, in the order they ran. A `movz` with `movk`s that fill the rest of the register is one constant
 /// and is named by the last `movk`, which counts only when everything before it in that register is the same constant (a `movk` over a
@@ -4630,6 +4639,12 @@ mod tests {
         assert_eq!(constants_of(&last, X(9), 4)[0].of.map(|of| (of.value, of.size, of.bits)), Some((200, 1, Bits { first: 3, width: 5 })));
         // str w2, [x7]; and w9, w2, #0xf: nothing says that it has less than 4 bytes
         assert_eq!([0xb900_00e2, 0x1200_0c49].map(|w| part(&[(w, &had)])), [Some((0xffff_ffc8, 4)); 2]);
+        // mov w2, #-30; str w2, [x7] or strh w2, [x7]: of a number of 4 bytes, the lowest two are 65506, and are not all that the program has
+        let kept = |store: u32| {
+            let steps = win(&[(0x1280_03a2, &[(7, 0x9000)]), (store, &[(2, 0xffff_ffe2)]), (NOP, &[])]);
+            is_shortened(&steps, 0, &OfWord { value: 0xffff_ffe2, size: 4, bits: Bits { first: 0, width: 16 } })
+        };
+        assert_eq!([0xb900_00e2, 0x7900_00e2, NOP].map(kept), [false, true, true]);
         // No type has 5 bits: those of mov w9, #-13 in a bitfield are of -13.
         assert!(!OfWord { value: 0xffff_fff3, size: 4, bits: Bits { first: 0, width: 5 } }.is_its_sign());
         // orr x9, xzr, #0x300000003; eor x9, x9, #0x1fffffff8: one constant too, which takes more than two of `movz`, `movn` and `movk`. The program's 5 ^ 3 is of two.
@@ -7234,6 +7249,8 @@ mod tests {
         // smull and umull x0, w8, w9, which take 4 bytes of each: -70 / 10 is one in an optimised build. Of a byte with zeros above it neither has a sign.
         assert_eq!([0x9b29_7d00, 0x9ba9_7d00].map(|w| told(word, &[w], 4, false)), [Some(true), Some(false)]);
         assert_eq!([0x9b29_7d00, 0x9ba9_7d00].map(|w| told(0x3940_0028, &[w], 1, true)), [Some(false); 2]);
+        // smaddl x0, w9, w9, x8 and x0, w8, w9, x9, and the same as smsubl: what the product is added to is taken in 8 bytes, where a word with zeros above it has no sign
+        assert_eq!([0x9b29_2120, 0x9b29_2500, 0x9b29_a120, 0x9b29_a500].map(|w| told(word, &[w], 4, false)), [Some(false), Some(true), Some(false), Some(true)]);
         // ldrsb w8, [x1]; ldrb w8, [x1]; and add w0, w9, w8, sxtb of a byte that was loaded with zeros above it
         assert_eq!([0x39c0_0028, 0x3940_0028].map(|load| told(load, &[0x0b09_0100], 1, true)), [Some(true), Some(false)]);
         assert_eq!(told(0x3940_0028, &[0x0b28_8120], 1, true), Some(true));
@@ -7245,6 +7262,8 @@ mod tests {
         // mov w8, #-5; sdiv w0, w8, w9: one of the code's
         let w = win(&[(0x1280_0088, &[]), (0x1ac9_0d00, &[(8, 0xffff_fffb), (9, 5)]), (NOP, &[])]);
         assert_eq!(signed_by(&w, &trace_back(&w, 2, &[Live { reg: X(0), lo: 0, hi: 4 }]), 0, &Whence::Step(0), false), Some(true));
+        // As a byte of 251, with zeros above it, it has none.
+        assert_eq!([32, 8].map(|own| signed_in(&w, &trace_back(&w, 2, &[Live { reg: X(0), lo: 0, hi: 4 }]), 0, &Whence::Step(0), own, false)), [Some(true), Some(false)]);
         // lsr w0, w8, #8 of it, and sxth w0, w0 after that: the member is of two bytes, and has a sign.
         assert_eq!([(&[0x5308_7d00][..], 3), (&[0x5308_7d08, 0x1300_3d00][..], 2)].map(|(words, size)| told(word, words, size, false)), [None, Some(true)]);
         // The first byte of a number from one register and the rest from another, as a packed struct is passed: ldr w8, [x1]; lsr w9, w8, #8; strb w8, [x2]; stur w9, [x2, #1]; ldr w0, [x2]

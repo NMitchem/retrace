@@ -1135,6 +1135,38 @@ fn a_value_was_made_on_the_line_that_cut_it() {
     assert_eq!(a.line_said("3 was computed from "), marker_line(CUTS, "MONTH"), "{}", a.text());
 }
 
+/// A number is shown with the sign and the bits that the program has: 205 of a byte that is divided as an `i32`, -30 of which a cast keeps the lowest two bytes, and 3000000000
+/// that a product of two signed numbers is added to.
+#[test]
+fn an_operand_has_the_sign_and_the_bits_that_the_program_has() {
+    for (mode, value, from, marker) in [("tenths8", "20", "205, 10", "TENTHS8"), ("percent8", "78", "200, 100, 255", "PERCENT8"), ("tenths16", "6523", "65236, 10", "TENTHS16"),
+                                        ("angle16", "330", "4294967266", "ANGLE16"), ("wrapped8", "205", "4294967245", "WRAPPED8")] {
+        let Some(a) = explained(retrace_guest::CUTS, mode) else { return };
+        // Nothing says that a number of 4 bytes has a sign, and it is shown with both.
+        if let Some(signed) = [("angle16", "4294967266 (-30 as i32)"), ("wrapped8", "4294967245 (-51 as i32)")].iter().find(|(m, _)| *m == mode) { assert!(a.text().contains(signed.1), "{mode}: {}", a.text()); }
+        assert_eq!(sorted(&a.steps()[0]), sorted(&format!("computed {value} from {from}")), "{mode}: {}", a.text());
+        assert_eq!(a.line_said(&format!("{value} was computed from ")), marker_line(CUTS, marker), "{mode}: {}", a.text());
+    }
+    for (build, program) in BOTH_CUTS {
+        for (mode, value) in [("strides", "2999999979"), ("strides2", "3000000021")] {
+            let Some(a) = explained(program, mode) else { return };
+            assert_eq!(sorted(&a.steps()[0]), sorted(&format!("computed {value} from 3000000000, -7, 3")), "{mode} {build}: {}", a.text());
+        }
+        // From memory, the number that the bytes are of is named where they were used and where the code has it.
+        let Some(a) = explained(program, "angle16m") else { return };
+        let named = "65506, the low 2 bytes of 4294967266 (-30 as i32)";
+        assert!(a.text().contains(&format!("330 was computed from {named}")), "{build}: {}", a.text());
+        assert!(a.text().contains(&format!("{}, a constant in the code of cuts::main", named.replacen(',', " is", 1))), "{build}: {}", a.text());
+    }
+}
+
+/// The words of a step, in an order that doesn't go by which instruction ran first.
+fn sorted(step: &str) -> Vec<String> {
+    let mut words: Vec<String> = step.split([' ', ',']).filter(|w| !w.is_empty()).map(str::to_string).collect();
+    words.sort_unstable();
+    words
+}
+
 /// Of a number that was made of constants alone, the second operand of each step is as much of the answer as the first: 512 in `600 - 512`, whose low byte is that of 600, and the
 /// 4 in `168 / 4`. Where the assert expected 168, that is what it was computed from: the line turned the right number into another one.
 #[test]
@@ -1171,13 +1203,6 @@ fn is_split_from_the_expected(a: &Answer) {
 fn the_expected_value_is_named_where_an_optimised_build_divided_it() {
     let Some(a) = explained(retrace_guest::CUTS_O, "splitx") else { return };
     is_split_from_the_expected(&a);
-}
-
-/// The words of a step, in an order that doesn't go by which instruction ran first.
-fn sorted(step: &str) -> Vec<String> {
-    let mut words: Vec<String> = step.split([' ', ',']).filter(|w| !w.is_empty()).map(str::to_string).collect();
-    words.sort_unstable();
-    words
 }
 
 /// A number of two bytes whose last byte is kept: after that is said, the number is followed, and not its last byte. The sum that made it left the byte above that as it was, as

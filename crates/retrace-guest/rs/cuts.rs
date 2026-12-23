@@ -114,6 +114,14 @@
 //   cuts wirehigh 3204, the upper half (WIREHIGH) of that
 //   cuts pages2   512, of 300 in the code (PAGES1, PAGES2)
 //   cuts month    3, of a date that a function parsed and packed (PACKED3), whose month of 11 a mask then cut (MONTH)
+//   cuts strides  2999999979, of 3000000000, -7 and 3 (STRIDES)
+//   cuts strides2 3000000021, of the same (STRIDES2)
+//   cuts tenths8  20, a tenth of a byte of 205 (TENTHS8)
+//   cuts percent8 78, of a byte of 200, by 100 and 255 (PERCENT8)
+//   cuts tenths16 6523, a tenth of one more than 65236 in two bytes (TENTHS16)
+//   cuts angle16  330, of -30 (ANGLE16)
+//   cuts angle16m the same of -30 in memory
+//   cuts wrapped8 205, of -51 (WRAPPED8)
 //   cuts lowest   201, the low byte (LOWEST) of a sum (AGAIN), where the number that the sum is one more than has the same upper byte
 //   cuts lowest2  the same of a sum that is not checked (AGAIN2)
 //   cuts byteof   -56, the low byte of a sum (BYTEOF) of 300 and 156, which come from text
@@ -393,6 +401,13 @@ impl Rgba {
     of[0] << 9 | of[1] << 5 | of[2] // PACKED3
 }
 #[inline(never)] fn month(date: u32) -> u32 { (date >> 5) & 7 } // MONTH
+#[inline(never)] fn strides(v: &(u32, i32, i32)) -> i64 { v.0 as i64 + v.1 as i64 * v.2 as i64 } // STRIDES
+#[inline(never)] fn strides2(v: &(u32, i32, i32)) -> i64 { v.0 as i64 - v.1 as i64 * v.2 as i64 } // STRIDES2
+#[inline(never)] fn tenths8(n: u8) -> i32 { i32::from(n) / 10 } // TENTHS8
+#[inline(never)] fn percent8(n: u8) -> i32 { i32::from(n) * 100 / 255 } // PERCENT8
+#[inline(never)] fn tenths16(n: u16) -> i32 { (i32::from(n) + 1) / 10 } // TENTHS16
+#[inline(never)] fn angle16(h: i32) -> u16 { (h + 360) as u16 } // ANGLE16
+#[inline(never)] fn wrapped8(step: i32) -> u8 { (step + 256) as u8 } // WRAPPED8
 struct Header { len: u16, id: u32 }
 #[inline(never)] fn again2(n: u32) -> u32 { n.wrapping_add(1) } // AGAIN2
 struct Signed { byte: i8, two: i16 }
@@ -551,6 +566,16 @@ fn main() {
         }
         "pages2" => { let n = black_box(pages2(300)); pause(); assert_eq!(n, 5, "the pages"); return }
         "month" => { let n = black_box(month(packed3("2025-11-23"))); pause(); assert_eq!(n, 11, "the month"); return }
+        "strides" | "strides2" => {
+            let v = black_box((3_000_000_000u32, -7i32, 3i32)); pause();
+            let n = black_box(if mode == "strides" { strides(&v) } else { strides2(&v) }); pause(); assert_eq!(n, 5, "the place"); return
+        }
+        "tenths8" => { let n = black_box(tenths8(205)); pause(); assert_eq!(n, 5, "the tenth"); return }
+        "percent8" => { let n = black_box(percent8(200)); pause(); assert_eq!(n, 5, "the percentage"); return }
+        "tenths16" => { let n = black_box(tenths16(65236)); pause(); assert_eq!(n, 5, "the tenth"); return }
+        "angle16" => { let n = black_box(angle16(-30)); pause(); assert_eq!(n, 5, "the angle"); return }
+        "angle16m" => { let h = black_box(-30i32); pause(); let n = black_box(angle16(*black_box(&h))); pause(); assert_eq!(n, 5, "the angle"); return }
+        "wrapped8" => { let n = black_box(wrapped8(-51)); pause(); assert_eq!(n, 5, "the step"); return }
         "lowest" | "lowest2" => {
             let v = black_box(456u32); pause();
             let n = if mode == "lowest" { again(v) } else { again2(v) };

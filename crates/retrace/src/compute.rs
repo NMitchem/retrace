@@ -404,9 +404,10 @@ impl Settled {
             _ if g.expected => g,
             Source::Memory(input) if !f.is_text() => Given { shown: made::show(&g.bytes, self.sign_of(steps, &input, f).or(self.word(&g).map(|_| false)), input.float, false), ..g },
             Source::Constant { at, .. } if !f.is_text() && f.what != What::Float && !self.constants.iter().any(|c| c.at == at && c.float) => {
-                let told = slice::signed_by(steps, &self.trace, at, &self.origin(steps, &g), false);
-                // `mov w8, #236` is -20 where it is taken for a byte with a sign.
                 let (value, all) = (made::le(&g.bytes).unwrap_or(0), 8 * g.bytes.len() as u32);
+                // A byte of 205 that is divided as an `i32` has zeros above it there.
+                let told = slice::signed_in(steps, &self.trace, at, &self.origin(steps, &g), all, false);
+                // `mov w8, #236` is -20 where it is taken for a byte with a sign.
                 if let Some(width) = slice::sign_width(steps, &self.trace, at, &self.origin(steps, &g)).filter(|&width| width < all && value >> (width - 1) == 1) {
                     return Given { shown: made::show(&(value | !low(width)).to_le_bytes()[..g.bytes.len()], Some(true), false, false), ..g };
                 }
@@ -1724,7 +1725,7 @@ impl Exec {
             let factors = if f.is_text() || !memory.is_empty() { vec![] } else { whole::factors(&w.steps, &trace) };
             for c in slice::constants(&w.steps, &trace).into_iter().chain(factors) {
                 // What an instruction put above a part that is the part's own sign (`mov w8, #-56` for 200) is how the compiler has it, and no number of the program's.
-                if let Some(of) = c.of.filter(|of| !f.is_text() && !of.is_its_sign()) {
+                if let Some(of) = c.of.filter(|of| !f.is_text() && !slice::is_shortened(&w.steps, c.at, of)) {
                     let word = Word::new(&of.value.to_le_bytes()[..of.size as usize], of.bits, f.signed_as(of.size as usize), false);
                     s.words.extend(word.map(|word| (Source::Constant { at: c.at, first: of.bits.first.into() }, word)));
                 }
@@ -1744,7 +1745,7 @@ impl Exec {
             // are one number.
             let mut had: HashSet<(usize, u64)> = s.constants.iter().filter(|c| c.of.is_none()).map(|c| (c.at, c.value)).collect();
             s.constants.retain_mut(|c| {
-                let Some(of) = c.of.filter(|of| !f.is_text() && !of.is_its_sign() && c.place == 0 && slice::calculated_with(&w.steps, &trace, c.at, (of.value, of.size))) else { return true };
+                let Some(of) = c.of.filter(|of| !f.is_text() && !slice::is_shortened(&w.steps, c.at, of) && c.place == 0 && slice::calculated_with(&w.steps, &trace, c.at, (of.value, of.size))) else { return true };
                 s.words.retain(|(source, _)| *source != Source::Constant { at: c.at, first: of.bits.first.into() });
                 *c = Constant { value: of.value, size: of.size, of: None, ..*c };
                 had.insert((c.at, c.value))
