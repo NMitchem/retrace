@@ -297,7 +297,7 @@ pub fn maker(steps: &[Step], at: usize, reg: u8, of: u32) -> Option<usize> {
 fn both(steps: &[Step], at: usize, reg: u8, (first, width): (u32, u32), of: u32) -> (How, Whole) {
     let own = low(width) << first;
     let (how, bits) = in_word(steps, at, reg, (first, width), of);
-    let word = Whole { at, reg, first, of: bits };
+    let word = Whole { at, reg, first, of: bits, by: None };
     if matches!(how, How::One | How::Counted { .. }) { return (how, word); }
     // Beside others in the word, it can be the upper part of a number that a step made by itself: the 6 in a member of 13 that was put above another one.
     let t = trace_bits(steps, at, reg, own);
@@ -305,14 +305,19 @@ fn both(steps: &[Step], at: usize, reg: u8, (first, width): (u32, u32), of: u32)
     let part = made_at.and_then(|i| Some((i, destination(steps[i].word)?, Bits::of(*t.parts.get(&i)?)))).filter(|(i, _, bits)| adds_up(steps[*i].word) && bits.first > 0 && bits.width <= width);
     if let Some((i, rd, bits)) = part {
         let of = 8 * width_of(steps[i].word) as u32;
-        if let (how @ (How::One | How::Counted { .. }), of) = in_word(steps, i + 1, rd, (bits.first, bits.width), of) { return (how, Whole { at: i + 1, reg: rd, first: bits.first, of }); }
+        if let (how @ (How::One | How::Counted { .. }), of) = in_word(steps, i + 1, rd, (bits.first, bits.width), of) { 
+            // The first that took it out of that: what came after can have had it beside another member.
+            let by = t.taken.iter().map(|take| take.at).filter(|&at| at > i).min();
+            return (how, Whole { at: i + 1, reg: rd, first: bits.first, of, by });
+        }
     }
     (how, word)
 }
 
-/// Where a number is of which some bits were taken: just before step `at`, in the lowest `of` bits of `reg`, with those from its bit `first` on.
+/// Where a number is of which some bits were taken: just before step `at`, in the lowest `of` bits of `reg`, with those from its bit `first` on. `by`: the step that took
+/// them out, where that was before they were put in the word that was asked about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Whole { at: usize, reg: u8, first: u32, of: u32 }
+struct Whole { at: usize, reg: u8, first: u32, of: u32, by: Option<usize> }
 
 /// `both` for the word that the bits are in.
 fn in_word(steps: &[Step], at: usize, reg: u8, (first, width): (u32, u32), of: u32) -> (How, u32) {
@@ -349,7 +354,8 @@ pub fn walk(steps: &[Step], end: usize, from: From, v: u64, bits: Bits, mut most
     let mut place = match from { From::Register(reg) => Place::Register { reg, first }, From::Memory { addr, .. } => Place::Memory { addr: addr + u64::from(first / 8), bit: first % 8, read: None } };
     let mut below = if first == 0 { Below::None } else { Below::Dropped(At::LaterLoad) };
     // The number that some bits were taken out of from bit `first` up, the lowest `of` of `reg`.
-    let taken = |how, at, Whole { at: i, reg, first, of }: Whole, width| {
+    let taken = |how, at, Whole { at: i, reg, first, of, by }: Whole, width| {
+        let at = by.map_or(at, At::Step);
         let word = steps[i].x[usize::from(reg)];
         let size = u64::from(of.div_ceil(8)).next_power_of_two();
         let word = word & low(of);
@@ -385,6 +391,8 @@ pub fn walk(steps: &[Step], end: usize, from: From, v: u64, bits: Bits, mut most
                                 }
                                 most = width;
                             }
+                            // This store put it there by itself.
+                            below = Below::None;
                         } else {
                             most = width;
                             if !matches!(below, Below::Apart) {
@@ -544,6 +552,15 @@ mod tests {
         assert_eq!(met(&after(How::One, word, &[(0x2a08_03e9, Some((9, 223_695)))]), From::Register(9)), cut(At::Step(3)));
         assert_eq!(met(&after(How::One, word, &[(0xf900_00e8, None), (0xb940_00e9, Some((9, 223_695)))]), From::Register(9)), cut(At::Step(4)));
         assert_eq!(met(&after(How::Apart, 3 << 32 | 223_695, &[(0x2a08_03e9, Some((9, 223_695)))]), From::Register(9)), None, "the first of two members");
+    }
+
+    /// lsr x9, x8, #16; str w3, [x7]; strh w9, [x7, #4]; ldr x10, [x7]; str x10, [x7, #8]; ldrh w11, [x7, #12]: the shift took it out of the number, and the load only
+    /// left out the member that it was put beside.
+    #[test]
+    fn a_part_that_was_stored_beside_another_member_was_taken_out_before_that() {
+        let all = 3 << 32 | 6;
+        let w = after(How::One, 208_991, &[(0xd350_fd09, Some((9, 3))), (0xb900_00e3, None), (0x7900_08e9, None), (0xf940_00ea, Some((10, all))), (0xf900_04ea, None), (0x7940_18eb, Some((11, 3)))]);
+        assert_eq!(walk(&w, w.len() - 1, From::Register(11), 3, 16, 64).0.map(|m| (m.at, m.word, m.first)), Some((At::Step(3), 208_991, 16)));
     }
 
     /// ldr x1, [x6]; ldr x2, [x6, #8]; and then mul x8, x1, x2; or two sums side by side, add w4, w1, #1; add w5, w2, #1; orr x8, x4, x5, lsl #32; or ldr x8, [x6, #16].
