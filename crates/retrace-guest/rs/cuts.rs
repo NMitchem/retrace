@@ -78,6 +78,22 @@
 //   cuts eighth8  208, the same without its lowest three bits (EIGHTH8)
 //   cuts tenth    -7, of -70 (TENTH)
 //   cuts long     -21 in 8 bytes, of -7 and 3 in 4 (LONG)
+//   cuts blue24   50, the lowest byte of a colour of 24 bits, 13132850, that lies under another number (UNDER24, BLUE24)
+//   cuts mid24    67, bits 4 to 11 of it (MID24)
+//   cuts nib12    12, the lowest four bits of 2748, which has 12, under another number (UNDER12, NIB12)
+//   cuts wirehi   10, the upper half of a byte of 112000000 (THOUSAND) in network order (WIREHI)
+//   cuts wiretwo  4464, the lowest two bytes of 70000 (THOUSANDS), read one by one in network order (WIRETWO)
+//   cuts lastbe   208, the last byte of 13 and 720 (HIGH16, LOW16) side by side in network order (LASTBE)
+//   cuts lastle   the same byte, which is the first one with the lowest first (LASTLE)
+//   cuts under0   the same byte of 720 with a 0 above it, by a cast there and back (LOW8OF)
+//   cuts lastle0  the same one as the first byte (LASTLE0)
+//   cuts lastbe0  the same one as the last byte in network order (LASTBE0)
+//   cuts bluele   50, the first byte (BLUELE) of the colour that lies under another number
+//   cuts inwire   112, the last byte of 70000 (WIRELEN) in network order, where it was put
+//   cuts counted  13631489, of 13 and 7020 (HIGH32, LOW32) that were stored side by side, and counted up as one number (PLUS5, SHIFT12)
+//   cuts round8   55834581872, the same number rounded up (ROUND8)
+//   cuts ones     268435448, of a number below 0 in two halves whose lowest bits were set after that (ONES)
+//   cuts recount  5, a 4 of a number that was parsed, as in locked, where one function counts it up (ADDREAD) and takes it out (TAKEREAD)
 //   cuts rounded  33, of 16 that is 16 once more on its way (ROUND1 to ROUND4)
 //   cuts undone   32, of 16 by one more, one less and twice (UNDO1 to UNDO3)
 //   cuts shifted3 522, of 1040, with a shift between two sums (SHR1 to SHR3)
@@ -265,6 +281,75 @@ static STEPS: [u64; 4] = [12, 13, 40, 8];
 #[inline(never)] fn eighth8(n: u8) -> u8 { n.wrapping_add(7) & !7 } // EIGHTH8
 #[inline(never)] fn tenth(n: &i32) -> i32 { *n / 10 } // TENTH
 #[inline(never)] fn long(v: &[i32; 2]) -> i64 { v[0] as i64 * v[1] as i64 } // LONG
+#[inline(never)] fn under24(over: u32, x: u32) -> u32 { over << 24 | x & 0xff_ffff } // UNDER24
+#[inline(never)] fn blue24(w: u32) -> u32 { w & 0xff } // BLUE24
+#[inline(never)] fn mid24(w: u32) -> u32 { (w >> 4) & 0xff } // MID24
+#[inline(never)] fn under12(over: u32, x: u32) -> u32 { over << 12 | x & 0xfff } // UNDER12
+#[inline(never)] fn nib12(w: u32) -> u32 { w & 15 } // NIB12
+#[inline(never)] fn wirehi(p: &u32, i: usize) -> u8 {
+    let all = *p * 1000; // THOUSAND
+    let t = all.to_be_bytes();
+    t[i] >> 4 // WIREHI
+}
+#[inline(never)] fn wiretwo(p: &u32, i: usize) -> u16 {
+    let all = *p * 1000; // THOUSANDS
+    let t = all.to_be_bytes();
+    u16::from_be_bytes([t[i], t[i + 1]]) // WIRETWO
+}
+#[inline(never)] fn high16(v: &[u32; 2]) -> u16 { v[0] as u16 + 3 } // HIGH16
+#[inline(never)] fn low16(v: &[u32; 2]) -> u16 { v[1] as u16 + 700 } // LOW16
+#[inline(never)] fn lastbe(v: &[u32; 2], i: usize) -> u8 {
+    let w = (high16(v) as u32) << 16 | low16(v) as u32;
+    let t = w.to_be_bytes();
+    t[i] // LASTBE
+}
+#[inline(never)] fn lastle(v: &[u32; 2], i: usize) -> u8 {
+    let w = (high16(v) as u32) << 16 | low16(v) as u32;
+    let t = w.to_le_bytes();
+    t[i] // LASTLE
+}
+#[inline(never)] fn high0(v: &[u32; 2]) -> u16 { v[0] as u16 }
+#[inline(never)] fn under0(v: &[u32; 2]) -> u32 { (high0(v) as u32) << 16 | low16(v) as u32 }
+// It stores something, so that the linker doesn't make one function of this and `blue24`.
+#[inline(never)] fn low8of(w: u32, done: &mut u32) -> u32 {
+    *done = 1;
+    w as u8 as u32 // LOW8OF
+}
+#[inline(never)] fn lastle0(v: &[u32; 2], i: usize) -> u8 {
+    let t = under0(v).to_le_bytes();
+    t[i] // LASTLE0
+}
+#[inline(never)] fn lastbe0(v: &[u32; 2], i: usize) -> u8 {
+    let t = under0(v).to_be_bytes();
+    t[i] // LASTBE0
+}
+#[inline(never)] fn bluele(w: u32, i: usize) -> u8 {
+    let t = w.to_le_bytes();
+    t[i] // BLUELE
+}
+struct Framed { kind: u32, len_be: [u8; 4] }
+#[inline(never)] fn framed(n: &u32, w: &mut Framed) {
+    let all = *n * 1000; // WIRELEN
+    w.len_be = all.to_be_bytes();
+}
+#[inline(never)] fn high32(v: &[u32; 2]) -> u32 { v[0] + 3 } // HIGH32
+#[inline(never)] fn low32(v: &[u32; 2]) -> u32 { v[1] + 7000 } // LOW32
+#[inline(never)] fn side32(v: &[u32; 2], to: &mut u64) { *to = (high32(v) as u64) << 32 | low32(v) as u64; }
+#[inline(never)] fn counted(w: &u64) -> u64 {
+    let s = *w + 5; // PLUS5
+    s >> 12 // SHIFT12
+}
+#[inline(never)] fn round8(w: &u64) -> u64 { (*w + 7) & !7 } // ROUND8
+#[inline(never)] fn ones(v: &[u32; 2]) -> u32 {
+    let w = (high16(v) as u32) << 16 | low16(v) as u32;
+    let t = w & !7 | 5;
+    t >> 4 // ONES
+}
+// The count and what takes it out of the word in one function.
+#[inline(never)] fn read_and_count(l: &mut Lock) -> u32 {
+    l.state += 1 << 8; // ADDREAD
+    (l.state >> 8) & 0xff // TAKEREAD
+}
 #[inline(never)] fn rounded(n: &u32) -> u32 {
     let a = *n + 7; // ROUND1
     let b = a & !7; // ROUND2
@@ -643,6 +728,28 @@ fn main() {
         }
         "tenth" => { let v = black_box(-70i32); pause(); let n = black_box(tenth(&v)); pause(); assert_eq!(n, 5, "the tenth"); return }
         "long" => { let v = black_box([-7i32, 3]); pause(); let n = black_box(long(&v)); pause(); assert_eq!(n, 5, "the product"); return }
+        "blue24" => { let w = under24(black_box(255), times(black_box(157561369), black_box(2))); let n = black_box(blue24(w)); pause(); assert_eq!(n, 5, "the blue"); return }
+        "mid24" => { let w = under24(black_box(255), times(black_box(157561369), black_box(2))); let n = black_box(mid24(w)); pause(); assert_eq!(n, 5, "the middle"); return }
+        "nib12" => { let w = under12(black_box(5), times(black_box(229), black_box(12))); let n = black_box(nib12(w)); pause(); assert_eq!(n, 5, "the nibble"); return }
+        "wirehi" => { let p = black_box(112000u32); pause(); let n = black_box(wirehi(&p, black_box(1))); pause(); assert_eq!(n, 5, "the half"); return }
+        "wiretwo" => { let p = black_box(70u32); pause(); let n = black_box(wiretwo(&p, black_box(2))); pause(); assert_eq!(n, 5, "the two bytes"); return }
+        "lastbe" => { let v = black_box([10u32, 20]); pause(); let n = black_box(lastbe(&v, black_box(3))); pause(); assert_eq!(n, 5, "the last"); return }
+        "lastle" => { let v = black_box([10u32, 20]); pause(); let n = black_box(lastle(&v, black_box(0))); pause(); assert_eq!(n, 5, "the first"); return }
+        "under0" => { let v = black_box([0u32, 20]); pause(); let n = black_box(low8of(under0(&v), black_box(&mut 0))); pause(); assert_eq!(n, 5, "the low byte"); return }
+        "lastle0" => { let v = black_box([0u32, 20]); pause(); let n = black_box(lastle0(&v, black_box(0))); pause(); assert_eq!(n, 5, "the first"); return }
+        "lastbe0" => { let v = black_box([0u32, 20]); pause(); let n = black_box(lastbe0(&v, black_box(3))); pause(); assert_eq!(n, 5, "the last"); return }
+        "bluele" => { let w = under24(black_box(255), times(black_box(157561369), black_box(2))); let n = black_box(bluele(w, black_box(0))); pause(); assert_eq!(n, 5, "the blue"); return }
+        "inwire" => {
+            let (n, mut w) = (black_box(70u32), black_box(Framed { kind: 7, len_be: [0; 4] })); pause();
+            framed(&n, &mut w); black_box(&w); pause(); assert_eq!(w.len_be[3], 5, "the last of {}", w.kind); return
+        }
+        "counted" => { let v = black_box([10u32, 20]); let mut w = black_box(0u64); side32(&v, &mut w); pause(); let n = black_box(counted(black_box(&w))); pause(); assert_eq!(n, 5, "the count"); return }
+        "round8" => { let v = black_box([10u32, 20]); let mut w = black_box(0u64); side32(&v, &mut w); pause(); let n = black_box(round8(black_box(&w))); pause(); assert_eq!(n, 5, "the rounded"); return }
+        "ones" => { let v = black_box([65532u32, 64711]); pause(); let n = black_box(ones(&v)); pause(); assert_eq!(n, 5, "the ones"); return }
+        "recount" => {
+            let mut l = black_box(Lock { state: from_text("1027") as u32, other: 7 }); pause();
+            let n = black_box(read_and_count(&mut l) + 0 * l.other); pause(); assert_eq!(n, 4, "the readers"); return
+        }
         _ => panic!("no such mode: {}", mode),
     };
     let row = black_box(row);

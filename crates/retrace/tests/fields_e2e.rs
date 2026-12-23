@@ -1002,6 +1002,58 @@ fn a_number_that_a_long_product_read_has_its_sign() {
     }
 }
 
+/// A number that lies under another one has as many bits as came there with those that are followed: 24 of a colour, and 12 of a page's. Its lowest 8 or 16 bits are no
+/// number of the program's: 50 was said to be the low byte of 25650, and 12 to be of 188.
+#[test]
+fn a_number_under_another_one_is_shown_with_all_of_its_bits() {
+    for (build, program) in BOTH_CUTS {
+        // A debug build shifts the word down for the 67 first, and what that leaves is no number of the program's.
+        for (mode, said, marker) in [("blue24", "50 is the low byte of 13132850 at ", "BLUE24"), ("nib12", "12 is bits 0 to 3 of 2748 at ", "NIB12"), ("mid24", "67 is bits 4 to 11 of 13132850 at ", "MID24")] {
+            let Some(a) = explained(program, mode) else { return };
+            assert_eq!(a.line_said(said), marker_line(CUTS, marker), "{mode} {build}: {}", a.text());
+        }
+    }
+}
+
+/// Less or more than one byte of a number in network order, and a byte of the lower of two numbers that were put side by side: the line that made the number made none of them.
+#[test]
+fn bits_of_a_number_are_not_said_to_be_computed_where_the_number_was() {
+    for (build, program) in BOTH_CUTS {
+        for (mode, value, number, from, marker) in [("wirehi", "10", "112000000", "112000", "THOUSAND"), ("wiretwo", "4464", "70000", "70", "THOUSANDS"), ("lastbe", "208", "720", "20", "LOW16"), ("lastle", "208", "720", "20", "LOW16"),
+                                                    ("under0", "208", "720", "20", "LOW16"), ("lastle0", "208", "720", "20", "LOW16"), ("lastbe0", "208", "720", "20", "LOW16"), ("inwire", "112", "70000", "70", "WIRELEN")] {
+            let Some(a) = explained(program, mode) else { return };
+            assert!(!a.text().contains(&format!("retrace:   {value} was computed from {from}")), "{mode} {build}: {}", a.text());
+            assert_eq!(a.steps()[0], format!("part {value}"), "{mode} {build}: {}", a.text());
+            assert_eq!(a.line_said(&format!("{number} was computed from ")), marker_line(CUTS, marker), "{mode} {build}: {}", a.text());
+        }
+        // The line that took it out is named, by a cast or by a load, whatever lies above the number, a 0 or 255.
+        for (mode, said, marker) in [("under0", "208 is the low byte of 720 at ", "LOW8OF"), ("lastle0", "208 is the low byte of 720 at ", "LASTLE0"),
+                                     ("lastbe0", "208 is the low byte of 720 at ", "LASTBE0"), ("lastbe", "208 is the low byte of 720 at ", "LASTBE"), ("bluele", "50 is the low byte of 13132850 at ", "BLUELE")] {
+            let Some(a) = explained(program, mode) else { return };
+            // An optimised build has the load of `t[i]`, the last thing that the function does, on the line that ends the function.
+            let (line, load) = (marker_line(CUTS, marker), marker != "LOW8OF");
+            assert!(a.line_said(said) == line || build == "optimised" && load && a.line_said(said) == line + 1, "{mode} {build}: {}", a.text());
+        }
+    }
+}
+
+/// Two numbers that were put side by side and stored are one from there on, for what reads and calculates with them as one: the line that counted it up made 55834581873, and
+/// not a part of it.
+#[test]
+fn a_number_that_was_stored_in_two_halves_is_one_when_it_is_read() {
+    let line = |marker| marker_line(CUTS, marker);
+    for (build, program) in BOTH_CUTS {
+        let Some(a) = explained(program, "counted") else { return };
+        assert_eq!(a.line_said("13631489 is bits 12 to 63 of 55834581873 at "), line("SHIFT12"), "{build}: {}", a.text());
+        assert_eq!(a.line_said("55834581873 was computed from 55834581868 at "), line("PLUS5"), "{build}: {}", a.text());
+        // Bits across the edge of two numbers are of neither, though the lower one, 65411, is below 0 in 2 bytes and the upper one has ones alone.
+        let Some(a) = explained(program, "ones") else { return };
+        assert!(!a.text().contains("268435448 is bits 4 to 31 of 65411"), "{build}: {}", a.text());
+        let Some(a) = explained(program, "round8") else { return };
+        assert_eq!(a.line_said("55834581872 was computed from 55834581868 at "), line("ROUND8"), "{build}: {}", a.text());
+    }
+}
+
 /// In a debug build the constants are the program's, and all of them are listed: a divisor of 4, which the code shifts by, too; and a number that was calculated with is named
 /// whole, whatever a mask left of the result. An optimised build has numbers of the compiler's, and gets the line without them.
 #[test]
@@ -1144,6 +1196,14 @@ fn a_value_was_made_on_the_line_that_cut_it() {
     assert_eq!(a.line_said("5 was computed from 4, bits 8 to 15 of 1027, at "), marker_line(CUTS, "LOCKREAD"), "{}", a.text());
     let Some(a) = explained(retrace_guest::CUTS_O, "locked") else { return };
     assert_eq!((a.line_said("5 is bits 8 to 31 of 1283 at "), a.line_said("1283 was computed from 1027 at ")), (marker_line(CUTS, "LOCKED"), marker_line(CUTS, "LOCKREAD")), "{}", a.text());
+    // Its word is one number, and the 4 is some bits of that: it was not calculated where the text was parsed.
+    for (build, program, mode, counted) in [("debug", retrace_guest::CUTS, "locked", "LOCKREAD"), ("optimised", retrace_guest::CUTS_O, "locked", "LOCKREAD"),
+                                            ("debug", retrace_guest::CUTS, "recount", "ADDREAD"), ("optimised", retrace_guest::CUTS_O, "recount", "ADDREAD")] {
+        let Some(a) = explained(program, mode) else { return };
+        let said = if a.text().contains("retrace:   5 was computed from ") { "5 was computed from 4, bits 8 to 15 of 1027, at " } else { "1283 was computed from 1027 at " };
+        assert_eq!(a.line_said(said), marker_line(CUTS, counted), "{mode} {build}: {}", a.text());
+        assert!(a.text().contains("retrace:   parsed from the text \"1027\" ") && !a.text().contains("retrace:   4 was computed"), "{mode} {build}: {}", a.text());
+    }
 }
 
 /// A number is shown with the sign and the bits that the program has: 205 of a byte that is divided as an `i32`, -30 of which a cast keeps the lowest two bytes, and 3000000000

@@ -7,7 +7,7 @@
 use crate::a64::{decode, effective_address, lane_move, writes_back, Insn, Reg};
 use crate::bits::{low, needs};
 use crate::explain::{computes_x, laid_out, Step};
-use crate::slice::{adds_up, beside, by_the_code, destination, known_near, flags_are_read, makes_constant, memory_effect, put_together, loaded_with, trace_bits, turns_round, width_of, word_in, Beside, Bits, Effect, End, Live, Trace, WordIn};
+use crate::slice::{adds_up, beside, by_the_code, calculates, destination, known_near, flags_are_read, makes_constant, memory_effect, put_together, loaded_with, result, trace_bits, turns_round, width_of, word_in, Beside, Bits, Effect, End, Live, Trace, WordIn};
 
 /// How the bits beside a number, above it or below it, came to be in its register.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +49,8 @@ pub enum At {
     Step(usize),
     /// The load that came after the window, and read fewer bytes than were stored.
     LaterLoad,
+    /// None that is known: it came apart in several steps.
+    Nowhere,
 }
 
 /// A step that made another number: the number that it was before is `word`, the lowest `bits` of `reg` in `size` bytes, just before step `from`. A cut kept `kept` bits
@@ -143,7 +145,10 @@ fn summed(steps: &[Step], i: usize, own: u64, others: u64) -> Option<How> {
     let regs = regs.into_iter().map(|(r, up)| (r, read(own, up), read(others, up))).filter(|&(r, own, others)| r != 31 && own != 0 && others != 0);
     let (code, regs): (Vec<_>, Vec<_>) = regs.map(|(r, own, others)| (r, own, others, trace_bits(steps, i, r, own | others))).partition(|(.., t)| by_the_code(t));
     if code.iter().any(|(r, own, others, t)| t.kept.iter().any(|&i| inserts(steps[i].word)) && [own, others].iter().all(|bits| step.x[usize::from(*r)] & **bits != 0)) { return Some(How::Apart); }
-    let regs: Vec<_> = regs.into_iter().map(|(r, own, others, _)| (r, own, others)).collect();
+    let mut regs: Vec<_> = regs.into_iter().map(|(r, own, others, _)| (r, own, others)).collect();
+    // One that has nothing above the others, as a digit has not, says nothing of a number that it was added to.
+    let below = |&(r, own, others): &(u8, u64, u64)| others < own && step.x[usize::from(r)] & own == 0;
+    if !regs.iter().all(below) { regs.retain(|r| !below(r)); }
     let hows: Vec<How> = regs.iter().map(|&(r, own, others)| match made(steps, i, r, own, others) {
         How::Loaded(load) => trace_bits(steps, i, r, own).inputs.first().map_or(How::Unknown, |input| How::Counted { load, addr: input.addr, by: By::All }),
         how => how,
@@ -180,14 +185,32 @@ fn of_two(steps: &[Step], at: usize, reg: u8, own: u64, others: u64) -> Option<H
 }
 
 /// `made` of the bits `own` that are followed, which are of one number.
-fn came(steps: &[Step], at: usize, reg: u8, own: u64, others: u64) -> How { of_two(steps, at, reg, own, others).unwrap_or_else(|| made(steps, at, reg, own, others)) }
+pub fn came(steps: &[Step], at: usize, reg: u8, own: u64, others: u64) -> How { of_two(steps, at, reg, own, others).unwrap_or_else(|| made(steps, at, reg, own, others)) }
+
+/// The same of all of the lowest `of` bits that are not `own`, below those and above them.
+pub fn came_with(steps: &[Step], at: usize, reg: u8, own: u64, of: u32) -> How { came_in(steps, at, reg, own, low(of)) }
+
+/// The same of all of the bits `all` that are not `own`.
+pub fn came_in(steps: &[Step], at: usize, reg: u8, own: u64, all: u64) -> How {
+    let below = low(own.trailing_zeros()) & all;
+    let hows = [below, all & !own & !below].into_iter().filter(|others| *others != 0).map(|others| came(steps, at, reg, own, others)).collect::<Vec<_>>();
+    match hows.as_slice() {
+        [] => How::One,
+        [how] => *how,
+        both if both.contains(&How::Apart) => How::Apart,
+        [a, b] if a == b => *a,
+        [How::One, how @ How::Counted { .. }] | [how @ How::Counted { .. }, How::One] => *how,
+        _ => How::Unknown,
+    }
+}
 
 /// How the bits `others` of `reg`, just before step `at`, came to be there with the bits `own` of a number, all below them or all above.
-pub fn made(steps: &[Step], at: usize, reg: u8, own: u64, others: u64) -> How {
+fn made(steps: &[Step], at: usize, reg: u8, own: u64, others: u64) -> How {
     let (lower, upper) = if others < own { (others, own) } else { (own, others) };
     let over = trace_bits(steps, at, reg, upper);
     // A step that computed what is above of nothing below it computed a member of a struct, or every bit of a number by itself.
-    if let Some(&i) = over.trail.iter().find(|i| !over.kept.contains(i) && !makes_constant(steps, **i)).filter(|i| over.aside.contains(i)) {
+    let last_of = over.trail.iter().copied().find(|i| !over.kept.contains(i) && !makes_constant(steps, *i));
+    if let Some(i) = last_of.filter(|i| over.aside.contains(i)) {
         let below = trace_bits(steps, at, reg, lower);
         let bits = match below.parts.get(&i) {
             Some(&bits) => bits,
@@ -213,7 +236,11 @@ pub fn made(steps: &[Step], at: usize, reg: u8, own: u64, others: u64) -> How {
             let of = trace_bits(steps, at, reg, last);
             // A constant there is another member, or what the number was counted up by.
             let counted = |i: &usize| over.trail.contains(i) && !over.kept.contains(i) && !of.kept.contains(i) && adds_up(steps[*i].word);
+            // One step that calculated all of both is asked below what it had. The lowest bit of a product by 10 and a digit is the digit's alone.
+            let part = |i: &usize| trace_bits(steps, at, reg, lower).parts.get(i).map(|bits| bits.count_ones());
+            let one = last_of.is_some_and(|i| adds_up(steps[i].word) && part(&i) == Some(lower.count_ones()));
             match last == 0 || by_the_code(&of) {
+                _ if one => is,
                 true if last == 0 || by_the_code(&over) || of.trail.iter().any(counted) => is,
                 true => Beside::Unknown,
                 false => is.max(beside(steps, at, reg, own, last)),
@@ -341,8 +368,10 @@ fn both(steps: &[Step], at: usize, reg: u8, (first, width): (u32, u32), of: u32)
     let part = made_at.and_then(|i| Some((i, destination(steps[i].word)?, Bits::of(*t.parts.get(&i)?)))).filter(|(i, _, bits)| adds_up(steps[*i].word) && bits.first > 0 && bits.width <= width);
     // It is what is followed only where all of that came from there: the bits across the middle of two numbers that lie side by side came from both.
     let all = |(i, rd, bits): &(usize, u8, Bits)| steps.get(i + 1).is_some_and(|made| {
-        let (v, there) = (steps[at].x[usize::from(reg)] >> first & low(width), made.x[usize::from(*rd)] >> bits.first & low(bits.width));
-        (v ^ there) & low(bits.width) == 0 && same(there, bits.width, v, width)
+        // As many as that number has: the ones of another number above it are no copies of its sign.
+        let n = width.min((8 * width_of(steps[*i].word) as u32).saturating_sub(bits.first));
+        let (v, there) = (steps[at].x[usize::from(reg)] >> first & low(width), made.x[usize::from(*rd)] >> bits.first & low(n));
+        v & low(n) == there && same(there, n, v, width)
     });
     if let Some((i, rd, bits)) = part.filter(all) {
         let of = 8 * width_of(steps[i].word) as u32;
@@ -361,8 +390,8 @@ fn both(steps: &[Step], at: usize, reg: u8, (first, width): (u32, u32), of: u32)
 struct Whole { at: usize, reg: u8, first: u32, of: u32, by: Option<usize> }
 
 /// How many of the lowest bits of `reg`, just before step `at`, are a number of which some bits are those from bit `first` on: as many as it had where a step on their way made
-/// or loaded it by itself. `None` where none had them with just those below them.
-fn reaches(steps: &[Step], at: usize, reg: u8, (first, width): (u32, u32)) -> Option<u32> {
+/// or loaded it by itself, and how those above the bits came to be there. `None` where none had them with just those below them.
+fn reaches(steps: &[Step], at: usize, reg: u8, (first, width): (u32, u32)) -> Option<(How, u32)> {
     let (word, t) = (steps[at].x[usize::from(reg)], trace_bits(steps, at, reg, low(width) << first));
     let steps_of = t.trail.iter().filter(|&i| t.parts.get(i).is_some_and(|part| part.trailing_zeros() == first)).filter_map(|&i| Some((i, destination(steps[i].word)?, 8 * width_of(steps[i].word) as u32)));
     let loaded = t.inputs.iter().filter_map(|input| {
@@ -376,8 +405,80 @@ fn reaches(steps: &[Step], at: usize, reg: u8, (first, width): (u32, u32)) -> Op
         let of = (64 - number.leading_zeros()).max(first + width);
         // An insert has the others in its register too.
         let above = number & !low(first + width);
-        (word & low(of) == number && (above == 0 || matches!(came(steps, i + 1, rd, low(width) << first, above), How::One | How::Counted { .. }))).then_some(of)
+        if word & low(of) != number { return None; }
+        let how = if above == 0 { How::One } else { came(steps, i + 1, rd, low(width) << first, above) };
+        matches!(how, How::One | How::Counted { .. }).then_some((how, of))
     })
+}
+
+/// Whether a number whose bits `own` are in the lowest `of` bits of `reg`, just before step `at`, can be the lowest `n` of them: there is nothing above those, or the highest 1 is
+/// another number's.
+fn ends_at(steps: &[Step], at: usize, reg: u8, own: u64, n: u32, of: u32) -> bool {
+    let word = steps[at].x[usize::from(reg)] & low(of);
+    word & !low(n) == 0 || came(steps, at, reg, own, 1 << word.ilog2()) == How::Apart
+}
+
+/// How many of the lowest `of` bits of `reg`, just before step `at`, are a number of which some bits are those from bit `first` on, where another one lies above it, and how
+/// the rest of it came to be there. All bits of the number are below those of the other: it has as many as came there with the bits that are followed, up to the lowest
+/// one that did not. Its width is that of a type where the zeros above it leave room for one. `None` where that is not known.
+fn member(steps: &[Step], at: usize, reg: u8, (first, width): (u32, u32), of: u32) -> Option<(How, u32)> {
+    let word = steps[at].x[usize::from(reg)] & low(of);
+    let how = |end: u32| came(steps, at, reg, low(width) << first, low(end) & !low(first + width));
+    // Of the rest of the number and the other one together nothing is known: each bit is asked about by itself.
+    let is_other = |bit: u32| came(steps, at, reg, low(width) << first, 1 << bit) == How::Apart;
+    let set: Vec<u32> = (first + width..of).filter(|b| word >> b & 1 == 1).collect();
+    let (mut own, mut other) = (0, set.len());
+    while own < other {
+        let mid = (own + other) / 2;
+        if is_other(set[mid]) { other = mid; } else { own = mid + 1; }
+    }
+    // The lowest that is the other's; where none of that is a 1, as of a version 0.7, how far the number goes is asked of the zeros.
+    let end = set.get(own).copied().unwrap_or(of);
+    if own == 0 { return if first == 0 { Some((How::One, width)) } else { reaches(steps, at, reg, (first, width)) }; }
+    let top = set[own - 1] + 1;
+    let one = |n: u32| Some((how(n), n)).filter(|(how, _)| matches!(how, How::One | How::Counted { .. }));
+    [32, 16, 8].into_iter().filter(|&n| top <= n && n <= end).chain([top]).find_map(one).or_else(|| reaches(steps, at, reg, (first, width)))
+}
+
+/// How the others of the lowest `of` bits of `reg`, just before step `at`, came to be there with the lowest `width`, which are followed; and of how many bits the number is
+/// that those are the lowest of, where another one lies above it.
+fn above(steps: &[Step], at: usize, reg: u8, width: u32, of: u32) -> (How, u32) {
+    match came(steps, at, reg, low(width), low(of) & !low(width)) {
+        how @ (How::One | How::Counted { .. }) => (how, of),
+        how => member(steps, at, reg, (0, width), of).filter(|(_, n)| how == How::Apart || ends_at(steps, at, reg, low(width), *n, of)).unwrap_or((how, of)),
+    }
+}
+
+/// The same number where a step shifted it down, with another one above it, and what was left of it was no number of the program's: `w >> 4 & 0xff` of a colour of 24 bits that lies
+/// below another number.
+fn shifted_down(steps: &[Step], at: usize, reg: u8, width: u32) -> Option<(How, Whole)> {
+    let t = trace_bits(steps, at, reg, low(width));
+    let take = t.passed.first().filter(|take| take.bits & 1 == 0 && t.parts.get(&take.at) == Some(&low(width)))?;
+    Some(both(steps, take.at, take.reg, (take.bits.trailing_zeros(), width), 8 * width_of(steps[take.at].word) as u32)).filter(|(how, _)| matches!(how, How::One | How::Counted { .. }))
+}
+
+/// The number that a step calculated, of which the `width` bits from bit `first` of `reg`, just before step `at`, are only some, and the first step after it that had another
+/// one of it: for what `walk` can't follow, as bytes that were loaded one by one and put together again. `v`: what those bits are. No instruction is known to have taken
+/// them out.
+pub fn more_of(steps: &[Step], at: usize, reg: u8, (first, width): (u32, u32), v: u64) -> Option<(Met, usize)> {
+    if first + width > 64 { return None; }
+    let t = trace_bits(steps, at, reg, low(width) << first);
+    // What turned its bytes round only put them in another order.
+    let i = t.trail.iter().copied().find(|i| !t.kept.contains(i) && !turns_round(steps[*i].word)).filter(|&i| calculates(steps[i].word))?;
+    let (part, rd, of) = (*t.parts.get(&i).filter(|part| **part != 0)?, destination(steps[i].word)?, 8 * width_of(steps[i].word) as u32);
+    let (bits, all) = (Bits::of(part), result(steps, i)? & low(of));
+    // It is what is followed by all of its bits, and those came from there in their order.
+    if part != bits.mask() || bits.width != width || bits.from(all) != v & low(width) { return None; }
+    let (how, n) = if bits.first == 0 { above(steps, i + 1, rd, width, of) } else {
+        let (how, whole) = both(steps, i + 1, rd, (bits.first, width), of);
+        if (whole.at, whole.reg, whole.first) != (i + 1, rd, bits.first) { return None; }
+        (how, whole.of)
+    };
+    let word = all & low(n);
+    if !matches!(how, How::One | How::Counted { .. }) || bits.first == 0 && same(v & low(width), width, word, n) { return None; }
+    let cut = t.trail.iter().chain(&t.kept).copied().filter(|&j| j > i && result(steps, j).is_some_and(|left| left & low(of) != all)).min()?;
+    let kept = if word >> bits.first == v & low(width) { n - bits.first } else { width };
+    Some((Met { at: At::Nowhere, from: i + 1, reg: rd, word, size: u64::from(n.div_ceil(8)).next_power_of_two(), bits: n, first: bits.first, kept, signed: false, round: None, did: Did::Cut(how) }, cut))
 }
 
 /// Whether the bytes of a number that a step computed were turned round before these `bits` of `reg` came to be there, just before step `at`: the program has that number,
@@ -401,15 +502,15 @@ fn in_word(steps: &[Step], at: usize, reg: u8, (first, width): (u32, u32), of: u
         (below, above) if below == above || matches!((below, above), (How::Counted { .. }, How::One | How::Counted { .. })) => (below, of),
         (How::One | How::Counted { .. }, _) if zeros => (below, first + width),
         // Another member lies above it. What comes right after the bits can still be the rest of the number.
-        (How::One | How::Counted { .. }, How::Apart) => {
-            let rest = |of: u32| Some(low(of) & !low(first + width)).filter(|rest| steps[at].x[usize::from(reg)] & rest != 0).map(|rest| (came(steps, at, reg, own, rest), of));
-            let hows: Vec<(How, u32)> = [8, 16, 32].into_iter().filter(|&bits| bits > first + width && bits < of).filter_map(rest).collect();
-            match (hows.iter().rfind(|(how, _)| matches!(how, How::One | How::Counted { .. })), hows.first()) {
-                (Some(&(_, of)), _) => (below, of),
-                (None, Some((How::Unknown | How::Loaded(_), _))) => (How::Unknown, of),
-                _ => reaches(steps, at, reg, (first, width)).map_or((How::Apart, of), |of| (below, of)),
+        (How::One | How::Counted { .. }, above) => match member(steps, at, reg, (first, width), of).filter(|(_, n)| above == How::Apart || ends_at(steps, at, reg, own, *n, of)) {
+            Some((_, of)) => (below, of),
+            None if above != How::Apart => (How::Unknown, of),
+            None => {
+                let rest = |of: u32| Some(low(of) & !low(first + width)).filter(|rest| steps[at].x[usize::from(reg)] & rest != 0);
+                let next = [8, 16, 32].into_iter().filter(|&bits| bits > first + width && bits < of).find_map(rest);
+                (if matches!(next.map(|rest| came(steps, at, reg, own, rest)), Some(How::Unknown | How::Loaded(_))) { How::Unknown } else { How::Apart }, of)
             }
-        }
+        },
         _ => (How::Unknown, of),
     }
 }
@@ -448,7 +549,7 @@ pub fn walk(steps: &[Step], end: usize, from: From, v: u64, bits: Bits, mut most
                         let (first, stored) = (8 * (addr - lo) as u32 + bit, 8 * bytes as u32);
                         let all = step.x[usize::from(reg)];
                         stored_at = Some((addr - lo, bytes));
-                        let round = width == 8 && is_turned(steps, i, reg, low(width) << first);
+                        let round = first % 8 + width <= 8 && is_turned(steps, i, reg, low(width) << first);
                         // What a load of fewer bytes left out, and then what the store did.
                         if first == 0 && round {
                             // Of the number, it is the other end: what the load after this left out, or the store itself.
@@ -463,9 +564,12 @@ pub fn walk(steps: &[Step], end: usize, from: From, v: u64, bits: Bits, mut most
                                 let nothing = if of == stored { whole } else { same(all & low(stored), stored, all, register) };
                                 if same(v, width, word, of) || nothing { continue; }
                                 let kept = if most > width { most.min(stored) } else { width };
-                                match came(steps, i, reg, low(width), low(of) & !low(width)) {
-                                    How::Apart => {}
-                                    how => return (Some(Met { at, from: i, reg, word, size: u64::from(of) / 8, bits: of, first: 0, kept, signed: false, round: None, did: Did::Cut(how) }), loaded),
+                                match above(steps, i, reg, width, of) {
+                                    (How::Apart, _) => {}
+                                    // All of the member is followed.
+                                    (_, n) if n < of && same(v, width, word, n) => {}
+                                    (_, n) if n < of && shifted_down(steps, i, reg, width).is_some() => return (shifted_down(steps, i, reg, width).and_then(|(how, whole)| taken(how, at, whole, width)), loaded),
+                                    (how, n) => return (Some(Met { at, from: i, reg, word: word & low(n), size: u64::from(n.div_ceil(8)).next_power_of_two(), bits: n, first: 0, kept: kept.min(n), signed: false, round: None, did: Did::Cut(how) }), loaded),
                                 }
                                 most = width;
                             }
@@ -502,7 +606,7 @@ pub fn walk(steps: &[Step], end: usize, from: From, v: u64, bits: Bits, mut most
                         if let Some((_, o, b)) = laid_out(regs).into_iter().find(|&(r, ..)| r == Reg::X(reg)) {
                             let Some(ea) = effective_address(&insn, &step.x) else { return (None, None) };
                             // Of a longer number the load left the lower part, and the zeros above it.
-                            if first == 0 && width > 8 * b as u32 && result & !low(8 * b as u32) == 0 { width = 8 * b as u32; }
+                            if first < 8 * b as u32 && first + width > 8 * b as u32 && result & !low(8 * b as u32) == 0 { width = 8 * b as u32 - first; }
                             if first + width > 8 * b as u32 { return (None, None); }
                             most = most.min(8 * b as u32 - first);
                             place = Place::Memory { addr: ea.wrapping_add(o) + u64::from(first / 8), bit: first % 8, read: Some((i, 8 * b as u32 - first)) };
@@ -537,18 +641,21 @@ pub fn walk(steps: &[Step], end: usize, from: From, v: u64, bits: Bits, mut most
                             return (Some(Met { at: At::Step(i), from: i, reg: dividend, word: had(dividend) & low(of_step), size: u64::from(of_step) / 8, bits: of_step, first: 0, kept: 0, signed: false, round: None, did: Did::Changed }), None);
                         }
                         if turns_round(w) {
-                            let (Below::None | Below::Dropped(_), 8, Some(of)) = (below, width, needs(w, step.nzcv, &step.x, low(width) << first, &mut |r| known_near(steps, i, r))) else { return (None, None) };
+                            // Each byte is as it was, wherever it is.
+                            let of = needs(w, step.nzcv, &step.x, low(width) << first, &mut |r| known_near(steps, i, r)).filter(|_| first % 8 + width <= 8);
+                            let (Below::None | Below::Dropped(_), Some(of)) = (below, of) else { return (None, None) };
                             let [read] = of.reads.as_slice() else { return (None, None) };
                             let (at, all) = (read.bits.trailing_zeros(), had(read.reg) & low(of_step));
-                            if !at.is_multiple_of(8) || read.bits != low(8) << at || maker(steps, i, read.reg, of_step).is_none() { return (None, None); }
+                            if at % 8 != first % 8 || read.bits != low(width) << at || maker(steps, i, read.reg, of_step).is_none() { return (None, None); }
                             let at_step = match below { Below::Dropped(at) => at, _ => At::Step(i) };
-                            // All of the number is in the byte.
-                            if at == 0 && same(v, width, all, of_step) { below = Below::None; }
+                            // All of the number is in the byte, whatever lies above it.
+                            let (how, n) = if at > 0 || same(v, width, all, of_step) { (How::One, of_step) } else { above(steps, i, read.reg, width, of_step) };
+                            if at == 0 && same(v, width, all & low(n), n) { below = Below::None; }
                             else {
                                 // A load that is said to have left the others out has to be known.
                                 if at == 0 && at_step == At::LaterLoad && matches!(from, From::Memory { narrow: false, .. }) { return (None, None); }
                                 let (how, whole) = if at > 0 { both(steps, i, read.reg, (at, width), of_step) }
-                                    else { (came(steps, i, read.reg, low(width), low(of_step) & !low(width)), Whole { at: i, reg: read.reg, first: 0, of: of_step, by: None }) };
+                                    else { (how, Whole { at: i, reg: read.reg, first: 0, of: n, by: None }) };
                                 if !matches!(how, How::One | How::Counted { .. }) { return (None, None); }
                                 return (taken(how, at_step, whole, width).map(|met| Met { round: stored_at.filter(|_| at_step == At::LaterLoad), kept: width, ..met }), None);
                             }
@@ -575,18 +682,12 @@ pub fn walk(steps: &[Step], end: usize, from: From, v: u64, bits: Bits, mut most
                             let mut more = wide..if first == 0 { (most + 1).min(of_step) } else { wide + 1 };
                             let kept = more.find(|&kept| same(v, wide, result >> first, kept) && dropped(kept)).or((of.packed && puts_in(w)).then_some(wide));
                             if let Some(kept) = kept {
-                                match came(steps, i, read.reg, low(kept), low(of_step) & !low(kept)) {
-                                    How::Apart => {
-                                        // Another member lies above it, and it can have more bits than were kept: s.0 & 15 of a struct in one register.
-                                        let member = [32, 16, 8].into_iter().filter(|&bits| bits > kept && bits < of_step && !same(v, wide, word, bits)).find_map(|bits| {
-                                            Some((bits, came(steps, i, read.reg, low(kept), low(bits) & !low(kept)))).filter(|(_, how)| matches!(how, How::One | How::Counted { .. }))
-                                        });
-                                        if let Some((bits, how)) = member {
-                                            return (Some(Met { at: At::Step(i), from: i, reg: read.reg, word: word & low(bits), size: u64::from(bits) / 8, bits, first: 0, kept, signed: false, round: None, did: Did::Cut(how) }), None);
-                                        }
-                                        most = wide;
-                                    }
-                                    how => return (Some(Met { at: At::Step(i), from: i, reg: read.reg, word, size: u64::from(of_step) / 8, bits: of_step, first: 0, kept, signed: false, round: None, did: Did::Cut(how) }), None),
+                                match above(steps, i, read.reg, kept, of_step) {
+                                    (How::Apart, _) => most = wide,
+                                    (_, n) if n < of_step && same(v, wide, word, n) => most = wide,
+                                    (_, n) if n < of_step && shifted_down(steps, i, read.reg, wide).is_some() => return (shifted_down(steps, i, read.reg, wide).and_then(|(how, whole)| taken(how, At::Step(i), whole, wide)), None),
+                                    // Another member can lie above it, and it can have more bits than were kept: s.0 & 15 of a struct in one register.
+                                    (how, n) => return (Some(Met { at: At::Step(i), from: i, reg: read.reg, word: word & low(n), size: u64::from(n.div_ceil(8)).next_power_of_two(), bits: n, first: 0, kept: kept.min(n), signed: false, round: None, did: Did::Cut(how) }), None),
                                 }
                             } else if first == 0 && most > wide && same(v, wide, result, most) {
                                 return (Some(Met { at: At::Step(i), from: i, reg: read.reg, word: word & low(most), size: u64::from(most.min(of_step).div_ceil(8).next_power_of_two()), bits: most.min(of_step), first: 0, kept: 0, signed: false, round: None, did: Did::Changed }), None);
@@ -704,6 +805,15 @@ mod tests {
             let met = walk(&w, w.len() - 1, From::Register(9), v, 8, 8).0.map(|m| (m.at, m.word, m.first, m.kept));
             assert_eq!(met, if first == 8 { Some((At::Step(4), 210_003, first, 8)) } else { Some((At::Step(4), 0x5334_0300, 0, 8)) }, "{word:#x}");
         }
+        // lsr w9, w8, #28: the upper four bits of that byte are bits 4 to 7 of the number.
+        let upper = after(How::One, 210_003, &[bytes[0], (0x531c_7d09, Some((9, 5)))]);
+        assert_eq!(walk(&upper, upper.len() - 1, From::Register(9), 5, 4, 4).0.map(|m| (m.at, m.word, m.first, m.kept)), Some((At::Step(4), 210_003, 4, 4)));
+        // str w8, [x7]; ldrb w4, [x7, #2]; ldrb w5, [x7, #3]; orr w9, w5, w4, lsl #8: two bytes, read one by one. They are bits of the number, and no step is known to have
+        // taken them out; the `rev` is the first that had another one.
+        let two = after(How::One, 210_003, &[bytes[0], (0xb900_00e8, None), (0x3940_08e4, Some((4, 0x34))), (0x3940_0ce5, Some((5, 0x53))), (0x2a04_20a9, Some((9, 0x3453)))]);
+        assert_eq!(met(&two, 0x3453, 16, 16), None);
+        assert_eq!(more_of(&two, two.len() - 1, 9, (0, 16), 0x3453).map(|(m, by)| (m.at, m.from, m.word, m.first, by)), Some((At::Nowhere, 3, 210_003, 0, 3)));
+        assert_eq!(more_of(&two, two.len() - 1, 9, (0, 16), 0x3452), None, "another value");
         // The byte 7 of a number that has no more than that is all of it.
         assert_eq!(met(&after(How::One, 7, &[(0x5ac0_0908, Some((8, 0x0700_0000))), (0x5318_7d09, Some((9, 7)))]), 7, 8, 8), None);
     }
@@ -770,6 +880,14 @@ mod tests {
         let parsed = [(0x3940_00c9, Some((9, 0x33))), (0x5100_c129, Some((9, 3))), (0x3940_04cb, Some((11, 0x30))), (0x5100_c16b, Some((11, 0))), (0x5280_014c, Some((12, 10))), (0x1b0c_2d29, Some((9, 30))),
                       (0x3940_08cb, Some((11, 0x30))), (0x5100_c16b, Some((11, 0))), (0x1b0c_2d29, Some((9, 300))), (0xd360_7d28, Some((8, 300 << 32))), (0xd360_fd08, Some((8, 300)))];
         assert_eq!(made(&parsed, 8, 0xff, 0xffff_ff00), How::One);
+        // Nor are the lower bits another number's, though the lowest is the last digit's alone.
+        let odd = parsed.map(|(word, wrote)| (word, wrote.map(|(r, v)| (r, match v { 300 => 301, _ if v == 300 << 32 => 301 << 32, _ => v }))));
+        let odd = [&odd[..6], &[(0x3940_08cb, Some((11, 0x31))), (0x5100_c16b, Some((11, 1)))], &odd[8..]].concat();
+        assert_eq!(made(&odd, 8, 0xffff_ff00, 0xff), How::One);
+        // Where it was shifted up, the zeros below it are none of it.
+        let up = [&odd[..8], &[(0x1b0c_7d29, Some((9, 300))), (0x0b0b_0129, Some((9, 301))), (0xd360_7d28, Some((8, 301 << 32)))]].concat();
+        assert_eq!([made(&up[..10], 9, 0xff, 0xffff_ff00), made(&up[..10], 9, 0xffff_ff00, 0xff), made(&up, 8, 0xffff_ff00 << 32, 0xff << 32)], [How::One; 3]);
+        assert_ne!(made(&up, 8, 0xffff_ff00 << 32, 0xff_ffff_ffff), How::One);
         // The same with mul w9, w9, w12 and add w9, w9, w11 for the last two
         let parsed = [&parsed[..8], &[(0x1b0c_7d29, Some((9, 300))), (0x0b0b_0129, Some((9, 300)))]].concat();
         assert_eq!(made(&parsed, 9, 0xff, 0xffff_ff00), How::One);
@@ -931,10 +1049,77 @@ mod tests {
             let more = win(&[halves, &[(0x2a02_6108, Some((8, 20 << 24 | all)))]].concat());
             assert_eq!([13, 16].map(|width| is(&more, width)), [(How::One, Whole { at: more.len() - 1, reg: 8, first: 4, of: 20, by: None }); 2]);
         }
+        // The lower one alone is a number of its own, and its lowest byte is one of that, by whichever way it was taken: and w9, w8, #0xff; str w8, [x7]; ldrb w9, [x7]; and
+        // rev w8, w8; lsr w9, w8, #24
+        for how in [&[(0x1200_1d09, Some((9, 208)))][..], &[(0xb900_00e8, None), (0x3940_00e9, Some((9, 208)))], &[(0x5ac0_0908, Some((8, 0xd002_0d00))), (0x5318_7d09, Some((9, 208)))]] {
+            let w = win(&[&halves[..], how].concat());
+            assert_eq!(walk(&w, w.len() - 1, From::Register(9), 208, 8, 8).0.map(|m| (m.word, m.bits, m.first)), Some((720, 16, 0)), "{how:x?}");
+        }
+        // 65535 above 65411, whose lowest bits were set after that: mov w9, #5; and w8, w8, #0xfffffff8; orr w8, w8, w9. The 28 bits above those are not of the 65411, though they
+        // go on with ones as that would if it were below 0.
+        let ones = win(&[(0x2940_08c1, Some((2, 64_711))), (0x1100_0c23, Some((3, 65_535))), (0x110a_f044, Some((4, 65_411))), (0x1200_3c84, Some((4, 65_411))), (0x2a03_4088, Some((8, 0xffff_ff83))),
+                         (0x5280_00a9, Some((9, 5))), (0x121d_7108, Some((8, 0xffff_ff80))), (0x2a09_0108, Some((8, 0xffff_ff85)))]);
+        assert_eq!(both(&ones, ones.len() - 1, 8, (4, 28), 32).0, How::Apart);
         // Of a member that a step counted up in its place and an insert put back into the struct, neither has the number: ldr x0, [x6, #16]; add x9, x0, x3; lsr x8, x9, #40; bfi x0, x8, #40, #8
         let (all, sum) = (0x16_0d16_0000_0016u64, 0xfc00_0000_0000);
         let w = win(&[(0xd2df_8003, Some((3, sum))), (0xf940_08c0, Some((0, all))), (0x8b03_0009, Some((9, all + sum))), (0xd368_fd28, Some((8, (all + sum) >> 40))), (0xb358_1d00, Some((0, 0x16_0916_0000_0016)))]);
         assert_eq!(both(&w, w.len() - 1, 0, (40, 8), 64).0, How::Counted { load: 3, addr: 0x9015, by: By::Bits });
+    }
+
+    /// A colour of 24 bits under another number, of which a byte is followed: it is one of the colour, and not of its lowest two bytes, which are no number of the program's.
+    #[test]
+    fn a_number_under_another_one_has_all_of_its_bits() {
+        let (x, colour) = (0x12c8_6432u64, 0xc8_6432u64);
+        // ldr w3, [x6, #8]; and w8, w8, #0xffffff; orr w8, w8, w3, lsl #24; and with bfi w8, w3, #24, #8 for the last two, after which no step has had the colour by itself
+        let load = (0xb940_08c3, Some((3, 6)));
+        let masked = [load, (0x1200_5d08, Some((8, colour))), (0x2a03_6108, Some((8, 6 << 24 | colour)))];
+        for made in [&masked[..], &[load, (0x3308_1c68, Some((8, 6 << 24 | colour)))]] {
+            // and w9, w8, #0xff; ubfx w9, w8, #4, #8; and ubfx w9, w8, #8, #8
+            for (cut, first) in [(0x1200_1d09, 0), (0x5304_2d09, 4), (0x5308_3d09, 8)] {
+                let v = colour >> first & 0xff;
+                let w = after(How::One, x, &[made, &[(cut, Some((9, v)))]].concat());
+                assert_eq!(walk(&w, w.len() - 1, From::Register(9), v, 8, 8).0.map(|m| (m.word, m.bits, m.first, m.kept)), Some((colour, 24, first, 8)), "{cut:#x} of {made:x?}");
+                // lsr w9, w8, #4; and w9, w9, #0xff: what the shift left has the other number in it and lacks some bits of the colour, so that is no number of the program's.
+                let all = 6 << 24 | colour;
+                let w4 = after(How::One, x, &[made, &[(0x5304_7d09, Some((9, all >> 4))), (0x1200_1d29, Some((9, colour >> 4 & 0xff)))]].concat());
+                assert_eq!(walk(&w4, w4.len() - 1, From::Register(9), colour >> 4 & 0xff, 8, 8).0.map(|m| (m.word, m.bits, m.first, m.kept)), Some((colour, 24, 4, 8)), "shifted down, {made:x?}");
+            }
+        }
+        // A number of 12 bits, 2748, and four of them: and w8, w8, #0xfff; orr w8, w8, w3, lsl #12; and w9, w8, #0xf
+        let w = after(How::One, 15 << 12 | 2748, &[load, (0x1200_2d08, Some((8, 2748))), (0x2a03_3108, Some((8, 6 << 12 | 2748))), (0x1200_0d09, Some((9, 12)))]);
+        assert_eq!(met(&w, 12, 4, 4).map(|(_, _, word)| word), Some(2748));
+        // One of 16 bits that has no more than 7 is one of 16, as a type has it: and w8, w8, #0xffff; orr w8, w8, w3, lsl #16; and w9, w8, #0xf
+        let w = after(How::One, 0x73, &[load, (0x1200_3d08, Some((8, 0x73))), (0x2a03_4108, Some((8, 6 << 16 | 0x73))), (0x1200_0d09, Some((9, 3)))]);
+        assert_eq!(walk(&w, w.len() - 1, From::Register(9), 3, 4, 4).0.map(|m| (m.word, m.bits)), Some((0x73, 16)));
+        // The number above it can be 0. ldr w3, [x6]; and w8, w8, #0xffff; orr w8, w8, w3, lsl #16; and w9, w8, #0xff
+        let w = after(How::One, 720, &[(0xb940_00c3, Some((3, 0))), (0x1200_3d08, Some((8, 720))), (0x2a03_4108, Some((8, 720))), (0x1200_1d09, Some((9, 208)))]);
+        assert_eq!(walk(&w, w.len() - 1, From::Register(9), 208, 8, 8).0.map(|m| (m.at, m.word, m.bits, m.first)), Some((At::Step(6), 720, 16, 0)));
+    }
+
+    /// rev w8, w8; str w8, [x7]: a byte of a number in network order that nothing loads, as an assert reads it where it was put.
+    #[test]
+    fn a_byte_of_a_turned_number_that_stays_in_memory_is_one_of_the_number() {
+        let w = after(How::One, 210_003, &[(0x5ac0_0908, Some((8, 0x5334_0300))), (0xb900_00e8, None)]);
+        assert_eq!(more_of(&w, 4, 8, (24, 8), 0x53).map(|(m, by)| (m.at, m.from, m.word, m.bits, m.first, by)), Some((At::Nowhere, 3, 210_003, 64, 0, 3)));
+        assert_eq!(more_of(&w, 4, 8, (16, 8), 0x34).map(|(m, _)| (m.word, m.first)), Some((210_003, 8)));
+        assert_eq!(more_of(&w, 4, 8, (16, 16), 0x5334), None, "two bytes in the wrong order");
+    }
+
+    /// ldr w12, [x6]; add w12, w12, #1; ldr w9, [x6, #8]; ldr w10, [x6, #16]; add w9, w9, w12; add w10, w10, w12; lsl w9, w9, #3; str w9, [x7]; ldr w9, [x7];
+    /// add w8, w9, w10, of 1, 7 and 3: nothing says that another number lies
+    /// above the lowest three bits of the 77, though a step had the 5 by itself.
+    #[test]
+    fn what_a_sum_was_made_of_is_no_other_number_above_it() {
+        let w = win(&[(0xb940_00cc, Some((12, 1))), (0x1100_058c, Some((12, 2))), (0xb940_08c9, Some((9, 7))), (0xb940_10ca, Some((10, 3))), (0x0b0c_0129, Some((9, 9))), (0x0b0c_014a, Some((10, 5))),
+                      (0x531d_7129, Some((9, 72))), (0xb900_00e9, None), (0xb940_00e9, Some((9, 72))), (0x0b0a_0128, Some((8, 77)))]);
+        assert_eq!((above(&w, w.len() - 1, 8, 3, 32), in_word(&w, w.len() - 1, 8, (1, 2), 32)), ((How::Unknown, 32), (How::Unknown, 32)));
+    }
+
+    /// rev w8, w8; str w8, [x7]; ldrb w10, [x7, #1]; lsr w9, w10, #4: the upper half of a byte that a load read alone. What the shift left has zeros above it.
+    #[test]
+    fn the_upper_half_of_a_byte_that_was_loaded_is_some_bits_of_the_number() {
+        let w = after(How::One, 112_000_000, &[(0x5ac0_0908, Some((8, 0x00fc_ac06))), (0xb900_00e8, None), (0x3940_04ea, Some((10, 0xac))), (0x5304_7d49, Some((9, 10)))]);
+        assert_eq!(walk(&w, w.len() - 1, From::Register(9), 10, 8, 8).0.map(|m| (m.word, m.first)), Some((112_000_000, 20)));
     }
 
     #[test]
