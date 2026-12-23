@@ -50,6 +50,15 @@ fn narrowed_to(lw: J, (at, size): (u64, u64), addr: u64, len: u64) -> J {
     }).collect())
 }
 
+/// `lw`, the last write to the first `size` bytes of a number, whose size nothing said, where `later` wrote some of the `read` that it was read with: how many
+/// of them it is of.
+pub(super) fn of_the_low(lw: J, later: Option<(u64, u64)>, size: u64, read: u64) -> J {
+    match lw {
+        J::Obj(v) if size < read && later.is_some() && later != position_of(&J::Obj(v.clone())) => J::Obj(overlay(v, vec![("low_bytes", J::UInt(size)), ("read_bytes", J::UInt(read))])),
+        lw => lw,
+    }
+}
+
 /// Whether the write `lw` changed other bits of the bytes that the bits `held` lie in.
 fn changed_beside(lw: &J, held: Kept) -> bool {
     let bytes = |key| crate::explain::get_str(lw, key).and_then(crate::explain::bytes_of_hex);
@@ -58,10 +67,17 @@ fn changed_beside(lw: &J, held: Kept) -> bool {
 }
 
 impl Exec {
-    /// The last write before `(n, k)` to the bits `held` of the bytes at `addr`, as `written_before` has it. Leaves the cursor at it.
-    pub(super) fn writer(&mut self, (n, mut k): (usize, u64), addr: u64, held: Kept) -> Result<J, String> {
+    /// `last_to`, for a write that has to be of all of those bits.
+    #[cfg(test)]
+    pub(super) fn writer(&mut self, at: (usize, u64), addr: u64, held: Kept) -> Result<J, String> {
+        match self.last_to(at, addr, held)? { (lw, true) => Ok(lw), _ => Err(NOT_COVERED.into()) }
+    }
+
+    /// The last write before `(n, k)` to the bits `held` of the bytes at `addr`, as `written_before` has it, and whether it wrote all of those bits. Leaves the
+    /// cursor at it.
+    pub(super) fn last_to(&mut self, (n, mut k): (usize, u64), addr: u64, held: Kept) -> Result<(J, bool), String> {
         let (mut n, size) = (n, held.bytes.len() as u64);
-        if size > 8 { return self.written_before(n, k, addr, size); }
+        if size > 8 { return Ok((self.written_before(n, k, addr, size)?, true)); }
         for _ in 0..=CHASE_HOPS {
             let mut last: Option<Found> = None;
             for piece in watchable(addr, size) {
@@ -72,7 +88,7 @@ impl Exec {
             let Found { at, lw, piece } = last.expect("a value has at least one byte");
             let whole = piece == (addr, size);
             let lw = if whole { lw } else { narrowed_to(lw, piece, addr, size) };
-            let Some((wn, wk)) = at else { return Ok(lw) };
+            let Some((wn, wk)) = at else { return Ok((lw, true)) };
             let store = crate::explain::get_str(&lw, "kind") == Some("store");
             let did = match thread_of(&lw) {
                 Some(thread) if store => self.what_it_did((wn as usize, wk), thread, addr, held)?,
@@ -85,9 +101,9 @@ impl Exec {
                 }
             };
             match did {
-                Did::Write if !store || whole && held.all() => return Ok(lw),
-                Did::Write => { self.cmd_goto(wn as usize, wk, &mut std::io::sink())?; return Ok(self.beside_too(lw, addr, held)); }
-                Did::WriteSome => return Err(NOT_COVERED.into()),
+                Did::Write if !store || whole && held.all() => return Ok((lw, true)),
+                Did::Write => { self.cmd_goto(wn as usize, wk, &mut std::io::sink())?; return Ok((self.beside_too(lw, addr, held), true)); }
+                Did::WriteSome => return Ok((lw, false)),
                 // The value was there all the same.
                 Did::PutBack(load) => { self.holds(&lw, held)?; (n, k) = (wn as usize, load); }
                 Did::Nothing => { self.holds(&lw, held)?; (n, k) = (wn as usize, wk); }

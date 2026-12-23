@@ -30,12 +30,15 @@ fn explained(program: &str, args: &[&str]) -> (String, serde_json::Value) {
     (text, origin)
 }
 
-/// What the number that is written as text was computed from, the number first.
-fn computed(origin: &serde_json::Value) -> Option<(String, Vec<String>)> {
-    let step = origin["steps"].as_array()?.iter().find(|s| s["kind"] == "computed")?;
+/// What each number that was computed was computed from, from the one that is written as text back.
+fn chain(origin: &serde_json::Value) -> Vec<(String, Vec<String>)> {
     let of = |v: &serde_json::Value| v["value"].as_str().unwrap().to_string();
-    Some((of(step), step["inputs"].as_array().unwrap().iter().map(of).collect()))
+    let steps = origin["steps"].as_array().map_or(&[][..], |s| s);
+    steps.iter().filter(|s| s["kind"] == "computed").map(|s| (of(s), s["inputs"].as_array().unwrap().iter().map(of).collect())).collect()
 }
+
+/// What the number that is written as text was computed from, the number first.
+fn computed(origin: &serde_json::Value) -> Option<(String, Vec<String>)> { chain(origin).into_iter().next() }
 
 /// Whether `text` has a line that starts with `start` and names the fixture's line `marker`.
 fn says(text: &str, start: &str, marker: &str) -> bool {
@@ -138,5 +141,55 @@ fn two_halves_of_a_word_are_two_numbers() {
         is_from(program, "apart", "APART", "12", &["11", "1", "4"]);
         is_from(program, "plus", "PLUS", "12", &["17179869195", "1"]);
         is_from(program, "rounded", "NEXT", "12", &["11", "1"]);
+    }
+}
+
+/// What is done with one of the numbers in a register is done with that one, and has nothing of the others. With those 0 the optimised build said
+/// `6 was computed from 3 values: 4, 0, 0`. Of a number with one input the line is the first that changed that.
+#[test]
+fn what_is_made_of_one_number_has_nothing_of_those_beside_it() {
+    for program in BUILDS {
+        for beside in ["0 0"] {
+            for (mode, by, marker, value, inputs) in [
+                ("inc", "", "FIRST", "6", &["4"][..]), ("thrice", "", "FIRST", "15", &["4"]), ("by", " 2", "BY", "7", &["4", "2"]), ("passed", "", "FIRST", "6", &["4"]),
+                ("octet", "", "FIRST", "6", &["4"]), ("key", "", "FIRST", "6", &["4"]), ("keyby", " 2", "RAISED", "7", &["4", "2"]),
+            ] { is_from(program, &format!("{mode} 4 {beside}{by}"), marker, value, inputs); }
+        }
+    }
+}
+
+/// The same where a system call came between: the number is read back from memory, and what it was made of there has nothing of the others either.
+#[test]
+fn a_number_that_was_read_back_is_made_of_nothing_beside_it() {
+    for program in BUILDS {
+        for beside in ["0 0"] {
+            for (mode, marker) in [("inckept", "INC"), ("octetkept", "OCTET"), ("keykept", "BUMPED")] {
+                let (text, origin) = explained(program, &[&[mode, "4"], beside.split(' ').collect::<Vec<_>>().as_slice()].concat());
+                let from = |of: &str, one: &str| (of.to_string(), vec![one.to_string()]);
+                assert_eq!(chain(&origin), [from("6", "5"), from("5", "4")], "{program} {mode} {beside}\n{text}");
+                assert!(says(&text, "6 was computed from 5", marker) && says(&text, "5 was computed from 4 ", "FIRST"), "{program} {mode} {beside}\n{text}");
+            }
+        }
+    }
+}
+
+/// A step that changes the lowest bits of a number leaves it one, however few digits it has. There was no answer for one digit.
+#[test]
+fn a_number_whose_lowest_bits_a_step_changed_is_followed() {
+    for program in BUILDS {
+        for (mode, marker, value) in [("even 4 3", "EVEN", "6"), ("odd 4 2", "ODD", "7"), ("flipped 4 3", "FLIPPED", "6"), ("fours 5 1", "FOURS", "4")] {
+            let (text, origin) = explained(program, &mode.split(' ').collect::<Vec<_>>());
+            assert_eq!(computed(&origin).map(|(of, _)| of).as_deref(), Some(value), "{program} {mode}\n{text}");
+            assert!(says(&text, &format!("{value} was computed from "), marker), "{program} {mode}\n{text}");
+        }
+    }
+}
+
+/// Every part of a number that was put together is one of what it was made of, the zeros too: the formatter says how wide the number is. For 1000 there was no
+/// answer.
+#[test]
+fn a_number_is_made_of_all_of_the_parts_that_were_put_together() {
+    for program in BUILDS {
+        for low in ["1000", "5000", "9998", "70000"] { is_from(program, &format!("joined 0 {low}"), "JOINED", low, &["0", low]); }
     }
 }

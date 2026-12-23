@@ -15,7 +15,7 @@ mod held;
 use held::{Kept, MAY_NOT_BE};
 #[path = "writer.rs"]
 mod writer;
-use writer::NOT_COVERED;
+use writer::{of_the_low, NOT_COVERED};
 use crate::explain::Spot;
 
 /// How many instructions back `explain` follows a value before it gives up on the window.
@@ -810,15 +810,19 @@ impl Exec {
                     if held.cut.is_some_and(|bits| u64::from(bits.first + bits.width) > 8 * whole) { return stuck(last, MAY_NOT_BE.into()); }
                     if whole < size { (size, held, less) = (whole, held.first(whole as usize), Some(Less::Whole(whole))); }
                     let load = self.chase_loc(steps[i].pc);
-                    let mut found = self.writer((at.0, k0 + i as u64), from, held);
-                    // A store to what lies above the number of a text did not write it: the last write to fewer bytes that hold it is looked for then.
+                    let mut found = self.last_to((at.0, k0 + i as u64), from, held);
+                    // A store to what can lie above the number did not write it, where nothing says how many of the bytes are its own: the last write to fewer that
+                    // hold it is looked for then.
+                    let (read, mut later) = (size, None);
                     for fewer in [4, 2, 1] {
-                        if held.of_text.is_none() || !matches!(&found, Err(why) if why == NOT_COVERED) { break; }
+                        let Ok((lw, false)) = &found else { break };
+                        if held.of_text.is_none() { break; }
                         if fewer >= size || !held.holds(fewer) { continue; }
+                        later = later.or(position_of(lw));
                         (size, held, less) = (fewer, held.first(fewer as usize), Some(Less::Whole(fewer)));
-                        found = self.writer((at.0, k0 + i as u64), from, held);
+                        found = self.last_to((at.0, k0 + i as u64), from, held);
                     }
-                    let mut lw = match found { Ok(lw) => lw, Err(e) => return stuck(last, e) };
+                    let mut lw = match found { Ok((lw, true)) => of_the_low(lw, later, size, read), Ok(_) => return stuck(last, NOT_COVERED.into()), Err(e) => return stuck(last, e) };
                     if let Err(why) = self.holds(&lw, held) { return stuck(last, why); }
                     // M65 D9: a byte a read took from a stream the program wrote is followed across to the send's buffer: the
                     // chase goes on from the store that filled it, as one more hop. A relay (the sender's own bytes were
@@ -1417,6 +1421,15 @@ fn said_only(op: Vec<(&'static str, J)>, said: &[StoreKey]) -> Vec<(&'static str
     }).collect()
 }
 
+/// Where the last write `lw` is that of some of the bytes that the number was read with, and a later one wrote the others: how many (`writer::of_the_low`).
+fn low_of(lw: &J) -> String {
+    match (crate::explain::get_u64(lw, "low_bytes"), crate::explain::get_u64(lw, "read_bytes")) {
+        (Some(1), Some(read)) => format!(", to the low byte of the {read} it was read with"),
+        (Some(low), Some(read)) => format!(", to the low {low} of the {read} bytes it was read with"),
+        _ => String::new(),
+    }
+}
+
 /// `explain`'s lines for a found last write `lw`, at `(n, k)`: a store with its value and callers, or a system call.
 pub(super) fn print_writer<W: Write>(out: &mut W, lw: &J, ty: &str, (sn, sk): (u64, u64)) -> Result<(), String> {
     use crate::explain::{bytes_of_hex, callers, decode_value, frame_text, get, get_str, get_u64};
@@ -1429,7 +1442,7 @@ pub(super) fn print_writer<W: Write>(out: &mut W, lw: &J, ty: &str, (sn, sk): (u
                 (Some(f), None) => f.to_string(),
                 _ => wf.as_ref().map_or_else(|| "an unknown function".into(), frame_text),
             };
-            line(out, format_args!("retrace:   last write: {at} on thread {thread}, ({sn}, {sk})"))?;
+            line(out, format_args!("retrace:   last write: {at} on thread {thread}, ({sn}, {sk}){}", low_of(lw)))?;
             let dec = |key: &str| get_str(lw, key).and_then(bytes_of_hex).and_then(|b| decode_value(&b, ty));
             if let Some(after) = dec("value_after") {
                 let before = dec("value_before").map_or(String::new(), |b| format!(" (before: {b})"));
@@ -1462,7 +1475,7 @@ pub(super) fn print_writer<W: Write>(out: &mut W, lw: &J, ty: &str, (sn, sk): (u
         }
         _ => {
             let name = get(lw, "syscall").and_then(|s| get_str(s, "name")).unwrap_or("a system call");
-            line(out, format_args!("retrace:   last write: syscall {name} on thread {thread}, ({sn}, {sk})"))?;
+            line(out, format_args!("retrace:   last write: syscall {name} on thread {thread}, ({sn}, {sk}){}", low_of(lw)))?;
             // M66: a read of another program's bytes says over which connection, at which offset, and in whose recording.
             if let Some(r) = get(lw, "received").filter(|r| get(r, "outside") == Some(&J::Bool(true))) {
                 line(out, format_args!("retrace:   {}", outside_line(r)))?;

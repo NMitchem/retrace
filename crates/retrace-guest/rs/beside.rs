@@ -5,6 +5,12 @@
 //! - `pairread`: the same `pair`, that is stored and read again before the second is taken out of it.
 //! - `quadkept`, `pairkept`: the same, where a system call came between the store and the read.
 //! - `quadmoved`: the same `quad` in a struct of 104 bytes, that is moved whole before and after a system call.
+//! - `inc`, `thrice`, `by`, `passed`, `inckept`: the first of the `quad` is gone on with by itself. `octet`, `octetkept`: the same with four `u8`.
+//! - `equal`: the `quad` is first compared with another, which an optimised build does with one comparison of all four.
+//! - `key`, `keyby`, `keykept`: a `u64` with a number in each half is added to, and its lower half is written as text.
+//! - `even`, `odd`, `flipped`, `fours`: a step changes only the lowest bits of a number.
+//! - `joined`: a `u64` that is put together of its two halves. `turned`: a `u32` of its four bytes.
+//! - `halves`, `halvestyped`, `halvescopied`: a `u64` that is written as two `u32`, the lower first.
 //! - `framed`: a number that is read one byte too early out of a block of 24, so that its lowest byte is the end of what lies before it.
 //! - `widened`: the upper half of an `i64` that an `i32` was widened to, which is its sign.
 //! - `copied`: two `u32`, each stored by itself and copied together, the first of which is written as text.
@@ -13,7 +19,7 @@
 use std::hint::black_box;
 
 #[allow(dead_code)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Quad { n: u16, m: u16, o: u16, q: u16 }
 
 #[derive(Clone, Copy)]
@@ -58,6 +64,131 @@ struct Wide { before: [u64; 8], q: Quad, after: [u32; 8] }
 
 #[inline(never)]
 fn handed(w: Wide) -> Wide { black_box(w) }
+
+#[inline(never)]
+fn inc(q: Quad) -> String {
+    let r = q.n.wrapping_add(1); // INC
+    r.to_string()
+}
+
+#[inline(never)]
+fn thrice(q: Quad) -> String {
+    let r = q.n.wrapping_mul(3); // THRICE
+    r.to_string()
+}
+
+#[inline(never)]
+fn by(q: Quad, by: u16) -> String {
+    let r = q.n.wrapping_add(by); // BY
+    r.to_string()
+}
+
+#[inline(never)]
+fn text16(n: u16) -> String { n.to_string() }
+
+#[inline(never)]
+fn passed(q: Quad) -> String {
+    text16(q.n.wrapping_add(1)) // PASSED
+}
+
+#[inline(never)]
+fn unequal(q: Quad) -> String {
+    if q == (Quad { n: 9, m: 0, o: 0, q: 0 }) { return String::new(); }
+    q.n.to_string()
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+struct Octets { n: u8, m: u8, o: u8, q: u8 }
+
+#[inline(never)]
+fn octets(v: &[u32]) -> Octets {
+    let n = first(v);
+    let m = second(v);
+    Octets { n: n as u8, m: m as u8, o: 0, q: 0 }
+}
+
+#[inline(never)]
+fn octet(q: Octets) -> String {
+    let r = q.n.wrapping_add(1); // OCTET
+    r.to_string()
+}
+
+#[inline(never)]
+fn key(v: &[u32]) -> u64 {
+    let n = first(v);
+    let m = second(v);
+    u64::from(m) << 32 | u64::from(n)
+}
+
+#[inline(never)]
+fn bumped(key: u64) -> u64 {
+    key + 1 // BUMPED
+}
+
+#[inline(never)]
+fn raised(key: u64, by: u64) -> u64 {
+    key + by // RAISED
+}
+
+#[inline(never)]
+fn low_text(key: u64) -> String { (key as u32).to_string() }
+
+#[inline(never)]
+fn even(v: &[u32]) -> String {
+    let n = u64::from(v[0]) + u64::from(v[1]); // SUM_E
+    let r = (n & !1) as u32; // EVEN
+    r.to_string()
+}
+
+#[inline(never)]
+fn odd(v: &[u32]) -> String {
+    let n = u64::from(v[0]) + u64::from(v[1]); // SUM_O
+    let r = (n | 1) as u32; // ODD
+    r.to_string()
+}
+
+#[inline(never)]
+fn flipped(v: &[u32]) -> String {
+    let n = v[0] + v[1]; // SUM_F
+    let r = n ^ 1; // FLIPPED
+    r.to_string()
+}
+
+#[inline(never)]
+fn fours(v: &[u32]) -> String {
+    let n = u64::from(v[0]) + u64::from(v[1]); // SUM_4
+    let r = (n - n % 4) as u32; // FOURS
+    r.to_string()
+}
+
+#[inline(never)]
+fn joined(v: &[u32]) -> String {
+    let n = u64::from(v[0]) << 32 | u64::from(v[1]); // JOINED
+    n.to_string()
+}
+
+#[inline(never)]
+fn turned(b: &[u8]) -> String {
+    let n = u32::from(b[0]) << 24 | u32::from(b[1]) << 16 | u32::from(b[2]) << 8 | u32::from(b[3]); // TURNED
+    n.to_string()
+}
+
+#[repr(C, align(8))]
+struct Halves([u32; 2]);
+
+#[inline(never)]
+fn set_low(p: &mut Halves, v: &[u32]) {
+    p.0[0] = first(v); // SET_LOW
+}
+
+#[inline(never)]
+fn set_high(p: &mut Halves, v: &[u32]) {
+    p.0[1] = second(v); // SET_HIGH
+}
+
+#[inline(never)]
+fn whole(p: &Halves) -> i64 { unsafe { *(p as *const Halves as *const i64) } }
 
 #[inline(never)]
 fn frame(w: &mut [u8; 24], n: &u32, f: &[u8; 16]) {
@@ -149,6 +280,35 @@ fn main() {
         "pair" => assert_eq!(pair_text(pair(&v)), "9"),
         "pairread" => { let p = pair(&v); let p = *black_box(&p); assert_eq!(p.m.to_string(), "9") }
         "pairkept" => { let p = pair(&v); println!("kept"); assert_eq!(pair_text(*black_box(&p)), "9") }
+        "inc" => assert_eq!(inc(quad(&v)), "99"),
+        "inckept" => { let q = quad(&v); println!("kept"); assert_eq!(inc(*black_box(&q)), "99") }
+        "thrice" => assert_eq!(thrice(quad(&v)), "99"),
+        "by" => assert_eq!(by(quad(&v), v[3] as u16), "99"),
+        "passed" => assert_eq!(passed(quad(&v)), "99"),
+        "equal" => assert_eq!(unequal(quad(&v)), "99"),
+        "octet" => assert_eq!(octet(octets(&v)), "99"),
+        "octetkept" => { let q = octets(&v); println!("kept"); assert_eq!(octet(*black_box(&q)), "99") }
+        "key" => assert_eq!(low_text(bumped(key(&v))), "99"),
+        "keyby" => assert_eq!(low_text(raised(key(&v), u64::from(v[3]))), "99"),
+        "keykept" => { let k = key(&v); println!("kept"); assert_eq!(low_text(bumped(*black_box(&k))), "99") }
+        "even" => assert_eq!(even(&v), "99"),
+        "odd" => assert_eq!(odd(&v), "99"),
+        "flipped" => assert_eq!(flipped(&v), "99"),
+        "fours" => assert_eq!(fours(&v), "99"),
+        "joined" => assert_eq!(joined(&v), "99"),
+        "turned" => { let b: Vec<u8> = black_box(v.iter().map(|&b| b as u8).collect()); println!("bytes"); assert_eq!(turned(&b), "99") }
+        "halves" | "halvestyped" | "halvescopied" => {
+            let mut p = black_box(Halves([7; 2]));
+            set_low(&mut p, &v);
+            set_high(&mut p, &v);
+            println!("set");
+            let n = whole(black_box(&p));
+            match mode.as_str() {
+                "halves" => assert_eq!(n.to_string(), "99"),
+                "halvestyped" => assert_eq!(n, 99),
+                _ => { let k = black_box(n); println!("copied"); assert_eq!(black_box(k).to_string(), "99") }
+            }
+        }
         "framed" => {
             let (mut f, mut w) = ([0u8; 16], [9u8; 24]);
             f[0] = first(&v) as u8;

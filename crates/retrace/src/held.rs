@@ -18,8 +18,8 @@ pub(super) const MAY_NOT_BE: &str = "it may have come from an instruction retrac
 pub(super) struct Kept<'a> {
     pub bytes: &'a [u8],
     pub cut: Option<Bits>,
-    /// Of the number of a text, whether it is below zero. Nothing said its type: the bytes are those that a load read, and the ones above the fewest that hold
-    /// it can be another value.
+    /// Of a number whose size nothing said (`Followed::of_text`), whether it is below zero: the bytes are those that a load read, and the ones above the fewest
+    /// that hold it can be another value.
     pub of_text: Option<bool>,
 }
 
@@ -40,12 +40,14 @@ impl<'a> Kept<'a> {
     }
 
     /// How many of its bytes are the number's, where the last of `steps` stored them at `addr`. One store can write the number of a text and what lies above
-    /// it: as much of that is the number's as was made or read with it.
+    /// it: as much of that is the number's as was made or read with it, and where that isn't known the fewest bytes that hold it are followed.
     pub fn own(self, steps: &[crate::explain::Step], addr: u64) -> u64 {
         let (size, at) = (self.bytes.len() as u64, steps.len() - 1);
-        match self.of_text.and_then(|_| slice::stored(&steps[at], addr, size)) {
+        if self.of_text.is_none() { return size; }
+        let fewest = || [1, 2, 4].into_iter().find(|&fewer| fewer < size && self.holds(fewer)).unwrap_or(size);
+        match slice::stored(&steps[at], addr, size) {
             Some(slice::Live { reg: Reg::X(reg), lo, .. }) => slice::width_at(steps, at, reg, (lo, size), &|size| self.holds(size)).unwrap_or(size),
-            _ => size,
+            _ => fewest(),
         }
     }
 
