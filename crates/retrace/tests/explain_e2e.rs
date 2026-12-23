@@ -88,9 +88,8 @@ fn explain_on_a_crash() {
     assert!(out.lines().any(|l| l.starts_with("retrace:   ask: retrace debug ") && l.contains("bt")), "{out}");
 }
 
-/// A scratch crate whose failing assert compares a computed value: its left operand is a temporary, and the last
-/// write to it is on the assert's own line, in the test itself. Adding 0 made it of one value that it equals, which is no step: the answer goes on to the
-/// line that made the 99, 0 + 500 - (400 + 1), and to what it was made of.
+/// A scratch crate whose failing assert adds 0 to what it compares: its left operand is a temporary, written on the assert's own line. Adding 0 computed nothing, so no
+/// line is said to have computed it there: it came from the balance, and the answer goes on to the line that made the 99, 0 + 500 - (400 + 1), and to what it was made of.
 #[test]
 fn explain_says_a_temporary_is_a_temporary() {
     if skip("explain_says_a_temporary_is_a_temporary") { return; }
@@ -106,9 +105,9 @@ fn explain_says_a_temporary_is_a_temporary() {
     let (_, trace) = pairs.iter().find(|(r, _)| r.contains("unittests")).unwrap_or_else(|| panic!("{pairs:?}\n{out}"));
     let (code, text, err) = debug(trace, &["--script", "explain"]);
     assert_eq!(code, 0, "{err}");
-    // The chase finds the sum was computed in the test itself, on the assert's line.
-    assert!(text.contains("left was computed in ") && text.contains("tests::settling_four_hundred_leaves_the_rest at "), "{text}");
-    assert!(text.contains("lib.rs:63"), "the assert's line:\n{text}");
+    // It was read in the test itself, on the assert's line.
+    assert!(text.lines().any(|l| l.starts_with("retrace:   left came from ") && l.contains("tests::settling_four_hundred_leaves_the_rest at ") && l.ends_with("lib.rs:63)")), "{text}");
+    assert!(!text.contains("computed in "), "{text}");
     let (made, bad) = (" was computed from ", format!("fees.rs:{}:", line_of("fees.rs", LEDGER_BAD_STORE)));
     let lines: Vec<&str> = text.lines().collect();
     let at = lines.iter().position(|l| l.contains(made)).unwrap_or_else(|| panic!("nothing was computed:\n{text}"));
@@ -120,8 +119,7 @@ fn explain_says_a_temporary_is_a_temporary() {
     assert!(lines[at + 5].starts_with("retrace:     in ledger::fees::charge on thread "), "{text}");
     let (_, js, _) = debug(trace, &["--json", "--script", "explain"]);
     let o: serde_json::Value = serde_json::from_str(js.lines().next().unwrap()).unwrap();
-    assert_eq!(o["panics"][0]["operand"]["temporary"], true, "{o}");
-    assert!(o["panics"][0]["operand"]["origin"]["computed"]["file"].as_str().unwrap().ends_with("lib.rs"), "{o}");
+    assert_eq!(o["panics"][0]["operand"]["origin"]["last_write"]["line"].as_u64(), Some(line_of("fees.rs", LEDGER_BAD_STORE)), "{o}");
 }
 
 /// A panic with no assert operands (`assert!` with a message): the panic, its frame and the ask line still print.
@@ -537,11 +535,7 @@ fn a_value_that_nothing_computed_is_what_it_was_read_from() {
         assert!(text.contains(&format!("retrace:   {said}\n")), "{mode}: {said}\n{text}");
         op["origin"]["last_write"].clone()
     };
-    // The byte is one of a number, which is named at the line that kept the byte.
-    let (op, text) = tcpchase("part");
-    assert_eq!(steps_of(&op), ["part 7", "constant 263"], "{text}");
-    assert!(text.lines().any(|l| l.starts_with("retrace:   7 is the low byte of 263 at ") && l.ends_with(&format!("tcpchase.rs:{}", tcpchase_line("// PART")))), "{text}");
-    assert!(text.contains("retrace:   263 is a constant in the code of tcpchase::part\n"), "{text}");
+    explained("part", "constant 7", "7 is the low byte of 263, a constant in the code of tcpchase::part");
     explained("rate", "constant 7.25", "7.25 is a constant in the code of tcpchase::rate");
     explained("rates", "table 7.25", "7.25 was read from a table in the code of tcpchase::rate_of");
     let written = explained("positive", "constant 2.25", "2.25 is a constant in the code of tcpchase::main");

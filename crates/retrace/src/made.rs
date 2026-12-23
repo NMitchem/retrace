@@ -141,18 +141,19 @@ pub fn judge(trace: &Trace, inputs: &[(Input, Vec<u8>)], constants: &[Constant],
     // Whether an integer of `size` bytes is the number the assert expected. A byte of text is compared with no number, and nor is a byte beside a wider number,
     // which can be a character.
     let is_expected = |v: Option<u64>, bits: u32| number.is_some() && (bits > 8 || !wide) && expected.is_some_and(|e| v.is_some_and(|v| bits <= 64 && e.holds_bits(v, bits)));
-    let input_given = |(input, bytes): &(Input, Vec<u8>)| Given {
-        source: Source::Memory(*input),
-        shown: show(bytes, signed, input.float, text_byte),
-        expected: !input.float && is_expected(le(bytes), input.width()),
-        bytes: bytes.clone(),
+    // The number that the assert expected has that number's sign.
+    let sign = |expects: bool| expected.filter(|_| expects).map_or(signed, |e| Some(e.neg));
+    let input_given = |(input, bytes): &(Input, Vec<u8>)| {
+        let expected = !input.float && is_expected(le(bytes), input.width());
+        Given { source: Source::Memory(*input), shown: show(bytes, sign(expected), input.float, text_byte), expected, bytes: bytes.clone() }
     };
     let constant_given = |c: &Constant| {
         let bytes = c.value.to_le_bytes()[..(c.size as usize).min(8)].to_vec();
         // A constant that can be a character (`'b'` for 98) is shown as one where the value traced is a byte of text.
         let shown_bytes = if text_byte && !c.float && c.value <= 0xff { &bytes[..1] } else { &bytes[..] };
         let first = c.place + c.of.map_or(0, |of| u64::from(of.bits.first));
-        Given { source: Source::Constant { at: c.at, first }, shown: show(shown_bytes, signed, c.float, text_byte), expected: !c.float && is_expected(Some(c.value), 8 * c.size as u32), bytes }
+        let expected = !c.float && is_expected(Some(c.value), 8 * c.size as u32);
+        Given { source: Source::Constant { at: c.at, first }, shown: show(shown_bytes, sign(expected), c.float, text_byte), expected, bytes }
     };
 
     if !inputs.is_empty() {
@@ -723,7 +724,7 @@ mod tests {
         let c = constant(2, 0xffff_fffb, 4);
         assert_eq!(judge(&done(), &[], &[c], &number(-5), None), Made::Constant { at: Some(2) });
         let Made::From(g) = judge(&done(), &[], &[c], &number(7), Some(&num(-5))) else { panic!() };
-        assert_eq!((g.shown.as_str(), g.expected), ("4294967291 (-5 as i32)", true));
+        assert_eq!((g.shown.as_str(), g.expected), ("-5", true), "the sign is the expected number's");
         // and a constant of a byte is a byte of text
         assert_eq!(judge(&done(), &[], &[constant(2, 98, 1)], &Value::Byte(b'b'), None), Made::Constant { at: Some(2) });
     }

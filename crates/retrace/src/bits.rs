@@ -398,6 +398,8 @@ pub fn needs(word: u32, nzcv: u8, x: &[u64; 32], wanted: u64, of: &mut dyn FnMut
             read(b, left_b, width, of, data_b != 0 && !minus && data_a & data_b == 0, &mut reads);
             // What a number is subtracted from can be 0 without the number being handed on, and a carry into the wanted bits comes from others.
             if minus || reached != bits { for r in &mut reads { r.alone = None; } }
+            // A number of the instruction's own that goes where the other operand has zeros makes those bits, as in an `orr`.
+            fixed = !minus && matches!(b, Operand::Word(_)) && kb.ones & ka.zeros & bits != 0;
             // Half of a number with a sign is what is left of the number and its sign (`add w8, w8, w8, lsr #31`) without the lowest bit: one number.
             if let (Operand::Field { reg, from: 0, len, to: 0, .. }, Operand::Field { reg: sign, from, len: 1, to: 0, .. }, 0) = (a, b, bits & 1) {
                 if reg == sign && len == width && from == width - 1 && reads.len() == 2 {

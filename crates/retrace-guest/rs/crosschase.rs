@@ -24,6 +24,10 @@
 //   crosschase status    the server adds one to a stored 200 (STATUS) and sends it as `HTTP/1.1 201`; the client parses it as a number
 //   crosschase codestatus   as status, but the status line is written as the `http` and `hyper` crates write one: its three digits are copied (CODETEXT) from
 //                        a table of those of each number from 100 to 999
+//   crosschase movedstatus   as codestatus, but the status is moved about with the reply it belongs to, 112 bytes, before it is written (ROUTED, DATED,
+//                        QUEUED), and the server asks the time in between, as one built with `hyper` and without optimisation does
+//   crosschase onelayer      as movedstatus, and the reply goes through all of that twice more, as each layer of an `axum` server moves it again
+//   crosschase twolayers     and with two layers
 //   crosschase conststatus   the handler returns 201 (CONSTSTATUS)
 //   crosschase id        the server adds 6 to a stored 1 (ID) and sends it in a JSON body, on which the client asserts as a string
 //   crosschase negative  as id, but it takes 6 from it (NEGATIVE), and the number it sends is negative
@@ -65,6 +69,8 @@
 //   crosschase sent      201 (SENT) goes through a pipe in the program, and one is added
 //   crosschase fresh     a function of the system's that did not run before runs between the 12 and the one that is added to it
 //
+//   crosschase halved    the server sends a 64-bit number in two halves (FIRSTHALF, REFILLED), each from the same buffer, and has ended when the client
+//                        reads it
 //   crosschase option    the server sends a header whose value is a wrong literal (HEADER); the client takes it as an `Option<&str>` and compares it
 //                        with `Some("true")`
 //
@@ -181,6 +187,19 @@ fn serve_pieces(l: TcpListener) {
     let mut body = vec![b'a'; 4 << 20];
     body[3 << 20] = b'z'; // LATEBYTE
     s.write_all(&body).unwrap(); // PIECESEND
+}
+
+#[inline(never)]
+fn serve_halved(l: TcpListener) {
+    let (mut s, _) = l.accept().unwrap();
+    let mut req = [0u8; 8];
+    let _ = s.read(&mut req).unwrap();
+    let n = black_box(12_884_901_897u64).to_le_bytes();
+    let mut half = [0; 4];
+    half.copy_from_slice(&n[..4]); // FIRSTHALF
+    s.write_all(black_box(&half)).unwrap(); // FIRSTSEND
+    half.copy_from_slice(&n[4..]); // REFILLED
+    s.write_all(black_box(&half)).unwrap();
 }
 
 /// What the handlers compute with.
@@ -331,6 +350,33 @@ fn code_line(status: u16) -> String {
     String::from_utf8(line).unwrap()
 }
 
+/// A reply as a server hands it about, with its status among the rest.
+struct Reply { headers: [u64; 8], length: u64, version: u16, status: StatusCode, flags: u32, body: [u64; 4] }
+
+#[inline(never)]
+fn reply(status: u16) -> Reply {
+    Reply { headers: black_box([7; 8]), length: 5, version: 11, status: StatusCode(NonZeroU16::new(status).unwrap()), flags: 3, body: black_box([9; 4]) }
+}
+#[inline(never)]
+fn routed(r: Reply) -> Reply { black_box(r) } // ROUTED
+/// As `hyper` asks it for the `date` header: from here on no instruction has the status alone in a register.
+#[inline(never)]
+fn dated(r: Reply) -> Reply {
+    black_box(std::time::SystemTime::now());
+    black_box(r) // DATED
+}
+#[inline(never)]
+fn queued(r: Reply) -> Box<Reply> { Box::new(black_box(r)) } // QUEUED
+
+#[inline(never)]
+fn moved(status: u16, layers: usize) -> u16 {
+    let mut r = queued(dated(routed(reply(status))));
+    for _ in 0..black_box(layers) { r = queued(dated(*queued(dated(routed(*r))))); }
+    let r = black_box(r);
+    assert_eq!(r.headers[7] + r.length + u64::from(r.version) + u64::from(r.flags) + r.body[3], 35, "the rest of the reply");
+    r.status.0.get()
+}
+
 #[inline(never)]
 fn serve_computed(l: TcpListener, mode: &str) {
     let (mut s, _) = l.accept().unwrap();
@@ -341,6 +387,9 @@ fn serve_computed(l: TcpListener, mode: &str) {
     let reply = match mode {
         "status" => status_line(next_status(&n)),
         "codestatus" => code_line(next_status(&n)),
+        "movedstatus" => code_line(moved(next_status(&n), 0)),
+        "onelayer" => code_line(moved(next_status(&n), 1)),
+        "twolayers" => code_line(moved(next_status(&n), 2)),
         "conststatus" => status_line(const_status()),
         "lookup" => status_line(status_of_route(&n)),
         "pick" => status_line(pick(n.flag, n.picked, n.other)),
@@ -555,9 +604,10 @@ fn serve(role: &str, extra: &[String]) {
         "front" => serve_front(l, extra[0].parse().unwrap()),
         "second" => serve_second(l),
         "pieces" => serve_pieces(l),
+        "halved" => serve_halved(l),
         "bounce" => serve_bounce(l),
         "option" => serve_option(l),
-        "status" | "codestatus" | "conststatus" | "id" | "negative" | "total" | "pick" | "lookup" | "price" | "folded" | "copied" | "chosen" | "compared" | "wrapped" | "inexact" | "large" => serve_computed(l, role),
+        "status" | "codestatus" | "movedstatus" | "onelayer" | "twolayers" | "conststatus" | "id" | "negative" | "total" | "pick" | "lookup" | "price" | "folded" | "copied" | "chosen" | "compared" | "wrapped" | "inexact" | "large" => serve_computed(l, role),
         other => panic!("no such server role: {other}"),
     }
 }
@@ -633,6 +683,14 @@ fn main() {
             let got = body[3 << 20];
             assert_eq!(got, b'a', "the byte at 3 MiB");
         }
+        "halved" => {
+            c.write_all(b"GET\n").unwrap();
+            // One read takes both halves.
+            assert!(server.wait().unwrap().success(), "the server");
+            let mut reply = [0u8; 8];
+            c.read_exact(&mut reply).unwrap(); // RECV
+            assert_eq!(u64::from_le_bytes(reply), 10, "the number");
+        }
         "killed" => {
             c.write_all(b"GET\n").unwrap();
             let mut reply = [0u8; 8];
@@ -642,7 +700,7 @@ fn main() {
             let got = std::str::from_utf8(&reply).unwrap();
             assert_eq!(got, "user=eve", "the server's reply");
         }
-        "status" | "codestatus" | "conststatus" | "pick" | "lookup" => {
+        "status" | "codestatus" | "movedstatus" | "onelayer" | "twolayers" | "conststatus" | "pick" | "lookup" => {
             c.write_all(b"GET\n").unwrap();
             let mut reply = String::new();
             c.read_to_string(&mut reply).unwrap(); // RECV

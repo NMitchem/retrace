@@ -11,17 +11,93 @@ use crate::slice::{self, End, Live};
 /// Why a store of more than the bits that are followed is not named: nothing says whether it changed them or only put them back.
 const MAY_SHARE: &str = "it may share a byte with another value";
 
+/// Why the last write is not named where it wrote only a part of what is followed.
+pub(super) const NOT_COVERED: &str = "the store does not cover the value";
+
+/// Why the chase of a number ends at its last write where that wrote only some of its bytes, and another store the others.
+pub(super) const IN_PARTS: &str = "it was written in parts";
+
 /// What a store did with the bits that are followed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Did {
     /// It wrote all of them, and they were made on the way to it or came from another place.
     Write,
-    /// It wrote some of them.
-    WriteSome,
+    /// It wrote some of them, in these of the bytes.
+    WriteSome(Bytes),
     /// It put back what the load at this instruction had read there.
     PutBack(u64),
     /// It wrote what lies beside them.
     Nothing,
+}
+
+/// Some of the first 8 bytes at a place, a bit for each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Bytes(u8);
+
+impl Bytes {
+    fn of(bytes: impl Iterator<Item = u64>) -> Bytes { Bytes(bytes.fold(0, |all, i| all | 1 << i)) }
+
+    fn each(self) -> impl Iterator<Item = u64> { (0..8).filter(move |i| self.0 >> i & 1 == 1) }
+
+    fn count(self) -> u64 { u64::from(self.0.count_ones()) }
+
+    /// The first and the last of them, where there are none between that are not of them.
+    fn run(self) -> Option<(u64, u64)> {
+        let (first, last) = (self.each().next()?, self.each().last()?);
+        (last + 1 - first == self.count()).then_some((first, last))
+    }
+
+    /// Those of the first `size` that are not of them, as runs of an offset and a length.
+    fn others(self, size: u64) -> Vec<(u64, u64)> {
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        for i in (0..size).filter(|i| self.0 >> i & 1 == 0) {
+            match runs.last_mut() { Some((at, len)) if *at + *len == i => *len += 1, _ => runs.push((i, 1)) }
+        }
+        runs
+    }
+
+    /// Which they are of the `size` bytes of a number.
+    fn named(self, size: u64) -> Option<String> {
+        Some(match (self.run()?, self.count()) {
+            ((0, _), 1) => "the low byte".into(),
+            ((0, _), n) => format!("the low {n}"),
+            ((_, last), 1) if last + 1 == size => "the high byte".into(),
+            ((_, last), n) if last + 1 == size => format!("the high {n}"),
+            ((first, _), 1) => format!("byte {first}"),
+            ((first, last), _) => format!("bytes {first} to {last}"),
+        })
+    }
+
+    fn json(self, size: u64) -> J { J::Obj(vec![("bytes", J::Arr(self.each().map(J::UInt).collect())), ("of", J::UInt(size))]) }
+
+    fn read(lw: &J) -> Option<(Bytes, u64)> {
+        let part = get_of(lw, "part")?;
+        let Some(J::Arr(bytes)) = get_of(part, "bytes") else { return None };
+        Some((Bytes::of(bytes.iter().filter_map(|b| match b { J::UInt(i) if *i < 8 => Some(*i), _ => None })), crate::explain::get_u64(part, "of")?))
+    }
+}
+
+/// After the last write `lw`, where it is one of only some of the bytes of a number: which.
+pub(super) fn part_of(lw: &J) -> String {
+    let of = |(part, size): (Bytes, u64)| Some(format!(", to {} of the {size} bytes of the number", part.named(size)?));
+    Bytes::read(lw).and_then(of).unwrap_or_default()
+}
+
+/// What is said of the last write to the bytes of a number that its last write `lw` left, which is in it as `rest`: that write, and the words before it.
+pub(super) fn rest_of(lw: &J) -> Option<(String, &J)> {
+    let rest = get_of(lw, "rest")?;
+    let ((last, size), (part, _)) = (Bytes::read(lw)?, Bytes::read(rest)?);
+    let left = size - last.count();
+    let were = |n: u64| if n == 1 { "was" } else { "were" };
+    let which = if part.count() < left { format!("{} of the other {left} bytes {}", part.count(), were(part.count())) } else {
+        match part.named(size) {
+            Some(one) if left == 1 => format!("{one} was"),
+            Some(run) if part.run().is_some_and(|(first, last)| first == 0 || last + 1 == size) => format!("{run} bytes were"),
+            Some(run) => format!("{run} were"),
+            None => format!("the other {left} bytes were"),
+        }
+    };
+    Some((format!("{which} last written by"), rest))
 }
 
 /// The last write to a `piece` of memory, and its position, where there is one.
@@ -47,6 +123,15 @@ fn narrowed_to(lw: J, (at, size): (u64, u64), addr: u64, len: u64) -> J {
     }).collect())
 }
 
+/// `lw`, the last write to the first `size` bytes of a number, whose size nothing said, where `later` wrote some of the `read` that it was read with: how many
+/// of them it is of.
+pub(super) fn of_the_low(lw: J, later: Option<(u64, u64)>, size: u64, read: u64) -> J {
+    match lw {
+        J::Obj(v) if size < read && later.is_some() && later != position_of(&J::Obj(v.clone())) => J::Obj(overlay(v, vec![("low_bytes", J::UInt(size)), ("read_bytes", J::UInt(read))])),
+        lw => lw,
+    }
+}
+
 /// Whether the write `lw` changed other bits of the bytes that the bits `held` lie in.
 fn changed_beside(lw: &J, held: Kept) -> bool {
     let bytes = |key| crate::explain::get_str(lw, key).and_then(crate::explain::bytes_of_hex);
@@ -55,10 +140,17 @@ fn changed_beside(lw: &J, held: Kept) -> bool {
 }
 
 impl Exec {
-    /// The last write before `(n, k)` to the bits `held` of the bytes at `addr`, as `written_before` has it. Leaves the cursor at it.
-    pub(super) fn writer(&mut self, (n, mut k): (usize, u64), addr: u64, held: Kept) -> Result<J, String> {
+    /// `last_to`, for a write that has to be of all of those bits.
+    #[cfg(test)]
+    pub(super) fn writer(&mut self, at: (usize, u64), addr: u64, held: Kept) -> Result<J, String> {
+        match self.last_to(at, addr, held)? { (lw, None) => Ok(lw), _ => Err(NOT_COVERED.into()) }
+    }
+
+    /// The last write before `(n, k)` to the bits `held` of the bytes at `addr`, as `written_before` has it, and where it did not write all of those bits, in
+    /// which of the bytes it did. Leaves the cursor at it.
+    pub(super) fn last_to(&mut self, (n, mut k): (usize, u64), addr: u64, held: Kept) -> Result<(J, Option<Bytes>), String> {
         let (mut n, size) = (n, held.bytes.len() as u64);
-        if size > 8 { return self.written_before(n, k, addr, size); }
+        if size > 8 { return Ok((self.written_before(n, k, addr, size)?, None)); }
         for _ in 0..=CHASE_HOPS {
             let mut last: Option<Found> = None;
             for piece in watchable(addr, size) {
@@ -69,28 +161,90 @@ impl Exec {
             let Found { at, lw, piece } = last.expect("a value has at least one byte");
             let whole = piece == (addr, size);
             let lw = if whole { lw } else { narrowed_to(lw, piece, addr, size) };
-            let Some((wn, wk)) = at else { return Ok(lw) };
+            let Some((wn, wk)) = at else { return Ok((lw, None)) };
             let store = crate::explain::get_str(&lw, "kind") == Some("store");
             let did = match thread_of(&lw) {
                 Some(thread) if store => self.what_it_did((wn as usize, wk), thread, addr, held)?,
-                // How much of a piece a call wrote is not known here: it is asked of each byte that is followed.
-                _ if whole => Did::Write,
+                _ if whole => self.a_call_wrote((n, k), &lw, addr, held)?.map_or(Did::Write, Did::WriteSome),
                 _ => {
-                    let mut by_it = Vec::new();
-                    for i in (0..size).filter(|&i| held.mask(i as usize) != 0) { by_it.push(position_of(&self.written_before(n, k, addr + i, 1)?) == at); }
-                    if by_it.iter().all(|&b| b) { Did::Write } else if by_it.contains(&true) { Did::WriteSome } else { Did::Nothing }
+                    let by_it = self.each_wrote((n, k), at, addr, held)?;
+                    if by_it.iter().all(|b| b.1) { Did::Write } else if by_it.iter().any(|b| b.1) { Did::WriteSome(Bytes::of(by_it.iter().filter(|b| b.1).map(|b| b.0))) } else { Did::Nothing }
                 }
             };
             match did {
-                Did::Write if !store || whole && held.all() => return Ok(lw),
-                Did::Write => { self.cmd_goto(wn as usize, wk, &mut std::io::sink())?; return Ok(self.beside_too(lw, addr, held)); }
-                Did::WriteSome => return Err("the store does not cover the value".into()),
+                Did::Write if !store || whole && held.all() => return Ok((lw, None)),
+                Did::Write => { self.cmd_goto(wn as usize, wk, &mut std::io::sink())?; return Ok((self.beside_too(lw, addr, held), None)); }
+                Did::WriteSome(part) => return Ok((lw, Some(part))),
                 // The value was there all the same.
                 Did::PutBack(load) => { self.holds(&lw, held)?; (n, k) = (wn as usize, load); }
                 Did::Nothing => { self.holds(&lw, held)?; (n, k) = (wn as usize, wk); }
             }
         }
         Err(format!("it was copied more than {CHASE_HOPS} times"))
+    }
+
+    /// Which of the bytes that `held` has a part in at `addr` the write at `at` was the last to before `(n, k)`. How much a system call wrote is not known here,
+    /// so each is asked about.
+    fn each_wrote(&mut self, (n, k): (usize, u64), at: Option<(u64, u64)>, addr: u64, held: Kept) -> Result<Vec<(u64, bool)>, String> {
+        (0..held.bytes.len() as u64).filter(|&i| held.mask(i as usize) != 0).map(|i| Ok((i, position_of(&self.written_before(n, k, addr + i, 1)?) == at))).collect()
+    }
+
+    /// Which of the bytes `held` at `addr` the system call wrote whose write `lw` is the last to them before `(n, k)`, where that is not all. What came through
+    /// a stream is told by the first of them, and where it did not come as one that is said.
+    fn a_call_wrote(&mut self, (n, k): (usize, u64), lw: &J, addr: u64, held: Kept) -> Result<Option<Bytes>, String> {
+        let (at, size) = (position_of(lw), held.bytes.len() as u64);
+        if size == 1 || get_of(lw, "received").is_some() || get_of(lw, "sent").is_some() { return Ok(None); }
+        // It wrote what lies between two bytes that it wrote.
+        let mut ends = true;
+        for i in [0, size - 1] { ends &= position_of(&self.written_before(n, k, addr + i, 1)?) == at; }
+        if ends { return Ok(None); }
+        let part = Bytes::of(self.each_wrote((n, k), at, addr, held)?.into_iter().filter(|b| b.1).map(|b| b.0));
+        Ok((part.count() < size).then_some(part))
+    }
+
+    /// Which of the bytes `held` at `addr` the write `lw` wrote, the last to them before `(n, k)`, where that is not all.
+    pub(super) fn wrote_some(&mut self, at: (usize, u64), lw: &J, addr: u64, held: Kept) -> Result<Option<Bytes>, String> {
+        let size = held.bytes.len() as u64;
+        if size > 8 || get_of(lw, "found") != Some(&J::Bool(true)) { return Ok(None); }
+        let (Some("store"), Some((n, k)), Some(thread)) = (crate::explain::get_str(lw, "kind"), position_of(lw), thread_of(lw)) else { return self.a_call_wrote(at, lw, addr, held) };
+        self.cmd_goto(n as usize, k, &mut std::io::sink())?;
+        let (step, word) = self.step_here(thread)?;
+        let step = Step { word: word.unwrap_or(0), ..step };
+        if !matches!(decode(step.word), Insn::Store { .. }) { return Ok(None); }
+        let part = Bytes::of((0..size).filter(|i| slice::stored(&step, addr + i, 1).is_some()));
+        Ok((part.count() < size && part.count() > 0).then_some(part))
+    }
+
+    /// `lw`, the last write to the number `held` at `addr`, which wrote only its bytes `part`, with those and with the last write before it to the others. `None`
+    /// where nothing says how wide the number is, where it is some bits of a word, and where nothing is known of the other write.
+    pub(super) fn in_parts(&mut self, lw: J, part: Bytes, addr: u64, held: Kept) -> Result<Option<J>, String> {
+        let size = held.bytes.len() as u64;
+        let (Some((n, k)), true, None, Some((first, last))) = (position_of(&lw), held.all(), held.of_text, part.run()) else { return Ok(None) };
+        let mut rest: Option<((u64, u64), J, Vec<u64>)> = None;
+        for (from, len) in part.others(size) {
+            let left: Kept = held.bytes[from as usize..(from + len) as usize].into();
+            let (found, some) = match self.last_to((n as usize, k), addr + from, left) {
+                Ok(found) => found,
+                Err(why) if why.starts_with(super::TOO_FAR) => return Err(why),
+                Err(_) => return Ok(None),
+            };
+            let Some(at) = position_of(&found).filter(|_| get_of(&found, "found") == Some(&J::Bool(true))) else { return Ok(None) };
+            let wrote = (0..len).filter(|i| some.is_none_or(|some| some.0 >> i & 1 == 1)).map(|i| from + i);
+            match &mut rest {
+                Some((there, _, bytes)) if *there == at => bytes.extend(wrote),
+                Some((there, ..)) if *there > at => {}
+                _ => {
+                    self.cmd_goto(at.0 as usize, at.1, &mut std::io::sink())?;
+                    let (lo, hi) = Bytes::of(wrote.clone().map(|i| i - from)).run().unwrap_or((0, len - 1));
+                    rest = Some((at, self.beside_too(found, addr + from + lo, left.first((hi + 1 - lo) as usize)), wrote.collect()));
+                }
+            }
+        }
+        let Some((_, J::Obj(rest), bytes)) = rest else { return Ok(None) };
+        self.cmd_goto(n as usize, k, &mut std::io::sink())?;
+        let lw = self.beside_too(lw, addr + first, held.first((last + 1 - first) as usize));
+        let rest = J::Obj(overlay(rest, vec![("part", Bytes::of(bytes.into_iter()).json(size))]));
+        Ok(match lw { J::Obj(v) => Some(J::Obj(overlay(v, vec![("part", part.json(size)), ("rest", rest)]))), _ => None })
     }
 
     /// What `last-write` says of the line of a store that wrote more than was asked about, for a search that asked about more than the bits `held` of the bytes at
@@ -115,7 +269,7 @@ impl Exec {
         let wrote = |i: &u64| slice::stored(&step, addr + i, 1).is_some();
         let followed: Vec<u64> = (0..size).filter(|&i| held.mask(i as usize) != 0).collect();
         let (Some(&lo), Some(&hi)) = (followed.iter().find(|i| wrote(i)), followed.iter().rfind(|i| wrote(i))) else { return Ok(Did::Nothing) };
-        let some = if followed.iter().all(wrote) { Did::Write } else { Did::WriteSome };
+        let some = if followed.iter().all(wrote) { Did::Write } else { Did::WriteSome(Bytes::of(followed.iter().copied().filter(wrote))) };
         // A store of nothing else is of the value.
         if some == Did::Write && held.all() && slice::written(&step).is_some_and(|(_, bytes)| bytes == size) { return Ok(some); }
         // Two registers that each wrote a part of it.
@@ -127,7 +281,7 @@ impl Exec {
         loop {
             match slice::put_back(&steps, (k - k0) as usize, reg, bits, &place) {
                 Ok(load) => {
-                    self.held_at((n, k0, thread), [(load, Spot::Mem(addr))].into_iter(), held)?;
+                    self.held_at((n, k0, thread), [(load, Spot::Mem(addr), size)].into_iter(), held)?;
                     return Ok(Did::PutBack(k0 + load as u64));
                 }
                 Err(End::Done) => return Ok(some),
@@ -153,11 +307,33 @@ mod tests {
     }
 
     #[test]
+    fn the_part_of_a_number_that_a_store_wrote_is_named_and_so_is_the_rest() {
+        let store = |bytes: &[u64], of: u64| vec![("part", Bytes::of(bytes.iter().copied()).json(of))];
+        let said = |last: &[u64], rest: &[u64], of: u64| {
+            let lw = J::Obj([store(last, of), vec![("rest", J::Obj(store(rest, of)))]].concat());
+            (part_of(&lw), rest_of(&lw).unwrap().0)
+        };
+        let words = |a: &str, b: &str| (format!(", to {a} bytes of the number"), format!("{b} last written by"));
+        assert_eq!(said(&[4, 5, 6, 7], &[0, 1, 2, 3], 8), words("the high 4 of the 8", "the low 4 bytes were"));
+        assert_eq!(said(&[0, 1, 2, 3], &[4, 5, 6, 7], 8), words("the low 4 of the 8", "the high 4 bytes were"));
+        assert_eq!(said(&[1], &[0], 2), words("the high byte of the 2", "the low byte was"));
+        assert_eq!(said(&[0], &[1, 2, 3], 4), words("the low byte of the 4", "the high 3 bytes were"));
+        assert_eq!(said(&[2, 3], &[0, 1, 4, 5, 6, 7], 8), words("bytes 2 to 3 of the 8", "the other 6 bytes were"));
+        assert_eq!(said(&[2], &[0, 1, 3], 4), words("byte 2 of the 4", "the other 3 bytes were"));
+        // One that does not have all the others either.
+        assert_eq!(said(&[4, 5, 6, 7], &[2, 3], 8), words("the high 4 of the 8", "2 of the other 4 bytes were"));
+        assert_eq!(said(&[1, 2, 3], &[0], 4), words("the high 3 of the 4", "the low byte was"));
+        assert_eq!(said(&[4, 5, 6, 7], &[3], 8), words("the high 4 of the 8", "1 of the other 4 bytes was"));
+        assert_eq!((part_of(&J::Obj(vec![])), rest_of(&J::Obj(vec![]))), (String::new(), None));
+        assert_eq!([0b1111_0000u8, 0b0000_1100, 0].map(|b| Bytes(b).others(8)), [vec![(0, 4)], vec![(0, 2), (4, 4)], vec![(0, 8)]]);
+    }
+
+    #[test]
     fn a_wider_search_says_what_the_value_was_before_and_after() {
         let lw = |before: &str, after: &str| J::Obj(vec![("kind", J::Str("store".into())), ("value_before", J::Str(before.into())), ("value_after", J::Str(after.into()))]);
         assert_eq!(narrowed_to(lw("00010203", "10111213"), (0x1000, 4), 0x1001, 2), lw("0102", "1112"));
         // Bits 3 to 10 of two bytes, and the three below them.
-        let held = |lw: &J| changed_beside(lw, Kept { bytes: &[0xf8, 0x07], cut: Some(slice::Bits { first: 3, width: 8 }) });
+        let held = |lw: &J| changed_beside(lw, Kept { cut: Some(slice::Bits { first: 3, width: 8 }), ..(&[0xf8, 0x07]).into() });
         assert_eq!([lw("0000", "f807"), lw("0000", "f907"), lw("0100", "f107"), lw("0010", "f807")].map(|lw| held(&lw)), [false, true, false, true]);
         let across = narrowed_to(lw("0001", "1011"), (0x1006, 2), 0x1006, 4);
         assert_eq!([get_of(&across, "value_before"), get_of(&across, "value_after")], [Some(&J::Null); 2]);

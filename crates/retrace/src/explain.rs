@@ -4,7 +4,7 @@
 
 use crate::a64::{decode, effective_address, writes_back, Insn, Reg};
 use crate::json::J;
-use crate::slice::{span, written_otherwise, written_v};
+use crate::slice::{cut_in_memory, cut_later, moved, span, widened, written_otherwise, written_v, zeros_above, Moved};
 
 /// The size of a value of a primitive Rust type, as a last-write watch needs it; `None` for anything else.
 pub fn primitive_size(rust_type: &str) -> Option<u64> {
@@ -448,6 +448,8 @@ pub enum Walk {
     Mem { addr: u64, at: usize },
     /// The instruction at window index `at` computed it.
     Computed { at: usize },
+    /// The instruction at window index `at` took it out of a register that held more, and nothing says whether that was one number, which it cut, or several.
+    Unclear { at: usize },
     /// The window began first.
     Before,
 }
@@ -509,26 +511,34 @@ pub(crate) fn loads_x(word: u32, r: u8) -> bool {
 /// copies and moves to the memory they were read from, or to the instruction that computed them. The window's
 /// instructions all ran on one thread, in order.
 ///
-/// `spots` gets where it followed the value through, last first, each with the step before which it lay there: the memory that a load read, a register that
-/// a move copied, and the register that the instruction which computed it left it in. The memory that the walk ends at, which nothing in the window wrote,
-/// is not among them.
-pub fn walk(steps: &[Step], s: usize, a0: u64, size: u64, spots: &mut Vec<(usize, Spot)>) -> Result<Walk, String> {
+/// A number that a step widened is whole in fewer bytes before it, and is followed in those: the answer comes with how many bytes there are where it ends.
+///
+/// `spots` gets where it followed the value through, last first, each with the step before which it lay there and in how many bytes: the memory that a load
+/// read, a register that a move copied, and the register that the instruction which computed it left it in. The memory that the walk ends at, which nothing in
+/// the window wrote, is not among them.
+///
+/// `plain`: the number has no sign. Ones above it in a register, or above a part of it that has its highest bit set, were another number then.
+pub fn walk_from(steps: &[Step], s: usize, a0: u64, (mut size, mut plain): (u64, bool), spots: &mut Vec<(usize, Spot, u64)>) -> Result<(Walk, u64), String> {
     let Insn::Store { regs, .. } = decode(steps[s].word) else { return Err("the write is not a store retrace decodes".into()) };
     let ea = effective_address(&decode(steps[s].word), &steps[s].x).ok_or("a store's address could not be formed")?;
     let mut loc = None;
     for (r, o, b) in laid_out(&regs) {
-        if ea + o <= a0 && a0 + size <= ea + o + b { loc = Some(Loc { reg: r, off: a0 - (ea + o) }); }
+        if ea + o <= a0 && a0 + size <= ea + o + b { loc = Some((Loc { reg: r, off: a0 - (ea + o) }, b)); }
     }
-    let Some(mut loc) = loc else { return Err("the store does not cover the value".into()) };
-    if loc.reg == Reg::X(31) { return Ok(Walk::Computed { at: s }); } // the zero register
+    let Some((mut loc, bytes)) = loc else { return Err("the store does not cover the value".into()) };
+    if loc.reg == Reg::X(31) { return Ok((Walk::Computed { at: s }, size)); } // the zero register
     // The first earlier store to memory that is not a local slot of the storing function (a spill): where the value
     // was written, if what follows it turns out to be computed rather than copied again.
-    let mut first: Option<(u64, usize)> = None;
-    let end = |first: Option<(u64, usize)>, w: Walk| match first { Some((addr, at)) => Walk::Mem { addr, at }, None => w };
-    let computed = |spots: &mut Vec<(usize, Spot)>, first, loc: Loc, at: usize| {
-        spots.push((at + 1, Spot::Reg(loc)));
-        Ok(end(first, Walk::Computed { at }))
+    let mut first: Option<(u64, usize, u64)> = None;
+    let end = |first: Option<(u64, usize, u64)>, w: Walk, size: u64| match first { Some((addr, at, size)) => (Walk::Mem { addr, at }, size), None => (w, size) };
+    let ended = |spots: &mut Vec<(usize, Spot, u64)>, first, (loc, size, plain): (Loc, u64, bool), at: usize, how: Moved| {
+        spots.push((at + 1, Spot::Reg(loc), size));
+        // What it computed was another number, where a later step took these bytes of it.
+        let unclear = how == Moved::Unclear || how == Moved::Computed && cut_later(steps, at + 1, loc, size, plain);
+        Ok(end(first, if unclear { Walk::Unclear { at } } else { Walk::Computed { at } }, size))
     };
+    let computed = |spots: &mut Vec<(usize, Spot, u64)>, first, of: (Loc, u64, bool), at: usize| ended(spots, first, of, at, Moved::Computed);
+    if cut_in_memory(steps, s, loc, (size, bytes), plain) { return ended(spots, first, (loc, size, plain), s, Moved::Unclear); }
     let mut i = s;
     while i > 0 {
         i -= 1;
@@ -536,7 +546,10 @@ pub fn walk(steps: &[Step], s: usize, a0: u64, size: u64, spots: &mut Vec<(usize
         match &insn {
             Insn::Load { regs, base, .. } => {
                 if let Some(&(_, o, b)) = laid_out(regs).iter().find(|(r, _, _)| *r == loc.reg && *r != Reg::X(31)) {
-                    if loc.off + size > b { return computed(spots, first, loc, i); }
+                    let filled = b.saturating_sub(loc.off);
+                    if !widened(steps, i, loc, filled, size) { return computed(spots, first, (loc, size, plain), i); }
+                    plain |= zeros_above(steps, i, loc, filled, size);
+                    size = size.min(filled);
                     let ea = effective_address(&insn, &steps[i].x).ok_or("a load's address could not be formed")?;
                     let a = ea + o + loc.off;
                     // The latest earlier store to those bytes: a spill or a copy, followed; a partial one, stopped at.
@@ -547,19 +560,19 @@ pub fn walk(steps: &[Step], s: usize, a0: u64, size: u64, spots: &mut Vec<(usize
                         // `st1`, `dc zva`) may have changed these bytes: stop, and let `last-write` decide.
                         let w = steps[j].word;
                         if matches!(prior, Insn::Other) && ((w >> 25) & 5 == 4 || w & 0xffff_ffe0 == 0xd50b_7420) {
-                            return Ok(Walk::Mem { addr: a, at: i });
+                            return Ok((Walk::Mem { addr: a, at: i }, size));
                         }
                         let Insn::Store { regs: sr, .. } = &prior else { continue };
                         let Some(sea) = effective_address(&prior, &steps[j].x) else { continue };
                         for (r, so, sb) in laid_out(sr) {
                             let (lo, hi) = (sea + so, sea + so + sb);
                             if hi <= a || lo >= a + size { continue; }
-                            if lo <= a && a + size <= hi { found = Some((j, Loc { reg: r, off: a - lo })); }
+                            if lo <= a && a + size <= hi { found = Some((j, Loc { reg: r, off: a - lo }, sb)); }
                             break 'back;
                         }
                     }
                     match found {
-                        Some((j, l)) => {
+                        Some((j, l, bytes)) => {
                             let st = &steps[j];
                             let sea = effective_address(&decode(st.word), &st.x).unwrap_or(0);
                             // A pre-indexed push (`stp x20, x19, [sp, #-32]!`) writes below the sp it started with.
@@ -569,43 +582,51 @@ pub fn walk(steps: &[Step], s: usize, a0: u64, size: u64, spots: &mut Vec<(usize
                             };
                             let fp = st.x[29];
                             let local = sp <= sea && fp >= sp && sea < fp.saturating_add(16);
-                            if first.is_none() && !local { first = Some((a, i)); }
-                            spots.push((i, Spot::Mem(a)));
-                            if l.reg == Reg::X(31) { return Ok(end(first, Walk::Computed { at: j })); }
+                            if first.is_none() && !local { first = Some((a, i, size)); }
+                            spots.push((i, Spot::Mem(a), size));
+                            if l.reg == Reg::X(31) { return Ok(end(first, Walk::Computed { at: j }, size)); }
+                            if cut_in_memory(steps, j, l, (size, bytes), plain) { return ended(spots, first, (l, size, plain), j, Moved::Unclear); }
                             (i, loc) = (j, l);
                         }
-                        None => return Ok(Walk::Mem { addr: a, at: i }),
+                        None => return Ok((Walk::Mem { addr: a, at: i }, size)),
                     }
                     continue;
                 }
-                if writes_back(&insn) && loc.reg == Reg::X(*base) { return computed(spots, first, loc, i); }
+                if writes_back(&insn) && loc.reg == Reg::X(*base) { return computed(spots, first, (loc, size, plain), i); }
             }
             Insn::Store { base, .. } => {
-                if writes_back(&insn) && loc.reg == Reg::X(*base) { return computed(spots, first, loc, i); }
+                if writes_back(&insn) && loc.reg == Reg::X(*base) { return computed(spots, first, (loc, size, plain), i); }
             }
-            Insn::Mov { rd, rm, bytes } => {
-                // Register 31 is the stack pointer here, whose value is an address, or the zero register, which made a float's 0: neither is a copy. Nor are
-                // the bytes above the ones that a narrower move copies: it made them, and they are 0.
-                if *rd == loc.reg {
-                    if *rm == Reg::X(31) || loc.off + size > u64::from(*bytes) { return computed(spots, first, loc, i); }
-                    loc.reg = *rm;
-                    spots.push((i, Spot::Reg(loc)));
+            Insn::Mov { .. } | Insn::Other => {
+                let wrote = match (&insn, loc.reg) {
+                    (Insn::Mov { rd, .. }, reg) => *rd == reg,
+                    (_, Reg::X(r)) => computes_x(steps[i].word, r) || written_otherwise(steps, i, r),
+                    (_, Reg::V(r)) => written_v(steps[i].word, r) & span(loc.off, loc.off + size) != 0,
+                };
+                if !wrote { continue; }
+                match moved(steps, i, loc, size, plain) {
+                    Moved::From(from, whole) => {
+                        plain |= zeros_above(steps, i, loc, whole, size);
+                        (loc, size) = (from, whole);
+                    }
+                    how => return ended(spots, first, (loc, size, plain), i, how),
                 }
+                spots.push((i, Spot::Reg(loc), size));
             }
-            Insn::Other => match loc.reg {
-                Reg::X(r) => if computes_x(steps[i].word, r) || written_otherwise(steps, i, r) { return computed(spots, first, loc, i); },
-                Reg::V(r) => if written_v(steps[i].word, r) & span(loc.off, loc.off + size) != 0 { return computed(spots, first, loc, i); },
-            },
         }
     }
-    Ok(end(first, Walk::Before))
+    Ok(end(first, Walk::Before, size))
 }
+
+/// The same for a number that can have a sign.
+#[cfg(test)]
+fn walk(steps: &[Step], s: usize, a0: u64, size: u64, spots: &mut Vec<(usize, Spot, u64)>) -> Result<(Walk, u64), String> { walk_from(steps, s, a0, (size, false), spots) }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn walk(steps: &[Step], s: usize, a0: u64, size: u64) -> Result<Walk, String> { super::walk(steps, s, a0, size, &mut Vec::new()) }
+    fn walk(steps: &[Step], s: usize, a0: u64, size: u64) -> Result<Walk, String> { super::walk(steps, s, a0, size, &mut Vec::new()).map(|(w, _)| w) }
 
     /// What is not followed wrote the register though it wrote what was there.
     #[test]
@@ -890,17 +911,22 @@ mod tests {
 
     #[test]
     fn walk_spots_are_where_the_value_was_followed_through() {
-        // ldrb w0, [x8]; strb w0, [sp, #8]; ldrb w1, [sp, #8]; strb w1, [x1]; ldrb w2, [x1]; strb w2, [x0]
-        let w = steps(&[0x3940_0100, 0x3900_23e0, 0x3940_23e1, 0x3900_0021, 0x3940_0022, 0x3900_0002], |_, _| {});
+        // ldrb w3, [x8]; strb w3, [sp, #8]; ldrb w4, [sp, #8]; strb w4, [x1]; ldrb w5, [x1]; strb w5, [x0]
+        let w = steps(&[0x3940_0103, 0x3900_23e3, 0x3940_23e4, 0x3900_0024, 0x3940_0025, 0x3900_0005], |_, _| {});
         let mut spots = Vec::new();
-        assert_eq!(super::walk(&w, 5, 0x7000, 1, &mut spots), Ok(Walk::Mem { addr: 0x9000, at: 0 }));
-        assert_eq!(spots, [(4, Spot::Mem(0x5000)), (2, Spot::Mem(0x2_0008))], "each the step that read it and the address, last first; not what nothing in the window wrote");
+        assert_eq!(super::walk(&w, 5, 0x7000, 1, &mut spots), Ok((Walk::Mem { addr: 0x9000, at: 0 }, 1)));
+        assert_eq!(spots, [(4, Spot::Mem(0x5000), 1), (2, Spot::Mem(0x2_0008), 1)], "each the step that read it and the address, last first; not what nothing in the window wrote");
         // add x9, x9, #1; mov x3, x9; fmov d1, x3; str d1, [x0]: the register each move copied from, and the one that was computed, after the step that did
         let w = steps(&[0x9100_0529, 0xaa09_03e3, 0x9e67_0061, 0xfd00_0001], |_, _| {});
         let in_x = |r, off| Spot::Reg(Loc { reg: Reg::X(r), off });
         let mut spots = Vec::new();
-        assert_eq!(super::walk(&w, 3, 0x7004, 4, &mut spots), Ok(Walk::Computed { at: 0 }));
-        assert_eq!(spots, [(2, in_x(3, 4)), (1, in_x(9, 4)), (1, in_x(9, 4))]);
+        assert_eq!(super::walk(&w, 3, 0x7004, 4, &mut spots), Ok((Walk::Computed { at: 0 }, 4)));
+        assert_eq!(spots, [(2, in_x(3, 4), 4), (1, in_x(9, 4), 4), (1, in_x(9, 4), 4)]);
+        // add w9, w9, #1; mov w3, w9; str x3, [x0]: the number is widened by the move, and is in four bytes before it
+        let w = steps(&[0x1100_0529, 0x2a09_03e3, 0xf900_0003], |i, x| if i > 0 { (x[9], x[3]) = (5, 5) });
+        let mut spots = Vec::new();
+        assert_eq!(super::walk(&w, 2, 0x7000, 8, &mut spots), Ok((Walk::Computed { at: 0 }, 4)));
+        assert_eq!(spots, [(1, in_x(9, 0), 4), (1, in_x(9, 0), 4)]);
     }
 
     #[test]
@@ -931,9 +957,9 @@ mod tests {
         // add x0, x0, #1; str x0, [sp, #8]: x0 changes across the add
         let w = steps(&[0x91000400, 0xf90007e0], |i, x| if i == 1 { x[0] = 0x7001 });
         assert_eq!(walk(&w, 1, 0x2_0008, 8), Ok(Walk::Computed { at: 0 }));
-        // adds x0, x0, #0; str x0, [sp, #8]: the register keeps its value, but the instruction computed it
+        // adds x0, x0, #0; str x0, [sp, #8]: the instruction adds nothing, whatever x0 is
         let w = steps(&[0xb1000000, 0xf90007e0], |_, _| {});
-        assert_eq!(walk(&w, 1, 0x2_0008, 8), Ok(Walk::Computed { at: 0 }));
+        assert_eq!(walk(&w, 1, 0x2_0008, 8), Ok(Walk::Before));
         // str x0, [sp, #8] alone: nothing before it
         let w = steps(&[0xf90007e0], |_, _| {});
         assert_eq!(walk(&w, 0, 0x2_0008, 8), Ok(Walk::Before));
@@ -1003,7 +1029,9 @@ mod tests {
             let w = steps(&[0x3dc0_0101, word, 0x3d80_0001], |_, _| {});
             for lane in 0..4 {
                 let there = Walk::Mem { addr: 0x9000 + 4 * lane, at: 0 };
-                assert_eq!(walk(&w, 2, 0x7000 + 4 * lane, 4), Ok(if written >> lane & 1 == 1 { Walk::Computed { at: 1 } } else { there }), "{asm}: lane {lane}");
+                // A lane that was moved there came from a register that nothing in the window filled.
+                let wrote = if crate::a64::lane_move(word).is_some() { Walk::Before } else { Walk::Computed { at: 1 } };
+                assert_eq!(walk(&w, 2, 0x7000 + 4 * lane, 4), Ok(if written >> lane & 1 == 1 { wrote } else { there }), "{asm}: lane {lane}");
             }
             // Eight bytes, of which the word may have written half
             assert_eq!(walk(&w, 2, 0x7000, 8), Ok(if written & 3 != 0 { Walk::Computed { at: 1 } } else { Walk::Mem { addr: 0x9000, at: 0 } }), "{asm}: the lower half");
@@ -1012,7 +1040,8 @@ mod tests {
 
     #[test]
     fn walk_follows_a_copy_only_through_the_bytes_that_it_copies() {
-        // How many bytes the word copies from x3 or v1, which were loaded from 0x9000, or from there itself; what it fills above them is its own: zeros, or a sign.
+        // How many bytes the word copies from x3 or v1, which were loaded from 0x9000, or from there itself; what it fills above them is its own: zeros, or a sign,
+        // here a 0 too. A number that is wider than that is whole in the bytes it copies.
         let (from_x, from_v) = (0xf940_0103u32, 0x3dc0_0101u32); // ldr x3, [x8]; ldr q1, [x8]
         for (first, word, copied, asm) in [
             (Some(from_x), 0xaa03_03e9u32, 8u64, "mov x9, x3"), (Some(from_x), 0x2a03_03e9, 4, "mov w9, w3"), (Some(from_x), 0x9100_0069, 8, "add x9, x3, #0"),
@@ -1028,10 +1057,181 @@ mod tests {
             let (w, at) = (steps(&words, |_, _| {}), words.len() - 2);
             for size in [1u64, 2, 4, 8] {
                 for off in (0..if to_v { 16 } else { 8 }).step_by(size as usize) {
-                    let expected = if off + size <= copied { Walk::Mem { addr: 0x9000 + off, at: 0 } } else { Walk::Computed { at } };
-                    assert_eq!(walk(&w, at + 1, 0x7000 + off, size), Ok(expected), "{asm}: {size} bytes from byte {off}");
+                    let expected = if off < copied { (Walk::Mem { addr: 0x9000 + off, at: 0 }, size.min(copied - off)) } else { (Walk::Computed { at }, size) };
+                    assert_eq!(super::walk(&w, at + 1, 0x7000 + off, size, &mut Vec::new()), Ok(expected), "{asm}: {size} bytes from byte {off}");
                 }
             }
+        }
+    }
+
+    /// A step that widens a number, or puts it in a register beside another, does not compute it. One that cuts it does, and one that changes what lies above
+    /// the bytes that are followed.
+    #[test]
+    fn walk_follows_a_number_that_was_widened_or_packed() {
+        const MINUS_7: u64 = -7i64 as u64;
+        // ldr x3, [x8]; <word>; str x9, [x0]: x3 before the word and x9 after it, the bytes followed, and where in x3 they were and how many of them
+        for (word, before, after, (off, size), there, asm) in [
+            (0x9340_7c69u32, 0xffff_fff9u64, MINUS_7, (0u64, 8u64), Some((0u64, 4u64)), "sxtw x9, w3"), (0x9340_7c69, MINUS_7, MINUS_7, (0, 8), Some((0, 4)), "sxtw x9, w3, of 64 bits"),
+            (0x9340_7c69, 7, 7, (0, 8), Some((0, 4)), "sxtw x9, w3, of 7"), (0x9340_7c69, 1 << 32 | 7, 7, (0, 8), None, "sxtw x9, w3, which cuts a number"),
+            (0xb260_7c69, 7, 0xffff_ffff_0000_0007, (0, 8), None, "orr x9, x3, #0xffffffff00000000, which is no sign of 7"),
+            (0x9340_1c69, 0xf9, MINUS_7, (0, 4), Some((0, 1)), "sxtb x9, w3, of a lower half"), (0x1300_1c69, 0xf9, 0xffff_fff9, (0, 4), Some((0, 1)), "sxtb w9, w3"), (0x1300_1c69, 0xf9, 0xffff_fff9, (0, 8), None, "sxtb w9, w3, as 64 bits, where it is 4294967289"),
+            (0x9240_1c69, 7, 7, (0, 8), Some((0, 1)), "and x9, x3, #0xff"), (0x9240_1c69, 0x107, 7, (0, 8), None, "and x9, x3, #0xff, which cuts a number"),
+            (0x2a03_03e9, 7, 7, (0, 8), Some((0, 4)), "mov w9, w3"), (0x2a03_03e9, 1 << 32 | 7, 7, (0, 8), None, "mov w9, w3, which cuts a number"),
+            (0x2a03_03e9, 1 << 32 | 7, 7, (0, 4), None, "mov w9, w3, which cuts a number, of a lower half"),
+            (0x2a03_03e9, MINUS_7, 0xffff_fff9, (0, 4), Some((0, 4)), "mov w9, w3, of -7"), (0x2a03_03e9, MINUS_7, 0xffff_fff9, (0, 8), None, "mov w9, w3, of -7 as 64 bits, where it is 4294967289"),
+            (0xaa04_8069, 7, 7, (0, 4), Some((0, 4)), "orr x9, x3, x4, lsl #32: the lower"), (0xaa04_8069, 7, 7, (0, 8), None, "orr x9, x3, x4, lsl #32: both"), (0xaa03_8089, 7, 7 << 32, (4, 4), None, "orr x9, x4, x3, lsl #32: the upper, which could be of x4 too"),
+            (0xaa03_0089, 7, 7, (0, 4), None, "orr x9, x4, x3, which could be of both"),
+            (0xb360_7c69, 7, 7 << 32, (4, 4), Some((0, 4)), "bfi x9, x3, #32, #32"), (0xd360_fc69, 7 << 32, 7, (0, 4), None, "lsr x9, x3, #32, which takes a part out"),
+            (0xb260_7c69, 7, 0xffff_ffff_0000_0007, (0, 4), None, "orr x9, x3, #0xffffffff00000000, of a lower half"), (0x2a03_03e9, 0xffff_ffff_0000_0007, 7, (0, 4), None, "mov w9, w3, of what is no sign of 7"),
+            (0x9240_3c69, 210_003, 13395, (0, 2), None, "and x9, x3, #0xffff, of 210003"), (0x9240_3c69, 13395, 13395, (0, 2), Some((0, 2)), "and x9, x3, #0xffff, of 13395"),
+            (0x9240_1c69, 2100, 52, (0, 1), None, "and x9, x3, #0xff, of 2100"), (0x9240_1c69, 52, 52, (0, 1), Some((0, 1)), "and x9, x3, #0xff, of 52"), (0x9240_1c69, MINUS_7, 249, (0, 1), None, "and x9, x3, #0xff, of -7"),
+            (0x9240_2c69, 0x7834, 0x834, (0, 1), None, "and x9, x3, #0xfff"), (0x9240_2c69, 0x834, 0x834, (0, 1), Some((0, 1)), "and x9, x3, #0xfff, of less"),
+            (0xd274_0069, 4148, 52, (0, 1), None, "eor x9, x3, #0x1000"), (0xd274_0069, 52, 4148, (0, 1), None, "eor x9, x3, #0x1000, of 52"),
+            (0x9273_f869, 4148, 52, (0, 1), None, "and x9, x3, #~0x1000"), (0x9273_f869, 52, 52, (0, 1), Some((0, 1)), "and x9, x3, #~0x1000, of 52"),
+            (0xd140_0469, 4148, 52, (0, 1), None, "sub x9, x3, #1, lsl #12"), (0x9140_0469, 52, 4148, (0, 1), None, "add x9, x3, #1, lsl #12"),
+            (0x9340_7c69, 0xffff_fff9, MINUS_7, (0, 1), Some((0, 1)), "sxtw x9, w3, of its lowest byte"), (0x1300_1c69, 0x7f9, 0xffff_fff9, (0, 1), None, "sxtb w9, w3, which cuts a number"),
+            (0xaa04_8069, 7, 9 << 32 | 7, (0, 4), Some((0, 4)), "orr x9, x3, x4, lsl #32, of 7 and 9"), (0xaa04_8069, 1 << 32 | 7, 9 << 32 | 7, (0, 4), None, "orr x9, x3, x4, lsl #32, where x3 has more"),
+            (0x9340_7c69, 0xffff_f7cc, -2100i64 as u64, (0, 1), Some((0, 1)), "sxtw x9, w3, of the lowest byte of -2100"), (0xaa04_8069, 2100, 9 << 32 | 2100, (0, 1), Some((0, 1)), "orr x9, x3, x4, lsl #32, of the lowest byte of 2100"),
+            (0x9100_0469, 6, 7, (0, 8), None, "add x9, x3, #1"), (0x9100_0469, 0x700, 0x701, (1, 1), None, "add x9, x3, #1, and a byte it left alone"),
+            (0x9b03_7c69, 1, 1, (0, 8), None, "mul x9, x3, x3"), (0xdac0_1069, 0, 64, (0, 8), None, "clz x9, x3"), (0xaa23_03e9, !7, 7, (0, 8), None, "mvn x9, x3"),
+            (0x9a84_0069, 7, 7, (0, 8), None, "csel x9, x3, x4, eq"), (0xdac0_0c69, 0, 0, (0, 8), None, "rev x9, x3"),
+        ] {
+            let w = steps(&[0xf940_0103, word, 0xf900_0009], |i, x| (x[3], x[9]) = (if i > 0 { before } else { 0 }, if i > 1 { after } else { 0 }));
+            let (end, whole) = super::walk(&w, 2, 0x7000 + off, size, &mut Vec::new()).unwrap();
+            // Of what was read as 8 bytes nothing says that it is one number.
+            match there {
+                Some((at, of)) => assert_eq!((end, whole), (Walk::Mem { addr: 0x9000 + at, at: 0 }, of), "{asm}"),
+                None => assert!(matches!(end, Walk::Computed { at: 1 } | Walk::Unclear { at: 1 | 2 }) && whole == size, "{asm}: {end:?}"),
+            }
+            // ldr x10, [x8]; add x3, x10, #1; <word>; str x9, [x0]: a sum of 8 bytes is one, and the word that changed it is known, unless what it left is more
+            // than the bytes that are followed.
+            let w = steps(&[0xf940_010a, 0x9100_0543, word, 0xf900_0009], |i, x| {
+                x[10] = if i > 0 { u64::wrapping_sub(before, 1) } else { 0 };
+                (x[3], x[9]) = (if i > 1 { before } else { 0 }, if i > 2 { after } else { 0 });
+            });
+            let (end, whole) = super::walk(&w, 3, 0x7000 + off, size, &mut Vec::new()).unwrap();
+            let left = if off + size < 8 { after >> (8 * (off + size)) } else { 0 };
+            let sign = after >> (8 * (off + size) - 1) & 1 == 1 && (left == u64::MAX >> (8 * (off + size) % 64) || left == u64::from(u32::MAX) >> (8 * (off + size)).min(32));
+            let all = left == 0 || sign;
+            match there {
+                Some((_, of)) => assert!(whole == of && (end == Walk::Computed { at: 1 } || !all && matches!(end, Walk::Unclear { .. })), "{asm}, of a sum: {end:?}"),
+                None if all => assert_eq!((end, whole), (Walk::Computed { at: 2 }, size), "{asm}, of a sum"),
+                None => assert!(matches!(end, Walk::Unclear { at: 2 | 3 }) && whole == size, "{asm}, of a sum: {end:?}"),
+            }
+        }
+        // ldr x10, [x8]; ldp w5, w7, [x1]; add w5, w5, #1, which makes a 7; <made>; <word>; str x9, [x0]: a 5 above the followed 7 becomes a 9, or a 0 by the last.
+        for (word, after, asm) in [(0xb360_7c89u32, 9 << 32 | 7, "bfi x9, x4, #32, #32"), (0xf2c0_0129, 9 << 32 | 7, "movk x9, #9, lsl #32"), (0x9240_7d29, 7, "and x9, x9, #0xffffffff")] {
+            // ldr x9, [x8]; add x9, x10, #1; orr x9, x5, x7, lsl #32: it is not known whether the 5 was of one number with the 7; it was; and it was not
+            for (made, expected) in [(0xf940_0109u32, Walk::Unclear { at: 4 }), (0x9100_0549, Walk::Computed { at: 4 }), (0xaa07_80a9, Walk::Computed { at: 2 })] {
+                let w = steps(&[0xf940_010a, 0x2940_1c25, 0x1100_04a5, made, word, 0xf900_0009], |i, x| {
+                    x[10] = if i > 0 { 5 << 32 | 6 } else { 0 };
+                    (x[5], x[7]) = ([0, 0, 6, 7][i.min(3)], if i > 1 { 5 } else { 0 });
+                    (x[4], x[9]) = (9, [0, 5 << 32 | 7, after][i.saturating_sub(3).min(2)]);
+                });
+                assert_eq!(super::walk(&w, 5, 0x7000, 4, &mut Vec::new()), Ok((expected, 4)), "{asm}, after {made:08x}");
+            }
+        }
+        // ldr x3, [x8]; mov w4, #255 (mov x4, #4096); <word>; str x9, [x0]: what is above the 52 is from x4 too, and no number that was put there
+        for (constant, word, before, after, there, asm) in [
+            (0x5280_1fe4u32, 0x8a04_0069u32, 2100u64, 52u64, None, "and x9, x3, x4"), (0x5280_1fe4, 0x8a04_0069, 52, 52, Some(0), "and x9, x3, x4, of 52"),
+            (0xd282_0004, 0xca04_0069, 52, 4148, None, "eor x9, x3, x4"), (0xd282_0004, 0xaa04_0069, 52, 4148, None, "orr x9, x3, x4"),
+        ] {
+            let w = steps(&[0xf940_0103, constant, word, 0xf900_0009], |i, x| {
+                x[3] = if i > 0 { before } else { 0 };
+                x[4] = if i < 2 { 0 } else if constant == 0x5280_1fe4 { 255 } else { 4096 };
+                x[9] = if i > 2 { after } else { 0 };
+            });
+            let (end, whole) = super::walk(&w, 3, 0x7000, 1, &mut Vec::new()).unwrap();
+            assert!(whole == 1 && there.map_or(matches!(end, Walk::Unclear { at: 2 | 3 } | Walk::Computed { at: 2 }), |at| end == Walk::Mem { addr: 0x9000, at }), "{asm}: {end:?}");
+        }
+        // ldr x3, [x8]; fmov s9, w3; str s9, [x0]
+        for (before, there) in [(7, Some(0)), (MINUS_7, Some(0)), (1 << 32 | 7, None)] {
+            let w = steps(&[0xf940_0103, 0x1e27_0069, 0xbd00_0009], |i, x| x[3] = if i > 0 { before } else { 0 });
+            let end = there.map_or(Walk::Unclear { at: 1 }, |at| Walk::Mem { addr: 0x9000, at });
+            assert_eq!(super::walk(&w, 2, 0x7000, 4, &mut Vec::new()), Ok((end, 4)), "fmov s9, w3, of {before:#x}");
+        }
+        // ldrh w3, [x8]; orr x9, x3, x4, lsl #32; str x9, [x0]: the code has zeros between the two
+        let w = steps(&[0x7940_0103, 0xaa04_8069, 0xf900_0009], |i, x| (x[3], x[9]) = (if i > 0 { 7 } else { 0 }, if i > 1 { 9 << 32 | 7 } else { 0 }));
+        assert_eq!(super::walk(&w, 2, 0x7000, 4, &mut Vec::new()), Ok((Walk::Mem { addr: 0x9000, at: 0 }, 2)));
+        // ldr x3, [x8]; mov w4, w5; orr x9, x4, x3, lsl #32; str x9, [x0]: the upper, where x4 has nothing
+        let w = steps(&[0xf940_0103, 0x2a05_03e4, 0xaa03_8089, 0xf900_0009], |i, x| (x[3], x[9]) = (if i > 0 { 7 } else { 0 }, if i > 2 { 7 << 32 } else { 0 }));
+        assert_eq!(super::walk(&w, 3, 0x7004, 4, &mut Vec::new()), Ok((Walk::Mem { addr: 0x9000, at: 0 }, 4)));
+        // add w8, w8, #1; str w8, [x0]; ldr w1, [x0]; stur x1, [x29, #-16]: read from there in 4 bytes, and computed before that
+        let w = steps(&[0x1100_0508, 0xb900_0008, 0xb940_0001, 0xf81f_03a1], |i, x| { x[31] = 0xffc0; x[8] = if i > 0 { 7 } else { 6 }; if i > 2 { x[1] = 7 } });
+        assert_eq!(super::walk(&w, 3, 0x1_0000 - 16, 8, &mut Vec::new()), Ok((Walk::Mem { addr: 0x7000, at: 2 }, 4)));
+        // ldr q1, [x8]; <word>; str q9 or x9, [x0]: lanes
+        for (word, (off, size), there, asm) in [
+            (0x6e0c_4429u32, (4u64, 4u64), Some((8u64, 4u64)), "mov v9.s[1], v1.s[2]"), (0x6e0c_4429, (5, 2), Some((9, 2)), "mov v9.s[1], v1.s[2], of a part"),
+            (0x6e0c_4429, (4, 8), None, "mov v9.s[1], v1.s[2], and a lane beside it"), (0x4e0c_0429, (8, 4), Some((4, 4)), "dup v9.4s, v1.s[1]"),
+            (0x4e0c_0429, (0, 8), None, "dup v9.4s, v1.s[1], two of them"), (0x0e0c_0429, (4, 4), Some((4, 4)), "dup v9.2s, v1.s[1]"), (0x0e0c_0429, (8, 4), None, "dup v9.2s, v1.s[1], above it"), (0x5e0c_0429, (0, 8), Some((4, 4)), "mov s9, v1.s[1]"),
+            (0x0e0c_3c29, (0, 8), Some((4, 4)), "umov w9, v1.s[1]"), (0x9eae_0029, (0, 8), Some((8, 8)), "fmov x9, v1.d[1]"), (0x0e0b_2c29, (0, 4), Some((5, 1)), "smov w9, v1.b[5]"),
+        ] {
+            let store = if matches!(crate::a64::lane_move(word).unwrap().rd, Reg::V(_)) { 0x3d80_0009 } else { 0xf900_0009 };
+            let w = steps(&[0x3dc0_0101, word, store], |_, _| {});
+            let expected = there.map_or((Walk::Computed { at: 1 }, size), |(at, size)| (Walk::Mem { addr: 0x9000 + at, at: 0 }, size));
+            assert_eq!(super::walk(&w, 2, 0x7000 + off, size, &mut Vec::new()), Ok(expected), "{asm}");
+        }
+        // ldrsb w9, [x8]; str x9, [x0]: below zero, a 32-bit number, which is not the byte's
+        let w = steps(&[0x39c0_0109, 0xf900_0009], |i, x| if i > 0 { x[9] = 0xffff_fff9 });
+        assert_eq!(super::walk(&w, 1, 0x7000, 8, &mut Vec::new()), Ok((Walk::Computed { at: 0 }, 8)));
+        assert_eq!(super::walk(&w, 1, 0x7000, 4, &mut Vec::new()), Ok((Walk::Mem { addr: 0x9000, at: 0 }, 1)));
+    }
+
+    /// A step that keeps the lowest bytes of a register and drops what lay above them cut a number where that was one, and took it from beside another where that
+    /// was put there. Where nothing says which, neither is said. A store is as silent: it stops the walk, and is not said to have computed anything.
+    #[test]
+    fn a_step_that_drops_what_lies_above_a_number_cut_it_only_where_that_was_one() {
+        #[derive(Clone, Copy, Debug)]
+        enum Of { Sum, Read, Pair }
+        const HIGH: u64 = 9 << 32;
+        // The word, what x9 holds before it and after it, the store of x9 or of x3, and the bytes of what that wrote that are followed. x3 is 5 << 32 | 7.
+        for (word, before, after, store, off, asm) in [
+            (0x2a03_03e9u32, 0u64, 7u64, 0xf900_0009u32, 0u64, "mov w9, w3"), (0x9240_7c69, 0, 7, 0xf900_0009, 0, "and x9, x3, #0xffffffff"), (0x9340_7c69, 0, 7, 0xf900_0009, 0, "sxtw x9, w3"),
+            (0xb340_7c69, HIGH, HIGH | 7, 0xf900_0009, 0, "bfxil x9, x3, #0, #32"), (0xb360_7c69, 9, 7 << 32 | 9, 0xf900_0009, 4, "bfi x9, x3, #32, #32"),
+            (0xaa03_8089, 0, 7 << 32 | 9, 0xf900_0009, 4, "orr x9, x4, x3, lsl #32"), (0xb900_0003, 0, 0, 0, 0, "str w3, [x0]"),
+        ] {
+            for of in [Of::Sum, Of::Read, Of::Pair] {
+                // ldr x10, [x8]; ldp w5, w7, [x1]; add w5, w5, #1, which makes the 7; then add x3, x10, #1; ldr x3, [x8]; or orr x3, x5, x7, lsl #32; and mov w4, w11
+                let made = match of { Of::Sum => 0x9100_0543u32, Of::Read => 0xf940_0103, Of::Pair => 0xaa07_80a3 };
+                let words = [0xf940_010a, 0x2940_1c25, 0x1100_04a5, made, 0x2a0b_03e4, word, store];
+                let words = &words[..if store == 0 { 6 } else { 7 }];
+                let w = steps(words, |i, x| {
+                    (x[10], x[11]) = (if i > 0 { 5 << 32 | 6 } else { 0 }, 9);
+                    (x[5], x[7]) = ([0, 0, 6, 7][i.min(3)], if i > 1 { 5 } else { 0 });
+                    (x[3], x[4], x[9]) = (if i > 3 { 5 << 32 | 7 } else { 0 }, if i > 4 { 9 } else { 0 }, if i > 5 { after } else { before });
+                });
+                let end = super::walk(&w, words.len() - 1, 0x7000 + off, 4, &mut Vec::new()).unwrap().0;
+                let expected = match of {
+                    Of::Pair => Walk::Computed { at: 2 },
+                    Of::Sum if store != 0 => Walk::Computed { at: 5 },
+                    _ => Walk::Unclear { at: 5 },
+                };
+                assert_eq!(end, expected, "{asm}, of a {of:?}");
+            }
+        }
+        // ldr x10, [x8]; add x3, x10, #1, which is -7; <word>; <load>; str x9, [x0]: in 8 bytes it is 4294967289, which only the word made; a 4-byte number is -7
+        for (word, load, plain) in [(0x2a03_03e9u32, 0xd503_201fu32, true), (0xb900_0be3, 0xb940_0be9, true), (0xb900_0be3, 0xb980_0be9, false)] {
+            let minus_7 = -7i64 as u64;
+            let w = steps(&[0xf940_010a, 0x9100_0543, word, load, 0xf900_0009], |i, x| {
+                (x[10], x[3]) = (if i > 0 { minus_7 - 1 } else { 0 }, if i > 1 { minus_7 } else { 0 });
+                x[29] = 0x3_0000;
+                x[9] = if i > if load == 0xd503_201f { 2 } else { 3 } { if plain { 0xffff_fff9 } else { minus_7 } } else { 0 };
+            });
+            let end = |size| super::walk(&w, 4, 0x7000, size, &mut Vec::new()).unwrap().0;
+            let whole = if !plain { Walk::Computed { at: 1 } } else if load == 0xd503_201f { Walk::Computed { at: 2 } } else { Walk::Unclear { at: 2 } };
+            assert_eq!((end(8), end(4)), (whole, Walk::Computed { at: 1 }), "{word:08x} {load:08x}");
+            // In 4 bytes of a type without a sign it is 4294967289 too.
+            let of_4 = super::walk_from(&w, 4, 0x7000, (4, true), &mut Vec::new()).unwrap().0;
+            assert_eq!(of_4, if load == 0xd503_201f { Walk::Computed { at: 2 } } else { Walk::Unclear { at: if plain { 2 } else { 4 } } }, "{word:08x} {load:08x}");
+        }
+        // ldr x10, [x8]; add x3, x10, #1; str x3, [x0], of which a load took the lower 4 bytes later: the sum is not what they are. Of what was only read, or put
+        // beside another, nothing is said.
+        for (made, expected) in [(0x9100_0543u32, Walk::Unclear { at: 2 }), (0xf940_0103, Walk::Mem { addr: 0x9000, at: 1 }), (0xaa07_80a3, Walk::Before)] {
+            let w = steps(&[0xf940_010a, made, 0xf900_0003], |i, x| {
+                (x[10], x[5], x[7]) = (if i > 0 { 5 << 32 | 6 } else { 0 }, 7, 5);
+                x[3] = if i > 1 { 5 << 32 | 7 } else { 0 };
+            });
+            assert_eq!(super::walk(&w, 2, 0x7000, 4, &mut Vec::new()).unwrap().0, expected, "{made:08x}");
         }
     }
 

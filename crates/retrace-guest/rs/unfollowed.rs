@@ -21,7 +21,36 @@
 //   unfollowed mixedback the same with the two the other way round
 //   unfollowed low       two numbers are copied in one register, and the first is taken out of it (LOW), which leaves 0 for the second, where a 5 was (FIVE)
 //   unfollowed part      a part of the string "0123456789", whose address is read from memory, is copied (COPIED); it reads as a table of digits does
+//
+// And numbers that were only moved, where `explain` once stopped or said that the move made them:
+//
+//   unfollowed widened   one is added to a sum in one function (SUMMED), and another widens the sum to 64 bits (WIDENED) for its struct (ROW)
+//   unfollowed signed    the same of a number below zero (TAKEN, SIGNED, SIGNEDROW)
+//   unfollowed field     one is added to a `u32` field (FIELD), which is widened for another struct (WIDER)
+//   unfollowed cut       a `u64` that is stored (WIDE) is cut to 32 bits and widened again (CUT), and lost nothing by it
+//   unfollowed packed    a number that is one too high (ONEHIGH) is returned in one register with another beside it (PACKED)
+//
+// And a product (PRODUCED) that another line makes another number, whose lowest byte is still the product's in all but the first:
+//
+//   unfollowed cast      210003 is cast to `u16` (CAST)
+//   unfollowed masked    the lowest byte of 2100 is kept (MASKED)
+//   unfollowed flipped   a bit of 4148 is flipped (FLIPPED)
+//   unfollowed unset     the same bit is cleared (UNSET)
+//   unfollowed less      4096 is taken from it (LESS)
+//   unfollowed mapped    the lowest byte of each number of a list is kept by a closure (MAPPED)
+//
+// And values that were moved by the system, or before it was asked for something:
+//
+//   unfollowed page      a byte is read (LOADED) from a page of a system library that nothing read before
+//   unfollowed sentpage  the same bytes are sent through a socket (SENTPAGE) and then read
+//   unfollowed twosends  a number goes through a socket in two sends from one buffer (FIRSTHALF), which is filled again between them (REFILLED)
+//   unfollowed relayed   the same, and is sent on whole through a second socket
+//   unfollowed inplace   the same as the first, read into the number that the assert compares
+//   unfollowed digit     a number's sign is written in the text (SIGN), and its digit comes from before a system call in a register
+//   unfollowed cleared   one function makes a 0, and two more add one to it and shift that away
 use std::hint::black_box;
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 struct Reply { status: u32, items: usize }
@@ -183,6 +212,174 @@ fn part(text: &str) -> String {
     s
 }
 
+struct Items { id: u32, items: u64 }
+struct Change { id: u32, by: i64 }
+struct Count { id: u32, count: u32 }
+struct Wide { id: u32, wide: u64 }
+
+#[inline(never)]
+fn total(v: &[u32]) -> u32 {
+    let mut t = 0;
+    for x in v { t += x; }
+    t + 1 // SUMMED
+}
+
+#[inline(never)]
+fn widened(v: &[u32]) -> Items {
+    let t = total(v);
+    let items = t as u64; // WIDENED
+    Items { id: 7, items } // ROW
+}
+
+#[inline(never)]
+fn change(v: &[i32]) -> i32 {
+    let mut t = 0;
+    for x in v { t += x; }
+    t - 1 // TAKEN
+}
+
+#[inline(never)]
+fn signed(v: &[i32]) -> Change {
+    let t = change(v);
+    let by = t as i64; // SIGNED
+    Change { id: 7, by } // SIGNEDROW
+}
+
+#[inline(never)]
+fn count_up(c: &mut Count) { c.count += 1; } // FIELD
+
+#[inline(never)]
+fn wider(c: &Count) -> Items { Items { id: c.id, items: c.count as u64 } } // WIDER
+
+fn field(n: u32) -> Items {
+    let mut c = Count { id: 1, count: n };
+    count_up(black_box(&mut c));
+    wider(black_box(&c))
+}
+
+#[inline(never)]
+fn wide(w: &mut Wide, n: u64) { w.wide = n; } // WIDE
+
+#[inline(never)]
+fn narrowed(w: &Wide) -> Items { Items { id: w.id, items: w.wide as u32 as u64 } } // CUT
+
+fn cut(n: u64) -> Items {
+    let mut w = Wide { id: 1, wide: 0 };
+    wide(black_box(&mut w), n);
+    narrowed(black_box(&w))
+}
+
+#[inline(never)]
+fn produce(w: &mut Wide, a: u64, b: u64) { w.wide = a.wrapping_mul(b); } // PRODUCED
+
+fn product(a: u64, b: u64) -> Wide {
+    let mut w = Wide { id: 1, wide: 0 };
+    produce(black_box(&mut w), black_box(a), black_box(b));
+    w
+}
+
+#[inline(never)]
+fn cast(w: &Wide) -> Items { Items { id: w.id, items: w.wide as u16 as u64 } } // CAST
+
+#[inline(never)]
+fn masked(w: &Wide) -> Items { Items { id: w.id, items: w.wide & 0xff } } // MASKED
+
+#[inline(never)]
+fn flipped(w: &Wide) -> Items { Items { id: w.id, items: w.wide ^ 0x1000 } } // FLIPPED
+
+#[inline(never)]
+fn unset(w: &Wide) -> Items { Items { id: w.id, items: w.wide & !0x1000 } } // UNSET
+
+#[inline(never)]
+fn less(w: &Wide) -> Items { Items { id: w.id, items: w.wide.wrapping_sub(0x1000) } } // LESS
+
+#[inline(never)]
+fn mapped(w: &Wide) -> Vec<u64> {
+    [w.wide, w.wide + 1].iter().map(|n| n & 0xff).collect() // MAPPED
+}
+
+#[inline(never)]
+fn packed(n: u32, m: u32) -> Pair {
+    let status = n + 1; // ONEHIGH
+    Pair { status, errors: m } // PACKED
+}
+
+extern "C" { static in6addr_loopback: [u8; 16]; }
+
+#[inline(never)]
+fn page() -> Change { Change { id: 1, by: unsafe { in6addr_loopback[15] }.into() } } // LOADED
+
+#[inline(never)]
+fn sentpage() -> [u8; 16] {
+    let (mut a, mut b) = UnixStream::pair().unwrap();
+    a.write_all(unsafe { &in6addr_loopback }).unwrap(); // SENTPAGE
+    let mut got = [0; 16];
+    b.read_exact(&mut got).unwrap();
+    got
+}
+
+/// `n`, sent in two halves from one buffer.
+#[inline(never)]
+fn halves(to: &mut UnixStream, n: u64) {
+    let mut half = [0; 4];
+    half.copy_from_slice(&n.to_le_bytes()[..4]); // FIRSTHALF
+    to.write_all(black_box(&half)).unwrap();
+    half.copy_from_slice(&n.to_le_bytes()[4..]); // REFILLED
+    to.write_all(black_box(&half)).unwrap();
+}
+
+#[inline(never)]
+fn twosends(n: u64, to: &mut Items) {
+    let (mut a, mut b) = UnixStream::pair().unwrap();
+    halves(&mut a, n);
+    let mut got = [0; 8];
+    b.read_exact(&mut got).unwrap();
+    to.items = u64::from_le_bytes(got);
+}
+
+#[inline(never)]
+fn inplace(n: u64, to: &mut Items) {
+    let (mut a, mut b) = UnixStream::pair().unwrap();
+    halves(&mut a, n);
+    // SAFETY: the eight bytes of the number, which any bytes make.
+    b.read_exact(unsafe { std::slice::from_raw_parts_mut((&raw mut to.items).cast(), 8) }).unwrap();
+}
+
+#[inline(never)]
+fn relayed(n: u64, to: &mut Items) {
+    let ((mut a, mut b), (mut c, mut d)) = (UnixStream::pair().unwrap(), UnixStream::pair().unwrap());
+    halves(&mut a, n);
+    let mut got = [0; 8];
+    b.read_exact(&mut got).unwrap();
+    c.write_all(&got).unwrap();
+    let mut last = [0; 8];
+    d.read_exact(&mut last).unwrap();
+    to.items = u64::from_le_bytes(last);
+}
+
+// Without lines: a byte copied through a register that holds it over a system call (getpid); and a 0, one more, and the upper half of that, which is 0.
+std::arch::global_asm!(
+    ".p2align 2", "_carry:", "ldrb w9, [x0]", "mov x16, #20", "svc #0x80", "strb w9, [x1]", "ret",
+    "_zero:", "movi v0.2d, #0", "fmov w0, s0", "ret", "_more:", "add x0, x0, #1", "ret", "_upper:", "lsr x0, x0, #32", "ret",
+);
+extern "C" {
+    fn carry(from: *const u8, to: *mut u8);
+    fn zero() -> u64;
+    fn more(n: u64) -> u64;
+    fn upper(n: u64) -> u64;
+}
+
+#[inline(never)]
+fn digit(n: &[u8]) -> String {
+    let mut s = vec![b'n', b'=', 0, 0];
+    s[2] = black_box(b'-'); // SIGN
+    unsafe { carry(n.as_ptr(), s.as_mut_ptr().add(3)) }
+    String::from_utf8(s).unwrap()
+}
+
+#[inline(never)]
+fn cleared() -> u64 { unsafe { upper(more(zero())) } }
+
 fn main() {
     let texts = vec!["0123456789"];
     println!("start");
@@ -203,6 +400,36 @@ fn main() {
         "mixedback" => assert_eq!(mixed(black_box(200), black_box(201), true), "s=200"),
         "low" => assert_eq!(black_box(low(black_box(5))).errors, 5),
         "part" => assert_eq!(part(black_box(&texts)[0]), "s=1235"),
+        "widened" => assert_eq!(black_box(widened(black_box(&[1, 2, 3]))).items, 6),
+        "signed" => assert_eq!(black_box(signed(black_box(&[-1, -2, -3]))).by, -6),
+        "field" => assert_eq!(black_box(field(black_box(12))).items, 12),
+        "cut" => assert_eq!(black_box(cut(black_box(77))).items, 76),
+        "cast" => assert_eq!(black_box(cast(black_box(&product(70001, 3)))).items, 5),
+        "masked" => assert_eq!(black_box(masked(black_box(&product(700, 3)))).items, 5),
+        "flipped" => assert_eq!(black_box(flipped(black_box(&product(1037, 4)))).items, 5),
+        "unset" => assert_eq!(black_box(unset(black_box(&product(1037, 4)))).items, 5),
+        "less" => assert_eq!(black_box(less(black_box(&product(1037, 4)))).items, 5),
+        "mapped" => assert_eq!(black_box(mapped(black_box(&product(700, 3))))[0], 5),
+        "packed" => assert_eq!(black_box(packed(black_box(5), black_box(9))).status, 5),
+        "page" => assert_eq!(black_box(page()).by, 5),
+        "sentpage" => assert_eq!(black_box(sentpage())[15], 5),
+        "twosends" => {
+            let mut r = Items { id: 1, items: 0 };
+            twosends(black_box(3 << 32 | 9), black_box(&mut r));
+            assert_eq!(black_box(&r).items, 9)
+        }
+        "relayed" => {
+            let mut r = Items { id: 1, items: 0 };
+            relayed(black_box(3 << 32 | 9), black_box(&mut r));
+            assert_eq!(black_box(&r).items, 9)
+        }
+        "inplace" => {
+            let mut r = Items { id: 1, items: 0 };
+            inplace(black_box(3 << 32 | 9), black_box(&mut r));
+            assert_eq!(black_box(&r).items, 9)
+        }
+        "digit" => assert_eq!(digit(black_box(b"5")), "n=5"),
+        "cleared" => assert_eq!(black_box(cleared()), 5),
         _ => panic!("unknown mode"),
     }
 }

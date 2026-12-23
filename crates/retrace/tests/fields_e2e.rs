@@ -289,11 +289,18 @@ fn computed_from(mode: &str, value: &str, lines: [&[&str]; 2], inputs: [(&str, &
     }
 }
 
-/// A sum of which only the lowest byte is followed, 201 of 457, is made of 500 less 43: of the lowest byte of the 500, which is 244. The debug build followed
-/// the 500 to the instruction of 4 bytes that has it, and the optimised one to the 8 bytes it was read from.
+/// A sum of which only the lowest byte was kept, 201 of 457, is said to be that, and 457 is 500 less 43. In the optimised build the 500 was copied with what lies
+/// beside it, sixteen bytes at a time, so nothing says that all of the 457 is one number: its lowest byte is followed on, to that of the 500, which is 244.
 #[test]
-fn a_number_that_was_made_shorter_is_followed_by_its_low_byte() {
-    computed_from("cast", "201", [&["TOTAL"]; 2], [("244", "244, the low byte of 500,", json!({"value": "500", "size": 4})), ("244", "244, the low byte of 500,", json!({"value": "500", "size": 8}))]);
+fn a_number_that_was_made_shorter_is_said_to_be_the_low_byte_of_the_sum() {
+    let sums = [("457 was computed from 500", "computed 457 from 500"), ("201 was computed from 244, the low byte of 500,", "computed 201 from 244")];
+    for ((build, program), (said, step)) in BOTH.into_iter().zip(sums) {
+        let Some(a) = explained(program, "cast") else { return };
+        ends_with(&a, build, &[(said, Some((RS, "TOTAL")))]);
+        assert!(a.text.iter().any(|l| l.starts_with("retrace:   201 is the low byte of 457 at ")), "{build}: {}", a.text());
+        assert_eq!(a.steps(), ["part 201", step], "{build}: {}", a.text());
+        assert_eq!(a.lines_of_steps(), [[marker_line(RS, "SHORTER")], [marker_line(RS, "TOTAL")]], "{build}: {}", a.text());
+    }
 }
 
 /// Four bits of a word in Rust, which are taken out of it as C takes a member of a bitfield.
@@ -438,7 +445,7 @@ fn a_byte_of_a_constant_is_the_input_and_not_the_constant() {
         let Some(a) = explained(program, "teal") else { return };
         let constant = format!("129 is bits 16 to 23 of 4286676992 (-8290304 as i32), a constant in the code of {function}");
         ends_with(&a, build, &[("128 was computed from 129, bits 16 to 23 of 4286676992 (-8290304 as i32),", Some((RS, "BLUE"))), ("last write: fields::main", Some((RS, "TEAL"))), (&constant, None)]);
-        assert_eq!(a.steps(), ["computed 128 from 129", "constant 129"], "{build}: {}", a.text());
+        assert_eq!(a.steps(), ["part 128", "computed 128 from 129", "constant 129"], "{build}: {}", a.text());
         a.is_in_the_code_of("constant", function, None, &format!("retrace:   {constant}"));
     }
 }
@@ -604,7 +611,13 @@ fn a_number_that_a_cast_cut_is_said_at_the_cast_and_followed_whole() {
 }
 #[test]
 fn a_number_that_a_mask_cut_is_said_at_the_mask_and_followed_whole() {
-    cut("masked", &[("52 is the low byte of 2100", Some((CUTS, "MASKED"))), ("last write: cuts::fill", Some((CUTS, "FILL"))), ("2100 was computed from 2 values", Some((CUTS, "FILL")))]);
+    // The debug build has the mask in the copy that ends at the store of the product.
+    for (build, program) in BOTH_CUTS {
+        let Some(a) = explained(program, "masked") else { return };
+        let mut said = [("52 is the low byte of 2100", Some((CUTS, "MASKED"))), ("last write: cuts::fill", Some((CUTS, "FILL"))), ("2100 was computed from 2 values", Some((CUTS, "FILL")))];
+        if build == "debug" { said.swap(0, 1); }
+        ends_with(&a, build, &said);
+    }
 }
 
 /// 4148 and 52 have the same last byte, which is all that has to be followed of 52: the operation that made one of the other changed only what is above it.
@@ -684,4 +697,22 @@ fn a_number_of_bytes_in_another_order_was_computed_from_the_bytes() {
         assert!(a.text().contains("301 was computed from 300, put together of 4 places in memory, at "), "{build}: {}", a.text());
         assert_eq!(a.op["origin"]["steps"][0]["inputs"][0]["pieces"].as_array().map(Vec::len), Some(4), "{build}: {}", a.op);
     }
+}
+
+/// A load of one byte of a product, which the optimised build has in `main`. The debug build loads all of it, and `main` stores the byte.
+#[test]
+fn a_load_of_the_last_byte_is_said_to_have_read_that() {
+    for (build, program) in BOTH_CUTS {
+        let Some(a) = explained(program, "loaded") else { return };
+        ends_with(&a, build, &[("2100 was computed from 2 values", Some((CUTS, "MADE")))]);
+        assert_eq!(a.steps(), ["part 52", "computed 2100 from 700, 3"], "{build}: {}", a.text());
+        assert_eq!(a.lines_of_steps()[0], [marker_line(CUTS, "READ")], "{build}: {}", a.text());
+        assert!(!a.text().contains("computed in"), "{build}: neither line is known to have made 52: {}", a.text());
+    }
+}
+
+/// A number that is found in a text was cut between the formatter and the product.
+#[test]
+fn a_number_in_a_text_that_was_cut_is_said_at_the_cut_and_followed_whole() {
+    cut("written", &[("223695 is the low 4 bytes of 12885125583", Some((CUTS, "PACK"))), ("12885125583 was computed from 2 values", Some((CUTS, "MADE")))]);
 }

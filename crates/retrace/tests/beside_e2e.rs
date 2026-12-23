@@ -1,0 +1,284 @@
+//! M67: `explain` on a number that lies with others in one register or one word. How wide the number is comes from the code and never from what the bytes hold: a
+//! neighbour that is 0 looks like the upper half of the number, and what was computed for the neighbour was then said of it. The programs are the modes of
+//! `retrace-guest/rs/beside.rs`, in a build without optimisation and one with.
+mod util;
+
+/// The line of the fixture that has the comment `marker`.
+fn marker_line(marker: &str) -> u64 {
+    let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../retrace-guest/rs/beside.rs")).unwrap();
+    let found: Vec<usize> = source.lines().enumerate().filter(|(_, l)| l.ends_with(&format!("// {marker}"))).map(|(i, _)| i + 1).collect();
+    let &[line] = found.as_slice() else { panic!("{marker} is on lines {found:?}") };
+    line as u64
+}
+
+/// What `explain` says of the failing assert: the text, and `origin` of its left operand.
+fn explained(program: &str, args: &[&str]) -> (String, serde_json::Value) {
+    let (run, trace) = util::record_dynamic_args(program, args);
+    assert_eq!(run.code, 101, "the assert fails: {}", run.stderr);
+    let debug = |extra: &[&str]| {
+        let mut args = vec!["debug", trace.to_str().unwrap()];
+        args.extend_from_slice(extra);
+        let r = util::run_bounded(util::bin(), &args, &[], 300);
+        assert_eq!(r.code, Some(0), "{}", r.stderr);
+        String::from_utf8_lossy(&r.stdout).into_owned()
+    };
+    let text = debug(&["--script", "explain"]);
+    let json: serde_json::Value = serde_json::from_str(debug(&["--json", "--script", "explain"]).lines().next().unwrap()).unwrap();
+    std::fs::remove_file(&trace).unwrap();
+    let origin = json["panics"][0]["operand"]["origin"].clone();
+    assert!(origin.is_object(), "{json}");
+    (text, origin)
+}
+
+/// What each number that was computed was computed from, from the one that is written as text back.
+fn chain(origin: &serde_json::Value) -> Vec<(String, Vec<String>)> {
+    let of = |v: &serde_json::Value| v["value"].as_str().unwrap().to_string();
+    let steps = origin["steps"].as_array().map_or(&[][..], |s| s);
+    steps.iter().filter(|s| s["kind"] == "computed").map(|s| (of(s), s["inputs"].as_array().unwrap().iter().map(of).collect())).collect()
+}
+
+/// What the number that is written as text was computed from, the number first.
+fn computed(origin: &serde_json::Value) -> Option<(String, Vec<String>)> { chain(origin).into_iter().next() }
+
+/// Whether `text` has a line that starts with `start` and names the fixture's line `marker`.
+fn says(text: &str, start: &str, marker: &str) -> bool {
+    let place = format!("beside.rs:{}", marker_line(marker));
+    text.lines().any(|l| l.trim_start_matches("retrace:").trim_start().starts_with(start) && l.split(' ').any(|word| word.trim_end_matches(':').ends_with(&place)))
+}
+
+/// In the build `program`, the number that is written as text was computed at `marker` from `inputs`. Returns the text.
+fn is_from(program: &str, args: &str, marker: &str, value: &str, inputs: &[&str]) -> String {
+    let (text, origin) = explained(program, &args.split(' ').collect::<Vec<_>>());
+    assert_eq!(computed(&origin), Some((value.to_string(), inputs.iter().map(|i| i.to_string()).collect())), "{program} {args}\n{text}");
+    assert!(says(&text, &format!("{value} was computed from "), marker), "{program} {args}: at {marker}\n{text}");
+    text
+}
+
+const BUILDS: [&str; 2] = [retrace_guest::BESIDE, retrace_guest::BESIDE_O];
+
+/// Four `u16` in one register, the first of them made of `v[0]` alone. The optimised build said `5 was computed from 3 values: 4, 0, 0` for `4 0 0`, at the
+/// line that put the four together.
+#[test]
+fn the_first_of_four_numbers_is_not_made_of_the_others() {
+    for program in BUILDS {
+        for (numbers, value, input) in [("4 3 2", "5", "4"), ("4 0 0", "5", "4"), ("0 0 0", "1", "0")] {
+            is_from(program, &format!("quad {numbers}"), "FIRST", value, &[input]);
+            // With a system call between the store and the read, the chase goes through memory, and the store is one of all four.
+            let text = is_from(program, &format!("quadkept {numbers}"), "FIRST", value, &[input]);
+            assert!(says(&text, "computed in beside::first ", "FIRST"), "{program} {numbers}\n{text}");
+        }
+    }
+}
+
+/// The same four in a struct whose other numbers are what the first of them is, moved whole before and after a system call: no instruction has the number
+/// alone but the formatter's. Without optimisation the answer ended at the table of digits.
+#[test]
+fn a_number_that_was_moved_with_its_struct_is_followed_to_where_it_was_made() {
+    for program in BUILDS {
+        for (numbers, value, input) in [("4 3 2", "5", "4"), ("4 0 0", "5", "4"), ("299 5 0", "300", "299")] { is_from(program, &format!("quadmoved {numbers}"), "FIRST", value, &[input]); }
+    }
+}
+
+/// A block that is moved can have a zero or a sign in it that a load made, and a number that is read there with it is not one that was moved. The optimised
+/// build named the line that wrote the text: `256 was computed from 1`, and `0 was computed from 5` for the sign of 5.
+#[test]
+fn a_number_is_not_said_to_be_moved_where_a_load_made_a_part_of_it() {
+    for program in BUILDS {
+        let (text, origin) = explained(program, &["framed", "0", "77"]);
+        assert_eq!(computed(&origin), None, "{program}\n{text}");
+        assert!(!text.contains(" was computed from "), "{program}\n{text}");
+    }
+    let (text, _) = explained(retrace_guest::BESIDE, &["widened", "4"]);
+    assert!(says(&text, "0 is bits 32 to 63 of 5 ", "UPPER"), "{text}");
+    let (text, origin) = explained(retrace_guest::BESIDE_O, &["widened", "4"]);
+    assert_eq!(computed(&origin), None, "{text}");
+}
+
+/// Two `u32` in one register, the second of them. Its inputs are those of the second, whatever the first is.
+#[test]
+fn the_second_of_two_numbers_is_not_made_of_the_first() {
+    for program in BUILDS {
+        for mode in ["pair", "pairkept"] {
+            for (numbers, value, inputs) in [("4294967295 0 0", "0", ["0", "0"]), ("4294967295 6 7", "13", ["6", "7"]), ("4 0 0", "0", ["0", "0"])] {
+                let (text, origin) = explained(program, &[&[mode], numbers.split(' ').collect::<Vec<_>>().as_slice()].concat());
+                let (of, from) = computed(&origin).unwrap_or_else(|| panic!("{program} {mode} {numbers}: nothing was computed\n{text}"));
+                assert_eq!((of.as_str(), from), (value, inputs.map(String::from).to_vec()), "{program} {mode} {numbers}\n{text}");
+            }
+        }
+    }
+}
+
+/// The same where the optimised build has the formatter shift the second number down from the register that holds both. Of a part that doesn't start at the
+/// lowest bit nothing is said. Before, `0 was computed from 3 values: -1, 0, 0`, of which the first is the other number's.
+#[test]
+fn of_the_upper_part_of_a_register_nothing_is_said() {
+    is_from(retrace_guest::BESIDE, "pairread 4294967295 0 0", "SECOND", "0", &["0", "0"]);
+    let (text, origin) = explained(retrace_guest::BESIDE_O, &["pairread", "4294967295", "0", "0"]);
+    assert_eq!(computed(&origin), None, "{text}");
+}
+
+/// Two `u32` that were stored one by one and copied as one word, whose last write is the second's. The optimised build named the line of that one's store, and
+/// nothing the first was made of.
+#[test]
+fn the_last_write_of_a_number_is_not_that_of_the_one_above_it() {
+    for program in BUILDS {
+        for numbers in ["4 0", "4 3"] {
+            let text = is_from(program, &format!("copied {numbers}"), "FIRST", "5", &["4"]);
+            assert!(says(&text, "last write: beside::fill ", "FILLED"), "{program} {numbers}\n{text}");
+            // The copy wrote both numbers, and the store before it this one and no more.
+            let last = text.split("retrace:   last write: beside::fill ").nth(1).unwrap().split("retrace:   last write: ").next().unwrap();
+            assert!(!last.contains("so the line may be the neighbour's"), "{program} {numbers}\n{text}");
+        }
+    }
+}
+
+/// A number made of the two halves of a word is made where they come together, and not where the word was. One that is a word is made where that was.
+#[test]
+fn two_halves_of_a_word_are_two_numbers() {
+    for program in BUILDS {
+        is_from(program, "aligned", "ALIGNED", "12", &["17179869195", "1"]);
+        is_from(program, "scaled", "SCALED", "12", &["55834574859", "1"]);
+        is_from(program, "apart", "APART", "12", &["11", "1", "4"]);
+        is_from(program, "plus", "PLUS", "12", &["17179869195", "1"]);
+        is_from(program, "rounded", "NEXT", "12", &["11", "1"]);
+    }
+}
+
+/// What is done with one of the numbers in a register is done with that one, and has nothing of the others. With those 0 the optimised build said
+/// `6 was computed from 3 values: 4, 0, 0`. Of a number with one input the line is the first that changed that.
+#[test]
+fn what_is_made_of_one_number_has_nothing_of_those_beside_it() {
+    for program in BUILDS {
+        for beside in ["0 0", "3 2"] {
+            for (mode, by, marker, value, inputs) in [
+                ("inc", "", "FIRST", "6", &["4"][..]), ("thrice", "", "FIRST", "15", &["4"]), ("by", " 2", "BY", "7", &["4", "2"]), ("passed", "", "FIRST", "6", &["4"]),
+                ("octet", "", "FIRST", "6", &["4"]), ("key", "", "FIRST", "6", &["4"]), ("keyby", " 2", "RAISED", "7", &["4", "2"]),
+            ] { is_from(program, &format!("{mode} 4 {beside}{by}"), marker, value, inputs); }
+        }
+    }
+}
+
+/// The same where a system call came between: the number is read back from memory, and what it was made of there has nothing of the others either.
+#[test]
+fn a_number_that_was_read_back_is_made_of_nothing_beside_it() {
+    for program in BUILDS {
+        for beside in ["0 0", "3 2"] {
+            for (mode, marker) in [("inckept", "INC"), ("octetkept", "OCTET"), ("keykept", "BUMPED")] {
+                let (text, origin) = explained(program, &[&[mode, "4"], beside.split(' ').collect::<Vec<_>>().as_slice()].concat());
+                let from = |of: &str, one: &str| (of.to_string(), vec![one.to_string()]);
+                assert_eq!(chain(&origin), [from("6", "5"), from("5", "4")], "{program} {mode} {beside}\n{text}");
+                assert!(says(&text, "6 was computed from 5", marker) && says(&text, "5 was computed from 4 ", "FIRST"), "{program} {mode} {beside}\n{text}");
+            }
+        }
+    }
+}
+
+/// A step that changes the lowest bits of a number leaves it one, however few digits it has. There was no answer for one digit.
+#[test]
+fn a_number_whose_lowest_bits_a_step_changed_is_followed() {
+    for program in BUILDS {
+        for (mode, marker, value) in [("even 4 3", "EVEN", "6"), ("odd 4 2", "ODD", "7"), ("flipped 4 3", "FLIPPED", "6"), ("fours 5 1", "FOURS", "4")] {
+            let (text, origin) = explained(program, &mode.split(' ').collect::<Vec<_>>());
+            assert_eq!(computed(&origin).map(|(of, _)| of).as_deref(), Some(value), "{program} {mode}\n{text}");
+            assert!(says(&text, &format!("{value} was computed from "), marker), "{program} {mode}\n{text}");
+        }
+    }
+}
+
+/// Every part of a number that was put together is one of what it was made of, the zeros too: the formatter says how wide the number is. For 1000 there was no
+/// answer, and of the four bytes of 300 two were named.
+#[test]
+fn a_number_is_made_of_all_of_the_parts_that_were_put_together() {
+    for program in BUILDS {
+        for low in ["5", "300", "1000", "5000", "9998", "70000"] { is_from(program, &format!("joined 0 {low}"), "JOINED", low, &["0", low]); }
+    }
+    for (bytes, value) in [("0 0 0 5", "5"), ("0 0 1 44", "300"), ("0 1 17 112", "70000")] {
+        let (text, _) = explained(retrace_guest::BESIDE, &[&["turned"], bytes.split(' ').collect::<Vec<_>>().as_slice()].concat());
+        assert!(says(&text, &format!("{value} was computed from "), "TURNED"), "{bytes}\n{text}");
+        // One line for each of them, or for several that `explain` puts together.
+        let of = text.lines().skip_while(|l| !l.contains(" was computed from ")).skip(1).take_while(|l| !l.contains("  in "));
+        let places: usize = of.map(|l| l.split("put together of ").nth(1).map_or(1, |n| n.split(' ').next().unwrap().parse().unwrap())).sum();
+        assert_eq!(places, 4, "{bytes}\n{text}");
+    }
+}
+
+/// Four numbers that were compared all at once with four others are still four.
+#[test]
+fn a_comparison_of_all_that_a_register_holds_does_not_make_it_one_number() {
+    for program in BUILDS { is_from(program, "equal 4 0 0", "FIRST", "5", &["4"]); }
+}
+
+/// The last store to a number of eight bytes wrote its upper half, and the one before that the lower: both are named, whatever the upper half holds, and the chase
+/// ends there. It went on from the lower half alone where the upper was 0, and named neither where it was not.
+#[test]
+fn a_number_that_was_written_in_parts_names_the_store_of_each() {
+    for program in BUILDS {
+        for (numbers, value) in [("4 0 0", "5"), ("69999 0 0", "70000"), ("4 1 0", "4294967301")] {
+            for mode in ["halves", "halvestyped", "halvescopied"] {
+                let (text, origin) = explained(program, &[&[mode], numbers.split(' ').collect::<Vec<_>>().as_slice()].concat());
+                assert_eq!((&origin["stopped"], chain(&origin)), (&serde_json::json!("it was written in parts"), vec![]), "{program} {mode} {value}\n{text}");
+                let store = |lw: &serde_json::Value| (lw["line"].as_u64(), lw["part"].clone());
+                let last = &origin["last_write"];
+                assert_eq!(store(last), (Some(marker_line("SET_HIGH")), serde_json::json!({ "bytes": [4, 5, 6, 7], "of": 8 })), "{program} {mode} {value}: {last}");
+                assert_eq!(store(&last["rest"]), (Some(marker_line("SET_LOW")), serde_json::json!({ "bytes": [0, 1, 2, 3], "of": 8 })), "{program} {mode} {value}: {last}");
+                let lines: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("retrace:")).map(str::trim).collect();
+                let at = lines.iter().position(|l| l.starts_with("last write: beside::set_high ")).unwrap_or_else(|| panic!("{program} {mode} {value}\n{text}"));
+                assert!(lines[at].ends_with(", to the high 4 of the 8 bytes of the number"), "{program} {mode} {value}\n{text}");
+                assert!(lines[at + 1].starts_with("the low 4 bytes were last written by beside::set_low at "), "{program} {mode} {value}\n{text}");
+                assert!(lines.contains(&"could not follow it further: it was written in parts"), "{program} {mode} {value}\n{text}");
+            }
+        }
+    }
+}
+
+/// 457 was stored, its upper byte was cleared, and the struct that it is in was moved. The 201 that was written as text is no number of the line that made the
+/// 457, and the line that cleared the byte is named.
+#[test]
+fn a_number_that_was_cut_in_a_struct_and_moved_is_not_the_one_that_was_stored() {
+    for program in BUILDS {
+        let (text, origin) = explained(program, &["quadcut", "456", "0", "0"]);
+        assert_eq!((computed(&origin), &origin["stopped"]), (None, &serde_json::json!("it was written in parts")), "{program}\n{text}");
+        let last = &origin["last_write"];
+        assert_eq!((last["line"].as_u64(), &last["part"]), (Some(marker_line("CUT")), &serde_json::json!({ "bytes": [1], "of": 2 })), "{program}: {last}");
+        assert_eq!(last["rest"]["part"], serde_json::json!({ "bytes": [0], "of": 2 }), "{program}: {last}");
+        assert!(!text.contains(" was computed from "), "{program}\n{text}");
+    }
+}
+
+/// The function that the last write, or a temporary, is said to be computed in, where one is: `None`, or its name, which is empty where it is the store's own.
+fn maker(origin: &serde_json::Value) -> Option<&str> {
+    [&origin["last_write"]["computed"], &origin["computed"]].into_iter().find(|by| by.is_object()).map(|by| by["function"].as_str().unwrap_or(""))
+}
+
+/// The function that made a number is not said to have made a part of it. In the optimised build one instruction cuts the product and puts it beside another, and
+/// the function it is in is named, whichever instruction it is. A store of fewer bytes than a register has, as in the other build, is as silent as a load of
+/// fewer, and there none is named. It was the product's for all of them but `cuthigh` in the optimised build.
+#[test]
+fn a_part_of_a_number_was_not_computed_where_the_number_was() {
+    for (mode, cut) in [("cutlow", "_beside_low"), ("cuthigh", "_beside_high"), ("cutthree", "_beside_three")] {
+        for beside in ["0", "8"] {
+            let (text, origin) = explained(retrace_guest::BESIDE_O, &[mode, beside]);
+            assert_eq!(maker(&origin), Some(cut), "{mode} {beside}\n{text}");
+            let (text, origin) = explained(retrace_guest::BESIDE, &[mode, beside]);
+            assert_eq!(maker(&origin), None, "{mode} {beside}\n{text}");
+        }
+    }
+    // 4294967289 is no difference of 3 and 10: the program had 18446744073709551609 for that.
+    let (text, origin) = explained(retrace_guest::BESIDE, &["below"]);
+    assert_eq!(maker(&origin), None, "{text}");
+    let (text, origin) = explained(retrace_guest::BESIDE_O, &["below"]);
+    assert_eq!(maker(&origin), Some("beside::widened"), "{text}");
+}
+
+/// What was above a number can be replaced, whatever it was, and the number is still that of the line that made it. The optimised build stores the lower half of a
+/// register that has the 9 above it, which can as well be one number of the two: the last write has no function that computed it there.
+#[test]
+fn a_number_whose_neighbour_was_replaced_is_the_one_that_was_made() {
+    for (program, by) in [(retrace_guest::BESIDE, Some("beside::first")), (retrace_guest::BESIDE_O, None)] {
+        for numbers in ["replaced 4 0 0", "replaced 4 3 2"] {
+            let text = is_from(program, numbers, "FIRST", "5", &["4"]);
+            let (_, origin) = explained(program, &numbers.split(' ').collect::<Vec<_>>());
+            assert_eq!(maker(&origin), by, "{program} {numbers}\n{text}");
+        }
+    }
+}

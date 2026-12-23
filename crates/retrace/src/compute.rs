@@ -11,7 +11,7 @@ use crate::a64::{decode, Insn, Reg};
 use crate::cuts;
 use crate::explain::Step;
 use crate::made::{self, Given, Made, Num, Source, Value, Why, Word};
-use crate::slice::{self, address_seed, trace_back, trace_by_code, trace_some, Bits, Cause, Constant, Take, End, Held, Input, Live, Of, OfWord, Part, Trace};
+use crate::slice::{self, address_seed, trace_back, trace_by_code, trace_some, Bits, Cause, Constant, Take, End, HeldIn, Input, Live, Of, OfWord, Part, Trace};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// The most times one `explain` says that a value was computed.
@@ -56,6 +56,9 @@ pub(crate) struct Followed {
     /// For the sign of a number in a text: where its first digit is, and that digit. No digit's arithmetic made the sign, so the chase goes on with the
     /// digit, from the text itself.
     pub(super) sign: Option<(u64, u8)>,
+    /// A number of a text, or what one was computed from, whose size neither a type nor the formatter's code said: the bytes are those that a load read, and
+    /// some of them can be another value's.
+    of_text: bool,
 }
 
 impl Followed {
@@ -68,7 +71,7 @@ impl Followed {
         let integer = matches!(ty.trim().as_bytes(), [b'i' | b'u', rest @ ..] if rest == b"size" || rest.iter().all(u8::is_ascii_digit));
         let shown = if integer || what == What::Float { made::show(&bytes, signed, what == What::Float, false) } else { crate::explain::decode_value(&bytes, ty).unwrap_or_default() };
         let expected = message.filter(|_| integer).and_then(crate::explain::right_value).filter(|e| Num::read(&bytes, signed) != Some(*e));
-        Followed { bytes, cut: None, shown, ty: ty.to_string(), signed, what, expected, most: None, guessed: false, sign: None }
+        Followed { bytes, cut: None, shown, ty: ty.to_string(), signed, what, expected, most: None, guessed: false, sign: None, of_text: false }
     }
 
     /// The same number, where its type is not known and its bytes are the fewest that hold it.
@@ -90,7 +93,7 @@ impl Followed {
     }
 
     fn byte(b: u8, digit: Option<(Num, u32)>) -> Self {
-        Followed { bytes: vec![b], cut: None, shown: made::show(&[b], None, false, true), ty: "u8".into(), signed: None, what: What::Text { digit }, expected: None, most: None, guessed: false, sign: None }
+        Followed { bytes: vec![b], cut: None, shown: made::show(&[b], None, false, true), ty: "u8".into(), signed: None, what: What::Text { digit }, expected: None, most: None, guessed: false, sign: None, of_text: false }
     }
 
     /// The number after its sign, which `sign` said where to find.
@@ -100,11 +103,11 @@ impl Followed {
 
     /// The number in `bytes`, for a test of what looks for its last write.
     #[cfg(test)]
-    pub(super) fn seen(bytes: Vec<u8>) -> Self { Self::number(bytes, Some(false), false) }
+    pub(super) fn seen(bytes: Vec<u8>) -> Self { Followed { of_text: true, ..Self::number(bytes, Some(false), false) } }
 
     /// The value in `bytes`, an input's or a constant's.
     fn number(bytes: Vec<u8>, signed: Option<bool>, float: bool) -> Self {
-        let mut f = Followed { shown: made::show(&bytes, signed, float, false), bytes, cut: None, ty: String::new(), signed, what: if float { What::Float } else { What::Number }, expected: None, most: None, guessed: false, sign: None };
+        let mut f = Followed { shown: made::show(&bytes, signed, float, false), bytes, cut: None, ty: String::new(), signed, what: if float { What::Float } else { What::Number }, expected: None, most: None, guessed: false, sign: None, of_text: false };
         f.ty = f.type_of(f.bytes.len());
         f
     }
@@ -115,11 +118,12 @@ impl Followed {
         Followed { cut: input.cut.map(|bits| (there, bits)), ..value }
     }
 
-    /// The number `num` of a text, in the `bytes` of the register that a formatter held it in. One that had only the magnitude goes on with that.
-    fn held(num: &Num, bytes: &[u8]) -> Self {
+    /// The number `num` of a text, in the `bytes` of the register that a formatter held it in. One that had only the magnitude goes on with that. `told`: the
+    /// formatter's code says that the number is these bytes, all of them.
+    fn held(num: &Num, bytes: &[u8], told: bool) -> Self {
         let signed = Num::read(bytes, Some(true)).is_some_and(|n| n.neg);
         let sign = match (signed, num.neg && num.holds(made::le(bytes).unwrap_or(0), bytes.len() as u64)) { (true, holds) => Some(holds), _ => None };
-        Self::number(bytes.to_vec(), sign, false)
+        Followed { of_text: !told, ..Self::number(bytes.to_vec(), sign, false) }
     }
 
     /// The Rust type of `size` bytes that hold the value.
@@ -135,7 +139,10 @@ impl Followed {
 
     /// The bytes that are followed, as they lie in memory, and which of their bits.
     pub(super) fn bytes(&self) -> Kept<'_> {
-        match &self.cut { Some((there, bits)) => Kept { bytes: there, cut: Some(*bits) }, None => Kept::from(self.bytes.as_slice()) }
+        match &self.cut {
+            Some((there, bits)) => Kept { cut: Some(*bits), ..Kept::from(there.as_slice()) },
+            None => Kept { of_text: self.of_text.then_some(self.signed == Some(true)), plain: self.what == What::Number && self.signed == Some(false), ..Kept::from(self.bytes.as_slice()) },
+        }
     }
 
     /// Whether a number of `size` bytes that it was made of has a sign, as far as its own type tells: not where that has another size.
@@ -178,23 +185,33 @@ impl Followed {
 
     fn word(&self) -> u64 { made::le(&self.bytes).unwrap_or(0) }
 
-    /// The sizes the value can be looked for in, from `size` bytes that hold it down to the fewest that do.
+    /// The sizes the value can be looked for in: `size` bytes, and where nothing says that all of them are the value's, down to the fewest that hold it.
     fn sizes(&self, size: u64) -> Vec<u64> {
-        let whole = Num::read(&self.bytes, self.signed);
-        let narrower = |s: u64| self.what == What::Number && whole.is_some() && Num::read(&self.bytes[..s as usize], self.signed) == whole;
-        if self.cut.is_some() { return vec![size]; }
-        std::iter::once(size).chain([4, 2, 1].into_iter().filter(|&s| s < size && narrower(s))).collect()
+        let held = self.bytes();
+        std::iter::once(size).chain([4, 2, 1].into_iter().filter(|&s| s < size && held.of_text.is_some() && held.holds(s))).collect()
+    }
+
+    /// Whether its first `size` bytes are the same number.
+    fn fits(&self, size: u64) -> bool {
+        let number = |bytes: &[u8]| Num::read(bytes, self.signed);
+        self.what == What::Number && self.cut.is_none() && number(&self.bytes).is_some_and(|n| self.bytes.get(..size as usize).and_then(number) == Some(n))
     }
 
     /// The value in the `size` first of its bytes.
     fn narrowed(&mut self, size: u64) {
-        if self.cut.is_some() || size as usize == self.bytes.len() { return; }
+        if let Some((there, _)) = &mut self.cut { there.truncate(size as usize); return; }
+        if size as usize == self.bytes.len() { return; }
         self.bytes.truncate(size as usize);
         self.ty = self.type_of(size as usize);
     }
 
+    /// What is left of it to follow after a leg that ended with `less`.
+    pub(super) fn only(&mut self, less: Option<Less>) {
+        match less { Some(Less::Whole(size)) => self.narrowed(size), Some(Less::First) => self.first_byte(), None => {} }
+    }
+
     /// Only the first of its bytes is followed on, a number of its own, which is no longer the assert's.
-    pub(super) fn first_byte(&mut self) {
+    fn first_byte(&mut self) {
         if let Some((there, bits)) = &self.cut {
             // The bits of it that lie there, or of a value that has none there the ones beside it, which are no more than the first byte's.
             let bits = Bits { width: bits.width.min(8 - bits.first), ..*bits };
@@ -275,16 +292,16 @@ impl Settled {
     fn word(&self, given: &Given) -> Option<&Word> { self.words.iter().find(|(source, _)| *source == given.source).map(|(_, word)| word) }
 
     /// What a memory input or a constant is known by.
-    fn origin(&self, steps: &[Step], given: &Given) -> slice::Origin {
+    fn origin(&self, steps: &[Step], given: &Given) -> slice::Whence {
         match given.source {
-            Source::Memory(input) => slice::Origin::Memory(slice::bits_of(&input)),
+            Source::Memory(input) => slice::Whence::Memory(slice::bits_of(&input)),
             // A constant that was loaded is known by its bits too, and one that an instruction made by that.
             Source::Constant { at, first } if matches!(crate::a64::decode(steps[at].word), crate::a64::Insn::Load { .. }) => {
                 let width = self.word(given).map_or(8 * given.bytes.len() as u64, |word| word.bits.width.into());
-                slice::Origin::Memory(first..first + width)
+                slice::Whence::Memory(first..first + width)
             }
-            Source::Constant { at, .. } => slice::Origin::Step(at),
-            Source::Joined(i) => slice::Origin::Step(self.trace.joined[i].at),
+            Source::Constant { at, .. } => slice::Whence::Step(at),
+            Source::Joined(i) => slice::Whence::Step(self.trace.joined[i].at),
         }
     }
 
@@ -297,12 +314,14 @@ impl Settled {
 
     /// Whether the number that `input` is has a sign: by the instruction that used it, or else by the type of what was made of it. Some of the bits of a word have none.
     fn sign_of(&self, steps: &[Step], input: &Input, f: &Followed) -> Option<bool> {
-        slice::signed_by(steps, &self.trace, input.at, &slice::Origin::Memory(slice::bits_of(input)), f.width() > input.width() && input.cut.is_none()).or(f.signed_as(input.size as usize)).or(input.cut.map(|_| false))
+        slice::signed_by(steps, &self.trace, input.at, &slice::Whence::Memory(slice::bits_of(input)), f.width() > input.width() && input.cut.is_none()).or(f.signed_as(input.size as usize)).or(input.cut.map(|_| false))
     }
 
     /// The memory inputs that `judge` found, with one in the place of those that are pieces of one number: it was put together before what computed with it.
     fn operands(&self, steps: &[Step], made: Made, f: &Followed) -> Made {
         let shown = |g: Given| match g.source {
+            // Its sign is the expected number's.
+            _ if g.expected => g,
             Source::Memory(input) if !f.is_text() => Given { shown: made::show(&g.bytes, self.sign_of(steps, &input, f), input.float, false), ..g },
             Source::Constant { at, .. } if !f.is_text() && f.what != What::Float && !self.constants.iter().any(|c| c.at == at && c.float) => {
                 let told = slice::signed_by(steps, &self.trace, at, &self.origin(steps, &g), false);
@@ -483,14 +502,16 @@ impl Exec {
         // The step after what is traced, and the bytes of the register it is traced in.
         let (mut end, mut seed) = (p.k, None);
         if !p.read {
-            let Some(live) = slice::stored(&w.steps[w.at(p.k)], p.addr, p.size) else { return Ok(Turn::End) };
+            let Some(live) = slice::stored(&w.steps[w.at(p.k)], p.addr, p.size) else { return self.stop(went, super::IN_PARTS.into(), None, out) };
             seed = Some(live);
         }
+        // The register nearest to the text that had all of the number which is written there. What made the number can lie before a step that cut it.
+        let mut text = None;
         // A byte read from a table can be a character whatever its type is; `held_entry` says whether the table is one of digits.
         let lone = p.read && f.what == What::Number && f.size() == 1 && f.bytes[0].is_ascii_digit();
         if let Some((num, place)) = if lone { self.spelled(seen)? } else { f.digit() } {
             let held = match seed { Some(live) => self.held_character(&mut w, p.k, live, &num, place)?, None => self.held_entry(&mut w, p.k, p.addr, &num, place)?.map(|h| (h, p.k)) };
-            if let Some((next, live, at)) = held.and_then(|(h, at)| h.seed(&w.steps, &num).map(|(next, live)| (next, live, at))) {
+            if let Some((next, live, at, told, near)) = held.and_then(|(h, at)| h.seed(&w.steps, &num).map(|(next, live)| (next, live, at, h.bits.is_some(), h.near))) {
                 let at = self.place(&w, at)?;
                 line(out, format_args!("retrace:   {} was written as text{}", num.text(), at.within("in")))?;
                 let lines = at.line.iter().cloned().collect();
@@ -498,8 +519,9 @@ impl Exec {
                 let bits = w.steps[next].x[match live.reg { Reg::X(r) => usize::from(r), crate::a64::Reg::V(_) => return Ok(Turn::End) }] >> (8 * live.lo);
                 // What the assert expected of a lone character is a character, and not a number.
                 let expected = f.expected.filter(|_| f.is_text());
-                *f = Followed { expected, ..Followed::held(&num, &bits.to_le_bytes()[..(live.hi - live.lo) as usize]) };
+                *f = Followed { expected, ..Followed::held(&num, &bits.to_le_bytes()[..(live.hi - live.lo) as usize], told) };
                 (end, seed) = (w.k(next), Some(live));
+                text = near.map(|(i, reg)| (w.k(i), Live { reg: Reg::X(reg), lo: 0, hi: live.hi - live.lo }, None));
             }
         }
         let Some(mut live) = seed else { return self.read_from_nowhere(&mut w, p, f, went, out) };
@@ -513,7 +535,7 @@ impl Exec {
                 Err(e) => return Err(e),
             };
             if s.trace.end != End::Done { return self.tell(w, end, s, f, went, out); }
-            match self.made_another(&w, (end, live, stored), seen, f, went, out)? {
+            match self.made_another(&w, text.take().unwrap_or((end, live, stored)), seen, f, went, out)? {
                 Another::None => return self.tell(w, end, s, f, went, out),
                 Another::End => return Ok(Turn::End),
                 Another::Of { k, reg, size } => (end, live, stored) = (k, Live { reg: Reg::X(reg), lo: 0, hi: size }, None),
@@ -540,6 +562,8 @@ impl Exec {
             narrow = self.narrow_load(seen, word, f.width())?;
             // Where no load read fewer bytes, nothing was dropped after the store.
             if narrow.is_none() && !said(went, word, size) { (met, loaded) = walk(cuts::From::Memory { addr, narrow: false }); }
+            // How much it left is known by the load itself.
+            else if let Some(met) = &mut met { met.kept = narrow.as_ref().map_or(f.width(), |narrow| narrow.kept); }
         }
         let (most, said) = (f.most, met.is_some_and(|met| said(went, met.word, met.size)));
         f.most = f.most.and(loaded.map(|(_, most)| most));
@@ -563,13 +587,12 @@ impl Exec {
         let cuts::Did::Cut(how) = met.did else { return Ok(Another::None) };
         let bytes = &met.word.to_le_bytes()[..met.size as usize];
         let of = |kept: u32| Word::new(bytes, Bits { first: 0, width: kept }, None, false);
-        let Some(mut word) = of(met.kept) else { return Ok(Another::None) };
+        let Some(word) = of(met.kept) else { return Ok(Another::None) };
         let place = match met.at {
             _ if said => None,
             cuts::At::LaterLoad => narrow,
             cuts::At::Step(i) => Some(Narrow { n: w.n, thread: w.thread, at: self.place(w, w.k(i))?, kept: met.kept }),
         };
-        if let Some(more) = place.as_ref().and_then(|place| of(place.kept)) { word = more; }
         let taken = place.map(|p| self.part_at(p.n, p.thread, &p.at, f, &word));
         match how {
             cuts::How::Apart => return Ok(Another::None),
@@ -694,8 +717,9 @@ impl Exec {
         }
         match made {
             Made::Constant { at } => {
-                // With no step that made it, it is a zero above what a step copied or loaded, or the zero register's, where it was stored.
-                let k = at.or_else(|| s.trace.cleared.first().copied()).map_or(end.min(w.k(w.steps.len() - 1)), |i| w.k(i));
+                // With no constant that it is, it is what the last step that computed made of them; or a zero above what a step copied or loaded, or the zero
+                // register's, where it was stored.
+                let k = at.or_else(|| computing.first().or(s.trace.cleared.first()).copied()).map_or(end.min(w.k(w.steps.len() - 1)), |i| w.k(i));
                 let word = s.words.iter().find(|(source, _)| matches!(source, Source::Constant { at: of, .. } if Some(*of) == at)).map(|(_, word)| word);
                 if let Some(word) = word { went.taken = self.taken_out(&w, &s, word, true, f, went.named.as_ref())?; went.say_taken(out)?; }
                 // Of a literal of a SIMD&FP register nothing says how the code has it, and a part that was followed is of the bytes that it was a part of.
@@ -722,7 +746,7 @@ impl Exec {
                     let there = Followed::input(&Input { float, ..input }, there, f.signed);
                     // The same bits, and a number that is below 0 is so by the last of them.
                     let shown = if there.cut.is_some() && f.shown.starts_with('-') { f.shown.clone() } else { there.shown.clone() };
-                    *f = Followed { expected: f.expected, shown, most: f.most.filter(|_| input.cut.is_none()), guessed: f.guessed, ..there };
+                    *f = Followed { expected: f.expected, shown, most: f.most.filter(|_| input.cut.is_none()), guessed: f.guessed, of_text: f.of_text && there.cut.is_none(), ..there };
                     f.ty = f.type_of(f.bytes.len());
                 }
                 // Of a character held in more bytes than it has, the first is the byte that is followed.
@@ -774,7 +798,8 @@ impl Exec {
                 // The input was right and the value is wrong: this is where it went wrong, and what made the input is not the answer.
                 if given.expected { return Ok(Turn::End); }
                 let there = s.inputs.iter().position(|(i, _)| *i == input).map(|i| s.there[i].clone()).unwrap_or_default();
-                *f = if f.is_text() && given.bytes.len() == 1 && input.cut.is_none() { Followed::byte(given.bytes[0], None) } else { Followed::input(&input, there, s.sign_of(&w.steps, &input, f)) };
+                *f = if f.is_text() && given.bytes.len() == 1 && input.cut.is_none() { Followed::byte(given.bytes[0], None) }
+                     else { Followed { of_text: f.of_text && !input.float && input.cut.is_none(), ..Followed::input(&input, there, s.sign_of(&w.steps, &input, f)) } };
                 Ok(Turn::On { n: w.n, k: w.k(input.at), addr: input.addr, size: input.size })
             }
             Made::Several(givens) => {
@@ -1060,8 +1085,9 @@ impl Exec {
                 Some(at) if at < k => { self.sess_mut().step_insns(k - at)?; self.budget.borrow_mut().charge(k - at); }
                 Some(_) => {}
             }
-            here = Some(k);
-            found[i] = self.sess().read_mem(addr, len as usize).ok_or_else(|| bug(format_args!("the {len} bytes at {addr:#x} that a load read are not readable")))?;
+            let (there, stepped) = self.loaded(addr, len as usize)?;
+            here = Some(here.map_or(k, |at: u64| at.max(k)) + stepped);
+            found[i] = there.ok_or_else(|| bug(format_args!("the {len} bytes at {addr:#x} that a load read are not readable")))?;
         }
         // The session was stepped, and the cursor says where it was sought to.
         if let Some(k) = here { self.reseek(w.n, k)?; }
@@ -1136,16 +1162,36 @@ impl Exec {
         Ok(J::Obj(overlay(self.state_fields(), found)))
     }
 
-    /// The last write to the value `f`, which the instruction at `(n, k)` read in `size` bytes at `addr`. A load can read more than the variable, and the last
-    /// write to what lies beside it did not write the value: a store that does not cover the bytes looked for is passed over for the last one to fewer of
-    /// them, as long as those hold the value.
+    /// The last write to the value `f`, which the instruction at `(n, k)` read in `size` bytes at `addr`. Where nothing says that all of them are the value's, the
+    /// last write to what lies beside it did not write it: a store that does not cover the bytes looked for is passed over for the last one to fewer of them, as
+    /// long as those hold the value.
     pub(super) fn wrote(&mut self, n: usize, k: u64, addr: u64, size: u64, f: &mut Followed) -> Result<J, String> {
         let sizes = f.sizes(size);
-        let mut refused = None;
+        let (read, mut refused, mut later) = (size, None, None);
+        if let [only] = sizes[..] {
+            // All of these bytes are the value.
+            return match self.last_to((n, k), addr, f.bytes().first(only as usize))? {
+                (mut found, None) => {
+                    // Two registers of one store wrote a half each: where the upper is only zeros or the sign, the lower had the number.
+                    let mut by_one = f.cut.is_some() || crate::explain::get_str(&found, "kind") != Some("store") || self.stored_by_one(&found, addr, only)?;
+                    let mut size = only;
+                    for less in [4, 2, 1] {
+                        if by_one || less >= only || !f.fits(less) { continue; }
+                        by_one = self.stored_by_one(&found, addr, less)?;
+                        if by_one { size = less; }
+                    }
+                    if size < only { found = self.last_to((n, k), addr, f.bytes().first(size as usize))?.0; }
+                    f.narrowed(size);
+                    self.holds(&found, f.bytes()).map(|()| found)
+                }
+                (last, Some(part)) => self.in_parts(last, part, addr, f.bytes())?.ok_or_else(|| super::NOT_COVERED.into()),
+            };
+        }
         for &size in &sizes {
             let held = f.bytes();
-            let found = match self.writer((n, k), addr, Kept { bytes: &held.bytes[..size as usize], ..held }) {
-                Ok(found) => found,
+            let found = match self.last_to((n, k), addr, held.first(size as usize)) {
+                Ok((found, None)) => found,
+                Ok((part, Some(_))) => { later = later.or(position_of(&part)); refused.get_or_insert_with(|| super::NOT_COVERED.into()); continue }
                 // The budget is the reason there is, whatever a search before this one found.
                 Err(why) if why.starts_with(super::TOO_FAR) => return Err(why),
                 Err(why) => { refused.get_or_insert(why); continue }
@@ -1161,8 +1207,9 @@ impl Exec {
                 },
                 _ => true,
             };
-            if whole { f.narrowed(size); return self.holds(&found, f.bytes()).map(|()| found); }
-            refused = Some("the store does not cover the value".into());
+            if whole { f.narrowed(size); return self.holds(&found, f.bytes()).map(|()| super::of_the_low(found, later, size, read)); }
+            later = later.or(position_of(&found));
+            refused = Some(super::NOT_COVERED.into());
         }
         Err(refused.unwrap_or_else(|| bug("no size to look for a write by")))
     }
@@ -1179,14 +1226,14 @@ impl Exec {
 
     /// Where the number `n` was held, whose digit at `place` the store at `end` wrote from `live`, and the step that made the character. A character that the
     /// store had from a table is not among them: the copies end at the table, which `held_entry` is asked about.
-    fn held_character(&mut self, w: &mut Window, end: u64, live: Live, n: &Num, place: u32) -> Result<Option<(Held, u64)>, String> {
+    fn held_character(&mut self, w: &mut Window, end: u64, live: Live, n: &Num, place: u32) -> Result<Option<(HeldIn, u64)>, String> {
         let t = self.trace(w, end, &[live])?;
         Ok(slice::held(&w.steps, &t, n, place, Of::Character).map(|held| (held, w.k(slice::maker(&w.steps, &t).unwrap_or(t.from)))))
     }
 
     /// Where the number `n` was held, whose digit at `place` the load at `load` read at `addr`, when that is an entry of a table of digits in the code. The
     /// table's own bytes say what it is a table of, and `held` whether the code has its address.
-    fn held_entry(&mut self, w: &mut Window, load: u64, addr: u64, n: &Num, place: u32) -> Result<Option<Held>, String> {
+    fn held_entry(&mut self, w: &mut Window, load: u64, addr: u64, n: &Num, place: u32) -> Result<Option<HeldIn>, String> {
         let seed = address_seed(&w.steps[w.at(load)]);
         let t = self.trace(w, load, &seed)?;
         self.reseek(w.n, load)?;
@@ -1418,7 +1465,7 @@ mod tests {
     fn a_number_that_was_formatted_has_the_sign_its_text_has() {
         let held = |n: &str, bytes: &[u8]| {
             let num = Num { neg: n.starts_with('-'), abs: n.trim_start_matches('-').parse().unwrap() };
-            let f = Followed::held(&num, bytes);
+            let f = Followed::held(&num, bytes, false);
             (f.shown, f.ty)
         };
         let is = |n: &str, bytes: &[u8], shown: &str, ty: &str| assert_eq!(held(n, bytes), (shown.to_string(), ty.to_string()), "{n} in {bytes:?}");
@@ -1433,13 +1480,14 @@ mod tests {
 
     #[test]
     fn a_value_is_looked_for_in_the_bytes_that_hold_it() {
-        let of = |ty: &str, bytes: &[u8]| Followed::operand(ty, bytes.to_vec(), None).sizes(bytes.len() as u64);
+        let of = |ty: &str, bytes: &[u8]| Followed { of_text: true, ..Followed::operand(ty, bytes.to_vec(), None) }.sizes(bytes.len() as u64);
         assert_eq!(of("u64", &[201, 0, 0, 0, 0, 0, 0, 0]), [8, 4, 2, 1]);
+        assert_eq!(Followed::operand("u64", vec![201, 0, 0, 0, 0, 0, 0, 0], None).sizes(8), [8], "a type says that all of them are its");
         assert_eq!(of("u64", &[201, 0, 0, 0, 1, 0, 0, 0]), [8], "it needs them all");
         assert_eq!(of("u64", &[0, 1, 0, 0, 0, 0, 0, 0]), [8, 4, 2]);
         assert_eq!(of("i32", &[0xfb, 255, 255, 255]), [4, 2, 1], "-5 in every width");
         assert_eq!(of("i32", &[201, 0, 0, 0]), [4, 2], "201 is no i8");
-        assert_eq!(of("f64", &[0, 0, 0, 0, 0, 0, 0x1c, 0x40]), [8], "a float is its bits");
+        assert_eq!(Followed::operand("f64", vec![0, 0, 0, 0, 0, 0, 0x1c, 0x40], None).sizes(8), [8], "a float is its bits");
         let mut f = Followed::operand("u64", vec![201, 0, 0, 0, 0, 0, 0, 0], None);
         f.narrowed(4);
         assert_eq!((f.bytes.as_slice(), f.ty.as_str(), f.shown.as_str()), (&[201u8, 0, 0, 0][..], "u32", "201"));

@@ -18,6 +18,8 @@
 //   cuts sum      -1294967296 and 2000000000, of which neither a type nor the instruction says that they have a sign (SUM)
 //   cuts turned   300, of four bytes in the order of the network (TURNED)
 //   cuts next     one more (NEXT) than such a number
+//   cuts loaded   the last byte of a product, by a load of one byte (LOADED), or in the debug build by the store of what a load of all of it returned (READ)
+//   cuts written  the first member of `pack` as text
 use std::hint::black_box;
 
 #[repr(C)] #[derive(Clone, Copy)] struct Sum { all: u64, other: u64 }
@@ -48,11 +50,12 @@ fn pause() { println!("."); } // a system call
 #[inline(never)] fn sum(a: &i32, b: &i32) -> i32 { a.wrapping_add(*b) } // SUM
 #[inline(never)] fn turned(b: &[u8; 4]) -> u32 { (b[0] as u32) << 24 | (b[1] as u32) << 16 | (b[2] as u32) << 8 | b[3] as u32 } // TURNED
 #[inline(never)] fn next(b: &[u8; 4]) -> u32 { ((b[0] as u32) << 24 | (b[1] as u32) << 16 | (b[2] as u32) << 8 | b[3] as u32) + 1 } // NEXT
+#[inline(never)] fn loaded(n: &u64) -> u8 { *n as u8 } // LOADED
 
 fn main() {
     let mode = std::env::args().nth(1).unwrap();
     let mut s = black_box(Sum { all: 0, other: 7 });
-    let (a, b) = match mode.as_str() { "short" | "parts" => (70001, 3), "masked" | "keep8" => (700, 3), "pack" | "packhi" | "over" => (4295041861, 3), _ => (1037, 4) };
+    let (a, b) = match mode.as_str() { "short" | "parts" => (70001, 3), "masked" | "keep8" | "loaded" => (700, 3), "pack" | "packhi" | "over" | "written" => (4295041861, 3), _ => (1037, 4) };
     let (a, b) = (black_box(a), black_box(b));
     fill(&mut s, a, b);
     pause();
@@ -74,6 +77,8 @@ fn main() {
         "sum" => { let of = black_box([-1294967296i32, 2000000000]); pause(); let n = black_box(sum(&of[0], &of[1])); pause(); assert_eq!(n, 5, "the sum"); return }
         "turned" => { let of = black_box([0u8, 0, 1, 44]); pause(); let n = black_box(turned(&of)); pause(); assert_eq!(n, 5, "the number"); return }
         "next" => { let of = black_box([0u8, 0, 1, 44]); pause(); let n = black_box(next(&of)); pause(); assert_eq!(n, 5, "the next"); return }
+        "loaded" => { let n = black_box(made(&a, &b)); pause(); let n = black_box(loaded(black_box(&n))); pause(); assert_eq!(n, 5, "the byte"); return } // READ
+        "written" => { let text = pack(made(&a, &b), black_box(6)).lo.to_string(); pause(); assert_eq!(text, "x", "the first"); return }
         _ => panic!("no such mode: {}", mode),
     };
     let row = black_box(row);

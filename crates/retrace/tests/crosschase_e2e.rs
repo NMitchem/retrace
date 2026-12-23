@@ -7,7 +7,7 @@
 //! and back as many times as asked: in the `-g` build only, with a count under the limit on crossings and one over it). Each other mode runs in
 //! its `-g` build and in its `-g -O` build, the code a release build runs.
 //!
-//! In the other modes the server computed a number and wrote it as text (`status`, `codestatus`, `id`, `negative`, `total`, `pick`, `lookup`, `price`, `folded`,
+//! In the other modes the server computed a number and wrote it as text (`status`, `codestatus`, `movedstatus`, `id`, `negative`, `total`, `pick`, `lookup`, `price`, `folded`,
 //! `copied`): `explain` goes on from the text to the number, and from the number to the server's line that computed it and what it computed it from.
 //! It names no line that the number did not pass through, and the last three are there for that.
 //!
@@ -325,6 +325,23 @@ const LATE: Stop = Stop::Constant("122", "crosschase::serve_pieces");
 #[test] fn pieces_in_the_debug_build() { check_with("pieces", Build::Debug, &[piece(3 << 20, "PIECESEND")], "LATEBYTE", LATE); }
 #[test] fn pieces_in_the_optimised_build() { check_with("pieces", Build::Optimised, &[piece(3 << 20, "PIECESEND")], "LATEBYTE", LATE); }
 
+/// Another program sent a number of 8 bytes in two halves. Only the first byte is followed into it, which the text says where it says who sent them.
+#[test]
+fn a_number_that_another_program_sent_in_two_halves_is_followed_by_its_first_byte_and_that_is_said() {
+    for build in [Build::Debug, Build::Optimised] {
+        let Some(run) = explained("halved", build) else { return };
+        let text = run.text.join("\n");
+        let at = run.text.iter().position(|l| l.starts_with("retrace:   in that recording: sent by ")).unwrap_or_else(|| panic!("no crossing:\n{text}"));
+        assert!(run.text[at].ends_with(&format!("crosschase.rs:{}", marker_line("FIRSTSEND"))), "{text}");
+        assert_eq!(run.text[at + 1], "retrace:     the 8 bytes came from more than one send; following the first byte", "{text}");
+        assert_eq!(run.text.iter().filter(|l| l.contains("following the first byte")).count(), 1, "{text}");
+        let origin = &run.json["panics"][0]["operand"]["origin"];
+        assert_eq!(origin["steps"][0]["first_byte_of"].as_u64(), Some(8), "{origin}");
+        let line = |marker: &str| text.split_whitespace().any(|word| word.ends_with(&format!("crosschase.rs:{}", marker_line(marker))));
+        assert!(line("FIRSTHALF") && !line("REFILLED"), "{text}");
+    }
+}
+
 /// The crossings of `bounce <rounds>` that `explain` makes, newest first: each round trip is the server's send of the name (the client reads
 /// it) and the client's send of it before that (the server reads it), both at the same byte of their direction of the stream, `11 * round + 5`.
 fn bounce_hops(rounds: u64, crossings: usize) -> Vec<Hop> {
@@ -610,8 +627,23 @@ fn status(build: Build) {
 
 /// The same with a status line written as the `http` and `hyper` crates write one: three digits are copied from a table of those of each number from 100 to
 /// 999, at three times what is left of the status when 100 is taken from it. It ended at `'1' was read from a table in the code of ...`.
-fn codestatus(build: Build) {
-    let Some(a) = computed("codestatus", build) else { return };
+fn codestatus(build: Build) { written_by_code("codestatus", build); }
+
+/// The same where the status is moved about with the rest of its reply before it is written, as `hyper` does without optimisation. No load of it into a
+/// general register is left but the last. It ended at the same `'1' was read from a table`.
+fn movedstatus(build: Build) { written_by_code("movedstatus", build); }
+#[test] fn a_status_that_was_moved_with_its_reply_in_the_debug_build() { movedstatus(Build::Debug); }
+#[test] fn a_status_that_was_moved_with_its_reply_in_the_optimised_build() { movedstatus(Build::Optimised); }
+
+/// A server's layers move the reply again each: with one or two of them the status is copied more often than the 8 times that `explain` once followed it.
+#[test]
+fn a_status_that_went_through_two_layers_is_followed() {
+    for (mode, build) in [("onelayer", Build::Debug), ("twolayers", Build::Debug), ("twolayers", Build::Optimised)] { written_by_code(mode, build); }
+}
+
+/// `mode` writes its status by the table of three digits.
+fn written_by_code(mode: &str, build: Build) {
+    let Some(a) = computed(mode, build) else { return };
     a.kinds(&["parsed"], &["formatted", "computed"]);
     parsed(&a);
     let written = a.after[0].clone();
@@ -1059,12 +1091,13 @@ fn inexact(build: Build) {
 /// The number is sent as four bytes at an odd address, where only one byte at a time is followed: the first, a number of its own, to the line that made it.
 fn large(build: Build) {
     let Some(a) = computed("large", build) else { return };
-    a.kinds(&[], &["computed", "constant"]);
-    let step = &a.after[0];
+    a.kinds(&[], &["part", "computed", "constant"]);
+    assert_eq!((a.after[0]["value"].as_str(), lines_of(&a.after[0])), (Some("4"), vec![marker_line("LARGETEXT")]), "of 260: {}", a.text());
+    let step = &a.after[1];
     assert_eq!((step["value"].as_str(), step["inputs"][0]["value"].as_str()), (Some("4"), Some("2")), "260 is 4 and 1: {step}");
     let at = a.at_line(step, "LARGE", "4 was computed from 2", "");
     a.under(at + 1, step, "large");
-    a.in_the_code(&a.after[1], "2", "is a constant", "stored");
+    a.in_the_code(&a.after[2], "2", "is a constant", "stored");
     // The optimised build's text is written four bytes at once, of which one was asked about, and `stored`'s `route`, four bytes, with four beside it.
     assert_eq!(shared_lines(&a.run.text), if build == Build::Debug { vec![] } else { vec![4, 8] }, "{}", a.text());
     // The last write the chase ended at is in the server's recording, and its JSON has the fields there as the text has the line.
@@ -1160,10 +1193,13 @@ fn masked(build: Build) {
 /// The steps that say nothing are counted all the same. Each stores the word that the number is in with the number unchanged, and is not named.
 #[test]
 fn a_number_handed_on_more_often_than_the_limit_stops_and_says_so() {
-    let Some((run, steps)) = alone("masked 10", Build::Optimised) else { return };
+    let Some((run, steps)) = alone("masked 18", Build::Optimised) else { return };
     assert!(steps.is_empty(), "{steps:?}");
-    assert_eq!(stopped(run), "it was copied more than 8 times");
+    assert_eq!(stopped(run), "it was copied more than 16 times");
     assert_eq!(run.text.iter().filter(|l| l.starts_with("retrace:   last write: ")).count(), 1, "the last of them:\n{}", run.text.join("\n"));
+    // 12 times are within it.
+    let Some((_, steps)) = alone("masked 12", Build::Optimised) else { return };
+    assert_eq!(steps.iter().map(|s| (s["kind"].as_str(), s["value"].as_str())).collect::<Vec<_>>(), [(Some("constant"), Some("201"))]);
 }
 
 /// 201 is written as the lower half of a 64-bit number, then the upper half, and then 1 is added to it. The last write to the eight bytes that the sum read is
@@ -1179,31 +1215,45 @@ fn halves(build: Build) {
     // The optimised build writes both halves with one instruction.
     assert_eq!(shared_lines(&run.text), if build == Build::Debug { vec![] } else { vec![8] }, "{text}");
 }
-#[test] fn a_number_written_in_halves_is_its_lower_halfs_in_the_debug_build() { halves(Build::Debug); }
 #[test] fn a_number_written_in_halves_is_its_lower_halfs_in_the_optimised_build() { halves(Build::Optimised); }
 
-/// The same with an upper half that is not 0: neither store wrote the number, so neither is named for it, and the chase says why it ends.
-#[test]
-fn a_number_that_needs_both_halves_names_neither() {
-    let Some((run, steps)) = alone("halves 1", Build::Debug) else { return };
+/// The chase of a sum's 64-bit number ends where the last write to it wrote only its upper half. That write and the last one to the lower half, which is LOWER's,
+/// are named, whatever the halves hold. Returns the last write.
+fn in_halves(run: &'static Run, sum: &serde_json::Value, of: &str) -> &'static serde_json::Value {
     let text = run.text.join("\n");
-    let [sum] = steps.as_slice() else { panic!("one step:\n{text}") };
-    assert_eq!((sum["value"].as_str(), sum["inputs"][0]["value"].as_str()), (Some("4294967498"), Some("4294967497")), "{sum}");
-    assert_eq!(stopped(run), "the store does not cover the value");
-    for marker in ["LOWER", "UPPER"] { assert!(!text.contains(&format!("crosschase.rs:{} ", marker_line(marker))), "{marker}:\n{text}"); }
+    assert_eq!((sum["inputs"][0]["value"].as_str(), lines_of(sum)), (Some(of), vec![marker_line("COUNTED")]), "{sum}");
+    assert_eq!(stopped(run), "it was written in parts");
+    let last = &run.json["panics"][0]["operand"]["origin"]["last_write"];
+    assert_eq!((&last["part"], &last["rest"]["part"]), (&serde_json::json!({ "bytes": [4, 5, 6, 7], "of": 8 }), &serde_json::json!({ "bytes": [0, 1, 2, 3], "of": 8 })), "{last}");
+    assert_eq!(last["rest"]["line"].as_u64(), Some(marker_line("LOWER")), "{last}");
+    let at = run.text.iter().position(|l| l.starts_with("retrace:   last write: ") && l.ends_with(", to the high 4 of the 8 bytes of the number")).unwrap_or_else(|| panic!("{text}"));
+    let rest = &run.text[at + 1];
+    assert!(rest.starts_with("retrace:     the low 4 bytes were last written by crosschase::halves at ") && rest.contains(&format!("crosschase.rs:{} ", marker_line("LOWER"))), "{text}");
+    last
 }
 
-/// The same with the upper half read from a pipe: the last write to the eight bytes is a system call's, and it did not write the 201 either.
+#[test]
+fn a_number_written_in_halves_names_the_store_of_each_in_the_debug_build() {
+    for (mode, sum, of) in [("halves 0", "202", "201"), ("halves 1", "4294967498", "4294967497")] {
+        let Some((run, steps)) = alone(mode, Build::Debug) else { return };
+        let [step] = steps.as_slice() else { panic!("one step:\n{}", run.text.join("\n")) };
+        assert_eq!(step["value"].as_str(), Some(sum), "{step}");
+        assert_eq!(in_halves(run, step, of)["line"].as_u64(), Some(marker_line("UPPER")), "{mode}:\n{}", run.text.join("\n"));
+    }
+}
+
+/// The same with the upper half read from a pipe: the last write to the number is a system call's.
 fn halfread(build: Build) {
     let Some((run, steps)) = alone("halfread", build) else { return };
-    let text = run.text.join("\n");
-    let [_, constant] = steps.as_slice() else { panic!("two steps:\n{text}") };
-    assert_eq!((constant["kind"].as_str(), constant["value"].as_str(), constant["function"].as_str()), (Some("constant"), Some("201"), Some("crosschase::halves")), "{text}");
-    assert_eq!(run.json["panics"][0]["operand"]["origin"]["last_write"]["line"].as_u64(), Some(marker_line("LOWER")), "{text}");
-    assert_eq!(shared_lines(&run.text), if build == Build::Debug { vec![] } else { vec![8] }, "{text}");
+    let [step] = steps.as_slice() else { panic!("one step:\n{}", run.text.join("\n")) };
+    let last = in_halves(run, step, "201");
+    assert_eq!((last["kind"].as_str(), last["syscall"]["name"].as_str()), (Some("syscall"), Some("read")), "{last}");
+    // The optimised build wrote both halves with one instruction before the read, and which of the two lines is that one's isn't known.
+    let said = run.text.iter().filter(|l| l.contains("what is beside it")).count();
+    assert_eq!(said, usize::from(build == Build::Optimised), "{}", run.text.join("\n"));
 }
-#[test] fn a_number_half_read_is_its_stores_in_the_debug_build() { halfread(Build::Debug); }
-#[test] fn a_number_half_read_is_its_stores_in_the_optimised_build() { halfread(Build::Optimised); }
+#[test] fn a_number_half_read_names_the_read_and_the_store_in_the_debug_build() { halfread(Build::Debug); }
+#[test] fn a_number_half_read_names_the_read_and_the_store_in_the_optimised_build() { halfread(Build::Optimised); }
 
 /// The one step of `mode`: its value, its one input, whether that was expected, and its lines by their markers.
 fn one_step(mode: &str, build: Build, want: (&str, &str, bool), at: &str, markers: &[&str]) {

@@ -16,7 +16,7 @@
 //   fields crossed  the bitfield of `kind`, with a system call between the function that fills it in and the one that reads it
 //   fields eighth   a number (EIGHTHFROM) that C shifts right (EIGHTH), with a system call before that
 //   fields level    `level` of the struct of `status`, with a system call after it is returned
-//   fields cast     a sum (TOTAL) that loses its upper bytes (CAST), with a system call before that
+//   fields cast     a sum (TOTAL) that loses its upper bytes (CAST, and SHORTER, which has the store of the byte), with a system call before that
 //   fields digit    the last hexadecimal digit (DIGIT) of a number that was read from text
 //   fields lower    `a` of a struct of two that is returned in one register: it is 7, and `b` is a sum
 //   fields nextkind one more (NEXTKIND) than a member of the bitfield of `kind`, which is 1
@@ -432,7 +432,7 @@ fn main() {
         "cast" => {
             let n = total(&numbers);
             pause();
-            assert_eq!(cast(black_box(&n)), 200, "the number");
+            assert_eq!(cast(black_box(&n)), 200, "the number"); // SHORTER
         }
         "digit" => {
             let n = u32::from_str_radix(&black_box(String::from("1c9")), 16).unwrap();
