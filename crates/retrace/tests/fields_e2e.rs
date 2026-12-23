@@ -58,6 +58,13 @@ impl Answer {
             .map(|after| after.chars().take_while(char::is_ascii_digit).collect::<String>().parse().unwrap()).collect()
     }
 
+    /// The line that the text names in the one statement that starts with `said`.
+    fn line_said(&self, said: &str) -> u64 {
+        let found: Vec<&str> = self.text.iter().filter_map(|l| l.strip_prefix("retrace:   ")?.strip_prefix(said)).collect();
+        let &[one] = found.as_slice() else { panic!("{said:?} once:\n{}", self.text()) };
+        one.trim_end_matches(':').rsplit(':').next().and_then(|line| line.parse().ok()).unwrap_or_else(|| panic!("no line: {one}"))
+    }
+
     /// The lines of each of `origin.steps`, which are of rs/fields.rs or of its parts in C.
     fn lines_of_steps(&self) -> Vec<Vec<u64>> {
         self.op["origin"]["steps"].as_array().into_iter().flatten().map(|s| s["lines"].as_array().unwrap().iter().map(|l| l["line"].as_u64().unwrap()).collect()).collect()
@@ -913,5 +920,29 @@ fn an_entry_that_is_a_part_says_so_before_its_index() {
 fn a_number_that_was_loaded_from_the_code_is_said_to_be_beside_one_from_memory() {
     for (build, a) in listed("above", ["computed 100 from 10, constants"; 2], "ABOVE") {
         assert!(a.text().contains("retrace:   100 was computed from 10, and constants in the code, at "), "{build}: {}", a.text());
+    }
+}
+
+/// Two numbers that were put together are one from there on: that line made it, and neither half's did. Some of its bits, across the edge of the two, are of both.
+#[test]
+fn a_number_that_was_put_together_of_two_was_made_there() {
+    for (build, program) in BOTH_CUTS {
+        let Some(a) = explained(program, "joined") else { return };
+        assert_eq!(a.steps(), ["computed 852688 from 10, 20"], "{build}: {}", a.text());
+        assert_eq!(a.line_said("852688 was computed from 2 values at "), marker_line(CUTS, "JOINED"), "{build}: {}", a.text());
+        let Some(a) = explained(program, "across") else { return };
+        assert_eq!(a.steps().len(), 1, "{build}: {}", a.text());
+        assert!(a.steps()[0].starts_with("computed 53293 from 10, "), "{build}: {}", a.text());
+        assert_eq!(a.line_said("53293 was computed from 2 values at "), marker_line(CUTS, "ACROSS"), "{build}: {}", a.text());
+    }
+}
+
+/// A byte with zeros above it is not below 0, whatever sign the wider number has that it was made into.
+#[test]
+fn an_unsigned_byte_in_a_signed_number_is_shown_without_a_sign() {
+    for (build, program) in BOTH_CUTS {
+        let Some(a) = explained(program, "positive") else { return };
+        assert_eq!(a.steps().last().unwrap(), "computed 191 from 9, 9", "{build}: {}", a.text());
+        assert!(!a.text().contains("-65"), "{build}: {}", a.text());
     }
 }

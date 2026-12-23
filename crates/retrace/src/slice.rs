@@ -116,6 +116,8 @@ pub struct Trace {
     /// Steps, last to first, that handed the bits on as they were, wherever in its register they went: a shift by a number of the code, a mask, an insertion,
     /// an extension, or what put the halves of a number together. Those that moved them are in `trail` too.
     pub kept: Vec<usize>,
+    /// The steps of `kept` that put two parts together of which both are followed: they made the number that the two are.
+    pub joins: Vec<usize>,
     /// The steps of `kept` that can have taken them out of a register that has more: down to its bottom, or from between others.
     pub taken: Vec<Take>,
     /// Those that read one register, whether they can or not.
@@ -766,6 +768,7 @@ struct Slice {
     whole: Vec<usize>,
     packed: Vec<usize>,
     kept: Vec<usize>,
+    joins: Vec<usize>,
     taken: Vec<Take>,
     passed: Vec<Take>,
     stays: Vec<usize>,
@@ -1028,10 +1031,12 @@ impl Slice {
                             self.kept.push(i);
                             let mut read = made.iter().flat_map(|m| &m.regs);
                             let one = read.next().and_then(|&(reg, bits)| read.try_fold(bits, |all, &(r, bits)| (r == reg).then_some(all | bits)).map(|bits| Take { at: i, reg, bits }));
+                            if one.is_none() && made.iter().any(|m| !m.regs.is_empty()) { self.joins.push(i); }
                             self.passed.extend(one);
                             if made.iter().all(|m| m.takes) && handed.iter().flatten().all(|&up| up <= 0) { self.taken.extend(one); }
                         } else if handed.iter().zip(&made).all(|(up, m)| up.is_some() || m.joined()) {
                             self.kept.push(i);
+                            self.joins.push(i);
                         } else if handed.iter().any(Option::is_some) && handed.iter().zip(&made).all(|(up, m)| up.is_some() || m.regs.is_empty()) {
                             // It handed one number on and cleared the place of another beside it.
                             self.kept.push(i);
@@ -1110,6 +1115,7 @@ impl Slice {
             };
             alone.extend(left.iter().map(|e| (e.it, (e.of, e.up))));
             kept.insert(at);
+            if left.len() == 2 { self.joins.push(at); }
         }
         if alone.is_empty() { return; }
         self.kept = kept.into_iter().collect();
@@ -1172,8 +1178,8 @@ impl Slice {
             for p in of { *each.entry(p.of).or_insert(0) |= p.bits as u64; }
             (each.len() > 1).then(|| (i, each.into_values().collect()))
         }).collect();
-        let Slice { trail, parts, fixed, whole, packed, kept, taken, passed, stays, sets, aside, words, bases, others, compared, zeros, cleared, .. } = self;
-        Trace { inputs: found.iter().map(|p| p.input).collect(), cut, joined, apart, memory, trail, parts, fixed, whole, packed, kept, taken, passed, stays, sets, masks, aside, words, bases, others, compared, zeros, cleared, float: false, seed: Vec::new(), from: 0, end }
+        let Slice { trail, parts, fixed, whole, packed, kept, joins, taken, passed, stays, sets, aside, words, bases, others, compared, zeros, cleared, .. } = self;
+        Trace { inputs: found.iter().map(|p| p.input).collect(), cut, joined, apart, memory, trail, parts, fixed, whole, packed, kept, joins, taken, passed, stays, sets, masks, aside, words, bases, others, compared, zeros, cleared, float: false, seed: Vec::new(), from: 0, end }
     }
 }
 
@@ -2178,6 +2184,14 @@ pub fn held(steps: &[Step], trace: &Trace, n: &Num, place: u32, of: Of) -> Optio
 /// some bits of a longer number made another number of it.
 pub fn maker(steps: &[Step], trace: &Trace) -> Option<usize> {
     let kept = trace.trail.iter().take_while(|i| trace.kept.contains(i)).count();
+    // Two parts that are both followed are a number only from where they were put together, or, where some bits of that were taken out after, from there. One step can have
+    // made both: a number that was taken apart was one before that, and that step left the same number.
+    let bits = |i: &usize| trace.parts.get(i).map_or(0, |bits| bits.count_ones());
+    let left = |i: usize| destination(steps[i].word).zip(steps.get(i + 1)).map(|(reg, after)| after.x[usize::from(reg)] & low(8 * width_of(steps[i].word) as u32));
+    let of_one = |join: &usize| trace.trail.get(kept).is_some_and(|i| bits(i) >= bits(join) && left(*i) == left(*join));
+    if let Some(j) = trace.trail[..kept].iter().position(|i| trace.joins.contains(i)).filter(|&j| !of_one(&trace.trail[j])) {
+        return Some(trace.trail[..j].iter().rfind(|i| trace.taken.iter().any(|t| t.at == **i && t.of(steps).is_some())).copied().unwrap_or(trace.trail[j]));
+    }
     let made = trace.trail.get(kept).copied();
     if let Some(j) = made.filter(|j| kept > 0 && trace.aside.contains(j)) { return Some(j); }
     let from = |i: usize| {
@@ -6482,6 +6496,17 @@ mod tests {
         // and of a product of which the second byte is taken, the shift made it: mul w8, w8, w9; ubfx w0, w8, #8, #8
         let w = win(&[(0xb940_0028, &[(1, 0x9000)]), (0x5280_0b89, &[(8, 107)]), (0x1b09_7d08, &[(9, 92)]), (0x5308_3d00, &[(8, 9844)]), (NOP, &[(0, 38)])]);
         assert_eq!(maker(&w, &trace_back(&w, 4, &[live(0)])), Some(3));
+    }
+
+    /// Two numbers that are both followed are one from the step that put them together, or from a later one that took some of its bits out.
+    #[test]
+    fn a_number_of_two_that_were_put_together_was_made_there() {
+        // ldp w1, w2, [x7]; add w3, w1, #3; add w4, w2, #700; orr w0, w4, w3, lsl #16; and lsr w0, w0, #4 after that
+        let all = 13 << 16 | 720;
+        let put = [(0x2940_08e1u32, &[(7u8, 0x9000u64)][..]), (0x1100_0c23, &[(1, 10), (2, 20)]), (0x110a_f044, &[(3, 13)]), (0x2a03_4080, &[(4, 720)])];
+        let made = |more: &[(u32, &[(u8, u64)])]| { let w = win(&[&put[..], more].concat()); maker(&w, &trace_back(&w, w.len() - 1, &[live(0)])) };
+        assert_eq!(made(&[(NOP, &[(0, all)])]), Some(3));
+        assert_eq!(made(&[(0x5304_7c00, &[(0, all)]), (NOP, &[(0, all >> 4)])]), Some(4));
     }
 
     #[test]

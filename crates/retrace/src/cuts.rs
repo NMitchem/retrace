@@ -303,7 +303,12 @@ fn both(steps: &[Step], at: usize, reg: u8, (first, width): (u32, u32), of: u32)
     let t = trace_bits(steps, at, reg, own);
     let made_at = t.trail.iter().copied().find(|i| !t.kept.contains(i) && !makes_constant(steps, *i)).filter(|_| t.end == End::Done);
     let part = made_at.and_then(|i| Some((i, destination(steps[i].word)?, Bits::of(*t.parts.get(&i)?)))).filter(|(i, _, bits)| adds_up(steps[*i].word) && bits.first > 0 && bits.width <= width);
-    if let Some((i, rd, bits)) = part {
+    // It is what is followed only where all of that came from there: the bits across the middle of two numbers that lie side by side came from both.
+    let all = |(i, rd, bits): &(usize, u8, Bits)| steps.get(i + 1).is_some_and(|made| {
+        let (v, there) = (steps[at].x[usize::from(reg)] >> first & low(width), made.x[usize::from(*rd)] >> bits.first & low(bits.width));
+        (v ^ there) & low(bits.width) == 0 && same(there, bits.width, v, width)
+    });
+    if let Some((i, rd, bits)) = part.filter(all) {
         let of = 8 * width_of(steps[i].word) as u32;
         if let (how @ (How::One | How::Counted { .. }), of) = in_word(steps, i + 1, rd, (bits.first, bits.width), of) { 
             // The first that took it out of that: what came after can have had it beside another member.
@@ -781,6 +786,14 @@ mod tests {
         // lsl x9, x8, #8; lsr x9, x9, #8: it was put up there and taken down.
         let up = after(How::One, 2100, &[(0xd378_dd09, Some((9, 2100 << 8))), (0xd348_fd29, Some((9, 2100)))]);
         assert_eq!(taken(&up, From::Register(9), 2100, 0, 16), None);
+    }
+
+    /// 13 and 720 side by side, and the bits from the 4th up: a step made some of them, and its number has others there.
+    #[test]
+    fn bits_across_the_edge_of_two_numbers_are_no_part_of_either() {
+        // add w3, w1, #3; add w4, w2, #700; orr w8, w4, w3, lsl #16
+        let w = win(&[(0x1100_0c23, Some((3, 13))), (0x110a_f044, Some((4, 720))), (0x2a03_4088, Some((8, 13 << 16 | 720)))]);
+        assert!(!matches!(both(&w, 3, 8, (4, 28), 32), (How::One | How::Counted { .. }, _)));
     }
 
     #[test]

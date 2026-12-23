@@ -43,6 +43,18 @@
 //   cuts price    255, an entry of a table that a number in memory chose, three times (PRICE)
 //   cuts packed   9, the last byte of an entry of a table, three times (PACKED)
 //   cuts above    100, a number in memory and one of an array in the code (ABOVE)
+//   cuts joined   852688, of a number for its upper half (HIGH) and one for its lower half (LOW), put together (JOINED)
+//   cuts across   53293, some of the bits (ACROSS) of the same two halves, across their edge
+//   cuts green    67, eight bits (GREEN) of a colour of three (COLOUR)
+//   cuts blue     72, the lowest bits (BLUE) of a colour that was put together (NEW) of three numbers in the code
+//   cuts positive 191, the second byte (POSITIVE) of a word of two products (TIMES) and a 5, as an i64
+//   cuts network  112, the last byte (WIRED) of a product (KILO) in the order of the network (WIRE)
+//   cuts shrunk   -86, the last byte (SHRUNK) of a sum (HUNDRED), with its sign
+//   cuts share    42, a sum over four numbers in the code (ADDED) by their count (SHARE)
+//   cuts aligned  16, 13 rounded up to a multiple of 8 (ALIGNED)
+//   cuts midpoint 18, of 11 and 25 (MIDPOINT)
+//   cuts rotated  40, 5 turned by 3 bits (ROTATED)
+//   cuts dotted   167772423, the four numbers of a text in the code (DOTTED)
 use std::hint::black_box;
 
 #[repr(C)] #[derive(Clone, Copy)] struct Sum { all: u64, other: u64 }
@@ -101,6 +113,43 @@ fn pause() { println!("."); } // a system call
 #[inline(never)] fn parsed(s: &str) -> u32 { s.parse().unwrap() } // PARSED
 #[inline(never)] fn price(kind: &usize, n: u64) -> u64 { PRICES[*kind] * n } // PRICE
 #[inline(never)] fn above(n: &u64, v: &[u64]) -> u64 { *n + v[0] } // ABOVE
+#[inline(never)] fn high(n: &u32) -> u16 { *n as u16 + 3 } // HIGH
+#[inline(never)] fn lower(n: &u32) -> u16 { *n as u16 + 700 } // LOW
+#[inline(never)] fn joined(v: &[u32; 2]) -> u32 { (high(&v[0]) as u32) << 16 | lower(&v[1]) as u32 } // JOINED
+#[inline(never)] fn across(v: &[u32; 2]) -> u32 { ((high(&v[0]) as u32) << 16 | lower(&v[1]) as u32) >> 4 } // ACROSS
+#[inline(never)] fn colour(r: u32, g: u32, b: u32) -> u32 { r << 16 | g << 8 | b } // COLOUR
+#[inline(never)] fn green(v: &[u32; 3]) -> u32 {
+    let of = colour(v[0], v[1], v[2]);
+    (of >> 4) & 0xff // GREEN
+}
+struct Rgb(u32);
+impl Rgb {
+    #[inline(never)] fn new(r: u8, g: u8, b: u8) -> Rgb { Rgb((r as u32) << 16 | (g as u32) << 8 | b as u32) } // NEW
+    #[inline(never)] fn blue(&self) -> u32 { self.0 & 0x7f } // BLUE
+}
+#[inline(never)] fn positive(v: &[u32; 2]) -> i64 { ((times(v[0], 3) << 12 | times(v[1], 7) << 6 | 5) >> 8) as u8 as i64 } // POSITIVE
+#[inline(never)] fn wire(n: &u32, i: usize) -> u8 {
+    let all = *n * 1000; // KILO
+    let bytes = all.to_be_bytes(); // WIRE
+    bytes[i] // WIRED
+}
+#[inline(never)] fn shrunk(n: &u32) -> i32 {
+    let all = *n + 100; // HUNDRED
+    all as i8 as i32 // SHRUNK
+}
+#[inline(never)] fn share(v: &[u64]) -> u64 {
+    let (n, mut all) = (v.len() as u64, 0);
+    for x in v { all += x; } // ADDED
+    all / n // SHARE
+}
+#[inline(never)] fn aligned(n: usize) -> usize { (n + 7) & !7 } // ALIGNED
+#[inline(never)] fn midpoint(a: u32, b: u32) -> u32 { (a + b) / 2 } // MIDPOINT
+#[inline(never)] fn rotated(n: u32, by: u32) -> u32 { n.rotate_left(by) } // ROTATED
+#[inline(never)] fn dotted(s: &str) -> u32 {
+    let (mut all, mut n) = (0u32, 0u32);
+    for c in s.bytes() { if c == b'.' { all = all << 8 | n; n = 0; } else { n = n * 10 + u32::from(c - b'0'); } }
+    all << 8 | n // DOTTED
+}
 static PRICES: [u64; 4] = [30, 41, 85, 12];
 static PACKS: [u32; 3] = [257, 515, 772];
 #[inline(never)] fn packed(kind: &usize) -> u32 { (black_box(PACKS[*kind]) & 0xff) * 3 } // PACKED
@@ -155,6 +204,18 @@ fn main() {
         "price" => { let kind = black_box(2); pause(); let n = black_box(price(&kind, 3)); pause(); assert_eq!(n, 5, "the price"); return }
         "packed" => { let kind = black_box(1); pause(); let n = black_box(packed(&kind)); pause(); assert_eq!(n, 5, "the pack"); return }
         "above" => { let n = black_box(10); pause(); let n = black_box(above(&n, black_box(&[90, 1]))); pause(); assert_eq!(n, 5, "the sum"); return }
+        "joined" => { let v = black_box([10u32, 20]); pause(); let n = black_box(joined(&v)); pause(); assert_eq!(n, 5, "the whole"); return }
+        "across" => { let v = black_box([10u32, 20]); pause(); let n = black_box(across(&v)); pause(); assert_eq!(n, 5, "the middle"); return }
+        "green" => { let v = black_box([200u32, 100, 50]); pause(); let n = black_box(green(&v)); pause(); assert_eq!(n, 100, "the green"); return }
+        "blue" => { let n = black_box(Rgb::new(10, 20, 200).blue()); pause(); assert_eq!(n, 200, "the blue"); return }
+        "positive" => { let v = black_box([9u32, 9]); pause(); let n = black_box(positive(&v)); pause(); assert_eq!(n, 5, "the second byte"); return }
+        "network" => { let (v, i) = black_box((70u32, 3usize)); pause(); let n = black_box(wire(&black_box(v), i)); pause(); assert_eq!(n, 5, "the last byte"); return }
+        "shrunk" => { let v = black_box(70u32); pause(); let n = black_box(shrunk(&v)); pause(); assert_eq!(n, 5, "the byte"); return }
+        "share" => { let n = black_box(share(black_box(&[30, 41, 85, 12]))); pause(); assert_eq!(n, 5, "the share"); return }
+        "aligned" => { let n = black_box(aligned(13)); pause(); assert_eq!(n, 5, "the size"); return }
+        "midpoint" => { let n = black_box(midpoint(11, 25)); pause(); assert_eq!(n, 5, "the middle"); return }
+        "rotated" => { let n = black_box(rotated(5, 3)); pause(); assert_eq!(n, 80, "the turned one"); return }
+        "dotted" => { let n = black_box(dotted(black_box("10.0.1.7"))); pause(); assert_eq!(n, 5, "the address"); return }
         _ => panic!("no such mode: {}", mode),
     };
     let row = black_box(row);

@@ -733,7 +733,11 @@ impl Exec {
         };
         if how == cuts::How::Unknown {
             // What was kept can be more than the number needs.
-            if met.kept != f.width() || f.cut.is_some() { *f = Followed { expected: f.expected, ..lowest(met.kept, f.signed) }; }
+            if met.kept != f.width() || f.cut.is_some() {
+                // With zeros above its highest bit it was no number below 0, whatever sign the wider one can have.
+                let positive = met.kept < f.width() && f.word() >> (met.kept - 1) == 1;
+                *f = Followed { expected: f.expected, ..lowest(met.kept, if positive { Some(false) } else { f.signed }) };
+            }
             f.most = None;
             return Ok(Another::Of { k: w.k(met.from), reg: met.reg, size: f.size() });
         }
