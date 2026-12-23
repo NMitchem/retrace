@@ -2269,20 +2269,41 @@ impl Walk<'_> {
         }
     }
 
-    /// The places of the number that `d` is, by the last ordered comparison of it with a constant before step `d.at`: how many digits it has decides how a
-    /// formatter goes on, and that asks for all of it. A division of a number that is known to be small reads fewer of its bits, and one digit needs none. A
-    /// comparison for equality says nothing: a compiler asks with one whether each of several numbers in a register is what it should be.
+    /// The places of the number that `d` is, by the ordered comparisons of it with powers of ten before step `d.at`: how many digits it has decides how a
+    /// formatter goes on, and that asks for all of it. A division of a number that is known to be small reads fewer of its bits, and one digit needs none. It takes
+    /// two with different powers, or one of a register that the code had narrowed. A comparison for equality says nothing: a compiler asks with one whether each
+    /// of several numbers in a register is what it should be.
     fn compared(&mut self, d: Digits) -> Option<Vec<HeldIn>> {
-        let (from, left) = self.handed_from(d.at, d.reg);
+        let (from, _) = self.handed_from(d.at, d.reg);
+        // The last such comparison: where, of what, in how many bits, and with which limit.
+        let mut last: Option<(Digits, u32, u64)> = None;
         for at in (d.at.saturating_sub(COMPARED_BEFORE)..d.at).rev() {
             let Some((reg, with)) = compares(self.steps[at].word) else { continue };
             let bits = 8 * width_of(self.steps[at].word) as u32;
             let Some(whole) = self.exactly(at, reg, bits, 0, d.value) else { continue };
+            let (came, left) = self.handed_from(at, reg);
             // One of another number that is as high says nothing of this one.
-            if !self.ordered(at, d.at) || self.handed_from(at, reg).0 != from || with.is_some_and(|rm| self.constant(at, rm, bits).is_none()) { continue; }
-            return Some(self.places(Digits { bits: bits.min(left), read: true, ..whole })).filter(|p| !p.is_empty());
+            if came != from || !self.ordered(at, d.at) { continue; }
+            let Some(limit) = self.count_of_digits(at, with, bits) else { continue };
+            // The code took a part of the register for it: that says how wide it is.
+            let narrowed = left < bits;
+            let bits = bits.min(left);
+            match last {
+                None if narrowed => return Some(self.places(Digits { bits, read: true, ..whole })).filter(|p| !p.is_empty()),
+                Some((whole, wide, other)) if other != limit => return Some(self.places(Digits { bits: bits.min(wide), read: true, ..whole })).filter(|p| !p.is_empty()),
+                Some(_) => {}
+                None => last = Some((whole, bits, limit)),
+            }
         }
         None
+    }
+
+    /// Which power of ten step `at` compares with, or with one less than which, as one does that counts digits. One such comparison can be two questions about two
+    /// numbers in a register, that a compiler asks as one; with two different powers it is one number.
+    fn count_of_digits(&mut self, at: usize, with: Option<u8>, bits: u32) -> Option<u64> {
+        let word = self.steps[at].word;
+        let limit = match with { Some(rm) => self.constant(at, rm, bits)?, None => u64::from(word >> 10 & 0xfff) << (12 * (word >> 22 & 1)) };
+        (1..=19).map(|e| 10u64.pow(e)).find(|&ten| limit == ten || limit == ten - 1)
     }
 
     /// Where the number in `reg` at step `at` was before the steps that only passed its low bits on: the step that wrote it there, none for one before the window,
@@ -5416,39 +5437,51 @@ mod tests {
     }
 
     #[test]
-    fn a_number_is_all_that_a_formatter_compared_before_it_took_a_digit() {
+    fn a_number_is_all_that_a_formatter_compared_with_two_powers_of_ten_before_it_took_a_digit() {
         // ldr w8, [x1]; ldr w9, [x1, #4]; orr x0, x8, x9, lsl #32: a number of 64 bits, put together of two, or two numbers in one register
         let two = |n: u64| Seq::new(&[(1, 0x9000)]).then(0xb940_0028, &[(8, n)]).then(0xb940_0429, &[(9, 0)]).then(0xaa09_8100, &[(0, n)]);
         // and w12, w0, #0xf; orr w0, w12, #0x30
         let digit = |s: Seq, n: u64| s.then(0x1200_0c0c, &[(12, n)]).then(0x321c_0580, &[(0, 0x30 | n)]);
         let from = |s: Seq| traced_on(digit(s, 5), 0, 5).map(|(at, live)| (at, live.hi));
         assert_eq!(from(two(5)), Some((1, 4)), "nothing says that it is one, and its lower half was loaded by itself");
+        // cmp x0, #999; b.hi, which is the first question of two.
+        let first = |n: u64| two(n).then(0xf10f_9c1f, &[]).then(0x5400_0048, &[]);
+        // One question can be about both numbers, as one of a compiler's for `m == 0 && n < 10` is.
+        assert_eq!(from(first(5)), Some((1, 4)));
         // cmp x0, #9 and cmp w0, #9, then b.ls, b.hi, b.lo, b.hs, b.lt, b.gt, or cset w3, hi
         for used in [0x5400_0049u32, 0x5400_0048, 0x5400_0043, 0x5400_0042, 0x5400_004b, 0x5400_004c, 0x1a9f_97e3] {
             let set: &[(u8, u64)] = if used == 0x1a9f_97e3 { &[(3, 0)] } else { &[] };
-            assert_eq!([0xf100_241fu32, 0x7100_241f].map(|cmp| from(two(5).then(cmp, &[]).then(used, set))), [Some((3, 8)), Some((1, 4))], "{used:08x}");
+            let asked = |s: Seq, cmp: u32| from(s.then(cmp, &[]).then(used, set));
+            assert_eq!([0xf100_241fu32, 0x7100_241f].map(|cmp| (asked(first(5), cmp), asked(two(5), cmp))), [(Some((3, 8)), Some((1, 4))), (Some((1, 4)), Some((1, 4)))], "{used:08x}");
         }
         // mov x9, #9; cmp x0, x9; b.hi
-        assert_eq!(from(two(5).then(0xd280_0129, &[(9, 9)]).then(0xeb09_001f, &[]).then(0x5400_0048, &[])), Some((3, 8)));
+        assert_eq!(from(first(5).then(0xd280_0129, &[(9, 9)]).then(0xeb09_001f, &[]).then(0x5400_0048, &[])), Some((3, 8)));
+        // It counts digits with two different powers of ten: not with cmp x0, #1000, which is the same one, nor with #7 or #0x2ff
+        for other in [0xf10f_a01fu32, 0xf100_1c1f, 0xf10b_fc1f] { assert_eq!(from(first(5).then(other, &[]).then(0x5400_0048, &[])), Some((1, 4)), "{other:08x}"); }
+        // mov x9, #-1; cmp x0, x9; b.hi
+        assert_eq!(from(first(5).then(0x9280_0009, &[(9, u64::MAX)]).then(0xeb09_001f, &[]).then(0x5400_0048, &[])), Some((1, 4)));
         // A comparison for equality is of all that lies in the register: cmp x0, #4 with b.eq, b.ne, cset w3, eq; and cbz x0; tst x0, x0 with b.eq
-        for equal in [&[(0xf100_101fu32, 0u64), (0x5400_0040, 0)][..], &[(0xf100_101f, 0), (0x5400_0041, 0)], &[(0xf100_101f, 0), (0x1a9f_17e3, 1)], &[(0xb400_0040, 0)], &[(0xea00_001f, 0), (0x5400_0040, 0)]] {
-            let s = equal.iter().fold(two(5), |s, &(word, sets)| s.then(word, if sets == 1 { &[(3, 0)] } else { &[] }));
+        for equal in [&[(0xf100_101fu32, 0u64), (0x5400_0040, 0)][..], &[(0xf100_101f, 0), (0x5400_0041, 0)], &[(0xf100_101f, 0), (0x1a9f_17e3, 1)], &[(0xb400_0040, 0)], &[(0xea00_001f, 0), (0x5400_0040, 0)],
+            // cmp x0, #10; b.eq, which is with a power of ten
+            &[(0xf100_281f, 0), (0x5400_0040, 0)]] {
+            let s = equal.iter().fold(first(5), |s, &(word, sets)| s.then(word, if sets == 1 { &[(3, 0)] } else { &[] }));
             assert_eq!(from(s), Some((1, 4)), "{equal:x?}");
         }
-        // The last one counts: cmp x0, #999; b.hi; cmp w0, #9; b.hi. And one of another number doesn't: cmp x9, #9; b.hi
-        assert_eq!(from(two(5).then(0xf10f_9c1f, &[]).then(0x5400_0048, &[]).then(0x7100_241f, &[]).then(0x5400_0048, &[])), Some((1, 4)));
-        assert_eq!(from(two(5).then(0xf100_253f, &[]).then(0x5400_0048, &[])), Some((1, 4)));
-        // What is taken of it afterwards narrows it: cmp x0, #9; b.hi; and w0, w0, #0xff or mov w0, w0
-        assert_eq!([0x1200_1c00u32, 0x2a00_03e0].map(|cut| from(two(5).then(0xf100_241f, &[]).then(0x5400_0048, &[]).then(cut, &[(0, 5)]))), [Some((1, 1)), Some((1, 4))]);
+        // One of another number is none of this one's, though it is as high: ldr w10, [x1, #8]; cmp x10, #9; b.hi
+        assert_eq!(from(first(5).then(0xb940_082a, &[(10, 5)]).then(0xf100_255f, &[]).then(0x5400_0048, &[])), Some((1, 4)));
+        // What the formatter takes of it afterwards says nothing: cmp x0, #9; b.hi; and w0, w0, #0xff, or #0xffff as it does to divide by 100, or mov w0, w0
+        for cut in [0x1200_1c00u32, 0x1200_3c00, 0x2a00_03e0] { assert_eq!(from(first(5).then(0xf100_241f, &[]).then(0x5400_0048, &[]).then(cut, &[(0, 5)])), Some((3, 8)), "{cut:08x}"); }
+        // What was taken of it before does, and then one is enough: and w0, w0, #0xffff; cmp x0, #9; b.hi
+        assert_eq!(from(two(5).then(0x1200_3c00, &[(0, 5)]).then(0xf100_241f, &[]).then(0x5400_0048, &[])), Some((1, 2)));
         for m in [0u64, 3] {
             // The formatter of a u16 compares what it masked, and takes the digit of what it was given: and w10, w0, #0xffff; mov x8, x0; cmp w10, #10; b.lo; and w12, w8, #0xf
             let up = m << 16;
             let s = packed(5, m).then(0x1200_3c0a, &[(10, 5)]).then(0xaa00_03e8, &[(8, up | 5)]).then(0x7100_295f, &[]).then(0x5400_0043, &[]);
             assert_eq!(traced_on(s.then(0x1200_0d0c, &[(12, 5)]).then(0x321c_0580, &[(0, 0x35)]), 0, 5), Some((2, Live { reg: X(8), lo: 0, hi: 2 })), "beside {m}");
         }
-        // Below 1000 the division of it reads 16 bits: cmp x0, #9; b.ls; ubfx w11, w0, #2, #14; mov w10, #5243; mul w11, w11, w10; lsr w11, w11, #17; mov w10, #100;
+        // Below 1000 the division of it reads 16 bits: cmp x0, #999; b.hi; cmp x0, #9; b.ls; ubfx w11, w0, #2, #14; mov w10, #5243; mul w11, w11, w10; lsr w11, w11, #17; mov w10, #100;
         // msub w12, w11, w10, w0; mov w10, #10; udiv w13, w12, w10; msub w12, w13, w10, w12; orr w0, w12, #0x30
-        let hundred = two(300).then(0xf100_241f, &[]).then(0x5400_0049, &[]).then(0x5302_3c0b, &[(11, 75)]).then(0x5282_8f6a, &[(10, 5243)]).then(0x1b0a_7d6b, &[(11, 393_225)]).then(0x5311_7d6b, &[(11, 3)])
+        let hundred = first(300).then(0xf100_241f, &[]).then(0x5400_0049, &[]).then(0x5302_3c0b, &[(11, 75)]).then(0x5282_8f6a, &[(10, 5243)]).then(0x1b0a_7d6b, &[(11, 393_225)]).then(0x5311_7d6b, &[(11, 3)])
             .then(mov(10, 100), &[(10, 100)]).then(0x1b0a_816c, &[(12, 0)]).then(mov(10, 10), &[(10, 10)]).then(0x1aca_098d, &[(13, 0)]).then(0x1b0a_b1ac, &[(12, 0)]).then(0x321c_0580, &[(0, 0x30)]);
         assert_eq!(traced_on(hundred, 0, 300), Some((3, Live { reg: X(0), lo: 0, hi: 8 })));
     }

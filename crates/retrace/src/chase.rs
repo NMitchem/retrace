@@ -1190,6 +1190,8 @@ impl Exec {
                                 // A store's value is followed back to the memory it was copied or read from.
                                 // One that wrote only a part of a number, where the type says how wide that is, is named with the store of the rest.
                                 let known = from_value.is_none() && string.is_none();
+                                // Where only the value says how wide it is, the store that wrote it can have written more of it.
+                                if from_value.is_some() && stored { followed = self.as_stored(followed, (sn as usize, sk), get_u64(&lw, "thread").unwrap_or(0) as u32, faddr)?; }
                                 let part = if known { self.wrote_some((n as usize, k), &lw, faddr, followed.bytes()).unwrap_or(None) } else { None };
                                 let in_parts = part.and_then(|part| self.in_parts(lw.clone(), part, faddr, followed.bytes()).unwrap_or(None));
                                 let parted = in_parts.is_some();
@@ -1198,8 +1200,12 @@ impl Exec {
                                 // The operand is itself in a receive buffer.
                                 if !stored && !parted { chase = self.chase_received(&lw, faddr, followed.bytes()); }
                                 if let Some(Chase::Bug(e)) = &chase { return Err(e.clone()); }
-                                if let Some(Chase::Origin(o)) = &chase { followed.only(o.less); }
-                                let tyname = followed.ty.clone();
+                                match &chase {
+                                    Some(Chase::Origin(o)) => followed.only(o.less),
+                                    Some(Chase::Computed { point, .. }) => followed.only(Some(Less::Whole(point.size))),
+                                    _ => {}
+                                }
+                                let tyname = if matches!(chase, Some(Chase::Origin(_))) { followed.ty.clone() } else { t.clone() };
                                 match chase {
                                     Some(Chase::Origin(o)) => {
                                         // Across a connection the read that took the bytes is the program's own: it is named first, the

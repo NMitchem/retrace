@@ -110,6 +110,12 @@ impl Followed {
         Followed { of_text: !told, ..Self::number(bytes.to_vec(), sign, false) }
     }
 
+    /// The same number in the `bytes`, of which its own are the first, where all of them are that number too.
+    pub(super) fn in_more(&self, bytes: &[u8]) -> Option<Self> {
+        let wide = Followed { of_text: true, ty: self.type_of(bytes.len()), bytes: bytes.to_vec(), ..self.clone() };
+        (bytes.starts_with(&self.bytes) && wide.bytes().holds(self.size())).then_some(wide)
+    }
+
     /// The Rust type of `size` bytes that hold the value.
     fn type_of(&self, size: usize) -> String {
         let letter = match self.what { What::Float => 'f', _ if self.shown.starts_with('-') => 'i', _ => 'u' };

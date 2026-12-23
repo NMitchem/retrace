@@ -190,9 +190,9 @@ fn a_number_whose_lowest_bits_a_step_changed_is_followed() {
 #[test]
 fn a_number_is_made_of_all_of_the_parts_that_were_put_together() {
     for program in BUILDS {
-        for low in ["5", "300", "1000", "5000", "9998", "70000"] { is_from(program, &format!("joined 0 {low}"), "JOINED", low, &["0", low]); }
+        for low in ["5", "44", "300", "1000", "5000", "9998", "70000"] { is_from(program, &format!("joined 0 {low}"), "JOINED", low, &["0", low]); }
     }
-    for (bytes, value) in [("0 0 0 5", "5"), ("0 0 1 44", "300"), ("0 1 17 112", "70000")] {
+    for (bytes, value) in [("0 0 0 5", "5"), ("0 0 0 44", "44"), ("0 0 1 44", "300"), ("0 1 17 112", "70000")] {
         let (text, _) = explained(retrace_guest::BESIDE, &[&["turned"], bytes.split(' ').collect::<Vec<_>>().as_slice()].concat());
         assert!(says(&text, &format!("{value} was computed from "), "TURNED"), "{bytes}\n{text}");
         // One line for each of them, or for several that `explain` puts together.
@@ -213,7 +213,7 @@ fn a_comparison_of_all_that_a_register_holds_does_not_make_it_one_number() {
 #[test]
 fn a_number_that_was_written_in_parts_names_the_store_of_each() {
     for program in BUILDS {
-        for (numbers, value) in [("4 0 0", "5"), ("69999 0 0", "70000"), ("4 1 0", "4294967301")] {
+        for (numbers, value) in [("4 0 0", "5"), ("43 0 0", "44"), ("69999 0 0", "70000"), ("4 1 0", "4294967301")] {
             for mode in ["halves", "halvestyped", "halvescopied"] {
                 let (text, origin) = explained(program, &[&[mode], numbers.split(' ').collect::<Vec<_>>().as_slice()].concat());
                 assert_eq!((&origin["stopped"], chain(&origin)), (&serde_json::json!("it was written in parts"), vec![]), "{program} {mode} {value}\n{text}");
@@ -227,6 +227,31 @@ fn a_number_that_was_written_in_parts_names_the_store_of_each() {
                 assert!(lines[at + 1].starts_with("the low 4 bytes were last written by beside::set_low at "), "{program} {mode} {value}\n{text}");
                 assert!(lines.contains(&"could not follow it further: it was written in parts"), "{program} {mode} {value}\n{text}");
             }
+        }
+    }
+}
+
+/// The same number in an assert of whose operand the debug info has no type, as in the build without optimisation: only the value says how wide it is. The bytes
+/// that hold it are followed, and that a later store wrote the others is said. It wasn't.
+#[test]
+fn of_a_number_without_a_type_a_later_store_beside_it_is_said() {
+    for (numbers, value) in [("4 0 0", "5"), ("43 0 0", "44"), ("69999 0 0", "70000")] {
+        let (text, _) = explained(retrace_guest::BESIDE, &[&["halvesuntyped"], numbers.split(' ').collect::<Vec<_>>().as_slice()].concat());
+        assert!(text.contains("its type is not in the debug info"), "{value}\n{text}");
+        assert!(says(&text, "last write: beside::set_low ", "SET_LOW"), "{value}\n{text}");
+        assert!(text.lines().any(|l| l.contains("last write: beside::set_low ") && l.ends_with(", to the low 4 of the 8 bytes it was read with")), "{value}\n{text}");
+        assert!(says(&text, "computed in beside::first ", "FIRST"), "{value}\n{text}");
+    }
+}
+
+/// A question about a number that a compiler asks together with one about the number above it says nothing of how wide either is. In the optimised build the 5 of
+/// `4 0 0` was computed from 3 values, 4, 0 and 0, at the line that made the upper one.
+#[test]
+fn a_question_about_two_numbers_does_not_make_them_one() {
+    for program in BUILDS {
+        for mode in ["askboth", "askoctet", "askkey"] {
+            let text = is_from(program, &format!("{mode} 4 0 0"), "FIRST", "5", &["4"]);
+            assert!(!text.contains("beside::second"), "{program} {mode}\n{text}");
         }
     }
 }

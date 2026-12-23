@@ -11,7 +11,10 @@
 //! - `key`, `keyby`, `keykept`: a `u64` with a number in each half is added to, and its lower half is written as text.
 //! - `even`, `odd`, `flipped`, `fours`: a step changes only the lowest bits of a number.
 //! - `joined`: a `u64` that is put together of its two halves. `turned`: a `u32` of its four bytes.
-//! - `halves`, `halvestyped`, `halvescopied`: a `u64` that is written as two `u32`, the lower first.
+//! - `halves`, `halvestyped`, `halvescopied`: a number of 64 bits that is written as two `u32`, the lower first. `halvesuntyped`: the same for an assert of which
+//!   the debug info of the build without optimisation has no type.
+//! - `askboth`, `askoctet`, `askkey`: a digit is written by hand after a question about the number and the one above it, which an optimised build asks with one
+//!   comparison: of two `u32`, two `u8`, and a key of 64 bits with a limit.
 //! - `framed`: a number that is read one byte too early out of a block of 24, so that its lowest byte is the end of what lies before it.
 //! - `widened`: the upper half of an `i64` that an `i32` was widened to, which is its sign.
 //! - `copied`: two `u32`, each stored by itself and copied together, the first of which is written as text.
@@ -202,6 +205,31 @@ fn set_high(p: &mut Halves, v: &[u32]) {
 
 #[inline(never)]
 fn whole(p: &Halves) -> i64 { unsafe { *(p as *const Halves as *const i64) } }
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct TwoOctets { n: u8, m: u8 }
+
+#[inline(never)]
+extern "C" fn two_octets(v: &Vec<u32>) -> TwoOctets {
+    let (n, m) = (first(v) as u8, second(v) as u8);
+    TwoOctets { n, m }
+}
+
+#[inline(never)]
+extern "C" fn ask_both(p: Pair, to: &mut [u8; 8]) -> usize {
+    if p.m == 0 && p.n < 10 { to[0] = b'0' + p.n as u8; 1 } else { 0 }
+}
+
+#[inline(never)]
+extern "C" fn ask_octet(p: TwoOctets, to: &mut [u8; 8]) -> usize {
+    if p.m < 3 { to[0] = b'0' + p.n; 1 } else { 0 }
+}
+
+#[inline(never)]
+extern "C" fn ask_key(key: u64, to: &mut [u8; 8]) -> usize {
+    if key < 0x3_0000_0007 { to[0] = b'0' + key as u8; 1 } else { 0 }
+}
 
 #[inline(never)]
 fn frame(w: &mut [u8; 24], n: &u32, f: &[u8; 16]) {
@@ -453,7 +481,10 @@ fn main() {
         "fours" => assert_eq!(fours(&v), "99"),
         "joined" => assert_eq!(joined(&v), "99"),
         "turned" => { let b: Vec<u8> = black_box(v.iter().map(|&b| b as u8).collect()); println!("bytes"); assert_eq!(turned(&b), "99") }
-        "halves" | "halvestyped" | "halvescopied" => {
+        "askboth" => { let mut b = [0; 8]; let n = ask_both(pair(&v), &mut b); assert_eq!(String::from_utf8_lossy(&b[..n]).into_owned(), "9") }
+        "askoctet" => { let mut b = [0; 8]; let n = ask_octet(two_octets(&v), &mut b); assert_eq!(String::from_utf8_lossy(&b[..n]).into_owned(), "9") }
+        "askkey" => { let (mut b, p) = ([0; 8], pair(&v)); let n = ask_key(u64::from(p.m) << 32 | u64::from(p.n), &mut b); assert_eq!(String::from_utf8_lossy(&b[..n]).into_owned(), "9") }
+        "halves" | "halvestyped" | "halvesuntyped" | "halvescopied" => {
             let mut p = black_box(Halves([7; 2]));
             set_low(&mut p, &v);
             set_high(&mut p, &v);
@@ -462,6 +493,7 @@ fn main() {
             match mode.as_str() {
                 "halves" => assert_eq!(n.to_string(), "99"),
                 "halvestyped" => assert_eq!(n, 99),
+                "halvesuntyped" => assert_eq!(n as u64, 99),
                 _ => { let k = black_box(n); println!("copied"); assert_eq!(black_box(k).to_string(), "99") }
             }
         }

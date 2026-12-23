@@ -88,6 +88,20 @@ impl Exec {
         }
     }
 
+    /// The number `f`, whose size only its value says, in as many bytes of those that the store at `(n, k)` on thread `t` wrote to `addr` as are that number too.
+    /// Those above the fewest can be another value's, as with a number of a text.
+    pub(super) fn as_stored(&mut self, f: Followed, (n, k): (usize, u64), t: u32, addr: u64) -> Result<Followed, String> {
+        self.reach(n, k)?;
+        let (step, word) = self.step_here(t)?;
+        let step = crate::explain::Step { word: word.unwrap_or(0), ..step };
+        let wide = [8, 4, 2].into_iter().filter(|&size| size > f.size()).find_map(|size| {
+            let slice::Live { reg: Reg::X(r), lo, .. } = slice::stored(&step, addr, size)? else { return None };
+            let word = if r == 31 { 0 } else { step.x[usize::from(r)] } >> (8 * lo);
+            f.in_more(&word.to_le_bytes()[..size as usize])
+        });
+        Ok(wide.unwrap_or(f))
+    }
+
     /// The same of a send in this recording, `sent`: the bytes at its source, and the last write to them before it, `before`.
     pub(super) fn held_at_send<'a>(&mut self, sent: &J, before: &J, held: impl Into<Kept<'a>>) -> Result<(), String> {
         let held = held.into();
