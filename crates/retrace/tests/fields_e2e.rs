@@ -1063,8 +1063,8 @@ fn the_last_line_that_changed_a_number_is_said() {
     for (mode, start, marker) in [("thrice", "72 was computed from 9 at ", "THRICE"), ("shrunk", "-86 was computed from 70 at ", "SHRUNK"), ("rounded", "33 was computed from 16 at ", "ROUND4"),
                                   ("undone", "32 was computed from 16 at ", "UNDO3"), ("shifted3", "522 was computed from 1040 at ", "SHR3"), ("cast3", "-172 was computed from 70 at ", "CAST3"),
                                   ("div3", "17 was computed from 70 at ", "DIV3"), ("sum3", "134 was computed from 20 at ", "SUM3"), ("even3", "18 was computed from ", "EVEN3"),
-                                  ("roundup1", "9 was computed from 1 at ", "ROUNDUP3"), ("forked3", "345 was computed from 300 at ", "FORKED3"),
-                                  ("halved3", "30 was computed from ", "HALVED3"), 
+                                  ("roundup1", "9 was computed from 1 at ", "ROUNDUP3"), ("pages2", "512 was computed from 300 at ", "PAGES2"), ("forked3", "345 was computed from 300 at ", "FORKED3"),
+                                  ("halved3", "30 was computed from ", "HALVED3"), ("halfup8", "8 was computed from ", "HALFUP2"), ("halfneg", "4294967288 was computed from -24 at ", "HALFNEG2"),
                                   ("unsigned3", "424 was computed from 205 (-51 as i8) at ", "UNSIGNED3"), ("masked3", "135 was computed from ", "MASKED3"), ("narrow3", "90 was computed from ", "NARROW3"),
                                   ("narrow64", "16 was computed from ", "NARROW643")] {
         let Some(a) = explained(retrace_guest::CUTS, mode) else { return };
@@ -1126,6 +1126,13 @@ fn a_step_without_a_line_has_not_that_of_the_step_before() {
     assert!(a.text.iter().any(|l| l.starts_with("retrace:   140 was computed from 49") && l.ends_with(" in cuts::net_price")), "{}", a.text());
     let Some(a) = explained(retrace_guest::CUTS, "netprice") else { return };
     assert_eq!(a.line_said("140 was computed from 49 at "), line("NETSHORT"), "{}", a.text());
+}
+
+/// A mask that left out a bit of the month made the value, and not the line that had put the month in the date.
+#[test]
+fn a_value_was_made_on_the_line_that_cut_it() {
+    let Some(a) = explained(retrace_guest::CUTS, "month") else { return };
+    assert_eq!(a.line_said("3 was computed from "), marker_line(CUTS, "MONTH"), "{}", a.text());
 }
 
 /// Of a number that was made of constants alone, the second operand of each step is as much of the answer as the first: 512 in `600 - 512`, whose low byte is that of 600, and the

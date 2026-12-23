@@ -112,6 +112,8 @@
 //   cuts halfif   50, one more than 49 (HALFIF1), and half of it where that is over 100 (HALFIF2)
 //   cuts wirelast 149, the lowest byte (WIRELAST) of 210000021 (PRODUCT4), which lies in the network's order
 //   cuts wirehigh 3204, the upper half (WIREHIGH) of that
+//   cuts pages2   512, of 300 in the code (PAGES1, PAGES2)
+//   cuts month    3, of a date that a function parsed and packed (PACKED3), whose month of 11 a mask then cut (MONTH)
 //   cuts lowest   201, the low byte (LOWEST) of a sum (AGAIN), where the number that the sum is one more than has the same upper byte
 //   cuts lowest2  the same of a sum that is not checked (AGAIN2)
 //   cuts byteof   -56, the low byte of a sum (BYTEOF) of 300 and 156, which come from text
@@ -382,6 +384,15 @@ impl Rgba {
 #[inline(never)] fn product4(v: &[u32; 2]) -> u32 { v[0] * 3 + v[1] } // PRODUCT4
 #[inline(never)] fn wire_last(n: &u32) -> u32 { u32::from_be(*n) & 0xff } // WIRELAST
 #[inline(never)] fn wire_high(n: &u32) -> u16 { (u32::from_be(*n) >> 16) as u16 } // WIREHIGH
+#[inline(never)] fn pages2(n: u32) -> u32 {
+    let a = n + 255; // PAGES1
+    a & !255 // PAGES2
+}
+#[inline(never)] fn packed3(text: &str) -> u32 {
+    let of: Vec<u32> = text.split('-').map(|n| n.parse().unwrap()).collect();
+    of[0] << 9 | of[1] << 5 | of[2] // PACKED3
+}
+#[inline(never)] fn month(date: u32) -> u32 { (date >> 5) & 7 } // MONTH
 struct Header { len: u16, id: u32 }
 #[inline(never)] fn again2(n: u32) -> u32 { n.wrapping_add(1) } // AGAIN2
 struct Signed { byte: i8, two: i16 }
@@ -538,6 +549,8 @@ fn main() {
             let v = [from_text("300"), from_text("156")]; let mut s = black_box(Signed { byte: 1, two: 1 }); byte_of_sum(&mut s, black_box(&v)); pause();
             let s = black_box(&s); assert_eq!(s.byte as i32, 5, "the byte beside {}", s.two); return
         }
+        "pages2" => { let n = black_box(pages2(300)); pause(); assert_eq!(n, 5, "the pages"); return }
+        "month" => { let n = black_box(month(packed3("2025-11-23"))); pause(); assert_eq!(n, 11, "the month"); return }
         "lowest" | "lowest2" => {
             let v = black_box(456u32); pause();
             let n = if mode == "lowest" { again(v) } else { again2(v) };

@@ -999,7 +999,7 @@ impl Exec {
             let of_compiler = !known && if f.is_text() { matches!(made, Made::Several(_)) } else { listed.is_some() };
             if !f.is_text() && listed.is_some_and(|listed| !whole::is_whole(&w.steps, &s.trace, &listed, parts || f.word() == 0))
                 || of_compiler && computing.iter().any(|&i| self.optimised(w.steps[i].pc) != Some(false)) {
-                let Some(made) = made_by(&w.steps, &s.trace, &computing).map(|by| slice::made_before(&w.steps, &s.trace, by)) else { return self.stop(went, MAY_NOT_BE.into(), None, out) };
+                let Some(made) = self.last_made(&w, &s, f, made_by(&w.steps, &s.trace, &computing)) else { return self.stop(went, MAY_NOT_BE.into(), None, out) };
                 if let Some(end) = self.one_more(went, out)? { return Ok(end); }
                 let at = self.place(&w, w.k(made))?;
                 line(out, format_args!("retrace:   {} was computed from constants in the code{}", f.shown, at.at()))?;
@@ -1088,7 +1088,7 @@ impl Exec {
                 // Where nothing on the way changed it, it became another number by the place it was taken out at: a byte at bit 8 of a word, shifted down by 7, is twice the byte.
                 let by_place = || s.trace.taken.iter().rfind(|t| handed && !s.trace.stays.contains(&t.at)).map(|t| t.at);
                 // `computed from` needs a step that computed.
-                let maker = made_by(&w.steps, &s.trace, &computing).map(|by| slice::made_before(&w.steps, &s.trace, by));
+                let maker = self.last_made(&w, &s, f, made_by(&w.steps, &s.trace, &computing));
                 let Some(changed) = changed.or_else(by_place).or(maker) else { return self.stop(went, MAY_NOT_BE.into(), None, out) };
                 if let Some(end) = self.one_more(went, out)? { return Ok(end); }
                 // The last line that changed the number made the value. A number that the assert expected was right, and is wrong from the line on that comes after the last one that
@@ -1113,7 +1113,7 @@ impl Exec {
                 Ok(Turn::On { n: w.n, k: w.k(input.at), addr: input.addr, size: input.size })
             }
             Made::Several(givens) => {
-                let Some(made) = made_by(&w.steps, &s.trace, &computing).map(|by| slice::made_before(&w.steps, &s.trace, by)) else { return self.stop(went, MAY_NOT_BE.into(), None, out) };
+                let Some(made) = self.last_made(&w, &s, f, made_by(&w.steps, &s.trace, &computing)) else { return self.stop(went, MAY_NOT_BE.into(), None, out) };
                 if let Some(end) = self.one_more(went, out)? { return Ok(end); }
                 let at = self.place(&w, w.k(made))?;
                 line(out, format_args!("retrace:   {} was computed from {} values{}{}:", f.shown, givens.len(), if unlisted { &AND_CONSTANTS[1..] } else { "" }, at.at()))?;
@@ -1317,6 +1317,23 @@ impl Exec {
                 Ok((format!("{}, {}{}{}", given.shown, in_code(block), home.place().within(if home.of.is_some() { "in the code of" } else { "read in" }), s.notes(given)), J::Obj(v)))
             }
         }
+    }
+
+    /// The step that made the value, where `by` was the last that computed: that, or a mask or a cast after it which left another number than it was given. In optimised code a
+    /// step that takes a member out of a register can look like that. A mask that left the number as it was did not make it (`slice::made_before`), from however many values it was
+    /// computed.
+    fn last_made(&self, w: &Window, s: &Settled, f: &Followed, by: Option<usize>) -> Option<usize> {
+        let by = by?;
+        // The shifts that took a number apart left other ones before it was put together again.
+        let made = |i: usize| slice::result(&w.steps, i).zip(s.trace.parts.get(&i)).is_some_and(|(left, part)| (0..=part.trailing_zeros().min(63)).any(|first| left >> first & low(f.width()) == f.word()));
+        // Of those that left the same number the first: `as u16` made 4485 of 70021, and the cast inside of `ntohs` found it so.
+        let same = |a: usize, b: usize| slice::result(&w.steps, a).is_some_and(|left| slice::result(&w.steps, b) == Some(left));
+        let (mut cut, mut end) = (None, w.steps.len());
+        while let Some(i) = slice::last_cut(&w.steps, &s.trace, by..end, f.signed != Some(false)) {
+            if self.optimised(w.steps[i].pc) == Some(false) && made(i) && cut.is_none_or(|last| same(last, i)) { cut = Some(i); }
+            end = i;
+        }
+        Some(slice::made_before(&w.steps, &s.trace, cut.unwrap_or(by)))
     }
 
     /// Where the value was made (`made_by`), or, for one that no step computed, where it was read whole: the place of a line that says no more than that the value
