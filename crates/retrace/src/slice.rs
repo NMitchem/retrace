@@ -1403,12 +1403,14 @@ pub(crate) fn cut_later(steps: &[Step], i: usize, at: Loc, size: u64, plain: boo
 }
 
 /// What lies below the `size` bytes at `at` of a register, just before step `i`, is of. `None` for the lowest of it, and for bytes that the code put there, a field
-/// that it set or the zeros above a number: the step that put them there made them, whatever lies below.
+/// that it set or the zeros above a number: the step that put them there made them, whatever lies below. A number that was calculated of constants is one all the same.
 fn below(steps: &[Step], i: usize, at: Loc, size: u64) -> Option<Beside> {
     let (Reg::X(r), 1..) = (at.reg, at.off) else { return None };
     let own = span(at.off, at.off + size) as u64;
     let t = trace_bits(steps, i, r, own);
-    (t.end != End::Done || !by_the_code(&t)).then(|| beside(steps, i, r, own, span(0, at.off) as u64))
+    // Above what a `w` register holds an addition puts zeros, as every other step does.
+    let calculated = |i: &usize| adds_up(steps[*i].word) && t.parts.get(i).is_none_or(|bits| bits & low(8 * width_of(steps[*i].word) as u32) != 0);
+    (t.end != End::Done || !by_the_code(&t) || t.trail.iter().any(calculated)).then(|| beside(steps, i, r, own, span(0, at.off) as u64))
 }
 
 /// Whether the number in the `filled` bytes at `at`, which step `i` filled, has its highest bit set and zeros above it up to the `size` that are followed: it is no
@@ -1784,13 +1786,23 @@ fn one_with(steps: &[Step], at: usize, reg: u8, lower: u64, upper: u64) -> bool 
 
 /// What the bits `others` of `reg`, just before step `at`, are of, where its bits `own` are of a number. The others lie above those or below them, all on one side.
 ///
-/// Zeros that the code put below a number are no part of it: it was put up there, and is taken down again as it was.
+/// Zeros that the code put below a number are no part of it where a step put it up there from the lowest bit of a register: it is taken down again as it was. Of
+/// those that a mask left, or that are below a part of what was put up, nothing says what they are.
 pub(crate) fn beside(steps: &[Step], at: usize, reg: u8, own: u64, others: u64) -> Beside {
     let (lower, upper) = if others < own { (others, own) } else { (own, others) };
     let below = trace_bits(steps, at, reg, lower);
     let zeros = steps[at].x[usize::from(reg)] & lower == 0;
-    if lower == others && zeros && below.end == End::Done && by_the_code(&below) { return Beside::Another; }
+    if lower == others && zeros && below.end == End::Done && by_the_code(&below) { return if put_up(steps, at, reg, own) { Beside::Another } else { Beside::Unknown }; }
     beside_in(steps, at, reg, (lower, upper), MOVED_DEPTH, &below.inputs)
+}
+
+/// Whether the lowest of the bits `own` of `reg`, just before step `at`, was the lowest of a register before a step moved it up.
+fn put_up(steps: &[Step], at: usize, reg: u8, own: u64) -> bool {
+    let t = trace_bits(steps, at, reg, own & own.wrapping_neg());
+    t.trail.iter().any(|i| {
+        let (step, bit) = (&steps[*i], t.parts.get(i).copied().unwrap_or(0));
+        bit > 1 && needs(step.word, step.nzcv, &step.x, bit, &mut |r| known_near(steps, *i, r)).is_some_and(|of| of.regs.iter().any(|&(_, from)| from == 1))
+    })
 }
 
 /// What the bits `upper` are of where the ones below them are of a number, or the other way round. `data`: what the lowest of them all were made of.
@@ -1893,11 +1905,11 @@ pub fn cleared_below(steps: &[Step], trace: &Trace, load: usize, (n, size): (u64
     })
 }
 
-/// Whether the word is a sum, a product, a quotient or a shift by a register in 8 bytes, which a compiler has only for a number of as many.
-fn calculates(word: u32) -> bool { word >> 31 == 1 && arithmetic_word(word) }
+/// Whether the word is a sum, a product, a quotient or a shift by a register.
+pub(crate) fn adds_up(word: u32) -> bool { matches!(word >> 24 & 0x1f, 0b1_0001 | 0b0_1011 | 0b1_1011) || word & 0x5fe0_0000 == 0x1ac0_0000 }
 
-/// The same in 4 bytes or 8.
-pub(crate) fn arithmetic_word(word: u32) -> bool { matches!(word >> 24 & 0x1f, 0b1_0001 | 0b0_1011 | 0b1_1011) || word & 0x5fe0_0000 == 0x1ac0_0000 }
+/// The same in 8 bytes, which a compiler has only for a number of as many.
+fn calculates(word: u32) -> bool { word >> 31 == 1 && adds_up(word) }
 
 /// How many of the `most` bytes from byte `lo` of `reg` on, just before step `at`, a number is in that `holds` says a size holds: the fewest that do, whose
 /// bits are its own, and those above that can be of one number with them (`one_with`). `None` where no size does.
@@ -5952,6 +5964,11 @@ mod tests {
         // ldr w9, [x1]; lsl x8, x9, #32: nothing lies below it, and all of it is the number
         let up = [(0xb940_0029, &[(1, 0x9000)][..]), (0xd360_7d28, &[(9, 6)]), (NOP, &[(8, 6 << 32)])];
         assert_eq!(both(&up).1, Beside::Another);
+        // ldr x9, [x1]; and x8, x9, #0xffffffff00000000: a mask left zeros there; or lsl x8, x9, #48: the number begins at bit 48. Nothing says what they are of.
+        // And lsl x8, x9, #16: they were read with the number.
+        for (step, was, is, of) in [(0x9260_7d28, 6 << 32 | 201, 6 << 32, Beside::Unknown), (0xd350_3d28, 6, 6 << 48, Beside::Unknown), (0xd370_bd28, 6 << 16, 6 << 32, Beside::Read)] {
+            assert_eq!(both(&[(0xf940_0029, &[(1, 0x9000)][..]), (step, &[(9, was)]), (NOP, &[(8, is)])]).1, of, "{step:08x}");
+        }
         // ldr w9, [x1]; sxtw x8, w9; and mov w8, w9: the sign of a number, and the zeros above it
         let sign = [(0xb940_0029, &[(1, 0x9000)][..]), (0x9340_7d28, &[(9, 0xffff_fffb)]), (NOP, &[(8, -5i64 as u64)])];
         assert_eq!(both(&sign), (Beside::Same, Beside::Same));

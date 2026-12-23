@@ -588,6 +588,7 @@ impl Exec {
         f.most = f.most.and(loaded.map(|(_, most)| most));
         let Some(met) = met else { return Ok(Another::None) };
         let on = Another::Of { k: w.k(met.from), reg: met.reg, size: met.size };
+        if let cuts::Met { did: cuts::Did::Changed, at: cuts::At::Step(i), .. } = met { if cuts::divides(w.steps[i].word) && self.on_its_makers_line(w, &met, i)? { return Ok(Another::None); } }
         if met.did == cuts::Did::Changed {
             if self.one_more(went, out)?.is_some() { return Ok(Another::End); }
             let cuts::At::Step(i) = met.at else { return Ok(Another::None) };
@@ -610,14 +611,16 @@ impl Exec {
         // What was kept, with its sign in more bits, is another number than that, which the step made of it.
         if met.kept < f.width() && f.word() >> met.kept != 0 && f.signed != Some(true) { return Ok(Another::None); }
         let how = match how {
-            cuts::How::Counted { load, addr } => if self.was_one(w, load, addr, if met.first > 0 { met.first } else { met.kept })? { cuts::How::One } else { cuts::How::Unknown },
+            // Two numbers of which the word was counted up are named with it, but the second of them is no part of that.
+            cuts::How::Counted { load, addr } => match self.was_one(w, load, addr, if met.first > 0 { met.first } else { met.kept })? {
+                cuts::How::One => cuts::How::One,
+                cuts::How::Apart if met.first > 0 => cuts::How::Apart,
+                _ => cuts::How::Unknown,
+            },
             how => how,
         };
-        // One line that calculates and then takes a part, as `(a + b) >> 1` does, computed the part, and so did a division by a constant, which is a product and a shift.
-        if let (cuts::At::Step(i), false, Some(maker)) = (met.at, met.first == 0 || said, cuts::maker(&w.steps, met.from, met.reg, 8 * met.size as u32)) {
-            let (at, of) = (self.place(w, w.k(i))?, self.place(w, w.k(maker))?);
-            if at.line == of.line && at.nearest == of.nearest { return Ok(Another::None); }
-        }
+        // So did a division by a constant, which is a product and a shift.
+        if let (cuts::At::Step(i), false) = (met.at, met.first == 0 || said) { if self.on_its_makers_line(w, &met, i)? { return Ok(Another::None); } }
         let place = match met.at {
             _ if said => None,
             cuts::At::LaterLoad => narrow,
@@ -648,6 +651,13 @@ impl Exec {
         Ok(on)
     }
 
+    /// Whether step `i` is on the line that made the number it had: one line that calculates and then takes a part, as `(a + b) >> 1` does, computed the part.
+    fn on_its_makers_line(&mut self, w: &Window, met: &cuts::Met, i: usize) -> Result<bool, String> {
+        let Some(maker) = cuts::maker(&w.steps, met.from, met.reg, 8 * met.size as u32) else { return Ok(false) };
+        let (at, of) = (self.place(w, w.k(i))?, self.place(w, w.k(maker))?);
+        Ok(at.line == of.line && at.nearest == of.nearest)
+    }
+
     /// Of the loads that read the value on its way from where it was written (`seen`, the last first), the first in time that left out what `word` had above its `width` bits
     /// from bit `first` on, or below them where there are any, and how many bits it read.
     fn narrow_load(&mut self, seen: &[Seen], word: u64, first: u32, width: u32) -> Result<Option<Narrow>, String> {
@@ -666,11 +676,11 @@ impl Exec {
         Ok(None)
     }
 
-    /// Whether the word that the load at step `load` read, some of it at `addr`, was written as one number: by one store of a register in which one instruction had made
-    /// the lowest `width` bits and what is above them.
-    fn was_one(&mut self, w: &Window, load: usize, addr: u64, width: u32) -> Result<bool, String> {
-        let Some(lo) = slice::loaded_with(&w.steps[load], addr, 1).filter(|(_, bytes)| *bytes <= 8) else { return Ok(false) };
-        Ok(self.written_as((w.n, w.k(load)), lo, low(width))? == cuts::How::One)
+    /// How the word that the load at step `load` read, some of it at `addr`, was written: its lowest `width` bits and what is above them. As one number is by one store of
+    /// a register in which one instruction had made both.
+    fn was_one(&mut self, w: &Window, load: usize, addr: u64, width: u32) -> Result<cuts::How, String> {
+        let Some(lo) = slice::loaded_with(&w.steps[load], addr, 1).filter(|(_, bytes)| *bytes <= 8) else { return Ok(cuts::How::Unknown) };
+        self.written_as((w.n, w.k(load)), lo, low(width))
     }
 
     /// How the word that was loaded at `at`, so many bytes from an address on, was made: the bits `own` of it and the others. It was stored in parts, or by one store of a register.
