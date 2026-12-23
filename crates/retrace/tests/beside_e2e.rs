@@ -13,6 +13,13 @@ fn marker_line(marker: &str) -> u64 {
 
 /// What `explain` says of the failing assert: the text, and `origin` of its left operand.
 fn explained(program: &str, args: &[&str]) -> (String, serde_json::Value) {
+    let (text, operand) = said_of(program, args);
+    assert!(operand["origin"].is_object(), "{operand}");
+    (text, operand["origin"].clone())
+}
+
+/// The same where its left operand may not have been followed: the text, and all of the operand.
+fn said_of(program: &str, args: &[&str]) -> (String, serde_json::Value) {
     let (run, trace) = util::record_dynamic_args(program, args);
     assert_eq!(run.code, 101, "the assert fails: {}", run.stderr);
     let debug = |extra: &[&str]| {
@@ -25,9 +32,7 @@ fn explained(program: &str, args: &[&str]) -> (String, serde_json::Value) {
     let text = debug(&["--script", "explain"]);
     let json: serde_json::Value = serde_json::from_str(debug(&["--json", "--script", "explain"]).lines().next().unwrap()).unwrap();
     std::fs::remove_file(&trace).unwrap();
-    let origin = json["panics"][0]["operand"]["origin"].clone();
-    assert!(origin.is_object(), "{json}");
-    (text, origin)
+    (text, json["panics"][0]["operand"].clone())
 }
 
 /// What each number that was computed was computed from, from the one that is written as text back.
@@ -263,6 +268,49 @@ fn a_question_about_two_numbers_does_not_make_them_one() {
             let text = is_from(program, &format!("{mode} 4 0 0"), "FIRST", "5", &["4"]);
             assert!(!text.contains("beside::second"), "{program} {mode}\n{text}");
         }
+    }
+}
+
+/// The same of a pair that was kept in memory over a system call, and that one load took into the register: nothing but the question says how wide the number is, and
+/// it says nothing. Where the upper number was stored once more, that store is not one to the number.
+#[test]
+fn a_question_about_two_numbers_that_were_read_together_does_not_make_them_one() {
+    for program in BUILDS {
+        for mode in ["keptboth", "keptset"] {
+            let text = is_from(program, &format!("{mode} 4 0 0"), "FIRST", "5", &["4"]);
+            assert!(!text.contains("beside::second") && !text.contains("beside::set_upper"), "{program} {mode}\n{text}");
+            let store = text.lines().find(|l| l.contains("last write: beside::main at ")).unwrap_or_else(|| panic!("{program} {mode}\n{text}"));
+            assert_eq!(store.ends_with(", to the low 4 of the 8 bytes it was read with"), mode == "keptset" && program == retrace_guest::BESIDE_O, "{program} {mode}\n{text}");
+        }
+    }
+}
+
+const NOT_FOLLOWED: [&str; 2] = ["not stored elsewhere", "left is a value that the assert line itself stored"];
+
+/// Bytes that were stored one by one and read as a number, whose type the assert does not say: 300 takes two of them, however many the number has. Neither store
+/// was named, and the number was said to be computed on the assert line and not stored elsewhere.
+#[test]
+fn a_number_without_a_type_that_was_stored_byte_by_byte_names_the_stores() {
+    for program in BUILDS {
+        let (text, _) = said_of(program, &["pushed", "300"]);
+        assert!(text.contains("its type is not in the debug info") && NOT_FOLLOWED.iter().all(|said| !text.contains(said)), "{program}\n{text}");
+        assert!(text.contains(", to the high byte of the 2 bytes of the number") && text.contains("the low byte was last written by "), "{program}\n{text}");
+        assert!(text.contains("beside::push_each at ") && text.contains(&format!("beside.rs:{}", marker_line("PUSH_HIGH"))), "{program}\n{text}");
+        let (text, _) = said_of(program, &["length", "300"]);
+        assert!(NOT_FOLLOWED.iter().all(|said| !text.contains(said)), "{program}\n{text}");
+        assert!(says(&text, "last write: beside::put_length ", "LENGTH_LOW") && says(&text, "the low byte was last written by beside::put_length ", "LENGTH_HIGH"), "{program}\n{text}");
+    }
+}
+
+/// Where the chase stops before it knows what the assert line stored, that is all that is said: whether the value was computed there, or is in memory elsewhere too,
+/// is not known. Here it is what a system call returned.
+#[test]
+fn a_value_that_could_not_be_followed_is_not_said_to_be_computed_on_the_assert_line() {
+    let place = format!("beside.rs:{}): ask: retrace debug ", marker_line("PARENT"));
+    for program in BUILDS {
+        let (text, _) = said_of(program, &["parent", "0"]);
+        assert!(text.lines().any(|l| l.contains("left is a value that the assert line itself stored (") && l.contains(&place)) && !text.contains("computed"), "{program}\n{text}");
+        assert!(text.contains("could not follow it further: the value came from before the last system call"), "{program}\n{text}");
     }
 }
 

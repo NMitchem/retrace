@@ -222,6 +222,11 @@ extern "C" fn ask_both(p: Pair, to: &mut [u8; 8]) -> usize {
 }
 
 #[inline(never)]
+fn set_upper(p: &mut Pair, v: &[u32]) {
+    p.m = second(v); // SET_UPPER
+}
+
+#[inline(never)]
 extern "C" fn ask_octet(p: TwoOctets, to: &mut [u8; 8]) -> usize {
     if p.m < 3 { to[0] = b'0' + p.n; 1 } else { 0 }
 }
@@ -347,6 +352,24 @@ fn high(n: &u32) -> u32 {
 #[inline(never)]
 fn top(n: &u32) -> u16 {
     (*n >> 16) as u16 // TOP
+}
+
+// Bytes that are written one by one, and read as a number.
+#[inline(never)]
+fn push_each(to: &mut Vec<u8>, n: u32) {
+    to.push(n as u8); // PUSH_LOW
+    to.push((n >> 8) as u8); // PUSH_HIGH
+    to.extend([0; 6]);
+}
+
+#[inline(never)]
+fn put_length(to: &mut [u8], n: u32) {
+    to[0] = (n >> 8) as u8; // LENGTH_HIGH
+    to[1] = n as u8; // LENGTH_LOW
+}
+
+extern "C" {
+    fn getppid() -> i32;
 }
 
 #[inline(never)]
@@ -512,6 +535,16 @@ fn main() {
         "joined" => assert_eq!(joined(&v), "99"),
         "turned" => { let b: Vec<u8> = black_box(v.iter().map(|&b| b as u8).collect()); println!("bytes"); assert_eq!(turned(&b), "99") }
         "askboth" => { let mut b = [0; 8]; let n = ask_both(pair(&v), &mut b); assert_eq!(String::from_utf8_lossy(&b[..n]).into_owned(), "9") }
+        "keptboth" | "keptset" => {
+            let (mut b, mut p) = ([0; 8], black_box(pair(&v)));
+            println!("kept");
+            if mode == "keptset" { set_upper(&mut p, &v); println!("set"); }
+            let n = ask_both(*black_box(&p), &mut b);
+            assert_eq!(String::from_utf8_lossy(&b[..n]).into_owned(), "9")
+        }
+        "pushed" => { use std::convert::TryInto; let mut b = Vec::with_capacity(8); push_each(&mut b, v[0]); println!("kept"); assert_eq!(u64::from_le_bytes(b[..8].try_into().unwrap()), 99) }
+        "length" => { let mut b = vec![0; 8]; put_length(&mut b, v[0]); println!("kept"); assert_eq!(u16::from_be_bytes([b[0], b[1]]) as usize, 99) }
+        "parent" => assert_eq!(unsafe { getppid() }, 0), // PARENT
         "askoctet" => { let mut b = [0; 8]; let n = ask_octet(two_octets(&v), &mut b); assert_eq!(String::from_utf8_lossy(&b[..n]).into_owned(), "9") }
         "askkey" => { let (mut b, p) = ([0; 8], pair(&v)); let n = ask_key(u64::from(p.m) << 32 | u64::from(p.n), &mut b); assert_eq!(String::from_utf8_lossy(&b[..n]).into_owned(), "9") }
         "halves" | "halvestyped" | "halvesuntyped" | "halvescopied" => {

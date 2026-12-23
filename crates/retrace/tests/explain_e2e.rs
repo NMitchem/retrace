@@ -174,7 +174,7 @@ fn explain_follows_a_getter() {
     let want = format!("fees.rs:{}", getter_line("fees.rs", GETTER_BAD_STORE));
     assert!(out.contains("left came from 0x"), "{out}");
     assert!(out.lines().any(|l| l.starts_with("retrace:   last write: ") && l.contains(&want)), "the writer {want}:\n{out}");
-    assert!(!out.contains("computed on the assert line"), "{out}");
+    assert!(!out.contains("computed on the assert line") && !out.contains("that the assert line itself stored"), "{out}");
     let (_, js, _) = debug(&trace, &["--json", "--script", "explain"]);
     let o: serde_json::Value = serde_json::from_str(js.lines().next().unwrap()).unwrap();
     let op = &o["panics"][0]["operand"];
