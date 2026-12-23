@@ -346,7 +346,9 @@ fn of_a_number_across_two_words_each_half_is_named_with_the_line_that_wrote_it()
         for at in ["5", "6", "7"] {
             let (text, _) = said_of(program, &["astride", at, "305419896"]);
             assert!(names(&text, "PUT_LOWER") && !names(&text, "BLANK"), "{program} at {at}\n{text}");
-            // Without optimisation each byte is stored by itself, and at 5 and 7 one of the halves lies across the two words too.
+            // Without optimisation each byte is stored by itself, the second one last. It was said to be the high byte, which the other line wrote.
+            assert!(program == retrace_guest::BESIDE_O || text.contains(", to byte 1 of the 4 bytes of the number"), "{program} at {at}\n{text}");
+            // At 5 and 7 one of the halves lies across the two words too.
             if at != "6" || program != retrace_guest::BESIDE_O { continue; }
             let lines: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("retrace:")).map(str::trim).collect();
             let last = lines.iter().position(|l| l.starts_with("last write: beside::put_lower ")).unwrap_or_else(|| panic!("{program} at {at}\n{text}"));
@@ -412,6 +414,43 @@ fn a_number_of_three_bytes_that_another_program_sent_was_not_written_by_the_line
             assert!(names(&text, "PUT_THREE"), "{program} {above}\n{text}");
             std::fs::remove_dir_all(&dir).unwrap();
         }
+    }
+}
+
+/// A header's word has a field in some of its bits, and one line stored the word, which without optimisation a copy of the library's does in pieces. After a send the
+/// last piece that has some of the field was no longer named: `could not follow it further: the store does not cover the value` was all that was said.
+#[test]
+fn some_bits_of_a_word_that_was_sent_name_the_line_that_stored_the_word() {
+    for program in BUILDS {
+        let (text, _) = said_of(program, &["fieldsent", "3021"]);
+        assert!(text.contains("3021 is bits 4 to 15 of 48341") && text.contains("received from "), "{program}\n{text}");
+        assert!(names(&text, "PUT_FIELD") && !names(&text, "BLANK"), "{program}\n{text}");
+    }
+}
+
+/// The same where another program sent it.
+#[test]
+fn some_bits_of_a_word_that_another_program_sent_name_the_line_that_stored_the_word() {
+    for (i, program) in BUILDS.into_iter().enumerate() {
+        let dir = std::env::temp_dir().join(format!("retrace-field-{}-{i}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let trace = dir.join("root.retrace");
+        let run = util::run_bounded(util::bin(), &["record", "--children", "-o", trace.to_str().unwrap(), program, "fieldfrom", "3021"], &[], 300);
+        assert_eq!(run.code, Some(101), "the assert fails: {}", run.stderr);
+        let (text, _) = said_in(&trace);
+        assert!(text.contains("3021 is bits 4 to 15 of 48341") && text.contains("in that recording: sent by "), "{program}\n{text}");
+        assert!(names(&text, "PUT_FIELD") && !names(&text, "BLANK"), "{program}\n{text}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// Four bytes that a file was read into were sent from an odd place, where no watchpoint holds them, and the operand lies in the receive buffer. Only the first of them was
+/// asked about, and nothing said so, as the read of the file is the last write either way.
+#[test]
+fn where_only_the_first_byte_of_what_was_sent_is_followed_that_is_said() {
+    for program in BUILDS {
+        let (text, _) = said_of(program, &["filed", "3021"]);
+        assert!(text.contains("received from ") && text.contains("following the first byte of the 4") && text.contains("last write: syscall read "), "{program}\n{text}");
     }
 }
 

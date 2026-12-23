@@ -963,7 +963,8 @@ impl Exec {
             Err(why) => return Some(Chase::Origin(Origin { stopped: Some(why), less, ..Origin::at(addr, without(lw, "sender_last_write")) })),
         };
         let sl = get_of(&from, "sender_last_write").cloned()?;
-        if get_str(&sl, "kind") != Some("store") { return (sl != *before).then(|| Chase::Origin(Origin { stopped: parts, less, ..Origin::at(addr, from) })); }
+        // A write that is no store is where the leg ends, as `lw` has it already, but not that only some of the bytes were asked about.
+        if get_str(&sl, "kind") != Some("store") { return (sl != *before || less.is_some()).then(|| Chase::Origin(Origin { stopped: parts, less, ..Origin::at(addr, from) })); }
         let (n, k) = position_of(&sl).unwrap_or((1, 0));
         let th = get_u64(&sl, "thread").unwrap_or(0) as u32;
         let sender_copy = crate::explain::own_copy(&sl);

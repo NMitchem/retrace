@@ -282,6 +282,8 @@ impl Exec {
             read = first_of(read, held, less);
             found = self.last_to(at, addr, *held).map(|(lw, _)| (lw, None));
         }
+        // The last write wrote some of it, whatever is known of the rest: it is named, and the chase ends there.
+        if found.as_ref().is_err_and(|why| why == NOT_COVERED) { found = self.last_to(at, addr, *held).map(|(lw, some)| (lw, some.map(|_| NOT_COVERED.to_string()))); }
         self.nested = was;
         found.map(|(lw, parts)| (J::Obj(overlay(match read { J::Obj(v) => v, _ => Vec::new() }, vec![("sender_last_write", lw)])), parts))
     }
