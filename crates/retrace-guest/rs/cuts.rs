@@ -49,6 +49,7 @@
 //   cuts blue     72, the lowest bits (BLUE) of a colour that was put together (NEW) of three numbers in the code
 //   cuts positive 191, the second byte (POSITIVE) of a word of two products (TIMES) and a 5, as an i64
 //   cuts network  112, the last byte (WIRED) of a product (KILO) in the order of the network (WIRE)
+//   cuts highest  6, the first of them, of 112000000
 //   cuts shrunk   -86, the last byte (SHRUNK) of a sum (HUNDRED), with its sign
 //   cuts share    42, a sum over four numbers in the code (ADDED) by their count (SHARE)
 //   cuts aligned  16, 13 rounded up to a multiple of 8 (ALIGNED)
@@ -213,6 +214,7 @@ fn main() {
         "blue" => { let n = black_box(Rgb::new(10, 20, 200).blue()); pause(); assert_eq!(n, 200, "the blue"); return }
         "positive" => { let v = black_box([9u32, 9]); pause(); let n = black_box(positive(&v)); pause(); assert_eq!(n, 5, "the second byte"); return }
         "network" => { let (v, i) = black_box((70u32, 3usize)); pause(); let n = black_box(wire(&black_box(v), i)); pause(); assert_eq!(n, 5, "the last byte"); return }
+        "highest" => { let (v, i) = black_box((112000u32, 0usize)); pause(); let n = black_box(wire(&black_box(v), i)); pause(); assert_eq!(n, 5, "the first byte"); return }
         "shrunk" => { let v = black_box(70u32); pause(); let n = black_box(shrunk(&v)); pause(); assert_eq!(n, 5, "the byte"); return }
         "share" => { let n = black_box(share(black_box(&[30, 41, 85, 12]))); pause(); assert_eq!(n, 5, "the share"); return }
         "aligned" => { let n = black_box(aligned(13)); pause(); assert_eq!(n, 5, "the size"); return }

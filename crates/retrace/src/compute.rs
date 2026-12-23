@@ -653,8 +653,11 @@ impl Exec {
         // Whether what is followed was said to be the bits from `first` on of the lowest `size` bytes of `word`.
         let said = |named: Option<&(String, String, u32)>, word: u64, size: u64, first: u32| Word::new(&word.to_le_bytes()[..size as usize], Bits { first, width: f.width() }, None, false)
             .zip(named).is_some_and(|(word, (part, of, at))| (part, *at) == (&f.shown, first) && same_bits(of, &word.value));
-        if let (Some(cuts::Met { at: cuts::At::LaterLoad, word, size, first, .. }), Some(addr)) = (met, stored) {
-            narrow = self.narrow_load(seen, (word, size), first, f.width())?;
+        if let (Some(cuts::Met { at: cuts::At::LaterLoad, word, size, first, round, .. }), Some(addr)) = (met, stored) {
+            narrow = match round {
+                Some((from, bytes)) => self.narrow_load(seen, (word.swap_bytes() >> (64 - 8 * bytes), bytes), 8 * from as u32, f.width())?,
+                None => self.narrow_load(seen, (word, size), first, f.width())?,
+            };
             // Where no load read fewer bytes, nothing above the number was dropped after the store.
             if first == 0 && narrow.is_none() && !said(went.named.as_ref(), word, size, 0) { (met, loaded) = walk(cuts::From::Memory { addr, narrow: false }); }
             // How much it left is known by the load itself.

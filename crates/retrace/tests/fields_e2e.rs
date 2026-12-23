@@ -1008,3 +1008,21 @@ fn constants_are_listed_whole_or_not_at_all() {
         assert_eq!(a.line_said(&format!("{value} was computed from constants in the code at ")), line(marker), "optimised {mode}: {}", a.text());
     }
 }
+
+/// A byte of a number in network order: it is said to be one of the number that the program has, at the line that read it, whichever way the bytes lie in memory. The turned word,
+/// 1880162560, is no number of the program's, and the line that made 70000 made no 112.
+#[test]
+fn a_byte_of_a_number_in_network_order_is_one_of_it() {
+    for (build, program) in BOTH_CUTS {
+        let Some(a) = explained(program, "network") else { return };
+        assert_eq!(a.steps(), ["part 112", "computed 70000 from 70", "constant 70"], "{build}: {}", a.text());
+        // The optimised build has the load at the end of the function.
+        let read = marker_line(CUTS, "WIRED") + u64::from(build == "optimised");
+        assert_eq!(a.line_said("112 is the low byte of 70000 at "), read, "{build}: {}", a.text());
+        assert_eq!(a.line_said("70000 was computed from 70 at "), marker_line(CUTS, "KILO"), "{build}: {}", a.text());
+        // The first byte, which lies at the bottom of the turned word.
+        let Some(a) = explained(program, "highest") else { return };
+        assert_eq!(a.steps()[0], "part 6", "{build}: {}", a.text());
+        assert_eq!(a.line_said("6 is bits 24 to 31 of 112000000 at "), read, "{build}: {}", a.text());
+    }
+}
