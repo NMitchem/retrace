@@ -857,10 +857,8 @@ impl Exec {
                     // A store to what can lie above the number did not write it, where nothing says how many of the bytes are its own: the last write to fewer that
                     // hold it is looked for then.
                     let (read, mut later) = (size, None);
-                    for fewer in [4, 2, 1] {
+                    for fewer in held.fewer() {
                         let Ok((lw, Some(_))) = &found else { break };
-                        if held.of_text.is_none() { break; }
-                        if fewer >= size || !held.holds(fewer) { continue; }
                         later = later.or(position_of(lw));
                         (size, held, less) = (fewer, held.first(fewer as usize), Some(Less::Whole(fewer)));
                         found = self.last_to((at.0, k0 + i as u64), from, held);
@@ -1208,9 +1206,11 @@ impl Exec {
                         self.budget.borrow_mut().begin();
                         match found {
                             Ok((lw, mut followed)) => {
-                                let temporary = get(&lw, "kind") == Some(&J::Str("store".into())) && own.as_ref().is_some_and(|o|
+                                let as_own = get(&lw, "kind") == Some(&J::Str("store".into())) && own.as_ref().is_some_and(|o|
                                     get(o, "function") == get(&lw, "function") && get(o, "function").is_some_and(|f| *f != J::Null)
                                     && get(o, "file") == get(&lw, "file") && get(o, "line") == get(&lw, "line"));
+                                // Without line information every store of the assert's function is as its own, and nothing says which its line made.
+                                let temporary = as_own && own.as_ref().and_then(frame_loc).is_some();
                                 let (sn, sk) = pos_of(&lw);
                                 let stored = get(&lw, "found") == Some(&J::Bool(true)) && get_str(&lw, "kind") == Some("store");
                                 // A store's value is followed back to the memory it was copied or read from.
@@ -1284,10 +1284,10 @@ impl Exec {
                                         op.push(("origin", origin_json(hex(at), o, copies, went)));
                                         op.push(("last_write", lw));
                                     }
-                                    Some(Chase::Computed { pos, by, point }) if temporary => {
+                                    Some(Chase::Computed { pos, by, point }) if as_own => {
                                         let loc = by.as_ref().map(Computed::known);
                                         if let Some(loc) = &loc { line(out, format_args!("retrace:   left was computed in {}: ask: {}", loc_text(loc), ask_of(pos.0, pos.1)))?; }
-                                        op.push(("temporary", J::Bool(true)));
+                                        op.push(("temporary", J::Bool(temporary)));
                                         let first = Origin { point: Some(point), ..Origin::at(faddr, lw.clone()) };
                                         answer = (pos, panic_thread);
                                         let went = go_on(self, (n as usize, k), &first, followed, out)?;

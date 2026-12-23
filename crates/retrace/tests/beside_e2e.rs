@@ -302,6 +302,52 @@ fn a_number_without_a_type_that_was_stored_byte_by_byte_names_the_stores() {
     }
 }
 
+/// Whether `text` names the fixture's line `marker` anywhere.
+fn names(text: &str, marker: &str) -> bool { text.contains(&format!("beside.rs:{}", marker_line(marker))) }
+
+/// A number that a mask took out of a word can have three bytes. The line that stored the 0 above them, the last of the four, wrote nothing of it: it was named as
+/// its last write, `to the high byte of the 4 bytes of the number`.
+#[test]
+fn a_number_of_three_bytes_was_not_written_by_the_line_that_stored_the_byte_above_it() {
+    for program in BUILDS {
+        for (mode, own, other) in [("packet", "PUT_LEN", "PUT_SEQ"), ("pixel", "COLOUR", "ALPHA")] {
+            for above in ["0", "5"] {
+                let (text, _) = said_of(program, &[mode, "70001", above]);
+                assert!(text.contains("70001") && !names(&text, other), "{program} {mode} {above}\n{text}");
+                assert!(above == "0" || names(&text, own), "{program} {mode} {above}\n{text}");
+            }
+        }
+    }
+}
+
+/// Four bytes that one line stored were sent through a socket, read with one call and masked, and the number needs three of them. How much a call wrote is asked of a
+/// watch, which holds no three bytes: a search that asks it for the fewest that hold the number can't tell that the read brought all of it, and the answer ends there.
+#[test]
+fn a_number_of_three_bytes_that_came_through_a_socket_is_followed_to_its_sender() {
+    for program in BUILDS {
+        let (text, _) = said_of(program, &["masked", "70001"]);
+        assert!(text.contains("received from ") && says(&text, "copied by beside::set_colour ", "COLOUR"), "{program}\n{text}");
+        assert!(text.contains("parsed from the text \"70001\"") && !text.contains("could not follow it further"), "{program}\n{text}");
+    }
+}
+
+/// Without line information nothing tells the assert line from another of its function. Every store of the function was said to be one that the assert line itself
+/// made. The store is named by its function, and where the value was computed in another, that is still said.
+#[test]
+fn without_line_information_no_store_is_said_to_be_the_assert_lines_own() {
+    for program in [retrace_guest::BESIDE_N, retrace_guest::BESIDE_NO] {
+        let (text, operand) = said_of(program, &["early", "0"]);
+        assert!(!text.contains("the assert line itself stored") && text.contains("last write: beside::early on thread 0"), "{program}\n{text}");
+        assert_eq!((&operand["temporary"], &operand["last_write"]["function"]), (&serde_json::json!(false), &serde_json::json!("beside::early")), "{program}\n{text}");
+        let (text, operand) = said_of(program, &["made", "700", "3"]);
+        assert!(text.contains("left was computed in beside::product: ") && operand["temporary"] == false, "{program}\n{text}");
+    }
+    for program in BUILDS {
+        let (text, _) = said_of(program, &["early", "0"]);
+        assert!(says(&text, "last write: beside::early ", "EARLY"), "{program}\n{text}");
+    }
+}
+
 /// Where the chase stops before it knows what the assert line stored, that is all that is said: whether the value was computed there, or is in memory elsewhere too,
 /// is not known. Here it is what a system call returned.
 #[test]
