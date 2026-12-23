@@ -922,7 +922,9 @@ impl Exec {
                 Made::Constant { .. } => Some(&[][..]),
                 _ => None,
             }.map(|givens| givens.iter().map(|g| made::le(&g.bytes).unwrap_or(0)).chain(matches!(made, Made::Constant { .. }).then_some(f.word())).collect());
-            if listed.is_some_and(|listed| !whole::is_whole(&w.steps, &s.trace, &listed, f.word() == 0)) {
+            // A 0 that is a part of a number says which.
+            let parts = match &made { Made::From(given) => s.word(given).is_some(), Made::Several(givens) => givens.iter().any(|g| s.word(g).is_some()), _ => false };
+            if listed.is_some_and(|listed| !whole::is_whole(&w.steps, &s.trace, &listed, parts || f.word() == 0)) {
                 let Some(made) = made_by(&w.steps, &s.trace, &computing) else { return self.stop(went, MAY_NOT_BE.into(), None, out) };
                 if let Some(end) = self.one_more(went, out)? { return Ok(end); }
                 let at = self.place(&w, w.k(made))?;

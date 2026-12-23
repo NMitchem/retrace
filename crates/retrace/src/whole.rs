@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use crate::bits::{self, low};
 use crate::explain::Step;
-use crate::slice::{arithmetic, by_the_code, constants, destination, known_near, result, trace_bits, Constant, Trace};
+use crate::slice::{arithmetic, by_the_code, constants, known_near, makes_constant, result, trace_bits, Constant, Trace};
 
 /// What an instruction does with numbers that no trace lists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,7 +23,7 @@ enum Own {
 }
 
 /// Whether `listed`, the constants that `trace` found, are all the numbers of the code that the value was made of, but for those that an instruction which ran once has
-/// in itself. `zero`: the value is 0.
+/// in itself. `zero`: a list of zeros is an answer, as the value is 0 or one of them is a part of another number.
 pub fn is_whole(steps: &[Step], trace: &Trace, listed: &[u64], zero: bool) -> bool {
     // An address went into it, or it is made of zeros alone, and what an instruction added to them is all there is to say.
     if !trace.bases.is_empty() || !zero && listed.iter().all(|&v| v == 0) { return false; }
@@ -113,21 +113,64 @@ fn is_a_digit(steps: &[Step], i: usize, listed: &[u64]) -> bool {
     (0x30..=0x39).contains(&c) && listed.contains(&c) && result(steps, i).is_some_and(|n| n & low(32) == c - 0x30)
 }
 
-/// Whether the instruction's own number did something to the bits of the value: a mask can have left them as they were, and a shift can have moved one member of a
-/// struct to where the other was.
+/// Whether the instruction's own number did something to the number that the value was made of. A mask can have left it as it was, and a shift can have put it in a word
+/// beside others or taken it out of there: it is the same number in another place.
 fn changed(steps: &[Step], trace: &Trace, i: usize) -> bool {
     let word = steps[i].word;
     let part = trace.parts.get(&i).copied().unwrap_or(u64::MAX);
     if trace.packed.contains(&i) { return false; }
-    if word & 0x1f80_0000 != 0x1300_0000 && word & 0x1f80_0000 != 0x1200_0000 { return true; }
-    let (first, last) = (word >> 16 & 0x3f, word >> 10 & 0x3f);
-    if word & 0x1f80_0000 == 0x1300_0000 {
-        // An extension of the sign, and the half of a register.
-        if word & 0x6000_0000 == 0 && first == 0 { return false; }
-        if word >> 31 == 1 && trace.kept.contains(&i) && first == 32 && matches!(last, 63 | 31) { return false; }
+    let source = (word >> 5 & 31) as u8;
+    match shift(word) {
+        // Up in its word, and down again later. Where nothing takes it down it is a product with a power of two, or the upper half of a longer number.
+        Some(Shift::Up(by)) => part.trailing_zeros() < by || !trace.trail.iter().any(|&j| j > i && matches!(shift(steps[j].word), Some(Shift::Down(down)) if down >= by)),
+        Some(Shift::Down(0)) => word >> 29 & 3 == 2 && differs(steps, i, part),
+        Some(Shift::Down(by)) => {
+            let t = trace_bits(steps, i, source, part.checked_shl(by).unwrap_or(0));
+            // What was cut off a number that was read, or that the code has, is said with it.
+            let Some(&j) = t.trail.iter().find(|&&j| !makes_constant(steps, j) && (!t.kept.contains(&j) || matches!(shift(steps[j].word), Some(Shift::Up(1..))))) else { return false };
+            if t.kept.contains(&j) { return false; }
+            // Of a number that was calculated, the lowest bits went. A member that was calculated with in its place has others below it, which the step left as they were.
+            let below = low(t.parts.get(&j).map_or(0, |bits| bits.trailing_zeros()));
+            below != 0 && !leaves(steps, j, below)
+        }
+        None if word & 0x1f80_0000 == 0x1200_0000 => differs(steps, i, part),
+        None => true,
     }
-    let before = steps[i].x[(word >> 5 & 31) as usize] & if word >> 31 == 1 { u64::MAX } else { low(32) };
-    destination(word).is_none() || result(steps, i).is_none_or(|after| (after ^ before) & part != 0)
+}
+
+/// Whether step `i`, a sum or the like, left the bits `below` as they were in one operand: the other has zeros there by the code, whatever the data. An even number that was
+/// calculated has a zero there too, and is no reason.
+fn leaves(steps: &[Step], i: usize, below: u64) -> bool {
+    let word = steps[i].word;
+    let zeros = |r: u32| r == 31 || known_near(steps, i, r as u8).zeros & below == below && {
+        let t = trace_bits(steps, i, r as u8, !below);
+        t.trail.iter().all(|&j| t.kept.contains(&j) || makes_constant(steps, j))
+    };
+    match word >> 24 & 0x1f {
+        0b1_0001 => (u64::from(word >> 10 & 0xfff) << (12 * (word >> 22 & 1))) & below == 0,
+        0b0_1010 | 0b0_1011 => zeros(word >> 5 & 31) || word >> 10 & 0x3f == 0 && zeros(word >> 16 & 31) || word >> 21 & 7 == 0 && below & !low(word >> 10 & 0x3f) == 0,
+        _ => false,
+    }
+}
+
+/// Whether the wanted bits of a register are others after step `i` than they were in the one that it read.
+fn differs(steps: &[Step], i: usize, part: u64) -> bool {
+    let before = steps[i].x[(steps[i].word >> 5 & 31) as usize] & low(bits_of(steps[i].word));
+    result(steps, i).is_none_or(|after| (after ^ before) & part != 0)
+}
+
+/// A shift by a number of the instruction's own, and how far: an insertion and an extraction are shifts, and `orr` can shift what it puts beside the other.
+#[derive(Clone, Copy)]
+enum Shift { Up(u32), Down(u32) }
+
+fn shift(word: u32) -> Option<Shift> {
+    let (width, immr, imms) = (bits_of(word), word >> 16 & 0x3f, word >> 10 & 0x3f);
+    match word >> 23 & 0x3f {
+        0b10_0110 if imms < immr => Some(Shift::Up(width - immr)),
+        0b10_0110 => Some(Shift::Down(immr)),
+        _ if word >> 24 & 0x1f == 0b0_1010 && imms != 0 => match word >> 22 & 3 { 0 => Some(Shift::Up(imms)), 1 | 2 => Some(Shift::Down(imms)), _ => None },
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -178,8 +221,25 @@ mod tests {
         // and w0, w0, #0xff, which did nothing: mov w8, #7; add w0, w0, w8, twice
         let (mask, sum) = (|v| (4, 0x1200_1c00, Some((0, v))), |v| (8, 0x0b08_0000, Some((0, v))));
         assert_eq!(whole(&[(0, mov(0, 5), Some((0, 5))), (1, mov(8, 7), Some((8, 7))), mask(5), sum(12), mask(12), sum(19)]), (vec![5, 7], true));
-        // lsr w0, w0, #1, twice: 20 / 2 / 2
-        assert!(!whole(&[(0, mov(0, 20), Some((0, 20))), (4, 0x5301_7c00, Some((0, 10))), (4, 0x5301_7c00, Some((0, 5)))]).1);
+        // lsr w0, w0, #1, twice: 20 / 2 / 2 is said to be bits 2 to 31 of 20
+        assert_eq!(whole(&[(0, mov(0, 20), Some((0, 20))), (4, 0x5301_7c00, Some((0, 10))), (4, 0x5301_7c00, Some((0, 5)))]), (vec![5], true));
+    }
+
+    #[test]
+    fn a_member_that_was_put_in_a_word_twice_is_as_it_was() {
+        // mov w0, #5; mov w9, #9; and twice, by the same instructions: lsl w8, w0, #8; orr w8, w8, w9; lsr w0, w8, #8
+        let around = |v: u64| [(8, 0x5318_5c08, Some((8, v << 8))), (12, 0x2a09_0108, Some((8, v << 8 | 9))), (16, 0x5308_7d00, Some((0, v)))];
+        let start = [(0, mov(0, 5), Some((0, 5))), (4, mov(9, 9), Some((9, 9)))];
+        assert_eq!(whole(&[&start[..], &around(5), &around(5)].concat()), (vec![5], true));
+        // add w0, w0, #1 before each
+        let add = |v| [(6, 0x1100_0400, Some((0, v)))];
+        assert_eq!(whole(&[&start[..], &add(6), &around(6), &add(7), &around(7)].concat()), (vec![5], false));
+        // mov w10, #256; and twice: add w8, w8, w10, which counts up the member in its place, after the first and before the last of those
+        let up = |v: u64| [around(v)[0], around(v)[1], (13, 0x0b0a_0108, Some((8, (v + 1) << 8 | 9))), (16, 0x5308_7d00, Some((0, v + 1)))];
+        assert!(whole(&[&start[..], &[(5, mov(10, 256), Some((10, 256)))], &up(5), &up(6)].concat()).1);
+        // mov w9, #7; and twice: add w0, w0, w9; lsr w0, w0, #1, the half of a sum
+        let half = |a: u64| [(8, 0x0b09_0000, Some((0, a + 7))), (12, 0x5301_7c00, Some((0, (a + 7) / 2)))];
+        assert!(!whole(&[&[(0, mov(0, 5), Some((0, 5))), (4, mov(9, 7), Some((9, 7)))][..], &half(5), &half(6)].concat()).1);
     }
 
     #[test]
