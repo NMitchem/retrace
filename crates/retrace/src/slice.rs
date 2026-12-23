@@ -450,7 +450,32 @@ pub fn set_in(steps: &[Step], trace: &Trace, i: usize, of: &Whence) -> bool {
 /// extension or a shift right after that; or a division or a long product of it. `wider`: more bits were made of all of it than it has, so that the zeros above it were
 /// used too.
 pub fn signed_by(steps: &[Step], trace: &Trace, at: usize, of: &Whence, wider: bool) -> Option<bool> {
-    sign_told(steps, trace, at, of).map(|(signed, _)| signed).or(wider.then_some(false))
+    let zeros = || wider && match of { Whence::Memory(bits) => zeros_read(steps, trace, at, of, (bits.end - bits.start) as u32), Whence::Step(_) => true };
+    sign_told(steps, trace, at, of).map(|(signed, _)| signed).or_else(|| zeros().then_some(false))
+}
+
+/// Whether the first step that calculated with the number `of`, which the load at step `at` read in `width` bits, read the zeros above it too: `n & 1` has no use for them.
+fn zeros_read(steps: &[Step], trace: &Trace, at: usize, of: &Whence, width: u32) -> bool {
+    let mut on: Vec<usize> = trace.trail.iter().copied().filter(|i| *i > at && trace.parts.contains_key(i)).collect();
+    on.sort_unstable();
+    let read = |i: usize| {
+        let step = &steps[i];
+        let reads = needs(step.word, step.nzcv, &step.x, trace.parts[&i], &mut |r| known_near(steps, i, r))?;
+        let &(reg, read) = reads.regs.iter().find(|(r, _)| has(&trace_bits(steps, i, *r, low(width)), of))?;
+        // An `and` of two registers has 0 where the other one has.
+        let (rn, rm) = ((step.word >> 5 & 31) as u8, (step.word >> 16 & 31) as u8);
+        let other = if step.word & 0x7fe0_fc00 == 0x0a00_0000 && rn != rm && rn != 31 && rm != 31 { step.x[usize::from(if reg == rn { rm } else { rn })] } else { !0 };
+        Some(read & other & !low(width) != 0)
+    };
+    on.into_iter().find_map(read).unwrap_or(true)
+}
+
+/// Whether some of the number `of` is in what was traced.
+fn has(t: &Trace, of: &Whence) -> bool {
+    match of {
+        Whence::Memory(own) => t.inputs.iter().map(bits_of).any(|b| b.start < own.end && own.start < b.end),
+        Whence::Step(at) => t.trail.contains(at) || t.fixed.contains(at) || t.whole.contains(at),
+    }
 }
 
 /// `signed_by` for a number that has a sign, with the width that the instruction took it for: 8 bits for `ldrsb` and `sxtb`.
@@ -463,10 +488,7 @@ fn sign_told(steps: &[Step], trace: &Trace, at: usize, of: &Whence) -> Option<(b
         _ => None,
     };
     if let Some((_, width)) = loads(at) { return Some((true, width)); }
-    let is_of = |t: &Trace| match of {
-        Whence::Memory(own) => t.inputs.iter().map(bits_of).any(|b| b.start < own.end && own.start < b.end),
-        Whence::Step(at) => t.trail.contains(at) || t.fixed.contains(at) || t.whole.contains(at),
-    };
+    let is_of = |t: &Trace| has(t, of);
     let has_lowest = |t: &Trace| match of { Whence::Memory(own) => t.inputs.iter().map(bits_of).any(|b| b.contains(&own.start)), Whence::Step(_) => is_of(t) };
     // It can have been stored on the way, and loaded with its sign for what used it.
     let used = trace.trail.iter().chain(&trace.fixed).copied().chain(trace.passed.iter().map(|t| t.at)).max().unwrap_or(at);
@@ -476,7 +498,6 @@ fn sign_told(steps: &[Step], trace: &Trace, at: usize, of: &Whence) -> Option<(b
     let mut steps_on: Vec<usize> = trace.passed.iter().map(|t| t.at).chain(trace.trail.iter().copied()).filter(|&i| i > at).collect();
     steps_on.sort_unstable();
     steps_on.dedup();
-    let mut taken = None;
     for i in steps_on {
         let (w, whole) = (steps[i].word, 8 * width_of(steps[i].word) as u32);
         let of_result = destination(w).map(|rd| trace_bits(steps, i + 1, rd, trace.parts.get(&i).copied().unwrap_or(u64::MAX)));
@@ -494,8 +515,8 @@ fn sign_told(steps: &[Step], trace: &Trace, at: usize, of: &Whence) -> Option<(b
                 start.map(|start| (true, imms + 1 - start))
             }
             0b1010_0110 if imms + 1 != immr && !(dropped && immr.is_multiple_of(8)) => {
-                // One that took all of the number out of a word leaves it to a later one to say more.
-                if immr > 0 && !dropped { taken = Some((false, whole)); continue; }
+                // What takes a number out of a word says nothing of it: the compiler has zeros above one with a sign too, where nothing needs that.
+                if immr > 0 && !dropped { continue; }
                 Some((false, whole))
             }
             _ if w & 0x7fe0_f800 == 0x1ac0_0800 => Some((w >> 10 & 1 == 1, whole)),              // udiv, sdiv
@@ -509,7 +530,7 @@ fn sign_told(steps: &[Step], trace: &Trace, at: usize, of: &Whence) -> Option<(b
         };
         if told.is_some() { return told; }
     }
-    taken
+    None
 }
 
 /// Whether the word puts the bytes of a register in another order: `rev`, `rev16`, `rev32`.
@@ -1689,8 +1710,17 @@ fn branches(w: u32) -> bool {
 
 /// What step `at` made of the bits of the value: those that `v` has, a number of its own, or what it left in the register, with what the code made of the others.
 fn own_of(steps: &[Step], trace: &Trace, at: usize, v: u64) -> Option<Constant> {
-    let part = trace.parts.get(&at).copied().unwrap_or(u64::MAX);
+    let mut part = trace.parts.get(&at).copied().unwrap_or(u64::MAX);
     if part == 0 { return None; }
+    // Of two members that the value has out of the word, the one that the instruction's own number is in.
+    if let Some(own) = own_number(steps[at].word).map(|own| own & part).filter(|own| *own != 0) {
+        let run = (0..64).map(|b| 1 << b).filter(|b| part & b != 0).fold((0u64, false), |(run, whole), b| match () {
+            _ if whole || run != 0 && b >> 1 & run == 0 && run & own != 0 => (run, true),
+            _ if run != 0 && b >> 1 & run == 0 => (b, false),
+            _ => (run | b, false),
+        }).0;
+        part = run;
+    }
     // The code has the bits in their place: 80 for a 5 that is put in from bit 4 up.
     let (word, size, bits) = (steps[at].word, width_of(steps[at].word), Bits::of(part));
     // Only a word with a number in it: a shift that leaves the bits empty has none.
@@ -6663,12 +6693,16 @@ mod tests {
         // ldrsb w8, [x1]; ldrb w8, [x1]; and add w0, w9, w8, sxtb of a byte that was loaded with zeros above it
         assert_eq!([0x39c0_0028, 0x3940_0028].map(|load| told(load, &[0x0b09_0100], 1, true)), [Some(true), Some(false)]);
         assert_eq!(told(0x3940_0028, &[0x0b28_8120], 1, true), Some(true));
+        // and w0, w8, #1 of that byte: nothing needs what is above it
+        assert_eq!(told(0x3940_0028, &[0x1200_0100], 1, true), None);
+        // and w0, w8, w9 with a 7 in w9
+        assert_eq!(told(0x3940_0028, &[0x0a09_0100], 1, true), None);
         assert_eq!(told(0x3940_0028, &[0x0b09_0100], 1, false), None, "a sum of two bytes, of which only the byte is followed");
         // mov w8, #-5; sdiv w0, w8, w9: one of the code's
         let w = win(&[(0x1280_0088, &[]), (0x1ac9_0d00, &[(8, 0xffff_fffb), (9, 5)]), (NOP, &[])]);
         assert_eq!(signed_by(&w, &trace_back(&w, 2, &[Live { reg: X(0), lo: 0, hi: 4 }]), 0, &Whence::Step(0), false), Some(true));
         // lsr w0, w8, #8 of it, and sxth w0, w0 after that: the member is of two bytes, and has a sign.
-        assert_eq!([(&[0x5308_7d00][..], 3), (&[0x5308_7d08, 0x1300_3d00][..], 2)].map(|(words, size)| told(word, words, size, false)), [Some(false), Some(true)]);
+        assert_eq!([(&[0x5308_7d00][..], 3), (&[0x5308_7d08, 0x1300_3d00][..], 2)].map(|(words, size)| told(word, words, size, false)), [None, Some(true)]);
         // The first byte of a number from one register and the rest from another, as a packed struct is passed: ldr w8, [x1]; lsr w9, w8, #8; strb w8, [x2]; stur w9, [x2, #1]; ldr w0, [x2]
         let w = win(&[(0xb940_0028, &[(1, 0x9000), (2, 0xa000)]), (0x5308_7d09, &[(8, 0xb2d0_5e00)]), (0x3900_0048, &[(9, 0xb2_d05e)]), (0xb800_1049, &[]), (0xb940_0040, &[]), (NOP, &[(0, 0xb2d0_5e00)])]);
         let t = trace_back(&w, 5, &[Live { reg: X(0), lo: 0, hi: 4 }]);

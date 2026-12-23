@@ -105,8 +105,10 @@ fn bit_by_bit(steps: &[Step], i: usize, own: u64, others: u64) -> How {
     let of = |bits| needs(step.word, step.nzcv, &step.x, bits, &mut |r| known_near(steps, i, r));
     let (Some(of_own), Some(of_others)) = (of(own), of(others)) else { return How::Apart };
     let upper = own.max(others);
+    // A sum reads what is below a bit too, where that can carry.
+    let sum = adds_up(step.word);
     let has_both = |r: u8| {
-        let reads = |of: &[(u8, u64)], bits: u64| of.iter().any(|&(reg, read)| reg == r && read & bits != 0 && read & !bits == 0);
+        let reads = |of: &[(u8, u64)], bits: u64| of.iter().any(|&(reg, read)| reg == r && read & bits != 0 && (sum || read & !bits == 0));
         reads(&of_own.regs, own) && reads(&of_others.regs, others)
     };
     let mut regs: Vec<u8> = of_own.regs.iter().map(|&(r, _)| r).filter(|&r| has_both(r)).collect();
@@ -130,11 +132,14 @@ fn summed(steps: &[Step], i: usize, own: u64, others: u64) -> Option<How> {
     let (rn, rm) = ((w >> 5 & 31) as u8, (w >> 16 & 31) as u8);
     let regs = match (w >> 24 & 0x1f, w >> 21 & 1, w >> 22 & 3) {
         (0b1_0001, ..) => vec![(rn, 0)],
-        (0b0_1011, 0, 0) => vec![(rn, 0), (rm, w >> 10 & 63)],
-        (0b0_1011, 1, _) => vec![(rn, 0), (rm, w >> 10 & 7)],
+        (0b0_1011, 0, 0) => vec![(rn, 0), (rm, (w >> 10 & 63) as i32)],
+        (0b0_1011, 0, _) => vec![(rn, 0), (rm, -((w >> 10 & 63) as i32))],
+        (0b0_1011, 1, _) => vec![(rn, 0), (rm, (w >> 10 & 7) as i32)],
         _ => return None,
     };
-    let regs = regs.into_iter().map(|(r, up)| (r, own >> up, others >> up)).filter(|&(r, own, others)| r != 31 && own != 0 && others != 0);
+    let width = 8 * width_of(w) as u32;
+    let read = |bits: u64, up: i32| if up < 0 { bits << -up & low(width) } else { bits >> up };
+    let regs = regs.into_iter().map(|(r, up)| (r, read(own, up), read(others, up))).filter(|&(r, own, others)| r != 31 && own != 0 && others != 0);
     let (code, regs): (Vec<_>, Vec<_>) = regs.map(|(r, own, others)| (r, own, others, trace_bits(steps, i, r, own | others))).partition(|(.., t)| by_the_code(t));
     if code.iter().any(|(r, own, others, t)| t.kept.iter().any(|&i| inserts(steps[i].word)) && [own, others].iter().all(|bits| step.x[usize::from(*r)] & **bits != 0)) { return Some(How::Apart); }
     let regs: Vec<_> = regs.into_iter().map(|(r, own, others, _)| (r, own, others)).collect();
@@ -197,6 +202,10 @@ pub fn made(steps: &[Step], at: usize, reg: u8, own: u64, others: u64) -> How {
         of.is_some_and(|of| of.reads.len() > 1 && of.reads.iter().all(|r| r.moved.is_some() && r.reg == of.reads[0].reg) && of.reads.iter().any(|r| r.moved != of.reads[0].moved))
     };
     if below.trail.first().is_some_and(|&i| over.trail.first() == Some(&i) && puts_copies(i)) { return How::Apart; }
+    // So does an insert of a word above itself: the same bits of memory are in both, and nothing calculated.
+    let bits_of = |t: &Trace| t.inputs.iter().map(|i| (i.at, crate::slice::bits_of(i))).collect::<Vec<_>>();
+    let twice = bits_of(&below).iter().any(|(at, a)| bits_of(&over).iter().any(|(by, b)| at == by && a.start < b.end && b.start < a.end));
+    if twice && [&below, &over].iter().all(|t| t.end == End::Done && t.trail.iter().all(|i| t.kept.contains(i))) { return How::Apart; }
     // Zeros below it, which a mask or a shift made of a number: they are of what that step made. A number that a step only put up there was asked about above.
     if others < own && is == Beside::Unknown && steps[at].x[usize::from(reg)] & lower == 0 && below.end == End::Done && by_the_code(&below) {
         let by = below.trail.first().copied().filter(|i| over.trail.contains(i) || over.kept.contains(i) || over.stays.contains(i));
@@ -316,7 +325,17 @@ fn in_word(steps: &[Step], at: usize, reg: u8, (first, width): (u32, u32), of: u
     let zeros = steps[at].x[usize::from(reg)] & low(of) & !low(first + width) == 0;
     match (below, made(steps, at, reg, own, low(of) & !low(first + width))) {
         (below, above) if below == above || matches!((below, above), (How::Counted { .. }, How::One | How::Counted { .. })) => (below, of),
-        (How::One | How::Counted { .. }, above) if above == How::Apart || zeros => (below, first + width),
+        (How::One | How::Counted { .. }, _) if zeros => (below, first + width),
+        // Another member lies above it. What comes right after the bits can still be the rest of the number.
+        (How::One | How::Counted { .. }, How::Apart) => {
+            let rest = |of: u32| Some(low(of) & !low(first + width)).filter(|rest| steps[at].x[usize::from(reg)] & rest != 0).map(|rest| (made(steps, at, reg, own, rest), of));
+            let hows: Vec<(How, u32)> = [8, 16, 32].into_iter().filter(|&bits| bits > first + width && bits < of).filter_map(rest).collect();
+            match (hows.iter().rfind(|(how, _)| matches!(how, How::One | How::Counted { .. })), hows.first()) {
+                (Some(&(_, of)), _) => (below, of),
+                (None, Some((How::Unknown | How::Loaded(_), _))) => (How::Unknown, of),
+                _ => (below, first + width),
+            }
+        }
         _ => (How::Unknown, of),
     }
 }
@@ -620,6 +639,12 @@ mod tests {
         // A number that was put in a register twice, and the second of them counted up: ldrh w8, [x6, #16]; orr w0, w8, w8, lsl #16; add w0, w0, #0xd0, lsl #12
         let twice = [(0x7940_20c8, Some((8, 26_820))), (0x2a08_4100, Some((0, 26_820 << 16 | 26_820))), (0x1143_4000, Some((0, 26_833 << 16 | 26_820)))];
         assert_eq!([made(&twice, 0, 0xffff_0000, 0xffff), made(&twice, 0, 0xfffe_0000, 0x1_ffff)], [How::Apart; 2]);
+        // A byte that one was taken from, as a debug build has it, beside other members: nothing says that its lowest six bits are a number. ldr w8, [x6, #16]; subs w10, w8, #1; ldr w8, [x7];
+        // and w10, w10, #0xff; and w8, w8, #0xffffff00; orr w8, w8, w10
+        let less = [(0xb940_10c8, Some((8, 0xffff_ffa2))), (0x7100_050a, Some((10, 0xffff_ffa1))), (0xb940_00e8, Some((8, 0x500))), (0x1200_1d4a, Some((10, 0xa1))), (0x1218_5d08, Some((8, 0x500))), (0x2a0a_0108, Some((8, 0x5a1)))];
+        assert_eq!(super::both(&win(&less), 8, 8, (2, 4), 32).0, How::Unknown);
+        // One that was only put there twice: ldr w8, [x6, #16]; orr x0, x8, x8, lsl #32
+        assert_eq!(made(&[(0xb940_10c8, Some((8, 7))), (0xaa08_8100, Some((0, 7 << 32 | 7)))], 0, 0xffff_ffff, 0xffff_ffff_0000_0000), How::Apart);
         // Two members that an insert put side by side, both counted up by one sum: ldrh w8, [x6, #16]; ldr w1, [x6, #20]; bfi w8, w1, #16, #16; mov w9, #0x3b;
         // movk w9, #0xd00, lsl #16; add w8, w8, w9. The first by itself, with nothing below it: lsl w8, w8, #16; and the same sum.
         let k = [(0x5280_0769, Some((9, 0x3b))), (0x72a1_a009, Some((9, 0xd00_003b)))];

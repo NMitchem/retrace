@@ -126,6 +126,12 @@ impl Followed {
         Followed { of_text: !told, ..Self::number(bytes.to_vec(), sign, false) }
     }
 
+    /// Whether the lowest `width` bits of `word` are the number with nothing more above it than zeros, or copies of its sign.
+    fn is_all_of(&self, word: u64, width: u32) -> bool {
+        let (above, own) = (word >> self.width(), self.width());
+        above == 0 || above == low(width - own) && self.word() >> (own - 1) & 1 == 1
+    }
+
     /// The same number in the `bytes`, of which its own are the first, where all of them are that number too.
     pub(super) fn in_more(&self, bytes: &[u8]) -> Option<Self> {
         let wide = Followed { of_text: true, ty: self.type_of(bytes.len()), bytes: bytes.to_vec(), ..self.clone() };
@@ -338,6 +344,11 @@ impl Settled {
                 let (value, all) = (made::le(&g.bytes).unwrap_or(0), 8 * g.bytes.len() as u32);
                 if let Some(width) = slice::sign_width(steps, &self.trace, at, &self.origin(steps, &g)).filter(|&width| width < all && value >> (width - 1) == 1) {
                     return Given { shown: made::show(&(value | !low(width)).to_le_bytes()[..g.bytes.len()], Some(true), false, false), ..g };
+                }
+                // The code has an i16 of -29006 as 36530, and that can be what the program has.
+                let own = f.width();
+                if told.is_none() && f.signed == Some(true) && matches!(own, 8 | 16 | 32) && own < all && value >> (own - 1) == 1 {
+                    return Given { shown: made::show(&g.bytes[..own as usize / 8], None, false, false), ..g };
                 }
                 Given { shown: made::show(&g.bytes, told.or(f.signed_as(g.bytes.len())).or(self.word(&g).map(|_| false)), false, false), ..g }
             }
@@ -626,6 +637,8 @@ impl Exec {
         let bytes = &met.word.to_le_bytes()[..met.size as usize];
         let of = |kept: u32| Word::new(bytes, Bits { first: met.first, width: kept }, met.signed.then_some(true), false);
         let Some(word) = of(met.kept) else { return Ok(Another::None) };
+        // A load left out what lies beside a member, of which fewer bits are followed than it has.
+        if met.at == cuts::At::LaterLoad && met.first == 0 && met.kept > f.width() && !f.is_all_of(met.word & low(met.kept), met.kept) { return Ok(Another::None); }
         // What was kept, with its sign in more bits, is another number than that, which the step made of it.
         if met.kept < f.width() && f.word() >> met.kept != 0 && f.signed != Some(true) { return Ok(Another::None); }
         let how = match how {
@@ -673,7 +686,7 @@ impl Exec {
         };
         if how == cuts::How::Unknown {
             // What was kept can be more than the number needs.
-            if met.kept != f.width() { *f = Followed { expected: f.expected, ..lowest(met.kept, f.signed) }; }
+            if met.kept != f.width() || f.cut.is_some() { *f = Followed { expected: f.expected, ..lowest(met.kept, f.signed) }; }
             f.most = None;
             return Ok(Another::Of { k: w.k(met.from), reg: met.reg, size: f.size() });
         }
@@ -980,10 +993,12 @@ impl Exec {
             ("table", known) => (format!("{}was read from a table", word.map_or(String::new(), |w| format!("is {}, and ", w.said()))), if known { "in the code of" } else { "in" }),
             (_, known) => (format!("is {}{}{}", word.map_or(String::new(), |w| format!("{}, ", w.said())), in_code(block), if known { "" } else { "," }), if known { "in the code of" } else { "read in" }),
         };
-        line(out, format_args!("retrace:   {} {said}{}", f.shown, home.place().within(within)))?;
+        // A part of a word has no sign.
+        let shown = if word.is_some() { f.shown.split(" (").next().unwrap_or(&f.shown) } else { &f.shown };
+        line(out, format_args!("retrace:   {shown} {said}{}", home.place().within(within)))?;
         self.under(w, &home.read, out)?;
         let lines = home.place().line.iter().cloned().collect();
-        let mut fields = value_of(&f.shown);
+        let mut fields = value_of(shown);
         fields.extend(of_word(word));
         if block { fields.push(("block", J::Bool(true))); }
         fields.extend(home.fields());
