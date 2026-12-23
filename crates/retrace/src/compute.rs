@@ -1817,8 +1817,10 @@ impl Exec {
             // One that the value is, or that the value is a part of, was not calculated with.
             let is_value = |n: &Number| s.inputs.is_empty() && of_value.len() == 1 && made::le(&n.input.value(n.word.clone())) == Some(f.word());
             s.hidden = of_value.iter().any(|n| n.optimised && !is_value(n));
+            // In a sum the first of them is there once more when it was added to 0, after the others were read.
+            let read_at = |i: &Input| (given.iter().find(|n| n.input == *i).map_or(i.at, |n| w.at(n.digits[0].1)), i.addr);
             for n in of_value.into_iter().filter(|n| !s.hidden || !n.code) {
-                let at = s.inputs.iter().position(|(i, _)| (i.at, i.addr) > (n.input.at, n.input.addr)).unwrap_or(s.inputs.len());
+                let at = s.inputs.iter().position(|(i, _)| read_at(i) > read_at(&n.input)).unwrap_or(s.inputs.len());
                 s.inputs.insert(at, (n.input, n.input.value(n.word.clone())));
                 s.there.insert(at, n.word.clone());
                 s.through.push(n.input);

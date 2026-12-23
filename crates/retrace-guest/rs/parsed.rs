@@ -178,6 +178,16 @@ fn nibble(b: &u8) -> u32 {
     WORTH[usize::from(*b >> 4)] * 3 // NIBBLE
 }
 
+#[inline(never)]
+fn total(text: &str) -> u32 {
+    let all: Vec<u32> = text.split(' ').map(number).collect();
+    let mut sum = 0;
+    for n in &all {
+        sum += n; // TOTAL
+    }
+    sum
+}
+
 const PLANS: [(u32, u32); 3] = [(100, 5), (250, 12), (600, 30)];
 
 /// Two numbers of one entry, and one of the caller's.
@@ -258,6 +268,7 @@ fn main() {
         "clock" => check(clock(&text), 5),
         "masked" => check(masked(&at), 5),
         "nibble" => check(nibble(&byte), 5),
+        "total" => check(total(&text), 5),
         "ringed" => check(ringed(&text), 5),
         "scattered" => check(scattered(&at), 5),
         "among" => check(among(&text, &forty), 5),

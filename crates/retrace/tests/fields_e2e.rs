@@ -968,6 +968,8 @@ fn a_number_that_was_parsed_from_text_is_the_input_and_not_its_characters() {
         (["below", "-34"], "-68 was computed from -34, parsed from the text \"-34\" (3 bytes at 0x), at BELOW"),
         (["twice", "10"], "20 was computed from 10, parsed from the text \"10\" (2 bytes at 0x), at TWICE"),
         (["minutes", "12:34"], "754 was computed from 2 values at MINUTES:\n12, parsed from the text \"12\" (2 bytes at 0x)\n34, parsed from the text \"34\" (2 bytes at 0x)"),
+        // The first of them is there once more when it is added to 0, and is listed first all the same.
+        (["total", "30 41 85"], "156 was computed from 3 values at TOTAL:\n30, parsed from the text \"30\" (2 bytes at 0x)\n41, parsed from the text \"41\" (2 bytes at 0x)\n85, parsed from the text \"85\" (2 bytes at 0x)"),
         (["clock", "12:34"], "754 was computed from 2 values at SUM:\n12, parsed from the text \"12\" (2 bytes at 0x)\n34, parsed from the text \"34\" (2 bytes at 0x)"),
     ] {
         for (build, a) in reads(&args, [said; 2]) {

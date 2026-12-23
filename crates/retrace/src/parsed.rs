@@ -179,6 +179,11 @@ impl Sum {
 /// The address of an entry: `sum` without the place that the array is at, which was loaded from `pointer` where that is given.
 pub struct Place { pub sum: Sum, pub pointer: Option<u64>, pub in_code: bool }
 
+impl Place {
+    /// Where the array is, as the code has it, which is the same for each of its entries.
+    pub fn at(&self) -> i128 { self.sum.own }
+}
+
 /// What the registers and the memory of a window were made of.
 pub struct Reader<'a> { steps: &'a [Step], numbers: HashMap<usize, u64>, had: HashMap<(usize, u8), Option<Sum>>, looks: usize, depth: usize, far: Option<(usize, u8)> }
 

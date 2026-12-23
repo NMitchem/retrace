@@ -21,6 +21,8 @@ const TEXT_MAX: u64 = 40;
 /// How many steps before an entry is read its index is compared with the number of entries, and how many of those are asked about.
 const BOUND_STEPS: usize = 64;
 const ENTRIES_MAX: u64 = 256;
+/// Of how many entries of an array that was filled before the window it is searched for what wrote them.
+const SEARCHES_MAX: usize = 2;
 
 /// A number of a text that a value was made of. `input` stands for it among the value's inputs: the text in memory, the step that had the number, and which bits of the
 /// register it left it in the value was made of. `word`: the bytes of that register. `code`: the text is the code's own, and `optimised`: so is what calculated with it, code
@@ -37,11 +39,18 @@ struct Had { digits: Digits, addr: u64, text: String, code: bool, optimised: boo
 #[derive(Clone)]
 pub(super) enum Array { Copied { of: Option<Place> }, Constants { of: Option<String> }, Values { of: Option<String> } }
 
+/// What is known of an array. Of one that was filled before the window: how many searches it took, and an entry that was copied from a table in the code, with where from and
+/// with what `Array::Copied` says of it. And what that is by the steps that made the table's address, as each entry of one copy has the same.
+#[derive(Default)]
+struct Filled { searches: usize, copied: Option<(u64, u64, Option<Place>)>, homes: HashMap<Vec<(usize, u64)>, Option<Place>> }
+
 /// The steps that the traces of one value end at, by their step in the landmark.
 #[derive(Default)]
 pub(super) struct Numbers {
     /// The loads of the entries of arrays, with the address that the place of the array was loaded from.
     pub arrays: HashMap<u64, (Array, Option<u64>)>,
+    /// The arrays, by where they are.
+    filled: HashMap<i128, Filled>,
     had: HashMap<u64, Had>,
     /// The bytes that also went into the value some other way.
     not: HashSet<u64>,
@@ -236,38 +245,50 @@ impl Exec {
             Some((w.k(i), Live { reg: Reg::X(r), lo: 0, hi: size.into() }, entry))
         }).collect();
         for (k, live, entry) in &found {
-            let array = if entry.in_code { Array::Copied { of: None } } else { self.array_of(w, *k, *live)? };
+            let array = if entry.in_code { Array::Copied { of: None } } else { self.array_of(w, *k, *live, numbers.filled.entry(entry.at()).or_default())? };
             numbers.arrays.insert(*k, (array, entry.pointer));
         }
         Ok(!found.is_empty())
     }
 
-    /// How the array was filled that the load at `load` read an entry of, into `live`.
-    fn array_of(&mut self, w: &mut Window, load: u64, live: Live) -> Result<Array, String> {
+    /// How the array was filled that the load at `load` read an entry of, into `live`. `filled`: what is known of it.
+    fn array_of(&mut self, w: &mut Window, load: u64, live: Live, filled: &mut Filled) -> Result<Array, String> {
         let (size, step) = (live.hi, &w.steps[w.at(load)]);
         let Some(addr) = effective_address(&decode(step.word), &step.x) else { return Ok(Array::Values { of: None }) };
         let t = self.trace(w, load + 1, &[live])?;
         let before = matches!(t.inputs[..], [i] if (w.k(i.at), i.addr, i.size) == (load, addr, size));
-        let copied = if before { self.copied_before(w, load, addr, size)? } else { self.copied(w, &t)? };
+        let copied = if before { self.copied_before(w, load, addr, size, filled)? } else { self.copied(w, &t, filled)?.map(|(_, of)| of) };
         if let Some(of) = copied { return Ok(Array::Copied { of }); }
         let i = w.at(load);
         let of = self.owner_of(w, i, addr)?;
         Ok(if is_of_constants(w, i, addr, size) { Array::Constants { of } } else { Array::Values { of } })
     }
 
-    /// Where the address of a table in the code was made that `t`, a trace, ends at, with nothing computed on the way. `None` where it does not, and `Some(None)` where nothing
-    /// says which function has the table.
-    fn copied(&mut self, w: &mut Window, t: &Trace) -> Result<Option<Option<Place>>, String> {
+    /// The entry of a table in the code that `t`, a trace, ends at, with nothing computed on the way: its address, and where that of the table was made. `None` where it does
+    /// not, and `Some((_, None))` where nothing says which function has the table.
+    fn copied(&mut self, w: &mut Window, t: &Trace, filled: &mut Filled) -> Result<Option<(u64, Option<Place>)>, String> {
         let [input] = t.inputs[..] else { return Ok(None) };
         if t.end != End::Done || !slice::arithmetic(&w.steps, t).is_empty() { return Ok(None); }
         let at = w.k(input.at);
         let (address, what) = self.address(w, at, &Numbers::default())?;
         if what != Address::Literal || !self.unwritten(w, at, input.addr, input.size)? { return Ok(None); }
-        Ok(Some(self.home(w, at, Some(&address.bases))?.of))
+        let bases: Vec<(usize, u64)> = address.bases.iter().map(|&i| (w.n, w.k(i))).collect();
+        if let Some(of) = filled.homes.get(&bases) { return Ok(Some((input.addr, of.clone()))); }
+        let of = self.home(w, at, Some(&address.bases))?.of;
+        filled.homes.insert(bases, of.clone());
+        Ok(Some((input.addr, of)))
     }
 
-    /// The same of the `size` bytes at `addr`, which were last written before the window.
-    fn copied_before(&mut self, w: &Window, k: u64, addr: u64, size: u64) -> Result<Option<Option<Place>>, String> {
+    /// The same of the `size` bytes at `addr`, which were last written before the window, without the address.
+    fn copied_before(&mut self, w: &mut Window, k: u64, addr: u64, size: u64, filled: &mut Filled) -> Result<Option<Option<Place>>, String> {
+        // The table has the same beside the entry that is known to be a copy: a search would only say so again.
+        if let Some((to, from, of)) = &filled.copied {
+            let from = from.wrapping_add(addr.wrapping_sub(*to));
+            let there = self.read_there(w, &[(k, addr, size), (k, from, size)]);
+            if there.is_ok_and(|there| there[0] == there[1]) && self.unwritten(w, k, from, size)? { return Ok(Some(of.clone())); }
+        }
+        if filled.searches == SEARCHES_MAX { return Ok(None); }
+        filled.searches += 1;
         let Ok(lw) = self.written_before(w.n, k, addr, size) else { return Ok(None) };
         let (Some((n, k)), Some(thread), Some("store")) = (position_of(&lw), thread_of(&lw), crate::explain::get_str(&lw, "kind")) else { return Ok(None) };
         let (step, word) = self.step_here(thread)?;
@@ -275,7 +296,8 @@ impl Exec {
         let (k0, steps) = self.chase_window(n as usize, k, thread)?;
         let mut w = Window { n: n as usize, thread, k0, steps, short: None, unwritten: HashMap::new() };
         let t = self.trace(&mut w, k, &[live])?;
-        self.copied(&mut w, &t)
+        let copied = self.copied(&mut w, &t, filled)?;
+        Ok(copied.map(|(from, of)| { filled.copied = Some((addr, from, of.clone())); of }))
     }
 
     /// The function whose array the load at step `i` read: its own where the entry is in its frame, or else the one that stored the entry.
