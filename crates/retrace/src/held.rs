@@ -109,7 +109,8 @@ impl Exec {
         Ok(wide.unwrap_or(f))
     }
 
-    /// The same of a send in this recording, `sent`: the bytes at its source, and the last write to them before it, `before`.
+    /// The same of a send in this recording, `sent`: the bytes at its source, and the last write to them before it, `before`. Where that one was
+    /// looked for with others beside them, what it left says nothing of these, and only the bytes at the source do.
     pub(super) fn held_at_send<'a>(&mut self, sent: &J, before: &J, held: impl Into<Kept<'a>>) -> Result<(), String> {
         let held = held.into();
         let held = if get(sent, "whole") == Some(&J::Bool(false)) { held.first(1) } else { held };
@@ -121,7 +122,8 @@ impl Exec {
             self.reseek(n as usize, 0)?;
             there = self.sess().read_mem(addr, held.bytes.len());
         }
-        if leaves(before, held) && there.is_some_and(|there| held.is(&there)) { Ok(()) } else { Err(MAY_NOT_BE.into()) }
+        let of_more = get_str(before, "value_after").is_some_and(|after| after.len() > 2 * held.bytes.len());
+        if (of_more || leaves(before, held)) && there.is_some_and(|there| held.is(&there)) { Ok(()) } else { Err(MAY_NOT_BE.into()) }
     }
 
     /// The `len` bytes at `addr` that the instruction at the cursor loads, and how many steps it took to have them. A page of a system library is in memory
@@ -298,6 +300,9 @@ mod tests {
         assert!(not_held(e.held_at_send(&sent(last + 4, true), &right, &VALUE)), "another place");
         assert!(not_held(e.held_at_send(&sent(last, true), &wrong, &VALUE)), "another write");
         assert_eq!(e.held_at_send(&sent(last + 4, false), &before("05"), &OTHER), Ok(()), "of what more than one send sent, the first byte");
+        // Of the last write to more bytes than are followed, only what lay there says that they were sent.
+        assert_eq!(e.held_at_send(&sent(last, true), &wrong, &VALUE[..4]), Ok(()));
+        assert!(not_held(e.held_at_send(&sent(last + 4, true), &wrong, &VALUE[..4])));
         // Through the report of the read that got it. Another program's send is in another recording, where this one's memory says nothing.
         let read = |kind: &str, sent: J| J::Obj(vec![("kind", J::Str(kind.into())), ("value_after", J::Str("0000000005000000".into())), ("sent", sent), ("sender_last_write", right.clone())]);
         assert_eq!(e.holds(&read("received", sent(last, true)), &VALUE), Ok(()));

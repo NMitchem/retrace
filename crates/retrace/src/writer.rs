@@ -148,6 +148,19 @@ pub(super) fn of_the_low(lw: J, later: Option<(u64, u64)>, size: u64, read: u64)
     }
 }
 
+/// `read`, a read of bytes that a program sent, for the number `held` of which only the first byte is followed on.
+pub(super) fn first_of(read: J, held: &mut Kept, less: &mut Option<Less>) -> J {
+    let of = vec![("first_byte_of", J::UInt(held.bytes.len() as u64))];
+    (*held, *less) = (held.first(1), Some(Less::First));
+    J::Obj(overlay(match read { J::Obj(v) => v, _ => Vec::new() }, of))
+}
+
+/// Whether one line of the program made both the last write `lw` to a number and the one before it to the others of its bytes.
+fn by_one_line(lw: &J) -> bool {
+    let line = |lw: &J| crate::explain::own_copy(lw).map(|by| ["function", "file", "line", "thread"].map(|key| get_of(&by, key).cloned()));
+    get_of(lw, "rest").and_then(line).is_some_and(|rest| line(lw) == Some(rest))
+}
+
 /// Whether the write `lw` changed other bits of the bytes that the bits `held` lie in.
 fn changed_beside(lw: &J, held: Kept) -> bool {
     let bytes = |key| crate::explain::get_str(lw, key).and_then(crate::explain::bytes_of_hex);
@@ -225,6 +238,72 @@ impl Exec {
         if ends { return Ok(None); }
         let part = Bytes::of(self.each_wrote((n, k), at, addr, held)?.iter().map(|b| b.0));
         Ok((part.count() < size).then_some(part))
+    }
+
+    /// `found`, what `last_to` says of the number `held` at `addr` before `at`, and why the chase ends at it. A store to what can lie above the number did not write
+    /// it, where nothing says how many of the bytes are its own: the last write to fewer that hold it is looked for then, and `held` and `less` are those. One that
+    /// wrote only some of a number's own bytes is named with the one that wrote the others.
+    pub(super) fn all_of(&mut self, at: (usize, u64), addr: u64, mut found: (J, Option<Bytes>), held: &mut Kept, less: &mut Option<Less>) -> Result<(J, Option<String>), String> {
+        let (read, mut later) = (held.bytes.len() as u64, None);
+        for fewer in held.fewer() {
+            if found.1.is_none() { break; }
+            later = later.or(position_of(&found.0));
+            (*held, *less) = (held.first(fewer as usize), Some(Less::Whole(fewer)));
+            found = self.last_to(at, addr, *held)?;
+        }
+        match found {
+            (lw, None) => Ok((of_the_low(lw, later, held.bytes.len() as u64, read), None)),
+            (lw, Some(part)) => self.in_parts(lw, part, addr, *held)?.map(|lw| (lw, Some(IN_PARTS.to_string()))).ok_or_else(|| NOT_COVERED.into()),
+        }
+    }
+
+    /// `read`, a read of what a program sent whose recording this is, for the number `held` of it: with the last write to that before the send, as `all_of` has it, and
+    /// why the chase ends at it. The one that `last-write` found asked about as many bytes as a watchpoint holds, which can be more than the number has, or fewer, so it
+    /// can be of what lies beside the number, or of a part of it. Where only the first byte is followed on, that is in `read` and in `less`.
+    pub(super) fn across_send(&mut self, mut read: J, held: &mut Kept, less: &mut Option<Less>) -> Result<(J, Option<String>), String> {
+        let Some((sent, before)) = get_of(&read, "sent").cloned().zip(get_of(&read, "sender_last_write").cloned()) else { return Ok((read, None)) };
+        let Some(((n, _), addr)) = position_of(&sent).zip(address_of(&sent, "source_address")) else { return Ok((read, None)) };
+        if held.bytes.len() > 1 && !sent_together(&sent, held.bytes.len() as u64) {
+            // What lies above the number can be a 0: it is followed as with anything else there.
+            match held.fewer().into_iter().find(|&fewer| fewer > 1 && sent_together(&sent, fewer)) {
+                Some(fewer) => (*held, *less) = (held.first(fewer as usize), Some(Less::Whole(fewer))),
+                None => read = first_of(read, held, less),
+            }
+        }
+        if held.bytes.len() > 8 || self.wrote_all(&before, addr, *held)? { return Ok((read, None)); }
+        self.budget.borrow().may_search()?;
+        self.park_before_event(n as usize)?;
+        let at = (self.n, self.k);
+        // As the search for `before` was: where that write is itself a read of what was sent, the chase crosses there next.
+        let was = std::mem::replace(&mut self.nested, true);
+        let mut found = self.last_to(at, addr, *held).and_then(|found| self.all_of(at, addr, found, held, less));
+        // Three bytes, or five to seven, one line stores in parts too, and so does a copy of the library's. That line is named with the first of them, which is followed on.
+        if !held.bytes.len().is_power_of_two() && found.as_ref().is_ok_and(|(lw, parts)| parts.is_some() && by_one_line(lw)) {
+            read = first_of(read, held, less);
+            found = self.last_to(at, addr, *held).map(|(lw, _)| (lw, None));
+        }
+        self.nested = was;
+        found.map(|(lw, parts)| (J::Obj(overlay(match read { J::Obj(v) => v, _ => Vec::new() }, vec![("sender_last_write", lw)])), parts))
+    }
+
+    /// Whether `lw`, the last write to so many bytes at `addr` as its `value_after` has, is that to all of `held` there, and did not only put them back.
+    fn wrote_all(&mut self, lw: &J, addr: u64, held: Kept) -> Result<bool, String> {
+        use crate::explain::{bytes_of_hex, get_str};
+        let bytes = |key| get_str(lw, key).and_then(bytes_of_hex).unwrap_or_default();
+        let (size, before, after) = (held.bytes.len(), bytes("value_before"), bytes("value_after"));
+        // Of the others, a later write can be the last.
+        if after.len() < size { return Ok(false); }
+        let (Some("store"), Some((n, k)), Some(thread)) = (get_str(lw, "kind"), position_of(lw), thread_of(lw)) else {
+            // What came through a stream is told by the first of the bytes that were asked about.
+            return Ok(after.len() == size && (get_of(lw, "received").is_some() || get_of(lw, "sent").is_some()));
+        };
+        self.cmd_goto(n as usize, k, &mut std::io::sink())?;
+        let (step, word) = self.step_here(thread)?;
+        let step = Step { word: word.unwrap_or(0), ..step };
+        if !matches!(decode(step.word), Insn::Store { .. }) { return Ok(true); }
+        if (0..size).any(|i| held.mask(i) != 0 && slice::stored(&step, addr + i as u64, 1).is_none()) { return Ok(false); }
+        let same = before.iter().zip(&after).take(size).all(|(before, after)| before == after);
+        Ok(!same || !matches!(self.what_it_did((n as usize, k), thread, addr, held), Ok(Did::PutBack(_))))
     }
 
     /// Which of the bytes `held` at `addr` the write `lw` wrote, the last to them before `(n, k)`, where that is not all.
@@ -379,6 +458,20 @@ mod tests {
         // The number did not come through a stream though what lies before it did, and the read did not write all of it.
         assert_eq!(from(&[(0, read("syscall", None)), (1, read("syscall", None))]), (call.clone(), None));
         assert_eq!(from(&[]), (call, None));
+    }
+
+    /// Two stores of one line, or of a copy of the library's that it called, and those of two lines. The library's own code is no line of the program's.
+    #[test]
+    fn one_line_of_the_program_can_make_both_stores_of_a_number() {
+        let at = |function: &str, file: &str, line: u64| vec![("function", J::Str(function.into())), ("file", J::Str(file.into())), ("line", J::UInt(line))];
+        let store = |at: Vec<(&'static str, J)>, thread: u64, under: Vec<J>| J::Obj([at, vec![("found", J::Bool(true)), ("kind", J::Str("store".into())), ("thread", J::UInt(thread)), ("frames", J::Arr(under))]].concat());
+        let own = |line, thread| store(at("app::put", "/w/app.rs", line), thread, vec![]);
+        let copy = |line| store(at("alloc::vec::push", "/lib/rustlib/vec.rs", 9), 0, vec![J::Obj(at("alloc::vec::push", "/lib/rustlib/vec.rs", 9)), J::Obj(at("app::put", "/w/app.rs", line))]);
+        let both = |last: J, rest: J| match last { J::Obj(v) => by_one_line(&J::Obj(overlay(v, vec![("rest", rest)]))), _ => unreachable!() };
+        assert_eq!([both(own(7, 0), own(7, 0)), both(copy(7), copy(7)), both(copy(7), own(7, 0))], [true; 3]);
+        assert_eq!([both(own(7, 0), own(8, 0)), both(own(7, 0), own(7, 1)), both(copy(7), copy(8))], [false; 3]);
+        let library = || store(at("alloc::vec::push", "/lib/rustlib/vec.rs", 9), 0, vec![]);
+        assert!(!both(library(), library()) && !by_one_line(&own(7, 0)));
     }
 
     #[test]

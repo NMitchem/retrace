@@ -22,6 +22,13 @@ fn explained(program: &str, args: &[&str]) -> (String, serde_json::Value) {
 fn said_of(program: &str, args: &[&str]) -> (String, serde_json::Value) {
     let (run, trace) = util::record_dynamic_args(program, args);
     assert_eq!(run.code, 101, "the assert fails: {}", run.stderr);
+    let said = said_in(&trace);
+    std::fs::remove_file(&trace).unwrap();
+    said
+}
+
+/// What `explain` says of the recording `trace`, as `said_of` has it.
+fn said_in(trace: &std::path::Path) -> (String, serde_json::Value) {
     let debug = |extra: &[&str]| {
         let mut args = vec!["debug", trace.to_str().unwrap()];
         args.extend_from_slice(extra);
@@ -31,7 +38,6 @@ fn said_of(program: &str, args: &[&str]) -> (String, serde_json::Value) {
     };
     let text = debug(&["--script", "explain"]);
     let json: serde_json::Value = serde_json::from_str(debug(&["--json", "--script", "explain"]).lines().next().unwrap()).unwrap();
-    std::fs::remove_file(&trace).unwrap();
     (text, json["panics"][0]["operand"].clone())
 }
 
@@ -373,6 +379,53 @@ fn a_number_received_at_an_odd_place_was_sent_from_its_own_place() {
         for (number, tag) in [("305419896", "2"), ("16843009", "1")] {
             let (text, _) = said_of(program, &["tagged", number, tag]);
             assert!(text.contains("received from ") && names(&text, "PUT_NUMBER") && !names(&text, "PUT_TAG"), "{program} {number} {tag}\n{text}");
+        }
+    }
+}
+
+/// The length of a packet was sent with the packet's number above it, which another line had stored after it. That line wrote nothing of the length. It was named for
+/// it where the number is 0, with the length as `value after`, and with a 5 there was no answer. The same of a pipe, and of a relay between two sockets.
+#[test]
+fn a_number_of_three_bytes_that_was_sent_was_not_written_by_the_line_that_stored_the_byte_above_it() {
+    for program in BUILDS {
+        for (mode, above, sends) in [("packetsent", "0", 1), ("packetsent", "5", 1), ("packetpiped", "0", 1), ("packetrelayed", "0", 2)] {
+            let (text, _) = said_of(program, &[mode, "70001", above]);
+            assert!(!names(&text, "PUT_SEQ"), "{program} {mode} {above}\n{text}");
+            assert_eq!(text.matches("received from ").count(), sends, "{program} {mode} {above}\n{text}");
+            assert!(names(&text, "PUT_THREE"), "{program} {mode} {above}\n{text}");
+        }
+    }
+}
+
+/// The same where another program sent it, whose own recording says who wrote it.
+#[test]
+fn a_number_of_three_bytes_that_another_program_sent_was_not_written_by_the_line_that_stored_the_byte_above_it() {
+    for (i, program) in BUILDS.into_iter().enumerate() {
+        for above in ["0", "5"] {
+            let dir = std::env::temp_dir().join(format!("retrace-beside-{}-{i}-{above}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let trace = dir.join("root.retrace");
+            let run = util::run_bounded(util::bin(), &["record", "--children", "-o", trace.to_str().unwrap(), program, "packetfrom", "70001", above], &[], 300);
+            assert_eq!(run.code, Some(101), "the assert fails: {}", run.stderr);
+            let (text, _) = said_in(&trace);
+            assert!(text.contains("in that recording: sent by ") && !names(&text, "PUT_SEQ"), "{program} {above}\n{text}");
+            assert!(names(&text, "PUT_THREE"), "{program} {above}\n{text}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+}
+
+/// A number whose halves two lines wrote, and that was sent as one. The line that wrote the upper half was named as if it had written the number.
+#[test]
+fn a_number_that_was_sent_after_two_lines_wrote_it_names_both() {
+    for program in BUILDS {
+        for (numbers, value) in [(["4", "0", "0"], "5"), (["4", "1", "0"], "4294967301")] {
+            let (text, origin) = explained(program, &[&["halvessent"], &numbers[..]].concat());
+            assert!(text.contains("received from ") && origin["stopped"] == "it was written in parts", "{program} {value}\n{text}");
+            let store = |lw: &serde_json::Value| (lw["line"].as_u64(), lw["part"]["bytes"].clone());
+            let last = &origin["last_write"];
+            assert_eq!(store(last), (Some(marker_line("SET_HIGH")), serde_json::json!([4, 5, 6, 7])), "{program} {value}\n{text}");
+            assert_eq!(store(&last["rest"]), (Some(marker_line("SET_LOW")), serde_json::json!([0, 1, 2, 3])), "{program} {value}\n{text}");
         }
     }
 }
