@@ -2174,6 +2174,16 @@ pub fn held(steps: &[Step], trace: &Trace, n: &Num, place: u32, of: Of) -> Optio
     places.iter().max_by_key(|p| p.bits).filter(|one| places.iter().all(|p| same_place(&p.held, &one.held))).map(|one| HeldIn { near, ..*one })
 }
 
+/// The last step that put two numbers together, bits of both of which are in the value that `trace` is of. `None` where they were one before that: one step had made
+/// both and left the same number, or they lay side by side in memory.
+pub fn put_together(steps: &[Step], trace: &Trace) -> Option<usize> {
+    let kept = trace.trail.iter().take_while(|i| trace.kept.contains(i)).count();
+    let bits = |i: &usize| trace.parts.get(i).map_or(0, |bits| bits.count_ones());
+    let left = |i: usize| destination(steps[i].word).zip(steps.get(i + 1)).map(|(reg, after)| after.x[usize::from(reg)] & low(8 * width_of(steps[i].word) as u32));
+    let of_one = |join: &usize| match trace.trail.get(kept) { Some(i) => bits(i) >= bits(join) && left(*i) == left(*join), None => trace.inputs.len() == 1 };
+    trace.trail[..kept].iter().copied().find(|i| trace.joins.contains(i)).filter(|j| !of_one(j))
+}
+
 /// The step that made the value which `trace` is of, where arithmetic did: the one that wrote the register the value was in, or, where that step was handed the
 /// value in another register and only passed it on by the code (`passed_on`), the one that wrote that register, and so on back. `None` where no step computed
 /// the value, and for one that is not in the low bytes of a general register.
@@ -2184,13 +2194,9 @@ pub fn held(steps: &[Step], trace: &Trace, n: &Num, place: u32, of: Of) -> Optio
 /// some bits of a longer number made another number of it.
 pub fn maker(steps: &[Step], trace: &Trace) -> Option<usize> {
     let kept = trace.trail.iter().take_while(|i| trace.kept.contains(i)).count();
-    // Two parts that are both followed are a number only from where they were put together, or, where some bits of that were taken out after, from there. One step can have
-    // made both: a number that was taken apart was one before that, and that step left the same number.
-    let bits = |i: &usize| trace.parts.get(i).map_or(0, |bits| bits.count_ones());
-    let left = |i: usize| destination(steps[i].word).zip(steps.get(i + 1)).map(|(reg, after)| after.x[usize::from(reg)] & low(8 * width_of(steps[i].word) as u32));
-    let of_one = |join: &usize| trace.trail.get(kept).is_some_and(|i| bits(i) >= bits(join) && left(*i) == left(*join));
-    if let Some(j) = trace.trail[..kept].iter().position(|i| trace.joins.contains(i)).filter(|&j| !of_one(&trace.trail[j])) {
-        return Some(trace.trail[..j].iter().rfind(|i| trace.taken.iter().any(|t| t.at == **i && t.of(steps).is_some())).copied().unwrap_or(trace.trail[j]));
+    // Two parts that are both followed are a number only from where they were put together, or, where some bits of that were taken out after, from there.
+    if let Some(j) = put_together(steps, trace) {
+        return Some(trace.trail.iter().take_while(|i| **i > j).filter(|i| trace.taken.iter().any(|t| t.at == **i && t.of(steps).is_some())).last().copied().unwrap_or(j));
     }
     let made = trace.trail.get(kept).copied();
     if let Some(j) = made.filter(|j| kept > 0 && trace.aside.contains(j)) { return Some(j); }

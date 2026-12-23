@@ -931,9 +931,12 @@ fn a_number_that_was_put_together_of_two_was_made_there() {
         assert_eq!(a.steps(), ["computed 852688 from 10, 20"], "{build}: {}", a.text());
         assert_eq!(a.line_said("852688 was computed from 2 values at "), marker_line(CUTS, "JOINED"), "{build}: {}", a.text());
         let Some(a) = explained(program, "across") else { return };
-        assert_eq!(a.steps().len(), 1, "{build}: {}", a.text());
-        assert!(a.steps()[0].starts_with("computed 53293 from 10, "), "{build}: {}", a.text());
-        assert_eq!(a.line_said("53293 was computed from 2 values at "), marker_line(CUTS, "ACROSS"), "{build}: {}", a.text());
+        // The debug build takes them out of the whole, and the optimised one puts the two together in the place that they have afterwards.
+        let whole = build == "debug";
+        assert_eq!(a.steps().len(), if whole { 2 } else { 1 }, "{build}: {}", a.text());
+        assert!(a.steps().last().unwrap().starts_with(if whole { "computed 852688 from 10, 20" } else { "computed 53293 from 10, " }), "{build}: {}", a.text());
+        if whole { assert_eq!(a.line_said("53293 is bits 4 to 31 of 852688 at "), marker_line(CUTS, "ACROSS"), "{}", a.text()); }
+        assert_eq!(a.line_said(if whole { "852688 was computed from 2 values at " } else { "53293 was computed from 2 values at " }), marker_line(CUTS, "ACROSS"), "{build}: {}", a.text());
     }
 }
 
@@ -942,7 +945,22 @@ fn a_number_that_was_put_together_of_two_was_made_there() {
 fn an_unsigned_byte_in_a_signed_number_is_shown_without_a_sign() {
     for (build, program) in BOTH_CUTS {
         let Some(a) = explained(program, "positive") else { return };
-        assert_eq!(a.steps().last().unwrap(), "computed 191 from 9, 9", "{build}: {}", a.text());
-        assert!(!a.text().contains("-65"), "{build}: {}", a.text());
+        assert_eq!(a.steps(), if build == "debug" { vec!["part 191", "computed 447 from 9, 9"] } else { vec!["computed 191 from 9, 9"] }, "{build}: {}", a.text());
+        // A multiplication by 257 has its low byte from the low byte of the other factor, and that can be shown as -46.
+        let Some(a) = explained(program, "repeated") else { return };
+        assert!(a.text().contains("213 is the low byte of 54741 at ") && !a.steps().iter().any(|s| s.contains('-')), "{build}: {}", a.text());
+    }
+}
+
+/// A colour of three numbers, and eight bits from the middle of two of them: they are of the colour, which the program had, and not of as many of its bits as reach up to them.
+#[test]
+fn bits_across_two_fields_of_a_word_are_said_to_be_of_the_word() {
+    for (build, program) in BOTH_CUTS {
+        let Some(a) = explained(program, "green") else { return };
+        // Without optimisation the shift and the mask are two steps.
+        let (steps, said) = if build == "debug" { (vec!["part 67", "part 820803"], "820803 is bits 4 to 31 of 13132850 at ") } else { (vec!["part 67"], "67 is bits 4 to 11 of 13132850 at ") };
+        assert_eq!(a.steps(), [steps, vec!["computed 13132850 from 200, 100, 50"]].concat(), "{build}: {}", a.text());
+        assert_eq!(a.line_said(said), marker_line(CUTS, "GREEN"), "{build}: {}", a.text());
+        assert_eq!(a.line_said("13132850 was computed from 3 values at "), marker_line(CUTS, "COLOUR"), "{build}: {}", a.text());
     }
 }

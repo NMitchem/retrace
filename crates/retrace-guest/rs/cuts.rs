@@ -55,6 +55,7 @@
 //   cuts midpoint 18, of 11 and 25 (MIDPOINT)
 //   cuts rotated  40, 5 turned by 3 bits (ROTATED)
 //   cuts dotted   167772423, the four numbers of a text in the code (DOTTED)
+//   cuts repeated 213, the low byte (REPEATED) of 213 * 257 (DOUBLED), as an i32
 use std::hint::black_box;
 
 #[repr(C)] #[derive(Clone, Copy)] struct Sum { all: u64, other: u64 }
@@ -150,6 +151,8 @@ impl Rgb {
     for c in s.bytes() { if c == b'.' { all = all << 8 | n; n = 0; } else { n = n * 10 + u32::from(c - b'0'); } }
     all << 8 | n // DOTTED
 }
+#[inline(never)] fn doubled(n: &u32) -> u32 { (*n + 3) * 257 } // DOUBLED
+#[inline(never)] fn repeated(n: &u32) -> i32 { doubled(n) as u8 as i32 } // REPEATED
 static PRICES: [u64; 4] = [30, 41, 85, 12];
 static PACKS: [u32; 3] = [257, 515, 772];
 #[inline(never)] fn packed(kind: &usize) -> u32 { (black_box(PACKS[*kind]) & 0xff) * 3 } // PACKED
@@ -216,6 +219,7 @@ fn main() {
         "midpoint" => { let n = black_box(midpoint(11, 25)); pause(); assert_eq!(n, 5, "the middle"); return }
         "rotated" => { let n = black_box(rotated(5, 3)); pause(); assert_eq!(n, 80, "the turned one"); return }
         "dotted" => { let n = black_box(dotted(black_box("10.0.1.7"))); pause(); assert_eq!(n, 5, "the address"); return }
+        "repeated" => { let n = black_box(210u32); pause(); let n = black_box(repeated(&n)); pause(); assert_eq!(n, 5, "the byte"); return }
         _ => panic!("no such mode: {}", mode),
     };
     let row = black_box(row);
