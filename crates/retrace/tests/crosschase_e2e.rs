@@ -1157,13 +1157,13 @@ fn masked(build: Build) {
 #[test] fn a_step_that_changes_nothing_says_nothing_in_the_debug_build() { masked(Build::Debug); }
 #[test] fn a_step_that_changes_nothing_says_nothing_in_the_optimised_build() { masked(Build::Optimised); }
 
-/// The steps that say nothing are counted all the same.
+/// The steps that say nothing are counted all the same. Each stores the word that the number is in with the number unchanged, and is not named.
 #[test]
 fn a_number_handed_on_more_often_than_the_limit_stops_and_says_so() {
     let Some((run, steps)) = alone("masked 10", Build::Optimised) else { return };
     assert!(steps.is_empty(), "{steps:?}");
     assert_eq!(stopped(run), "it was copied more than 8 times");
-    assert_eq!(run.text.iter().filter(|l| l.starts_with("retrace:   last write: ")).count(), 9, "the first, and one for each time:\n{}", run.text.join("\n"));
+    assert_eq!(run.text.iter().filter(|l| l.starts_with("retrace:   last write: ")).count(), 1, "the last of them:\n{}", run.text.join("\n"));
 }
 
 /// 201 is written as the lower half of a 64-bit number, then the upper half, and then 1 is added to it. The last write to the eight bytes that the sum read is

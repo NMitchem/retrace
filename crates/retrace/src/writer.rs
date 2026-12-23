@@ -90,7 +90,7 @@ impl Exec {
                 Did::Nothing => { self.holds(&lw, held)?; (n, k) = (wn as usize, wk); }
             }
         }
-        Err(format!("the word it is in was written more than {CHASE_HOPS} times with it unchanged"))
+        Err(format!("it was copied more than {CHASE_HOPS} times"))
     }
 
     /// What `last-write` says of the line of a store that wrote more than was asked about, for a search that asked about more than the bits `held` of the bytes at
@@ -133,7 +133,9 @@ impl Exec {
                 Err(End::Done) => return Ok(some),
                 Err(End::Window(_)) if k0 == 0 => return Err("the value came from before the last system call".into()),
                 Err(End::Window(_)) => self.grow_window(n, thread, &mut k0, &mut steps)?,
-                Err(_) => return Err(if held.all() { MAY_NOT_BE } else { MAY_SHARE }.into()),
+                // Its register had all of the value, whatever that is from: the chase from the store ends where this did, and says why.
+                Err(_) if held.all() => return Ok(some),
+                Err(_) => return Err(MAY_SHARE.into()),
             }
         }
     }

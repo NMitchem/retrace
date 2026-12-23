@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::bits::low;
+use crate::a64::{decode, Insn};
 use crate::explain::Step;
 use crate::made::{self, Given, Made, Num, Source, Value, Why, Word};
 use crate::slice::{self, address_seed, trace_back, trace_by_code, trace_some, Bits, Cause, Constant, Take, End, Held, Input, Live, Of, OfWord, Part, Trace};
@@ -979,7 +980,8 @@ impl Exec {
                 Err(why) => { refused.get_or_insert(why); continue }
             };
             let whole = match (crate::explain::get_str(&found, "kind"), sizes.last()) {
-                (Some("store") | None, _) => true,
+                (None, _) => true,
+                (Some("store"), _) => f.cut.is_some() || self.stored_by_one(&found, addr, size)?,
                 // How much a system call wrote is not known here: it wrote the value when the fewest bytes that hold it have the same last write.
                 (Some(_), Some(&least)) if least < size => match self.written_before(n, k, addr, least) {
                     Ok(l) => position_of(&l) == position_of(&found),
@@ -992,6 +994,16 @@ impl Exec {
             refused = Some("the store does not cover the value".into());
         }
         Err(refused.unwrap_or_else(|| bug("no size to look for a write by")))
+    }
+
+    /// Whether one register of the store `lw` wrote all of the `size` bytes at `addr`: a pair can have written half of them with each. One that `decode` does
+    /// not know is taken to have.
+    fn stored_by_one(&mut self, lw: &J, addr: u64, size: u64) -> Result<bool, String> {
+        let (Some((n, k)), Some(thread)) = (position_of(lw), thread_of(lw)) else { return Ok(true) };
+        self.cmd_goto(n as usize, k, &mut std::io::sink())?;
+        let (step, word) = self.step_here(thread)?;
+        let step = Step { word: word.unwrap_or(0), ..step };
+        Ok(!matches!(decode(step.word), Insn::Store { .. }) || slice::stored(&step, addr, size).is_some())
     }
 
     /// Where the number `n` was held, whose digit at `place` the store at `end` wrote from `live`, and the step that made the character. A character that the
