@@ -1274,6 +1274,23 @@ mod tests {
             let w = steps(&[made, 0x9260_7d28, 0x2a0a_03ea, 0xaa0a_0109, 0xf900_0009], |i, x| (x[8], x[9], x[10]) = (x8, [0, x8 | 7, x8 | 7, x8 | 7, x8 | 5][i], 5));
             assert_eq!(super::walk(&w, 4, 0x7004, 4, &mut Vec::new()), Ok((expected, 4)), "{asm}");
         }
+        // ldr x10, [x8]; add x3, x10, #1; <up>; <down>; str x9, [x0]. A number is as it was where it is taken down by as much as it was put up. The 5 that is taken
+        // out of 0x50000, which a mask left, or out of 5 << 16 by 8, is no step's before.
+        for (up, down, word, value, expected, asm) in [
+            (0xd370_bc63u32, 0xd350_fc69u32, 5u64 << 16, 5u64, Walk::Computed { at: 1 }, "lsl x3, x3, #16; lsr x9, x3, #16"),
+            (0x9270_bc63, 0xd350_fc69, 0x5_0000, 5, Walk::Unclear { at: 3 }, "and x3, x3, #0xffffffffffff0000; lsr x9, x3, #16"),
+            (0xd370_bc63, 0xd348_fc69, 5 << 16, 5 << 8, Walk::Unclear { at: 3 }, "lsl x3, x3, #16; lsr x9, x3, #8"),
+        ] {
+            let sum = if up == 0x9270_bc63 { 0x5_1234 } else { 5 };
+            let w = steps(&[0xf940_010a, 0x9100_0543, up, down, 0xf900_0009], |i, x| (x[10], x[3], x[9]) = (sum - 1, [0, 0, sum, word, word][i], if i > 3 { value } else { 0 }));
+            assert_eq!(super::walk(&w, 4, 0x7000, 4, &mut Vec::new()), Ok((expected, 4)), "{asm}");
+        }
+        // Of constants alone: movz x10, #0x8001, lsl #16; movz x11, #4; mul x3, x10, x11, a number whose upper half is 2, or add w3, w10, #1, above which are zeros of
+        // its own; then lsr x9, x3, #32; str x9, [x0]
+        for (made, after, expected, asm) in [(0x9b0b_7d43u32, 0x2_0004_0000u64, Walk::Computed { at: 3 }, "mul x3, x10, x11"), (0x1100_0543, 0x8001_0001, Walk::Computed { at: 2 }, "add w3, w10, #1")] {
+            let w = steps(&[0xd2b0_002a, 0xd280_008b, made, 0xd360_fc69, 0xf900_0009], |i, x| (x[10], x[11], x[3], x[9]) = (0x8001_0000, 4, if i > 2 { after } else { 0 }, if i > 3 { after >> 32 } else { 0 }));
+            assert_eq!(super::walk(&w, 4, 0x7000, 4, &mut Vec::new()), Ok((expected, 4)), "{asm}");
+        }
         // Four bits of a byte that was read, which can be a number of their own or a part of one: ldrb w3, [x8]; ubfx w9, w3, #4, #4; str w9, [x0]. And of a sum.
         for (made, word, expected) in [(0x3940_0103u32, 0x5304_1c69u32, Walk::Unclear { at: 2 }), (0x3940_0103, 0x1200_0c69, Walk::Unclear { at: 2 }), (0x9100_0543, 0xd344_1c69, Walk::Computed { at: 2 })] {
             let w = steps(&[0xf940_010a, made, word, 0xb900_0009], |i, x| (x[10], x[3], x[9]) = (0x52, if i > 1 { 0x53 } else { 0 }, if i > 2 { if word == 0x1200_0c69 { 3 } else { 5 } } else { 0 }));
