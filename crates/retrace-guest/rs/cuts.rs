@@ -104,6 +104,8 @@
 //   cuts fragment 4485 again, of which a mask takes 13 bits (FRAGMENT) after its bytes are in their own order: that is all of it
 //   cuts pair2    4485 again, which is stored as two bytes and put together from them (PAIR2)
 //   cuts c_byte0  -56, the lowest byte of the sum of two numbers that were read from text, in C (CBYTE in c/cuts_c.c); c_byte2 the same in optimised C
+//   cuts c_next0  8080, one more than a port (CNEXT), written and read in network order by C's `htons` and `ntohs`; c_plus0 8100, of two (CPLUS); c_size0 4485, the lowest two bytes
+//                 of a sum in four (CSIZE); c_raw0 42015, that 8100 as the bytes lie in network order (CFILL); c_next2 and so on the same in optimised C
 //   cuts brighter 42, twice a 21 (BRIGHTER), which goes into a word below two zeros (RGBWORD): the three come in one register
 //   cuts nexthost 22, one more than a 21 (HOSTADD), as the last of four bytes, the others of which are 0 (HOSTWORD)
 //   cuts topwords 5, which a line made of 17 and 4 (WORDS4), and which is taken out of a word that another number had no bits in the place of (TOPWORDS)
@@ -122,6 +124,10 @@
 //   cuts angle16  330, of -30 (ANGLE16)
 //   cuts angle16m the same of -30 in memory
 //   cuts wrapped8 205, of -51 (WRAPPED8)
+//   cuts turn2    167, of 5 and 7 that come by one load (TURN2)
+//   cuts turn17   585105410, of 70000 that is turned by hand (TURN17)
+//   cuts turn33   the same of a number of 8 bytes (TURN33)
+//   cuts mixed3   645, of 5, 60 and 700 by an exclusive or (MIXED3), which are members of 4, 8 and 20 bits of one word (PACKED20)
 //   cuts lowest   201, the low byte (LOWEST) of a sum (AGAIN), where the number that the sum is one more than has the same upper byte
 //   cuts lowest2  the same of a sum that is not checked (AGAIN2)
 //   cuts byteof   -56, the low byte of a sum (BYTEOF) of 300 and 156, which come from text
@@ -408,12 +414,22 @@ impl Rgba {
 #[inline(never)] fn tenths16(n: u16) -> i32 { (i32::from(n) + 1) / 10 } // TENTHS16
 #[inline(never)] fn angle16(h: i32) -> u16 { (h + 360) as u16 } // ANGLE16
 #[inline(never)] fn wrapped8(step: i32) -> u8 { (step + 256) as u8 } // WRAPPED8
+#[inline(never)] fn turn2(t: [u32; 2]) -> u32 { t[0].rotate_left(5) ^ t[1] } // TURN2
+#[inline(never)] fn turn17(x: u32) -> u32 { (x << 17) | (x >> 15) } // TURN17
+#[inline(never)] fn turn33(x: u64) -> u64 { (x << 33) | (x >> 31) } // TURN33
+#[inline(never)] fn packed20(v: &[u32; 3]) -> u32 { v[0] & 15 | (v[1] & 255) << 4 | v[2] << 12 } // PACKED20
+#[inline(never)] fn mixed3(w: u32) -> u32 { (w & 15) ^ (w >> 4 & 255) ^ (w >> 12) } // MIXED3
 struct Header { len: u16, id: u32 }
 #[inline(never)] fn again2(n: u32) -> u32 { n.wrapping_add(1) } // AGAIN2
 struct Signed { byte: i8, two: i16 }
 #[inline(never)] fn byte_of_sum(s: &mut Signed, v: &[i32; 2]) { s.byte = (v[0] + v[1]) as i8; } // BYTEOF
 #[inline(never)] fn from_text(text: &str) -> i32 { let Ok(n) = black_box(text).parse() else { panic!("a number") }; pause(); n }
 extern "C" { fn c_byte0(p: *mut i8, x: i32, y: i32); fn c_byte2(p: *mut i8, x: i32, y: i32); }
+#[repr(C)] struct Addr { family: u16, port: u16, ip: u32 }
+extern "C" {
+    fn c_next0(p: *const u16) -> u16; fn c_plus0(p: *const u16) -> u16; fn c_size0(p: *const u32) -> u16; fn c_fill0(a: *mut Addr, port: u16); fn c_port0(a: *const Addr) -> u16; fn c_raw0(a: *const Addr) -> u16;
+    fn c_next2(p: *const u16) -> u16; fn c_plus2(p: *const u16) -> u16; fn c_size2(p: *const u32) -> u16; fn c_fill2(a: *mut Addr, port: u16); fn c_port2(a: *const Addr) -> u16; fn c_raw2(a: *const Addr) -> u16;
+}
 #[inline(never)] fn lowest(h: &mut Header) { h.len = u16::from(h.len as u8); } // LOWEST
 static PRICES: [u64; 4] = [30, 41, 85, 12];
 static PACKS: [u32; 3] = [257, 515, 772];
@@ -556,6 +572,18 @@ fn main() {
             let n = black_box(if mode == "wirelast" { wire_last(&wire) } else { wire_high(&wire) as u32 }); pause(); assert_eq!(n, 5, "a part of {}", wire); return
         }
         "backward" => { let v = black_box(70_000u32); pause(); let b = black_box(again(v).to_le_bytes()); let n = black_box(backward(&b)); pause(); assert_eq!(n, 5, "the number"); return }
+        "c_next0" | "c_plus0" | "c_size0" | "c_raw0" | "c_next2" | "c_plus2" | "c_size2" | "c_raw2" => {
+            let (ports, sizes, mut a) = (black_box([8079u16, 21]), black_box([70_000u32, 21]), black_box(Addr { family: 2, port: 1, ip: 1 })); pause();
+            let (ports, sizes) = (ports.as_ptr(), sizes.as_ptr());
+            unsafe {
+                match mode.as_str() {
+                    "c_next0" => c_fill0(&mut a, c_next0(ports)), "c_plus0" | "c_raw0" => c_fill0(&mut a, c_plus0(ports)), "c_size0" => c_fill0(&mut a, c_size0(sizes)),
+                    "c_next2" => c_fill2(&mut a, c_next2(ports)), "c_plus2" | "c_raw2" => c_fill2(&mut a, c_plus2(ports)), _ => c_fill2(&mut a, c_size2(sizes)),
+                }
+            }
+            let a = black_box(&a); let n = unsafe { match mode.as_str() { "c_raw0" => c_raw0(a), "c_raw2" => c_raw2(a), m if m.ends_with('0') => c_port0(a), _ => c_port2(a) } };
+            let n = black_box(n); pause(); assert_eq!(n, 5, "the port of {} at {}", a.family, a.ip); return
+        }
         "c_byte0" | "c_byte2" => {
             let (x, y, mut byte) = (from_text("300"), from_text("156"), black_box(1i8)); unsafe { if mode == "c_byte0" { c_byte0(&mut byte, x, y) } else { c_byte2(&mut byte, x, y) } } pause();
             let n = black_box(&byte); assert_eq!(*n as i32, 5, "the byte"); return
@@ -576,6 +604,10 @@ fn main() {
         "angle16" => { let n = black_box(angle16(-30)); pause(); assert_eq!(n, 5, "the angle"); return }
         "angle16m" => { let h = black_box(-30i32); pause(); let n = black_box(angle16(*black_box(&h))); pause(); assert_eq!(n, 5, "the angle"); return }
         "wrapped8" => { let n = black_box(wrapped8(-51)); pause(); assert_eq!(n, 5, "the step"); return }
+        "turn17" => { let x = black_box(70000u32); pause(); let n = black_box(turn17(x)); pause(); assert_eq!(n, 5, "the turn"); return }
+        "turn33" => { let x = black_box(5_000_000_000u64); pause(); let n = black_box(turn33(x)); pause(); assert_eq!(n, 5, "the turn"); return }
+        "turn2" => { let t = black_box([5u32, 7]); pause(); let n = black_box(turn2(t)); pause(); assert_eq!(n, 5, "the turn"); return }
+        "mixed3" => { let v = black_box([5u32, 60, 700]); let w = black_box(packed20(&v)); pause(); let n = black_box(mixed3(w)); pause(); assert_eq!(n, 9, "the mix"); return }
         "lowest" | "lowest2" => {
             let v = black_box(456u32); pause();
             let n = if mode == "lowest" { again(v) } else { again2(v) };

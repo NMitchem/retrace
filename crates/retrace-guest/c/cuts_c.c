@@ -1,4 +1,5 @@
 // M67: numbers that C cuts, for the modes of rs/cuts.rs whose names begin with `c_`. Built twice: `-g -O0`, and `-g -O2` with `-DFAST`, where the names end in 2.
+#include <arpa/inet.h>
 #include <stdint.h>
 #ifdef FAST
 #define F(name) name##2
@@ -7,3 +8,12 @@
 #endif
 
 void F(c_byte)(int8_t *p, int x, int y) { *p = x + y; } // CBYTE
+
+// A port in network order, as a socket's address has it: `htons` and `ntohs` of the SDK turn the two bytes by `x << 8 | x >> 8` where the compiler does not optimise.
+struct c_addr { uint16_t family, port; uint32_t ip; };
+uint16_t F(c_next)(const uint16_t *p) { return *p + 1; } // CNEXT
+uint16_t F(c_plus)(const uint16_t *p) { return p[0] + p[1]; } // CPLUS
+uint16_t F(c_size)(const uint32_t *p) { return p[0] + p[1]; } // CSIZE
+void F(c_fill)(struct c_addr *a, uint16_t port) { a->port = htons(port); } // CFILL
+uint16_t F(c_port)(const struct c_addr *a) { return ntohs(a->port); }
+uint16_t F(c_raw)(const struct c_addr *a) { return a->port; }

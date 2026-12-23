@@ -506,8 +506,10 @@ fn texts_of(seen: &[Seen]) -> &[Seen] {
     match seen.iter().rposition(|s| s.block.is_some()) { Some(i) => &seen[i..=i], None => seen }
 }
 
-/// Whether a source file is the Rust distribution's or a dependency's, and not the program's.
-fn of_a_library(file: &str) -> bool { ["/rustc/", "/rustlib/", "/.cargo/registry/", "/.cargo/git/"].iter().any(|dir| file.contains(dir)) }
+/// Whether a source file is the Rust distribution's, a dependency's, or a header of Apple's SDK or of the compiler, as `htons` of C has its shifts in, and not the program's.
+fn of_a_library(file: &str) -> bool {
+    ["/rustc/", "/rustlib/", "/.cargo/registry/", "/.cargo/git/", ".sdk/usr/", ".xctoolchain/usr/", "/CommandLineTools/usr/"].iter().any(|dir| file.contains(dir))
+}
 
 /// Whether the function of `frame` is the program's own, by its symbol: its image, and `source`, the file the function itself is in, where that is known, and
 /// its name where it is not. A method of a primitive (`<u16>::from_str_radix`, `<str>::parse`, `<[u8]>::to_vec`) has no crate in its name.
@@ -547,6 +549,19 @@ fn bytes_read(f: &Followed, constants: &[Constant], bases: &HashMap<usize, Vec<u
 fn by_branches(f: &Followed, made: &Made) -> bool {
     let beside = |g: &Given| matches!(g.source, Source::Constant { .. }) && made::le(&g.bytes) != Some(f.word());
     f.is_text() && match made { Made::From(g) => beside(g), Made::Several(all) => all.iter().all(beside), _ => false }
+}
+
+/// Which of the `size` bytes that one load read are the number that the bits `own` are a piece of, where it was used in several: the first of them and how many. They are the
+/// fewest, of a size that a number has, that hold it, that the pieces `some` fill and whose edge none of `all` crosses. One load can have read two numbers; and the lowest 15
+/// bits of 70000 and the next fill two bytes too, where `x << 17 | x >> 15` turned it.
+fn fewest(own: u64, some: &[u64], all: &[u64], size: u64) -> Option<(u64, u64)> {
+    let filled = some.iter().fold(0, |all, bits| all | bits);
+    [1u64, 2, 4, 8].into_iter().filter(|n| *n <= size).find_map(|n| {
+        let from = u64::from(own.trailing_zeros() / 8) / n * n;
+        let bits = if from + n <= size { low(8 * n as u32) << (8 * from) } else { 0 };
+        let whole = |piece: &u64| piece & bits == 0 || piece & !bits == 0;
+        (bits != 0 && own & !bits == 0 && bits & !filled == 0 && all.iter().all(whole)).then_some((from, n))
+    })
 }
 
 /// `value` in the JSON, and `as_signed`, where nothing tells whether the number has a sign and it would be below 0.
@@ -724,6 +739,12 @@ impl Exec {
         let bytes = &met.word.to_le_bytes()[..met.size as usize];
         let of = |kept: u32| Word::new(bytes, Bits { first: met.first, width: kept }, met.signed.then_some(true), false);
         let Some(word) = of(met.kept) else { return Ok(Another::None) };
+        // `x << 8 | x >> 8` in 4 bytes has one of the 2 bytes twice: the cast that leaves it out cuts nothing of the number, and the 4 bytes are none.
+        if met.first == 0 && met.kept < 64 && met.word >> met.kept != 0 {
+            let again = met.word >> met.kept;
+            let t = slice::trace_bits(&w.steps, met.from, met.reg, low(met.bits));
+            if again == f.word() & low(64 - again.leading_zeros()) && t.trail.first().is_some_and(|i| t.joins.contains(i)) { return Ok(Another::None); }
+        }
         // A load left out what lies beside a member, of which fewer bits are followed than it has.
         if met.at == cuts::At::LaterLoad && met.first == 0 && met.kept > f.width() && !f.is_all_of(met.word & low(met.kept), met.kept) { return Ok(Another::None); }
         // What was kept, with its sign in more bits, is another number than that, which the step made of it.
@@ -1771,17 +1792,51 @@ impl Exec {
                 let (addr, size) = word_of(&input);
                 let place = |i: &Input, cut: Bits| cut.mask() << (8 * (i.addr - addr));
                 let pieces: Vec<Input> = s.inputs.iter().map(|(i, _)| *i).filter(|i| i.at == input.at && word_of(i) == (addr, size)).collect();
+                let (own, some) = (place(&input, cut), pieces.iter().filter_map(|i| Some(place(i, i.cut?))).collect::<Vec<_>>());
+                let all: Vec<u64> = pieces.iter().map(|i| place(i, i.cut.unwrap_or(Bits { first: 0, width: 8 * i.size as u32 }))).collect();
+                // Whole bytes can be members of a struct that lie side by side.
+                let fewest = fewest(own, &some, &all, size).filter(|_| pieces.len() > 1 && !cut.is_bytes()).map(|(from, n)| (addr + from, n));
+                // Fewer bytes than were read are no number where what was read was written as one.
+                if fewest.is_some_and(|(_, n)| n < size) && self.written_as((w.n, w.k(input.at)), (addr, size), own, 64)? == cuts::How::One { continue; }
+                let (all_of_it, (addr, size)) = (fewest.is_some(), fewest.unwrap_or((addr, size)));
+                let place = |i: &Input, cut: Bits| cut.mask() << (8 * (i.addr - addr));
+                let pieces: Vec<Input> = pieces.into_iter().filter(|i| (addr..addr + size).contains(&i.addr)).collect();
                 let there = self.read_there(w, &[(w.k(input.at), addr, size)])?.remove(0);
                 let Some(number) = made::le(&there) else { continue };
-                // Whole bytes can be members of a struct that lie side by side.
-                let all_of_it = pieces.len() > 1 && !cut.is_bytes() && pieces.iter().filter_map(|i| Some(place(i, i.cut?))).fold(0, |all, bits| all | bits) == low(8 * size as u32);
                 if !all_of_it && !slice::calculated_with(&w.steps, &s.trace, input.at, (number, size)) { continue; }
-                // What was only turned is one number to the code that turned it.
-                let turned = all_of_it && !s.trace.trail.iter().any(|&i| slice::calculates(w.steps[i].word));
-                match self.written_as((w.n, w.k(input.at)), (addr, size), place(&input, cut), 64)? { _ if turned => {} cuts::How::One => {} cuts::How::Apart => continue, _ if all_of_it || cut.is_bytes() => continue, _ => {} }
+                // What was only turned is one number to the code that turned it, but not where its bits were put there as members of a bitfield. Code that wasn't optimised turns it by
+                // two shifts, and what the line then makes of that is another matter.
+                let turned = all_of_it && (!s.trace.trail.iter().any(|&i| slice::calculates(w.steps[i].word)) || slice::is_turned(&w.steps, &s.trace, &pieces, (number, size)));
+                // Of several that fill it each can be the one that was put there apart from the others: of the three that `a | b << 4 | c << 12` puts together one can have been longer.
+                let mut hows = Vec::new();
+                for own in std::iter::once(place(&input, cut)).chain(pieces.iter().filter(|piece| all_of_it && **piece != input).filter_map(|piece| Some(place(piece, piece.cut?)))) {
+                    hows.push(self.written_as((w.n, w.k(input.at)), (addr, size), own, 64)?);
+                    if hows.contains(&cuts::How::Apart) { break; }
+                }
+                if hows.contains(&cuts::How::Apart) { continue; }
+                match hows[0] { _ if turned => {} cuts::How::One => {} _ if all_of_it || cut.is_bytes() => continue, _ => {} }
                 let all = Input { addr, size, cut: None, ..input };
                 if s.inputs.iter().any(|(i, _)| *i == all) { s.leave_out(&input); } else { s.take_as(&input, all, there); }
                 for piece in pieces.iter().filter(|&piece| all_of_it && *piece != input) { s.leave_out(piece); }
+            }
+            // Several members of a struct that one load read are numbers of their own, and all that it read is none, if the program did not write it as one.
+            let mut read: Vec<(usize, u64, u64)> = words.iter().filter(|(i, (_, _, float))| memory.contains(i) && !float).map(|(i, (addr, size, _))| (i.at, *addr, *size)).collect();
+            read.sort_unstable();
+            read.dedup();
+            for (at, addr, size) in read.into_iter().filter(|_| !f.is_text()) {
+                let of: Vec<Input> = s.inputs.iter().map(|(i, _)| *i).filter(|i| i.at == at && (addr..addr + size).contains(&i.addr)).collect();
+                let whole = |i: &&Input| i.cut.is_none() && i.size < size && i.size.is_power_of_two() && (i.addr - addr).is_multiple_of(i.size);
+                let Some(one) = of.iter().find(whole).filter(|_| of.iter().filter(whole).count() > 1) else { continue };
+                if self.written_as((w.n, w.k(at)), (addr, size), low(8 * one.size as u32) << (8 * (one.addr - addr)), 64)? == cuts::How::One { continue; }
+                s.words.retain(|(source, _)| !matches!(source, Source::Memory(i) if of.iter().filter(whole).any(|of| of == i)));
+                // One of which fewer bits were asked for is all of its bytes where the others are 0 and no other's: the seven bits of a 21 that go on below two members.
+                for input in of.iter().filter(|i| i.cut.is_some()) {
+                    let Some(bytes) = [1u64, 2, 4].into_iter().find(|n| input.addr / n * n + n >= input.addr + input.size).filter(|n| *n < size) else { continue };
+                    let all = Input { addr: input.addr / bytes * bytes, size: bytes, cut: None, ..*input };
+                    if of.iter().any(|i| i != input && i.meets(&all)) { continue; }
+                    let there = self.read_there(w, &[(w.k(at), all.addr, all.size)])?.remove(0);
+                    if s.inputs.iter().any(|(i, value)| i == input && made::le(value) == made::le(&there)) { s.take_as(input, all, there); }
+                }
             }
             // Some bits of a number that went in whole as well are no other number.
             let of_it = |(all, number): &(Input, Vec<u8>), (input, value): &(Input, Vec<u8>)| {
@@ -1834,6 +1889,19 @@ mod tests {
         J::Obj(v)
     }
 
+    /// The bytes of a number that was used in pieces are the fewest that they fill, and none of them goes on beyond those.
+    #[test]
+    fn a_number_that_was_used_in_pieces_is_all_of_its_bytes() {
+        let of = |pieces: &[u64], size| fewest(pieces[0], pieces, pieces, size);
+        // The first of two numbers of 4 bytes, turned left by 5, and the second one too, turned by 3.
+        assert_eq!(of(&[0xf800_0000, 0x07ff_ffff], 8), Some((0, 4)));
+        assert_eq!(of(&[0xe000_0000 << 32, 0x1fff_ffff << 32, 0xf800_0000, 0x07ff_ffff], 8), Some((4, 4)));
+        // Turned left by 17, and by 33 in 8 bytes: the first piece is in 2 bytes, or in 4, that the two fill.
+        assert_eq!([of(&[0x7fff, 0xffff_8000], 4), of(&[0x7fff_ffff, !0 << 31], 8)], [Some((0, 4)), Some((0, 8))]);
+        // One that is not all of a number, and one of which another piece has more than its bytes.
+        assert_eq!([of(&[0x7fff], 4), fewest(0x0f, &[0x0f, 0xf0], &[0x0f, 0xf0, 0xffff], 4)], [None, None]);
+    }
+
     /// A number that was only read, moved or cut has no step that made it, and nothing it could be computed at: without one, `computed from` is not said. The place
     /// where a trace begins stood in for it.
     #[test]
@@ -1861,6 +1929,8 @@ mod tests {
             assert!(is("app::choose", Some(own)) && is("app::choose", None) && is("main", Some("/w/a.c")));
             assert!(!is("app::choose", Some(std)), "a library's generic function, by where it is written");
             assert!(!is("hyper::io::write", Some("/Users/u/.cargo/registry/src/hyper-1/io.rs")) && !is("dep::f", Some("/Users/u/.cargo/git/checkouts/dep/f.rs")));
+            let sdk = "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX27.0.sdk/usr/include/libkern/arm/_OSByteOrder.h";
+            assert!(!is("_OSSwapInt16", Some(sdk)) && !is("_mm_f", Some("/Library/Developer/CommandLineTools/usr/lib/clang/21/include/f.h")) && is("swap", Some("/w/usr/swap.h")));
             assert!(!is("<u16>::from_str_radix", None) && !is("<[u8]>::to_vec", None) && !is("core::fmt::write", None), "by its name, where its file is not known");
             assert!(is("<app::Reply as core::fmt::Display>::fmt", Some(own)) && is("<app::Reply>::new", None));
             assert!(!programs(&frame("write", of_the_instruction, Some("libsystem_kernel.dylib")), Some(own)), "another image");

@@ -2382,6 +2382,19 @@ fn only_zeros(steps: &[Step], trace: &Trace, i: usize, input: &Input) -> bool {
     trace.trail.iter().any(|&j| j > i && zeros(j))
 }
 
+/// Whether the pieces `of` a number of so many bytes were put together again as that number turned round, as `x << 5 | x >> 27` does.
+pub fn is_turned(steps: &[Step], trace: &Trace, of: &[Input], (number, size): (u64, u64)) -> bool {
+    let bits = 8 * size as u32;
+    let by = |left: u64| (1..bits).any(|n| left == (number << n | number >> (bits - n)) & low(bits));
+    trace.trail.iter().filter(|i| moves_bits(steps[**i].word)).any(|&j| {
+        let Some((left, rd)) = result(steps, j).zip(destination(steps[j].word)) else { return false };
+        // All of a number that is the same however it is turned, 0 for one, says nothing.
+        if by(number) || !by(left & low(bits)) { return false; }
+        let t = trace_bits(steps, j + 1, rd, low(bits));
+        t.inputs.len() == of.len() && t.inputs.iter().all(|a| of.iter().any(|b| b.at == a.at && b.is_at(a)))
+    })
+}
+
 /// The inputs that the value was put beside after it had been made (`first_of_moved`): zeros of other numbers, and nothing that it was computed from.
 pub fn put_beside(steps: &[Step], trace: &Trace) -> Vec<Input> {
     let Some((i, (rd, part))) = first_of_moved(steps, trace).and_then(|i| Some((i, destination(steps[i].word).zip(trace.parts.get(&i).copied())?))) else { return vec![] };
@@ -4322,6 +4335,20 @@ mod tests {
         let w = [(0x7940_0028, &[(1u8, 0x9000u64)][..]), (0x1200_1d09, &[(8, 0x4000)]), (0x5308_7d08, &[(9, 0)]), (0x1100_0508, &[(8, 64)]), (0x1200_1d08, &[(8, 65)]), (0x2a09_2108, &[(8, 65)]),
                  (NOP, &[(8, 65)])];
         assert_eq!(maker_of(&w, 32), Some(5));
+    }
+
+    /// ldr w8, [x1]; lsl w9, w8, #5; lsr w10, w8, #27; orr w8, w9, w10; eor w8, w8, #7: all of the 5, turned by 5. By lsr w10, w8, #26 one bit of it is there twice, and a 0 is
+    /// the same however it is turned.
+    #[test]
+    fn two_shifts_turn_a_number_round() {
+        let of = |x: u64, down: u32, by: u32| {
+            let (up, low) = (x << 5 & 0xffff_ffff, x >> by);
+            let w = win(&[(0xb940_0028, &[(1, 0x9000)]), (0x531b_6909, &[(8, x)]), (down, &[(8, x), (9, up)]), (0x2a0a_0128, &[(8, x), (9, up), (10, low)]), (0x5200_0908, &[(8, up | low)]),
+                          (NOP, &[(8, (up | low) ^ 7)])]);
+            let t = trace_back(&w, 5, &[Live { reg: X(8), lo: 0, hi: 4 }]);
+            is_turned(&w, &t, &t.inputs, (x, 4))
+        };
+        assert_eq!([of(5, 0x531b_7d0a, 27), of(0x8000_0005, 0x531b_7d0a, 27), of(0x8000_0005, 0x531a_7d0a, 26), of(0, 0x531b_7d0a, 27)], [true, true, false, false]);
     }
 
     /// ldp w8, w9, [x1]; udiv w8, w8, w9; ldrh w10, [x2]; add w10, w10, #2; orr w8, w10, w8, lsl #12; rev16 w8, w8 twice; lsr w8, w8, #12: the 5 is of 20 and 4, and the 18 that it

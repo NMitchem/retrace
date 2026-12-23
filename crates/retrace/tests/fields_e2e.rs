@@ -1109,6 +1109,9 @@ fn the_last_line_that_changed_a_number_is_said() {
 #[test]
 fn a_number_is_not_made_of_what_it_was_put_beside() {
     for (build, program) in BOTH_CUTS {
+        let Some(a) = explained(program, "brighter") else { return };
+        assert_eq!(a.steps()[0], "computed 42 from 0, 0, 21", "{build}: {}", a.text());
+        assert!(!a.text().contains("4279566336"), "the members of a struct as one number: {build}: {}", a.text());
         for (mode, said) in [("topwords", "topwords"), ("quadwords", "20 was computed from 5, bits 4 to 7 of 80, at ")] {
             let Some(a) = explained(program, mode) else { return };
             if mode == "quadwords" { assert_eq!(a.line_said(said), marker_line(CUTS, "QUADWORDS"), "{build}: {}", a.text()); }
@@ -1157,6 +1160,49 @@ fn an_operand_has_the_sign_and_the_bits_that_the_program_has() {
         let named = "65506, the low 2 bytes of 4294967266 (-30 as i32)";
         assert!(a.text().contains(&format!("330 was computed from {named}")), "{build}: {}", a.text());
         assert!(a.text().contains(&format!("{}, a constant in the code of cuts::main", named.replacen(',', " is", 1))), "{build}: {}", a.text());
+    }
+}
+
+/// Two numbers that one load read are two, also where a line turned one of them and so used it in two pieces.
+#[test]
+fn two_numbers_that_one_load_read_are_two() {
+    for (build, program) in BOTH_CUTS {
+        let Some(a) = explained(program, "turn2") else { return };
+        assert_eq!(sorted(&a.steps()[0]), sorted("computed 167 from 5, 7"), "{build}: {}", a.text());
+        assert_eq!(a.line_said("167 was computed from 2 values at "), marker_line(CUTS, "TURN2"), "{build}: {}", a.text());
+        assert!(!a.text().contains("30064771077"), "the two of them as one number of 8 bytes: {build}: {}", a.text());
+        // One number that was turned by hand is one, though its lowest bits and the others fill fewer bytes than it has.
+        for (mode, value, from, marker) in [("turn17", "585105410", "70000", "TURN17"), ("turn33", "6056184812580896770", "5000000000", "TURN33")] {
+            let Some(a) = explained(program, mode) else { return };
+            assert_eq!(a.steps()[0], format!("computed {value} from {from}"), "{mode} {build}: {}", a.text());
+            assert_eq!(a.line_said(&format!("{value} was computed from ")), marker_line(CUTS, marker), "{mode} {build}: {}", a.text());
+        }
+    }
+}
+
+/// A swap by shifts, as `htons` of C has it in a header of the SDK, leaves the number's low byte above it a second time. The four bytes that it made are no number of the program's,
+/// and the header's line is not one of its lines.
+#[test]
+fn a_port_that_c_put_in_network_order_was_made_by_its_sum() {
+    for (build, program) in BOTH_CUTS {
+        for (mode, start, marker) in [("c_next", "8080 was computed from 8079 at ", "CNEXT"), ("c_plus", "8100 was computed from 2 values at ", "CPLUS"), ("c_size", "4485 was computed from 2 values at ", "CSIZE"),
+                                        ("c_raw", "42015 was computed from 2 values at ", "CFILL")] {
+            for mode in [format!("{mode}0"), format!("{mode}2")] {
+                let Some(a) = explained(program, &mode) else { return };
+                assert_eq!(a.line_said(start), marker_line("c/cuts_c.c", marker), "{mode} {build}: {}", a.text());
+                assert!(!a.text().contains("OSByteOrder.h"), "{mode} {build}: {}", a.text());
+            }
+        }
+    }
+}
+
+/// The members of a bitfield are numbers of their own, also where one load read all of them and only an exclusive or put them together: nobody had 2868165.
+#[test]
+fn the_members_of_a_bitfield_are_not_one_number() {
+    for (build, program) in BOTH_CUTS {
+        let Some(a) = explained(program, "mixed3") else { return };
+        assert_eq!(sorted(&a.steps()[0]), sorted("computed 645 from 5, 60, 700"), "{build}: {}", a.text());
+        assert_eq!(a.line_said("645 was computed from 3 values at "), marker_line(CUTS, "MIXED3"), "{build}: {}", a.text());
     }
 }
 
