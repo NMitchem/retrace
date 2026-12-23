@@ -331,6 +331,16 @@ fn a_number_of_three_bytes_that_came_through_a_socket_is_followed_to_its_sender(
     }
 }
 
+/// Where the line that stored the number wrote the byte above it too, and another line that byte once more, the first of them is the one that the number is from.
+/// Both answers ended with `the store does not cover the value`.
+#[test]
+fn a_number_of_three_bytes_is_followed_from_the_store_that_wrote_more_than_it() {
+    for mode in ["pixel", "shifted"] {
+        let (text, _) = said_of(retrace_guest::BESIDE_O, &[mode, "70001", "0"]);
+        assert!(says(&text, "copied by beside::set_colour ", "COLOUR") && text.contains("parsed from the text \"70001\"") && !names(&text, "ALPHA"), "{mode}\n{text}");
+    }
+}
+
 /// Without line information nothing tells the assert line from another of its function. Every store of the function was said to be one that the assert line itself
 /// made. The store is named by its function, and where the value was computed in another, that is still said.
 #[test]

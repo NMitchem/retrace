@@ -200,7 +200,7 @@ impl Followed {
     /// The sizes the value can be looked for in: `size` bytes, and where nothing says that all of them are the value's, down to the fewest that hold it.
     fn sizes(&self, size: u64) -> Vec<u64> {
         let held = self.bytes();
-        std::iter::once(size).chain([4, 2, 1].into_iter().filter(|&s| s < size && held.of_text.is_some() && held.holds(s))).collect()
+        std::iter::once(size).chain(held.fewer().into_iter().filter(|&s| s < size)).collect()
     }
 
     /// Whether its first `size` bytes are the same number.
@@ -1328,6 +1328,8 @@ impl Exec {
     /// long as those hold the value.
     pub(super) fn wrote(&mut self, n: usize, k: u64, addr: u64, size: u64, f: &mut Followed) -> Result<J, String> {
         let sizes = f.sizes(size);
+        // How much a call wrote is asked of a watch, which holds no three bytes, and none of five to seven.
+        let watched = sizes.iter().copied().rfind(|size| size.is_power_of_two());
         let (read, mut refused, mut later) = (size, None, None);
         if let [only] = sizes[..] {
             // All of these bytes are the value.
@@ -1357,11 +1359,11 @@ impl Exec {
                 Err(why) if why.starts_with(super::TOO_FAR) => return Err(why),
                 Err(why) => { refused.get_or_insert(why); continue }
             };
-            let whole = match (crate::explain::get_str(&found, "kind"), sizes.last()) {
+            let whole = match (crate::explain::get_str(&found, "kind"), watched) {
                 (None, _) => true,
                 (Some("store"), _) => f.cut.is_some() || self.stored_by_one(&found, addr, size)?,
                 // How much a system call wrote is not known here: it wrote the value when the fewest bytes that hold it have the same last write.
-                (Some(_), Some(&least)) if least < size => match self.written_before(n, k, addr, least) {
+                (Some(_), Some(least)) if least < size => match self.written_before(n, k, addr, least) {
                     Ok(l) => position_of(&l) == position_of(&found),
                     Err(why) if why.starts_with(super::TOO_FAR) => return Err(why),
                     Err(_) => false,
@@ -1682,7 +1684,7 @@ mod tests {
         let of = |ty: &str, bytes: &[u8]| Followed { of_text: true, ..Followed::operand(ty, bytes.to_vec(), None) }.sizes(bytes.len() as u64);
         assert_eq!(of("u64", &[201, 0, 0, 0, 0, 0, 0, 0]), [8, 4, 2, 1]);
         assert_eq!(Followed::operand("u64", vec![201, 0, 0, 0, 0, 0, 0, 0], None).sizes(8), [8], "a type says that all of them are its");
-        assert_eq!(of("u64", &[201, 0, 0, 0, 1, 0, 0, 0]), [8], "it needs them all");
+        assert_eq!(of("u64", &[201, 0, 0, 0, 1, 0, 0, 0]), [8, 5], "it needs five of them");
         assert_eq!(of("u64", &[0, 1, 0, 0, 0, 0, 0, 0]), [8, 4, 2]);
         assert_eq!(of("i32", &[0xfb, 255, 255, 255]), [4, 2, 1], "-5 in every width");
         assert_eq!(of("i32", &[201, 0, 0, 0]), [4, 2], "201 is no i8");

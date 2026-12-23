@@ -28,7 +28,7 @@
 //! - `page`, `fraction`: what lies above zeros in a product, that a mask left there or a shift put there, and that is kept in memory.
 //! - `pushed`, `length`: a number that is read from bytes that were stored one by one, the lowest first, or the highest.
 //! - `packet`: the length of a packet, three bytes that another line's number follows, is read with that one as four and masked. `pixel`: the same of the colour of
-//!   a pixel, that is stored as four bytes before the fourth is stored again.
+//!   a pixel, that is stored as four bytes before the fourth is stored again. `shifted`: the same, that two shifts take out of the word.
 //! - `masked`: a word that one line stored is sent through a socket, and its lower three bytes are written as text.
 //! - `parent`: the id of the parent process, which nothing in the program made. `early`, `made`: the same, and a product, each kept in a variable
 //!   before the assert.
@@ -413,6 +413,9 @@ impl Colour {
 #[inline(never)]
 fn colour(p: &u32) -> u32 { *p & 0xff_ffff }
 
+#[inline(never)]
+fn shifted(p: &u32) -> u32 { *p << 8 >> 8 }
+
 extern "C" {
     fn getppid() -> i32;
 }
@@ -600,11 +603,12 @@ fn main() {
         "pushed" => { use std::convert::TryInto; let mut b = Vec::with_capacity(8); push_each(&mut b, v[0]); println!("kept"); assert_eq!(u64::from_le_bytes(b[..8].try_into().unwrap()), 99) }
         "length" => { let mut b = vec![0; 8]; put_length(&mut b, v[0]); println!("kept"); assert_eq!(u16::from_be_bytes([b[0], b[1]]) as usize, 99) }
         "packet" => { let mut b = Vec::with_capacity(8); put_len(&mut b, v[0]); put_seq(&mut b, v[1] as u8); println!("kept"); assert_eq!(length(black_box(&b)).to_string(), "99") }
-        "pixel" => {
+        "pixel" | "shifted" => {
             let mut p = black_box(Colour([0; 4]));
             set_colour(&mut p.0, v[0]);
             set_alpha(&mut p.0, v[1] as u8);
             println!("kept");
+            if mode == "shifted" { assert_eq!(shifted(p.word()).to_string(), "99") }
             assert_eq!(colour(p.word()).to_string(), "99")
         }
         "masked" => {
