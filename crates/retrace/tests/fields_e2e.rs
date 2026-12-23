@@ -792,14 +792,15 @@ fn a_word_that_was_written_in_parts_is_no_number() {
     }
 }
 
-/// The upper part of a number whose lowest bit another line had set: that line changed nothing of the part. What made the number is said of the number, and not of its part.
+/// The upper part of a number whose lowest bit another line had set: that line changed nothing of the part, which was one of the number before that too, and that is said
+/// before what made that number.
 #[test]
 fn the_upper_part_of_a_number_that_was_changed_below_it_is_followed_to_the_number() {
     for (build, program) in BOTH_CUTS {
         let Some(a) = explained(program, "odd") else { return };
-        assert_eq!(a.steps(), ["part 8", "computed 2100 from 700, 3"], "{build}: {}", a.text());
-        assert_eq!(a.lines_of_steps(), [[marker_line(CUTS, "UPPER")], [marker_line(CUTS, "TIMES")]], "{build}: {}", a.text());
-        assert!(a.text().contains("8 is bits 8 to 31 of 2101 at "), "{build}: {}", a.text());
+        assert_eq!(a.steps(), ["part 8", "part 8", "computed 2100 from 700, 3"], "{build}: {}", a.text());
+        assert_eq!(a.lines_of_steps(), [vec![marker_line(CUTS, "UPPER")], vec![], vec![marker_line(CUTS, "TIMES")]], "{build}: {}", a.text());
+        assert!(a.text().contains("8 is bits 8 to 31 of 2101 at ") && a.text().contains("8 is bits 8 to 31 of 2100 in cuts::main\n"), "{build}: {}", a.text());
     }
 }
 

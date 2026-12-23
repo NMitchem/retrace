@@ -63,11 +63,12 @@ pub struct Given { pub source: Source, pub bytes: Vec<u8>, pub shown: String, pu
 pub struct Word { pub value: String, pub size: u64, pub bits: Bits }
 
 impl Word {
-    /// `None` where the word is the same number as the part, which then is all there is to show.
+    /// `None` where the word is the same number as the part, which then is all there is to show. Where nothing says that they have a sign, the lowest 4 bytes of -2 in 8
+    /// bytes are not the number: that can have been 18446744073709551614, and was never 4294967294.
     pub fn new(word: &[u8], bits: Bits, signed: Option<bool>, float: bool) -> Option<Word> {
         let (all, part) = (le(word)?, bits.from(le(word)?));
         let bytes = bits.first == 0 && bits.width.is_multiple_of(8);
-        let same = part == all || bytes && Num::read(&part.to_le_bytes()[..bits.width as usize / 8], signed) == Num::read(word, signed);
+        let same = part == all || signed.is_some() && bytes && Num::read(&part.to_le_bytes()[..bits.width as usize / 8], signed) == Num::read(word, signed);
         (!same || float).then(|| Word { value: show(word, signed, float, false), size: word.len() as u64, bits })
     }
 
@@ -804,6 +805,9 @@ mod tests {
         assert_eq!([of(0xffff_fff4, 4, 1, Some(true)), of(0xffff_fff4, 8, 4, None)], [None, None], "-12 in both, and the same bits with zeros above them");
         assert!(of(0xffff_fff4, 4, 1, Some(false)).is_some(), "244 and 4294967284 are two numbers");
         let five = Word::new(&5u32.to_le_bytes(), Bits { first: 0, width: 3 }, None, false);
+        // Without a sign -2 in 8 bytes is another number than its lowest 4, and 5 is not.
+        assert_eq!((of(!1, 8, 4, None).map(|w| w.said()), of(5, 8, 4, None)), (Some("the low 4 bytes of 18446744073709551614 (-2 as i64)".into()), None));
+        assert_eq!((of(!1, 8, 4, Some(true)), of(!1, 8, 4, Some(false)).map(|w| w.said())), (None, Some("the low 4 bytes of 18446744073709551614".into())));
         assert_eq!(five, None, "5 is all of 5");
     }
 

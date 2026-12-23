@@ -386,7 +386,7 @@ pub fn makes_constant(steps: &[Step], i: usize) -> bool {
         Insn::Mov { rd: Reg::V(_), rm: Reg::X(31), .. } => true,
         _ => false,
     };
-    if zero || vector_constant(w) || is_literal_load(w) || is_base(w) || constant_word(w, step.nzcv) { return true; }
+    if zero || vector_constant(w) || is_literal_load(w) || is_base(w) || constant_word(w, step.nzcv) || completes(steps, i) { return true; }
     // A `movk` continues a constant, and an `add` of an immediate completes an address, by what the register held before it.
     let before = |r: u8| trace_back(steps, i, &[Live { reg: Reg::X(r), lo: 0, hi: 8 }]);
     if is_movk(w) { return before((w & 31) as u8).inputs.is_empty(); }
@@ -450,33 +450,58 @@ pub fn set_in(steps: &[Step], trace: &Trace, i: usize, of: &Whence) -> bool {
 /// extension or a shift right after that; or a division or a long product of it. `wider`: more bits were made of all of it than it has, so that the zeros above it were
 /// used too.
 pub fn signed_by(steps: &[Step], trace: &Trace, at: usize, of: &Whence, wider: bool) -> Option<bool> {
-    if sign_extended_width(steps[at].word).is_some() { return Some(true); }
+    sign_told(steps, trace, at, of).map(|(signed, _)| signed).or(wider.then_some(false))
+}
+
+/// `signed_by` for a number that has a sign, with the width that the instruction took it for: 8 bits for `ldrsb` and `sxtb`.
+pub fn sign_width(steps: &[Step], trace: &Trace, at: usize, of: &Whence) -> Option<u32> { sign_told(steps, trace, at, of).filter(|(signed, _)| *signed).map(|(_, width)| width) }
+
+fn sign_told(steps: &[Step], trace: &Trace, at: usize, of: &Whence) -> Option<(bool, u32)> {
+    // The bytes that a load with a sign read, where step `i` is one.
+    let loads = |i: usize| match decode(steps[i].word) {
+        Insn::Load { regs, .. } if sign_extended_width(steps[i].word).is_some() => laid_out(&regs).first().map(|&(r, _, bytes)| (r, 8 * bytes as u32)),
+        _ => None,
+    };
+    if let Some((_, width)) = loads(at) { return Some((true, width)); }
     let is_of = |t: &Trace| match of {
         Whence::Memory(own) => t.inputs.iter().map(bits_of).any(|b| b.start < own.end && own.start < b.end),
         Whence::Step(at) => t.trail.contains(at) || t.fixed.contains(at) || t.whole.contains(at),
     };
-    for i in trace.passed.iter().map(|t| t.at).chain(trace.trail.iter().copied()).filter(|&i| i > at) {
-        let w = steps[i].word;
+    // It can have been stored on the way, and loaded with its sign for what used it.
+    let used = trace.trail.iter().chain(&trace.fixed).copied().chain(trace.passed.iter().map(|t| t.at)).max().unwrap_or(at);
+    let again = (at + 1..used).find_map(|i| match loads(i)? { (Reg::X(r), width) => is_of(&trace_bits(steps, i + 1, r, low(width))).then_some(width), _ => None });
+    if let Some(width) = again { return Some((true, width)); }
+    // The first that used it knows best: what comes after that has the result.
+    let mut steps_on: Vec<usize> = trace.passed.iter().map(|t| t.at).chain(trace.trail.iter().copied()).filter(|&i| i > at).collect();
+    steps_on.sort_unstable();
+    steps_on.dedup();
+    for i in steps_on {
+        let (w, whole) = (steps[i].word, 8 * width_of(steps[i].word) as u32);
         let of_result = destination(w).map(|rd| trace_bits(steps, i + 1, rd, trace.parts.get(&i).copied().unwrap_or(u64::MAX)));
         if !of_result.is_some_and(|t| is_of(&t)) { continue; }
         let reads = |r: u32, bits: u32| is_of(&trace_bits(steps, i, (r & 31) as u8, low(bits)));
         // sbfm and ubfm: an extension, a field, or a shift right by a number. `lsl` is a ubfm too, and says nothing.
         let (immr, imms) = (w >> 16 & 63, w >> 10 & 63);
         let told = match w >> 23 & 0xff {
-            0b0010_0110 => Some(true),
-            0b1010_0110 if imms + 1 != immr => Some(false),
-            _ if w & 0x7fe0_f800 == 0x1ac0_0800 => Some(w >> 10 & 1 == 1),                       // udiv, sdiv
-            _ if w & 0x7fe0_f800 == 0x1ac0_2000 && w >> 10 & 1 == 1 => Some(false),              // lsrv
-            _ if w & 0x7fe0_fc00 == 0x1ac0_2800 => Some(true),                                   // asrv
-            _ if matches!(w >> 21 & 0x7ff, 0x4d9 | 0x4da) => Some(true),                         // smaddl, smsubl, smulh
-            _ if matches!(w >> 21 & 0x7ff, 0x4dd | 0x4de) => Some(false),                        // umaddl, umsubl, umulh
-            _ if w & 0x1fe0_0000 == 0x0b20_0000 && w >> 15 & 1 == 1 && reads(w >> 16, 8 << (w >> 13 & 3)) => Some(true), // add, sub of sxtb, sxth, sxtw
-            _ if w & 0x1f20_0000 == 0x0b00_0000 && w >> 22 & 3 == 2 && reads(w >> 16, 32) => Some(true), // add, sub of asr
+            0b0010_0110 if imms + 1 == whole || imms < immr => Some((true, whole)),
+            // The sign is the last of the bits that it read, counted from where the number starts.
+            0b0010_0110 => {
+                let start = (0..=imms).find(|b| is_of(&trace_bits(steps, i, (w >> 5 & 31) as u8, 1 << b)));
+                start.map(|start| (true, imms + 1 - start))
+            }
+            0b1010_0110 if imms + 1 != immr => Some((false, whole)),
+            _ if w & 0x7fe0_f800 == 0x1ac0_0800 => Some((w >> 10 & 1 == 1, whole)),              // udiv, sdiv
+            _ if w & 0x7fe0_f800 == 0x1ac0_2000 && w >> 10 & 1 == 1 => Some((false, whole)),     // lsrv
+            _ if w & 0x7fe0_fc00 == 0x1ac0_2800 => Some((true, whole)),                          // asrv
+            _ if matches!(w >> 21 & 0x7ff, 0x4d9 | 0x4da) => Some((true, whole)),                // smaddl, smsubl, smulh
+            _ if matches!(w >> 21 & 0x7ff, 0x4dd | 0x4de) => Some((false, whole)),               // umaddl, umsubl, umulh
+            _ if w & 0x1fe0_0000 == 0x0b20_0000 && w >> 15 & 1 == 1 && reads(w >> 16, 8 << (w >> 13 & 3)) => Some((true, 8 << (w >> 13 & 3))), // add, sub of sxtb, sxth, sxtw
+            _ if w & 0x1f20_0000 == 0x0b00_0000 && w >> 22 & 3 == 2 && reads(w >> 16, 32) => Some((true, whole)), // add, sub of asr
             _ => None,
         };
         if told.is_some() { return told; }
     }
-    wider.then_some(false)
+    None
 }
 
 /// Whether the word puts the bytes of a register in another order: `rev`, `rev16`, `rev32`.
@@ -1588,8 +1613,10 @@ pub struct Constant { pub at: usize, pub value: u64, pub size: u64, pub float: b
 pub struct OfWord { pub value: u64, pub size: u64, pub bits: Bits }
 
 impl OfWord {
-    /// Whether all that it has above the bits are copies of the last of them.
+    /// Whether all that it has above the bits are copies of the last of them, which the compiler put there: `mov w8, #-56` is a byte of 200. In 8 bytes, `mov x8, #-2`, they
+    /// are the program's: a shorter number is made in a `w` register.
     pub fn is_its_sign(&self) -> bool {
+        if self.size > 4 || !matches!(self.bits.width, 8 | 16) { return false; }
         let (up, all) = (self.bits.first + self.bits.width, 8 * self.size as u32);
         self.bits.first == 0 && up < all && self.value >> (up - 1) & low(all - up + 1) == low(all - up + 1)
     }
@@ -1714,6 +1741,16 @@ fn vfp_expand(imm8: u32, double: bool) -> u64 {
     }
 }
 
+/// Whether step `i` is the second instruction of a constant that takes more than two of `movz`, `movn` and `movk`: the compiler makes it by an `orr` of the zero
+/// register, and an `and` or `eor` of that right after it.
+fn completes(steps: &[Step], i: usize) -> bool {
+    let (Some(step), Some(first)) = (steps.get(i), i.checked_sub(1).map(|j| &steps[j])) else { return false };
+    let (w, rd) = (step.word, step.word & 31);
+    let second = matches!(w & 0x7f80_0000, 0x1200_0000 | 0x5200_0000) && w >> 5 & 31 == rd && first.word & 0x7f80_03ff == 0x3200_03e0 | rd;
+    let words = |v: u64, none: u64| (0..width_of(w) / 2).filter(|k| v >> (16 * k) & 0xffff != none).count();
+    second && w >> 31 == first.word >> 31 && step.pc == first.pc + 4 && result(steps, i).is_some_and(|v| words(v, 0) > 2 && words(v, 0xffff) > 2)
+}
+
 /// The constant that step `i` makes and the earlier steps it is made of (a `movk`'s `movz` and `movk`s), when it is the last word
 /// of one.
 fn constant_chain(steps: &[Step], i: usize) -> Option<(Constant, Vec<usize>)> {
@@ -1730,6 +1767,7 @@ fn constant_chain(steps: &[Step], i: usize) -> Option<(Constant, Vec<usize>)> {
     let value = result(steps, i)? & byte_mask(size);
     let made = Constant { at: i, value, size, float: false, place: 0, of: None };
     if constant_word(w, step.nzcv) { return Some((made, Vec::new())); }
+    if completes(steps, i) { return Some((made, vec![i - 1])); }
     if !is_movk(w) { return None; }
     let before = trace_back(steps, i, &[Live { reg: Reg::X(rd), lo: 0, hi: size }]);
     let pure = before.end == End::Done && before.inputs.is_empty() && before.others.is_empty() && before.bases.is_empty()
@@ -4074,6 +4112,20 @@ mod tests {
         // movz x0, #0xffff; movk x0, #0xffff, lsl #16; movk x0, #1, lsl #32; movk x0, #2, lsl #48
         let long = [(0xd29fffe0u32, &[][..]), (0xf2bfffe0, &[(0, 0xffff)]), (0xf2c00020, &[(0, 0xffff_ffff)]), (0xf2e00040, &[(0, 0x1_ffff_ffff)]), (NOP, &[(0, 0x0002_0001_ffff_ffff)])];
         assert_eq!(constants_of(&long, X(0), 8), vec![constant(3, 0x0002_0001_ffff_ffff, 8)]);
+        // The lowest 4 bytes of mov w9, #-2 are all of it, and the lowest one is a u8 of 254. Those of mov x9, #-2 are of a number of 8 bytes.
+        let minus = |word, v, hi| constants_of(&[(word, &[]), (NOP, &[(9, v)])], X(9), hi)[0].of.map(|of| (of.value, of.is_its_sign()));
+        assert_eq!([minus(0x1280_0029, 0xffff_fffe, 4), minus(0x1280_0029, 0xffff_fffe, 1)], [None, Some((0xffff_fffe, true))]);
+        assert_eq!(minus(0x9280_0029, !1, 4), Some((!1, false)));
+        // No type has 5 bits: those of mov w9, #-13 in a bitfield are of -13.
+        assert!(!OfWord { value: 0xffff_fff3, size: 4, bits: Bits { first: 0, width: 5 } }.is_its_sign());
+        // orr x9, xzr, #0x300000003; eor x9, x9, #0x1fffffff8: one constant too, which takes more than two of `movz`, `movn` and `movk`. The program's 5 ^ 3 is of two.
+        let folded = [(0xb200_07e9u32, &[][..]), (0xd27d_7529, &[(9, 0x3_0000_0003)]), (NOP, &[(9, 0x2_ffff_fffb)])];
+        assert_eq!(constants_of(&folded, X(9), 8), vec![constant(1, 0x2_ffff_fffb, 8)]);
+        assert_eq!(constants_of(&folded, X(9), 1).iter().map(|c| (c.at, c.value)).collect::<Vec<_>>(), [(1, 251)]);
+        assert!(makes_constant(&win(&folded), 1));
+        // orr w8, wzr, #7; eor w8, w8, #3
+        let two = [(0x3200_0be8u32, &[][..]), (0x5200_0508, &[(8, 7)]), (NOP, &[(8, 4)])];
+        assert_eq!(constants_of(&two, X(8), 4).first(), Some(&constant(0, 7, 4)));
         // fmov d0, #7.0: the bits of the float, marked
         let float = constants_of(&[(0x1e639000, &[]), (NOP, &[])], Reg::V(0), 8);
         assert_eq!(float, vec![Constant { at: 0, value: 7.0f64.to_bits(), size: 8, float: true, place: 0, of: None }]);
@@ -6603,6 +6655,16 @@ mod tests {
         // mov w8, #-5; sdiv w0, w8, w9: one of the code's
         let w = win(&[(0x1280_0088, &[]), (0x1ac9_0d00, &[(8, 0xffff_fffb), (9, 5)]), (NOP, &[])]);
         assert_eq!(signed_by(&w, &trace_back(&w, 2, &[Live { reg: X(0), lo: 0, hi: 4 }]), 0, &Whence::Step(0), false), Some(true));
+        // Half of an i16 in the optimised build, ldrh w8, [x1]; add w8, w8, w8, lsr #15; sxth w8, w8; lsr w0, w8, #1: the last shift is of the sum.
+        assert_eq!(told(0x7940_0028, &[0x0b48_3d08, 0x1300_3d08, 0x5301_7d00], 2, true), Some(true));
+        // A constant that was stored as a byte and loaded with its sign, mov w8, #236; strb w8, [x1]; ldrsb w8, [x1]; sub w0, w8, #1; and one that was loaded without
+        let kept = |load: u32| win(&[(0x5280_1d88, &[(1, 0x9000)]), (0x3900_0028, &[(8, 236)]), (load, &[]), (0x5100_0500, &[(8, if load == 0x39c0_0028 { 0xffff_ffec } else { 236 })]), (NOP, &[])]);
+        let width = |w: &[Step]| sign_width(w, &trace_back(w, 4, &[Live { reg: X(0), lo: 0, hi: 4 }]), 0, &Whence::Step(0));
+        assert_eq!([width(&kept(0x39c0_0028)), width(&kept(0x3940_0028))], [Some(8), None]);
+        // sxtb w8, w8 of it, and sbfx w8, w8, #1, #7: the last bit of the byte is the sign in both
+        let of = |word: u32| win(&[(0x5280_1d88, &[]), (word, &[(8, 236)]), (0x5100_0500, &[(8, 0xffff_ffec)]), (NOP, &[])]);
+        let width = |w: &[Step]| sign_width(w, &trace_back(w, 3, &[Live { reg: X(0), lo: 0, hi: 4 }]), 0, &Whence::Step(0));
+        assert_eq!([width(&of(0x1300_1d08)), width(&of(0x1301_1d08))], [Some(8), Some(8)]);
     }
 
     #[test]
