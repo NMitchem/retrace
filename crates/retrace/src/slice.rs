@@ -537,19 +537,31 @@ fn sign_told(steps: &[Step], trace: &Trace, at: usize, of: &Whence) -> Option<(b
 pub fn turns_round(w: u32) -> bool { w & 0x7fff_0000 == 0x5ac0_0000 && matches!(w >> 10 & 63, 1..=3) }
 
 /// The bytes that the `bits` of `reg` are, just before step `end`, where an instruction turned them round: each one's place in memory, in the order in which the number
-/// has them, the highest first. The word that was turned round is a number that nobody wrote. Bytes above them that are the code's zeros are not listed.
+/// has them, the highest first. The word that was turned round is a number that nobody wrote. Bytes above them that are the code's zeros, or copies of the number's
+/// sign, are not listed.
 pub fn turned(steps: &[Step], end: usize, reg: u8, bits: u64) -> Option<Vec<Input>> {
     let all = Bits::of(bits);
     if bits == 0 || !all.first.is_multiple_of(8) || !all.width.is_multiple_of(8) { return None; }
     let (mut of, mut round) = (Vec::<Input>::new(), false);
+    // The byte of memory whose last bit the bytes above the number are copies of.
+    let mut sign = None;
     for i in (0..all.width / 8).rev() {
         let t = trace_bits(steps, end, reg, 0xff << (all.first + 8 * i));
         if t.end != End::Done || !t.others.is_empty() || !t.compared.is_empty() || constants(steps, &t).iter().any(|c| c.value != 0 || !of.is_empty()) { return None; }
         if t.inputs.is_empty() && of.is_empty() { continue; }
+        let extends = |i: usize| steps[i].word & 0x7f80_0000 == 0x1300_0000;
+        match t.inputs.as_slice() {
+            [bit] if of.is_empty() && bit.width() == 1 && bit.span().0 % 8 == 7 && t.trail.iter().all(|&i| t.kept.contains(&i) || extends(i) || turns_round(steps[i].word)) => {
+                if sign.is_some_and(|sign| sign != bit.span().0 / 8) { return None; }
+                sign = Some(bit.span().0 / 8);
+                continue;
+            }
+            _ => {}
+        }
         if t.trail.iter().any(|i| !t.kept.contains(i) && !turns_round(steps[*i].word)) { return None; }
         round |= t.trail.iter().any(|i| turns_round(steps[*i].word));
         match t.inputs.as_slice() {
-            [input] if input.width() == 8 && input.span().0.is_multiple_of(8) => of.push(Input { addr: (input.span().0 / 8) as u64, size: 1, float: false, cut: None, ..*input }),
+            [input] if input.width() == 8 && input.span().0.is_multiple_of(8) && (!of.is_empty() || sign.is_none_or(|sign| sign == input.span().0 / 8)) => of.push(Input { addr: (input.span().0 / 8) as u64, size: 1, float: false, cut: None, ..*input }),
             _ => return None,
         }
     }
@@ -6805,6 +6817,8 @@ mod tests {
         // ldrh w8, [x1]; rev w8, w8; lsr w8, w8, #16; and rev16 w8, w8: two bytes, and zeros above them
         assert_eq!(places(&win_of(0x7940_0028, 0x5ac0_0908, &[0x5310_7d08]), low(32)), Some(vec![(0, 1), (1, 1)]));
         assert_eq!(places(&win_of(0x7940_0028, 0x5ac0_0508, &[]), low(16)), Some(vec![(0, 1), (1, 1)]));
+        // and w8, w8, #0xffffff, and sbfx w8, w8, #0, #24: the three bytes that are left of it
+        for cut in [0x1200_5d08, 0x1300_5d08] { assert_eq!(places(&win_of(0xb940_0028, 0x5ac0_0908, &[cut]), low(32)), Some(vec![(1, 1), (2, 1), (3, 1)]), "{cut:#x}"); }
         // Turned round twice it is in order again, a word that was loaded is one, and one that something was added to is another number.
         assert_eq!(places(&win_of(0xb940_0028, 0x5ac0_0908, &[0x5ac0_0908]), low(32)), None);
         assert_eq!(places(&win_of(0xb940_0028, NOP, &[]), low(32)), None);

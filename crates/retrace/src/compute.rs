@@ -1525,8 +1525,9 @@ impl Exec {
                     s.words.extend(Word::new(&word, bits, f.signed_as(word.len()), *float).map(|word| (Source::Memory(all), word)));
                 }
             }
-            if let (Reg::X(reg), 0, None, What::Number) = (live.reg, live.lo, &f.cut, &f.what) {
-                let of = slice::turned(&w.steps, w.at(end), reg, low(f.width())).unwrap_or_default();
+            if let (Reg::X(reg), 0, What::Number) = (live.reg, live.lo, &f.what) {
+                let bits = f.cut.as_ref().map_or(low(f.width()), |(_, bits)| low(bits.width) << bits.first);
+                let of = slice::turned(&w.steps, w.at(end), reg, bits).unwrap_or_default();
                 let bytes = self.read_there(w, &of.iter().map(|i| (w.k(i.at), i.addr, 1)).collect::<Vec<_>>())?;
                 s.turned = of.into_iter().zip(bytes).map(|(i, bytes)| Given { source: Source::Memory(i), shown: made::show(&bytes, Some(false), false, false), bytes, expected: false }).collect();
             }

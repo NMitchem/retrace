@@ -830,6 +830,20 @@ fn a_number_that_a_mask_took_out_takes_nothing_from_the_field_above_it() {
     }
 }
 
+/// A length of three bytes, the highest first, that is read with the byte before it and masked: it is made of its own three. The number that the mask took it out of was
+/// one of the program's. In the optimised build one instruction turned the bytes round and nothing says that they were a number.
+#[test]
+fn a_number_in_three_bytes_that_were_turned_round_is_made_of_those() {
+    for (build, program) in BOTH_CUTS {
+        let Some(a) = explained(program, "length") else { return };
+        let steps = a.steps();
+        assert_eq!((steps.first(), steps.last()), (Some(&"formatted 300".into()), Some(&"computed 300 from 0, 1, 44".into())), "{build}: {}", a.text());
+        assert_eq!(steps.len(), if build == "debug" { 3 } else { 2 }, "{build}: {}", a.text());
+        assert_eq!(a.text().contains("300 is the low 3 bytes of 117440812 at "), build == "debug", "{build}: {}", a.text());
+        assert!(a.lines_of_steps()[1..].iter().all(|lines| lines[..] == [marker_line(CUTS, "LENGTH")]), "{build}: {}", a.text());
+    }
+}
+
 /// The numbers of an array that is written in the code are what a sum over it is made of, whether a `for` loop goes through them or an iterator counts up to each. It was
 /// said to be made of the 0 that the sum starts with. An optimised build adds them up itself.
 #[test]
