@@ -857,7 +857,6 @@ impl Exec {
                 Ok(Turn::On { n: w.n, k: w.k(input.at), addr: byte, size: 1 })
             }
             Made::From(given) => {
-                if let Some(end) = self.one_more(went, out)? { return Ok(end); }
                 // A number that the code has in memory went through none of the program's, and `changed_at` asks each step whether it is of it.
                 let trail = if s.through.len() == s.trace.inputs.len() || matches!(given.source, Source::Constant { .. }) { s.trace.trail.clone() }
                             else { s.trace.trail.iter().copied().filter(|&i| slice::came_from(&w.steps, i, &s.trace.parts, &s.through)).collect() };
@@ -879,7 +878,10 @@ impl Exec {
                 };
                 // Where nothing on the way changed it, it became another number by the place it was taken out at: a byte at bit 8 of a word, shifted down by 7, is twice the byte.
                 let by_place = || s.trace.taken.iter().rfind(|t| handed && !s.trace.stays.contains(&t.at)).map(|t| t.at);
-                let at = match changed.or_else(by_place) { Some(i) => { let k = w.k(i); self.place(&w, k)? } None => self.made_at(&w, &s, &computing)? };
+                // `computed from` needs a step that computed.
+                let Some(made) = changed.or_else(by_place).or_else(|| made_by(&w.steps, &s.trace, &computing)) else { return self.stop(went, MAY_NOT_BE.into(), None, out) };
+                if let Some(end) = self.one_more(went, out)? { return Ok(end); }
+                let at = self.place(&w, w.k(made))?;
                 let notes = s.notes(&given);
                 line(out, format_args!("retrace:   {} was computed from {}{notes}{}{}", f.shown, given.shown, if notes.is_empty() { "" } else { "," }, at.at()))?;
                 self.under(&w, &at, out)?;
@@ -896,8 +898,9 @@ impl Exec {
                 Ok(Turn::On { n: w.n, k: w.k(input.at), addr: input.addr, size: input.size })
             }
             Made::Several(givens) => {
+                let Some(made) = made_by(&w.steps, &s.trace, &computing) else { return self.stop(went, MAY_NOT_BE.into(), None, out) };
                 if let Some(end) = self.one_more(went, out)? { return Ok(end); }
-                let at = self.made_at(&w, &s, &computing)?;
+                let at = self.place(&w, w.k(made))?;
                 line(out, format_args!("retrace:   {} was computed from {} values{}:", f.shown, givens.len(), at.at()))?;
                 let mut inputs = Vec::new();
                 for (i, given) in givens.iter().enumerate() {
@@ -1077,10 +1080,10 @@ impl Exec {
         }
     }
 
-    /// Where the value was made: at its `maker`; else at the last step that computed, which every other one leads to; else, for a value put together of parts
-    /// of memory and not computed, where it was read whole.
+    /// Where the value was made (`made_by`), or, for one that no step computed, where it was read whole: the place of a line that says no more than that the value
+    /// was there.
     fn made_at(&mut self, w: &Window, s: &Settled, computing: &[usize]) -> Result<Place, String> {
-        let i = slice::maker(&w.steps, &s.trace).or(computing.first().copied()).unwrap_or(s.trace.from.min(w.steps.len() - 1));
+        let i = made_by(&w.steps, &s.trace, computing).unwrap_or(s.trace.from.min(w.steps.len() - 1));
         self.place(w, w.k(i))
     }
 
@@ -1472,6 +1475,10 @@ impl Exec {
     }
 }
 
+/// The step that made the value which `trace` is of: its `maker`, else the last step that computed, which every other one leads to. `None` where none did, as for
+/// a value that was only read.
+fn made_by(steps: &[Step], trace: &slice::Trace, computing: &[usize]) -> Option<usize> { slice::maker(steps, trace).or(computing.first().copied()) }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1481,6 +1488,24 @@ mod tests {
         let mut v = vec![("function", J::Str(function.into())), ("file", file.map_or(J::Null, |f| J::Str(f.into())))];
         if let Some(l) = library { v.push(("library", J::Str(l.into()))); }
         J::Obj(v)
+    }
+
+    /// A number that was only read, moved or cut has no step that made it, and nothing it could be computed at: without one, `computed from` is not said. The place
+    /// where a trace begins stood in for it.
+    #[test]
+    fn a_number_that_no_step_computed_was_made_by_none() {
+        // ldr w8, [x1]; <word>; str w8, [x2]
+        for (word, made, asm) in [
+            (0x1100_0508u32, Some(1), "add w8, w8, #1"), (0x1b08_7d08, Some(1), "mul w8, w8, w8"), (0x2a08_03e8, None, "mov w8, w8"), (0x1200_1d08, None, "and w8, w8, #0xff"), (0xd503_201f, None, "nop"),
+        ] {
+            let steps: Vec<Step> = [0xb940_0028, word, 0xb900_0048].iter().enumerate().map(|(i, &word)| {
+                let mut x = [0; 32];
+                (x[1], x[2], x[8]) = (0x9000, 0x7000, if i > 0 { 5 } else { 0 });
+                Step { pc: 0x4000 + 4 * i as u64, word, x, nzcv: 0 }
+            }).collect();
+            let trace = trace_back(&steps, 2, &[Live { reg: Reg::X(8), lo: 0, hi: 1 }]);
+            assert_eq!(made_by(&steps, &trace, &slice::arithmetic(&steps, &trace)), made, "{asm}");
+        }
     }
 
     /// A function is the program's by its symbol: the file its first instruction is in, or its name. The file of the instruction asked about is never used.
