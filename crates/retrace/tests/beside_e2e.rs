@@ -248,7 +248,7 @@ fn a_number_that_was_cut_in_a_struct_and_moved_is_not_the_one_that_was_stored() 
 /// The function that is said to have computed the number itself, the first `computed in` before anything is said of what it was computed from.
 fn maker(text: &str) -> Option<&str> {
     let (_, by) = text.split(" was computed from ").next()?.lines().find_map(|l| l.split_once("computed in "))?;
-    by.split(" at ").next()
+    by.split(" at ").next()?.split(": ask").next()
 }
 
 /// The function that made a number is not said to have made a part of it. In the optimised build one instruction cuts the product and puts it beside another, and
@@ -317,5 +317,9 @@ fn a_number_that_was_taken_out_from_above_another_was_not_computed_there() {
             let text = is_from(program, &format!("got {numbers}"), "SECOND", value, &inputs);
             assert_eq!(maker(&text), Some("beside::second"), "{program} {numbers}\n{text}");
         }
+        // A 0 that another function put there: nothing was computed where it was taken out, and it is no part of the number that lies below it. The optimised
+        // build knows the 0, and `main` puts it there itself. It was said to be computed in the function that took it out.
+        let (text, _) = explained(program, &["gotzero", "4", "3", "2"]);
+        assert_eq!(maker(&text), (program == retrace_guest::BESIDE).then_some("_beside_empty"), "{program}\n{text}");
     }
 }

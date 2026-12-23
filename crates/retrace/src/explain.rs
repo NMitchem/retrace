@@ -1042,7 +1042,7 @@ mod tests {
     #[test]
     fn walk_follows_a_copy_only_through_the_bytes_that_it_copies() {
         // How many bytes the word copies from x3 or v1, which were loaded from 0x9000, or from there itself; what it fills above them is its own: zeros, or a sign,
-        // here a 0 too. A number that is wider than that is whole in the bytes it copies, and those above it in a general register are a part of it.
+        // here a 0 too. A number that is wider than that is whole in the bytes it copies.
         let (from_x, from_v) = (0xf940_0103u32, 0x3dc0_0101u32); // ldr x3, [x8]; ldr q1, [x8]
         for (first, word, copied, asm) in [
             (Some(from_x), 0xaa03_03e9u32, 8u64, "mov x9, x3"), (Some(from_x), 0x2a03_03e9, 4, "mov w9, w3"), (Some(from_x), 0x9100_0069, 8, "add x9, x3, #0"),
@@ -1058,10 +1058,10 @@ mod tests {
             let (w, at) = (steps(&words, |_, _| {}), words.len() - 2);
             for size in [1u64, 2, 4, 8] {
                 for off in (0..if to_v { 16 } else { 8 }).step_by(size as usize) {
-                    let end = super::walk(&w, at + 1, 0x7000 + off, size, &mut Vec::new()).unwrap();
-                    if off >= copied && !to_v { assert!(matches!(end, (Walk::Unclear { .. }, s) if s == size), "{asm}: {size} bytes from byte {off}: {end:?}"); continue; }
-                    let expected = if off < copied { (Walk::Mem { addr: 0x9000 + off, at: 0 }, size.min(copied - off)) } else { (Walk::Computed { at }, size) };
-                    assert_eq!(end, expected, "{asm}: {size} bytes from byte {off}");
+                    // A sign that was stored above its number and is read alone is a part of that.
+                    let sign = asm.contains("rs") && (off < 4 || asm.contains(" x9")) || asm.starts_with("ldpsw");
+                    let expected = if off < copied { (Walk::Mem { addr: 0x9000 + off, at: 0 }, size.min(copied - off)) } else { (if sign { Walk::Unclear { at } } else { Walk::Computed { at } }, size) };
+                    assert_eq!(super::walk(&w, at + 1, 0x7000 + off, size, &mut Vec::new()), Ok(expected), "{asm}: {size} bytes from byte {off}");
                 }
             }
         }
@@ -1254,6 +1254,25 @@ mod tests {
                 };
                 assert_eq!(end, expected, "{asm}, of a {of:?}");
             }
+        }
+        // What the step put there itself it made, whatever lies beside it: a field that is set to 0 or 9 in a register with others, and zeros above a number.
+        for (word, off, size, after, asm) in [
+            (0x9250_bd29u32, 4, 2, 6u64 << 48 | 7, "and x9, x9, #0xffff0000ffffffff"), (0x2a09_03e9, 4, 4, 7, "mov w9, w9"), (0x9240_bd29, 6, 2, 5 << 32 | 7, "and x9, x9, #0xffffffffffff"),
+            (0x9260_7d29, 0, 4, 6 << 48 | 5 << 32, "and x9, x9, #0xffffffff00000000"), (0xf2c0_0129, 4, 2, 6 << 48 | 9 << 32 | 7, "movk x9, #9, lsl #32"),
+        ] {
+            // ldr x9, [x8]; <word>; str x9, [x0]
+            let w = steps(&[0xf940_0109, word, 0xf900_0009], |i, x| x[9] = [0, 6 << 48 | 5 << 32 | 7, after][i]);
+            assert_eq!(super::walk(&w, 2, 0x7000 + off, size, &mut Vec::new()), Ok((Walk::Computed { at: 1 }, size)), "{asm}");
+        }
+        // Another step made neither: movz x9, #0x7; <word>; str x9, [x0], followed from the upper four bytes, which `movz` made 0; x10 is 5.
+        for (word, asm) in [(0xb340_7d49u32, "bfxil x9, x10, #0, #32"), (0xf280_00a9, "movk x9, #5")] {
+            let w = steps(&[0xd280_00e9, word, 0xf900_0009], |i, x| (x[9], x[10]) = ([0, 7, 5][i], 5));
+            assert_eq!(super::walk(&w, 2, 0x7004, 4, &mut Vec::new()), Ok((Walk::Computed { at: 0 }, 4)), "{asm}");
+        }
+        // <x9>; and x8, x9, #0xffffffff00000000; mov w10, w10; orr x9, x8, x10: `orr` only left the zeros that both have there, and handed on the 5.
+        for (made, x8, expected, asm) in [(0xd280_00e9u32, 0u64, Walk::Unclear { at: 3 }, "movz x9, #7"), (0xd2c0_00a9, 5 << 32, Walk::Computed { at: 0 }, "movz x9, #5, lsl #32")] {
+            let w = steps(&[made, 0x9260_7d28, 0x2a0a_03ea, 0xaa0a_0109, 0xf900_0009], |i, x| (x[8], x[9], x[10]) = (x8, [0, x8 | 7, x8 | 7, x8 | 7, x8 | 5][i], 5));
+            assert_eq!(super::walk(&w, 4, 0x7004, 4, &mut Vec::new()), Ok((expected, 4)), "{asm}");
         }
         // Four bits of a byte that was read, which can be a number of their own or a part of one: ldrb w3, [x8]; ubfx w9, w3, #4, #4; str w9, [x0]. And of a sum.
         for (made, word, expected) in [(0x3940_0103u32, 0x5304_1c69u32, Walk::Unclear { at: 2 }), (0x3940_0103, 0x1200_0c69, Walk::Unclear { at: 2 }), (0x9100_0543, 0xd344_1c69, Walk::Computed { at: 2 })] {

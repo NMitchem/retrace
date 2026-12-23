@@ -1218,9 +1218,10 @@ fn changed(steps: &[Step], i: usize, (from, to): (Loc, Loc), kept: u64, others: 
     // Where it moved them, everything beside them is somewhere else.
     let others = if from.off == to.off { others & (steps[i].x[usize::from(r)] ^ steps[i + 1].x[usize::from(rd)]) } else { others };
     if others == 0 { return handed; }
-    match beside(steps, i, r, span(from.off, from.off + kept) as u64, others) {
-        Beside::Another => handed,
-        Beside::Same => Moved::Computed,
+    let beside = if others < span(0, from.off + 1) as u64 { below(steps, i, from, kept) } else { Some(beside(steps, i, r, span(from.off, from.off + kept) as u64, others)) };
+    match beside {
+        None | Some(Beside::Another) => handed,
+        Some(Beside::Same) => Moved::Computed,
         _ => if only_moves(steps, i) { Moved::Unclear } else { Moved::Computed },
     }
 }
@@ -1229,8 +1230,16 @@ fn changed(steps: &[Step], i: usize, (from, to): (Loc, Loc), kept: u64, others: 
 /// one that only moves bits where it put them together, or moved them up; and where it took them out of a register that has more, only if that was one number.
 fn made(steps: &[Step], i: usize, to: Loc, size: u64) -> Moved {
     let step = &steps[i];
-    if !matches!(to.reg, Reg::X(_)) || !only_moves(steps, i) { return Moved::Computed; }
-    let Some(of) = needs(step.word, step.nzcv, &step.x, span(to.off, to.off + size) as u64, &mut |r| known_near(steps, i, r)) else { return Moved::Computed };
+    let (Reg::X(rd), only_moves) = (to.reg, only_moves(steps, i)) else { return Moved::Computed };
+    let bits = span(to.off, to.off + size) as u64;
+    let made_of = |known: &mut dyn FnMut(u8) -> Known| needs(step.word, step.nzcv, &step.x, bits, known);
+    let Some(of) = made_of(&mut |r| known_near(steps, i, r)) else { return Moved::Computed };
+    // Zeros that the registers it read had by the code were there before it, and are its own only where it makes them whatever those hold.
+    let logical = step.word >> 24 & 0x1f == 0b0_1010;
+    let by_code = |&(r, bits): &(u8, u64)| { let Known { zeros, ones } = known_near(steps, i, r); bits & !(zeros | ones) == 0 };
+    if (only_moves || logical) && of.regs.iter().all(by_code) && steps.get(i + 1).is_some_and(|next| next.x[usize::from(rd)] & bits == 0)
+        && made_of(&mut |_| Known { zeros: 0, ones: 0 }).is_none_or(|of| !of.regs.is_empty()) { return Moved::Unclear; }
+    if !only_moves { return Moved::Computed; }
     let (&[(r, own)], false) = (of.regs.as_slice(), of.fixed) else { return Moved::Computed };
     let first = own.trailing_zeros();
     if of.reads.iter().any(|read| read.moved.is_some_and(|up| i64::from(first) + i64::from(up) > 8 * to.off as i64)) { return Moved::Computed; }
@@ -1293,10 +1302,13 @@ pub(crate) fn cut_later(steps: &[Step], i: usize, at: Loc, size: u64, plain: boo
     i < steps.len() && [above_after(steps, i, at, (size, size), plain), below(steps, i, at, size)].iter().flatten().any(|a| *a != Beside::Another)
 }
 
-/// What lies below the `size` bytes at `at` of a register, just before step `i`, is of. `None` for the lowest of it.
+/// What lies below the `size` bytes at `at` of a register, just before step `i`, is of. `None` for the lowest of it, and for bytes that the code put there, a field
+/// that it set or the zeros above a number: the step that put them there made them, whatever lies below.
 fn below(steps: &[Step], i: usize, at: Loc, size: u64) -> Option<Beside> {
     let (Reg::X(r), 1..) = (at.reg, at.off) else { return None };
-    Some(beside(steps, i, r, span(at.off, at.off + size) as u64, span(0, at.off) as u64))
+    let own = span(at.off, at.off + size) as u64;
+    let t = trace_bits(steps, i, r, own);
+    (t.end != End::Done || !by_the_code(&t)).then(|| beside(steps, i, r, own, span(0, at.off) as u64))
 }
 
 /// Whether the number in the `filled` bytes at `at`, which step `i` filled, has its highest bit set and zeros above it up to the `size` that are followed: it is no

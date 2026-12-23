@@ -20,7 +20,7 @@
 //! - `replaced`: the second of the `pair` is replaced by a 9.
 //! - `setmid`, `ninemid`, `zeromid`: the second of three numbers in one register is replaced, by another, by a 9 and by a 0, and the first is gone on with.
 //! - `high`, `top`: the upper 24 bits, or 16, of a product that is kept in memory.
-//! - `got`: the second of the `pair`, that a function takes out of the register and returns.
+//! - `got`: the second of the `pair`, that a function takes out of the register and returns; `gotzero`: the same after another function has set it to 0.
 //! - `below`: a difference below zero, of 64 bits, is cut to 32 and widened again.
 //! - `rounded`: one number of 64 bits, of which the low half is used.
 use std::hint::black_box;
@@ -327,6 +327,14 @@ extern "C" fn beside_second(p: Pair) -> u64 {
     u64::from(p.m) // GOT
 }
 
+/// Sets the second number to 0, in the optimised build with the instruction that widens the first.
+#[no_mangle]
+#[inline(never)]
+extern "C" fn beside_empty(mut p: Pair) -> Pair {
+    p.m = 0; // EMPTY
+    p
+}
+
 #[inline(never)]
 fn taken(a: u64, b: u64) -> u64 {
     a.wrapping_sub(b) // TAKEN
@@ -426,6 +434,7 @@ fn main() {
             assert_eq!(part, 99)
         }
         "got" => { let n = black_box(beside_second(pair(&v))); println!("kept"); assert_eq!(n, 99) }
+        "gotzero" => { let n = black_box(beside_second(black_box(beside_empty(pair(&v))))); println!("kept"); assert_eq!(n, 99) }
         "below" => { let n = black_box(widened(narrowed(taken(black_box(3), black_box(10))))); println!("kept"); assert_eq!(n, 5) }
         "inc" => assert_eq!(inc(quad(&v)), "99"),
         "inckept" => { let q = quad(&v); println!("kept"); assert_eq!(inc(*black_box(&q)), "99") }
