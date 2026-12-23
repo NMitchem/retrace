@@ -5,6 +5,8 @@
 //! - `pairread`: the same `pair`, that is stored and read again before the second is taken out of it.
 //! - `quadkept`, `pairkept`: the same, where a system call came between the store and the read.
 //! - `quadmoved`: the same `quad` in a struct of 104 bytes, that is moved whole before and after a system call.
+//! - `framed`: a number that is read one byte too early out of a block of 24, so that its lowest byte is the end of what lies before it.
+//! - `widened`: the upper half of an `i64` that an `i32` was widened to, which is its sign.
 //! - `copied`: two `u32`, each stored by itself and copied together, the first of which is written as text.
 //! - `aligned`, `scaled`, `apart`, `plus`: a number is made of the two halves of a word that one addition made. `apart` has the upper from somewhere else.
 //! - `rounded`: one number of 64 bits, of which the low half is used.
@@ -56,6 +58,29 @@ struct Wide { before: [u64; 8], q: Quad, after: [u32; 8] }
 
 #[inline(never)]
 fn handed(w: Wide) -> Wide { black_box(w) }
+
+#[inline(never)]
+fn frame(w: &mut [u8; 24], n: &u32, f: &[u8; 16]) {
+    w[..8].copy_from_slice(&u64::from(*n).to_le_bytes());
+    w[8..].copy_from_slice(f);
+}
+
+#[inline(never)]
+fn size_of_frame(w: &[u8; 24]) -> u32 { u32::from_le_bytes([w[7], w[8], w[9], w[10]]) }
+
+// By a name of its own, each takes its arguments as they are written here: the optimised build loads and stores in it.
+#[no_mangle]
+#[inline(never)]
+pub fn beside_widen(w: &mut i64, n: &i32) { *w = i64::from(*n); }
+
+#[no_mangle]
+#[inline(never)]
+pub fn beside_upper(w: &i64) -> i32 {
+    (*w >> 32) as i32 // UPPER
+}
+
+#[inline(never)]
+fn text(n: i32) -> String { n.to_string() }
 
 #[inline(never)]
 fn fill(p: &mut Pair, v: &[u32]) {
@@ -124,6 +149,20 @@ fn main() {
         "pair" => assert_eq!(pair_text(pair(&v)), "9"),
         "pairread" => { let p = pair(&v); let p = *black_box(&p); assert_eq!(p.m.to_string(), "9") }
         "pairkept" => { let p = pair(&v); println!("kept"); assert_eq!(pair_text(*black_box(&p)), "9") }
+        "framed" => {
+            let (mut f, mut w) = ([0u8; 16], [9u8; 24]);
+            f[0] = first(&v) as u8;
+            black_box(&mut f);
+            println!("made");
+            frame(black_box(&mut w), &v[1], black_box(&f));
+            assert_eq!(text(size_of_frame(black_box(&w)) as i32), "9")
+        }
+        "widened" => {
+            let (n, mut w) = (black_box(first(&v) as i32), 0);
+            println!("made");
+            beside_widen(black_box(&mut w), black_box(&n));
+            assert_eq!(text(beside_upper(black_box(&w))), "9")
+        }
         "copied" => {
             let mut p = Pair { n: 0, m: 1 };
             fill(black_box(&mut p), &v);

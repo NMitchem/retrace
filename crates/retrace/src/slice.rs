@@ -1530,7 +1530,8 @@ pub enum Held {
     Step(usize),
     Input(Input),
     Constant(Constant),
-    /// The number was read by a load that moved it with what lies beside it, so no general register had it alone then. `reg` has it, as step `at` reads it.
+    /// The number was read by a load that moved it with what lies beside it, into no general register that had it at its start. The lowest bytes of `reg`, as
+    /// step `at` reads it, are these bytes, each in its place.
     Moved { at: usize, reg: u8, input: Input },
 }
 
@@ -1813,10 +1814,19 @@ impl Walk<'_> {
                 // Above the bytes that were read are what the loads made of them: zeros, or the sign.
                 Some(v) => ((v ^ here) & low(bits) & byte_mask(one.size) == 0).then_some(Held::Input(*one)),
                 // No register that it was read into had it at its start, so no value confirms it: the trace says where these very bytes were.
-                None => Some(Held::Moved { at, reg, input: *one }),
+                None => self.moved_as_it_was(at, reg, one).then_some(Held::Moved { at, reg, input: *one }),
             },
             _ => None,
         }
+    }
+
+    /// Whether each byte of `reg`, just before step `at`, is the byte of `input` at the same place, all of it: not a copy of its sign, not a zero that a load made
+    /// above what it read, and not another of its bytes.
+    fn moved_as_it_was(&self, at: usize, reg: u8, input: &Input) -> bool {
+        (0..input.size).all(|i| {
+            let own = trace_bits(self.steps, at, reg, 0xff << (8 * i));
+            own.cleared.is_empty() && own.memory.len() == 1 && own.memory.get(&(input.addr + i)) == Some(&0xff)
+        })
     }
 
     /// The low `bits` of `reg`, when the code alone makes them: a constant, or what was counted from one (the 100 that a loop makes of 1 by ten times 10).
@@ -3829,6 +3839,22 @@ mod tests {
         assert!(matches!(bits, Some(Held::Moved { input: Input { addr: 0x9000, .. }, .. })), "{bits:?}");
         // the same where q1 was read from elsewhere: ldur q1, [x1, #0x26]
         assert_eq!(moved_from(&[(0x3dc0_0420, &[]), (0x3cc2_6021, &[]), (0x3d80_0440, &[]), (0x3c80_6041, &[])], 0xb940_1440, 70_000), None);
+    }
+
+    /// The bytes of a number that was moved have to lie in memory as they do in the register.
+    #[test]
+    fn bytes_that_are_not_the_number_as_it_was_read_say_nothing_of_it() {
+        // ldrsw x8, [x1]; str x8, [x2]; ldr w0, [x2, #4]: the sign of what was read
+        for (n, x) in [(0i64, 5u64), (-1, -5i64 as u64)] {
+            let s = Seq::new(&[(1, 0x9000), (2, 0xa000)]).then(0xb980_0028, &[(8, x)]).then(0xf900_0048, &[]).then(0xb940_0440, &[(0, n as u64 & 0xffff_ffff)]);
+            assert_eq!(printed(s, n), None, "{n}");
+        }
+        // ldr w8, [x1]; str x8, [x2, #8]; ldr q0, [x1, #16]; str q0, [x2, #16]; ldur w0, [x2, #15]: a zero that the first load made, and three bytes of the block
+        assert_eq!(moved_from(&[(0xb940_0028, &[(8, 77)]), (0xf900_0448, &[]), (0x3dc0_0420, &[]), (0x3d80_0440, &[])], 0xb840_f040, 256), None);
+        // ldr q0, [x1, #16]; mov v1.16b, v0.16b; mov v1.b[0], v0.b[1]; mov v1.b[1], v0.b[0]; str q1, [x2, #16]; ldrh w0, [x2, #16]: 51456 with its bytes swapped
+        assert_eq!(moved_from(&[(0x3dc0_0420, &[]), (0x4ea0_1c01, &[]), (0x6e01_0c01, &[]), (0x6e03_0401, &[]), (0x3d80_0441, &[])], 0x7940_2040, 201), None);
+        // the same without the swap
+        assert_eq!(moved_from(&[(0x3dc0_0420, &[]), (0x4ea0_1c01, &[]), (0x3d80_0441, &[])], 0x7940_2040, 201), Some(input(0x9010, 2, 0)));
     }
 
     /// What made all 32 bits of w0, after a block was moved: ldr q0, [x1, #16]; str q0, [x2, #16]; `then`.

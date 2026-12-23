@@ -76,6 +76,21 @@ fn a_number_that_was_moved_with_its_struct_is_followed_to_where_it_was_made() {
     }
 }
 
+/// A block that is moved can have a zero or a sign in it that a load made, and a number that is read there with it is not one that was moved. The optimised
+/// build named the line that wrote the text: `256 was computed from 1`, and `0 was computed from 5` for the sign of 5.
+#[test]
+fn a_number_is_not_said_to_be_moved_where_a_load_made_a_part_of_it() {
+    for program in BUILDS {
+        let (text, origin) = explained(program, &["framed", "0", "77"]);
+        assert_eq!(computed(&origin), None, "{program}\n{text}");
+        assert!(!text.contains(" was computed from "), "{program}\n{text}");
+    }
+    let (text, _) = explained(retrace_guest::BESIDE, &["widened", "4"]);
+    assert!(says(&text, "0 is bits 32 to 63 of 5 ", "UPPER"), "{text}");
+    let (text, origin) = explained(retrace_guest::BESIDE_O, &["widened", "4"]);
+    assert_eq!(computed(&origin), None, "{text}");
+}
+
 /// Two `u32` in one register, the second of them. Its inputs are those of the second, whatever the first is.
 #[test]
 fn the_second_of_two_numbers_is_not_made_of_the_first() {
