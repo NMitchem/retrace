@@ -15,7 +15,7 @@ mod held;
 use held::{Kept, MAY_NOT_BE};
 #[path = "writer.rs"]
 mod writer;
-use writer::{of_the_low, NOT_COVERED};
+use writer::{of_the_low, part_of, rest_of, IN_PARTS, NOT_COVERED};
 use crate::explain::Spot;
 
 /// How many instructions back `explain` follows a value before it gives up on the window.
@@ -532,6 +532,7 @@ fn met_earlier(recording: &Path, start: (u64, u64), before: (u64, u64)) -> Resul
 /// Every object of `o` that holds a position says which recording it is in.
 fn o_tag(o: &mut Origin, rec: &Path) {
     o.last_write = tagged(&o.last_write, rec);
+    if let J::Obj(fields) = &mut o.last_write { for (k, x) in fields.iter_mut() { if *k == "rest" { *x = tagged(x, rec); } } }
     for (_, c) in &mut o.copies { *c = tagged(c, rec); }
     // A connection inside the leg holds its position in the report it carries.
     for v in &mut o.via {
@@ -815,14 +816,18 @@ impl Exec {
                     // hold it is looked for then.
                     let (read, mut later) = (size, None);
                     for fewer in [4, 2, 1] {
-                        let Ok((lw, false)) = &found else { break };
+                        let Ok((lw, Some(_))) = &found else { break };
                         if held.of_text.is_none() { break; }
                         if fewer >= size || !held.holds(fewer) { continue; }
                         later = later.or(position_of(lw));
                         (size, held, less) = (fewer, held.first(fewer as usize), Some(Less::Whole(fewer)));
                         found = self.last_to((at.0, k0 + i as u64), from, held);
                     }
-                    let mut lw = match found { Ok((lw, true)) => of_the_low(lw, later, size, read), Ok(_) => return stuck(last, NOT_COVERED.into()), Err(e) => return stuck(last, e) };
+                    let found = found.and_then(|(lw, part)| match part {
+                        None => Ok((of_the_low(lw, later, size, read), None)),
+                        Some(part) => self.in_parts(lw, part, from, held)?.map(|lw| (lw, Some(IN_PARTS.to_string()))).ok_or_else(|| NOT_COVERED.into()),
+                    });
+                    let (mut lw, stopped) = match found { Ok(found) => found, Err(e) => return stuck(last, e) };
                     if let Err(why) = self.holds(&lw, held) { return stuck(last, why); }
                     // M65 D9: a byte a read took from a stream the program wrote is followed across to the send's buffer: the
                     // chase goes on from the store that filled it, as one more hop. A relay (the sender's own bytes were
@@ -856,7 +861,7 @@ impl Exec {
                         }
                     }
                     let next = match (get_of(&lw, "found"), get_of(&lw, "kind")) {
-                        (Some(J::Bool(true)), Some(J::Str(k))) if k == "store" => {
+                        (Some(J::Bool(true)), Some(J::Str(k))) if k == "store" && stopped.is_none() => {
                             let pos = match get_of(&lw, "position") { Some(J::Arr(p)) => match p[..] { [J::UInt(n), J::UInt(k)] => Some((n as usize, k)), _ => None }, _ => None };
                             let th = match get_of(&lw, "thread") { Some(J::UInt(t)) => Some(*t as u32), _ => None };
                             pos.zip(th)
@@ -872,7 +877,7 @@ impl Exec {
                     let unwritten = get_of(&lw, "found") == Some(&J::Bool(false));
                     if !unwritten { seen.push(Seen { n: at.0, k: k0 + i as u64, addr: from, block: self.block_copied(at.0, &steps, i) }); }
                     let point = unwritten.then_some(Point { n: at.0, k: k0 + i as u64, thread: at.2, addr: from, size, read: true });
-                    last = Some(Origin { address: from, load, last_write: lw, stopped: None, via, copies, point, seen: seen.clone(), less });
+                    last = Some(Origin { address: from, load, last_write: lw, stopped, via, copies, point, seen: seen.clone(), less });
                     match next {
                         Some(((wn, wk), wt)) => { at = (wn, wk, wt); a = src; }
                         None => return Chase::Origin(last.expect("just set")),
@@ -888,6 +893,7 @@ impl Exec {
     fn leg<'a>(&mut self, lw: J, addr: u64, held: impl Into<Kept<'a>>) -> Result<Origin, String> {
         let held = held.into();
         use crate::explain::{get_str, get_u64, own_copy};
+        if get_of(&lw, "part").is_some() { return Ok(Origin { stopped: Some(IN_PARTS.into()), ..Origin::at(addr, lw) }); }
         if get_str(&lw, "kind") != Some("store") {
             return match self.chase_received(&lw, addr, held) { Some(Chase::Origin(o)) => Ok(o), Some(Chase::Bug(e)) => Err(e), _ => Ok(Origin::at(addr, lw)) };
         }
@@ -1159,9 +1165,15 @@ impl Exec {
                                 let (sn, sk) = pos_of(&lw);
                                 let stored = get(&lw, "found") == Some(&J::Bool(true)) && get_str(&lw, "kind") == Some("store");
                                 // A store's value is followed back to the memory it was copied or read from.
-                                let mut chase = if stored { Some(self.chase_value(sn as usize, sk, get_u64(&lw, "thread").unwrap_or(0) as u32, faddr, followed.bytes(), 0)) } else { None };
+                                // One that wrote only a part of a number, where the type says how wide that is, is named with the store of the rest.
+                                let known = from_value.is_none() && string.is_none();
+                                let part = if known { self.wrote_some((n as usize, k), &lw, faddr, followed.bytes()).unwrap_or(None) } else { None };
+                                let in_parts = part.and_then(|part| self.in_parts(lw.clone(), part, faddr, followed.bytes()).unwrap_or(None));
+                                let parted = in_parts.is_some();
+                                let lw = in_parts.unwrap_or(lw);
+                                let mut chase = if parted { Some(Chase::Stuck(IN_PARTS.into())) } else if stored { Some(self.chase_value(sn as usize, sk, get_u64(&lw, "thread").unwrap_or(0) as u32, faddr, followed.bytes(), 0)) } else { None };
                                 // The operand is itself in a receive buffer.
-                                if !stored { chase = self.chase_received(&lw, faddr, followed.bytes()); }
+                                if !stored && !parted { chase = self.chase_received(&lw, faddr, followed.bytes()); }
                                 if let Some(Chase::Bug(e)) = &chase { return Err(e.clone()); }
                                 if let Some(Chase::Origin(o)) = &chase { followed.only(o.less); }
                                 let tyname = followed.ty.clone();
@@ -1403,13 +1415,13 @@ fn said_by(lw: &J, said: &mut Vec<StoreKey>) {
     }
 }
 
-/// `lw`, a last write in `explain`'s JSON, without `store` and `line_shared` where the text does not say them: in it and in its `sender_last_write`,
-/// for every store that is not one of `said`.
+/// `lw`, a last write in `explain`'s JSON, without `store` and `line_shared` where the text does not say them: in it, in its `sender_last_write` and in its
+/// `rest`, which is said with it, for every store that is not one of `said`.
 fn unsaid(lw: J, said: &[StoreKey]) -> J {
     let keep = said.contains(&store_key(&lw));
     let J::Obj(v) = lw else { return lw };
     J::Obj(v.into_iter().filter(|(k, _)| keep || !matches!(*k, "store" | "line_shared"))
-        .map(|(k, x)| if k == "sender_last_write" { (k, unsaid(x, said)) } else { (k, x) }).collect())
+        .map(|(k, x)| if k == "sender_last_write" || k == "rest" && !keep { (k, unsaid(x, said)) } else { (k, x) }).collect())
 }
 
 /// The fields of the JSON's `operand`, with `unsaid` applied to its `last_write` and to its `origin`'s.
@@ -1430,19 +1442,39 @@ fn low_of(lw: &J) -> String {
     }
 }
 
+/// Where the store `lw` is: its function, and its line where that is known.
+fn stored_at(lw: &J) -> String {
+    use crate::explain::{frame_text, get, get_str};
+    let wf = match get(lw, "frames") { Some(J::Arr(fs)) => fs.first().cloned(), _ => None };
+    match (get_str(lw, "function"), crate::explain::frame_loc(lw)) {
+        (Some(f), Some(l)) => format!("{f} at {l}"),
+        (Some(f), None) => f.to_string(),
+        _ => wf.as_ref().map_or_else(|| "an unknown function".into(), frame_text),
+    }
+}
+
+/// Under the last write `lw` of a number that was written in parts: what wrote the other bytes of it before.
+fn print_rest<W: Write>(out: &mut W, lw: &J) -> Result<(), String> {
+    use crate::explain::{get, get_str};
+    let Some((words, rest)) = rest_of(lw) else { return Ok(()) };
+    let by = match get_str(rest, "kind") {
+        Some("store") => stored_at(rest),
+        _ => format!("syscall {}", get(rest, "syscall").and_then(|s| get_str(s, "name")).unwrap_or("a system call")),
+    };
+    let (n, k) = need_position(rest, "the last write to the rest of a number")?;
+    line(out, format_args!("retrace:     {words} {by} on thread {}, ({n}, {k})", thread_of(rest).unwrap_or(0)))?;
+    print_shared(out, rest)
+}
+
 /// `explain`'s lines for a found last write `lw`, at `(n, k)`: a store with its value and callers, or a system call.
 pub(super) fn print_writer<W: Write>(out: &mut W, lw: &J, ty: &str, (sn, sk): (u64, u64)) -> Result<(), String> {
-    use crate::explain::{bytes_of_hex, callers, decode_value, frame_text, get, get_str, get_u64};
+    use crate::explain::{bytes_of_hex, callers, decode_value, get, get_str, get_u64};
     let thread = get_u64(lw, "thread").unwrap_or(0);
     match get_str(lw, "kind") {
         Some("store") => {
-            let wf = match get(lw, "frames") { Some(J::Arr(fs)) => fs.first().cloned(), _ => None };
-            let at = match (get_str(lw, "function"), crate::explain::frame_loc(lw)) {
-                (Some(f), Some(l)) => format!("{f} at {l}"),
-                (Some(f), None) => f.to_string(),
-                _ => wf.as_ref().map_or_else(|| "an unknown function".into(), frame_text),
-            };
-            line(out, format_args!("retrace:   last write: {at} on thread {thread}, ({sn}, {sk}){}", low_of(lw)))?;
+            let at = stored_at(lw);
+            line(out, format_args!("retrace:   last write: {at} on thread {thread}, ({sn}, {sk}){}{}", low_of(lw), part_of(lw)))?;
+            print_rest(out, lw)?;
             let dec = |key: &str| get_str(lw, key).and_then(bytes_of_hex).and_then(|b| decode_value(&b, ty));
             if let Some(after) = dec("value_after") {
                 let before = dec("value_before").map_or(String::new(), |b| format!(" (before: {b})"));
@@ -1475,7 +1507,8 @@ pub(super) fn print_writer<W: Write>(out: &mut W, lw: &J, ty: &str, (sn, sk): (u
         }
         _ => {
             let name = get(lw, "syscall").and_then(|s| get_str(s, "name")).unwrap_or("a system call");
-            line(out, format_args!("retrace:   last write: syscall {name} on thread {thread}, ({sn}, {sk}){}", low_of(lw)))?;
+            line(out, format_args!("retrace:   last write: syscall {name} on thread {thread}, ({sn}, {sk}){}{}", low_of(lw), part_of(lw)))?;
+            print_rest(out, lw)?;
             // M66: a read of another program's bytes says over which connection, at which offset, and in whose recording.
             if let Some(r) = get(lw, "received").filter(|r| get(r, "outside") == Some(&J::Bool(true))) {
                 line(out, format_args!("retrace:   {}", outside_line(r)))?;
@@ -1567,8 +1600,8 @@ impl Budget {
 }
 
 /// Whether the line that says why the chase stopped is printed under a leg that ends at `lw`: where the last write has no source line to go by, and
-/// always where it was the budget, or a place that did not hold the value, which the reader has to be told of.
-fn says_why(why: &str, lw: &J) -> bool { why == MAY_NOT_BE || why.starts_with(TOO_FAR) || get_of(lw, "file").is_none_or(|f| *f == J::Null) }
+/// always where it was the budget, a place that did not hold the value or a number that was written in parts, which the reader has to be told of.
+fn says_why(why: &str, lw: &J) -> bool { why == MAY_NOT_BE || why == IN_PARTS || why.starts_with(TOO_FAR) || get_of(lw, "file").is_none_or(|f| *f == J::Null) }
 
 /// The windows and the budget over a recording: `longspin`, whose second landmark is 600,000 instructions.
 #[cfg(test)]

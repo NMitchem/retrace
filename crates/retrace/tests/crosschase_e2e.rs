@@ -1197,31 +1197,45 @@ fn halves(build: Build) {
     // The optimised build writes both halves with one instruction.
     assert_eq!(shared_lines(&run.text), if build == Build::Debug { vec![] } else { vec![8] }, "{text}");
 }
-#[test] fn a_number_written_in_halves_is_its_lower_halfs_in_the_debug_build() { halves(Build::Debug); }
 #[test] fn a_number_written_in_halves_is_its_lower_halfs_in_the_optimised_build() { halves(Build::Optimised); }
 
-/// The same with an upper half that is not 0: neither store wrote the number, so neither is named for it, and the chase says why it ends.
-#[test]
-fn a_number_that_needs_both_halves_names_neither() {
-    let Some((run, steps)) = alone("halves 1", Build::Debug) else { return };
+/// The chase of a sum's 64-bit number ends where the last write to it wrote only its upper half. That write and the last one to the lower half, which is LOWER's,
+/// are named, whatever the halves hold. Returns the last write.
+fn in_halves(run: &'static Run, sum: &serde_json::Value, of: &str) -> &'static serde_json::Value {
     let text = run.text.join("\n");
-    let [sum] = steps.as_slice() else { panic!("one step:\n{text}") };
-    assert_eq!((sum["value"].as_str(), sum["inputs"][0]["value"].as_str()), (Some("4294967498"), Some("4294967497")), "{sum}");
-    assert_eq!(stopped(run), "the store does not cover the value");
-    for marker in ["LOWER", "UPPER"] { assert!(!text.contains(&format!("crosschase.rs:{} ", marker_line(marker))), "{marker}:\n{text}"); }
+    assert_eq!((sum["inputs"][0]["value"].as_str(), lines_of(sum)), (Some(of), vec![marker_line("COUNTED")]), "{sum}");
+    assert_eq!(stopped(run), "it was written in parts");
+    let last = &run.json["panics"][0]["operand"]["origin"]["last_write"];
+    assert_eq!((&last["part"], &last["rest"]["part"]), (&serde_json::json!({ "bytes": [4, 5, 6, 7], "of": 8 }), &serde_json::json!({ "bytes": [0, 1, 2, 3], "of": 8 })), "{last}");
+    assert_eq!(last["rest"]["line"].as_u64(), Some(marker_line("LOWER")), "{last}");
+    let at = run.text.iter().position(|l| l.starts_with("retrace:   last write: ") && l.ends_with(", to the high 4 of the 8 bytes of the number")).unwrap_or_else(|| panic!("{text}"));
+    let rest = &run.text[at + 1];
+    assert!(rest.starts_with("retrace:     the low 4 bytes were last written by crosschase::halves at ") && rest.contains(&format!("crosschase.rs:{} ", marker_line("LOWER"))), "{text}");
+    last
 }
 
-/// The same with the upper half read from a pipe: the last write to the eight bytes is a system call's, and it did not write the 201 either.
+#[test]
+fn a_number_written_in_halves_names_the_store_of_each_in_the_debug_build() {
+    for (mode, sum, of) in [("halves 0", "202", "201"), ("halves 1", "4294967498", "4294967497")] {
+        let Some((run, steps)) = alone(mode, Build::Debug) else { return };
+        let [step] = steps.as_slice() else { panic!("one step:\n{}", run.text.join("\n")) };
+        assert_eq!(step["value"].as_str(), Some(sum), "{step}");
+        assert_eq!(in_halves(run, step, of)["line"].as_u64(), Some(marker_line("UPPER")), "{mode}:\n{}", run.text.join("\n"));
+    }
+}
+
+/// The same with the upper half read from a pipe: the last write to the number is a system call's.
 fn halfread(build: Build) {
     let Some((run, steps)) = alone("halfread", build) else { return };
-    let text = run.text.join("\n");
-    let [_, constant] = steps.as_slice() else { panic!("two steps:\n{text}") };
-    assert_eq!((constant["kind"].as_str(), constant["value"].as_str(), constant["function"].as_str()), (Some("constant"), Some("201"), Some("crosschase::halves")), "{text}");
-    assert_eq!(run.json["panics"][0]["operand"]["origin"]["last_write"]["line"].as_u64(), Some(marker_line("LOWER")), "{text}");
-    assert_eq!(shared_lines(&run.text), if build == Build::Debug { vec![] } else { vec![8] }, "{text}");
+    let [step] = steps.as_slice() else { panic!("one step:\n{}", run.text.join("\n")) };
+    let last = in_halves(run, step, "201");
+    assert_eq!((last["kind"].as_str(), last["syscall"]["name"].as_str()), (Some("syscall"), Some("read")), "{last}");
+    // The optimised build wrote both halves with one instruction before the read, and which of the two lines is that one's isn't known.
+    let said = run.text.iter().filter(|l| l.contains("what is beside it")).count();
+    assert_eq!(said, usize::from(build == Build::Optimised), "{}", run.text.join("\n"));
 }
-#[test] fn a_number_half_read_is_its_stores_in_the_debug_build() { halfread(Build::Debug); }
-#[test] fn a_number_half_read_is_its_stores_in_the_optimised_build() { halfread(Build::Optimised); }
+#[test] fn a_number_half_read_names_the_read_and_the_store_in_the_debug_build() { halfread(Build::Debug); }
+#[test] fn a_number_half_read_names_the_read_and_the_store_in_the_optimised_build() { halfread(Build::Optimised); }
 
 /// The one step of `mode`: its value, its one input, whether that was expected, and its lines by their markers.
 fn one_step(mode: &str, build: Build, want: (&str, &str, bool), at: &str, markers: &[&str]) {

@@ -5,6 +5,7 @@
 //! - `pairread`: the same `pair`, that is stored and read again before the second is taken out of it.
 //! - `quadkept`, `pairkept`: the same, where a system call came between the store and the read.
 //! - `quadmoved`: the same `quad` in a struct of 104 bytes, that is moved whole before and after a system call.
+//! - `quadcut`: the same, and between the two moves the upper byte of the first is cleared, with a system call after that.
 //! - `inc`, `thrice`, `by`, `passed`, `inckept`: the first of the `quad` is gone on with by itself. `octet`, `octetkept`: the same with four `u8`.
 //! - `equal`: the `quad` is first compared with another, which an optimised build does with one comparison of all four.
 //! - `key`, `keyby`, `keykept`: a `u64` with a number in each half is added to, and its lower half is written as text.
@@ -53,6 +54,12 @@ extern "C" fn pair(v: &Vec<u32>) -> Pair {
 /// The register goes to the formatter as it is: the number is the lowest of what it holds.
 #[inline(never)]
 fn quad_text(q: Quad) -> String { q.n.to_string() }
+
+#[inline(never)]
+fn cut(n: &mut u16) {
+    // SAFETY: the second byte of a number of two, which any byte makes.
+    unsafe { *(n as *mut u16).cast::<u8>().add(1) = black_box(0) } // CUT
+}
 
 #[allow(improper_ctypes_definitions)]
 #[inline(never)]
@@ -274,6 +281,14 @@ fn main() {
         "quadmoved" => {
             let w = handed(Wide { before: black_box([5; 8]), q: quad(&v), after: black_box([5; 8]) });
             println!("kept");
+            let w = black_box(handed(w));
+            assert_eq!(quad_text(*black_box(&w.q)), "9")
+        }
+        "quadcut" => {
+            let mut w = handed(Wide { before: black_box([5; 8]), q: quad(&v), after: black_box([5; 8]) });
+            println!("kept");
+            cut(&mut w.q.n);
+            println!("cut");
             let w = black_box(handed(w));
             assert_eq!(quad_text(*black_box(&w.q)), "9")
         }

@@ -207,3 +207,40 @@ fn a_number_is_made_of_all_of_the_parts_that_were_put_together() {
 fn a_comparison_of_all_that_a_register_holds_does_not_make_it_one_number() {
     for program in BUILDS { is_from(program, "equal 4 0 0", "FIRST", "5", &["4"]); }
 }
+
+/// The last store to a number of eight bytes wrote its upper half, and the one before that the lower: both are named, whatever the upper half holds, and the chase
+/// ends there. It went on from the lower half alone where the upper was 0, and named neither where it was not.
+#[test]
+fn a_number_that_was_written_in_parts_names_the_store_of_each() {
+    for program in BUILDS {
+        for (numbers, value) in [("4 0 0", "5"), ("69999 0 0", "70000"), ("4 1 0", "4294967301")] {
+            for mode in ["halves", "halvestyped", "halvescopied"] {
+                let (text, origin) = explained(program, &[&[mode], numbers.split(' ').collect::<Vec<_>>().as_slice()].concat());
+                assert_eq!((&origin["stopped"], chain(&origin)), (&serde_json::json!("it was written in parts"), vec![]), "{program} {mode} {value}\n{text}");
+                let store = |lw: &serde_json::Value| (lw["line"].as_u64(), lw["part"].clone());
+                let last = &origin["last_write"];
+                assert_eq!(store(last), (Some(marker_line("SET_HIGH")), serde_json::json!({ "bytes": [4, 5, 6, 7], "of": 8 })), "{program} {mode} {value}: {last}");
+                assert_eq!(store(&last["rest"]), (Some(marker_line("SET_LOW")), serde_json::json!({ "bytes": [0, 1, 2, 3], "of": 8 })), "{program} {mode} {value}: {last}");
+                let lines: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("retrace:")).map(str::trim).collect();
+                let at = lines.iter().position(|l| l.starts_with("last write: beside::set_high ")).unwrap_or_else(|| panic!("{program} {mode} {value}\n{text}"));
+                assert!(lines[at].ends_with(", to the high 4 of the 8 bytes of the number"), "{program} {mode} {value}\n{text}");
+                assert!(lines[at + 1].starts_with("the low 4 bytes were last written by beside::set_low at "), "{program} {mode} {value}\n{text}");
+                assert!(lines.contains(&"could not follow it further: it was written in parts"), "{program} {mode} {value}\n{text}");
+            }
+        }
+    }
+}
+
+/// 457 was stored, its upper byte was cleared, and the struct that it is in was moved. The 201 that was written as text is no number of the line that made the
+/// 457, and the line that cleared the byte is named.
+#[test]
+fn a_number_that_was_cut_in_a_struct_and_moved_is_not_the_one_that_was_stored() {
+    for program in BUILDS {
+        let (text, origin) = explained(program, &["quadcut", "456", "0", "0"]);
+        assert_eq!((computed(&origin), &origin["stopped"]), (None, &serde_json::json!("it was written in parts")), "{program}\n{text}");
+        let last = &origin["last_write"];
+        assert_eq!((last["line"].as_u64(), &last["part"]), (Some(marker_line("CUT")), &serde_json::json!({ "bytes": [1], "of": 2 })), "{program}: {last}");
+        assert_eq!(last["rest"]["part"], serde_json::json!({ "bytes": [0], "of": 2 }), "{program}: {last}");
+        assert!(!text.contains(" was computed from "), "{program}\n{text}");
+    }
+}

@@ -965,11 +965,18 @@ impl Exec {
     pub(super) fn wrote(&mut self, n: usize, k: u64, addr: u64, size: u64, f: &mut Followed) -> Result<J, String> {
         let sizes = f.sizes(size);
         let (read, mut refused, mut later) = (size, None, None);
+        if let [only] = sizes[..] {
+            // All of these bytes are the value.
+            return match self.last_to((n, k), addr, f.bytes().first(only as usize))? {
+                (found, None) => { f.narrowed(only); self.holds(&found, f.bytes()).map(|()| found) }
+                (last, Some(part)) => self.in_parts(last, part, addr, f.bytes())?.ok_or_else(|| super::NOT_COVERED.into()),
+            };
+        }
         for &size in &sizes {
             let held = f.bytes();
             let found = match self.last_to((n, k), addr, held.first(size as usize)) {
-                Ok((found, true)) => found,
-                Ok((part, false)) => { later = later.or(position_of(&part)); refused.get_or_insert_with(|| super::NOT_COVERED.into()); continue }
+                Ok((found, None)) => found,
+                Ok((part, Some(_))) => { later = later.or(position_of(&part)); refused.get_or_insert_with(|| super::NOT_COVERED.into()); continue }
                 // The budget is the reason there is, whatever a search before this one found.
                 Err(why) if why.starts_with(super::TOO_FAR) => return Err(why),
                 Err(why) => { refused.get_or_insert(why); continue }
