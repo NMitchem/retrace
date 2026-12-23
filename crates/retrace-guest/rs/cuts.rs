@@ -23,6 +23,13 @@
 //   cuts byte     the last byte (BYTE) of a product of four bytes (TIMES)
 //   cuts signed   the lower half of 8589934585, which is -7, with its sign in 8 bytes (SIGNED)
 //   cuts bumped   the first of two numbers in one word, of which the word was counted up (BUMP) before it was taken out (FIRST)
+//   cuts upper    8, a product (TIMES) without its last byte (UPPER)
+//   cuts top      747, the upper two bytes (TOP) of a product
+//   cuts second   the second member (SECOND) of a struct that is returned in a register (BOTH)
+//   cuts evened   a difference (LESS) without its two lowest bits (EVENED)
+//   cuts evenlow  the same (EVENLOW) of the first of two numbers in a register
+//   cuts amid     201, stored in 8 bytes (CODE) of which the ones above it were then written by themselves (REST), and moved as one word
+//   cuts odd      8, the upper part (UPPER) of 2101, which is 2100 with its lowest bit set (ODD): nothing says that it was one number
 use std::hint::black_box;
 
 #[repr(C)] #[derive(Clone, Copy)] struct Sum { all: u64, other: u64 }
@@ -59,6 +66,16 @@ fn pause() { println!("."); } // a system call
 #[inline(never)] fn signed(s: &Sum) -> Row { Row { id: 1, n: s.all as i32 as u64 } } // SIGNED
 #[inline(never)] extern "C" fn bump(key: u64) -> u64 { key + 1 } // BUMP
 #[inline(never)] fn first(key: u64) -> u32 { key as u32 } // FIRST
+#[inline(never)] fn upper(n: &u32) -> u32 { *n >> 8 } // UPPER
+#[inline(never)] fn top(n: &u32) -> u16 { (*n >> 16) as u16 } // TOP
+#[inline(never)] extern "C" fn second(p: Pair) -> u32 { p.hi } // SECOND
+#[inline(never)] fn less(a: &u32, b: &u32) -> u32 { a.wrapping_sub(*b) } // LESS
+#[inline(never)] fn evened(n: u32) -> u32 { n & !3 } // EVENED
+#[inline(never)] extern "C" fn evenlow(p: Pair) -> u32 { p.lo & !3 } // EVENLOW
+#[inline(never)] fn code(p: &mut Parts, n: &u16) { let all = p as *mut Parts as *mut u64; unsafe { *all = (*n + 1) as u64 } } // CODE
+#[inline(never)] fn rest(p: &mut Parts) { p.b = 2; p.c = 1; } // REST
+#[inline(never)] fn status(p: &Parts) -> u16 { p.a } // STATUS
+#[inline(never)] fn odd(n: &u32) -> u32 { *n | 1 } // ODD
 
 fn main() {
     let mode = std::env::args().nth(1).unwrap();
@@ -90,6 +107,13 @@ fn main() {
         "byte" => { let of = black_box([700u32, 3]); let mut r = black_box(Bytes { before: 1, n: 0, after: 2, last: 3 }); pause(); byte(&mut r, times(of[0], of[1])); pause(); assert_eq!(black_box(r).n, 5, "the byte"); return }
         "signed" => signed(&s),
         "bumped" => { let key = black_box(black_box(3u64) << 32 | black_box(4)); pause(); let n = black_box(first(bump(key))); pause(); assert_eq!(n, 99, "the first"); return }
+        "upper" => { let of = black_box([700u32, 3]); let n = black_box(times(of[0], of[1])); pause(); let n = black_box(upper(black_box(&n))); pause(); assert_eq!(n, 5, "without the byte"); return }
+        "top" => { let of = black_box([70001u32, 700]); let n = black_box(times(of[0], of[1])); pause(); let n = black_box(top(black_box(&n))); pause(); assert_eq!(n, 5, "the upper half"); return }
+        "second" => { let n = black_box(second(both(&black_box(5), &black_box(6)))); pause(); assert_eq!(n, 9, "the second"); return }
+        "evened" => { let n = black_box(less(&black_box(9), &black_box(2))); pause(); let n = black_box(evened(*black_box(&n))); pause(); assert_eq!(n, 5, "the even one"); return }
+        "evenlow" => { let p = black_box(both(&black_box(6), &black_box(6))); pause(); let n = black_box(evenlow(*black_box(&p))); pause(); assert_eq!(n, 5, "the even one"); return }
+        "amid" => { let mut p = black_box(Parts { a: 9, b: 9, c: 9 }); code(&mut p, &black_box(200)); rest(&mut p); pause(); let all = black_box([Parts { a: 1, b: 1, c: 1 }, p, Parts { a: 3, b: 3, c: 3 }, Parts { a: 4, b: 4, c: 4 }]); let all = black_box(all); let text = status(&all[1]).to_string(); pause(); assert_eq!(text, "x", "the first"); return }
+        "odd" => { let n = black_box(times(black_box(700), black_box(3))); pause(); let n = black_box(odd(black_box(&n))); let n = black_box(upper(black_box(&n))); pause(); assert_eq!(n, 5, "without the byte"); return }
         _ => panic!("no such mode: {}", mode),
     };
     let row = black_box(row);

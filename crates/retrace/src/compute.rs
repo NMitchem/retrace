@@ -463,11 +463,13 @@ fn of_word(word: Option<&Word>) -> Vec<(&'static str, J)> {
 }
 
 /// That a value was taken out of a word, as text and as a step of the JSON, to be said now or when the word is named.
-pub(super) struct Taken { text: String, step: J, ask: (Rc<Path>, (u64, u64)), thread: u32, named: (String, String, u32) }
+pub(super) struct Taken { text: String, step: J, ask: (Rc<Path>, (u64, u64)), thread: u32, named: (String, String, u32), size: u64 }
 
 impl Taken {
     /// The part, the word, and the bit of the word that the part starts at.
     pub(super) fn named(&self) -> &(String, String, u32) { &self.named }
+    /// The bytes that the word has, and the bit of it that the part starts at.
+    pub(super) fn place(&self) -> (u64, u32) { (self.size, self.named.2) }
 }
 
 impl Went {
@@ -482,12 +484,19 @@ impl Went {
 }
 
 impl Exec {
-    /// Whether the store at `p` wrote what is followed as a part of a longer word.
-    pub(super) fn part_of_more(&mut self, p: Point) -> Result<bool, String> {
+    /// Whether the store at `p` wrote what is followed as a part of a longer word, and the word that was loaded at `load` with it there is not known to be put together:
+    /// by several stores, or by one of a register that had been. Of a load of more than a number has, the word has so many bytes, and the part starts at that bit of it.
+    pub(super) fn part_of_more(&mut self, p: Point, load: Point, (size, first): (u64, u32)) -> Result<bool, String> {
         if p.read { return Ok(false); }
         self.cmd_goto(p.n, p.k, &mut std::io::sink())?;
         let (step, word) = self.step_here(p.thread)?;
-        Ok(slice::stored_word(&Step { word: word.unwrap_or(0), ..step }, p.addr, p.size).is_some_and(|bytes| bytes > p.size))
+        if slice::stored_word(&Step { word: word.unwrap_or(0), ..step }, p.addr, p.size).is_none_or(|bytes| bytes <= p.size) { return Ok(false); }
+        self.cmd_goto(load.n, load.k, &mut std::io::sink())?;
+        let (step, word) = self.step_here(load.thread)?;
+        let Some((mut lo, mut bytes)) = slice::loaded_with(&Step { word: word.unwrap_or(0), ..step }, load.addr, 1) else { return Ok(true) };
+        if bytes > 8 { (lo, bytes) = (load.addr - u64::from(first / 8), size); }
+        if !(load.size + 1..=8).contains(&bytes) { return Ok(true); }
+        Ok(self.written_as((load.n, load.k), (lo, bytes), low(8 * load.size as u32) << (8 * (load.addr - lo)))? != cuts::How::Apart)
     }
 
     /// The value `f` was computed at `p`, or read there from memory that nothing wrote: say what it was made of, put that in `went`, and give the place
@@ -551,21 +560,25 @@ impl Exec {
             (None, Reg::X(reg)) if live.lo == 0 => cuts::From::Register(reg),
             _ => { f.most = None; return Ok(Another::None); }
         };
-        if f.what != What::Number || f.cut.is_some() { f.most = None; return Ok(Another::None); }
-        let walk = |from| cuts::walk(&w.steps, w.at(end) + usize::from(stored.is_some()), from, f.word(), f.width(), f.most.unwrap_or(f.width()));
+        if f.what != What::Number { f.most = None; return Ok(Another::None); }
+        // Some bits of a word, or all of the number.
+        let own = f.cut.as_ref().map_or(Bits { first: 0, width: f.width() }, |(_, bits)| *bits);
+        let walk = |from| cuts::walk(&w.steps, w.at(end) + usize::from(stored.is_some()), from, f.word(), own, f.most.unwrap_or(own.width));
         let (mut met, mut loaded) = walk(from);
         let mut narrow = None;
-        // Whether what is followed was said to be the lowest bytes of the lowest `size` bytes of `word`.
-        let said = |went: &Went, word: u64, size: u64| Word::new(&word.to_le_bytes()[..size as usize], Bits { first: 0, width: f.width() }, None, false)
-            .zip(went.named.as_ref()).is_some_and(|(word, (part, of, first))| (part, of, *first) == (&f.shown, &word.value, 0));
-        if let (Some(cuts::Met { at: cuts::At::LaterLoad, word, size, .. }), Some(addr)) = (met, stored) {
-            narrow = self.narrow_load(seen, word, f.width())?;
-            // Where no load read fewer bytes, nothing was dropped after the store.
-            if narrow.is_none() && !said(went, word, size) { (met, loaded) = walk(cuts::From::Memory { addr, narrow: false }); }
+        // Whether what is followed was said to be the bits from `first` on of the lowest `size` bytes of `word`.
+        let said = |named: Option<&(String, String, u32)>, word: u64, size: u64, first: u32| Word::new(&word.to_le_bytes()[..size as usize], Bits { first, width: f.width() }, None, false)
+            .zip(named).is_some_and(|(word, (part, of, at))| (part, of, *at) == (&f.shown, &word.value, first));
+        if let (Some(cuts::Met { at: cuts::At::LaterLoad, word, size, first, .. }), Some(addr)) = (met, stored) {
+            narrow = self.narrow_load(seen, word, first, f.width())?;
+            // Where no load read fewer bytes, nothing above the number was dropped after the store.
+            if first == 0 && narrow.is_none() && !said(went.named.as_ref(), word, size, 0) { (met, loaded) = walk(cuts::From::Memory { addr, narrow: false }); }
             // How much it left is known by the load itself.
-            else if let Some(met) = &mut met { met.kept = narrow.as_ref().map_or(f.width(), |narrow| narrow.kept); }
+            else if let Some(met) = met.as_mut().filter(|_| first == 0) { met.kept = narrow.as_ref().map_or(f.width(), |narrow| narrow.kept); }
         }
-        let (most, said) = (f.most, met.is_some_and(|met| said(went, met.word, met.size)));
+        // Whole bytes that were taken out of a word are not said to be until the word is named.
+        if let Some(met) = met { if went.taken.iter().any(|taken| said(Some(taken.named()), met.word, met.size, met.first)) { went.say_taken(out)?; } }
+        let (most, said) = (f.most, met.is_some_and(|met| said(went.named.as_ref(), met.word, met.size, met.first)));
         f.most = f.most.and(loaded.map(|(_, most)| most));
         let Some(met) = met else { return Ok(Another::None) };
         let on = Another::Of { k: w.k(met.from), reg: met.reg, size: met.size };
@@ -586,14 +599,19 @@ impl Exec {
         }
         let cuts::Did::Cut(how) = met.did else { return Ok(Another::None) };
         let bytes = &met.word.to_le_bytes()[..met.size as usize];
-        let of = |kept: u32| Word::new(bytes, Bits { first: 0, width: kept }, None, false);
+        let of = |kept: u32| Word::new(bytes, Bits { first: met.first, width: kept }, None, false);
         let Some(word) = of(met.kept) else { return Ok(Another::None) };
         // What was kept, with its sign in more bits, is another number than that, which the step made of it.
         if met.kept < f.width() && f.word() >> met.kept != 0 && f.signed != Some(true) { return Ok(Another::None); }
         let how = match how {
-            cuts::How::Counted { load, addr } => if self.put_together(w, load, addr, met.kept)? { cuts::How::Unknown } else { cuts::How::One },
+            cuts::How::Counted { load, addr } => if self.was_one(w, load, addr, if met.first > 0 { met.first } else { met.kept })? { cuts::How::One } else { cuts::How::Unknown },
             how => how,
         };
+        // One line that calculates and then takes a part, as `(a + b) >> 1` does, computed the part, and so did a division by a constant, which is a product and a shift.
+        if let (cuts::At::Step(i), false, Some(maker)) = (met.at, met.first == 0 || said, cuts::maker(&w.steps, met.from, met.reg, 8 * met.size as u32)) {
+            let (at, of) = (self.place(w, w.k(i))?, self.place(w, w.k(maker))?);
+            if at.line == of.line && at.nearest == of.nearest { return Ok(Another::None); }
+        }
         let place = match met.at {
             _ if said => None,
             cuts::At::LaterLoad => narrow,
@@ -605,6 +623,11 @@ impl Exec {
             // How the word was written says whether it was one number.
             cuts::How::Loaded(_) => { went.wider = taken; return Ok(Another::None); }
             _ => if let Some(taken) = taken { went.taken = vec![taken]; went.say_taken(out)?; }
+        }
+        if how == cuts::How::Unknown && met.first > 0 {
+            // What made the word is no answer for a number of its own that lay in it, and the other way round.
+            self.stop(went, format!("{} may have been a number of its own in {}", f.shown, word.value), None, out)?;
+            return Ok(Another::End);
         }
         if how == cuts::How::Unknown {
             // What was kept can be fewer bits than its bytes have, or more than the number needs.
@@ -619,38 +642,68 @@ impl Exec {
         Ok(on)
     }
 
-    /// Of the loads that read the value on its way from where it was written (`seen`, the last first), the first in time that left out what `word` had above its `width` bits,
-    /// and how many bits it read.
-    fn narrow_load(&mut self, seen: &[Seen], word: u64, width: u32) -> Result<Option<Narrow>, String> {
+    /// Of the loads that read the value on its way from where it was written (`seen`, the last first), the first in time that left out what `word` had above its `width` bits
+    /// from bit `first` on, or below them where there are any, and how many bits it read.
+    fn narrow_load(&mut self, seen: &[Seen], word: u64, first: u32, width: u32) -> Result<Option<Narrow>, String> {
         for s in seen.iter().rev() {
             self.reseek(s.n, s.k)?;
             let thread = self.sess().current_thread();
             let (step, insn) = self.step_here(thread)?;
             let step = Step { word: insn.unwrap_or(0), ..step };
-            let Some((lo, bytes)) = slice::loaded_with(&step, s.addr, u64::from(width) / 8) else { continue };
-            if s.addr == lo && word & low(8 * bytes as u32) == word { continue; }
+            let Some((lo, bytes)) = slice::loaded_with(&step, s.addr, u64::from(width).div_ceil(8)) else { continue };
+            // It read what lies below the number too, and a step after it left that out.
+            if first > 0 && lo < s.addr { continue; }
+            if first == 0 && s.addr == lo && word & low(8 * bytes as u32) == word { continue; }
             let w = Window { n: s.n, thread, k0: s.k, steps: vec![step], short: None, unwritten: HashMap::new() };
             return Ok(Some(Narrow { n: s.n, thread, at: self.place(&w, s.k)?, kept: if s.addr == lo { 8 * bytes as u32 } else { width } }));
         }
         Ok(None)
     }
 
-    /// Whether the word that the load at step `load` read, some of it at `addr`, was written as two numbers: by more than one store, or by one of a register in which
-    /// the lowest `width` bits and what is above them were put together.
-    fn put_together(&mut self, w: &Window, load: usize, addr: u64, width: u32) -> Result<bool, String> {
-        let Some((lo, bytes)) = slice::loaded_with(&w.steps[load], addr, 1).filter(|(_, bytes)| *bytes <= 8) else { return Ok(false) };
-        let word = self.read_there(w, &[(w.k(load), lo, bytes)])?.remove(0);
-        let (lw, part) = match self.last_to((w.n, w.k(load)), lo, super::Kept::from(word.as_slice())) {
-            Ok(found) => found,
-            Err(why) if why.starts_with(super::TOO_FAR) => return Err(why),
-            Err(_) => return Ok(false),
-        };
-        if part.is_some() { return Ok(true); }
-        let (Some("store"), Some((n, k)), Some(thread)) = (crate::explain::get_str(&lw, "kind"), position_of(&lw), thread_of(&lw)) else { return Ok(false) };
-        let (k0, steps) = self.chase_window(n as usize, k, thread)?;
-        let i = (k - k0) as usize;
-        let Some(Live { reg: Reg::X(reg), lo: 0, .. }) = slice::stored(&steps[i], lo, bytes) else { return Ok(false) };
-        Ok(cuts::made(&steps, i, reg, low(width), low(8 * bytes as u32) & !low(width)) == cuts::How::Apart)
+    /// Whether the word that the load at step `load` read, some of it at `addr`, was written as one number: by one store of a register in which one instruction had made
+    /// the lowest `width` bits and what is above them.
+    fn was_one(&mut self, w: &Window, load: usize, addr: u64, width: u32) -> Result<bool, String> {
+        let Some(lo) = slice::loaded_with(&w.steps[load], addr, 1).filter(|(_, bytes)| *bytes <= 8) else { return Ok(false) };
+        Ok(self.written_as((w.n, w.k(load)), lo, low(width))? == cuts::How::One)
+    }
+
+    /// How the word that was loaded at `at`, so many bytes from an address on, was made: the bits `own` of it and the others. It was stored in parts, or by one store of a register.
+    fn written_as(&mut self, mut at: (usize, u64), (mut lo, bytes): (u64, u64), own: u64) -> Result<cuts::How, String> {
+        self.reseek(at.0, at.1)?;
+        let Some(word) = self.sess().read_mem(lo, bytes as usize) else { return Ok(cuts::How::Unknown) };
+        // Through the copies of it.
+        for _ in 0..CHASE_HOPS {
+            let lw = match self.last_to(at, lo, super::Kept::from(word.as_slice())) {
+                Ok((lw, None)) => lw,
+                Ok((_, Some(_))) => return Ok(cuts::How::Apart),
+                Err(why) if why.starts_with(super::TOO_FAR) => return Err(why),
+                Err(_) => return Ok(cuts::How::Unknown),
+            };
+            let (Some("store"), Some((n, k)), Some(thread)) = (crate::explain::get_str(&lw, "kind"), position_of(&lw), thread_of(&lw)) else { return Ok(cuts::How::Unknown) };
+            let (k0, steps) = self.chase_window(n as usize, k, thread)?;
+            let i = (k - k0) as usize;
+            let live = slice::stored(&steps[i], lo, bytes);
+            let Some(Live { reg: Reg::X(reg), lo: 0, .. }) = live else {
+                // A copy by way of a SIMD&FP register, as one of a long struct is.
+                match live.map(|live| slice::word_in(&steps, i, live, own, low(8 * bytes as u32) & !own)) {
+                    Some(slice::WordIn::Loaded(load, from)) => { (at, lo) = ((n as usize, k0 + load as u64), from); continue; }
+                    Some(slice::WordIn::Apart) => return Ok(cuts::How::Apart),
+                    _ => return Ok(cuts::How::Unknown),
+                }
+            };
+            // A constant of the code's was not put together, and nothing says that it is one number.
+            let all = slice::trace_bits(&steps, i, reg, low(8 * bytes as u32));
+            if all.end == End::Done && slice::by_the_code(&all) { return Ok(cuts::How::Unknown); }
+            match cuts::made(&steps, i, reg, own, low(8 * bytes as u32) & !own) {
+                cuts::How::Loaded(load) => {
+                    let of = slice::trace_bits(&steps, i, reg, own).inputs;
+                    let Some((from, _)) = of.first().and_then(|input| slice::loaded_with(&steps[load], input.addr, 1)).filter(|(_, read)| *read == bytes) else { return Ok(cuts::How::Unknown) };
+                    (at, lo) = ((n as usize, k0 + load as u64), from);
+                }
+                how => return Ok(how),
+            }
+        }
+        Ok(cuts::How::Unknown)
     }
 
     /// Whether the store at `p` wrote the `width` bits that are followed with more above them, which were not put there apart from them.
@@ -670,7 +723,7 @@ impl Exec {
         fields.extend(of_word(Some(of)));
         fields.extend(self.whereabouts_of(n, thread, at));
         fields.push(("lines", J::Arr(at.line.iter().cloned().collect())));
-        Taken { text, step: J::Obj(fields), ask: (self.trace.clone(), (n as u64, at.k)), thread, named: (f.shown.clone(), of.value.clone(), of.bits.first) }
+        Taken { text, step: J::Obj(fields), ask: (self.trace.clone(), (n as u64, at.k)), thread, named: (f.shown.clone(), of.value.clone(), of.bits.first), size: of.size }
     }
 
     /// The number that a byte is a digit of, and its place in it, by the text around the byte where it lay (`texts_of`).
@@ -1368,6 +1421,22 @@ impl Exec {
             s.inputs = memory.iter().zip(&bytes).map(|(i, there)| (*i, i.value(there.clone()))).collect();
             s.there = bytes;
             s.trace = trace;
+            // A mask that cleared the lowest bits of a number calculated with all of it.
+            for n in 0..s.inputs.len() {
+                let (input, there) = (s.inputs[n].0, s.there[n].clone());
+                let Some(cut) = input.cut.filter(|cut| cut.first > 0 && u64::from(cut.first + cut.width) == 8 * input.size && s.trace.joined.iter().all(|j| !j.of.contains(&input))) else { continue };
+                if !made::le(&there).is_some_and(|number| slice::cleared_below(&w.steps, &s.trace, input.at, (number, input.size), cut.first)) { continue; }
+                let all = Input { cut: None, ..input };
+                s.inputs[n] = (all, there);
+                for i in s.trace.inputs.iter_mut().chain(&mut s.through) { if *i == input { *i = all; } }
+                s.words.retain(|(source, _)| *source != Source::Memory(input));
+                // It can have been a part of a word itself.
+                if let Some((_, (addr, size, float))) = words.iter().find(|(i, (_, size, _))| *i == input && *size > input.size) {
+                    let word = self.read_there(w, &[(w.k(input.at), *addr, *size)])?.remove(0);
+                    let bits = Bits { first: 8 * (input.addr - addr) as u32, width: 8 * input.size as u32 };
+                    s.words.extend(Word::new(&word, bits, f.signed_as(word.len()), *float).map(|word| (Source::Memory(all), word)));
+                }
+            }
             if let (Reg::X(reg), 0, None, What::Number) = (live.reg, live.lo, &f.cut, &f.what) {
                 let of = slice::turned(&w.steps, w.at(end), reg, low(f.width())).unwrap_or_default();
                 let bytes = self.read_there(w, &of.iter().map(|i| (w.k(i.at), i.addr, 1)).collect::<Vec<_>>())?;

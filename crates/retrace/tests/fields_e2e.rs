@@ -214,11 +214,10 @@ fn a_member_of_a_bitfield_that_was_in_memory_is_followed_to_the_write_of_its_own
     says("crossed", &[("5 is bits 4 to 11 of 172113", Some((C, "KINDIN"))), ("last write: _fill", Some((C, "FILLKIND"))), ("5 is bits 4 to 11 of 80, a constant in the code of _fill", None)]);
 }
 
-/// A number that C takes the lowest bits off looks like a word with a member in it, so what is followed is the 29 bits that are left, and both lines are named.
-/// Bit 0 of the 40 has no part in them, as 2 was added to it.
+/// A number that C takes the lowest bits off: the line that took them is said, and the number is followed, which another line made.
 #[test]
 fn a_number_that_loses_bits_is_followed_by_those_that_are_left() {
-    says("eighth", &[("5 is bits 3 to 31 of 42", Some((C, "EIGHTH"))), ("last write: fields::main", Some((RS, "EIGHTHFROM"))), ("5 was computed from 20, bits 1 to 31 of 40,", Some((RS, "EIGHTHFROM")))]);
+    says("eighth", &[("5 is bits 3 to 31 of 42", Some((C, "EIGHTH"))), ("last write: fields::main", Some((RS, "EIGHTHFROM"))), ("42 was computed from 40", Some((RS, "EIGHTHFROM")))]);
 }
 
 /// A struct of three fields in one register: the field beside `code` was computed from a 6, which is not what 500 was made of.
@@ -740,5 +739,66 @@ fn a_word_that_was_counted_up_can_be_two_numbers() {
         let Some(a) = explained(program, "bumped") else { return };
         assert!(a.text().contains("retrace:   5 was computed from 4, the low 4 bytes of 12884901892, at "), "{build}: {}", a.text());
         assert!(!a.text().contains("12884901893 was computed"), "{build}: {}", a.text());
+    }
+}
+
+/// The upper part of a number: it is said to be that at the line that took it, and the number is followed. The line that made the number never had the part.
+#[test]
+fn the_upper_part_of_a_number_is_one_of_it() {
+    for (mode, steps, line) in [("upper", ["part 8", "computed 2100 from 700, 3"], "UPPER"), ("top", ["part 747", "computed 49000700 from 70001, 700"], "TOP")] {
+        for (build, program) in BOTH_CUTS {
+            let Some(a) = explained(program, mode) else { return };
+            assert_eq!(a.steps(), steps, "{mode} {build}: {}", a.text());
+            assert_eq!(a.lines_of_steps(), [[marker_line(CUTS, line)], [marker_line(CUTS, "TIMES")]], "{mode} {build}: {}", a.text());
+            assert!(a.text().contains(if mode == "top" { "747 is bits 16 to 31 of 49000700 at " } else { "8 is bits 8 to 31 of 2100 at " }), "{mode} {build}: {}", a.text());
+        }
+    }
+}
+
+/// A second member that was taken out of a register was a number of its own there.
+#[test]
+fn a_second_member_that_was_taken_out_was_copied() {
+    for (build, program) in BOTH_CUTS {
+        let Some(a) = explained(program, "second") else { return };
+        assert_eq!(a.steps()[0], "computed 7 from 6", "{build}: {}", a.text());
+        assert_eq!(a.lines_of_steps()[0], [marker_line(CUTS, "BOTH")], "{build}: {}", a.text());
+    }
+}
+
+/// A mask that clears the lowest bits calculates with all of the number.
+#[test]
+fn a_number_whose_lowest_bits_were_cleared_is_followed_whole() {
+    for (build, program) in BOTH_CUTS {
+        let Some(a) = explained(program, "evened") else { return };
+        assert_eq!(a.steps()[..2], ["computed 4 from 7", "computed 7 from 9, 2"], "{build}: {}", a.text());
+        assert_eq!(a.lines_of_steps()[..2], [[marker_line(CUTS, "EVENED")], [marker_line(CUTS, "LESS")]], "{build}: {}", a.text());
+        assert!(a.text().contains("4 was computed from 7 at "), "{build}: {}", a.text());
+        // Beside another number, where the code has both in one register, it is named with that.
+        let Some(a) = explained(program, "evenlow") else { return };
+        assert_eq!(a.steps()[..2], ["computed 8 from 9", "computed 9 from 6"], "{build}: {}", a.text());
+        assert_eq!(a.lines_of_steps()[..2], [[marker_line(CUTS, "EVENLOW")], [marker_line(CUTS, "BOTH")]], "{build}: {}", a.text());
+        assert_eq!(a.text().contains("8 was computed from 9, the low 4 bytes of 30064771081, at "), build == "optimised", "{build}: {}", a.text());
+    }
+}
+
+/// A number that was stored in 8 bytes, above which other members were then written: the word that has them all was made by no line, and to take the number out of it is a copy.
+#[test]
+fn a_word_that_was_written_in_parts_is_no_number() {
+    for (build, program) in BOTH_CUTS {
+        let Some(a) = explained(program, "amid") else { return };
+        assert_eq!(a.steps()[..2], ["formatted 201", "computed 201 from 200"], "{build}: {}", a.text());
+        assert_eq!(a.lines_of_steps()[1], [marker_line(CUTS, "CODE")], "{build}: {}", a.text());
+        assert!(!a.text().contains(" of 4295098569"), "{build}: {}", a.text());
+    }
+}
+
+/// The upper part of a number whose lowest bit another line had set: that line changed nothing of the part. What made the number is said of the number, and not of its part.
+#[test]
+fn the_upper_part_of_a_number_that_was_changed_below_it_is_followed_to_the_number() {
+    for (build, program) in BOTH_CUTS {
+        let Some(a) = explained(program, "odd") else { return };
+        assert_eq!(a.steps(), ["part 8", "computed 2100 from 700, 3"], "{build}: {}", a.text());
+        assert_eq!(a.lines_of_steps(), [[marker_line(CUTS, "UPPER")], [marker_line(CUTS, "TIMES")]], "{build}: {}", a.text());
+        assert!(a.text().contains("8 is bits 8 to 31 of 2101 at "), "{build}: {}", a.text());
     }
 }
