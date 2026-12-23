@@ -451,7 +451,9 @@ pub fn set_in(steps: &[Step], trace: &Trace, i: usize, of: &Whence) -> bool {
 /// used too.
 pub fn signed_by(steps: &[Step], trace: &Trace, at: usize, of: &Whence, wider: bool) -> Option<bool> {
     let zeros = || wider && match of { Whence::Memory(bits) => zeros_read(steps, trace, at, of, (bits.end - bits.start) as u32), Whence::Step(_) => true };
-    sign_told(steps, trace, at, of).map(|(signed, _)| signed).or_else(|| zeros().then_some(false))
+    // Above a number from memory that has fewer bits than were taken for one there are zeros.
+    let own = match of { Whence::Memory(bits) => (bits.end - bits.start) as u32, Whence::Step(_) => u32::MAX };
+    sign_told(steps, trace, at, of).map(|(signed, width)| signed && width <= own).or_else(|| zeros().then_some(false))
 }
 
 /// Whether the first step that calculated with the number `of`, which the load at step `at` read in `width` bits, read the zeros above it too: `n & 1` has no use for them.
@@ -478,7 +480,7 @@ fn has(t: &Trace, of: &Whence) -> bool {
     }
 }
 
-/// `signed_by` for a number that has a sign, with the width that the instruction took it for: 8 bits for `ldrsb` and `sxtb`.
+/// `signed_by` for a number that has a sign, with the width that the instruction took it for, from where it starts: 8 bits for `ldrsb` and `sxtb`.
 pub fn sign_width(steps: &[Step], trace: &Trace, at: usize, of: &Whence) -> Option<u32> { sign_told(steps, trace, at, of).filter(|(signed, _)| *signed).map(|(_, width)| width) }
 
 fn sign_told(steps: &[Step], trace: &Trace, at: usize, of: &Whence) -> Option<(bool, u32)> {
@@ -487,8 +489,13 @@ fn sign_told(steps: &[Step], trace: &Trace, at: usize, of: &Whence) -> Option<(b
         Insn::Load { regs, .. } if sign_extended_width(steps[i].word).is_some() => laid_out(&regs).first().map(|&(r, _, bytes)| (r, 8 * bytes as u32)),
         _ => None,
     };
-    if let Some((_, width)) = loads(at) { return Some((true, width)); }
     let is_of = |t: &Trace| has(t, of);
+    // The bits that an instruction read up to `last` of a register, before step `i`, from where the number starts.
+    let from_start = |i: usize, reg: u8, last: u32| (0..=last).find(|b| is_of(&trace_bits(steps, i, reg, 1 << b))).map(|start| last + 1 - start);
+    if let Some((reg, width)) = loads(at) {
+        let own = match reg { Reg::X(r) => from_start(at + 1, r, width - 1), Reg::V(_) => None };
+        return Some((true, own.unwrap_or(width)));
+    }
     let has_lowest = |t: &Trace| match of { Whence::Memory(own) => t.inputs.iter().map(bits_of).any(|b| b.contains(&own.start)), Whence::Step(_) => is_of(t) };
     // It can have been stored on the way, and loaded with its sign for what used it.
     let used = trace.trail.iter().chain(&trace.fixed).copied().chain(trace.passed.iter().map(|t| t.at)).max().unwrap_or(at);
@@ -508,12 +515,8 @@ fn sign_told(steps: &[Step], trace: &Trace, at: usize, of: &Whence) -> Option<(b
         // A shift right by whole bytes that leaves out the first of them can only have moved the rest to where it is stored.
         let dropped = immr > 0 && w >> 23 & 0xff == 0b1010_0110 && has_lowest(&trace_bits(steps, i, (w >> 5 & 31) as u8, low(immr)));
         let told = match w >> 23 & 0xff {
-            0b0010_0110 if imms + 1 == whole || imms < immr => Some((true, whole)),
-            // The sign is the last of the bits that it read, counted from where the number starts.
-            0b0010_0110 => {
-                let start = (0..=imms).find(|b| is_of(&trace_bits(steps, i, (w >> 5 & 31) as u8, 1 << b)));
-                start.map(|start| (true, imms + 1 - start))
-            }
+            // The sign is the last of the bits that it read.
+            0b0010_0110 => from_start(i, (w >> 5 & 31) as u8, imms).map(|width| (true, width)),
             0b1010_0110 if imms + 1 != immr && !(dropped && immr.is_multiple_of(8)) => {
                 // What takes a number out of a word says nothing of it: the compiler has zeros above one with a sign too, where nothing needs that.
                 if immr > 0 && !dropped { continue; }
@@ -525,7 +528,7 @@ fn sign_told(steps: &[Step], trace: &Trace, at: usize, of: &Whence) -> Option<(b
             _ if matches!(w >> 21 & 0x7ff, 0x4d9 | 0x4da) => Some((true, whole)),                // smaddl, smsubl, smulh
             _ if matches!(w >> 21 & 0x7ff, 0x4dd | 0x4de) => Some((false, whole)),               // umaddl, umsubl, umulh
             _ if w & 0x1fe0_0000 == 0x0b20_0000 && w >> 15 & 1 == 1 && reads(w >> 16, 8 << (w >> 13 & 3)) => Some((true, 8 << (w >> 13 & 3))), // add, sub of sxtb, sxth, sxtw
-            _ if w & 0x1f20_0000 == 0x0b00_0000 && w >> 22 & 3 == 2 && reads(w >> 16, 32) => Some((true, whole)), // add, sub of asr
+            _ if w & 0x1f20_0000 == 0x0b00_0000 && w >> 22 & 3 == 2 && reads(w >> 16, 32) => from_start(i, (w >> 16 & 31) as u8, whole - 1).map(|width| (true, width)), // add, sub of asr
             _ => None,
         };
         if told.is_some() { return told; }
@@ -6755,6 +6758,32 @@ mod tests {
         let w = win(&[(0x5280_0209, &[(1, 0x9000)]), (0x3940_0028, &[(9, 16)]), (0x3318_1d28, &[(8, 0x7f)]), (0x1218_5d08, &[(8, 0x107f)]), (0x5307_7d00, &[(8, 0x1000)]), (NOP, &[(0, 32)])]);
         let t = trace_back(&w, 5, &[live(0)]);
         assert_eq!((t.sets.iter().map(|t| t.at).collect::<Vec<_>>(), set_in(&w, &t, 3, &Whence::Step(0)), set_in(&w, &t, 3, &of(input(0x9000, 1, 1)))), (vec![3], false, true));
+    }
+
+    /// A sign is read at the last bit of what an instruction takes for a number. One that has fewer bits, and zeros above them, is not below 0 there: 193 of a byte that was
+    /// extended as an `int` is 193. A member at the top of its word has its own last bit there.
+    #[test]
+    fn a_sign_above_the_number_is_none_of_its_own() {
+        // ldr w8, [x1] (0xc1b0_00c1), or a load of its first byte; the words; and add w0, w8, w9
+        let told = |load: u32, words: &[u32], addr: u64| {
+            let mut spec: Vec<(u32, &[(u8, u64)])> = vec![(load, &[(1, 0x9000), (9, 7)])];
+            spec.extend(words.iter().map(|w| (*w, &[][..])));
+            spec.extend([(0x0b09_0100u32, &[][..]), (NOP, &[])]);
+            let w = win(&spec);
+            let t = trace_back(&w, spec.len() - 1, &[Live { reg: X(0), lo: 0, hi: 4 }]);
+            let of = t.inputs.iter().find(|i| i.addr == addr).unwrap_or_else(|| panic!("{t:?}"));
+            signed_by(&w, &t, of.at, &Whence::Memory(bits_of(of)), true)
+        };
+        let (word, byte, signed) = (0xb940_0028, 0x3940_0028, 0xb980_0028);
+        // sxtw x8, w8; asr w8, w8, #2: of a byte with zeros above it
+        assert_eq!([0x9340_7d08, 0x1302_7d08].map(|w| told(byte, &[w], 0x9000)), [Some(false); 2]);
+        // and w8, w8, #0xff; sxtw x8, w8
+        assert_eq!(told(word, &[0x1200_1d08, 0x9340_7d08], 0x9000), Some(false));
+        // sxtb w8, w8
+        assert_eq!(told(byte, &[0x1300_1d08], 0x9000), Some(true));
+        // asr w8, w8, #24; and asr x8, x8, #24 after ldrsw
+        assert_eq!(told(word, &[0x1318_7d08], 0x9003), Some(true));
+        assert_eq!(told(signed, &[0x9358_fd08], 0x9003), Some(true));
     }
 
     #[test]
