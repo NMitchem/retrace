@@ -1012,8 +1012,8 @@ fn main() {
         assert!(status.success(), "{name} guest build failed");
     }
 
-    // beside: M67 — numbers that lie with others in one register or one word, which can be 0. `-g` for file and line.
-    for (name, flags) in [("beside", &["-g"][..]), ("beside_o", &["-g", "-C", "opt-level=3"][..])] {
+    // beside: M67 — numbers that lie with others in one register or one word, which can be 0. `-g` for file and line, and both builds without it too.
+    for (name, flags) in [("beside", &["-g"][..]), ("beside_o", &["-g", "-C", "opt-level=3"][..]), ("beside_n", &[][..]), ("beside_no", &["-C", "opt-level=3"][..])] {
         let src = format!("{}/rs/beside.rs", env!("CARGO_MANIFEST_DIR"));
         let bin = format!("{out}/{name}");
         println!("cargo:rerun-if-changed={src}");

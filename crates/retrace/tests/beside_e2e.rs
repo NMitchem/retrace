@@ -323,6 +323,23 @@ fn a_number_of_three_bytes_was_not_written_by_the_line_that_stored_the_byte_abov
     }
 }
 
+/// Without line information nothing tells the assert line from another of its function. Every store of the function was said to be one that the assert line itself
+/// made. The store is named by its function, and where the value was computed in another, that is still said.
+#[test]
+fn without_line_information_no_store_is_said_to_be_the_assert_lines_own() {
+    for program in [retrace_guest::BESIDE_N, retrace_guest::BESIDE_NO] {
+        let (text, operand) = said_of(program, &["early", "0"]);
+        assert!(!text.contains("the assert line itself stored") && text.contains("last write: beside::early on thread 0"), "{program}\n{text}");
+        assert_eq!((&operand["temporary"], &operand["last_write"]["function"]), (&serde_json::json!(false), &serde_json::json!("beside::early")), "{program}\n{text}");
+        let (text, operand) = said_of(program, &["made", "700", "3"]);
+        assert!(text.contains("left was computed in beside::product: ") && operand["temporary"] == false, "{program}\n{text}");
+    }
+    for program in BUILDS {
+        let (text, _) = said_of(program, &["early", "0"]);
+        assert!(says(&text, "last write: beside::early ", "EARLY"), "{program}\n{text}");
+    }
+}
+
 /// Where the chase stops before it knows what the assert line stored, that is all that is said: whether the value was computed there, or is in memory elsewhere too,
 /// is not known. Here it is what a system call returned.
 #[test]

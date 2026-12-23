@@ -410,6 +410,9 @@ pub const UNFOLLOWED_O: &str = concat!(env!("OUT_DIR"), "/unfollowed_o");
 pub const BESIDE: &str = concat!(env!("OUT_DIR"), "/beside");
 /// M67: `BESIDE` built `-g -C opt-level=3`.
 pub const BESIDE_O: &str = concat!(env!("OUT_DIR"), "/beside_o");
+/// M67: the two builds without line information.
+pub const BESIDE_N: &str = concat!(env!("OUT_DIR"), "/beside_n");
+pub const BESIDE_NO: &str = concat!(env!("OUT_DIR"), "/beside_no");
 /// M67: a program whose failing assert is on a value that shares a register or a word with others, or that the code has at an address, by mode (see the
 /// source's header), built `-g`.
 pub const FIELDS: &str = concat!(env!("OUT_DIR"), "/fields");

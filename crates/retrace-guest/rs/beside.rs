@@ -30,7 +30,8 @@
 //! - `packet`: the length of a packet, three bytes that another line's number follows, is read with that one as four and masked. `pixel`: the same of the colour of
 //!   a pixel, that is stored as four bytes before the fourth is stored again.
 //! - `masked`: a word that one line stored is sent through a socket, and its lower three bytes are written as text.
-//! - `parent`: the id of the parent process, which nothing in the program made.
+//! - `parent`: the id of the parent process, which nothing in the program made. `early`, `made`: the same, and a product, each kept in a variable
+//!   before the assert.
 //! - `got`: the second of the `pair`, that a function takes out of the register and returns; `gotzero`: the same after another function has set it to 0.
 //! - `below`: a difference below zero, of 64 bits, is cut to 32 and widened again.
 //! - `rounded`: one number of 64 bits, of which the low half is used.
@@ -417,6 +418,16 @@ extern "C" {
 }
 
 #[inline(never)]
+fn parent() -> i32 { unsafe { getppid() } }
+
+#[inline(never)]
+fn early(mode: &str, v: &[u32]) {
+    let n = if mode == "early" { parent() } else { product(v[0], v[1]) as i32 }; // EARLY
+    println!("early");
+    assert_eq!(n, 0)
+}
+
+#[inline(never)]
 fn of_eight(n: &u32) -> u32 {
     *n / 8 // OF_EIGHT
 }
@@ -608,6 +619,7 @@ fn main() {
             assert_eq!(colour(p.word()).to_string(), "99")
         }
         "parent" => assert_eq!(unsafe { getppid() }, 0), // PARENT
+        "early" | "made" => early(&mode, &v),
         "askoctet" => { let mut b = [0; 8]; let n = ask_octet(two_octets(&v), &mut b); assert_eq!(String::from_utf8_lossy(&b[..n]).into_owned(), "9") }
         "askkey" => { let (mut b, p) = ([0; 8], pair(&v)); let n = ask_key(u64::from(p.m) << 32 | u64::from(p.n), &mut b); assert_eq!(String::from_utf8_lossy(&b[..n]).into_owned(), "9") }
         "halves" | "halvestyped" | "halvesuntyped" | "halvescopied" => {
