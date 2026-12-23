@@ -15,6 +15,7 @@
 //!   the debug info of the build without optimisation has no type.
 //! - `askboth`, `askoctet`, `askkey`: a digit is written by hand after a question about the number and the one above it, which an optimised build asks with one
 //!   comparison: of two `u32`, two `u8`, and a key of 64 bits with a limit.
+//! - `keptboth`, `keptset`: the same `askboth` of a pair that is kept in memory over a system call; in `keptset` its second number is stored once more there.
 //! - `framed`: a number that is read one byte too early out of a block of 24, so that its lowest byte is the end of what lies before it.
 //! - `widened`: the upper half of an `i64` that an `i32` was widened to, which is its sign.
 //! - `copied`: two `u32`, each stored by itself and copied together, the first of which is written as text.
@@ -22,7 +23,11 @@
 //! - `cutlow`, `cuthigh`, `cutthree`: a product of 64 bits is cut and put in a struct with others, the lower of two, the upper, and the first of three.
 //! - `replaced`: the second of the `pair` is replaced by a 9.
 //! - `setmid`, `ninemid`, `zeromid`: the second of three numbers in one register is replaced, by another, by a 9 and by a 0, and the first is gone on with.
-//! - `high`, `top`: the upper 24 bits, or 16, of a product that is kept in memory.
+//! - `high`, `top`, `eight`: the upper 24 bits, or 16, of a product that is kept in memory, or an eighth of it. `highof`: the same as `high`, of two numbers in the
+//!   code.
+//! - `page`, `fraction`: what lies above zeros in a product, that a mask left there or a shift put there, and that is kept in memory.
+//! - `pushed`, `length`: a number that is read from bytes that were stored one by one, the lowest first, or the highest.
+//! - `parent`: the id of the parent process, which nothing in the program made.
 //! - `got`: the second of the `pair`, that a function takes out of the register and returns; `gotzero`: the same after another function has set it to 0.
 //! - `below`: a difference below zero, of 64 bits, is cut to 32 and widened again.
 //! - `rounded`: one number of 64 bits, of which the low half is used.
