@@ -515,14 +515,18 @@ impl Exec {
                 if let Some(word) = word { went.taken = self.taken_out(&w, &s, word, true, f, went.named.as_ref())?; went.say_taken(out)?; }
                 // Of a literal of a SIMD&FP register nothing says how the code has it, and a part that was followed is of the bytes that it was a part of.
                 let literal = at.filter(|&i| slice::literal(&w.steps, &s.trace) == Some(i) && word.is_none());
-                let part = literal.and(f.cut.as_ref()).and_then(|(there, bits)| Word::new(there, *bits, f.signed, false));
-                let block = part.is_some() || at.is_some_and(|i| s.blocks.contains(&i));
+                // Nor is it of fewer bytes, which were loaded with their sign: what the code has is then the number with that sign, of which these are some bits.
+                let widened = at.filter(|&i| word.is_none() && s.constants.iter().any(|c| c.at == i && c.value != f.word()));
+                let part = literal.or(widened).and(f.cut.as_ref()).and_then(|(there, bits)| Word::new(there, *bits, f.signed, false));
+                let block = literal.is_some() && part.is_some() || at.is_some_and(|i| s.blocks.contains(&i));
                 self.say(&w, k, "constant", at.and_then(|i| s.bases.get(&i)), part.as_ref().or(word), block, f, went, out)
             }
             Made::Same(input) => {
                 if went.quiet >= CHASE_HOPS { return self.stop(went, format!("it was copied more than {CHASE_HOPS} times"), None, out); }
                 went.quiet += 1;
                 let there = s.inputs.iter().position(|(i, _)| *i == input).map(|i| s.there[i].clone()).unwrap_or_default();
+                // Clearing the sign of a float that has none leaves the float as it was, and it is one still.
+                let input = if f.what == What::Float && f.cut.is_none() && there == f.bytes { Input { cut: None, float: true, ..input } } else { input };
                 if let Some((_, word)) = s.words.iter().find(|(source, _)| *source == Source::Memory(input)) {
                     // Whole bytes are followed in memory by themselves, and are said to be a part once what comes next names the word.
                     went.taken = self.taken_out(&w, &s, word, false, f, went.named.as_ref())?;
@@ -555,18 +559,33 @@ impl Exec {
                 // A number that the code has in memory went through none of the program's, and `changed_at` asks each step whether it is of it.
                 let trail = if s.through.len() == s.trace.inputs.len() || matches!(given.source, Source::Constant { .. }) { s.trace.trail.clone() }
                             else { s.trace.trail.iter().copied().filter(|&i| slice::came_from(&w.steps, i, &s.trace.parts, &s.through)).collect() };
-                // A step that only handed the bits on changed the word they are in, and not them; one that set or cleared some of them itself made another number.
-                let in_place = |i: &usize| s.trace.stays.contains(i) && !s.trace.sets.contains(i) && s.trace.parts.get(i).is_some_and(|part| part & 1 == 0);
+                // A step that only handed the bits on changed the word they are in, and not them; one that set or cleared some of the input's made another number.
+                let own = match given.source {
+                    Source::Memory(input) => Some(slice::Origin::Memory(slice::bits_of(&input))),
+                    // One that was loaded is known by its bits too, and one that an instruction made by that.
+                    Source::Constant { at, first } if matches!(crate::a64::decode(w.steps[at].word), crate::a64::Insn::Load { .. }) => {
+                        let width = s.word(&given).map_or(8 * given.bytes.len() as u64, |word| word.bits.width.into());
+                        Some(slice::Origin::Memory(first..first + width))
+                    }
+                    Source::Constant { at, .. } => Some(slice::Origin::Step(at)),
+                    Source::Joined(_) => None,
+                };
+                let set = |i: &usize| s.trace.sets.iter().any(|t| t.at == *i) && own.as_ref().is_none_or(|own| slice::set_in(&w.steps, &s.trace, *i, own));
+                let in_place = |i: &usize| s.trace.stays.contains(i) && !set(i) && s.trace.parts.get(i).is_some_and(|part| part & 1 == 0);
                 let trail: Vec<usize> = trail.into_iter().filter(|i| !s.trace.kept.contains(i) && !in_place(i)).collect();
                 let changed = |cause| slice::changed_at(&w.steps, &trail, &s.trace.parts, made::le(&given.bytes).unwrap_or(0), f.word() & low(f.width()), f.bytes.len() as u64, cause);
+                // What made a constant did not change it, and where nothing ran after that but what handed it on, nothing did.
+                let made = match given.source { Source::Constant { at, .. } => Some(at), _ => None };
+                let handed = trail.iter().all(|&i| Some(i) <= made);
                 let changed = match &given.source {
+                    _ if handed => None,
                     Source::Constant { at, .. } => changed(Cause::Constant(*at)).or_else(|| changed(Cause::Code)),
                     // An index of a table is not what the value's own steps were traced to.
                     Source::Memory(i) if s.trace.inputs.contains(i) => changed(Cause::Input(i)),
                     _ => changed(Cause::Memory),
                 };
                 // Where nothing on the way changed it, it became another number by the place it was taken out at: a byte at bit 8 of a word, shifted down by 7, is twice the byte.
-                let by_place = || s.trace.taken.iter().rfind(|t| trail.is_empty() && !s.trace.stays.contains(&t.at)).map(|t| t.at);
+                let by_place = || s.trace.taken.iter().rfind(|t| handed && !s.trace.stays.contains(&t.at)).map(|t| t.at);
                 let at = match changed.or_else(by_place) { Some(i) => { let k = w.k(i); self.place(&w, k)? } None => self.made_at(&w, &s, &computing)? };
                 let notes = s.notes(&given);
                 line(out, format_args!("retrace:   {} was computed from {}{notes}{}{}", f.shown, given.shown, if notes.is_empty() { "" } else { "," }, at.at()))?;

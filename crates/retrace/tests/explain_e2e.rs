@@ -430,19 +430,20 @@ fn a_byte_at_the_end_of_a_long_copy_is_the_programs_constant() {
     let [step] = op["origin"]["steps"].as_array().unwrap_or_else(|| panic!("no steps:\n{text}")).as_slice() else { panic!("one step:\n{text}") };
     assert_eq!((step["kind"].as_str(), step["value"].as_str()), (Some("constant"), Some("9")), "{step}");
     assert_eq!((step["function"].as_str(), step["read_in"].as_str(), &step["lines"]), (Some("tcpchase::main"), Some("_platform_memmove"), &serde_json::json!([])), "{step}");
-    assert!(text.lines().any(|l| l == "retrace:   9 is a constant in the code of tcpchase::main"), "{text}");
+    assert!(text.lines().any(|l| l == "retrace:   9 is in a block of constants in the code of tcpchase::main"), "{text}");
     let copied = format!("tcpchase.rs:{} on thread 0, (", tcpchase_line("// BLOCK"));
     assert!(text.lines().any(|l| l.starts_with("retrace:   copied by tcpchase::main at ") && l.contains(&copied)), "{text}");
 }
 
-/// The byte is the program's constant whichever of the C library's functions that copy a string copied it.
+/// The byte is one of the program's constants whichever of the C library's functions that copy a string copied it. They read sixteen bytes at a time, and which of
+/// those are one constant is not known.
 #[test]
 fn a_byte_copied_by_the_c_library_is_the_programs_constant() {
     if !lldb_runs() { util::announce("SKIPPED a_byte_copied_by_the_c_library_is_the_programs_constant: lldb did not run. This gate did NOT run."); return; }
     for function in ["strcpy", "strncpy", "strlcpy", "memccpy"] {
         let (op, text) = tcpchase(&format!("copied {function}"));
         assert_eq!(steps_of(&op), ["constant 88"], "{function}:\n{text}");
-        assert!(text.lines().any(|l| l == "retrace:   88 is a constant in the code of tcpchase::main"), "{function}:\n{text}");
+        assert!(text.lines().any(|l| l == "retrace:   88 is in a block of constants in the code of tcpchase::main"), "{function}:\n{text}");
         let step = &op["origin"]["steps"][0];
         assert_eq!((step["function"].as_str(), step["read_in"].as_str()), (Some("tcpchase::main"), Some(format!("_platform_{function}").as_str())), "{step}");
         let copied = format!("tcpchase.rs:{} on thread 0, (", tcpchase_line("// COPIED"));
@@ -451,15 +452,19 @@ fn a_byte_copied_by_the_c_library_is_the_programs_constant() {
 }
 
 /// The same copy into memory that a system call gave in between: the data's address was put away before the call and read back after it, and the chase does
-/// not go after an address. It says what it knows, the line that copied the byte, and claims nothing about where the byte is from.
+/// not go after an address. It says what it knows: the line that copied the byte, and that the byte is a constant, as it is in the program's code. Which function has
+/// it is not known, and the one that read it is named as that.
 #[test]
-fn a_long_copy_whose_address_was_put_away_names_the_copy_only() {
-    if !lldb_runs() { util::announce("SKIPPED a_long_copy_whose_address_was_put_away_names_the_copy_only: lldb did not run. This gate did NOT run."); return; }
+fn a_long_copy_whose_address_was_put_away_says_where_the_constant_was_read() {
+    if !lldb_runs() { util::announce("SKIPPED a_long_copy_whose_address_was_put_away_says_where_the_constant_was_read: lldb did not run. This gate did NOT run."); return; }
     let (op, text) = tcpchase("blockvec");
     let origin = &op["origin"];
     assert_eq!(origin["copies"].as_array().unwrap().last().unwrap()["line"].as_u64(), Some(tcpchase_line("// BLOCKVEC")), "{text}");
     assert_eq!(origin["last_write"]["found"], false, "{text}");
-    for key in ["steps", "stopped", "stopped_at"] { assert!(origin.get(key).is_none(), "{key}: {origin}"); }
+    assert_eq!(steps_of(&op), ["constant 9"], "{text}");
+    assert_eq!(origin["steps"][0]["read_in"], "_platform_memmove", "{text}");
+    assert!(text.lines().any(|l| l.starts_with("retrace:   9 is in a block of constants, read in _platform_memmove")), "{text}");
+    for key in ["stopped", "stopped_at"] { assert!(origin.get(key).is_none(), "{key}: {origin}"); }
 }
 
 /// `origin.steps` of an operand in words: each step's kind and value, and what it was computed from when that is one value.
@@ -504,7 +509,9 @@ fn a_float_made_of_two_is_computed_where_they_were_put_together() {
     let (op, text) = tcpchase("sign");
     assert_eq!(steps_of(&op), ["computed -2.25"], "{text}");
     let step = &op["origin"]["steps"][0];
-    assert_eq!(step["inputs"].as_array().unwrap().iter().map(|i| i["value"].as_str().unwrap()).collect::<Vec<_>>(), ["2.25", "-1.0"], "{step}");
+    // All of the one but its sign, and the sign of the other: each input is the part that was used, beside the number that it is a part of.
+    let inputs: Vec<_> = step["inputs"].as_array().unwrap().iter().map(|i| (i["value"].as_str().unwrap(), i["of"]["value"].as_str().unwrap(), i["bits"].to_string())).collect();
+    assert_eq!(inputs, [("4612248968380809216", "2.25", "[0,62]".to_string()), ("1", "-1.0", "[63,63]".to_string())], "{step}");
     let line = tcpchase_line("// SIGNED");
     assert_eq!(step["lines"].as_array().unwrap().iter().map(|l| l["line"].as_u64().unwrap()).collect::<Vec<_>>(), [line], "{step}");
     assert!(text.lines().any(|l| l.starts_with("retrace:   -2.25 was computed from 2 values at ") && l.ends_with(&format!("tcpchase.rs:{line}:"))), "{text}");
@@ -530,7 +537,7 @@ fn a_value_that_nothing_computed_is_what_it_was_read_from() {
         assert!(text.contains(&format!("retrace:   {said}\n")), "{mode}: {said}\n{text}");
         op["origin"]["last_write"].clone()
     };
-    explained("part", "constant 7", "7 is a constant in the code of tcpchase::part");
+    explained("part", "constant 7", "7 is the low byte of 263, a constant in the code of tcpchase::part");
     explained("rate", "constant 7.25", "7.25 is a constant in the code of tcpchase::rate");
     explained("rates", "table 7.25", "7.25 was read from a table in the code of tcpchase::rate_of");
     let written = explained("positive", "constant 2.25", "2.25 is a constant in the code of tcpchase::main");

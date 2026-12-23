@@ -286,10 +286,17 @@ fn print_shared<W: Write>(out: &mut W, lw: &J) -> Result<(), String> {
 
 /// The copies a leg after the first shows: the program's own, from where the leg started back, without the leg's own writer, which is the
 /// `last write:` line.
-fn leg_copies(o: &Origin) -> Vec<&(usize, J)> {
+fn leg_copies(o: &Origin) -> Vec<(usize, J)> {
     let last_pos = position_of(&o.last_write);
     let found = get_of(&o.last_write, "found") == Some(&J::Bool(true));
-    o.copies.iter().filter(|(_, c)| !(found && position_of(c) == last_pos)).collect()
+    whose_lines(o.copies.iter().filter(|(_, c)| !(found && position_of(c) == last_pos)).cloned().collect(), &o.last_write)
+}
+
+/// `copies`, of which only the one that wrote what was read where nothing had written (`last_write`) says that its line may be the neighbour's. An optimised build
+/// makes one such store of the assignments of several of the code's numbers. Any other store of more than is followed copied a struct, and has the line that did.
+fn whose_lines(copies: Vec<(usize, J)>, last_write: &J) -> Vec<(usize, J)> {
+    let of_the_codes = (get_of(last_write, "found") == Some(&J::Bool(false))).then(|| copies.len().saturating_sub(1));
+    copies.into_iter().enumerate().map(|(i, (n, c))| (n, if of_the_codes == Some(i) { c } else { without(&without(&c, "store"), "line_shared") })).collect()
 }
 
 /// A leg after the first, as text: the copies the program's own code made and the connections inside the recording, in the order the chase
@@ -330,7 +337,7 @@ fn origin_json(at: J, first: Origin, copies: Vec<(usize, J)>, went: Option<Went>
         for l in &w.legs {
             last_write = l.last_write.clone();
             via.extend(l.via.iter().cloned());
-            all.extend(leg_copies(l).into_iter().map(|(_, c)| c.clone()));
+            all.extend(leg_copies(l).into_iter().map(|(_, c)| c));
         }
         (stopped, stopped_at) = (w.stopped.clone(), w.stopped_at.clone());
     }
@@ -1135,8 +1142,12 @@ impl Exec {
                                         let last_found = get(&o.last_write, "found") == Some(&J::Bool(true));
                                         // The origin's own writer is the `last write:` line below, not a copy.
                                         copies.extend(o.copies.iter().filter(|(_, c)| !(last_found && get(c, "position") == last_pos.as_ref())).cloned());
+                                        let copies = whose_lines(copies, &o.last_write);
                                         let own_first = copies.first().is_some_and(|(n0, c)| *n0 == 0 && get(c, "position") == get(&lw, "position"));
-                                        if own_first { print_copy(out, &copies[0].1)?; }
+                                        if own_first {
+                                            print_copy(out, &copies[0].1)?;
+                                            if get(&copies[0].1, "store").is_some() { said_stores.push(store_key(&lw)); }
+                                        }
                                         if load_shown == J::Null { line(out, format_args!("retrace:   left came from {at:#x}"))?; }
                                         else { line(out, format_args!("retrace:   left came from {at:#x} (read in {})", loc_text(&load_shown)))?; }
                                         let (wn, wk) = pos_of(&o.last_write);

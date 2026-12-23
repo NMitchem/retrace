@@ -46,6 +46,7 @@
 //   fields handed   the number of `same`, whose address was in memory over a system call
 //   fields repeated the last bit of a number (REPEATED), which was one of four that are the same
 //   fields negated  a number (NEGATEDFROM) with its sign turned round (NEGATED), with a system call before that
+//   fields signed   twice (TWICE) the upper half (HALFBELOW) of a number of the code, which has a sign, with a system call before that
 use std::hint::black_box;
 use std::net::Ipv4Addr;
 
@@ -338,6 +339,22 @@ fn repeated(n: &u8) -> u32 {
     turned as u32 & 1
 }
 
+/// Eight numbers, of which the fourth has a sign in its upper half.
+#[inline(never)]
+fn half_below() -> [u32; 8] { black_box([63, 27, 72, 0x8f8f_9da1, 28, 74, 42, 52]) }
+
+/// The upper half of the fourth of them, as a number with a sign, with others beside it in the struct.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Signed { below: i32, rest: [u32; 5] }
+
+#[inline(never)]
+fn signed(v: &[u32; 8]) -> Signed { Signed { below: v[3] as i32 >> 16, rest: [0; 5] } } // HALFBELOW
+
+/// Twice that. The last bit of the number is shifted out, so what is used of it is the others.
+#[inline(never)]
+fn twice(s: &Signed) -> i32 { s.below << 1 } // TWICE
+
 /// The reference that it was given, with a system call before it is handed on.
 #[inline(never)]
 fn handed(x: &i64) -> &i64 {
@@ -552,6 +569,12 @@ fn main() {
         "repeated" => {
             let two = black_box(bytes_of(&eight()));
             assert_eq!(repeated(&two[1]), 7, "the last bit");
+        }
+        "signed" => {
+            let v = half_below();
+            let s = black_box(signed(&v));
+            pause();
+            assert_eq!(twice(&s), 7, "twice the half");
         }
         _ => panic!("no such mode: {}", mode),
     }

@@ -120,8 +120,8 @@ pub struct Trace {
     pub masks: Vec<Spilled>,
     /// Steps that left the bits where they were in their register, whatever they did to the others: a mask that clears those.
     pub stays: Vec<usize>,
-    /// Those of them that set or cleared some of the bits themselves.
-    pub sets: Vec<usize>,
+    /// For those of them that set or cleared some of the bits themselves: the register that they read, and which.
+    pub sets: Vec<Take>,
     /// Steps of `trail` that computed bits which are not the lowest, and made them of none below: a member of a struct in the register, and not a number.
     pub aside: Vec<usize>,
     /// Inputs that are less than their load read.
@@ -415,6 +415,27 @@ pub fn came_from(steps: &[Step], i: usize, parts: &HashMap<usize, u64>, inputs: 
         .any(|a| inputs.iter().any(|b| a.addr < b.addr.saturating_add(b.size) && b.addr < a.addr.saturating_add(a.size)))
 }
 
+/// What one of the numbers that a value was made of is known by: the bits that it has in memory, counted from address 0, or the step that made it.
+#[derive(Clone, Debug)]
+pub enum Origin { Memory(std::ops::Range<u64>), Step(usize) }
+
+/// The bits of `input` in memory, counted from address 0.
+pub fn bits_of(input: &Input) -> std::ops::Range<u64> {
+    let first = 8 * input.addr + u64::from(input.cut.map_or(0, |c| c.first));
+    first..first + u64::from(input.width())
+}
+
+/// Whether step `i` set or cleared bits (`Trace::sets`) of the number `of`, and not only of what lies beside it in the register.
+pub fn set_in(steps: &[Step], trace: &Trace, i: usize, of: &Origin) -> bool {
+    trace.sets.iter().filter(|t| t.at == i).any(|t| {
+        let had = trace_bits(steps, i, t.reg, t.bits);
+        match of {
+            Origin::Memory(own) => had.inputs.iter().map(bits_of).any(|b| b.start < own.end && own.start < b.end),
+            Origin::Step(at) => had.trail.contains(at) || had.fixed.contains(at),
+        }
+    })
+}
+
 /// Inputs whose memory is one run, joined: address, length. Ordered by address; touching or overlapping inputs are one.
 pub fn joined(inputs: &[Input]) -> Vec<(u64, u64)> {
     let mut runs: Vec<(u64, u64)> = inputs.iter().map(|i| (i.addr, i.size)).collect();
@@ -598,7 +619,7 @@ struct Slice {
     taken: Vec<Take>,
     passed: Vec<Take>,
     stays: Vec<usize>,
-    sets: Vec<usize>,
+    sets: Vec<Take>,
     aside: Vec<usize>,
     words: Vec<(usize, u8, u64)>,
     bases: Vec<usize>,
@@ -871,7 +892,8 @@ impl Slice {
                             self.stays.push(i);
                             // The copies of a sign are no bits of `sbfm`'s own.
                             let read = made.iter().flat_map(|m| &m.reads).fold(0, |all, r| all | r.bits);
-                            if wanted as u64 & !read != 0 && w >> 23 & 0xff != 0b0010_0110 { self.sets.push(i); }
+                            let bits = wanted as u64 & !read;
+                            if bits != 0 && w >> 23 & 0xff != 0b0010_0110 { self.sets.extend(made.iter().flat_map(|m| &m.reads).next().map(|r| Take { at: i, reg: r.reg, bits })); }
                         }
                         if stack || flag { self.others.push(i); }
                         if flag { self.compared.push(i); }
@@ -908,7 +930,7 @@ impl Slice {
     /// One that came from no memory and is 0 there is nothing: the zeros above a word that was saved on the stack in between, or a member that the code has as 0.
     /// Then the other one was handed on. And two that were loaded, neither with a bit where the other has one, were put beside each other, as the halves of a
     /// number are that was read in two.
-    fn beside(&mut self) {
+    fn beside(&mut self, steps: &[Step]) {
         if self.either.is_empty() { return; }
         let of = std::mem::take(&mut self.of);
         // An operand that has data in it, or in what it was made of.
@@ -926,6 +948,8 @@ impl Slice {
         let mut kept: HashSet<usize> = self.kept.iter().copied().collect();
         for (&(at, _), pair) in &pairs {
             let &[a, b] = pair.as_slice() else { continue };
+            // A sum of two of the code's numbers has both, and the 0 too: all that is known of the value is what it was made of.
+            if steps[at].word >> 24 & 0x1f == 0x0b && a.up == b.up && ![a, b].iter().any(|e| data.contains(&e.it)) { continue; }
             let none = |e: Either| e.value == 0 && !data.contains(&e.it);
             let of_both = [a, b];
             let left = match (none(a), none(b)) {
@@ -964,7 +988,7 @@ impl Slice {
             laid_out(regs).into_iter().find(|&(_, o, b)| (ea.wrapping_add(o), b) == (m.addr, m.size)).map(|(r, ..)| Spilled { at: m.at, reg: key(r), addr: m.addr, size: m.size })
         };
         let masks = self.mem.iter().filter(in_frame).filter_map(register).collect();
-        if end == End::Done { self.beside(); }
+        if end == End::Done { self.beside(steps); }
         let mut memory = HashMap::new();
         for (at, bits) in self.mem.iter().flat_map(|m| (0..m.size).map(|b| (m.addr.wrapping_add(b), (m.of.bits >> (8 * b)) as u8))) {
             if bits != 0 { *memory.entry(at).or_insert(0) |= bits; }
@@ -5365,7 +5389,7 @@ mod tests {
         // ldr w8, [x1]; orr w8, w8, #8; lsr w0, w8, #3
         let w = win(&[(0xb940_0028, &[(1, 0x9000)]), (0x321d_0108, &[(8, 0x5a)]), (0x5303_7d00, &[(8, 0x5a)]), (NOP, &[(0, 11)])]);
         let t = trace_back(&w, 3, &[live(0)]);
-        assert_eq!((t.stays, t.sets), (vec![1], vec![1]));
+        assert_eq!((t.stays, t.sets), (vec![1], vec![Take { at: 1, reg: 8, bits: 8 }]));
         // ldrh w0, [x1]; sxth w8, w0; ubfx w0, w8, #28, #3
         let w = win(&[(0x7940_0020, &[(1, 0x9000)]), (0x1300_3c08, &[(0, 0x9f0c)]), (0x531c_7900, &[(8, 0xffff_9f0c)]), (NOP, &[(0, 7)])]);
         let t = trace_back(&w, 3, &[live(0)]);
@@ -5392,5 +5416,34 @@ mod tests {
         assert_eq!(of(&window(&[(NOP, vec![(0, 113)])]), 5), [113]);
         // mov w9, #0; sub w0, w9, w0
         assert_eq!(of(&window(&[(0x5280_0009, vec![(0, 113)]), (0x4b00_0120, vec![(9, 0)]), (NOP, vec![(0, 0xffff_ff8f)])]), 7), [113, 0]);
+    }
+
+    #[test]
+    fn a_zero_that_was_added_to_a_number_of_the_codes_is_one_of_the_two() {
+        // mov w8, #0; str w8, [sp, #8]; mov w9, #500; ldr w8, [sp, #8]; add w0, w8, w9
+        let w = win(&[(0x5280_0008, &[(31, 0x8000)]), (0xb900_0be8, &[(8, 0)]), (0x5280_3e89, &[(8, 0)]), (0xb940_0be8, &[(9, 500)]), (0x0b09_0100, &[(8, 0)]), (NOP, &[(0, 500)])]);
+        assert_eq!(constants(&w, &trace_back(&w, 5, &[Live { reg: Reg::X(0), lo: 0, hi: 4 }])).iter().map(|c| c.value).collect::<Vec<_>>(), [0, 500]);
+    }
+
+    #[test]
+    fn a_step_that_cleared_the_bits_beside_an_input_did_not_change_it() {
+        // ldr w0, [x1] (0x107f); and w8, w0, #0xffffff00; lsr w0, w8, #7: twice the 16 in the second byte, by the shift
+        let w = win(&[(0xb940_0020, &[(1, 0x9000)]), (0x1218_5c08, &[(0, 0x107f)]), (0x5307_7d00, &[(8, 0x1000)]), (NOP, &[(0, 32)])]);
+        let t = trace_back(&w, 3, &[live(0)]);
+        assert_eq!(t.sets, [Take { at: 1, reg: 0, bits: 0x80 }]);
+        let of = |i: Input| Origin::Memory(bits_of(&i));
+        assert_eq!([input(0x9001, 1, 0), input(0x9000, 1, 0)].map(|i| set_in(&w, &t, 1, &of(i))), [false, true]);
+        // orr w8, w0, #0x100; lsr w0, w8, #8: it set a bit of the 16 itself
+        let w = win(&[(0xb940_0020, &[(1, 0x9000)]), (0x3218_0008, &[(0, 0x107f)]), (0x5308_7d00, &[(8, 0x117f)]), (NOP, &[(0, 0x11)])]);
+        let t = trace_back(&w, 3, &[live(0)]);
+        assert!(set_in(&w, &t, 1, &of(input(0x9001, 1, 0))));
+        // Two fields of one byte are told apart by their bits. and w8, w0, #0xfffffff8; ubfx w0, w8, #2, #9
+        let w = win(&[(0xb940_0020, &[(1, 0x9000)]), (0x121d_7008, &[(0, 0x87)]), (0x5302_2900, &[(8, 0x80)]), (NOP, &[(0, 32)])]);
+        let t = trace_back(&w, 3, &[live(0)]);
+        assert_eq!([bits(0x9000, 2, 0, 3, 8), bits(0x9000, 1, 0, 0, 3)].map(|i| set_in(&w, &t, 1, &of(i))), [false, true]);
+        // A number that the code made is known by the step. mov w9, #16; ldrb w8, [x1]; bfi w8, w9, #8, #8; and w8, w8, #0xffffff00; lsr w0, w8, #7
+        let w = win(&[(0x5280_0209, &[(1, 0x9000)]), (0x3940_0028, &[(9, 16)]), (0x3318_1d28, &[(8, 0x7f)]), (0x1218_5d08, &[(8, 0x107f)]), (0x5307_7d00, &[(8, 0x1000)]), (NOP, &[(0, 32)])]);
+        let t = trace_back(&w, 5, &[live(0)]);
+        assert_eq!((t.sets.iter().map(|t| t.at).collect::<Vec<_>>(), set_in(&w, &t, 3, &Origin::Step(0)), set_in(&w, &t, 3, &of(input(0x9000, 1, 1)))), (vec![3], false, true));
     }
 }

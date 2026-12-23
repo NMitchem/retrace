@@ -571,3 +571,16 @@ fn a_bit_of_a_number_that_the_code_repeats_is_said_to_be_of_it() {
         assert!(a.text.iter().any(|l| l == &format!("retrace:   {last}")), "{build}: {}", a.text());
     }
 }
+
+/// All bits but the last of a number below 0, which is half of a number of the code's: the line that took the half out is named, and not the function that has the
+/// number, where nothing was computed.
+#[test]
+fn half_of_a_constant_is_said_at_the_line_that_took_it_out() {
+    for (build, program) in BOTH {
+        let Some(a) = explained(program, "signed") else { return };
+        assert_eq!(a.steps(), ["computed -57570 from 2147454863", "computed 2147454863 from -28785"], "{build}: {}", a.text());
+        assert_eq!(a.lines_of_steps(), [[marker_line(RS, "TWICE")], [marker_line(RS, "HALFBELOW")]], "{build}: {}", a.text());
+        let of: Vec<_> = a.op["origin"]["steps"].as_array().unwrap().iter().map(|s| s["inputs"][0]["of"]["value"].clone()).collect();
+        assert_eq!(of, ["-28785", "-1886413407"], "{build}: {}", a.op);
+    }
+}
