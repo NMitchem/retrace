@@ -65,7 +65,10 @@
 //   cuts slot     16, an entry of a table and 8, without its lowest three bits (SLOT)
 //   cuts masked8  8, the entry without them (MASKED8)
 //   cuts split    42, a sum of 168 (TOTAL) divided by a 4 that the compiler doesn't know (SPLIT)
-//   cuts splitx   the same, where 168 was expected
+//   cuts splitx   the same, where 168 was expected (CHECKED)
+//   cuts quarter  the same by a 4 in the code (QUARTER)
+//   cuts quarterm the same of 168 in memory
+//   cuts lastone  168, the last byte of the 1192 that was expected, of which `all as u8` hands all back and the caller leaves out the rest (LASTCALL)
 //   cuts rot      "O", a letter that was moved by 3 (ROT)
 //   cuts mix      ")", of a letter of each of two texts in the code (MIX)
 //   cuts disc     225, of 250 less a tenth (DISC)
@@ -430,6 +433,10 @@ impl Lock {
 #[inline(never)] fn mixed3(w: u32) -> u32 { (w & 15) ^ (w >> 4 & 255) ^ (w >> 12) } // MIXED3
 #[inline(never)] fn apart2(v: &[u64; 2]) -> u64 { v[0] - v[1] } // APART2
 #[inline(never)] fn apart4(v: &[u32; 3]) -> u32 { v[0] - v[1] - v[2] } // APART4
+#[inline(never)] fn quarter(all: u64) -> u64 { all / 4 } // QUARTER
+#[inline(never)] fn lastone(all: u64) -> u8 { all as u8 }
+// An optimising compiler has one call for several asserts of `main`, and then nothing says what this one expected.
+#[inline(never)] fn check(n: u64, right: u64) { let n = black_box(n); pause(); assert_eq!(n, right, "the number") } // CHECKED
 struct Header { len: u16, id: u32 }
 #[inline(never)] fn again2(n: u32) -> u32 { n.wrapping_add(1) } // AGAIN2
 struct Signed { byte: i8, two: i16 }
@@ -520,7 +527,10 @@ fn main() {
         "slot" => { let k = black_box(1usize); pause(); let n = black_box(slot(&k)); pause(); assert_eq!(n, 5, "the slot"); return }
         "masked8" => { let k = black_box(1usize); pause(); let n = black_box(masked8(&k)); pause(); assert_eq!(n, 5, "the entry"); return }
         "split" => { let n = black_box(split(total(black_box(&[30, 41, 85, 12])), black_box(4))); pause(); assert_eq!(n, 5, "the share"); return }
-        "splitx" => { let n = black_box(split(total(black_box(&[30, 41, 85, 12])), black_box(4))); pause(); assert_eq!(n, 168, "the sum"); return }
+        "splitx" => { check(split(total(black_box(&[30, 41, 85, 12])), black_box(4)), 168); return }
+        "quarter" => { check(quarter(total(black_box(&[30, 41, 85, 12]))), 168); return }
+        "quarterm" => { let all = black_box(168u64); pause(); check(quarter(*black_box(&all)), 168); return }
+        "lastone" => { let all = black_box(1192u64); pause(); check(lastone(*black_box(&all)).into(), 1192); return } // LASTCALL
         "rot" => { let t = black_box([rot(black_box(b'L'), black_box(3)), rot(black_box(b'M'), black_box(3))]); pause(); assert_eq!(String::from_utf8(t.to_vec()).unwrap(), "NO", "the letters"); return }
         "mix" => { let t = black_box(mix(black_box(b"Hi"), black_box(b"aB"))); pause(); assert_eq!(String::from_utf8(t.to_vec()).unwrap(), "NO", "the letters"); return }
         "disc" => { let n = black_box(disc(black_box(250))); pause(); assert_eq!(n, 5, "the price"); return }

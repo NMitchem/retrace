@@ -1234,7 +1234,7 @@ fn sorted(step: &str) -> Vec<String> {
 }
 
 /// Of a number that was made of constants alone, the second operand of each step is as much of the answer as the first: 512 in `600 - 512`, whose low byte is that of 600, and the
-/// 4 in `168 / 4`. Where the assert expected 168, that is what it was computed from: the line turned the right number into another one.
+/// 4 in `168 / 4`.
 #[test]
 fn a_number_in_a_register_is_not_left_out() {
     let line = |marker| marker_line(CUTS, marker);
@@ -1246,8 +1246,6 @@ fn a_number_in_a_register_is_not_left_out() {
         assert_eq!((from, steps.len()), (all, 1), "{mode}: {}", a.text());
         assert_eq!(a.line_said(&format!("{value} was computed from ")), line(marker), "{mode}: {}", a.text());
     }
-    let Some(a) = explained(retrace_guest::CUTS, "splitx") else { return };
-    is_split_from_the_expected(&a);
 }
 
 #[test]
@@ -1258,17 +1256,18 @@ fn a_character_that_no_branch_decided_is_not_said_to_be_decided_by_one() {
     assert_eq!(a.line_said("'O' was computed from constants in the code at "), marker_line(CUTS, "ROT"), "{}", a.text());
 }
 
-/// 42, where the assert expected the 168 that a line divided by 4.
-fn is_split_from_the_expected(a: &Answer) {
-    assert_eq!(a.steps(), ["computed 42 from 168"], "{}", a.text());
-    assert_eq!(a.line_said("42 was computed from 168, the value the assert expected, at "), marker_line(CUTS, "SPLIT"), "{}", a.text());
-}
-
+/// The number that the assert expected was there, and a line made another one of it: by a division, by a shift, which is a division by 4 that the compiler knows, and by a cast.
+/// That line is the answer, whether a step or a load had the number, and the chase ends.
 #[test]
-#[ignore = "an optimised build says `42 was computed from constants in the code` at the right line, without the 168 that the assert expected"]
-fn the_expected_value_is_named_where_an_optimised_build_divided_it() {
-    let Some(a) = explained(retrace_guest::CUTS_O, "splitx") else { return };
-    is_split_from_the_expected(&a);
+fn the_line_that_made_another_number_of_the_expected_one_is_the_answer() {
+    for (mode, value, right, marker) in [("splitx", "42", "168", "SPLIT"), ("quarter", "42", "168", "QUARTER"), ("quarterm", "42", "168", "QUARTER"), ("lastone", "168", "1192", "LASTCALL")] {
+        for (build, program) in BOTH_CUTS {
+            let Some(a) = explained(program, mode) else { return };
+            assert_eq!(a.steps(), [format!("computed {value} from {right}")], "{mode} {build}: {}", a.text());
+            assert_eq!(a.line_said(&format!("{value} was computed from {right}, the value the assert expected, at ")), marker_line(CUTS, marker), "{mode} {build}: {}", a.text());
+            assert_eq!(a.op["origin"]["steps"][0]["inputs"][0]["expected"], true, "{mode} {build}: {}", a.op);
+        }
+    }
 }
 
 /// A number of two bytes whose last byte is kept: after that is said, the number is followed, and not its last byte. The sum that made it left the byte above that as it was, as

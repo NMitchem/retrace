@@ -177,6 +177,8 @@ pub(crate) struct Went {
     wider: Option<compute::Taken>,
     /// The last number that was said to be a part of a word: it, the word, and the bit of the word that it starts at.
     named: Option<(String, String, u32)>,
+    /// The number that it was then said to be a part of is the one that the assert expected: the answer is where it lost the rest.
+    right: bool,
 }
 
 impl Went {
@@ -456,6 +458,7 @@ fn follow<W: Write>(visit: &mut Visit, asked: (usize, u64), first: &Origin, mut 
                     if let Some(wider) = wider.filter(|wider| !went.named.as_ref().is_some_and(|named| wider.says(named))) {
                         if leg.point.map_or(Ok(false), |p| here.wrote_as_one(p, 8 * followed.size() as u32))? { went.taken.push(wider); went.say_taken(out)?; }
                     }
+                    if went.right { return Ok(went); }
                     (leg, (n as u64, k), addr)
                 }
                 Err(why) => { went.stop(why, out)?; return Ok(went); }

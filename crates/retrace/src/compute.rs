@@ -577,8 +577,9 @@ fn of_word(word: Option<&Word>) -> Vec<(&'static str, J)> {
     [("of", J::Obj(value_of(&word.value).into_iter().chain([("size", J::UInt(word.size))]).collect()))].into_iter().chain(bits).collect()
 }
 
-/// That a value was taken out of a word, as text and as a step of the JSON, to be said now or when the word is named.
-pub(super) struct Taken { text: String, step: J, ask: (Rc<Path>, (u64, u64)), thread: u32, named: (String, String, u32), size: u64 }
+/// That a value was taken out of a word, as text and as a step of the JSON, to be said now or when the word is named. `right`: the word is what the assert expected, so that
+/// is where the number went wrong.
+pub(super) struct Taken { text: String, step: J, ask: (Rc<Path>, (u64, u64)), thread: u32, named: (String, String, u32), size: u64, right: bool }
 
 impl Taken {
     /// The part, the word, and the bit of the word that the part starts at.
@@ -594,7 +595,8 @@ impl Went {
         for taken in std::mem::take(&mut self.taken) {
             for l in taken.text.lines() { line(out, format_args!("{l}"))?; }
             self.steps.push(taken.step);
-            (self.ask, self.thread, self.named) = (Some(taken.ask), Some(taken.thread), Some(taken.named));
+            (self.ask, self.thread, self.named, self.right) = (Some(taken.ask), Some(taken.thread), Some(taken.named), taken.right);
+            if self.right { break; }
         }
         Ok(())
     }
@@ -700,6 +702,7 @@ impl Exec {
         }
         // Whole bytes that were taken out of a word are not said to be until the word is named.
         if let Some(met) = met { if went.taken.iter().any(|taken| said(Some(taken.named()), met.word, met.size, met.first)) { went.say_taken(out)?; } }
+        if went.right { return Ok(Another::End); }
         let (most, said) = (f.most, met.is_some_and(|met| said(went.named.as_ref(), met.word, met.size, met.first)));
         f.most = f.most.and(loaded.map(|(_, most)| most));
         let Some(met) = met else { return Ok(Another::None) };
@@ -784,6 +787,7 @@ impl Exec {
             cuts::How::Loaded(_) => { went.wider = taken; return Ok(Another::None); }
             _ => if let Some(taken) = taken { went.taken = vec![taken]; went.say_taken(out)?; }
         }
+        if went.right { return Ok(Another::End); }
         if how == cuts::How::Unknown && met.first > 0 {
             // What made the word is no answer for a number of its own that lay in it, and the other way round.
             self.stop(went, format!("{} may have been a number of its own in {}", f.shown, word.value), None, out)?;
@@ -923,15 +927,17 @@ impl Exec {
         Ok(8 * bytes as u32 > width && cuts::made(&steps, i, reg, low(width), low(8 * bytes as u32) & !low(width)) != cuts::How::Apart)
     }
 
-    /// `f is the low byte of W, at FILE:LINE`, with its step of the JSON.
+    /// `f is the low byte of W, at FILE:LINE`, with its step of the JSON. Where W is the number that the assert expected, f was computed from it there.
     fn part_at(&self, n: usize, thread: u32, at: &Place, f: &Followed, of: &Word) -> Taken {
-        let text = format!("retrace:   {} is {}{}\nretrace:     in {} on thread {thread}, ({n}, {})", f.shown, of.said(), at.at(), at.nearest, at.k);
-        let mut fields = vec![("kind", J::Str("part".into()))];
+        let right = !f.is_text() && f.expected.is_some_and(|e| e.is_shown(&of.value));
+        let said = if right { format!("was computed from {}, the value the assert expected,", of.value) } else { format!("is {}", of.said()) };
+        let text = format!("retrace:   {} {said}{}\nretrace:     in {} on thread {thread}, ({n}, {})", f.shown, at.at(), at.nearest, at.k);
+        let mut fields = vec![("kind", J::Str(if right { "computed" } else { "part" }.into()))];
         fields.extend(value_of(&f.shown));
-        fields.extend(of_word(Some(of)));
+        if right { fields.push(("inputs", J::Arr(vec![J::Obj(value_of(&of.value).into_iter().chain([("expected", J::Bool(true))]).collect())]))); } else { fields.extend(of_word(Some(of))); }
         fields.extend(self.whereabouts_of(n, thread, at));
         fields.push(("lines", J::Arr(at.line.iter().cloned().collect())));
-        Taken { text, step: J::Obj(fields), ask: (self.trace.clone(), (n as u64, at.k)), thread, named: (f.shown.clone(), of.value.clone(), of.bits.first), size: of.size }
+        Taken { text, step: J::Obj(fields), ask: (self.trace.clone(), (n as u64, at.k)), thread, named: (f.shown.clone(), of.value.clone(), of.bits.first), size: of.size, right }
     }
 
     /// The number that a byte is a digit of, and its place in it, by the text around the byte where it lay (`texts_of`).
@@ -1042,6 +1048,7 @@ impl Exec {
                 let k = at.or_else(|| computing.first().or(s.trace.cleared.first()).copied()).map_or(end.min(w.k(w.steps.len() - 1)), |i| w.k(i));
                 let word = s.words.iter().find(|(source, _)| matches!(source, Source::Constant { at: of, .. } if Some(*of) == at)).map(|(_, word)| word);
                 if let Some(word) = word { went.taken = self.taken_out(&w, &s, word, true, f, went.named.as_ref())?; went.say_taken(out)?; }
+                if went.right { return Ok(Turn::End); }
                 // Of a literal of a SIMD&FP register nothing says how the code has it, and a part that was followed is of the bytes that it was a part of.
                 let literal = at.filter(|&i| slice::literal(&w.steps, &s.trace) == Some(i) && word.is_none());
                 // Nor is it of fewer bytes, which were loaded with their sign: what the code has is then the number with that sign, of which these are some bits.
@@ -1060,7 +1067,8 @@ impl Exec {
                 if let Some((_, word)) = s.words.iter().find(|(source, _)| *source == Source::Memory(input)) {
                     // Whole bytes are followed in memory by themselves, and are said to be a part once what comes next names the word.
                     went.taken = self.taken_out(&w, &s, word, false, f, went.named.as_ref())?;
-                    if input.cut.is_some() { went.say_taken(out)?; }
+                    if input.cut.is_some() || went.taken.iter().any(|taken| taken.right) { went.say_taken(out)?; }
+                    if went.right { return Ok(Turn::End); }
                 }
                 if !f.is_text() {
                     let float = f.what == What::Float && input.cut.is_none();
