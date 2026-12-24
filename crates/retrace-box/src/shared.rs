@@ -190,16 +190,29 @@ fn now() -> u64 {
 }
 
 /// Can a read of the host's descriptor `fd` wait? The questions ask the host only: they are not recorded and change nothing for the program. A terminal can keep a reader
-/// waiting with bytes there (`VTIME`), and of some devices (`/dev/tty`) `poll` cannot say (`POLLNVAL`): only an answer that says there is something to read is believed, and
-/// any error counts as "may wait", since a write-out too many costs little. `flags` are those of a `recv`.
+/// waiting with bytes there (`VTIME`), and of a device `poll` cannot say (`POLLNVAL`: `/dev/tty`, and `/dev/null` and `/dev/urandom` too, which never wait), where `select`
+/// can. Any error counts as "may wait", since a write-out too many costs little. `flags` are those of a `recv`.
 fn read_may_wait(fd: i32, flags: i32) -> bool {
     let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
     // SAFETY: `F_GETFL` reads the descriptor's flags, `isatty` asks what it is, and `poll` writes only `p` and doesn't wait.
     unsafe {
         let status = libc::fcntl(fd, libc::F_GETFL);
         if flags & libc::MSG_DONTWAIT != 0 || (status >= 0 && status & libc::O_NONBLOCK != 0) { return false; }
-        let ready = libc::poll(&mut p, 1, 0) == 1 && p.revents & (libc::POLLIN | libc::POLLHUP) != 0 && p.revents & (libc::POLLERR | libc::POLLNVAL) == 0;
+        let answered = libc::poll(&mut p, 1, 0) == 1;
+        let ready = answered && if p.revents & libc::POLLNVAL != 0 { selects(fd) } else { p.revents & (libc::POLLIN | libc::POLLHUP) != 0 && p.revents & libc::POLLERR == 0 };
         !ready || flags & libc::MSG_WAITALL != 0 || libc::isatty(fd) == 1
+    }
+}
+
+/// Does `select` say that there is something to read at `fd`? It is asked where `poll` cannot say.
+fn selects(fd: i32) -> bool {
+    if !(0..libc::FD_SETSIZE as i32).contains(&fd) { return false; }
+    let mut now = libc::timeval { tv_sec: 0, tv_usec: 0 };
+    // SAFETY: a set of zeros is an empty one, `fd` lies in it, and `select` writes only the set and the time, and doesn't wait.
+    unsafe {
+        let mut set: libc::fd_set = std::mem::zeroed();
+        libc::FD_SET(fd, &mut set);
+        libc::select(fd + 1, &mut set, std::ptr::null_mut(), std::ptr::null_mut(), &mut now) == 1
     }
 }
 
@@ -579,9 +592,10 @@ impl Box_ {
             // An open of a FIFO: the open at its other end returns.
             5 | 398 | 463 | 464 => self.opens_fifo(args[if num == 463 || num == 464 { 1 } else { 0 }]),
             4 | 397 | 121 | 412 => self.fds.host(args[0]).and_then(fstat).is_some_and(|st| st.st_mode & libc::S_IFMT != libc::S_IFREG),
-            // A read from outside that has nothing yet: retrace itself waits in it.
-            3 | 396 | 120 | 411 => self.shared_large_writable() && self.fds.host(args[0]).is_some_and(|fd| read_may_wait(fd, 0)),
-            29 | 403 => self.shared_large_writable() && self.fds.host(args[0]).is_some_and(|fd| read_may_wait(fd, args[3] as i32)),
+            // A read from outside that has nothing yet: retrace itself waits in it. At an end of a connection inside the program it never does: the thread is parked, and
+            // `shared_before_wait` is asked when no other can run.
+            3 | 396 | 120 | 411 | 29 | 403 => self.shared_large_writable() && !matches!(self.gkq.kind_of(args[0]), crate::gkq::FdKind::Sock(_))
+                && self.fds.host(args[0]).is_some_and(|fd| read_may_wait(fd, if matches!(num, 29 | 403) { args[3] as i32 } else { 0 })),
             // tcdrain, and tcsetattr with TCSADRAIN or TCSAFLUSH: they wait until the terminal has shown what was written to it, which a stopped one (^S) does not.
             54 => matches!(args[1] as u32, 0x2000_745e | 0x8048_7415 | 0x8048_7416),
             _ => false,
@@ -830,5 +844,27 @@ impl Box_ {
                 see what the child stores through mappings of its own".to_string()));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A read of a device that has something at any time cannot wait, though `poll` says of it what it says of `/dev/tty`: a write-out before each of them made a loop
+    /// of short reads of `/dev/urandom` beside a large mapping three times as slow.
+    #[test]
+    fn a_read_of_a_device_that_always_answers_cannot_wait() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        for device in ["/dev/null", "/dev/zero", "/dev/random", "/dev/urandom"] {
+            let f = std::fs::File::open(device).expect(device);
+            assert!(!read_may_wait(f.as_raw_fd(), 0), "{device}");
+        }
+        let (mut a, b) = std::os::unix::net::UnixStream::pair().expect("a socket pair");
+        assert!(read_may_wait(b.as_raw_fd(), 0) && !read_may_wait(b.as_raw_fd(), libc::MSG_DONTWAIT), "nothing to read");
+        a.write_all(b"a").expect("a byte");
+        assert!(!read_may_wait(b.as_raw_fd(), 0) && read_may_wait(b.as_raw_fd(), libc::MSG_WAITALL), "one byte");
+        assert!(read_may_wait(-1, 0), "no descriptor");
     }
 }
