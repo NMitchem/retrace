@@ -235,7 +235,7 @@ fn check_recording(path: &str) -> Result<(), String> {
     let mut head = Vec::with_capacity(4);
     std::fs::File::open(path).and_then(|f| f.take(4).read_to_end(&mut head))
         .map_err(|e| format!("cannot read {path}: {e}"))?;
-    if head == retrace_trace::TRACE_MAGIC { return Ok(()); }
+    if retrace_trace::readable_magic(&head) { return Ok(()); }
     if retrace_trace::Reader::format_skew(path).ok().flatten().is_some() { return Ok(()); }
     let macho = [[0xcf, 0xfa, 0xed, 0xfe], [0xca, 0xfe, 0xba, 0xbe], [0xca, 0xfe, 0xba, 0xbf]].iter().any(|m| head == m[..]);
     let hint = if macho && std::fs::read(path).is_ok_and(|b| retrace_guest::try_parse_macho(&b).is_ok()) {

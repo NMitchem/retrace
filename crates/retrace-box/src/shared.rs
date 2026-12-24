@@ -9,10 +9,9 @@
 //! - **Stored bytes go out** (the guest's copy differs from the shadow): at every syscall stop for mappings up to [`CHECK_CAP`]; for larger ones where something could read
 //!   them (a `read`, `msync`, `munmap`, a message to another process, ...), from time to time, and always at the end of the run. Where another process changed the same
 //!   16 bytes, the order is unknown: a wall, and nothing of them is written.
-//! - **Another process changes the file**: after each call, and before it is recorded, the file is compared with what both sides last agreed on, and the other's bytes go
-//!   into the guest's copy as part of that call's `writes`. A large mapping is compared only when the file's size or times moved. Calls retrace answers itself carry no
-//!   writes: after one that waits (a sleep, a poll) the mapping's pages are taken out of the guest's reach until a call carries the bytes, and a read before that is a
-//!   wall; after others the change stays pending, for [`STALE_CALLS`] calls.
+//! - **Another process changes the file**: once after each landmark, with the schedule settled and before the program runs on, the file is compared with what both sides
+//!   last agreed on, and the other's bytes go into the guest's copy and into an event of their own (`Event::OutsideWrite`), which replay applies at the same place. A
+//!   large mapping is compared only when the file's size or times moved.
 //!
 //! Replay builds no table (it never calls `guest_mmap_file`), so every method here does nothing there.
 //!
@@ -20,7 +19,6 @@
 //! would raise SIGBUS in retrace.
 
 use crate::{Box_, GRANULE};
-use hv_sys::MemFlags;
 use retrace_arch::WallCategory;
 use retrace_trace::Region;
 
@@ -37,8 +35,6 @@ const UNIT: usize = 16;
 /// The bytes of live mappings compared with their files after each call. Measured (release build, M-series): a syscall is slower by 4 microseconds with 32 KiB (SQLite's
 /// `-shm` region), 18 with 128 KiB, 59 with 512 KiB and 500 with 4 MiB.
 const CHECK_CAP: u64 = 128 << 10;
-/// How many calls in a row may leave another process's change pending: a program that watches the memory between such calls would otherwise wait for ever.
-const STALE_CALLS: u32 = 64;
 /// While a child of the program lives, writable mappings are compared whole up to this much (about 0.1 ms per MiB and call): a child may store through a mapping of its
 /// own, which moves no time on the file. Above it, a spawn beside one is a wall.
 const CHILD_CAP: u64 = 16 << 20;
@@ -60,16 +56,8 @@ pub(crate) struct SharedState {
     maps: Vec<SharedMap>,
     /// The host descriptors `shm_open` returned, and the names, which are all that tells two such objects apart.
     shm: Vec<(i32, String)>,
-    /// Whether the call being answered has compared the files, and how many calls in a row have left a change pending.
-    taken: bool,
-    stale: u32,
-    /// May the call being answered pass real time, and has one since a call last carried another process's bytes in?
-    waiting: bool,
-    waited: bool,
     /// Did the program hold a child when the files were last compared? The comparison after the last one is reaped is still the whole one.
     child: bool,
-    /// Are pages taken out of the guest's reach now?
-    guarded: bool,
     /// The first wall found while writing stored bytes out.
     conflict: Option<String>,
     /// When the large mappings were last written, and what that cost (nanoseconds).
@@ -99,6 +87,10 @@ struct SharedMap {
     /// For a large mapping: the file's size and times when it was last compared, and whether they have moved since.
     stamp: Stamp,
     suspect: bool,
+    /// The program's own call changed the file since it was last read whole: another process's change could hide behind the stamp that call left, so it is read
+    /// again once that is cheap enough, at this time and after a read that cost this long (nanoseconds).
+    doubt: bool,
+    read_at: (u64, u64),
     /// retrace's own `MAP_SHARED` mapping of the file.
     host: *mut u8,
 }
@@ -124,6 +116,13 @@ fn fstat(fd: i32) -> Option<libc::stat> {
     // SAFETY: `fstat` writes only `st`.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     (unsafe { libc::fstat(fd, &mut st) } == 0).then_some(st)
+}
+
+/// Were the file's times set less than 10 ms ago? A second change that soon may leave them as they are.
+fn young(s: Stamp) -> bool {
+    // SAFETY: reads a clock.
+    let wall = unsafe { clock_gettime_nsec_np(libc::CLOCK_REALTIME) };
+    [s.mtime, s.ctime].iter().any(|t| wall.saturating_sub(t.0 as u64 * 1_000_000_000 + t.1 as u64) < 10_000_000)
 }
 
 fn now() -> u64 {
@@ -285,6 +284,15 @@ impl Box_ {
         self.shared.flushed = (now(), now() - started);
     }
 
+    /// Before the run's end is recorded: the program's last stores go to their files, and a conflict among them is a wall ahead of the end.
+    pub fn shared_end(&mut self) -> Result<(), String> {
+        self.shared_flush();
+        self.shared_conflict()
+    }
+
+    /// Does the program hold a shared file mapping now?
+    pub fn shares_files(&self) -> bool { !self.shared.maps.is_empty() }
+
     fn shared_of_fd(&self, gfd: u64) -> Option<(i32, File, u64)> {
         let host = self.fds.host(gfd)?;
         let (file, size) = self.shared_identity(host)?;
@@ -346,19 +354,18 @@ impl Box_ {
             _ => "a shared memory object".to_string(),
         };
         self.shared.maps.push(SharedMap { ipa, len: len as u64, file, path, off, writable, host_writable, live: vec![(0, len as u64)], extent: size,
-            shadow: if writable { bytes.to_vec() } else { Vec::new() }, scratch: Vec::new(), stamp, suspect: false, host: host as *mut u8 });
+            shadow: if writable { bytes.to_vec() } else { Vec::new() }, scratch: Vec::new(), stamp, suspect: true, doubt: false, read_at: (0, 0),
+            host: host as *mut u8 });
     }
 
-    /// RECORD, at a syscall stop, before the call: the pages taken away come back, what the program stored goes to its files where that is due, and a call that reads a
-    /// mapped file finds the program's stores there. `waits` says the call may pass real time before it answers.
-    pub fn shared_before(&mut self, num: u64, args: &[u64; 8], waits: bool) {
-        self.shared_unguard();
+    /// RECORD, at a syscall stop, before the call: what the program stored goes to its files where that is due, and a call that reads a mapped file finds the
+    /// program's stores there.
+    pub fn shared_before(&mut self, num: u64, args: &[u64; 8]) {
         if self.shared.maps.is_empty() { return; }
-        self.shared.waiting = waits;
         // A large mapping's file that has moved since it was last compared, looked at before the program's own call can move it again.
         let every = self.shared_every_call(&self.shared.maps);
         for m in self.shared.maps.iter_mut() {
-            if !every(m) && stamp_of(m.file).is_some_and(|s| s != m.stamp) { m.suspect = true; }
+            if !every(m) && stamp_of(m.file) != Some(m.stamp) { m.suspect = true; }
         }
         // Small writable mappings are written at every stop. Large ones also before the program says something to another process, and from time to time, so that a
         // recording stopped from outside (Ctrl-C) has lost little.
@@ -468,18 +475,21 @@ impl Box_ {
             // A truncation: everything between the new size and the old one.
             let (from, to) = range.unwrap_or((size.min(m.extent), m.extent.max(size)));
             writes.extend(self.shared_take(m, from, to, size));
-            // The program's own change moved the file's stamp: that is not another process's.
+            // The program's own change moved the file's stamp. Another process's could be behind it.
             if let Some(s) = stamp_of(file) { m.stamp = s; }
+            m.doubt = true;
         }
         self.shared.maps = maps;
         writes
     }
 
     /// Where the file of `m` differs from what both sides last agreed on, as runs of offsets into the mapping (the file's bytes are then in `m.scratch`). A large
-    /// mapping is read only if its file's stamp moved.
+    /// mapping is read only if its file's stamp says it may have changed, or cannot be asked.
     fn shared_differences(&self, m: &mut SharedMap, every: bool) -> Vec<(usize, usize)> {
         let stamp = stamp_of(m.file);
-        if !every && !m.suspect && stamp.is_none_or(|s| s == m.stamp) { return Vec::new(); }
+        let started = now();
+        let due = m.doubt && started.saturating_sub(m.read_at.0) > (20 * m.read_at.1).max(100_000_000);
+        if !every && !m.suspect && !due && stamp == Some(m.stamp) { return Vec::new(); }
         m.read_file();
         let mut runs = Vec::new();
         for (at, end) in m.pieces(0, m.checked()) {
@@ -496,94 +506,46 @@ impl Box_ {
             }
         }
         if let Some(s) = stamp { m.stamp = s; }
-        // Differences still to be taken keep a large mapping under suspicion.
-        m.suspect = !runs.is_empty();
+        m.suspect = stamp.is_some_and(young);
+        m.doubt = false;
+        m.read_at = (now(), now() - started);
         runs
     }
 
-    /// RECORD, after a call that carries writes and before it is recorded: what another process changed in a mapped file goes into the guest's copy, and these are the
-    /// writes that say so.
-    pub fn shared_take_outside(&mut self) -> Vec<Region> {
+    /// RECORD, once after a landmark, with the schedule settled: what another process changed in a mapped file goes into the guest's copy, and these are the writes
+    /// that say so. Where the program has stored into the same 16 bytes and that is not out yet, the order is unknown: a wall.
+    pub fn shared_outside(&mut self) -> Result<Vec<Region>, String> {
+        self.shared_conflict()?;
         let mut out = Vec::new();
-        if self.shared.maps.is_empty() { return out; }
         let mut maps = std::mem::take(&mut self.shared.maps);
         let every = self.shared_every_call(&maps);
+        let mut lost = None;
         for m in maps.iter_mut() {
             let each = every(m);
             for (i, j) in self.shared_differences(m, each) {
+                if m.writable {
+                    let (a, b) = (i - i % UNIT, j.next_multiple_of(UNIT).min(m.shadow.len()));
+                    if self.read_guest(m.ipa + a as u64, b - a) != m.shadow[a..b] { lost = Some(m.path.clone()); continue; }
+                }
                 let bytes = m.scratch[i..j].to_vec();
                 let ipa = m.ipa + i as u64;
                 self.write_guest(ipa, &bytes);
                 if m.writable { m.shadow[i..j].copy_from_slice(&bytes); }
                 out.push(Region { ipa, bytes });
             }
-            m.suspect = false;
         }
         self.shared.maps = maps;
-        self.shared.taken = true;
         self.shared.child = self.has_live_child();
-        // A call that waits takes the bytes before its wait is over: the comparison after it is still owed.
-        if !self.shared.waiting { self.shared.waited = false; }
-        out
-    }
-
-    /// RECORD, after a syscall is answered and before the program runs on (its next thread already chosen, and any wait over): a change that no call has carried in.
-    /// After a wait the mapping's pages are taken away until one does; otherwise it may stay pending for [`STALE_CALLS`] calls.
-    pub fn shared_check(&mut self) -> Result<(), String> {
-        self.shared_conflict()?;
-        let taken = std::mem::take(&mut self.shared.taken);
-        let waiting = std::mem::take(&mut self.shared.waiting);
-        self.shared.waited |= waiting;
-        if (taken && !waiting) || self.shared.maps.is_empty() { self.shared.stale = 0; return Ok(()); }
-        let mut maps = std::mem::take(&mut self.shared.maps);
-        let every = self.shared_every_call(&maps);
-        let mut changed = Vec::new();
-        for (i, m) in maps.iter_mut().enumerate() {
-            let each = every(m);
-            if !self.shared_differences(m, each).is_empty() { changed.push(i); }
+        match lost {
+            Some(path) => Err(retrace_arch::wall(WallCategory::Memory, format!("another program changed {path} where this program had stored through its shared \
+                mapping too: which came last is not known, and retrace will not write over the other's bytes"))),
+            None => Ok(out),
         }
-        self.shared.maps = maps;
-        let Some(&first) = changed.first() else { self.shared.stale = 0; return Ok(()) };
-        if self.shared.waited {
-            for i in changed { self.shared_protect(i, MemFlags(0)); }
-            self.shared.guarded = true;
-            return Ok(());
-        }
-        self.shared.stale += 1;
-        if self.shared.stale >= STALE_CALLS {
-            return Err(retrace_arch::wall(WallCategory::Memory, format!("another program changed {} while this program had it mapped shared, and {STALE_CALLS} calls in a row \
-                could not take the change in: the program may be waiting for it in the memory alone", self.shared.maps[first].path)));
-        }
-        Ok(())
-    }
-
-    /// Sets the stage-2 protection of the live pages of mapping `i`. Stage 2 is the hypervisor's own: nothing of it is in the guest's memory, so replay has none of it.
-    fn shared_protect(&mut self, i: usize, flags: MemFlags) {
-        let m = &self.shared.maps[i];
-        for (s, l) in m.live.clone() {
-            self.vm.protect(self.shared.maps[i].ipa + s, l as usize, flags).expect("hv_vm_protect of a live shared mapping");
-        }
-    }
-
-    fn shared_unguard(&mut self) {
-        if !std::mem::take(&mut self.shared.guarded) { return; }
-        for i in 0..self.shared.maps.len() { self.shared_protect(i, MemFlags::RWX); }
-    }
-
-    /// RECORD, at a stage-2 fault: the program touched pages taken away because another process changed them and no call had brought the bytes in.
-    pub fn shared_guard_fault(&mut self) -> Result<(), String> {
-        let at = self.fault_ipa();
-        let Some(path) = self.shared.guarded.then(|| self.shared.maps.iter().find(|m| (m.ipa..m.ipa + m.len).contains(&at)).map(|m| m.path.clone())).flatten()
-        else { return Ok(()) };
-        self.shared_unguard();
-        Err(retrace_arch::wall(WallCategory::Memory, format!("another program changed {path} while this program waited, and the program read its shared mapping before any call \
-            could take the change in")))
     }
 
     /// The guest is giving up `[ipa, ipa+len)` (`munmap`, or a FIXED mapping over it): stores there go to the file, and the range is forgotten.
     pub(crate) fn shared_release(&mut self, ipa: u64, len: u64) {
         if self.shared.maps.is_empty() { return; }
-        self.shared_unguard();
         let (lo, hi) = (ipa, ipa.saturating_add(round_up(len)));
         let part = move |m: &SharedMap| (m.ipa < hi && lo < m.ipa + m.len).then(|| (lo.saturating_sub(m.ipa).min(m.len), hi.saturating_sub(m.ipa).min(m.len)));
         self.shared_write_where(|m| part(m).map(|(a, b)| (m.off + a, m.off + b)));
@@ -597,7 +559,6 @@ impl Box_ {
     pub fn shared_exec(&mut self) {
         self.shared_flush();
         self.shared.maps.clear();
-        self.shared.guarded = false;
     }
 
     /// RECORD, before a `mprotect`: a mapping made writable is writable from here on.

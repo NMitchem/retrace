@@ -15,6 +15,11 @@
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/uio.h>
+#include <sys/select.h>
+#include <sched.h>
+#include <sys/random.h>
+#include <sys/time.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -38,6 +43,11 @@ static char *map(int fd, size_t len, int prot, int flags) {
     if (p == MAP_FAILED) die("mmap");
     return p;
 }
+
+// Long enough for another process to write, with no call of this program in it.
+static void spin(void) { volatile unsigned long x = 0; for (unsigned long i = 0; i < 200000000UL; i++) x += i; }
+
+static void *sleeper(void *a) { usleep(400000); return a; }
 
 static pid_t spawn(char *self, const char *mode, const char *file, const char *arg, int in) {
     pid_t pid;
@@ -67,6 +77,14 @@ int main(int argc, char **argv) {
     const char *mode = argv[1], *path = argv[2];
     int rw = PROT_READ | PROT_WRITE;
     if (!strcmp(mode, "child")) return 0;
+    // Writes each byte it reads from standard input to byte 5 of the file, until a 'q'.
+    if (!strcmp(mode, "child_each")) {
+        int w = open(path, O_RDWR);
+        char g;
+        while (read(0, &g, 1) == 1 && g != 'q')
+            if (pwrite(w, &g, 1, 5) != 1) die("child write");
+        return 0;
+    }
     // Children that write 200 ms in: a byte, or one more than what is there. `child_go` and `child_reader` first wait for a byte on standard input.
     if (!strcmp(mode, "child_set") || !strcmp(mode, "child_inc") || !strcmp(mode, "child_go")) {
         char c = 'N', g;
@@ -528,6 +546,76 @@ int main(int argc, char **argv) {
         return 0;
     }
     // A program that watches the memory for another's write between sleeps, with no call that would synchronise with the writer.
+    // Another process's write is pending at each of these calls in turn: what the mapping holds straight after it.
+    if (!strcmp(mode, "every_call")) {
+        int pp[2], data[2], fd = make(path, PG);
+        volatile char *p = map(fd, PG, rw, MAP_SHARED);
+        if (pipe(pp) || pipe(data)) die("pipe");
+        pid_t c = spawn(argv[0], "child_each", path, 0, pp[0]);
+        int kq = kqueue();
+        char next = 'A', buf[256], got;
+        struct iovec v = {buf, 2};
+        struct stat st;
+        struct timeval tv = {0, 0};
+        struct timespec ts = {0, 0}, ms = {0, 1000000};
+        sigset_t set;
+        sigemptyset(&set);
+#define CALL(name, call) do { char g = next++; if (write(pp[1], &g, 1) != 1) die("go"); spin(); long r = (long)(call); got = p[5]; \
+        printf("%s=%c%s\n", name, got, r == -1 ? " err" : ""); fflush(stdout); } while (0)
+        CALL("getppid", getppid());
+        CALL("getentropy", getentropy(buf, 16));
+        CALL("fstat", fstat(fd, &st));
+        CALL("readlink", readlink("/var", buf, sizeof buf));
+        CALL("getcwd", getcwd(buf, sizeof buf) ? 0 : -1);
+        if (write(data[1], "0123456789", 10) != 10) die("data");
+        CALL("read", read(data[0], buf, 2));
+        CALL("readv", readv(data[0], &v, 1));
+        CALL("preadv", preadv(fd, &v, 1, 100));
+        CALL("pwritev", pwritev(fd, &v, 1, 200));
+        CALL("preadv-errno", preadv(-1, &v, 1, 0));
+        CALL("readv-errno", readv(-1, &v, 1));
+        CALL("pwritev-errno", pwritev(-1, &v, 1, 0));
+        CALL("writev-errno", writev(-1, &v, 1));
+        CALL("writev-console", writev(1, &(struct iovec){"w\n", 2}, 1));
+        CALL("write-console", write(1, "x\n", 2));
+        CALL("close", close(dup(fd)));
+        CALL("mmap", mmap(0, PG, rw, MAP_PRIVATE | MAP_ANON, -1, 0) == MAP_FAILED ? -1 : 0);
+        CALL("sigprocmask", sigprocmask(SIG_BLOCK, &set, 0));
+        CALL("poll", poll(&(struct pollfd){data[0], POLLIN, 0}, 1, 0));
+        CALL("select", select(0, 0, 0, 0, &tv));
+        CALL("kevent", kevent(kq, 0, 0, 0, 0, &ts));
+        CALL("nanosleep", nanosleep(&ms, 0));
+        CALL("gettimeofday", gettimeofday(&tv, 0));
+        CALL("flock", flock(fd, LOCK_SH));
+        CALL("sched_yield", sched_yield());
+        pid_t c2;
+        char *av[] = {argv[0], "child", (char *)path, 0};
+        CALL("posix_spawn", posix_spawn(&c2, argv[0], 0, 0, av, environ) ? -1 : 0);
+        waitpid(c2, 0, 0);
+        // And while the program only touches memory it has not touched before.
+        char *fresh = mmap(0, 2000 * PG, rw, MAP_PRIVATE | MAP_ANON, -1, 0);
+        char g = next++;
+        if (write(pp[1], &g, 1) != 1) die("go");
+        spin();
+        for (int i = 0; i < 2000; i++) fresh[i * PG] = 1;
+        getppid();
+        printf("faults=%c\n", p[5]);
+        fflush(stdout);
+        if (write(pp[1], "q", 1) != 1) die("quit");
+        wait_for(c);
+        return 0;
+    }
+    // A worker sleeps while another process writes, and main waits for the worker.
+    if (!strcmp(mode, "worker_sleeps")) {
+        int fd = make(path, PG);
+        volatile char *p = map(fd, PG, PROT_READ, MAP_SHARED);
+        pid_t c = spawn(argv[0], "child_set", path, 0, -1);
+        pthread_t t;
+        if (pthread_create(&t, 0, sleeper, 0) || pthread_join(t, 0)) die("thread");
+        show("seen", (char[]){p[5], '.'});
+        wait_for(c);
+        return 0;
+    }
     if (!strcmp(mode, "polls_memory")) {
         int fd = make(path, PG);
         volatile char *p = map(fd, PG, rw, MAP_SHARED);

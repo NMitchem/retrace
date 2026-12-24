@@ -1124,9 +1124,11 @@ impl<'a> Exec<'a> {
                 self.phase = Phase::Sys;
                 let name = retrace_arch::syscall_name(num).map_or_else(|| format!("syscall{num}"), str::to_string);
                 let after = self.sess().read_mem(addr, len as usize);
-                // Bytes another process changed in a mapped file are recorded as writes of the call at which record saw them, which did not write them.
-                let outside = self.cache.decoded(self.trace).is_ok_and(|t| another_programs_write(t.events(), n - 1, addr, len));
-                let what = if outside { "another program changed the file, seen at" } else { "syscall" };
+                // Bytes another process changed in a mapped file are an event of their own, after the landmark the
+                // position is past. The call did not write them.
+                let outside = self.cache.decoded(self.trace).is_ok_and(|t| t.outside_writes().get(&n)
+                    .is_some_and(|w| w.writes.iter().any(|r| r.ipa < addr + len && addr < r.ipa + r.bytes.len() as u64)));
+                let what = if outside { "another program changed the file, seen after" } else { "syscall" };
                 line(out, format_args!("last write to {addr:#x}: {what} {name} ({num}) on thread {thread}, ({n}, 0)"))?;
                 f.push(("found", J::Bool(true)));
                 f.push(("kind", J::Str(if outside { "another_program" } else { "syscall" }.into())));
@@ -2242,43 +2244,6 @@ enum Chase {
     Stuck(String),
     /// A search the chase relies on failed: retrace's own error, which `explain` returns.
     Bug(String),
-}
-
-/// Is the write that event `writer` made to `addr` another process's change to a mapped file (`retrace_box::shared`), and not the call's own? So it is when `addr` lies in a
-/// shared mapping of a file, the call is not the one that mapped it, and the call writes neither that range of the file nor a buffer of its own there.
-fn another_programs_write(events: &[retrace_trace::Event], writer: usize, addr: u64, len: u64) -> bool {
-    use retrace_trace::Event;
-    const PAGE: u64 = 16384;
-    // `(address, length, file offset)` of the shared mappings live before the call.
-    let mut maps: Vec<(u64, u64, u64)> = Vec::new();
-    let cut = |maps: &mut Vec<(u64, u64, u64)>, at: u64, len: u64| maps.retain(|&(a, l, _)| a >= at.saturating_add(len) || at >= a + l);
-    for e in events.iter().take(writer) {
-        match e {
-            Event::Syscall { num, args, ret, err: false, .. } => match *num {
-                // mmap with MAP_SHARED and no MAP_ANON; any other mapping there replaces one.
-                197 => {
-                    let len = args[1].saturating_add(PAGE - 1) & !(PAGE - 1);
-                    cut(&mut maps, *ret, len);
-                    if args[3] & 0x1001 == 1 { maps.push((*ret, len, args[5])); }
-                }
-                73 => cut(&mut maps, args[0], args[1]),
-                _ => {}
-            },
-            Event::Exec { .. } => maps.clear(),
-            _ => {}
-        }
-    }
-    let Some(&(start, _, off)) = maps.iter().find(|&&(a, l, _)| (a..a + l).contains(&addr)) else { return false };
-    let Some(Event::Syscall { num, args, ret, .. }) = events.get(writer) else { return false };
-    match *num {
-        197 => false,
-        // Calls that change a file, whose new bytes are theirs; a `pwrite` says which bytes.
-        4 | 397 | 121 | 412 | 201 | 200 | 5 | 398 | 463 | 464 | 216 => false,
-        154 | 415 | 541 | 543 => { let at = off + (addr - start); at + len <= args[3] || at >= args[3].saturating_add(*ret) }
-        // A read into the mapping wrote its own buffer.
-        3 | 396 | 153 | 414 => addr + len <= args[1] || addr >= args[1].saturating_add(*ret),
-        _ => true,
-    }
 }
 
 /// `via` are the connections the chase crossed to get here, oldest first: each the hop's `address`, its `load` and its

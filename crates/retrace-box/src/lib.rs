@@ -5691,22 +5691,36 @@ impl Box_ {
     /// Replay-side: apply recorded writes to guest memory, then resume. Never executes a syscall.
     pub fn apply_and_return(&mut self, ret: u64, err: bool, writes: &[Region]) {
         for w in writes {
-            // M5: watched-range intersection (observation only — the copy below is unconditional).
-            // Empty watch_ranges on record and plain replay => this is a no-op is_empty check there.
-            if self.syscall_watch_hit.is_none() && !self.watch_ranges.is_empty() {
-                let end = w.ipa + w.bytes.len() as u64;
-                if let Some(&(va, _)) = self.watch_ranges.iter().find(|&&(va, len)| {
-                    // M6: translate the armed VA through the guest's own tables (identity when the
-                    // MMU is off); an unmapped VA translates to None and cannot match.
-                    self.va_to_ipa(va).is_some_and(|ipa| w.ipa < ipa + len && ipa < end)
-                })
-                {
-                    self.syscall_watch_hit = Some((va, w.ipa));
-                }
-            }
+            self.note_watched_write(w);
             self.write_guest(w.ipa, &w.bytes);
         }
         self.set_x0_err_and_return(ret, err);
+    }
+
+    /// Replay's half of `Box_::shared_outside`: the recorded bytes go into guest memory, and a watched range among them
+    /// is noted as a kernel write's is. Some text if a region lies where nothing is mapped, which no recording of this
+    /// retrace holds.
+    pub fn apply_outside(&mut self, writes: &[Region]) -> Option<String> {
+        for w in writes {
+            if self.host_span(w.ipa).is_none() || self.host_span(w.ipa + w.bytes.len().saturating_sub(1) as u64).is_none() {
+                return Some(format!("its bytes at {:#x} lie where nothing is mapped", w.ipa));
+            }
+            self.note_watched_write(w);
+            self.write_guest(w.ipa, &w.bytes);
+        }
+        None
+    }
+
+    /// M5: does a write from outside the guest's own instructions overlap a watched range? Observation only. An empty
+    /// `watch_ranges` (record and plain replay) makes it a no-op.
+    fn note_watched_write(&mut self, w: &Region) {
+        if self.syscall_watch_hit.is_some() || self.watch_ranges.is_empty() { return; }
+        let end = w.ipa + w.bytes.len() as u64;
+        // M6: translate the armed VA through the guest's own tables (identity when the MMU is off); an unmapped VA
+        // translates to None and cannot match.
+        if let Some(&(va, _)) = self.watch_ranges.iter().find(|&&(va, len)| self.va_to_ipa(va).is_some_and(|ipa| w.ipa < ipa + len && ipa < end)) {
+            self.syscall_watch_hit = Some((va, w.ipa));
+        }
     }
 
     /// Copy `bytes` into guest memory at `ipa`. The write path `apply_and_return` uses, minus the

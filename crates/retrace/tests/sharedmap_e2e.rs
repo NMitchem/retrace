@@ -124,20 +124,91 @@ fn walls_keeping(mode: &str, before: &str, names: &str) -> Vec<u8> {
 #[test] fn a_write_announced_over_a_socket_is_read_after_a_waitall_recv() { reads("told_waitall", "seen=CH\n"); }
 #[test] fn a_write_announced_over_a_socket_is_read_after_a_lock() { reads("told_then_locks", "seen=CH\n"); }
 #[test] fn a_write_announced_over_a_socket_is_read_after_poll_and_a_lock() { reads("told_poll_locks", "seen=CH\n"); }
-#[test] fn a_read_straight_after_a_woken_poll_is_a_wall() { walls("told_poll", "", "while this program waited"); }
-#[test] fn a_program_that_waits_for_the_write_in_memory_alone_is_a_wall() { walls("polls_memory", "waiting\n", "read its shared mapping before any call could take the change in"); }
+#[test] fn a_read_straight_after_a_woken_poll_sees_the_write() { reads("told_poll", "seen=CH\n"); }
+#[test] fn a_program_that_waits_for_the_write_in_memory_alone_sees_it() { reads("polls_memory", "waiting\nseen\n"); }
+#[test] fn a_worker_that_sleeps_while_main_joins_sees_the_write() { reads("worker_sleeps", "seen=N.\n"); }
+
+// What another process wrote is an event of its own, so no call's recorded writes hold it, whatever the call: here the write is pending at each call in turn, and at
+// a stretch of page faults with no call in it.
+#[test]
+fn a_change_pending_at_any_call_is_read_after_it() {
+    let d = scratch("every_call-trace");
+    let (file, trace) = (d.join("record.bin"), d.join("t.bin"));
+    reads("every_call", "getppid=A\ngetentropy=B\nfstat=C\nreadlink=D\ngetcwd=E\nread=F\nreadv=G\npreadv=H\npwritev=I\npreadv-errno=J err\nreadv-errno=K err\n\
+        pwritev-errno=L err\nwritev-errno=M err\nw\nwritev-console=N\nx\nwrite-console=O\nclose=P\nmmap=Q\nsigprocmask=R\npoll=S\nselect=T\nkevent=U\nnanosleep=V\n\
+        gettimeofday=W\nflock=X\nsched_yield=Y\nposix_spawn=Z\nfaults=[\n");
+    let rec = util::run_bounded(util::bin(), &["record", "-o", &s(&trace), retrace_guest::SHAREDMAP_DYN, "every_call", &s(&file)], &[], 120);
+    assert_eq!(rec.code, Some(0), "{}", rec.stderr);
+    let events = retrace_trace::Reader::open(&trace).expect("the recording");
+    let spawned: Vec<usize> = events.iter().filter_map(|e| match e {
+        retrace_trace::Event::Syscall { num, writes, .. } if *num == 244 => Some(writes.iter().map(|w| w.bytes.len()).sum()),
+        _ => None,
+    }).collect();
+    assert_eq!(spawned, [4, 4], "posix_spawn writes the child's pid and nothing else");
+    assert!(events.iter().filter(|e| matches!(e, retrace_trace::Event::OutsideWrite(_))).count() >= 27, "one outside write for each change");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+// A recording whose outside write was taken out, moved or given to another thread does not replay as if nothing had happened.
+#[test]
+fn a_tampered_outside_write_is_not_replayed() {
+    use retrace_trace::{Event, Reader, Writer};
+    let d = scratch("tamper");
+    let (file, trace, altered) = (d.join("record.bin"), d.join("t.bin"), d.join("a.bin"));
+    let rec = util::run_bounded(util::bin(), &["record", "-o", &s(&trace), retrace_guest::SHAREDMAP_DYN, "spawn_writes", &s(&file)], &[], 120);
+    assert_eq!(rec.code, Some(0), "{}", rec.stderr);
+    let events = Reader::open(&trace).expect("the recording");
+    let at = events.iter().position(|e| matches!(e, Event::OutsideWrite(_))).expect("an outside write");
+    let replay = |events: &[Event]| {
+        let mut w = Writer::create_with_host(&altered, &Reader::host(&trace).unwrap().expect("host")).expect("create");
+        for e in events { w.append(e).expect("append"); }
+        drop(w);
+        util::run_bounded(util::bin(), &["replay", &s(&altered)], &[], 120)
+    };
+    let control = replay(&events);
+    assert_eq!((control.code, out(&control.stdout)), (Some(0), out(&rec.stdout)), "the control: {}", control.stderr);
+    let mut removed = events.clone();
+    removed.remove(at);
+    let mut moved = events.clone();
+    moved.swap(at, at + 1);
+    let mut retagged = events.clone();
+    if let Event::OutsideWrite(w) = &mut retagged[at] { w.thread += 1; }
+    for (name, events, says) in [("removed", removed, ""), ("moved", moved, "it was moved"), ("retagged", retagged, "the outside write after event")] {
+        let got = replay(&events);
+        assert!(got.code != Some(0), "{name}: replay accepted it: {}", out(&got.stdout));
+        assert!(got.stderr.contains(says), "{name}: {}", got.stderr);
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+// A 0x0018 recording is a 0x0019 one without outside writes, so it still replays.
+#[test]
+fn a_recording_of_the_format_before_still_replays() {
+    let d = scratch("v18");
+    let (file, trace) = (d.join("record.bin"), d.join("t.bin"));
+    let rec = util::run_bounded(util::bin(), &["record", "-o", &s(&trace), retrace_guest::SHAREDMAP_DYN, "pwrite", &s(&file)], &[], 120);
+    assert_eq!(rec.code, Some(0), "{}", rec.stderr);
+    let mut bytes = std::fs::read(&trace).unwrap();
+    assert_eq!(bytes[..4], *b"RT\x00\x19");
+    bytes[3] = 0x18;
+    std::fs::write(&trace, bytes).unwrap();
+    let rep = util::run_bounded(util::bin(), &["replay", &s(&trace)], &[], 120);
+    assert_eq!((rep.code, out(&rep.stdout)), (Some(0), out(&rec.stdout)), "{}", rep.stderr);
+    let _ = std::fs::remove_dir_all(&d);
+}
 
 // Two processes change the same bytes, or one reads what the other wrote while it slept: a wall, and the other process's bytes stay on disk.
 fn clash(mode: &str, names: &str, at_5: &str) {
     let file = walls_keeping(mode, "", names);
     assert_eq!(out(&file[5..6]), at_5, "{mode}: the file");
 }
+// Read after the sleep, and stored after that: nothing was changed by both at once, so both writers' work is there, as natively.
+#[test] fn two_adds_around_a_sleep_are_both_kept() { stores("sleep_inc", &[]); }
+#[test] fn two_adds_around_a_timed_condition_wait_are_both_kept() { stores("cond_inc", &[]); }
+#[test] fn an_exit_status_read_after_a_sleep_is_natives() { same_as_native("sleep_exit"); }
+#[test] fn a_line_read_after_a_sleep_is_natives() { same_as_native("sleep_print"); }
+#[test] fn a_hand_over_with_sleeps_is_natives() { same_as_native("handover"); }
 #[test] fn a_store_over_another_processs_byte_is_a_wall() { clash("spin_same", "where this program had stored", "N"); }
-#[test] fn two_adds_around_a_sleep_are_a_wall() { clash("sleep_inc", "while this program waited", "1"); }
-#[test] fn two_adds_around_a_timed_condition_wait_are_a_wall() { clash("cond_inc", "while this program waited", "1"); }
-#[test] fn an_exit_status_read_after_a_sleep_is_a_wall() { clash("sleep_exit", "while this program waited", "N"); }
-#[test] fn a_line_read_after_a_sleep_is_a_wall() { clash("sleep_print", "while this program waited", "N"); }
-#[test] fn a_hand_over_with_sleeps_is_a_wall() { walls("handover", "", "while this program waited"); }
 #[test] fn another_write_to_a_large_mapping_after_a_store_stays() { stores("big_over", &[(5, "N")]); }
 #[test] fn a_process_told_to_read_a_large_mapping_reads_the_store() { reads("tell_reader", "reader=P.\n"); }
 #[test] fn a_file_another_process_grew_is_read() { reads("grow_read", "read=NN\n"); }
@@ -261,6 +332,6 @@ fn last_write_says_another_program_wrote_the_byte() {
     let at = stdout.lines().find_map(|l| l.strip_prefix("at=")).unwrap_or_else(|| panic!("{stdout}"));
     let (code, text, err) = util::debug_bounded(&s(&trace), &format!("continue; last-write {at}"), 120);
     assert_eq!(code, Some(0), "{err}");
-    assert!(text.contains(&format!("last write to {at}: another program changed the file, seen at wait4 (7)")), "{text}");
+    assert!(text.contains(&format!("last write to {at}: another program changed the file, seen after wait4 (7)")), "{text}");
     let _ = std::fs::remove_dir_all(&d);
 }
