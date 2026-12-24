@@ -1169,6 +1169,19 @@ fn a_mask_that_cleared_nothing_made_no_number() {
     }
 }
 
+/// A sum that shifts what it adds to the place of a member made that member, `state + (n << 8)`, and not the line that takes it out.
+#[test]
+fn a_member_was_made_by_the_sum_that_shifted_a_number_to_its_place() {
+    for (build, program) in BOTH_CUTS {
+        for mode in ["addto", "addto2"] {
+            let Some(a) = explained(program, mode) else { return };
+            assert_eq!(a.line_said("2819 was computed from 2 values at "), marker_line(CUTS, "ADDTO"), "{build} {mode}: {}", a.text());
+            for of in ["7 (3 bytes", "1027 (4 bytes"] { assert!(a.text().contains(&format!("retrace:     {of}")), "{build} {mode}: {of}: {}", a.text()); }
+            assert!(!a.text().contains("retrace:   11 was computed"), "{build} {mode}: {}", a.text());
+        }
+    }
+}
+
 /// What a number was put beside in a word has no part in it: 17 and 4 made the 5 that another number, 18, lies below, and that is read back out of the upper half of a byte.
 #[test]
 fn a_number_is_not_made_of_what_it_was_put_beside() {

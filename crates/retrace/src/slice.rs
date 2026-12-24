@@ -1113,7 +1113,7 @@ impl Slice {
                         } else if handed.iter().any(Option::is_some) && handed.iter().zip(&made).all(|(up, m)| up.is_some() || m.regs.is_empty()) {
                             // It handed one number on and cleared the place of another beside it.
                             self.kept.push(i);
-                        } else if of.iter().zip(&made).all(|(p, m)| p.bits & 1 == 0 && m.reads.iter().all(|r| r.bits.trailing_zeros() >= p.bits.trailing_zeros())) {
+                        } else if of.iter().zip(&made).all(|(p, m)| p.bits & 1 == 0 && m.reads.iter().all(|r| r.bits.trailing_zeros() >= p.bits.trailing_zeros() || shifts_to(w, r.reg, p.bits.trailing_zeros()))) {
                             self.aside.push(i);
                         }
                         if made.iter().all(|m| matches!(m.reads.as_slice(), [r] if r.moved == Some(0))) {
@@ -2330,6 +2330,13 @@ pub fn put_together(steps: &[Step], trace: &Trace) -> Option<usize> {
 /// and what turns bytes round.
 fn moves_bits(w: u32) -> bool {
     turns_round(w) || w & 0x1f00_0000 == 0x1300_0000 || w & 0x7f80_0000 == 0x1200_0000 || w & 0x7f20_0000 == 0x2a00_0000
+}
+
+/// Whether a sum itself shifts what it reads of `reg` to bit `first`, where the member begins that it adds to: `add w8, w8, w9, lsl #8`. What begins below that is another number: twice
+/// a byte with a sign is the sum in the top byte from bit 23 on. Nor where it reads the register for its other operand too.
+fn shifts_to(w: u32, reg: u8, first: u32) -> bool {
+    let (rn, rm) = (w >> 5 & 31, w >> 16 & 31);
+    w & 0x1fe0_0000 == 0x0b00_0000 && rm == u32::from(reg) && rn != rm && w >> 10 & 63 == first
 }
 
 /// How many steps `first_of_moved` looks at.
@@ -6918,6 +6925,16 @@ mod tests {
         let w = win(&[(0xb940_0028, &[(1, 0x9000)]), (0x1140_c108, &[(8, DATE)]), (0x5310_5d00, &[(8, 0x0b07_07e9)]), (NOP, &[(0, 7)])]);
         let t = trace_back(&w, 3, &[live(0)]);
         assert_eq!((maker(&w, &t), t.aside.as_slice(), t.inputs.as_slice()), (Some(1), &[1][..], &[input(0x9002, 1, 0)][..]));
+        // The same of a number that the sum itself shifts to its place: ldr w8, [x1]; ldr w9, [x2]; add w8, w8, w9, lsl #8; ubfx w8, w8, #8, #8. And of w8 and w8 << 8, whose bits
+        // 8 to 15 are of a product.
+        let of = |add: u32, sum: u64, left: u64| {
+            let w = win(&[(0xb940_0028, &[(1, 0x9000), (2, 0xa000)]), (0xb940_0049, &[(8, 0x403)]), (add, &[(9, 7)]), (0x5308_3d00, &[(8, sum)]), (NOP, &[(0, left)])]);
+            maker(&w, &trace_back(&w, 4, &[live(0)]))
+        };
+        assert_eq!([of(0x0b09_2108, 0xb03, 11), of(0x0b08_2108, 0x4_0703, 7)], [Some(2), Some(3)]);
+        // Twice a byte with a sign is made where it is doubled: ldr w8, [x1]; mov w9, #0x64000000; add w8, w9, w8, lsl #24; asr w0, w8, #23: 70 and 100, as i8, times 2
+        let w = win(&[(0xb940_0028, &[(1, 0x9000)]), (0x52ac_8009, &[(8, 70)]), (0x0b08_6128, &[(9, 0x6400_0000)]), (0x1317_7d00, &[(8, 0xaa00_0000)]), (NOP, &[(0, -172i32 as u32 as u64)])]);
+        assert_eq!(maker(&w, &trace_back(&w, 4, &[live(0)])), Some(3));
         // Half of a number that 1 was added to is made by the division: add w8, w8, #1; lsr w0, w8, #1
         let w = win(&[(0xb940_0028, &[(1, 0x9000)]), (0x1100_0508, &[(8, 401)]), (0x5301_7d00, &[(8, 402)]), (NOP, &[(0, 201)])]);
         let t = trace_back(&w, 3, &[live(0)]);

@@ -100,6 +100,7 @@
 //   cuts aligncut 64, of 65, rounded down
 //   cuts lowbits  11 (LOWSUM), all in its lowest 8 bits (LOWBITS)
 //   cuts lowcut   3, its lowest 3 bits
+//   cuts addto    11, a 4 above another member (READERS) and a 7 that the sum shifted there itself (ADDTO); addto2 the same through memory
 //   cuts rounded  33, of 16 that is 16 once more on its way (ROUND1 to ROUND4)
 //   cuts undone   32, of 16 by one more, one less and twice (UNDO1 to UNDO3)
 //   cuts shifted3 522, of 1040, with a shift between two sums (SHR1 to SHR3)
@@ -369,6 +370,8 @@ struct Framed { kind: u32, len_be: [u8; 4] }
     let s = v[0] + 2; // LOWSUM
     s & ((1u64 << bits) - 1) // LOWBITS
 }
+#[inline(never)] fn add_to(state: u32, n: u32) -> u32 { state + (n << 8) } // ADDTO
+#[inline(never)] fn readers(state: u32) -> u32 { (state >> 8) & 0xff } // READERS
 #[inline(never)] fn rounded(n: &u32) -> u32 {
     let a = *n + 7; // ROUND1
     let b = a & !7; // ROUND2
@@ -780,6 +783,11 @@ fn main() {
         "lowbits" | "lowcut" => {
             let v = black_box([9u64, 40]); pause();
             let n = black_box(low_bits(&v, black_box(if mode == "lowbits" { 8 } else { 3 }))); pause(); assert_eq!(n, 5, "the low bits"); return
+        }
+        "addto" | "addto2" => {
+            let of = black_box([from_text("1027") as u32, from_text("7") as u32]); pause();
+            let n = if mode == "addto" { readers(add_to(of[0], of[1])) } else { readers(black_box(add_to(of[0], of[1]))) };
+            assert_eq!(n, 4, "the readers"); return
         }
         _ => panic!("no such mode: {}", mode),
     };
