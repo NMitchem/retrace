@@ -141,6 +141,8 @@
 //   cuts wirelast 149, the lowest byte (WIRELAST) of 210000021 (PRODUCT4), which lies in the network's order
 //   cuts wirehigh 3204, the upper half (WIREHIGH) of that
 //   cuts wirelow  22677, its lower half, which `as` leaves (WIRELOW)
+//   cuts pairfar  4485 (PORT2) that was stored in two bytes, the high one first (PAIRHIGH, PAIRLOW), and is read after a system call; pairmoved, where a block copy brought them there
+//   cuts wiremoved  4485 (PORT2) that was stored at once in the network's order, where a block copy brought it there
 //   cuts pages2   512, of 300 in the code (PAGES1, PAGES2)
 //   cuts month    3, of a date that a function parsed and packed (PACKED3), whose month of 11 a mask then cut (MONTH)
 //   cuts month8   0, of a month of 8 by the same mask
@@ -509,6 +511,11 @@ impl Rgba {
     if m > 100 { m / 2 } else { m } // HALFIF2
 }
 #[inline(never)] fn put_pair(b: &mut [u8; 2], n: u16) { b[0] = (n >> 8) as u8; b[1] = n as u8; }
+#[inline(never)] fn put_apart(b: &mut [u8; 2], n: u16) {
+    b[0] = black_box((n >> 8) as u8); // PAIRHIGH
+    b[1] = black_box(n as u8); // PAIRLOW
+}
+#[inline(never)] fn net2(b: &[u8; 2]) -> u16 { u16::from_be_bytes(*b) } // NET2
 #[inline(never)] fn pair2(b: &[u8; 2]) -> u16 { (b[0] as u16) << 8 | b[1] as u16 } // PAIR2
 #[inline(never)] fn product4(v: &[u32; 2]) -> u32 { v[0] * 3 + v[1] } // PRODUCT4
 #[inline(never)] fn wire_last(n: &u32) -> u32 { u32::from_be(*n) & 0xff } // WIRELAST
@@ -704,6 +711,12 @@ fn main() {
         "wirelow" => {
             let v = black_box([70_000_000u32, 21]); pause(); let wire = black_box(product4(&v).to_be());
             let n = black_box(wire_low(&wire)); pause(); assert_eq!(n, 5, "a part of {}", wire); return
+        }
+        "pairfar" | "pairmoved" | "wiremoved" => {
+            let v = black_box([4464u32, 21]); pause(); let (mut b, mut there) = (black_box([0u8; 2]), black_box([0u8; 9]));
+            if mode == "wiremoved" { b = black_box(port2(&v).to_be_bytes()); } else { put_apart(&mut b, port2(&v)); }
+            if mode != "pairfar" { let len = black_box(2); there[3..3 + len].copy_from_slice(&black_box(&b)[..len]); }
+            pause(); let n = black_box(net2(if mode == "pairfar" { black_box(&b) } else { std::convert::TryInto::try_into(&black_box(&there)[3..5]).unwrap() })); pause(); assert_eq!(n, 5, "the port of {:?}", there); return
         }
         "backward" => { let v = black_box(70_000u32); pause(); let b = black_box(again(v).to_le_bytes()); let n = black_box(backward(&b)); pause(); assert_eq!(n, 5, "the number"); return }
         "c_next0" | "c_plus0" | "c_size0" | "c_raw0" | "c_next2" | "c_plus2" | "c_size2" | "c_raw2" => {

@@ -494,6 +494,9 @@ impl Place {
     }
 }
 
+/// Memory just before a step: the landmark and the step, and the address.
+type Spot = ((usize, u64), u64);
+
 /// Whether a function, by its name in the C library or a variant's (`_platform_memmove`, `memcpy$VARIANT$Zva`), copies a block: as many bytes as its third
 /// argument says, from the address in its second. It reads some of them at an address that it makes of that number. The functions that copy a string
 /// (`strcpy`, `memccpy`) are told a limit at the most.
@@ -890,8 +893,24 @@ impl Exec {
         self.written_as((w.n, w.k(load)), lo, part.mask(), of)
     }
 
-    /// Where the bytes of the value were read, when they are all of it, lay side by side with the highest first, and were stored there one by one: the step and the address.
-    fn turned_in_parts(&mut self, w: &Window, s: &Settled) -> Result<Option<(u64, u64)>, String> {
+    /// Where the store of the last write `lw`, to some of the bytes at an address, is in a function that copies a block: the call, and where those bytes were then. `Some` of `None` where that
+    /// isn't known.
+    fn moved_from(&mut self, lw: &J, (lo, bytes): (u64, u64)) -> Result<Option<Option<Spot>>, String> {
+        let (Some("store"), Some((n, k)), Some(thread)) = (crate::explain::get_str(lw, "kind"), position_of(lw), thread_of(lw)) else { return Ok(None) };
+        let (k0, steps) = self.chase_window(n as usize, k, thread)?;
+        let i = (k - k0) as usize;
+        let name = self.pc_name(n as usize, steps[i].pc);
+        let Some((_, offset)) = name.function.as_deref().filter(|f| copies_a_block(f)).zip(name.offset) else { return Ok(None) };
+        Ok(Some(steps[..=i].iter().rposition(|s| s.pc == steps[i].pc - offset).and_then(|called| {
+            let [to, from, len, ..] = steps[called].x;
+            let first = lo.checked_sub(to).filter(|first| first + bytes <= len)?;
+            Some(((n as usize, k0 + called as u64), from.checked_add(first)?))
+        })))
+    }
+
+    /// Where the bytes of the value lay, when they are all of it, were read side by side with the highest first, and had been stored one by one: the step before which, and the address. What only
+    /// copied a block of them there did not store them.
+    fn turned_in_parts(&mut self, w: &Window, s: &Settled) -> Result<Option<Spot>, String> {
         let of: Vec<(Input, u8)> = s.turned.iter().filter_map(|g| match (&g.source, g.bytes.as_slice()) { (Source::Memory(i), &[b]) if i.size == 1 && i.cut.is_none() => Some((*i, b)), _ => None }).collect();
         let Some(&(first, _)) = of.first().filter(|_| of.len() == s.turned.len() && (2..=8).contains(&of.len())) else { return Ok(None) };
         if of.iter().enumerate().any(|(n, (i, _))| i.addr != first.addr + n as u64) { return Ok(None); }
@@ -900,9 +919,14 @@ impl Exec {
         let k = w.k(of.iter().map(|(i, _)| i.at).max().unwrap_or(first.at));
         if self.read_there(w, &[(k, first.addr, bytes.len() as u64)])?.remove(0) != bytes { return Ok(None); }
         let (mut at, mut lo) = ((w.n, k), first.addr);
+        let mut on = (at, lo);
         for _ in 0..CHASE_HOPS {
             match self.last_to(at, lo, super::Kept::from(bytes.as_slice())) {
-                Ok((_, Some(_))) => return Ok(Some((k, first.addr))),
+                Ok((lw, Some(_))) => match self.moved_from(&lw, (lo, bytes.len() as u64))? {
+                    None => return Ok(Some(on)),
+                    Some(Some(from)) => { (at, lo) = from; on = from; }
+                    Some(None) => return Ok(None),
+                },
                 Ok((lw, None)) => match self.stored_from(&lw, (lo, bytes.len() as u64), 0xff, 64)? { Ok(from) => (at, lo) = from, Err(_) => return Ok(None) },
                 Err(why) if why.starts_with(super::TOO_FAR) => return Err(why),
                 Err(_) => return Ok(None),
@@ -931,8 +955,7 @@ impl Exec {
 
     /// Where the word that the last write `lw` stored, so many bytes at an address, was loaded, by the step and the address, when it only copied it: or how it was made, the
     /// bits `own` of it and the others of its lowest `of`.
-    #[allow(clippy::type_complexity)]
-    fn stored_from(&mut self, lw: &J, (lo, bytes): (u64, u64), own: u64, of: u32) -> Result<Result<((usize, u64), u64), cuts::How>, String> {
+    fn stored_from(&mut self, lw: &J, (lo, bytes): (u64, u64), own: u64, of: u32) -> Result<Result<Spot, cuts::How>, String> {
         let (Some("store"), Some((n, k)), Some(thread)) = (crate::explain::get_str(lw, "kind"), position_of(lw), thread_of(lw)) else { return Ok(Err(cuts::How::Unknown)) };
         let (k0, steps) = self.chase_window(n as usize, k, thread)?;
         let (i, of) = ((k - k0) as usize, of.min(8 * bytes as u32));
@@ -1041,12 +1064,12 @@ impl Exec {
         if !f.is_text() { for input in slice::put_beside(&w.steps, &s.trace) { s.leave_out(&input); } }
         let read = bytes_read(f, &s.constants, &s.bases);
         let made = made::judge(&s.trace, &s.inputs, if read.is_empty() { &s.constants } else { &read }, &f.value(), f.expected.as_ref());
-        if let Some((k, addr)) = self.turned_in_parts(&w, &s)? {
+        if let Some(((n, k), addr)) = self.turned_in_parts(&w, &s)? {
             // What stored them is the answer: each by itself is no number of the program's.
             let bytes: Vec<u8> = s.turned.iter().flat_map(|g| g.bytes.iter().copied()).collect();
             let size = bytes.len() as u64;
             *f = Followed { bytes, cut: None, round: true, most: None, of_text: false, ty: f.type_of(size as usize), ..f.clone() };
-            return Ok(Turn::On { n: w.n, k, addr, size });
+            return Ok(Turn::On { n, k, addr, size });
         }
         let made = if s.turned.is_empty() { s.operands(&w.steps, made, f) } else { Made::Several(s.turned.clone()) };
         // A number is spelled by text that chose the entries of a table, too, and by text in the code.

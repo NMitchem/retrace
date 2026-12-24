@@ -1157,6 +1157,28 @@ fn the_last_line_that_changed_a_number_is_said() {
     }
 }
 
+/// A number that was stored in two bytes with the highest first is followed to the two stores, also through a block copy. That copies a short block byte by byte, which says nothing of how
+/// the number was stored: one that was stored at once keeps the list of its bytes.
+#[test]
+fn bytes_that_a_block_copy_brought_were_stored_where_they_came_from() {
+    let line = |marker| marker_line(CUTS, marker);
+    for (build, program) in BOTH_CUTS {
+        for mode in ["pairfar", "pairmoved"] {
+            let Some(a) = explained(program, mode) else { return };
+            let text = a.text();
+            for (said, marker, of) in [("last write", "PAIRLOW", ", to the low byte of the 2 bytes of the number"), ("  the high byte was last written by", "PAIRHIGH", "")] {
+                let said = format!("retrace:   {said}{}cuts::put_apart at ", if marker == "PAIRLOW" { ": " } else { " " });
+                assert!(text.lines().any(|l| l.starts_with(&said) && l.contains(&format!("{CUTS}:{} on thread ", line(marker))) && l.ends_with(of)), "{build} {mode}, {marker}: {text}");
+            }
+            assert!(!text.contains("memmove"), "{build} {mode}: {text}");
+        }
+        let Some(a) = explained(program, "wiremoved") else { return };
+        assert_eq!(a.line_said("4485 was computed from 2 values at "), line("NET2"), "{build}: {}", a.text());
+        for byte in [17, 133] { assert!(a.text().contains(&format!("retrace:     {byte} (1 bytes at ")), "{build}: {}", a.text()); }
+        assert!(!a.text().contains("could not follow"), "{build}: {}", a.text());
+    }
+}
+
 /// What turned a number back to its own order made nothing, also where fewer of its bytes are followed than it has.
 #[test]
 fn the_lower_half_of_a_number_that_was_turned_back_was_made_by_its_sum() {
