@@ -13,6 +13,7 @@ use super::*;
 use crate::a64::effective_address;
 use crate::parsed::{read_by, Digits, Reader};
 use crate::slice::Ends;
+use crate::unwind::VA_MASK;
 
 /// What can stand between the digits of a number: `1,234`, `1_234`.
 const BETWEEN: &[u8] = b",_' ";
@@ -64,20 +65,34 @@ impl Number {
         self.input.cut.filter(|bits| !whole(*bits)).and_then(|bits| Word::new(&self.word, bits, Some(self.num.neg), false))
     }
 
-    /// The bits of it that did, as a number: with its sign where the text has none, and `signed` says whether there is one (`made::show`).
-    pub fn shown(&self, signed: Option<bool>) -> String {
-        if self.part().is_some() { return made::show(&self.input.value(self.word.clone()), Some(false), false, false); }
-        if self.num.neg { self.num.text() } else { made::show(&self.word, signed, false, false) }
+    /// The bits of it that did, as a number: with its sign where the text has none, and `signed` says whether one of so many bytes has one (`made::show`). A number below 0 that
+    /// was cut to fewer bytes can be below 0 as well.
+    pub fn shown(&self, signed: impl Fn(usize) -> Option<bool>) -> String {
+        if self.part().is_some() {
+            let bytes = self.input.value(self.word.clone());
+            let is_number = self.input.cut.is_some_and(|bits| bits.first == 0 && bits.width == 8 * bytes.len() as u32);
+            let signed = if is_number { signed(bytes.len()).or((!self.num.neg).then_some(false)) } else { Some(false) };
+            return made::show(&bytes, signed, false, false);
+        }
+        if self.num.neg { self.num.text() } else { made::show(&self.word, signed(self.word.len()), false, false) }
     }
 
-    /// All of it where a step of `trace` calculated with that, and only what came of it lost some of the bits: 13 in `13 & !7` and in `(13 + 7) & !7`.
+    /// All of it where a step of `trace` calculated with that, and only what came of it lost some of the bits: 13 in `13 & !7` and in `(13 + 7) & !7`. Of one that the step had in
+    /// fewer bytes those: 144 of 400 in `400 as u8 * 10`.
     pub fn widen(&mut self, steps: &[Step], trace: &Trace) {
         let (Some(cut), Some(n), size) = (self.input.cut, made::le(&self.word), self.word.len() as u64) else { return };
         // What lies above those bits is nothing, or they reach up to it.
         let is_upper = cut.first > 0 && (u64::from(cut.first + cut.width) == 8 * size || n.checked_shr(cut.first + cut.width).unwrap_or(0) == 0);
-        let cleared = is_upper && slice::cleared_below(steps, trace, self.input.at, (n, size), cut.first);
+        // Of one that a mask left nothing of beside others nothing went into the value.
+        let is_left = cut.from(n) != 0 || trace.inputs.len() + trace.numbers.len() < 2;
+        let cleared = is_upper && is_left && slice::cleared_below(steps, trace, self.input.at, (n, size), cut.first);
         let is_bytes = cut.first.is_multiple_of(8) && cut.width.is_multiple_of(8);
-        if cleared || !is_bytes && slice::calculated_with(steps, trace, self.input.at, (n, size)) { self.input.cut = Some(all_of(&self.word)); }
+        let had = |&bytes: &u64| {
+            let of = (n & low(8 * bytes as u32), bytes);
+            !is_bytes && slice::calculated_with(steps, trace, self.input.at, of) || cut.first == 0 && slice::moved_up(steps, trace, self.input.at, of)
+        };
+        let bytes = if cleared { Some(size) } else { [8, 4, 2, 1].into_iter().filter(|&bytes| bytes <= size && u64::from(cut.first + cut.width) <= 8 * bytes).find(had) };
+        if let Some(bytes) = bytes { self.input.cut = Some(Bits { first: 0, width: 8 * bytes as u32 }); }
     }
 
     /// What is said after its value and the word that it is a part of.
@@ -192,11 +207,10 @@ pub(super) fn is_carried_text(steps: &[Step], trace: &Trace, load: usize, word: 
 /// The last store to the byte at `addr` before step `i`, where the window has one.
 fn stored_at(w: &Window, i: usize, addr: u64) -> Option<usize> { (0..i).rev().find(|&i| slice::written(&w.steps[i]).is_some_and(|(lo, len)| lo <= addr && addr < lo + len)) }
 
-/// Whether `text`, from the first of its `digits` to the last and with the byte `before` in front, is that number: with its sign, and one byte at the most in a place between
-/// them. Which of those places a number has is asked of the steps (`Reader::held`).
-fn is_text_of(digits: &Digits, text: &[u8], before: u8) -> bool {
-    // A `-` after a letter or a digit is no sign: `5-3`, `x-5`.
-    if digits.neg && (text.first() != Some(&b'-') || before.is_ascii_alphanumeric()) { return false; }
+/// Whether `text`, from the first of its `digits` to the last, is that number: with its sign, and one byte at the most in a place between them. Which of those places a number has
+/// is asked of the steps (`Reader::held`).
+fn is_text_of(digits: &Digits, text: &[u8]) -> bool {
+    if digits.neg && text.first() != Some(&b'-') { return false; }
     let start = digits.of[0].0 - u64::from(digits.neg);
     let own = |i: usize| digits.of.iter().any(|d| d.0 == start + i as u64);
     let mut abs = 0u128;
@@ -207,6 +221,16 @@ fn is_text_of(digits: &Digits, text: &[u8], before: u8) -> bool {
         } else if !BETWEEN.contains(&b) || !own(i + 1) { return false; }
     }
     abs == digits.abs
+}
+
+/// Whether an instruction before step `i` read the byte at `addr` as it had read the one before it: what lies before `addr` is of the same text, and not what ends there by chance.
+fn is_read_on_to(w: &Window, i: usize, addr: u64) -> bool {
+    let by = |addr: u64| -> HashSet<u64> {
+        let is_byte = |insn: &Insn| matches!(insn, Insn::Load { regs, .. } if regs.iter().map(|r| u64::from(r.1)).sum::<u64>() == 1);
+        let reads = |s: &&Step| { let insn = decode(s.word); is_byte(&insn) && effective_address(&insn, &s.x) == Some(addr) };
+        w.steps[..i].iter().filter(reads).map(|s| s.pc).collect()
+    };
+    !by(addr - 1).is_disjoint(&by(addr))
 }
 
 /// `digits` with the steps of their loads counted in the landmark and not in the window.
@@ -324,19 +348,29 @@ impl Exec {
         Ok(copied.map(|(from, of)| { filled.copied = Some((addr, from, of.clone())); of }))
     }
 
-    /// The function whose array the load at step `i` read: the program's own that stored the entry, or else the one that read it, where the entry is in its frame. One that has no
-    /// frame still has its caller's in `x29`.
+    /// The function whose array the load at step `i` read: the one that stored the entry, or else the one that read it, where the entry is in its frame. `None` where it is in
+    /// that of neither.
     fn owner_of(&mut self, w: &Window, i: usize, addr: u64) -> Result<Option<String>, String> {
-        if let Some(by) = stored_at(w, i, addr) {
-            let by = self.place(w, w.k(by))?;
+        for i in stored_at(w, i, addr).into_iter().chain([i]) {
+            if !self.is_in_its_frame(w, i, addr)? { continue; }
+            let by = self.place(w, w.k(i))?;
             if by.own { return Ok(Some(by.nearest)); }
         }
-        let (sp, frame) = (w.steps[i].x[31], w.steps[i].x[29]);
-        // add x29, sp, #n
-        let begins = |j: &usize| w.steps[*j].word & 0xffc0_03ff == 0x9100_03fd && w.steps[j + 1].x[29] == frame;
-        let Some(begun) = (0..i).rev().find(begins).filter(|_| (sp..frame).contains(&addr)) else { return Ok(None) };
-        let (reads, begun) = (self.place(w, w.k(i))?, self.place(w, w.k(begun))?);
-        Ok((reads.function == begun.function).then_some(reads.nearest))
+        Ok(None)
+    }
+
+    /// Whether `addr` is in the frame of the function of step `i`: above `sp`, and below where that was when the function was called, or below its frame record. One that has no
+    /// record still has its caller's in `x29`, and then `x30`, which is where it returns to, is in the caller and is not what the record has.
+    fn is_in_its_frame(&mut self, w: &Window, i: usize, addr: u64) -> Result<bool, String> {
+        let Step { pc, ref x, .. } = w.steps[i];
+        if addr < x[31] { return Ok(false); }
+        let called = (0..i).rev().find(|&i| w.steps[i].x[30] != x[30]).map(|i| &w.steps[i + 1]);
+        self.reseek(w.n, w.k(i))?;
+        let back = self.sess().read_mem(x[29] + 8, 8).and_then(|b| made::le(&b));
+        let (syms, lr) = (self.syms_at(w.n), x[30] & VA_MASK);
+        let is_its = |at: u64| syms.resolve(at).is_some_and(|(symbol, _)| syms.resolve(pc).is_some_and(|(of, _)| of == symbol));
+        if called.is_some_and(|step| addr < step.x[31] && is_its(step.pc)) { return Ok(true); }
+        Ok(addr < x[29] && (back.is_some_and(|back| back & VA_MASK == lr) || is_its(lr)))
     }
 
     /// Whether the value in the lowest bytes of the register `live`, just before the step at `end`, is a number of a text, all of it.
@@ -347,15 +381,17 @@ impl Exec {
         Ok(numbers.itself.is_some())
     }
 
-    /// The text that a number was read from, and its address. `None` where what lies between the digits, or before them, says that it is not the number's.
+    /// The text that a number was read from, and its address. `None` where what lies between the digits says that it is not the number's, or what the program read before them.
     fn text_of(&mut self, w: &Window, digits: &Digits) -> Result<Option<(u64, String)>, String> {
         let (&(first, load), &(last, _)) = (&digits.of[0], &digits.of[digits.of.len() - 1]);
         let start = first - u64::from(digits.neg);
         if last - start >= TEXT_MAX { return Ok(None); }
         self.reseek(w.n, load as u64)?;
         let Some(text) = self.sess().read_mem(start, (last + 1 - start) as usize) else { return Ok(None) };
-        let before = self.sess().read_mem(start - 1, 1).map_or(b' ', |b| b[0]);
-        Ok(is_text_of(digits, &text, before).then(|| (start, String::from_utf8_lossy(&text).into_owned())))
+        // A `-` after a letter or a digit is no sign: `5-3`, `x-5`.
+        let follows = digits.neg && self.sess().read_mem(start - 1, 1).is_some_and(|b| b[0].is_ascii_alphanumeric());
+        if follows && is_read_on_to(w, w.at(load as u64), start) { return Ok(None); }
+        Ok(is_text_of(digits, &text).then(|| (start, String::from_utf8_lossy(&text).into_owned())))
     }
 
     /// On with the text of a number, as from one that was parsed.
@@ -402,24 +438,65 @@ mod tests {
 
     #[test]
     fn a_text_is_the_numbers_where_nothing_else_lies_between_its_digits() {
-        assert!(is_text_of(&digits(false, 1234, &[0, 2, 3, 4]), b"1,234", b' '));
-        assert!(is_text_of(&digits(false, 5_000_000_000, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]), b"5000000000", b' '));
-        assert!(!is_text_of(&digits(false, 1235, &[0, 2, 3, 4]), b"1,234", b' '), "another number");
-        assert!(!is_text_of(&digits(false, 1234, &[0, 2, 3, 4]), b"1;234", b' ') && !is_text_of(&digits(false, 1234, &[0, 3, 4, 5]), b"1,,234", b' '));
-        // A `-` in front is the number's, but not one that has something to take away from.
-        let below = digits(true, 34, &[1, 2]);
-        assert_eq!([(&b"-34"[..], b' '), (b"-34", b'5'), (b" 34", b' ')].map(|(text, before)| is_text_of(&below, text, before)), [true, false, false]);
+        assert!(is_text_of(&digits(false, 1234, &[0, 2, 3, 4]), b"1,234"));
+        assert!(is_text_of(&digits(false, 5_000_000_000, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]), b"5000000000"));
+        assert!(!is_text_of(&digits(false, 1235, &[0, 2, 3, 4]), b"1,234"), "another number");
+        assert!(!is_text_of(&digits(false, 1234, &[0, 2, 3, 4]), b"1;234") && !is_text_of(&digits(false, 1234, &[0, 3, 4, 5]), b"1,,234"));
+        // A `-` in front is the number's.
+        assert_eq!([&b"-34"[..], b" 34"].map(|text| is_text_of(&digits(true, 34, &[1, 2]), text)), [true, false]);
     }
 
     #[test]
     fn a_number_is_shown_as_the_register_had_it() {
         let left = |text: &str, word: u32, neg: bool| Number { num: Num::read(&word.to_le_bytes(), Some(neg)).unwrap(), word: word.to_le_bytes().to_vec(), text: text.into(), ..number("0", 0, 0) };
-        assert_eq!(left("5000000000", 705_032_704, false).shown(None), "705032704");
+        assert_eq!(left("5000000000", 705_032_704, false).shown(|_| None), "705032704");
         // Whether it has a sign is known where its type is.
-        assert_eq!([None, Some(true), Some(false)].map(|signed| left("6442450944", 1 << 31, false).shown(signed)), ["2147483648 (-2147483648 as i32)", "-2147483648", "2147483648"]);
-        assert_eq!(left("-34", 34u32.wrapping_neg(), true).shown(None), "-34");
+        assert_eq!([None, Some(true), Some(false)].map(|signed| left("6442450944", 1 << 31, false).shown(|_| signed)), ["2147483648 (-2147483648 as i32)", "-2147483648", "2147483648"]);
+        assert_eq!(left("-34", 34u32.wrapping_neg(), true).shown(|_| None), "-34");
         // Two parts of 291 that do not lie side by side are no number of their own.
         assert_eq!((one_part(0b11_0011, &[0x23, 1, 0, 0]), one_part(0b1100, &[0x23, 1, 0, 0])), (Bits { first: 0, width: 32 }, Bits { first: 2, width: 2 }));
+    }
+
+    #[test]
+    fn a_number_below_0_that_was_cut_has_a_sign_still() {
+        let cut = |first, width| {
+            let mut n = Number { word: (-5_000_000_000i64).to_le_bytes().to_vec(), num: Num { neg: true, abs: 5_000_000_000 }, ..number("5000000000", 0, 0) };
+            n.input.cut = Some(Bits { first, width });
+            n
+        };
+        assert_eq!([Some(true), Some(false), None].map(|signed| cut(0, 32).shown(|size| signed.filter(|_| size == 4))), ["-705032704", "3589934592", "3589934592 (-705032704 as i32)"]);
+        // Its type is asked for a number of so many bytes, and other bits of it are none.
+        assert_eq!(cut(0, 32).shown(|size| Some(size == 4)), "-705032704");
+        assert_eq!((cut(1, 32).shown(|_| Some(true)), cut(0, 31).shown(|_| Some(true))), ("1794967296".into(), "1442450944".into()));
+    }
+
+    #[test]
+    fn a_number_that_was_moved_up_went_in_with_all_of_it() {
+        let widened = |n: u64, last: &[(u32, Option<(usize, u64)>)], width: u32| {
+            let w = window(&[&[(0xb940_0028 /* ldr w8, [x1] */, Some((8, n)))], last].concat());
+            let trace = slice::trace_back(&w.steps, w.steps.len() - 1, &[Live { reg: Reg::X(9), lo: 0, hi: 4 }]);
+            let mut all = number(&n.to_string(), 0, 0);
+            all.input.cut = Some(Bits { first: 0, width });
+            all.widen(&w.steps, &trace);
+            all.input.cut.unwrap().width
+        };
+        let (large, doubled) = (3_000_000_000, Some((9, 1_705_032_704)));
+        assert_eq!(widened(large, &[(0x531f_7909 /* lsl w9, w8, #1 */, doubled)], 31), 32);
+        assert_eq!(widened(300, &[(0x2a08_6149 /* orr w9, w10, w8, lsl #24 */, Some((9, 44 << 24)))], 8), 32);
+        // One that takes no more than 7 bits can be of a mask, `(n & 127) * 2`.
+        assert_eq!(widened(200, &[(0x531f_1909 /* ubfiz w9, w8, #1, #7 */, Some((9, 144)))], 7), 7);
+        // Put beside others, and taken out again: lsl w9, w8, #5; ubfx w9, w9, #5, #3
+        assert_eq!(widened(11, &[(0x531b_6909, Some((9, 11 << 5))), (0x5305_1d29, Some((9, 3)))], 3), 3);
+        // 144 of 400 is what one byte has: and w10, w8, #0xff; lsl w9, w10, #1; and w9, w9, #0xff
+        assert_eq!(widened(400, &[(0x1200_1d0a, Some((10, 144))), (0x531f_7949, Some((9, 288))), (0x1200_1d29, Some((9, 32)))], 7), 8);
+    }
+
+    #[test]
+    fn a_text_goes_on_to_a_byte_that_was_read_like_the_one_before() {
+        // ldrb w8, [x1], twice, as a loop reads, and once by another instruction.
+        let read = |at: &[(u64, u64)]| Window { steps: at.iter().map(|&(pc, to)| { let mut x = [0; 32]; x[1] = TEXT + to; Step { pc, word: 0x3940_0028, x, nzcv: 0 } }).collect(), ..window(&[]) };
+        assert!(is_read_on_to(&read(&[(0x100, 0), (0x100, 1)]), 2, TEXT + 1));
+        assert!(!is_read_on_to(&read(&[(0x200, 0), (0x100, 1)]), 2, TEXT + 1) && !is_read_on_to(&read(&[(0x100, 0), (0x100, 1)]), 1, TEXT + 1));
     }
 
     #[test]

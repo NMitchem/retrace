@@ -4,6 +4,18 @@ use std::hint::black_box;
 const PRICES: [u32; 4] = [120, 350, 80, 999];
 static RATES: [u32; 4] = [15, 25, 35, 45];
 
+extern "C" {
+    fn hist(text: *const std::ffi::c_char) -> i32;
+    fn below_c(text: *const std::ffi::c_char) -> i32;
+}
+
+/// `f` of the text as C has it.
+fn in_c(text: &str, f: unsafe extern "C" fn(*const std::ffi::c_char) -> i32) -> i32 {
+    let text = std::ffi::CString::new(text).unwrap();
+    pause();
+    unsafe { f(text.as_ptr()) }
+}
+
 /// The text as it is in memory that the program wrote, and a system call after that.
 fn read(text: &str) -> String {
     let text = black_box(text.to_string());
@@ -274,6 +286,118 @@ fn caller(at: &usize, own: &u32) -> u32 {
     n
 }
 
+/// An array that another function fills, and the same of a method of what holds it and of a closure.
+#[inline(never)]
+fn fill(of: &mut [u32; 4], own: &u32) {
+    for (i, n) in of.iter_mut().enumerate() { *n = *black_box(own) * (i as u32 + 1); } // FILL
+}
+
+#[inline(never)]
+fn filled(text: &str, own: &u32) -> u32 {
+    let mut of = [0; 4];
+    fill(&mut of, own);
+    of[number(text) as usize] + 1 // FILLED_BY
+}
+
+struct Table { of: [u32; 4] }
+
+impl Table {
+    #[inline(never)]
+    fn set(&mut self, i: usize, n: u32) { self.of[i] = n; } // SET
+}
+
+#[inline(never)]
+fn table(text: &str, own: &u32) -> u32 {
+    let mut all = Table { of: [5; 4] };
+    all.set(2, *own);
+    all.of[number(text) as usize] * 3 // GOT
+}
+
+#[inline(never)]
+fn scaled(text: &str, own: &u32) -> u32 {
+    let mut of = [1, 2, 3, 4];
+    of.iter_mut().for_each(|n| *n *= *black_box(own)); // SCALED
+    black_box(&mut of);
+    of[number(text) as usize] + 1 // SCALE
+}
+
+/// An array that was filled before the last system call.
+#[inline(never)]
+fn paused(text: &str, own: &u32) -> u32 {
+    let of = black_box([7, *own, 9]);
+    pause();
+    of[number(text) as usize] + 1 // PAUSED
+}
+
+/// How often each byte is in the text: a count can be the digit whose count it is.
+#[inline(never)]
+fn counts(text: &str) -> [u32; 128] {
+    let mut of = [0; 128];
+    for b in text.bytes() { of[b as usize] += 1; } // COUNTS
+    of
+}
+
+/// A table that has something else than the digit of each character.
+#[inline(never)]
+fn weighed(text: &str) -> u32 {
+    static WEIGHTS: [u32; 128] = { let mut of = [0; 128]; of[50] = 7; of };
+    WEIGHTS[usize::from(text.as_bytes()[0])] + 1 // WEIGHED
+}
+
+/// A parser that looks each digit up.
+#[inline(never)]
+fn looked_up(text: &str) -> u32 {
+    static WORTH: [u8; 128] = { let (mut of, mut i) = ([255; 128], 0); while i < 10 { of[48 + i] = i as u8; i += 1; } of };
+    let mut n = 0;
+    for b in text.bytes() { n = n * 10 + u32::from(WORTH[usize::from(b)]); } // LOOKED_UP
+    n
+}
+
+/// A product that is too large loses its first bits, whether it is written as one or is a shift.
+#[inline(never)]
+fn doubled(text: &str) -> u32 {
+    let n = number(text);
+    n.wrapping_mul(2) // DOUBLED
+}
+
+/// The same in one byte, which the parser has as well.
+#[inline(never)]
+fn narrow(text: &str) -> u32 {
+    let mut n = 0u8;
+    for b in text.bytes() { n = n.wrapping_mul(10).wrapping_add(b - b'0'); } // NARROW
+    u32::from(n) + 1 // NARROWED
+}
+
+/// A number below 0 that is cut to 32 bits, and is below 0 then too.
+#[inline(never)]
+fn halved(text: &str) -> i32 {
+    let n: i64 = text.parse().unwrap();
+    (n as i32).wrapping_sub(1) // HALVED
+}
+
+/// The second number is all in the bits that are shifted out.
+#[inline(never)]
+fn major(text: &str) -> u32 {
+    let (major, minor) = two(text, '.');
+    let (major, minor) = (major as u16, minor as u16);
+    (u32::from(major) << 16 | u32::from(minor)) >> 8 // SHIFTED_OUT
+}
+
+/// Text at the start of a block of the heap: the byte before it is the allocator's own, an `M`.
+#[inline(never)]
+fn threefold(text: &str) -> i32 {
+    let n: i32 = text.parse().unwrap();
+    n * 3 // THREE_OF
+}
+
+/// The `-` is no sign here, though the program has the number after it below 0.
+#[inline(never)]
+fn taken_away(text: &str) -> i32 {
+    let (_, n) = text.split_once('-').unwrap();
+    let n = n.parse::<i32>().unwrap();
+    black_box(-n) * 5 // TAKEN_AWAY
+}
+
 /// A letter that the caller has, and no text.
 #[inline(never)]
 fn letter(c: u8, by: u8) -> u8 {
@@ -367,6 +491,7 @@ fn main() {
     let text = read(args.get(2).map_or("", String::as_str));
     let (byte, at, forty) = (black_box(51u8), black_box(13usize), black_box(40u32));
     let (one, last, odd, flag) = (black_box(1usize), black_box(2usize), black_box(45u32), black_box(0u32));
+    let below_zero = black_box(-77);
     pause();
     match args[1].as_str() {
         "order" => check(order(&text), 5),
@@ -399,6 +524,29 @@ fn main() {
         "wrappedtwice" => check(wrapped_twice(&text), 5),
         "apart" => check(apart(&text), 7),
         "given" => check(given(&text, black_box(40)), 5),
+        "filled" => check(filled(&text, &odd), 5),
+        "table" => check(table(&text, &odd), 5),
+        "scaled" => check(scaled(&text, &odd), 5),
+        "paused" => check(paused(&text, &odd), 5),
+        "counts" => {
+            let all = counts(&text);
+            pause();
+            assert_eq!(all[usize::from(b'1')], 5, "the count");
+        }
+        "hist" => check(in_c(&text, hist), 5),
+        "weighed" => check(weighed(&text), 5),
+        "lookedup" => check(looked_up(&text), 5),
+        "doubled" => check(doubled(&text), 5),
+        "narrow" => check(narrow(&text), 5),
+        "halved" => check(halved(&text), 5),
+        "belowc" => check(in_c(&text, below_c), 5),
+        "threefold" => {
+            let made = format!("{below_zero}");
+            pause();
+            check(threefold(&made), 5);
+        }
+        "takenaway" => check(taken_away(&text), 5),
+        "major" => check(major(&text), 3),
         "flagged" => check(flagged(&last, &odd, &flag), 5),
         "caller" => check(caller(&one, &odd), 5),
         "ringed" => check(ringed(&text), 5),

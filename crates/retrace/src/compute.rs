@@ -356,10 +356,18 @@ impl Settled {
         all
     }
 
-    /// The text in memory, or else in the code, whose digits spell the number that is followed, and its address: a parser can look each digit up in a table.
+    /// The text in memory, or else in the code, whose digits spell the number that is followed, and its address: a parser can look each digit up in a table. An entry that is
+    /// anything else than the digit of its character is a number of its own, as a count is.
     fn spelled(&self, f: &Followed) -> Option<(String, u64)> {
         let Value::Number { num, .. } = f.value() else { return None };
         if self.itself.is_some() || !self.numbers.is_empty() { return self.itself.clone(); }
+        let digit = |b: u8| (b as char).to_digit(36).map(u64::from);
+        let is_digit = |e: &Chosen| {
+            let entry = self.inputs.iter().find(|(i, _)| *i == e.input).and_then(|(_, b)| made::le(b));
+            let by = match &e.of[..] { [(i, there)] => match i.value(there.clone())[..] { [b] => digit(b), _ => None }, _ => None };
+            entry.is_some() && entry == by && matches!(e.array, None | Some(Array::Copied { .. }))
+        };
+        if !self.chosen.iter().all(is_digit) { return None; }
         let memory = self.memory_inputs();
         if memory.is_empty() { made::parsed(&self.loaded, &num) } else if self.chosen.is_empty() { None } else { made::parsed(&memory, &num) }
     }
@@ -426,7 +434,7 @@ impl Settled {
         let shown = |g: Given| match g.source {
             // Its sign is the expected number's.
             _ if g.expected => g,
-            Source::Memory(input) if self.number(&input).is_some() => Given { shown: self.number(&input).map(|n| n.shown(f.signed_as(n.word.len()))).unwrap_or_default(), ..g },
+            Source::Memory(input) if self.number(&input).is_some() => Given { shown: self.number(&input).map(|n| n.shown(|size| f.signed_as(size))).unwrap_or_default(), ..g },
             Source::Memory(input) if !f.is_text() => Given { shown: made::show(&g.bytes, self.sign_of(steps, &input, f).or(self.word(&g).map(|_| false)), input.float, false), ..g },
             Source::Constant { at, .. } if !f.is_text() && f.what != What::Float && !self.constants.iter().any(|c| c.at == at && c.float) => {
                 let told = slice::signed_by(steps, &self.trace, at, &self.origin(steps, &g), false);
@@ -1286,7 +1294,7 @@ impl Exec {
                     };
                     let of = if entry.untold { &Vec::new() } else { &entry.of };
                     let part = |i: &Input| s.number(i).map_or_else(|| s.wider.iter().find(|(of, ..)| of == i).map(|(_, word, ..)| word.clone()), Number::part);
-                    let shown = |i: &Input, there: &Vec<u8>| s.number(i).map_or_else(|| made::show(&i.value(there.clone()), i.cut.map(|_| false), i.float, false), |n| n.shown(None));
+                    let shown = |i: &Input, there: &Vec<u8>| s.number(i).map_or_else(|| made::show(&i.value(there.clone()), i.cut.map(|_| false), i.float, false), |n| n.shown(|_| None));
                     let of: Vec<(String, &Input)> = of.iter().map(|(i, there)| (shown(i, there), i)).collect();
                     let index = |(shown, i): &(String, &Input)| {
                         let word = part(i).map_or(String::new(), |word| format!(", {}", word.said()));

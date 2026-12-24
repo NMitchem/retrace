@@ -11,7 +11,7 @@ pub struct Frame { pub pc: u64, pub fp: u64 }
 pub const MAX_FRAMES: usize = 64;
 
 /// retrace's guest VA is 47 bits (`TCR_EL1.T0SZ = 17`); an arm64e return address carries its PAC in the bits above.
-const VA_MASK: u64 = (1 << 47) - 1;
+pub const VA_MASK: u64 = (1 << 47) - 1;
 
 /// Walk the call chain from `pc`, `fp` and `lr`. `read(fp)` returns the record `(previous fp, return address)` at
 /// `fp`, or `None` when it is unreadable. `same_fn(addr)` says whether `addr` lies in the same function as `pc`.

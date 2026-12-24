@@ -2063,6 +2063,29 @@ pub fn calculated_with(steps: &[Step], trace: &Trace, at: usize, (n, size): (u64
     })
 }
 
+/// The register that the word moves up by a number in the instruction, all of it but the bits that its width has no room for: `lsl`, `bfi` to the last bit, and `orr` with
+/// `lsl #n`.
+fn moves_up(word: u32) -> Option<u8> {
+    let (first, last) = (word >> 16 & 0x3f, word >> 10 & 0x3f);
+    match word & 0x7fe0_0000 {
+        0x2a00_0000 if last > 0 => Some((word >> 16 & 31) as u8),
+        _ if matches!(word & 0x7f80_0000, 0x5300_0000 | 0x3300_0000) && last + 1 == first => Some((word >> 5 & 31) as u8),
+        _ => None,
+    }
+}
+
+/// `calculated_with` of a product by a power of two: such a step had the number in the lowest `size` bytes of its register, and the value has the lowest bit of what it left. One
+/// that has only bits from above that took out a field, which the step had put beside others.
+pub fn moved_up(steps: &[Step], trace: &Trace, at: usize, (n, size): (u64, u64)) -> bool {
+    trace.trail.iter().filter(|&&i| i > at && trace.parts.get(&i).is_some_and(|bits| bits & 1 == 1)).any(|&i| {
+        let (step, all) = (&steps[i], low(8 * width_of(steps[i].word) as u32));
+        moves_up(step.word).is_some_and(|r| r != 31 && step.x[usize::from(r)] & all == n & byte_mask(size) && {
+            let t = trace_bits(steps, i, r, all);
+            t.trail.contains(&at) || t.inputs.iter().any(|input| input.at == at)
+        })
+    })
+}
+
 /// Whether the word is a sum, a product, a quotient or a shift by a register.
 pub(crate) fn adds_up(word: u32) -> bool { matches!(word >> 24 & 0x1f, 0b1_0001 | 0b0_1011 | 0b1_1011) || word & 0x5fe0_0000 == 0x1ac0_0000 }
 
