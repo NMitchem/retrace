@@ -1255,14 +1255,14 @@ fn halfread(build: Build) {
 #[test] fn a_number_half_read_names_the_read_and_the_store_in_the_debug_build() { halfread(Build::Debug); }
 #[test] fn a_number_half_read_names_the_read_and_the_store_in_the_optimised_build() { halfread(Build::Optimised); }
 
-/// The one step of `mode`: its value, its one input, whether that was expected, and its lines by their markers.
-fn one_step(mode: &str, build: Build, want: (&str, &str, bool), at: &str, markers: &[&str]) {
+/// The one step of `mode`: its value, its one input, whether that was expected, what the text says after those, and its lines by their markers.
+fn one_step(mode: &str, build: Build, want: (&str, &str, bool, &str), at: &str, markers: &[&str]) {
     let Some((run, steps)) = alone(mode, build) else { return };
     let text = run.text.join("\n");
     let step = &steps[0];
     assert_eq!((step["kind"].as_str(), step["inputs"].as_array().map(Vec::len)), (Some("computed"), Some(1)), "{text}");
     assert_eq!((step["value"].as_str(), step["inputs"][0]["value"].as_str(), &step["inputs"][0]["expected"]), (Some(want.0), Some(want.1), &serde_json::json!(want.2)), "{step}");
-    let said = format!("retrace:   {} was computed from {}{} at {}:{}", want.0, want.1, if want.2 { ", the value the assert expected," } else { "" }, step["lines"][0]["file"].as_str().unwrap(), marker_line(at));
+    let said = format!("retrace:   {} was computed from {}{}{} at {}:{}", want.0, want.1, if want.2 { ", the value the assert expected," } else { "" }, want.3, step["lines"][0]["file"].as_str().unwrap(), marker_line(at));
     assert_eq!(run.text.iter().filter(|l| **l == said).count(), 1, "{said}:\n{text}");
     assert_eq!(lines_of(step), markers.iter().map(|m| marker_line(m)).collect::<Vec<_>>(), "{step}");
     if want.2 { assert_eq!(steps.len(), 1, "nothing is followed past the number that was right:\n{text}"); }
@@ -1270,18 +1270,30 @@ fn one_step(mode: &str, build: Build, want: (&str, &str, bool), at: &str, marker
 
 /// The number was right, was made wrong, and was then masked, which changed nothing: what the assert expected is still what the masked number is compared with.
 #[test]
-fn a_right_number_is_known_through_a_step_that_changes_nothing() { one_step("quietly", Build::Debug, ("13", "12", true), "COUNTED", &["COUNTED"]); }
+fn a_right_number_is_known_through_a_step_that_changes_nothing() { one_step("quietly", Build::Debug, ("13", "12", true, ""), "COUNTED", &["COUNTED"]); }
 
 /// As `drifted`, with the right number a constant of the code and nothing in memory.
 #[test]
-fn the_first_line_that_changed_a_right_constant_is_the_answer() { one_step("straight", Build::Debug, ("14", "12", true), "DRIFTED", &["DRIFTED", "DRIFTEDON"]); }
+fn the_first_line_that_changed_a_right_constant_is_the_answer() { one_step("straight", Build::Debug, ("14", "12", true, ""), "DRIFTED", &["DRIFTED", "DRIFTEDON"]); }
 
 /// The 15 that is added to the 0 is made of the program's data on another line, which holds the value the assert saw and did not change the number.
 #[test]
-fn a_line_that_made_what_was_added_is_not_named() { one_step("beside", Build::Debug, ("15", "0", true), "ADDED", &["ADDED"]); }
+fn a_line_that_made_what_was_added_is_not_named() { one_step("beside", Build::Debug, ("15", "0", true, " and constants in the code,"), "ADDED", &["ADDED"]); }
 
-/// An entry of a table of the program's data, found by an index from memory: the lines of the index and of the sum are both the value's.
-fn indexed(mode: &str, build: Build) { one_step(mode, build, ("202", "1", false), "INDEXED", &["INDEXED", "ENTRYADDED"]); }
+/// An entry of a table of the program's data, found by an index from memory: the entry is what the sum was made of, at the line of the sum, and what chose it is said with it
+/// and followed. The line that calculated the index is not the value's.
+fn indexed(mode: &str, build: Build) {
+    let Some((run, steps)) = alone(mode, build) else { return };
+    let text = run.text.join("\n");
+    let [step, index] = steps.as_slice() else { panic!("two steps:\n{text}") };
+    let [entry] = step["inputs"].as_array().unwrap().as_slice() else { panic!("one input: {step}") };
+    let [by] = entry["chosen_by"].as_array().unwrap().as_slice() else { panic!("one index: {step}") };
+    assert_eq!((step["value"].as_str(), entry["value"].as_str(), &entry["table"], by["value"].as_str()), (Some("202"), Some("201"), &serde_json::json!(true), Some("1")), "{step}");
+    assert_eq!(lines_of(step), [marker_line("ENTRYADDED")], "{step}");
+    let (from, at) = ("retrace:   202 was computed from 201, an entry of a table in the code of crosschase::indexed, chosen by 1 (8 bytes at 0x", format!("crosschase.rs:{}", marker_line("ENTRYADDED")));
+    assert_eq!(run.text.iter().filter(|l| l.starts_with(from) && l.ends_with(&at)).count(), 1, "{text}");
+    assert_eq!((index["kind"].as_str(), index["value"].as_str(), index["function"].as_str()), (Some("constant"), Some("1"), Some("crosschase::alone")), "the index is followed: {index}");
+}
 #[test] fn a_number_by_an_index_is_followed_to_the_index_in_the_debug_build() { indexed("indexed", Build::Debug); }
 #[test] fn a_number_by_an_index_is_followed_to_the_index_in_the_optimised_build() { indexed("indexed", Build::Optimised); }
 /// The index is held in a register through more instructions than a window has, which only the trace of the entry's address needs.
@@ -1360,7 +1372,7 @@ fn a_number_from_the_programs_own_pipe_is_followed_to_its_store() {
 
 /// A function of the system's, in a page that no instruction ran in before, runs between the number and the sum: what ran there is read after it ran.
 #[test]
-fn a_number_is_followed_past_the_first_run_of_a_systems_function() { one_step("fresh", Build::Debug, ("13", "12", true), "COUNTED", &["COUNTED"]); }
+fn a_number_is_followed_past_the_first_run_of_a_systems_function() { one_step("fresh", Build::Debug, ("13", "12", true, ""), "COUNTED", &["COUNTED"]); }
 
 /// Half of the number is the program's data and half was written: it is no constant, and no one store wrote it.
 #[test]
