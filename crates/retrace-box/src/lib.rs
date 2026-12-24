@@ -9722,6 +9722,12 @@ impl Box_ {
         if yields && due_poll && next == Some(cur) {
             self.synthetic_tsc = self.synthetic_tsc.wrapping_add(SYNTH_TSC_STRIDE);
         }
+        // Nothing can run now, so the wait takes its time on the host too: what the program stored must not stay behind in retrace meanwhile.
+        if next.is_none() {
+            let wait = [self.kq.earliest_deadline(), self.threads.earliest_deadline(), self.itimer.deadline()].into_iter().flatten().min()
+                .map(|d| kq::tsc_for_deadline(self.synthetic_tsc, self.timebase_offset(), d).wrapping_sub(self.synthetic_tsc));
+            self.shared_before_wait(wait)?;
+        }
         // M53 §3f: a jump to a deadline that wakes nobody (an ignored or masked SIGALRM, an interval
         // timer between two expiries) is followed by the next, so the idle jump repeats while nothing
         // is runnable and a deadline remains. Each pass moves the clock to a strictly later deadline.

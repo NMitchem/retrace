@@ -7,7 +7,7 @@
 //! - **The file changes through a call of the program** (`write`, `ftruncate`, `open` with `O_TRUNC`, ...): the new bytes go into the guest's copy and into that call's
 //!   recorded `writes`. Replay applies them like any kernel write, and never opens the file.
 //! - **Stored bytes go out** (the guest's copy differs from the shadow): at every syscall stop for mappings up to [`CHECK_CAP`]; for larger ones where something could read
-//!   them (a `read`, `msync`, `munmap`, a message to another process, ...), from time to time, and always at the end of the run. Where another process changed the same
+//!   them (a `read`, `msync`, `munmap`, a message to another process, ...), before the whole program waits, from time to time, and always at the end of the run. Where another process changed the same
 //!   4 bytes, the order is unknown: a wall, and nothing of them is written.
 //! - **Another process changes the file**: once after each landmark, with the schedule settled and before the program runs on, the file is compared with what both sides
 //!   last agreed on, and the other's bytes go into the guest's copy and into an event of their own (`Event::OutsideWrite`), which replay applies at the same place. A
@@ -18,7 +18,7 @@
 //! Retrace's mapping is read through `mach_vm_read_overwrite`, where a page past the end of the file answers with an error and not with SIGBUS, and written through
 //! [`SharedMap::swap`], 8 bytes in one store: `mach_vm_write` copies less than 16 bytes byte by byte (measured), so that another process would see half a number.
 
-use crate::{Box_, GRANULE};
+use crate::{Box_, Unsupported, GRANULE};
 use retrace_arch::WallCategory;
 use retrace_trace::Region;
 
@@ -401,6 +401,19 @@ impl Box_ {
         self.shared.flushed = (now(), now() - started);
     }
 
+    /// Before a wait of the whole program, `wait` timebase ticks long if it has a deadline: the stores of large mappings, which `shared_before` may have left, go to
+    /// their files. A wait can be long, and Ctrl-C can end it. A wait shorter than the last write-out took is left to the rule of a tenth of a second (a sleep of
+    /// 1 ms beside 256 MiB would cost 15 ms more each time, measured). A conflict found then is the wall it is anywhere, ahead of the wait. `schedule_after_block` runs on replay too, where no mapping is kept (only record's
+    /// `mmap` arm calls `guest_mmap_file`, which alone adds one), so this does nothing there.
+    pub(crate) fn shared_before_wait(&mut self, wait: Option<u64>) -> Result<(), Unsupported> {
+        let long = wait.is_none_or(|ticks| u128::from(ticks) * 1_000_000_000 / u128::from(crate::stall::TICKS_PER_SEC) >= u128::from(self.shared.flushed.1));
+        if long && self.shared_large_writable() { self.shared_flush(); }
+        match self.shared.conflict.take() {
+            Some(m) => Err(Unsupported::new(WallCategory::Memory, m)),
+            None => Ok(()),
+        }
+    }
+
     /// Before the run's end is recorded: the program's last stores go to their files, and a conflict among them is a wall ahead of the end.
     pub fn shared_end(&mut self) -> Result<(), String> {
         self.shared_flush();
@@ -516,6 +529,15 @@ impl Box_ {
         }
     }
 
+    /// Does the guest's path at `ptr` name a FIFO? (An `openat` below a directory descriptor other than the working directory is not followed.)
+    fn opens_fifo(&mut self, ptr: u64) -> bool {
+        if !self.shared_large_writable() { return false; }
+        let Some(c) = self.read_guest_cstr(ptr, 1024).ok().and_then(|p| std::ffi::CString::new(p).ok()) else { return false };
+        // SAFETY: `stat` writes only `st`; `c` is NUL-terminated.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        unsafe { libc::stat(c.as_ptr(), &mut st) == 0 && st.st_mode & libc::S_IFMT == libc::S_IFIFO }
+    }
+
     /// RECORD, at a syscall stop, before the call: what the program stored goes to its files where that is due, and a call that reads a mapped file finds the
     /// program's stores there.
     pub fn shared_before(&mut self, num: u64, args: &[u64; 8]) {
@@ -530,7 +552,21 @@ impl Box_ {
         let tells = match num {
             // kill, pthread_kill, and the send family.
             37 | 328 | 27 | 28 | 133 | 401 | 402 | 413 => true,
+            // connect, shutdown and sendfile: the other end of the connection sees them.
+            98 | 409 | 447 | 134 | 337 => true,
+            // What another program sees of a file without opening it: its size (truncate, ftruncate), mode, owner and flags (the chmod, chown and chflags families), times (utimes, futimes), attributes
+            // (the setattrlist and setxattr families, removexattr), and a new name (mknod, mkfifo and theirs, shm_open, shm_unlink).
+            200 | 201 | 15 | 124 | 282 | 283 | 467 | 16 | 123 | 364 | 468 | 34 | 35 | 138 | 139 | 221 | 229 | 524 | 236 | 237 | 238 | 239 | 14 | 132 | 291 | 553 | 554 | 266 | 267 => true,
+            // An open of a FIFO: the open at its other end returns.
+            5 | 398 | 463 | 464 => self.opens_fifo(args[if num == 463 || num == 464 { 1 } else { 0 }]),
             4 | 397 | 121 | 412 => self.fds.host(args[0]).and_then(fstat).is_some_and(|st| st.st_mode & libc::S_IFMT != libc::S_IFREG),
+            // A read of a pipe or terminal from outside that has nothing yet: retrace itself waits in it. The `poll` asks the host only: it is not recorded and changes
+            // nothing for the program.
+            3 | 396 | 120 | 411 => self.shared_large_writable() && self.fds.host(args[0]).is_some_and(|fd| {
+                let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+                // SAFETY: `poll` writes only `p`, and doesn't wait.
+                unsafe { libc::poll(&mut p, 1, 0) == 0 }
+            }),
             _ => false,
         };
         // A call that TAKES a lock learns what another process left: compare after it. One that gives a lock up or weakens it says the program's bytes are there:

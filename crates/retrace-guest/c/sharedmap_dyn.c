@@ -941,6 +941,53 @@ int main(int argc, char **argv) {
         printf("after %c\n", p[5]);
         return 0;
     }
+    // A store into a large mapping, and then the program waits: by `sleep`, or with `wait_stdin` in a read of standard input. The test looks while it waits. The sleep
+    // before the store lets the last write-out age, so that the call after it writes out and the store that follows is not due by time.
+    if (!strcmp(mode, "wait_sleep") || !strcmp(mode, "wait_stdin")) {
+        int fd = make(path, 16 * PG);
+        volatile char *p = map(fd, 16 * PG, rw, MAP_SHARED);
+        char g;
+        printf("ready\n");
+        fflush(stdout);
+        usleep(300000);
+        getppid();
+        p[5] = 'N';
+        if (!strcmp(mode, "wait_stdin")) { if (read(0, &g, 1) != 1) die("stdin"); }
+        else sleep(8);
+        printf("done\n");
+        return 0;
+    }
+    // A store and then a sign to another program that the bytes are there, with no wait and no other call for a while after it: `argv[3]` says which, `argv[4]` is the
+    // port, or the name of the shared memory object.
+    if (!strcmp(mode, "sign")) {
+        const char *how = argv[3];
+        int fd = make(path, 16 * PG);
+        volatile char *p = map(fd, 16 * PG, rw, MAP_SHARED);
+        char side[1024];
+        int mark = -1, s = -1, r = -1;
+        struct sockaddr_in a = {.sin_len = sizeof a, .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+        snprintf(side, sizeof side, "%s.%s", path, how);
+        if (!strcmp(how, "ftruncate") && (mark = open(side, O_RDWR | O_CREAT, 0644)) < 0) die("mark");
+        if (!strcmp(how, "connect") || !strcmp(how, "shutdown")) {
+            a.sin_port = htons(atoi(argv[4]));
+            s = socket(AF_INET, SOCK_STREAM, 0);
+            if (s < 0 || (how[0] == 's' && connect(s, (struct sockaddr *)&a, sizeof a))) die("socket");
+        }
+        printf("ready\n");
+        fflush(stdout);
+        usleep(300000);
+        getppid();
+        p[5] = 'N';
+        if (!strcmp(how, "ftruncate")) r = ftruncate(mark, 77);
+        if (!strcmp(how, "connect")) r = connect(s, (struct sockaddr *)&a, sizeof a);
+        if (!strcmp(how, "shutdown")) r = shutdown(s, SHUT_WR);
+        if (!strcmp(how, "fifo")) r = open(side, O_WRONLY) < 0;
+        if (!strcmp(how, "shm_open")) r = shm_open(argv[4], O_CREAT | O_RDWR, 0600) < 0;
+        if (r) die(how);
+        for (int i = 0; i < 10; i++) spin();
+        printf("done\n");
+        return 0;
+    }
     if (!strcmp(mode, "polls_memory")) {
         int fd = make(path, PG);
         volatile char *p = map(fd, PG, rw, MAP_SHARED);

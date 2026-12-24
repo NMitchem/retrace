@@ -539,3 +539,142 @@ fn last_write_says_another_program_wrote_the_byte() {
     assert!(text.contains(&format!("last write to {at}: another program changed the file, seen after wait4 (7)")), "{text}");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// Records `mode` with `args`, standard input a pipe, and reads the program's "ready" line. Returns the recorder, the rest of its output, and the data file.
+fn started(mode: &str, d: &Path, args: &[&str]) -> (std::process::Child, std::io::BufReader<std::process::ChildStdout>, PathBuf) {
+    use std::io::BufRead;
+    use std::process::Stdio;
+    let (file, trace) = (d.join("record.bin"), d.join("t.bin"));
+    let mut child = std::process::Command::new(util::bin()).args(["record", "-o", &s(&trace), retrace_guest::SHAREDMAP_DYN, mode, &s(&file)]).args(args)
+        .env_clear().stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().expect("record");
+    let mut lines = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut got = String::new();
+    lines.read_line(&mut got).expect("the program's first line");
+    assert_eq!(got, "ready\n", "{mode} {args:?}");
+    (child, lines, file)
+}
+
+/// Looks until the file holds the program's store; the recorder must still be running then, or the end of the run could be what put it there.
+fn stored_while_running(child: &mut std::process::Child, file: &Path, when: &str) {
+    // About 4 s: well before the end of the program's sleep, so that its end cannot be what put the byte there.
+    for _ in 0..800 {
+        if std::fs::read(file).expect("the data file")[5] == b'N' || child.try_wait().expect("wait").is_some() { break; }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let (byte, running) = (std::fs::read(file).expect("the data file")[5], child.try_wait().expect("wait").is_none());
+    if !(byte == b'N' && running) { let _ = child.kill(); }
+    assert_eq!((byte as char, running), ('N', true), "{when}: the file's byte, and whether the program still ran");
+}
+
+/// The recorder ends on its own, its output ends "done", and the recording replays.
+fn ends_and_replays(mut child: std::process::Child, mut lines: std::io::BufReader<std::process::ChildStdout>, d: &Path, when: &str) {
+    use std::io::Read;
+    let mut rest = String::new();
+    lines.read_to_string(&mut rest).expect("the rest");
+    assert_eq!((child.wait().expect("wait").code(), rest.as_str()), (Some(0), "done\n"), "{when}");
+    let rep = util::run_bounded(util::bin(), &["replay", &s(&d.join("t.bin"))], &[], 120);
+    assert_eq!((rep.code, out(&rep.stdout)), (Some(0), "ready\ndone\n".to_string()), "{when}: {}", rep.stderr);
+}
+
+// A wait can be long, and another program may be waiting for what was stored before it.
+#[test]
+fn a_store_is_in_the_file_while_the_program_sleeps() {
+    let d = scratch("wait-sleep");
+    let (mut child, lines, file) = started("wait_sleep", &d, &[]);
+    stored_while_running(&mut child, &file, "sleep");
+    ends_and_replays(child, lines, &d, "sleep");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_store_is_in_the_file_while_the_program_waits_for_input() {
+    use std::io::Write;
+    let d = scratch("wait-stdin");
+    let (mut child, lines, file) = started("wait_stdin", &d, &[]);
+    let mut input = child.stdin.take().unwrap();
+    stored_while_running(&mut child, &file, "a read of an empty pipe");
+    input.write_all(b"x").expect("the input");
+    ends_and_replays(child, lines, &d, "stdin");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_store_made_before_a_wait_survives_an_interrupt() {
+    let d = scratch("wait-interrupt");
+    let (mut child, _lines, file) = started("wait_sleep", &d, &[]);
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    assert!(child.try_wait().expect("wait").is_none(), "the program ended before the interrupt");
+    // SAFETY: a signal to the child this test started.
+    unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    child.wait().expect("wait");
+    assert_eq!(std::fs::read(&file).expect("the data file")[5] as char, 'N');
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+// What tells another program that the bytes are there, without a write to a file or a message: each row waits for that sign and then looks at the file.
+#[test]
+fn a_store_is_in_the_file_at_each_sign_to_another_program() {
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+    let shm = std::ffi::CString::new(format!("/rtsm-{}", std::process::id())).unwrap();
+    let mut late = Vec::new();
+    for how in ["ftruncate", "connect", "shutdown", "fifo", "shm_open"] {
+        let d = scratch(&format!("sign-{how}"));
+        let side = d.join(format!("record.bin.{how}"));
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("listen");
+        let port = listener.local_addr().unwrap().port().to_string();
+        // SAFETY: the name is NUL-terminated.
+        unsafe { libc::shm_unlink(shm.as_ptr()) };
+        if how == "fifo" { assert!(std::process::Command::new("mkfifo").arg(&side).status().expect("mkfifo").success()); }
+        let arg = if how == "shm_open" { shm.to_str().unwrap() } else { &port };
+        let (mut child, lines, file) = started("sign", &d, &[how, arg]);
+        // The sign that is waited for in the kernel is waited for on a thread of its own, so that one that never comes fails the row.
+        let (told, sign) = channel();
+        match how {
+            "connect" | "shutdown" => {
+                let shutdown = how == "shutdown";
+                std::thread::spawn(move || {
+                    use std::io::Read;
+                    let (mut c, _) = listener.accept().expect("accept");
+                    if shutdown { let _ = c.read_to_end(&mut Vec::new()); }
+                    let _ = told.send(());
+                    std::thread::sleep(Duration::from_secs(30));
+                });
+            }
+            "fifo" => {
+                let side = side.clone();
+                std::thread::spawn(move || {
+                    let _end = std::fs::File::open(side).expect("the FIFO");
+                    let _ = told.send(());
+                    std::thread::sleep(Duration::from_secs(30));
+                });
+            }
+            _ => {
+                let (side, shm) = (side.clone(), shm.clone());
+                std::thread::spawn(move || {
+                    for _ in 0..60_000 {
+                        // SAFETY: the name is NUL-terminated, and the descriptor, when there is one, is closed here.
+                        let there = if how == "shm_open" {
+                            unsafe { let fd = libc::shm_open(shm.as_ptr(), libc::O_RDONLY); fd >= 0 && libc::close(fd) == 0 }
+                        } else { std::fs::metadata(&side).is_ok_and(|m| m.len() == 77) };
+                        if there { let _ = told.send(()); return; }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                });
+            }
+        }
+        if sign.recv_timeout(Duration::from_secs(60)).is_err() { let _ = child.kill(); panic!("{how}: no sign"); }
+        let (byte, running) = (std::fs::read(&file).expect("the data file")[5] as char, child.try_wait().expect("wait").is_none());
+        if byte == 'N' && running {
+            ends_and_replays(child, lines, &d, how);
+        } else {
+            late.push(format!("{how}: at the sign the file held {byte:?}, the program still running: {running}"));
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        // SAFETY: the name is NUL-terminated.
+        unsafe { libc::shm_unlink(shm.as_ptr()) };
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    assert!(late.is_empty(), "{}", late.join("\n"));
+}
