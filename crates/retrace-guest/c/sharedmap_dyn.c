@@ -119,7 +119,7 @@ int main(int argc, char **argv) {
     }
     // Started beside the program, reading what it stores with no lock: `reader_counter` must see a 64-bit number whole, 0 or -1; `reader_header` must never see a
     // count before the entry it counts. Each says it is ready with a file and ends when the program makes another, writing how often it was wrong.
-    if (!strcmp(mode, "reader_counter") || !strcmp(mode, "reader_header")) {
+    if (!strcmp(mode, "reader_counter") || !strcmp(mode, "reader_header") || !strcmp(mode, "reader_up") || !strcmp(mode, "reader_down")) {
         char ready[1024], done[1024], ans[1024];
         struct stat st;
         snprintf(ready, sizeof ready, "%s.ready", path);
@@ -136,7 +136,11 @@ int main(int argc, char **argv) {
             for (int i = 0; i < 1000; i++, looks++) {
                 unsigned long h = __atomic_load_n(p, __ATOMIC_ACQUIRE);
                 if (mode[7] == 'c') wrong += h != 0 && h != ~0UL;
-                else wrong += __atomic_load_n(p + PG / 8 + h % 1000, __ATOMIC_ACQUIRE) < h;
+                else {
+                    // Where the count and the entries lie: `header` on 2 pages, `up` on one with the count first, `down` with the count behind the entries.
+                    unsigned long count = __atomic_load_n(p + (mode[7] == 'd' ? 2000 : 0), __ATOMIC_ACQUIRE);
+                    wrong += __atomic_load_n(p + (mode[7] == 'h' ? PG / 8 : mode[7] == 'u' ? 64 : 0) + count % 1000, __ATOMIC_ACQUIRE) < count;
+                }
             }
         FILE *f = fopen(ans, "w");
         fprintf(f, "%ld", wrong);
@@ -172,19 +176,23 @@ int main(int argc, char **argv) {
         p[5] = 'N';
         flock(w, LOCK_UN);
         close(open(side, O_CREAT | O_RDWR, 0644));
+        // Alive a while longer: a process that ends moves the file's time, which would show the store by another way.
+        sleep(3);
         return 0;
     }
-    // Started beside the program: puts all ones into the lower half of the number at byte 512, once, and looks a second later whether the upper half is as it was then.
+    // Started beside the program: once the program's first number is in the file, and it has gone on to its next, puts all ones into the lower half, and looks a second
+    // later whether the number is still whole: the first one's upper half over what it put.
     if (!strcmp(mode, "takes_a_half")) {
         struct stat st;
         while (stat(path, &st) || st.st_size < PG) usleep(1000);
         int w = open(path, O_RDWR);
         uint32_t *q = (uint32_t *)(map(w, PG, rw, MAP_SHARED) + 512);
-        while (__atomic_load_n(q + 1, __ATOMIC_ACQUIRE) == 0x61616161u || !__atomic_load_n(q + 1, __ATOMIC_ACQUIRE)) usleep(1000);
-        uint32_t was = __atomic_exchange_n(q, 0xffffffffu, __ATOMIC_ACQ_REL);
-        sleep(1);
+        while (__atomic_load_n(q + 1, __ATOMIC_ACQUIRE) != 1) usleep(1000);
+        usleep(50000);
+        __atomic_exchange_n(q, 0xffffffffu, __ATOMIC_ACQ_REL);
+        sleep(3);
         uint32_t high = __atomic_load_n(q + 1, __ATOMIC_ACQUIRE), low = __atomic_load_n(q, __ATOMIC_ACQUIRE);
-        printf("%s\n", low == 0xffffffffu && high - was <= 1 ? "kept" : "mixed");
+        printf("%s\n", low == 0xffffffffu && high == 1 ? "kept" : "mixed");
         return 0;
     }
     // Writes each byte it reads from standard input to byte 5 of the file, until a 'q'.
@@ -822,7 +830,7 @@ int main(int argc, char **argv) {
     }
     // Stores that another program reads with no lock: a 64-bit number that is only ever 0 or -1; and entries, each written before the count at the start that says it is
     // there.
-    if (!strcmp(mode, "counter") || !strcmp(mode, "header")) {
+    if (!strcmp(mode, "counter") || !strcmp(mode, "header") || !strcmp(mode, "up") || !strcmp(mode, "down")) {
         int fd = make(path, 2 * PG);
         unsigned long *p = (unsigned long *)map(fd, 2 * PG, rw, MAP_SHARED);
         memset(p, 0, 2 * PG);
@@ -835,8 +843,8 @@ int main(int argc, char **argv) {
         for (unsigned long k = 1; k <= 20000; k++) {
             if (mode[0] == 'c') __atomic_store_n(p, k & 1 ? ~0UL : 0UL, __ATOMIC_RELEASE);
             else {
-                __atomic_store_n(p + PG / 8 + k % 1000, k, __ATOMIC_RELEASE);
-                __atomic_store_n(p, k, __ATOMIC_RELEASE);
+                __atomic_store_n(p + (mode[0] == 'h' ? PG / 8 : mode[0] == 'u' ? 64 : 0) + k % 1000, k, __ATOMIC_RELEASE);
+                __atomic_store_n(p + (mode[0] == 'd' ? 2000 : 0), k, __ATOMIC_RELEASE);
             }
             getppid();
         }
@@ -866,12 +874,15 @@ int main(int argc, char **argv) {
         printf("older %ld%s\n", wrong, moved > 100 ? "" : " (the flag hardly moved)");
         return 0;
     }
-    // A number both of whose halves count up, at byte 512, while another program takes the lower one.
+    // A number both of whose halves change, at byte 512: 1 and 1, then 2 and 2. Between the second store and the next system call another program changes the lower half.
     if (!strcmp(mode, "half")) {
         int fd = make(path, PG);
         uint64_t *q = (uint64_t *)(map(fd, PG, rw, MAP_SHARED) + 512);
-        __atomic_store_n(q, 0, __ATOMIC_RELEASE);
-        for (uint64_t i = 1; i <= 100000; i++) { __atomic_store_n(q, i << 32 | i, __ATOMIC_RELEASE); getppid(); }
+        __atomic_store_n(q, 1UL << 32 | 1, __ATOMIC_RELEASE);
+        getppid();
+        __atomic_store_n(q, 2UL << 32 | 2, __ATOMIC_RELEASE);
+        for (int i = 0; i < 4; i++) spin();
+        getppid();
         return 0;
     }
     // A store and then a name taken away, which another program waits for: the store is in the file by then. The test looks.
@@ -884,8 +895,9 @@ int main(int argc, char **argv) {
         close(open(side, O_CREAT | O_EXCL | O_RDWR, 0644));
         printf("ready\n");
         fflush(stdout);
-        getppid();
         spin();
+        // The store and the unlink follow straight on a call, so no write-out is due by time.
+        getppid();
         p[5] = 'N';
         unlink(side);
         sleep(2);

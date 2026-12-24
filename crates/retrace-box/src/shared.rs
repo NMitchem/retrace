@@ -253,7 +253,8 @@ impl SharedMap {
     /// `read_file` of the file as it stood at one moment. A read of the live mapping copies from low to high while other processes store, and can hold a new flag beside
     /// the old number behind it, which no program sees natively. For a file, a copy-on-write copy of the mapping is a frozen one: the kernel takes write access away
     /// from every process's pages while it makes it (measured: 0 torn states in 3000 copies beside a writer that never pauses, 3000 in 3000 reads), and later stores
-    /// still reach the file. False if no copy can be had.
+    /// still reach the file. False if no copy can be had. Don't simplify this to a read of the mapping, and don't use it for a shared memory object: a copy of one is
+    /// not frozen (2686 of 3000 torn).
     fn read_frozen(&mut self) -> bool {
         let (mut at, mut cur, mut max) = (0u64, 0i32, 0i32);
         // SAFETY: maps a copy of this entry's own mapping at an address the kernel chooses (`VM_FLAGS_ANYWHERE` 1, `VM_INHERIT_NONE` 2).

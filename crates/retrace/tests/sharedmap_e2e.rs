@@ -422,6 +422,10 @@ fn a_store_is_in_the_file_when_the_lock_is_given_up() {
 
 /// A program of its own reads, with no lock, what the recorded one stores: `writer`'s stores, looked at by `reader`, which counts the states that no store made.
 fn read_without_a_lock(writer: &str, reader: &str) {
+    assert_eq!(seen_without_a_lock(writer, reader), "0", "{writer}: how often the other program saw what was never stored");
+}
+
+fn seen_without_a_lock(writer: &str, reader: &str) -> String {
     let d = scratch(writer);
     let (file, trace) = (d.join("record.bin"), d.join("t.bin"));
     let mut beside = std::process::Command::new(retrace_guest::SHAREDMAP_DYN).args([reader, &s(&file)]).spawn().expect("the reader");
@@ -429,11 +433,16 @@ fn read_without_a_lock(writer: &str, reader: &str) {
     if rec.code != Some(0) { let _ = beside.kill(); }
     let _ = beside.wait();
     assert_eq!(rec.code, Some(0), "{}", rec.stderr);
-    assert_eq!(std::fs::read_to_string(d.join("record.bin.ans")).unwrap(), "0", "{writer}: how often the other program saw what was never stored");
+    let seen = std::fs::read_to_string(d.join("record.bin.ans")).unwrap();
     let _ = std::fs::remove_dir_all(&d);
+    seen
 }
 #[test] fn another_program_never_sees_half_a_64_bit_number() { read_without_a_lock("counter", "reader_counter"); }
 #[test] fn another_program_never_sees_a_count_before_its_entry() { read_without_a_lock("header", "reader_header"); }
+#[test] fn the_same_with_both_on_one_page() { read_without_a_lock("up", "reader_up"); }
+// A limit (docs/limits.md), pinned: which store came first is not known, and they go out from the end of the file to its start, so a count that lies behind its entries is
+// seen before them. If this stops failing, the sentence there is out of date.
+#[test] fn a_count_behind_its_entries_can_be_seen_first() { assert_ne!(seen_without_a_lock("down", "reader_down"), "0"); }
 
 // The other way round: the recorded program reads, with no lock, a flag another program stores behind its number.
 fn reads_flag(writer: &str, reader: &str) {
@@ -486,6 +495,8 @@ fn a_store_is_in_the_file_when_a_name_is_removed() {
 fn reads_after_a_lock(mode: &str) {
     let d = scratch(mode);
     let got = beside_when_ready(mode, &d, |file| {
+        // Not at once: the file the program has just made is compared until its time is 10 ms old, which would take the store in by itself.
+        std::thread::sleep(std::time::Duration::from_millis(300));
         assert!(std::process::Command::new(retrace_guest::SHAREDMAP_DYN).args(["store_locked", &s(file)]).status().expect("the writer").success());
     });
     assert_eq!(got, (Some(0), "seen=N\n".to_string()), "{mode}");
