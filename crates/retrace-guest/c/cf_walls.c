@@ -50,6 +50,11 @@ static void *acceptor(void *arg) { accept(*(int *)arg, 0, 0); return NULL; }
 
 static void waits(const char *mode) {
     static int s;
+    // Something for `last-write` to find from the end of the recording.
+    static volatile long mark;
+    mark = 1;
+    mark = 2;
+    printf("at=%p\n", (void *)&mark);
     s = listening();
     char c;
     if (!strcmp(mode, "wait_accept")) accept(s, 0, 0);

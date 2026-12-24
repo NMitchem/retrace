@@ -2546,7 +2546,7 @@ fn replay_report(console: &mut Console, b: &Box_, outcome: Outcome) -> ReplayRep
     ReplayReport { stdout: std::mem::take(&mut console.stdout), stderr: std::mem::take(&mut console.stderr),
                    outcome, fall_throughs: b.fall_throughs() }
 }
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Divergence { pub landmark: usize, pub pc: u64, pub detail: String }
 
 /// M40: what one watch-aware single step did (`ReplaySession::step_watched`).
@@ -2767,6 +2767,9 @@ impl ReplaySession {
             (None, at) => Ok(replay_report(&mut self.console, &self.b, Outcome::Incomplete(at))),
         }
     }
+
+    /// At the end of a recording whose recorder was stopped while the program waited on another program: every record is consumed and nothing can run.
+    pub fn at_stopped_end(&self) -> bool { self.idx >= self.events.len() && !trace_complete(&self.events) && self.b.stopped_while_waiting() }
 
     /// Whether a stop replay cannot continue past is the end of a recording without an ending, and which end:
     /// `(Some(wall), _)` when replay met a wall itself, `(None, at)` with the landmark and pc when the recording
@@ -3130,7 +3133,11 @@ impl ReplaySession {
             if wake_thread.is_some() && self.b.take_replay_wake().is_some() {
                 return Err(self.wake_left_over());
             }
-            return Err(Divergence { landmark: self.idx, pc: self.b.position(), detail: u.marked() });
+            // Where a recorder was stopped while the program waited on another program, the last landmark itself is whole: the position after it is one the debugger
+            // can stand at, step windows from and search back from. The next `advance` meets the stop and ends there.
+            if !self.at_stopped_end() {
+                return Err(Divergence { landmark: self.idx, pc: self.b.position(), detail: u.marked() });
+            }
         }
         if let Some(recorded) = wake_thread {
             // M66, the tenth thread-identity site (CLAUDE.md, symmetry rule 3): a wake is consumed here and not in an arm of `advance`,
@@ -5131,13 +5138,7 @@ impl ReplaySession {
             // M66 (D9): a seek past the end of a recording that stopped at a wall can meet the wall's panic; it is an
             // error of the seek, as the wall's other form is, and no panic of the debugger's.
             let adv = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.advance())) {
-                Ok(Ok(a)) => a,
-                // The end of a recording whose recorder was stopped while the program waited on another program: the last landmark is consumed and then nothing
-                // can run, so the position asked for is reached.
-                Ok(Err(d)) => {
-                    if self.idx == n && self.b.stopped_while_waiting() && self.incomplete_end(d.clone()).is_ok() { break; }
-                    return Err(d);
-                }
+                Ok(r) => r?,
                 Err(payload) => match Unsupported::from_panic(payload.as_ref()) {
                     Some(u) => return Err(Divergence { landmark: self.idx, pc: self.position(), detail: u.marked() }),
                     None => std::panic::resume_unwind(payload),

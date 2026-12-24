@@ -1316,7 +1316,9 @@ impl<'a> Exec<'a> {
     /// signal, parked at its exec stop `(n, 0)`), the process is already dead natively, so a forward step runs
     /// nothing: it reports the terminal as `continue` does and the cursor stays at `(n, 0)`. `None` anywhere else.
     fn step_at_pending_terminal<W: Write>(&mut self, out: &mut W) -> Result<Option<Halt>, String> {
-        if self.sess().terminal_pending().is_none() { return Ok(None); }
+        // The same at the end of a recording whose recorder was stopped while the program waited: there is no instruction to run, and the step ends as `continue`
+        // does, not at the deadlock the box would report.
+        if self.sess().terminal_pending().is_none() && !self.sess().at_stopped_end() { return Ok(None); }
         match self.sess_mut().advance_or_end().map_err(|d| format!("step diverged at landmark {} pc {:#x}: {}", d.landmark, d.pc, d.detail))? {
             Advance::Exited(report) => self.park_at_terminal(report, out).map(Some),
             _ => Err("step: a pending terminal did not end the run".into()),

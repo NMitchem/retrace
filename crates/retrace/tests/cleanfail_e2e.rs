@@ -611,10 +611,32 @@ fn a_recording_stopped_while_the_program_waits_on_another_is_not_a_deadlock() {
         if !(r.code == Some(0) && said.lines().any(|l| l == format!("the recording ends here: {how}"))) {
             wrong.push(format!("{mode} (signal {signal}): continue: exit {:?}, {said}{}", r.code, r.stderr));
         }
+        // Searches back through the recording reach that end and answer from it, from the end and from the start. A step there ends as `continue` does.
+        let at = printed.lines().find_map(|l| l.strip_prefix("at=")).unwrap_or_else(|| panic!("{printed}"));
+        let found = format!("last write to {at} (8 bytes): store at");
+        let ended = format!("retrace: ended: {how}");
+        let searches = [("reverse-continue".to_string(), None), ("continue; reverse-continue".to_string(), Some("no earlier hit")),
+            (format!("last-write {at}"), Some(found.as_str())), (format!("continue; last-write {at}"), Some(found.as_str())),
+            ("continue; stepi; reverse-stepi; where".to_string(), None), ("explain".to_string(), Some(ended.as_str()))];
+        for (script, says) in searches {
+            let r = util::run_bounded(util::bin(), &["debug", tp, "--script", &script], &[], 120);
+            assert_no_panic(&r, mode);
+            let said = String::from_utf8_lossy(&r.stdout).into_owned();
+            let failed = [&said, &r.stderr].iter().any(|o| o.contains("DEADLOCK") || o.contains("diverged"));
+            if r.code != Some(0) || failed || says.is_some_and(|w| !said.contains(w)) {
+                wrong.push(format!("{mode} (signal {signal}): {script}: exit {:?}, {said}{}", r.code, r.stderr));
+            }
+        }
+        // The same through the gdbserver: back from the start, then a step and `continue` to the end and back from there. Not `assert_dead_stop`, which is for
+        // one thread: `wait_join` has two.
         let mut g = util::rsp::Rsp::spawn(&t, &[]);
-        // Not `assert_dead_stop`, which is for one thread: `wait_join` has two.
-        let stop = g.send("c");
-        assert_eq!(util::rsp::description(&stop).as_deref(), Some(format!("the recording ends here: {how}").as_str()), "{mode}: {stop}");
+        for packet in ["bc", "s", "c", "bc", "c"] {
+            let stop = g.send(packet);
+            let said = util::rsp::description(&stop).unwrap_or_default();
+            if !stop.starts_with("T05") || said.contains("DEADLOCK") || said.contains("diverged") || (packet == "c" && said != format!("the recording ends here: {how}")) {
+                wrong.push(format!("{mode} (signal {signal}): gdbserver {packet}: {said:?}: {stop}"));
+            }
+        }
         assert_eq!(g.kill().1, 0, "{mode}: the gdbserver's exit");
         let _ = std::fs::remove_file(&t);
     }
