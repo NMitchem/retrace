@@ -65,6 +65,48 @@ run's, and the `retrace:` line is the only sign. A test that fails natively only
 elapsed time) can pass under recording, since CPU work does not advance the program's clock, and a native run
 happens only after a failure. Benchmarks (a binary run with `--bench`) are not recorded: they run natively.
 
+**Shared file mappings.** A program reads through a `MAP_SHARED` mapping what the file holds, and what it stores
+through one reaches the file. retrace holds the mapping as a copy and keeps the two in step at system calls. Alone, a
+program sees what it sees natively. Beside another process that writes the same file (a child, or one already running),
+it sees the other's bytes from its next system call on, or stops at a [wall](walls.md#memory):
+
+- When 2 processes change the same 8-byte number at the same moment without a lock, one its upper and one its lower
+  half, the recording can hold a mixture of the two.
+- Between 2 system calls the order of the program's stores isn't kept: they go out from the end of the file to its
+  start. Another program that reads a header before what it counts is right. One that watches a flag lying behind its
+  data, or in another file, without a lock, can see the flag first. A 16-byte number can arrive as 2 halves of 8, and so can an 8-byte number that does not lie at a multiple of 8.
+- A program that watches the memory in a loop with no system call in it doesn't see the change.
+- What the program is given of another process's changes stood in the file at one moment. Of a file retrace takes a
+  frozen copy; of a shared memory object it reads until 2 reads in a row agree.
+- While the program maps a file shared that you can write, its sleeps and timed waits take their real time when
+  recording, so that another program has the time it has natively.
+- Where the program stores the value a byte already holds, and another process changes that byte before the next
+  comparison, the other's value stays.
+
+- Mappings up to 128 KiB are compared with their files at every system call, at up to about 20 microseconds a call.
+  With hundreds of mappings a call can cost about 1 ms.
+  Larger ones are compared when the file's size or times move, which a `write`, `pwrite` or `ftruncate` by another
+  process does at once.
+- Not seen: what another process stores through a mapping of its own into a large mapped file (more than 128 KiB),
+  unless that process is the program's own child, or the program has just taken a lock, and in both cases the mappings
+  of files you can write come to 16 MiB or less.
+- Taking a lock beside writable mappings above 128 KiB makes retrace read them whole: about 0.13 ms a call beside
+  1 MiB, about 3 ms beside 16 MiB. A write to a file costs about 1.4 ms beside 16 MiB.
+- A read of a mapped page past the end of its file gives zeros, where natively it ends the program with SIGBUS.
+- A writable mapping of a descriptor opened for reading only succeeds, where natively it is EACCES.
+- Stored bytes of a large mapping reach the file when something could read them there (a `read`, `msync`, `munmap`,
+  a lock taken or given up, a file created, renamed, removed or written, its size, mode, times or attributes changed, a
+  message to another process, a connection opened or shut down), before every thread of the program waits and before a
+  read or receive from outside that may wait, at the first system call that comes more than a tenth of a second or so
+  after the last time (longer where writing them takes more than 5 ms), and when the run ends. A wait shorter than the
+  last writing took writes nothing until that time is up. A sign retrace does not know of, such as a Darwin notification
+  or a socket file bound, can be seen before them while the program runs on. Stopping retrace with Ctrl-C loses the
+  stores it had not yet written: those of the last moment, and all made since the last system call if the program is
+  computing.
+- A shared memory object (`shm_open`) is followed when the program maps it writable. One it only reads keeps the bytes
+  it had when mapped.
+- A mapping made with `PROT_READ` alone can be written in a recording, where natively the store would fault.
+
 **One process.** A program that replaces itself (`execve`, `posix_spawn` with `POSIX_SPAWN_SETEXEC`, a `#!` script)
 runs, recorded and replayed, and the debugger follows each image. A program that starts a child with `posix_spawn`,
 `system()`, `popen()` or Rust's `std::process::Command` records and replays, and `fork` fails with `EAGAIN` under
@@ -152,7 +194,8 @@ pass only what the program needs.
 and node's `console.log(1)` is about 501 MiB, because retrace backs V8's address-space reservations in full.
 `retrace test` keeps the newest 8 failing recordings per directory, and older ones only while the total stays under
 4 GiB. It never deletes one under 10 minutes old, or the one just kept, so a directory can exceed 4 GiB. Delete them
-when you're done. The format isn't stable, and recordings from an older retrace are rejected.
+when you're done. The format isn't stable: recordings from the format before this one still replay, and older ones are
+rejected.
 
 **`retrace debug` works in addresses, functions, files and lines.** It reads globals by name for `last-write`
 (through lldb, from a C or C++ program built with `-g`), but no other variables. File and line come from the

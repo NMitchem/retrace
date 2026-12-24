@@ -100,6 +100,18 @@ fn new_reports(before: &Option<Vec<String>>) -> Vec<String> {
     after.into_iter().filter(|n| !before.contains(n) && (n.contains("clitool") || n.contains("retrace") || n.starts_with("cli-"))).collect()
 }
 
+/// Waits until `n` reports that were not there `before` have appeared, 30 s at most, and returns how long it waited. macOS writes a report some time after the
+/// crash: a busy Mac has taken 4.2 s, and a report that arrives late reads as one the next run made.
+fn await_reports(before: &Option<Vec<String>>, n: usize) -> std::time::Duration {
+    let step = std::time::Duration::from_millis(100);
+    let mut waited = std::time::Duration::ZERO;
+    while new_reports(before).len() < n && waited < std::time::Duration::from_secs(30) {
+        std::thread::sleep(step);
+        waited += step;
+    }
+    waited
+}
+
 /// Delete the crash reports a native run of the fixture made (by name, in the user's DiagnosticReports).
 fn remove_reports(names: &[String]) {
     let Some(home) = std::env::var_os("HOME") else { return };
@@ -121,9 +133,9 @@ fn check(mode: &str, want: Want, nested: bool) {
     // recorded run adds is the difference.
     let before_native = reports();
     let nat = util::run_bounded(&f.cli, &["--exact", mode, "--test-threads=1"], &[], BOUND);
-    // macOS writes the report a moment after the crash.
+    let mut took = std::time::Duration::ZERO;
     if matches!(mode, "segv" | "abort") {
-        std::thread::sleep(std::time::Duration::from_secs(4));
+        took = await_reports(&before_native, 1);
         remove_reports(&new_reports(&before_native));
     }
     let before = reports();
@@ -167,7 +179,8 @@ fn check(mode: &str, want: Want, nested: bool) {
         }
     }
     assert_eq!(leftovers(&dir), Vec::<String>::new(), "{mode}: no status file or partial is left");
-    if matches!(mode, "segv" | "abort") { std::thread::sleep(std::time::Duration::from_secs(4)); }
+    // A report of the recorded run would take as long as the native one's did: wait twice that, and no less than 4 s, so that a slow Mac can't hide one.
+    if matches!(mode, "segv" | "abort") { std::thread::sleep((took * 2).max(std::time::Duration::from_secs(4))); }
     let added = new_reports(&before);
     remove_reports(&added);
     assert_eq!(added, Vec::<String>::new(), "{mode}: no new crash report");
@@ -1149,7 +1162,8 @@ fn at_most_three_failing_tests_run_again() {
     let before = reports();
     let dir = fresh_dir("rr-three");
     let r = retrace_test_with(&f.cli, &["--exact", "abort", "exit2", "panic", "segv", "--test-threads=1"], &dir, &[]);
-    std::thread::sleep(std::time::Duration::from_secs(4));
+    // Two crashed: `abort` and `segv`, natively.
+    await_reports(&before, 2);
     remove_reports(&new_reports(&before));
     assert_eq!(r.code, Some(101), "{}", r.stderr);
     assert_eq!(rerun_lines(&r.stderr), vec![

@@ -347,6 +347,15 @@ fn main() {
         .status().expect("clang stdio_dyn");
     assert!(status.success(), "stdio_dyn guest build failed");
 
+    // sharedmap_dyn: shared file mappings (stores reach the file, the file's changes reach the mapping).
+    let src = format!("{}/c/sharedmap_dyn.c", env!("CARGO_MANIFEST_DIR"));
+    let bin = format!("{out}/sharedmap_dyn");
+    println!("cargo:rerun-if-changed={src}");
+    let status = Command::new("clang")
+        .args(["-arch","arm64","-o",&bin,&src])
+        .status().expect("clang sharedmap_dyn");
+    assert!(status.success(), "sharedmap_dyn guest build failed");
+
     // closefd_dyn: prints, then closes its own stdout — jq's exit shape. Same recipe as hello_dyn.
     let src = format!("{}/c/closefd_dyn.c", env!("CARGO_MANIFEST_DIR"));
     let bin = format!("{out}/closefd_dyn");

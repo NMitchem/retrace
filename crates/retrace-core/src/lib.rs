@@ -9,7 +9,7 @@ use std::path::Path;
 use retrace_box::{ExecRefusal, SpawnFail};
 use std::rc::Rc;
 use retrace_box::{Box_, FaultAction, HostEvents, HostRevents, Park, ParkVerdict, Stage2, Stop};
-use retrace_trace::{Writer, Event, OutsideWake, Region, NetNote};
+use retrace_trace::{Writer, Event, OutsideWake, OutsideWrite, Region, NetNote};
 use std::collections::{BTreeMap, BTreeSet};
 use retrace_arch::{wall, Unsupported, WallCategory, SYS_EXIT};
 pub use retrace_box::thread::{BlockReason, ThreadState, ThreadCtx};
@@ -328,6 +328,20 @@ fn flush_console() {
     let _ = std::io::stderr().flush();
 }
 
+/// Appends an outside wake (M66): see the record loop. With `trace_log` it is said as a trap is.
+fn append_wake(w: &mut Writer, wake: OutsideWake, trace_log: bool) -> Result<(), String> {
+    if trace_log {
+        let at = match &wake.at { retrace_trace::WakeAt::Entry => "Entry".to_string(), retrace_trace::WakeAt::Idle { pass } => format!("Idle {pass}") };
+        let fds: Vec<String> = wake.ready.iter().map(|r| match r {
+            retrace_trace::WakeReady::Fd { fd, .. } => fd.to_string(),
+            retrace_trace::WakeReady::Kqueue { kq, .. } => format!("kq{kq}"),
+            retrace_trace::WakeReady::Poll { thread, .. } => format!("poll(thread {thread})"),
+        }).collect();
+        eprintln!("[wake] at={at} clock={} ready={}", wake.clock, fds.join(","));
+    }
+    w.append(&Event::OutsideWake(wake)).map_err(|e| format!("append outside wake: {e}"))
+}
+
 /// M51 §3h: the landmark of a call answered with an error before it did anything, as a pointer the
 /// program could not pass natively is: `ret` (an errno with `err`, or a `kern_return_t` without), no
 /// writes, and the program resumes past it. Never forwarded or serviced.
@@ -490,6 +504,7 @@ fn record_raise(w: &mut Writer, b: &mut Box_, count: &mut usize, r: &RecordRaise
         K::Terminate => {
             let pc = b.position();
             let final_snap = b.snapshot();
+            b.shared_end()?;
             w.append(&Event::Signal { sig, pc, thread }).map_err(|e| format!("append signal: {e}"))?;
             w.append(&final_snap).map_err(|e| format!("append final snapshot: {e}"))?;
             *count += 2;
@@ -549,27 +564,36 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
     // milestone): machmsg routing needs it to recognize task-destined kernel RPCs. Learned
     // identically on record (forwarded result) and replay (recorded result).
     let mut guest_task_port: Option<u64> = None;
+    // The landmarks appended when the mapped files were last compared, and the thread that made the last stop.
+    let (mut compared, mut last_thread) = (w.events(), 0u32);
     loop {
         // M62 (§12.6): the host time of the landmarks appended since the last run, advanced past before
         // the next `run()` settles the schedule; replay adds each recorded `clock` in `finish_event`.
         // Must run before EVERY `b.run()` on record: it is the only place the owed ticks are advanced.
         { let owed = b.take_clock_owed(); b.advance_clock(owed); }
+        // Shared file mappings (shared.rs): once after each landmark, before the program runs on, what another process wrote
+        // meanwhile is compared and recorded. The schedule is settled first (`run()` would do it on entry, and then has nothing
+        // to do), so that a sleep or a wait for another program is over. Never after a stop that appended nothing (a page-in):
+        // that is the middle of a window.
+        if w.events() != compared {
+            compared = w.events();
+            if b.shares_files() {
+                let settled = b.settle_schedule();
+                // A wake the settle took goes in even where the settle then met a wall, so that replay reaches the same one.
+                if let Some(wake) = b.take_outside_wake() { append_wake(&mut w, wake, trace_log)?; }
+                settled.map_err(|u| u.marked())?;
+                let (writes, replaced) = b.shared_outside()?;
+                if !writes.is_empty() {
+                    let write = OutsideWrite { after: compared, thread: last_thread, writes, replaced };
+                    w.append(&Event::OutsideWrite(write)).map_err(|e| format!("append outside write: {e}"))?;
+                }
+            }
+        }
         let stop = b.run();
         // M66 (D3): another program answered at the scheduling point `run()` settled on entry. The wake follows the landmark whose
         // settle it belongs to and comes before whatever this stop appends, which is where replay's `finish_event` reads it. It is
         // not a landmark: it does not count.
-        if let Some(wake) = b.take_outside_wake() {
-            if trace_log {
-                let at = match &wake.at { retrace_trace::WakeAt::Entry => "Entry".to_string(), retrace_trace::WakeAt::Idle { pass } => format!("Idle {pass}") };
-                let fds: Vec<String> = wake.ready.iter().map(|r| match r {
-                    retrace_trace::WakeReady::Fd { fd, .. } => fd.to_string(),
-                    retrace_trace::WakeReady::Kqueue { kq, .. } => format!("kq{kq}"),
-                    retrace_trace::WakeReady::Poll { thread, .. } => format!("poll(thread {thread})"),
-                }).collect();
-                eprintln!("[wake] at={at} clock={} ready={}", wake.clock, fds.join(","));
-            }
-            w.append(&Event::OutsideWake(wake)).map_err(|e| format!("append outside wake: {e}"))?;
-        }
+        if let Some(wake) = b.take_outside_wake() { append_wake(&mut w, wake, trace_log)?; }
         // M42 §3f: record never steps and never arms a debug register, so no debug exit reaches it
         // and the exclusive shadow can never be set here. A shadow would mean an exit path skipped
         // `note_exit`.
@@ -581,6 +605,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
         // append moves `current` (block/exit_current change state only). One source of the value,
         // ~35 uses — a stale or defaulted tag is the failure mode this ordering removes.
         let thread = b.threads().current() as u32;
+        last_thread = thread;
         if trace_log {
             if let Stop::Syscall { num, args } = &stop {
                 eprintln!("[trap] num={} (0x{:x}) pc={:#x} args=[{:#x},{:#x},{:#x},{:#x},{:#x},{:#x},{:#x},{:#x}]",
@@ -614,6 +639,12 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 eprintln!("[fault] pc={:#x} esr={:#x} far={:#x} ec={:#x}",
                     *pc, *esr, *far, (*esr >> 26) & 0x3f);
             }
+        }
+        // A call that reads a mapped file sees the program's stores through its shared mappings (shared.rs; record only).
+        if let Stop::Syscall { num, args } = &stop {
+            // Before the call: what the program stored is in its files, for the call and for any other process to see.
+            b.shared_before(*num, args);
+            b.shared_conflict()?;
         }
         // M65 §3e: a blocking socket call that would wait for another thread of the program parks its thread: it
         // blocks, its pc is rewound onto the `svc`, and it is resumed on that `svc` with its own `x0`. Replay decides
@@ -660,6 +691,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 // deliberately does not call this: a guest already dying must be diagnosed by its
                 // crash, not by a secondary guard firing on top of it.
                 b.assert_no_stranded_signals();
+                b.shared_end()?;
                 w.append(&Event::Exit { code: args[0], thread }).map_err(|e| format!("append exit: {e}"))?; count += 1;
                 w.append(&final_snap).map_err(|e| format!("append final snapshot: {e}"))?; count += 1;
                 outcome = Outcome::Exit { code: args[0] };
@@ -713,6 +745,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 };
                 let final_snap = b.snapshot();
                 let site = crash_site_of(&final_snap, pc, b.shared_region_end());
+                b.shared_end()?;
                 w.append(&Event::Crash { pc, esr, far, sig, thread }).map_err(|e| format!("append crash: {e}"))?; count += 1;
                 w.append(&final_snap).map_err(|e| format!("append final snapshot: {e}"))?; count += 1;
                 outcome = Outcome::Crash { pc, esr, far, sig, site };
@@ -736,8 +769,11 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                     continue;
                 };
                 console.write(stream, &bytes);
+                flush_console();
                 let ret = args[2];
-                w.append(&Event::Syscall { num, args, ret, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock(), net: None }).map_err(|e| format!("append write: {e}"))?; count += 1;
+                // Standard output can itself be a mapped file: what the print wrote there is this call's own.
+                let writes = b.shared_after(num, &args, ret, false);
+                w.append(&Event::Syscall { num, args, ret, ret1: 0, err: false, writes, thread, clock: b.take_host_clock(), net: None }).map_err(|e| format!("append write: {e}"))?; count += 1;
                 b.set_x0_err_and_return(ret, false);
             }
             // A guest close of its identity console slot (0/1/2 while still the console) has its
@@ -801,6 +837,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
             Stop::Syscall { num, args } if num == retrace_arch::SYS_MMAP => {
                 // Same FIXED-address refusal as the anonymous path above; nothing was mapped, so
                 // there is no region to promote and no staged bytes to record.
+                b.shared_before_mmap(args);
                 let (ret, err, writes) = match b.guest_mmap_file(args[0], args[1], args[2], args[3], args[4] as i32, args[5]) {
                     Ok((ipa, writes)) => {
                         // PROT_EXEC (0x4): promote the freshly-mapped region to RO+exec (ATTR_CODE)
@@ -825,6 +862,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 b.set_x0_err_and_return(0, false);
             }
             Stop::Syscall { num, args } if num == retrace_arch::SYS_MPROTECT => {
+                b.shared_before_mprotect(args[0], args[1], args[2]);
                 b.guest_mprotect(args[0], args[1], args[2]);
                 w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock(), net: None }).map_err(|e| format!("append mprotect: {e}"))?; count += 1;
                 b.set_x0_err_and_return(0, false);
@@ -966,6 +1004,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
             // 0x1/0x3/0x13 and never 0. `set_maximum` (args[3]) is ignored: M13 models current
             // protection only. Writes nothing itself, so it records like mprotect.
             Stop::Syscall { num, args } if num == MACH_VM_PROTECT => {
+                b.shared_before_mprotect(args[1], args[2], args[4]);
                 b.guest_mprotect(args[1], args[2], args[4]);
                 w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock(), net: None }).map_err(|e| format!("append mach_vm_protect: {e}"))?; count += 1;
                 b.set_x0_err_and_return(0, false);
@@ -1688,6 +1727,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
             Stop::Syscall { num, .. } if num == retrace_arch::SYS_ABORT_WITH_PAYLOAD => {
                 let pc = b.position();
                 let final_snap = b.snapshot();
+                b.shared_end()?;
                 w.append(&Event::Signal { sig: retrace_arch::SIGABRT, pc, thread })
                     .map_err(|e| format!("append signal: {e}"))?; count += 1;
                 w.append(&final_snap).map_err(|e| format!("append final snapshot: {e}"))?; count += 1;
@@ -1867,7 +1907,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 // readiness went away since the look.
                 let outside_nb = b.outside_forward_begin(num, args);
                 // M65 5b: a writev on an in-program TCP end is answered by the model's room, never the host's.
-                let (ret, err, writes, console_write) = if let Some((r, e)) = b.take_outside_answer() { (r, e, Vec::new(), None) } else {
+                let (ret, err, mut writes, console_write) = if let Some((r, e)) = b.take_outside_answer() { (r, e, Vec::new(), None) } else {
                     match b.tcp_write_plan(num, args)? {
                         retrace_box::TcpWrite::Answer(r, e) => (r, e, Vec::new(), None),
                         retrace_box::TcpWrite::Clip(n) => b.guest_iovec(num, args, b.send_skip(), Some(n)).map_err(wall_or_bug)?,
@@ -1884,6 +1924,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 }
                 // M65 10e: a readv or writev on a connection to a program outside this one waits on the host as the generic arm's
                 // calls do: the stall watch restarts after it, or its wait would print a false "has run 20 s without blocking".
+                writes.extend(b.shared_after(num, &args, ret, err));
                 b.note_child_wait(num, &args);
                 if let Some((stream, bytes)) = console_write { console.write(stream, &bytes); }
                 w.append(&Event::Syscall { num, args, ret, ret1: 0, err, writes, thread, clock: b.take_host_clock(), net: None })
@@ -2096,6 +2137,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 // The CLI's sink writes and flushes each console write as it lands; flush again so the child's lines
                 // follow the parent's in native order (spec §12.2).
                 flush_console();
+                b.shared_before_spawn()?;
                 let out = b.spawn_child(&args).map_err(|u| u.marked())?;
                 w.append(&Event::Syscall { num, args, ret: out.ret, ret1: 0, err: out.err, writes: out.writes, thread,
                                            clock: b.take_host_clock(), net: None })
@@ -2160,6 +2202,8 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 w.append(&Event::Exec { num, args, path: call.path.clone(), image: resolved.image, script: resolved.script,
                                         dylinker: resolved.dylinker, closed, thread })
                     .map_err(|e| format!("append exec: {e}"))?; count += 1;
+                b.shared_exec();
+                b.shared_conflict()?;
                 b.exec_image(&img).map_err(|u| u.marked())?;
                 if let Some(t) = txn.take() { t.commit(); }
                 if let Some(sig) = b.take_exec_release().map_err(|u| u.marked())? {
@@ -2169,6 +2213,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                     let pc = b.position();
                     let final_snap = b.snapshot();
                     let nthread = b.threads().current() as u32;
+                    b.shared_end()?;
                     w.append(&Event::Signal { sig, pc, thread: nthread })
                         .map_err(|e| format!("append signal: {e}"))?; count += 1;
                     w.append(&final_snap).map_err(|e| format!("append final snapshot: {e}"))?; count += 1;
@@ -2408,6 +2453,8 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                     b.set_x0_err_and_return(args[0], false);
                     continue;
                 }
+                // A call that changed a mapped file: the new bytes are part of what it wrote into the program.
+                writes.extend(b.shared_after(num, &args, ret, err));
                 b.note_child_wait(num, &args);
                 // M38: pipe's write end. Gated on the row, not on `ret1 != 0`, so the guest's x1
                 // is touched for exactly the rows replay touches it for.
@@ -2472,6 +2519,9 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
     }
     Ok(outcome)
     }));
+    // However the run ended, what the program stored through a shared mapping is in its file natively.
+    b.shared_flush();
+    let ran = ran.map(|r| r.and_then(|outcome| b.shared_conflict().map(|()| outcome)));
     let outcome = match ran {
         Ok(Ok(outcome)) => outcome,
         Ok(Err(e)) => match Unsupported::from_marked(&e) {
@@ -2536,9 +2586,9 @@ pub enum Armed {
 /// per session on a 97.6 MB trace, 64 % of it CRC).
 ///
 /// M66 (D3): `events` holds no `Event::OutsideWake`; `load` splits them out into `wakes`, keyed by the number of other
-/// events before each (see `split_wakes`), so a debugger position `(n, k)` never counts one.
+/// events before each (see `split_host`), so a debugger position `(n, k)` never counts one.
 #[derive(Clone)]
-pub struct DecodedTrace { events: Rc<[Event]>, wakes: Rc<BTreeMap<usize, OutsideWake>>, truncated: bool }
+pub struct DecodedTrace { events: Rc<[Event]>, wakes: Rc<BTreeMap<usize, OutsideWake>>, outside: Rc<BTreeMap<usize, OutsideWrite>>, truncated: bool }
 
 /// M57 §3e (R4): why `trace` cannot replay on this Mac, or None. Only a recording carrying a cache UUID is checked;
 /// a static one, a torn header, another format and an unreadable file give None and are left to `DecodedTrace::load`.
@@ -2573,23 +2623,25 @@ fn park_writes_fit(writes: &[Region], window: Option<(u64, u64)>, sent: u64) -> 
     })
 }
 
-/// M66 (D3): take the outside wakes out of a recording's events. A wake is not a landmark, so removing it keeps every
-/// position `(n, k)` meaning what it did; each is keyed by the number of non-wake events before it in the file, the
-/// opening snapshot included, which is the `idx` a replay holds once it has consumed the landmark before the wake.
-/// Two wakes with one key (nothing between them) are an error: record appends at most one per scheduling point.
-pub fn split_wakes(events: Vec<Event>) -> Result<(Vec<Event>, BTreeMap<usize, OutsideWake>), String> {
+/// What `split_host` gives: the landmarks, the outside wakes and the outside writes.
+pub type Split = (Vec<Event>, BTreeMap<usize, OutsideWake>, BTreeMap<usize, OutsideWrite>);
+
+/// M66 (D3): take the events that are no landmarks (outside wakes, outside writes) out of a recording's events, so that
+/// every position `(n, k)` keeps meaning what it did; each is keyed by the number of landmarks before it in the file, the
+/// opening snapshot included, which is the `idx` a replay holds once it has consumed the landmark before it. Two of one
+/// kind with one key are an error: record appends at most one per landmark.
+pub fn split_host(events: Vec<Event>) -> Result<Split, String> {
     let mut kept = Vec::with_capacity(events.len());
-    let mut wakes = BTreeMap::new();
+    let (mut wakes, mut writes) = (BTreeMap::new(), BTreeMap::new());
     for e in events {
+        let k = kept.len();
         match e {
-            Event::OutsideWake(w) => {
-                let k = kept.len();
-                if wakes.insert(k, w).is_some() { return Err(format!("two outside wakes before event {k}")); }
-            }
+            Event::OutsideWake(w) => if wakes.insert(k, w).is_some() { return Err(format!("two outside wakes before event {k}")); },
+            Event::OutsideWrite(w) => if writes.insert(k, w).is_some() { return Err(format!("two outside writes before event {k}")); },
             e => kept.push(e),
         }
     }
-    Ok((kept, wakes))
+    Ok((kept, wakes, writes))
 }
 
 impl DecodedTrace {
@@ -2605,14 +2657,16 @@ impl DecodedTrace {
             if let Some(skew) = retrace_trace::Reader::format_skew(trace_path)
                 .map_err(|e| format!("cannot open trace: {e}"))? { return Err(skew); }
         }
-        let (events, wakes) = split_wakes(events)?;
-        Ok(DecodedTrace { events: events.into(), wakes: Rc::new(wakes), truncated })
+        let (events, wakes, outside) = split_host(events)?;
+        Ok(DecodedTrace { events: events.into(), wakes: Rc::new(wakes), outside: Rc::new(outside), truncated })
     }
-    /// The recording's landmarks, in order. Never an `Event::OutsideWake`: those are `wakes`.
+    /// The recording's landmarks, in order. Never an `Event::OutsideWake` or `OutsideWrite`: those are `wakes` and `outside_writes`.
     pub fn events(&self) -> &[Event] { &self.events }
     /// M66 (D3): the outside wakes, by the number of events (the opening snapshot included) before each, which is
     /// `ReplaySession::idx` once the landmark before it is consumed.
     pub fn wakes(&self) -> &BTreeMap<usize, OutsideWake> { &self.wakes }
+    /// What another process changed in a mapped file, by the number of events before each, as `wakes` is keyed.
+    pub fn outside_writes(&self) -> &BTreeMap<usize, OutsideWrite> { &self.outside }
     /// M50 §3c (R5): whether the recording has its end. See `trace_complete`.
     pub fn is_complete(&self) -> bool { trace_complete(&self.events) }
 }
@@ -2659,6 +2713,9 @@ pub struct ReplaySession {
     /// never did (one after the last event, or between a landmark and the delivery recorded with it). Not part of a checkpoint: only
     /// `replay_opts` reads it, and it starts from the opening snapshot.
     wakes_offered: BTreeSet<usize>,
+    /// The recording's outside writes, and the positions this session has applied one at.
+    outside: Rc<BTreeMap<usize, OutsideWrite>>,
+    outside_applied: BTreeSet<usize>,
     idx: usize,
     console: Console,
     // Mirror of record's task-port learning (see record_box): learned from the RECORDED
@@ -2776,7 +2833,7 @@ impl ReplaySession {
             _ => return Err("trace missing leading Snapshot".into()),
         };
         // events[0] is the initial snapshot; the first landmark to consume is events[1].
-        Ok(ReplaySession { b, events, wakes: Rc::clone(&trace.wakes), wakes_offered: BTreeSet::new(), idx: 1, console: Console::default(), guest_task_port: None,
+        Ok(ReplaySession { b, events, wakes: Rc::clone(&trace.wakes), wakes_offered: BTreeSet::new(), outside: Rc::clone(&trace.outside), outside_applied: BTreeSet::new(), idx: 1, console: Console::default(), guest_task_port: None,
                            truncated: trace.truncated })
     }
 
@@ -3044,7 +3101,7 @@ impl ReplaySession {
     ///   6. a wake the settle left is a divergence: where the recording took one, replay must have made the same decision.
     fn finish_event(&mut self) -> Result<Advance, Divergence> {
         self.consume_landmark();
-        let adv = match self.b.take_syscall_watch_hit() {
+        let mut adv = match self.b.take_syscall_watch_hit() {
             Some((watched, _ipa)) => Advance::WatchSyscall { watched, thread: self.current_thread() },
             None => Advance::Event,
         };
@@ -3083,7 +3140,36 @@ impl ReplaySession {
                 return Err(d);
             }
         }
+        // Another process's bytes, where record compared the mapped files: after this landmark, with the schedule settled
+        // (and after a wake at the same position), before the program runs on.
+        if let Some(write) = self.outside.get(&self.idx) {
+            if write.after != self.idx as u64 {
+                return Err(Divergence { landmark: self.idx, pc: self.b.position(), detail: format!(
+                    "the outside write after event {} is recorded as the one after event {}: it was moved", self.idx, write.after) });
+            }
+            if write.thread as usize != before {
+                let mut d = self.thread_divergence(write.thread, before, self.b.position());
+                d.detail = format!("the outside write after event {}: {}", self.idx, d.detail);
+                return Err(d);
+            }
+            if let Some(why) = self.b.apply_outside(&write.writes, &write.replaced) {
+                return Err(Divergence { landmark: self.idx, pc: self.b.position(), detail: format!(
+                    "the outside write after event {}: {why}", self.idx) });
+            }
+            self.outside_applied.insert(self.idx);
+            // A watchpoint on a byte another process changed stops here, as on a kernel write.
+            if let (Some((watched, _)), Advance::Event) = (self.b.take_syscall_watch_hit(), &adv) {
+                adv = Advance::WatchSyscall { watched, thread: before as u32 };
+            }
+        }
         Ok(adv)
+    }
+
+    /// At the end of a plain replay, an outside write in the recording that no landmark reached.
+    fn unreached_outside_write(&self) -> Option<Divergence> {
+        let k = *self.outside.keys().find(|k| !self.outside_applied.contains(k))?;
+        Some(Divergence { landmark: self.idx, pc: self.b.position(), detail: format!(
+            "the recording has an outside write after event {k} where this replay reached no landmark") })
     }
 
     /// M66: at the end of a plain replay, a wake in the recording that no settle was ever handed, which can only be one the recording
@@ -5404,7 +5490,7 @@ impl ReplaySession {
     /// M40: `from_checkpoint` over an already-decoded trace.
     pub fn from_checkpoint_decoded(trace: &DecodedTrace, checkpoint: &SessionCheckpoint) -> Result<Self, String> {
         let b = Box_::from_checkpoint(&checkpoint.box_state);
-        Ok(ReplaySession { b, events: Rc::clone(&trace.events), wakes: Rc::clone(&trace.wakes), wakes_offered: BTreeSet::new(), idx: checkpoint.idx, console: Console::default(),
+        Ok(ReplaySession { b, events: Rc::clone(&trace.events), wakes: Rc::clone(&trace.wakes), wakes_offered: BTreeSet::new(), outside: Rc::clone(&trace.outside), outside_applied: BTreeSet::new(), idx: checkpoint.idx, console: Console::default(),
                             guest_task_port: checkpoint.guest_task_port, truncated: trace.truncated })
     }
 
@@ -5609,7 +5695,7 @@ pub fn replay_opts(trace_path: &Path, sink: Option<Box<dyn OutputSink>>) -> Resu
         // M42 §3f: plain replay never arms a debug register either; see record_box's twin assert.
         assert!(s.dbg_excl().is_none(), "plain replay set the exclusive shadow at landmark {}", s.landmark());
         if let Advance::Exited(report) = adv {
-            if let Some(d) = s.unreached_wake() { return Err(d); }
+            if let Some(d) = s.unreached_wake().or_else(|| s.unreached_outside_write()) { return Err(d); }
             return Ok(report);
         }
     }
@@ -5665,7 +5751,7 @@ mod tests {
     #[test]
     fn wakes_are_split_out_by_the_count_of_events_before_them() {
         let w = wake(1);
-        let (events, wakes) = split_wakes(vec![snap(), sys(3), Event::OutsideWake(w.clone()), sys(4)]).unwrap();
+        let (events, wakes, _) = split_host(vec![snap(), sys(3), Event::OutsideWake(w.clone()), sys(4)]).unwrap();
         assert_eq!(events, vec![snap(), sys(3), sys(4)]);
         assert_eq!(wakes.len(), 1);
         assert_eq!(wakes.get(&2), Some(&w));
@@ -5674,7 +5760,7 @@ mod tests {
     #[test]
     fn two_wakes_before_one_event_are_refused() {
         let evs = vec![snap(), sys(3), Event::OutsideWake(wake(0)), Event::OutsideWake(wake(1)), sys(4)];
-        assert_eq!(split_wakes(evs).unwrap_err(), "two outside wakes before event 2");
+        assert_eq!(split_host(evs).unwrap_err(), "two outside wakes before event 2");
     }
 
     #[test]
