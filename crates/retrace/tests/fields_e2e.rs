@@ -1401,6 +1401,21 @@ fn a_mask_above_a_struct_took_no_byte_of_a_member() {
     }
 }
 
+/// The step that took a part out is one that the part came by. Another line can have read the same bits before it, for another number.
+#[test]
+fn a_line_that_the_value_did_not_come_by_did_not_take_it_out() {
+    let line = |marker| marker_line("c/cuts_c.c", marker);
+    for mode in ["c_passboth0", "c_passboth2"] {
+        let Some(a) = explained(retrace_guest::CUTS, mode) else { return };
+        assert_eq!([a.line_said("35 is bits 8 to 31 of 9029 at "), a.line_said("9029 was computed from 2 values at ")], [line("CTAKE"), line("CWITH")], "{mode}: {}", a.text());
+        for never in ["CREST", "CPASSBOTH"] { assert!(!a.lines_of("c/cuts_c.c").contains(&line(never)), "{mode}: {never}: {}", a.text()); }
+    }
+    // The cast is no packing, though the bit above its 44 is a 0 in 1068 and a 1 in the word. One instruction does both where the code is optimised.
+    let Some(a) = explained(retrace_guest::CUTS, "packkind") else { return };
+    let cut = a.line_said("44 is the low byte of 1068 at ");
+    assert!(["PACKCUT", "PACKWIDE"].map(|m| marker_line(CUTS, m)).contains(&cut), "{cut}: {}", a.text());
+}
+
 /// A member that begins above another one is multiplied with all that lies above it, and one of 24 bits, which no type has, is counted up in its word: no number is said that only the register had.
 #[test]
 fn a_calculation_with_a_member_in_its_word_is_said_of_the_member() {

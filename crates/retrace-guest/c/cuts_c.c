@@ -53,3 +53,9 @@ struct c_three { uint16_t a, b, c; };
 __attribute__((noinline)) struct c_three F(c_with)(const uint16_t *v) { return (struct c_three){9, v[0] + v[1], 4}; } // CWITH
 __attribute__((noinline)) uint8_t F(c_upper)(struct c_three d) { return d.b >> 8; } // CUPPER
 unsigned F(c_passes)(const uint16_t *v) { return F(c_upper)(F(c_with)(v)); } // CPASSES
+// The same byte twice, first with the member above it, which is not what is returned.
+__attribute__((noinline)) uint8_t F(c_both)(struct c_three d, uint32_t *rest) {
+    *rest = d.b >> 8 | (uint32_t)d.c << 8; // CREST
+    return d.b >> 8; // CTAKE
+}
+unsigned F(c_passboth)(const uint16_t *v, uint32_t *rest) { return F(c_both)(F(c_with)(v), rest); } // CPASSBOTH

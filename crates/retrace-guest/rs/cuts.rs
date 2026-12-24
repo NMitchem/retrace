@@ -125,6 +125,8 @@
 //   cuts smallneg -24, of -20 and -4 (SMALL), all of which the member of one byte has (SMALLB)
 //   cuts c_triplec0  388, the lowest 9 bits of three times a 300 that lies above two other members (CTRIPLEC, CC); c_triplec2 the same in optimised C
 //   cuts c_after0  301, the size after a 300 in a member of 12 bits (CAFTER), which optimised C, c_after2, calculates in its word
+//   cuts c_passboth0  35 again, that a line before the one that took it out (CTAKE) read with the member above it, for another number (CREST); c_passboth2 in optimised C
+//   cuts packkind  44, the low byte (PACKCUT, PACKWIDE) of a 1068 that was then put below a 5 in a word (PACKKIND), of which the lowest byte is read again (PACKLOW)
 //   cuts c_passes0  35, the upper byte (CUPPER) of 9029 (CWITH), the second of three members of two bytes in one register that CPASSES hands on; c_passes2 the same in optimised C
 //   cuts tobe2    9029 (BESUM2), written in network order in one piece with `to_be_bytes` (PUTBE2) and read (GETBE2); tobe4 70300 (BESUM4, PUTBE4, GETBE4); tobe8 5000000007
 //                 (BESUM8, PUTBE8, GETBE8); tobevec 70300 (BESUMV), appended to a vector (PUSHBE4) that moved before it was read; tobesocket 70300, through a socket of the program
@@ -478,6 +480,7 @@ extern "C" { fn c_midtimes0(s: *mut u32, n: u32); fn c_midtimes2(s: *mut u32, n:
 extern "C" { fn c_wideput0(s: *mut u32, id: u32, len: u32); fn c_wideput2(s: *mut u32, id: u32, len: u32); fn c_widesum0(s: *mut u32); fn c_widesum2(s: *mut u32); fn c_wideid0(s: *const u32) -> u32; fn c_wideid2(s: *const u32) -> u32; }
 extern "C" { fn c_midread0(s: *const u32, n: u32) -> u32; fn c_midread2(s: *const u32, n: u32) -> u32; fn c_next240(s: *const u32) -> u32; fn c_next242(s: *const u32) -> u32; }
 extern "C" { fn c_passes0(v: *const u16) -> u32; fn c_passes2(v: *const u16) -> u32; }
+extern "C" { fn c_passboth0(v: *const u16, rest: *mut u32) -> u32; fn c_passboth2(v: *const u16, rest: *mut u32) -> u32; }
 extern "C" { fn c_bits0(s: *mut u32, x: u32, y: u32); fn c_bit60(s: *const u32) -> u32; fn c_bits2(s: *mut u32, x: u32, y: u32); fn c_bit62(s: *const u32) -> u32; }
 #[inline(never)] fn rounded(n: &u32) -> u32 {
     let a = *n + 7; // ROUND1
@@ -640,6 +643,12 @@ impl Rgba {
 #[inline(never)] fn get_be2(b: &[u8]) -> u16 { u16::from_be_bytes([b[0], b[1]]) } // GETBE2
 #[inline(never)] fn get_be4(b: &[u8]) -> u32 { u32::from_be_bytes(*b.first_chunk().unwrap()) } // GETBE4
 #[inline(never)] fn get_be8(b: &[u8]) -> u64 { u64::from_be_bytes(*b.first_chunk().unwrap()) } // GETBE8
+#[inline(never)] fn pack_kind(n: u32, kind: u32) -> u32 {
+    let b = black_box(n) as u8; // PACKCUT
+    let wide = u32::from(b); // PACKWIDE
+    kind << 8 | wide // PACKKIND
+}
+#[inline(never)] fn pack_low(w: u32) -> u32 { w & 0xff } // PACKLOW
 #[inline(never)] fn times12(x: &u32, k: u32) -> u32 { *x * k } // TIMES12
 #[inline(never)] fn put_low12(w: &mut u32, n: u32) { *w = *w & !0xfff | n & 0xfff } // PUTLOW12
 #[inline(never)] fn low_four(w: &u32) -> u32 { *w & 15 } // LOWFOUR
@@ -1042,6 +1051,15 @@ fn main() {
             let n = black_box(size_low(w)); pause(); assert_eq!(n, 5, "the size"); return
         }
         "darker" => { let p = black_box([Rgba { r: 250, g: 255, b: 255, a: 255 }]); pause(); let n = black_box(darker(p[0])); pause(); assert_eq!(n, 5, "the red"); return }
+        "packkind" => {
+            let v = black_box(["1068", "5"].map(|n| from_text(n) as u32)); pause(); let w = black_box(pack_kind(v[0], v[1])); pause();
+            let n = black_box(pack_low(w)); pause(); assert_eq!(n, 5, "the lowest byte"); return
+        }
+        "c_passboth0" | "c_passboth2" => {
+            let (v, mut rest) = (black_box([4000u16, 5029]), black_box(0u32)); pause();
+            let n = black_box(unsafe { if mode == "c_passboth0" { c_passboth0(v.as_ptr(), &mut rest) } else { c_passboth2(v.as_ptr(), &mut rest) } }); black_box(&rest); pause();
+            assert_eq!(n, 5, "the upper byte"); return
+        }
         "c_passes0" | "c_passes2" => {
             let v = black_box([4000u16, 5029]); pause(); let n = black_box(unsafe { if mode == "c_passes0" { c_passes0(v.as_ptr()) } else { c_passes2(v.as_ptr()) } }); pause();
             assert_eq!(n, 5, "the upper byte"); return
