@@ -30,6 +30,12 @@ impl Num {
         }
     }
 
+    /// Whether it is the number that `show` shows as `168`, or as one of the two in `4294967266 (-30 as i32)`.
+    pub fn is_shown(&self, shown: &str) -> bool {
+        let own = if self.neg { -i128::from(self.abs) } else { self.abs.into() };
+        shown.split(" (").take(2).filter_map(|n| n.split(' ').next()?.parse::<i128>().ok()).any(|n| n == own)
+    }
+
     /// The integer in up to 8 little-endian bytes, by the rule that `show` shows it by.
     pub fn read(bytes: &[u8], signed: Option<bool>) -> Option<Num> {
         let v = le(bytes)?;
@@ -528,6 +534,12 @@ mod tests {
             judge(&t, &[a.clone(), b.clone()], &[], &number(205), Some(&num(200))),
             Made::Several(vec![given_memory(a, "200", true), given_memory(b, "5", false)])
         );
+    }
+
+    #[test]
+    fn a_number_is_known_by_how_it_is_shown() {
+        let is = |neg, abs| ["168", "4294967266 (-30 as i32)", "-30"].map(|shown| Num { neg, abs }.is_shown(shown));
+        assert_eq!([is(false, 168), is(true, 30), is(false, 4294967266), is(false, 30)], [[true, false, false], [false, true, true], [false, true, false], [false; 3]]);
     }
 
     /// A byte of a wider number is a character as often as a number, and '3' is 51. In a number of one byte it is a number too.

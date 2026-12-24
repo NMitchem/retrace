@@ -65,7 +65,10 @@
 //   cuts slot     16, an entry of a table and 8, without its lowest three bits (SLOT)
 //   cuts masked8  8, the entry without them (MASKED8)
 //   cuts split    42, a sum of 168 (TOTAL) divided by a 4 that the compiler doesn't know (SPLIT)
-//   cuts splitx   the same, where 168 was expected
+//   cuts splitx   the same, where 168 was expected (CHECKED)
+//   cuts quarter  the same by a 4 in the code (QUARTER)
+//   cuts quarterm the same of 168 in memory
+//   cuts lastone  168, the last byte of the 1192 that was expected, of which `all as u8` hands all back and the caller leaves out the rest (LASTCALL)
 //   cuts rot      "O", a letter that was moved by 3 (ROT)
 //   cuts mix      ")", of a letter of each of two texts in the code (MIX)
 //   cuts disc     225, of 250 less a tenth (DISC)
@@ -75,6 +78,28 @@
 //   cuts eighth8  208, the same without its lowest three bits (EIGHTH8)
 //   cuts tenth    -7, of -70 (TENTH)
 //   cuts long     -21 in 8 bytes, of -7 and 3 in 4 (LONG)
+//   cuts blue24   50, the lowest byte of a colour of 24 bits, 13132850, that lies under another number (UNDER24, BLUE24)
+//   cuts mid24    67, bits 4 to 11 of it (MID24)
+//   cuts nib12    12, the lowest four bits of 2748, which has 12, under another number (UNDER12, NIB12)
+//   cuts wirehi   10, the upper half of a byte of 112000000 (THOUSAND) in network order (WIREHI)
+//   cuts wiretwo  4464, the lowest two bytes of 70000 (THOUSANDS), read one by one in network order (WIRETWO)
+//   cuts lastbe   208, the last byte of 13 and 720 (HIGH16, LOW16) side by side in network order (LASTBE)
+//   cuts lastle   the same byte, which is the first one with the lowest first (LASTLE)
+//   cuts under0   the same byte of 720 with a 0 above it, by a cast there and back (LOW8OF)
+//   cuts lastle0  the same one as the first byte (LASTLE0)
+//   cuts lastbe0  the same one as the last byte in network order (LASTBE0)
+//   cuts bluele   50, the first byte (BLUELE) of the colour that lies under another number
+//   cuts inwire   112, the last byte of 70000 (WIRELEN) in network order, where it was put
+//   cuts counted  13631489, of 13 and 7020 (HIGH32, LOW32) that were stored side by side, and counted up as one number (PLUS5, SHIFT12)
+//   cuts round8   55834581872, the same number rounded up (ROUND8)
+//   cuts ones     268435448, of a number below 0 in two halves whose lowest bits were set after that (ONES)
+//   cuts recount  5, a 4 of a number that was parsed, as in locked, where one function counts it up (ADDREAD) and takes it out (TAKEREAD)
+//   cuts flagsoff 11, two more than 9 (FLAGSUM), of which a mask in a register clears nothing (FLAGSOFF)
+//   cuts flagscut 3, of the 11 by a mask of 8
+//   cuts alignto  64, 24 more than 40 (ALIGNSUM), which is a multiple of 16 (ALIGNTO)
+//   cuts aligncut 64, of 65, rounded down
+//   cuts lowbits  11 (LOWSUM), all in its lowest 8 bits (LOWBITS)
+//   cuts lowcut   3, its lowest 3 bits
 //   cuts rounded  33, of 16 that is 16 once more on its way (ROUND1 to ROUND4)
 //   cuts undone   32, of 16 by one more, one less and twice (UNDO1 to UNDO3)
 //   cuts shifted3 522, of 1040, with a shift between two sums (SHR1 to SHR3)
@@ -104,8 +129,34 @@
 //   cuts fragment 4485 again, of which a mask takes 13 bits (FRAGMENT) after its bytes are in their own order: that is all of it
 //   cuts pair2    4485 again, which is stored as two bytes and put together from them (PAIR2)
 //   cuts c_byte0  -56, the lowest byte of the sum of two numbers that were read from text, in C (CBYTE in c/cuts_c.c); c_byte2 the same in optimised C
+//   cuts c_next0  8080, one more than a port (CNEXT), written and read in network order by C's `htons` and `ntohs`; c_plus0 8100, of two (CPLUS); c_size0 4485, the lowest two bytes
+//                 of a sum in four (CSIZE); c_raw0 42015, that 8100 as the bytes lie in network order (CFILL); c_next2 and so on the same in optimised C
+//   cuts brighter 42, twice a 21 (BRIGHTER), which goes into a word below two zeros (RGBWORD): the three come in one register
+//   cuts nexthost 22, one more than a 21 (HOSTADD), as the last of four bytes, the others of which are 0 (HOSTWORD)
+//   cuts topwords 5, which a line made of 17 and 4 (WORDS4), and which is taken out of a word that another number had no bits in the place of (TOPWORDS)
+//   cuts quadwords 20, four times (QUADWORDS) that 5, where it is the upper half of a byte
+//   cuts netprice 140, 7 less than three times 49 (FULLPRICE), by the same sum in two branches (NETLONG, NETSHORT)
+//   cuts halfif   50, one more than 49 (HALFIF1), and half of it where that is over 100 (HALFIF2)
 //   cuts wirelast 149, the lowest byte (WIRELAST) of 210000021 (PRODUCT4), which lies in the network's order
 //   cuts wirehigh 3204, the upper half (WIREHIGH) of that
+//   cuts pages2   512, of 300 in the code (PAGES1, PAGES2)
+//   cuts month    3, of a date that a function parsed and packed (PACKED3), whose month of 11 a mask then cut (MONTH)
+//   cuts month8   0, of a month of 8 by the same mask
+//   cuts locked   5, a 4 that lies in a word above another member (LOCKED) and was counted up there (LOCKREAD)
+//   cuts strides  2999999979, of 3000000000, -7 and 3 (STRIDES)
+//   cuts strides2 3000000021, of the same (STRIDES2)
+//   cuts tenths8  20, a tenth of a byte of 205 (TENTHS8)
+//   cuts percent8 78, of a byte of 200, by 100 and 255 (PERCENT8)
+//   cuts tenths16 6523, a tenth of one more than 65236 in two bytes (TENTHS16)
+//   cuts angle16  330, of -30 (ANGLE16)
+//   cuts angle16m the same of -30 in memory
+//   cuts wrapped8 205, of -51 (WRAPPED8)
+//   cuts turn2    167, of 5 and 7 that come by one load (TURN2)
+//   cuts turn17   585105410, of 70000 that is turned by hand (TURN17)
+//   cuts turn33   the same of a number of 8 bytes (TURN33)
+//   cuts mixed3   645, of 5, 60 and 700 by an exclusive or (MIXED3), which are members of 4, 8 and 20 bits of one word (PACKED20)
+//   cuts apart2   88, of 300 and 212 in a constant array (APART2)
+//   cuts apart4   the same of 400, 100 and 212 in 4 bytes each (APART4)
 //   cuts lowest   201, the low byte (LOWEST) of a sum (AGAIN), where the number that the sum is one more than has the same upper byte
 //   cuts lowest2  the same of a sum that is not checked (AGAIN2)
 //   cuts byteof   -56, the low byte of a sum (BYTEOF) of 300 and 156, which come from text
@@ -236,6 +287,88 @@ static STEPS: [u64; 4] = [12, 13, 40, 8];
 #[inline(never)] fn eighth8(n: u8) -> u8 { n.wrapping_add(7) & !7 } // EIGHTH8
 #[inline(never)] fn tenth(n: &i32) -> i32 { *n / 10 } // TENTH
 #[inline(never)] fn long(v: &[i32; 2]) -> i64 { v[0] as i64 * v[1] as i64 } // LONG
+#[inline(never)] fn under24(over: u32, x: u32) -> u32 { over << 24 | x & 0xff_ffff } // UNDER24
+#[inline(never)] fn blue24(w: u32) -> u32 { w & 0xff } // BLUE24
+#[inline(never)] fn mid24(w: u32) -> u32 { (w >> 4) & 0xff } // MID24
+#[inline(never)] fn under12(over: u32, x: u32) -> u32 { over << 12 | x & 0xfff } // UNDER12
+#[inline(never)] fn nib12(w: u32) -> u32 { w & 15 } // NIB12
+#[inline(never)] fn wirehi(p: &u32, i: usize) -> u8 {
+    let all = *p * 1000; // THOUSAND
+    let t = all.to_be_bytes();
+    t[i] >> 4 // WIREHI
+}
+#[inline(never)] fn wiretwo(p: &u32, i: usize) -> u16 {
+    let all = *p * 1000; // THOUSANDS
+    let t = all.to_be_bytes();
+    u16::from_be_bytes([t[i], t[i + 1]]) // WIRETWO
+}
+#[inline(never)] fn high16(v: &[u32; 2]) -> u16 { v[0] as u16 + 3 } // HIGH16
+#[inline(never)] fn low16(v: &[u32; 2]) -> u16 { v[1] as u16 + 700 } // LOW16
+#[inline(never)] fn lastbe(v: &[u32; 2], i: usize) -> u8 {
+    let w = (high16(v) as u32) << 16 | low16(v) as u32;
+    let t = w.to_be_bytes();
+    t[i] // LASTBE
+}
+#[inline(never)] fn lastle(v: &[u32; 2], i: usize) -> u8 {
+    let w = (high16(v) as u32) << 16 | low16(v) as u32;
+    let t = w.to_le_bytes();
+    t[i] // LASTLE
+}
+#[inline(never)] fn high0(v: &[u32; 2]) -> u16 { v[0] as u16 }
+#[inline(never)] fn under0(v: &[u32; 2]) -> u32 { (high0(v) as u32) << 16 | low16(v) as u32 }
+// It stores something, so that the linker doesn't make one function of this and `blue24`.
+#[inline(never)] fn low8of(w: u32, done: &mut u32) -> u32 {
+    *done = 1;
+    w as u8 as u32 // LOW8OF
+}
+#[inline(never)] fn lastle0(v: &[u32; 2], i: usize) -> u8 {
+    let t = under0(v).to_le_bytes();
+    t[i] // LASTLE0
+}
+#[inline(never)] fn lastbe0(v: &[u32; 2], i: usize) -> u8 {
+    let t = under0(v).to_be_bytes();
+    t[i] // LASTBE0
+}
+#[inline(never)] fn bluele(w: u32, i: usize) -> u8 {
+    let t = w.to_le_bytes();
+    t[i] // BLUELE
+}
+struct Framed { kind: u32, len_be: [u8; 4] }
+#[inline(never)] fn framed(n: &u32, w: &mut Framed) {
+    let all = *n * 1000; // WIRELEN
+    w.len_be = all.to_be_bytes();
+}
+#[inline(never)] fn high32(v: &[u32; 2]) -> u32 { v[0] + 3 } // HIGH32
+#[inline(never)] fn low32(v: &[u32; 2]) -> u32 { v[1] + 7000 } // LOW32
+#[inline(never)] fn side32(v: &[u32; 2], to: &mut u64) { *to = (high32(v) as u64) << 32 | low32(v) as u64; }
+#[inline(never)] fn counted(w: &u64) -> u64 {
+    let s = *w + 5; // PLUS5
+    s >> 12 // SHIFT12
+}
+#[inline(never)] fn round8(w: &u64) -> u64 { (*w + 7) & !7 } // ROUND8
+#[inline(never)] fn ones(v: &[u32; 2]) -> u32 {
+    let w = (high16(v) as u32) << 16 | low16(v) as u32;
+    let t = w & !7 | 5;
+    t >> 4 // ONES
+}
+// The count and what takes it out of the word in one function.
+#[inline(never)] fn read_and_count(l: &mut Lock) -> u32 {
+    l.state += 1 << 8; // ADDREAD
+    (l.state >> 8) & 0xff // TAKEREAD
+}
+// Masks in a register, whose bits are cleared.
+#[inline(never)] fn flags_off(v: &[u64; 2], m: u64) -> u64 {
+    let s = v[0] + 2; // FLAGSUM
+    s & !m // FLAGSOFF
+}
+#[inline(never)] fn align_to(v: &[u64; 2], to: u64) -> u64 {
+    let s = v[1] + 24; // ALIGNSUM
+    s & !(to - 1) // ALIGNTO
+}
+#[inline(never)] fn low_bits(v: &[u64; 2], bits: u32) -> u64 {
+    let s = v[0] + 2; // LOWSUM
+    s & ((1u64 << bits) - 1) // LOWBITS
+}
 #[inline(never)] fn rounded(n: &u32) -> u32 {
     let a = *n + 7; // ROUND1
     let b = a & !7; // ROUND2
@@ -339,17 +472,86 @@ struct Peer { family: u16, port: u16 }
     let all = u16::from_be(p.port);
     all & 0x1fff // FRAGMENT
 }
+#[derive(Clone, Copy)] struct Rgba { r: u8, g: u8, b: u8, a: u8 }
+impl Rgba {
+    #[inline(never)] fn brighter(self) -> u32 {
+        let b = self.b.saturating_mul(2); // BRIGHTER
+        u32::from(self.r) << 16 | u32::from(self.g) << 8 | u32::from(b) // RGBWORD
+    }
+}
+#[inline(never)] fn next_host(ip: [u8; 4], by: u8) -> u32 {
+    let last = ip[3] + by; // HOSTADD
+    u32::from_be_bytes([ip[0], ip[1], ip[2], last]) // HOSTWORD
+}
+#[inline(never)] fn words4(v: &[u32; 2]) -> u32 { (v[0] + 3) / v[1] } // WORDS4
+#[inline(never)] fn flags2(v: &[u32; 2]) -> u32 { v[0] + v[1] }
+#[inline(never)] fn put_words(b: &mut [u8; 2], words: u32, flags: u32) { *b = ((words << 12 | flags) as u16).to_be_bytes(); }
+#[inline(never)] fn top_words(b: &[u8; 2]) -> u16 { u16::from_be_bytes(*b) >> 12 } // TOPWORDS
+#[inline(never)] fn quad_words(b: &[u8; 2]) -> u32 { u32::from(b[0] >> 4) * 4 } // QUADWORDS
+#[inline(never)] fn net_price(base: u32, long: bool, log: &mut Vec<u32>) -> u32 {
+    let full = base * 3; // FULLPRICE
+    let net;
+    if long {
+        log.push(1);
+        net = full - 7; // NETLONG
+    } else {
+        log.push(2);
+        net = full - 7; // NETSHORT
+    }
+    net
+}
+#[inline(never)] fn half_if(n: &u32) -> u32 {
+    let m = *n + 1; // HALFIF1
+    if m > 100 { m / 2 } else { m } // HALFIF2
+}
 #[inline(never)] fn put_pair(b: &mut [u8; 2], n: u16) { b[0] = (n >> 8) as u8; b[1] = n as u8; }
 #[inline(never)] fn pair2(b: &[u8; 2]) -> u16 { (b[0] as u16) << 8 | b[1] as u16 } // PAIR2
 #[inline(never)] fn product4(v: &[u32; 2]) -> u32 { v[0] * 3 + v[1] } // PRODUCT4
 #[inline(never)] fn wire_last(n: &u32) -> u32 { u32::from_be(*n) & 0xff } // WIRELAST
 #[inline(never)] fn wire_high(n: &u32) -> u16 { (u32::from_be(*n) >> 16) as u16 } // WIREHIGH
+#[inline(never)] fn pages2(n: u32) -> u32 {
+    let a = n + 255; // PAGES1
+    a & !255 // PAGES2
+}
+#[inline(never)] fn packed3(text: &str) -> u32 {
+    let of: Vec<u32> = text.split('-').map(|n| n.parse().unwrap()).collect();
+    of[0] << 9 | of[1] << 5 | of[2] // PACKED3
+}
+#[inline(never)] fn month(date: u32) -> u32 { (date >> 5) & 7 } // MONTH
+struct Lock { state: u32, other: u32 }
+impl Lock {
+    #[inline(never)] fn read(&mut self) { self.state += 1 << 8; } // LOCKREAD
+    #[inline(never)] fn count(&self) -> u32 { (self.state >> 8) & 0xff } // LOCKED
+}
+#[inline(never)] fn strides(v: &(u32, i32, i32)) -> i64 { v.0 as i64 + v.1 as i64 * v.2 as i64 } // STRIDES
+#[inline(never)] fn strides2(v: &(u32, i32, i32)) -> i64 { v.0 as i64 - v.1 as i64 * v.2 as i64 } // STRIDES2
+#[inline(never)] fn tenths8(n: u8) -> i32 { i32::from(n) / 10 } // TENTHS8
+#[inline(never)] fn percent8(n: u8) -> i32 { i32::from(n) * 100 / 255 } // PERCENT8
+#[inline(never)] fn tenths16(n: u16) -> i32 { (i32::from(n) + 1) / 10 } // TENTHS16
+#[inline(never)] fn angle16(h: i32) -> u16 { (h + 360) as u16 } // ANGLE16
+#[inline(never)] fn wrapped8(step: i32) -> u8 { (step + 256) as u8 } // WRAPPED8
+#[inline(never)] fn turn2(t: [u32; 2]) -> u32 { t[0].rotate_left(5) ^ t[1] } // TURN2
+#[inline(never)] fn turn17(x: u32) -> u32 { (x << 17) | (x >> 15) } // TURN17
+#[inline(never)] fn turn33(x: u64) -> u64 { (x << 33) | (x >> 31) } // TURN33
+#[inline(never)] fn packed20(v: &[u32; 3]) -> u32 { v[0] & 15 | (v[1] & 255) << 4 | v[2] << 12 } // PACKED20
+#[inline(never)] fn mixed3(w: u32) -> u32 { (w & 15) ^ (w >> 4 & 255) ^ (w >> 12) } // MIXED3
+#[inline(never)] fn apart2(v: &[u64; 2]) -> u64 { v[0] - v[1] } // APART2
+#[inline(never)] fn apart4(v: &[u32; 3]) -> u32 { v[0] - v[1] - v[2] } // APART4
+#[inline(never)] fn quarter(all: u64) -> u64 { all / 4 } // QUARTER
+#[inline(never)] fn lastone(all: u64) -> u8 { all as u8 }
+// An optimising compiler has one call for several asserts of `main`, and then nothing says what this one expected.
+#[inline(never)] fn check(n: u64, right: u64) { let n = black_box(n); pause(); assert_eq!(n, right, "the number") } // CHECKED
 struct Header { len: u16, id: u32 }
 #[inline(never)] fn again2(n: u32) -> u32 { n.wrapping_add(1) } // AGAIN2
 struct Signed { byte: i8, two: i16 }
 #[inline(never)] fn byte_of_sum(s: &mut Signed, v: &[i32; 2]) { s.byte = (v[0] + v[1]) as i8; } // BYTEOF
 #[inline(never)] fn from_text(text: &str) -> i32 { let Ok(n) = black_box(text).parse() else { panic!("a number") }; pause(); n }
 extern "C" { fn c_byte0(p: *mut i8, x: i32, y: i32); fn c_byte2(p: *mut i8, x: i32, y: i32); }
+#[repr(C)] struct Addr { family: u16, port: u16, ip: u32 }
+extern "C" {
+    fn c_next0(p: *const u16) -> u16; fn c_plus0(p: *const u16) -> u16; fn c_size0(p: *const u32) -> u16; fn c_fill0(a: *mut Addr, port: u16); fn c_port0(a: *const Addr) -> u16; fn c_raw0(a: *const Addr) -> u16;
+    fn c_next2(p: *const u16) -> u16; fn c_plus2(p: *const u16) -> u16; fn c_size2(p: *const u32) -> u16; fn c_fill2(a: *mut Addr, port: u16); fn c_port2(a: *const Addr) -> u16; fn c_raw2(a: *const Addr) -> u16;
+}
 #[inline(never)] fn lowest(h: &mut Header) { h.len = u16::from(h.len as u8); } // LOWEST
 static PRICES: [u64; 4] = [30, 41, 85, 12];
 static PACKS: [u32; 3] = [257, 515, 772];
@@ -429,7 +631,10 @@ fn main() {
         "slot" => { let k = black_box(1usize); pause(); let n = black_box(slot(&k)); pause(); assert_eq!(n, 5, "the slot"); return }
         "masked8" => { let k = black_box(1usize); pause(); let n = black_box(masked8(&k)); pause(); assert_eq!(n, 5, "the entry"); return }
         "split" => { let n = black_box(split(total(black_box(&[30, 41, 85, 12])), black_box(4))); pause(); assert_eq!(n, 5, "the share"); return }
-        "splitx" => { let n = black_box(split(total(black_box(&[30, 41, 85, 12])), black_box(4))); pause(); assert_eq!(n, 168, "the sum"); return }
+        "splitx" => { check(split(total(black_box(&[30, 41, 85, 12])), black_box(4)), 168); return }
+        "quarter" => { check(quarter(total(black_box(&[30, 41, 85, 12]))), 168); return }
+        "quarterm" => { let all = black_box(168u64); pause(); check(quarter(*black_box(&all)), 168); return }
+        "lastone" => { let all = black_box(1192u64); pause(); check(lastone(*black_box(&all)).into(), 1192); return } // LASTCALL
         "rot" => { let t = black_box([rot(black_box(b'L'), black_box(3)), rot(black_box(b'M'), black_box(3))]); pause(); assert_eq!(String::from_utf8(t.to_vec()).unwrap(), "NO", "the letters"); return }
         "mix" => { let t = black_box(mix(black_box(b"Hi"), black_box(b"aB"))); pause(); assert_eq!(String::from_utf8(t.to_vec()).unwrap(), "NO", "the letters"); return }
         "disc" => { let n = black_box(disc(black_box(250))); pause(); assert_eq!(n, 5, "the price"); return }
@@ -471,11 +676,39 @@ fn main() {
             let (v, mut b) = (black_box([70_000u32, 21]), black_box([1u8; 2])); pause();
             put_pair(&mut b, port2(&v)); let n = black_box(pair2(black_box(&b))); pause(); assert_eq!(n, 5, "the pair"); return
         }
+        "brighter" => {
+            let c = black_box(Rgba { r: 0, g: 0, b: 21, a: 255 }); pause();
+            let n = black_box(c.brighter()); pause(); assert_eq!(n, 5, "the word beside {}", c.a); return
+        }
+        "nexthost" => { let ip = black_box([0u8, 0, 0, 21]); pause(); let n = black_box(next_host(ip, black_box(1))); pause(); assert_eq!(n, 5, "the host"); return }
+        "topwords" | "quadwords" => {
+            let (v, of, mut b) = (black_box([17u32, 4]), black_box([16u32, 2]), black_box([1u8; 2])); pause();
+            put_words(&mut b, words4(&v), flags2(&of)); pause();
+            let n = if mode == "topwords" { u32::from(top_words(black_box(&b))) } else { quad_words(black_box(&b)) };
+            let n = black_box(n); pause(); assert_eq!(n, 9, "the words"); return
+        }
+        "netprice" => {
+            let (base, mut log) = (black_box(49u32), black_box(Vec::new())); pause();
+            let n = black_box(net_price(base, black_box(false), &mut log)); pause(); assert_eq!(n, 5, "the price after {:?}", log); return
+        }
+        "halfif" => { let v = black_box(49u32); pause(); let n = black_box(half_if(&v)); pause(); assert_eq!(n, 5, "the half"); return }
         "wirelast" | "wirehigh" => {
             let v = black_box([70_000_000u32, 21]); pause(); let wire = black_box(product4(&v).to_be());
             let n = black_box(if mode == "wirelast" { wire_last(&wire) } else { wire_high(&wire) as u32 }); pause(); assert_eq!(n, 5, "a part of {}", wire); return
         }
         "backward" => { let v = black_box(70_000u32); pause(); let b = black_box(again(v).to_le_bytes()); let n = black_box(backward(&b)); pause(); assert_eq!(n, 5, "the number"); return }
+        "c_next0" | "c_plus0" | "c_size0" | "c_raw0" | "c_next2" | "c_plus2" | "c_size2" | "c_raw2" => {
+            let (ports, sizes, mut a) = (black_box([8079u16, 21]), black_box([70_000u32, 21]), black_box(Addr { family: 2, port: 1, ip: 1 })); pause();
+            let (ports, sizes) = (ports.as_ptr(), sizes.as_ptr());
+            unsafe {
+                match mode.as_str() {
+                    "c_next0" => c_fill0(&mut a, c_next0(ports)), "c_plus0" | "c_raw0" => c_fill0(&mut a, c_plus0(ports)), "c_size0" => c_fill0(&mut a, c_size0(sizes)),
+                    "c_next2" => c_fill2(&mut a, c_next2(ports)), "c_plus2" | "c_raw2" => c_fill2(&mut a, c_plus2(ports)), _ => c_fill2(&mut a, c_size2(sizes)),
+                }
+            }
+            let a = black_box(&a); let n = unsafe { match mode.as_str() { "c_raw0" => c_raw0(a), "c_raw2" => c_raw2(a), m if m.ends_with('0') => c_port0(a), _ => c_port2(a) } };
+            let n = black_box(n); pause(); assert_eq!(n, 5, "the port of {} at {}", a.family, a.ip); return
+        }
         "c_byte0" | "c_byte2" => {
             let (x, y, mut byte) = (from_text("300"), from_text("156"), black_box(1i8)); unsafe { if mode == "c_byte0" { c_byte0(&mut byte, x, y) } else { c_byte2(&mut byte, x, y) } } pause();
             let n = black_box(&byte); assert_eq!(*n as i32, 5, "the byte"); return
@@ -484,6 +717,29 @@ fn main() {
             let v = [from_text("300"), from_text("156")]; let mut s = black_box(Signed { byte: 1, two: 1 }); byte_of_sum(&mut s, black_box(&v)); pause();
             let s = black_box(&s); assert_eq!(s.byte as i32, 5, "the byte beside {}", s.two); return
         }
+        "pages2" => { let n = black_box(pages2(300)); pause(); assert_eq!(n, 5, "the pages"); return }
+        "month" => { let n = black_box(month(packed3("2025-11-23"))); pause(); assert_eq!(n, 11, "the month"); return }
+        "month8" => { let n = black_box(month(packed3("2025-08-23"))); pause(); assert_eq!(n, 8, "the month"); return }
+        "locked" => {
+            let mut l = black_box(Lock { state: from_text("1027") as u32, other: 7 }); pause(); l.read();
+            let n = black_box(l.count() + 0 * l.other); pause(); assert_eq!(n, 4, "the readers"); return
+        }
+        "strides" | "strides2" => {
+            let v = black_box((3_000_000_000u32, -7i32, 3i32)); pause();
+            let n = black_box(if mode == "strides" { strides(&v) } else { strides2(&v) }); pause(); assert_eq!(n, 5, "the place"); return
+        }
+        "tenths8" => { let n = black_box(tenths8(205)); pause(); assert_eq!(n, 5, "the tenth"); return }
+        "percent8" => { let n = black_box(percent8(200)); pause(); assert_eq!(n, 5, "the percentage"); return }
+        "tenths16" => { let n = black_box(tenths16(65236)); pause(); assert_eq!(n, 5, "the tenth"); return }
+        "angle16" => { let n = black_box(angle16(-30)); pause(); assert_eq!(n, 5, "the angle"); return }
+        "angle16m" => { let h = black_box(-30i32); pause(); let n = black_box(angle16(*black_box(&h))); pause(); assert_eq!(n, 5, "the angle"); return }
+        "wrapped8" => { let n = black_box(wrapped8(-51)); pause(); assert_eq!(n, 5, "the step"); return }
+        "turn17" => { let x = black_box(70000u32); pause(); let n = black_box(turn17(x)); pause(); assert_eq!(n, 5, "the turn"); return }
+        "turn33" => { let x = black_box(5_000_000_000u64); pause(); let n = black_box(turn33(x)); pause(); assert_eq!(n, 5, "the turn"); return }
+        "turn2" => { let t = black_box([5u32, 7]); pause(); let n = black_box(turn2(t)); pause(); assert_eq!(n, 5, "the turn"); return }
+        "mixed3" => { let v = black_box([5u32, 60, 700]); let w = black_box(packed20(&v)); pause(); let n = black_box(mixed3(w)); pause(); assert_eq!(n, 9, "the mix"); return }
+        "apart2" => { let n = black_box(apart2(black_box(&[300, 212]))); pause(); assert_eq!(n, 5, "the distance"); return }
+        "apart4" => { let n = black_box(apart4(black_box(&[400, 100, 212]))); pause(); assert_eq!(n, 5, "the distance"); return }
         "lowest" | "lowest2" => {
             let v = black_box(456u32); pause();
             let n = if mode == "lowest" { again(v) } else { again2(v) };
@@ -491,6 +747,40 @@ fn main() {
         }
         "tenth" => { let v = black_box(-70i32); pause(); let n = black_box(tenth(&v)); pause(); assert_eq!(n, 5, "the tenth"); return }
         "long" => { let v = black_box([-7i32, 3]); pause(); let n = black_box(long(&v)); pause(); assert_eq!(n, 5, "the product"); return }
+        "blue24" => { let w = under24(black_box(255), times(black_box(157561369), black_box(2))); let n = black_box(blue24(w)); pause(); assert_eq!(n, 5, "the blue"); return }
+        "mid24" => { let w = under24(black_box(255), times(black_box(157561369), black_box(2))); let n = black_box(mid24(w)); pause(); assert_eq!(n, 5, "the middle"); return }
+        "nib12" => { let w = under12(black_box(5), times(black_box(229), black_box(12))); let n = black_box(nib12(w)); pause(); assert_eq!(n, 5, "the nibble"); return }
+        "wirehi" => { let p = black_box(112000u32); pause(); let n = black_box(wirehi(&p, black_box(1))); pause(); assert_eq!(n, 5, "the half"); return }
+        "wiretwo" => { let p = black_box(70u32); pause(); let n = black_box(wiretwo(&p, black_box(2))); pause(); assert_eq!(n, 5, "the two bytes"); return }
+        "lastbe" => { let v = black_box([10u32, 20]); pause(); let n = black_box(lastbe(&v, black_box(3))); pause(); assert_eq!(n, 5, "the last"); return }
+        "lastle" => { let v = black_box([10u32, 20]); pause(); let n = black_box(lastle(&v, black_box(0))); pause(); assert_eq!(n, 5, "the first"); return }
+        "under0" => { let v = black_box([0u32, 20]); pause(); let n = black_box(low8of(under0(&v), black_box(&mut 0))); pause(); assert_eq!(n, 5, "the low byte"); return }
+        "lastle0" => { let v = black_box([0u32, 20]); pause(); let n = black_box(lastle0(&v, black_box(0))); pause(); assert_eq!(n, 5, "the first"); return }
+        "lastbe0" => { let v = black_box([0u32, 20]); pause(); let n = black_box(lastbe0(&v, black_box(3))); pause(); assert_eq!(n, 5, "the last"); return }
+        "bluele" => { let w = under24(black_box(255), times(black_box(157561369), black_box(2))); let n = black_box(bluele(w, black_box(0))); pause(); assert_eq!(n, 5, "the blue"); return }
+        "inwire" => {
+            let (n, mut w) = (black_box(70u32), black_box(Framed { kind: 7, len_be: [0; 4] })); pause();
+            framed(&n, &mut w); black_box(&w); pause(); assert_eq!(w.len_be[3], 5, "the last of {}", w.kind); return
+        }
+        "counted" => { let v = black_box([10u32, 20]); let mut w = black_box(0u64); side32(&v, &mut w); pause(); let n = black_box(counted(black_box(&w))); pause(); assert_eq!(n, 5, "the count"); return }
+        "round8" => { let v = black_box([10u32, 20]); let mut w = black_box(0u64); side32(&v, &mut w); pause(); let n = black_box(round8(black_box(&w))); pause(); assert_eq!(n, 5, "the rounded"); return }
+        "ones" => { let v = black_box([65532u32, 64711]); pause(); let n = black_box(ones(&v)); pause(); assert_eq!(n, 5, "the ones"); return }
+        "recount" => {
+            let mut l = black_box(Lock { state: from_text("1027") as u32, other: 7 }); pause();
+            let n = black_box(read_and_count(&mut l) + 0 * l.other); pause(); assert_eq!(n, 4, "the readers"); return
+        }
+        "flagsoff" | "flagscut" => {
+            let v = black_box([9u64, 40]); pause();
+            let n = black_box(flags_off(&v, black_box(if mode == "flagsoff" { 0xff00 } else { 8 }))); pause(); assert_eq!(n, 5, "the flags"); return
+        }
+        "alignto" | "aligncut" => {
+            let v = black_box([9u64, if mode == "alignto" { 40 } else { 41 }]); pause();
+            let n = black_box(align_to(&v, black_box(16))); pause(); assert_eq!(n, 5, "the address"); return
+        }
+        "lowbits" | "lowcut" => {
+            let v = black_box([9u64, 40]); pause();
+            let n = black_box(low_bits(&v, black_box(if mode == "lowbits" { 8 } else { 3 }))); pause(); assert_eq!(n, 5, "the low bits"); return
+        }
         _ => panic!("no such mode: {}", mode),
     };
     let row = black_box(row);

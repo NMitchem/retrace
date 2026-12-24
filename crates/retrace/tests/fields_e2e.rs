@@ -1009,6 +1009,58 @@ fn a_number_that_a_long_product_read_has_its_sign() {
     }
 }
 
+/// A number that lies under another one has as many bits as came there with those that are followed: 24 of a colour, and 12 of a page's. Its lowest 8 or 16 bits are no
+/// number of the program's: 50 was said to be the low byte of 25650, and 12 to be of 188.
+#[test]
+fn a_number_under_another_one_is_shown_with_all_of_its_bits() {
+    for (build, program) in BOTH_CUTS {
+        // A debug build shifts the word down for the 67 first, and what that leaves is no number of the program's.
+        for (mode, said, marker) in [("blue24", "50 is the low byte of 13132850 at ", "BLUE24"), ("nib12", "12 is bits 0 to 3 of 2748 at ", "NIB12"), ("mid24", "67 is bits 4 to 11 of 13132850 at ", "MID24")] {
+            let Some(a) = explained(program, mode) else { return };
+            assert_eq!(a.line_said(said), marker_line(CUTS, marker), "{mode} {build}: {}", a.text());
+        }
+    }
+}
+
+/// Less or more than one byte of a number in network order, and a byte of the lower of two numbers that were put side by side: the line that made the number made none of them.
+#[test]
+fn bits_of_a_number_are_not_said_to_be_computed_where_the_number_was() {
+    for (build, program) in BOTH_CUTS {
+        for (mode, value, number, from, marker) in [("wirehi", "10", "112000000", "112000", "THOUSAND"), ("wiretwo", "4464", "70000", "70", "THOUSANDS"), ("lastbe", "208", "720", "20", "LOW16"), ("lastle", "208", "720", "20", "LOW16"),
+                                                    ("under0", "208", "720", "20", "LOW16"), ("lastle0", "208", "720", "20", "LOW16"), ("lastbe0", "208", "720", "20", "LOW16"), ("inwire", "112", "70000", "70", "WIRELEN")] {
+            let Some(a) = explained(program, mode) else { return };
+            assert!(!a.text().contains(&format!("retrace:   {value} was computed from {from}")), "{mode} {build}: {}", a.text());
+            assert_eq!(a.steps()[0], format!("part {value}"), "{mode} {build}: {}", a.text());
+            assert_eq!(a.line_said(&format!("{number} was computed from ")), marker_line(CUTS, marker), "{mode} {build}: {}", a.text());
+        }
+        // The line that took it out is named, by a cast or by a load, whatever lies above the number, a 0 or 255.
+        for (mode, said, marker) in [("under0", "208 is the low byte of 720 at ", "LOW8OF"), ("lastle0", "208 is the low byte of 720 at ", "LASTLE0"),
+                                     ("lastbe0", "208 is the low byte of 720 at ", "LASTBE0"), ("lastbe", "208 is the low byte of 720 at ", "LASTBE"), ("bluele", "50 is the low byte of 13132850 at ", "BLUELE")] {
+            let Some(a) = explained(program, mode) else { return };
+            // An optimised build has the load of `t[i]`, the last thing that the function does, on the line that ends the function.
+            let (line, load) = (marker_line(CUTS, marker), marker != "LOW8OF");
+            assert!(a.line_said(said) == line || build == "optimised" && load && a.line_said(said) == line + 1, "{mode} {build}: {}", a.text());
+        }
+    }
+}
+
+/// Two numbers that were put side by side and stored are one from there on, for what reads and calculates with them as one: the line that counted it up made 55834581873, and
+/// not a part of it.
+#[test]
+fn a_number_that_was_stored_in_two_halves_is_one_when_it_is_read() {
+    let line = |marker| marker_line(CUTS, marker);
+    for (build, program) in BOTH_CUTS {
+        let Some(a) = explained(program, "counted") else { return };
+        assert_eq!(a.line_said("13631489 is bits 12 to 63 of 55834581873 at "), line("SHIFT12"), "{build}: {}", a.text());
+        assert_eq!(a.line_said("55834581873 was computed from 55834581868 at "), line("PLUS5"), "{build}: {}", a.text());
+        // Bits across the edge of two numbers are of neither, though the lower one, 65411, is below 0 in 2 bytes and the upper one has ones alone.
+        let Some(a) = explained(program, "ones") else { return };
+        assert!(!a.text().contains("268435448 is bits 4 to 31 of 65411"), "{build}: {}", a.text());
+        let Some(a) = explained(program, "round8") else { return };
+        assert_eq!(a.line_said("55834581872 was computed from 55834581868 at "), line("ROUND8"), "{build}: {}", a.text());
+    }
+}
+
 /// In a debug build the constants are the program's, and all of them are listed: a divisor of 4, which the code shifts by, too; and a number that was calculated with is named
 /// whole, whatever a mask left of the result. An optimised build has numbers of the compiler's, and gets the line without them.
 #[test]
@@ -1070,8 +1122,8 @@ fn the_last_line_that_changed_a_number_is_said() {
     for (mode, start, marker) in [("thrice", "72 was computed from 9 at ", "THRICE"), ("shrunk", "-86 was computed from the byte 70 at ", "SHRUNK"), ("rounded", "33 was computed from 16 at ", "ROUND4"),
                                   ("undone", "32 was computed from 16 at ", "UNDO3"), ("shifted3", "522 was computed from 1040 at ", "SHR3"), ("cast3", "-172 was computed from the byte 70 at ", "CAST3"),
                                   ("div3", "17 was computed from 70 at ", "DIV3"), ("sum3", "134 was computed from 20 at ", "SUM3"), ("even3", "18 was computed from ", "EVEN3"),
-                                  ("roundup1", "9 was computed from 1 at ", "ROUNDUP3"), ("forked3", "345 was computed from 300 at ", "FORKED3"),
-                                  ("halved3", "30 was computed from ", "HALVED3"), 
+                                  ("roundup1", "9 was computed from 1 at ", "ROUNDUP3"), ("pages2", "512 was computed from 300 at ", "PAGES2"), ("forked3", "345 was computed from 300 at ", "FORKED3"),
+                                  ("halved3", "30 was computed from ", "HALVED3"), ("halfup8", "8 was computed from ", "HALFUP2"), ("halfneg", "4294967288 was computed from -24 at ", "HALFNEG2"),
                                   ("unsigned3", "424 was computed from 205 (-51 as i8) at ", "UNSIGNED3"), ("masked3", "135 was computed from ", "MASKED3"), ("narrow3", "90 was computed from ", "NARROW3"),
                                   ("narrow64", "16 was computed from ", "NARROW643")] {
         let Some(a) = explained(retrace_guest::CUTS, mode) else { return };
@@ -1104,15 +1156,164 @@ fn the_last_line_that_changed_a_number_is_said() {
     for (build, program) in BOTH_CUTS {
         for (mode, start, marker) in [("port2", "4485 was computed from 2 values at ", "PORT2"), ("port1", "4465 was computed from ", "PORT1"), ("fragment", "4485 was computed from 2 values at ", "PORT2"),
                                         ("pair2", "4485 was computed from 2 values at ", "PORT2"), ("wirelast", "149 was computed from 2 values at ", "WIRELAST"),
-                                        ("wirehigh", "3204 was computed from 2 values at ", "WIREHIGH")] {
+                                        ("wirehigh", "3204 was computed from 2 values at ", "WIREHIGH"), ("brighter", "42 was computed from 3 values at ", "RGBWORD"),
+                                        ("nexthost", "22 was computed from ", "HOSTWORD"), ("halfif", "50 was computed from 49 at ", "HALFIF1")] {
             let Some(a) = explained(program, mode) else { return };
             assert_eq!(a.line_said(start), line(marker), "{mode} {build}: {}", a.text());
         }
     }
 }
 
+/// A mask in a register that clears nothing left the number as it was, and the line of the sum made it. Where it clears something, the line of the mask did.
+#[test]
+fn a_mask_that_cleared_nothing_made_no_number() {
+    for (build, program) in BOTH_CUTS {
+        for (mode, value, marker) in [("flagsoff", 11, "FLAGSUM"), ("flagscut", 3, "FLAGSOFF"), ("alignto", 64, "ALIGNSUM"), ("aligncut", 64, "ALIGNTO"),
+                                      ("lowbits", 11, "LOWSUM"), ("lowcut", 3, "LOWBITS")] {
+            let Some(a) = explained(program, mode) else { return };
+            assert_eq!(a.line_said(&format!("{value} ")), marker_line(CUTS, marker), "{mode} {build}: {}", a.text());
+        }
+    }
+}
+
+/// What a number was put beside in a word has no part in it: 17 and 4 made the 5 that another number, 18, lies below, and that is read back out of the upper half of a byte.
+#[test]
+fn a_number_is_not_made_of_what_it_was_put_beside() {
+    for (build, program) in BOTH_CUTS {
+        let Some(a) = explained(program, "brighter") else { return };
+        assert_eq!(a.steps()[0], "computed 42 from 0, 0, 21", "{build}: {}", a.text());
+        assert!(!a.text().contains("4279566336"), "the members of a struct as one number: {build}: {}", a.text());
+        for (mode, said) in [("topwords", "topwords"), ("quadwords", "20 was computed from 5, bits 4 to 7 of 80, at ")] {
+            let Some(a) = explained(program, mode) else { return };
+            if mode == "quadwords" { assert_eq!(a.line_said(said), marker_line(CUTS, "QUADWORDS"), "{build}: {}", a.text()); }
+            assert_eq!(sorted(a.steps().iter().find(|s| s.starts_with("computed 5 ")).unwrap()), sorted("computed 5 from 17, 4"), "{mode} {build}: {}", a.text());
+            assert_eq!(a.line_said("5 was computed from 2 values at "), marker_line(CUTS, "WORDS4"), "{mode} {build}: {}", a.text());
+        }
+    }
+}
+
+/// One instruction of an optimised build stands for the same sum in two branches, and has no line. The one before it made another number.
+#[test]
+fn a_step_without_a_line_has_not_that_of_the_step_before() {
+    let line = |marker| marker_line(CUTS, marker);
+    let Some(a) = explained(retrace_guest::CUTS_O, "netprice") else { return };
+    assert!(a.text.iter().any(|l| l.starts_with("retrace:   140 was computed from 49") && l.ends_with(" in cuts::net_price")), "{}", a.text());
+    let Some(a) = explained(retrace_guest::CUTS, "netprice") else { return };
+    assert_eq!(a.line_said("140 was computed from 49 at "), line("NETSHORT"), "{}", a.text());
+}
+
+/// A mask that left out a bit of the month made the value, and not the line that had put the month in the date.
+#[test]
+fn a_value_was_made_on_the_line_that_cut_it() {
+    let Some(a) = explained(retrace_guest::CUTS, "month") else { return };
+    assert_eq!(a.line_said("3 was computed from "), marker_line(CUTS, "MONTH"), "{}", a.text());
+    // Of a month of 8 it leaves 0.
+    let Some(a) = explained(retrace_guest::CUTS, "month8") else { return };
+    assert_eq!(a.line_said("0 was computed from "), marker_line(CUTS, "MONTH"), "{}", a.text());
+    // A count that lies above another member was made by the line that counted it up there, and the one that takes it out makes nothing.
+    let Some(a) = explained(retrace_guest::CUTS, "locked") else { return };
+    assert_eq!(a.line_said("5 was computed from 4, bits 8 to 15 of 1027, at "), marker_line(CUTS, "LOCKREAD"), "{}", a.text());
+    let Some(a) = explained(retrace_guest::CUTS_O, "locked") else { return };
+    assert_eq!((a.line_said("5 is bits 8 to 31 of 1283 at "), a.line_said("1283 was computed from 1027 at ")), (marker_line(CUTS, "LOCKED"), marker_line(CUTS, "LOCKREAD")), "{}", a.text());
+    // Its word is one number, and the 4 is some bits of that: it was not calculated where the text was parsed.
+    for (build, program, mode, counted) in [("debug", retrace_guest::CUTS, "locked", "LOCKREAD"), ("optimised", retrace_guest::CUTS_O, "locked", "LOCKREAD"),
+                                            ("debug", retrace_guest::CUTS, "recount", "ADDREAD"), ("optimised", retrace_guest::CUTS_O, "recount", "ADDREAD")] {
+        let Some(a) = explained(program, mode) else { return };
+        let said = if a.text().contains("retrace:   5 was computed from ") { "5 was computed from 4, bits 8 to 15 of 1027, at " } else { "1283 was computed from 1027 at " };
+        assert_eq!(a.line_said(said), marker_line(CUTS, counted), "{mode} {build}: {}", a.text());
+        assert!(a.text().contains("retrace:   parsed from the text \"1027\" ") && !a.text().contains("retrace:   4 was computed"), "{mode} {build}: {}", a.text());
+    }
+}
+
+/// A number is shown with the sign and the bits that the program has: 205 of a byte that is divided as an `i32`, -30 of which a cast keeps the lowest two bytes, and 3000000000
+/// that a product of two signed numbers is added to.
+#[test]
+fn an_operand_has_the_sign_and_the_bits_that_the_program_has() {
+    for (mode, value, from, marker) in [("tenths8", "20", "205, 10", "TENTHS8"), ("percent8", "78", "200, 100, 255", "PERCENT8"), ("tenths16", "6523", "65236, 10", "TENTHS16"),
+                                        ("angle16", "330", "4294967266", "ANGLE16"), ("wrapped8", "205", "4294967245", "WRAPPED8")] {
+        let Some(a) = explained(retrace_guest::CUTS, mode) else { return };
+        // Nothing says that a number of 4 bytes has a sign, and it is shown with both.
+        if let Some(signed) = [("angle16", "4294967266 (-30 as i32)"), ("wrapped8", "4294967245 (-51 as i32)")].iter().find(|(m, _)| *m == mode) { assert!(a.text().contains(signed.1), "{mode}: {}", a.text()); }
+        assert_eq!(sorted(&a.steps()[0]), sorted(&format!("computed {value} from {from}")), "{mode}: {}", a.text());
+        assert_eq!(a.line_said(&format!("{value} was computed from ")), marker_line(CUTS, marker), "{mode}: {}", a.text());
+    }
+    for (build, program) in BOTH_CUTS {
+        for (mode, value) in [("strides", "2999999979"), ("strides2", "3000000021")] {
+            let Some(a) = explained(program, mode) else { return };
+            assert_eq!(sorted(&a.steps()[0]), sorted(&format!("computed {value} from 3000000000, -7, 3")), "{mode} {build}: {}", a.text());
+        }
+        // From memory, the number that the bytes are of is named where they were used and where the code has it.
+        let Some(a) = explained(program, "angle16m") else { return };
+        let named = "65506, the low 2 bytes of 4294967266 (-30 as i32)";
+        assert!(a.text().contains(&format!("330 was computed from {named}")), "{build}: {}", a.text());
+        assert!(a.text().contains(&format!("{}, a constant in the code of cuts::main", named.replacen(',', " is", 1))), "{build}: {}", a.text());
+    }
+}
+
+/// Two numbers that one load read are two, also where a line turned one of them and so used it in two pieces.
+#[test]
+fn two_numbers_that_one_load_read_are_two() {
+    for (build, program) in BOTH_CUTS {
+        let Some(a) = explained(program, "turn2") else { return };
+        assert_eq!(sorted(&a.steps()[0]), sorted("computed 167 from 5, 7"), "{build}: {}", a.text());
+        assert_eq!(a.line_said("167 was computed from 2 values at "), marker_line(CUTS, "TURN2"), "{build}: {}", a.text());
+        assert!(!a.text().contains("30064771077"), "the two of them as one number of 8 bytes: {build}: {}", a.text());
+        // One number that was turned by hand is one, though its lowest bits and the others fill fewer bytes than it has.
+        for (mode, value, from, marker) in [("turn17", "585105410", "70000", "TURN17"), ("turn33", "6056184812580896770", "5000000000", "TURN33")] {
+            let Some(a) = explained(program, mode) else { return };
+            assert_eq!(a.steps()[0], format!("computed {value} from {from}"), "{mode} {build}: {}", a.text());
+            assert_eq!(a.line_said(&format!("{value} was computed from ")), marker_line(CUTS, marker), "{mode} {build}: {}", a.text());
+        }
+    }
+}
+
+/// A swap by shifts, as `htons` of C has it in a header of the SDK, leaves the number's low byte above it a second time. The four bytes that it made are no number of the program's,
+/// and the header's line is not one of its lines.
+#[test]
+fn a_port_that_c_put_in_network_order_was_made_by_its_sum() {
+    for (build, program) in BOTH_CUTS {
+        for (mode, start, marker) in [("c_next", "8080 was computed from 8079 at ", "CNEXT"), ("c_plus", "8100 was computed from 2 values at ", "CPLUS"), ("c_size", "4485 was computed from 2 values at ", "CSIZE"),
+                                        ("c_raw", "42015 was computed from 2 values at ", "CFILL")] {
+            for mode in [format!("{mode}0"), format!("{mode}2")] {
+                let Some(a) = explained(program, &mode) else { return };
+                assert_eq!(a.line_said(start), marker_line("c/cuts_c.c", marker), "{mode} {build}: {}", a.text());
+                assert!(!a.text().contains("OSByteOrder.h"), "{mode} {build}: {}", a.text());
+            }
+        }
+    }
+}
+
+/// The members of a bitfield are numbers of their own, also where one load read all of them and only an exclusive or put them together: nobody had 2868165.
+#[test]
+fn the_members_of_a_bitfield_are_not_one_number() {
+    for (build, program) in BOTH_CUTS {
+        let Some(a) = explained(program, "mixed3") else { return };
+        assert_eq!(sorted(&a.steps()[0]), sorted("computed 645 from 5, 60, 700"), "{build}: {}", a.text());
+        assert_eq!(a.line_said("645 was computed from 3 values at "), marker_line(CUTS, "MIXED3"), "{build}: {}", a.text());
+    }
+}
+
+/// Of 300 less 212, which the code has in an array, both numbers are shown whole, though one byte holds the 88 and lldb gives it no type here.
+#[test]
+fn numbers_of_an_array_in_the_code_are_shown_whole() {
+    for (mode, all, marker) in [("apart2", "300, 212", "APART2"), ("apart4", "400, 100, 212", "APART4")] {
+        for (build, program) in BOTH_CUTS {
+            let Some(a) = explained(program, mode) else { return };
+            assert_eq!(a.steps(), steps_in(build, [&format!("computed 88 from [{all}]")]), "{mode} {build}: {}", a.text());
+            assert_eq!(a.line_said("88 was computed from "), marker_line(CUTS, marker), "{mode} {build}: {}", a.text());
+        }
+    }
+}
+
+/// The words of a step, in an order that doesn't go by which instruction ran first.
+fn sorted(step: &str) -> Vec<String> {
+    let mut words: Vec<String> = step.split([' ', ',']).filter(|w| !w.is_empty()).map(str::to_string).collect();
+    words.sort_unstable();
+    words
+}
+
 /// Of a number that was made of constants alone, the second operand of each step is as much of the answer as the first: 512 in `600 - 512`, whose low byte is that of 600, and the
-/// 4 in `168 / 4`. Where the assert expected 168, that is what it was computed from: the line turned the right number into another one.
+/// 4 in `168 / 4`.
 #[test]
 fn a_number_in_a_register_is_not_left_out() {
     let line = |marker| marker_line(CUTS, marker);
@@ -1124,8 +1325,6 @@ fn a_number_in_a_register_is_not_left_out() {
         assert_eq!((from, steps.len()), (all, 1), "{mode}: {}", a.text());
         assert_eq!(a.line_said(&format!("{value} was computed from ")), line(marker), "{mode}: {}", a.text());
     }
-    let Some(a) = explained(retrace_guest::CUTS, "splitx") else { return };
-    is_split_from_the_expected(&a);
 }
 
 #[test]
@@ -1136,24 +1335,18 @@ fn a_character_that_no_branch_decided_is_not_said_to_be_decided_by_one() {
     assert_eq!(a.line_said("'O' was computed from constants in the code at "), marker_line(CUTS, "ROT"), "{}", a.text());
 }
 
-/// 42, where the assert expected the 168 that a line divided by 4.
-fn is_split_from_the_expected(a: &Answer) {
-    assert_eq!(a.steps(), ["computed 42 from 168"], "{}", a.text());
-    assert_eq!(a.line_said("42 was computed from 168, the value the assert expected, at "), marker_line(CUTS, "SPLIT"), "{}", a.text());
-}
-
+/// The number that the assert expected was there, and a line made another one of it: by a division, by a shift, which is a division by 4 that the compiler knows, and by a cast.
+/// That line is the answer, whether a step or a load had the number, and the chase ends.
 #[test]
-#[ignore = "an optimised build says `42 was computed from constants in the code` at the right line, without the 168 that the assert expected"]
-fn the_expected_value_is_named_where_an_optimised_build_divided_it() {
-    let Some(a) = explained(retrace_guest::CUTS_O, "splitx") else { return };
-    is_split_from_the_expected(&a);
-}
-
-/// The words of a step, in an order that doesn't go by which instruction ran first.
-fn sorted(step: &str) -> Vec<String> {
-    let mut words: Vec<String> = step.split([' ', ',']).filter(|w| !w.is_empty()).map(str::to_string).collect();
-    words.sort_unstable();
-    words
+fn the_line_that_made_another_number_of_the_expected_one_is_the_answer() {
+    for (mode, value, right, marker) in [("splitx", "42", "168", "SPLIT"), ("quarter", "42", "168", "QUARTER"), ("quarterm", "42", "168", "QUARTER"), ("lastone", "168", "1192", "LASTCALL")] {
+        for (build, program) in BOTH_CUTS {
+            let Some(a) = explained(program, mode) else { return };
+            assert_eq!(a.steps(), [format!("computed {value} from {right}")], "{mode} {build}: {}", a.text());
+            assert_eq!(a.line_said(&format!("{value} was computed from {right}, the value the assert expected, at ")), marker_line(CUTS, marker), "{mode} {build}: {}", a.text());
+            assert_eq!(a.op["origin"]["steps"][0]["inputs"][0]["expected"], true, "{mode} {build}: {}", a.op);
+        }
+    }
 }
 
 /// A number of two bytes whose last byte is kept: after that is said, the number is followed, and not its last byte. The sum that made it left the byte above that as it was, as
