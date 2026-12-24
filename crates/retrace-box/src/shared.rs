@@ -8,6 +8,10 @@
 //! - **The stored bytes are needed outside** (a `read`, `msync`, `munmap`, `exec`, the run's end, ...): the bytes that differ from the shadow are written to the file.
 //!
 //! The shadow holds what both sides last agreed on, so only the program's own stores are written, and bytes that something else put in the file are left alone.
+//! - **Another process changes the file** (a child, or a process that was already running): at every syscall stop, and again before the program runs on, the stored bytes go out and
+//!   then the file is compared with the shadow. A difference is another program's write, and the recording ends at a wall: the program's copy is stale, and retrace does not take
+//!   the other bytes over. The comparison is made while the mappings come to [`CHECK_CAP`] or less; above it, a `posix_spawn` beside a writable mapping is the wall instead.
+//!
 //! Replay builds no table (it never calls `guest_mmap_file`), so every method here does nothing there.
 //!
 //! All access to retrace's mapping goes through `mach_vm_read_overwrite` and `mach_vm_write`: a page past the end of the file answers with an error where a load or store
@@ -24,6 +28,9 @@ extern "C" {
 }
 
 const PAGE: usize = GRANULE;
+/// The bytes of live mappings compared with their files after each syscall. Measured (release build, M-series): a syscall is slower by 4 microseconds with 32 KiB (SQLite's
+/// `-shm` region), 18 with 128 KiB, 59 with 512 KiB and 500 with 4 MiB.
+const CHECK_CAP: u64 = 128 << 10;
 const MAP_SHARED: u64 = 1;
 const MAP_FIXED: u64 = 0x10;
 const PROT_WRITE: u64 = 2;
@@ -38,6 +45,10 @@ pub(crate) struct SharedMap {
     pub ipa: u64,
     pub len: u64,
     pub file: File,
+    /// The file's path when it was mapped, for the wall that names it.
+    path: String,
+    /// What the last comparison read of the file (kept to spare the allocation).
+    scratch: Vec<u8>,
     /// The offset in the file of `ipa`.
     pub off: u64,
     pub writable: bool,
@@ -79,7 +90,13 @@ impl SharedMap {
             (libc::mmap(std::ptr::null_mut(), len, prot, libc::MAP_SHARED, fd, off as libc::off_t), rw)
         };
         if host == libc::MAP_FAILED { return Err(std::io::Error::last_os_error()); }
-        Ok(SharedMap { ipa, len: len as u64, file, off, writable: writable && host_writable, host_writable, live: vec![(0, len as u64)],
+        let mut name = [0u8; libc::PATH_MAX as usize];
+        // SAFETY: `F_GETPATH` writes at most `PATH_MAX` bytes.
+        let path = match unsafe { libc::fcntl(fd, libc::F_GETPATH, name.as_mut_ptr()) } {
+            0 => String::from_utf8_lossy(&name[..name.iter().position(|&c| c == 0).unwrap_or(0)]).into_owned(),
+            _ => "a mapped file".to_string(),
+        };
+        Ok(SharedMap { ipa, len: len as u64, file, path, scratch: Vec::new(), off, writable: writable && host_writable, host_writable, live: vec![(0, len as u64)],
                        extent: size, shadow, host: host as *mut u8 })
     }
 
@@ -117,6 +134,34 @@ impl SharedMap {
         page[from - base..to - base].to_vec()
     }
 
+    /// How far into the mapping the comparison with the file reaches: the pages the file has, and one more to see it grow.
+    fn checked(&self) -> u64 { (round_up(self.extent.saturating_sub(self.off)) + PAGE as u64).min(self.len) }
+
+    /// Does the file differ from what the guest and it last agreed on? A page the file does not reach reads as zeros.
+    fn changed_outside(&mut self) -> bool {
+        let to = self.checked();
+        self.scratch.resize(to as usize, 0);
+        let live = self.live.clone();
+        for (s, l) in live {
+            let (at, end) = (s.min(to) as usize, (s + l).min(to) as usize);
+            if at == end { continue; }
+            // One call for the whole range, and page by page only where it reaches past the end of the file.
+            let mut got = 0u64;
+            // SAFETY: the destination is `scratch[at..end]`; the kernel checks the source.
+            let kr = unsafe {
+                mach_vm_read_overwrite(mach_task_self_, self.host as u64 + at as u64, (end - at) as u64, self.scratch[at..end].as_mut_ptr() as u64, &mut got)
+            };
+            if kr != 0 {
+                for (a, b) in self.pieces(at as u64, end as u64) {
+                    let bytes = self.file_bytes(a, b);
+                    self.scratch[a..b].copy_from_slice(&bytes);
+                }
+            }
+            if self.scratch[at..end] != self.shadow[at..end] { return true; }
+        }
+        false
+    }
+
     /// Writes `bytes`, stored by the program at offset `at` of the mapping, to the file.
     fn put(&self, at: usize, bytes: &[u8]) {
         // Past the end of the file this fails, and natively the store never reaches the file either.
@@ -127,13 +172,45 @@ impl SharedMap {
 }
 
 impl Box_ {
+    /// The guest's bytes at `[ipa, ipa+len)`, one page or less of a live mapping, without a copy: this is read at every syscall stop.
+    fn shared_bytes(&self, ipa: u64, len: usize) -> &[u8] {
+        let bk = self.backings.holding(ipa, len).expect("a live page of a shared mapping is backed");
+        // SAFETY: the span lies inside the backing, and nothing writes guest memory while the slice is held (the vCPU is stopped).
+        unsafe { std::slice::from_raw_parts(bk.host.add((ipa - bk.ipa) as usize), len) }
+    }
+
+    /// The bytes to compare, over the writable mappings or over all of them.
+    fn shared_size(&self, writable_only: bool) -> u64 {
+        self.shared.iter().filter(|m| m.writable || !writable_only).map(|m| m.checked()).sum()
+    }
+
+    /// RECORD, at a syscall stop, before the call: where the writable mappings are small enough to go over every time, what the program stored goes to their files.
+    /// Larger ones are written only where [`Self::shared_before`] and the other call sites say the bytes are needed.
+    pub fn shared_store(&mut self) {
+        if !self.shared.is_empty() && self.shared_size(true) <= CHECK_CAP { self.shared_flush(); }
+    }
+
+    /// RECORD, after a syscall is answered and before the program runs on: a file that differs from what the program's copy and it last agreed on was changed by another
+    /// process, which is a wall. Above [`CHECK_CAP`] the writable mappings are not compared (a spawn beside one is the wall then), and the read-only ones only where all fit.
+    pub fn shared_check(&mut self) -> Result<(), String> {
+        if self.shared.is_empty() { return Ok(()); }
+        let (writable, all) = (self.shared_size(true) <= CHECK_CAP, self.shared_size(false) <= CHECK_CAP);
+        for m in self.shared.iter_mut().filter(|m| if m.writable { writable } else { all }) {
+            if m.changed_outside() {
+                return Err(retrace_arch::wall(WallCategory::Memory, format!("another program changed {} while this program had it mapped shared: retrace holds the mapping \
+                    as a copy, which is now stale", m.path)));
+            }
+        }
+        Ok(())
+    }
+
     /// Writes the program's stores in the file range `[from, to)` of `m` to the file.
     fn shared_write_back(&self, m: &mut SharedMap, from: u64, to: u64) {
         if !m.writable { return; }
         let (lo, hi) = m.within(from, to.min(round_up(m.extent)));
         for (at, end) in m.pieces(lo, hi) {
-            let guest = self.read_guest(m.ipa + at as u64, end - at);
-            if guest[..] == m.shadow[at..end] { continue; }
+            let guest = self.shared_bytes(m.ipa + at as u64, end - at);
+            if guest == &m.shadow[at..end] { continue; }
             let mut i = 0;
             while i < guest.len() {
                 if guest[i] == m.shadow[at + i] { i += 1; continue; }
@@ -142,7 +219,7 @@ impl Box_ {
                 m.put(at + i, &guest[i..j]);
                 i = j;
             }
-            m.shadow[at..end].copy_from_slice(&guest);
+            m.shadow[at..end].copy_from_slice(guest);
         }
     }
 
@@ -332,13 +409,13 @@ impl Box_ {
         Ok(())
     }
 
-    /// RECORD, before a `posix_spawn` of a child: the child's later writes to a mapped file cannot be seen, so a writable shared mapping of a file it could open is a wall.
+    /// RECORD, before a `posix_spawn` of a child: where the mappings are too large to compare at each stop, the child's writes to them could not be seen, so a writable
+    /// one is a wall here.
     pub fn shared_before_spawn(&mut self) -> Result<(), String> {
         self.shared_flush();
-        let live = self.shared.iter().any(|m| m.writable);
-        if live {
-            return Err(retrace_arch::wall(WallCategory::ProcessCreation, "posix_spawn while a writable shared file mapping is live: retrace cannot see what the child \
-                writes to the file, so this program's copy of it would go stale".to_string()));
+        if self.shared_size(true) > CHECK_CAP {
+            return Err(retrace_arch::wall(WallCategory::ProcessCreation, "posix_spawn while more than 128 KiB of writable shared file mappings are live: retrace would not \
+                see what the child writes to them".to_string()));
         }
         Ok(())
     }

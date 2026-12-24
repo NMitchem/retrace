@@ -42,6 +42,15 @@ int main(int argc, char **argv) {
     const char *mode = argv[1], *path = argv[2];
     int rw = PROT_READ | PROT_WRITE;
     if (!strcmp(mode, "child")) return 0;
+    // Another process that changes the file. With a fourth argument it first waits (10 s at most) until the parent's 'G' is at offset 200.
+    if (!strcmp(mode, "child_write")) {
+        int w = open(path, O_RDWR);
+        char go = 0;
+        for (int i = 0; argc > 3 && go != 'G' && i < 10000; i++, usleep(1000))
+            if (pread(w, &go, 1, 200) != 1) die("wait");
+        if (w < 0 || pwrite(w, "CH", 2, 100) != 2) die("child write");
+        return 0;
+    }
 
     // The file changes under a mapping.
     if (!strcmp(mode, "pwrite") || !strcmp(mode, "write2") || !strcmp(mode, "writev") || !strcmp(mode, "pwritev")) {
@@ -183,18 +192,38 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    // Spawn: a child's writes would not be seen.
-    if (!strcmp(mode, "spawn_rw") || !strcmp(mode, "spawn_ro")) {
-        int fd = make(path, PG);
-        char *p = map(fd, PG, !strcmp(mode, "spawn_rw") ? rw : PROT_READ, MAP_SHARED);
+    // Children and other processes. A child that leaves the file alone is harmless; one that changes it, started while the file was mapped or before, is not.
+    if (!strcmp(mode, "spawn_harmless") || !strcmp(mode, "spawn_writes") || !strcmp(mode, "spawn_big")) {
+        size_t len = !strcmp(mode, "spawn_big") ? 512 * PG : PG;
+        int fd = make(path, len);
+        char *p = map(fd, len, rw, MAP_SHARED);
+        memcpy(p + 5, "XY", 2);
         printf("first=%c\n", p[0]);
         fflush(stdout);
         pid_t pid;
-        char *av[] = {argv[0], "child", (char *)path, 0};
+        char *av[] = {argv[0], !strcmp(mode, "spawn_writes") ? "child_write" : "child", (char *)path, 0};
         if (posix_spawn(&pid, argv[0], 0, 0, av, environ)) die("spawn");
         int st = 0;
         waitpid(pid, &st, 0);
         printf("child=%d\n", WEXITSTATUS(st));
+        show("seen", p + 100);
+        memcpy(p + 200, "ZW", 2);
+        return 0;
+    }
+    if (!strcmp(mode, "outside_writes")) {
+        int fd = make(path, PG);
+        pid_t pid;
+        char *av[] = {argv[0], "child_write", (char *)path, "wait", 0};
+        if (posix_spawn(&pid, argv[0], 0, 0, av, environ)) die("spawn");
+        char *p = map(fd, PG, rw, MAP_SHARED);
+        memcpy(p + 5, "XY", 2);
+        printf("first=%c\n", p[0]);
+        fflush(stdout);
+        p[200] = 'G';
+        int st = 0;
+        waitpid(pid, &st, 0);
+        printf("child=%d\n", WEXITSTATUS(st));
+        show("seen", p + 100);
         return 0;
     }
     if (!strcmp(mode, "tworiters")) {

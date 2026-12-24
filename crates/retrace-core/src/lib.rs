@@ -549,11 +549,15 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
     // milestone): machmsg routing needs it to recognize task-destined kernel RPCs. Learned
     // identically on record (forwarded result) and replay (recorded result).
     let mut guest_task_port: Option<u64> = None;
+    // A syscall stop is being answered; see `Box_::shared_check`.
+    let mut shared_check_due = false;
     loop {
         // M62 (§12.6): the host time of the landmarks appended since the last run, advanced past before
         // the next `run()` settles the schedule; replay adds each recorded `clock` in `finish_event`.
         // Must run before EVERY `b.run()` on record: it is the only place the owed ticks are advanced.
         { let owed = b.take_clock_owed(); b.advance_clock(owed); }
+        // Once the call is answered, before the program runs on: what another process wrote meanwhile (a child that was waited for, say) shows here.
+        if std::mem::take(&mut shared_check_due) { b.shared_check()?; }
         let stop = b.run();
         // M66 (D3): another program answered at the scheduling point `run()` settled on entry. The wake follows the landmark whose
         // settle it belongs to and comes before whatever this stop appends, which is where replay's `finish_event` reads it. It is
@@ -616,7 +620,12 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
             }
         }
         // A call that reads a mapped file sees the program's stores through its shared mappings (shared.rs; record only).
-        if let Stop::Syscall { num, args } = &stop { b.shared_before(*num, args); }
+        if let Stop::Syscall { num, args } = &stop {
+            // Before the call: what the program stored is in its files, for the call and for any other process to see.
+            b.shared_store();
+            b.shared_before(*num, args);
+            shared_check_due = true;
+        }
         // M65 §3e: a blocking socket call that would wait for another thread of the program parks its thread: it
         // blocks, its pc is rewound onto the `svc`, and it is resumed on that `svc` with its own `x0`. Replay decides
         // the same from the model (see `ReplaySession::advance`). This check is ahead of the whole match, so before the iovec

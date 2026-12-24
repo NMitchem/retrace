@@ -1,9 +1,11 @@
 // Homebrew SQLite over mmap_size and WAL, the cases that gave "database disk image is malformed" or a stale sum in 0.5.1. Compiled by sharedmap_e2e where the library is
 // installed. Usage (in an empty directory): sharedmap_sqlite <delete|wal|deletetwo|waltwo> <rows> [mm]
+// or <child_true|child_insert> <rows>: a WAL database held open while a child runs that leaves it alone, or inserts a row.
 #include <sqlite3.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 static void q(sqlite3 *d, const char *sql, int show) {
   sqlite3_stmt *s; if (sqlite3_prepare_v2(d, sql, -1, &s, 0)) { printf("ERR %s;", sqlite3_errmsg(d)); return; }
   int r; while ((r = sqlite3_step(s)) == SQLITE_ROW) if (show) for (int i = 0; i < sqlite3_column_count(s); i++) printf("%s ", sqlite3_column_text(s, i));
@@ -13,6 +15,13 @@ static sqlite3 *db(void) { sqlite3 *d; if (sqlite3_open("t.db", &d)) exit(2); re
 int main(int c, char **v) {
   const char *m = v[1]; int rows = atoi(v[2]); int mm = c > 3;
   sqlite3 *a = db();
+  if (!strncmp(m, "child", 5)) {
+    q(a, "pragma journal_mode=wal", 1); q(a, "create table t(k integer primary key)", 0); q(a, "insert into t values(1),(2),(3)", 0);
+    fflush(stdout);
+    if (system(strcmp(m, "child_insert") ? "true" : "/opt/homebrew/opt/sqlite/bin/sqlite3 t.db 'insert into t values(4)'")) printf("ERR child;");
+    q(a, "select count(*) from t", 1); q(a, "pragma integrity_check", 1);
+    printf("\n"); sqlite3_close(a); return 0;
+  }
   q(a, strstr(m, "wal") ? "pragma journal_mode=wal" : "pragma journal_mode=delete", 1);
   if (mm) q(a, "pragma mmap_size=268435456", 1);
   if (strstr(m, "nockpt")) q(a, "pragma wal_autocheckpoint=0", 0);
