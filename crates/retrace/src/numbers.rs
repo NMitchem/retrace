@@ -79,14 +79,14 @@ impl Number {
 
     /// All of it where a step of `trace` calculated with that, and only what came of it lost some of the bits: 13 in `13 & !7` and in `(13 + 7) & !7`. Of one that the step had
     /// fewer bits of those: 144 of 400 in `400 as u8 * 10`, and 72 of 200 in `(200 & 0x7f) as u8 * 4`.
-    pub fn widen(&mut self, steps: &[Step], trace: &Trace) {
+    pub fn widen(&mut self, steps: &[Step], trace: &Trace, index: bool) {
         let (Some(cut), Some(n), size) = (self.input.cut, made::le(&self.word), self.word.len() as u64) else { return };
         // What lies above those bits is nothing, or they reach up to it.
         let is_upper = cut.first > 0 && (u64::from(cut.first + cut.width) == 8 * size || n.checked_shr(cut.first + cut.width).unwrap_or(0) == 0);
         // Of one that a mask left nothing of beside others nothing went into the value.
         let is_left = cut.from(n) != 0 || trace.inputs.len() + trace.numbers.len() < 2;
         let cleared = is_upper && is_left && slice::cleared_below(steps, trace, self.input.at, (n, size), cut.first);
-        let had = if cleared { Some(all_of(&self.word)) } else { slice::had_of(steps, trace, &self.input, (n, size), cut) };
+        let had = if cleared { Some(all_of(&self.word)) } else { slice::had_of(steps, trace, &self.input, (n, size), cut, index).map(|had| had.bits) };
         if had.is_some() { self.input.cut = had; }
     }
 
@@ -469,14 +469,15 @@ mod tests {
 
     #[test]
     fn a_number_that_was_moved_up_went_in_with_all_of_it() {
-        let widened = |n: u64, last: &[(u32, Option<(usize, u64)>)], width: u32| {
+        let used = |index: bool, n: u64, last: &[(u32, Option<(usize, u64)>)], width: u32| {
             let w = window(&[&[(0xb940_0028 /* ldr w8, [x1] */, Some((8, n)))], last].concat());
             let trace = slice::trace_back(&w.steps, w.steps.len() - 1, &[Live { reg: Reg::X(9), lo: 0, hi: 4 }]);
             let mut all = number(&n.to_string(), 0, 0);
             all.input.cut = Some(Bits { first: 0, width });
-            all.widen(&w.steps, &trace);
+            all.widen(&w.steps, &trace, index);
             all.input.cut.unwrap().width
         };
+        let widened = |n: u64, last: &[(u32, Option<(usize, u64)>)], width: u32| used(false, n, last, width);
         let (large, doubled) = (3_000_000_000, Some((9, 1_705_032_704)));
         assert_eq!(widened(large, &[(0x531f_7909 /* lsl w9, w8, #1 */, doubled)], 31), 32);
         assert_eq!(widened(300, &[(0x2a08_6149 /* orr w9, w10, w8, lsl #24 */, Some((9, 44 << 24)))], 8), 32);
@@ -489,8 +490,21 @@ mod tests {
         assert_eq!(widened(100, &[(0x2a08_2149, Some((9, 100 << 8))), (0x5304_7d29, Some((9, 100 << 4))), (0x1200_1d29, Some((9, 64)))], 4), 4);
         // The upper half that was put above another number, as `parse` hands one back: lsl w9, w8, #16; lsr w9, w9, #24
         assert_eq!(widened(100, &[(0x5310_3d09, Some((9, 100 << 16))), (0x5318_7d29, Some((9, 0)))], 16), 16);
-        // One that takes no more than 7 bits can be of a mask, `(n & 127) * 2`.
-        assert_eq!(widened(200, &[(0x531f_1909 /* ubfiz w9, w8, #1, #7 */, Some((9, 144)))], 7), 7);
+        // One instruction that shifts and cuts to 8 bits is a product in one byte. It can be `(n & 127) * 2` too, and then the byte is what the mask was of. An index is none.
+        let ubfiz = [(0x531f_1909 /* ubfiz w9, w8, #1, #7 */, Some((9, 144)))];
+        assert_eq!((widened(200, &ubfiz, 7), widened(456, &ubfiz, 7), used(true, 200, &ubfiz, 7)), (32, 8, 7));
+        // To 9 bits it is of no number that a type has: ubfiz w9, w8, #2, #7
+        assert_eq!(widened(456, &[(0x531e_1909, Some((9, 288)))], 7), 7);
+        // With 1 added to it: mov w9, #1; bfi w9, w8, #1, #7. Into another number it is a member beside that: and w9, w8, #1; bfi w9, w8, #1, #7
+        let bfi = 0x331f_1909;
+        assert_eq!(widened(456, &[(0x5280_0029, Some((9, 1))), (bfi, Some((9, 145)))], 7), 8);
+        assert_eq!(widened(457, &[(0x1200_0109, Some((9, 1))), (bfi, Some((9, 147)))], 7), 7);
+        // The same in three steps: lsl w9, w8, #1; orr w9, w9, w10, where the code has a 1 in w10, or orr w9, w9, #1; and w9, w9, #0xff
+        for or in [0x2a0a_0129, 0x3200_0129] {
+            assert_eq!(widened(456, &[(0x5280_002a, Some((10, 1))), (0x531f_7909, Some((9, 912))), (or, Some((9, 913))), (0x1200_1d29, Some((9, 145)))], 7), 8);
+        }
+        // Another number there: and w10, w8, #1, of an odd one.
+        assert_eq!(widened(201, &[(0x1200_010a, Some((10, 1))), (0x531f_7909, Some((9, 402))), (0x2a0a_0129, Some((9, 403))), (0x1200_1d29, Some((9, 147)))], 7), 7);
         // Put beside others, and taken out again: lsl w9, w8, #5; ubfx w9, w9, #5, #3
         assert_eq!(widened(11, &[(0x531b_6909, Some((9, 11 << 5))), (0x5305_1d29, Some((9, 3)))], 3), 3);
         // 144 of 400 is what one byte has: and w10, w8, #0xff; lsl w9, w10, #1; and w9, w9, #0xff
@@ -513,7 +527,7 @@ mod tests {
             let trace = slice::trace_back(&w.steps, w.steps.len() - 1, &[Live { reg: Reg::X(9), lo: 0, hi: 4 }]);
             let mut n = number("13", 0, 0);
             n.input.cut = Some(Bits { first: 3, width: 29 });
-            n.widen(&w.steps, &trace);
+            n.widen(&w.steps, &trace, false);
             n.input.cut
         };
         let (all, part) = (Some(Bits { first: 0, width: 32 }), Some(Bits { first: 3, width: 29 }));
@@ -525,7 +539,7 @@ mod tests {
         let mut n = Number { word: vec![13, 0, 0, 0, 0, 0, 0, 0], ..number("13", 0, 0) };
         n.input.cut = part;
         let w = window(&[(0xd280_01a8 /* mov x8, #13 */, Some((8, 13))), (0x121d_7109, Some((9, 8)))]);
-        n.widen(&w.steps, &slice::trace_back(&w.steps, 2, &[Live { reg: Reg::X(9), lo: 0, hi: 4 }]));
+        n.widen(&w.steps, &slice::trace_back(&w.steps, 2, &[Live { reg: Reg::X(9), lo: 0, hi: 4 }]), false);
         assert_eq!(n.input.cut, Some(Bits { first: 0, width: 64 }));
     }
 

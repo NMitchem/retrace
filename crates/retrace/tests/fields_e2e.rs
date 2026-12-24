@@ -1532,7 +1532,7 @@ fn a_shift_that_lost_bits_had_the_whole_number_and_one_that_lost_none_a_part() {
     reads(&["maskdouble", "200"], [&format!("32 is the low byte of 288 at HANDED\n{}", masked[0]), &format!("32 is the low byte of 800 at HANDED\n{}", masked[1])]);
 }
 
-/// The same of a number in memory and of an entry of a table.
+/// The same of a number in memory that the program calculated.
 #[test]
 fn a_shift_that_lost_bits_had_all_of_a_number_in_memory() {
     reads(&["doublethere", "3000000000"], ["1705032704 was computed from 3000000000 at DOUBLE_THERE"; 2]);
@@ -1540,8 +1540,34 @@ fn a_shift_that_lost_bits_had_all_of_a_number_in_memory() {
     reads(&["cutthere", "5000000000"], ["1410065408 was computed from 705032704, the low 4 bytes of 5000000000, at CUT_THERE"; 2]);
     reads(&["cutthere", "7000000000"], ["1115098112 was computed from 2705032704, the low 4 bytes of 7000000000, at CUT_THERE"; 2]);
     reads(&["maskthere", "200"], ["32 is the low byte of 288 at HANDED\n32 was computed from 72, bits 0 to 6 of 200, at MASK_THERE", "32 is the low byte of 800 at HANDED\n32 was computed from 200 at MASK_THERE"]);
-    let entry = "1705032704 was computed from 3000000000, an entry of a table in the code of parsed::double_entry, chosen by 1, parsed from the text \"1\" (1 byte at 0x), at DOUBLE_ENTRY";
+    // An entry of a constant table can be two members of a bitfield (`segat`), so the part is said, and what it is a part of.
+    let entry = "1705032704 was computed from 852516352, bits 0 to 30 of 3000000000, an entry of a table in the code of parsed::double_entry, chosen by 1, parsed from the text \"1\" (1 byte at 0x), at DOUBLE_ENTRY";
     reads(&["doubleentry", "1"], [entry; 2]);
+}
+
+/// Members of a C bitfield lie in one word, and a shift that pushes one out has the other. The program never had the word as a number, whether the code wrote it, a file had it, or
+/// it is an entry of a table. The compiler takes a member out by an instruction of its own only where the shift doesn't do that.
+#[test]
+fn a_member_of_a_c_bitfield_is_not_the_word_that_a_shift_moved() {
+    for from in ["code", "file"] {
+        for (mode, said) in [("segkey", "314572807 was computed from 300, bits 0 to 11 of 4096012588, at SEGKEY"), ("segtop", "314572800 was computed from 300, bits 0 to 11 of 4096012588, at SEGTOP"),
+                             ("segshort", "4800 was computed from 300, bits 0 to 11 of 4096012588, at SEGSHORT")] {
+            reads(&[mode, from], [said; 2]);
+        }
+    }
+    reads(&["segat", "1"], ["314572807 was computed from 300, bits 0 to 11 of 4096012588, an entry of a table in the code of _segat, chosen by 1, parsed from the text \"1\" (1 byte at 0x), at SEGAT"; 2]);
+}
+
+/// One instruction shifts and cuts. To 8, 16 or 32 bits that is a product of a number of as many, and not of the bits that the product had room for.
+#[test]
+fn a_product_in_one_byte_is_of_the_whole_byte() {
+    reads(&["u8dbl", "456"], ["144 was computed from 200, the low byte of 456, parsed from the text \"456\" (3 bytes at 0x), at U8DBL"; 2]);
+    reads(&["u16dblinc", "61051"], ["56567 was computed from 61051, parsed from the text \"61051\" (5 bytes at 0x), at U16DBLINC"; 2]);
+    reads(&["setlowest", "456"], ["145 is the low byte of 401 at SETLOWEST\n145 was computed from 200 at SETLOWEST", "145 is the low byte of 401 at SETLOWEST\n401 was computed from 200 at SETLOWEST"]);
+    // But for a member that is put beside another by it, and an index that it scales.
+    reads(&["nibbles", "44 3"], ["195 was computed from 2 values at NIBBLES:\n12, bits 0 to 3 of 44, parsed from the text \"44\" (2 bytes at 0x)\n3, parsed from the text \"3\" (1 byte at 0x)"; 2]);
+    reads(&["packed", "file"], ["195 was computed from 2 values at PACKED:\n12 (1 byte at 0x), bits 0 to 3 of 44\n3 (1 byte at 0x)"; 2]);
+    reads(&["ring", "200"], ["135 was computed from 45, an entry of a table in the code of _ring, chosen by 8, bits 0 to 4 of 200, parsed from the text \"200\" (3 bytes at 0x), at RING"; 2]);
 }
 
 /// A mask that cleared the bits beside a field took none of the field's: that is a part of the number, and the chase goes on to the text.

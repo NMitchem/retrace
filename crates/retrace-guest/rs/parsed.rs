@@ -7,6 +7,16 @@ static RATES: [u32; 4] = [15, 25, 35, 45];
 extern "C" {
     fn hist(text: *const std::ffi::c_char) -> i32;
     fn below_c(text: *const std::ffi::c_char) -> i32;
+    fn segs(of: *mut u32);
+    fn segkey(s: *const u32, x: u32) -> u32;
+    fn segtop(s: *const u32, x: u32) -> u32;
+    fn segshort(s: *const u32, x: u32) -> u32;
+    fn segat(at: u32, x: u32) -> u32;
+    fn u8dbl(n: u32) -> u32;
+    fn u16dblinc(n: u32) -> u32;
+    fn nibbles(a: u32, b: u32) -> u32;
+    fn packed(n: *const u32, x: u32) -> u32;
+    fn ring(n: u32) -> u32;
 }
 
 /// `f` of the text as C has it.
@@ -590,6 +600,32 @@ fn crossfoot(text: &str) -> u32 {
     sum * 3 // THREEFOLD
 }
 
+/// The code sets the bit that the product leaves.
+#[inline(never)]
+fn set_lowest(n: &u8) -> u32 {
+    u32::from(n.wrapping_mul(2) | 1) // SETLOWEST
+}
+
+/// Three words of two members each, as the code wrote them, or as the program read them back from a `file`.
+fn members(from: &str) -> Vec<u32> {
+    let mut of = vec![0u32; 3];
+    unsafe { segs(of.as_mut_ptr()) }
+    held(of, from)
+}
+
+fn held(mut of: Vec<u32>, from: &str) -> Vec<u32> {
+    if from == "file" {
+        let path = std::env::temp_dir().join(format!("parsed-{}", std::process::id()));
+        std::fs::write(&path, of.iter().flat_map(|n| n.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+        let mut file = std::fs::File::open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        of = vec![0; 3];
+        std::io::Read::read_exact(&mut file, unsafe { std::slice::from_raw_parts_mut(of.as_mut_ptr().cast::<u8>(), 12) }).unwrap();
+    }
+    pause();
+    of
+}
+
 /// `n` is wrong. The system call before keeps what comes out of the function apart from the assert.
 #[inline(never)]
 fn check<T: PartialEq + std::fmt::Debug>(n: T, right: T) {
@@ -675,6 +711,23 @@ fn main() {
         "doubleentry" => check(double_entry(&text), 5),
         "lifted" => check(lifted(&text, &odd), 5),
         "head" => check(head(&text), 5),
+        "segkey" => check(unsafe { segkey(&members(&text)[1], 7) }, 5),
+        "segtop" => check(unsafe { segtop(&members(&text)[1], 7) }, 5),
+        "segshort" => check(unsafe { segshort(&members(&text)[1], 7) }, 5),
+        "segat" => check(unsafe { segat(number(&text), 7) }, 5),
+        "u8dbl" => check(unsafe { u8dbl(number(&text)) }, 5),
+        "u16dblinc" => check(unsafe { u16dblinc(number(&text)) }, 5),
+        "nibbles" => {
+            let (a, b) = two(&text, ' ');
+            check(unsafe { nibbles(a, b) }, 5);
+        }
+        "packed" => check(unsafe { packed(held(black_box(vec![44, 3, 0]), &text).as_ptr(), 7) }, 5),
+        "ring" => check(unsafe { ring(number(&text)) }, 5),
+        "setlowest" => {
+            let n = black_box(number(&text) as u8);
+            pause();
+            check(set_lowest(&n), 5);
+        }
         "cutbelow" => check(cut_below(&text), 5),
         "cutabove" => check(cut_above(&text), 5),
         "halves" => check(halves(&text), 5),

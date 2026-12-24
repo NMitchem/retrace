@@ -909,19 +909,22 @@ impl Exec {
 
     /// How the word that was loaded at `at`, so many bytes from an address on, was made: the bits `own` of it and the others of its lowest `of`. It was
     /// stored in parts, or by one store of a register.
-    fn written_as(&mut self, mut at: (usize, u64), (mut lo, bytes): (u64, u64), own: u64, of: u32) -> Result<cuts::How, String> {
+    fn written_as(&mut self, at: (usize, u64), word: (u64, u64), own: u64, of: u32) -> Result<cuts::How, String> { Ok(self.how_written(at, word, own, of)?.0) }
+
+    /// The same, and whether the program calculated the word: it didn't one that it has from the kernel, or that is a constant of the code's.
+    fn how_written(&mut self, mut at: (usize, u64), (mut lo, bytes): (u64, u64), own: u64, of: u32) -> Result<(cuts::How, bool), String> {
         let others = low(of.min(8 * bytes as u32)) & !own;
         self.reseek(at.0, at.1)?;
-        let Some(word) = self.sess().read_mem(lo, bytes as usize) else { return Ok(cuts::How::Unknown) };
+        let Some(word) = self.sess().read_mem(lo, bytes as usize) else { return Ok((cuts::How::Unknown, false)) };
         // Through the copies of it.
         for _ in 0..CHASE_HOPS {
             let lw = match self.last_to(at, lo, super::Kept::from(word.as_slice())) {
                 Ok((lw, None)) => lw,
-                Ok((_, Some(_))) => return Ok(cuts::How::Apart),
+                Ok((_, Some(_))) => return Ok((cuts::How::Apart, false)),
                 Err(why) if why.starts_with(super::TOO_FAR) => return Err(why),
-                Err(_) => return Ok(cuts::How::Unknown),
+                Err(_) => return Ok((cuts::How::Unknown, false)),
             };
-            let (Some("store"), Some((n, k)), Some(thread)) = (crate::explain::get_str(&lw, "kind"), position_of(&lw), thread_of(&lw)) else { return Ok(cuts::How::Unknown) };
+            let (Some("store"), Some((n, k)), Some(thread)) = (crate::explain::get_str(&lw, "kind"), position_of(&lw), thread_of(&lw)) else { return Ok((cuts::How::Unknown, false)) };
             let (k0, steps) = self.chase_window(n as usize, k, thread)?;
             let i = (k - k0) as usize;
             let live = slice::stored(&steps[i], lo, bytes);
@@ -929,8 +932,8 @@ impl Exec {
                 // A copy by way of a SIMD&FP register, as one of a long struct is.
                 match live.map(|live| slice::word_in(&steps, i, live, own, others)) {
                     Some(slice::WordIn::Loaded(load, from)) => { (at, lo) = ((n as usize, k0 + load as u64), from); continue; }
-                    Some(slice::WordIn::Apart) => return Ok(cuts::How::Apart),
-                    _ => return Ok(cuts::How::Unknown),
+                    Some(slice::WordIn::Apart) => return Ok((cuts::How::Apart, false)),
+                    _ => return Ok((cuts::How::Unknown, false)),
                 }
             };
             // Nothing says that a constant of the code's is one number. Two that an insert put into one word are not.
@@ -938,18 +941,18 @@ impl Exec {
             let (own, others) = (own << (8 * up), others << (8 * up));
             let all = slice::trace_bits(&steps, i, reg, low(8 * bytes as u32) << (8 * up));
             if all.end == End::Done && slice::by_the_code(&all) {
-                return Ok(if all.kept.iter().any(|&i| cuts::inserts(steps[i].word)) { cuts::How::Apart } else { cuts::How::Unknown });
+                return Ok((if all.kept.iter().any(|&i| cuts::inserts(steps[i].word)) { cuts::How::Apart } else { cuts::How::Unknown }, false));
             }
             match cuts::made(&steps, i, reg, own, others) {
                 cuts::How::Loaded(load) => {
                     let of = slice::trace_bits(&steps, i, reg, own).inputs;
-                    let Some((from, _)) = of.first().and_then(|input| slice::loaded_with(&steps[load], input.addr, 1)).filter(|(_, read)| up + bytes == *read || up == 0 && bytes <= *read) else { return Ok(cuts::How::Unknown) };
+                    let Some((from, _)) = of.first().and_then(|input| slice::loaded_with(&steps[load], input.addr, 1)).filter(|(_, read)| up + bytes == *read || up == 0 && bytes <= *read) else { return Ok((cuts::How::Unknown, false)) };
                     (at, lo) = ((n as usize, k0 + load as u64), from + up);
                 }
-                how => return Ok(how),
+                how => return Ok((how, true)),
             }
         }
-        Ok(cuts::How::Unknown)
+        Ok((cuts::How::Unknown, false))
     }
 
     /// Whether the store at `p` wrote the `width` bits that are followed with more above them, which were not put there apart from them.
@@ -1770,7 +1773,7 @@ impl Exec {
             let mut given: Vec<Number> = numbers.as_ref().map(|numbers| numbers.of(w, &mut trace)).unwrap_or_default();
             // A field that has bits of a number as they were is a part of it, whatever a mask cleared beside the field.
             let is_field = |n: &Number| f.cut.as_ref().is_some_and(|(_, bits)| bits.first > 0) && made::le(&n.input.value(n.word.clone())) == Some(f.word());
-            for n in given.iter_mut().filter(|n| !is_field(n)) { n.widen(&w.steps, &trace); }
+            for n in given.iter_mut().filter(|n| !is_field(n)) { n.widen(&w.steps, &trace, false); }
             let (mut memory, mut literals, mut entries) = (Vec::new(), Vec::new(), Vec::new());
             // Of a number: the entries of tables with what their addresses were made of, and those that a comparison chose.
             let (mut chosen, mut by_comparison) = (Vec::<Entry>::new(), Vec::<Trace>::new());
@@ -1807,7 +1810,7 @@ impl Exec {
                     words.extend(Self::words_of(w, &address));
                     let mut index = numbers.as_ref().map(|numbers| numbers.of(w, &mut address)).unwrap_or_default();
                     let told = is_chosen_by(w, &self.in_the_code(w.n), input.at, &address, &address.inputs, &index, numbers.as_ref());
-                    for n in &mut index { n.widen(&w.steps, &address); }
+                    for n in &mut index { n.widen(&w.steps, &address, true); }
                     // In the order in which they were read.
                     index.sort_by_key(|n| n.digits[0].1);
                     chosen.push(Entry { input, told, array: array.map(|(array, _)| array), of: address.inputs.iter().copied().chain(index.iter().filter(|n| !n.optimised).map(|n| n.input)).collect() });
@@ -1944,11 +1947,20 @@ impl Exec {
                 // Or as many of its bits as it was cut to before that: 200 of 456 in `456 as u8 * 2`.
                 let whole = Bits { first: 0, width: 8 * size as u32 };
                 let own = Bits::of(place(&input, cut));
-                let part = || slice::had_of(&w.steps, &s.trace, &all, (number, size), own).filter(|had| *had != own);
-                let Some(had) = is_whole.then_some(whole).or_else(part) else { continue };
+                let part = || slice::had_of(&w.steps, &s.trace, &all, (number, size), own, false).filter(|had| had.bits != own);
+                let Some(slice::HadOf { bits: had, by_shift }) = is_whole.then_some(slice::HadOf { bits: whole, by_shift: false }).or_else(part) else { continue };
                 // What was only turned is one number to the code that turned it.
                 let turned = all_of_it && !s.trace.trail.iter().any(|&i| slice::calculates(w.steps[i].word));
-                match self.written_as((w.n, w.k(input.at)), (addr, size), place(&input, cut), 64)? { _ if turned => {} cuts::How::One => {} cuts::How::Apart => continue, _ if all_of_it || cut.is_bytes() => continue, _ => {} }
+                match self.how_written((w.n, w.k(input.at)), (addr, size), place(&input, cut), 64)? {
+                    _ if turned => {}
+                    (cuts::How::One, _) => {}
+                    (cuts::How::Apart, _) => continue,
+                    _ if all_of_it || cut.is_bytes() => continue,
+                    // Without the types nothing tells a number that a shift lost bits of from a C bitfield and its neighbours. The part is true of both, and says the word too.
+                    // But for a number below 0 of which only copies of its sign were lost, where the value has a sign as well: -4 is 2 times -2.
+                    (_, false) if by_shift && !(f.signed == Some(true) && slice::lost_its_sign(number, had, own)) => continue,
+                    _ => {}
+                }
                 let (first, last) = (had.first / 8, (had.first + had.width).div_ceil(8));
                 let cut = Some(Bits { first: had.first % 8, width: had.width }).filter(|cut| !cut.is_bytes());
                 let all = Input { addr: addr + u64::from(first), size: u64::from(last - first), cut, ..input };

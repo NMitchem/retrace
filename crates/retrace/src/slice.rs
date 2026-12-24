@@ -2175,13 +2175,20 @@ pub fn calculated_with(steps: &[Step], trace: &Trace, at: usize, (n, size): (u64
     })
 }
 
-/// The register that the word moves up by a number in the instruction, and how far, where only the width of the register drops bits of it: `lsl`, `bfi` to the last bit, and
-/// `orr`, `eor` and `and` with `lsl #n`.
-fn moves_up(word: u32) -> Option<(u8, u32)> {
+/// A shift up by a number in the instruction: of the register `reg`, by so many bits. `of`: how many of the lowest bits of its result it makes, which is all of the register, or
+/// fewer where it cuts as well.
+#[derive(Clone, Copy, Debug)]
+struct Up { reg: u8, by: u32, of: u32 }
+
+/// The shift up that the word is, where only the width of the register drops bits of it, or a cut to 8, 16 or 32 bits: `lsl`, `ubfiz`, `sbfiz`, `bfi`, and `orr`, `eor` and `and`
+/// with `lsl #n`.
+fn moves_up(word: u32) -> Option<Up> {
     let (first, last, width) = (word >> 16 & 0x3f, word >> 10 & 0x3f, 8 * width_of(word) as u32);
     match word & 0x7fe0_0000 {
-        0x2a00_0000 | 0x4a00_0000 | 0x0a00_0000 if last > 0 => Some(((word >> 16 & 31) as u8, last)),
-        _ if matches!(word & 0x7f80_0000, 0x5300_0000 | 0x3300_0000) && last + 1 == first && first < width => Some(((word >> 5 & 31) as u8, width - first)),
+        0x2a00_0000 | 0x4a00_0000 | 0x0a00_0000 if last > 0 => Some(Up { reg: (word >> 16 & 31) as u8, by: last, of: width }),
+        _ if matches!(word & 0x7f80_0000, 0x5300_0000 | 0x1300_0000 | 0x3300_0000) && last < first && first < width => {
+            Some(Up { reg: (word >> 5 & 31) as u8, by: width - first, of: width - first + last + 1 }).filter(|up| up.of == width || matches!(up.of, 8 | 16 | 32))
+        }
         _ => None,
     }
 }
@@ -2189,22 +2196,81 @@ fn moves_up(word: u32) -> Option<(u8, u32)> {
 /// Whether the word puts bits of two registers together without a sum: `orr`, `eor` and `bfi`.
 fn puts_beside(word: u32) -> bool { matches!(word & 0x7f20_0000, 0x2a00_0000 | 0x4a00_0000) && word >> 5 & 31 != 31 || word & 0x7f80_0000 == 0x3300_0000 }
 
+/// Whether the word sets bits of a register by a number in the instruction: `orr w8, w8, #1`.
+fn sets_bits(word: u32) -> bool { word & 0x7f80_0000 == 0x3200_0000 && word >> 5 & 31 != 31 }
+
+/// How many of the steps after a shift that put bits together `had_of` looks at, to see what the shifted number was put beside. A word is packed in a few.
+const PACKED_IN: usize = 32;
+
+/// What a step on the way of a value had of a number in its register.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HadOf {
+    pub bits: Bits,
+    /// Nothing but a shift says that those bits are one number. It moved all that the load had read, and what it lost can be a neighbour: `s->id << 20` of a C bitfield.
+    pub by_shift: bool,
+}
+
+/// Whether what the bits `some` lack above them of the bits `had` of the number `n` is nothing but copies of their highest, which is set.
+pub fn lost_its_sign(n: u64, had: Bits, some: Bits) -> bool {
+    let (first, end) = (some.first + some.width - 1, had.first + had.width);
+    let signs = low(end) & !low(first);
+    signs != 0 && n & signs == signs
+}
+
+/// Whether `v`, the bits `all` of a register, can be some bits of the number `n`, of `size` bytes, that have `some` among them. That is cheap to see, and going back from each step
+/// of a long loop is not.
+fn can_be_of(v: u64, all: u64, (n, size): (u64, u64), some: Bits) -> bool {
+    (0..=some.first).any(|first| (some.first + some.width - first..=(8 * size as u32).saturating_sub(first)).any(|width| is_number(v, all, (Bits { first, width }.from(n), u64::from(width.div_ceil(8))))))
+}
+
+/// The steps after `at` on the way of a value, last to first, that calculated with a register or moved one up which can have had the number, and the register.
+fn could_have(steps: &[Step], trace: &Trace, at: usize, number: (u64, u64), some: Bits) -> Vec<(usize, u8, Option<Up>)> {
+    trace.trail.iter().filter(|&&i| i > at).flat_map(|&i| {
+        let (step, all) = (&steps[i], low(8 * width_of(steps[i].word) as u32));
+        let of: Vec<(u8, Option<Up>)> = if calculates(step.word) {
+            sources(step.word, step.nzcv).filter(|_| !some.is_bytes()).unwrap_or_default().into_iter().map(|r| (r, None)).collect()
+        } else { moves_up(step.word).map(|up| (up.reg, Some(up))).into_iter().collect() };
+        of.into_iter().filter(|&(r, _)| r != 31 && can_be_of(step.x[usize::from(r)] & all, all, number, some)).map(|(r, up)| (i, r, up)).collect::<Vec<_>>()
+    }).collect()
+}
+
 /// The bits of the number `n`, of `size` bytes, that a step on the way of the value calculated with, where the value has only `some` of them. `of` says where the number lies, and
 /// which step loaded or made it. A sum, a product or a quotient had all that was in its register. So had a shift up, a product by a power of two, if it is the shift that lost the
-/// others: they had no room in the register, or none in the 8, 16 or 32 bits that the product is of. What it only put in a place beside other numbers can be a part.
-pub fn had_of(steps: &[Step], trace: &Trace, of: &Input, (n, size): (u64, u64), some: Bits) -> Option<Bits> {
+/// others: they had no room in the register, or none in the 8, 16 or 32 bits that the product is of. What it only put in a place beside other numbers can be a part. So can an
+/// `index`, which the instruction that scales it cuts too: `T[n & 63]`.
+pub fn had_of(steps: &[Step], trace: &Trace, of: &Input, (n, size): (u64, u64), some: Bits, index: bool) -> Option<HadOf> {
     let (at, own) = (of.at, byte_mask(size));
     let bits_at = |i: usize| trace.parts.get(&i).copied();
-    let beside = |i: usize| puts_beside(steps[i].word) || trace.trail.iter().filter(|&&j| j > i && puts_beside(steps[j].word)).any(|&j| {
-        destination(steps[j].word).is_some_and(|rd| trace_bits(steps, j + 1, rd, bits_at(j).unwrap_or(u64::MAX)).trail.contains(&i))
-    });
-    let lost = |i: usize, (r, by): (u8, u32)| {
+    // Bits that the code itself puts there, as `| 1` does, are no other number.
+    let is_the_codes = |i: usize, r: u32| r == 31 || {
+        let t = trace_bits(steps, i, r as u8, low(8 * width_of(steps[i].word) as u32));
+        t.end == End::Done && by_the_code(&t)
+    };
+    let puts = |i: usize| {
+        let w = steps[i].word;
+        puts_beside(w) && !if w & 0x7f80_0000 == 0x3300_0000 { is_the_codes(i, w & 31) } else { is_the_codes(i, w >> 5 & 31) || is_the_codes(i, w >> 16 & 31) }
+    };
+    // The next steps that put bits together with what step `i` made.
+    let later = |i: usize| {
+        let mut later: Vec<usize> = trace.trail.iter().copied().filter(|&j| j > i && (puts_beside(steps[j].word) || sets_bits(steps[j].word))).collect();
+        later.sort_unstable();
+        later.truncate(PACKED_IN);
+        later.retain(|&j| destination(steps[j].word).is_some_and(|rd| trace_bits(steps, j + 1, rd, bits_at(j).unwrap_or(u64::MAX)).trail.contains(&i)));
+        later
+    };
+    let beside = |i: usize| puts(i) || later(i).into_iter().any(puts);
+    // How many bits of its register the shift was a product of, if it is the one that lost the others.
+    let lost = |i: usize, up: &Up| {
         let width = 8 * width_of(steps[i].word) as u32;
-        let made = bits_at(i).filter(|&bits| bits != 0).map(Bits::of);
-        let product = made.is_some_and(|b| b.first == 0 && matches!(b.width, 8 | 16 | 32) && b.width < width);
+        // One that cuts to 8, 16 or 32 bits is a product of a number of as many, or of what a mask left of one.
+        if up.of < width { return Some(up.of).filter(|_| !index && !beside(i)); }
+        let made = |i: usize| bits_at(i).filter(|&bits| bits != 0).map(Bits::of);
         // All that there was room for went on: what is missing are the bits that had none, though they can have been 0.
-        let all = made.is_some_and(|b| b.first <= by && b.first + b.width == width);
-        (steps[i].x[usize::from(r)] & low(width)) >> (width - by) != 0 || all || product && !beside(i)
+        let all = made(i).is_some_and(|b| b.first <= up.by && b.first + b.width == width);
+        if all || (steps[i].x[usize::from(up.reg)] & low(width)) >> (width - up.by) != 0 { return Some(width); }
+        // The value has the lowest bits of a product from the code where that set them. What the register had above so many bits is no part of the number: 200 in `456 as u8 * 2`.
+        let of_a_type = |i: usize| made(i).filter(|b| b.first == 0 && matches!(b.width, 8 | 16 | 32) && b.width < width).map(|b| b.width);
+        of_a_type(i).or_else(|| later(i).into_iter().find_map(of_a_type)).filter(|_| !beside(i))
     };
     // What register `r` had of the number just before step `i`.
     let had = |i: usize, r: u8| {
@@ -2219,12 +2285,15 @@ pub fn had_of(steps: &[Step], trace: &Trace, of: &Input, (n, size): (u64, u64), 
         };
         let bits = Some(mask).filter(|mask| *mask != 0).map(Bits::of).filter(|bits| bits.mask() == mask)?;
         let is_it = is_number(steps[i].x[usize::from(r)] & all, all, (bits.from(n), u64::from(bits.width.div_ceil(8))));
-        (is_it && bits.first <= some.first && some.first + some.width <= bits.first + bits.width).then_some(bits)
+        (is_it && bits.first <= some.first && some.first + some.width <= bits.first + bits.width).then_some((bits, mask == own & all))
     };
-    trace.trail.iter().filter(|&&i| i > at).find_map(|&i| {
-        let word = steps[i].word;
-        let of = if calculates(word) { sources(word, steps[i].nzcv).filter(|_| !some.is_bytes()).unwrap_or_default() } else { moves_up(word).filter(|&up| up.0 != 31 && lost(i, up)).map(|up| up.0).into_iter().collect() };
-        of.into_iter().filter(|r| *r != 31).find_map(|r| had(i, r))
+    could_have(steps, trace, at, (n, size), some).into_iter().find_map(|(i, r, up)| {
+        let Some(up) = up else { return had(i, r).map(|(bits, _)| HadOf { bits, by_shift: false }) };
+        let (bits, by_shift) = had(i, r)?;
+        // Of a number that is no more than those bits it is all.
+        let of = lost(i, &up)?;
+        let width = if bits.from(n).checked_shr(of).unwrap_or(0) == 0 { bits.width } else { of };
+        Some(HadOf { bits: Bits { width, ..bits }, by_shift })
     })
 }
 
@@ -6639,6 +6708,57 @@ mod tests {
         for (word, reg, name) in [(0x1e18_f008, 8, "fcvtzs w8, s0, #4"), (0x9400_0000, 30, "bl"), (0x885f_7c28, 8, "ldxr w8, [x1]")] {
             assert_eq!(end(word, (reg, 7)), End::Unfollowed { at: 2 }, "{name}");
         }
+    }
+
+    /// `x = x * 1103515245 + 12345`, 500 times, and some bits of it: of the 1000 steps two had a register that can have been the number, and only from there `had_of` goes back.
+    #[test]
+    fn in_a_long_loop_few_steps_can_have_had_the_number() {
+        // mov w9, #20077; movk w9, #16838, lsl #16; mov w10, #12345; ldr w8, [x1]; then mul w8, w8, w9; add w8, w8, w10 in the loop; ubfx w0, w8, #16, #15
+        let (seed, mut x) = (3_000_000_017u32, 3_000_000_017u32);
+        let mut words: Vec<(u32, Vec<(u8, u64)>)> = vec![(0x5289_cda9, vec![(1, 0x9000)]), (0x72a8_38c9, vec![(9, 20_077)]), (0x5286_072a, vec![(9, 1_103_515_245)]), (0xb940_0028, vec![(10, 12_345)])];
+        let mut left = u64::from(seed);
+        for _ in 0..500 {
+            words.push((0x1b09_7d08, vec![(8, left)]));
+            x = x.wrapping_mul(1_103_515_245);
+            words.push((0x0b0a_0108, vec![(8, x.into())]));
+            x = x.wrapping_add(12_345);
+            left = x.into();
+        }
+        words.extend([(0x5310_7900, vec![(8, left)]), (0xd503_201f, vec![(0, left >> 16 & 0x7fff)])]);
+        let words: Vec<(u32, &[(u8, u64)])> = words.iter().map(|(word, regs)| (*word, regs.as_slice())).collect();
+        let w = win(&words);
+        let t = trace_back(&w, w.len() - 1, &[live(0)]);
+        let [input] = t.inputs[..] else { panic!("{:?}", t.inputs) };
+        let some = input.cut.unwrap();
+        assert_eq!((some, t.trail.len() >= 1000), (Bits { first: 0, width: 31 }, true));
+        let asked = could_have(&w, &t, input.at, (seed.into(), 4), some);
+        assert_eq!(asked.iter().map(|&(i, r, _)| (i, r)).collect::<Vec<_>>(), [(4, 8)], "the first product had it");
+        let all = Input { cut: None, ..input };
+        assert_eq!(had_of(&w, &t, &all, (seed.into(), 4), some, false), Some(HadOf { bits: Bits { first: 0, width: 32 }, by_shift: false }));
+    }
+
+    #[test]
+    fn a_sign_that_was_lost_is_nothing_but_copies_of_the_highest_bit() {
+        let lost = |n: u32, width: u32| lost_its_sign(n.into(), Bits { first: 0, width: 32 }, Bits { first: 0, width });
+        assert!(lost(-28_785i32 as u32, 31) && lost(-28_785i32 as u32, 16) && !lost(-28_785i32 as u32, 15));
+        // 300 and 1,000,003 in one word, 300 and 20 bits that are all set, and a number that lost no more than zeros.
+        assert!(!lost(4_096_012_588, 12) && !lost(0xffff_f12c, 12) && !lost(28_785, 31));
+    }
+
+    /// A shift alone does not say that a word is one number: s->id << 20, where `id` has 12 bits. Where the member was taken out before it, that is one.
+    #[test]
+    fn what_only_a_shift_lost_can_be_a_neighbour() {
+        let had = |last: &[(u32, &[(u8, u64)])]| {
+            let w = win(&[&[(0xb940_0028 /* ldr w8, [x1] */, &[(1, 0x9000)][..])][..], last].concat());
+            let t = trace_back(&w, w.len() - 1, &[live(0)]);
+            let [input] = t.inputs[..] else { panic!("{:?}", t.inputs) };
+            had_of(&w, &t, &Input { addr: 0x9000, size: 4, cut: None, ..input }, (4_096_000_300, 4), Bits { first: 0, width: 12 }, false)
+        };
+        let word = Bits { first: 0, width: 32 };
+        // lsl w0, w8, #20
+        assert_eq!(had(&[(0x530c_2d00, &[(8, 4_096_000_300)]), (0xd503_201f, &[(0, 300 << 20)])]), Some(HadOf { bits: word, by_shift: true }));
+        // (unsigned short)(s->id << 4): ubfiz w0, w8, #4, #12
+        assert_eq!(had(&[(0x531c_2d00, &[(8, 4_096_000_300)]), (0xd503_201f, &[(0, 4800)])]), Some(HadOf { bits: Bits { first: 0, width: 16 }, by_shift: true }));
     }
 
     #[test]
