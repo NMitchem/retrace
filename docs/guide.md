@@ -263,8 +263,8 @@ From the summary's object and from `last-write`'s (excerpts):
 ```
 
 `function` is the readable name alone, and `offset` is how far into it the instruction is (the text's
-`+0x78`). `kind` is `store` for an instruction and `syscall` for a kernel write, and `received` for a read of bytes
-that came across a connection inside the program (below). Bytes from another program keep `syscall`, with
+`+0x78`). `kind` is `store` for an instruction, `syscall` for a kernel write, `another_program` for bytes of a shared file mapping that another process changed (`syscall` then names the call at which the program saw them, which did not write them), and `received` for a read of bytes
+that came across a connection inside the program (below). Bytes from another program over a connection keep `syscall`, with
 `received` beside it. `value_before` and
 `value_after` are the watched bytes in memory order, in hex. Apple Silicon is little-endian, so
 `f401000000000000` is 500 and `6300000000000000` is 99. A command that fails prints

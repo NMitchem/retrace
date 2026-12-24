@@ -225,6 +225,20 @@ int main(int argc, char **argv) {
         memcpy(p + 200, "ZW", 2);
         return 0;
     }
+    // For the debugger: a byte that another process's write changes, seen at wait4.
+    if (!strcmp(mode, "where_child")) {
+        int fd = make(path, PG);
+        char *p = map(fd, PG, PROT_READ, MAP_SHARED);
+        printf("at=%p\n", (void *)(p + 96));
+        fflush(stdout);
+        pid_t pid;
+        char *av[] = {argv[0], "child_write", (char *)path, 0};
+        if (posix_spawn(&pid, argv[0], 0, 0, av, environ)) die("spawn");
+        int st = 0;
+        waitpid(pid, &st, 0);
+        show("seen", p + 100);
+        return 0;
+    }
     // A program that watches the memory for another's write between sleeps, with no call that would synchronise with the writer.
     if (!strcmp(mode, "polls_memory")) {
         int fd = make(path, PG);

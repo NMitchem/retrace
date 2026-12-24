@@ -337,9 +337,10 @@ proven, so it runs on to the time budget, then natively.
 The program asked for a kind of memory mapping retrace doesn't support yet, such as an unmodelled
 use of `MAP_JIT` memory, or a write to the per-thread JIT protection register with a value retrace
 doesn't admit. Other memory walls are a `vm_remap` or `mach_vm_map` option retrace doesn't model, a
-fixed mapping that straddles an existing one. Another process that writes to a file while the program has it mapped
-shared stops the recording too (`another program changed <file> while this program had it mapped shared`): retrace
-holds the mapping as a copy, and records no other program's writes to it. 2 shared mappings of the same part of 1 file, 1 of them writable,
+fixed mapping that straddles an existing one. A program that waits, in its memory alone, for another process to change a mapped file stops here as well (`another
+program changed <file> while this program had it mapped shared, and 64 calls in a row could not take the change
+in`): retrace passes the other process's bytes into the program at a system call that reaches the host, and a loop
+of sleeps makes none. 2 shared mappings of the same part of 1 file, 1 of them writable,
 stop here too (`a second shared mapping of the same part of a file`, or `mprotect made a shared file mapping
 writable`): retrace holds each as its own copy, and neither would see what is stored through the other. A bad pointer the program passes to a call gets the error it gets natively, usually EFAULT, and the recording goes on.
 

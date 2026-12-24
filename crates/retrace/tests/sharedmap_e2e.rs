@@ -172,3 +172,18 @@ fn homebrew_sqlite_reads_what_it_wrote_through_its_mappings() {
     }
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// Another process's bytes are writes of the call at which they were seen, and that call did not write them: the debugger says so.
+#[test]
+fn last_write_says_another_program_wrote_the_byte() {
+    let d = scratch("where-child");
+    let (file, trace) = (d.join("record.bin"), d.join("t.bin"));
+    let rec = util::run_bounded(util::bin(), &["record", "-o", &s(&trace), retrace_guest::SHAREDMAP_DYN, "where_child", &s(&file)], &[], 120);
+    let stdout = out(&rec.stdout);
+    assert_eq!(rec.code, Some(0), "{}", rec.stderr);
+    let at = stdout.lines().find_map(|l| l.strip_prefix("at=")).unwrap_or_else(|| panic!("{stdout}"));
+    let (code, text, err) = util::debug_bounded(&s(&trace), &format!("continue; last-write {at}"), 120);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(text.contains(&format!("last write to {at}: another program changed the file, seen at wait4 (7)")), "{text}");
+    let _ = std::fs::remove_dir_all(&d);
+}
