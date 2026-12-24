@@ -344,9 +344,6 @@ the file:
 
 - `another program changed <file> where this program had stored`: both wrote the same 16 bytes since they were last
   compared. Which came last is not known, and retrace writes nothing over the other's bytes.
-- `while this program waited`: another process changed the file during a sleep, a condition-variable wait or a poll,
-  and the program read its mapping before any call could take the change in.
-- `64 calls in a row could not take the change in`: the program waits for the change in its memory alone.
 - `two of its shared mappings hold`: the program stored into a part of a file that 2 of its own mappings hold. Each is
   a copy, and neither would see the other's stores.
 
@@ -371,7 +368,7 @@ and a misaligned PC or stack pointer (SIGBUS, 138).
 
 retrace runs on macOS 26 and 27, at any point release. 27.2 and 26.5.2 are the measured builds, and other point releases are untested. On another major every command ends at one line, `macOS <product> (<build>) is not supported: retrace runs on macOS 26 and 27`, with exit 4, before any VM exists.
 
-Every recording of a dynamic program carries the macOS version, build and shared-cache UUID of the Mac that made it, and **such a recording replays only on the macOS build that made it**. A static recording carries no UUID and isn't pinned. Replaying one on a Mac with a different shared cache is refused with `<trace> was recorded on macOS <product> (<build>) with a different shared cache`, exit 2. A recording made by an earlier retrace is refused by its format, as before.
+Every recording of a dynamic program carries the macOS version, build and shared-cache UUID of the Mac that made it, and **such a recording replays only on the macOS build that made it**. A static recording carries no UUID and isn't pinned. Replaying one on a Mac with a different shared cache is refused with `<trace> was recorded on macOS <product> (<build>) with a different shared cache`, exit 2. A recording of a format older than the one before this is refused by its format.
 
 retrace reads the dyld shared cache's own header to find its files, and checks each file against the subcache table there. A cache laid out in a way retrace hasn't met is refused, exit 4, with `has a shared cache retrace does not recognise: <why>`, naming the host's macOS version and build, rather than mis-read.
 
