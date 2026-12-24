@@ -163,6 +163,7 @@
 //   cuts wirelast 149, the lowest byte (WIRELAST) of 210000021 (PRODUCT4), which lies in the network's order
 //   cuts wirehigh 3204, the upper half (WIREHIGH) of that
 //   cuts wirelow  22677, its lower half, which `as` leaves (WIRELOW)
+//   cuts wire13   6293, the lowest 13 bits of that (WIRE13), and wire11 149, the lowest 11 (WIRE11); flagged 4485, the lowest 13 of 20869 (FLAGGED, WITHOUTFLAGS), which was not turned
 //   cuts pairfar  4485 (PORT2) that was stored in two bytes, the high one first (PAIRHIGH, PAIRLOW), and is read after a system call; pairmoved, where a block copy brought them there
 //   cuts wiremoved  4485 (PORT2) that was stored at once in the network's order, where a block copy brought it there
 //   cuts pages2   512, of 300 in the code (PAGES1, PAGES2)
@@ -592,6 +593,10 @@ impl Rgba {
 #[inline(never)] fn wire_last(n: &u32) -> u32 { u32::from_be(*n) & 0xff } // WIRELAST
 #[inline(never)] fn wire_high(n: &u32) -> u16 { (u32::from_be(*n) >> 16) as u16 } // WIREHIGH
 #[inline(never)] fn wire_low(n: &u32) -> u16 { u32::from_be(*n) as u16 } // WIRELOW
+#[inline(never)] fn wire_13(n: &u32) -> u16 { u32::from_be(*n) as u16 & 0x1fff } // WIRE13
+#[inline(never)] fn wire_11(n: &u32) -> u16 { u32::from_be(*n) as u16 & 0x7ff } // WIRE11
+#[inline(never)] fn flagged(v: &[u16; 2]) -> u16 { v[0].wrapping_add(v[1]) } // FLAGGED
+#[inline(never)] fn without_flags(n: &u16) -> u16 { *n & 0x1fff } // WITHOUTFLAGS
 #[inline(never)] fn pages2(n: u32) -> u32 {
     let a = n + 255; // PAGES1
     a & !255 // PAGES2
@@ -783,9 +788,13 @@ fn main() {
             let v = black_box([70_000_000u32, 21]); pause(); let wire = black_box(product4(&v).to_be());
             let n = black_box(if mode == "wirelast" { wire_last(&wire) } else { wire_high(&wire) as u32 }); pause(); assert_eq!(n, 5, "a part of {}", wire); return
         }
-        "wirelow" => {
+        "flagged" => {
+            let v = black_box([20_848u16, 21]); pause(); let word = black_box(flagged(&v));
+            let n = black_box(without_flags(&word)); pause(); assert_eq!(n, 5, "the offset in {}", word); return
+        }
+        "wirelow" | "wire13" | "wire11" => {
             let v = black_box([70_000_000u32, 21]); pause(); let wire = black_box(product4(&v).to_be());
-            let n = black_box(wire_low(&wire)); pause(); assert_eq!(n, 5, "a part of {}", wire); return
+            let n = black_box(match mode.as_str() { "wirelow" => wire_low(&wire), "wire13" => wire_13(&wire), _ => wire_11(&wire) }); pause(); assert_eq!(n, 5, "a part of {}", wire); return
         }
         "pairfar" | "pairmoved" | "wiremoved" => {
             let v = black_box([4464u32, 21]); pause(); let (mut b, mut there) = (black_box([0u8; 2]), black_box([0u8; 9]));

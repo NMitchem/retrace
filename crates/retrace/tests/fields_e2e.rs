@@ -1320,6 +1320,25 @@ fn a_member_that_was_multiplied_in_its_word_was_computed_from_the_member() {
     }
 }
 
+/// `(a + b) & 0x1fff`: the mask cut the sum, and the sum's line made the longer number. So it does where the number was turned on the way: the value got the line of the sum there.
+#[test]
+fn a_mask_of_a_sum_made_the_value_and_the_sum_what_was_masked() {
+    let line = |marker| marker_line(CUTS, marker);
+    for (build, program) in BOTH_CUTS {
+        let Some(a) = explained(program, "flagged") else { return };
+        assert_eq!((a.steps()[0].as_str(), sorted(&a.steps()[1])), ("part 4485", sorted("computed 20869 from 20848, 21")), "{build}: {}", a.text());
+        assert_eq!([a.line_said("4485 is bits 0 to 12 of 20869 at "), a.line_said("20869 was computed from 2 values at ")], [line("WITHOUTFLAGS"), line("FLAGGED")], "{build}: {}", a.text());
+        for (mode, value, marker) in [("wire13", 6293, "WIRE13"), ("wire11", 149, "WIRE11")] {
+            let Some(a) = explained(program, mode) else { return };
+            assert!(a.text().contains(&format!("retrace:   {value} is bits 0 to ")) && a.lines_of(CUTS).contains(&line(marker)), "{mode} {build}: {}", a.text());
+            // The number that was sent is only followed to its sum in the debug build.
+            let of_all = "210000021 was computed from 2 values at ";
+            if a.text().contains(of_all) { assert_eq!(a.line_said(of_all), line("PRODUCT4"), "{mode} {build}: {}", a.text()); continue; }
+            assert_eq!(a.line_said(&format!("{value} was computed from 2 values at ")), line(marker), "{mode} {build}: {}", a.text());
+        }
+    }
+}
+
 /// `(ntohs(x) & 0x1fff) * 8` is one shift and one mask of a word that was turned round. What the shift leaves above the two bytes is the compiler's: 67016, eight times the 8377 with its
 /// flag, was said to be the program's.
 #[test]

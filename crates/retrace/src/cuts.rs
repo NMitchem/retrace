@@ -365,6 +365,15 @@ pub fn added_to(steps: &[Step], at: usize, reg: u8, width: u32, of: u32) -> Opti
     summed(steps, i, low(width), low(of) & !low(width))
 }
 
+/// Whether a calculation of whole numbers made the lowest `of` bits of `reg`, just before step `at`: each that went into it was read by a load of so many bytes and no more, and none was
+/// put together of several. A member of a word can be calculated with in the word, and what tells that apart is only what the program did with it afterwards (`goes_back`).
+pub fn is_calculated(steps: &[Step], at: usize, reg: u8, of: u32) -> bool {
+    let t = trace_bits(steps, at, reg, low(of));
+    let whole = |input: &crate::slice::Input| input.cut.is_none() && t.cut.iter().all(|part| part.input != *input || part.size == input.size);
+    let made = t.trail.iter().copied().find(|i| !t.kept.contains(i)).is_some_and(|i| calculates(steps[i].word));
+    made && t.end == End::Done && !t.inputs.is_empty() && t.inputs.iter().all(whole) && t.joins.is_empty() && t.packed.is_empty()
+}
+
 /// The step that made the lowest `of` bits of `reg`, just before step `at`, where one computed them last.
 pub fn maker(steps: &[Step], at: usize, reg: u8, of: u32) -> Option<usize> {
     let t = trace_bits(steps, at, reg, low(of));
@@ -1121,6 +1130,17 @@ mod tests {
         // ldr w8, [x7]; add w9, w8, w8, lsl #1; bfxil w8, w9, #0, #12: three times a 300 in 12 bits below another member. And of a number that another load read, w10.
         let w = |of: u32| win(&[(0xb940_00e8, Some((8, 4_096_012_588))), (0xb940_04ea, Some((10, 300))), (of, Some((9, 3_698_103_172))), (0x3300_2d28, Some((8, 4_096_000_900)))]);
         assert_eq!([0x0b08_0509, 0x0b0a_0549].map(|of| goes_back(&w(of), OPERANDS.len() + 3, 9)), [Some(OPERANDS.len()), None]);
+    }
+
+    #[test]
+    fn a_calculation_of_whole_numbers_made_the_number_that_a_mask_cuts() {
+        // ldrh w9, [x7]; ldrh w10, [x7, #2]; add w8, w9, w10, of 20848 and 21. And of a byte of the first, of a word put together, and of nothing that was read.
+        let w = |first: u32, sum: u32| win(&[(first, Some((9, 20_848))), (0x7940_04ea, Some((10, 21))), (sum, Some((8, 20_869)))]);
+        let is = |w: &[Step]| is_calculated(w, w.len() - 1, 8, 32);
+        assert!(is(&w(0x7940_00e9, 0x0b0a_0128)));
+        assert!(!is(&w(0x7940_00e9, 0x2a0a_4128)) && !is(&w(0x5284_6e09, 0x2a0a_0128)));
+        let part = win(&[(0x7940_00e9, Some((9, 20_848))), (0x1200_1d29, Some((9, 0x70))), (0x7940_04ea, Some((10, 21))), (0x0b0a_0128, Some((8, 0x85)))]);
+        assert!(!is(&part));
     }
 
     #[test]

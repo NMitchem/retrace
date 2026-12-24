@@ -2409,7 +2409,8 @@ fn first_of_moved(steps: &[Step], trace: &Trace) -> Option<usize> {
         let width = 64 - part.leading_zeros();
         let of = turned.or((joined && width.is_multiple_of(8)).then_some(width)).filter(|&of| of >= width);
         // Fewer of its bytes can be asked for than the register has, where all of the number came back to that: 22677 of 210000021.
-        let had = all == v || part == low(width) && (Some(all) == whole || of.is_some_and(|of| all & low(of) == v));
+        // Whole bytes, that is: a mask of 13 bits after it made another number.
+        let had = all == v || part == low(width) && (Some(all) == whole && width.is_multiple_of(8) || of.is_some_and(|of| all & low(of) == v));
         if at > 0 && had && !makes_constant(steps, i) && through(i) { made = Some(i); }
         joined |= trace.joins.contains(&i);
         if turns_round(steps[i].word) {
@@ -7453,6 +7454,9 @@ mod tests {
             maker(&w, &trace_bits(&w, w.len() - 1, 0, low(if more.is_empty() { 16 } else { 32 })))
         };
         assert_eq!(of(&[]), Some(1));
+        // Of the lowest 13 bits the sum is not the maker, whatever comes after the turn.
+        let w = win(&[(0xb940_0028, &[(1, 0x9000)][..]), (0x1100_5508, &[(8, 70_000_000)]), (0x5ac0_0908, &[(8, 70_000_021)]), (0x5ac0_0900, &[(8, 0x951d_2c04)]), (NOP, &[(0, 70_000_021)])]);
+        assert_ne!(maker(&w, &trace_bits(&w, w.len() - 1, 0, low(13))), Some(1));
         // and w0, w0, #0xffff, and and w0, w0, #0xff: the mask made the 7573, or the 149, of the longer number.
         assert_eq!([of(&[(0x1200_3c00, 7573)]), of(&[(0x1200_1c00, 149)])], [Some(4), Some(4)]);
     }

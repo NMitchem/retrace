@@ -828,7 +828,9 @@ impl Exec {
             },
             how => how,
         };
-        let how = if how == cuts::How::Unknown && met.first == 0 && self.is_a_sum(w, &met)? { cuts::How::One } else { how };
+        // A mask of 13 bits is no cast: the number that it cut is the program's where a calculation of whole numbers made it, `(a + b) & 0x1fff`.
+        let masked = !met.kept.is_multiple_of(8) && cuts::is_calculated(&w.steps, met.from, met.reg, met.bits);
+        let how = if how == cuts::How::Unknown && met.first == 0 && (masked || self.is_a_sum(w, &met)?) { cuts::How::One } else { how };
         // So did a division by a constant, which is a product and a shift.
         if let (cuts::At::Step(i), false) = (met.at, met.first == 0 || said) { if self.on_its_makers_line(w, &met, i)? { return Ok(Another::None); } }
         let (all, own) = (Number::new(met.word, 8 * met.size as u32), Number::new(f.word(), f.width().min(met.kept)));
