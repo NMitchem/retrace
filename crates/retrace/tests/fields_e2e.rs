@@ -1404,13 +1404,30 @@ fn a_mask_above_a_struct_took_no_byte_of_a_member() {
 /// A member that begins above another one is multiplied with all that lies above it, and one of 24 bits, which no type has, is counted up in its word: no number is said that only the register had.
 #[test]
 fn a_calculation_with_a_member_in_its_word_is_said_of_the_member() {
-    for (mode, n, by, marker) in [("c_midtimes", "1904", "300", "CMIDTIMES"), ("c_midread", "1904", "300", "CMIDREAD"), ("c_widesum", "144", "60", "CWIDESUM"), ("c_next24", "301", "300", "CNEXT24")] {
+    for (mode, n, by, marker) in [("c_midtimes", "1904", "300", "CMIDTIMES"), ("c_midread", "1904", "300", "CMIDREAD"), ("c_next24", "301", "300", "CNEXT24")] {
         for built in ["0", "2"] {
             let Some(a) = explained(retrace_guest::CUTS, &format!("{mode}{built}")) else { return };
             let text = a.text();
             for never in ["5054764", "101095280", "1579820", "1295768464", "117440813"] { assert!(!text.contains(never), "{mode}{built}: {never}: {text}"); }
             assert!(text.contains(&format!("retrace:   {n} ")) && text.contains(&format!(" {by}")), "{mode}{built}: {text}");
             assert!(a.lines_of("c/cuts_c.c").contains(&marker_line("c/cuts_c.c", marker)), "{mode}{built}: {text}");
+        }
+    }
+}
+
+/// The sum of two members of a word goes back into the one that lay in that place, and not into the wider one. That one was a number of its own, and with it 1295768464 would be taken
+/// for the sum, which only the register had.
+#[test]
+fn a_sum_of_two_members_goes_back_into_the_place_of_one() {
+    for (_, program) in BOTH_CUTS {
+        for mode in ["c_widesum0", "c_widesum2"] {
+            let Some(a) = explained(program, mode) else { return };
+            let text = a.text();
+            assert_eq!(a.line_said("144 was computed from 2 values at "), marker_line("c/cuts_c.c", "CWIDESUM"), "{mode}: {text}");
+            for (of, part) in [("60", "bits 12 to 19"), ("100", "the low byte")] {
+                assert!(text.lines().any(|l| l.starts_with(&format!("retrace:     {of} (")) && l.ends_with(&format!("), {part} of 1294188644"))), "{mode}: {of}: {text}");
+            }
+            for never in ["1579820", "1295768464"] { assert!(!text.contains(never), "{mode}: {never}: {text}"); }
         }
     }
 }

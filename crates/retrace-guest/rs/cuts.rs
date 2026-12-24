@@ -136,7 +136,7 @@
 //   cuts flagged16  4485 as flagged (WITHOUTFLAGS, FLAGGED), of numbers that were parsed as two bytes; flaggedfour 1677, of a 9848 and a 21 that were; and flaggedone 4471, of 20848 and 7, a
 //                 number of one digit
 //   cuts c_midtimes0  1904, 12 bits of 300 times 20 (CMIDTIMES), a member above another one and below a third; c_midread0 the same, only read (CMIDREAD); c_widesum0 144, 8 bits of
-//                 60 times 5 and a 100 that is a wider member (CWIDESUM); c_next240 301, one more than a member of 24 bits (CNEXT24); and each with a 2 at the end, of optimised C
+//                 60 times 5 and a 100 that is a wider member, and was a number of its own before the others were put above it (CWIDESUM); c_next240 301, one more than a member of 24 bits (CNEXT24); and each with a 2 at the end, of optimised C
 //   cuts addten   74 of a member of 1027 that is counted up by 7 times 10 in its word (ADDTEN)
 //   cuts addthree 25, the same by 7 times 3 (ADDTHREE)
 //   cuts darker   240 of 250 (DARKER), the first of four bytes in a register of which the others are 255; less300  -50 of it, as an `i32` (LESS300)
@@ -475,7 +475,7 @@ extern "C" { fn c_triple0(s: *mut u32); fn c_id0(s: *const u32) -> u32; fn c_tri
 extern "C" { fn c_sizes0(s: *mut u32, v: *const u32); fn c_after0(s: *const u32) -> u32; fn c_sizes2(s: *mut u32, v: *const u32); fn c_after2(s: *const u32) -> u32; }
 extern "C" { fn c_triplec0(s: *mut u32); fn c_c0(s: *const u32) -> u32; fn c_triplec2(s: *mut u32); fn c_c2(s: *const u32) -> u32; }
 extern "C" { fn c_midtimes0(s: *mut u32, n: u32); fn c_midtimes2(s: *mut u32, n: u32); fn c_midid0(s: *const u32) -> u32; fn c_midid2(s: *const u32) -> u32; }
-extern "C" { fn c_widesum0(s: *mut u32); fn c_widesum2(s: *mut u32); fn c_wideid0(s: *const u32) -> u32; fn c_wideid2(s: *const u32) -> u32; }
+extern "C" { fn c_wideput0(s: *mut u32, id: u32, len: u32); fn c_wideput2(s: *mut u32, id: u32, len: u32); fn c_widesum0(s: *mut u32); fn c_widesum2(s: *mut u32); fn c_wideid0(s: *const u32) -> u32; fn c_wideid2(s: *const u32) -> u32; }
 extern "C" { fn c_midread0(s: *const u32, n: u32) -> u32; fn c_midread2(s: *const u32, n: u32) -> u32; fn c_next240(s: *const u32) -> u32; fn c_next242(s: *const u32) -> u32; }
 extern "C" { fn c_passes0(v: *const u16) -> u32; fn c_passes2(v: *const u16) -> u32; }
 extern "C" { fn c_bits0(s: *mut u32, x: u32, y: u32); fn c_bit60(s: *const u32) -> u32; fn c_bits2(s: *mut u32, x: u32, y: u32); fn c_bit62(s: *const u32) -> u32; }
@@ -1073,12 +1073,12 @@ fn main() {
             let n = black_box(low_net(&wire)); pause(); assert_eq!(n, 5, "the lower half"); return
         }
         "c_midtimes0" | "c_midtimes2" | "c_midread0" | "c_midread2" | "c_widesum0" | "c_widesum2" | "c_next240" | "c_next242" => {
-            let mut w = black_box(match mode.as_str() { "c_next240" | "c_next242" => 7u32 << 24 | 300, "c_widesum0" | "c_widesum2" => 1234 << 20 | 60 << 12 | 100, _ => 1234 << 20 | 300 << 8 | 9 }); let by = black_box(20); pause();
+            let mut w = black_box(match mode.as_str() { "c_next240" | "c_next242" => 7u32 << 24 | 300, "c_widesum0" | "c_widesum2" => from_text("100") as u32, _ => 1234 << 20 | 300 << 8 | 9 }); let by = black_box(20); pause();
             let n = black_box(unsafe { match mode.as_str() {
                 "c_midtimes0" => { c_midtimes0(&mut w, by); pause(); c_midid0(black_box(&w)) }
                 "c_midtimes2" => { c_midtimes2(&mut w, by); pause(); c_midid2(black_box(&w)) }
-                "c_widesum0" => { c_widesum0(&mut w); pause(); c_wideid0(black_box(&w)) }
-                "c_widesum2" => { c_widesum2(&mut w); pause(); c_wideid2(black_box(&w)) }
+                "c_widesum0" => { c_wideput0(&mut w, black_box(60), black_box(1234)); pause(); c_widesum0(&mut w); pause(); c_wideid0(black_box(&w)) }
+                "c_widesum2" => { c_wideput2(&mut w, black_box(60), black_box(1234)); pause(); c_widesum2(&mut w); pause(); c_wideid2(black_box(&w)) }
                 "c_midread0" => c_midread0(&w, by), "c_midread2" => c_midread2(&w, by), "c_next240" => c_next240(&w), _ => c_next242(&w),
             } });
             pause(); assert_eq!(n, 5, "the member"); return

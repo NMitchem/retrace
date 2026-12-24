@@ -38,6 +38,10 @@ uint32_t F(c_midid)(const struct c_mid *s) { return s->id; }
 uint32_t F(c_midread)(const struct c_mid *s, uint32_t n) { return s->id * n & 0xfff; } // CMIDREAD
 // A narrow member that a wider one is added to.
 struct c_wide { uint32_t kind : 12, id : 8, len : 12; };
+void F(c_wideput)(struct c_wide *s, uint32_t id, uint32_t len) {
+    s->id = id;
+    s->len = len;
+}
 void F(c_widesum)(struct c_wide *s) { s->id = s->id * 5 + s->kind; } // CWIDESUM
 uint32_t F(c_wideid)(const struct c_wide *s) { return s->id; }
 // No type has 24 bits.
