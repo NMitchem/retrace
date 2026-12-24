@@ -457,18 +457,6 @@ struct Place {
     nearest: String,
 }
 
-/// Where a value was made, on another line than the first that changed the number it was computed from, and how many of the program's lines lie between the two.
-struct Way { to: Place, more: usize }
-
-impl Way {
-    /// ` and then FILE:LINE`, or `, through 2 more lines, to FILE:LINE`, after ` at FILE:LINE`.
-    fn said(&self) -> String {
-        let to = self.to.at();
-        let to = to.strip_prefix(" at ").unwrap_or(&to[1..]);
-        match self.more { 0 => format!(" and then {to}"), 1 => format!(", through 1 more line, to {to}"), n => format!(", through {n} more lines, to {to}") }
-    }
-}
-
 /// Where a value of the code's is: in the function at `of`, when it is known which one has it, and read at `read`.
 struct Home { of: Option<Place>, read: Place }
 
@@ -1008,7 +996,7 @@ impl Exec {
             let of_compiler = !known && if f.is_text() { matches!(made, Made::Several(_)) } else { listed.is_some() };
             if !f.is_text() && listed.is_some_and(|listed| !whole::is_whole(&w.steps, &s.trace, &listed, parts || f.word() == 0))
                 || of_compiler && computing.iter().any(|&i| self.optimised(w.steps[i].pc) != Some(false)) {
-                let Some(made) = made_by(&w.steps, &s.trace, &computing) else { return self.stop(went, MAY_NOT_BE.into(), None, out) };
+                let Some(made) = made_by(&w.steps, &s.trace, &computing).map(|by| slice::made_before(&w.steps, &s.trace, by)) else { return self.stop(went, MAY_NOT_BE.into(), None, out) };
                 if let Some(end) = self.one_more(went, out)? { return Ok(end); }
                 let at = self.place(&w, w.k(made))?;
                 line(out, format_args!("retrace:   {} was computed from constants in the code{}", f.shown, at.at()))?;
@@ -1079,13 +1067,17 @@ impl Exec {
                 let set = |i: &usize| s.trace.sets.iter().any(|t| t.at == *i) && own.as_ref().is_none_or(|own| slice::set_in(&w.steps, &s.trace, *i, own));
                 let in_place = |i: &usize| s.trace.stays.contains(i) && !set(i) && s.trace.parts.get(i).is_some_and(|part| part & 1 == 0);
                 let trail: Vec<usize> = trail.into_iter().filter(|i| !s.trace.kept.contains(i) && !in_place(i)).collect();
-                let changed = |cause| slice::changed_at(&w.steps, &trail, &s.trace.parts, made::le(&given.bytes).unwrap_or(0), f.word() & low(f.width()), f.bytes.len() as u64, cause);
+                let number = made::le(&given.bytes).unwrap_or(0);
+                let changed_in = |trail: &[usize], cause| slice::changed_at(&w.steps, trail, &s.trace.parts, number, f.word() & low(f.width()), f.bytes.len() as u64, cause);
+                let changed = |cause| changed_in(&trail, cause);
                 // What made a constant did not change it, and where nothing ran after that but what handed it on, nothing did.
                 let made = match given.source { Source::Constant { at, .. } => Some(at), _ => None };
                 let handed = trail.iter().all(|&i| Some(i) <= made);
+                // Of a constant, a step after it that computed, where none is known to be of it.
+                let after = |at: usize| trail.iter().copied().filter(|&i| i > at && !slice::makes_constant(&w.steps, i)).collect::<Vec<_>>();
                 let changed = match &given.source {
                     _ if handed => None,
-                    Source::Constant { at, .. } => changed(Cause::Constant(*at)).or_else(|| changed(Cause::Code)),
+                    Source::Constant { at, .. } => changed(Cause::Constant(*at)).or_else(|| changed_in(&after(*at), Cause::Code)),
                     // An index of a table is not what the value's own steps were traced to.
                     Source::Memory(i) if s.trace.inputs.contains(i) => changed(Cause::Input(i)),
                     _ => changed(Cause::Memory),
@@ -1093,22 +1085,20 @@ impl Exec {
                 // Where nothing on the way changed it, it became another number by the place it was taken out at: a byte at bit 8 of a word, shifted down by 7, is twice the byte.
                 let by_place = || s.trace.taken.iter().rfind(|t| handed && !s.trace.stays.contains(&t.at)).map(|t| t.at);
                 // `computed from` needs a step that computed.
-                let Some(made) = changed.or_else(by_place).or_else(|| made_by(&w.steps, &s.trace, &computing)) else { return self.stop(went, MAY_NOT_BE.into(), None, out) };
+                let maker = made_by(&w.steps, &s.trace, &computing).map(|by| slice::made_before(&w.steps, &s.trace, by));
+                let Some(changed) = changed.or_else(by_place).or(maker) else { return self.stop(went, MAY_NOT_BE.into(), None, out) };
                 if let Some(end) = self.one_more(went, out)? { return Ok(end); }
-                let at = self.place(&w, w.k(made))?;
-                // One that the assert expected was right, and is wrong from that line on.
-                let last = made_by(&w.steps, &s.trace, &computing).filter(|&last| !given.expected && last > made);
-                let source = match &given.source { Source::Constant { at, .. } => Cause::Constant(*at), Source::Memory(i) if s.trace.inputs.contains(i) => Cause::Input(i), _ => Cause::Memory };
-                let way = match last { Some(last) => self.way(&w, &s, (made, last), &trail, source, &at)?, None => None };
+                // The last line that changed the number made the value. A number that the assert expected was right, and is wrong from the line on that comes after the last one that
+                // still had it.
+                let made = if given.expected { changed } else { maker.map_or(changed, |by| by.max(changed)) };
+                let at = self.place_made(&w, &computing, made)?;
                 let (said, input) = self.input(&w, &s, &given)?;
                 let entry = matches!(given.source, Source::Memory(i) if s.chosen_by(&i).is_some());
                 let notes = format!("{}{}", if entry { said[given.shown.len()..].to_string() } else { s.notes(&given) }, if unlisted { AND_CONSTANTS } else { "" });
-                let to = way.as_ref().map_or(String::new(), Way::said);
-                line(out, format_args!("retrace:   {} was computed from {}{notes}{}{}{to}", f.shown, given.shown, if notes.is_empty() { "" } else { "," }, at.at()))?;
+                line(out, format_args!("retrace:   {} was computed from {}{notes}{}{}", f.shown, given.shown, if notes.is_empty() { "" } else { "," }, at.at()))?;
                 self.under(&w, &at, out)?;
                 let lines = self.lines(&w, &s, &computing, &at);
-                let made_at = way.map(|way| ("made_at", self.made_at_json(&w, &way)));
-                self.step(went, "computed", value_of(&f.shown).into_iter().chain([("inputs", J::Arr(vec![input]))]).chain(unlisted.then_some(UNLISTED)).chain(made_at).collect(), &w, &at, lines);
+                self.step(went, "computed", value_of(&f.shown).into_iter().chain([("inputs", J::Arr(vec![input]))]).chain(unlisted.then_some(UNLISTED)).collect(), &w, &at, lines);
                 went.named = s.words.iter().find(|(source, _)| *source == given.source).map(|(_, word)| (given.shown.clone(), word.value.clone(), word.bits.first));
                 let Source::Memory(input) = given.source else { return Ok(Turn::End) };
                 // The input was right and the value is wrong: this is where it went wrong, and what made the input is not the answer.
@@ -1120,7 +1110,7 @@ impl Exec {
                 Ok(Turn::On { n: w.n, k: w.k(input.at), addr: input.addr, size: input.size })
             }
             Made::Several(givens) => {
-                let Some(made) = made_by(&w.steps, &s.trace, &computing) else { return self.stop(went, MAY_NOT_BE.into(), None, out) };
+                let Some(made) = made_by(&w.steps, &s.trace, &computing).map(|by| slice::made_before(&w.steps, &s.trace, by)) else { return self.stop(went, MAY_NOT_BE.into(), None, out) };
                 if let Some(end) = self.one_more(went, out)? { return Ok(end); }
                 let at = self.place(&w, w.k(made))?;
                 line(out, format_args!("retrace:   {} was computed from {} values{}{}:", f.shown, givens.len(), if unlisted { &AND_CONSTANTS[1..] } else { "" }, at.at()))?;
@@ -1326,40 +1316,6 @@ impl Exec {
         }
     }
 
-    /// From step `first`, at `at`, which was the first to change the number that `source` is, to step `last`, which made the value: where that is, when it is another line, and
-    /// how many more of the program's lines changed the number between them. A step in a library is on the line of the program's that called it, as in `place`.
-    fn way(&mut self, w: &Window, s: &Settled, (first, last): (usize, usize), trail: &[usize], source: Cause, at: &Place) -> Result<Option<Way>, String> {
-        let to = self.place(w, w.k(last))?;
-        if to.at() == at.at() { return Ok(None); }
-        let between: Vec<usize> = trail.iter().copied().filter(|i| (first + 1..last).contains(i) && !slice::makes_constant(&w.steps, *i) && slice::makes_another(&w.steps, *i, &s.trace.parts)).collect();
-        let own = self.own_lines(w, &between);
-        let mut lines = vec![at.at(), to.at()];
-        // One instruction that was called from one place has one line, however often it ran.
-        let mut called: HashSet<(u64, Vec<u64>)> = HashSet::new();
-        let mut calls = Vec::new();
-        let mut from = first;
-        for i in between.into_iter().rev() {
-            for step in &w.steps[from..i] { slice::call(&mut calls, step); }
-            from = i;
-            let step = &w.steps[i];
-            let line = match own.get(&step.pc).and_then(crate::explain::frame_loc) {
-                Some(line) => format!(" at {line}"),
-                None if !called.insert((step.pc, calls.clone())) => continue,
-                None => match self.place(w, w.k(i))? { place if place.line.is_some() => place.at(), _ => continue },
-            };
-            if !lines.contains(&line) && slice::depends(&w.steps, i, &s.trace.parts, u64::MAX, source) { lines.push(line); }
-        }
-        Ok(Some(Way { more: lines.len() - 2, to }))
-    }
-
-    /// Of the JSON: where the value was made, when it became that on another line than the number it was computed from was first changed on, and how many lines are between.
-    fn made_at_json(&self, w: &Window, way: &Way) -> J {
-        let mut v = match way.to.line.clone() { Some(J::Obj(v)) => v, _ => vec![("function", J::Str(way.to.nearest.clone())), ("file", J::Null), ("line", J::Null)] };
-        v.extend(self.whereabouts(w, &way.to));
-        v.push(("lines_between", J::UInt(way.more as u64)));
-        J::Obj(v)
-    }
-
     /// Where the value was made (`made_by`), or, for one that no step computed, where it was read whole: the place of a line that says no more than that the value
     /// was there.
     fn made_at(&mut self, w: &Window, s: &Settled, computing: &[usize]) -> Result<Place, String> {
@@ -1398,6 +1354,16 @@ impl Exec {
     fn place(&mut self, w: &Window, k: u64) -> Result<Place, String> {
         let lined = self.has_line(&w.steps, w.at(k));
         self.place_with(w, k, lined)
+    }
+
+    /// Where the step `made` is, the last of those that computed the value. An optimising compiler can leave an instruction without a line, as one that stands for two branches:
+    /// it is near that of the one before it that has a line, of those in the same function.
+    fn place_made(&mut self, w: &Window, computing: &[usize], made: usize) -> Result<Place, String> {
+        let at = self.place(w, w.k(made))?;
+        if at.line.is_some() || !at.own || self.optimised(w.steps[made].pc) == Some(false) { return Ok(at); }
+        let own = self.own_lines(w, computing);
+        let line = computing.iter().filter(|&&i| i < made).find_map(|&i| own.get(&w.steps[i].pc)).filter(|l| crate::explain::get_str(l, "function") == Some(&at.nearest)).cloned();
+        Ok(Place { line, ..at })
     }
 
     /// Where the step at `k` is, which made a constant or read what is in the code: whatever line the debug info gives for it is not one to go by.

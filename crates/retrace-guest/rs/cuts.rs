@@ -74,8 +74,38 @@
 //   cuts later    212, of a byte of 205 (LATER)
 //   cuts eighth8  208, the same without its lowest three bits (EIGHTH8)
 //   cuts tenth    -7, of -70 (TENTH)
-//   cuts c_byte0  -56, the lowest byte of the sum of two numbers that were read from text, in C (CBYTE in c/cuts_c.c); c_byte2 the same in optimised C
 //   cuts long     -21 in 8 bytes, of -7 and 3 in 4 (LONG)
+//   cuts rounded  33, of 16 that is 16 once more on its way (ROUND1 to ROUND4)
+//   cuts undone   32, of 16 by one more, one less and twice (UNDO1 to UNDO3)
+//   cuts shifted3 522, of 1040, with a shift between two sums (SHR1 to SHR3)
+//   cuts cast3    -172, of 70, with a cast between a sum and a product (CAST1 to CAST3)
+//   cuts div3     17, of 70, with a quotient of 10 by 10 between two sums (DIV1 to DIV3)
+//   cuts sum3     134, of 20 and two numbers in the code, by the library's sum on the second line (SUM1 to SUM3)
+//   cuts even3    18, of 13 without its three lowest bits (EVEN1), one more and twice (EVEN2, EVEN3)
+//   cuts roundup1 9, of 1 that is rounded up to 8, by a sum and a mask that leaves it (ROUNDUP1, ROUNDUP2), and one more (ROUNDUP3)
+//   cuts roundup8 8, of 1 that is rounded up (ROUNDUP8, ROUNDUP9)
+//   cuts roundup8r the same where 1 is right
+//   cuts forked3  345, of 300 and its low byte (FORKED1, FORKED2), and one more (FORKED3)
+//   cuts halved3  30, of 300 in two pieces (HALVED1, HALVED2) that are added up (HALVED3)
+//   cuts halfup8  8, the lower half of 4294967304 (HALFUP1), where the line that takes it has a mask that leaves the 8 (HALFUP2)
+//   cuts halfneg  4294967288, of -24 by a third of it, -8 (HALFNEG1), and a cast to a number without a sign (HALFNEG2)
+//   cuts unsigned3 424, of -51 by a cast that makes it 205 (UNSIGNED1), and two more lines (UNSIGNED2, UNSIGNED3)
+//   cuts masked3  135, of 300 by a mask that leaves 44 (MASKED1), and two more lines (MASKED2, MASKED3)
+//   cuts narrow3  90, of 300 by a cast to a byte (NARROW1), and two more lines (NARROW2, NARROW3)
+//   cuts narrow64 16, of 4294967299 by a cast to 4 bytes (NARROW641), and two more lines (NARROW642, NARROW643)
+//   cuts longer   -56, the sum of -60 and 4 (LONGER1), in 8 bytes (LONGER2)
+//   cuts sumup8   8, the sum of 3 and 5 (SUMUP8), which a mask leaves as it is (SUMUP9)
+//   cuts sumcut8  8, of 6 and 5, where the mask makes it of 11
+//   cuts sumup8c  the first one of numbers in the code
+//   cuts next8    8, one more (NEXT8) than a 7 that was between two others in a word (PACK8)
+//   cuts backward 70001, one more (AGAIN) than 70000, of which the bytes were put in the other order and back
+//   cuts port2    4485, the lowest two bytes of the sum (PORT2) of 70000 and 21, which goes into a struct in the network's order and comes out in its own (TOWIRE, FROMWIRE)
+//   cuts port1    4465, those of one more (PORT1) than 70000
+//   cuts fragment 4485 again, of which a mask takes 13 bits (FRAGMENT) after its bytes are in their own order: that is all of it
+//   cuts pair2    4485 again, which is stored as two bytes and put together from them (PAIR2)
+//   cuts c_byte0  -56, the lowest byte of the sum of two numbers that were read from text, in C (CBYTE in c/cuts_c.c); c_byte2 the same in optimised C
+//   cuts wirelast 149, the lowest byte (WIRELAST) of 210000021 (PRODUCT4), which lies in the network's order
+//   cuts wirehigh 3204, the upper half (WIREHIGH) of that
 //   cuts lowest   201, the low byte (LOWEST) of a sum (AGAIN), where the number that the sum is one more than has the same upper byte
 //   cuts lowest2  the same of a sum that is not checked (AGAIN2)
 //   cuts byteof   -56, the low byte of a sum (BYTEOF) of 300 and 156, which come from text
@@ -206,6 +236,114 @@ static STEPS: [u64; 4] = [12, 13, 40, 8];
 #[inline(never)] fn eighth8(n: u8) -> u8 { n.wrapping_add(7) & !7 } // EIGHTH8
 #[inline(never)] fn tenth(n: &i32) -> i32 { *n / 10 } // TENTH
 #[inline(never)] fn long(v: &[i32; 2]) -> i64 { v[0] as i64 * v[1] as i64 } // LONG
+#[inline(never)] fn rounded(n: &u32) -> u32 {
+    let a = *n + 7; // ROUND1
+    let b = a & !7; // ROUND2
+    let c = b * 2; // ROUND3
+    c + 1 // ROUND4
+}
+#[inline(never)] fn undone(n: &u32) -> u32 {
+    let a = *n + 1; // UNDO1
+    let b = black_box(a) - 1; // UNDO2
+    b * 2 // UNDO3
+}
+#[inline(never)] fn shifted3(p: &u32) -> u32 {
+    let a = *p + 3; // SHR1
+    let b = a >> 1; // SHR2
+    b + 1 // SHR3
+}
+#[inline(never)] fn cast3(p: &u32) -> i32 {
+    let n = *p + 100; // CAST1
+    let m = n as i8 as i32; // CAST2
+    m * 2 // CAST3
+}
+#[inline(never)] fn div3(p: &u32) -> u32 {
+    let a = *p + 30; // DIV1
+    let b = a / 10; // DIV2
+    b + 7 // DIV3
+}
+#[inline(never)] fn sum3(n: &u32) -> u32 {
+    let a = *n * 3; // SUM1
+    let s: u32 = [3, 4, a].iter().sum(); // SUM2
+    s * 2 // SUM3
+}
+#[inline(never)] fn even3(n: &u32) -> u32 {
+    let a = *n & !7; // EVEN1
+    let b = a + 1; // EVEN2
+    b * 2 // EVEN3
+}
+#[inline(never)] fn roundup1(n: &u32) -> u32 {
+    let a = *n + 7; // ROUNDUP1
+    let b = a & !7; // ROUNDUP2
+    b + 1 // ROUNDUP3
+}
+#[inline(never)] fn roundup8(n: &u32) -> u32 {
+    let a = *n + 7; // ROUNDUP8
+    a & !7 // ROUNDUP9
+}
+#[inline(never)] fn forked3(n: &u32) -> u32 {
+    let a = *n & 0xff; // FORKED1
+    let b = *n + a; // FORKED2
+    b + 1 // FORKED3
+}
+#[inline(never)] fn halved3(n: u32) -> u32 {
+    let a = n & 15; // HALVED1
+    let b = n >> 4; // HALVED2
+    a + b // HALVED3
+}
+#[inline(never)] fn halfup8(n: &u64) -> u32 {
+    let a = *n + 5; // HALFUP1
+    (a as u32) & !7 // HALFUP2
+}
+#[inline(never)] fn halfneg(n: &i64) -> u32 {
+    let a = *n / 3; // HALFNEG1
+    (a as u32) & !7 // HALFNEG2
+}
+#[inline(never)] fn unsigned3(n: i8) -> u32 {
+    let a = n as u8 as u32; // UNSIGNED1
+    let b = a + 7; // UNSIGNED2
+    b * 2 // UNSIGNED3
+}
+#[inline(never)] fn masked3(n: &u32) -> u32 {
+    let a = *n & 0xff; // MASKED1
+    let b = a + 1; // MASKED2
+    b * 3 // MASKED3
+}
+#[inline(never)] fn narrow3(n: u32) -> u32 {
+    let a = n as u8; // NARROW1
+    let b = a as u32 + 1; // NARROW2
+    b * 2 // NARROW3
+}
+#[inline(never)] fn narrow64(n: u64) -> u32 {
+    let a = n as u32; // NARROW641
+    let b = a + 5; // NARROW642
+    b * 2 // NARROW643
+}
+#[inline(never)] fn longer(v: &[i32; 2]) -> i64 {
+    let a = v[0] + v[1]; // LONGER1
+    a as i64 // LONGER2
+}
+#[inline(never)] fn sumup8(v: &[u32; 2]) -> u32 {
+    let a = v[0] + v[1]; // SUMUP8
+    a & !7 // SUMUP9
+}
+#[inline(never)] fn pack8(r: u8, g: u8, b: u8) -> u32 { (r as u32) << 16 | (g as u32) << 8 | b as u32 } // PACK8
+#[inline(never)] fn next8(rgb: u32) -> u32 { (rgb >> 8 & 0xff) + 1 } // NEXT8
+#[inline(never)] fn backward(b: &[u8; 4]) -> u32 { u32::from_be_bytes([b[3], b[2], b[1], b[0]]) } // BACKWARD
+struct Peer { family: u16, port: u16 }
+#[inline(never)] fn port2(v: &[u32; 2]) -> u16 { (v[0] + v[1]) as u16 } // PORT2
+#[inline(never)] fn port1(v: &[u32; 2]) -> u16 { (v[0] + 1) as u16 } // PORT1
+#[inline(never)] fn to_wire(p: &mut Peer, port: u16) { p.port = port.to_be(); } // TOWIRE
+#[inline(never)] fn from_wire(p: &Peer) -> u16 { u16::from_be(p.port) } // FROMWIRE
+#[inline(never)] fn fragment(p: &Peer) -> u16 {
+    let all = u16::from_be(p.port);
+    all & 0x1fff // FRAGMENT
+}
+#[inline(never)] fn put_pair(b: &mut [u8; 2], n: u16) { b[0] = (n >> 8) as u8; b[1] = n as u8; }
+#[inline(never)] fn pair2(b: &[u8; 2]) -> u16 { (b[0] as u16) << 8 | b[1] as u16 } // PAIR2
+#[inline(never)] fn product4(v: &[u32; 2]) -> u32 { v[0] * 3 + v[1] } // PRODUCT4
+#[inline(never)] fn wire_last(n: &u32) -> u32 { u32::from_be(*n) & 0xff } // WIRELAST
+#[inline(never)] fn wire_high(n: &u32) -> u16 { (u32::from_be(*n) >> 16) as u16 } // WIREHIGH
 struct Header { len: u16, id: u32 }
 #[inline(never)] fn again2(n: u32) -> u32 { n.wrapping_add(1) } // AGAIN2
 struct Signed { byte: i8, two: i16 }
@@ -297,6 +435,47 @@ fn main() {
         "disc" => { let n = black_box(disc(black_box(250))); pause(); assert_eq!(n, 5, "the price"); return }
         "later" => { let n = black_box(later(205)); pause(); assert_eq!(n, 5, "the byte"); return }
         "eighth8" => { let n = black_box(eighth8(205)); pause(); assert_eq!(n, 5, "the byte"); return }
+        "rounded" => { let v = black_box(16u32); pause(); let n = black_box(rounded(&v)); pause(); assert_eq!(n, 5, "the round"); return }
+        "undone" => { let v = black_box(16u32); pause(); let n = black_box(undone(&v)); pause(); assert_eq!(n, 5, "the double"); return }
+        "shifted3" => { let v = black_box(1040u32); pause(); let n = black_box(shifted3(&v)); pause(); assert_eq!(n, 5, "the half"); return }
+        "cast3" => { let v = black_box(70u32); pause(); let n = black_box(cast3(&v)); pause(); assert_eq!(n, 5, "the cast"); return }
+        "div3" => { let v = black_box(70u32); pause(); let n = black_box(div3(&v)); pause(); assert_eq!(n, 5, "the quotient"); return }
+        "sum3" => { let v = black_box(20u32); pause(); let n = black_box(sum3(&v)); pause(); assert_eq!(n, 5, "the sum"); return }
+        "roundup1" => { let v = black_box(1u32); pause(); let n = black_box(roundup1(&v)); pause(); assert_eq!(n, 5, "the next one"); return }
+        "roundup8" => { let v = black_box(1u32); pause(); let n = black_box(roundup8(&v)); pause(); assert_eq!(n, 5, "the place"); return }
+        "roundup8r" => { let v = black_box(1u32); pause(); let n = black_box(roundup8(&v)); pause(); assert_eq!(n, 1, "the place"); return }
+        "forked3" => { let v = black_box(300u32); pause(); let n = black_box(forked3(&v)); pause(); assert_eq!(n, 5, "the sum"); return }
+        "halved3" => { let v = black_box(300u32); pause(); let n = black_box(halved3(v)); pause(); assert_eq!(n, 5, "the pieces"); return }
+        "halfup8" => { let v = black_box(4_294_967_299u64); pause(); let n = black_box(halfup8(&v)); pause(); assert_eq!(n, 20, "the lower half"); return }
+        "halfneg" => { let v = black_box(-24i64); pause(); let n = black_box(halfneg(&v)); pause(); assert_eq!(n, 5, "the lower half"); return }
+        "unsigned3" => { let v = black_box(-51i8); pause(); let n = black_box(unsigned3(v)); pause(); assert_eq!(n, 5, "the byte"); return }
+        "masked3" => { let v = black_box(300u32); pause(); let n = black_box(masked3(&v)); pause(); assert_eq!(n, 5, "the sum"); return }
+        "narrow3" => { let v = black_box(300u32); pause(); let n = black_box(narrow3(v)); pause(); assert_eq!(n, 5, "the sum"); return }
+        "narrow64" => { let v = black_box(4_294_967_299u64); pause(); let n = black_box(narrow64(v)); pause(); assert_eq!(n, 5, "the sum"); return }
+        "longer" => { let v = black_box([-60i32, 4]); pause(); let n = black_box(longer(&v)); pause(); assert_eq!(n, 5, "the sum"); return }
+        "sumup8" | "sumcut8" => { let v = black_box([if mode == "sumup8" { 3u32 } else { 6 }, 5]); pause(); let n = black_box(sumup8(&v)); pause(); assert_eq!(n, 20, "the place"); return }
+        "sumup8c" => { let n = black_box(sumup8(black_box(&[3, 5]))); pause(); assert_eq!(n, 20, "the place"); return }
+        "next8" => { let v = black_box([200u8, 7, 100]); pause(); let n = black_box(next8(pack8(v[0], v[1], v[2]))); pause(); assert_eq!(n, 5, "the green"); return }
+        "even3" => { let v = black_box(13u32); pause(); let n = black_box(even3(&v)); pause(); assert_eq!(n, 5, "the even one"); return }
+        "port2" | "port1" => {
+            let (v, mut p) = (black_box([70_000u32, 21]), black_box(Peer { family: 2, port: 7 })); pause();
+            to_wire(&mut p, if mode == "port2" { port2(&v) } else { port1(&v) });
+            let n = black_box(from_wire(black_box(&p))); pause(); assert_eq!(n, 5, "the port of family {}", p.family); return
+        }
+        "fragment" => {
+            let (v, mut p) = (black_box([70_000u32, 21]), black_box(Peer { family: 2, port: 7 })); pause();
+            to_wire(&mut p, port2(&v));
+            let n = black_box(fragment(black_box(&p))); pause(); assert_eq!(n, 5, "the place in family {}", p.family); return
+        }
+        "pair2" => {
+            let (v, mut b) = (black_box([70_000u32, 21]), black_box([1u8; 2])); pause();
+            put_pair(&mut b, port2(&v)); let n = black_box(pair2(black_box(&b))); pause(); assert_eq!(n, 5, "the pair"); return
+        }
+        "wirelast" | "wirehigh" => {
+            let v = black_box([70_000_000u32, 21]); pause(); let wire = black_box(product4(&v).to_be());
+            let n = black_box(if mode == "wirelast" { wire_last(&wire) } else { wire_high(&wire) as u32 }); pause(); assert_eq!(n, 5, "a part of {}", wire); return
+        }
+        "backward" => { let v = black_box(70_000u32); pause(); let b = black_box(again(v).to_le_bytes()); let n = black_box(backward(&b)); pause(); assert_eq!(n, 5, "the number"); return }
         "c_byte0" | "c_byte2" => {
             let (x, y, mut byte) = (from_text("300"), from_text("156"), black_box(1i8)); unsafe { if mode == "c_byte0" { c_byte0(&mut byte, x, y) } else { c_byte2(&mut byte, x, y) } } pause();
             let n = black_box(&byte); assert_eq!(*n as i32, 5, "the byte"); return

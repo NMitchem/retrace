@@ -436,8 +436,8 @@ fn a_budget_spent_asking_what_a_store_did_stops_the_chase_there() {
     }
 }
 
-/// Of a value computed from one input, the line is that of the first operation that changed the input, and not of the store that put it, right, beside the
-/// others of its register. `markers` are the lines in the debug build and in the optimised one.
+/// Of a value computed from one input, the line is that of the last operation that changed it, wherever it lay beside others of its register before. `markers` are the lines in the
+/// debug build and in the optimised one.
 fn changed_at(mode: &str, step: &str, said: &str, file: &str, markers: [&str; 2]) {
     for ((build, program), marker) in BOTH.into_iter().zip(markers) {
         let Some(a) = explained(program, mode) else { return };
@@ -448,12 +448,11 @@ fn changed_at(mode: &str, step: &str, said: &str, file: &str, markers: [&str; 2]
 }
 #[test]
 fn the_line_is_of_the_operation_that_changed_a_member_of_a_bitfield() {
-    changed_at("risen", "computed 64 from 5", "64 was computed from 5", "c/fields_kind.c", ["RISEN"; 2]);
+    changed_at("risen", "computed 64 from 5", "64 was computed from 5", "c/fields_kind.c", ["TIMES"; 2]);
 }
-/// The optimised build gives the addition the line of the function's end, where the struct is put together.
 #[test]
 fn the_line_is_of_the_operation_that_changed_a_byte_among_others() {
-    changed_at("green", "computed 72 from 6", "72 was computed from 6", "rs/fields.rs", ["GREENER", "GREENED"]);
+    changed_at("green", "computed 72 from 6", "72 was computed from 6", "rs/fields.rs", ["WIDE"; 2]);
 }
 
 /// A constant of the code is not one number because the build is not optimised: the program has four bytes in this one, and 129 is the third.
@@ -650,9 +649,9 @@ fn an_operation_that_changed_what_is_above_the_last_byte_made_the_number() {
 #[test]
 fn a_number_that_was_cut_as_it_was_put_in_a_struct_is_said_at_the_struct() {
     for (mode, line) in [("pack", "PACK"), ("packhi", "PACKHI")] {
-        cut(mode, &[("223695 is the low 4 bytes of 12885125583", Some((CUTS, line))), ("12885125583 was computed from [2 values]", Some((CUTS, "MADE")))]);
+        cut(mode, &[("223695 is the low 4 bytes of 12885125583", Some((CUTS, line))), ("12885125583 was computed from 2 values", Some((CUTS, "MADE")))]);
     }
-    cut("parts", &[("13395 is the low 2 bytes of 210003", Some((CUTS, "PARTS"))), ("210003 was computed from [2 values]", Some((CUTS, "MADE")))]);
+    cut("parts", &[("13395 is the low 2 bytes of 210003", Some((CUTS, "PARTS"))), ("210003 was computed from 2 values", Some((CUTS, "MADE")))]);
 }
 
 /// The same instruction where the upper half was another member, made apart: that was replaced, and the number was copied.
@@ -669,8 +668,8 @@ fn a_member_whose_neighbour_was_set_was_copied() {
 /// A store of one byte, of a product and of a sum of two bytes: what it left out is said at its line, and what the number is, one or the other, is said after it.
 #[test]
 fn a_store_of_the_last_byte_is_said_to_have_stored_that() {
-    cut("keep8", &[("52 is the low byte of 2100", Some((CUTS, "KEEP8"))), ("2100 was computed from [2 values]", Some((CUTS, "MADE")))]);
-    cut("sum8", &[("44 is the low byte of 300", Some((CUTS, "SUM8"))), ("300 was computed from [2 values]", Some((CUTS, "SUM8")))]);
+    cut("keep8", &[("52 is the low byte of 2100", Some((CUTS, "KEEP8"))), ("2100 was computed from 2 values", Some((CUTS, "MADE")))]);
+    cut("sum8", &[("44 is the low byte of 300", Some((CUTS, "SUM8"))), ("300 was computed from 2 values", Some((CUTS, "SUM8")))]);
 }
 
 /// An input's value, and what it is as a number with a sign where nothing tells.
@@ -722,8 +721,8 @@ fn a_number_of_bytes_in_another_order_was_computed_from_the_bytes() {
 fn a_load_of_the_last_byte_is_said_to_have_read_that() {
     for (build, program) in BOTH_CUTS {
         let Some(a) = explained(program, "loaded") else { return };
-        ends_with(&a, build, &[("2100 was computed from [2 values]", Some((CUTS, "MADE")))]);
-        assert_eq!(a.steps(), steps_in(build, ["part 52", "computed 2100 from [700, 3]"]), "{build}: {}", a.text());
+        ends_with(&a, build, &[("2100 was computed from 2 values", Some((CUTS, "MADE")))]);
+        assert_eq!(a.steps(), ["part 52", "computed 2100 from 700, 3"], "{build}: {}", a.text());
         assert_eq!(a.lines_of_steps()[0], [marker_line(CUTS, "READ")], "{build}: {}", a.text());
         assert!(!a.text().contains("computed in"), "{build}: neither line is known to have made 52: {}", a.text());
     }
@@ -732,13 +731,13 @@ fn a_load_of_the_last_byte_is_said_to_have_read_that() {
 /// A number that is found in a text was cut between the formatter and the product.
 #[test]
 fn a_number_in_a_text_that_was_cut_is_said_at_the_cut_and_followed_whole() {
-    cut("written", &[("223695 is the low 4 bytes of 12885125583", Some((CUTS, "PACK"))), ("12885125583 was computed from [2 values]", Some((CUTS, "MADE")))]);
+    cut("written", &[("223695 is the low 4 bytes of 12885125583", Some((CUTS, "PACK"))), ("12885125583 was computed from 2 values", Some((CUTS, "MADE")))]);
 }
 
 /// The last byte of a product of four bytes, whose operands were read whole: the product is what is followed.
 #[test]
 fn a_byte_of_a_product_of_four_bytes_is_one_of_it() {
-    cut("byte", &[("52 is the low byte of 2100", Some((CUTS, "BYTE"))), ("2100 was computed from [2 values]", Some((CUTS, "TIMES")))]);
+    cut("byte", &[("52 is the low byte of 2100", Some((CUTS, "BYTE"))), ("2100 was computed from 2 values", Some((CUTS, "TIMES")))]);
 }
 
 /// A lower half that was widened with its sign is another number than the half: only the half is said to be one.
@@ -1024,7 +1023,7 @@ fn constants_are_listed_whole_or_not_at_all() {
     }
     // 225 is 250 less a tenth, which an optimised build has as a product with 3435973837. Characters are no exception.
     for (mode, value, marker) in [("share", "42", "SHARE"), ("dotted", "167772423", "DOTTED"), ("pages", "512", "PAGES"), ("carry", "1", "CARRY"), ("twice", "21", "TWOFOLD"), ("disc", "225", "DISC"),
-                                  ("rest", "88", "LEFTOVER"), ("clear", "52", "CLEAR"), ("split", "42", "SPLIT"), ("mix", "')'", "MIX")] {
+                                  ("rest", "88", "LEFTOVER"), ("clear", "52", "CLEAR"), ("split", "42", "SPLIT"), ("mix", "')'", "MIX"), ("sumup8c", "8", "SUMUP8")] {
         let Some(a) = explained(retrace_guest::CUTS_O, mode) else { return };
         assert_eq!(a.steps(), [format!("computed {value} from constants")], "optimised {mode}: {}", a.text());
         assert_eq!(a.line_said(&format!("{value} was computed from constants in the code at ")), line(marker), "optimised {mode}: {}", a.text());
@@ -1049,27 +1048,60 @@ fn a_byte_of_a_number_in_network_order_is_one_of_it() {
     }
 }
 
-/// The lines that a number went through on its way to the value: the first that changed it and the last, which made the value, and how many more are between them. A line of a
-/// loop counts once, and so does one that calls the library, whichever instruction there did it.
+/// The line that made the value is said, which is the last one that changed the number it was computed from: which of the lines before it changed it first is not. A mask, a cast or
+/// a shift can be that line, also where the number was the same once more on its way.
 #[test]
-fn the_lines_that_a_number_passed_through_are_said() {
+fn the_last_line_that_changed_a_number_is_said() {
     let line = |marker| marker_line(CUTS, marker);
-    // What follows ` at `, without the folders that the files are in.
-    let said = |a: &Answer, value: &str, from: &str| {
-        let start = format!("retrace:   {value} was computed from {from} at ");
-        let rest = a.text.iter().find_map(|l| l.strip_prefix(&start)).unwrap_or_else(|| panic!("{start}: {}", a.text()));
-        rest.split(' ').map(|w| w.find(CUTS).map_or(w, |i| &w[i..])).collect::<Vec<_>>().join(" ")
-    };
     for (build, program) in BOTH_CUTS {
         let Some(a) = explained(program, "folded") else { return };
-        assert_eq!(said(&a, "237", "4"), format!("{CUTS}:{}, through 2 more lines, to {CUTS}:{}", line("TRIPLE"), line("LESSONE")), "{build}: {}", a.text());
-        assert_eq!((&a.op["origin"]["steps"][0]["made_at"]["line"], &a.op["origin"]["steps"][0]["made_at"]["lines_between"]), (&json!(line("LESSONE")), &json!(2)), "{build}: {}", a.op);
+        assert_eq!(a.line_said("237 was computed from 4 at "), line("LESSONE"), "{build}: {}", a.text());
+        let lines = a.lines_of_steps();
+        assert_eq!((lines[0].first(), lines[0].last()), (Some(&line("TRIPLE")), Some(&line("LESSONE"))), "the JSON has all of them, {build}: {}", a.op);
     }
-    let Some(a) = explained(retrace_guest::CUTS, "thrice") else { return };
-    assert_eq!(said(&a, "72", "9"), format!("{CUTS}:{}, through 1 more line, to {CUTS}:{}", line("ONCE"), line("THRICE")), "{}", a.text());
-    // 170 as an `i8`: the sum changed 70, and the cast made the value.
-    let Some(a) = explained(retrace_guest::CUTS, "shrunk") else { return };
-    assert_eq!(said(&a, "-86", "70"), format!("{CUTS}:{} and then {CUTS}:{}", line("HUNDRED"), line("SHRUNK")), "{}", a.text());
+    // An optimising compiler can join these lines. 170 as an `i8`: the sum changed 70, and the cast made the value.
+    for (mode, start, marker) in [("thrice", "72 was computed from 9 at ", "THRICE"), ("shrunk", "-86 was computed from 70 at ", "SHRUNK"), ("rounded", "33 was computed from 16 at ", "ROUND4"),
+                                  ("undone", "32 was computed from 16 at ", "UNDO3"), ("shifted3", "522 was computed from 1040 at ", "SHR3"), ("cast3", "-172 was computed from 70 at ", "CAST3"),
+                                  ("div3", "17 was computed from 70 at ", "DIV3"), ("sum3", "134 was computed from 20 at ", "SUM3"), ("even3", "18 was computed from ", "EVEN3"),
+                                  ("roundup1", "9 was computed from 1 at ", "ROUNDUP3"), ("forked3", "345 was computed from 300 at ", "FORKED3"),
+                                  ("halved3", "30 was computed from ", "HALVED3"), 
+                                  ("unsigned3", "424 was computed from 205 (-51 as i8) at ", "UNSIGNED3"), ("masked3", "135 was computed from ", "MASKED3"), ("narrow3", "90 was computed from ", "NARROW3"),
+                                  ("narrow64", "16 was computed from ", "NARROW643")] {
+        let Some(a) = explained(retrace_guest::CUTS, mode) else { return };
+        assert_eq!(a.line_said(start), line(marker), "{mode}: {}", a.text());
+    }
+    // A mask that left the number as it was is not that line, and nor is one that put it beside others in a word.
+    for (mode, start) in [("roundup8", "8 was computed from 1 at "), ("roundup8r", "8 was computed from 1, the value the assert expected, at ")] {
+        let Some(a) = explained(retrace_guest::CUTS, mode) else { return };
+        assert_eq!(a.line_said(start), line("ROUNDUP8"), "{mode}: {}", a.text());
+    }
+    // From however many values it was computed. Of 11 the mask made it.
+    for (mode, of, marker) in [("sumup8", "3, 5", "SUMUP8"), ("sumcut8", "6, 5", "SUMUP9")] {
+        let Some(a) = explained(retrace_guest::CUTS, mode) else { return };
+        assert_eq!(a.steps()[0], format!("computed 8 from {of}"), "{mode}: {}", a.text());
+        assert_eq!(a.line_said("8 was computed from 2 values at "), line(marker), "{mode}: {}", a.text());
+    }
+    // The same number in more bytes is no other one.
+    let Some(a) = explained(retrace_guest::CUTS, "longer") else { return };
+    assert_eq!((a.steps()[0].as_str(), a.line_said("-56 was computed from 2 values at ")), ("computed -56 from -60, 4", line("LONGER1")), "{}", a.text());
+    for (build, program) in BOTH_CUTS {
+        let Some(a) = explained(program, "next8") else { return };
+        assert_eq!(a.line_said("8 was computed from 7"), line("NEXT8"), "{build}: {}", a.text());
+        assert!(!a.lines_of(CUTS).contains(&line("PACK8")), "{build}: {}", a.text());
+    }
+    // A line that only put the bytes of the value in their order again made nothing.
+    let Some(a) = explained(retrace_guest::CUTS, "backward") else { return };
+    assert_eq!(a.line_said("70001 was computed from 70000 at "), line("AGAIN"), "{}", a.text());
+    assert!(!a.lines_of(CUTS).contains(&line("BACKWARD")), "{}", a.text());
+    // The same of the lowest two bytes of a number, as a port is.
+    for (build, program) in BOTH_CUTS {
+        for (mode, start, marker) in [("port2", "4485 was computed from 2 values at ", "PORT2"), ("port1", "4465 was computed from ", "PORT1"), ("fragment", "4485 was computed from 2 values at ", "PORT2"),
+                                        ("pair2", "4485 was computed from 2 values at ", "PORT2"), ("wirelast", "149 was computed from 2 values at ", "WIRELAST"),
+                                        ("wirehigh", "3204 was computed from 2 values at ", "WIREHIGH")] {
+            let Some(a) = explained(program, mode) else { return };
+            assert_eq!(a.line_said(start), line(marker), "{mode} {build}: {}", a.text());
+        }
+    }
 }
 
 /// Of a number that was made of constants alone, the second operand of each step is as much of the answer as the first: 512 in `600 - 512`, whose low byte is that of 600, and the
