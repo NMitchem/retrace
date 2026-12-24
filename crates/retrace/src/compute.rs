@@ -877,6 +877,15 @@ impl Exec {
         }
         if went.right { return Ok(Another::End); }
         if how == cuts::How::Unknown && met.first > 0 {
+            // Where nothing below the member had a part in the calculation, it made the member of what it was given in that place, also where the word is one number.
+            let own = Bits { first: met.first, width: met.kept };
+            // The -1 of a `w >> 8` with a sign is there as the 16777215 that 24 bits hold, which is no number of the program's.
+            let below = f.signed == Some(true) && f.word() >> (f.width() - 1) & 1 == 1;
+            if !below && cuts::is_made_in_place(&w.steps, met.from, met.reg, own.mask()) {
+                let part = Input { addr: 0, size: met.size, at: 0, float: false, cut: Some(own) };
+                *f = Followed { expected: f.expected, ..Followed::input(&part, bytes.to_vec(), f.signed.filter(|signed| !signed)) };
+                return Ok(on);
+            }
             // What made the word is no answer for a number of its own that lay in it, and the other way round.
             self.stop(went, format!("{} may have been a number of its own in {}", f.shown, word.value), None, out)?;
             return Ok(Another::End);

@@ -1442,6 +1442,13 @@ fn a_member_was_made_by_the_sum_that_shifted_a_number_to_its_place() {
             for of in ["7 (", "1027 ("] { assert!(a.text().contains(&format!("retrace:     {of}")), "{build} {mode}: {of}: {}", a.text()); }
             assert!(!a.text().contains(&format!("retrace:   {part} was computed")), "{build} {mode}: {}", a.text());
         }
+        // Of two constants nothing says whether the word is one number. The sum made what lies in that place all the same, of what each of them has there.
+        for (mode, part, marker) in [("addtok", 11, "ADDTO"), ("ortok", 7, "ORTO")] {
+            let Some(a) = explained(program, mode) else { return };
+            assert_eq!(a.line_said(&format!("{part} was computed from 2 values at ")), marker_line(CUTS, marker), "{build} {mode}: {}", a.text());
+            for of in ["7 (", "4 ("] { assert!(a.text().contains(&format!("retrace:     {of}")), "{build} {mode}: {of}: {}", a.text()); }
+            assert!(!a.text().contains("could not follow it further"), "{build} {mode}: {}", a.text());
+        }
     }
 }
 

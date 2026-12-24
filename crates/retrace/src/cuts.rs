@@ -378,6 +378,22 @@ pub fn calculated_of(steps: &[Step], at: usize, reg: u8, of: u32) -> Option<Vec<
     (made && t.end == End::Done && !t.inputs.is_empty() && t.inputs.iter().all(whole) && t.joins.is_empty() && t.packed.is_empty()).then_some(t.inputs)
 }
 
+/// Whether the bits `own` of `reg`, just before step `at`, which are not its lowest, were made by a calculation that used nothing below them: `state + (n << 8)` from bit 8 on. Whether
+/// the word is one number or has several members, those bits were made there of what lies above that place in each operand.
+pub fn is_made_in_place(steps: &[Step], at: usize, reg: u8, own: u64) -> bool {
+    let first = own.trailing_zeros();
+    let t = trace_bits(steps, at, reg, own);
+    // An `or` of two registers too, which had bits of both there.
+    let does = |w: u32| calculates(w) || w & 0x1f00_0000 == 0x0a00_0000;
+    let Some(i) = t.trail.iter().copied().find(|i| !t.kept.contains(i)).filter(|&i| does(steps[i].word) && t.parts.get(&i) == Some(&own)) else { return false };
+    let w = steps[i].word;
+    let Some(read) = needs(w, steps[i].nzcv, &steps[i].x, own, &mut |r| known_near(steps, i, r)) else { return false };
+    // Of an operand that the calculation shifts itself, what comes to lie below that place is of no use.
+    let shift = |r: u8| if matches!(w & 0x1fe0_0000, 0x0b00_0000 | 0x0a00_0000) && (w >> 16 & 31) as u8 == r && (w >> 5 & 31) as u8 != r { w >> 10 & 63 } else { 0 };
+    let above = |&(r, bits): &(u8, u64)| r == 31 || bits.trailing_zeros() + shift(r) >= first;
+    first > 0 && read.regs.iter().filter(|(_, bits)| *bits != 0).count() > 1 && read.regs.iter().filter(|(_, bits)| *bits != 0).all(above)
+}
+
 /// The step that made the lowest `of` bits of `reg`, just before step `at`, where one computed them last.
 pub fn maker(steps: &[Step], at: usize, reg: u8, of: u32) -> Option<usize> {
     let t = trace_bits(steps, at, reg, low(of));
@@ -1138,6 +1154,15 @@ mod tests {
         let word = 1234u64 << 20 | 300 << 11 | 295;
         let w = |take: u32, had: u64| win(&[(0xb940_00e8, Some((8, word))), (take, Some((9, had))), (0x0b09_0529, Some((9, 3 * had))), (0x3315_2128, Some((8, word & !(511 << 11) | (900 & 511) << 11)))]);
         assert_eq!([w(0x530b_7d09, word >> 11), w(0x530b_4d09, 300)].map(|w| goes_back(&w, OPERANDS.len() + 3, 9).is_some()), [true, false]);
+    }
+
+    #[test]
+    fn a_member_is_made_in_its_place_where_nothing_below_it_had_a_part() {
+        // ldr w9, [x7]; ldr w10, [x7, #4]; add w8, w9, w10, lsl #8 of 1027 and 7, and orr. The lowest 8 bits of 7 << 8 are 0, so no carry comes from there; it does from `add w8, w9, w10`.
+        let w = |op: u32, all: u64| win(&[(0xb940_00e9, Some((9, 1027))), (0xb940_04ea, Some((10, 7))), (op, Some((8, all)))]);
+        let is = |w: &[Step], own| is_made_in_place(w, w.len() - 1, 8, own);
+        assert!(is(&w(0x0b0a_2128, 2819), 0xffff_ff00) && is(&w(0x2a0a_2128, 1795), 0xff00));
+        assert!(!is(&w(0x0b0a_0128, 1034), 0xffff_ff00) && !is(&w(0x0b0a_2128, 2819), 0xffff_ffff));
     }
 
     #[test]
