@@ -656,7 +656,8 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
             // M66: a `recv(MSG_WAITALL)` on another program's connection that the park decision finished on the host (the whole length,
             // or what the call had at the end of the connection) is answered here, with the bytes of its last piece. Replay's generic
             // tail applies it (the decision is the recording's: no park landmark came before this one).
-            if let Some((ret, err, writes)) = b.take_outside_read_answer() {
+            if let Some((ret, err, mut writes)) = b.take_outside_read_answer() {
+                writes.extend(b.shared_take_outside());
                 w.append(&Event::Syscall { num, args, ret, ret1: 0, err, writes, thread, clock: b.take_host_clock(), net: None })
                     .map_err(|e| format!("append waitall read: {e}"))?; count += 1;
                 b.set_x0_err_and_return(ret, err);
@@ -2393,7 +2394,8 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 // here as the flock arm appends its own. Replay's generic tail finishes it (its `allocates_fd`
                 // compare covers the new descriptor), with the note the landmark carries.
                 if matches!(num, retrace_arch::SYS_ACCEPT | retrace_arch::SYS_ACCEPT_NOCANCEL) {
-                    if let Some((ret, err, writes, note)) = b.accept_held(num, args).map_err(wall_or_bug)? {
+                    if let Some((ret, err, mut writes, note)) = b.accept_held(num, args).map_err(wall_or_bug)? {
+                        writes.extend(b.shared_take_outside());
                         w.append(&Event::Syscall { num, args, ret, ret1: 0, err, writes, thread, clock: b.take_host_clock(),
                                                    net: Some(note.clone()) })
                             .map_err(|e| format!("append accept: {e}"))?; count += 1;

@@ -118,6 +118,21 @@ fn walls_keeping(mode: &str, before: &str, names: &str) -> Vec<u8> {
 #[test] fn another_processs_write_is_seen_at_flock() { stores("sync_flock", &[(100, "CH")]); }
 #[test] fn another_processs_write_is_seen_at_poll() { stores("sync_poll", &[(100, "CH")]); }
 #[test] fn another_processs_write_is_seen_at_kevent() { stores("sync_kevent", &[(100, "CH")]); }
+#[test] fn a_write_announced_over_a_socket_is_read_straight_after_recv() { reads("told_then_reads", "seen=CH\n"); }
+#[test] fn a_write_announced_over_a_socket_is_read_after_a_waitall_recv() { reads("told_waitall", "seen=CH\n"); }
+#[test] fn a_write_announced_over_a_socket_is_read_after_a_lock() { reads("told_then_locks", "seen=CH\n"); }
+#[test] fn a_write_announced_over_a_socket_is_read_after_poll_and_a_lock() { reads("told_poll_locks", "seen=CH\n"); }
+/// The documented limit (docs/limits.md): a `poll` that blocked on another program's connection wakes without a call that could carry the bytes, so a read of the
+/// memory straight after it sees the old ones, where natively it sees the new. The other program's bytes stay on disk. A fix turns this into the native line.
+#[test]
+fn a_read_straight_after_a_woken_poll_is_the_known_limit() {
+    let d = scratch("told-poll");
+    let (file, trace) = (d.join("record.bin"), d.join("t.bin"));
+    let rec = util::run_bounded(util::bin(), &["record", "-o", &s(&trace), retrace_guest::SHAREDMAP_DYN, "told_poll", &s(&file)], &[], 120);
+    assert_eq!((rec.code, out(&rec.stdout)), (Some(0), "seen=aa\n".to_string()), "{}", rec.stderr);
+    assert_eq!(out(&std::fs::read(&file).expect("the data file")[100..102]), "CH");
+    let _ = std::fs::remove_dir_all(&d);
+}
 #[test] fn a_program_that_waits_for_the_write_in_memory_alone_is_a_wall() { walls("polls_memory", "waiting\n", "calls in a row could not take the change in"); }
 #[test] fn a_second_mapping_of_a_writable_one_is_a_wall() { walls("tworiters", "first=a\n", "a second shared mapping of the same part of a file"); }
 

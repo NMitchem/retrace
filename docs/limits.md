@@ -69,7 +69,9 @@ happens only after a failure. Benchmarks (a binary run with `--bench`) are not r
 through one reaches the file. retrace holds the mapping as a copy. While the live mappings come to 128 KiB or less, it
 writes the stored bytes to the file at each system call, and passes what another process (a child, or one already
 running) changed in the file into the program after the next call that reaches the host, as natively. A program that
-only sleeps and looks at the memory gets 64 such looks, then a [wall](walls.md#memory). That costs up to about 20
+only sleeps and looks at the memory gets 64 such looks, then a [wall](walls.md#memory). A `poll` or `kevent` that
+waited for another program and was woken by it is one gap: until the program's next call that reaches the host (a
+`recv`, a lock), its memory still holds the old bytes, so a read of the mapping straight after the wake is stale. That costs up to about 20
 microseconds a system call. Above 128 KiB, retrace writes the stored bytes
 only when something could read them from the file (a `read` of that range, a second `mmap` of it, `msync`, `munmap`,
 `exec`, the end of the run) and doesn't see another process's writes: don't record a program that shares a large mapped

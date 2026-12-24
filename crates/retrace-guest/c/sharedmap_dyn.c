@@ -1,6 +1,9 @@
 // Shared file mappings (crates/retrace-box/src/shared.rs): what a program reads through one after the file changes, and what reaches the file when it stores through one.
 // Usage: sharedmap_dyn <mode> <file>. Every mode makes the file itself. sharedmap_e2e runs each natively and under retrace and compares.
+#include <arpa/inet.h>
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
@@ -45,6 +48,16 @@ int main(int argc, char **argv) {
     const char *mode = argv[1], *path = argv[2];
     int rw = PROT_READ | PROT_WRITE;
     if (!strcmp(mode, "child")) return 0;
+    // Writes the file and says so over the connection, after a pause that lets the reader block first.
+    if (!strcmp(mode, "child_tell")) {
+        struct sockaddr_in a = {.sin_len = sizeof a, .sin_family = AF_INET, .sin_port = htons(atoi(argv[3])), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+        int s = socket(AF_INET, SOCK_STREAM, 0), w = open(path, O_WRONLY);
+        if (connect(s, (struct sockaddr *)&a, sizeof a)) die("connect");
+        usleep(300000);
+        if (w < 0 || pwrite(w, "CH", 2, 100) != 2) die("child write");
+        if (send(s, "g", 1, 0) != 1) die("send");
+        return 0;
+    }
     // Another process that changes the file. With a fourth argument it first waits (10 s at most) until the parent's 'G' is at offset 200.
     if (!strcmp(mode, "child_write")) {
         int w = open(path, O_RDWR);
@@ -226,6 +239,34 @@ int main(int argc, char **argv) {
         printf("child=%d\n", WEXITSTATUS(st));
         show("seen", p + 100);
         memcpy(p + 200, "ZW", 2);
+        return 0;
+    }
+    // Told over a socket that the file was written: the memory must show it, straight after the receive, after a lock, or after the poll that said so.
+    if (!strncmp(mode, "told_", 5)) {
+        int fd = make(path, PG), l = socket(AF_INET, SOCK_STREAM, 0);
+        volatile char *p = map(fd, PG, rw, MAP_SHARED);
+        struct sockaddr_in a = {.sin_len = sizeof a, .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+        socklen_t n = sizeof a;
+        if (bind(l, (struct sockaddr *)&a, sizeof a) || listen(l, 1) || getsockname(l, (struct sockaddr *)&a, &n)) die("listen");
+        char port[8];
+        snprintf(port, sizeof port, "%d", ntohs(a.sin_port));
+        pid_t pid;
+        char *av[] = {argv[0], "child_tell", (char *)path, port, 0};
+        if (posix_spawn(&pid, argv[0], 0, 0, av, environ)) die("spawn");
+        int c = accept(l, 0, 0);
+        if (c < 0) die("accept");
+        char g;
+        if (strstr(mode, "poll")) {
+            struct pollfd pf = {c, POLLIN, 0};
+            if (poll(&pf, 1, -1) != 1) die("poll");
+        } else if (recv(c, &g, 1, strstr(mode, "waitall") ? MSG_WAITALL : 0) != 1) die("recv");
+        if (strstr(mode, "locks")) {
+            struct flock k = {.l_type = F_RDLCK, .l_whence = SEEK_SET, .l_len = 1};
+            if (fcntl(fd, F_SETLK, &k)) die("lock");
+        }
+        char seen[3] = {p[100], p[101], 0};
+        show("seen", seen);
+        waitpid(pid, 0, 0);
         return 0;
     }
     // For the debugger: a byte that another process's write changes, seen at wait4.
