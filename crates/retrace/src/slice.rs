@@ -2463,8 +2463,10 @@ fn maker_of(steps: &[Step], mut at: usize, mut reg: u8, bits: u32) -> Option<usi
 /// The last of the steps between two of them that left out some bits of a number on the way to the value: `& 7` makes 3 of 11, wherever the 11 lay in a word by then. It is a number
 /// that one step calculated or one load read. One that took a whole number out of a word left only its neighbours, and made nothing. Nor did one that took -8 to 4 bytes, where the
 /// value can have a sign (`signed`): of 4294967304 that leaves 8.
+///
+/// A step that added to a member in its place, as `state += 1 << 8` does, made the member's number and left what lies beside it. Taking that out makes nothing.
 pub fn last_cut(steps: &[Step], trace: &Trace, between: std::ops::Range<usize>, signed: bool) -> Option<usize> {
-    let cut = |(take, up): (Take, i32)| {
+    let cut = |(take, up, clears): (Take, i32, bool)| {
         let (left, own) = (result(steps, take.at)?, trace_bits(steps, take.at, take.reg, take.bits));
         let read = steps[take.at].x[usize::from(take.reg)];
         let all = if signed && read as i64 == i64::from(left as i32) { read & low(8 * width_of(steps[take.at].word) as u32) } else { read };
@@ -2477,23 +2479,28 @@ pub fn last_cut(steps: &[Step], trace: &Trace, between: std::ops::Range<usize>, 
             let (Some(number), Some(&part), Some(rd), false) = (result(steps, i), own.parts.get(&i), destination(steps[i].word), of_others.contains(&i)) else { continue };
             let t = trace_bits(steps, i + 1, rd, part);
             of_others.extend(t.trail.into_iter().chain(t.inputs.iter().map(|input| input.at)));
-            made.push((number & low(8 * width_of(steps[i].word) as u32), part));
+            let (step, own) = (&steps[i], low(8 * width_of(steps[i].word) as u32));
+            let in_place = part & 1 == 0 && sources(step.word, step.nzcv).is_some_and(|regs| regs.iter().any(|&r| r != 31 && (step.x[usize::from(r)] ^ number) & own & !part == 0));
+            made.push((number & own, part, in_place));
         }
         let read = own.inputs.iter().filter(|input| !of_others.contains(&input.at)).filter_map(|input| {
             let (lo, bytes) = loaded_with(&steps[input.at], input.addr, 1).filter(|(_, bytes)| *bytes <= 8)?;
             let bits = bits_of(input);
-            Some((result(steps, input.at)? & low(8 * bytes as u32), low((bits.end - bits.start) as u32).checked_shl((bits.start - 8 * lo) as u32)?))
+            Some((result(steps, input.at)? & low(8 * bytes as u32), low((bits.end - bits.start) as u32).checked_shl((bits.start - 8 * lo) as u32)?, false))
         });
-        // The first of them that had the value's bits, and the nearest bit of it on each side of those.
-        let (number, part) = made.into_iter().chain(read).find(|(number, part)| v != 0 && *part != 0 && (number & part) >> part.trailing_zeros() == v)?;
+        // The first of them that had the value's bits, and the nearest bit of it on each side of those. Many numbers have a 0 somewhere: one that a mask left is the lowest bits of
+        // a number that has others above them.
+        let (number, part, in_place) = made.into_iter().chain(read).find(|(number, part, _)| *part != 0 && (number & part) >> part.trailing_zeros() == v && (v != 0 || part & 1 == 1 && number & !part != 0))?;
+        // One that cleared the lowest bits of a number kept the others where they are, and that is no member.
+        if in_place && !clears { return None; }
         let bits = Bits::of(part);
         let near = [(0..bits.first).rev().find(|&b| number >> b & 1 == 1), (bits.first + bits.width..64).find(|&b| number >> b & 1 == 1)];
         near.into_iter().flatten().map(|b| b as i32 - bits.first as i32 + first).any(|b| has(all, b) && !has(left, b + up)).then_some(take.at)
     };
     // One that cleared the lowest bits is known by those: the others are where they were.
-    let cleared = trace.sets.iter().filter_map(|take| Some((Take { bits: trace.parts.get(&take.at)? & !take.bits, ..*take }, 0)));
-    let moved = trace.passed.iter().map(|take| (*take, trace.parts.get(&take.at).map_or(0, |part| part.trailing_zeros() as i32 - take.bits.trailing_zeros() as i32)));
-    moved.chain(cleared).filter(|(take, _)| take.at > between.start && take.at < between.end).filter_map(cut).max()
+    let cleared = trace.sets.iter().filter_map(|take| Some((Take { bits: trace.parts.get(&take.at)? & !take.bits, ..*take }, 0, true)));
+    let moved = trace.passed.iter().map(|take| (*take, trace.parts.get(&take.at).map_or(0, |part| part.trailing_zeros() as i32 - take.bits.trailing_zeros() as i32), false));
+    moved.chain(cleared).filter(|(take, ..)| take.at > between.start && take.at < between.end).filter_map(cut).max()
 }
 
 /// Memory read twice with nothing written between is one place, however many loads read it and however much of it each did.
@@ -4387,6 +4394,30 @@ mod tests {
         assert_eq!(maker(&w, &trace_back(&w, 3, &[Live { reg: X(8), lo: 0, hi: 4 }])), Some(2));
     }
 
+    /// ldrh w8, [x1]; add w8, w8, #1; ldrh w9, [x1, #2]; orr w8, w9, w8, lsl #5; lsr w8, w8, #5; and w8, w8, #7: of a month of 8 the mask left 0. A month of 0 was taken out whole,
+    /// whatever day lies below it.
+    #[test]
+    fn a_mask_that_left_0_of_a_number_made_it() {
+        let of = |m: u64| {
+            let v = |n: u64| -> &'static [(u8, u64)] { vec![(8, n)].leak() };
+            let w = win(&[(0x7940_0028, &[(1, 0x9000)]), (0x1100_0508, v(m.wrapping_sub(1) & 0xffff_ffff)), (0x7940_0429, v(m)), (0x2a08_1528, &[(9, 23)]), (0x5305_7d08, v(m << 5 | 23)), (0x1200_0908, v(m)), (NOP, v(m & 7))]);
+            last_cut(&w, &trace_back(&w, 6, &[Live { reg: X(8), lo: 0, hi: 4 }]), 1..6, true)
+        };
+        assert_eq!([of(8), of(0), of(11), of(4)], [Some(5), None, Some(5), None]);
+    }
+
+    /// ldr w8, [x1]; add w8, w8, #256; ubfx w8, w8, #8, #8: a count of 4 beside others, to which the sum added 1. Where it added 2 to 255, it went over into the next member, and
+    /// the 1 that is left was made by the cut.
+    #[test]
+    fn a_member_that_was_counted_up_in_its_place_is_not_cut() {
+        let of = |add: u32, had: u64, sum: u64, left: u64| {
+            let v = |n: u64| -> &'static [(u8, u64)] { vec![(8, n)].leak() };
+            let w = win(&[(0xb940_0028, &[(1, 0x9000)]), (add, v(had)), (0x5308_3d08, v(sum)), (NOP, v(left))]);
+            last_cut(&w, &trace_back(&w, 3, &[Live { reg: X(8), lo: 0, hi: 4 }]), 1..3, true)
+        };
+        assert_eq!([of(0x1104_0108, 0x9_0403, 0x9_0503, 5), of(0x1108_0108, 0x9_ff03, 0xa_0103, 1)], [None, Some(2)]);
+    }
+
     /// ldr x8, [x1]; add x8, x8, #5; and w8, w8, #0xfffffff8: 4 bytes of a number of 8, which is another one unless what was left out is only its sign.
     #[test]
     fn a_number_that_lost_its_upper_half_was_made_there() {
@@ -4398,6 +4429,9 @@ mod tests {
         };
         assert_eq!([of(0x1_0000_0008, true), of(0x1_0000_0008, false), of(8, false)], [Some(2), Some(2), None]);
         assert_eq!([of(-8i64 as u64, true), of(-8i64 as u64, false)], [None, Some(2)]);
+        // The same after a sum that changed only bits which the mask kept: -24 and 16.
+        let w = win(&[(0xf940_0028, &[(1, 0x9000)]), (0x9100_4108, &[(8, -24i64 as u64)]), (0x121d_7108, &[(8, -8i64 as u64)]), (NOP, &[(8, 0xffff_fff8)])]);
+        assert_eq!(last_cut(&w, &trace_back(&w, 3, &[Live { reg: X(8), lo: 0, hi: 4 }]), 1..3, false), Some(2));
     }
 
     /// ldr w8, [x1]; add w8, w8, #1; rev w8, w8; str w8, [x2]; ldr w8, [x2]; rev w8, w8: 70001, which is the same number after the bytes were turned round twice. Turned round

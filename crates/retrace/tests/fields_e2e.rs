@@ -1136,6 +1136,14 @@ fn a_step_without_a_line_has_not_that_of_the_step_before() {
 fn a_value_was_made_on_the_line_that_cut_it() {
     let Some(a) = explained(retrace_guest::CUTS, "month") else { return };
     assert_eq!(a.line_said("3 was computed from "), marker_line(CUTS, "MONTH"), "{}", a.text());
+    // Of a month of 8 it leaves 0.
+    let Some(a) = explained(retrace_guest::CUTS, "month8") else { return };
+    assert_eq!(a.line_said("0 was computed from "), marker_line(CUTS, "MONTH"), "{}", a.text());
+    // A count that lies above another member was made by the line that counted it up there, and the one that takes it out makes nothing.
+    let Some(a) = explained(retrace_guest::CUTS, "locked") else { return };
+    assert_eq!(a.line_said("5 was computed from 4, bits 8 to 15 of 1027, at "), marker_line(CUTS, "LOCKREAD"), "{}", a.text());
+    let Some(a) = explained(retrace_guest::CUTS_O, "locked") else { return };
+    assert_eq!((a.line_said("5 is bits 8 to 31 of 1283 at "), a.line_said("1283 was computed from 1027 at ")), (marker_line(CUTS, "LOCKED"), marker_line(CUTS, "LOCKREAD")), "{}", a.text());
 }
 
 /// A number is shown with the sign and the bits that the program has: 205 of a byte that is divided as an `i32`, -30 of which a cast keeps the lowest two bytes, and 3000000000
