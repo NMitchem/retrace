@@ -403,7 +403,8 @@ pub fn is_made_in_place(steps: &[Step], at: usize, reg: u8, own: u64) -> bool {
     let Some(read) = needs(w, steps[i].nzcv, &steps[i].x, own, &mut |r| known_near(steps, i, r)) else { return false };
     // Of an operand that the calculation shifts itself, what comes to lie below that place is of no use.
     let shift = |r: u8| if matches!(w & 0x1fe0_0000, 0x0b00_0000 | 0x0a00_0000) && (w >> 16 & 31) as u8 == r && (w >> 5 & 31) as u8 != r { w >> 10 & 63 } else { 0 };
-    let above = |&(r, bits): &(u8, u64)| r == 31 || bits.trailing_zeros() + shift(r) >= first;
+    let multiplied = crate::slice::adds_product_at(w, first, &mut |r| known_near(steps, i, r));
+    let above = |&(r, bits): &(u8, u64)| r == 31 || bits.trailing_zeros() + shift(r) >= first || multiplied && crate::slice::is_factor(w, r);
     first > 0 && read.regs.iter().filter(|(_, bits)| *bits != 0).count() > 1 && read.regs.iter().filter(|(_, bits)| *bits != 0).all(above)
 }
 

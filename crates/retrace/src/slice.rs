@@ -1144,6 +1144,7 @@ impl Slice {
                         // What each operand of a later step that is in the result was made of, by itself.
                         let mut made = Vec::with_capacity(of.len());
                         for p in &of { made.push(needs(w, step.nzcv, &step.x, p.bits as u64, &mut known).ok_or(Stop::Wrote)?); }
+                        let multiplied = of.iter().all(|p| adds_product_at(w, p.bits.trailing_zeros(), &mut known));
                         drop(known);
                         self.live.remove(&k);
                         let (stack, flag) = (reads_stack_pointer(w), select_of_flag(w));
@@ -1171,7 +1172,7 @@ impl Slice {
                         } else if handed.iter().any(Option::is_some) && handed.iter().zip(&made).all(|(up, m)| up.is_some() || m.regs.is_empty()) {
                             // It handed one number on and cleared the place of another beside it.
                             self.kept.push(i);
-                        } else if of.iter().zip(&made).all(|(p, m)| p.bits & 1 == 0 && m.reads.iter().all(|r| r.bits.trailing_zeros() >= p.bits.trailing_zeros() || shifts_to(w, r.reg, p.bits.trailing_zeros()))) {
+                        } else if of.iter().zip(&made).all(|(p, m)| p.bits & 1 == 0 && m.reads.iter().all(|r| r.bits.trailing_zeros() >= p.bits.trailing_zeros() || shifts_to(w, r.reg, p.bits.trailing_zeros()) || multiplied && is_factor(w, r.reg))) {
                             self.aside.push(i);
                         }
                         if made.iter().all(|m| matches!(m.reads.as_slice(), [r] if r.moved == Some(0))) {
@@ -2420,6 +2421,18 @@ fn shifts_to(w: u32, reg: u8, first: u32) -> bool {
     let (rn, rm) = (w >> 5 & 31, w >> 16 & 31);
     matches!(w & 0x1fe0_0000, 0x0b00_0000 | 0x0a00_0000) && rm == u32::from(reg) && rn != rm && w >> 10 & 63 == first
 }
+
+/// Whether a sum adds a product that the code puts at bit `first`, where the member begins that it adds to: `s + n * 0x300` from bit 8 on. A product can begin above that, by 0xa00, where
+/// the member has a bit of its own there.
+pub(crate) fn adds_product_at(w: u32, first: u32, known: &mut dyn FnMut(u8) -> Known) -> bool {
+    let [rn, rm, ra] = [w >> 5 & 31, w >> 16 & 31, w >> 10 & 31].map(|r| r as u8);
+    if w & 0x7f00_8000 != 0x1b00_0000 || !matches!(w >> 21 & 7, 0 | 1 | 5) || ra == 31 || is_factor(w, ra) || is_factor(w, 31) { return false; }
+    let from = known(rn).zeros.trailing_ones() + known(rm).zeros.trailing_ones();
+    from == first || from > first && known(ra).zeros.checked_shr(first).unwrap_or(1) & 1 == 0
+}
+
+/// Whether `reg` is one of the two that a word multiplies.
+pub(crate) fn is_factor(w: u32, reg: u8) -> bool { [w >> 5 & 31, w >> 16 & 31].contains(&u32::from(reg)) }
 
 /// How many steps `first_of_moved` looks at.
 const MOVES_MAX: usize = 64;
@@ -7022,6 +7035,13 @@ mod tests {
             maker(&w, &trace_back(&w, 4, &[live(0)]))
         };
         assert_eq!([of(0x0b09_2108, 0xb03, 11), of(0x0b08_2108, 0x4_0703, 7)], [Some(2), Some(3)]);
+        // Or multiplies there: ldr w8, [x1]; ldr w9, [x2]; mov w10, #0x300, or #0xa00; madd w8, w9, w10, w8; ubfx w8, w8, #8, #8. By 0x180 it begins below the member.
+        let of = |by: u32, n: u64| {
+            let sum = 0x403 + 7 * n;
+            let w = win(&[(0xb940_0028, &[(1, 0x9000), (2, 0xa000)]), (0xb940_0049, &[(8, 0x403)]), (by, &[(9, 7)]), (0x1b0a_2128, &[(10, n)]), (0x5308_3d08, &[(8, sum)]), (NOP, &[(8, sum >> 8 & 0xff)])]);
+            maker(&w, &trace_back(&w, 5, &[live(8)]))
+        };
+        assert_eq!([of(0x5280_600a, 0x300), of(0x5281_400a, 0xa00), of(0x5280_300a, 0x180)], [Some(3), Some(3), Some(4)]);
         // Twice a byte with a sign is made where it is doubled: ldr w8, [x1]; mov w9, #0x64000000; add w8, w9, w8, lsl #24; asr w0, w8, #23: 70 and 100, as i8, times 2
         let w = win(&[(0xb940_0028, &[(1, 0x9000)]), (0x52ac_8009, &[(8, 70)]), (0x0b08_6128, &[(9, 0x6400_0000)]), (0x1317_7d00, &[(8, 0xaa00_0000)]), (NOP, &[(0, -172i32 as u32 as u64)])]);
         assert_eq!(maker(&w, &trace_back(&w, 4, &[live(0)])), Some(3));

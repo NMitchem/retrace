@@ -131,6 +131,8 @@
 //                 number of one digit
 //   cuts c_midtimes0  1904, 12 bits of 300 times 20 (CMIDTIMES), a member above another one and below a third; c_midread0 the same, only read (CMIDREAD); c_widesum0 144, 8 bits of
 //                 60 times 5 and a 100 that is a wider member (CWIDESUM); c_next240 301, one more than a member of 24 bits (CNEXT24); and each with a 2 at the end, of optimised C
+//   cuts addten   74 of a member of 1027 that is counted up by 7 times 10 in its word (ADDTEN)
+//   cuts addthree 25, the same by 7 times 3 (ADDTHREE)
 //   cuts darker   240 of 250 (DARKER), the first of four bytes in a register of which the others are 255; less300  -50 of it, as an `i32` (LESS300)
 //   cuts flaggedk  as flagged, of two constants: nothing says there that the compiler did not calculate with several members in a word
 //   cuts c_triple0  900, three times a 300 (CTRIPLE) in a member of 12 bits (CID); c_triple2 the same in optimised C
@@ -432,6 +434,8 @@ struct Clipped { byte: i8, two: i16 }
 #[inline(never)] fn add_to(state: u32, n: u32) -> u32 { state + (n << 8) } // ADDTO
 #[inline(never)] fn or_to(state: u32, n: u32) -> u32 { state | n << 8 } // ORTO
 #[inline(never)] fn xor_to(state: u32, n: u32) -> u32 { state ^ n << 8 } // XORTO
+#[inline(never)] fn add_three(state: u32, n: u32) -> u32 { state + n * 0x300 } // ADDTHREE
+#[inline(never)] fn add_ten(state: u32, n: u32) -> u32 { state + n * 0xa00 } // ADDTEN
 #[inline(never)] fn readers(state: u32) -> u32 { (state >> 8) & 0xff } // READERS
 // Sums that are too long for their member of a word, and one that is not.
 #[inline(never)] fn set_day(w: &mut u32, v: &[u32; 2]) {
@@ -988,9 +992,9 @@ fn main() {
             let v = black_box([9u64, 40]); pause();
             let n = black_box(low_bits(&v, black_box(if mode == "lowbits" { 8 } else { 3 }))); pause(); assert_eq!(n, 5, "the low bits"); return
         }
-        "orto" | "xorto" | "addtok" | "ortok" => {
+        "orto" | "xorto" | "addthree" | "addten" | "addtok" | "ortok" => {
             let of = if mode.ends_with('k') { [1027, 7] } else { [from_text("1027") as u32, from_text("7") as u32] }; let of = black_box(of); pause();
-            let state = match mode.as_str() { "addtok" => add_to(of[0], of[1]), "xorto" => xor_to(of[0], of[1]), _ => or_to(of[0], of[1]) };
+            let state = match mode.as_str() { "addtok" => add_to(of[0], of[1]), "xorto" => xor_to(of[0], of[1]), "addthree" => add_three(of[0], of[1]), "addten" => add_ten(of[0], of[1]), _ => or_to(of[0], of[1]) };
             assert_eq!(readers(state), 5, "the readers"); return
         }
         "addto" | "addto2" => {

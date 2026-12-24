@@ -1487,8 +1487,11 @@ fn a_mask_that_cleared_nothing_made_no_number() {
 #[test]
 fn a_member_was_made_by_the_sum_that_shifted_a_number_to_its_place() {
     for (build, program) in BOTH_CUTS {
-        for (mode, part, word, marker) in [("addto", 11, 2819, "ADDTO"), ("addto2", 11, 2819, "ADDTO"), ("orto", 7, 1795, "ORTO"), ("xorto", 3, 771, "XORTO")] {
+        for (mode, part, word, marker) in [("addto", 11, 2819, "ADDTO"), ("addto2", 11, 2819, "ADDTO"), ("orto", 7, 1795, "ORTO"), ("xorto", 3, 771, "XORTO"),
+                                          ("addthree", 25, 6403, "ADDTHREE"), ("addten", 74, 18_947, "ADDTEN")] {
             let Some(a) = explained(program, mode) else { return };
+            // Code that isn't optimised keeps the product on the stack before it adds it, and nothing says there that its lowest byte is 0.
+            if matches!(mode, "addthree" | "addten") && build == "debug" { assert_eq!(a.line_said(&format!("{part} was computed from 2 values at ")), marker_line(CUTS, "READERS"), "{mode}: {}", a.text()); continue; }
             assert_eq!(a.line_said(&format!("{word} was computed from 2 values at ")), marker_line(CUTS, marker), "{build} {mode}: {}", a.text());
             for of in ["7 (", "1027 ("] { assert!(a.text().contains(&format!("retrace:     {of}")), "{build} {mode}: {of}: {}", a.text()); }
             assert!(!a.text().contains(&format!("retrace:   {part} was computed")), "{build} {mode}: {}", a.text());
