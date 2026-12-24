@@ -615,6 +615,8 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                     *pc, *esr, *far, (*esr >> 26) & 0x3f);
             }
         }
+        // A call that reads a mapped file sees the program's stores through its shared mappings (shared.rs; record only).
+        if let Stop::Syscall { num, args } = &stop { b.shared_before(*num, args); }
         // M65 §3e: a blocking socket call that would wait for another thread of the program parks its thread: it
         // blocks, its pc is rewound onto the `svc`, and it is resumed on that `svc` with its own `x0`. Replay decides
         // the same from the model (see `ReplaySession::advance`). This check is ahead of the whole match, so before the iovec
@@ -801,6 +803,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
             Stop::Syscall { num, args } if num == retrace_arch::SYS_MMAP => {
                 // Same FIXED-address refusal as the anonymous path above; nothing was mapped, so
                 // there is no region to promote and no staged bytes to record.
+                b.shared_before_mmap(args)?;
                 let (ret, err, writes) = match b.guest_mmap_file(args[0], args[1], args[2], args[3], args[4] as i32, args[5]) {
                     Ok((ipa, writes)) => {
                         // PROT_EXEC (0x4): promote the freshly-mapped region to RO+exec (ATTR_CODE)
@@ -825,6 +828,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 b.set_x0_err_and_return(0, false);
             }
             Stop::Syscall { num, args } if num == retrace_arch::SYS_MPROTECT => {
+                b.shared_before_mprotect(args[0], args[1], args[2])?;
                 b.guest_mprotect(args[0], args[1], args[2]);
                 w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock(), net: None }).map_err(|e| format!("append mprotect: {e}"))?; count += 1;
                 b.set_x0_err_and_return(0, false);
@@ -966,6 +970,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
             // 0x1/0x3/0x13 and never 0. `set_maximum` (args[3]) is ignored: M13 models current
             // protection only. Writes nothing itself, so it records like mprotect.
             Stop::Syscall { num, args } if num == MACH_VM_PROTECT => {
+                b.shared_before_mprotect(args[1], args[2], args[4])?;
                 b.guest_mprotect(args[1], args[2], args[4]);
                 w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock(), net: None }).map_err(|e| format!("append mach_vm_protect: {e}"))?; count += 1;
                 b.set_x0_err_and_return(0, false);
@@ -1867,7 +1872,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 // readiness went away since the look.
                 let outside_nb = b.outside_forward_begin(num, args);
                 // M65 5b: a writev on an in-program TCP end is answered by the model's room, never the host's.
-                let (ret, err, writes, console_write) = if let Some((r, e)) = b.take_outside_answer() { (r, e, Vec::new(), None) } else {
+                let (ret, err, mut writes, console_write) = if let Some((r, e)) = b.take_outside_answer() { (r, e, Vec::new(), None) } else {
                     match b.tcp_write_plan(num, args)? {
                         retrace_box::TcpWrite::Answer(r, e) => (r, e, Vec::new(), None),
                         retrace_box::TcpWrite::Clip(n) => b.guest_iovec(num, args, b.send_skip(), Some(n)).map_err(wall_or_bug)?,
@@ -1884,6 +1889,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 }
                 // M65 10e: a readv or writev on a connection to a program outside this one waits on the host as the generic arm's
                 // calls do: the stall watch restarts after it, or its wait would print a false "has run 20 s without blocking".
+                writes.extend(b.shared_after(num, &args, ret, err));
                 b.note_child_wait(num, &args);
                 if let Some((stream, bytes)) = console_write { console.write(stream, &bytes); }
                 w.append(&Event::Syscall { num, args, ret, ret1: 0, err, writes, thread, clock: b.take_host_clock(), net: None })
@@ -2096,6 +2102,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 // The CLI's sink writes and flushes each console write as it lands; flush again so the child's lines
                 // follow the parent's in native order (spec §12.2).
                 flush_console();
+                b.shared_before_spawn()?;
                 let out = b.spawn_child(&args).map_err(|u| u.marked())?;
                 w.append(&Event::Syscall { num, args, ret: out.ret, ret1: 0, err: out.err, writes: out.writes, thread,
                                            clock: b.take_host_clock(), net: None })
@@ -2160,6 +2167,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 w.append(&Event::Exec { num, args, path: call.path.clone(), image: resolved.image, script: resolved.script,
                                         dylinker: resolved.dylinker, closed, thread })
                     .map_err(|e| format!("append exec: {e}"))?; count += 1;
+                b.shared_exec();
                 b.exec_image(&img).map_err(|u| u.marked())?;
                 if let Some(t) = txn.take() { t.commit(); }
                 if let Some(sig) = b.take_exec_release().map_err(|u| u.marked())? {
@@ -2408,6 +2416,8 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                     b.set_x0_err_and_return(args[0], false);
                     continue;
                 }
+                // A call that changed a mapped file: the new bytes are part of what it wrote into the program.
+                writes.extend(b.shared_after(num, &args, ret, err));
                 b.note_child_wait(num, &args);
                 // M38: pipe's write end. Gated on the row, not on `ret1 != 0`, so the guest's x1
                 // is touched for exactly the rows replay touches it for.
@@ -2472,6 +2482,8 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
     }
     Ok(outcome)
     }));
+    // However the run ended, what the program stored through a shared mapping is in its file natively.
+    b.shared_flush();
     let outcome = match ran {
         Ok(Ok(outcome)) => outcome,
         Ok(Err(e)) => match Unsupported::from_marked(&e) {

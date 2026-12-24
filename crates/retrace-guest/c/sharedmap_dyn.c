@@ -1,0 +1,201 @@
+// Shared file mappings (crates/retrace-box/src/shared.rs): what a program reads through one after the file changes, and what reaches the file when it stores through one.
+// Usage: sharedmap_dyn <mode> <file>. Every mode makes the file itself. sharedmap_e2e runs each natively and under retrace and compares.
+#include <fcntl.h>
+#include <signal.h>
+#include <spawn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/uio.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define PG 16384
+extern char **environ;
+
+static void die(const char *what) { perror(what); exit(2); }
+
+static int make(const char *path, size_t len) {
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) die("open");
+    static char a[PG];
+    memset(a, 'a', sizeof a);
+    for (size_t at = 0; at < len; at += PG)
+        if (write(fd, a, len - at < PG ? len - at : PG) < 0) die("write");
+    return fd;
+}
+
+static char *map(int fd, size_t len, int prot, int flags) {
+    char *p = mmap(0, len, prot, flags, fd, 0);
+    if (p == MAP_FAILED) die("mmap");
+    return p;
+}
+
+// Two bytes, printable: a zero shows as '0'.
+static void show(const char *what, const char *p) {
+    printf("%s=%c%c\n", what, p[0] ? p[0] : '0', p[1] ? p[1] : '0');
+    fflush(stdout);
+}
+
+int main(int argc, char **argv) {
+    const char *mode = argv[1], *path = argv[2];
+    int rw = PROT_READ | PROT_WRITE;
+    if (!strcmp(mode, "child")) return 0;
+
+    // The file changes under a mapping.
+    if (!strcmp(mode, "pwrite") || !strcmp(mode, "write2") || !strcmp(mode, "writev") || !strcmp(mode, "pwritev")) {
+        int fd = make(path, 2 * PG);
+        char *p = map(fd, 2 * PG, PROT_READ, MAP_SHARED);
+        int w = open(path, O_WRONLY);
+        struct iovec iov[2] = {{"X", 1}, {"Y", 1}};
+        if (!strcmp(mode, "pwrite") && pwrite(fd, "XY", 2, PG + 5) != 2) die("pwrite");
+        if (!strcmp(mode, "write2") && (lseek(w, PG + 5, SEEK_SET) < 0 || write(w, "XY", 2) != 2)) die("write");
+        if (!strcmp(mode, "writev") && (lseek(w, PG + 5, SEEK_SET) < 0 || writev(w, iov, 2) != 2)) die("writev");
+        if (!strcmp(mode, "pwritev") && pwritev(w, iov, 2, PG + 5) != 2) die("pwritev");
+        show("seen", p + PG + 5);
+        return 0;
+    }
+    if (!strcmp(mode, "grow")) {
+        int fd = make(path, 100);
+        char *p = map(fd, 3 * PG, PROT_READ, MAP_SHARED);
+        if (ftruncate(fd, 3 * PG) || pwrite(fd, "XY", 2, 2 * PG + 5) != 2) die("grow");
+        show("seen", p + 2 * PG + 5);
+        show("old", p + 10);
+        return 0;
+    }
+    if (!strcmp(mode, "shrink") || !strcmp(mode, "truncate")) {
+        int fd = make(path, 2 * PG);
+        char *p = map(fd, 2 * PG, PROT_READ, MAP_SHARED);
+        if (!strcmp(mode, "shrink") ? ftruncate(fd, 4) : truncate(path, 4)) die("shrink");
+        show("kept", p + 2);
+        show("cut", p + 100);
+        if (ftruncate(fd, 2 * PG)) die("regrow");
+        show("regrown", p + PG + 5);
+        return 0;
+    }
+    if (!strcmp(mode, "otrunc")) {
+        int fd = make(path, PG);
+        char *p = map(fd, PG, PROT_READ, MAP_SHARED);
+        int w = open(path, O_WRONLY | O_TRUNC);
+        if (w < 0) die("O_TRUNC");
+        // Natively the page is gone until the file has bytes again (SIGBUS), so write first.
+        if (write(w, "XY", 2) != 2) die("write");
+        show("new", p);
+        show("cut", p + 100);
+        return 0;
+    }
+    if (!strcmp(mode, "tworeaders")) {
+        int fd = make(path, PG), fd2 = open(path, O_RDWR);
+        char *p = map(fd, PG, PROT_READ, MAP_SHARED), *q = map(fd2, PG, PROT_READ, MAP_SHARED);
+        if (pwrite(fd, "XY", 2, 5) != 2) die("pwrite");
+        show("first", p + 5);
+        show("second", q + 5);
+        return 0;
+    }
+
+    // Stores through a mapping, and who sees them.
+    if (!strncmp(mode, "store_", 6)) {
+        int fd = make(path, 3 * PG);
+        char *p = map(fd, 3 * PG, rw, MAP_SHARED);
+        memcpy(p + 5, "XY", 2);
+        memcpy(p + 2 * PG + 5, "ZW", 2);
+        const char *how = mode + 6;
+        char b[3] = {0};
+        if (!strcmp(how, "read")) {
+            if (lseek(fd, 5, SEEK_SET) < 0 || read(fd, b, 2) != 2) die("read");
+            show("read", b);
+            if (pread(fd, b, 2, 2 * PG + 5) != 2) die("pread");
+            show("pread", b);
+            struct iovec iov = {b, 2};
+            memcpy(p + 100, "QR", 2);
+            if (preadv(fd, &iov, 1, 100) != 2) die("preadv");
+            show("preadv", b);
+        } else if (!strcmp(how, "msync")) {
+            if (msync(p, 3 * PG, MS_SYNC)) die("msync");
+            _exit(0);
+        } else if (!strcmp(how, "munmap")) {
+            if (munmap(p, 3 * PG)) die("munmap");
+            if (pread(fd, b, 2, 5) != 2) die("pread");
+            show("after", b);
+        } else if (!strcmp(how, "partial")) {
+            if (munmap(p, PG)) die("munmap");
+            memcpy(p + 2 * PG + 100, "QR", 2);
+        } else if (!strcmp(how, "unlink")) {
+            if (unlink(path) || munmap(p, 3 * PG)) die("unlink");
+            printf("unlinked\n");
+        } else if (!strcmp(how, "private")) {
+            char *q = map(fd, PG, PROT_READ, MAP_PRIVATE);
+            show("private", q + 5);
+        } else if (!strcmp(how, "crash")) {
+            printf("crashing\n");
+            fflush(stdout);
+            *(volatile int *)0 = 1;
+        } else if (!strcmp(how, "abort")) {
+            printf("aborting\n");
+            fflush(stdout);
+            abort();
+        } else if (!strcmp(how, "kill")) {
+            raise(SIGKILL);
+        } else if (!strcmp(how, "exec")) {
+            char *av[] = {argv[0], "child", (char *)path, 0};
+            execv(argv[0], av);
+            die("execv");
+        } else if (!strcmp(how, "exit")) {
+            printf("stored\n");
+        }
+        return 0;
+    }
+    if (!strcmp(mode, "mprotect")) {
+        int fd = make(path, PG);
+        char *p = map(fd, PG, PROT_READ, MAP_SHARED);
+        if (mprotect(p, PG, rw)) die("mprotect");
+        memcpy(p + 5, "XY", 2);
+        return 0;
+    }
+    if (!strcmp(mode, "pasteof")) {
+        int fd = make(path, 10);
+        char *p = map(fd, 2 * PG, rw, MAP_SHARED);
+        memcpy(p + 5, "XY", 2);
+        memcpy(p + 200, "PQ", 2);   // past the end, in the last page: never reaches the file
+        if (msync(p, PG, MS_SYNC)) die("msync");
+        return 0;
+    }
+    if (!strcmp(mode, "otherfile")) {
+        int fd = make(path, PG);
+        char *p = map(fd, PG, PROT_READ, MAP_SHARED);
+        char other[1024];
+        snprintf(other, sizeof other, "%s.other", path);
+        int o = make(other, PG);
+        if (pwrite(o, "XY", 2, 5) != 2) die("pwrite");
+        show("seen", p + 5);
+        unlink(other);
+        return 0;
+    }
+
+    // Spawn: a child's writes would not be seen.
+    if (!strcmp(mode, "spawn_rw") || !strcmp(mode, "spawn_ro")) {
+        int fd = make(path, PG);
+        char *p = map(fd, PG, !strcmp(mode, "spawn_rw") ? rw : PROT_READ, MAP_SHARED);
+        printf("first=%c\n", p[0]);
+        fflush(stdout);
+        pid_t pid;
+        char *av[] = {argv[0], "child", (char *)path, 0};
+        if (posix_spawn(&pid, argv[0], 0, 0, av, environ)) die("spawn");
+        int st = 0;
+        waitpid(pid, &st, 0);
+        printf("child=%d\n", WEXITSTATUS(st));
+        return 0;
+    }
+    if (!strcmp(mode, "tworiters")) {
+        int fd = make(path, PG), fd2 = open(path, O_RDWR);
+        char *p = map(fd, PG, rw, MAP_SHARED);
+        printf("first=%c\n", p[0]);
+        fflush(stdout);
+        char *q = map(fd2, PG, PROT_READ, MAP_SHARED);
+        memcpy(p + 5, "XY", 2);
+        show("second", q + 5);
+        return 0;
+    }
+    return 3;
+}
