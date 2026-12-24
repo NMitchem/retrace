@@ -318,6 +318,9 @@ impl Box_ {
         move |m| if m.writable { writable <= CHECK_CAP || (close && writable <= CHILD_CAP) } else { all <= CHECK_CAP || (close && m.others_change && change <= CHILD_CAP) }
     }
 
+    /// Were the large mappings last written so long ago that it is time again?
+    fn shared_due(&self) -> bool { now().saturating_sub(self.shared.flushed.0) > (20 * self.shared.flushed.1).max(100_000_000) }
+
     fn shared_large_writable(&self) -> bool {
         self.shared.maps.iter().filter(|m| m.writable).map(SharedMap::checked).sum::<u64>() > CHECK_CAP
     }
@@ -409,7 +412,7 @@ impl Box_ {
     /// `mmap` arm calls `guest_mmap_file`, which alone adds one), so this does nothing there.
     pub(crate) fn shared_before_wait(&mut self, wait: Option<u64>) -> Result<(), Unsupported> {
         let long = wait.is_none_or(|ticks| u128::from(ticks) * 1_000_000_000 / u128::from(crate::stall::TICKS_PER_SEC) >= u128::from(self.shared.flushed.1));
-        if long && self.shared_large_writable() { self.shared_flush(); }
+        if (long || self.shared_due()) && self.shared_large_writable() { self.shared_flush(); }
         match self.shared.conflict.take() {
             Some(m) => Err(Unsupported::new(WallCategory::Memory, m)),
             None => Ok(()),
@@ -577,8 +580,7 @@ impl Box_ {
         self.shared.locked = takes;
         // F_PUNCHHOLE: `shared_after` reads the whole file again.
         let tells = tells || takes || gives || (matches!(num, 92 | 406) && args[1] == libc::F_PUNCHHOLE as u64);
-        let due = now().saturating_sub(self.shared.flushed.0) > (20 * self.shared.flushed.1).max(100_000_000);
-        if !self.shared_large_writable() || tells || due || self.has_live_child() { self.shared_flush(); }
+        if !self.shared_large_writable() || tells || self.shared_due() || self.has_live_child() { self.shared_flush(); }
         match num {
             // read, pread: the range the call is about to read.
             3 | 396 | 153 | 414 => {

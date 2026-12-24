@@ -9722,12 +9722,6 @@ impl Box_ {
         if yields && due_poll && next == Some(cur) {
             self.synthetic_tsc = self.synthetic_tsc.wrapping_add(SYNTH_TSC_STRIDE);
         }
-        // Nothing can run now, so the wait takes its time on the host too: what the program stored must not stay behind in retrace meanwhile.
-        if next.is_none() {
-            let wait = [self.kq.earliest_deadline(), self.threads.earliest_deadline(), self.itimer.deadline()].into_iter().flatten().min()
-                .map(|d| kq::tsc_for_deadline(self.synthetic_tsc, self.timebase_offset(), d).wrapping_sub(self.synthetic_tsc));
-            self.shared_before_wait(wait)?;
-        }
         // M53 §3f: a jump to a deadline that wakes nobody (an ignored or masked SIGALRM, an interval
         // timer between two expiries) is followed by the next, so the idle jump repeats while nothing
         // is runnable and a deadline remains. Each pass moves the clock to a strictly later deadline.
@@ -9742,8 +9736,11 @@ impl Box_ {
             if next.is_some() { break; }
             let earliest = [self.kq.earliest_deadline(), self.threads.earliest_deadline(), self.itimer.deadline()]
                 .into_iter().flatten().min();
-            let Some(deadline) = earliest else { idle_pass = Some(pass); break };
-            let target = kq::tsc_for_deadline(self.synthetic_tsc, self.timebase_offset(), deadline);
+            let target = earliest.map(|d| kq::tsc_for_deadline(self.synthetic_tsc, self.timebase_offset(), d));
+            // Nothing can run now, so the wait takes its time on the host too: what the program stored must not stay behind in retrace meanwhile. Asked at every pass:
+            // a timer that goes off and wakes nobody (an ignored SIGALRM) makes one long wait of many short ones, with no system call in between.
+            self.shared_before_wait(target.map(|t| t.wrapping_sub(self.synthetic_tsc)))?;
+            let Some(target) = target else { idle_pass = Some(pass); break };
             let jump = target.wrapping_sub(self.synthetic_tsc);
             // Record waits the whole jump on the host when something is parked on another program.
             let waited = !woke && self.stall.is_some() && !self.watched().is_empty();

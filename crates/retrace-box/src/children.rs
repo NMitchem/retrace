@@ -560,6 +560,8 @@ impl Box_ {
     /// whole recorder: no other guest thread runs meanwhile (spec §6c).
     pub fn forward_poll_external(&mut self, num: u64, args: &[u64; 8]) -> Result<Option<(u64, bool, Vec<Region>)>, String> {
         let Some(call) = self.parse_external_poll(num, args)? else { return Ok(None) };
+        // The pipe's other end may be a grandchild's, so that no child lives and `shared_before` has not written the stores out.
+        self.shared_before_wait(None).map_err(|u| u.marked())?;
         let name = retrace_arch::syscall_display(num);
         let wall = |why: String| retrace_arch::wall(WallCategory::ProcessCreation, format!("{name} {why}"));
         let mut writes: Vec<(u64, Vec<u8>)> = Vec::new();

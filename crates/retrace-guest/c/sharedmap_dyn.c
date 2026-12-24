@@ -957,6 +957,62 @@ int main(int argc, char **argv) {
         printf("done\n");
         return 0;
     }
+    // The same, where one long wait is made of many short ones: a timer of 2 ms whose signal is ignored or masked (`argv[3]`) goes off and wakes nobody. 64 MiB, so
+    // that one write-out takes longer than the timer's interval.
+    if (!strcmp(mode, "wait_timer")) {
+        int fd = make(path, 0);
+        if (ftruncate(fd, 4096 * PG)) die("grow");
+        volatile char *p = map(fd, 4096 * PG, rw, MAP_SHARED);
+        struct itimerval every = {{0, 2000}, {0, 2000}};
+        sigset_t alarms;
+        sigemptyset(&alarms);
+        sigaddset(&alarms, SIGALRM);
+        if (!strcmp(argv[3], "ignored")) signal(SIGALRM, SIG_IGN);
+        else if (sigprocmask(SIG_BLOCK, &alarms, 0)) die("mask");
+        printf("ready\n");
+        fflush(stdout);
+        if (setitimer(ITIMER_REAL, &every, 0)) die("setitimer");
+        usleep(300000);
+        getppid();
+        p[5] = 'N';
+        sleep(8);
+        printf("done\n");
+        return 0;
+    }
+    // A wait in `poll` or `select` (`argv[3]`) on a pipe whose other end a grandchild holds, the child itself gone and reaped.
+    if (!strcmp(mode, "wait_grand")) {
+        int fd = make(path, 16 * PG), end[2];
+        volatile char *p = map(fd, 16 * PG, rw, MAP_SHARED);
+        char g;
+        if (pipe(end)) die("pipe");
+        posix_spawn_file_actions_t fa;
+        posix_spawn_file_actions_init(&fa);
+        posix_spawn_file_actions_adddup2(&fa, end[1], 1);
+        posix_spawn_file_actions_addclose(&fa, end[0]);
+        char *av[] = {"/bin/sh", "-c", "(/bin/sleep 8; echo x) & exit 0", 0};
+        pid_t pid;
+        if (posix_spawn(&pid, "/bin/sh", &fa, 0, av, environ)) die("spawn");
+        close(end[1]);
+        wait_for(pid);
+        printf("ready\n");
+        fflush(stdout);
+        usleep(300000);
+        getppid();
+        p[5] = 'N';
+        if (!strcmp(argv[3], "poll")) {
+            struct pollfd q = {end[0], POLLIN};
+            if (poll(&q, 1, 20000) != 1) die("poll");
+        } else {
+            fd_set set;
+            FD_ZERO(&set);
+            FD_SET(end[0], &set);
+            struct timeval t = {20, 0};
+            if (select(end[0] + 1, &set, 0, 0, &t) != 1) die("select");
+        }
+        if (read(end[0], &g, 1) != 1) die("read");
+        printf("done\n");
+        return 0;
+    }
     // A store and then a sign to another program that the bytes are there, with no wait and no other call for a while after it: `argv[3]` says which, `argv[4]` is the
     // port, or the name of the shared memory object.
     if (!strcmp(mode, "sign")) {

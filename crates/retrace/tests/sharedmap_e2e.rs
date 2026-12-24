@@ -564,12 +564,15 @@ fn started(mode: &str, d: &Path, args: &[&str]) -> (std::process::Child, std::io
 
 /// Looks until the file holds the program's store; the recorder must still be running then, or the end of the run could be what put it there.
 fn stored_while_running(child: &mut std::process::Child, file: &Path, when: &str) {
-    // About 4 s: well before the end of the program's sleep, so that its end cannot be what put the byte there.
+    use std::os::unix::fs::FileExt;
+    let data = std::fs::File::open(file).expect("the data file");
+    let byte_5 = || { let mut b = [0u8]; data.read_exact_at(&mut b, 5).expect("the data file"); b[0] };
+    // About 4 s: well before the end of the program's wait, so that its end cannot be what put the byte there.
     for _ in 0..800 {
-        if std::fs::read(file).expect("the data file")[5] == b'N' || child.try_wait().expect("wait").is_some() { break; }
+        if byte_5() == b'N' || child.try_wait().expect("wait").is_some() { break; }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    let (byte, running) = (std::fs::read(file).expect("the data file")[5], child.try_wait().expect("wait").is_none());
+    let (byte, running) = (byte_5(), child.try_wait().expect("wait").is_none());
     if !(byte == b'N' && running) { let _ = child.kill(); }
     assert_eq!((byte as char, running), ('N', true), "{when}: the file's byte, and whether the program still ran");
 }
@@ -604,6 +607,28 @@ fn a_store_is_in_the_file_while_the_program_waits_for_input() {
     input.write_all(b"x").expect("the input");
     ends_and_replays(child, lines, &d, "stdin");
     let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_store_is_in_the_file_while_a_timer_nobody_takes_goes_off() {
+    for signal in ["ignored", "masked"] {
+        let d = scratch(&format!("wait-timer-{signal}"));
+        let (mut child, lines, file) = started("wait_timer", &d, &[signal]);
+        stored_while_running(&mut child, &file, signal);
+        ends_and_replays(child, lines, &d, signal);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[test]
+fn a_store_is_in_the_file_while_the_program_waits_for_a_grandchild() {
+    for call in ["poll", "select"] {
+        let d = scratch(&format!("wait-grand-{call}"));
+        let (mut child, lines, file) = started("wait_grand", &d, &[call]);
+        stored_while_running(&mut child, &file, call);
+        ends_and_replays(child, lines, &d, call);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 #[test]
