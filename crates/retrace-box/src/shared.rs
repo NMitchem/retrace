@@ -501,8 +501,6 @@ impl Box_ {
                 }
                 None => (true, true),
             },
-            // semop: either.
-            256 => (true, true),
             // An open that locks, or that only one process can do (O_EXCL): a lock taken. One that creates or empties a file: something others can see.
             5 | 398 | 216 | 463 | 464 => {
                 let flags = args[if num == 463 || num == 464 { 2 } else { 1 }] as i32;
