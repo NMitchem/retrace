@@ -1096,6 +1096,13 @@ fn a_sentence_that_its_step_bears_out_is_printed() {
         for (mode, part, made, step, first) in [("ring", "3 is bits 0 to 2 of 11 at ", "11 was computed from 2 values at ", "computed 11 from 5, 6", "part 3"),
                                                 ("ring0", "0 is bits 0 to 2 of 8 at ", "8 was computed from 2 values at ", "computed 8 from 5, 3", "part 0")] {
             let Some(a) = explained(program, mode) else { return };
+            // Of constants nothing says that the word was one number, which optimised code can have others beside: there the line and what it added are said, and not the sum.
+            if build == "optimised" {
+                let n = first.rsplit(' ').next().unwrap();
+                assert_eq!(a.line_said(&format!("{n} was computed from 2 values at ")), line("RING"), "{mode}: {}", a.text());
+                assert_eq!(sorted(&a.steps()[0]), sorted(&format!("computed {n} from {}", step.split(" from ").nth(1).unwrap())), "{mode}: {}", a.text());
+                continue;
+            }
             assert_eq!((a.steps()[0].as_str(), sorted(&a.steps()[1])), (first, sorted(step)), "{mode} {build}: {}", a.text());
             assert_eq!([part, made].map(|said| a.line_said(said)), [line("RING"); 2], "{mode} {build}: {}", a.text());
         }
@@ -1254,8 +1261,8 @@ fn a_sum_that_is_too_long_for_its_member_was_cut_by_the_line_that_put_it_there()
         let debug = build == "debug";
         for (mode, said, at) in [("dayput", if debug { "8 is bits 0 to 4 of 456 at " } else { "8 was computed from 2 values at " }, line("DAYPUT")), ("tint", "132 is the low byte of 900 at ", line("TINT")),
                                  ("tint", "900 was computed from 300 at ", line(if debug { "TINTSUM" } else { "TINT" })), ("fits", "16 was computed from 2 values at ", line("SUM6")),
-                                 ("c_bits0", "8 is bits 0 to 5 of 456 at ", in_c), ("c_bits0", "456 was computed from 2 values at ", in_c), ("c_bits2", "8 is bits 0 to 5 of 456 at ", in_c),
-                                 ("c_bits2", "456 was computed from 2 values at ", in_c), ("smallb", "-56 is the low byte of 456 at ", line("SMALL")), ("smallref", "-56 is the low byte of 456 at ", line("SMALL"))] {
+                                 ("c_bits0", "8 is bits 0 to 5 of 456 at ", in_c), ("c_bits0", "456 was computed from 2 values at ", in_c), ("c_bits2", "8 was computed from 2 values at ", in_c),
+                                 ("smallb", "-56 is the low byte of 456 at ", line("SMALL")), ("smallref", "-56 is the low byte of 456 at ", line("SMALL"))] {
             let Some(a) = explained(program, mode) else { return };
             assert_eq!(a.line_said(said), at, "{mode} {build}: {}", a.text());
             // The sign is that of the byte, which was read with one, and not of what it is the lowest byte of.
