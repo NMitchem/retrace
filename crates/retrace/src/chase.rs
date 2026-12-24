@@ -237,13 +237,6 @@ fn sent_together(sent: &J, size: u64) -> bool {
     get_of(sent, "whole").map_or_else(|| address_of(sent, "source_address").is_none_or(fits), |whole| *whole == J::Bool(true))
 }
 
-/// Where the program itself had the `size` bytes that `lw`, the read which is the last write to them, got: the position of the send, and their address, when it sent them together.
-fn sent_whole(lw: &J, size: u64) -> Option<((usize, u64), u64)> {
-    let sent = get_of(lw, "sent").filter(|sent| get_of(sent, "recording").is_none() && sent_together(sent, size))?;
-    let (n, k) = position_of(sent)?;
-    Some(((n as usize, k), address_of(sent, "source_address")?))
-}
-
 /// `read`, a read of bytes that the program sent, for a value of `size` bytes of which only the first is followed on.
 fn first_of(read: J, size: u64) -> J { J::Obj(overlay(match read { J::Obj(v) => v, _ => Vec::new() }, vec![("first_byte_of", J::UInt(size))])) }
 
@@ -446,9 +439,8 @@ fn follow<W: Write>(visit: &mut Visit, asked: (usize, u64), first: &Origin, mut 
         // The leg, and the read of the address it started from, for one that found nothing to say where it is.
         let (mut origin, from, addr) = if let Some(x) = crossing_of(&lw) {
             let read_in = leg_in.as_deref().filter(|r| crate::recordings::key_of(r) != crate::recordings::key_of(&visit.root.trace));
-            let Some(mut origin) = cross(visit, &x, read_of(&lw, read_in)?, &lw, &reached, &mut followed, &mut went, out)? else { return Ok(went) };
+            let Some(origin) = cross(visit, &x, read_of(&lw, read_in)?, &lw, &reached, &mut followed, &mut went, out)? else { return Ok(went) };
             leg_in = Some(x.recording.clone());
-            origin.last_write = followed.written(origin.last_write);
             (origin, x.send_at, x.source)
         } else if let Some(p) = point {
             let here = visit.here();
@@ -457,8 +449,8 @@ fn follow<W: Write>(visit: &mut Visit, asked: (usize, u64), first: &Origin, mut 
                 Ok(found) => {
                     let mut leg = here.leg(found, addr, followed.bytes())?;
                     leg.last_write = followed.written(leg.last_write);
-                    // The bytes in their other order are no number, of which a store could have written a part.
-                    let turned = leg.point.take_if(|_| followed.is_round());
+                    // The bytes in their other order are no number, which could be followed on.
+                    if followed.is_round() { leg.point = None; }
                     let wider = went.wider.take();
                     // Where the step is known that took it, that one is named.
                     if wider.as_ref().is_some_and(|wider| went.taken.iter().any(|taken| wider.says(taken.named()))) { went.taken.clear(); }
@@ -470,7 +462,6 @@ fn follow<W: Write>(visit: &mut Visit, asked: (usize, u64), first: &Origin, mut 
                         if leg.point.map_or(Ok(false), |p| here.wrote_as_one(p, 8 * followed.size() as u32))? { went.taken.push(wider); went.say_taken(out)?; }
                     }
                     if went.right { return Ok(went); }
-                    leg.point = leg.point.or(turned);
                     (leg, (n as u64, k), addr)
                 }
                 Err(why) => { went.stop(why, out)?; return Ok(went); }
@@ -954,32 +945,8 @@ impl Exec {
 
     /// The leg that starts at `lw`, the last write to the bytes `held` at `addr`: the chase from there when it is a store or a read of what the program
     /// itself sent, and `lw` alone when it is anything else, which is where the leg ends.
-    fn leg<'a>(&mut self, mut lw: J, mut addr: u64, held: impl Into<Kept<'a>>) -> Result<Origin, String> {
+    fn leg<'a>(&mut self, lw: J, addr: u64, held: impl Into<Kept<'a>>) -> Result<Origin, String> {
         let held = held.into();
-        // The function that copies a block writes a few bytes in pieces, and copied all of them: they had been written where it had them from.
-        let (size, mut copies) = (held.bytes.len() as u64, Vec::new());
-        while (2..=8).contains(&size) && crate::explain::get_str(&lw, "kind") == Some("store") && get_of(&lw, "part").is_none() {
-            let (Some(part), Some(at)) = (self.wrote_some((0, 0), &lw, addr, held)?, position_of(&lw)) else { break };
-            if let Some(from) = self.moved_from(&lw, (addr, size))? {
-                let Some((at, from)) = from.filter(|_| copies.len() < CHASE_HOPS) else { break };
-                let Ok((found, None)) = self.last_to(at, from, held) else { break };
-                if self.holds(&found, held).is_err() { break; }
-                copies.extend(crate::explain::own_copy(&lw).map(|c| (0, c)));
-                (lw, addr) = (found, from);
-                continue;
-            }
-            // Any other store of some of them wrote no more than those.
-            if part.have_all(held) { break; }
-            self.reseek(at.0 as usize, at.1)?;
-            if let Some(said) = self.in_parts(lw.clone(), part, addr, held)? { lw = said; }
-            break;
-        }
-        let mut o = self.leg_from(lw, addr, held)?;
-        o.copies.splice(0..0, copies);
-        Ok(o)
-    }
-
-    fn leg_from(&mut self, lw: J, addr: u64, held: Kept) -> Result<Origin, String> {
         use crate::explain::{get_str, get_u64, own_copy};
         if get_of(&lw, "part").is_some() { return Ok(Origin { stopped: Some(IN_PARTS.into()), ..Origin::at(addr, lw) }); }
         if get_str(&lw, "kind") != Some("store") {

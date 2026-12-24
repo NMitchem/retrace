@@ -43,8 +43,6 @@
 //   crosschase wrapped   the server adds two stored numbers with a function of the standard library's (WRAPPED)
 //   crosschase inexact   as price, with factors whose product, 7.13, is not a number that a float holds exactly
 //   crosschase large     as id, but the number is sent as four bytes after a `#`, so its address in the server is odd (LARGE, LARGETEXT)
-//   crosschase network   the server computes a length (PAYLOAD) and sends it in network order, written with `to_be_bytes` (NETWORKPUT, NETWORKSEND)
-//   crosschase networkapart  the same, with each byte stored by itself (NETWORKAPART)
 //
 // In the modes below there is no server: the program computes a number and asserts on it. What it computes with was written before a system call, so the
 // computation reads it from memory.
@@ -249,25 +247,6 @@ fn negative_id(s: &Stored) -> i64 {
 #[inline(never)]
 fn large(s: &Stored) -> u32 {
     s.route as u32 + 258 // LARGE
-}
-
-#[inline(never)]
-fn payload(s: &Stored) -> u32 {
-    s.route as u32 + 70_000 // PAYLOAD
-}
-#[inline(never)]
-fn serve_network(l: TcpListener, apart: bool) {
-    let (mut s, _) = l.accept().unwrap();
-    let mut req = [0u8; 8];
-    let _ = s.read(&mut req).unwrap();
-    let n = payload(&stored());
-    let mut head = black_box([1u8; 8]);
-    if apart {
-        for i in 0..4 { head[i] = black_box((n >> (24 - 8 * i)) as u8); } // NETWORKAPART
-    } else {
-        head[..4].copy_from_slice(&n.to_be_bytes()); // NETWORKPUT
-    }
-    s.write_all(&black_box(&head)[..4]).unwrap(); // NETWORKSEND
 }
 
 #[inline(never)]
@@ -626,7 +605,6 @@ fn serve(role: &str, extra: &[String]) {
         "second" => serve_second(l),
         "pieces" => serve_pieces(l),
         "halved" => serve_halved(l),
-        "network" | "networkapart" => serve_network(l, role == "networkapart"),
         "bounce" => serve_bounce(l),
         "option" => serve_option(l),
         "status" | "codestatus" | "movedstatus" | "onelayer" | "twolayers" | "conststatus" | "id" | "negative" | "total" | "pick" | "lookup" | "price" | "folded" | "copied" | "chosen" | "compared" | "wrapped" | "inexact" | "large" => serve_computed(l, role),
@@ -768,16 +746,6 @@ fn main() {
             drop(c);
             assert!(server.wait().unwrap().success(), "the server");
             assert_eq!(u32::from_le_bytes(four.0), 257, "the server's number");
-        }
-        "network" | "networkapart" => {
-            c.write_all(b"GET\n").unwrap();
-            #[repr(align(8))]
-            struct Four([u8; 4]);
-            let mut four = Four([0; 4]);
-            c.read_exact(&mut four.0).unwrap(); // RECV
-            drop(c);
-            assert!(server.wait().unwrap().success(), "the server");
-            assert_eq!(u32::from_be_bytes(four.0), 70300, "the length");
         }
         // copystr and sibling: the client reads the whole reply, which is the server's close.
         _ => {

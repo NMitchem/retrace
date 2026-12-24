@@ -666,38 +666,6 @@ pub fn turned(steps: &[Step], end: usize, reg: u8, bits: u64) -> Option<Vec<Inpu
     (round && of.len() > 1 && !of.windows(2).all(|p| p[0].addr == p[1].addr + 1)).then_some(of)
 }
 
-/// Where a register had the number whose bytes `live` has the other way round, the highest first, just before step `end`: the step before which, and the register, whose lowest bytes it was.
-/// Between the two they were only moved.
-pub fn before_turn(steps: &[Step], end: usize, live: Live) -> Option<(usize, u8)> {
-    let (Reg::X(reg), size) = (live.reg, live.hi - live.lo) else { return None };
-    // Each byte's way back, the step that read it last and the register and the place in it: up to the step that did more than move it.
-    let way = |i: u64| {
-        let t = trace_bits(steps, end, reg, 0xff << (8 * (live.lo + i)));
-        let mut trail = t.trail.clone();
-        trail.sort_unstable_by(|a, b| b.cmp(a));
-        trail.dedup();
-        let mut way = Vec::new();
-        for at in trail {
-            if !t.kept.contains(&at) && !turns_round(steps[at].word) { break; }
-            let Some(of) = t.parts.get(&at).and_then(|&bits| crate::bits::needs(steps[at].word, steps[at].nzcv, &steps[at].x, bits, &mut |r| known_near(steps, at, r))) else { break };
-            let mut regs = of.regs.into_iter().filter(|(_, bits)| *bits != 0);
-            let (Some((r, bits)), None) = (regs.next(), regs.next()) else { break };
-            if bits != 0xff << bits.trailing_zeros() || !bits.trailing_zeros().is_multiple_of(8) { break; }
-            way.push((at, r, u64::from(bits.trailing_zeros()) / 8));
-        }
-        way
-    };
-    let ways: Vec<_> = (0..size).map(way).collect();
-    // The register that all of them were in at one time, each in its place: the first of the steps that read it did not find it changed for the others.
-    ways.first()?.iter().filter(|w| w.2 == size - 1).find_map(|&(_, r, _)| {
-        let at: Option<Vec<usize>> = ways.iter().enumerate().map(|(i, way)| way.iter().find(|w| w.1 == r && w.2 == size - 1 - i as u64).map(|w| w.0)).collect();
-        let at = at?;
-        let first = *at.iter().min()?;
-        let changed = ways.iter().zip(&at).any(|(way, at)| way.iter().any(|w| (first..*at).contains(&w.0)));
-        (!changed).then_some((first, r))
-    })
-}
-
 /// The operands of the steps that computed the value that are such a number, for `Trace::joined`. A step that took some bits out of one, and no whole bytes, had all of it:
 /// `ubfx w8, w8, #16, #13` after a `rev` is `ntohs(n) & 0x1fff`.
 pub fn turned_operands(steps: &[Step], trace: &Trace) -> Vec<Joined> {
@@ -7532,31 +7500,6 @@ mod tests {
         assert_ne!(maker(&w, &trace_bits(&w, w.len() - 1, 0, low(13))), Some(1));
         // and w0, w0, #0xffff, and and w0, w0, #0xff: the mask made the 7573, or the 149, of the longer number.
         assert_eq!([of(&[(0x1200_3c00, 7573)]), of(&[(0x1200_1c00, 149)])], [Some(4), Some(4)]);
-    }
-
-    #[test]
-    fn a_number_is_where_it_was_before_it_was_turned_round_to_be_stored() {
-        // add w8, w8, #7; then what turns it, up to a store of w9.
-        let of = |more: &[(u32, u64)], live: Live| {
-            let mut spec: Vec<(u32, [(u8, u64); 2])> = vec![(0x1100_1d08, [(8, 300), (9, 0)])];
-            let mut had = (307, 0);
-            for &(word, left) in more { spec.push((word, [(8, had.0), (9, had.1)])); if word & 31 == 9 { had.1 = left; } else { had.0 = left; } }
-            spec.push((NOP, [(8, had.0), (9, had.1)]));
-            let w = win(&spec.iter().map(|(word, x)| (*word, &x[..])).collect::<Vec<_>>());
-            before_turn(&w, w.len() - 1, live)
-        };
-        let live = |hi| Live { reg: X(9), lo: 0, hi };
-        // rev w9, w8 of all four bytes; rev w9, w8; lsr w9, w9, #16 and rev16 w9, w8 of the two of a `u16`, and lsl w9, w8, #8; bfxil w9, w8, #8, #8.
-        assert_eq!(of(&[(0x5ac0_0909, 0x3301_0000)], live(4)), Some((1, 8)));
-        assert_eq!(of(&[(0x5ac0_0909, 0x3301_0000), (0x5310_7d29, 0x3301)], live(2)), Some((1, 8)));
-        assert_eq!(of(&[(0x5ac0_0509, 0x3301)], live(2)), Some((1, 8)));
-        assert_eq!(of(&[(0x5318_5d09, 0x13300), (0x3308_3d09, 0x13301)], live(2)), Some((1, 8)));
-        // The upper two bytes of the turned word are those of the lowest two of the number, and the lower two are none of a number of two bytes.
-        assert_eq!(of(&[(0x5ac0_0909, 0x3301_0000)], Live { reg: X(9), lo: 2, hi: 4 }), Some((1, 8)));
-        assert_eq!(of(&[(0x5ac0_0909, 0x3301_0000)], live(2)), None);
-        // One that was only moved, mov w9, w8, was not turned, and add w9, w9, #1 after the turn made another number.
-        assert_eq!(of(&[(0x2a08_03e9, 307)], live(4)), None);
-        assert_eq!(of(&[(0x5ac0_0909, 0x3301_0000), (0x1100_0529, 0x3301_0001)], live(4)), None);
     }
 
     #[test]

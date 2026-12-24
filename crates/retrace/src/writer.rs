@@ -47,11 +47,6 @@ impl Bytes {
         (last + 1 - first == self.count()).then_some((first, last))
     }
 
-    /// Whether they are the lowest of the bytes `held` and all others of those are 0: a number that fits them is written by a write of these.
-    pub(super) fn have_all(self, held: Kept) -> bool {
-        self.run().is_some_and(|(first, last)| first == 0 && held.bytes[(last as usize + 1).min(held.bytes.len())..].iter().all(|b| *b == 0))
-    }
-
     /// Those of the first `size` that are not of them, as runs of an offset and a length.
     fn others(self, size: u64) -> Vec<(u64, u64)> {
         let mut runs: Vec<(u64, u64)> = Vec::new();

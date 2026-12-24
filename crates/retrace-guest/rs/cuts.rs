@@ -128,11 +128,8 @@
 //   cuts c_passboth0  35 again, that a line before the one that took it out (CTAKE) read with the member above it, for another number (CREST); c_passboth2 in optimised C
 //   cuts packkind  44, the low byte (PACKCUT, PACKWIDE) of a 1068 that was then put below a 5 in a word (PACKKIND), of which the lowest byte is read again (PACKLOW)
 //   cuts c_passes0  35, the upper byte (CUPPER) of 9029 (CWITH), the second of three members of two bytes in one register that CPASSES hands on; c_passes2 the same in optimised C
-//   cuts tobe2    9029 (BESUM2), written in network order in one piece with `to_be_bytes` (PUTBE2) and read (GETBE2); tobe4 70300 (BESUM4, PUTBE4, GETBE4); tobe8 5000000007
-//                 (BESUM8, PUTBE8, GETBE8); tobevec 70300 (BESUMV), appended to a vector (PUSHBE4) that moved before it was read; tobesocket 70300, through a socket of the program
 //   cuts putfour  12, the lowest 4 bits (LOWFOUR) of 2748 (TIMES12), which was put as the lowest 12 bits into a word (PUTLOW12), each after a system call; puteight 188, the lowest 8 (LOWEIGHT);
 //                 and putfourk 12 again, where a constant says nothing of what the product is
-//   cuts lownet   22677, the lower half (LOWNET) of 210000021 (TIMES12), that was turned round before a system call and back after it
 //   cuts seekpos   0, the upper half of a 28 (SEEKMAKE) that was stored (SEEKKEEP), made longer (SEEKWIDEN) and read (SEEKSPLIT); seekneg 4294967295, of -12; and seekposfar and seeknegfar
 //                 the same with a system call before the read
 //   cuts flagged16  4485 as flagged (WITHOUTFLAGS, FLAGGED), of numbers that were parsed as two bytes; flaggedfour 1677, of a 9848 and a 21 that were; and flaggedone 4471, of 20848 and 7, a
@@ -624,25 +621,6 @@ impl Rgba {
     b[0] = black_box((n >> 8) as u8); // PAIRHIGH
     b[1] = black_box(n as u8); // PAIRLOW
 }
-#[inline(never)] fn put_be2(b: &mut [u8], v: &[u16; 2]) {
-    let n = v[0] + v[1]; // BESUM2
-    b[..2].copy_from_slice(&n.to_be_bytes()); // PUTBE2
-}
-#[inline(never)] fn put_be4(b: &mut [u8], v: &[u32; 2]) {
-    let n = v[0] + v[1]; // BESUM4
-    b[..4].copy_from_slice(&n.to_be_bytes()); // PUTBE4
-}
-#[inline(never)] fn put_be8(b: &mut [u8], v: &[u64; 2]) {
-    let n = v[0] + v[1]; // BESUM8
-    b[..8].copy_from_slice(&n.to_be_bytes()); // PUTBE8
-}
-#[inline(never)] fn push_be4(b: &mut Vec<u8>, v: &[u32; 2]) {
-    let n = v[0] + v[1]; // BESUMV
-    b.extend_from_slice(&n.to_be_bytes()); // PUSHBE4
-}
-#[inline(never)] fn get_be2(b: &[u8]) -> u16 { u16::from_be_bytes([b[0], b[1]]) } // GETBE2
-#[inline(never)] fn get_be4(b: &[u8]) -> u32 { u32::from_be_bytes(*b.first_chunk().unwrap()) } // GETBE4
-#[inline(never)] fn get_be8(b: &[u8]) -> u64 { u64::from_be_bytes(*b.first_chunk().unwrap()) } // GETBE8
 #[inline(never)] fn pack_kind(n: u32, kind: u32) -> u32 {
     let b = black_box(n) as u8; // PACKCUT
     let wide = u32::from(b); // PACKWIDE
@@ -653,7 +631,6 @@ impl Rgba {
 #[inline(never)] fn put_low12(w: &mut u32, n: u32) { *w = *w & !0xfff | n & 0xfff } // PUTLOW12
 #[inline(never)] fn low_four(w: &u32) -> u32 { *w & 15 } // LOWFOUR
 #[inline(never)] fn low_eight(w: &u32) -> u8 { *w as u8 } // LOWEIGHT
-#[inline(never)] fn low_net(n: &u32) -> u16 { u32::from_be(*n) as u16 } // LOWNET
 #[inline(never)] fn net2(b: &[u8; 2]) -> u16 { u16::from_be_bytes(*b) } // NET2
 #[inline(never)] fn net4(b: &[u8; 4]) -> u32 { u32::from_be_bytes([b[0], b[1], b[2], b[3]]) } // NET4
 #[inline(never)] fn put_other(b: &mut [u8; 2], n: u8) { b[0] = n; } // PUTOTHER
@@ -1064,31 +1041,10 @@ fn main() {
             let v = black_box([4000u16, 5029]); pause(); let n = black_box(unsafe { if mode == "c_passes0" { c_passes0(v.as_ptr()) } else { c_passes2(v.as_ptr()) } }); pause();
             assert_eq!(n, 5, "the upper byte"); return
         }
-        "tobe2" | "tobe4" | "tobe8" | "tobevec" | "tobesocket" => {
-            let (two, four, eight) = (black_box([4000u16, 5029]), black_box([70_000u32, 300]), black_box([5_000_000_000u64, 7])); let mut b = black_box([9u8; 8]); pause();
-            let n = match &mode[..] {
-                "tobe2" => { put_be2(&mut b, &two); pause(); get_be2(black_box(&b)) as u64 }
-                "tobe4" => { put_be4(&mut b, &four); pause(); get_be4(black_box(&b)) as u64 }
-                "tobe8" => { put_be8(&mut b, &eight); pause(); get_be8(black_box(&b)) }
-                "tobevec" => { let mut v = Vec::with_capacity(4); v.push(7); push_be4(&mut v, &four); pause(); v.reserve(400); pause(); get_be4(black_box(&v[1..])) as u64 }
-                _ => {
-                    use std::io::{Read, Write};
-                    let (mut from, mut to) = std::os::unix::net::UnixStream::pair().unwrap();
-                    put_be4(&mut b, &four); from.write_all(&black_box(&b)[..4]).unwrap();
-                    let mut got = black_box([1u8; 8]); to.read_exact(&mut got[..4]).unwrap();
-                    std::mem::forget((from, to)); get_be4(black_box(&got)) as u64
-                }
-            };
-            assert_eq!(black_box(n), 5, "the length"); return
-        }
         "putfour" | "putfourk" | "puteight" => {
             let (x, mut w) = (black_box(from_text("229") as u32), black_box(5u32 << 12 | 1)); let by = if mode == "putfourk" { 12 } else { from_text("12") as u32 }; pause();
             let n = times12(&x, black_box(by)); pause(); put_low12(&mut w, n); pause();
             let n = black_box(if mode != "puteight" { low_four(black_box(&w)) } else { low_eight(black_box(&w)) as u32 }); pause(); assert_eq!(n, 5, "some bits"); return
-        }
-        "lownet" => {
-            let x = black_box(from_text("70000007") as u32); pause(); let wire = black_box(times12(&x, 3).to_be()); pause();
-            let n = black_box(low_net(&wire)); pause(); assert_eq!(n, 5, "the lower half"); return
         }
         "c_midtimes0" | "c_midtimes2" | "c_midread0" | "c_midread2" | "c_widesum0" | "c_widesum2" | "c_next240" | "c_next242" => {
             let mut w = black_box(match mode.as_str() { "c_next240" | "c_next242" => 7u32 << 24 | 300, "c_widesum0" | "c_widesum2" => from_text("100") as u32, _ => 1234 << 20 | 300 << 8 | 9 }); let by = black_box(20); pause();

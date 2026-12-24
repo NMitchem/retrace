@@ -176,8 +176,7 @@ impl Followed {
 
     /// `lw`, the last write to the bytes it lies in, with what the write made of its own bits.
     pub(super) fn written(&self, lw: J) -> J {
-        // What turned the bytes round computed nothing.
-        if self.round { return match lw { J::Obj(v) => J::Obj(overlay(v.into_iter().filter(|(key, _)| *key != "computed").collect(), vec![("network_order", J::Bool(true))])), lw => lw }; }
+        if self.round { return match lw { J::Obj(v) => J::Obj(overlay(v, vec![("network_order", J::Bool(true))])), lw => lw }; }
         // Three bytes are no number that a type has, and are shown as bits too.
         let odd = Some(Bits { first: 0, width: self.width() }).filter(|_| !self.bytes.len().is_power_of_two());
         let (Some(bits), J::Obj(v)) = (self.cut.as_ref().map(|(_, bits)| *bits).or(odd), &lw) else { return lw };
@@ -678,19 +677,6 @@ impl Exec {
             let Some(live) = slice::stored(&w.steps[w.at(p.k)], p.addr, p.size) else { return self.stop(went, super::IN_PARTS.into(), None, out) };
             seed = Some(live);
         }
-        let mut longer = false;
-        // Bytes in the other order are no number. Where the store took them from a register that a number was turned round into, the number is followed from before that.
-        if f.round {
-            let turned = seed.and_then(|live| slice::before_turn(&w.steps, w.at(p.k), live).filter(|_| live.hi - live.lo == f.size()).map(|(i, reg)| (i, reg, live.hi - live.lo)));
-            let Some((i, reg, size)) = turned else { return Ok(Turn::End) };
-            // The register that was stored had more of the number than the bytes that were read of it: `u32::from_be(n) as u16`, after a system call.
-            let word = slice::stored_word(&w.steps[w.at(p.k)], p.addr, size).zip(seed).map(|(hi, live)| Live { lo: 0, hi, ..live });
-            longer = word.is_some_and(|word| word.hi > size && slice::before_turn(&w.steps, w.at(p.k), word) == Some((i, reg)));
-            f.bytes.reverse();
-            f.round = false;
-            if !check::stands(Some(w.steps[i].x[usize::from(reg)] & low(8 * size as u32) == f.word()), || format!("{} was turned round", f.shown)) { return self.stop(went, MAY_NOT_BE.into(), None, out); }
-            (end, seed) = (w.k(i), Some(Live { reg: Reg::X(reg), lo: 0, hi: size }));
-        }
         // The register nearest to the text that had all of the number which is written there. What made the number can lie before a step that cut it.
         let mut text = None;
         // A byte read from a table can be a character whatever its type is; `held_entry` says whether the table is one of digits.
@@ -727,7 +713,7 @@ impl Exec {
                 Err(e) => return Err(e),
             };
             if s.trace.end != End::Done { return self.tell(w, end, s, f, went, out); }
-            match self.made_another(&w, text.take().unwrap_or((end, live, stored)), std::mem::take(&mut longer), s.inputs.is_empty(), seen, f, went, out)? {
+            match self.made_another(&w, text.take().unwrap_or((end, live, stored)), s.inputs.is_empty(), seen, f, went, out)? {
                 Another::None => return self.tell(w, end, s, f, went, out),
                 Another::End => return Ok(Turn::End),
                 Another::Of { k, reg, size } => (end, live, stored) = (k, Live { reg: Reg::X(reg), lo: 0, hi: size }, None),
@@ -737,10 +723,9 @@ impl Exec {
 
     /// The first step, going back from `end`, that made the number of another one whose lowest bits it handed on (`cuts::walk`): say so, and where the chase goes on
     /// with that one. `f` becomes it. Of a number that was cut out of a word which was not one, or is not known to have been, what was cut out is followed on. `by_code`: no
-    /// memory went into it, and what it was divided by, or what was taken from it, is as much of the answer as the number itself. `longer`: the store wrote the longer one,
-    /// turned round.
+    /// memory went into it, and what it was divided by, or what was taken from it, is as much of the answer as the number itself.
     #[allow(clippy::too_many_arguments)]
-    fn made_another<W: Write>(&mut self, w: &Window, (end, live, stored): (u64, Live, Option<u64>), longer: bool, by_code: bool, seen: &[Seen], f: &mut Followed, went: &mut Went, out: &mut W) -> Result<Another, String> {
+    fn made_another<W: Write>(&mut self, w: &Window, (end, live, stored): (u64, Live, Option<u64>), by_code: bool, seen: &[Seen], f: &mut Followed, went: &mut Went, out: &mut W) -> Result<Another, String> {
         let from = match (stored, live.reg) {
             (Some(addr), Reg::X(_)) => cuts::From::Memory { addr, narrow: true },
             (None, Reg::X(reg)) if live.lo == 0 => cuts::From::Register(reg),
@@ -781,7 +766,7 @@ impl Exec {
             (None, Reg::X(reg)) => match cuts::more_of(&w.steps, w.at(end), reg, (8 * live.lo as u32 + own.first, own.width), f.word()) {
                 Some((met, Some(by))) if !self.on_its_makers_line(w, &met, by)? => { cut = Some(by); met }
                 // What was said of the register that is followed, before the same step, leads no further.
-                Some((met, None)) if (w.k(met.from) < end || !said(went.named.as_ref(), met.word, met.size, met.first)) && (longer || self.cut_later(w, end, stored, &met, f.width())) => met,
+                Some((met, None)) if (w.k(met.from) < end || !said(went.named.as_ref(), met.word, met.size, met.first)) && self.cut_later(w, end, stored, &met, f.width()) => met,
                 _ => return Ok(Another::None),
             },
             _ => return Ok(Another::None),
@@ -1037,7 +1022,7 @@ impl Exec {
 
     /// Where the store of the last write `lw`, to some of the bytes at an address, is in a function that copies a block: the call, and where those bytes were then. `Some` of `None` where that
     /// isn't known.
-    pub(super) fn moved_from(&mut self, lw: &J, (lo, bytes): (u64, u64)) -> Result<Option<Option<Spot>>, String> {
+    fn moved_from(&mut self, lw: &J, (lo, bytes): (u64, u64)) -> Result<Option<Option<Spot>>, String> {
         let (Some("store"), Some((n, k)), Some(thread)) = (crate::explain::get_str(lw, "kind"), position_of(lw), thread_of(lw)) else { return Ok(None) };
         let (k0, steps) = self.chase_window(n as usize, k, thread)?;
         let i = (k - k0) as usize;
@@ -1079,28 +1064,12 @@ impl Exec {
                     Some(Some(from)) => { (at, lo) = from; on = from; }
                     Some(None) => return Ok(None),
                 },
-                // A read of what a recorded program sent in one piece. Which store of another one wrote it is asked in that one's recording.
-                Ok((lw, None)) if super::crossing_of(&lw).is_some_and(|x| super::sent_together(&x.sent, bytes.len() as u64)) => return Ok(Some(on)),
-                Ok((lw, None)) => match super::sent_whole(&lw, bytes.len() as u64) {
-                    Some(from) => (at, lo) = from,
-                    None => match self.stored_from(&lw, (lo, bytes.len() as u64), 0xff, 64)? {
-                        Ok(from) => (at, lo) = from,
-                        Err(_) => return Ok(self.stored_turned(&lw, (lo, bytes.len() as u64))?.then_some(on)),
-                    },
-                },
+                Ok((lw, None)) => match self.stored_from(&lw, (lo, bytes.len() as u64), 0xff, 64)? { Ok(from) => (at, lo) = from, Err(_) => return Ok(None) },
                 Err(why) if why.starts_with(super::TOO_FAR) => return Err(why),
                 Err(_) => return Ok(None),
             }
         }
         Ok(None)
-    }
-
-    /// Whether the last write `lw` stored so many bytes at an address out of a register in which a number had been turned round, as `n.to_be_bytes()` in one piece is.
-    fn stored_turned(&mut self, lw: &J, (lo, bytes): (u64, u64)) -> Result<bool, String> {
-        let (Some("store"), Some((n, k)), Some(thread)) = (crate::explain::get_str(lw, "kind"), position_of(lw), thread_of(lw)) else { return Ok(false) };
-        let (k0, steps) = self.chase_window(n as usize, k, thread)?;
-        let i = (k - k0) as usize;
-        Ok(slice::stored(&steps[i], lo, bytes).and_then(|live| slice::before_turn(&steps, i, live)).is_some())
     }
 
     /// How the word that was loaded at `at`, so many bytes from an address on, was made: the bits `own` of it and the others of its lowest `of`. It was

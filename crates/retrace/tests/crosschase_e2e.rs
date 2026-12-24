@@ -1110,35 +1110,6 @@ fn large(build: Build) {
 #[test] fn a_number_at_an_odd_address_is_followed_by_its_first_byte_in_the_debug_build() { large(Build::Debug); }
 #[test] fn a_number_at_an_odd_address_is_followed_by_its_first_byte_in_the_optimised_build() { large(Build::Optimised); }
 
-/// A length that another program computed, wrote with `to_be_bytes` and sent. The client that turned it back is told the line that computed it.
-fn network(build: Build) {
-    let Some(run) = explained("network", build) else { return };
-    let (text, origin) = (run.text.join("\n"), &run.json["panics"][0]["operand"]["origin"]);
-    let steps = origin["steps"].as_array().unwrap();
-    assert_eq!((steps[0]["kind"].as_str(), steps[1]["kind"].as_str(), steps[1]["value"].as_str()), (Some("crossing"), Some("computed"), Some("70002")), "{text}");
-    assert_eq!(steps[0]["sent"]["line"].as_u64(), Some(marker_line("NETWORKSEND")), "{text}");
-    assert_eq!((lines_of(&steps[1]), &steps[1]["recording"]), (vec![marker_line("PAYLOAD")], &steps[0]["recording"]), "{text}");
-    assert!(text.contains("retrace:     in crosschase::payload on thread "), "{text}");
-    // The store in the server, and what is shown of it is the number, though its bytes lie the other way round.
-    let last = &origin["last_write"];
-    assert_eq!((last["line"].as_u64(), &last["network_order"], &last["computed"]), (Some(marker_line("NETWORKPUT")), &serde_json::json!(true), &serde_json::Value::Null), "{last}");
-    assert!(text.contains("retrace:     value after: 70002 (before: ") && !text.contains("could not follow"), "{text}");
-    assert!(!text.contains("retrace:   70002 was computed from 4 values"), "{text}");
-}
-#[test] fn a_length_in_network_order_is_followed_to_the_program_that_made_it_in_the_debug_build() { network(Build::Debug); }
-#[test] fn a_length_in_network_order_is_followed_to_the_program_that_made_it_in_the_optimised_build() { network(Build::Optimised); }
-
-/// Of one that the other program stored byte by byte the store of the last byte is named, with which one that is, and that it was written in parts.
-fn networkapart(build: Build) {
-    let Some(run) = explained("networkapart", build) else { return };
-    let (text, last) = (run.text.join("\n"), &run.json["panics"][0]["operand"]["origin"]["last_write"]);
-    assert_eq!((last["line"].as_u64(), &last["part"]), (Some(marker_line("NETWORKAPART")), &serde_json::json!({ "bytes": [3], "of": 4 })), "{last}");
-    assert!(run.text.iter().any(|l| l.starts_with("retrace:   last write: ") && l.ends_with(", to the low byte of the 4 bytes of the number")), "{text}");
-    assert_eq!(stopped(run), "it was written in parts");
-}
-#[test] fn a_length_stored_byte_by_byte_names_that_store_in_the_debug_build() { networkapart(Build::Debug); }
-#[test] fn a_length_stored_byte_by_byte_names_that_store_in_the_optimised_build() { networkapart(Build::Optimised); }
-
 /// `explain` of a mode with no server: the steps, and the whole text.
 fn alone(mode: &str, build: Build) -> Option<(&'static Run, Vec<serde_json::Value>)> {
     let run = explained(mode, build)?;
