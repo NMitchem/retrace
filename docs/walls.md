@@ -390,6 +390,27 @@ The first landmark is where the child's own recording ends, and the one in paren
 has its `kill`. A recording moved away from its parent's, or one the parent's recording shows no kill for, gets the first
 form.
 
+A child that was ending by itself when the `kill` landed, such as a server that exits after one request and a test
+that kills it a moment later, may have been writing the last part of its recording, the memory it ended with. Its
+recording is then cut back to before its exit and reads as killed, like any other. Only an exit is cut back. A child
+whose crash or fatal signal was being written down is not kept: the run is reported as not fully recorded, `it was
+killed while its crash (SIGSEGV) was being recorded`. When the process is one that a server started, and the server
+was still running when its test ended, the rest of the run is kept and one line says so: `child <pid> of child <pid>
+(<the server's program>) was killed while its crash (SIGSEGV) was being recorded; its recording is not kept`.
+
+A child process that is still running when the program that started it ends, a server a test never stopped for one,
+leaves such a recording under `retrace test`, which ends what still runs: it is kept with the others and stops where the
+process was. A parent's recording cannot show that a child was still running, only that the parent's program ended
+without killing it or collecting its exit, so that is what the line says:
+
+    retrace: incomplete recording: it ends at landmark 422, where its process stops: the program that started it (orders.4242.retrace) ended without killing it or collecting its exit - see https://github.com/NMitchem/retrace/blob/main/docs/walls.md#incomplete-recordings
+
+A child that had already stopped by then, at a wall or ended by another program, and was not collected gets the same
+line. Plain `retrace record --children` ends nothing that would go on by itself. It knows at that moment whether the
+child is there, and reports one that is as not fully recorded, `it was still running when the program that started it
+ended` (`when the recording of the program that started it ended`, where that program stopped at a wall). The child goes
+on recording until it ends.
+
 `retrace debug` and `retrace gdbserver` open every incomplete recording whose records are intact, walled, killed or
 stopped, and say how it ends. In `retrace debug`'s summary the line `ended: ...` has one of three forms, and in JSON
 the summary has an `ended` object in place of `ending`:
@@ -400,12 +421,17 @@ the summary has an `ended` object in place of `ending`:
   the second line above;
 - `it stops without an ending: its process was killed, or its recorder stopped`, in JSON
   `{"kind": "stopped", "landmark": <n>}`. A recorder that stopped of its own bug, or at a wall replay does not meet (such
-  as `chroot`), cannot be told from one killed by a program outside the run, so this form covers them.
+  as `chroot`), cannot be told from one killed by a program outside the run, so this form covers them. For a child whose
+  parent's recording shows that its program ended without killing it or collecting its exit, the line says that instead,
+  `it stops without an ending: the program that started it (<parent>) ended without killing it or collecting its exit`,
+  and the object has a `parent` too.
 
 A kill the parent's recording shows is what ended the process, and the first form is the answer even when replay also
 meets a wall at the end: a process killed while it waited in a call nothing would wake (a `pause`, say) ends at the
 deadlock wall in replay. A signal counts as a kill when its default action ends the process, SIGKILL included; a
-SIGSTOP, SIGTSTP, SIGCONT, SIGTTIN or SIGTTOU the parent sent does not.
+SIGSTOP, SIGTSTP, SIGCONT, SIGTTIN or SIGTTOU the parent sent does not. A child its parent neither
+killed nor collected may have waited in such a call too, so there the last form is its answer in place of the deadlock
+wall; at any other wall the wall is.
 
 Positions run to the last record. A command that needs a position past it (`continue`, a step into it, a `goto` beyond
 it) stops at the last record and prints `the recording ends here: <how>`, with the same text, and `gdbserver` answers

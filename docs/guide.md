@@ -220,23 +220,26 @@ instruction, so a `last-write` after it in the same script starts from there.
 ### A recording that stopped or was killed
 
 A recording has no ending when the program stopped at a wall, when its process or retrace was killed, or when the
-program that started the process killed it. `retrace debug`, `retrace gdbserver` and `retrace lldb` open it like
-any other and run it to its last record. In `summary`, the `ended:` line then has one of three forms, in place of
-`exited with <code>` and `killed by <signal>`:
+program that started the process killed it, or ended while it was still running. `retrace debug`, `retrace gdbserver`
+and `retrace lldb` open it like any other and run it to its last record. In `summary`, the `ended:` line then has one of
+these forms, in place of `exited with <code>` and `killed by <signal>`:
 
 ```
 ended: killed by the program that started it (t.bin.child-60062.retrace at landmark 433)
 ended: stopped at a wall: <the wall>
 ended: it stops without an ending: its process was killed, or its recorder stopped
+ended: it stops without an ending: the program that started it (orders.4242.retrace) ended without killing it or collecting its exit
 ```
 
-The first is a child its program killed: under `record --children` the child's recording is kept beside the
-parent's, and the parent's summary lists the child in nearly the same words (the third form without its leading
-`it`). The second is a program that stopped at a wall `retrace replay` meets itself too (the deadlock wall, for
-one), with the line `retrace record` printed. The third is a recorder that stopped of its own bug, or at a wall only
-`retrace record` meets (`chroot`, for one), which can't be told from a process killed from outside. With `--json` the
-summary has an `ended` object in place of `ending`: `{"kind": "killed", "parent": …, "at": …, "landmark": …}`,
-`{"kind": "wall", "line": …}` or `{"kind": "stopped", "landmark": …}`.
+The first is a child its program killed: under `record --children` the child's recording is kept beside the parent's,
+and the parent's summary lists the child in nearly the same words (the last two without their leading `it`). The second
+is a program that stopped at a wall `retrace replay` meets itself too (the deadlock wall, for one), with the line
+`retrace record` printed. The third is a recorder that stopped of its own bug, or at a wall only `retrace record` meets
+(`chroot`, for one), which can't be told from a process killed from outside. The fourth is such a recording of a child
+whose parent's program ended without killing it or collecting its exit, as when a failing test never stops its server:
+`retrace test` ends the server and keeps its recording up to there. With `--json` the summary has an `ended` object in
+place of `ending`: `{"kind": "killed", "parent": …, "at": …, "landmark": …}`, `{"kind": "wall", "line": …}` or
+`{"kind": "stopped", "landmark": …}`, the last with a `parent` in the fourth case.
 
 A position past the last record is not an error. `continue`, a step into it and a `goto` beyond it stop at the last
 record and print `the recording ends here: <how>`, with the same words as `ended:`, and under lldb the stop reason is
@@ -327,16 +330,18 @@ CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER="retrace test" cargo test
 ```
 
 A passing test binary leaves nothing. A failing one keeps its recording and prints `retrace:` lines under its
-failure: the panic, the program's own frame with its file and line, and for an `assert_eq!` on a primitive
-value the last write to the left operand, with its function, file and line, thread, the value after the write
-and its callers. An `ask:` line gives the command to go further, and names the recording. If the left operand
-is a getter's result or was moved, explain follows it to the field or the copy's source and names the store that
-wrote that. If the operand is a string (a response body asserted as a `&str` or `String`), explain follows its
-first byte that differs from the other side, and names that byte's index in a `left is a string` line. Every copy
-the program's own code made along the way is listed as `copied by`, in the order the chase met them, with the
-connections it crossed; a dependency's copies are not. In `--json` they are `origin.copies` and the byte is
-`string` in the operand. Where the value was computed instead (arithmetic in the assert's own function, say), the output says
-where, and the `ask:` command goes further.
+failure: the panic, the program's own frame with its file and line, and for an `assert_eq!` on a primitive value
+the last write to the left operand, with its function, file and line, thread, the value after the write and its
+callers. An `ask:` line gives the command to go further, and names the recording. Explaining has 60 s by the clock,
+not counting time the Mac sleeps (`RETRACE_EXPLAIN_SECS`): past 5 s one line says retrace is still looking, and at
+the limit the lines it has are printed with `no explanation within 60 s`. Where that was a run of several tests,
+the line names a failing one to run by itself. If the left operand is a getter's result or was moved, explain
+follows it to the field or the copy's source and names the store that wrote that. If the operand is a string (a
+response body asserted as a `&str` or `String`), explain follows its first byte that differs from the other side,
+and names that byte's index in a `left is a string` line. Every copy the program's own code made along the way is
+listed as `copied by`, in the order the chase met them, with the connections it crossed; a dependency's copies are
+not. In `--json` they are `origin.copies` and the byte is `string` in the operand. Where the value was computed
+instead (arithmetic in the assert's own function, say), the output says where, and the `ask:` command goes further.
 
 Then retrace runs the binary again natively and prints one of two lines. `retrace: a native run fails too
 (exit <n>)` means the failure is real. `retrace: a native run passed; this failure happened only under
@@ -358,9 +363,10 @@ The second line names the tests that failed again. A test that failed the first 
 named after them: `failed again: panic (<test> passed this time); …`.
 
 If the test fails again with a child recorded, that recording is kept. If it doesn't, the first run's recording
-is kept and a line says why: the rerun passed (a test that fails only after other tests, or a flaky one), or it
-started none of the program's own binaries. A passing suite costs nothing more, and the exit status and the
-native confirmation run are the same. `RETRACE_CHILDREN=1` records children in every run, with no second run,
+is kept and a line says why: the rerun passed (a test that fails only after other tests, or a flaky one), it
+started none of the program's own binaries, or no recording of its child processes could be kept. A passing suite
+costs nothing more, and the exit status and the native confirmation run are the same. `RETRACE_CHILDREN=1` records
+children in every run, with no second run,
 and `RETRACE_CHILDREN=0` never records them. The failure output names the child: `retrace: child <pid>
 (<program>) panicked at <file>:<line>: <message>`, or how it exited or which signal killed it and what it wrote
 to stderr, then an `ask:` line with the `retrace debug` command for the child's trace. When the wrong value came
@@ -378,7 +384,7 @@ neither is the recording just kept.
 
 Some programs can't be recorded. These are the ones that look up host names, the ones that need a GUI, a thread
 that spins while others wait (it ends the recording once retrace can see the loop never ends, checked from 20 s
-on), a run past `RETRACE_TEST_BUDGET` (300 s by default), and a disk with under 2 GiB free. Each runs natively after one line,
+on), a run past `RETRACE_TEST_BUDGET` (300 s by default, by the clock), and a disk with under 2 GiB free. Each runs natively after one line,
 `retrace: not recorded (<reason>)…`. A test that was part-way through runs again natively, so anything it
 writes to disk happens twice. A project's own cargo runner is honoured: `retrace test` runs the binary through
 it, unrecorded, and says so in one line.

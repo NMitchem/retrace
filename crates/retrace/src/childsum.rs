@@ -87,11 +87,18 @@ const AT_ONCE: usize = 4;
 pub fn gather(trace: &Path) -> Vec<Child> {
     let kids = direct_children(trace);
     if kids.is_empty() { return Vec::new(); }
+    // The control for a chase that leaves the summaries little of `explain`'s time; debug builds only.
+    #[cfg(debug_assertions)]
+    if let Some(n) = std::env::var("RETRACE_DEBUG_GATHER_WAIT").ok().and_then(|v| v.parse::<u64>().ok()) {
+        std::thread::sleep(std::time::Duration::from_secs(n));
+    }
     // The summaries share half of what `explain` is given (`runner.rs` bounds the whole command by
     // `RETRACE_EXPLAIN_SECS`, and the parent has its own work beside this): that half is split over the rounds of
     // `AT_ONCE`, so a slow child cannot push the command past it.
     let half: u64 = std::env::var("RETRACE_EXPLAIN_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(60) / 2;
     let secs = (half / kids.len().div_ceil(AT_ONCE) as u64).max(1);
+    // Under `retrace test` the runner keeps a limit on this command: a summary gets no more than is left of it.
+    let limit: Option<u64> = std::env::var("RETRACE_EXPLAIN_LIMIT").ok().and_then(|v| v.parse().ok());
     let exe = std::env::current_exe().unwrap_or_else(|_| "retrace".into());
     let next = std::sync::atomic::AtomicUsize::new(0);
     let done: std::sync::Mutex<Vec<Option<Child>>> = std::sync::Mutex::new(vec![None; kids.len()]);
@@ -100,13 +107,20 @@ pub fn gather(trace: &Path) -> Vec<Child> {
             s.spawn(|| loop {
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let Some((pid, t)) = kids.get(i) else { break };
-                let c = summarise(&exe, *pid, t, secs, i);
+                let c = summarise(&exe, *pid, t, granted(secs, limit, crate::tool::since_start()), i);
                 if let Ok(mut d) = done.lock() { d[i] = Some(c); }
             });
         }
     });
     let done = done.into_inner().unwrap_or_default();
     kids.iter().zip(done).map(|((pid, t), c)| c.unwrap_or_else(|| unread(*pid, t, "its summary panicked"))).collect()
+}
+
+/// The seconds a summary gets: its `share`, and under a `limit` no more than is left of it once two seconds are set
+/// aside for printing what was found.
+fn granted(share: u64, limit: Option<u64>, passed: std::time::Duration) -> u64 {
+    let Some(limit) = limit else { return share };
+    share.min(limit.saturating_sub(passed.as_secs() + 1).saturating_sub(2))
 }
 
 fn unread(pid: u64, trace: &Path, why: &str) -> Child {
@@ -126,12 +140,21 @@ fn summarise(exe: &Path, pid: u64, trace: &Path, secs: u64, index: usize) -> Chi
 }
 
 fn summarise_in(exe: &Path, pid: u64, trace: &Path, secs: u64, tmp: Option<&Path>) -> Child {
+    // The control for a summary that is still under way when `explain` is killed; debug builds only.
+    #[cfg(debug_assertions)]
+    let secs = if std::env::var_os("RETRACE_DEBUG_SUMMARY_UNBOUNDED").is_some() { 600 } else { secs };
     let mut cmd = std::process::Command::new(exe);
     if let Some(t) = tmp { cmd.env("TMPDIR", t); }
     // `RETRACE_CHILD_SUMMARY`: this summary does not gather the child's own children, so it starts no process of its
     // own that a timeout here could leave running.
     cmd.arg("debug").arg(trace).arg("--json").env("RETRACE_CHILD_SUMMARY", "1");
-    let out = match crate::tool::run_in_group(&mut cmd, None, secs) {
+    if secs == 0 { return unread(pid, trace, "no summary within 0 s"); }
+    // Under `retrace test` the whole of `explain` is one process group, which the runner kills when it ends, so a
+    // summary stays in it: a signal to the group reaches it too. By itself `explain` gives it a group of its own, so that
+    // what it started dies with it at its deadline.
+    let ran = if std::env::var_os("RETRACE_EXPLAIN_LIMIT").is_some() { crate::tool::run(&mut cmd, None, secs) }
+        else { crate::tool::run_in_group(&mut cmd, None, secs) };
+    let out = match ran {
         Ok(o) => o,
         Err(crate::tool::ToolError::TimedOut) => return unread(pid, trace, &format!("no summary within {secs} s")),
         Err(crate::tool::ToolError::Spawn(e)) => return unread(pid, trace, &e),
@@ -211,6 +234,15 @@ pub fn for_panics<'c>(all: &'c [Child], threads: &[u32], bad_only: bool) -> (Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_summary_gets_no_more_than_is_left_of_explains_limit() {
+        let s = std::time::Duration::from_millis;
+        assert_eq!(granted(30, None, s(100_000)), 30, "no limit is kept on a command typed by hand");
+        assert_eq!(granted(30, Some(60), s(1_000)), 30);
+        assert_eq!(granted(30, Some(60), s(40_500)), 17);
+        assert_eq!(granted(30, Some(60), s(59_000)), 0);
+    }
 
     #[test]
     fn spawn_threads_reads_each_pid_before_the_first_exec() {

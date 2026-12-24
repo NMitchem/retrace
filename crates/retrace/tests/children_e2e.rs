@@ -11,6 +11,9 @@
 // file and no partial. The C rows (`spawn_dyn`, outside cargo) cover the rule's other side: a program outside the
 // root, and a sibling given descriptor 3, run natively with their reasons. Every CLI run is bounded; each test
 // removes its own trace directory. Skips loudly without cargo.
+// A child still running when the program that started it ends (a server std's `Child` never stopped): under `retrace
+// test` it is no gap and its recording is kept, and says that its parent's program ended without killing or collecting
+// it; under plain `record --children` it goes on and `record` says it was still running.
 // M66 (D9): a child its program killed after it had recorded something keeps its recording under its final name, and
 // `debug` opens it, saying that the program that started it killed it and where (the parent's landmark), as `replay`'s
 // incomplete line does; the same recording copied away from its parent says only that it stops without an ending.
@@ -19,7 +22,7 @@ mod util;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
-use util::cargo::{cargo_path, copy_fixture};
+use util::cargo::{cargo_path, copy_fixture, remove_fixture_copy};
 
 const BOUND: u64 = 400;
 const CLITOOL_MANIFEST: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../retrace-guest/agent/clitool/Cargo.toml");
@@ -106,6 +109,21 @@ fn remove_reports(names: &[String]) {
     for n in names { let _ = std::fs::remove_file(Path::new(&home).join("Library/Logs/DiagnosticReports").join(n)); }
 }
 
+/// A run that crashed natively leaves a report that macOS writes a moment later, or much later under load, when it
+/// would fall into the next row's "no new crash report". Wait for this fixture's new reports, then remove them: until
+/// `want` have come, or none has come for 10 s after the first (macOS does not report every crash), 30 s at most.
+/// It asserts nothing, since macOS may write none for a program that has crashed often.
+fn remove_native_reports(before: &Option<Vec<String>>, want: usize) {
+    let (mut seen, mut quiet) = (0, 0);
+    for _ in 0..300 {
+        let n = new_reports(before).iter().filter(|n| n.starts_with("clitool")).count();
+        if n > seen { (seen, quiet) = (n, 0); } else { quiet += 1; }
+        if n >= want || (seen > 0 && quiet >= 100) { break; }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    remove_reports(&new_reports(before));
+}
+
 fn replay(trace: &Path) -> util::Bounded {
     util::run_bounded(util::bin(), &["replay", trace.to_str().unwrap()], &[], BOUND)
 }
@@ -121,11 +139,7 @@ fn check(mode: &str, want: Want, nested: bool) {
     // recorded run adds is the difference.
     let before_native = reports();
     let nat = util::run_bounded(&f.cli, &["--exact", mode, "--test-threads=1"], &[], BOUND);
-    // macOS writes the report a moment after the crash.
-    if matches!(mode, "segv" | "abort") {
-        std::thread::sleep(std::time::Duration::from_secs(4));
-        remove_reports(&new_reports(&before_native));
-    }
+    if matches!(mode, "segv" | "abort") { remove_native_reports(&before_native, 1); }
     let before = reports();
     let dir = fresh_dir(mode);
     let trace = dir.join("t.bin");
@@ -715,33 +729,520 @@ fn a_child_that_walls_runs_the_binary_natively() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A test that returns while its child still runs: the child has no status, so the binary falls back, and nothing
-/// of the recording is left running or on disk.
+/// A test that returns while its child still runs: the child is no gap (the runner ends it), the run is recorded as any
+/// passing run, and nothing of it is left running or on disk.
 #[test]
-fn a_child_that_outlives_its_test_falls_the_binary_back() {
-    let Some(f) = have("a_child_that_outlives_its_test_falls_the_binary_back") else { return };
+fn a_child_that_outlives_its_test_is_no_gap() {
+    let Some(f) = have("a_child_that_outlives_its_test_is_no_gap") else { return };
     let dir = fresh_dir("rt-orphan");
-    let r = retrace_test(f, "orphan", &dir, &[("CLITOOL_SPINS", "30000")]);
+    let r = retrace_test(f, "orphan", &dir, &[("CLITOOL_SPINS", "3000000")]);
     assert_eq!(r.code, Some(0), "{}", r.stderr);
-    let lines: Vec<&str> = r.stderr.lines().filter(|l| l.starts_with("retrace: not recorded")).collect();
-    assert_eq!(lines.len(), 1, "{}", r.stderr);
-    assert!(lines[0].starts_with("retrace: not recorded (a child process, clitool, stopped at: "), "{}", lines[0]);
+    assert!(!r.stderr.contains("not recorded"), "{}", r.stderr);
+    assert!(String::from_utf8_lossy(&r.stdout).contains("test result: ok. 1 passed"), "{}", String::from_utf8_lossy(&r.stdout));
     assert_eq!(running_with(&dir), 0, "no recorder is left");
     assert_eq!(names_in(&dir), Vec::<String>::new());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The budget kills the whole group: the test's child recorder dies with the recorder, and no file is left.
+/// A child whose recorder died is not taken for one that was left running: the run falls back.
 #[test]
-fn the_budget_kill_leaves_no_recorder_and_no_file() {
-    let Some(f) = have("the_budget_kill_leaves_no_recorder_and_no_file") else { return };
-    let dir = fresh_dir("rt-budget");
-    let r = retrace_test(f, "sleeper", &dir, &[("RETRACE_TEST_BUDGET", "8"), ("CLITOOL_SPINS", "60000")]);
-    assert_eq!(r.code, Some(0), "the native run passes: {}", r.stderr);
-    assert!(r.stderr.contains("the recording ran past 8 s"), "{}", r.stderr);
+fn a_child_whose_recorder_dies_is_still_a_gap() {
+    let Some(f) = have("a_child_whose_recorder_dies_is_still_a_gap") else { return };
+    let dir = fresh_dir("rt-dies");
+    let r = retrace_test(f, "recorderdies", &dir, &[]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert!(r.stderr.lines().any(|l| l.starts_with(
+        "retrace: not recorded (a child process, clitool, stopped at: no status was written: the child recorder did not finish)")),
+        "{}", r.stderr);
+    assert_eq!(names_in(&dir), Vec::<String>::new());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Plain `record --children` ends nothing that natively goes on: a child still running when the program ends is not
+/// fully recorded, says so, and records on to its own end, leaving no status file.
+#[test]
+fn a_plain_record_says_a_child_was_still_running_and_leaves_it() {
+    let Some(f) = have("a_plain_record_says_a_child_was_still_running_and_leaves_it") else { return };
+    let dir = fresh_dir("plain-orphan");
+    let trace = dir.join("t.bin");
+    let a = ["record", "--children", "-o", trace.to_str().unwrap(), &f.cli, "--exact", "orphan", "--test-threads=1"];
+    let stop = dir.join("stop");
+    let env = [("CLITOOL_SPINS", "100000000"), ("CLITOOL_UNTIL", stop.to_str().unwrap())];
+    let b = util::run_bounded(util::bin(), &a, &env, BOUND);
+    assert_eq!(b.code, Some(0), "{}", b.stderr);
+    assert!(b.stderr.lines().any(|l| l.starts_with("retrace: child ") && l.ends_with(
+        "clitool) was not fully recorded: it was still running when the program that started it ended")), "{}", b.stderr);
+    assert!(running_with(&dir) > 0, "the child goes on: {:?}", names_in(&dir));
+    std::fs::write(&stop, b"").unwrap();
+    for _ in 0..3000 {
+        if running_with(&dir) == 0 { break; }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert_eq!(running_with(&dir), 0, "the child ends by itself");
+    assert_eq!(leftovers(&dir), Vec::<String>::new(), "no status file is left: {:?}", names_in(&dir));
+    let kids = child_traces(&dir);
+    assert_eq!(kids.len(), 1, "{:?}", names_in(&dir));
+    let r = replay(&dir.join(&kids[0]));
+    assert_eq!((r.code, String::from_utf8_lossy(&r.stdout).as_ref()), (Some(0), "slept\n"), "{}", r.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// End the processes that a native run of a test left running: the ones whose command starts with `program`, a binary of
+/// this run's own fixture copy. Returns their command lines.
+fn end_native_leftovers(program: &str) -> Vec<String> {
+    let ps = std::process::Command::new("ps").args(["-axo", "pid=,command="]).output().expect("run ps");
+    let mut ended = Vec::new();
+    for l in String::from_utf8_lossy(&ps.stdout).lines() {
+        let Some((pid, command)) = l.trim().split_once(' ') else { continue };
+        if command.trim().split(' ').next() != Some(program) { continue; }
+        // SAFETY: kill(2) of a process running a binary only this test run has, which this test's run started.
+        unsafe { libc::kill(pid.parse().expect("a pid"), libc::SIGKILL); }
+        ended.push(command.trim().to_string());
+    }
+    ended
+}
+
+/// What a child that its parent's program ended without killing or collecting says, from the three commands that say how
+/// a recording ended.
+fn assert_uncollected(parent: &Path, child: &Path) {
+    let parent_name = parent.file_name().unwrap().to_str().unwrap();
+    let said = format!("the program that started it ({parent_name}) ended without killing it or collecting its exit");
+    let v = summary_json(child);
+    assert_eq!(v["ended"]["kind"], "stopped", "{v}");
+    assert_eq!(v["ended"]["parent"], parent_name, "{v}");
+    let landmark = v["ended"]["landmark"].as_u64().unwrap_or_else(|| panic!("no landmark in {v}"));
+    let r = replay(child);
+    assert_eq!(r.code, Some(4), "{}", r.stderr);
+    let replayed = format!("it ends at landmark {landmark}, where its process stops: the program that started it ({parent_name}) \
+        ended without killing it or collecting its exit");
+    assert!(r.stderr.contains(&replayed), "{}", r.stderr);
+    let p = summary_json(parent);
+    assert_eq!(p["children"][0]["ended"], format!("stops without an ending: {said}").as_str(), "{p}");
+}
+
+/// A child that had stopped before its parent ended looks, in the parent's recording, like one that was still running:
+/// nothing that opens it says it was. One stopped at a wall replay does not meet, one ended by another program.
+#[test]
+fn a_child_that_had_already_stopped_is_not_said_to_be_running() {
+    let Some(f) = have("a_child_that_had_already_stopped_is_not_said_to_be_running") else { return };
+    let tool = Path::new(&f.cli).parent().unwrap().parent().unwrap().join("clitool");
+    for (mode, why) in [("leavewalled", "retrace: unsupported: chroot"), ("leavekilled", "no status was written")] {
+        let dir = fresh_dir(mode);
+        let trace = dir.join("t.bin");
+        let b = util::run_bounded(util::bin(), &["record", "--children", "-o", trace.to_str().unwrap(), tool.to_str().unwrap(), mode], &[], BOUND);
+        assert_eq!(b.code, Some(0), "{mode}: {}", b.stderr);
+        assert!(b.stderr.lines().any(|l| l.starts_with("retrace: child ") && l.contains("was not fully recorded") && l.contains(why)),
+            "{mode}: {}", b.stderr);
+        let kids = child_traces(&dir);
+        assert_eq!(kids.len(), 1, "{mode}: {:?}", names_in(&dir));
+        assert_uncollected(&trace, &dir.join(&kids[0]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A run that falls back while another child recorder is still at work leaves nothing running and nothing on disk.
+#[test]
+fn a_run_that_falls_back_beside_a_running_child_leaves_nothing() {
+    let Some(f) = have("a_run_that_falls_back_beside_a_running_child_leaves_nothing") else { return };
+    let dir = fresh_dir("rt-wallbeside");
+    let r = retrace_test(f, "wallbeside", &dir, &[]);
+    let tool = Path::new(&f.cli).parent().unwrap().parent().unwrap().join("clitool");
+    end_native_leftovers(tool.to_str().unwrap());
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert!(r.stderr.lines().any(|l| l.starts_with("retrace: not recorded (a child process, clitool, stopped at: unsupported: bind")),
+        "{}", r.stderr);
     assert_eq!(running_with(&dir), 0, "no recorder is left");
     assert_eq!(names_in(&dir), Vec::<String>::new());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A name `retrace test` uses for its own recordings, given by hand: there is no runner, so nothing is stopped.
+#[test]
+fn a_plain_record_to_a_hidden_partial_name_stops_nothing() {
+    let Some(f) = have("a_plain_record_to_a_hidden_partial_name_stops_nothing") else { return };
+    let dir = fresh_dir("plain-hidden");
+    let trace = dir.join(".x.retrace.partial");
+    let a = ["record", "--children", "-o", trace.to_str().unwrap(), &f.cli, "--exact", "orphan", "--test-threads=1"];
+    let stop = dir.join("stop");
+    let env = [("CLITOOL_SPINS", "100000000"), ("CLITOOL_UNTIL", stop.to_str().unwrap())];
+    let b = util::run_bounded(util::bin(), &a, &env, BOUND);
+    assert_eq!(b.code, Some(0), "{}", b.stderr);
+    assert!(b.stderr.lines().any(|l| l.ends_with("it was still running when the program that started it ended")), "{}", b.stderr);
+    let ps = std::process::Command::new("ps").args(["-axo", "state=,command="]).output().expect("run ps");
+    let states: Vec<String> = String::from_utf8_lossy(&ps.stdout).lines().filter(|l| l.contains(dir.to_str().unwrap()))
+        .map(str::to_string).collect();
+    assert!(!states.is_empty() && states.iter().all(|l| !l.trim_start().starts_with('T')), "the child goes on: {states:?}");
+    std::fs::write(&stop, b"").unwrap();
+    for _ in 0..3000 {
+        if running_with(&dir) == 0 { break; }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert_eq!(running_with(&dir), 0, "the child ends by itself");
+    assert!(!names_in(&dir).iter().any(|n| n.ends_with(".status")), "{:?}", names_in(&dir));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A server that is left running and had started a program of its own: both recordings are kept.
+#[test]
+fn a_server_left_running_keeps_its_recording_and_its_childs() {
+    let Some(f) = have("a_server_left_running_keeps_its_recording_and_its_childs") else { return };
+    let dir = fresh_dir("rt-left");
+    let r = retrace_test_raw(f, "leftserver", &dir, &[]);
+    // The confirming native run leaves its own two processes, as `cargo test` would.
+    let tool = Path::new(&f.cli).parent().unwrap().parent().unwrap().join("clitool");
+    end_native_leftovers(tool.to_str().unwrap());
+    assert_eq!(r.code, Some(101), "{}", r.stderr);
+    assert_eq!(rerun_lines(&r.stderr), vec![format!("{BEFORE}leftserver"), after_kept(": leftserver")], "{}", r.stderr);
+    assert_eq!(running_with(&dir), 0, "no recorder is left");
+    nothing_left(&dir);
+    let (parents, kids) = families(&dir);
+    assert_eq!((parents.len(), kids.len()), (1, 2), "{:?}", names_in(&dir));
+    let server = kids.iter().find(|n| n.matches(".child-").count() == 1).unwrap_or_else(|| panic!("{kids:?}"));
+    let under = kids.iter().find(|n| n.matches(".child-").count() == 2).unwrap_or_else(|| panic!("{kids:?}"));
+    assert_uncollected(&dir.join(&parents[0]), &dir.join(server));
+    // Its own child's parent has no ending, so nothing shows what became of it: today's words.
+    let v = summary_json(&dir.join(under));
+    assert_eq!(v["ended"]["kind"], "stopped", "{v}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `examples/orders` with its guard taken out of the test: the server is still waiting in `accept` when the test fails.
+/// The kept recording has it, and `explain` names the server's line.
+#[test]
+fn explain_names_the_line_of_a_server_that_was_left_running() {
+    let name = "explain_names_the_line_of_a_server_that_was_left_running";
+    let Some(cargo) = cargo_path() else { util::announce(&format!("SKIPPED {name}: cargo did not run. This gate did NOT run.")); return };
+    let src = copy_fixture(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/orders/Cargo.toml"), "orders-nodrop");
+    let test = src.join("tests/orders.rs");
+    let text = std::fs::read_to_string(&test).unwrap();
+    let (from, to) = (text.find("impl Drop for Server").expect("the guard"), text.find("#[test]").expect("the test"));
+    std::fs::write(&test, format!("{}{}", &text[..from], &text[to..])).unwrap();
+    let o = std::process::Command::new(&cargo).args(["build", "--offline", "--tests", "--message-format=json"]).current_dir(&src)
+        .output().expect("run cargo");
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let binary = String::from_utf8_lossy(&o.stdout).lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|v| v["target"]["kind"][0] == "test").and_then(|v| v["executable"].as_str().map(String::from)).expect("the test binary");
+    let server_binary = Path::new(&binary).parent().unwrap().parent().unwrap().join("orders");
+    let line = 1 + std::fs::read_to_string(src.join("src/main.rs")).unwrap().lines().position(|l| l.contains("// one more item")).unwrap();
+
+    let dir = fresh_dir("rt-orders");
+    let r = retrace_test_with(&binary, &["--exact", "an_order_is_accepted", "--test-threads=1"], &dir, &[]);
+    // The confirming native run leaves its own server, as `cargo test` would.
+    let native = end_native_leftovers(server_binary.to_str().unwrap());
+    assert!(native.len() <= 1, "{native:?}");
+    assert_eq!(r.code, Some(101), "{}", r.stderr);
+    assert!(r.stderr.contains("; the recording kept has its child processes"), "{}", r.stderr);
+    assert!(!r.stderr.contains("not recorded"), "{}", r.stderr);
+    assert!(r.stderr.lines().any(|l| l.starts_with("retrace:   201 was computed from 200, the value the assert expected, at ")
+        && l.ends_with(&format!("/src/main.rs:{line}"))), "{}", r.stderr);
+    assert_eq!(running_with(&dir), 0, "no recorder is left");
+    nothing_left(&dir);
+    let (parents, kids) = families(&dir);
+    assert_eq!((parents.len(), kids.len()), (1, 1), "{:?}", names_in(&dir));
+    assert_uncollected(&dir.join(&parents[0]), &dir.join(&kids[0]));
+    let _ = std::fs::remove_dir_all(&dir);
+    remove_fixture_copy(&src);
+}
+
+/// `examples/orders` made a server that handles one request and ends with 200 MiB still allocated, then does `ending`; its
+/// test, which keeps the guard that kills the server, fails once the server's recording holds the record of tag
+/// `tag_of_ending` (`Event::Exit` is 2, `Event::Crash` 3), so the kill lands while the final snapshot is written. The copy,
+/// and its test binary.
+fn oneshot_orders(cargo: &str, tag: &str, ending: &str, tag_of_ending: u32) -> (PathBuf, String) {
+    let src = copy_fixture(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/orders/Cargo.toml"), tag);
+    let edit = |file: &str, from: &str, to: &str| {
+        let p = src.join(file);
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.contains(from), "{file} has no `{from}`");
+        std::fs::write(&p, text.replacen(from, to, 1)).unwrap();
+    };
+    edit("src/main.rs", "        handle(stream?)?;\n", "        handle(stream?)?;\n        break;\n");
+    edit("src/main.rs", "    }\n    Ok(())\n}",
+        &format!("    }}\n    std::mem::forget(std::hint::black_box(vec![7u8; 200 << 20]));\n{ending}    Ok(())\n}}"));
+    edit("tests/orders.rs", "    let status: u16", r#"    if let Some(dir) = std::env::var_os("ORDERS_WAIT_DIR") {
+        let name = format!(".child-{}.retrace.partial", server.0.id());
+        let mut at = 0;
+        // Natively there is no recording, and the server has soon ended.
+        while server.0.try_wait().unwrap().is_none() {
+            let trace = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).find(|p| p.to_str().unwrap().ends_with(&name));
+            if trace.is_some_and(|p| has_ending(&p, &mut at)) { break; }
+        }
+    }
+    let status: u16"#);
+    let test = src.join("tests/orders.rs");
+    let mut text = std::fs::read_to_string(&test).unwrap();
+    // Whether a recording has its ending record, walking the records from where the last look stopped.
+    text.push_str(&format!("\nconst ENDING: u32 = {tag_of_ending};\n"));
+    text.push_str(r#"
+fn has_ending(path: &std::path::Path, at: &mut u64) -> bool {
+    use std::io::{Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).unwrap();
+    let len = f.metadata().unwrap().len();
+    let mut head = [0; 16];
+    if *at == 0 {
+        if f.read_exact(&mut head[..12]).is_err() { return false; }
+        *at = 12 + u64::from(u32::from_le_bytes(head[4..8].try_into().unwrap()));
+    }
+    while *at + 16 <= len {
+        f.seek(SeekFrom::Start(*at)).unwrap();
+        f.read_exact(&mut head).unwrap();
+        if u32::from_le_bytes(head[12..].try_into().unwrap()) == ENDING { return true; }
+        let body = u64::from_le_bytes(head[..8].try_into().unwrap());
+        if body > len - *at - 12 { break; }
+        *at += 12 + body;
+    }
+    false
+}
+"#);
+    std::fs::write(&test, text).unwrap();
+    let o = std::process::Command::new(cargo).args(["build", "--offline", "--tests", "--message-format=json"]).current_dir(&src)
+        .output().expect("run cargo");
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let binary = String::from_utf8_lossy(&o.stdout).lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|v| v["target"]["kind"][0] == "test").and_then(|v| v["executable"].as_str().map(String::from)).expect("the test binary");
+    (src, binary)
+}
+
+/// A server that exits by itself after one request, and a test whose guard kills it a moment later: the kill lands
+/// while the server's recorder is writing its final snapshot. What it had written up to its ending is kept, reads as
+/// killed by the test, and `explain` names the server's line. The window is held by the recording itself: the server
+/// ends with 200 MiB still allocated, and the test fails once that recording has its `Exit` record.
+#[test]
+fn a_server_killed_while_it_writes_its_end_keeps_its_recording() {
+    let name = "a_server_killed_while_it_writes_its_end_keeps_its_recording";
+    let Some(cargo) = cargo_path() else { util::announce(&format!("SKIPPED {name}: cargo did not run. This gate did NOT run.")); return };
+    let (src, binary) = oneshot_orders(&cargo, "orders-oneshot", "", 2);
+    let line = 1 + std::fs::read_to_string(src.join("src/main.rs")).unwrap().lines().position(|l| l.contains("// one more item")).unwrap();
+
+    let dir = fresh_dir("rt-oneshot");
+    let r = retrace_test_with(&binary, &["--exact", "an_order_is_accepted", "--test-threads=1"], &dir,
+        &[("RETRACE_CHILDREN", "1"), ("ORDERS_WAIT_DIR", dir.to_str().unwrap())]);
+    assert_eq!(r.code, Some(101), "{}", r.stderr);
+    assert!(!r.stderr.contains("not recorded"), "{}", r.stderr);
+    assert!(r.stderr.lines().any(|l| l.starts_with("retrace:   201 was computed from 200, the value the assert expected, at ")
+        && l.ends_with(&format!("/src/main.rs:{line}"))), "{}", r.stderr);
+    assert_eq!(running_with(&dir), 0, "no recorder is left");
+    nothing_left(&dir);
+    let (parents, kids) = families(&dir);
+    assert_eq!((parents.len(), kids.len()), (1, 1), "{:?}", names_in(&dir));
+    let (parent, child) = (dir.join(&parents[0]), dir.join(&kids[0]));
+    let (events, _) = retrace_trace::Reader::open_checked(&child).unwrap();
+    assert!(!events.iter().any(|e| matches!(e, retrace_trace::Event::Exit { .. })), "its ending is cut off");
+    let v = summary_json(&child);
+    assert_eq!(v["ended"]["kind"], "killed", "the kill landed in the final snapshot: {v}");
+    let listed = summary_json(&parent);
+    assert!(listed["children"][0]["ended"].as_str().unwrap().starts_with("killed by the program that started it"), "{listed}");
+    let replayed = replay(&child);
+    assert_eq!(replayed.code, Some(4), "{}", replayed.stderr);
+    assert!(replayed.stderr.contains(&format!("where its process was killed by the program that started it ({}", parents[0])),
+        "{}", replayed.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+    remove_fixture_copy(&src);
+}
+
+/// A server that replies and then writes through a null pointer, and a guard that kills it while its recorder is writing
+/// that crash down: the crash is not cut out of the recording to make a kill of it. The run is not kept, and the line says
+/// what the server did.
+#[test]
+fn a_server_killed_while_its_crash_is_recorded_is_not_called_killed_by_the_test() {
+    let name = "a_server_killed_while_its_crash_is_recorded_is_not_called_killed_by_the_test";
+    let Some(cargo) = cargo_path() else { util::announce(&format!("SKIPPED {name}: cargo did not run. This gate did NOT run.")); return };
+    let (src, binary) = oneshot_orders(&cargo, "orders-crash",
+        "    // SAFETY: none: the fault this server exists to make.\n    unsafe { std::ptr::write_volatile(std::ptr::null_mut::<u8>(), 1); }\n", 3);
+    let server = Path::new(&binary).parent().unwrap().parent().unwrap().join("orders");
+    let dir = fresh_dir("rt-crash");
+    let before = reports();
+    let r = retrace_test_with(&binary, &["--exact", "an_order_is_accepted", "--test-threads=1"], &dir,
+        &[("RETRACE_CHILDREN", "1"), ("ORDERS_WAIT_DIR", dir.to_str().unwrap())]);
+    end_native_leftovers(server.to_str().unwrap());
+    // The native run's server crashed too; its report is written a moment later.
+    for _ in 0..100 {
+        let mine: Vec<String> = reports().into_iter().flatten()
+            .filter(|n| n.starts_with("orders") && before.as_ref().is_some_and(|b| !b.contains(n))).collect();
+        if !mine.is_empty() { remove_reports(&mine); break; }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(r.stderr.lines().any(|l| l.starts_with("retrace: not recorded (a child process, orders, stopped at: \
+        it was killed while its crash (SIGSEGV) was being recorded)")), "{}", r.stderr);
+    assert_eq!(running_with(&dir), 0, "no recorder is left");
+    assert_eq!(names_in(&dir), Vec::<String>::new());
+    let _ = std::fs::remove_dir_all(&dir);
+    remove_fixture_copy(&src);
+}
+
+/// A child ended before its recorder had written anything was still a child the test started: the rerun's line says that
+/// none of them could be kept, not that there was none.
+#[test]
+fn a_rerun_whose_child_left_nothing_to_open_does_not_say_it_started_none() {
+    let Some(f) = have("a_rerun_whose_child_left_nothing_to_open_does_not_say_it_started_none") else { return };
+    let dir = fresh_dir("rr-stalled");
+    let r = retrace_test_raw(f, "leftstalled", &dir, &[]);
+    assert_eq!(r.code, Some(101), "{}", r.stderr);
+    assert_eq!(rerun_lines(&r.stderr), vec![format!("{BEFORE}leftstalled"),
+        "retrace: failed again: leftstalled, but no recording of its child processes could be kept; the recording kept is the first run's".to_string()],
+        "{}", r.stderr);
+    assert_eq!(running_with(&dir), 0);
+    nothing_left(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same when the test killed and collected the child before its recorder had made a file.
+#[test]
+fn a_rerun_whose_child_was_killed_before_it_had_a_file_does_not_say_it_started_none() {
+    let Some(f) = have("a_rerun_whose_child_was_killed_before_it_had_a_file_does_not_say_it_started_none") else { return };
+    let dir = fresh_dir("rr-killstalled");
+    let r = retrace_test_raw(f, "killstalled", &dir, &[]);
+    assert_eq!(r.code, Some(101), "{}", r.stderr);
+    assert_eq!(rerun_lines(&r.stderr), vec![format!("{BEFORE}killstalled"),
+        "retrace: failed again: killstalled, but no recording of its child processes could be kept; the recording kept is the first run's".to_string()],
+        "{}", r.stderr);
+    assert_eq!(running_with(&dir), 0);
+    nothing_left(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A child summary still at work when `explain`'s time runs low is given only what is left, says so, and is gone when
+/// `retrace test` returns. `explain` is held for 18 s of its 30 before the summaries start, where half of 30 s would
+/// have outlived it. The times leave the chase of the unoptimised build some 8 s.
+#[test]
+fn a_child_summary_gets_what_is_left_of_explains_time() {
+    let Some(f) = have("a_child_summary_gets_what_is_left_of_explains_time") else { return };
+    let dir = fresh_dir("sum-left");
+    let r = retrace_test(f, "panic", &dir, &[("RETRACE_EXPLAIN_SECS", "30"), ("RETRACE_DEBUG_GATHER_WAIT", "18"),
+        ("RETRACE_DEBUG_CHILD_SUMMARY_HANG", "120")]);
+    let left = running_with(&dir);
+    let _ = std::process::Command::new("pkill").args(["-9", "-f", dir.to_str().unwrap()]).status();
+    assert!(r.stderr.contains("could not be read (no summary within "), "{}", r.stderr);
+    assert!(!r.stderr.contains("retrace: no explanation within "), "the explanation itself is whole: {}", r.stderr);
+    assert_eq!(left, 0, "{}", r.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A child summary under way when the limit ends `explain` ends with it.
+#[test]
+fn a_child_summary_under_way_at_the_limit_is_ended_with_explain() {
+    let Some(f) = have("a_child_summary_under_way_at_the_limit_is_ended_with_explain") else { return };
+    let dir = fresh_dir("sum-killed");
+    // The summary is let run on past any share, so the limit of 20 s comes while it is at work.
+    let r = retrace_test(f, "panic", &dir, &[("RETRACE_EXPLAIN_SECS", "20"), ("RETRACE_DEBUG_GATHER_WAIT", "2"),
+        ("RETRACE_DEBUG_CHILD_SUMMARY_HANG", "120"), ("RETRACE_DEBUG_SUMMARY_UNBOUNDED", "1")]);
+    let left = running_with(&dir);
+    let _ = std::process::Command::new("pkill").args(["-9", "-f", dir.to_str().unwrap()]).status();
+    assert!(r.stderr.contains("retrace: no explanation within 20 s"), "{}", r.stderr);
+    assert_eq!(left, 0, "{}", r.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Where the limit ends the explanation of a run of several tests, the line names one failing test to run by itself.
+#[test]
+fn the_line_at_the_limit_names_a_failing_test() {
+    let Some(f) = have("the_line_at_the_limit_names_a_failing_test") else { return };
+    let dir = fresh_dir("rt-long");
+    let before = reports();
+    let r = retrace_test_with(&f.cli, &["--exact", "exit2", "panic", "--test-threads=1"], &dir,
+        &[("RETRACE_CHILDREN", "0"), ("RETRACE_EXPLAIN_SECS", "3"), ("RETRACE_DEBUG_EXPLAIN_HANG", "1")]);
+    assert_eq!(new_reports(&before), Vec::<String>::new());
+    assert!(r.stderr.contains("retrace: no explanation within 3 s: this run is long, so run one failing test by itself \
+        (exit2), or ask retrace debug "), "{}", r.stderr);
+    // No command: `cargo test <name>` runs nothing, and says ok, for some tests.
+    assert!(!r.stderr.contains("cargo test"), "{}", r.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `retrace test` of `tests`, the explanation held past its limit of 3 s, with the second run that records children.
+fn hung_after_rerun(name: &str, tests: &[&str], extra: &[(&str, &str)]) -> Option<(util::Bounded, PathBuf)> {
+    let f = have(name)?;
+    let dir = fresh_dir("rt-kept");
+    let mut args = vec!["--exact"];
+    args.extend_from_slice(tests);
+    args.push("--test-threads=1");
+    let mut env = vec![("RETRACE_EXPLAIN_SECS", "3"), ("RETRACE_DEBUG_EXPLAIN_HANG", "1")];
+    env.extend_from_slice(extra);
+    Some((retrace_test_with(&f.cli, &args, &dir, &env), dir))
+}
+
+/// The recording kept is the second run's, which holds the failing test alone: there is nothing to run by itself.
+#[test]
+fn the_line_at_the_limit_speaks_of_the_run_whose_recording_is_kept() {
+    let name = "the_line_at_the_limit_speaks_of_the_run_whose_recording_is_kept";
+    let Some((r, dir)) = hung_after_rerun(name, &["ok", "exit2"], &[]) else { return };
+    assert!(r.stderr.contains("retrace: failed again: exit2; the recording kept has its child processes"), "{}", r.stderr);
+    assert!(r.stderr.contains("retrace: no explanation within 3 s: ask retrace debug "), "{}", r.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A test that failed the first time and passed in the run whose recording is kept is not the one to run.
+#[test]
+fn the_line_at_the_limit_never_names_a_test_that_passed_in_the_kept_run() {
+    let name = "the_line_at_the_limit_never_names_a_test_that_passed_in_the_kept_run";
+    let once = fresh_dir("rt-once").join("once");
+    let Some((r, dir)) = hung_after_rerun(name, &["fails_once", "panic"], &[("CLITOOL_ONCE", once.to_str().unwrap())]) else { return };
+    assert!(r.stderr.contains("(fails_once passed this time); the recording kept has its child processes"), "{}", r.stderr);
+    assert!(r.stderr.contains("so run one failing test by itself (panic), or ask retrace debug "), "{}", r.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A tool that kills the runner's whole group at its own time limit leaves `explain`, in a group of its own, with
+/// nothing to end it: it ends itself a little after the limit its runner would have kept.
+#[test]
+#[allow(clippy::disallowed_methods)] // the wait is bounded by the clock
+fn an_explain_whose_runner_was_killed_ends_by_itself() {
+    use std::os::unix::process::CommandExt;
+    let Some(f) = have("an_explain_whose_runner_was_killed_ends_by_itself") else { return };
+    let (dir, tmp) = (fresh_dir("rt-groupkill"), fresh_dir("rt-groupkill-tmp"));
+    let env = runner_env(dir.to_str().unwrap(), &[("TMPDIR", tmp.to_str().unwrap()), ("RETRACE_CHILDREN", "0"),
+        ("RETRACE_EXPLAIN_SECS", "3"), ("RETRACE_DEBUG_EXPLAIN_HANG", "1")]);
+    let mut run = std::process::Command::new(util::bin()).args(["test", &f.cli, "--exact", "exit2", "--test-threads=1"])
+        .env_clear().envs(env).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null()).process_group(0).spawn().expect("spawn the runner");
+    let explaining = || {
+        let o = std::process::Command::new("pgrep").args(["-f", &format!("debug {}", dir.display())]).output().expect("run pgrep");
+        !o.stdout.is_empty()
+    };
+    let start = std::time::Instant::now();
+    while !explaining() {
+        assert!(start.elapsed().as_secs() < BOUND && run.try_wait().unwrap().is_none(), "explain never started");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    // SAFETY: kill(2) of the group this row made for the runner it started.
+    unsafe { libc::kill(-(run.id() as i32), libc::SIGKILL); }
+    let _ = run.wait();
+    let killed = std::time::Instant::now();
+    while explaining() && killed.elapsed().as_secs() < 20 { std::thread::sleep(std::time::Duration::from_millis(100)); }
+    let left = explaining();
+    let _ = std::process::Command::new("pkill").args(["-9", "-f", dir.to_str().unwrap()]).status();
+    assert!(!left, "explain runs on 20 s after its runner was killed");
+    let _ = (std::fs::remove_dir_all(&dir), std::fs::remove_dir_all(&tmp));
+}
+
+/// The budget kills the whole group: the test's child recorder dies with the recorder, and no file is left.
+#[test]
+fn the_budget_kill_leaves_no_recorder_and_no_file() {
+    use std::io::BufRead;
+    let Some(f) = have("the_budget_kill_leaves_no_recorder_and_no_file") else { return };
+    let (dir, aside) = (fresh_dir("rt-budget"), fresh_dir("rt-budget-stop"));
+    // The child runs until this row says so, which is once the runner has said its bound has passed: the recorded run
+    // cannot end first however fast the recorder is, and the native run that follows ends at once.
+    let stop = aside.join("stop");
+    let env = runner_env(dir.to_str().unwrap(), &[("RETRACE_TEST_BUDGET", "8"), ("RETRACE_CHILDREN", "1"),
+        ("CLITOOL_SPINS", "100000000"), ("CLITOOL_UNTIL", stop.to_str().unwrap())]);
+    let mut run = std::process::Command::new(util::bin()).args(["test", &f.cli, "--exact", "sleeper", "--test-threads=1"])
+        .env_clear().envs(env).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped()).spawn().expect("spawn the runner");
+    let mut said = String::new();
+    for line in std::io::BufReader::new(run.stderr.take().unwrap()).lines() {
+        let line = line.expect("read the runner's stderr");
+        if line.contains("the recording ran past 8 s") { std::fs::write(&stop, b"").unwrap(); }
+        said.push_str(&line);
+        said.push('\n');
+    }
+    let status = run.wait().expect("wait for the runner");
+    assert_eq!(status.code(), Some(0), "the native run passes: {said}");
+    assert!(said.contains("the recording ran past 8 s"), "{said}");
+    assert_eq!(running_with(&dir), 0, "no recorder is left");
+    assert_eq!(names_in(&dir), Vec::<String>::new());
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&aside);
 }
 
 /// Ctrl-C to the runner while the test's child sleeps: no recorder and no file are left and the runner ends by SIGINT.
@@ -870,7 +1371,11 @@ fn explain_names_a_childs_exit_and_its_stderr() {
 fn explain_names_a_childs_signal() {
     let Some(f) = have("explain_names_a_childs_signal") else { return };
     let dir = fresh_dir("ex-segv");
+    // Its child crashes natively twice: in the first run, which counts it without recording it,
+    // and in the native run that confirms the failure.
+    let before = reports();
     let (r, _parent, _kids) = failing(f, "segv", &dir);
+    remove_native_reports(&before, 2);
     let lines = child_lines(&r.stderr);
     assert!(lines[0].starts_with("retrace: child ") && lines[0].ends_with(" (clitool) was killed by SIGSEGV"), "{lines:?}");
     let _ = std::fs::remove_dir_all(&dir);
@@ -1149,8 +1654,8 @@ fn at_most_three_failing_tests_run_again() {
     let before = reports();
     let dir = fresh_dir("rr-three");
     let r = retrace_test_with(&f.cli, &["--exact", "abort", "exit2", "panic", "segv", "--test-threads=1"], &dir, &[]);
-    std::thread::sleep(std::time::Duration::from_secs(4));
-    remove_reports(&new_reports(&before));
+    // The abort and segv children run natively in the first run and again in the native run that confirms.
+    remove_native_reports(&before, 4);
     assert_eq!(r.code, Some(101), "{}", r.stderr);
     assert_eq!(rerun_lines(&r.stderr), vec![
         format!("{BEFORE}abort, exit2, panic (1 more failed, not run again)"), after_kept(": abort, exit2, panic")], "{}", r.stderr);

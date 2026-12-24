@@ -3,8 +3,9 @@
 //! test leaves nothing, a failing one keeps its recording and prints `explain`'s lines, and anything retrace cannot
 //! record runs natively after one line saying why.
 //!
-//! clippy denies `Instant::now` and `SystemTime::now` here (determinism), so every bound is a count of short
-//! sleeps between `try_wait` polls, as in `tool.rs`, and a recording's age is measured against the newest one.
+//! Every limit here is on the user's time, so it is measured on the monotonic clock (`tool::Since`), never by counting
+//! the short sleeps between two `try_wait` polls: macOS stretches those, at background priority about 20 times. A
+//! recording's age is measured against the newest one, since clippy denies `SystemTime::now` (determinism).
 use std::ffi::OsStr;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
@@ -12,8 +13,12 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, SystemTime};
 
 use crate::cargo_layout::{build_layout_target, hashed_name, target_dir};
+use crate::tool::{poll_for, Since};
 
-const TICK: Duration = Duration::from_millis(10);
+/// How long a recorder is given to end after a signal forwarded to it.
+const SIGNAL_GRACE: Duration = Duration::from_secs(3);
+/// `explain` says what it is doing when it has run this long.
+const EXPLAIN_TELL: Duration = Duration::from_secs(5);
 const MIN_FREE_GIB: f64 = 2.0;
 /// At most this many kept recordings per directory (a recording with its children counts once).
 const KEEP: usize = 8;
@@ -32,10 +37,14 @@ pub struct Status {
     pub children_incomplete: bool,
     /// The first entry of `children_incomplete`: its program and why (empty when the list is).
     pub gap: Option<(String, String)>,
+    /// M67: the list is non-empty and every entry says only that something was still running.
+    pub only_still_running: bool,
     /// M63c: children `--children` would have recorded, started natively under `--count-children` (0 when absent).
     pub children_skipped: u64,
     /// M63c: libtest's failing test names, in the listed order (empty when absent).
     pub failed_tests: Vec<String>,
+    /// M67: how many tests libtest said it ran (0 when absent).
+    pub tests_ran: u64,
 }
 
 /// M63c: what `RETRACE_CHILDREN` asks of `retrace test`: unset or any other value than `0` and `1` records the
@@ -125,6 +134,8 @@ pub fn parse_status(json: &str) -> Option<Status> {
     i += 1;
     let (mut kind, mut code, mut signal, mut line, mut gaps, mut gap) = (None, None, None, String::new(), false, None);
     let (mut skipped, mut failed_tests) = (0u64, Vec::new());
+    let mut ran = 0u64;
+    let mut only_still_running = false;
     loop {
         ws(&mut i);
         match b.get(i)? {
@@ -161,16 +172,19 @@ pub fn parse_status(json: &str) -> Option<Status> {
                 // The first entry's `program` and `line` values: the string after each key's first mention.
                 let after = |k: &str| strs.iter().position(|x| x == k).and_then(|j| strs.get(j + 1)).cloned().unwrap_or_default();
                 if gaps { gap = Some((after("program"), after("line"))); }
+                let mut reasons = strs.windows(2).filter(|w| w[0] == "line").map(|w| w[1].as_str()).peekable();
+                only_still_running = reasons.peek().is_some() && reasons.all(crate::childrec::only_still_running);
             }
         } else {
             let st = i;
             while i < b.len() && !matches!(b[i], ',' | '}') { i += 1; }
             let t: String = b[st..i].iter().collect();
             let n = t.trim().parse::<i64>().ok();
-            match key.as_str() { "code" => code = n, "signal" => signal = n, "children_skipped" => skipped = n.unwrap_or(0).max(0) as u64, _ => {} }
+            match key.as_str() { "code" => code = n, "signal" => signal = n, "children_skipped" => skipped = n.unwrap_or(0).max(0) as u64,
+                "tests_ran" => ran = n.unwrap_or(0).max(0) as u64, _ => {} }
         }
     }
-    Some(Status { kind: kind?, code, signal, line, children_incomplete: gaps, gap, children_skipped: skipped, failed_tests })
+    Some(Status { kind: kind?, code, signal, line, children_incomplete: gaps, gap, only_still_running, children_skipped: skipped, failed_tests, tests_ran: ran })
 }
 
 /// Is `p` a cargo test binary: `.../deps/<name>-<16 lowercase hex digits>`, or, in the layout cargo 1.100 uses,
@@ -307,13 +321,7 @@ fn code_of(st: ExitStatus) -> i32 { st.code().unwrap_or_else(|| 128 + st.signal(
 
 /// Wait for `child` for `secs` seconds; on the bound, SIGKILL it. `None` is the bound.
 fn wait_bounded(child: &mut Child, secs: u64) -> Option<ExitStatus> {
-    for _ in 0..=secs.saturating_mul(100) {
-        match child.try_wait() {
-            Ok(Some(st)) => return Some(st),
-            Ok(None) => std::thread::sleep(TICK),
-            Err(_) => break,
-        }
-    }
+    if let Some(Ok(st)) = poll_for(Duration::from_secs(secs), || child.try_wait().transpose()) { return Some(st); }
     let _ = child.kill();
     let _ = child.wait();
     None
@@ -380,18 +388,14 @@ fn wait_group(child: &mut Child, secs: u64, g: i32) -> Option<ExitStatus> {
     // A signal that arrived before the group id was published.
     let early = GOT.load(SeqCst);
     if early != 0 { kill_group(g, early); }
-    let mut since_signal = 0u32;
-    for _ in 0..=secs.saturating_mul(100) {
-        match child.try_wait() {
-            Ok(Some(st)) => return if GOT.load(SeqCst) != 0 { None } else { Some(st) },
-            Ok(None) => std::thread::sleep(TICK),
-            Err(_) => break,
-        }
-        if GOT.load(SeqCst) != 0 {
-            since_signal += 1;
-            if since_signal > 300 { break; }
-        }
-    }
+    let mut signalled: Option<Since> = None;
+    let ended = poll_for(Duration::from_secs(secs), || match child.try_wait() {
+        Ok(Some(st)) => Some(Some(st)),
+        Err(_) => Some(None),
+        Ok(None) if GOT.load(SeqCst) != 0 && signalled.get_or_insert_with(Since::now).passed() > SIGNAL_GRACE => Some(None),
+        Ok(None) => None,
+    });
+    if let Some(Some(st)) = ended { return if GOT.load(SeqCst) != 0 { None } else { Some(st) }; }
     kill_group(g, libc::SIGKILL);
     let _ = child.kill();
     let _ = child.wait();
@@ -521,6 +525,8 @@ fn record_run(exe: &Path, flags: &[&str], (status_path, partial): (&Path, &Path)
     let mut cmd = Command::new(exe);
     cmd.arg("record").arg("--status").arg(status_path).arg("-o").arg(partial).args(flags);
     cmd.arg(program).args(args).env("RETRACE_STALL_ENDS", "1").env("RETRACE_FORK_ENDS", "1").process_group(0);
+    // What tells the recorder that this process will kill its group when it ends.
+    cmd.env("RETRACE_RUNNER", std::process::id().to_string());
     if quiet { cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()); }
     let restore = install_forwarding();
     let restore_all = |restore: Vec<(i32, libc::sighandler_t)>| for (sig, prev) in restore {
@@ -646,6 +652,8 @@ pub fn run(a: &[String]) -> i32 {
     let reason: Option<String> = match &class { Class::Pass => None, Class::Unusable(r) => Some(r.clone()), Class::Failure | Class::Gap(..) => Some(String::new()) };
     // M63c: a failure whose run started programs `--children` would have recorded is run again with them recorded.
     let (mut kept_partial, mut kept_stem) = (partial.clone(), stem.clone());
+    // The status of the second run, where its recording is the one kept.
+    let mut kept_status: Option<Status> = None;
     if let (Class::Failure, ChildMode::Rerun, Some(s)) = (&class, mode, &status) {
         if s.children_skipped > 0 {
             let (rargs, left) = rerun_args(args, &s.failed_tests);
@@ -679,12 +687,17 @@ pub fn run(a: &[String]) -> i32 {
                     let n = again_names(ran.as_deref(), st2.as_ref().map_or(&[][..], |x| x.failed_tests.as_slice()));
                     match classify(&r.waited, &st2, budget) {
                         Class::Failure => {
-                            if hidden_family(&dir, &rstem).iter().any(|p| p.file_name().and_then(OsStr::to_str).is_some_and(|named| named.contains(".child-") && named.ends_with(".retrace.partial"))) {
+                            let mut children = hidden_family(&dir, &rstem);
+                            children.retain(|p| p.file_name().and_then(OsStr::to_str).is_some_and(|named| named.contains(".child-") && named.ends_with(".retrace.partial")));
+                            if children.iter().any(|p| crate::childrec::keepable(p)) {
                                 say(&format!("retrace: failed again{n}; the recording kept has its child processes"));
                                 let _ = std::fs::remove_file(&partial);
                                 for f in hidden_family(&dir, &stem) { let _ = std::fs::remove_file(f); }
                                 kept_partial = rpartial.clone();
                                 kept_stem = rstem.clone();
+                                kept_status = st2;
+                            } else if !children.is_empty() {
+                                say(&format!("retrace: failed again{n}, but no recording of its child processes could be kept; the recording kept is the first run's"));
                             } else {
                                 say(&format!("retrace: failed again{n}, but started none of the program's own binaries; the recording kept is the first run's"));
                             }
@@ -726,13 +739,23 @@ pub fn run(a: &[String]) -> i32 {
             let ykept = trace.file_name().and_then(OsStr::to_str).and_then(|n| n.strip_suffix(".retrace")).unwrap_or("").to_string();
             for f in hidden_family(&dir, &kept_stem) {
                 let n = f.file_name().and_then(OsStr::to_str).unwrap_or("").to_string();
-                if let Some(rest) = n.strip_prefix(&format!(".{kept_stem}")).and_then(|r| r.strip_suffix(".partial")).filter(|r| r.ends_with(".retrace")) {
+                // A recorder the kill above stopped before it had written anything leaves nothing to open.
+                if let Some(rest) = n.strip_prefix(&format!(".{kept_stem}")).and_then(|r| r.strip_suffix(".partial")).filter(|r| r.ends_with(".retrace"))
+                    .filter(|_| crate::childrec::keepable(&f)) {
                     let _ = std::fs::hard_link(&f, dir.join(format!("{ykept}{rest}")));
                 }
                 let _ = std::fs::remove_file(&f);
             }
             apply_retention(&dir, &trace, young_secs(budget));
-            explain(&exe, &trace);
+            // Where the limit ends the explanation of a run of several tests, one of the failing ones by itself is
+            // the quicker question. The run spoken of is the one whose recording is kept and explained.
+            let alone = kept_status.as_ref().or(status.as_ref()).filter(|s| s.tests_ran != 1).and_then(|s| s.failed_tests.first());
+            let sig = explain(&exe, &trace, alone.map(String::as_str));
+            if sig != 0 {
+                // SAFETY: as above.
+                unsafe { libc::signal(sig, libc::SIG_DFL); libc::raise(sig); }
+                return 128 + sig;
+            }
             // The recorded run's own status: what the program did, and what we exit with if a native run cannot tell.
             let recorded = status.as_ref().map(|s| match (s.kind.as_str(), s.code, s.signal) {
                 ("exit", Some(c), _) => c as i32,
@@ -754,12 +777,46 @@ pub fn run(a: &[String]) -> i32 {
     }
 }
 
-/// `retrace debug <trace> --script explain`, its `retrace:` lines on our stderr, bounded.
-fn explain(exe: &Path, trace: &Path) {
+/// `retrace debug <trace> --script explain`, its `retrace:` lines on our stderr, bounded. It runs in a process group
+/// of its own, with a `TMPDIR` of its own: however it ends, what it started is killed and what it made there removed.
+/// The signals the runner gets meanwhile go to that group; the one that came is returned (0 for none). `alone` is a
+/// failing test to name where the limit ends it.
+fn explain(exe: &Path, trace: &Path, alone: Option<&str>) -> i32 {
+    use std::sync::atomic::Ordering::SeqCst;
     let secs = env_secs("RETRACE_EXPLAIN_SECS", DEFAULT_EXPLAIN);
     let mut cmd = Command::new(exe);
     cmd.arg("debug").arg(trace).args(["--script", "explain"]);
-    match crate::tool::run_keeping(&mut cmd, secs) {
+    // What tells it that its caller keeps this limit, and that this process kills its group when it ends. Should this
+    // process be killed first, it ends itself a little later.
+    cmd.env("RETRACE_EXPLAIN_LIMIT", secs.to_string());
+    let scratch = std::env::temp_dir().join(format!("retrace-explain-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&scratch);
+    if std::fs::create_dir_all(&scratch).is_ok() { cmd.env("TMPDIR", &scratch); }
+    let restore = install_forwarding();
+    let mut group = 0;
+    let looking = || say(&format!("retrace: looking for the line that wrote the value (at most {secs} s); RETRACE_EXPLAIN_SECS changes that"));
+    let ran = crate::tool::run_keeping(&mut cmd, secs, EXPLAIN_TELL, looking, |g| {
+        group = g;
+        GROUP.store(g, SeqCst);
+        // A signal that arrived before the group id was published.
+        let early = GOT.load(SeqCst);
+        if early != 0 { kill_group(g, early); }
+    });
+    kill_group(group, libc::SIGKILL);
+    GROUP.store(0, SeqCst);
+    for (sig, prev) in restore {
+        // SAFETY: restores the disposition read by `install_forwarding`.
+        unsafe { libc::signal(sig, prev); }
+    }
+    let _ = std::fs::remove_dir_all(&scratch);
+    let got = GOT.load(SeqCst);
+    if got != 0 { return got; }
+    match ran {
+        // Its own alarm ends it only where this process was not there to: stopped with its job, say.
+        Ok(crate::tool::Ran::Ended(o)) if o.status.signal() == Some(libc::SIGALRM) => {
+            for l in complete_retrace_lines(&o.stdout) { say(&l); }
+            say(&limit_line(secs, alone, trace));
+        }
         Ok(crate::tool::Ran::Ended(o)) => {
             let text = String::from_utf8_lossy(&o.stdout);
             let mut any = false;
@@ -768,12 +825,24 @@ fn explain(exe: &Path, trace: &Path) {
         }
         Ok(crate::tool::Ran::TimedOut { stdout }) => {
             for l in complete_retrace_lines(&stdout) { say(&l); }
-            say(&format!("retrace: no explanation within {secs} s: ask retrace debug {}", trace.display()));
+            say(&limit_line(secs, alone, trace));
         }
         Err(e) => {
             let e = match e { crate::tool::ToolError::Spawn(e) => e, crate::tool::ToolError::TimedOut => "timed out".to_string() };
             say(&format!("retrace: could not run explain ({e}): ask retrace debug {}", trace.display()));
         }
+    }
+    0
+}
+
+/// What is said when the limit ends an explanation. Where a recording is too long to be explained in any limit, a run
+/// of one failing test by itself still is. No command is given: `cargo test <name>` runs nothing, and says `ok`, for an
+/// ignored test and for one in a member of a workspace with a root package.
+fn limit_line(secs: u64, alone: Option<&str>, trace: &Path) -> String {
+    let ask = format!("ask retrace debug {}", trace.display());
+    match alone {
+        Some(t) => format!("retrace: no explanation within {secs} s: this run is long, so run one failing test by itself ({t}), or {ask}"),
+        None => format!("retrace: no explanation within {secs} s: {ask}"),
     }
 }
 
@@ -782,6 +851,13 @@ fn explain(exe: &Path, trace: &Path) {
 fn complete_retrace_lines(stdout: &[u8]) -> Vec<String> {
     let whole = stdout.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
     String::from_utf8_lossy(&stdout[..whole]).lines().filter(|l| l.starts_with("retrace:")).map(str::to_string).collect()
+}
+
+/// M67: how many tests libtest said it ran: the sum of its `running N tests` lines.
+pub fn libtest_ran(stdout: &[u8]) -> u64 {
+    String::from_utf8_lossy(stdout).lines()
+        .filter_map(|l| l.strip_prefix("running ").and_then(|r| r.strip_suffix(" tests").or_else(|| r.strip_suffix(" test"))))
+        .filter_map(|n| n.parse::<u64>().ok()).sum()
 }
 
 /// M63c: the test names of the last `failures:` list in libtest's output (read lossily) that a `test result: ` line
@@ -809,6 +885,16 @@ mod tests {
     use super::*;
 
     fn p(s: &str) -> PathBuf { PathBuf::from(s) }
+
+    #[test]
+    fn the_line_at_the_limit_names_a_test_only_where_there_is_one_to_name() {
+        let t = Path::new("/r/t.retrace");
+        assert_eq!(limit_line(60, Some("a::b"), t), "retrace: no explanation within 60 s: this run is long, so run one failing test by itself \
+            (a::b), or ask retrace debug /r/t.retrace");
+        assert_eq!(limit_line(60, None, t), "retrace: no explanation within 60 s: ask retrace debug /r/t.retrace");
+        assert_eq!(libtest_ran(b"\nrunning 1 test\ntest a ... ok\n"), 1);
+        assert_eq!(libtest_ran(b"running 139 tests\nrunning away\nrunning 2 tests\n"), 141);
+    }
 
     #[test]
     fn a_line_cut_off_by_the_deadline_is_dropped() {
@@ -1005,7 +1091,7 @@ mod tests {
     #[test]
     fn status_parses() {
         assert_eq!(parse_status("{\"kind\":\"exit\",\"code\":101,\"line\":\"\"}\n"),
-            Some(Status { kind: "exit".into(), code: Some(101), signal: None, line: String::new(), children_incomplete: false, gap: None, children_skipped: 0, failed_tests: vec![] }));
+            Some(Status { kind: "exit".into(), code: Some(101), signal: None, line: String::new(), children_incomplete: false, gap: None, only_still_running: false, children_skipped: 0, failed_tests: vec![], tests_ran: 0 }));
         let s = parse_status("{\"kind\":\"wall\",\"line\":\"retrace: unsupported: \\\"x\\\" - see u\"}").unwrap();
         assert_eq!((s.kind.as_str(), s.line.as_str()), ("wall", "retrace: unsupported: \"x\" - see u"));
         assert_eq!(parse_status("{\"kind\":\"crash\",\"signal\":11,\"line\":\"l\"}").unwrap().signal, Some(11));
