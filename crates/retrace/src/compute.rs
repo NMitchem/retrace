@@ -861,7 +861,12 @@ impl Exec {
         let (all, own) = (Number::new(met.word, 8 * met.size as u32), Number::new(f.word(), f.width().min(met.kept)));
         // A step that left the number there with the rest of its bits took nothing out of it, as a mask of what lies above a struct in its register: the one after it that did is named.
         let at = match met.at {
-            cuts::At::Step(i) if check::left_there(&w.steps, i, all, own, met.first) => (i + 1..w.steps.len()).find(|&j| check::took(&w.steps, j, all, own, met.first)).map_or(met.at, cuts::At::Step),
+            cuts::At::Step(i) if check::left_there(&w.steps, i, all, own, met.first) => {
+                let came = slice::trace_some(&w.steps, w.at(end), live.reg, f.bits_in(live));
+                let mut by: Vec<usize> = came.trail.iter().chain(&came.kept).copied().filter(|&j| j > i).collect();
+                by.sort_unstable();
+                by.into_iter().find(|&j| check::took(&w.steps, j, all, own, met.first)).map_or(met.at, cuts::At::Step)
+            }
             at => at,
         };
         let met = cuts::Met { at, ..met };

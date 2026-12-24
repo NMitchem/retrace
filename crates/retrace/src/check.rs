@@ -128,10 +128,12 @@ fn lies_there(steps: &[Step], i: usize, reg: u8, word: Number, least: u32) -> bo
     places.take(PLACES_MAX).flatten().any(|(first, n)| put_there(steps, i, &trace_bits(steps, i, reg, low(n.width) << first), word))
 }
 
-/// Those bits of `word` that go with `n`, which is from its bit `first` on: the ones below it, or one above it. A member of two bytes has no more of a number that fits them.
+/// Those bits of `word` that go with `n`, which is from its bit `first` on: the ones below it, or those above it up to the lowest 1. A member of two bytes has no more of a number that
+/// fits them.
 fn with(word: Number, n: Number, first: u32) -> Number {
     let member = [8, 16, 32].into_iter().find(|&of| of > first && word.word <= low(of)).unwrap_or(word.width);
-    Number::new(word.word, (first + n.width + u32::from(first == 0)).min(word.width).min(member))
+    let above = if first == 0 { word.word.checked_shr(n.width).filter(|above| *above != 0).map_or(1, |above| above.trailing_zeros() + 1) } else { 0 };
+    Number::new(word.word, (first + n.width + above).min(word.width).min(member))
 }
 
 /// The registers that step `i` read.
@@ -368,6 +370,9 @@ mod tests {
         // and w0, w1, #0xff of 300.
         let s = steps([300, 0, 0, 0], &[(0x1200_1c20, 0, 44)]);
         assert!(!left_there(&s, 0, Number::new(300, 32), Number::new(44, 8), 0) && took(&s, 0, Number::new(300, 32), Number::new(44, 8), 0));
+        // The next bit above the 44 of a 1068 is a 0, and the mask cut it all the same.
+        let s = steps([1068, 0, 0, 0], &[(0x1200_1c20, 0, 44)]);
+        assert!(!left_there(&s, 0, Number::new(1068, 32), Number::new(44, 8), 0) && took(&s, 0, Number::new(1068, 32), Number::new(44, 8), 0));
     }
 
     #[test]
