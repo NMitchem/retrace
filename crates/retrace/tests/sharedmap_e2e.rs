@@ -97,3 +97,52 @@ fn walls(mode: &str, before: &str, names: &str) {
 
 #[test] fn a_spawn_beside_a_writable_shared_mapping_is_a_wall() { walls("spawn_rw", "first=a\n", "posix_spawn while a writable shared file mapping is live"); }
 #[test] fn a_second_mapping_of_a_writable_one_is_a_wall() { walls("tworiters", "first=a\n", "a second shared mapping of the same part of a file"); }
+
+/// The bytes a mapping took from the file are the call's writes, so the debugger names the call, going backwards from the end.
+#[test]
+fn last_write_names_the_pwrite_that_changed_a_mapped_byte() {
+    let d = scratch("where");
+    let (file, trace) = (d.join("record.bin"), d.join("t.bin"));
+    let rec = util::run_bounded(util::bin(), &["record", "-o", &s(&trace), retrace_guest::SHAREDMAP_DYN, "where", &s(&file)], &[], 120);
+    let stdout = out(&rec.stdout);
+    assert_eq!(rec.code, Some(0), "{}", rec.stderr);
+    let at = stdout.lines().find_map(|l| l.strip_prefix("at=")).unwrap_or_else(|| panic!("{stdout}"));
+    let (code, text, err) = util::debug_bounded(&s(&trace), &format!("continue; last-write {at}"), 120);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(text.contains(&format!("last write to {at}: syscall pwrite (154)")), "{text}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// SQLite's own use of shared mappings: the WAL index, and the database itself under `mmap_size`.
+#[test]
+fn homebrew_sqlite_reads_what_it_wrote_through_its_mappings() {
+    let lib = Path::new("/opt/homebrew/opt/sqlite/lib/libsqlite3.a");
+    if !lib.exists() {
+        util::announce("SKIPPED homebrew_sqlite_reads_what_it_wrote_through_its_mappings: no /opt/homebrew/opt/sqlite. This gate did NOT run.");
+        return;
+    }
+    let d = scratch("sqlite");
+    let bin = d.join("sq");
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../retrace-guest/c/sharedmap_sqlite.c");
+    let built = std::process::Command::new("clang").args(["-g", "-o"]).arg(&bin).arg(&src).arg("-I/opt/homebrew/opt/sqlite/include").arg(lib)
+        .status().expect("clang");
+    assert!(built.success(), "sharedmap_sqlite did not build");
+    for args in [&["delete", "100", "mm"][..], &["deletetwo", "100", "mm"], &["wal", "100", "mm"], &["waltwo", "100"], &["walnockpt", "3000"]] {
+        let (n, r) = (d.join(format!("n-{}", args.concat())), d.join(format!("r-{}", args.concat())));
+        let trace = d.join("t.bin");
+        for dir in [&n, &r] { std::fs::create_dir_all(dir).expect("run dir"); }
+        let native = util::run_bounded_in(&n, &s(&bin), args, &[], 120);
+        let mut argv = vec!["record", "-o", trace.to_str().unwrap(), bin.to_str().unwrap()];
+        argv.extend_from_slice(args);
+        let rec = util::run_in(&r, &argv, &[], 240);
+        assert_eq!((rec.code, out(&rec.stdout)), (native.code, out(&native.stdout)), "{args:?}: {}", rec.stderr);
+        assert!(!out(&rec.stdout).contains("ERR"), "{args:?}: {}", out(&rec.stdout));
+        // The WAL holds random salts, so the files are compared by what they hold: each is read back natively.
+        let again = |dir: &Path| out(&util::run_bounded_in(dir, "/opt/homebrew/opt/sqlite/bin/sqlite3",
+            &["t.db", "select count(*), sum(length(v)) from t; pragma integrity_check"], &[], 60).stdout);
+        assert_eq!(again(&r), again(&n), "{args:?}: the database on disk");
+        let rep = util::run_bounded(util::bin(), &["replay", &s(&trace)], &[], 240);
+        assert_eq!(out(&rep.stdout), out(&native.stdout), "{args:?}: replay {}", rep.stderr);
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}

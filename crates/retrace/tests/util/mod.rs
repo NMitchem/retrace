@@ -164,6 +164,12 @@ pub fn run_in(dir: &std::path::Path, args: &[&str], env: &[(&str, &str)], secs: 
     run_bounded_at(Some(dir), bin(), args, env, secs)
 }
 
+/// `run_bounded` of any program with `dir` as its working directory.
+#[allow(dead_code)] // one test uses it
+pub fn run_bounded_in(dir: &std::path::Path, prog: &str, args: &[&str], env: &[(&str, &str)], secs: u64) -> Bounded {
+    run_bounded_at(Some(dir), prog, args, env, secs)
+}
+
 /// M66: `run_bounded` with the program's standard input a pipe that nothing ever writes to, and that stays open until the program has
 /// ended: a program that polls its stdin finds it quiet, as it is from a terminal or a parent that has not spoken.
 pub fn run_bounded_quiet_stdin(prog: &str, args: &[&str], env: &[(&str, &str)], secs: u64) -> Bounded {

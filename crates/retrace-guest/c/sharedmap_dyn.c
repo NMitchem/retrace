@@ -56,6 +56,16 @@ int main(int argc, char **argv) {
         show("seen", p + PG + 5);
         return 0;
     }
+    // For the debugger: where the mapped byte is that the pwrite changes.
+    if (!strcmp(mode, "where")) {
+        int fd = make(path, PG);
+        char *p = map(fd, PG, PROT_READ, MAP_SHARED);
+        printf("at=%p\n", (void *)p);
+        fflush(stdout);
+        if (pwrite(fd, "XY", 2, 5) != 2) die("pwrite");
+        show("seen", p + 5);
+        return 0;
+    }
     if (!strcmp(mode, "grow")) {
         int fd = make(path, 100);
         char *p = map(fd, 3 * PG, PROT_READ, MAP_SHARED);
