@@ -123,7 +123,7 @@ fn clock(text: &str) -> u32 {
 #[inline(never)]
 fn masked(at: &usize) -> u32 {
     static RING: [u32; 8] = [11, 12, 13, 14, 15, 16, 17, 18];
-    RING[*at & 7] * 3 // MASKED
+    RING[*black_box(at) & 7] * 3 // MASKED
 }
 
 #[inline(never)]
@@ -175,7 +175,123 @@ fn hex(text: &str) -> u32 {
 #[inline(never)]
 fn nibble(b: &u8) -> u32 {
     static WORTH: [u32; 16] = [20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35];
-    WORTH[usize::from(*b >> 4)] * 3 // NIBBLE
+    WORTH[usize::from(*black_box(b) >> 4)] * 3 // NIBBLE
+}
+
+/// A mask clears the lowest bits of an entry, or of the number itself, and all of it was calculated with.
+#[inline(never)]
+fn rounded(text: &str) -> u32 {
+    RATES[number(text) as usize] & !7 // ROUNDED
+}
+
+#[inline(never)]
+fn lowered(text: &str) -> u32 {
+    number(text) & !7 // LOWERED
+}
+
+#[inline(never)]
+fn raised(text: &str) -> u32 {
+    (number(text) + 8) & !7 // RAISED
+}
+
+#[inline(never)]
+fn kept(text: &str, own: &u32) -> u32 {
+    let kind = number(text);
+    let of = [7, *own, 9]; // KEPT
+    of[kind as usize] & !7 // CLEARED
+}
+
+/// Two numbers of a text, and the program makes one of them.
+#[inline(never)]
+fn cell(text: &str) -> u32 {
+    let (row, column) = two(text, ',');
+    row * 10 + column // CELL
+}
+
+static GRID: [u32; 100] = { let (mut grid, mut i) = ([0; 100], 0); while i < 100 { grid[i] = 1000 + i as u32; i += 1; } grid };
+
+#[inline(never)]
+fn grid(text: &str) -> u32 {
+    let (row, column) = two(text, ',');
+    GRID[(row * 10 + column) as usize] * 3 // GRID
+}
+
+#[inline(never)]
+fn millis(text: &str) -> u32 {
+    let (seconds, millis) = two(text, ',');
+    seconds * 1000 + millis // MILLIS
+}
+
+/// A number that has more digits than fit is what is left of it.
+#[inline(never)]
+fn wrapped(text: &str) -> u32 {
+    let mut n = 0u32;
+    for b in text.bytes() {
+        n = n.wrapping_mul(10).wrapping_add(u32::from(b - b'0')); // WRAPPED
+    }
+    n
+}
+
+#[inline(never)]
+fn wrapped_twice(text: &str) -> u32 {
+    wrapped(text).wrapping_mul(2) // WRAPPED_TWICE
+}
+
+/// Two parts of a number, with bits between them that did not go in.
+#[inline(never)]
+fn apart(text: &str) -> u32 {
+    let n = number(text);
+    (n & 3) + (n >> 4 & 3) // APART
+}
+
+/// The comparison is not of the index.
+#[inline(never)]
+fn flagged(at: &usize, own: &u32, flag: &u32) -> u32 {
+    let of = black_box([7, *own, 9]);
+    let at = if *flag == 1 { 0 } else { *black_box(at) };
+    unsafe { *of.get_unchecked(at) * 3 } // FLAGGED
+}
+
+/// One of the entries is what the caller has.
+#[inline(never)]
+fn given(text: &str, own: u32) -> u32 {
+    let kind = number(text);
+    let of = [7, own, 9]; // GIVEN
+    of[kind as usize] + 1 // TAKEN
+}
+
+/// A function that needs no frame, and the array is in its caller's.
+#[inline(never)]
+unsafe fn leaf(of: *const u32, at: usize) -> u32 {
+    *of.add(at) + 1 // LEAF
+}
+
+#[inline(never)]
+fn caller(at: &usize, own: &u32) -> u32 {
+    let of = black_box([7, *own, 9]); // CALLER
+    let n = unsafe { leaf(of.as_ptr(), *black_box(at)) };
+    black_box(&of);
+    n
+}
+
+/// A letter that the caller has, and no text.
+#[inline(never)]
+fn letter(c: u8, by: u8) -> u8 {
+    (c - b'a' + by) % 25 + b'a' // LETTER
+}
+
+/// Two numbers that are digits as characters.
+#[inline(never)]
+fn less(a: u32, b: u32) -> u32 {
+    a - b // LESS
+}
+
+/// Eight characters are copied as one word, which is no number of the program's, and some bits of one of them are used.
+#[inline(never)]
+fn carried(text: &str) -> u32 {
+    let word = unsafe { std::ptr::read_unaligned(text.as_ptr() as *const u64) };
+    let own = black_box(word.to_ne_bytes());
+    u32::from(own[4] & 15) * 3 // CARRIED
 }
 
 #[inline(never)]
@@ -208,7 +324,8 @@ fn ringed(text: &str) -> u32 {
 #[inline(never)]
 fn scattered(at: &usize) -> u32 {
     static WORTH: [u32; 8] = [20, 21, 22, 23, 24, 25, 26, 27];
-    WORTH[(at.wrapping_mul(*at) >> 3) & 7] * 3 // SCATTERED
+    let at = *black_box(at);
+    WORTH[(at.wrapping_mul(at) >> 3) & 7] * 3 // SCATTERED
 }
 
 /// An array whose entries the code stores one by one.
@@ -249,6 +366,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let text = read(args.get(2).map_or("", String::as_str));
     let (byte, at, forty) = (black_box(51u8), black_box(13usize), black_box(40u32));
+    let (one, last, odd, flag) = (black_box(1usize), black_box(2usize), black_box(45u32), black_box(0u32));
     pause();
     match args[1].as_str() {
         "order" => check(order(&text), 5),
@@ -268,7 +386,21 @@ fn main() {
         "clock" => check(clock(&text), 5),
         "masked" => check(masked(&at), 5),
         "nibble" => check(nibble(&byte), 5),
+        "carried" => check(carried(&text), 5),
         "total" => check(total(&text), 5),
+        "rounded" => check(rounded(&text), 5),
+        "lowered" => check(lowered(&text), 5),
+        "raised" => check(raised(&text), 5),
+        "kept" => check(kept(&text, &odd), 5),
+        "cell" => check(cell(&text), 5),
+        "grid" => check(grid(&text), 5),
+        "millis" => check(millis(&text), 5),
+        "wrapped" => check(wrapped(&text), 5),
+        "wrappedtwice" => check(wrapped_twice(&text), 5),
+        "apart" => check(apart(&text), 7),
+        "given" => check(given(&text, black_box(40)), 5),
+        "flagged" => check(flagged(&last, &odd, &flag), 5),
+        "caller" => check(caller(&one, &odd), 5),
         "ringed" => check(ringed(&text), 5),
         "scattered" => check(scattered(&at), 5),
         "among" => check(among(&text, &forty), 5),
@@ -286,6 +418,8 @@ fn main() {
         "hours" => check(clock(black_box("12:34")), 5),
         "color" => check(hex(black_box("1f")), 5),
         "sum" => check(crossfoot(black_box("05")), 5),
+        "letter" => check(letter(b'y', 3).into(), 98),
+        "less" => check(less(black_box(50), black_box(48)), 5),
         "plan" => check(plan(black_box("1"), 4), 5),
         "dozen" => check(eightfold(black_box("12")), 5),
         mode => panic!("no such mode: {mode}"),

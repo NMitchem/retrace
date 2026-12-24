@@ -10,7 +10,7 @@ use std::ops::Range;
 use crate::a64::{decode, effective_address, lane_move, writes_back, Addr, Insn, Reg};
 use crate::bits::{holds, logical_immediate, low};
 use crate::explain::{computes_x, laid_out, Step};
-use crate::slice::{destination, memory_effect, names, result, sign_extended_width, width_of, written_otherwise, written_v, Effect};
+use crate::slice::{destination, memory_effect, Input, names, result, sign_extended_width, width_of, written_otherwise, written_v, Effect};
 
 /// How many steps are looked at, all in all, to say what the numbers of a trace are made of.
 const LOOKS: usize = 4_000_000;
@@ -18,12 +18,13 @@ const LOOKS: usize = 4_000_000;
 const DEPTH: usize = 24;
 /// How far above the stack pointer the stack can go.
 const STACK_MAX: u64 = 8 << 20;
-/// The most digits that a number of 64 bits has.
-const DIGITS: usize = 20;
+/// The most digits that a number has whose sum still fits: one that was read into too few bits can have more than any register holds.
+const DIGITS: usize = 36;
 
-/// Bytes of memory that have a number of a text: its digits, the first of them first, each with the step that loaded it. `neg`: the step had the number below 0.
+/// Bytes of memory that have a number of a text: its digits, the first of them first, each with the step that loaded it. `neg`: the step had the number below 0. `abs` is what
+/// the digits spell, of which a register that is too small has only the lowest bits.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Digits { pub neg: bool, pub abs: u64, pub of: Vec<(u64, usize)> }
+pub struct Digits { pub neg: bool, pub abs: u128, pub of: Vec<(u64, usize)> }
 
 /// What a register had: `own`, and each byte of memory so many times, and `cut`, some of the bits of a word of it. True of its lowest `bits`. `stack`: `own` is a place
 /// on the stack.
@@ -153,7 +154,7 @@ impl Sum {
             zeros += ten * zero;
             ten = ten.checked_mul(10)?;
         }
-        let abs = u64::try_from(self.value()? * sign).ok()?;
+        let abs = u128::try_from(self.value()? * sign).ok()?;
         (self.own == -zeros).then(|| Digits { neg, abs, of: each.iter().map(|&(addr, _, at, _)| (addr, at)).collect() })
     }
 
@@ -184,6 +185,16 @@ impl Place {
     pub fn at(&self) -> i128 { self.sum.own }
 }
 
+/// What the load of `input` read there, as a number, all of the bytes that it is in.
+pub fn read_by(steps: &[Step], input: &Input) -> Option<u64> {
+    let step = &steps[input.at];
+    let insn = decode(step.word);
+    let (Insn::Load { regs, .. }, to) = (&insn, effective_address(&insn, &step.x)?) else { return None };
+    let has = |(reg, by, size): (Reg, u64, u64)| match reg { Reg::X(r) if r != 31 && to + by <= input.addr && input.addr + input.size <= to + by + size => Some((r, to + by)), _ => None };
+    let (r, from) = laid_out(regs).into_iter().find_map(has)?;
+    Some(steps.get(input.at + 1)?.x[usize::from(r)] >> (8 * (input.addr - from)) & low(8 * input.size as u32))
+}
+
 /// What the registers and the memory of a window were made of.
 pub struct Reader<'a> { steps: &'a [Step], numbers: HashMap<usize, u64>, had: HashMap<(usize, u8), Option<Sum>>, looks: usize, depth: usize, far: Option<(usize, u8)> }
 
@@ -209,15 +220,28 @@ impl<'a> Reader<'a> {
     /// The number of a text that step `i` left in its register, all of it.
     pub fn left(&mut self, i: usize) -> Option<Digits> {
         let word = self.steps[i].word;
-        let r = destination(word)?;
-        self.ask(|reader| reader.register(i + 1, r)).filter(|sum| u64::from(sum.bits) >= 8 * width_of(word))?.digits()
+        self.held(i + 1, destination(word)?, width_of(word))
     }
 
-    /// The number of a text that is in the lowest `size` bytes of register `r` just before step `i`, and that they have all of.
+    /// The number of a text that is in the lowest `size` bytes of register `r` just before step `i`. They have all of it, or what a calculation in as many bits left of it: where a
+    /// register had more of it than they have, the number was in that one.
     pub fn held(&mut self, i: usize, r: u8, size: u64) -> Option<Digits> {
-        let (sum, bits) = (self.ask(|reader| reader.register(i, r))?, 8 * size as u32);
-        let value = sum.value()?;
-        (sum.bits >= bits && value >= -(1 << (bits - 1)) && value < 1 << bits).then(|| sum.digits()).flatten()
+        let bits = 8 * size as u32;
+        let sum = self.ask(|reader| reader.register(i, r)).filter(|sum| sum.bits >= bits)?;
+        let (digits, value) = (sum.digits()?, sum.value()?);
+        let fits = value >= -(1 << (bits - 1)) && value < 1 << bits;
+        let of: Vec<u64> = digits.of.iter().map(|d| d.0).collect();
+        ((fits || !self.had_number(&of, bits)) && self.is_one(&of)).then_some(digits)
+    }
+
+    /// Whether the digits at `of` are those of one number, where something lies between them: three after each such place, as in `1,234`, and no register had those three as a
+    /// number, as one has of the seconds and thousandths of `12,345`.
+    fn is_one(&self, of: &[u64]) -> bool { of.chunk_by(|a, b| a + 1 == *b).skip(1).all(|group| group.len() == 3 && !self.had_number(group, 0)) }
+
+    /// Whether one of the registers that were asked about had the number of the digits at `of`, in more than so many bits.
+    fn had_number(&self, of: &[u64], bits: u32) -> bool {
+        let is = |sum: &Sum| sum.bits > bits && sum.of.len() + sum.cut.len() == of.len() && sum.digits().is_some_and(|d| d.of.iter().map(|d| d.0).eq(of.iter().copied()));
+        self.had.values().flatten().any(is)
     }
 
     /// The address that the load at step `i` read.
@@ -260,9 +284,6 @@ impl<'a> Reader<'a> {
 
     /// The address in register `r` just before step `i`.
     pub fn pointer(&mut self, i: usize, r: u8) -> Option<Sum> { self.ask(|reader| reader.operand(i, r, 64)) }
-
-    /// Whether the code put a number of its own in the `size` bytes at `addr`, as they were just before step `i`.
-    pub fn is_the_codes(&mut self, i: usize, addr: u64, size: u64) -> bool { self.ask(|reader| reader.memory(i, addr, size, 0, i)).is_some_and(|sum| sum.is_own() && !sum.stack) }
 
     /// The lowest `own` bits of register `r`, which has `value`, extended to `width`.
     fn extended(&mut self, i: usize, r: u8, own: u32, value: u64, signed: bool, width: u32) -> Option<Sum> {
@@ -574,6 +595,7 @@ mod tests {
         // Zeros in front are digits, and what lies between is for the caller.
         assert_eq!(made("007", &[0, 1, 2]), Some(("7".into(), vec![0, 1, 2])));
         assert_eq!(made("1,234", &[0, 2, 3, 4]), Some(("1234".into(), vec![0, 2, 3, 4])));
+        assert_eq!([made("3,4", &[0, 2]), made("1,23", &[0, 2, 3]), made("1,2345", &[0, 2, 3, 4, 5])], [None, None, None]);
         // Fewer than the text has are the number that was read.
         assert_eq!(made("1234", &[0, 1]), Some(("12".into(), vec![0, 1])));
         // Not in the text's order, and one that is no digit.
@@ -672,6 +694,41 @@ mod tests {
         let add = [0x1100_054a /* add w10, w10, #1 */, sub(10, 10, 1)];
         let steps = |n: usize| ran(b"7", &[&read(&[0])[..], &add.repeat(n)].concat());
         assert_eq!([10, 5000].map(|n| steps(n).left()), [Some(("7".to_string(), vec![0])), Some(("7".to_string(), vec![0]))]);
+    }
+
+    #[test]
+    fn two_numbers_with_something_between_are_not_one() {
+        // w10 is the first number, w12 the second, and then w10 the first so many times, and the second added.
+        let two = |text: &str, at: &[u32], times: u32| {
+            let second: Vec<u32> = [mov(12, 0)].into_iter().chain(at.iter().flat_map(|&at| [ldrb(8, at), sub(8, 8, 48), madd(12, 12, 9, 8)])).collect();
+            ran(text.as_bytes(), &[&read(&[0, 1])[..], &second, &[mov(13, times), madd(10, 10, 13, 12)]].concat()).left()
+        };
+        // Read digit by digit it is one, and no register had 345.
+        assert_eq!(ran(b"12,345", &read(&[0, 1, 3, 4, 5])).left(), Some(("12345".into(), vec![0, 1, 3, 4, 5])));
+        assert_eq!(two("12,345", &[3, 4, 5], 1000), None);
+        assert_eq!(two("12 30", &[3, 4], 100), None);
+        // With nothing between them no more is known.
+        assert_eq!(two("1230", &[2, 3], 100), Some(("1230".into(), vec![0, 1, 2, 3])));
+    }
+
+    #[test]
+    fn a_number_that_went_over_its_register_is_the_one_that_is_left_of_it() {
+        let text = b"5000000000";
+        let all: Vec<u32> = (0..10).collect();
+        // What the digits spell; the register has 705032704.
+        let r = ran(text, &read(&all));
+        assert_eq!((r.left().map(|(n, _)| n), r.steps[r.steps.len() - 1].x[10]), (Some("5000000000".into()), 705_032_704));
+        assert_eq!(Reader::new(&r.steps).held(r.steps.len() - 1, 10, 4).map(|d| d.abs), Some(5_000_000_000));
+        // The lowest byte of that is one of it, and not of the text's.
+        assert_eq!(Reader::new(&r.steps).held(r.steps.len() - 1, 10, 1), None);
+        // Read into 64 bits (the same instructions with their first bit set), all of it was there before it was cut.
+        let long: Vec<u32> = read(&all).into_iter().map(|w| if w >> 24 & 0x1f == 0b1_1011 { w | 1 << 31 } else { w }).collect();
+        assert_eq!(ran(text, &long).left().map(|(n, _)| n), Some("5000000000".into()));
+        let cut = ran(text, &[&long[..], &[0x2a0a_03ea /* mov w10, w10 */]].concat());
+        assert_eq!((cut.left(), cut.steps[cut.steps.len() - 1].x[10]), (None, 705_032_704));
+        // And more digits than 64 bits hold.
+        let long: Vec<u32> = read(&(0..20).collect::<Vec<_>>()).into_iter().map(|w| if w >> 24 & 0x1f == 0b1_1011 { w | 1 << 31 } else { w }).collect();
+        assert_eq!(ran(b"99999999999999999999", &long).left().map(|(n, _)| n), Some("99999999999999999999".into()));
     }
 
     #[test]

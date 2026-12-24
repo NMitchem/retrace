@@ -276,12 +276,13 @@ enum Address {
     Pointer,
 }
 
-/// What chose an entry of a table, with the bytes that each lies in.
-type Chosen = Vec<(Input, Vec<u8>)>;
+/// An entry of a table or of an array in a frame among the inputs, and what is known of it. `of`: what chose it, each with the bytes that it lies in. `untold`: something in
+/// memory did, and that is not all of it.
+struct Chosen { input: Input, of: Vec<(Input, Vec<u8>)>, untold: bool, array: Option<Array> }
 
 /// An entry of a table in the code that went into a number: the load of it, and what chose it, which did not. `of`: the memory that its index came from, however many
-/// tables that went through. None where the code counted up to it, or had the index too. `told`: that is all that its address was made of.
-struct Entry { input: Input, of: Vec<Input>, told: bool }
+/// tables that went through. None where the code counted up to it, or had the index too. `told`: that is all that its address was made of. `array`: it is one of an array in a frame.
+struct Entry { input: Input, of: Vec<Input>, told: bool, array: Option<Array> }
 
 /// A trace with each of its inputs settled: `inputs` are memory that something wrote (or that a pointer led to), with the bytes each load read, and the entries of tables
 /// that such memory chose.
@@ -295,8 +296,8 @@ struct Settled {
     words: Vec<(Source, Word)>,
     /// The inputs of the trace that came from `inputs`: those, and the entries of tables whose index did.
     through: Vec<Input>,
-    /// The entries among `inputs`, each with what chose it and the bytes which that lies in.
-    chosen: Vec<(Input, Chosen)>,
+    /// The entries among `inputs`.
+    chosen: Vec<Chosen>,
     /// The numbers and the text that were loaded from the code's own data, and the text that chose one of them, with their bytes.
     loaded: Vec<(Input, Vec<u8>)>,
     /// The value is an entry of a table in the code, which the load at this step read.
@@ -312,9 +313,6 @@ struct Settled {
     hidden: bool,
     /// What chose an entry and is some of the bits of a word: that word, its address and its bytes.
     wider: Vec<(Input, Word, u64, Vec<u8>)>,
-    /// The entries whose index nothing says, and those of arrays in a frame.
-    untold: Vec<Input>,
-    arrays: Vec<(Input, Array)>,
     /// The bytes that the value is, the highest first, where they lay in memory in another order (`slice::turned`).
     turned: Vec<Given>,
 }
@@ -334,26 +332,23 @@ impl Settled {
     /// The number of a text that `input` stands for.
     fn number(&self, input: &Input) -> Option<&Number> { self.numbers.iter().find(|n| n.input == *input) }
 
-    /// What chose `input`, where that is an entry of a table in the code.
-    fn chosen_by(&self, input: &Input) -> Option<&Chosen> { self.chosen.iter().find(|(i, _)| i == input).map(|(_, of)| of) }
-
-    /// The array in a frame that `input` is an entry of.
-    fn array(&self, input: &Input) -> Option<&Array> { self.arrays.iter().find(|(i, _)| i == input).map(|(_, array)| array) }
+    /// What is known of `input`, where that is an entry of a table or an array.
+    fn entry(&self, input: &Input) -> Option<&Chosen> { self.chosen.iter().find(|e| e.input == *input) }
 
     /// Whether `input` is an entry that the code has: what chose it is then all that can be followed.
-    fn is_the_codes(&self, input: &Input) -> bool { self.chosen_by(input).is_some() && !matches!(self.array(input), Some(Array::Values { .. })) }
+    fn is_the_codes(&self, input: &Input) -> bool { self.entry(input).is_some_and(|e| !matches!(e.array, Some(Array::Value { .. }))) }
 
     /// Whether every input is a number of a text that the code has, or an entry of a table that nothing but such a number chose.
     fn is_of_the_codes_text(&self) -> bool {
         let text = |i: &Input| self.number(i).is_some_and(|n| n.code);
-        let entry = |i: &Input| self.is_the_codes(i) && self.chosen_by(i).is_some_and(|of| of.iter().all(|(i, _)| text(i)));
+        let entry = |i: &Input| self.is_the_codes(i) && self.entry(i).is_some_and(|e| e.of.iter().all(|(i, _)| text(i)));
         !self.inputs.is_empty() && self.inputs.iter().all(|(i, _)| text(i) || entry(i))
     }
 
     /// The memory that the value came from, and that the entries of tables were chosen by, with its bytes.
     fn memory_inputs(&self) -> Vec<(Input, Vec<u8>)> {
         let itself = self.inputs.iter().filter(|(i, _)| !self.is_the_codes(i)).cloned();
-        let mut all: Vec<(Input, Vec<u8>)> = itself.chain(self.chosen.iter().flat_map(|(_, of)| of).map(|(i, there)| (*i, i.value(there.clone())))).collect();
+        let mut all: Vec<(Input, Vec<u8>)> = itself.chain(self.chosen.iter().flat_map(|e| &e.of).map(|(i, there)| (*i, i.value(there.clone())))).collect();
         all.sort_by_key(|(i, _)| (i.at, i.addr, i.cut));
         // Memory that was read twice is listed once, as it is in a trace.
         let mut seen: Vec<Input> = Vec::new();
@@ -371,8 +366,8 @@ impl Settled {
 
     /// On with what chose the entries of tables that a number was made of, where that is all it had from memory: a wrong index is as often the fault as a wrong entry.
     fn to_the_index(&self, exec: &mut Exec, w: &Window, f: &mut Followed, went: &mut Went) -> Turn {
-        let (Some((index, there)), [_]) = (self.chosen.first().and_then(|(_, of)| of.first()), self.memory_inputs().as_slice()) else { return Turn::End };
-        if !self.untold.is_empty() { return Turn::End; }
+        let (Some((index, there)), [_]) = (self.chosen.first().and_then(|e| e.of.first()), self.memory_inputs().as_slice()) else { return Turn::End };
+        if self.chosen.iter().any(|e| e.untold) { return Turn::End; }
         if let Some(number) = self.number(index) { return exec.on_to_the_text(w, number, f, went); }
         went.named = None;
         // The program had the word, and took the index out of it.
@@ -431,7 +426,7 @@ impl Settled {
         let shown = |g: Given| match g.source {
             // Its sign is the expected number's.
             _ if g.expected => g,
-            Source::Memory(input) if self.number(&input).is_some() => Given { shown: self.number(&input).map(Number::shown).unwrap_or_default(), ..g },
+            Source::Memory(input) if self.number(&input).is_some() => Given { shown: self.number(&input).map(|n| n.shown(f.signed_as(n.word.len()))).unwrap_or_default(), ..g },
             Source::Memory(input) if !f.is_text() => Given { shown: made::show(&g.bytes, self.sign_of(steps, &input, f).or(self.word(&g).map(|_| false)), input.float, false), ..g },
             Source::Constant { at, .. } if !f.is_text() && f.what != What::Float && !self.constants.iter().any(|c| c.at == at && c.float) => {
                 let told = slice::signed_by(steps, &self.trace, at, &self.origin(steps, &g), false);
@@ -1020,9 +1015,14 @@ impl Exec {
                 }
                 let (end, size) = (w.k(input.at) + 1, number.word.len() as u64);
                 let Some(reg) = slice::destination(w.steps[input.at].word) else { return Ok(Turn::End) };
-                *f = Followed { expected: f.expected.filter(|_| number.part().is_none()), ..Followed::number(number.word, Some(number.num.neg), false) };
+                *f = Followed { expected: f.expected.filter(|_| number.part().is_none()), ..Followed::number(number.word.clone(), Some(number.num.neg), false) };
                 let of = self.settle(&mut w, end, Live { reg: Reg::X(reg), lo: 0, hi: size }, f)?;
-                if of.itself.is_none() { Ok(Turn::End) } else { self.tell(w, end, of, f, went, out) }
+                if of.itself.is_some() { return self.tell(w, end, of, f, went, out); }
+                // The step has the number, and nothing more is known of how.
+                let at = self.place(&w, end - 1)?;
+                line(out, format_args!("retrace:   parsed from the text {:?}{}", number.text, at.within("in")))?;
+                self.step(went, "parsed", vec![("text", J::Str(number.text.clone())), ("address", hex(number.input.addr))], &w, &at, vec![]);
+                Ok(self.on_to_the_text(&w, &number, f, went))
             }
             Made::Same(input) if s.is_the_codes(&input) => self.say(&w, w.k(input.at), "table", s.bases.get(&input.at), None, false, f, went, out),
             Made::Same(input) => {
@@ -1054,7 +1054,7 @@ impl Exec {
                 self.step(went, "parsed", vec![("text", J::Str(text.clone())), ("address", hex(addr))], &w, &at, lines);
                 let Some((i, num, place)) = made::digit_to_follow(text.as_bytes(), made::byte_to_follow(&text, f.expected.as_ref())) else { return Ok(Turn::End) };
                 // Of a number with something between its digits nothing says how it was written.
-                let digit = Some((num, place)).filter(|_| s.itself.is_none() || Value::Number { num, size: f.size(), signed: f.signed } == f.value());
+                let digit = Some((num, place)).filter(|_| numbers::is_plain(&text));
                 let byte = addr + i as u64;
                 // Text that the code has was written by nothing.
                 let Some((input, _)) = s.memory_inputs().into_iter().find(|(i, _)| i.addr <= byte && byte < i.addr + i.size) else { return Ok(Turn::End) };
@@ -1089,7 +1089,7 @@ impl Exec {
                 if let Some(end) = self.one_more(went, out)? { return Ok(end); }
                 let at = self.place(&w, w.k(made))?;
                 let (said, input) = self.input(&w, &s, &given)?;
-                let entry = matches!(given.source, Source::Memory(i) if s.chosen_by(&i).is_some());
+                let entry = matches!(given.source, Source::Memory(i) if s.entry(&i).is_some());
                 // A byte that can be a character is said to be one of memory's, with its place.
                 let byte = said.starts_with("the byte ");
                 let shown = if byte { "the byte " } else { "" };
@@ -1279,14 +1279,14 @@ impl Exec {
             Source::Memory(i) => {
                 v.splice(0..0, [("address", hex(i.addr)), ("size", J::UInt(i.size))]);
                 v.extend(s.number(&i).map(|number| ("text", J::Str(number.text.clone()))));
-                if let Some(of) = s.chosen_by(&i) {
-                    let home = match s.array(&i) {
+                if let Some(entry) = s.entry(&i) {
+                    let home = match &entry.array {
                         Some(Array::Copied { of }) => Home { of: of.clone(), read: self.place_in_code(w, w.k(i.at))? },
                         _ => self.home(w, w.k(i.at), s.bases.get(&i.at))?,
                     };
-                    let of = if s.untold.contains(&i) { &Vec::new() } else { of };
+                    let of = if entry.untold { &Vec::new() } else { &entry.of };
                     let part = |i: &Input| s.number(i).map_or_else(|| s.wider.iter().find(|(of, ..)| of == i).map(|(_, word, ..)| word.clone()), Number::part);
-                    let shown = |i: &Input, there: &Vec<u8>| s.number(i).map_or_else(|| made::show(&i.value(there.clone()), i.cut.map(|_| false), i.float, false), Number::shown);
+                    let shown = |i: &Input, there: &Vec<u8>| s.number(i).map_or_else(|| made::show(&i.value(there.clone()), i.cut.map(|_| false), i.float, false), |n| n.shown(None));
                     let of: Vec<(String, &Input)> = of.iter().map(|(i, there)| (shown(i, there), i)).collect();
                     let index = |(shown, i): &(String, &Input)| {
                         let word = part(i).map_or(String::new(), |word| format!(", {}", word.said()));
@@ -1297,20 +1297,19 @@ impl Exec {
                         }
                     };
                     let said = match of.as_slice() {
-                        [] if s.untold.contains(&i) => " that a value in memory chose".to_string(),
+                        [] if entry.untold => " that a value in memory chose".to_string(),
                         [] => String::new(),
                         few if few.len() <= 2 => format!(", chosen by {}", few.iter().map(index).collect::<Vec<_>>().join(" and ")),
                         many => format!(", chosen by {} values in memory", many.len()),
                     };
-                    let array = s.array(&i).filter(|array| !matches!(array, Array::Copied { .. }));
+                    let array = entry.array.as_ref().filter(|array| !matches!(array, Array::Copied { .. }));
                     v.push((if array.is_some() { "array" } else { "table" }, J::Bool(true)));
                     v.push(("chosen_by", J::Arr(of.iter().map(|(shown, i)| J::Obj([("address", hex(i.addr)), ("size", J::UInt(i.size))].into_iter().chain(value_of(shown)).chain(of_word(part(i).as_ref())).chain(s.number(i).map(|number| ("text", J::Str(number.text.clone())))).collect())).collect())));
-                    if s.untold.contains(&i) { v.push(("chosen_by_memory", J::Bool(true))); }
-                    if let Some(Array::Constants { of } | Array::Values { of }) = array {
-                        let constants = matches!(array, Some(Array::Constants { .. }));
-                        v.extend([("constants", J::Bool(constants)), ("function", of.as_ref().map_or(J::Null, |of| J::Str(of.clone())))]);
+                    if entry.untold { v.push(("chosen_by_memory", J::Bool(true))); }
+                    if let Some(Array::Constant { of } | Array::Value { of }) = array {
+                        v.push(("function", of.as_ref().map_or(J::Null, |of| J::Str(of.clone()))));
                         let of = of.as_ref().map_or(String::new(), |of| format!(" in {of}"));
-                        return Ok((format!("{}{}, an entry of an array{}{of}{said}", given.shown, s.notes(given), if constants { " of constants" } else { "" }), J::Obj(v)));
+                        return Ok((format!("{}{}, an entry of an array{of}{said}", given.shown, s.notes(given)), J::Obj(v)));
                     }
                     v.extend(home.fields());
                     // What the entry is a part of comes first, as it is said of the entry and not of its index.
@@ -1643,7 +1642,7 @@ impl Exec {
                 if numbers.is_empty() && numbers.itself.is_none() { self.is_a_number(w, end, live, f, numbers)?; }
                 if numbers.itself.is_none() && (self.more_numbers(w, &trace, numbers)? || self.more_arrays(w, &trace, f, numbers)?) { continue; }
             }
-            let mut s = Settled { hidden: false, numbers: vec![], itself: numbers.as_ref().and_then(|numbers| numbers.itself.clone()), wider: vec![], untold: vec![], arrays: vec![], inputs: vec![], there: vec![], constants: vec![], words: vec![], through: vec![], table: None, chosen: vec![], loaded: vec![], bases: HashMap::new(), blocks: HashSet::new(), turned: vec![], trace: trace.clone() };
+            let mut s = Settled { hidden: false, numbers: vec![], itself: numbers.as_ref().and_then(|numbers| numbers.itself.clone()), wider: vec![], inputs: vec![], there: vec![], constants: vec![], words: vec![], through: vec![], table: None, chosen: vec![], loaded: vec![], bases: HashMap::new(), blocks: HashSet::new(), turned: vec![], trace: trace.clone() };
             if trace.end != End::Done { return Ok(s); }
             let mut words = Self::words_of(w, &trace);
             let k0 = w.k0;
@@ -1652,6 +1651,7 @@ impl Exec {
             let mut seen: Vec<Input> = todo.clone();
             // The numbers of a text that the traces ended at.
             let mut given: Vec<Number> = numbers.as_ref().map(|numbers| numbers.of(w, &mut trace)).unwrap_or_default();
+            for n in &mut given { n.widen(&w.steps, &trace); }
             let (mut memory, mut literals, mut entries) = (Vec::new(), Vec::new(), Vec::new());
             // Of a number: the entries of tables with what their addresses were made of, and those that a comparison chose.
             let (mut chosen, mut by_comparison) = (Vec::<Entry>::new(), Vec::<Trace>::new());
@@ -1667,8 +1667,7 @@ impl Exec {
                 if let Some((array, pointer)) = &array {
                     // Where the array is chose none of its entries.
                     address.inputs.retain(|i| Some(i.addr) != *pointer);
-                    if matches!(array, Array::Values { .. }) { memory.push(input); }
-                    s.arrays.push((input, array.clone()));
+                    if matches!(array, Array::Value { .. }) { memory.push(input); }
                     // How it was filled says what it is, and not what its address was made of.
                 } else if what == Address::Pointer || !self.unwritten(w, load, input.addr, input.size)? { memory.push(input); continue; }
                 if array.is_none() && what == Address::Literal && input.size <= 8 { s.bases.insert(input.at, address.bases); literals.push(input); continue; }
@@ -1687,9 +1686,12 @@ impl Exec {
                     s.bases.insert(input.at, address.bases.clone());
                     for i in &address.inputs { if !seen.contains(i) { seen.push(*i); todo.push(*i); } }
                     words.extend(Self::words_of(w, &address));
-                    let index = numbers.as_ref().map(|numbers| numbers.of(w, &mut address)).unwrap_or_default();
+                    let mut index = numbers.as_ref().map(|numbers| numbers.of(w, &mut address)).unwrap_or_default();
                     let told = is_chosen_by(w, &self.in_the_code(w.n), input.at, &address, &address.inputs, &index, numbers.as_ref());
-                    chosen.push(Entry { input, told, of: address.inputs.iter().copied().chain(index.iter().filter(|n| !n.optimised).map(|n| n.input)).collect() });
+                    for n in &mut index { n.widen(&w.steps, &address); }
+                    // In the order in which they were read.
+                    index.sort_by_key(|n| n.digits[0].1);
+                    chosen.push(Entry { input, told, array: array.map(|(array, _)| array), of: address.inputs.iter().copied().chain(index.iter().filter(|n| !n.optimised).map(|n| n.input)).collect() });
                     for n in index { if !given.iter().any(|g| g.input == n.input) { given.push(n); } }
                     if !address.compared.is_empty() { by_comparison.push(address); }
                     continue;
@@ -1722,9 +1724,8 @@ impl Exec {
             texts.retain(|i| !literals.contains(i));
             chosen.retain(|e| trace.inputs.contains(&e.input));
             for e in &mut chosen { e.of.retain(|i| indices.contains(i) || is_given(i)); }
-            let (by_memory, by_code): (Vec<Entry>, Vec<Entry>) = chosen.into_iter().partition(|e| !e.of.is_empty() || e.input.size > 8 || s.array(&e.input).is_some());
+            let (by_memory, by_code): (Vec<Entry>, Vec<Entry>) = chosen.into_iter().partition(|e| !e.of.is_empty() || e.input.size > 8 || e.array.is_some());
             for e in &by_memory { if !memory.contains(&e.input) { memory.push(e.input); } }
-            s.untold = by_memory.iter().filter(|e| !e.told && !e.of.is_empty()).map(|e| e.input).collect();
             literals.extend(by_code.iter().map(|e| e.input));
             // Nothing in memory chose those, and the answer of a comparison can have.
             for address in by_comparison.iter().filter(|_| !by_code.is_empty()) {
@@ -1745,7 +1746,7 @@ impl Exec {
                 let there = self.read_there(w, &asked.iter().map(|i| (w.k(i.at), i.addr, i.size)).collect::<Vec<_>>())?;
                 let read: Vec<(Input, Vec<u8>)> = asked.into_iter().zip(there).collect();
                 let index = |e: &Entry| read.iter().cloned().chain(given.iter().map(|n| (n.input, n.word.clone()))).filter(|(i, _)| e.of.contains(i)).collect();
-                s.chosen = by_memory.iter().map(|e| (e.input, index(e))).collect();
+                s.chosen = by_memory.iter().map(|e| Chosen { input: e.input, of: index(e), untold: !e.told && !e.of.is_empty(), array: e.array.clone() }).collect();
                 s.loaded = literals.iter().zip(&bytes[memory.len()..]).map(|(i, bytes)| (*i, i.value(bytes.clone()))).chain(read.into_iter().filter(|(i, _)| texts.contains(i)).map(|(i, there)| (i, i.value(there)))).collect();
             }
             for ((i, (addr, size, float)), word) in words.iter().zip(bytes.split_off(memory.len() + literals.len())) {
@@ -1803,6 +1804,8 @@ impl Exec {
                 if !made::le(&there).is_some_and(|number| slice::cleared_below(&w.steps, &s.trace, input.at, (number, input.size), cut.first)) { continue; }
                 let all = Input { cut: None, ..input };
                 s.inputs[n] = (all, there);
+                // What is known of an entry is known of all of it.
+                for e in &mut s.chosen { if e.input == input { e.input = all; } }
                 for i in s.trace.inputs.iter_mut().chain(&mut s.through) { if *i == input { *i = all; } }
                 s.words.retain(|(source, _)| *source != Source::Memory(input));
                 // It can have been a part of a word itself.

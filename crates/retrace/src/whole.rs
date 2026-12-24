@@ -8,6 +8,7 @@ use std::collections::HashMap;
 
 use crate::bits::{self, low};
 use crate::explain::Step;
+use crate::parsed::read_by;
 use crate::slice::{arithmetic, by_the_code, constants, destination, known_near, result, trace_bits, Constant, Trace};
 
 /// What an instruction does with numbers that no trace lists.
@@ -42,7 +43,7 @@ pub fn is_whole(steps: &[Step], trace: &Trace, listed: &[u64], zero: bool) -> bo
             Own::Factor => return false,
             own => own,
         };
-        if is_a_character(steps, i, listed) { return false; }
+        if is_a_character(steps, trace, i, listed) { return false; }
         if own == Own::Number && changed(steps, trace, i) {
             let times = ran.entry(steps[i].pc).or_default();
             *times += 1;
@@ -108,13 +109,16 @@ fn left_out(steps: &[Step], trace: &Trace, i: usize) -> Option<Vec<(u8, u64)>> {
 }
 
 /// Whether the step made its number of a character of a text, as `'7' - '0'`, and as 10 of the `a` of a hex number and 0 of that of an alphabet: a list with 55 in it
-/// says neither what the text was nor that it was one. Either operand can be the character: a build without optimisation adds 208 to a byte from a register.
-fn is_a_character(steps: &[Step], i: usize, listed: &[u64]) -> bool {
+/// says neither what the text was nor that it was one. Either operand can be the character: a build without optimisation adds 208 to a byte from a register. It is one of a text
+/// where it was read from there: the `'y'` that a function was given is a number like the others, and so are the 50 and the 48 of `50 - 48`. A digit is one as well where the
+/// instruction itself has the 48.
+fn is_a_character(steps: &[Step], trace: &Trace, i: usize, listed: &[u64]) -> bool {
     let Some(made) = result(steps, i).map(|n| n as u8) else { return false };
     [5, 16].iter().map(|at| (steps[i].word >> at & 31) as usize).filter(|&r| r != 31).any(|r| {
         let c = steps[i].x[r] as u8;
         let from: &[u8] = match c { b'0'..=b'9' => b"0", b'a'..=b'z' => &[b'a', b'a' - 10], b'A'..=b'Z' => &[b'A', b'A' - 10], _ => &[] };
-        listed.contains(&c.into()) && from.iter().any(|from| c - from == made)
+        let read = || c.is_ascii_digit() && steps[i].word >> 24 & 0x1f == 0b1_0001 || trace.inputs.iter().any(|i| i.size == 1 && read_by(steps, i) == Some(c.into()));
+        listed.contains(&c.into()) && from.iter().any(|from| c - from == made) && read()
     })
 }
 
@@ -191,6 +195,9 @@ mod tests {
     fn a_character_of_a_number_is_none() {
         // mov w8, #55; sub w0, w8, #48: '7' - '0'; and of 58, which is no digit
         assert_eq!([55, 58].map(|c| whole(&[(0, mov(8, c), Some((8, c.into()))), (4, 0x5100_c100, Some((0, u64::from(c) - 48)))]).1), [false, true]);
+        // mov w8, #50; mov w9, #48; sub w0, w8, w9: two numbers; and mov w8, #121; sub w0, w8, #97, of a letter that is in no text
+        assert_eq!(whole(&[(0, mov(8, 50), Some((8, 50))), (4, mov(9, 48), Some((9, 48))), (8, 0x4b09_0100, Some((0, 2)))]), (vec![50, 48], true));
+        assert_eq!(whole(&[(0, mov(8, 121), Some((8, 121))), (4, 0x5101_8500, Some((0, 24)))]), (vec![121], true));
     }
 
     #[test]

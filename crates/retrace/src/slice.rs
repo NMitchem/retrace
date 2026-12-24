@@ -1958,7 +1958,7 @@ fn beside_in(steps: &[Step], at: usize, reg: u8, (lower, upper): (u64, u64), dep
     let by_code = up.inputs.is_empty() && up.others.is_empty();
     if by_code && steps[at].x[usize::from(reg)] & upper == 0 { return Beside::Same; }
     // A constant can lie beside a number, and one instruction can have calculated both of constants.
-    let calculated = low.trail.first() == up.trail.first() && up.trail.first().is_some_and(|&i| calculates(steps[i].word));
+    let calculated = low.trail.first() == up.trail.first() && up.trail.first().is_some_and(|&i| adds_up_long(steps[i].word));
     if by_code && !calculated { return Beside::Read; }
     if copies_the_last(steps, &up, &last) { return Beside::Same; }
     // `n << 8` in `(n << 8) - (n << 1)` has zeros of the code below bits of the number itself.
@@ -1997,7 +1997,7 @@ fn beside_in(steps: &[Step], at: usize, reg: u8, (lower, upper): (u64, u64), dep
     };
     match over.iter().map(each).max().unwrap_or(Beside::Same) {
         // What was read as 8 bytes and calculated with as such is one number.
-        Beside::Read if calculates(steps[i].word) => Beside::Same,
+        Beside::Read if adds_up_long(steps[i].word) => Beside::Same,
         // `movk` put bits of its own there.
         Beside::Same if up.fixed.contains(&i) => Beside::Read,
         worst => worst,
@@ -2049,11 +2049,28 @@ pub fn cleared_below(steps: &[Step], trace: &Trace, load: usize, (n, size): (u64
     })
 }
 
+/// Whether a sum, a product or a quotient on the way of the value had all of the number `n`, which the step `at` made or loaded, in a register: that is what it calculated with,
+/// however few of its bits went on. The number has `size` bytes, and copies of its last bit can lie above those: `mov w0, #-51` for a byte of 205.
+pub fn calculated_with(steps: &[Step], trace: &Trace, at: usize, (n, size): (u64, u64)) -> bool {
+    let own = byte_mask(size);
+    let is = |v: u64, all: u64| v == n || n & (own ^ own >> 1) != 0 && v == (n | !own) & all;
+    trace.trail.iter().filter(|&&i| i > at && calculates(steps[i].word)).any(|&i| {
+        let (step, all) = (&steps[i], low(8 * width_of(steps[i].word) as u32));
+        sources(step.word, step.nzcv).is_some_and(|of| of.into_iter().any(|r| r != 31 && is(step.x[usize::from(r)] & all, all) && {
+            let t = trace_bits(steps, i, r, all);
+            t.trail.contains(&at) || t.inputs.iter().any(|input| input.at == at)
+        }))
+    })
+}
+
 /// Whether the word is a sum, a product, a quotient or a shift by a register.
 pub(crate) fn adds_up(word: u32) -> bool { matches!(word >> 24 & 0x1f, 0b1_0001 | 0b0_1011 | 0b1_1011) || word & 0x5fe0_0000 == 0x1ac0_0000 }
 
-/// The same in 8 bytes, which a compiler has only for a number of as many.
-fn calculates(word: u32) -> bool { word >> 31 == 1 && adds_up(word) }
+/// The same without the shift.
+pub fn calculates(word: u32) -> bool { adds_up(word) && word & 0x5fe0_f000 != 0x1ac0_2000 }
+
+/// Whether the word is a sum, a product, a quotient or a shift by a register in 8 bytes, which a compiler has only for a number of as many.
+fn adds_up_long(word: u32) -> bool { word >> 31 == 1 && adds_up(word) }
 
 /// How many of the `most` bytes from byte `lo` of `reg` on, just before step `at`, a number is in that `holds` says a size holds: the fewest that do, whose
 /// bits are its own, and those above that can be of one number with them (`one_with`). `None` where no size does.

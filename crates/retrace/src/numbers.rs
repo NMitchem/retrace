@@ -11,16 +11,13 @@ use std::ops::Range;
 
 use super::*;
 use crate::a64::effective_address;
-use crate::parsed::{Digits, Reader};
+use crate::parsed::{read_by, Digits, Reader};
 use crate::slice::Ends;
 
 /// What can stand between the digits of a number: `1,234`, `1_234`.
 const BETWEEN: &[u8] = b",_' ";
 /// The longest text that a number has here.
 const TEXT_MAX: u64 = 40;
-/// How many steps before an entry is read its index is compared with the number of entries, and how many of those are asked about.
-const BOUND_STEPS: usize = 64;
-const ENTRIES_MAX: u64 = 256;
 /// Of how many entries of an array that was filled before the window it is searched for what wrote them.
 const SEARCHES_MAX: usize = 2;
 
@@ -34,10 +31,10 @@ pub(super) struct Number { pub input: Input, pub num: Num, pub text: String, pub
 #[derive(Clone)]
 struct Had { digits: Digits, addr: u64, text: String, code: bool, optimised: bool }
 
-/// How an array in a frame was filled: `Copied` from a table in the code, whose address was made at `of`, with constants alone, or with anything else, `of` then being the
-/// function whose frame has it, or that filled it. `None` where that is not known.
+/// How an entry of an array in a frame came there: `Copied` with the others from a table in the code, whose address was made at `of`, as a constant of the function that stored it,
+/// or as anything else, `of` then being the function whose frame has the array, or that filled it. `None` where that is not known.
 #[derive(Clone)]
-pub(super) enum Array { Copied { of: Option<Place> }, Constants { of: Option<String> }, Values { of: Option<String> } }
+pub(super) enum Array { Copied { of: Option<Place> }, Constant { of: Option<String> }, Value { of: Option<String> } }
 
 /// What is known of an array. Of one that was filled before the window: how many searches it took, and an entry that was copied from a table in the code, with where from and
 /// with what `Array::Copied` says of it. And what that is by the steps that made the table's address, as each entry of one copy has the same.
@@ -67,14 +64,34 @@ impl Number {
         self.input.cut.filter(|bits| !whole(*bits)).and_then(|bits| Word::new(&self.word, bits, Some(self.num.neg), false))
     }
 
-    /// The bits of it that did, as a number.
-    pub fn shown(&self) -> String {
-        if self.part().is_none() { self.num.text() } else { made::show(&self.input.value(self.word.clone()), Some(false), false, false) }
+    /// The bits of it that did, as a number: with its sign where the text has none, and `signed` says whether there is one (`made::show`).
+    pub fn shown(&self, signed: Option<bool>) -> String {
+        if self.part().is_some() { return made::show(&self.input.value(self.word.clone()), Some(false), false, false); }
+        if self.num.neg { self.num.text() } else { made::show(&self.word, signed, false, false) }
+    }
+
+    /// All of it where a step of `trace` calculated with that, and only what came of it lost some of the bits: 13 in `13 & !7` and in `(13 + 7) & !7`.
+    pub fn widen(&mut self, steps: &[Step], trace: &Trace) {
+        let (Some(cut), Some(n), size) = (self.input.cut, made::le(&self.word), self.word.len() as u64) else { return };
+        // What lies above those bits is nothing, or they reach up to it.
+        let is_upper = cut.first > 0 && (u64::from(cut.first + cut.width) == 8 * size || n.checked_shr(cut.first + cut.width).unwrap_or(0) == 0);
+        let cleared = is_upper && slice::cleared_below(steps, trace, self.input.at, (n, size), cut.first);
+        let is_bytes = cut.first.is_multiple_of(8) && cut.width.is_multiple_of(8);
+        if cleared || !is_bytes && slice::calculated_with(steps, trace, self.input.at, (n, size)) { self.input.cut = Some(all_of(&self.word)); }
     }
 
     /// What is said after its value and the word that it is a part of.
     pub fn said(&self) -> String { format!(", parsed from the text {:?} ({})", self.text, at_place(self.input.size, self.input.addr)) }
 }
+
+/// All the bits of the number in `word`.
+fn all_of(word: &[u8]) -> Bits { Bits { first: 0, width: 8 * word.len() as u32 } }
+
+/// The `bits` of the number in `word` that went into a value, or all of it where they do not lie side by side: what they are together was no number of the program's.
+fn one_part(bits: u64, word: &[u8]) -> Bits { Some(Bits::of(bits)).filter(|part| part.mask() == bits).unwrap_or(all_of(word)) }
+
+/// Whether nothing stands between the digits of the number that `text` has.
+pub(super) fn is_plain(text: &str) -> bool { !text.bytes().any(|b| BETWEEN.contains(&b)) }
 
 /// `4 bytes at 0x1000`, `1 byte at 0x1000`.
 pub(super) fn at_place(size: u64, addr: u64) -> String { format!("{size} byte{} at {addr:#x}", if size == 1 { "" } else { "s" }) }
@@ -104,9 +121,9 @@ impl Numbers {
             let m = &found[i];
             let whole = [m, &n].iter().any(|n| n.part().is_none());
             let bits = |n: &Number| n.input.cut.map_or(u64::MAX, |bits| bits.mask());
-            let both = Bits::of(bits(m) | bits(&n));
+            let both = one_part(bits(m) | bits(&n), &n.word);
             if m.input.at < n.input.at { n = m.clone(); }
-            n.input.cut = Some(if whole { Bits { first: 0, width: 8 * n.word.len() as u32 } } else { both });
+            n.input.cut = Some(if whole { all_of(&n.word) } else { both });
             found[i] = n;
         }
         trace.numbers.retain(|t| found.iter().any(|n| n.input.at == t.at));
@@ -119,11 +136,12 @@ impl Numbers {
             let size = slice::width_of(w.steps[t.at].word);
             let word = slice::result(&w.steps, t.at)?.to_le_bytes()[..size as usize].to_vec();
             let digits = had.digits.of.iter().map(|&(addr, k)| (addr, k as u64)).collect();
-            let input = Input { addr: had.addr, size: had.text.len() as u64, at: t.at, float: false, cut: Some(Bits::of(t.bits)) };
-            let num = Num { neg: had.digits.neg && had.digits.abs != 0, abs: had.digits.abs };
+            let input = Input { addr: had.addr, size: had.text.len() as u64, at: t.at, float: false, cut: Some(one_part(t.bits, &word)) };
+            // What the register had: a number that went over it is not the text's.
+            let num = Num::read(&word, Some(had.digits.neg))?;
             let mut number = Number { input, num, text: had.text.clone(), word, digits, code: had.code, optimised: had.optimised };
             // All of a number is its register, whichever bits of the zeros above it were used.
-            if number.part().is_none() { number.input.cut = Some(Bits { first: 0, width: 8 * size as u32 }); }
+            if number.part().is_none() { number.input.cut = Some(all_of(&number.word)); }
             Some(number)
         }).collect()
     }
@@ -154,14 +172,7 @@ pub(super) fn is_chosen_by(w: &Window, code: &Range<u64>, load: usize, address: 
         let (first, bits) = (place_of(n.input.addr), n.input.cut?);
         Some((first + u64::from(bits.first)..first + u64::from(bits.first + bits.width), made::le(&n.input.value(n.word.clone()))?))
     };
-    let read = |i: &Input| {
-        let step = &w.steps[i.at];
-        let insn = decode(step.word);
-        let (Insn::Load { regs, .. }, to) = (&insn, effective_address(&insn, &step.x)?) else { return None };
-        let (r, from) = crate::explain::laid_out(regs).into_iter().find_map(|(r, by, size)| match r { Reg::X(r) if r != 31 && to + by <= i.addr && i.addr + i.size <= to + by + size => Some((r, to + by)), _ => None })?;
-        let word = w.steps.get(i.at + 1)?.x[usize::from(r)] >> (8 * (i.addr - from));
-        Some((slice::bits_of(i), made::le(&i.value(word.to_le_bytes()[..i.size as usize].to_vec()))?))
-    };
+    let read = |i: &Input| Some((slice::bits_of(i), made::le(&i.value(read_by(&w.steps, i)?.to_le_bytes()[..i.size as usize].to_vec()))?));
     let parts: Option<Vec<(Range<u64>, u64)>> = numbers.iter().map(number).chain(of.iter().map(read)).collect();
     sum.zip(parts).is_some_and(|(sum, parts)| sum.is_made_of(&parts))
 }
@@ -175,23 +186,27 @@ pub(super) fn is_carried_text(steps: &[Step], trace: &Trace, load: usize, word: 
     let (Some(value), bits) = (made::le(word), low(8 * word.len() as u32)) else { return false };
     if !word.iter().all(|b| b.is_ascii_graphic() || b.is_ascii_whitespace()) { return false; }
     let calculated = trace.trail.iter().copied().chain(trace.passed.iter().chain(&trace.taken).map(|t| t.at)).filter(|&i| i > load && matches!(decode(steps[i].word), Insn::Other));
-    !calculated.into_iter().any(|i| [5, 16].iter().any(|at| match steps[i].word >> at & 31 { 31 => false, r => steps[i].x[r as usize] & bits == value }))
+    !calculated.into_iter().any(|i| slice::sources(steps[i].word, steps[i].nzcv).is_none_or(|of| of.into_iter().any(|r| r != 31 && steps[i].x[usize::from(r)] & bits == value)))
 }
 
-/// Whether the code stored a constant in each entry of the array that the load at step `i` read an entry of, `size` bytes at `addr`. How many it has is known where the index
-/// was compared with that before.
-fn is_of_constants(w: &Window, i: usize, addr: u64, size: u64) -> bool {
-    let mut reader = Reader::new(&w.steps);
-    let bound = (i.saturating_sub(BOUND_STEPS)..i).rev().find_map(|i| {
-        let (word, x) = (w.steps[i].word, &w.steps[i].x);
-        // cmp of an index with a number, and with a register
-        let n = match word & 0x7f80_0000 { 0x7100_0000 => u64::from(word >> 10 & 0xfff), _ if word & 0x7fe0_fc00 == 0x6b00_0000 => x[(word >> 16 & 31) as usize], _ => return None };
-        Some((x[(word >> 5 & 31) as usize], n)).filter(|&(index, n)| index < n && n <= ENTRIES_MAX)
-    });
-    bound.is_some_and(|(index, n)| {
-        let from = addr.wrapping_sub(index * size);
-        (0..n).all(|e| reader.is_the_codes(i, from + e * size, size))
-    })
+/// The last store to the byte at `addr` before step `i`, where the window has one.
+fn stored_at(w: &Window, i: usize, addr: u64) -> Option<usize> { (0..i).rev().find(|&i| slice::written(&w.steps[i]).is_some_and(|(lo, len)| lo <= addr && addr < lo + len)) }
+
+/// Whether `text`, from the first of its `digits` to the last and with the byte `before` in front, is that number: with its sign, and one byte at the most in a place between
+/// them. Which of those places a number has is asked of the steps (`Reader::held`).
+fn is_text_of(digits: &Digits, text: &[u8], before: u8) -> bool {
+    // A `-` after a letter or a digit is no sign: `5-3`, `x-5`.
+    if digits.neg && (text.first() != Some(&b'-') || before.is_ascii_alphanumeric()) { return false; }
+    let start = digits.of[0].0 - u64::from(digits.neg);
+    let own = |i: usize| digits.of.iter().any(|d| d.0 == start + i as u64);
+    let mut abs = 0u128;
+    for (i, &b) in text.iter().enumerate().skip(digits.neg.into()) {
+        if own(i) {
+            if !b.is_ascii_digit() { return false; }
+            abs = abs * 10 + u128::from(b - b'0');
+        } else if !BETWEEN.contains(&b) || !own(i + 1) { return false; }
+    }
+    abs == digits.abs
 }
 
 /// `digits` with the steps of their loads counted in the landmark and not in the window.
@@ -251,17 +266,26 @@ impl Exec {
         Ok(!found.is_empty())
     }
 
-    /// How the array was filled that the load at `load` read an entry of, into `live`. `filled`: what is known of it.
+    /// How the entry came into its array that the load at `load` read, into `live`. `filled`: what is known of the array.
     fn array_of(&mut self, w: &mut Window, load: u64, live: Live, filled: &mut Filled) -> Result<Array, String> {
         let (size, step) = (live.hi, &w.steps[w.at(load)]);
-        let Some(addr) = effective_address(&decode(step.word), &step.x) else { return Ok(Array::Values { of: None }) };
+        let Some(addr) = effective_address(&decode(step.word), &step.x) else { return Ok(Array::Value { of: None }) };
         let t = self.trace(w, load + 1, &[live])?;
         let before = matches!(t.inputs[..], [i] if (w.k(i.at), i.addr, i.size) == (load, addr, size));
         let copied = if before { self.copied_before(w, load, addr, size, filled)? } else { self.copied(w, &t, filled)?.map(|(_, of)| of) };
         if let Some(of) = copied { return Ok(Array::Copied { of }); }
         let i = w.at(load);
         let of = self.owner_of(w, i, addr)?;
-        Ok(if is_of_constants(w, i, addr, size) { Array::Constants { of } } else { Array::Values { of } })
+        Ok(if self.is_a_constant(w, i, addr, &t)? { Array::Constant { of } } else { Array::Value { of } })
+    }
+
+    /// Whether the function that stored the entry at `addr`, which the load at step `i` read, had it as a constant: `t` is the trace of it. One that it was given is another's.
+    fn is_a_constant(&mut self, w: &Window, i: usize, addr: u64, t: &Trace) -> Result<bool, String> {
+        if t.end != End::Done || !slice::by_the_code(t) || !slice::arithmetic(&w.steps, t).is_empty() { return Ok(false); }
+        let Some(store) = stored_at(w, i, addr) else { return Ok(false) };
+        let function = self.place(w, w.k(store))?.function;
+        for c in slice::constants(&w.steps, t) { if self.place(w, w.k(c.at))?.function != function { return Ok(false); } }
+        Ok(true)
     }
 
     /// The entry of a table in the code that `t`, a trace, ends at, with nothing computed on the way: its address, and where that of the table was made. `None` where it does
@@ -300,11 +324,19 @@ impl Exec {
         Ok(copied.map(|(from, of)| { filled.copied = Some((addr, from, of.clone())); of }))
     }
 
-    /// The function whose array the load at step `i` read: its own where the entry is in its frame, or else the one that stored the entry.
+    /// The function whose array the load at step `i` read: the program's own that stored the entry, or else the one that read it, where the entry is in its frame. One that has no
+    /// frame still has its caller's in `x29`.
     fn owner_of(&mut self, w: &Window, i: usize, addr: u64) -> Result<Option<String>, String> {
-        let step = &w.steps[i];
-        let by = if (step.x[31]..step.x[29]).contains(&addr) { Some(i) } else { (0..i).rev().find(|&i| slice::written(&w.steps[i]).is_some_and(|(lo, len)| lo <= addr && addr < lo + len)) };
-        Ok(match by { Some(i) => Some(self.place(w, w.k(i))?.nearest), None => None })
+        if let Some(by) = stored_at(w, i, addr) {
+            let by = self.place(w, w.k(by))?;
+            if by.own { return Ok(Some(by.nearest)); }
+        }
+        let (sp, frame) = (w.steps[i].x[31], w.steps[i].x[29]);
+        // add x29, sp, #n
+        let begins = |j: &usize| w.steps[*j].word & 0xffc0_03ff == 0x9100_03fd && w.steps[j + 1].x[29] == frame;
+        let Some(begun) = (0..i).rev().find(begins).filter(|_| (sp..frame).contains(&addr)) else { return Ok(None) };
+        let (reads, begun) = (self.place(w, w.k(i))?, self.place(w, w.k(begun))?);
+        Ok((reads.function == begun.function).then_some(reads.nearest))
     }
 
     /// Whether the value in the lowest bytes of the register `live`, just before the step at `end`, is a number of a text, all of it.
@@ -322,19 +354,8 @@ impl Exec {
         if last - start >= TEXT_MAX { return Ok(None); }
         self.reseek(w.n, load as u64)?;
         let Some(text) = self.sess().read_mem(start, (last + 1 - start) as usize) else { return Ok(None) };
-        // A `-` after a letter or a digit is no sign: `5-3`, `x-5`.
         let before = self.sess().read_mem(start - 1, 1).map_or(b' ', |b| b[0]);
-        if digits.neg && (text[0] != b'-' || before.is_ascii_alphanumeric()) { return Ok(None); }
-        let own = |addr: u64| digits.of.iter().any(|d| d.0 == addr);
-        let from = (first - start) as usize;
-        let mut abs = 0u64;
-        for (i, &b) in text.iter().enumerate().skip(from) {
-            if own(start + i as u64) {
-                if !b.is_ascii_digit() { return Ok(None); }
-                abs = abs.wrapping_mul(10).wrapping_add(u64::from(b - b'0'));
-            } else if !BETWEEN.contains(&b) || !own(start + i as u64 + 1) { return Ok(None); }
-        }
-        Ok((abs == digits.abs).then(|| (start, String::from_utf8_lossy(&text).into_owned())))
+        Ok(is_text_of(digits, &text, before).then(|| (start, String::from_utf8_lossy(&text).into_owned())))
     }
 
     /// On with the text of a number, as from one that was parsed.
@@ -343,10 +364,117 @@ impl Exec {
         if number.code { return Turn::End; }
         let text = number.text.as_bytes();
         // Of one with something between its digits nothing says how it was written.
-        let (i, digit) = made::digit_to_follow(text, 0).filter(|(_, num, _)| *num == number.num).map_or((number.digits[0].0 - number.input.addr, None), |(i, num, place)| (i as u64, Some((num, place))));
+        let (i, digit) = made::digit_to_follow(text, 0).filter(|_| is_plain(&number.text)).map_or((number.digits[0].0 - number.input.addr, None), |(i, num, place)| (i as u64, Some((num, place))));
         let addr = number.input.addr + i;
         let Some(&(_, k)) = number.digits.iter().find(|d| d.0 == addr) else { return Turn::End };
         *f = Followed::byte(text[i as usize], digit);
         Turn::On { n: w.n, k, addr, size: 1 }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEXT: u64 = 0x1000;
+    const SP: u64 = 0x8000;
+
+    /// The steps `words`, each with the register that it left and what it left there, and one more after them.
+    fn window(words: &[(u32, Option<(usize, u64)>)]) -> Window {
+        let mut x = [0u64; 32];
+        (x[1], x[31]) = (TEXT, SP);
+        let mut steps = Vec::new();
+        for &(word, left) in words.iter().chain(&[(0xd503_201f /* nop */, None)]) {
+            steps.push(Step { pc: 0x100 + 4 * steps.len() as u64, word, x, nzcv: 0 });
+            if let Some((r, value)) = left { x[r] = value; }
+        }
+        Window { n: 1, thread: 0, k0: 0, steps, short: None, unwritten: HashMap::new() }
+    }
+
+    fn digits(neg: bool, abs: u128, at: &[u64]) -> Digits { Digits { neg, abs, of: at.iter().map(|at| (TEXT + at, 0)).collect() } }
+
+    /// The number `text` that step `at` had, which lies so far into the text.
+    fn number(text: &str, from: u64, at: usize) -> Number {
+        let (abs, size) = (text.parse::<u64>().unwrap(), text.len() as u64);
+        let input = Input { addr: TEXT + from, size, at, float: false, cut: None };
+        Number { input, num: Num { neg: false, abs }, text: text.into(), word: (abs as u32).to_le_bytes().to_vec(), digits: (0..size).map(|i| (TEXT + from + i, 0)).collect(), code: false, optimised: false }
+    }
+
+    #[test]
+    fn a_text_is_the_numbers_where_nothing_else_lies_between_its_digits() {
+        assert!(is_text_of(&digits(false, 1234, &[0, 2, 3, 4]), b"1,234", b' '));
+        assert!(is_text_of(&digits(false, 5_000_000_000, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]), b"5000000000", b' '));
+        assert!(!is_text_of(&digits(false, 1235, &[0, 2, 3, 4]), b"1,234", b' '), "another number");
+        assert!(!is_text_of(&digits(false, 1234, &[0, 2, 3, 4]), b"1;234", b' ') && !is_text_of(&digits(false, 1234, &[0, 3, 4, 5]), b"1,,234", b' '));
+        // A `-` in front is the number's, but not one that has something to take away from.
+        let below = digits(true, 34, &[1, 2]);
+        assert_eq!([(&b"-34"[..], b' '), (b"-34", b'5'), (b" 34", b' ')].map(|(text, before)| is_text_of(&below, text, before)), [true, false, false]);
+    }
+
+    #[test]
+    fn a_number_is_shown_as_the_register_had_it() {
+        let left = |text: &str, word: u32, neg: bool| Number { num: Num::read(&word.to_le_bytes(), Some(neg)).unwrap(), word: word.to_le_bytes().to_vec(), text: text.into(), ..number("0", 0, 0) };
+        assert_eq!(left("5000000000", 705_032_704, false).shown(None), "705032704");
+        // Whether it has a sign is known where its type is.
+        assert_eq!([None, Some(true), Some(false)].map(|signed| left("6442450944", 1 << 31, false).shown(signed)), ["2147483648 (-2147483648 as i32)", "-2147483648", "2147483648"]);
+        assert_eq!(left("-34", 34u32.wrapping_neg(), true).shown(None), "-34");
+        // Two parts of 291 that do not lie side by side are no number of their own.
+        assert_eq!((one_part(0b11_0011, &[0x23, 1, 0, 0]), one_part(0b1100, &[0x23, 1, 0, 0])), (Bits { first: 0, width: 32 }, Bits { first: 2, width: 2 }));
+    }
+
+    #[test]
+    fn a_number_that_a_mask_cleared_bits_of_went_in_with_all_of_it() {
+        // w8 has 13, from a step before; what of it went on is bits 3 to 31.
+        let widened = |last: &[(u32, Option<(usize, u64)>)]| {
+            let w = window(&[&[(0x5280_01a8 /* mov w8, #13 */, Some((8, 13)))], last].concat());
+            let trace = slice::trace_back(&w.steps, w.steps.len() - 1, &[Live { reg: Reg::X(9), lo: 0, hi: 4 }]);
+            let mut n = number("13", 0, 0);
+            n.input.cut = Some(Bits { first: 3, width: 29 });
+            n.widen(&w.steps, &trace);
+            n.input.cut
+        };
+        let (all, part) = (Some(Bits { first: 0, width: 32 }), Some(Bits { first: 3, width: 29 }));
+        assert_eq!(widened(&[(0x121d_7109 /* and w9, w8, #0xfffffff8 */, Some((9, 8)))]), all);
+        assert_eq!(widened(&[(0x1100_210a /* add w10, w8, #8 */, Some((10, 21))), (0x121d_7149 /* and w9, w10, #0xfffffff8 */, Some((9, 16)))]), all);
+        // Shifted down they are a part that the program had.
+        assert_eq!(widened(&[(0x5303_7d09 /* lsr w9, w8, #3 */, Some((9, 1)))]), part);
+        // The parser had it in 64 bits, and what the mask cleared above it was nothing.
+        let mut n = Number { word: vec![13, 0, 0, 0, 0, 0, 0, 0], ..number("13", 0, 0) };
+        n.input.cut = part;
+        let w = window(&[(0xd280_01a8 /* mov x8, #13 */, Some((8, 13))), (0x121d_7109, Some((9, 8)))]);
+        n.widen(&w.steps, &slice::trace_back(&w.steps, 2, &[Live { reg: Reg::X(9), lo: 0, hi: 4 }]));
+        assert_eq!(n.input.cut, Some(Bits { first: 0, width: 64 }));
+    }
+
+    #[test]
+    fn digits_that_went_in_some_other_way_too_are_no_number() {
+        let left = |numbers: &[Number], read: &[u64]| {
+            let had = |n: &Number| (n.input.at as u64, Had { digits: Digits { neg: false, abs: n.num.abs.into(), of: n.digits.iter().map(|d| (d.0, 0)).collect() }, addr: n.input.addr, text: n.text.clone(), code: false, optimised: false });
+            let mut all = Numbers { had: numbers.iter().map(had).collect(), ..Numbers::default() };
+            let inputs: Vec<Input> = read.iter().map(|at| Input { addr: TEXT + at, size: 1, at: 0, float: false, cut: None }).collect();
+            (all.leave_out(numbers, &inputs), all.had.len())
+        };
+        let (twelve, other) = (|| number("12", 0, 1), || number("34", 3, 2));
+        assert_eq!(left(&[twelve(), other()], &[2]), (false, 2));
+        assert_eq!(left(&[twelve(), other()], &[1]), (true, 1), "the 2 was read as a character");
+        assert_eq!(left(&[twelve(), number("1", 0, 2)], &[]), (true, 0), "a prefix by itself");
+        assert_eq!((left(&[number("3", 0, 1), number("4", 1, 2)], &[]), left(&[number("3", 0, 1), number("4", 2, 2)], &[])), ((true, 0), (false, 2)));
+    }
+
+    #[test]
+    fn a_word_of_text_is_one_that_nothing_calculated_with() {
+        let text = u64::from_le_bytes(*b"200,100,");
+        let is = |last: &[(u32, Option<(usize, u64)>)], word: &[u8]| {
+            let w = window(&[&[(0xf940_0028 /* ldr x8, [x1] */, Some((8, text)))], last].concat());
+            let trace = slice::trace_back(&w.steps, w.steps.len() - 1, &[Live { reg: Reg::X(10), lo: 0, hi: 4 }]);
+            is_carried_text(&w.steps, &trace, 0, word)
+        };
+        // str x8, [sp, #16]; ldrb w9, [sp, #20]; add w10, w9, #2
+        let copied = [(0xf900_0be8, None), (0x3940_53e9, Some((9, b'1'.into()))), (0x1100_092a, Some((10, 51)))];
+        assert!(is(&copied, b"200,100,") && !is(&copied, b"200\x00100,"));
+        // mov x0, x8; and w10, w9, #15: x0 is no operand of that
+        assert!(is(&[copied[0], copied[1], (0xaa08_03e0, Some((0, text))), (0x1200_0d2a, Some((10, 1)))], b"200,100,"));
+        // add x10, x8, #2
+        assert!(!is(&[(0x9100_090a, Some((10, text + 2)))], b"200,100,"));
     }
 }
