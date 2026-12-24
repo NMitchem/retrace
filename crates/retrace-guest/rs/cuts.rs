@@ -111,6 +111,7 @@
 //   cuts aligncut 64, of 65, rounded down
 //   cuts lowbits  11 (LOWSUM), all in its lowest 8 bits (LOWBITS)
 //   cuts lowcut   3, its lowest 3 bits
+//   cuts orto     7, of the same two by an `or` (ORTO), and xorto 3 (XORTO); addtok and ortok, of two constants, of which nothing says how many numbers they are
 //   cuts addto    11, a 4 above another member (READERS) and a 7 that the sum shifted there itself (ADDTO); addto2 the same through memory
 //   cuts dayput   8, the lowest 5 bits of 456 (DAYSUM), which is too long for its member of a word (DAYPUT, DAYREAD)
 //   cuts tint     132, the lowest byte of 900 (TINTSUM) between two others (TINT, TINTREAD)
@@ -423,6 +424,8 @@ struct Clipped { byte: i8, two: i16 }
     s & ((1u64 << bits) - 1) // LOWBITS
 }
 #[inline(never)] fn add_to(state: u32, n: u32) -> u32 { state + (n << 8) } // ADDTO
+#[inline(never)] fn or_to(state: u32, n: u32) -> u32 { state | n << 8 } // ORTO
+#[inline(never)] fn xor_to(state: u32, n: u32) -> u32 { state ^ n << 8 } // XORTO
 #[inline(never)] fn readers(state: u32) -> u32 { (state >> 8) & 0xff } // READERS
 // Sums that are too long for their member of a word, and one that is not.
 #[inline(never)] fn set_day(w: &mut u32, v: &[u32; 2]) {
@@ -951,6 +954,11 @@ fn main() {
         "lowbits" | "lowcut" => {
             let v = black_box([9u64, 40]); pause();
             let n = black_box(low_bits(&v, black_box(if mode == "lowbits" { 8 } else { 3 }))); pause(); assert_eq!(n, 5, "the low bits"); return
+        }
+        "orto" | "xorto" | "addtok" | "ortok" => {
+            let of = if mode.ends_with('k') { [1027, 7] } else { [from_text("1027") as u32, from_text("7") as u32] }; let of = black_box(of); pause();
+            let state = match mode.as_str() { "addtok" => add_to(of[0], of[1]), "xorto" => xor_to(of[0], of[1]), _ => or_to(of[0], of[1]) };
+            assert_eq!(readers(state), 5, "the readers"); return
         }
         "addto" | "addto2" => {
             let of = black_box([from_text("1027") as u32, from_text("7") as u32]); pause();

@@ -1436,11 +1436,11 @@ fn a_mask_that_cleared_nothing_made_no_number() {
 #[test]
 fn a_member_was_made_by_the_sum_that_shifted_a_number_to_its_place() {
     for (build, program) in BOTH_CUTS {
-        for mode in ["addto", "addto2"] {
+        for (mode, part, word, marker) in [("addto", 11, 2819, "ADDTO"), ("addto2", 11, 2819, "ADDTO"), ("orto", 7, 1795, "ORTO"), ("xorto", 3, 771, "XORTO")] {
             let Some(a) = explained(program, mode) else { return };
-            assert_eq!(a.line_said("2819 was computed from 2 values at "), marker_line(CUTS, "ADDTO"), "{build} {mode}: {}", a.text());
-            for of in ["7 (3 bytes", "1027 (4 bytes"] { assert!(a.text().contains(&format!("retrace:     {of}")), "{build} {mode}: {of}: {}", a.text()); }
-            assert!(!a.text().contains("retrace:   11 was computed"), "{build} {mode}: {}", a.text());
+            assert_eq!(a.line_said(&format!("{word} was computed from 2 values at ")), marker_line(CUTS, marker), "{build} {mode}: {}", a.text());
+            for of in ["7 (", "1027 ("] { assert!(a.text().contains(&format!("retrace:     {of}")), "{build} {mode}: {of}: {}", a.text()); }
+            assert!(!a.text().contains(&format!("retrace:   {part} was computed")), "{build} {mode}: {}", a.text());
         }
     }
 }

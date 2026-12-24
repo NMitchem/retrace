@@ -2386,7 +2386,7 @@ pub fn moves_bits(w: u32) -> bool {
 /// a byte with a sign is the sum in the top byte from bit 23 on. Nor where it reads the register for its other operand too.
 fn shifts_to(w: u32, reg: u8, first: u32) -> bool {
     let (rn, rm) = (w >> 5 & 31, w >> 16 & 31);
-    w & 0x1fe0_0000 == 0x0b00_0000 && rm == u32::from(reg) && rn != rm && w >> 10 & 63 == first
+    matches!(w & 0x1fe0_0000, 0x0b00_0000 | 0x0a00_0000) && rm == u32::from(reg) && rn != rm && w >> 10 & 63 == first
 }
 
 /// How many steps `first_of_moved` looks at.
