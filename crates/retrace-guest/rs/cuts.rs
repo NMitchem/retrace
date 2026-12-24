@@ -125,6 +125,8 @@
 //   cuts c_triplec0  388, the lowest 9 bits of three times a 300 that lies above two other members (CTRIPLEC, CC); c_triplec2 the same in optimised C
 //   cuts c_after0  301, the size after a 300 in a member of 12 bits (CAFTER), which optimised C, c_after2, calculates in its word
 //   cuts c_passes0  35, the upper byte (CUPPER) of 9029 (CWITH), the second of three members of two bytes in one register that CPASSES hands on; c_passes2 the same in optimised C
+//   cuts tobe2    9029 (BESUM2), written in network order in one piece with `to_be_bytes` (PUTBE2) and read (GETBE2); tobe4 70300 (BESUM4, PUTBE4, GETBE4); tobe8 5000000007
+//                 (BESUM8, PUTBE8, GETBE8); tobevec 70300 (BESUMV), appended to a vector (PUSHBE4) that moved before it was read; tobesocket 70300, through a socket of the program
 //   cuts darker   240 of 250 (DARKER), the first of four bytes in a register of which the others are 255; less300  -50 of it, as an `i32` (LESS300)
 //   cuts flaggedk  as flagged, of two constants: nothing says there that the compiler did not calculate with several members in a word
 //   cuts c_triple0  900, three times a 300 (CTRIPLE) in a member of 12 bits (CID); c_triple2 the same in optimised C
@@ -602,6 +604,25 @@ impl Rgba {
     b[0] = black_box((n >> 8) as u8); // PAIRHIGH
     b[1] = black_box(n as u8); // PAIRLOW
 }
+#[inline(never)] fn put_be2(b: &mut [u8], v: &[u16; 2]) {
+    let n = v[0] + v[1]; // BESUM2
+    b[..2].copy_from_slice(&n.to_be_bytes()); // PUTBE2
+}
+#[inline(never)] fn put_be4(b: &mut [u8], v: &[u32; 2]) {
+    let n = v[0] + v[1]; // BESUM4
+    b[..4].copy_from_slice(&n.to_be_bytes()); // PUTBE4
+}
+#[inline(never)] fn put_be8(b: &mut [u8], v: &[u64; 2]) {
+    let n = v[0] + v[1]; // BESUM8
+    b[..8].copy_from_slice(&n.to_be_bytes()); // PUTBE8
+}
+#[inline(never)] fn push_be4(b: &mut Vec<u8>, v: &[u32; 2]) {
+    let n = v[0] + v[1]; // BESUMV
+    b.extend_from_slice(&n.to_be_bytes()); // PUSHBE4
+}
+#[inline(never)] fn get_be2(b: &[u8]) -> u16 { u16::from_be_bytes([b[0], b[1]]) } // GETBE2
+#[inline(never)] fn get_be4(b: &[u8]) -> u32 { u32::from_be_bytes(*b.first_chunk().unwrap()) } // GETBE4
+#[inline(never)] fn get_be8(b: &[u8]) -> u64 { u64::from_be_bytes(*b.first_chunk().unwrap()) } // GETBE8
 #[inline(never)] fn net2(b: &[u8; 2]) -> u16 { u16::from_be_bytes(*b) } // NET2
 #[inline(never)] fn net4(b: &[u8; 4]) -> u32 { u32::from_be_bytes([b[0], b[1], b[2], b[3]]) } // NET4
 #[inline(never)] fn put_other(b: &mut [u8; 2], n: u8) { b[0] = n; } // PUTOTHER
@@ -986,6 +1007,23 @@ fn main() {
         "c_passes0" | "c_passes2" => {
             let v = black_box([4000u16, 5029]); pause(); let n = black_box(unsafe { if mode == "c_passes0" { c_passes0(v.as_ptr()) } else { c_passes2(v.as_ptr()) } }); pause();
             assert_eq!(n, 5, "the upper byte"); return
+        }
+        "tobe2" | "tobe4" | "tobe8" | "tobevec" | "tobesocket" => {
+            let (two, four, eight) = (black_box([4000u16, 5029]), black_box([70_000u32, 300]), black_box([5_000_000_000u64, 7])); let mut b = black_box([9u8; 8]); pause();
+            let n = match &mode[..] {
+                "tobe2" => { put_be2(&mut b, &two); pause(); get_be2(black_box(&b)) as u64 }
+                "tobe4" => { put_be4(&mut b, &four); pause(); get_be4(black_box(&b)) as u64 }
+                "tobe8" => { put_be8(&mut b, &eight); pause(); get_be8(black_box(&b)) }
+                "tobevec" => { let mut v = Vec::with_capacity(4); v.push(7); push_be4(&mut v, &four); pause(); v.reserve(400); pause(); get_be4(black_box(&v[1..])) as u64 }
+                _ => {
+                    use std::io::{Read, Write};
+                    let (mut from, mut to) = std::os::unix::net::UnixStream::pair().unwrap();
+                    put_be4(&mut b, &four); from.write_all(&black_box(&b)[..4]).unwrap();
+                    let mut got = black_box([1u8; 8]); to.read_exact(&mut got[..4]).unwrap();
+                    std::mem::forget((from, to)); get_be4(black_box(&got)) as u64
+                }
+            };
+            assert_eq!(black_box(n), 5, "the length"); return
         }
         "less300" => { let p = black_box([Rgba { r: 250, g: 255, b: 255, a: 255 }]); pause(); let n = black_box(less300(p[0])); pause(); assert_eq!(n, 5, "the red"); return }
         "c_after0" | "c_after2" => {

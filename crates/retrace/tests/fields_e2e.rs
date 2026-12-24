@@ -1246,8 +1246,8 @@ fn bytes_that_a_block_copy_brought_were_stored_where_they_came_from() {
             assert!(!text.contains("memmove"), "{build} {mode}: {text}");
         }
         let Some(a) = explained(program, "wiremoved") else { return };
-        assert_eq!(a.line_said("4485 was computed from 2 values at "), line("NET2"), "{build}: {}", a.text());
-        for byte in [17, 133] { assert!(a.text().contains(&format!("retrace:     {byte} (1 bytes at ")), "{build}: {}", a.text()); }
+        assert_eq!(a.line_said("4485 was computed from 2 values at "), line("PORT2"), "{build}: {}", a.text());
+        for part in ["4464 (2", "21 (2"] { assert!(a.text().contains(&format!("retrace:     {part} bytes at ")), "{build}: {}", a.text()); }
         assert!(!a.text().contains("could not follow"), "{build}: {}", a.text());
     }
 }
@@ -1389,6 +1389,27 @@ fn a_mask_above_a_struct_took_no_byte_of_a_member() {
         let Some(a) = explained(retrace_guest::CUTS, mode) else { return };
         assert_eq!([a.line_said("35 is bits 8 to 31 of 9029 at "), a.line_said("9029 was computed from 2 values at ")], [line("CUPPER"), line("CWITH")], "{mode}: {}", a.text());
         assert!(!a.lines_of("c/cuts_c.c").contains(&line("CPASSES")), "{mode}: {}", a.text());
+    }
+}
+
+/// A number that was written in network order in one piece, as `n.to_be_bytes()` is, is followed from the line that read it to the one that made it: the turn on the way in and the one on
+/// the way out cancel each other. Its bytes used to be listed as four numbers, and the chase ended there.
+#[test]
+fn a_number_written_in_network_order_in_one_piece_is_followed_to_the_line_that_made_it() {
+    for (build, program) in BOTH_CUTS {
+        for (mode, n, of, sum, put, get) in [("tobe2", "9029", "4000, 5029", "BESUM2", "PUTBE2", "GETBE2"), ("tobe4", "70300", "300, 70000", "BESUM4", "PUTBE4", "GETBE4"), ("tobe8", "5000000007", "5000000000, 7", "BESUM8", "PUTBE8", "GETBE8"),
+                                             ("tobevec", "70300", "300, 70000", "BESUMV", "PUSHBE4", "GETBE4"), ("tobesocket", "70300", "300, 70000", "BESUM4", "PUTBE4", "GETBE4")] {
+            let Some(a) = explained(program, mode) else { return };
+            let (line, text) = (|marker| marker_line(CUTS, marker), a.text());
+            assert_eq!(a.line_said(&format!("{n} was computed from 2 values at ")), line(sum), "{mode} {build}: {text}");
+            assert_eq!(sorted(a.steps().last().unwrap()), sorted(&format!("computed {n} from {of}")), "{mode} {build}: {text}");
+            // The store wrote the bytes, and what is shown of it is the number.
+            assert!(a.lines_of(CUTS).contains(&line(put)), "{mode} {build}: {text}");
+            assert!(text.contains(&format!("retrace:     value after: {n} (before: ")), "{mode} {build}: {text}");
+            assert!(!text.contains("to_be_bytes") && !text.contains("could not follow"), "{mode} {build}: {text}");
+            // The optimised build stores what the turn at the reading line left, which is where that number was put together, and says so.
+            if build == "debug" { assert!(!a.lines_of(CUTS).contains(&line(get)), "{mode}: {text}"); }
+        }
     }
 }
 
