@@ -189,6 +189,20 @@ fn now() -> u64 {
     unsafe { clock_gettime_nsec_np(libc::CLOCK_UPTIME_RAW) }
 }
 
+/// Can a read of the host's descriptor `fd` wait? The questions ask the host only: they are not recorded and change nothing for the program. A terminal can keep a reader
+/// waiting with bytes there (`VTIME`), and of some devices (`/dev/tty`) `poll` cannot say (`POLLNVAL`): only an answer that says there is something to read is believed, and
+/// any error counts as "may wait", since a write-out too many costs little. `flags` are those of a `recv`.
+fn read_may_wait(fd: i32, flags: i32) -> bool {
+    let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    // SAFETY: `F_GETFL` reads the descriptor's flags, `isatty` asks what it is, and `poll` writes only `p` and doesn't wait.
+    unsafe {
+        let status = libc::fcntl(fd, libc::F_GETFL);
+        if flags & libc::MSG_DONTWAIT != 0 || (status >= 0 && status & libc::O_NONBLOCK != 0) { return false; }
+        let ready = libc::poll(&mut p, 1, 0) == 1 && p.revents & (libc::POLLIN | libc::POLLHUP) != 0 && p.revents & (libc::POLLERR | libc::POLLNVAL) == 0;
+        !ready || flags & libc::MSG_WAITALL != 0 || libc::isatty(fd) == 1
+    }
+}
+
 /// The identity and size of the regular file at `path` (resolved from retrace's working directory, which is the guest's).
 fn path_file(path: &[u8]) -> Option<(File, u64)> {
     let c = std::ffi::CString::new(path).ok()?;
@@ -565,15 +579,11 @@ impl Box_ {
             // An open of a FIFO: the open at its other end returns.
             5 | 398 | 463 | 464 => self.opens_fifo(args[if num == 463 || num == 464 { 1 } else { 0 }]),
             4 | 397 | 121 | 412 => self.fds.host(args[0]).and_then(fstat).is_some_and(|st| st.st_mode & libc::S_IFMT != libc::S_IFREG),
-            // A read of a pipe or terminal from outside that has nothing yet: retrace itself waits in it. The `poll` asks the host only: it is not recorded and changes
-            // nothing for the program. Only an answer that says there is something to read is believed: of `/dev/tty` opened by name the host's `poll` answers at once with
-            // `POLLNVAL` (it cannot poll that device), and the read then waits for the line to be typed. Any error counts as "may wait": a write-out too many costs little.
-            3 | 396 | 120 | 411 => self.shared_large_writable() && self.fds.host(args[0]).is_some_and(|fd| {
-                let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-                // SAFETY: `poll` writes only `p`, and doesn't wait.
-                let ready = unsafe { libc::poll(&mut p, 1, 0) } == 1 && p.revents & (libc::POLLIN | libc::POLLHUP) != 0 && p.revents & (libc::POLLERR | libc::POLLNVAL) == 0;
-                !ready
-            }),
+            // A read from outside that has nothing yet: retrace itself waits in it.
+            3 | 396 | 120 | 411 => self.shared_large_writable() && self.fds.host(args[0]).is_some_and(|fd| read_may_wait(fd, 0)),
+            29 | 403 => self.shared_large_writable() && self.fds.host(args[0]).is_some_and(|fd| read_may_wait(fd, args[3] as i32)),
+            // tcdrain, and tcsetattr with TCSADRAIN or TCSAFLUSH: they wait until the terminal has shown what was written to it, which a stopped one (^S) does not.
+            54 => matches!(args[1] as u32, 0x2000_745e | 0x8048_7415 | 0x8048_7416),
             _ => false,
         };
         // A call that TAKES a lock learns what another process left: compare after it. One that gives a lock up or weakens it says the program's bytes are there:

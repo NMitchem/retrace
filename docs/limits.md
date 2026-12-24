@@ -96,12 +96,13 @@ it sees the other's bytes from its next system call on, or stops at a [wall](wal
 - A writable mapping of a descriptor opened for reading only succeeds, where natively it is EACCES.
 - Stored bytes of a large mapping reach the file when something could read them there (a `read`, `msync`, `munmap`,
   a lock taken or given up, a file created, renamed, removed or written, its size, mode, times or attributes changed, a
-  message to another process, a connection opened or shut down), before every thread of the program waits, at the first
-  system call that comes more than a tenth of a second or so after the last time (longer where writing them takes more
-  than 5 ms), and when the run ends. A wait shorter than the last writing took writes nothing until that time is up. A
-  sign retrace does not know of, such as a Darwin notification or a socket file bound, can be seen before them while the
-  program runs on. Stopping retrace with Ctrl-C loses the stores it had not yet written: those of the last moment, and
-  all made since the last system call if the program is computing.
+  message to another process, a connection opened or shut down), before every thread of the program waits and before a
+  read or receive from outside that may wait, at the first system call that comes more than a tenth of a second or so
+  after the last time (longer where writing them takes more than 5 ms), and when the run ends. A wait shorter than the
+  last writing took writes nothing until that time is up. A sign retrace does not know of, such as a Darwin notification
+  or a socket file bound, can be seen before them while the program runs on. Stopping retrace with Ctrl-C loses the
+  stores it had not yet written: those of the last moment, and all made since the last system call if the program is
+  computing.
 - A shared memory object (`shm_open`) is followed when the program maps it writable. One it only reads keeps the bytes
   it had when mapped.
 - A mapping made with `PROT_READ` alone can be written in a recording, where natively the store would fault.

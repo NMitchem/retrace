@@ -676,6 +676,40 @@ fn a_store_is_in_the_file_while_the_program_waits_at_a_terminal() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+// The other reads that wait in the host: a `recv` on a socket the program was given as standard input (node starts its children so), one that wants all of its bytes
+// with some already there, and a raw terminal that waits for a pause after the bytes.
+#[test]
+fn a_store_is_in_the_file_while_the_program_waits_to_receive() {
+    use std::io::Write;
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::net::UnixStream;
+    use std::process::Stdio;
+    for mode in ["wait_recv", "wait_waitall", "wait_raw"] {
+        let d = scratch(mode);
+        let (mut ours, theirs): (Box<dyn Write>, OwnedFd) = if mode == "wait_raw" {
+            let (mut master, mut slave) = (-1, -1);
+            // SAFETY: `openpty` writes the two descriptors; no name, settings or size are passed.
+            let made = unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) };
+            assert_eq!(made, 0, "openpty: {}", std::io::Error::last_os_error());
+            // SAFETY: both are open and nothing else owns them; the master must not stay open in the recorder.
+            unsafe {
+                libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
+                (Box::new(std::fs::File::from_raw_fd(master)), OwnedFd::from_raw_fd(slave))
+            }
+        } else {
+            let (a, b) = UnixStream::pair().expect("a socket pair");
+            (Box::new(a), OwnedFd::from(b))
+        };
+        let (mut child, lines, file) = started_with(mode, &d, &[], |c| { c.stdin(Stdio::from(theirs)); });
+        // Some of what `wait_waitall` and `wait_raw` wait for is there already.
+        if mode != "wait_recv" { ours.write_all(b"a").expect("the first byte"); }
+        stored_while_running(&mut child, &file, mode);
+        if mode != "wait_raw" { ours.write_all(b"b").expect("the last byte"); }
+        ends_and_replays(child, lines, &d, mode);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 #[test]
 fn a_store_made_before_a_wait_survives_an_interrupt() {
     let d = scratch("wait-interrupt");

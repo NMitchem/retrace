@@ -23,6 +23,7 @@
 #include <sys/time.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <unistd.h>
 
 #define PG 16384
@@ -941,22 +942,35 @@ int main(int argc, char **argv) {
         printf("after %c\n", p[5]);
         return 0;
     }
-    // A store into a large mapping, and then the program waits: by `sleep`, with `wait_stdin` in a read of standard input, or with `wait_tty` in a read of
-    // `/dev/tty`, as a password prompt does. The test looks while it waits. The sleep before the store lets the last write-out age, so that the call after it writes
+    // A store into a large mapping, and then the program waits: by `sleep`, with `wait_stdin` in a read of standard input, with `wait_tty` in a read of
+    // `/dev/tty`, as a password prompt does, with `wait_recv` in a `recv` on standard input (a socket), with `wait_waitall` in one that wants more than is there, or with
+    // `wait_raw` in a read of a raw terminal that waits for a pause after the bytes. The test looks while it waits. The sleep before the store lets the last write-out age, so that the call after it writes
     // out and the store that follows is not due by time.
-    if (!strcmp(mode, "wait_sleep") || !strcmp(mode, "wait_stdin") || !strcmp(mode, "wait_tty")) {
+    if (!strcmp(mode, "wait_sleep") || !strcmp(mode, "wait_stdin") || !strcmp(mode, "wait_tty") || !strcmp(mode, "wait_recv") ||
+        !strcmp(mode, "wait_waitall") || !strcmp(mode, "wait_raw")) {
         int fd = make(path, 16 * PG);
         volatile char *p = map(fd, 16 * PG, rw, MAP_SHARED);
-        char g;
+        char g[2];
         int in = 0;
         if (!strcmp(mode, "wait_tty") && (in = open("/dev/tty", O_RDWR)) < 0) die("tty");
+        if (!strcmp(mode, "wait_raw")) {
+            struct termios t;
+            if (tcgetattr(0, &t)) die("tcgetattr");
+            cfmakeraw(&t);
+            t.c_cc[VMIN] = 10;
+            t.c_cc[VTIME] = 80;
+            if (tcsetattr(0, TCSANOW, &t)) die("tcsetattr");
+        }
         printf("ready\n");
         fflush(stdout);
         usleep(300000);
         getppid();
         p[5] = 'N';
-        if (strcmp(mode, "wait_sleep")) { if (read(in, &g, 1) != 1) die("read"); }
-        else sleep(8);
+        if (!strcmp(mode, "wait_sleep")) sleep(8);
+        else if (!strcmp(mode, "wait_recv")) { if (recv(0, g, 1, 0) != 1) die("recv"); }
+        else if (!strcmp(mode, "wait_waitall")) { if (recv(0, g, 2, MSG_WAITALL) != 2) die("recv all"); }
+        else if (!strcmp(mode, "wait_raw")) { if (read(0, g, 2) != 1) die("raw read"); }
+        else if (read(in, g, 1) != 1) die("read");
         printf("done\n");
         return 0;
     }
