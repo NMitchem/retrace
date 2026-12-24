@@ -124,8 +124,8 @@ fn lies_there(steps: &[Step], i: usize, reg: u8, word: Number, least: u32) -> bo
     let (x, of) = (steps[i].x[usize::from(reg)], 8 * width_of(steps[i].word) as u32);
     let room = |first: u32| word.width.min(of - first);
     let fits = |first: u32| [64, 32, 16, 8].into_iter().filter(move |&n| n == 64 || n < room(first)).map(move |n| (first, Number::new(word.word, room(first).min(n))));
-    let places = (1..of).flat_map(fits).filter(|(first, n)| n.word != 0 && n.width >= least && n.is_at(x, *first));
-    places.take(PLACES_MAX).any(|(first, n)| put_there(steps, i, &trace_bits(steps, i, reg, low(n.width) << first), word))
+    let places = (1..of).map(|first| fits(first).filter(|(first, n)| n.word != 0 && n.width >= least && n.is_at(x, *first)).collect::<Vec<_>>()).filter(|at| !at.is_empty());
+    places.take(PLACES_MAX).flatten().any(|(first, n)| put_there(steps, i, &trace_bits(steps, i, reg, low(n.width) << first), word))
 }
 
 /// How many places of a small number in a register are looked at.
@@ -133,11 +133,11 @@ const PLACES_MAX: usize = 8;
 
 /// Whether step `i` had all of `word` in a register that it read, or loaded all of it, or `n` of it, which is from its bit `first` on: what is then of the memory was asked where
 /// the word was found. Another number can lie above it there or below it. One that goes on above its own bits is another number than `word`: 25650 is none where a colour of
-/// 13132850 is.
+/// 13132850 is. A line that takes some bits out in two steps, `w >> 4 & 0xff`, had it before the first of them.
 pub fn had_whole(steps: &[Step], i: usize, word: Number, n: Number, first: u32) -> Option<bool> {
     let step = steps.get(i)?;
     let lowest = |r: u8| step.x[usize::from(r)] & low(word.width) == word.word && cuts::is_all(steps, i, r, word.width) != Some(false);
-    let is = |r: u8| r != 31 && (lowest(r) || lies_there(steps, i, r, word, first + n.width));
+    let is = |r: u8| r != 31 && (lowest(r) || lies_there(steps, i, r, word, first + n.width) || had_more(steps, i, r, word, n, first));
     match decode(step.word) {
         Insn::Load { .. } => loaded(steps, i).map(|of| of.into_iter().any(|left| n.lies_in(left))),
         Insn::Store { regs, .. } => Some(regs.iter().any(|(r, _)| match r { Reg::X(r) => is(*r), Reg::V(_) => true })),
@@ -145,6 +145,21 @@ pub fn had_whole(steps: &[Step], i: usize, word: Number, n: Number, first: u32) 
         Insn::Mov { .. } => None,
         _ => Some(sources(step.word, step.nzcv)?.into_iter().any(is)),
     }
+}
+
+/// Whether `reg` had more bits of `word` than `n`, just before step `i`, of which an earlier step had all when it took them out. Where it had `n` alone, that step was the one that made it.
+fn had_more(steps: &[Step], i: usize, reg: u8, word: Number, n: Number, first: u32) -> bool {
+    let x = steps[i].x[usize::from(reg)];
+    let more = |lo: u32| {
+        let least = first - lo;
+        // How many bits of the word are there: all that it has from there on, or a byte of it or two.
+        let have = [word.width.saturating_sub(least), 32, 16, 8].into_iter().find(|&have| have < word.width && have >= lo + n.width && word.part(least, have).is_at(x, 0))?;
+        let part = word.part(least, have);
+        let t = trace_bits(steps, i, reg, low(have));
+        let by = t.trail.iter().copied().chain(t.inputs.iter().map(|input| input.at)).filter(|&by| by < i).max()?;
+        (part.word != n.word << lo && had_whole(steps, by, word, part, least) == Some(true)).then_some(())
+    };
+    n.word != 0 && (0..=first.min(63)).any(|lo| n.is_at(x, lo) && more(lo).is_some())
 }
 
 /// Whether the number that `shown` starts with is `n`. `None` for a character and a float.
@@ -287,6 +302,17 @@ mod tests {
         // ldrb w0, [x1, #1] loads the part of it that is in memory; strb w1, [x2] stores the lowest byte of what it has.
         assert_eq!([17, 18].map(|n| had_whole(&steps([0x9000, 0, 0, 0], &[(0x3940_0420, 0, n)]), 0, word, part, 8)), [Some(true), Some(false)]);
         assert_eq!([70000, 112].map(|n| had_whole(&steps([n, 0x9000, 0, 0], &[(0x3900_0041, 9, 0)]), 0, word, Number::new(112, 8), 0)), [Some(true), Some(false)]);
+    }
+
+    #[test]
+    fn a_line_that_took_a_part_out_in_two_steps_had_the_number_before_the_first() {
+        // lsr w0, w1, #4; and w0, w0, #0xff, of a colour with 255 above it; and once more, where the step before it had made the 67 already.
+        let two = steps([0xffc8_6432, 0, 0, 0], &[(0x5304_7c20, 0, 0x0ffc_8643), (0x1200_1c00, 0, 0x43), (0x1200_1c00, 0, 0x43)]);
+        let had = |i: usize, word: u64| had_whole(&two, i, Number::new(word, 24), Number::new(0x43, 8), 4);
+        assert_eq!([had(1, 0xc8_6432), had(2, 0xc8_6432), had(1, 0xc8_6532)], [Some(true), Some(false), Some(false)]);
+        // ldrb w0, [x1, #2] of 112000000; lsr w0, w0, #4
+        let byte = steps([0x9000, 0, 0, 0], &[(0x3940_0820, 0, 0xac), (0x5304_7c00, 0, 0xa)]);
+        assert_eq!([112_000_000, 112_000_000 ^ 1 << 16].map(|word| had_whole(&byte, 1, Number::new(word, 32), Number::new(0xa, 4), 20)), [Some(true), Some(false)]);
     }
 
     #[test]

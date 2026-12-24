@@ -565,7 +565,12 @@ fn a_byte_of_a_number_that_was_read_twice_has_one_input() {
 /// The remainder by 8 of a number below 0 is made of all of it. Optimised, the last three bits are taken of it and of what it negates to, and its sign says which.
 #[test]
 fn a_remainder_of_a_negative_number_is_no_part_of_it() {
-    says("modulo", &[("-1 was computed from -1888569993", Some((RS, "MODULO"))), ("last write: fields::main", Some((RS, "MODULOFROM"))), ("-1888569993 is a constant in the code of fields::main", None)]);
+    // The last step picks one of the two there, and optimised code has no line of its own for that.
+    for (build, program) in BOTH {
+        let Some(a) = explained(program, "modulo") else { return };
+        let (made, at) = if build == "debug" { ("-1 was computed from -1888569993", Some((RS, "MODULO"))) } else { ("-1 was computed from -1888569993 in fields::modulo", None) };
+        ends_with(&a, build, &[(made, at), ("last write: fields::main", Some((RS, "MODULOFROM"))), ("-1888569993 is a constant in the code of fields::main", None)]);
+    }
 }
 
 /// A constant whose address was read from memory: nothing says which function has it, and it is a constant all the same, as the program can't write to its code.
@@ -943,12 +948,11 @@ fn a_number_that_was_put_together_of_two_was_made_there() {
         assert_eq!(a.steps(), ["computed 852688 from 10, 20"], "{build}: {}", a.text());
         assert_eq!(a.line_said("852688 was computed from 2 values at "), marker_line(CUTS, "JOINED"), "{build}: {}", a.text());
         let Some(a) = explained(program, "across") else { return };
-        // The debug build takes them out of the whole, and the optimised one puts the two together in the place that they have afterwards.
-        let whole = build == "debug";
-        assert_eq!(a.steps().len(), if whole { 2 } else { 1 }, "{build}: {}", a.text());
-        assert!(a.steps().last().unwrap().starts_with(if whole { "computed 852688 from 10, 20" } else { "computed 53293 from 10, " }), "{build}: {}", a.text());
-        if whole { assert_eq!(a.line_said("53293 is bits 4 to 31 of 852688 at "), marker_line(CUTS, "ACROSS"), "{}", a.text()); }
-        assert_eq!(a.line_said(if whole { "852688 was computed from 2 values at " } else { "53293 was computed from 2 values at " }), marker_line(CUTS, "ACROSS"), "{build}: {}", a.text());
+        assert_eq!(a.steps(), ["part 53293", "computed 852688 from 10, 20"], "{build}: {}", a.text());
+        // The optimised build has one function for this and for `ones`, which does it in three lines.
+        let lines = [a.line_said("53293 is bits 4 to 31 of 852688 at "), a.line_said("852688 was computed from 2 values at ")];
+        let ones = marker_line(CUTS, "ONES");
+        assert!(lines == [marker_line(CUTS, "ACROSS"); 2] || build != "debug" && lines == [ones, ones - 1], "{build}: {}", a.text());
     }
 }
 
@@ -982,9 +986,8 @@ fn bits_across_two_fields_of_a_word_are_said_to_be_of_the_word() {
 #[test]
 fn a_byte_that_the_compiler_made_longer_is_shown_as_the_program_has_it() {
     let Some(a) = explained(retrace_guest::CUTS, "blue") else { return };
-    assert_eq!(a.steps(), ["part 72", "constant 72"], "{}", a.text());
-    assert_eq!(a.line_said("72 is bits 0 to 6 of 200 (-56 as i8) at "), marker_line(CUTS, "BLUE"), "{}", a.text());
-    assert!(a.text().contains("retrace:   72 is bits 0 to 6 of 200 (-56 as i8), a constant in the code of cuts::main"), "{}", a.text());
+    assert_eq!(a.steps(), ["computed 72 from 200"], "{}", a.text());
+    assert_eq!(a.line_said("72 was computed from 200 (-56 as i8), the value the assert expected, at "), marker_line(CUTS, "BLUE"), "{}", a.text());
     // One that a sum had whole, of which all of the result was followed, or its upper five bits.
     for (mode, value, marker) in [("later", "212", "LATER"), ("eighth8", "208", "EIGHTH8")] {
         let Some(a) = explained(retrace_guest::CUTS, mode) else { return };
@@ -1213,6 +1216,8 @@ fn the_last_line_that_changed_a_number_is_said() {
                                         ("wirehigh", "3204 was computed from 2 values at ", "WIREHIGH"), ("brighter", "42 was computed from 3 values at ", "RGBWORD"),
                                         ("nexthost", "22 was computed from ", "HOSTWORD"), ("halfif", "50 was computed from 49 at ", "HALFIF1")] {
             let Some(a) = explained(program, mode) else { return };
+            // The debug build cuts the port out of the sum only after that, so the sum is said there.
+            let start = match (build, mode) { ("debug", "port2" | "pair2") => "70021 was computed from 2 values at ", ("debug", "port1") => "70001 was computed from 70000 at ", _ => start };
             assert_eq!(a.line_said(start), line(marker), "{mode} {build}: {}", a.text());
         }
     }

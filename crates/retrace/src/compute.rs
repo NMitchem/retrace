@@ -1551,7 +1551,9 @@ impl Exec {
             end = i;
         }
         let given = |take: &Take| w.steps[take.at].x[usize::from(take.reg)] & !take.bits == 0 || slice::left_as_it_was(&w.steps, take);
-        let after = || s.trace.passed.iter().rev().filter(|take| !given(take)).map(|take| take.at).find(|&i| i > by && (made(i) || put(i)));
+        // Or it put the two halves of a turned one together, `x << 17 | x >> 15`, of which `by` made one.
+        let joined = || s.trace.trail.iter().rev().copied().find(|&i| i > by && s.made(&w.steps, i, f) == Some(true));
+        let after = || s.trace.passed.iter().rev().filter(|take| !given(take)).map(|take| take.at).find(|&i| i > by && (made(i) || put(i))).or_else(joined);
         // Code that is not optimised can leave a part of a number out by a load of fewer bytes, which is no step of the trace.
         let load = || s.trace.cleared.iter().rev().copied().find(|&i| i > by && matches!(decode(w.steps[i].word), Insn::Load { .. }) && check::gave(&w.steps, i, f.as_bits()) == Some(true));
         let there = s.made(&w.steps, by, f) != Some(false);
