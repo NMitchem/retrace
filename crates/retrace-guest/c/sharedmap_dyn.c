@@ -6,6 +6,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <poll.h>
+#include <sys/event.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
@@ -237,6 +240,23 @@ int main(int argc, char **argv) {
         int st = 0;
         waitpid(pid, &st, 0);
         show("seen", p + 100);
+        return 0;
+    }
+    // Waiting for another process's write with one call that could synchronise with it between the looks: each must bring the bytes in.
+    if (!strncmp(mode, "sync_", 5)) {
+        int fd = make(path, PG), kq = kqueue();
+        volatile char *p = map(fd, PG, rw, MAP_SHARED);
+        pid_t pid;
+        char *av[] = {argv[0], "child_write", (char *)path, 0};
+        if (posix_spawn(&pid, argv[0], 0, 0, av, environ)) die("spawn");
+        struct timespec ms = {0, 1000000};
+        struct kevent ev;
+        while (p[100] != 'C') {
+            if (!strcmp(mode, "sync_flock") && (flock(fd, LOCK_SH) || flock(fd, LOCK_UN))) die("flock");
+            if (!strcmp(mode, "sync_poll") && poll(0, 0, 1) < 0) die("poll");
+            if (!strcmp(mode, "sync_kevent") && kevent(kq, 0, 0, &ev, 1, &ms) < 0) die("kevent");
+        }
+        printf("seen\n");
         return 0;
     }
     // A program that watches the memory for another's write between sleeps, with no call that would synchronise with the writer.

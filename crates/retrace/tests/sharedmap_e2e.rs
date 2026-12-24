@@ -115,6 +115,9 @@ fn walls_keeping(mode: &str, before: &str, names: &str) -> Vec<u8> {
 // they were seen.
 #[test] fn a_childs_write_is_read_through_the_mapping() { stores("spawn_writes", &[(5, "XY"), (100, "CH"), (200, "ZW")]); }
 #[test] fn a_running_processs_write_is_read_through_the_mapping() { stores("outside_writes", &[(5, "XY"), (100, "CH")]); }
+#[test] fn another_processs_write_is_seen_at_flock() { stores("sync_flock", &[(100, "CH")]); }
+#[test] fn another_processs_write_is_seen_at_poll() { stores("sync_poll", &[(100, "CH")]); }
+#[test] fn another_processs_write_is_seen_at_kevent() { stores("sync_kevent", &[(100, "CH")]); }
 #[test] fn a_program_that_waits_for_the_write_in_memory_alone_is_a_wall() { walls("polls_memory", "waiting\n", "calls in a row could not take the change in"); }
 #[test] fn a_second_mapping_of_a_writable_one_is_a_wall() { walls("tworiters", "first=a\n", "a second shared mapping of the same part of a file"); }
 
