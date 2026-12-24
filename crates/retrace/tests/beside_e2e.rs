@@ -156,14 +156,14 @@ fn two_halves_of_a_word_are_two_numbers() {
 }
 
 /// What is done with one of the numbers in a register is done with that one, and has nothing of the others. With those 0 the optimised build said
-/// `6 was computed from 3 values: 4, 0, 0`. Of a number with one input the line is the first that changed that.
+/// `6 was computed from 3 values: 4, 0, 0`. The line is the last one that changed the number.
 #[test]
 fn what_is_made_of_one_number_has_nothing_of_those_beside_it() {
     for program in BUILDS {
         for beside in ["0 0", "3 2"] {
             for (mode, by, marker, value, inputs) in [
-                ("inc", "", "FIRST", "6", &["4"][..]), ("thrice", "", "FIRST", "15", &["4"]), ("by", " 2", "BY", "7", &["4", "2"]), ("passed", "", "FIRST", "6", &["4"]),
-                ("octet", "", "FIRST", "6", &["4"]), ("key", "", "FIRST", "6", &["4"]), ("keyby", " 2", "RAISED", "7", &["4", "2"]),
+                ("inc", "", "INC", "6", &["4"][..]), ("thrice", "", "THRICE", "15", &["4"]), ("by", " 2", "BY", "7", &["4", "2"]), ("passed", "", "PASSED", "6", &["4"]),
+                ("octet", "", "OCTET", "6", &["4"]), ("key", "", "BUMPED", "6", &["4"]), ("keyby", " 2", "RAISED", "7", &["4", "2"]),
             ] { is_from(program, &format!("{mode} 4 {beside}{by}"), marker, value, inputs); }
         }
     }
@@ -174,7 +174,7 @@ fn what_is_made_of_one_number_has_nothing_of_those_beside_it() {
 fn a_number_below_another_is_followed_with_one_to_five_digits() {
     for program in BUILDS {
         for (from, value) in [("4", "6"), ("43", "45"), ("299", "301"), ("6103", "6105"), ("70000", "70002")] {
-            for beside in ["0 0", "3 2"] { is_from(program, &format!("key {from} {beside}"), "FIRST", value, &[from]); }
+            for beside in ["0 0", "3 2"] { is_from(program, &format!("key {from} {beside}"), "BUMPED", value, &[from]); }
         }
     }
 }
