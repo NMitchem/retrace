@@ -986,9 +986,9 @@ fn bits_across_two_fields_of_a_word_are_said_to_be_of_the_word() {
 #[test]
 fn a_byte_that_the_compiler_made_longer_is_shown_as_the_program_has_it() {
     let Some(a) = explained(retrace_guest::CUTS, "blue") else { return };
-    assert_eq!(a.steps(), ["part 72", "constant 72"], "{}", a.text());
-    assert_eq!(a.line_said("72 is bits 0 to 6 of 200 (-56 as i8) at "), marker_line(CUTS, "BLUE"), "{}", a.text());
-    assert!(a.text().contains("retrace:   72 is bits 0 to 6 of 200 (-56 as i8), a constant in the code of cuts::main"), "{}", a.text());
+    // The assert expected all of it, so the mask is the answer.
+    assert_eq!(a.steps(), ["computed 72 from 200"], "{}", a.text());
+    assert_eq!(a.line_said("72 was computed from 200 (-56 as i8), the value the assert expected, at "), marker_line(CUTS, "BLUE"), "{}", a.text());
     // One that a sum had whole, of which all of the result was followed, or its upper five bits.
     for (mode, value, marker) in [("later", "212", "LATER"), ("eighth8", "208", "EIGHTH8")] {
         let Some(a) = explained(retrace_guest::CUTS, mode) else { return };
@@ -1488,8 +1488,9 @@ fn a_parsed_number_that_the_assert_expected_ends_the_chase() {
 /// A number of which only a part went in is said with that part, and a cast after the parse does not change what was parsed.
 #[test]
 fn a_part_of_a_parsed_number_says_what_it_is_a_part_of() {
+    // The mask left 3 of the 11 that the assert expected. In the optimised build the 23 is above that by then.
     let month = "3 was computed from 2 values at MONTH:\n3, bits 0 to 2 of 11, parsed from the text \"11\" (2 bytes at 0x)\n0, bits 5 to 7 of 23, parsed from the text \"23\" (2 bytes at 0x)";
-    reads(&["month", "11 23"], [month; 2]);
+    reads(&["month", "11 23"], ["3 was computed from 11, the value the assert expected, at MONTH", month]);
     let cast = |parsed: &str| format!("parsed from the text \"300\" in {parsed} at NUMBER");
     for ((build, program), parsed) in BOTH_PARSED.into_iter().zip([cast("core::num::<impl u32>::from_ascii_radix, called from parsed::number"), cast("parsed::number")]) {
         let Some(a) = explained_of(program, &["cast", "300"]) else { return };
@@ -1762,12 +1763,23 @@ fn a_member_of_a_c_bitfield_is_not_the_word_that_a_sum_had() {
     reads(&["ahead", "300"], ["301 was computed from 300 at AHEAD"; 2]);
 }
 
+/// Nor is it one where the program put the members together itself, or turned the bytes of a header, and the shift can lose bits of the member as well. A number that was calculated
+/// stays whole (`doublethere`), and so does one below 0 that was parsed.
+#[test]
+fn a_word_of_members_that_the_program_put_together_is_no_number() {
+    reads(&["segshift", "300 1000003"], ["1258291200 was computed from 300, bits 0 to 9 of 4096012588, at SEGSHIFT"; 2]);
+    reads(&["red", "9 43"], ["32 was computed from 1, bits 0 to 2 of 44393 (-21143 as i16), at RED"; 2]);
+    reads(&["segturn", "file"], ["314572807 was computed from 300, bits 0 to 11 of 4096012588, at SEGKEY"; 2]);
+    reads(&["segsigned", "file"], ["-222298112 was computed from 3884, bits 0 to 11 of -212, at SEGSIGNED"; 2]);
+    reads(&["twicethere", "-2"], ["-4 was computed from -2 at DOUBLE_THERE"; 2]);
+}
+
 /// One instruction shifts and cuts. To 8, 16 or 32 bits that is a product of a number of as many, and not of the bits that the product had room for.
 #[test]
 fn a_product_in_one_byte_is_of_the_whole_byte() {
     reads(&["u8dbl", "456"], ["144 was computed from 200, the low byte of 456, parsed from the text \"456\" (3 bytes at 0x), at U8DBL"; 2]);
     reads(&["u16dblinc", "61051"], ["56567 was computed from 61051, parsed from the text \"61051\" (5 bytes at 0x), at U16DBLINC"; 2]);
-    reads(&["setlowest", "456"], ["145 is the low byte of 401 at SETLOWEST\n145 was computed from 200 at SETLOWEST", "145 is the low byte of 401 at SETLOWEST\n401 was computed from 200 at SETLOWEST"]);
+    reads(&["setlowest", "456"], ["145 is the low byte of 401 at SETLOWEST\n145 was computed from 200 at SETLOWEST", "145 was computed from 200 (-56 as i8) at SETLOWEST"]);
     // But for a member that is put beside another by it, and an index that it scales.
     reads(&["nibbles", "44 3"], ["195 was computed from 2 values at NIBBLES:\n12, bits 0 to 3 of 44, parsed from the text \"44\" (2 bytes at 0x)\n3, parsed from the text \"3\" (1 byte at 0x)"; 2]);
     reads(&["packed", "file"], ["195 was computed from 2 values at PACKED:\n12 (1 byte at 0x), bits 0 to 3 of 44\n3 (1 byte at 0x)"; 2]);

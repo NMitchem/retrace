@@ -44,6 +44,36 @@ unsigned segnext(struct seg *s, unsigned x) {
     return ++s->id; // SEGNEXT
 }
 
+/// A shift that loses bits of the member too.
+unsigned segshift(struct seg *s, unsigned x) {
+    return s->id << 22; // SEGSHIFT
+}
+
+/// The program puts the members together itself.
+void segput(struct seg *s, unsigned id, unsigned len) {
+    *s = (struct seg){id, len};
+}
+
+struct px { unsigned short r : 5, g : 6, b : 5; };
+
+void pxput(struct px *p, unsigned r, unsigned g, unsigned b) {
+    *p = (struct px){r, g, b};
+}
+
+unsigned red(const struct px *p) {
+    return (unsigned char)(p->r << 5); // RED
+}
+
+/// A header as a network has it, turned in its place.
+void segturn(unsigned *word) {
+    *word = __builtin_bswap32(*word);
+}
+
+/// The neighbour can be all ones.
+int segsigned(const struct seg *s) {
+    return (int)(s->id << 20); // SEGSIGNED
+}
+
 /// The same instructions for a number that is all of its word.
 unsigned ahead(const unsigned *n, unsigned x) {
     return (n[0] + 1) % 16; // AHEAD

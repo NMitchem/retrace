@@ -948,22 +948,19 @@ impl Exec {
 
     /// How the word that was loaded at `at`, so many bytes from an address on, was made: the bits `own` of it and the others of its lowest `of`. It was
     /// stored in parts, or by one store of a register.
-    fn written_as(&mut self, at: (usize, u64), word: (u64, u64), own: u64, of: u32) -> Result<cuts::How, String> { Ok(self.how_written(at, word, own, of)?.0) }
-
-    /// The same, and whether the program calculated the word: it didn't one that it has from the kernel, or that is a constant of the code's.
-    fn how_written(&mut self, mut at: (usize, u64), (mut lo, bytes): (u64, u64), own: u64, of: u32) -> Result<(cuts::How, bool), String> {
+    fn written_as(&mut self, mut at: (usize, u64), (mut lo, bytes): (u64, u64), own: u64, of: u32) -> Result<cuts::How, String> {
         let others = low(of.min(8 * bytes as u32)) & !own;
         self.reseek(at.0, at.1)?;
-        let Some(word) = self.sess().read_mem(lo, bytes as usize) else { return Ok((cuts::How::Unknown, false)) };
+        let Some(word) = self.sess().read_mem(lo, bytes as usize) else { return Ok(cuts::How::Unknown) };
         // Through the copies of it.
         for _ in 0..CHASE_HOPS {
             let lw = match self.last_to(at, lo, super::Kept::from(word.as_slice())) {
                 Ok((lw, None)) => lw,
-                Ok((_, Some(_))) => return Ok((cuts::How::Apart, false)),
+                Ok((_, Some(_))) => return Ok(cuts::How::Apart),
                 Err(why) if why.starts_with(super::TOO_FAR) => return Err(why),
-                Err(_) => return Ok((cuts::How::Unknown, false)),
+                Err(_) => return Ok(cuts::How::Unknown),
             };
-            let (Some("store"), Some((n, k)), Some(thread)) = (crate::explain::get_str(&lw, "kind"), position_of(&lw), thread_of(&lw)) else { return Ok((cuts::How::Unknown, false)) };
+            let (Some("store"), Some((n, k)), Some(thread)) = (crate::explain::get_str(&lw, "kind"), position_of(&lw), thread_of(&lw)) else { return Ok(cuts::How::Unknown) };
             let (k0, steps) = self.chase_window(n as usize, k, thread)?;
             let i = (k - k0) as usize;
             let live = slice::stored(&steps[i], lo, bytes);
@@ -971,8 +968,8 @@ impl Exec {
                 // A copy by way of a SIMD&FP register, as one of a long struct is.
                 match live.map(|live| slice::word_in(&steps, i, live, own, others)) {
                     Some(slice::WordIn::Loaded(load, from)) => { (at, lo) = ((n as usize, k0 + load as u64), from); continue; }
-                    Some(slice::WordIn::Apart) => return Ok((cuts::How::Apart, false)),
-                    _ => return Ok((cuts::How::Unknown, false)),
+                    Some(slice::WordIn::Apart) => return Ok(cuts::How::Apart),
+                    _ => return Ok(cuts::How::Unknown),
                 }
             };
             // Nothing says that a constant of the code's is one number, and two that an insert put into one word are not. One that was calculated of constants is a number like another.
@@ -980,18 +977,45 @@ impl Exec {
             let (own, others) = (own << (8 * up), others << (8 * up));
             let all = slice::trace_bits(&steps, i, reg, low(8 * bytes as u32) << (8 * up));
             if all.end == End::Done && slice::by_the_code(&all) && !all.trail.iter().any(|&i| slice::calculates(steps[i].word)) {
-                return Ok((if all.kept.iter().any(|&i| cuts::inserts(steps[i].word)) { cuts::How::Apart } else { cuts::How::Unknown }, false));
+                return Ok(if all.kept.iter().any(|&i| cuts::inserts(steps[i].word)) { cuts::How::Apart } else { cuts::How::Unknown });
             }
             match cuts::came_in(&steps, i, reg, own, own | others) {
                 cuts::How::Loaded(load) => {
                     let of = slice::trace_bits(&steps, i, reg, own).inputs;
-                    let Some((from, _)) = of.first().and_then(|input| slice::loaded_with(&steps[load], input.addr, 1)).filter(|(_, read)| up + bytes == *read || up == 0 && bytes <= *read) else { return Ok((cuts::How::Unknown, false)) };
+                    let Some((from, _)) = of.first().and_then(|input| slice::loaded_with(&steps[load], input.addr, 1)).filter(|(_, read)| up + bytes == *read || up == 0 && bytes <= *read) else { return Ok(cuts::How::Unknown) };
                     (at, lo) = ((n as usize, k0 + load as u64), from + up);
                 }
-                how => return Ok((how, true)),
+                how => return Ok(how),
             }
         }
-        Ok((cuts::How::Unknown, false))
+        Ok(cuts::How::Unknown)
+    }
+
+    /// Whether the `bytes` at `lo`, as the step at `at` read them, were one number, and not the members of a bitfield, by what they were made of (`slice::words_in`). Nothing says so of a
+    /// word from the kernel, of a constant of the code's or of one that was put together, whoever did that.
+    fn is_one_number(&mut self, at: (usize, u64), (lo, bytes): (u64, u64)) -> Result<bool, String> {
+        let mut words = vec![(at, lo)];
+        for _ in 0..CHASE_HOPS {
+            let Some((at, lo)) = words.pop() else { return Ok(true) };
+            self.reseek(at.0, at.1)?;
+            let Some(word) = self.sess().read_mem(lo, bytes as usize) else { return Ok(false) };
+            let lw = match self.last_to(at, lo, super::Kept::from(word.as_slice())) {
+                Ok((lw, None)) => lw,
+                Err(why) if why.starts_with(super::TOO_FAR) => return Err(why),
+                _ => return Ok(false),
+            };
+            let (Some("store"), Some((n, k)), Some(thread)) = (crate::explain::get_str(&lw, "kind"), position_of(&lw), thread_of(&lw)) else { return Ok(false) };
+            let (mut k0, mut steps) = self.chase_window(n as usize, k, thread)?;
+            let made = loop {
+                let i = (k - k0) as usize;
+                let Some(live) = slice::stored(&steps[i], lo, bytes) else { return Ok(false) };
+                let t = trace_back(&steps, i, &[live]);
+                if !matches!(t.end, End::Window(_)) || k0 == 0 || self.grow_window(n as usize, thread, &mut k0, &mut steps).is_err() { break slice::words_in(&steps, &t, bytes); }
+            };
+            let Some(made) = made else { return Ok(false) };
+            words.extend(made.into_iter().map(|(i, lo)| ((n as usize, k0 + i as u64), lo)));
+        }
+        Ok(false)
     }
 
     /// Whether the store at `p` wrote the `width` bits that are followed with more above them, which were not put there apart from them.
@@ -2015,19 +2039,13 @@ impl Exec {
                 // Of several that fill it each can be the one that was put there apart from the others: of the three that `a | b << 4 | c << 12` puts together one can have been longer.
                 let mut hows = Vec::new();
                 for own in std::iter::once(place(&input, cut)).chain(pieces.iter().filter(|piece| all_of_it && **piece != input).filter_map(|piece| Some(place(piece, piece.cut?)))) {
-                    hows.push(self.how_written((w.n, w.k(input.at)), (addr, size), own, 64)?);
-                    if hows.last().is_some_and(|(how, _)| *how == cuts::How::Apart) { break; }
+                    hows.push(self.written_as((w.n, w.k(input.at)), (addr, size), own, 64)?);
+                    if hows.contains(&cuts::How::Apart) { break; }
                 }
-                if hows.iter().any(|(how, _)| *how == cuts::How::Apart) { continue; }
-                match hows[0] {
-                    _ if turned => {}
-                    (cuts::How::One, _) => {}
-                    _ if all_of_it || cut.is_bytes() => continue,
-                    // Without the types nothing tells a number that lost bits in a shift or after a sum from a C bitfield and its neighbours. The part is true of both, and says the word too.
-                    // But for a number below 0 of which only copies of its sign were lost, where the value has a sign as well: -4 is 2 times -2.
-                    (_, false) if uncut && !(f.signed == Some(true) && slice::lost_its_sign(number, had, own)) => continue,
-                    _ => {}
-                }
+                if hows.contains(&cuts::How::Apart) { continue; }
+                match hows[0] { _ if turned => {} cuts::How::One => {} _ if all_of_it || cut.is_bytes() => continue, _ => {} }
+                // Without the types nothing tells a number that lost bits in a shift or after a sum from a C bitfield and its neighbours. The part is true of both, and says the word too.
+                if uncut && !turned && !self.is_one_number((w.n, w.k(input.at)), (addr, size))? { continue; }
                 let (first, last) = (had.first / 8, (had.first + had.width).div_ceil(8));
                 let cut = Some(Bits { first: had.first % 8, width: had.width }).filter(|cut| !cut.is_bytes());
                 let all = Input { addr: addr + u64::from(first), size: u64::from(last - first), cut, ..input };

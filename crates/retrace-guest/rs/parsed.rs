@@ -13,6 +13,12 @@ extern "C" {
     fn segshort(s: *const u32, x: u32) -> u32;
     fn segsum(s: *const u32, x: u32) -> u32;
     fn segnext(s: *mut u32, x: u32) -> u32;
+    fn segshift(s: *mut u32, x: u32) -> u32;
+    fn segput(s: *mut u32, id: u32, len: u32);
+    fn pxput(p: *mut u16, r: u32, g: u32, b: u32);
+    fn red(p: *const u16) -> u32;
+    fn segturn(word: *mut u32);
+    fn segsigned(s: *const u32) -> i32;
     fn ahead(n: *const u32, x: u32) -> u32;
     fn segat(at: u32, x: u32) -> u32;
     fn u8dbl(n: u32) -> u32;
@@ -719,6 +725,33 @@ fn main() {
         "segshort" => check(unsafe { segshort(&members(&text)[1], 7) }, 5),
         "segsum" => check(unsafe { segsum(&members(&text)[1], 7) }, 5),
         "segnext" => check(unsafe { segnext(&mut members(&text)[1], 7) }, 5),
+        "segshift" => {
+            let (id, len) = two(&text, ' ');
+            let mut word = 0;
+            unsafe { segput(&mut word, id, len) }
+            pause();
+            check(unsafe { segshift(black_box(&mut word), 7) }, 5);
+        }
+        "red" => {
+            let (r, g) = two(&text, ' ');
+            let mut word = 0;
+            unsafe { pxput(&mut word, r, g, 21) }
+            pause();
+            check(unsafe { red(black_box(&word)) }, 5);
+        }
+        "segturn" => {
+            let mut words = held(black_box(vec![4_096_012_588u32.swap_bytes(), 0, 0]), &text);
+            unsafe { segturn(&mut words[0]) }
+            pause();
+            check(unsafe { segkey(&words[0], 7) }, 5);
+        }
+        "segsigned" => check(unsafe { segsigned(&held(black_box(vec![-212i32 as u32, 0, 0]), &text)[0]) }, 5),
+        "twicethere" => {
+            let n: i32 = black_box(text.trim()).parse().unwrap();
+            let n = black_box(vec![n as u32]);
+            pause();
+            check(double_there(&n[0]) as i32, 5);
+        }
         "ahead" => {
             let n = if text == "file" { 300 } else { number(&text) };
             check(unsafe { ahead(held(black_box(vec![n, 0, 0]), &text).as_ptr(), 7) }, 5);
