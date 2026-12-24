@@ -390,6 +390,27 @@ impl Box_ {
             host: host as *mut u8 });
     }
 
+    /// Does the call take a lock, and does it give one up or weaken one?
+    fn lock_call(&self, num: u64, args: &[u64; 8]) -> (bool, bool) {
+        match num {
+            // sem_wait, sem_wait_nocancel, sem_trywait.
+            271 | 420 | 272 => (true, false),
+            // sem_post; close and close_nocancel, which give up the file's locks.
+            273 | 6 | 399 => (false, true),
+            // flock: LOCK_SH 1, LOCK_EX 2, LOCK_UN 8. A shared lock may be an exclusive one weakened.
+            131 => (args[1] & 3 != 0, args[1] & 9 != 0),
+            // fcntl's F_SETLK, F_SETLKW, F_SETLKWTIMEOUT and their OFD forms: `l_type` is at 20 in `struct flock`. One that cannot be read is both.
+            92 | 406 if matches!(args[1], 8 | 9 | 10 | 90 | 91 | 93) => match self.read_va_checked(args[2].wrapping_add(20), 2) {
+                Some(t) => {
+                    let t = i16::from_le_bytes([t[0], t[1]]);
+                    (t != libc::F_UNLCK, t != libc::F_WRLCK)
+                }
+                None => (true, true),
+            },
+            _ => (false, false),
+        }
+    }
+
     /// RECORD, at a syscall stop, before the call: what the program stored goes to its files where that is due, and a call that reads a mapped file finds the
     /// program's stores there.
     pub fn shared_before(&mut self, num: u64, args: &[u64; 8]) {
@@ -407,11 +428,12 @@ impl Box_ {
             4 | 397 | 121 | 412 => self.fds.host(args[0]).and_then(fstat).is_some_and(|st| st.st_mode & libc::S_IFMT != libc::S_IFREG),
             _ => false,
         };
-        // fcntl's locks (F_SETLK, F_SETLKW, their OFD and timed forms), flock, sem_wait, sem_trywait, sem_post, and close, which gives up the file's locks.
-        let lock = matches!(num, 131 | 271 | 420 | 272 | 273 | 6 | 399) || (matches!(num, 92 | 406) && matches!(args[1], 8 | 9 | 10 | 90 | 91 | 93));
-        self.shared.locked = lock;
+        // A call that TAKES a lock learns what another process left: compare after it. One that gives a lock up or weakens it says the program's bytes are there:
+        // write them out before it. A call that may do either does both.
+        let (takes, gives) = self.lock_call(num, args);
+        self.shared.locked = takes;
         // F_PUNCHHOLE: `shared_after` reads the whole file again.
-        let tells = tells || lock || (matches!(num, 92 | 406) && args[1] == libc::F_PUNCHHOLE as u64);
+        let tells = tells || gives || (matches!(num, 92 | 406) && args[1] == libc::F_PUNCHHOLE as u64);
         let due = now().saturating_sub(self.shared.flushed.0) > (20 * self.shared.flushed.1).max(100_000_000);
         if !self.shared_large_writable() || tells || due || self.has_live_child() { self.shared_flush(); }
         match num {

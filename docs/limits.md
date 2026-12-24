@@ -85,6 +85,8 @@ it sees the other's bytes from its next system call on, or stops at a [wall](wal
 - Not seen: what another process stores through a mapping of its own into a large mapped file (more than 128 KiB),
   unless that process is the program's own child, or the program has just taken or given up a lock and the mapping is
   writable, and in both cases the mappings come to 16 MiB or less.
+- Taking a lock beside writable mappings above 128 KiB makes retrace read them whole: about 0.13 ms a call beside
+  1 MiB, about 3 ms beside 16 MiB.
 - A read of a mapped page past the end of its file gives zeros, where natively it ends the program with SIGBUS.
 - A writable mapping of a descriptor opened for reading only succeeds, where natively it is EACCES.
 - Stored bytes of a large mapping reach the file when something could read them there (a `read`, `msync`, `munmap`,
