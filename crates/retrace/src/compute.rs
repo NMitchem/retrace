@@ -1948,7 +1948,7 @@ impl Exec {
                 let whole = Bits { first: 0, width: 8 * size as u32 };
                 let own = Bits::of(place(&input, cut));
                 let part = || slice::had_of(&w.steps, &s.trace, &all, (number, size), own, false).filter(|had| had.bits != own);
-                let Some(slice::HadOf { bits: had, by_shift }) = is_whole.then_some(slice::HadOf { bits: whole, by_shift: false }).or_else(part) else { continue };
+                let Some(slice::HadOf { bits: had, uncut }) = is_whole.then_some(slice::HadOf { bits: whole, uncut: true }).or_else(part) else { continue };
                 // What was only turned is one number to the code that turned it.
                 let turned = all_of_it && !s.trace.trail.iter().any(|&i| slice::calculates(w.steps[i].word));
                 match self.how_written((w.n, w.k(input.at)), (addr, size), place(&input, cut), 64)? {
@@ -1956,9 +1956,9 @@ impl Exec {
                     (cuts::How::One, _) => {}
                     (cuts::How::Apart, _) => continue,
                     _ if all_of_it || cut.is_bytes() => continue,
-                    // Without the types nothing tells a number that a shift lost bits of from a C bitfield and its neighbours. The part is true of both, and says the word too.
+                    // Without the types nothing tells a number that lost bits in a shift or after a sum from a C bitfield and its neighbours. The part is true of both, and says the word too.
                     // But for a number below 0 of which only copies of its sign were lost, where the value has a sign as well: -4 is 2 times -2.
-                    (_, false) if by_shift && !(f.signed == Some(true) && slice::lost_its_sign(number, had, own)) => continue,
+                    (_, false) if uncut && !(f.signed == Some(true) && slice::lost_its_sign(number, had, own)) => continue,
                     _ => {}
                 }
                 let (first, last) = (had.first / 8, (had.first + had.width).div_ceil(8));

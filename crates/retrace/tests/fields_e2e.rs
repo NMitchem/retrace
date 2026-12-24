@@ -1558,6 +1558,17 @@ fn a_member_of_a_c_bitfield_is_not_the_word_that_a_shift_moved() {
     reads(&["segat", "1"], ["314572807 was computed from 300, bits 0 to 11 of 4096012588, an entry of a table in the code of _segat, chosen by 1, parsed from the text \"1\" (1 byte at 0x), at SEGAT"; 2]);
 }
 
+/// The same where a sum or a product had the word. That can be a number of 4 bytes of which the program wants the rest, so only one that the program calculated itself is said to be it.
+#[test]
+fn a_member_of_a_c_bitfield_is_not_the_word_that_a_sum_had() {
+    let next = "301 was computed from 300, bits 0 to 11 of 4096012588 (-198954708 as i32), at SEGNEXT";
+    for (mode, said) in [("segsum", "314572807 was computed from 300, bits 0 to 11 of 4096012588, at SEGSUM"), ("segnext", next)] {
+        for from in ["code", "file"] { reads(&[mode, from], [said; 2]); }
+    }
+    reads(&["ahead", "file"], ["13 was computed from 12, bits 0 to 3 of 300, at AHEAD"; 2]);
+    reads(&["ahead", "300"], ["301 was computed from 300 at AHEAD"; 2]);
+}
+
 /// One instruction shifts and cuts. To 8, 16 or 32 bits that is a product of a number of as many, and not of the bits that the product had room for.
 #[test]
 fn a_product_in_one_byte_is_of_the_whole_byte() {

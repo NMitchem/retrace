@@ -2206,8 +2206,9 @@ const PACKED_IN: usize = 32;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HadOf {
     pub bits: Bits,
-    /// Nothing but a shift says that those bits are one number. It moved all that the load had read, and what it lost can be a neighbour: `s->id << 20` of a C bitfield.
-    pub by_shift: bool,
+    /// It is all that the load had read, and nothing took it out of that. What the value lost of it can be a neighbour: `s->id << 20` of a C bitfield moves the whole word up, and
+    /// `s->id++` adds to it.
+    pub uncut: bool,
 }
 
 /// Whether what the bits `some` lack above them of the bits `had` of the number `n` is nothing but copies of their highest, which is set.
@@ -2288,12 +2289,12 @@ pub fn had_of(steps: &[Step], trace: &Trace, of: &Input, (n, size): (u64, u64), 
         (is_it && bits.first <= some.first && some.first + some.width <= bits.first + bits.width).then_some((bits, mask == own & all))
     };
     could_have(steps, trace, at, (n, size), some).into_iter().find_map(|(i, r, up)| {
-        let Some(up) = up else { return had(i, r).map(|(bits, _)| HadOf { bits, by_shift: false }) };
-        let (bits, by_shift) = had(i, r)?;
+        let (bits, uncut) = had(i, r)?;
+        let Some(up) = up else { return Some(HadOf { bits, uncut }) };
         // Of a number that is no more than those bits it is all.
         let of = lost(i, &up)?;
         let width = if bits.from(n).checked_shr(of).unwrap_or(0) == 0 { bits.width } else { of };
-        Some(HadOf { bits: Bits { width, ..bits }, by_shift })
+        Some(HadOf { bits: Bits { width, ..bits }, uncut })
     })
 }
 
@@ -6734,7 +6735,7 @@ mod tests {
         let asked = could_have(&w, &t, input.at, (seed.into(), 4), some);
         assert_eq!(asked.iter().map(|&(i, r, _)| (i, r)).collect::<Vec<_>>(), [(4, 8)], "the first product had it");
         let all = Input { cut: None, ..input };
-        assert_eq!(had_of(&w, &t, &all, (seed.into(), 4), some, false), Some(HadOf { bits: Bits { first: 0, width: 32 }, by_shift: false }));
+        assert_eq!(had_of(&w, &t, &all, (seed.into(), 4), some, false), Some(HadOf { bits: Bits { first: 0, width: 32 }, uncut: true }));
     }
 
     #[test]
@@ -6745,9 +6746,9 @@ mod tests {
         assert!(!lost(4_096_012_588, 12) && !lost(0xffff_f12c, 12) && !lost(28_785, 31));
     }
 
-    /// A shift alone does not say that a word is one number: s->id << 20, where `id` has 12 bits. Where the member was taken out before it, that is one.
+    /// A shift or a sum alone does not say that a word is one number: s->id << 20, where `id` has 12 bits. What was taken out before it is one.
     #[test]
-    fn what_only_a_shift_lost_can_be_a_neighbour() {
+    fn what_a_shift_or_a_cut_after_a_sum_lost_can_be_a_neighbour() {
         let had = |last: &[(u32, &[(u8, u64)])]| {
             let w = win(&[&[(0xb940_0028 /* ldr w8, [x1] */, &[(1, 0x9000)][..])][..], last].concat());
             let t = trace_back(&w, w.len() - 1, &[live(0)]);
@@ -6756,9 +6757,14 @@ mod tests {
         };
         let word = Bits { first: 0, width: 32 };
         // lsl w0, w8, #20
-        assert_eq!(had(&[(0x530c_2d00, &[(8, 4_096_000_300)]), (0xd503_201f, &[(0, 300 << 20)])]), Some(HadOf { bits: word, by_shift: true }));
+        assert_eq!(had(&[(0x530c_2d00, &[(8, 4_096_000_300)]), (0xd503_201f, &[(0, 300 << 20)])]), Some(HadOf { bits: word, uncut: true }));
         // (unsigned short)(s->id << 4): ubfiz w0, w8, #4, #12
-        assert_eq!(had(&[(0x531c_2d00, &[(8, 4_096_000_300)]), (0xd503_201f, &[(0, 4800)])]), Some(HadOf { bits: Bits { first: 0, width: 16 }, by_shift: true }));
+        assert_eq!(had(&[(0x531c_2d00, &[(8, 4_096_000_300)]), (0xd503_201f, &[(0, 4800)])]), Some(HadOf { bits: Bits { first: 0, width: 16 }, uncut: true }));
+        // ++s->id: add w9, w8, #1; and w0, w9, #0xfff
+        assert_eq!(had(&[(0x1100_0509, &[(8, 4_096_000_300)]), (0x1200_2d20, &[(9, 4_096_000_301)]), (0xd503_201f, &[(0, 301)])]), Some(HadOf { bits: word, uncut: true }));
+        // and w8, w8, #0x7fff before it took a number out.
+        let out = Some(HadOf { bits: Bits { first: 0, width: 15 }, uncut: false });
+        assert_eq!(had(&[(0x1200_3908, &[(8, 4_096_000_300)]), (0x1100_0509, &[(8, 300)]), (0x1200_2d20, &[(9, 301)]), (0xd503_201f, &[(0, 301)])]), out);
     }
 
     #[test]

@@ -11,6 +11,9 @@ extern "C" {
     fn segkey(s: *const u32, x: u32) -> u32;
     fn segtop(s: *const u32, x: u32) -> u32;
     fn segshort(s: *const u32, x: u32) -> u32;
+    fn segsum(s: *const u32, x: u32) -> u32;
+    fn segnext(s: *mut u32, x: u32) -> u32;
+    fn ahead(n: *const u32, x: u32) -> u32;
     fn segat(at: u32, x: u32) -> u32;
     fn u8dbl(n: u32) -> u32;
     fn u16dblinc(n: u32) -> u32;
@@ -714,6 +717,12 @@ fn main() {
         "segkey" => check(unsafe { segkey(&members(&text)[1], 7) }, 5),
         "segtop" => check(unsafe { segtop(&members(&text)[1], 7) }, 5),
         "segshort" => check(unsafe { segshort(&members(&text)[1], 7) }, 5),
+        "segsum" => check(unsafe { segsum(&members(&text)[1], 7) }, 5),
+        "segnext" => check(unsafe { segnext(&mut members(&text)[1], 7) }, 5),
+        "ahead" => {
+            let n = if text == "file" { 300 } else { number(&text) };
+            check(unsafe { ahead(held(black_box(vec![n, 0, 0]), &text).as_ptr(), 7) }, 5);
+        }
         "segat" => check(unsafe { segat(number(&text), 7) }, 5),
         "u8dbl" => check(unsafe { u8dbl(number(&text)) }, 5),
         "u16dblinc" => check(unsafe { u16dblinc(number(&text)) }, 5),

@@ -35,6 +35,20 @@ unsigned segshort(const struct seg *s, unsigned x) {
     return (unsigned short)(s->id << 4); // SEGSHORT
 }
 
+/// A sum needs no more than the lowest bits, so the compiler adds to the whole word.
+unsigned segsum(const struct seg *s, unsigned x) {
+    return (s->id << 20) + x; // SEGSUM
+}
+
+unsigned segnext(struct seg *s, unsigned x) {
+    return ++s->id; // SEGNEXT
+}
+
+/// The same instructions for a number that is all of its word.
+unsigned ahead(const unsigned *n, unsigned x) {
+    return (n[0] + 1) % 16; // AHEAD
+}
+
 static const struct seg SEGS[] = {{7, 1000003}, {300, 1000003}, {9, 1000003}};
 
 unsigned segat(unsigned at, unsigned x) {
