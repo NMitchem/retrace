@@ -2203,7 +2203,8 @@ pub fn had_of(steps: &[Step], trace: &Trace, of: &Input, (n, size): (u64, u64), 
         let made = bits_at(i).filter(|&bits| bits != 0).map(Bits::of);
         let product = made.is_some_and(|b| b.first == 0 && matches!(b.width, 8 | 16 | 32) && b.width < width);
         // All that there was room for went on: what is missing are the bits that had none, though they can have been 0.
-        (steps[i].x[usize::from(r)] & low(width)) >> (width - by) != 0 || made.is_some_and(|b| b.first + b.width == width) || product && !beside(i)
+        let all = made.is_some_and(|b| b.first <= by && b.first + b.width == width);
+        (steps[i].x[usize::from(r)] & low(width)) >> (width - by) != 0 || all || product && !beside(i)
     };
     // What register `r` had of the number just before step `i`.
     let had = |i: usize, r: u8| {

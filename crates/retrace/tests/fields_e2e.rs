@@ -603,16 +603,17 @@ fn a_bit_of_a_number_that_the_code_repeats_is_said_to_be_of_it() {
     }
 }
 
-/// All bits but the last of a number below 0, which is half of a number of the code's: the line that took the half out is named, and not the function that has the
-/// number, where nothing was computed.
+/// Twice a number below 0, which is half of a number of the code's: the shift had all of it, and what it lost is the sign's copy. The line that took the half out is named where the
+/// program had stored the half.
 #[test]
 fn half_of_a_constant_is_said_at_the_line_that_took_it_out() {
-    for (build, program) in BOTH {
+    for ((build, program), took) in BOTH.into_iter().zip([None, Some("HALFBELOW")]) {
         let Some(a) = explained(program, "signed") else { return };
-        assert_eq!(a.steps(), steps_in(build, ["computed -57570 from 2147454863", "computed 2147454863 from [-28785]"]), "{build}: {}", a.text());
-        assert_eq!(a.lines_of_steps(), [[marker_line(RS, "TWICE")], [marker_line(RS, "HALFBELOW")]], "{build}: {}", a.text());
-        let of: Vec<_> = a.op["origin"]["steps"].as_array().unwrap().iter().map(|s| s["inputs"][0]["of"]["value"].clone()).collect();
-        assert_eq!(of, if build == "debug" { [json!("-28785"), json!("-1886413407")] } else { [json!("-28785"), Value::Null] }, "{build}: {}", a.op);
+        assert_eq!(a.steps().first().map(String::as_str), Some("computed -57570 from -28785"), "{build}: {}", a.text());
+        assert_eq!(a.line_said("-57570 was computed from -28785 at "), marker_line(RS, "TWICE"), "{build}: {}", a.text());
+        assert_eq!(a.text().contains("-28785 is bits 16 to 31 of -1886413407 at "), took.is_some(), "{build}: {}", a.text());
+        if let Some(took) = took { assert_eq!(a.line_said("-28785 is bits 16 to 31 of -1886413407 at "), marker_line(RS, took), "{build}: {}", a.text()); }
+        assert!(a.steps().last().is_some_and(|step| step == "constant -28785"), "{build}: {:?} {}", a.steps(), a.text());
     }
 }
 
@@ -1066,8 +1067,8 @@ fn the_last_line_that_changed_a_number_is_said() {
         assert_eq!((lines[0].first(), lines[0].last()), (Some(&line("TRIPLE")), Some(&line("LESSONE"))), "the JSON has all of them, {build}: {}", a.op);
     }
     // An optimising compiler can join these lines. 170 as an `i8`: the sum changed 70, and the cast made the value.
-    for (mode, start, marker) in [("thrice", "72 was computed from 9 at ", "THRICE"), ("shrunk", "-86 was computed from 70 at ", "SHRUNK"), ("rounded", "33 was computed from 16 at ", "ROUND4"),
-                                  ("undone", "32 was computed from 16 at ", "UNDO3"), ("shifted3", "522 was computed from 1040 at ", "SHR3"), ("cast3", "-172 was computed from 70 at ", "CAST3"),
+    for (mode, start, marker) in [("thrice", "72 was computed from 9 at ", "THRICE"), ("shrunk", "-86 was computed from the byte 70 at ", "SHRUNK"), ("rounded", "33 was computed from 16 at ", "ROUND4"),
+                                  ("undone", "32 was computed from 16 at ", "UNDO3"), ("shifted3", "522 was computed from 1040 at ", "SHR3"), ("cast3", "-172 was computed from the byte 70 at ", "CAST3"),
                                   ("div3", "17 was computed from 70 at ", "DIV3"), ("sum3", "134 was computed from 20 at ", "SUM3"), ("even3", "18 was computed from ", "EVEN3"),
                                   ("roundup1", "9 was computed from 1 at ", "ROUNDUP3"), ("forked3", "345 was computed from 300 at ", "FORKED3"),
                                   ("halved3", "30 was computed from ", "HALVED3"), 

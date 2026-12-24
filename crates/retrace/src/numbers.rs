@@ -487,6 +487,8 @@ mod tests {
         assert_eq!(widened(1_000_000_000, &[(0x0a08_1549, Some((9, 0)))], 27), 32);
         // Beside others where the register still has every bit: orr w9, w10, w8, lsl #8; lsr w9, w9, #4; and w9, w9, #0xff
         assert_eq!(widened(100, &[(0x2a08_2149, Some((9, 100 << 8))), (0x5304_7d29, Some((9, 100 << 4))), (0x1200_1d29, Some((9, 64)))], 4), 4);
+        // The upper half that was put above another number, as `parse` hands one back: lsl w9, w8, #16; lsr w9, w9, #24
+        assert_eq!(widened(100, &[(0x5310_3d09, Some((9, 100 << 16))), (0x5318_7d29, Some((9, 0)))], 16), 16);
         // One that takes no more than 7 bits can be of a mask, `(n & 127) * 2`.
         assert_eq!(widened(200, &[(0x531f_1909 /* ubfiz w9, w8, #1, #7 */, Some((9, 144)))], 7), 7);
         // Put beside others, and taken out again: lsl w9, w8, #5; ubfx w9, w9, #5, #3

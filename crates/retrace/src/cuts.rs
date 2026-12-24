@@ -126,6 +126,15 @@ fn bit_by_bit(steps: &[Step], i: usize, own: u64, others: u64) -> How {
     find(|how| *how == How::Apart).or_else(|| find(|how| *how == How::One)).or_else(|| find(|how| matches!(how, How::Counted { .. }))).unwrap_or(if own < others { How::Apart } else { How::Unknown })
 }
 
+/// Whether the bits `above` that step `i` made are copies of one of those that it made the bits `below` of: `sxth` and `asr` leave the sign of a number there.
+fn copies_the_last(steps: &[Step], i: usize, below: u64, above: u64) -> bool {
+    let of = |bits| needs(steps[i].word, steps[i].nzcv, &steps[i].x, bits, &mut |r| known_near(steps, i, r)).map(|of| of.regs);
+    steps[i].word & 0x7f80_0000 == 0x1300_0000 && match (of(above).as_deref(), of(below).as_deref()) {
+        (Some(&[(r, sign)]), Some(&[(from, read)])) => r == from && sign.count_ones() == 1 && read & sign != 0,
+        _ => false,
+    }
+}
+
 /// How the bits `own` and `others` that the sum at step `i` made were made in a register that it read, where one had both: a word of members that a mask and an insert
 /// put together stays that when the compiler counts up two of them at once. `None` for another step, and where only the code's constants had both.
 fn summed(steps: &[Step], i: usize, own: u64, others: u64) -> Option<How> {
@@ -201,6 +210,7 @@ pub fn made(steps: &[Step], at: usize, reg: u8, own: u64, others: u64) -> How {
         let made = over.parts.get(&i).copied().unwrap_or(upper);
         // The same bits of what it made are in both: n | n << 16 has the number twice.
         if made & bits != 0 { return How::Apart; }
+        if own < others && copies_the_last(steps, i, bits, made) { return How::One; }
         return if others < own { bit_by_bit(steps, i, made, bits) } else { bit_by_bit(steps, i, bits, made) };
     }
     let is = match beside(steps, at, reg, own, others) {
@@ -734,6 +744,14 @@ mod tests {
         // ldrb w8; ldrb w4; add w9, w8, w4: 300, of two bytes and nothing else
         let w = win(&[(0x3940_40c8, Some((8, 200))), (0x3940_44c4, Some((4, 100))), (0x0b04_0109, Some((9, 300))), (0x3900_00e9, None)]);
         assert_eq!(walk(&w, 6, From::Memory { addr: 0xa000, narrow: true }, 44, 8, 8).0.map(|m| (m.at, m.did, m.word)), Some((At::Step(5), Did::Cut(How::One), 300)));
+    }
+
+    #[test]
+    fn the_copies_of_a_sign_were_made_with_the_number() {
+        // ldr w8, [x6, #16]; asr w9, w8, #16: all bits but the last, and the last. The same of orr w9, w8, w8, lsl #16, which has a word twice.
+        let made = |word: u32, left: u64, lower, upper| { let w = win(&[(0xb940_10c8, Some((8, 0x8f8f_9da1))), (word, Some((9, left)))]); made(&w, w.len() - 1, 9, lower, upper) };
+        assert_eq!(made(0x1310_7d09, 0xffff_8f8f, 0x7fff_ffff, 1 << 31), How::One);
+        assert_ne!(made(0x2a08_4109, 0x9fff_9da1, 0xffff, 0xffff_0000), How::One);
     }
 
     #[test]
