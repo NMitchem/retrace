@@ -131,6 +131,8 @@
 //   cuts putfour  12, the lowest 4 bits (LOWFOUR) of 2748 (TIMES12), which was put as the lowest 12 bits into a word (PUTLOW12), each after a system call; puteight 188, the lowest 8 (LOWEIGHT);
 //                 and putfourk 12 again, where a constant says nothing of what the product is
 //   cuts lownet   22677, the lower half (LOWNET) of 210000021 (TIMES12), that was turned round before a system call and back after it
+//   cuts seekpos   0, the upper half of a 28 (SEEKMAKE) that was stored (SEEKKEEP), made longer (SEEKWIDEN) and read (SEEKSPLIT); seekneg 4294967295, of -12; and seekposfar and seeknegfar
+//                 the same with a system call before the read
 //   cuts flagged16  4485 as flagged (WITHOUTFLAGS, FLAGGED), of numbers that were parsed as two bytes; flaggedfour 1677, of a 9848 and a 21 that were; and flaggedone 4471, of 20848 and 7, a
 //                 number of one digit
 //   cuts c_midtimes0  1904, 12 bits of 300 times 20 (CMIDTIMES), a member above another one and below a third; c_midread0 the same, only read (CMIDREAD); c_widesum0 144, 8 bits of
@@ -714,6 +716,12 @@ struct Header { len: u16, id: u32 }
 #[inline(never)] fn again2(n: u32) -> u32 { n.wrapping_add(1) } // AGAIN2
 struct Signed { byte: i8, two: i16 }
 #[inline(never)] fn byte_of_sum(s: &mut Signed, v: &[i32; 2]) { s.byte = (v[0] + v[1]) as i8; } // BYTEOF
+// A number of 4 bytes that is made longer with its sign, and whose upper half is read.
+struct Seek { off: i64, base: i32 }
+#[inline(never)] fn seek_make(v: &[i32; 2]) -> i32 { v[0] - v[1] } // SEEKMAKE
+#[inline(never)] fn seek_keep(s: &mut Seek, n: i32) { s.base = n; } // SEEKKEEP
+#[inline(never)] fn seek_widen(s: &mut Seek) { s.off = s.base as i64; } // SEEKWIDEN
+#[inline(never)] fn seek_split(s: &Seek) -> [u32; 2] { [(s.off >> 32) as u32, s.off as u32] } // SEEKSPLIT
 #[inline(never)] fn short_text(text: &str) -> u16 { let Ok(n) = black_box(text).parse() else { panic!("a number") }; pause(); n }
 #[inline(never)] fn from_text(text: &str) -> i32 { let Ok(n) = black_box(text).parse() else { panic!("a number") }; pause(); n }
 extern "C" { fn c_byte0(p: *mut i8, x: i32, y: i32); fn c_byte2(p: *mut i8, x: i32, y: i32); }
@@ -865,6 +873,11 @@ fn main() {
         "wirelast" | "wirehigh" => {
             let v = black_box([70_000_000u32, 21]); pause(); let wire = black_box(product4(&v).to_be());
             let n = black_box(if mode == "wirelast" { wire_last(&wire) } else { wire_high(&wire) as u32 }); pause(); assert_eq!(n, 5, "a part of {}", wire); return
+        }
+        "seekpos" | "seekneg" | "seekposfar" | "seeknegfar" => {
+            let v = black_box([40, if mode.contains("neg") { 52 } else { 12 }]); let mut s = Seek { off: 1 << 40, base: 1 }; pause();
+            seek_keep(black_box(&mut s), seek_make(&v)); pause(); seek_widen(black_box(&mut s)); if mode.ends_with("far") { pause(); }
+            let h = seek_split(black_box(&s)); pause(); assert_eq!(h[0], 5, "the upper half, above {}", h[1]); return
         }
         "flagged" | "flagged16" | "flaggedfour" | "flaggedone" | "flaggedk" => {
             let v = match mode.as_str() {

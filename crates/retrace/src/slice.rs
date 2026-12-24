@@ -2065,6 +2065,20 @@ fn copies_the_last(steps: &[Step], up: &Trace, last: &Trace) -> bool {
     bit.is_power_of_two() && from.end == End::Done && (from.trail.first(), &from.memory) == (last.trail.first(), &last.memory)
 }
 
+/// Whether the bits `upper` of `reg`, just before step `at`, are copies of its bit `top` below them, by the code: the sign of a number of fewer bits, which `sxtw` or `ldrsw` made
+/// longer.
+pub fn signs(steps: &[Step], at: usize, reg: u8, upper: u64, top: u64) -> bool {
+    let (up, last) = (trace_bits(steps, at, reg, upper), trace_bits(steps, at, reg, top));
+    if up.end != End::Done || last.end != End::Done { return false; }
+    let extends = |i: usize| steps[i].word & 0x7f80_0000 == 0x1300_0000;
+    for i in &up.trail {
+        // The one bit that all of them were made of.
+        if up.parts.get(i).is_some_and(|bit| bit.is_power_of_two() && last.parts.get(i) == Some(bit)) { return true; }
+        if !up.kept.contains(i) && !extends(*i) { return false; }
+    }
+    up.others.is_empty() && up.memory == last.memory && up.memory.values().map(|bits| bits.count_ones()).sum::<u32>() == 1
+}
+
 /// How many instructions that only move bits `one_with` looks through.
 const MOVED_DEPTH: usize = 16;
 

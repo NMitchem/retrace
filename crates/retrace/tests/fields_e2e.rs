@@ -1415,6 +1415,22 @@ fn a_calculation_with_a_member_in_its_word_is_said_of_the_member() {
     }
 }
 
+/// The upper half of a number that was made longer with its sign is no bit of the shorter one, whatever wrote that, and the shorter one's sum did not make it.
+#[test]
+fn the_upper_half_of_a_widened_number_is_not_said_to_be_the_sign_of_the_shorter_one() {
+    for (build, program) in BOTH_CUTS {
+        for (mode, value, short) in [("seekpos", "0", "28"), ("seekneg", "4294967295", "-12"), ("seekposfar", "0", "28"), ("seeknegfar", "4294967295", "-12")] {
+            let Some(a) = explained(program, mode) else { return };
+            let text = a.text();
+            assert!(!text.contains(" is bit 31 of ") && !text.contains(", bit 31 of "), "{mode} {build}: {text}");
+            // What is said of it is said of the line that made the number longer or of the one that read the half, and of no other.
+            let lines: Vec<u64> = text.lines().filter(|l| l.starts_with(&format!("retrace:   {value} ")) && l.contains(" at ")).filter_map(|l| l.trim_end_matches(':').rsplit(':').next()?.parse().ok()).collect();
+            assert!(lines.iter().all(|l| ["SEEKWIDEN", "SEEKSPLIT"].map(|m| marker_line(CUTS, m)).contains(l)), "{mode} {build}: {lines:?}: {text}");
+            assert!(!["seek_keep", "seek_make"].iter().any(|f| text.contains(&format!("retrace:   {value} is bits 32 to 63 of {short} in cuts::{f}"))), "{mode} {build}: {text}");
+        }
+    }
+}
+
 /// Some bits of a number that were taken out after a system call, and of it after another one: the line that made the number made all of it, and is not said to have made those bits.
 #[test]
 fn the_line_that_made_a_number_is_not_said_to_have_made_the_bits_that_a_later_one_took() {

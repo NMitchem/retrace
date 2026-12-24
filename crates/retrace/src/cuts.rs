@@ -7,7 +7,7 @@
 use crate::a64::{decode, effective_address, lane_move, writes_back, Insn, Reg};
 use crate::bits::{low, needs};
 use crate::explain::{computes_x, laid_out, Step};
-use crate::slice::{adds_up, beside, by_the_code, calculates, destination, known_near, flags_are_read, makes_constant, memory_effect, moves_bits, put_together, loaded_with, result, sign_extended_width, trace_bits, turns_round, width_of, word_in, Beside, Bits, Effect, End, Input, Live, Trace, WordIn};
+use crate::slice::{adds_up, beside, by_the_code, calculates, destination, known_near, flags_are_read, makes_constant, memory_effect, moves_bits, put_together, loaded_with, result, sign_extended_width, signs, trace_bits, turns_round, width_of, word_in, Beside, Bits, Effect, End, Input, Live, Trace, WordIn};
 
 /// How the bits beside a number, above it or below it, came to be in its register.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -238,6 +238,11 @@ pub fn came_in(steps: &[Step], at: usize, reg: u8, own: u64, all: u64) -> How {
 /// How the bits `others` of `reg`, just before step `at`, came to be there with the bits `own` of a number, all below them or all above.
 fn made(steps: &[Step], at: usize, reg: u8, own: u64, others: u64) -> How {
     let (lower, upper) = if others < own { (others, own) } else { (own, others) };
+    if others < own && own & 1 == 0 {
+        // Copies of its sign above a number are of it. What is asked then is how the number came to be, of its last bit and those below.
+        let top = 1 << (own.trailing_zeros() - 1);
+        if others & top != 0 && signs(steps, at, reg, own, top) { return if others == top { How::One } else { made(steps, at, reg, top, others & !top) }; }
+    }
     let over = trace_bits(steps, at, reg, upper);
     // A step that computed what is above of nothing below it computed a member of a struct, or every bit of a number by itself.
     let last_of = over.trail.iter().copied().find(|i| !over.kept.contains(i) && !makes_constant(steps, *i));
@@ -1046,6 +1051,19 @@ mod tests {
         // and x9, x8, #0xfff of 0x1034 keeps more bits than the number needs.
         let w = after(How::One, 4148, &[(0x9240_2d09, Some((9, 52)))]);
         assert_eq!(walk(&w, 4, From::Register(9), 52, 8, 64).0.map(|m| (m.did, m.word, m.kept)), Some((Did::Cut(How::One), 4148, 12)));
+    }
+
+    /// ldr w9, [x6, #16]; ldr w10, [x6, #20]; sub w8, w9, w10; sxtw x8, w8: the upper half is made as the last bit of the 28 is, or of the -12. Without the `sxtw` it is not asked so.
+    #[test]
+    fn the_upper_half_of_a_number_that_was_made_longer_with_its_sign_is_of_that_number() {
+        for (less, n) in [(12, 28i32), (52, -12)] {
+            let short = [(0xb940_10c9, Some((9, 40))), (0xb940_14ca, Some((10, less))), (0x4b0a_0128, Some((8, u64::from(n as u32))))];
+            let long = [&short[..], &[(0x9340_7d08, Some((8, i64::from(n) as u64)))]].concat();
+            let made = |words: &[(u32, Option<(u8, u64)>)], own, others| { let w = win(words); made(&w, w.len() - 1, 8, own, others) };
+            assert_eq!(made(&long, !low(32), low(32)), made(&short, 1 << 31, low(31)), "{n}");
+            let signs = |words: &[(u32, Option<(u8, u64)>)]| { let w = win(words); signs(&w, w.len() - 1, 8, !low(32), 1 << 31) };
+            assert_eq!([signs(&long), signs(&short)], [true, false], "{n}");
+        }
     }
 
     #[test]
