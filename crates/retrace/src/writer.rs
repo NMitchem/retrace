@@ -201,7 +201,7 @@ impl Exec {
             };
             match did {
                 // The first byte is followed then, and is looked for by itself at the sender.
-                Did::Write if !store && !one => return Ok((of_more_sends(self.written_before(n, k, addr, 1)?), None)),
+                Did::Write if !store && !one && get_of(&lw, "sent").is_some() => return Ok((of_more_sends(self.written_before(n, k, addr, 1)?), None)),
                 Did::Write if !store && !whole => return Ok((self.sent_with_more(lw, piece.0, addr, held)?, None)),
                 Did::Write if !store || held.all() && whole => return Ok((lw, None)),
                 Did::Write => { self.cmd_goto(wn as usize, wk, &mut std::io::sink())?; return Ok((self.beside_too(lw, addr, held), None)); }

@@ -383,7 +383,7 @@ pub fn calculated_of(steps: &[Step], at: usize, reg: u8, of: u32) -> Option<Vec<
 pub fn is_made_in_place(steps: &[Step], at: usize, reg: u8, own: u64) -> bool {
     let first = own.trailing_zeros();
     let t = trace_bits(steps, at, reg, own);
-    // An `or` of two registers too, which had bits of both there.
+    // An `and`, `or` or `xor` of two registers too, which had bits of both there.
     let does = |w: u32| calculates(w) || w & 0x1f00_0000 == 0x0a00_0000;
     let Some(i) = t.trail.iter().copied().find(|i| !t.kept.contains(i)).filter(|&i| does(steps[i].word) && t.parts.get(&i) == Some(&own)) else { return false };
     let w = steps[i].word;

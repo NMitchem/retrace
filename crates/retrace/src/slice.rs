@@ -2414,7 +2414,7 @@ pub fn moves_bits(w: u32) -> bool {
     turns_round(w) || w & 0x1f00_0000 == 0x1300_0000 || w & 0x7f80_0000 == 0x1200_0000 || w & 0x7f20_0000 == 0x2a00_0000
 }
 
-/// Whether a sum itself shifts what it reads of `reg` to bit `first`, where the member begins that it adds to: `add w8, w8, w9, lsl #8`. What begins below that is another number: twice
+/// Whether a sum, or an `and`, `or` or `xor` of two registers, itself shifts what it reads of `reg` to bit `first`, where the member begins that it adds to: `add w8, w8, w9, lsl #8`. What begins below that is another number: twice
 /// a byte with a sign is the sum in the top byte from bit 23 on. Nor where it reads the register for its other operand too.
 fn shifts_to(w: u32, reg: u8, first: u32) -> bool {
     let (rn, rm) = (w >> 5 & 31, w >> 16 & 31);
