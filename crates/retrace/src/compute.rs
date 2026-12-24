@@ -493,7 +493,7 @@ struct Place {
     /// The function whose symbol holds the instruction, and whether it is the program's own.
     function: String,
     own: bool,
-    /// The program's nearest function, else the instruction's own.
+    /// The program's nearest function, else the instruction's own. Empty where nobody knows which step it was.
     nearest: String,
 }
 
@@ -513,8 +513,11 @@ impl Home {
 impl Place {
     /// ` at FILE:LINE`, or ` in F` where the program has no line.
     fn at(&self) -> String {
-        match self.line.as_ref().and_then(crate::explain::frame_loc) { Some(at) => format!(" at {at}"), None => format!(" in {}", self.nearest) }
+        match self.line.as_ref().and_then(crate::explain::frame_loc) { Some(at) => format!(" at {at}"), None if self.nearest.is_empty() => String::new(), None => format!(" in {}", self.nearest) }
     }
+
+    /// The place of a step that isn't known, which was after the one at `k`.
+    fn unknown(k: u64) -> Place { Place { k, line: None, function: String::new(), own: false, nearest: String::new() } }
 
     /// ` in F`, F the instruction's own function, and how the program got there. `what` is the words before F.
     fn within(&self, what: &str) -> String {
@@ -675,10 +678,14 @@ impl Exec {
             let Some(live) = slice::stored(&w.steps[w.at(p.k)], p.addr, p.size) else { return self.stop(went, super::IN_PARTS.into(), None, out) };
             seed = Some(live);
         }
+        let mut longer = false;
         // Bytes in the other order are no number. Where the store took them from a register that a number was turned round into, the number is followed from before that.
         if f.round {
             let turned = seed.and_then(|live| slice::before_turn(&w.steps, w.at(p.k), live).filter(|_| live.hi - live.lo == f.size()).map(|(i, reg)| (i, reg, live.hi - live.lo)));
             let Some((i, reg, size)) = turned else { return Ok(Turn::End) };
+            // The register that was stored had more of the number than the bytes that were read of it: `u32::from_be(n) as u16`, after a system call.
+            let word = slice::stored_word(&w.steps[w.at(p.k)], p.addr, size).zip(seed).map(|(hi, live)| Live { lo: 0, hi, ..live });
+            longer = word.is_some_and(|word| word.hi > size && slice::before_turn(&w.steps, w.at(p.k), word) == Some((i, reg)));
             f.bytes.reverse();
             f.round = false;
             if !check::stands(Some(w.steps[i].x[usize::from(reg)] & low(8 * size as u32) == f.word()), || format!("{} was turned round", f.shown)) { return self.stop(went, MAY_NOT_BE.into(), None, out); }
@@ -720,7 +727,7 @@ impl Exec {
                 Err(e) => return Err(e),
             };
             if s.trace.end != End::Done { return self.tell(w, end, s, f, went, out); }
-            match self.made_another(&w, text.take().unwrap_or((end, live, stored)), s.inputs.is_empty(), seen, f, went, out)? {
+            match self.made_another(&w, text.take().unwrap_or((end, live, stored)), std::mem::take(&mut longer), s.inputs.is_empty(), seen, f, went, out)? {
                 Another::None => return self.tell(w, end, s, f, went, out),
                 Another::End => return Ok(Turn::End),
                 Another::Of { k, reg, size } => (end, live, stored) = (k, Live { reg: Reg::X(reg), lo: 0, hi: size }, None),
@@ -730,9 +737,10 @@ impl Exec {
 
     /// The first step, going back from `end`, that made the number of another one whose lowest bits it handed on (`cuts::walk`): say so, and where the chase goes on
     /// with that one. `f` becomes it. Of a number that was cut out of a word which was not one, or is not known to have been, what was cut out is followed on. `by_code`: no
-    /// memory went into it, and what it was divided by, or what was taken from it, is as much of the answer as the number itself.
+    /// memory went into it, and what it was divided by, or what was taken from it, is as much of the answer as the number itself. `longer`: the store wrote the longer one,
+    /// turned round.
     #[allow(clippy::too_many_arguments)]
-    fn made_another<W: Write>(&mut self, w: &Window, (end, live, stored): (u64, Live, Option<u64>), by_code: bool, seen: &[Seen], f: &mut Followed, went: &mut Went, out: &mut W) -> Result<Another, String> {
+    fn made_another<W: Write>(&mut self, w: &Window, (end, live, stored): (u64, Live, Option<u64>), longer: bool, by_code: bool, seen: &[Seen], f: &mut Followed, went: &mut Went, out: &mut W) -> Result<Another, String> {
         let from = match (stored, live.reg) {
             (Some(addr), Reg::X(_)) => cuts::From::Memory { addr, narrow: true },
             (None, Reg::X(reg)) if live.lo == 0 => cuts::From::Register(reg),
@@ -745,8 +753,9 @@ impl Exec {
         let (mut met, mut loaded) = walk(from);
         let mut narrow = None;
         // Whether what is followed was said to be the bits from `first` on of the lowest `size` bytes of `word`.
-        let said = |named: Option<&(String, String, u32)>, word: u64, size: u64, first: u32| Word::new(&word.to_le_bytes()[..size as usize], Bits { first, width: f.width() }, None, false)
-            .zip(named).is_some_and(|(word, (part, of, at))| (part, *at) == (&f.shown, first) && same_bits(of, &word.value));
+        let (shown, width) = (f.shown.clone(), f.width());
+        let said = |named: Option<&(String, String, u32)>, word: u64, size: u64, first: u32| Word::new(&word.to_le_bytes()[..size as usize], Bits { first, width }, None, false)
+            .zip(named).is_some_and(|(word, (part, of, at))| (part, *at) == (&shown, first) && same_bits(of, &word.value));
         if let (Some(cuts::Met { at: cuts::At::LaterLoad, word, size, bits, first, round, .. }), Some(addr)) = (met, stored) {
             // Another number can lie above it there.
             let own = low(bits.min(8 * size as u32));
@@ -762,17 +771,22 @@ impl Exec {
         // Whole bytes that were taken out of a word are not said to be until the word is named.
         if let Some(met) = met { if went.taken.iter().any(|taken| said(Some(taken.named()), met.word, met.size, met.first)) { went.say_taken(out)?; } }
         if went.right { return Ok(Another::End); }
-        let (most, said) = (f.most, met.is_some_and(|met| said(went.named.as_ref(), met.word, met.size, met.first)));
+        let most = f.most;
         f.most = f.most.and(loaded.map(|(_, most)| most));
+        // The step that had another number first, after the one that had made it, where that is in this window.
+        let mut cut = None;
         let met = match (met, live.reg) {
             (Some(met), _) => met,
             // It was computed as some bits of a longer number. Where one line did both, that line computed it.
             (None, Reg::X(reg)) => match cuts::more_of(&w.steps, w.at(end), reg, (8 * live.lo as u32 + own.first, own.width), f.word()) {
-                Some((met, by)) if !self.on_its_makers_line(w, &met, by)? => met,
+                Some((met, Some(by))) if !self.on_its_makers_line(w, &met, by)? => { cut = Some(by); met }
+                // What was said of the register that is followed, before the same step, leads no further.
+                Some((met, None)) if (w.k(met.from) < end || !said(went.named.as_ref(), met.word, met.size, met.first)) && (longer || self.cut_later(w, end, stored, &met, f.width())) => met,
                 _ => return Ok(Another::None),
             },
             _ => return Ok(Another::None),
         };
+        let said = said(went.named.as_ref(), met.word, met.size, met.first);
         let on = Another::Of { k: w.k(met.from), reg: met.reg, size: met.size };
         let expected = f.expected.is_some_and(|e| e.holds_bits(met.word, 8 * met.size as u32));
         if let cuts::Met { did: cuts::Did::Changed, at: cuts::At::Step(i), .. } = met {
@@ -830,7 +844,7 @@ impl Exec {
         if let Some((of, _)) = calculated.as_ref().filter(|_| self.optimised(w.steps[met.from].pc) != Some(false)) {
             if !self.are_numbers(w, of, met.kept)? {
                 // The mask is the line that made it, unless it came after a system call: the calculation made the longer number then.
-                if met.at != cuts::At::LaterLoad { return Ok(Another::None); }
+                if met.at != cuts::At::LaterLoad && (met.at != cuts::At::Nowhere || cut.is_some() && !masked) { return Ok(Another::None); }
                 self.stop(went, format!("{} may have been a number of its own in {}", f.shown, word.value), None, out)?;
                 return Ok(Another::End);
             }
@@ -876,13 +890,18 @@ impl Exec {
         }
         let place = match met.at {
             _ if said => None,
-            // No load is known that took them out of this word: they are of it in the function that stored it, and no line is named.
+            // No load is known that took them out of this word, so neither is the function.
             cuts::At::LaterLoad => match narrow {
-                None if met.first > 0 => Some(Narrow { n: w.n, thread: w.thread, at: Place { line: None, ..self.place(w, w.k(met.from))? }, kept: met.kept }),
+                None if met.first > 0 => Some(Narrow { n: w.n, thread: w.thread, at: Place::unknown(w.k(met.from)), kept: met.kept }),
                 narrow => narrow,
             },
             cuts::At::Step(i) => Some(Narrow { n: w.n, thread: w.thread, at: self.place(w, w.k(i))?, kept: met.kept }),
-            cuts::At::Nowhere => Some(Narrow { n: w.n, thread: w.thread, at: Place { line: None, ..self.place(w, w.k(met.from))? }, kept: met.kept }),
+            cuts::At::Nowhere => {
+                // The step that left the bits by themselves took them out, and not one that put the number beside another or turned it round.
+                let took = cut.filter(|&i| slice::result(&w.steps, i).is_some_and(|left| f.as_bits().is_alone(left & low(8 * slice::width_of(w.steps[i].word) as u32))));
+                let at = match took { Some(i) => Place { line: None, ..self.place(w, w.k(i))? }, None => Place::unknown(w.k(met.from)) };
+                Some(Narrow { n: w.n, thread: w.thread, at, kept: met.kept })
+            }
         };
         let taken = place.map(|p| self.part_at(p.n, p.thread, &p.at, f, &word));
         match how {
@@ -966,6 +985,15 @@ impl Exec {
             }
             _ => false,
         })
+    }
+
+    /// Whether the `width` bits of `met` that are followed were cut out of it after this window, in which it stood as a step had made it: no type has so many bits, or the store
+    /// at `end` wrote all of it, by code that isn't optimised, which stores no more bytes than a number has. An optimising compiler leaves what is above one in its register.
+    fn cut_later(&mut self, w: &Window, end: u64, stored: Option<u64>, met: &cuts::Met, width: u32) -> bool {
+        if !matches!(width, 8 | 16 | 32 | 64) { return true; }
+        let Some(step) = stored.map(|_| w.at(end)).filter(|&i| self.optimised(w.steps[i].pc) == Some(false)) else { return false };
+        let Some((addr, bytes)) = slice::written(&w.steps[step]).filter(|(_, bytes)| *bytes <= 8 && 8 * *bytes as u32 > width) else { return false };
+        slice::stored_word(&w.steps[step], addr, bytes) == Some(bytes) && matches!(slice::stored(&w.steps[step], addr, bytes), Some(Live { reg: Reg::X(r), lo: 0, .. }) if w.steps[step].x[usize::from(r)] & low(8 * bytes as u32) == met.word)
     }
 
     /// Whether step `i` is on the line that made the number it had: one line that calculates and then takes a part, as `(a + b) >> 1` does, computed the part.
@@ -1143,7 +1171,8 @@ impl Exec {
     fn part_at(&self, n: usize, thread: u32, at: &Place, f: &Followed, of: &Word) -> Taken {
         let right = !f.is_text() && f.expected.is_some_and(|e| e.is_shown(&of.value));
         let said = if right { format!("was computed from {}, the value the assert expected,", of.value) } else { format!("is {}", of.said()) };
-        let text = format!("retrace:   {} {said}{}\nretrace:     in {} on thread {thread}, ({n}, {})", f.shown, at.at(), at.nearest, at.k);
+        let under = if at.nearest.is_empty() { String::new() } else { format!("\nretrace:     in {} on thread {thread}, ({n}, {})", at.nearest, at.k) };
+        let text = format!("retrace:   {} {said}{}{under}", f.shown, at.at());
         let mut fields = vec![("kind", J::Str(if right { "computed" } else { "part" }.into()))];
         fields.extend(value_of(&f.shown));
         if right { fields.push(("inputs", J::Arr(vec![J::Obj(value_of(&of.value).into_iter().chain([("expected", J::Bool(true))]).collect())]))); } else { fields.extend(of_word(Some(of))); }

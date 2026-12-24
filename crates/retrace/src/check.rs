@@ -29,7 +29,7 @@ impl Number {
     fn lies_in(self, reg: u64) -> bool { (0..=64 - self.width).any(|first| self.is_at(reg, first)) }
 
     /// Whether `left` is it and no more: with zeros above it, or copies of its last bit in 4 bytes or in 8.
-    fn is_alone(self, left: u64) -> bool {
+    pub(crate) fn is_alone(self, left: u64) -> bool {
         let below = self.word >> (self.width - 1) & 1 == 1;
         left == self.word || below && [32, 64].iter().any(|&of| self.width < of && left == (self.word | !low(self.width)) & low(of))
     }

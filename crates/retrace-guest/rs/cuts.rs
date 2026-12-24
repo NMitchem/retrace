@@ -111,7 +111,8 @@
 //   cuts aligncut 64, of 65, rounded down
 //   cuts lowbits  11 (LOWSUM), all in its lowest 8 bits (LOWBITS)
 //   cuts lowcut   3, its lowest 3 bits
-//   cuts orto     7, of the same two by an `or` (ORTO), and xorto 3 (XORTO); addtok and ortok, of two constants, of which nothing says how many numbers they are
+//   cuts orto     7, of the same two by an `or` (ORTO), and xorto 3 (XORTO); addtok and ortok, of two constants, of which nothing says how many numbers they are; addthreek
+//                 the same of what ADDTHREE adds
 //   cuts addto    11, a 4 above another member (READERS) and a 7 that the sum shifted there itself (ADDTO); addto2 the same through memory
 //   cuts dayput   8, the lowest 5 bits of 456 (DAYSUM), which is too long for its member of a word (DAYPUT, DAYREAD)
 //   cuts tint     132, the lowest byte of 900 (TINTSUM) between two others (TINT, TINTREAD)
@@ -127,6 +128,9 @@
 //   cuts c_passes0  35, the upper byte (CUPPER) of 9029 (CWITH), the second of three members of two bytes in one register that CPASSES hands on; c_passes2 the same in optimised C
 //   cuts tobe2    9029 (BESUM2), written in network order in one piece with `to_be_bytes` (PUTBE2) and read (GETBE2); tobe4 70300 (BESUM4, PUTBE4, GETBE4); tobe8 5000000007
 //                 (BESUM8, PUTBE8, GETBE8); tobevec 70300 (BESUMV), appended to a vector (PUSHBE4) that moved before it was read; tobesocket 70300, through a socket of the program
+//   cuts putfour  12, the lowest 4 bits (LOWFOUR) of 2748 (TIMES12), which was put as the lowest 12 bits into a word (PUTLOW12), each after a system call; puteight 188, the lowest 8 (LOWEIGHT);
+//                 and putfourk 12 again, where a constant says nothing of what the product is
+//   cuts lownet   22677, the lower half (LOWNET) of 210000021 (TIMES12), that was turned round before a system call and back after it
 //   cuts flagged16  4485 as flagged (WITHOUTFLAGS, FLAGGED), of numbers that were parsed as two bytes; flaggedfour 1677, of a 9848 and a 21 that were; and flaggedone 4471, of 20848 and 7, a
 //                 number of one digit
 //   cuts c_midtimes0  1904, 12 bits of 300 times 20 (CMIDTIMES), a member above another one and below a third; c_midread0 the same, only read (CMIDREAD); c_widesum0 144, 8 bits of
@@ -634,6 +638,11 @@ impl Rgba {
 #[inline(never)] fn get_be2(b: &[u8]) -> u16 { u16::from_be_bytes([b[0], b[1]]) } // GETBE2
 #[inline(never)] fn get_be4(b: &[u8]) -> u32 { u32::from_be_bytes(*b.first_chunk().unwrap()) } // GETBE4
 #[inline(never)] fn get_be8(b: &[u8]) -> u64 { u64::from_be_bytes(*b.first_chunk().unwrap()) } // GETBE8
+#[inline(never)] fn times12(x: &u32, k: u32) -> u32 { *x * k } // TIMES12
+#[inline(never)] fn put_low12(w: &mut u32, n: u32) { *w = *w & !0xfff | n & 0xfff } // PUTLOW12
+#[inline(never)] fn low_four(w: &u32) -> u32 { *w & 15 } // LOWFOUR
+#[inline(never)] fn low_eight(w: &u32) -> u8 { *w as u8 } // LOWEIGHT
+#[inline(never)] fn low_net(n: &u32) -> u16 { u32::from_be(*n) as u16 } // LOWNET
 #[inline(never)] fn net2(b: &[u8; 2]) -> u16 { u16::from_be_bytes(*b) } // NET2
 #[inline(never)] fn net4(b: &[u8; 4]) -> u32 { u32::from_be_bytes([b[0], b[1], b[2], b[3]]) } // NET4
 #[inline(never)] fn put_other(b: &mut [u8; 2], n: u8) { b[0] = n; } // PUTOTHER
@@ -992,9 +1001,9 @@ fn main() {
             let v = black_box([9u64, 40]); pause();
             let n = black_box(low_bits(&v, black_box(if mode == "lowbits" { 8 } else { 3 }))); pause(); assert_eq!(n, 5, "the low bits"); return
         }
-        "orto" | "xorto" | "addthree" | "addten" | "addtok" | "ortok" => {
+        "orto" | "xorto" | "addthree" | "addten" | "addtok" | "ortok" | "addthreek" => {
             let of = if mode.ends_with('k') { [1027, 7] } else { [from_text("1027") as u32, from_text("7") as u32] }; let of = black_box(of); pause();
-            let state = match mode.as_str() { "addtok" => add_to(of[0], of[1]), "xorto" => xor_to(of[0], of[1]), "addthree" => add_three(of[0], of[1]), "addten" => add_ten(of[0], of[1]), _ => or_to(of[0], of[1]) };
+            let state = match mode.as_str() { "addtok" => add_to(of[0], of[1]), "xorto" => xor_to(of[0], of[1]), "addthree" | "addthreek" => add_three(of[0], of[1]), "addten" => add_ten(of[0], of[1]), _ => or_to(of[0], of[1]) };
             assert_eq!(readers(state), 5, "the readers"); return
         }
         "addto" | "addto2" => {
@@ -1040,6 +1049,15 @@ fn main() {
                 }
             };
             assert_eq!(black_box(n), 5, "the length"); return
+        }
+        "putfour" | "putfourk" | "puteight" => {
+            let (x, mut w) = (black_box(from_text("229") as u32), black_box(5u32 << 12 | 1)); let by = if mode == "putfourk" { 12 } else { from_text("12") as u32 }; pause();
+            let n = times12(&x, black_box(by)); pause(); put_low12(&mut w, n); pause();
+            let n = black_box(if mode != "puteight" { low_four(black_box(&w)) } else { low_eight(black_box(&w)) as u32 }); pause(); assert_eq!(n, 5, "some bits"); return
+        }
+        "lownet" => {
+            let x = black_box(from_text("70000007") as u32); pause(); let wire = black_box(times12(&x, 3).to_be()); pause();
+            let n = black_box(low_net(&wire)); pause(); assert_eq!(n, 5, "the lower half"); return
         }
         "c_midtimes0" | "c_midtimes2" | "c_midread0" | "c_midread2" | "c_widesum0" | "c_widesum2" | "c_next240" | "c_next242" => {
             let mut w = black_box(match mode.as_str() { "c_next240" | "c_next242" => 7u32 << 24 | 300, "c_widesum0" | "c_widesum2" => 1234 << 20 | 60 << 12 | 100, _ => 1234 << 20 | 300 << 8 | 9 }); let by = black_box(20); pause();

@@ -829,7 +829,7 @@ fn the_upper_part_of_a_number_that_was_changed_below_it_is_followed_to_the_numbe
         let Some(a) = explained(program, "odd") else { return };
         assert_eq!(a.steps(), steps_in(build, ["part 8", "part 8", "computed 2100 from [700, 3]"]), "{build}: {}", a.text());
         assert_eq!(a.lines_of_steps(), [vec![marker_line(CUTS, "UPPER")], vec![], vec![marker_line(CUTS, "TIMES")]], "{build}: {}", a.text());
-        assert!(a.text().contains("8 is bits 8 to 31 of 2101 at ") && a.text().contains("8 is bits 8 to 31 of 2100 in cuts::main\n"), "{build}: {}", a.text());
+        assert!(a.text().contains("8 is bits 8 to 31 of 2101 at ") && a.text().contains("8 is bits 8 to 31 of 2100\n"), "{build}: {}", a.text());
     }
 }
 
@@ -1415,6 +1415,28 @@ fn a_calculation_with_a_member_in_its_word_is_said_of_the_member() {
     }
 }
 
+/// Some bits of a number that were taken out after a system call, and of it after another one: the line that made the number made all of it, and is not said to have made those bits.
+#[test]
+fn the_line_that_made_a_number_is_not_said_to_have_made_the_bits_that_a_later_one_took() {
+    for (build, program) in BOTH_CUTS {
+        for (mode, part, of, from) in [("putfour", "12 is bits 0 to 3 of 2748", "2748", "229"), ("puteight", "188 is the low byte of 2748", "2748", "229"),
+                                       ("lownet", "22677 is the low 2 bytes of 210000021", "210000021", "70000007")] {
+            let Some(a) = explained(program, mode) else { return };
+            let text = a.text();
+            // The cast has no instruction of its own in `low_net`. The store in the function that called it is what left the upper half out.
+            let at = if mode == "lownet" { " at " } else { "" };
+            assert!(text.lines().any(|l| l.starts_with(&format!("retrace:   {part}{at}")) && (!at.is_empty() || l.ends_with(part))), "{mode} {build}: {text}");
+            // Code that isn't optimised names the factor 12 only where it was loaded.
+            assert_eq!(a.line_said(&format!("{of} was computed from ")), marker_line(CUTS, "TIMES12"), "{mode} {build}: {text}");
+            assert!(text.lines().any(|l| l.starts_with(&format!("retrace:   {of} was computed from {from} at ")) || l.starts_with(&format!("retrace:     {from} "))), "{mode} {build}: {text}");
+            assert!(!text.contains(&format!("retrace:   {} was computed", part.split(' ').next().unwrap())), "{mode} {build}: {text}");
+        }
+        // Where nothing says that the product is one number, nothing is said of what made the bits.
+        let Some(a) = explained(program, "putfourk") else { return };
+        assert!(!a.text().contains("retrace:   12 was computed"), "{build}: {}", a.text());
+    }
+}
+
 /// A number that was written in network order in one piece, as `n.to_be_bytes()` is, is followed from the line that read it to the one that made it: the turn on the way in and the one on
 /// the way out cancel each other. Its bytes used to be listed as four numbers, and the chase ended there.
 #[test]
@@ -1503,6 +1525,11 @@ fn a_member_was_made_by_the_sum_that_shifted_a_number_to_its_place() {
             for of in ["7 (", "4 ("] { assert!(a.text().contains(&format!("retrace:     {of}")), "{build} {mode}: {of}: {}", a.text()); }
             assert!(!a.text().contains("could not follow it further"), "{build} {mode}: {}", a.text());
         }
+        // The same of a product. Its register was asked about again and again, as each answer led back to it: `explain` did not end, and `explained` stops it then.
+        let Some(a) = explained(program, "addthreek") else { return };
+        let marker = if build == "optimised" { "ADDTHREE" } else { "READERS" };
+        assert_eq!(a.line_said("25 was computed from 2 values at "), marker_line(CUTS, marker), "{build}: {}", a.text());
+        assert_eq!(a.text().matches("25 is bits ").count(), usize::from(build == "optimised"), "{build}: {}", a.text());
     }
 }
 

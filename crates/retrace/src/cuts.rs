@@ -527,9 +527,9 @@ pub fn is_all(steps: &[Step], at: usize, reg: u8, width: u32) -> Option<bool> {
 }
 
 /// The number that a step calculated, of which the `width` bits from bit `first` of `reg`, just before step `at`, are only some, and the first step after it that had another
-/// one of it: for what `walk` can't follow, as bytes that were loaded one by one and put together again. `v`: what those bits are. No instruction is known to have taken
+/// one of it, if any had: for what `walk` can't follow, as bytes that were loaded one by one and put together again. `v`: what those bits are. No instruction is known to have taken
 /// them out.
-pub fn more_of(steps: &[Step], at: usize, reg: u8, (first, width): (u32, u32), v: u64) -> Option<(Met, usize)> {
+pub fn more_of(steps: &[Step], at: usize, reg: u8, (first, width): (u32, u32), v: u64) -> Option<(Met, Option<usize>)> {
     if first + width > 64 { return None; }
     let t = trace_bits(steps, at, reg, low(width) << first);
     // What turned its bytes round only put them in another order.
@@ -545,7 +545,7 @@ pub fn more_of(steps: &[Step], at: usize, reg: u8, (first, width): (u32, u32), v
     };
     let word = all & low(n);
     if !matches!(how, How::One | How::Counted { .. }) || bits.first == 0 && all_of_it(v & low(width), width, word, n) { return None; }
-    let cut = t.trail.iter().chain(&t.kept).copied().filter(|&j| j > i && result(steps, j).is_some_and(|left| left & low(of) != all)).min()?;
+    let cut = t.trail.iter().chain(&t.kept).copied().filter(|&j| j > i && result(steps, j).is_some_and(|left| left & low(of) != all)).min();
     let kept = if word >> bits.first == v & low(width) { n - bits.first } else { width };
     Some((Met { at: At::Nowhere, from: i + 1, reg: rd, word, size: u64::from(n.div_ceil(8)).next_power_of_two(), bits: n, first: bits.first, kept, signed: false, round: None, did: Did::Cut(how) }, cut))
 }
@@ -905,7 +905,7 @@ mod tests {
         // taken them out; the `rev` is the first that had another one.
         let two = after(How::One, 210_003, &[bytes[0], (0xb900_00e8, None), (0x3940_08e4, Some((4, 0x34))), (0x3940_0ce5, Some((5, 0x53))), (0x2a04_20a9, Some((9, 0x3453)))]);
         assert_eq!(met(&two, 0x3453, 16, 16), None);
-        assert_eq!(more_of(&two, two.len() - 1, 9, (0, 16), 0x3453).map(|(m, by)| (m.at, m.from, m.word, m.first, by)), Some((At::Nowhere, 3, 210_003, 0, 3)));
+        assert_eq!(more_of(&two, two.len() - 1, 9, (0, 16), 0x3453).map(|(m, by)| (m.at, m.from, m.word, m.first, by)), Some((At::Nowhere, 3, 210_003, 0, Some(3))));
         assert_eq!(more_of(&two, two.len() - 1, 9, (0, 16), 0x3452), None, "another value");
         // The byte 7 of a number that has no more than that is all of it.
         assert_eq!(met(&after(How::One, 7, &[(0x5ac0_0908, Some((8, 0x0700_0000))), (0x5318_7d09, Some((9, 7)))]), 7, 8, 8), None);
@@ -1250,7 +1250,7 @@ mod tests {
     #[test]
     fn a_byte_of_a_turned_number_that_stays_in_memory_is_one_of_the_number() {
         let w = after(How::One, 210_003, &[(0x5ac0_0908, Some((8, 0x5334_0300))), (0xb900_00e8, None)]);
-        assert_eq!(more_of(&w, 4, 8, (24, 8), 0x53).map(|(m, by)| (m.at, m.from, m.word, m.bits, m.first, by)), Some((At::Nowhere, 3, 210_003, 64, 0, 3)));
+        assert_eq!(more_of(&w, 4, 8, (24, 8), 0x53).map(|(m, by)| (m.at, m.from, m.word, m.bits, m.first, by)), Some((At::Nowhere, 3, 210_003, 64, 0, Some(3))));
         assert_eq!(more_of(&w, 4, 8, (16, 8), 0x34).map(|(m, _)| (m.word, m.first)), Some((210_003, 8)));
         assert_eq!(more_of(&w, 4, 8, (16, 16), 0x5334), None, "two bytes in the wrong order");
     }
