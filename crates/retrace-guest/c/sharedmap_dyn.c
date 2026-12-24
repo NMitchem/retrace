@@ -225,6 +225,19 @@ int main(int argc, char **argv) {
         memcpy(p + 200, "ZW", 2);
         return 0;
     }
+    // A program that watches the memory for another's write between sleeps, with no call that would synchronise with the writer.
+    if (!strcmp(mode, "polls_memory")) {
+        int fd = make(path, PG);
+        volatile char *p = map(fd, PG, rw, MAP_SHARED);
+        pid_t pid;
+        char *av[] = {argv[0], "child_write", (char *)path, 0};
+        if (posix_spawn(&pid, argv[0], 0, 0, av, environ)) die("spawn");
+        printf("waiting\n");
+        fflush(stdout);
+        while (p[100] != 'C') usleep(1000);
+        printf("seen\n");
+        return 0;
+    }
     if (!strcmp(mode, "outside_writes")) {
         int fd = make(path, PG);
         pid_t pid;

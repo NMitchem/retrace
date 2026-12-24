@@ -111,14 +111,11 @@ fn walls_keeping(mode: &str, before: &str, names: &str) -> Vec<u8> {
 
 #[test] fn a_child_that_leaves_the_file_alone_records() { stores("spawn_harmless", &[(5, "XY"), (200, "ZW")]); }
 #[test] fn a_spawn_beside_more_mapping_than_retrace_compares_is_a_wall() { walls("spawn_big", "first=a\n", "posix_spawn while more than 128 KiB of writable shared file mappings are live"); }
-#[test] fn a_child_that_changes_the_mapped_file_is_a_wall() { another_writer("spawn_writes"); }
-#[test] fn a_running_process_that_changes_the_mapped_file_is_a_wall() { another_writer("outside_writes"); }
-
-/// Another process writes the mapped file: the recording ends before the program reads old bytes, and both writers' bytes are on disk.
-fn another_writer(mode: &str) {
-    let file = walls_keeping(mode, "first=a\n", "another program changed");
-    assert_eq!((out(&file[5..7]), out(&file[100..102])), ("XY".to_string(), "CH".to_string()), "{mode}: the file");
-}
+// Another process writes the mapped file: the program reads its bytes, as natively, and both writers' bytes are on disk. The bytes are the writes of the call at which
+// they were seen.
+#[test] fn a_childs_write_is_read_through_the_mapping() { stores("spawn_writes", &[(5, "XY"), (100, "CH"), (200, "ZW")]); }
+#[test] fn a_running_processs_write_is_read_through_the_mapping() { stores("outside_writes", &[(5, "XY"), (100, "CH")]); }
+#[test] fn a_program_that_waits_for_the_write_in_memory_alone_is_a_wall() { walls("polls_memory", "waiting\n", "calls in a row could not take the change in"); }
 #[test] fn a_second_mapping_of_a_writable_one_is_a_wall() { walls("tworiters", "first=a\n", "a second shared mapping of the same part of a file"); }
 
 /// The bytes a mapping took from the file are the call's writes, so the debugger names the call, going backwards from the end.
@@ -151,27 +148,12 @@ fn sqlite_fixture(d: &Path, test: &str) -> Option<PathBuf> {
     Some(bin)
 }
 
-/// A child that writes to the database held open ends the recording before SQLite reads its stale index, and the child's row stays on disk.
-#[test]
-fn homebrew_sqlite_with_a_child_that_inserts_is_a_wall() {
-    let d = scratch("sqlite-child");
-    let Some(bin) = sqlite_fixture(&d, "homebrew_sqlite_with_a_child_that_inserts_is_a_wall") else { return };
-    let trace = d.join("t.bin");
-    let rec = util::run_in(&d, &["record", "-o", &s(&trace), &s(&bin), "child_insert", "0"], &[], 240);
-    assert_eq!(rec.code, Some(4), "{}", rec.stderr);
-    let lines: Vec<&str> = rec.stderr.lines().filter(|l| l.starts_with("retrace: unsupported:")).collect();
-    assert!(lines.len() == 1 && lines[0].contains("another program changed"), "{}", rec.stderr);
-    let on_disk = util::run_bounded_in(&d, "/opt/homebrew/opt/sqlite/bin/sqlite3", &["t.db", "select count(*) from t; pragma integrity_check"], &[], 60);
-    assert_eq!(out(&on_disk.stdout), "4\nok\n");
-    let _ = std::fs::remove_dir_all(&d);
-}
-
 /// SQLite's own use of shared mappings: the WAL index, and the database itself under `mmap_size`.
 #[test]
 fn homebrew_sqlite_reads_what_it_wrote_through_its_mappings() {
     let d = scratch("sqlite");
     let Some(bin) = sqlite_fixture(&d, "homebrew_sqlite_reads_what_it_wrote_through_its_mappings") else { return };
-    for args in [&["delete", "100", "mm"][..], &["deletetwo", "100", "mm"], &["wal", "100", "mm"], &["waltwo", "100"], &["walnockpt", "3000"], &["child_true", "0"]] {
+    for args in [&["delete", "100", "mm"][..], &["deletetwo", "100", "mm"], &["wal", "100", "mm"], &["waltwo", "100"], &["walnockpt", "3000"], &["child_true", "0"], &["child_insert", "0"], &["child_read", "0"], &["child_read2", "0"]] {
         let (n, r) = (d.join(format!("n-{}", args.concat())), d.join(format!("r-{}", args.concat())));
         let trace = d.join("t.bin");
         for dir in [&n, &r] { std::fs::create_dir_all(dir).expect("run dir"); }

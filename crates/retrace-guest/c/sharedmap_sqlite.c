@@ -1,6 +1,6 @@
 // Homebrew SQLite over mmap_size and WAL, the cases that gave "database disk image is malformed" or a stale sum in 0.5.1. Compiled by sharedmap_e2e where the library is
 // installed. Usage (in an empty directory): sharedmap_sqlite <delete|wal|deletetwo|waltwo> <rows> [mm]
-// or <child_true|child_insert> <rows>: a WAL database held open while a child runs that leaves it alone, or inserts a row.
+// or <child_true|child_insert|child_read|child_read2> <rows>: a WAL database held open while a child runs that leaves it alone, inserts a row, or only reads it (once or twice).
 #include <sqlite3.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,7 +18,9 @@ int main(int c, char **v) {
   if (!strncmp(m, "child", 5)) {
     q(a, "pragma journal_mode=wal", 1); q(a, "create table t(k integer primary key)", 0); q(a, "insert into t values(1),(2),(3)", 0);
     fflush(stdout);
-    if (system(strcmp(m, "child_insert") ? "true" : "/opt/homebrew/opt/sqlite/bin/sqlite3 t.db 'insert into t values(4)'")) printf("ERR child;");
+    const char *child = !strcmp(m, "child_insert") ? "/opt/homebrew/opt/sqlite/bin/sqlite3 t.db 'insert into t values(4)'"
+      : !strncmp(m, "child_read", 10) ? "/opt/homebrew/opt/sqlite/bin/sqlite3 t.db 'select count(*) from t' >/dev/null" : "true";
+    for (int i = 0; i < (strcmp(m, "child_read2") ? 1 : 2); i++) { fflush(stdout); if (system(child)) printf("ERR child;"); }
     q(a, "select count(*) from t", 1); q(a, "pragma integrity_check", 1);
     printf("\n"); sqlite3_close(a); return 0;
   }

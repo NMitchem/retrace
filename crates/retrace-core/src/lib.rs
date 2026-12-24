@@ -1787,7 +1787,8 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
             // handed instead (`HostEvents::Recorded`). A kqueue with no such knote notes nothing, as before.
             Stop::Syscall { num, args } if num == retrace_arch::SYS_KEVENT => {
                 let (rc, err, note) = b.guest_kevent(args, HostEvents::Look).map_err(wall_or_bug)?;
-                w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err, writes: vec![], thread, clock: b.take_host_clock(),
+                let writes = b.shared_take_outside();
+                w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err, writes, thread, clock: b.take_host_clock(),
                                            net: note.map(|events| NetNote::Kevents { events }) })
                     .map_err(|e| format!("append kevent: {e}"))?; count += 1;
                 b.set_x0_err_and_return(rc, err);
@@ -1836,7 +1837,8 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
             Stop::Syscall { num, args } if retrace_arch::is_poll_family(num) => {
                 // M63 §6b: a set that holds an end of a pipe a child holds is forwarded as one host call, and its
                 // answer recorded as writes; replay applies them. Any other set is M53's model, below.
-                if let Some((rc, err, writes)) = b.forward_poll_external(num, &args).map_err(wall_or_bug)? {
+                if let Some((rc, err, mut writes)) = b.forward_poll_external(num, &args).map_err(wall_or_bug)? {
+                    writes.extend(b.shared_take_outside());
                     w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err, writes, thread, clock: b.take_host_clock(), net: None })
                         .map_err(|e| format!("append poll: {e}"))?; count += 1;
                     b.set_x0_err_and_return(rc, err);
@@ -1845,7 +1847,8 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                     // M66 (D5): a set with a descriptor only the host can answer (an outside end, a listener, a child's pipe end beside a
                     // socket) asks the host without waiting, and the landmark carries the answer in its note, which replay is handed instead.
                     let (rc, err, note) = b.guest_poll(num, args, HostRevents::Look).map_err(wall_or_bug)?;
-                    w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err, writes: vec![], thread, clock: b.take_host_clock(),
+                    let writes = b.shared_take_outside();
+                    w.append(&Event::Syscall { num, args, ret: rc, ret1: 0, err, writes, thread, clock: b.take_host_clock(),
                                                net: note.map(|revents| NetNote::Polled { revents }) })
                         .map_err(|e| format!("append poll: {e}"))?; count += 1;
                     b.set_x0_err_and_return(rc, err);
@@ -1860,7 +1863,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                     continue;
                 }
                 let (ret, err) = b.forward_flock(args).map_err(wall_or_bug)?;
-                w.append(&Event::Syscall { num, args, ret, ret1: 0, err, writes: vec![], thread, clock: b.take_host_clock(), net: None })
+                w.append(&Event::Syscall { num, args, ret, ret1: 0, err, writes: b.shared_take_outside(), thread, clock: b.take_host_clock(), net: None })
                     .map_err(|e| format!("append flock: {e}"))?; count += 1;
                 b.set_x0_err_and_return(ret, err);
             }
@@ -1899,6 +1902,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 // M65 10e: a readv or writev on a connection to a program outside this one waits on the host as the generic arm's
                 // calls do: the stall watch restarts after it, or its wait would print a false "has run 20 s without blocking".
                 writes.extend(b.shared_after(num, &args, ret, err));
+                writes.extend(b.shared_take_outside());
                 b.note_child_wait(num, &args);
                 if let Some((stream, bytes)) = console_write { console.write(stream, &bytes); }
                 w.append(&Event::Syscall { num, args, ret, ret1: 0, err, writes, thread, clock: b.take_host_clock(), net: None })
@@ -2113,7 +2117,9 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 flush_console();
                 b.shared_before_spawn()?;
                 let out = b.spawn_child(&args).map_err(|u| u.marked())?;
-                w.append(&Event::Syscall { num, args, ret: out.ret, ret1: 0, err: out.err, writes: out.writes, thread,
+                let mut writes = out.writes;
+                writes.extend(b.shared_take_outside());
+                w.append(&Event::Syscall { num, args, ret: out.ret, ret1: 0, err: out.err, writes, thread,
                                            clock: b.take_host_clock(), net: None })
                     .map_err(|e| format!("append child spawn: {e}"))?; count += 1;
                 b.set_x0_err_and_return(out.ret, out.err);
@@ -2427,6 +2433,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 }
                 // A call that changed a mapped file: the new bytes are part of what it wrote into the program.
                 writes.extend(b.shared_after(num, &args, ret, err));
+                writes.extend(b.shared_take_outside());
                 b.note_child_wait(num, &args);
                 // M38: pipe's write end. Gated on the row, not on `ret1 != 0`, so the guest's x1
                 // is touched for exactly the rows replay touches it for.
@@ -4166,13 +4173,13 @@ impl ReplaySession {
                                     return Err(Divergence { landmark: self.idx, pc, detail: format!(
                                         "kevent note mismatch: replay {note:?} != recorded {recorded:?}") });
                                 }
-                                // Record fixes `ret1: 0, writes: []`. A recording carrying either is
-                                // not one this arm produced (M45's stance).
-                                if *ret1 != 0 || !writes.is_empty() {
+                                // Record fixes `ret1: 0`; its writes are only what another program changed in a mapped file
+                                // (`Box_::shared_take_outside`), applied after the model's own.
+                                if *ret1 != 0 {
                                     return Err(Divergence { landmark: self.idx, pc, detail: format!(
-                                        "kevent recorded ret1={ret1:#x} with {} writes; the model records neither", writes.len()) });
+                                        "kevent recorded ret1={ret1:#x}; the model records none") });
                                 }
-                                self.b.set_x0_err_and_return(*ret, *err);
+                                self.b.apply_and_return(*ret, *err, writes);
                                 return self.finish_event();
                             }
                             // M53 §3f: the timer calls' mirror (symmetry rule 1): the same method with the same
@@ -4281,11 +4288,12 @@ impl ReplaySession {
                                     return Err(Divergence { landmark: self.idx, pc, detail: format!(
                                         "{name} note mismatch: replay {note:?} != recorded {recorded:?}") });
                                 }
-                                if *ret1 != 0 || !writes.is_empty() {
+                                // The writes are only what another program changed in a mapped file, as kevent's are.
+                                if *ret1 != 0 {
                                     return Err(Divergence { landmark: self.idx, pc, detail: format!(
-                                        "{name} recorded ret1={ret1:#x} with {} writes; the model records neither", writes.len()) });
+                                        "{name} recorded ret1={ret1:#x}; the model records none") });
                                 }
-                                self.b.set_x0_err_and_return(*ret, *err);
+                                self.b.apply_and_return(*ret, *err, writes);
                                 return self.finish_event();
                             }
                             // M48 §3e: the psynch arm's mirror (symmetry rule 1), in the M45

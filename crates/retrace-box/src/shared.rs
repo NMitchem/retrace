@@ -8,9 +8,10 @@
 //! - **The stored bytes are needed outside** (a `read`, `msync`, `munmap`, `exec`, the run's end, ...): the bytes that differ from the shadow are written to the file.
 //!
 //! The shadow holds what both sides last agreed on, so only the program's own stores are written, and bytes that something else put in the file are left alone.
-//! - **Another process changes the file** (a child, or a process that was already running): at every syscall stop, and again before the program runs on, the stored bytes go out and
-//!   then the file is compared with the shadow. A difference is another program's write, and the recording ends at a wall: the program's copy is stale, and retrace does not take
-//!   the other bytes over. The comparison is made while the mappings come to [`CHECK_CAP`] or less; above it, a `posix_spawn` beside a writable mapping is the wall instead.
+//! - **Another process changes the file** (a child, or a process that was already running): after each call, and before it is recorded, the file is compared with the shadow, and
+//!   what the other process changed goes into the guest's copy as part of that call's `writes`. That is what native shows: the program sees the other's bytes. Calls retrace
+//!   answers itself (a sleep, a condition variable) carry no writes and leave the change pending; after [`STALE_CALLS`] of them in a row it is a wall. The comparison is made
+//!   while the mappings come to [`CHECK_CAP`] or less; above it, a `posix_spawn` beside a writable mapping is a wall instead.
 //!
 //! Replay builds no table (it never calls `guest_mmap_file`), so every method here does nothing there.
 //!
@@ -31,6 +32,8 @@ const PAGE: usize = GRANULE;
 /// The bytes of live mappings compared with their files after each syscall. Measured (release build, M-series): a syscall is slower by 4 microseconds with 32 KiB (SQLite's
 /// `-shm` region), 18 with 128 KiB, 59 with 512 KiB and 500 with 4 MiB.
 const CHECK_CAP: u64 = 128 << 10;
+/// How many calls in a row may leave another process's change pending: a program that watches the memory between such calls would otherwise wait for ever.
+const STALE_CALLS: u32 = 64;
 const MAP_SHARED: u64 = 1;
 const MAP_FIXED: u64 = 0x10;
 const PROT_WRITE: u64 = 2;
@@ -134,19 +137,28 @@ impl SharedMap {
         page[from - base..to - base].to_vec()
     }
 
-    /// How far into the mapping the comparison with the file reaches: the pages the file has, and one more to see it grow.
-    fn checked(&self) -> u64 { (round_up(self.extent.saturating_sub(self.off)) + PAGE as u64).min(self.len) }
+    /// How far into the mapping the comparison with the file reaches: the pages the file has.
+    fn checked(&self) -> u64 { round_up(self.extent.saturating_sub(self.off)).min(self.len) }
 
-    /// Does the file differ from what the guest and it last agreed on? A page the file does not reach reads as zeros.
-    fn changed_outside(&mut self) -> bool {
+    /// Reads the file's bytes under the mapping into `scratch`, after moving `extent` past any pages the file has grown by. Where does it differ from what the guest's
+    /// copy and it last agreed on? Offsets into the mapping, as runs; a page the file does not reach reads as zeros.
+    fn differences(&mut self) -> Vec<(usize, usize)> {
+        let mut got = 0u64;
+        let mut probe = [0u8; 1];
+        while self.checked() < self.len {
+            // SAFETY: the destination is one byte of `probe`; the kernel checks the source and answers an error for a page past the end of the file.
+            let kr = unsafe { mach_vm_read_overwrite(mach_task_self_, self.host as u64 + self.checked(), 1, probe.as_mut_ptr() as u64, &mut got) };
+            if kr != 0 { break; }
+            self.extent = self.off + self.checked() + PAGE as u64;
+        }
         let to = self.checked();
         self.scratch.resize(to as usize, 0);
         let live = self.live.clone();
+        let mut runs = Vec::new();
         for (s, l) in live {
             let (at, end) = (s.min(to) as usize, (s + l).min(to) as usize);
             if at == end { continue; }
             // One call for the whole range, and page by page only where it reaches past the end of the file.
-            let mut got = 0u64;
             // SAFETY: the destination is `scratch[at..end]`; the kernel checks the source.
             let kr = unsafe {
                 mach_vm_read_overwrite(mach_task_self_, self.host as u64 + at as u64, (end - at) as u64, self.scratch[at..end].as_mut_ptr() as u64, &mut got)
@@ -157,9 +169,19 @@ impl SharedMap {
                     self.scratch[a..b].copy_from_slice(&bytes);
                 }
             }
-            if self.scratch[at..end] != self.shadow[at..end] { return true; }
+            let mut i = at;
+            while i < end {
+                let page = (i / PAGE + 1) * PAGE;
+                let stop = page.min(end);
+                if self.scratch[i..stop] == self.shadow[i..stop] { i = stop; continue; }
+                while self.scratch[i] == self.shadow[i] { i += 1; }
+                let mut j = i + 1;
+                while j < stop && self.scratch[j] != self.shadow[j] { j += 1; }
+                runs.push((i, j));
+                i = j;
+            }
         }
-        false
+        runs
     }
 
     /// Writes `bytes`, stored by the program at offset `at` of the mapping, to the file.
@@ -190,16 +212,42 @@ impl Box_ {
         if !self.shared.is_empty() && self.shared_size(true) <= CHECK_CAP { self.shared_flush(); }
     }
 
-    /// RECORD, after a syscall is answered and before the program runs on: a file that differs from what the program's copy and it last agreed on was changed by another
-    /// process, which is a wall. Above [`CHECK_CAP`] the writable mappings are not compared (a spawn beside one is the wall then), and the read-only ones only where all fit.
-    pub fn shared_check(&mut self) -> Result<(), String> {
-        if self.shared.is_empty() { return Ok(()); }
-        let (writable, all) = (self.shared_size(true) <= CHECK_CAP, self.shared_size(false) <= CHECK_CAP);
-        for m in self.shared.iter_mut().filter(|m| if m.writable { writable } else { all }) {
-            if m.changed_outside() {
-                return Err(retrace_arch::wall(WallCategory::Memory, format!("another program changed {} while this program had it mapped shared: retrace holds the mapping \
-                    as a copy, which is now stale", m.path)));
+    /// Is the mapping compared? Above [`CHECK_CAP`] the writable ones are not (a spawn beside one is the wall then), and the read-only ones only where all fit.
+    fn shared_compared_maps(&self) -> (bool, bool) { (self.shared_size(true) <= CHECK_CAP, self.shared_size(false) <= CHECK_CAP) }
+
+    /// RECORD, after a call that carries writes and before it is recorded: what another process changed in a mapped file goes into the guest's copy, and these are the
+    /// writes that say so.
+    pub fn shared_take_outside(&mut self) -> Vec<Region> {
+        let mut out = Vec::new();
+        if self.shared.is_empty() { return out; }
+        let (writable, all) = self.shared_compared_maps();
+        let mut maps = std::mem::take(&mut self.shared);
+        for m in maps.iter_mut().filter(|m| if m.writable { writable } else { all }) {
+            for (i, j) in m.differences() {
+                let bytes = m.scratch[i..j].to_vec();
+                let ipa = m.ipa + i as u64;
+                self.write_guest(ipa, &bytes);
+                m.shadow[i..j].copy_from_slice(&bytes);
+                out.push(Region { ipa, bytes });
             }
+        }
+        self.shared = maps;
+        self.shared_taken = true;
+        out
+    }
+
+    /// RECORD, after a syscall is answered and before the program runs on: a change still pending, because the call carried no writes, may stay so for
+    /// [`STALE_CALLS`] calls.
+    pub fn shared_check(&mut self) -> Result<(), String> {
+        if std::mem::take(&mut self.shared_taken) || self.shared.is_empty() { self.shared_stale = 0; return Ok(()); }
+        let (writable, all) = self.shared_compared_maps();
+        let changed = self.shared.iter_mut().filter(|m| if m.writable { writable } else { all })
+            .find_map(|m| (!m.differences().is_empty()).then(|| m.path.clone()));
+        let Some(path) = changed else { self.shared_stale = 0; return Ok(()) };
+        self.shared_stale += 1;
+        if self.shared_stale >= STALE_CALLS {
+            return Err(retrace_arch::wall(WallCategory::Memory, format!("another program changed {path} while this program had it mapped shared, and {STALE_CALLS} calls in \
+                a row could not take the change in: the program may be waiting for it in the memory alone")));
         }
         Ok(())
     }
