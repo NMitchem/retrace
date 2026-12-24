@@ -3217,7 +3217,7 @@ fn input_register(steps: &[Step], input: &Input) -> Option<u64> {
 /// The register operand that `step` returned unchanged, with nothing of the result coming from the others. `result` is the
 /// register it wrote. `None` when no operand comes back unchanged, or when two do, and for an operand that is the zero register or
 /// the stack pointer. It is as wide as the instruction: a `w` form compares the low 4 bytes. The words:
-/// `and`, `ands` and `ubfm`/`sbfm` from bit 0 (an extension or a low mask) with a mask that clears nothing; `add`, `sub`, `orr` (with
+/// `and`, `ands`, `bic`, `bics` and `ubfm`/`sbfm` from bit 0 (an extension or a low mask) with a mask that clears nothing; `add`, `sub`, `orr` (with
 /// zero) and `adds`/`subs` of the register or of an immediate of 0; `mul` by 1 and `udiv` by 1; `msub` whose product is 0 (the
 /// minuend); and a select's side: either side of `csel`, the first of `csinc`, `csinv` and `csneg`, and the second of `csneg` where
 /// its negation is itself.
@@ -3254,7 +3254,9 @@ fn kept(step: &Step, result: u64) -> Option<u8> {
         },
         // add, sub, adds, subs of an immediate: of 0
         0b10001 => one(&[(rn, (w >> 10) & 0xfff == 0 && result == zr(rn))]),
-        // and, ands, orr, shifted register; the inverted forms (bic, orn, eon) are not
+        // bic and bics, shifted register: the mask clears nothing. The other inverted forms (orn, eon) are not
+        0b01010 if (w >> 21) & 1 == 1 && matches!((w >> 29) & 3, 0 | 3) => one(&[(rn, result == zr(rn))]),
+        // and, ands, orr, shifted register
         0b01010 if (w >> 21) & 1 == 0 => {
             let (vn, vm, unshifted) = (zr(rn), zr(rm), (w >> 10) & 0x3f == 0);
             match (w >> 29) & 3 {
@@ -3295,8 +3297,8 @@ fn kept(step: &Step, result: u64) -> Option<u8> {
     }
 }
 
-/// The registers read beside `kept` that made `step` hand it on unchanged: the other operand of an `add`, `sub`, `orr`, `and` or `mul` (the 0,
-/// 0, 0, all ones and 1), of a division (the 1), and the factors of `madd` and `msub` that are 0. `Some` of none for a word whose identity
+/// The registers read beside `kept` that made `step` hand it on unchanged: the other operand of an `add`, `sub`, `orr`, `and`, `bic` or `mul` (the 0,
+/// 0, 0, all ones, 0 and 1), of a division (the 1), and the factors of `madd` and `msub` that are 0. `Some` of none for a word whose identity
 /// is in the word itself (an immediate, a shift, an extension, a select), and `None` where there is no operand to vouch for it: a product
 /// that is 0 with neither factor 0, because it wrapped.
 fn neutral(step: &Step, kept: u8) -> Option<Vec<u8>> {
@@ -3305,7 +3307,7 @@ fn neutral(step: &Step, kept: u8) -> Option<Vec<u8>> {
     let mask = if w >> 31 == 1 { u64::MAX } else { 0xffff_ffff };
     let other = if kept == rn { rm } else { rn };
     let regs = match (w >> 24) & 0x1f {
-        // and, orr, add, sub of registers
+        // and, bic, orr, add, sub of registers
         0b01010 | 0b01011 => vec![other],
         // madd and msub: with the addend kept, the factors that are 0; mul (madd with the zero register) keeps one factor of two
         0b11011 if (w >> 21) & 7 == 0 => if (w >> 15) & 1 == 1 || ra != 31 {
@@ -4784,6 +4786,7 @@ mod tests {
         assert_eq!(beside(0x0b020020, &[(1, 7), (2, 0)], 1), Some(vec![2]), "add w0, w1, w2: the 0");
         assert_eq!(beside(0x2a020020, &[(1, 7), (2, 0)], 1), Some(vec![2]), "orr");
         assert_eq!(beside(0x0a020020, &[(1, 7), (2, 0xffff_ffff)], 1), Some(vec![2]), "and: the mask of all ones");
+        assert_eq!(beside(0x0a220020, &[(1, 7), (2, 0xff00)], 1), Some(vec![2]), "bic w0, w1, w2: the mask");
         assert_eq!(beside(0x4b0203e0, &[(2, 0x8000_0000)], 2), Some(vec![]), "neg: the zero register is no operand");
         assert_eq!(beside(0x1b0aa56c, &[(9, 57), (10, 100), (11, 0)], 9), Some(vec![11]), "msub w12, w11, w10, w9: the factor that is 0");
         assert_eq!(beside(0x1b020c20, &[(1, 0), (2, 0), (3, 7)], 3), Some(vec![1, 2]), "madd: each factor that is 0");
@@ -4812,6 +4815,16 @@ mod tests {
             (0x8a020020, "and x0, x1, x2 (both)", &[(1, 5), (2, 5)], 0, 5, None),
             (0x0a020020, "and w0, w1, w2 (neither)", &[(1, 6), (2, 3)], 0, 2, None),
             (0xea020020, "ands x0, x1, x2", &[(1, 5), (2, 0xff)], 0, 5, Some(1)),
+            // bic, bics: what the mask has is cleared, and it is never what comes back
+            (0x0a220020, "bic w0, w1, w2 of 11 and 0xff00", &[(1, 11), (2, 0xff00)], 0, 11, Some(1)),
+            (0x0a220020, "bic w0, w1, w2 of 11 and 8", &[(1, 11), (2, 8)], 0, 3, None),
+            (0x0a220020, "bic w0, w1, w2 of 3 and 0xfffffffc: the mask inverted is the same number", &[(1, 7), (2, 0xffff_fffc)], 0, 3, None),
+            (0x8a221020, "bic x0, x1, x2, lsl #4", &[(1, 11), (2, 0xff0)], 0, 11, Some(1)),
+            (0xea220020, "bics x0, x1, x2", &[(1, 64), (2, 15)], 0, 64, Some(1)),
+            (0xea220020, "bics x0, x1, x2 of 65 and 15", &[(1, 65), (2, 15)], 0, 64, None),
+            // orn and eon are not, not even with a mask of all ones
+            (0x2a220020, "orn w0, w1, w2", &[(1, 5), (2, 0xffff_ffff)], 0, 5, None),
+            (0x4a220020, "eon w0, w1, w2", &[(1, 5), (2, 0xffff_ffff)], 0, 5, None),
             // extensions and a low mask, from bit 0 of the field
             (0x53001c20, "uxtb w0, w1", &[(1, 0x41)], 0, 0x41, Some(1)),
             (0x53001c20, "uxtb w0, w1 of 0x141", &[(1, 0x141)], 0, 0x41, None),

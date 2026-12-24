@@ -94,6 +94,12 @@
 //   cuts round8   55834581872, the same number rounded up (ROUND8)
 //   cuts ones     268435448, of a number below 0 in two halves whose lowest bits were set after that (ONES)
 //   cuts recount  5, a 4 of a number that was parsed, as in locked, where one function counts it up (ADDREAD) and takes it out (TAKEREAD)
+//   cuts flagsoff 11, two more than 9 (FLAGSUM), of which a mask in a register clears nothing (FLAGSOFF)
+//   cuts flagscut 3, of the 11 by a mask of 8
+//   cuts alignto  64, 24 more than 40 (ALIGNSUM), which is a multiple of 16 (ALIGNTO)
+//   cuts aligncut 64, of 65, rounded down
+//   cuts lowbits  11 (LOWSUM), all in its lowest 8 bits (LOWBITS)
+//   cuts lowcut   3, its lowest 3 bits
 //   cuts rounded  33, of 16 that is 16 once more on its way (ROUND1 to ROUND4)
 //   cuts undone   32, of 16 by one more, one less and twice (UNDO1 to UNDO3)
 //   cuts shifted3 522, of 1040, with a shift between two sums (SHR1 to SHR3)
@@ -349,6 +355,19 @@ struct Framed { kind: u32, len_be: [u8; 4] }
 #[inline(never)] fn read_and_count(l: &mut Lock) -> u32 {
     l.state += 1 << 8; // ADDREAD
     (l.state >> 8) & 0xff // TAKEREAD
+}
+// Masks in a register, whose bits are cleared.
+#[inline(never)] fn flags_off(v: &[u64; 2], m: u64) -> u64 {
+    let s = v[0] + 2; // FLAGSUM
+    s & !m // FLAGSOFF
+}
+#[inline(never)] fn align_to(v: &[u64; 2], to: u64) -> u64 {
+    let s = v[1] + 24; // ALIGNSUM
+    s & !(to - 1) // ALIGNTO
+}
+#[inline(never)] fn low_bits(v: &[u64; 2], bits: u32) -> u64 {
+    let s = v[0] + 2; // LOWSUM
+    s & ((1u64 << bits) - 1) // LOWBITS
 }
 #[inline(never)] fn rounded(n: &u32) -> u32 {
     let a = *n + 7; // ROUND1
@@ -749,6 +768,18 @@ fn main() {
         "recount" => {
             let mut l = black_box(Lock { state: from_text("1027") as u32, other: 7 }); pause();
             let n = black_box(read_and_count(&mut l) + 0 * l.other); pause(); assert_eq!(n, 4, "the readers"); return
+        }
+        "flagsoff" | "flagscut" => {
+            let v = black_box([9u64, 40]); pause();
+            let n = black_box(flags_off(&v, black_box(if mode == "flagsoff" { 0xff00 } else { 8 }))); pause(); assert_eq!(n, 5, "the flags"); return
+        }
+        "alignto" | "aligncut" => {
+            let v = black_box([9u64, if mode == "alignto" { 40 } else { 41 }]); pause();
+            let n = black_box(align_to(&v, black_box(16))); pause(); assert_eq!(n, 5, "the address"); return
+        }
+        "lowbits" | "lowcut" => {
+            let v = black_box([9u64, 40]); pause();
+            let n = black_box(low_bits(&v, black_box(if mode == "lowbits" { 8 } else { 3 }))); pause(); assert_eq!(n, 5, "the low bits"); return
         }
         _ => panic!("no such mode: {}", mode),
     };

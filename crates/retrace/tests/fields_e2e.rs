@@ -1157,6 +1157,18 @@ fn the_last_line_that_changed_a_number_is_said() {
     }
 }
 
+/// A mask in a register that clears nothing left the number as it was, and the line of the sum made it. Where it clears something, the line of the mask did.
+#[test]
+fn a_mask_that_cleared_nothing_made_no_number() {
+    for (build, program) in BOTH_CUTS {
+        for (mode, value, marker) in [("flagsoff", 11, "FLAGSUM"), ("flagscut", 3, "FLAGSOFF"), ("alignto", 64, "ALIGNSUM"), ("aligncut", 64, "ALIGNTO"),
+                                      ("lowbits", 11, "LOWSUM"), ("lowcut", 3, "LOWBITS")] {
+            let Some(a) = explained(program, mode) else { return };
+            assert_eq!(a.line_said(&format!("{value} ")), marker_line(CUTS, marker), "{mode} {build}: {}", a.text());
+        }
+    }
+}
+
 /// What a number was put beside in a word has no part in it: 17 and 4 made the 5 that another number, 18, lies below, and that is read back out of the upper half of a byte.
 #[test]
 fn a_number_is_not_made_of_what_it_was_put_beside() {
