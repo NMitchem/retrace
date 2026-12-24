@@ -399,6 +399,33 @@ fn lldb_steps_a_thread_the_recording_ends_before_without_looping() {
 }
 
 #[test]
+fn lldb_steps_the_other_thread_at_the_end_of_a_stopped_recording_without_looping() {
+    // At the end of a recording whose recorder was stopped while the program waited, `thread step-inst` and `thread continue` of the thread that did not make
+    // the last record have nothing to run. The stop is named on the thread lldb resumed: named on the other one, which lldb has suspended, it is ignored, and
+    // lldb resumes again for ever. The session is bounded (BOUND), so a loop fails as a killed session with no END.
+    if !lldb_runs() {
+        util::announce("SKIPPED lldb_steps_the_other_thread_at_the_end…: `/usr/bin/lldb --version` did not run. This gate did NOT run.");
+        return;
+    }
+    let tr = std::env::temp_dir().join(format!("retrace-lldb-stopped-{}.bin", std::process::id()));
+    util::stopped_while_it_waits(&tr, "wait_join", libc::SIGINT);
+    let cmds = vec!["process continue".into(), "thread select 1".into(), "thread step-inst".into(), "thread list".into(),
+                    "thread continue 1".into(), "thread list".into()];
+    let (code, out, err, sends) = packet_logged_session(&tr, &cmds);
+    let tt = format!("exit {code:?}\n--- stdout\n{out}\n--- stderr\n{err}");
+    assert!(out.lines().any(|l| l.trim() == "END"), "the batch ran to its end, no loop: {tt}");
+    assert_eq!(code, Some(0), "{tt}");
+    let steps = sends.iter().filter(|p| is_step(p)).count();
+    let resumes = sends.iter().filter(|p| is_resume(p)).count();
+    assert_eq!((steps, resumes), (1, 2), "one step, and the two continues, none re-sent: {sends:?}: {tt}");
+    let rows = thread_rows(&out);
+    let asked: Vec<_> = rows.iter().filter(|r| r.1 == 1).collect();
+    assert_eq!(asked.len(), 2, "thread 1's stop, after the step and after the continue: {rows:?}: {tt}");
+    assert!(asked.iter().all(|r| r.3.starts_with("the recording ended (its last record is on thread 2) before thread 1 ran")), "{rows:?}: {tt}");
+    let _ = std::fs::remove_file(&tr);
+}
+
+#[test]
 fn lldb_continues_to_the_end_of_a_walled_recording_and_back_without_looping() {
     // M66 (D9): a recording a wall ended is opened by `gdbserver` up to its last record. The end is an exception stop on the thread that
     // made that record, with the wall's text, and the session is alive, so lldb goes on to it and back from it. The row guards what a
