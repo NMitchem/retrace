@@ -417,9 +417,12 @@ impl Settled {
 
     /// The same of a number that can have been one of its own where it was written, though it was read as a part of a word.
     fn sign_told(&self, steps: &[Step], input: &Input, f: &Followed) -> Option<bool> {
-        // An instruction that read one byte of it without a sign says nothing of the number that was loaded.
-        if self.is_below_ones(steps, input) { return Some(true); }
-        slice::signed_by(steps, &self.trace, input.at, &slice::Whence::Memory(slice::bits_of(input)), f.width() > input.width() && input.cut.is_none()).or(f.signed_as(input.size as usize))
+        // An instruction that read one byte of it without a sign says nothing of the number that was loaded. Above it can be other members that are all ones, as 255 of a white is: the number
+        // that was made of it says that it has a sign, where that has no more bits, or got them after the calculation: `(a + b) as i8` in an `i32`.
+        let of = slice::Whence::Memory(slice::bits_of(input));
+        let no_more = f.width() <= input.width() || slice::made_no_more(steps, &self.trace, input.at, &of, input.width());
+        if f.signed == Some(true) && no_more && self.is_below_ones(steps, input) { return Some(true); }
+        slice::signed_by(steps, &self.trace, input.at, &of, f.width() > input.width() && input.cut.is_none()).or(f.signed_as(input.size as usize))
     }
 
     /// Whether `input` is the lowest bytes of a longer number below 0 that its load read, whose others only have its sign: the 236 of an i32 of -20.
@@ -809,7 +812,18 @@ impl Exec {
             let t = slice::trace_bits(&w.steps, met.from, met.reg, low(met.bits));
             if again == f.word() & low(64 - again.leading_zeros()) && t.trail.first().is_some_and(|i| t.joins.contains(i)) { return Ok(Another::None); }
         }
-        if met.first == 0 && (cuts::is_shifted_turn(&w.steps, met.from, met.reg, met.bits) || cuts::goes_back(&w.steps, met.from, met.reg).is_some()) { return Ok(Another::None); }
+        if met.first == 0 && cuts::is_shifted_turn(&w.steps, met.from, met.reg, met.bits) { return Ok(Another::None); }
+        if let Some(word) = cuts::goes_back(&w.steps, met.from, met.reg).filter(|_| met.first == 0) { if !self.are_numbers(w, &[word], met.kept)? { return Ok(Another::None); } }
+        // So it does for `(s->seq + 1) & 0xfff`, which puts nothing back.
+        let calculated = cuts::calculated_of(&w.steps, met.from, met.reg, met.bits).filter(|_| met.first == 0 && !met.kept.is_multiple_of(8));
+        if let Some(of) = calculated.as_ref().filter(|_| self.optimised(w.steps[met.from].pc) != Some(false)) {
+            if !self.are_numbers(w, of, met.kept)? {
+                // The mask is the line that made it, unless it came after a system call: the calculation made the longer number then.
+                if met.at != cuts::At::LaterLoad { return Ok(Another::None); }
+                self.stop(went, format!("{} may have been a number of its own in {}", f.shown, word.value), None, out)?;
+                return Ok(Another::End);
+            }
+        }
         // A load left out what lies beside a member, of which fewer bits are followed than it has.
         if met.at == cuts::At::LaterLoad && met.first == 0 && met.kept > f.width() && !f.is_all_of(met.word & low(met.kept), met.kept) { return Ok(Another::None); }
         // What was kept, with its sign in more bits, is another number than that, which the step made of it.
@@ -829,7 +843,7 @@ impl Exec {
             how => how,
         };
         // A mask of 13 bits is no cast: the number that it cut is the program's where a calculation of whole numbers made it, `(a + b) & 0x1fff`.
-        let masked = !met.kept.is_multiple_of(8) && cuts::is_calculated(&w.steps, met.from, met.reg, met.bits);
+        let masked = calculated.is_some();
         let how = if how == cuts::How::Unknown && met.first == 0 && (masked || self.is_a_sum(w, &met)?) { cuts::How::One } else { how };
         // So did a division by a constant, which is a product and a shift.
         if let (cuts::At::Step(i), false) = (met.at, met.first == 0 || said) { if self.on_its_makers_line(w, &met, i)? { return Ok(Another::None); } }
@@ -891,6 +905,13 @@ impl Exec {
     fn struck<W: Write>(&mut self, went: &mut Went, out: &mut W) -> Result<Another, String> {
         self.stop(went, MAY_NOT_BE.into(), None, out)?;
         Ok(Another::End)
+    }
+
+    /// Whether each of the words that a calculation read was one number where it was written, of which `kept` bits went on: nothing else tells a number from the word of a bitfield, of
+    /// which optimised code calculates with all, for `(s->seq + 1) & 0xfff` too.
+    fn are_numbers(&mut self, w: &Window, words: &[Input], kept: u32) -> Result<bool, String> {
+        for word in words { if self.was_one(w, word.at, word.addr, Bits { first: 0, width: kept }, 8 * word.size as u32)? != cuts::How::One { return Ok(false); } }
+        Ok(true)
     }
 
     /// Whether the word that `met` is in was one number, which a sum had made. A compiler can count up one of two members in the register that has both, unless how that was written
@@ -1039,6 +1060,12 @@ impl Exec {
         let all = slice::trace_bits(&steps, i, reg, low(8 * bytes as u32) << (8 * up));
         if all.end == End::Done && slice::by_the_code(&all) && !all.trail.iter().any(|&i| slice::calculates(steps[i].word)) {
             return Ok(Err(if all.kept.iter().any(|&i| cuts::inserts(steps[i].word)) { cuts::How::Apart } else { cuts::How::Unknown }));
+        }
+        // One load read all of it, by itself or beside another in a longer word, and it only came to another place of a register after that, as the number of a `Result` does.
+        if let (End::Done, &[of]) = (all.end, all.inputs.as_slice()) {
+            let read = slice::read_into(&steps[of.at], of.addr, of.size).map(|(r, lo)| steps[of.at + 1].x[usize::from(r)] >> (8 * lo) & low(8 * bytes as u32));
+            let moved = all.trail.iter().all(|i| all.kept.contains(i)) && of.cut.is_none() && of.size == bytes;
+            if moved && read == Some(steps[i].x[usize::from(reg)] >> (8 * up) & low(8 * bytes as u32)) { return Ok(Ok(((n as usize, k0 + of.at as u64), of.addr))); }
         }
         Ok(match cuts::came_in(&steps, i, reg, own, of) {
             cuts::How::Loaded(load) => {
@@ -1980,7 +2007,11 @@ impl Exec {
             }
             // Some bits of a number that was calculated with are not what the program had: 13 in `(13 + 7) & !7`, of which the lowest three made the carry. Several parts of it
             // are one number.
-            let of_word: Vec<usize> = trace.passed.iter().filter_map(|take| cuts::goes_back(&w.steps, take.at, take.reg)).collect();
+            let mut of_word: Vec<usize> = Vec::new();
+            for take in trace.passed.iter().filter(|_| !f.is_text()) {
+                let Some(word) = cuts::goes_back(&w.steps, take.at, take.reg).filter(|word| !of_word.contains(&word.at)) else { continue };
+                if !self.are_numbers(w, &[word], take.bits.count_ones())? { of_word.push(word.at); }
+            }
             let mut had: HashSet<(usize, u64)> = s.constants.iter().filter(|c| c.of.is_none()).map(|c| (c.at, c.value)).collect();
             s.constants.retain_mut(|c| {
                 let Some(of) = c.of.filter(|of| !f.is_text() && !of_word.contains(&c.at) && !slice::is_shortened(&w.steps, c.at, of) && c.place == 0 && slice::calculated_with(&w.steps, &trace, c.at, (of.value, of.size))) else { return true };

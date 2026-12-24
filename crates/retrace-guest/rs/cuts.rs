@@ -121,6 +121,10 @@
 //   cuts size10   232, the low byte (SIZELOW) of 1000 (TIMED), which has all of its member's 10 bits but three (SIZE10); size12 160, of 4000 in 12 (SIZE12); size9 244, of 500 with 0 above
 //                 it (SIZE9)
 //   cuts smallneg -24, of -20 and -4 (SMALL), all of which the member of one byte has (SMALLB)
+//   cuts c_triplec0  388, the lowest 9 bits of three times a 300 that lies above two other members (CTRIPLEC, CC); c_triplec2 the same in optimised C
+//   cuts c_after0  301, the size after a 300 in a member of 12 bits (CAFTER), which optimised C, c_after2, calculates in its word
+//   cuts darker   240 of 250 (DARKER), the first of four bytes in a register of which the others are 255; less300  -50 of it, as an `i32` (LESS300)
+//   cuts flaggedk  as flagged, of two constants: nothing says there that the compiler did not calculate with several members in a word
 //   cuts c_triple0  900, three times a 300 (CTRIPLE) in a member of 12 bits (CID); c_triple2 the same in optimised C
 //   cuts eighths  1480, eight times the lowest 13 bits (EIGHTHS) of two bytes in network order: the offset of a fragment in an IPv4 header
 //   cuts rounded  33, of 16 that is 16 once more on its way (ROUND1 to ROUND4)
@@ -448,6 +452,8 @@ struct Clipped { byte: i8, two: i16 }
 #[inline(never)] fn small_b(s: Small) -> i32 { s.b as i32 } // SMALLB
 #[inline(never)] fn small_ref(s: &Small) -> i32 { s.b as i32 } // SMALLREF
 extern "C" { fn c_triple0(s: *mut u32); fn c_id0(s: *const u32) -> u32; fn c_triple2(s: *mut u32); fn c_id2(s: *const u32) -> u32; }
+extern "C" { fn c_sizes0(s: *mut u32, v: *const u32); fn c_after0(s: *const u32) -> u32; fn c_sizes2(s: *mut u32, v: *const u32); fn c_after2(s: *const u32) -> u32; }
+extern "C" { fn c_triplec0(s: *mut u32); fn c_c0(s: *const u32) -> u32; fn c_triplec2(s: *mut u32); fn c_c2(s: *const u32) -> u32; }
 extern "C" { fn c_bits0(s: *mut u32, x: u32, y: u32); fn c_bit60(s: *const u32) -> u32; fn c_bits2(s: *mut u32, x: u32, y: u32); fn c_bit62(s: *const u32) -> u32; }
 #[inline(never)] fn rounded(n: &u32) -> u32 {
     let a = *n + 7; // ROUND1
@@ -559,6 +565,8 @@ impl Rgba {
         u32::from(self.r) << 16 | u32::from(self.g) << 8 | u32::from(b) // RGBWORD
     }
 }
+#[inline(never)] fn darker(p: Rgba) -> u8 { p.r - 10 } // DARKER
+#[inline(never)] fn less300(p: Rgba) -> i32 { p.r as i32 - 300 } // LESS300
 #[inline(never)] fn next_host(ip: [u8; 4], by: u8) -> u32 {
     let last = ip[3] + by; // HOSTADD
     u32::from_be_bytes([ip[0], ip[1], ip[2], last]) // HOSTWORD
@@ -811,8 +819,8 @@ fn main() {
             let v = black_box([70_000_000u32, 21]); pause(); let wire = black_box(product4(&v).to_be());
             let n = black_box(if mode == "wirelast" { wire_last(&wire) } else { wire_high(&wire) as u32 }); pause(); assert_eq!(n, 5, "a part of {}", wire); return
         }
-        "flagged" => {
-            let v = black_box([20_848u16, 21]); pause(); let word = black_box(flagged(&v));
+        "flagged" | "flaggedk" => {
+            let v = if mode == "flagged" { [from_text("20848") as u16, from_text("21") as u16] } else { black_box([20_848u16, 21]) }; let v = black_box(v); pause(); let word = black_box(flagged(&v));
             let n = black_box(without_flags(&word)); pause(); assert_eq!(n, 5, "the offset in {}", word); return
         }
         "wirelow" | "wire13" | "wire11" => {
@@ -963,6 +971,18 @@ fn main() {
             let v = black_box(match mode.as_str() { "size10" => [125u32, 8], "size12" => [125, 32], _ => [125, 4] }); pause();
             let n = timed(&v); let w = black_box(match mode.as_str() { "size10" => size10(black_box(5), n), "size12" => size12(black_box(5), n), _ => size9(black_box(0), n) });
             let n = black_box(size_low(w)); pause(); assert_eq!(n, 5, "the size"); return
+        }
+        "darker" => { let p = black_box([Rgba { r: 250, g: 255, b: 255, a: 255 }]); pause(); let n = black_box(darker(p[0])); pause(); assert_eq!(n, 5, "the red"); return }
+        "less300" => { let p = black_box([Rgba { r: 250, g: 255, b: 255, a: 255 }]); pause(); let n = black_box(less300(p[0])); pause(); assert_eq!(n, 5, "the red"); return }
+        "c_after0" | "c_after2" => {
+            let v = black_box([from_text("300") as u32, from_text("1000003") as u32]); let mut w = black_box(0u32);
+            unsafe { if mode == "c_after0" { c_sizes0(&mut w, v.as_ptr()) } else { c_sizes2(&mut w, v.as_ptr()) } } pause();
+            let n = black_box(unsafe { if mode == "c_after0" { c_after0(black_box(&w)) } else { c_after2(black_box(&w)) } }); pause(); assert_eq!(n, 5, "the next"); return
+        }
+        "c_triplec0" | "c_triplec2" => {
+            let mut w = black_box(1234u32 << 20 | 300 << 11 | 9 << 5 | 7); pause();
+            let n = black_box(unsafe { if mode == "c_triplec0" { c_triplec0(&mut w); c_c0(black_box(&w)) } else { c_triplec2(&mut w); c_c2(black_box(&w)) } }); pause();
+            assert_eq!(n, 5, "the size"); return
         }
         "c_triple0" | "c_triple2" => {
             let mut w = black_box(1_000_003u32 << 12 | 300); pause();

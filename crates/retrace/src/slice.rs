@@ -558,6 +558,13 @@ fn zeros_read(steps: &[Step], trace: &Trace, at: usize, of: &Whence, width: u32)
     on.into_iter().find_map(read).unwrap_or(true)
 }
 
+/// Whether the first step that calculated with the number `of`, which the load at step `at` read in `width` bits, made no more bits than that of it: `(a + b) as i8`.
+pub fn made_no_more(steps: &[Step], trace: &Trace, at: usize, of: &Whence, width: u32) -> bool {
+    let of_it = |i: usize| sources(steps[i].word, steps[i].nzcv).unwrap_or_default().into_iter().any(|r| r != 31 && has(&trace_bits(steps, i, r, low(width)), of));
+    let first = trace.trail.iter().copied().filter(|&i| i > at && calculates(steps[i].word) && of_it(i)).min();
+    first.and_then(|i| trace.parts.get(&i)).is_some_and(|&part| Bits::of(part).width <= width)
+}
+
 /// Whether some of the number `of` is in what was traced.
 fn has(t: &Trace, of: &Whence) -> bool {
     match of {

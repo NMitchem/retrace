@@ -7,7 +7,7 @@
 use crate::a64::{decode, effective_address, lane_move, writes_back, Insn, Reg};
 use crate::bits::{low, needs};
 use crate::explain::{computes_x, laid_out, Step};
-use crate::slice::{adds_up, beside, by_the_code, calculates, destination, known_near, flags_are_read, makes_constant, memory_effect, moves_bits, put_together, loaded_with, result, sign_extended_width, trace_bits, turns_round, width_of, word_in, Beside, Bits, Effect, End, Live, Trace, WordIn};
+use crate::slice::{adds_up, beside, by_the_code, calculates, destination, known_near, flags_are_read, makes_constant, memory_effect, moves_bits, put_together, loaded_with, result, sign_extended_width, trace_bits, turns_round, width_of, word_in, Beside, Bits, Effect, End, Input, Live, Trace, WordIn};
 
 /// How the bits beside a number, above it or below it, came to be in its register.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,13 +103,17 @@ fn all_of_it(v: u64, width: u32, all: u64, of: u32) -> bool {
 pub fn inserts(w: u32) -> bool { w & 0x7f80_0000 == 0x3300_0000 }
 
 /// Whether step `at` puts the lowest bits of `reg` in the word that `reg` was calculated of: `s->id *= 3` multiplies all of a word where the compiler optimises, and puts the bits of
-/// the member back. What the others of the product are is of no number. The load of the word.
-pub fn goes_back(steps: &[Step], at: usize, reg: u8) -> Option<usize> {
+/// the member back. What the others of the product are is of no number. The word, as it was read. A member that was taken out of it by itself is calculated with alone: nothing that stays
+/// in the word is in the product then.
+pub fn goes_back(steps: &[Step], at: usize, reg: u8) -> Option<Input> {
     let w = steps[at].word;
     if !inserts(w) || (w >> 5 & 31) as u8 != reg { return None; }
-    let of = |r: u8| trace_bits(steps, at, r, low(8 * width_of(w) as u32)).inputs;
-    let word = of((w & 31) as u8);
-    of(reg).iter().find(|of| word.iter().any(|all| (of.at, of.addr) == (all.at, all.addr))).map(|of| of.at)
+    let (of, first, last) = (8 * width_of(w) as u32, w >> 16 & 63, w >> 10 & 63);
+    let put = if last >= first { low(last - first + 1) } else { low(last + 1) << (of - first) };
+    // Below the member and above it: an input is one run of bits.
+    let below = low(put.trailing_zeros());
+    let stays: Vec<Input> = [below, low(of) & !put & !below].into_iter().filter(|bits| *bits != 0).flat_map(|bits| trace_bits(steps, at, (w & 31) as u8, bits).inputs).collect();
+    trace_bits(steps, at, reg, low(of)).inputs.into_iter().find(|input| stays.iter().any(|other| input.at == other.at && input.meets(other)))
 }
 
 /// The same, or with a constant (`movk`).
@@ -365,13 +369,13 @@ pub fn added_to(steps: &[Step], at: usize, reg: u8, width: u32, of: u32) -> Opti
     summed(steps, i, low(width), low(of) & !low(width))
 }
 
-/// Whether a calculation of whole numbers made the lowest `of` bits of `reg`, just before step `at`: each that went into it was read by a load of so many bytes and no more, and none was
-/// put together of several. A member of a word can be calculated with in the word, and what tells that apart is only what the program did with it afterwards (`goes_back`).
-pub fn is_calculated(steps: &[Step], at: usize, reg: u8, of: u32) -> bool {
+/// What the lowest `of` bits of `reg`, just before step `at`, were calculated of, where that was whole words: each was read by a load of so many bytes and no more, and none was put
+/// together of several. A member of a word can be calculated with in the word, and only how that was written tells the two apart.
+pub fn calculated_of(steps: &[Step], at: usize, reg: u8, of: u32) -> Option<Vec<Input>> {
     let t = trace_bits(steps, at, reg, low(of));
-    let whole = |input: &crate::slice::Input| input.cut.is_none() && t.cut.iter().all(|part| part.input != *input || part.size == input.size);
+    let whole = |input: &Input| input.cut.is_none() && t.cut.iter().all(|part| part.input != *input || part.size == input.size);
     let made = t.trail.iter().copied().find(|i| !t.kept.contains(i)).is_some_and(|i| calculates(steps[i].word));
-    made && t.end == End::Done && !t.inputs.is_empty() && t.inputs.iter().all(whole) && t.joins.is_empty() && t.packed.is_empty()
+    (made && t.end == End::Done && !t.inputs.is_empty() && t.inputs.iter().all(whole) && t.joins.is_empty() && t.packed.is_empty()).then_some(t.inputs)
 }
 
 /// The step that made the lowest `of` bits of `reg`, just before step `at`, where one computed them last.
@@ -1129,14 +1133,18 @@ mod tests {
     fn a_product_that_goes_back_in_the_word_it_was_made_of_is_no_number() {
         // ldr w8, [x7]; add w9, w8, w8, lsl #1; bfxil w8, w9, #0, #12: three times a 300 in 12 bits below another member. And of a number that another load read, w10.
         let w = |of: u32| win(&[(0xb940_00e8, Some((8, 4_096_012_588))), (0xb940_04ea, Some((10, 300))), (of, Some((9, 3_698_103_172))), (0x3300_2d28, Some((8, 4_096_000_900)))]);
-        assert_eq!([0x0b08_0509, 0x0b0a_0549].map(|of| goes_back(&w(of), OPERANDS.len() + 3, 9)), [Some(OPERANDS.len()), None]);
+        assert_eq!([0x0b08_0509, 0x0b0a_0549].map(|of| goes_back(&w(of), OPERANDS.len() + 3, 9).map(|word| word.at)), [Some(OPERANDS.len()), None]);
+        // ldr w8, [x7]; lsr w9, w8, #11, or ubfx w9, w8, #11, #9; add w9, w9, w9, lsl #1; bfi w8, w9, #11, #9: the 300 lies above two other members and below one, which is in the first product alone.
+        let word = 1234u64 << 20 | 300 << 11 | 295;
+        let w = |take: u32, had: u64| win(&[(0xb940_00e8, Some((8, word))), (take, Some((9, had))), (0x0b09_0529, Some((9, 3 * had))), (0x3315_2128, Some((8, word & !(511 << 11) | (900 & 511) << 11)))]);
+        assert_eq!([w(0x530b_7d09, word >> 11), w(0x530b_4d09, 300)].map(|w| goes_back(&w, OPERANDS.len() + 3, 9).is_some()), [true, false]);
     }
 
     #[test]
     fn a_calculation_of_whole_numbers_made_the_number_that_a_mask_cuts() {
         // ldrh w9, [x7]; ldrh w10, [x7, #2]; add w8, w9, w10, of 20848 and 21. And of a byte of the first, of a word put together, and of nothing that was read.
         let w = |first: u32, sum: u32| win(&[(first, Some((9, 20_848))), (0x7940_04ea, Some((10, 21))), (sum, Some((8, 20_869)))]);
-        let is = |w: &[Step]| is_calculated(w, w.len() - 1, 8, 32);
+        let is = |w: &[Step]| calculated_of(w, w.len() - 1, 8, 32).is_some();
         assert!(is(&w(0x7940_00e9, 0x0b0a_0128)));
         assert!(!is(&w(0x7940_00e9, 0x2a0a_4128)) && !is(&w(0x5284_6e09, 0x2a0a_0128)));
         let part = win(&[(0x7940_00e9, Some((9, 20_848))), (0x1200_1d29, Some((9, 0x70))), (0x7940_04ea, Some((10, 21))), (0x0b0a_0128, Some((8, 0x85)))]);

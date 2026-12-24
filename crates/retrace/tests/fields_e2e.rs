@@ -1304,7 +1304,8 @@ fn a_byte_of_a_number_that_fills_its_member_is_cut_and_has_no_sign() {
         // A byte that is below 0 is all of the number.
         let Some(a) = explained(program, "smallneg") else { return };
         assert_eq!(a.line_said("-24 was computed from 2 values at "), line("SMALL"), "{build}: {}", a.text());
-        assert!(["-20 ", "-4 "].iter().all(|n| a.text().contains(&format!("retrace:     {n}"))), "{build}: {}", a.text());
+        // Where the debug info has no type for the operand, both numbers that the byte can be are said.
+        assert!([["-20 ", "236 (-20 as i8) "], ["-4 ", "252 (-4 as i8) "]].iter().all(|n| n.iter().any(|n| a.text().contains(&format!("retrace:     {n}")))), "{build}: {}", a.text());
         assert!(!a.text().contains("low byte of"), "{build}: {}", a.text());
     }
 }
@@ -1345,6 +1346,10 @@ fn a_mask_of_a_sum_made_the_value_and_the_sum_what_was_masked() {
         let Some(a) = explained(program, "flagged") else { return };
         assert_eq!((a.steps()[0].as_str(), sorted(&a.steps()[1])), ("part 4485", sorted("computed 20869 from 20848, 21")), "{build}: {}", a.text());
         assert_eq!([a.line_said("4485 is bits 0 to 12 of 20869 at "), a.line_said("20869 was computed from 2 values at ")], [line("WITHOUTFLAGS"), line("FLAGGED")], "{build}: {}", a.text());
+        // Of two constants nothing says that they are no words with several members, of which optimised code calculates with all. The line of the mask is right there too.
+        let Some(a) = explained(program, "flaggedk") else { return };
+        let (said, marker) = if build == "debug" { ("20869 was computed from 2 values at ", "FLAGGED") } else { ("4485 was computed from 2 values at ", "WITHOUTFLAGS") };
+        assert_eq!(a.line_said(said), line(marker), "{build}: {}", a.text());
         for (mode, value, marker) in [("wire13", 6293, "WIRE13"), ("wire11", 149, "WIRE11")] {
             let Some(a) = explained(program, mode) else { return };
             assert!(a.text().contains(&format!("retrace:   {value} is bits 0 to ")) && a.lines_of(CUTS).contains(&line(marker)), "{mode} {build}: {}", a.text());
@@ -1352,6 +1357,31 @@ fn a_mask_of_a_sum_made_the_value_and_the_sum_what_was_masked() {
             let of_all = "210000021 was computed from 2 values at ";
             if a.text().contains(of_all) { assert_eq!(a.line_said(of_all), line("PRODUCT4"), "{mode} {build}: {}", a.text()); continue; }
             assert_eq!(a.line_said(&format!("{value} was computed from 2 values at ")), line(marker), "{mode} {build}: {}", a.text());
+        }
+    }
+}
+
+/// The same of a member that lies above others, whose product optimised code makes of the word shifted down, and of one that is only read: the sum of the word was said to be the program's,
+/// 4096012589 for 301.
+#[test]
+fn a_number_that_was_calculated_in_a_word_is_the_member_alone() {
+    let line = |marker| marker_line("c/cuts_c.c", marker);
+    for (mode, said, marker) in [("c_after0", "301 was computed from 300, bits 0 to 11 of 4096012588, at ", "CAFTER"), ("c_after2", "301 was computed from 300, bits 0 to 11 of 4096012588, at ", "CAFTER"),
+                                 ("c_triplec0", "900 was computed from 300, bits 11 to 19 of 1294557479, at ", "CTRIPLEC"), ("c_triplec2", "388 was computed from 300, bits 11 to 19 of 1294557479, at ", "CTRIPLEC")] {
+        let Some(a) = explained(retrace_guest::CUTS, mode) else { return };
+        assert_eq!(a.line_said(said), line(marker), "{mode}: {}", a.text());
+        assert!(!a.text().contains("4096012589"), "{mode}: {}", a.text());
+    }
+}
+
+/// Ones above a byte are its sign only where the number that was made of it has one: 250 is no -6, though the three bytes above it in the register are 255.
+#[test]
+fn a_byte_with_ones_beside_it_is_not_below_zero() {
+    for (build, program) in BOTH_CUTS {
+        for (mode, n, marker) in [("darker", 240, "DARKER"), ("less300", -50, "LESS300")] {
+            let Some(a) = explained(program, mode) else { return };
+            assert_eq!(a.steps()[0], format!("computed {n} from 250"), "{mode} {build}: {}", a.text());
+            assert!(a.lines_of(CUTS).contains(&marker_line(CUTS, marker)), "{mode} {build}: {}", a.text());
         }
     }
 }

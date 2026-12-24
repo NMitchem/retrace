@@ -26,3 +26,7 @@ unsigned F(c_bit6)(const struct c_bits *s) { return s->b; } // CBIT6
 struct c_sized { unsigned id : 12, len : 20; };
 void F(c_triple)(struct c_sized *s) { s->id *= 3; } // CTRIPLE
 unsigned F(c_id)(const struct c_sized *s) { return s->id; } // CID
+void F(c_sizes)(struct c_sized *s, const unsigned *v) { s->id = v[0]; s->len = v[1]; }
+unsigned F(c_after)(const struct c_sized *s) { return (s->id + 1) & 0xfff; } // CAFTER
+void F(c_triplec)(struct c_bits *s) { s->c *= 3; } // CTRIPLEC
+unsigned F(c_c)(const struct c_bits *s) { return s->c; } // CC
