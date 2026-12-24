@@ -1653,7 +1653,11 @@ impl Exec {
         let there = s.made(&w.steps, by, f) != Some(false);
         let cut = cut.or_else(|| if there { None } else { after() });
         if let (None, false) = (cut, there) { if let Some(i) = load() { return Some(i); } }
-        Some(slice::made_before(&w.steps, &s.trace, cut.unwrap_or(by)))
+        let mut made = slice::made_before(&w.steps, &s.trace, cut.unwrap_or(by));
+        // Nor did a calculation that took nothing away from it, `n % 1000` of 12.
+        let below = f.shown.starts_with('-');
+        while let Some(i) = slice::made_before_a_part_of_it(&w.steps, &s.trace, made, below) { made = slice::made_before(&w.steps, &s.trace, i); }
+        Some(made)
     }
 
     /// Where the value was made (`made_by`), or, for one that no step computed, where it was read whole: the place of a line that says no more than that the value

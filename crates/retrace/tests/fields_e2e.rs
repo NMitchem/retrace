@@ -1788,9 +1788,9 @@ fn a_number_that_a_calculation_left_as_it_was_is_that_of_the_line_that_made_it()
         for (mode, value, of, marker) in [("down64", "12", &["11", "1"][..], "NEXT64"), ("rest64", "12", &["11", "1"], "NEXT64"), ("rest500", "12", &["11", "1"], "NEXT64"), ("below64", "-12", &["-11", "1"], "NEXTBELOW"),
                                           ("once64", "12", &["11", "1", "1"], "ONCE64"), ("plus64", "12", &["11", "1", "0"], "PLUS64"), ("times64", "12", &["11", "1", "1"], "TIMES64"),
                                           ("or64", "12", &["11", "1", "0"], "OR64"), ("shift64", "12", &["11", "1", "0"], "SHIFT64")] {
-            // An optimised build still names the line of the remainder.
-            if build == "optimised" && ["rest64", "rest500", "below64"].contains(&mode) { continue; }
             let Some(a) = explained(program, mode) else { return };
+            // An input of 8 bytes, of whose type nothing is known there, is shown without its sign.
+            let of: Vec<&str> = of.iter().map(|n| if build == "optimised" && *n == "-11" { "18446744073709551605" } else { n }).collect();
             assert_eq!(sorted(&a.steps()[0]), sorted(&format!("computed {value} from {}", of.join(", "))), "{mode} {build}: {}", a.text());
             assert_eq!(a.line_said(&format!("{value} was computed from {} values at ", of.len())), marker_line(CUTS, marker), "{mode} {build}: {}", a.text());
         }

@@ -421,6 +421,18 @@ pub fn made_before(steps: &[Step], trace: &Trace, mut by: usize) -> usize {
     by
 }
 
+/// The step that made the number which step `i` was given and left as it was, where all else that went into it was made of that number: `n % 1000` takes 0 away from 12, and the
+/// 0 is one of the 12. With a number of the program's own that left it so, `n + by`, there is none. One that is known to be below 0 is the same in 4 bytes and in 8.
+pub fn made_before_a_part_of_it(steps: &[Step], trace: &Trace, i: usize, below: bool) -> Option<usize> {
+    let left = result(steps, i)?;
+    let (reg, bits) = (kept(&steps[i], left)?, 8 * width_of(steps[i].word) as u32);
+    let t = trace_bits(steps, i, reg, low(bits));
+    let same = |x: u64| x == left || below && bits == 32 && x == left as i32 as u64;
+    let all_of_it = trace.inputs.iter().all(|a| t.inputs.iter().any(|b| b.at == a.at && b.meets(a)));
+    if !all_of_it || !same(steps[i].x[usize::from(reg)]) { return None; }
+    maker_of(steps, i, reg, bits).filter(|&j| j < i && result(steps, j).is_some_and(same))
+}
+
 /// What step `i` was given, where it is a shift by a register that had 0 in it, as one instruction for `if n > 100 { n / 2 } else { n }` has. All that the value was made of was in
 /// that already: where it came from a flag too, that had its part in the 0.
 fn shifted_by_none(steps: &[Step], trace: &Trace, i: usize) -> Option<Take> {
@@ -4371,6 +4383,21 @@ mod tests {
     /// A step that took a part of its register, or gave a number another sign, made another number: and w8, w8, #7 of 11, ubfx w8, w8, #3, #3 of 552, sxtb w8, w8 of 456 and of 200,
     /// and w8, w8, #0xff of -51, and w8, w8, #0xfffffff8 of 4294967304 and of -8 in 8 bytes. One that found all of the register so did not: the first of 3, sxtw x8, w8 and
     /// sxtb x8, w8 of -56 in 4 bytes.
+    #[test]
+    fn a_remainder_that_is_the_number_itself_was_made_where_the_number_was() {
+        // ldr x0, [x9]; ldr x1, [x9, #8]; add x0, x0, x1 of 11 and 1; ldr x2, [x9, #16] of 0; mov x10, #1000; lsr x8, x0, #10; and what is left of it, of 4 bytes.
+        let of = |a: u64, last: u32, below: bool| {
+            let n = a.wrapping_add(1);
+            let w = win(&[(0xf940_0120, &[(9, 0x9000)]), (0xf940_0521, &[(0, a)]), (0x8b01_0000, &[(1, 1)]), (0xf940_0922, &[(0, n)]), (0xd280_7d0a, &[(2, 0)]), (0xd34a_fc08, &[(10, 1000)]),
+                          (last, &[(8, 0)]), (NOP, &[(0, if last >> 31 == 1 { n } else { n & low(32) })])]);
+            made_before_a_part_of_it(&w, &trace_back(&w, 7, &[Live { reg: X(0), lo: 0, hi: 4 }]), 6, below)
+        };
+        // msub x0, x8, x10, x0 and sub w0, w0, w8. And sub x0, x0, x2, of which the 0 is the program's.
+        assert_eq!([of(11, 0x9b0a_8100, false), of(11, 0x4b08_0000, false), of(11, 0xcb02_0000, false)], [Some(2), Some(2), None]);
+        // -12 is another number in 8 bytes than in 4, unless it is known to be one below 0.
+        assert_eq!([false, true].map(|below| of(-13i64 as u64, 0x4b08_0000, below)), [None, Some(2)]);
+    }
+
     #[test]
     fn a_number_is_left_as_it_was_by_a_step_that_only_widens_it() {
         let same = |word: u32, x: u64, left: u64| left_as_it_was(&win(&[(word, &[(8, x)]), (NOP, &[(8, left)])]), &Take { at: 0, reg: 8, bits: 0xff });
