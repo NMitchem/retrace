@@ -21,3 +21,8 @@ uint16_t F(c_raw)(const struct c_addr *a) { return a->port; }
 struct c_bits { unsigned a : 5, b : 6, c : 9, d : 12; };
 void F(c_bits)(struct c_bits *s, unsigned x, unsigned y) { s->b = x + y; } // CBITS
 unsigned F(c_bit6)(const struct c_bits *s) { return s->b; } // CBIT6
+
+// A size of 12 bits below another member, which an optimising compiler multiplies in its word.
+struct c_sized { unsigned id : 12, len : 20; };
+void F(c_triple)(struct c_sized *s) { s->id *= 3; } // CTRIPLE
+unsigned F(c_id)(const struct c_sized *s) { return s->id; } // CID

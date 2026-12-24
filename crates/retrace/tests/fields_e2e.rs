@@ -1282,6 +1282,27 @@ fn a_member_was_made_where_it_was_put_in_a_word_but_for_one_that_was_too_long() 
     }
 }
 
+/// A number just below a power of two has ones above its low byte in a member of a word: 1000 in 10 bits, 4000 in 12, and 500 below a 0. They are no copies of a sign: the byte was
+/// said to be computed where the 1000 was made, or on the line that packed it.
+#[test]
+fn a_byte_of_a_number_that_fills_its_member_is_cut_and_has_no_sign() {
+    let line = |marker| marker_line(CUTS, marker);
+    for (build, program) in BOTH_CUTS {
+        for (mode, part, of, by, packed) in [("size10", 232, 1000, 8, "SIZE10"), ("size12", 160, 4000, 32, "SIZE12"), ("size9", 244, 500, 4, "SIZE9")] {
+            let Some(a) = explained(program, mode) else { return };
+            assert_eq!((a.steps()[0].as_str(), sorted(&a.steps()[1])), (format!("part {part}").as_str(), sorted(&format!("computed {of} from 125, {by}"))), "{mode} {build}: {}", a.text());
+            assert_eq!(a.line_said(&format!("{of} was computed from 2 values at ")), line("TIMED"), "{mode} {build}: {}", a.text());
+            assert!(!a.lines_of(CUTS).contains(&line(packed)), "{mode} {build}: {}", a.text());
+            // The optimised build has one function for all that take the low byte.
+            if build == "debug" { assert_eq!(a.line_said(&format!("{part} is the low byte of {of} at ")), line("SIZELOW"), "{mode}: {}", a.text()); }
+        }
+        // A byte that is below 0 is all of the number.
+        let Some(a) = explained(program, "smallneg") else { return };
+        assert_eq!(a.line_said("-24 was computed from 2 values at "), line("SMALL"), "{build}: {}", a.text());
+        assert!(!a.text().contains("low byte of"), "{build}: {}", a.text());
+    }
+}
+
 /// `(ntohs(x) & 0x1fff) * 8` is one shift and one mask of a word that was turned round. What the shift leaves above the two bytes is the compiler's: 67016, eight times the 8377 with its
 /// flag, was said to be the program's.
 #[test]

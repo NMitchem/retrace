@@ -93,6 +93,12 @@ fn same(v: u64, width: u32, all: u64, of: u32) -> bool {
     above == 0 || above == low(of - width) && v >> (width - 1) & 1 == 1
 }
 
+/// The same of a number that ends at bit `of` because something else begins there, or a mask ended it. Only where that is the end of a type can ones above `v` be copies of its
+/// sign: 1000 in a field of 10 bits is 232 with two ones above it, and no -24.
+fn all_of_it(v: u64, width: u32, all: u64, of: u32) -> bool {
+    same(v, width, all, of) && (of <= width || matches!(of, 8 | 16 | 32 | 64) || all.checked_shr(width).unwrap_or(0) & low(of - width) == 0)
+}
+
 /// Whether the word puts bits of another register in the place of its own (`bfm`), and leaves the rest of them.
 pub fn inserts(w: u32) -> bool { w & 0x7f80_0000 == 0x3300_0000 }
 
@@ -485,7 +491,7 @@ pub fn more_of(steps: &[Step], at: usize, reg: u8, (first, width): (u32, u32), v
         (how, whole.of)
     };
     let word = all & low(n);
-    if !matches!(how, How::One | How::Counted { .. }) || bits.first == 0 && same(v & low(width), width, word, n) { return None; }
+    if !matches!(how, How::One | How::Counted { .. }) || bits.first == 0 && all_of_it(v & low(width), width, word, n) { return None; }
     let cut = t.trail.iter().chain(&t.kept).copied().filter(|&j| j > i && result(steps, j).is_some_and(|left| left & low(of) != all)).min()?;
     let kept = if word >> bits.first == v & low(width) { n - bits.first } else { width };
     Some((Met { at: At::Nowhere, from: i + 1, reg: rd, word, size: u64::from(n.div_ceil(8)).next_power_of_two(), bits: n, first: bits.first, kept, signed: false, round: None, did: Did::Cut(how) }, cut))
@@ -585,7 +591,7 @@ pub fn walk(steps: &[Step], end: usize, from: From, v: u64, bits: Bits, mut most
                                 match above(steps, i, reg, width, of) {
                                     (How::Apart, _) => {}
                                     // All of the member is followed.
-                                    (_, n) if n < of && same(v, width, word, n) => {}
+                                    (_, n) if n < of && all_of_it(v, width, word, n) => {}
                                     (_, n) if n < of && shifted_down(steps, i, reg, width).is_some() => return (shifted_down(steps, i, reg, width).and_then(|(how, whole)| taken(how, at, whole, width)), loaded),
                                     (how, n) => return (Some(Met { at, from: i, reg, word: word & low(n), size: u64::from(n.div_ceil(8)).next_power_of_two(), bits: n, first: 0, kept: kept.min(n), signed: false, round: None, did: Did::Cut(how) }), loaded),
                                 }
@@ -670,7 +676,7 @@ pub fn walk(steps: &[Step], end: usize, from: From, v: u64, bits: Bits, mut most
                             let at_step = match below { Below::Dropped(at) => at, _ => At::Step(i) };
                             // All of the number is in the byte, whatever lies above it.
                             let (how, n) = if at > 0 || same(v, width, all, of_step) { (How::One, of_step) } else { above(steps, i, read.reg, width, of_step) };
-                            if at == 0 && same(v, width, all & low(n), n) { below = Below::None; }
+                            if at == 0 && all_of_it(v, width, all & low(n), n) { below = Below::None; }
                             else {
                                 // A load that is said to have left the others out has to be known.
                                 if at == 0 && at_step == At::LaterLoad && matches!(from, From::Memory { narrow: false, .. }) { return (None, None); }
@@ -700,19 +706,19 @@ pub fn walk(steps: &[Step], end: usize, from: From, v: u64, bits: Bits, mut most
                                 above == 0 || needs(w, step.nzcv, &step.x, above, &mut known).is_some_and(|of| of.regs.iter().all(|&(r, bits)| r != read.reg || bits & !low(kept) == 0))
                             };
                             let mut more = wide..if first == 0 { (most + 1).min(of_step) } else { wide + 1 };
-                            let kept = more.find(|&kept| same(v, wide, result >> first, kept) && dropped(kept)).or((of.packed && puts_in(w)).then_some(wide));
+                            let kept = more.find(|&kept| all_of_it(v, wide, result >> first, kept) && dropped(kept)).or((of.packed && puts_in(w)).then_some(wide));
                             if let Some(kept) = kept {
                                 match above(steps, i, read.reg, kept, of_step) {
                                     (How::Apart, _) => most = wide,
-                                    (_, n) if n < of_step && same(v, wide, word, n) => most = wide,
+                                    (_, n) if n < of_step && all_of_it(v, wide, word, n) => most = wide,
                                     (_, n) if n < of_step && shifted_down(steps, i, read.reg, wide).is_some() => return (shifted_down(steps, i, read.reg, wide).and_then(|(how, whole)| taken(how, At::Step(i), whole, wide)), None),
                                     // Another member can lie above it, and it can have more bits than were kept: s.0 & 15 of a struct in one register.
                                     (how, n) => return (Some(Met { at: At::Step(i), from: i, reg: read.reg, word: word & low(n), size: u64::from(n.div_ceil(8)).next_power_of_two(), bits: n, first: 0, kept: kept.min(n), signed: false, round: None, did: Did::Cut(how) }), None),
                                 }
-                            } else if first == 0 && most > wide && same(v, wide, result, most) {
+                            } else if first == 0 && most > wide && all_of_it(v, wide, result, most) {
                                 return (Some(Met { at: At::Step(i), from: i, reg: read.reg, word: word & low(most), size: u64::from(most.min(of_step).div_ceil(8).next_power_of_two()), bits: most.min(of_step), first: 0, kept: 0, signed: false, round: None, did: Did::Changed }), None);
                             } else { most = wide; }
-                        } else if !same(v, wide, result >> first, most.min(64 - first)) { most = wide; }
+                        } else if !all_of_it(v, wide, result >> first, most.min(64 - first)) { most = wide; }
                         if at == 0 { below = Below::None; }
                         // What was below them is not there any more, or is another number there.
                         else if !matches!(below, Below::Apart) && (at != first || (word ^ result) & low(at) != 0) {
@@ -1108,6 +1114,13 @@ mod tests {
         let cut = |shift: u32, all: u64, mask: u32, left: u64| win(&[(0x7940_00e8, Some((8, 0xb920))), (0x5ac0_0908, Some((8, 0x20b9_0000))), (shift, Some((9, all))), (mask, Some((9, left)))]);
         let of = [w(0x530d_7d09, 67_016), cut(0x530d_7d09, 67_016, 0x121d_7129, 67_016), w(0x5310_7d09, 8377), cut(0x5310_7d09, 8377, 0x1200_3129, 185)];
         assert_eq!(of.map(|w| is_shifted_turn(&w, w.len() - 1, 9, 32)), [true, true, false, false]);
+    }
+
+    #[test]
+    fn ones_above_a_byte_are_its_sign_only_up_to_the_end_of_a_type() {
+        // 1000 in a member of 10 bits has 232 in its low byte and two ones above that. In 16 bits 0xffe8 is the -24 that the byte is.
+        assert!(same(0xe8, 8, 1000, 10) && !all_of_it(0xe8, 8, 1000, 10) && !all_of_it(0xa0, 8, 4000, 12) && !all_of_it(0xf4, 8, 500, 9));
+        assert!([(0xffe8, 16), (0xffff_ffe8, 32), (0xe8, 10), (0xe8, 8)].iter().all(|&(all, of)| all_of_it(0xe8, 8, all, of)));
     }
 
     /// A colour of 24 bits under another number, of which a byte is followed: it is one of the colour, and not of its lowest two bytes, which are no number of the program's.

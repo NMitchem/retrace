@@ -118,6 +118,10 @@
 //   cuts c_bits0  8, the lowest 6 bits of 456 in a bit field of C's (CBITS, CBIT6); c_bits2 the same in optimised C
 //   cuts hilong   7, one more than the second member of a struct in one register (HIUP), read in 8 bytes (HILONG)
 //   cuts smallb   -56, of 456 (SMALL), a member of one byte with a sign beside two others, in a register (SMALLB); smallref the same in memory (SMALLREF)
+//   cuts size10   232, the low byte (SIZELOW) of 1000 (TIMED), which has all of its member's 10 bits but three (SIZE10); size12 160, of 4000 in 12 (SIZE12); size9 244, of 500 with 0 above
+//                 it (SIZE9)
+//   cuts smallneg -24, of -20 and -4 (SMALL), all of which the member of one byte has (SMALLB)
+//   cuts c_triple0  900, three times a 300 (CTRIPLE) in a member of 12 bits (CID); c_triple2 the same in optimised C
 //   cuts eighths  1480, eight times the lowest 13 bits (EIGHTHS) of two bytes in network order: the offset of a fragment in an IPv4 header
 //   cuts rounded  33, of 16 that is 16 once more on its way (ROUND1 to ROUND4)
 //   cuts undone   32, of 16 by one more, one less and twice (UNDO1 to UNDO3)
@@ -433,8 +437,14 @@ struct Clipped { byte: i8, two: i16 }
 #[derive(Clone, Copy)] struct Small { a: i8, b: i8, c: i16 }
 #[inline(never)] fn small(v: &[i32; 2]) -> Small { Small { a: v[0] as i8, b: (v[0] + v[1]) as i8, c: v[1] as i16 } } // SMALL
 #[inline(never)] fn eighths(b: &[u8; 4]) -> u16 { (u16::from_be_bytes([b[2], b[3]]) & 0x1fff) * 8 } // EIGHTHS
+#[inline(never)] fn timed(v: &[u32; 2]) -> u32 { v[0] * v[1] } // TIMED
+#[inline(never)] fn size10(kind: u32, n: u32) -> u32 { kind << 10 | n & 0x3ff } // SIZE10
+#[inline(never)] fn size12(kind: u32, n: u32) -> u32 { kind << 12 | n & 0xfff } // SIZE12
+#[inline(never)] fn size9(kind: u32, n: u32) -> u32 { kind << 9 | n } // SIZE9
+#[inline(never)] fn size_low(w: u32) -> u32 { w & 0xff } // SIZELOW
 #[inline(never)] fn small_b(s: Small) -> i32 { s.b as i32 } // SMALLB
 #[inline(never)] fn small_ref(s: &Small) -> i32 { s.b as i32 } // SMALLREF
+extern "C" { fn c_triple0(s: *mut u32); fn c_id0(s: *const u32) -> u32; fn c_triple2(s: *mut u32); fn c_id2(s: *const u32) -> u32; }
 extern "C" { fn c_bits0(s: *mut u32, x: u32, y: u32); fn c_bit60(s: *const u32) -> u32; fn c_bits2(s: *mut u32, x: u32, y: u32); fn c_bit62(s: *const u32) -> u32; }
 #[inline(never)] fn rounded(n: &u32) -> u32 {
     let a = *n + 7; // ROUND1
@@ -908,9 +918,19 @@ fn main() {
             pause(); assert_eq!(n, 5, "the bits"); return
         }
         "hilong" => { let v = black_box([201u32, 6]); pause(); let n = black_box(hi_long(black_box(hi_up(Pair { lo: v[0], hi: v[1] })))); pause(); assert_eq!(n, 5, "the second"); return }
-        "smallb" | "smallref" => {
-            let v = black_box([300i32, 156]); pause(); let s = black_box(small(&v));
-            let n = black_box(if mode == "smallb" { small_b(s) } else { small_ref(black_box(&s)) }); pause(); assert_eq!(n, 5, "the second of {} and {}", s.a, s.c); return
+        "size10" | "size12" | "size9" => {
+            let v = black_box(match mode.as_str() { "size10" => [125u32, 8], "size12" => [125, 32], _ => [125, 4] }); pause();
+            let n = timed(&v); let w = black_box(match mode.as_str() { "size10" => size10(black_box(5), n), "size12" => size12(black_box(5), n), _ => size9(black_box(0), n) });
+            let n = black_box(size_low(w)); pause(); assert_eq!(n, 5, "the size"); return
+        }
+        "c_triple0" | "c_triple2" => {
+            let mut w = black_box(1_000_003u32 << 12 | 300); pause();
+            let n = black_box(unsafe { if mode == "c_triple0" { c_triple0(&mut w); c_id0(black_box(&w)) } else { c_triple2(&mut w); c_id2(black_box(&w)) } }); pause();
+            assert_eq!(n, 5, "the id"); return
+        }
+        "smallb" | "smallref" | "smallneg" => {
+            let v = black_box(if mode == "smallneg" { [-20i32, -4] } else { [300, 156] }); pause(); let s = black_box(small(&v));
+            let n = black_box(if mode != "smallref" { small_b(s) } else { small_ref(black_box(&s)) }); pause(); assert_eq!(n, 5, "the second of {} and {}", s.a, s.c); return
         }
         "eighths" => {
             let v = black_box([0x2000u32, 185]); pause();
