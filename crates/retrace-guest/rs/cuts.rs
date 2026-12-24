@@ -140,6 +140,7 @@
 //   cuts halfif   50, one more than 49 (HALFIF1), and half of it where that is over 100 (HALFIF2)
 //   cuts wirelast 149, the lowest byte (WIRELAST) of 210000021 (PRODUCT4), which lies in the network's order
 //   cuts wirehigh 3204, the upper half (WIREHIGH) of that
+//   cuts wirelow  22677, its lower half, which `as` leaves (WIRELOW)
 //   cuts pages2   512, of 300 in the code (PAGES1, PAGES2)
 //   cuts month    3, of a date that a function parsed and packed (PACKED3), whose month of 11 a mask then cut (MONTH)
 //   cuts month8   0, of a month of 8 by the same mask
@@ -512,6 +513,7 @@ impl Rgba {
 #[inline(never)] fn product4(v: &[u32; 2]) -> u32 { v[0] * 3 + v[1] } // PRODUCT4
 #[inline(never)] fn wire_last(n: &u32) -> u32 { u32::from_be(*n) & 0xff } // WIRELAST
 #[inline(never)] fn wire_high(n: &u32) -> u16 { (u32::from_be(*n) >> 16) as u16 } // WIREHIGH
+#[inline(never)] fn wire_low(n: &u32) -> u16 { u32::from_be(*n) as u16 } // WIRELOW
 #[inline(never)] fn pages2(n: u32) -> u32 {
     let a = n + 255; // PAGES1
     a & !255 // PAGES2
@@ -698,6 +700,10 @@ fn main() {
         "wirelast" | "wirehigh" => {
             let v = black_box([70_000_000u32, 21]); pause(); let wire = black_box(product4(&v).to_be());
             let n = black_box(if mode == "wirelast" { wire_last(&wire) } else { wire_high(&wire) as u32 }); pause(); assert_eq!(n, 5, "a part of {}", wire); return
+        }
+        "wirelow" => {
+            let v = black_box([70_000_000u32, 21]); pause(); let wire = black_box(product4(&v).to_be());
+            let n = black_box(wire_low(&wire)); pause(); assert_eq!(n, 5, "a part of {}", wire); return
         }
         "backward" => { let v = black_box(70_000u32); pause(); let b = black_box(again(v).to_le_bytes()); let n = black_box(backward(&b)); pause(); assert_eq!(n, 5, "the number"); return }
         "c_next0" | "c_plus0" | "c_size0" | "c_raw0" | "c_next2" | "c_plus2" | "c_size2" | "c_raw2" => {

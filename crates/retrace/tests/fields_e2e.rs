@@ -1157,6 +1157,18 @@ fn the_last_line_that_changed_a_number_is_said() {
     }
 }
 
+/// What turned a number back to its own order made nothing, also where fewer of its bytes are followed than it has.
+#[test]
+fn the_lower_half_of_a_number_that_was_turned_back_was_made_by_its_sum() {
+    for (build, program) in BOTH_CUTS {
+        let Some(a) = explained(program, "wirelow") else { return };
+        assert!(a.text().contains("retrace:   22677 is the low 2 bytes of 210000021 at "), "{build}: {}", a.text());
+        let said = if a.text().contains("retrace:   210000021 was computed from ") { "210000021 was computed from 2 values at " } else { "22677 was computed from 2 values at " };
+        assert_eq!(a.line_said(said), marker_line(CUTS, "PRODUCT4"), "{build}: {}", a.text());
+        assert!(!a.lines_of(CUTS).contains(&marker_line(CUTS, "WIRELOW")), "{build}: {}", a.text());
+    }
+}
+
 /// A mask in a register that clears nothing left the number as it was, and the line of the sum made it. Where it clears something, the line of the mask did.
 #[test]
 fn a_mask_that_cleared_nothing_made_no_number() {

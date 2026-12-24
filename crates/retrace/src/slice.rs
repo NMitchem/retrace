@@ -167,6 +167,8 @@ pub struct Trace {
     /// What the trace was asked about, and the step whose operands those were: `trace_back`'s `seed` and `end`. `held` starts from them.
     pub seed: Vec<Live>,
     pub from: usize,
+    /// The general register whose bits it was asked about, where it was one.
+    pub asked: Option<u8>,
     pub end: End,
 }
 
@@ -872,6 +874,7 @@ impl Slice {
     /// Go back from just before step `end` until nothing is wanted.
     fn back(mut self, steps: &[Step], end: usize) -> Trace {
         let mut stopped = None;
+        let asked = self.live.keys().next().filter(|_| self.live.len() == 1).and_then(|&k| if let Reg::X(r) = reg(k) { Some(r) } else { None });
         for i in (0..end.min(steps.len())).rev() {
             // Nothing wanted and no memory left to explain: the rest of the window cannot change the answer.
             if self.live.is_empty() && self.mem.is_empty() { break; }
@@ -884,7 +887,7 @@ impl Slice {
             None => End::Window(self.live.iter().flat_map(|(&k, wanted)| runs(all(wanted)).into_iter().map(move |(lo, hi)| Live { reg: reg(k), lo, hi })).collect()),
         };
         let float = matches!(how, End::Unfollowed { at } if scalar_float(steps[at].word));
-        Trace { float, from: end.min(steps.len()), ..self.finish(steps, how) }
+        Trace { float, asked, from: end.min(steps.len()), ..self.finish(steps, how) }
     }
 
     /// One more operand: `bits` of `reg` are one number. `read`: the step that read them.
@@ -1252,7 +1255,7 @@ impl Slice {
             (each.len() > 1).then(|| (i, each.into_values().collect()))
         }).collect();
         let Slice { trail, parts, fixed, whole, packed, kept, joins, taken, passed, stays, sets, aside, words, bases, others, compared, zeros, cleared, .. } = self;
-        Trace { inputs: found.iter().map(|p| p.input).collect(), cut, joined, apart, memory, trail, parts, fixed, whole, packed, kept, joins, taken, passed, stays, sets, masks, aside, words, bases, others, compared, zeros, cleared, float: false, seed: Vec::new(), from: 0, end }
+        Trace { inputs: found.iter().map(|p| p.input).collect(), cut, joined, apart, memory, trail, parts, fixed, whole, packed, kept, joins, taken, passed, stays, sets, masks, aside, words, bases, others, compared, zeros, cleared, float: false, seed: Vec::new(), asked: None, from: 0, end }
     }
 }
 
@@ -2349,6 +2352,7 @@ fn first_of_moved(steps: &[Step], trace: &Trace) -> Option<usize> {
     let left = |i: usize| Some((result(steps, i)? & low(8 * width_of(steps[i].word) as u32), *trace.parts.get(&i)?));
     // It can be asked for where it lies in a byte or a word, above other bits.
     let v = trace.trail.first().and_then(|&i| left(i)).map(|(all, part)| (all & part) >> part.trailing_zeros().min(63)).filter(|v| *v != 0)?;
+    let whole = trace.asked.zip(steps.get(trace.from)).map(|(reg, step)| step.x[usize::from(reg)]);
     // What left none of its bits where the value has its own made another number, that the value was put beside.
     let beside = |i: usize| left(i).is_some_and(|(all, part)| all != 0 && all & part == 0 && !Bits::of(part).is_bytes());
     let n = trace.trail.iter().take(MOVES_MAX).take_while(|i| moves_bits(steps[**i].word) || beside(**i)).count();
@@ -2364,7 +2368,8 @@ fn first_of_moved(steps: &[Step], trace: &Trace) -> Option<usize> {
         let Some((all, part)) = left(i) else { continue };
         let width = 64 - part.leading_zeros();
         let of = turned.or((joined && width.is_multiple_of(8)).then_some(width)).filter(|&of| of >= width);
-        let had = all == v || part == low(width) && of.is_some_and(|of| all & low(of) == v);
+        // Fewer of its bytes can be asked for than the register has, where all of the number came back to that: 22677 of 210000021.
+        let had = all == v || part == low(width) && (Some(all) == whole || of.is_some_and(|of| all & low(of) == v));
         if at > 0 && had && !makes_constant(steps, i) && through(i) { made = Some(i); }
         joined |= trace.joins.contains(&i);
         if turns_round(steps[i].word) {
@@ -7371,6 +7376,21 @@ mod tests {
         let of = |word: u32| win(&[(0x5280_1d88, &[]), (word, &[(8, 236)]), (0x5100_0500, &[(8, 0xffff_ffec)]), (NOP, &[])]);
         let width = |w: &[Step]| sign_width(w, &trace_back(w, 3, &[Live { reg: X(0), lo: 0, hi: 4 }]), 0, &Whence::Step(0));
         assert_eq!([width(&of(0x1300_1d08)), width(&of(0x1301_1d08))], [Some(8), Some(8)]);
+    }
+
+    #[test]
+    fn a_number_that_was_turned_back_was_made_before_it_was_turned() {
+        // ldr w8, [x1]; add w8, w8, #21; rev w8, w8; rev w0, w8, of which the lowest two bytes are asked for: 7573 of 70000021
+        let of = |more: &[(u32, u64)]| {
+            let mut spec = vec![(0xb940_0028, (1, 0x9000)), (0x1100_5508, (8, 70_000_000)), (0x5ac0_0908, (8, 70_000_021)), (0x5ac0_0900, (8, 0x951d_2c04)), (NOP, (0, 70_000_021))];
+            for (word, left) in more { spec.last_mut().unwrap().0 = *word; spec.push((NOP, (0, *left))); }
+            let spec: Vec<(u32, [(u8, u64); 1])> = spec.into_iter().map(|(word, x)| (word, [x])).collect();
+            let w = win(&spec.iter().map(|(word, x)| (*word, &x[..])).collect::<Vec<_>>());
+            maker(&w, &trace_bits(&w, w.len() - 1, 0, low(if more.is_empty() { 16 } else { 32 })))
+        };
+        assert_eq!(of(&[]), Some(1));
+        // and w0, w0, #0xffff, and and w0, w0, #0xff: the mask made the 7573, or the 149, of the longer number.
+        assert_eq!([of(&[(0x1200_3c00, 7573)]), of(&[(0x1200_1c00, 149)])], [Some(4), Some(4)]);
     }
 
     #[test]
