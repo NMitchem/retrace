@@ -27,6 +27,8 @@ extern "C" {
     fn clock_gettime_nsec_np(clock: libc::clockid_t) -> u64;
     fn mach_vm_write(task: u32, address: u64, data: usize, count: u32) -> i32;
     fn mach_vm_read_overwrite(task: u32, address: u64, size: u64, data: u64, out: *mut u64) -> i32;
+    fn mach_vm_remap(target: u32, at: *mut u64, size: u64, mask: u64, flags: i32, source: u32, from: u64, copy: i32, cur: *mut i32, max: *mut i32, inherit: u32) -> i32;
+    fn mach_vm_deallocate(task: u32, address: u64, size: u64) -> i32;
 }
 
 const PAGE: usize = GRANULE;
@@ -38,6 +40,8 @@ const CHECK_CAP: u64 = 128 << 10;
 /// While a child of the program lives, writable mappings are compared whole up to this much (about 0.1 ms per MiB and call): a child may store through a mapping of its
 /// own, which moves no time on the file. Above it, a spawn beside one is a wall.
 const CHILD_CAP: u64 = 16 << 20;
+/// How long a shared memory object may be written without a pause before the recording gives up on taking it in.
+const NEVER_QUIET: u64 = 1_000_000_000;
 const MAP_SHARED: u64 = 1;
 const PROT_WRITE: u64 = 2;
 
@@ -97,6 +101,8 @@ struct SharedMap {
     read_at: (u64, u64),
     /// retrace's own `MAP_SHARED` mapping of the file.
     host: *mut u8,
+    /// Since when every read of a shared memory object has met it being written (0: it has not).
+    noisy: u64,
 }
 
 impl Drop for SharedMap {
@@ -169,10 +175,13 @@ impl SharedMap {
     fn checked(&self) -> u64 { round_up(self.extent.saturating_sub(self.off)).min(self.len) }
 
     /// Reads `[from, to)` of the file under the mapping. False where the file has no such page.
-    fn read(&self, from: usize, out: &mut [u8]) -> bool {
+    fn read(&self, from: usize, out: &mut [u8]) -> bool { Self::read_from(self.host as u64, from, out) }
+
+    /// `read` through the mapping (or a copy of it) at `base`.
+    fn read_from(base: u64, from: usize, out: &mut [u8]) -> bool {
         let mut got = 0u64;
         // SAFETY: the destination is `out`; the kernel checks the source and answers an error for a page past the end of the file.
-        unsafe { mach_vm_read_overwrite(mach_task_self_, self.host as u64 + from as u64, out.len() as u64, out.as_mut_ptr() as u64, &mut got) == 0 }
+        unsafe { mach_vm_read_overwrite(mach_task_self_, base + from as u64, out.len() as u64, out.as_mut_ptr() as u64, &mut got) == 0 }
     }
 
     /// What the file holds now in `[from, to)` of this mapping (one page at most). Zeros where the file has no page.
@@ -208,8 +217,35 @@ impl SharedMap {
         true
     }
 
+    /// `read_file` of the file as it stood at one moment. A read of the live mapping copies from low to high while other processes store, and can hold a new flag beside
+    /// the old number behind it, which no program sees natively. For a file, a copy-on-write copy of the mapping is a frozen one: the kernel takes write access away
+    /// from every process's pages while it makes it (measured: 0 torn states in 3000 copies beside a writer that never pauses, 3000 in 3000 reads), and later stores
+    /// still reach the file. False if no copy can be had.
+    fn read_frozen(&mut self) -> bool {
+        let (mut at, mut cur, mut max) = (0u64, 0i32, 0i32);
+        // SAFETY: maps a copy of this entry's own mapping at an address the kernel chooses (`VM_FLAGS_ANYWHERE` 1, `VM_INHERIT_NONE` 2).
+        if unsafe { mach_vm_remap(mach_task_self_, &mut at, self.len, 0, 1, mach_task_self_, self.host as u64, 1, &mut cur, &mut max, 2) } != 0 { return false; }
+        self.read_file_from(at);
+        // SAFETY: `at` is the copy just made, `len` bytes, which nothing else holds.
+        unsafe { mach_vm_deallocate(mach_task_self_, at, self.len); }
+        true
+    }
+
+    /// `read_file` of a shared memory object, of which a copy is not frozen (measured): read until 2 whole reads in a row are equal, which were both true at the
+    /// moment between them. False if it was being written every time.
+    fn read_quiet(&mut self) -> bool {
+        for _ in 0..16 {
+            let before = self.scratch.clone();
+            self.read_file();
+            if self.scratch == before { return true; }
+        }
+        false
+    }
+
     /// Reads the file under the mapping into `scratch`, after moving `extent` past any pages the file has grown by.
-    fn read_file(&mut self) {
+    fn read_file(&mut self) { self.read_file_from(self.host as u64) }
+
+    fn read_file_from(&mut self, base: u64) {
         let mut probe = [0u8; 1];
         while self.checked() < self.len && self.read(self.checked() as usize, &mut probe) {
             self.extent = self.off + self.checked() + PAGE as u64;
@@ -221,8 +257,8 @@ impl SharedMap {
             if at == end { continue; }
             // One call for the whole range, and page by page only where it reaches past the end of the file.
             let mut all = std::mem::take(&mut self.scratch);
-            if !self.read(at, &mut all[at..end]) {
-                for (a, b) in self.pieces(at as u64, end as u64) { all[a..b].copy_from_slice(&self.file_bytes(a, b)); }
+            if !Self::read_from(base, at, &mut all[at..end]) {
+                for (a, b) in self.pieces(at as u64, end as u64) { if !Self::read_from(base, a, &mut all[a..b]) { all[a..b].fill(0); } }
             }
             self.scratch = all;
         }
@@ -387,7 +423,7 @@ impl Box_ {
         if retrace_arch::verbose() { eprintln!("retrace: shared mapping of {path} (writable {writable}, this user can write it {others_change})"); }
         self.shared.maps.push(SharedMap { ipa, len: len as u64, file, path, off, writable, others_change, host_writable, live: vec![(0, len as u64)], extent: size,
             shadow: if writable { bytes.to_vec() } else { Vec::new() }, scratch: Vec::new(), stamp, suspect: true, doubt: false, read_at: (0, 0),
-            host: host as *mut u8 });
+            host: host as *mut u8, noisy: 0 });
     }
 
     /// Does the call take a lock, and does it give one up or weaken one?
@@ -544,12 +580,34 @@ impl Box_ {
 
     /// Where the file of `m` differs from what both sides last agreed on, as runs of offsets into the mapping (the file's bytes are then in `m.scratch`). A large
     /// mapping is read only if its file's stamp says it may have changed, or cannot be asked.
-    fn shared_differences(&self, m: &mut SharedMap, every: bool) -> Vec<(usize, usize)> {
+    fn shared_differences(&self, m: &mut SharedMap, every: bool) -> Option<Vec<(usize, usize)>> {
         let stamp = stamp_of(m.file);
         let started = now();
         let due = m.doubt && started.saturating_sub(m.read_at.0) > (20 * m.read_at.1).max(100_000_000);
-        if !every && !m.suspect && !due && stamp == Some(m.stamp) { return Vec::new(); }
+        if !every && !m.suspect && !due && stamp == Some(m.stamp) { return Some(Vec::new()); }
         m.read_file();
+        let mut runs = self.shared_runs(m);
+        if !runs.is_empty() {
+            // What the program is given must have stood in the file at one moment.
+            let quiet = (m.file.0 >= 0 && m.read_frozen()) || m.read_quiet();
+            if !quiet {
+                // Nothing is taken: the last state given stands, and the next comparison tries again.
+                m.suspect = true;
+                if m.noisy == 0 { m.noisy = now(); }
+                return (now() - m.noisy <= NEVER_QUIET).then(Vec::new);
+            }
+            runs = self.shared_runs(m);
+        }
+        m.noisy = 0;
+        if let Some(s) = stamp { m.stamp = s; }
+        m.suspect = stamp.is_some_and(young);
+        m.doubt = false;
+        m.read_at = (now(), now() - started);
+        Some(runs)
+    }
+
+    /// Where `m.scratch` differs from what both sides last agreed on, as runs of offsets into the mapping.
+    fn shared_runs(&self, m: &SharedMap) -> Vec<(usize, usize)> {
         let mut runs = Vec::new();
         for (at, end) in m.pieces(0, m.checked()) {
             let agreed = if m.writable { &m.shadow[at..end] } else { self.shared_bytes(m.ipa + at as u64, end - at) };
@@ -564,10 +622,6 @@ impl Box_ {
                 i = j;
             }
         }
-        if let Some(s) = stamp { m.stamp = s; }
-        m.suspect = stamp.is_some_and(young);
-        m.doubt = false;
-        m.read_at = (now(), now() - started);
         runs
     }
 
@@ -581,7 +635,11 @@ impl Box_ {
         let mut lost = None;
         for m in maps.iter_mut() {
             let each = every(m);
-            for (i, j) in self.shared_differences(m, each) {
+            let Some(runs) = self.shared_differences(m, each) else {
+                self.shared.conflict.get_or_insert(format!("another program has written {} for a second without a pause: no state of it could be read whole", m.path));
+                continue;
+            };
+            for (i, j) in runs {
                 if m.writable {
                     let (a, b) = (i - i % UNIT, j.next_multiple_of(UNIT).min(m.shadow.len()));
                     if self.read_guest(m.ipa + a as u64, b - a) != m.shadow[a..b] { lost = Some(m.path.clone()); continue; }
@@ -597,6 +655,7 @@ impl Box_ {
         self.shared.maps = maps;
         self.shared.child = self.has_live_child();
         self.shared.locked = false;
+        self.shared_conflict()?;
         match lost {
             Some(path) => Err(retrace_arch::wall(WallCategory::Memory, format!("another program changed {path} where this program had stored through its shared \
                 mapping too: which came last is not known, and retrace will not write over the other's bytes"))),

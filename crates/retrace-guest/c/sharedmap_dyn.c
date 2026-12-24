@@ -115,6 +115,47 @@ int main(int argc, char **argv) {
         fclose(f);
         return 0;
     }
+    // Started beside the program, reading what it stores with no lock: `reader_counter` must see a 64-bit number whole, 0 or -1; `reader_header` must never see a
+    // count before the entry it counts. Each says it is ready with a file and ends when the program makes another, writing how often it was wrong.
+    if (!strcmp(mode, "reader_counter") || !strcmp(mode, "reader_header")) {
+        char ready[1024], done[1024], ans[1024];
+        struct stat st;
+        snprintf(ready, sizeof ready, "%s.ready", path);
+        snprintf(done, sizeof done, "%s.done", path);
+        snprintf(ans, sizeof ans, "%s.ans", path);
+        while (stat(path, &st) || st.st_size < 2 * PG) usleep(1000);
+        int w = open(path, O_RDWR);
+        unsigned long *p = (unsigned long *)map(w, 2 * PG, PROT_READ, MAP_SHARED);
+        close(open(ready, O_RDWR | O_CREAT, 0644));
+        long wrong = 0, looks = 0;
+        while (looks < 100000 || stat(done, &st))
+            for (int i = 0; i < 1000; i++, looks++) {
+                unsigned long h = __atomic_load_n(p, __ATOMIC_ACQUIRE);
+                if (mode[7] == 'c') wrong += h != 0 && h != ~0UL;
+                else wrong += __atomic_load_n(p + PG / 8 + h % 1000, __ATOMIC_ACQUIRE) < h;
+            }
+        FILE *f = fopen(ans, "w");
+        fprintf(f, "%ld", wrong);
+        fclose(f);
+        return 0;
+    }
+    // Started beside the program: stores a number and then, behind it in the file, the flag that says so, with no lock and a short pause, until told to end.
+    if (!strncmp(mode, "writer_flag", 11)) {
+        char done[1024];
+        struct stat st;
+        snprintf(done, sizeof done, "%s.done", path);
+        int w;
+        if (mode[11]) while ((w = shm_open("/retrace-flag", O_RDWR)) < 0 || fstat(w, &st) || st.st_size < PG) { close(w); usleep(1000); }
+        else { while (stat(path, &st) || st.st_size < PG) usleep(1000); w = open(path, O_RDWR); }
+        unsigned long *p = (unsigned long *)map(w, PG, rw, MAP_SHARED);
+        for (unsigned long k = 1; (k & 0x3ff) || stat(done, &st); k++) {
+            __atomic_store_n(p, k, __ATOMIC_RELEASE);
+            __atomic_store_n(p + PG / 16, k, __ATOMIC_RELEASE);
+            usleep(20);
+        }
+        if (mode[11]) shm_unlink("/retrace-flag");
+        return 0;
+    }
     // Writes each byte it reads from standard input to byte 5 of the file, until a 'q'.
     if (!strcmp(mode, "child_each")) {
         int w = open(path, O_RDWR);
@@ -746,6 +787,52 @@ int main(int argc, char **argv) {
         while (waitpid(c, &st, WNOHANG) == 0) p[0] = ++n;
         printf("child %d, own %s\n", WEXITSTATUS(st), p[0] == n ? "kept" : "lost");
         p[0] = 7;
+        return 0;
+    }
+    // Stores that another program reads with no lock: a 64-bit number that is only ever 0 or -1; and entries, each written before the count at the start that says it is
+    // there.
+    if (!strcmp(mode, "counter") || !strcmp(mode, "header")) {
+        int fd = make(path, 2 * PG);
+        unsigned long *p = (unsigned long *)map(fd, 2 * PG, rw, MAP_SHARED);
+        memset(p, 0, 2 * PG);
+        msync(p, 2 * PG, MS_SYNC);
+        char ready[1024], done[1024];
+        struct stat st;
+        snprintf(ready, sizeof ready, "%s.ready", path);
+        snprintf(done, sizeof done, "%s.done", path);
+        while (stat(ready, &st)) usleep(1000);
+        for (unsigned long k = 1; k <= 20000; k++) {
+            if (mode[0] == 'c') __atomic_store_n(p, k & 1 ? ~0UL : 0UL, __ATOMIC_RELEASE);
+            else {
+                __atomic_store_n(p + PG / 8 + k % 1000, k, __ATOMIC_RELEASE);
+                __atomic_store_n(p, k, __ATOMIC_RELEASE);
+            }
+            getppid();
+        }
+        close(open(done, O_RDWR | O_CREAT, 0644));
+        return 0;
+    }
+    // Reads another program's flag and then the number it stands for, which natively is never older than the flag.
+    if (!strncmp(mode, "reads_flag", 10)) {
+        unsigned long *p;
+        if (mode[10]) {
+            // A shared memory object is followed when it is mapped writable. The writer takes its name away.
+            int fd = shm_open("/retrace-flag", O_RDWR | O_CREAT, 0600);
+            if (fd < 0) die("shm_open");
+            (void)!ftruncate(fd, PG);
+            p = (unsigned long *)map(fd, PG, rw, MAP_SHARED);
+        } else p = (unsigned long *)map(make(path, PG), PG, PROT_READ, MAP_SHARED);
+        long wrong = 0, moved = 0;
+        unsigned long last = 0;
+        for (int i = 0; i < 20000; i++) {
+            getppid();
+            unsigned long flag = __atomic_load_n(p + PG / 16, __ATOMIC_ACQUIRE);
+            if (flag < 0x6161616161616161UL) { wrong += __atomic_load_n(p, __ATOMIC_ACQUIRE) < flag; moved += flag != last; last = flag; }
+        }
+        char done[1024];
+        snprintf(done, sizeof done, "%s.done", path);
+        close(open(done, O_RDWR | O_CREAT, 0644));
+        printf("older %ld%s\n", wrong, moved > 100 ? "" : " (the flag hardly moved)");
         return 0;
     }
     if (!strcmp(mode, "polls_memory")) {

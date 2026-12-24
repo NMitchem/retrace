@@ -420,6 +420,23 @@ fn a_store_is_in_the_file_when_the_lock_is_given_up() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+// The other way round: the recorded program reads, with no lock, a flag another program stores behind its number.
+fn reads_flag(writer: &str, reader: &str) {
+    let d = scratch(reader);
+    let (file, trace) = (d.join("record.bin"), d.join("t.bin"));
+    let mut beside = std::process::Command::new(retrace_guest::SHAREDMAP_DYN).args([writer, &s(&file)]).spawn().expect("the writer");
+    let rec = util::run_bounded(util::bin(), &["record", "-o", &s(&trace), retrace_guest::SHAREDMAP_DYN, reader, &s(&file)], &[], 120);
+    if rec.code != Some(0) { let _ = beside.kill(); }
+    let _ = beside.wait();
+    assert_eq!((rec.code, out(&rec.stdout)), (Some(0), "older 0\n".to_string()), "{}", rec.stderr);
+    let rep = util::run_bounded(util::bin(), &["replay", &s(&trace)], &[], 120);
+    assert_eq!((rep.code, out(&rep.stdout)), (Some(0), "older 0\n".to_string()), "{}", rep.stderr);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test] fn a_number_is_never_older_than_the_flag_read_before_it() { reads_flag("writer_flag", "reads_flag"); }
+#[test] fn the_same_in_a_shared_memory_object() { reads_flag("writer_flag_shm", "reads_flag_shm"); }
+
 #[test] fn neighbouring_numbers_of_two_processes_are_both_kept() { reads("slots", "child 0, own kept\n"); }
 #[test] fn a_childs_store_under_a_large_read_only_mapping_is_read() { reads("ro_big_old", "before a\nafter N\n"); }
 #[test] fn a_living_childs_store_under_a_large_read_only_mapping_is_read() { reads("ro_big_old_live", "before a\nwhile it lives N\nafter N\n"); }

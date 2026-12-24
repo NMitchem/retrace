@@ -73,6 +73,8 @@ it sees the other's bytes from its next system call on, or stops at a [wall](wal
 - When 2 processes change the same 8-byte number at the same moment without a lock, one its upper and one its lower
   half, the recording can hold a mixture of the two.
 - A program that watches the memory in a loop with no system call in it doesn't see the change.
+- What the program is given of another process's changes stood in the file at one moment. Of a file retrace takes a
+  frozen copy; of a shared memory object it reads until 2 reads in a row agree.
 - While the program maps a file shared that you can write, its sleeps and timed waits take their real time when
   recording, so that another program has the time it has natively.
 - Where the program stores the value a byte already holds, and another process changes that byte before the next

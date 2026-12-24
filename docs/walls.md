@@ -344,6 +344,8 @@ the file:
 
 - `another program changed <file> where this program had stored`: both wrote the same 4 bytes since they were last
   compared. Which came last is not known, and retrace writes nothing over the other's bytes.
+- `has written ... for a second without a pause`: another process writes a shared memory object the program maps, with
+  no moment in which all of it could be read as it stood.
 - `two of its shared mappings hold`: the program stored into a part of a file that 2 of its own mappings hold. Each is
   a copy, and neither would see the other's stores.
 
