@@ -54,6 +54,7 @@
 //     sent, and the wall cannot be raced, however slowly the program arrives;
 //   - every other row sends it from main just before the call, so the peer's delay counts from there.
 //   tcp_dyn child <peer>      a blocking accept of the peer's connection with no other thread and no timer, a line each way, waitpid
+//                             (here and in `childtimer` the peer is `lateconnect` and main sends its go just before the accept)
 //   tcp_dyn childspin <peer>  the same with a non-blocking accept spin and a non-blocking read spin, as a test harness's driver
 //   tcp_dyn childtimer <peer> the same while another thread sleeps 60 s (a wall under retrace: the clock runs while it waits)
 //   tcp_dyn childreadtimer <peer>  the peer `slowsend`s "late" 1.5 s after the go; a thread sleeps 300 ms then prints `timer` while main reads
@@ -1079,17 +1080,21 @@ static void lag_here(void) { if (g_lag) nap(2000); }
 /// `spin` selects a non-blocking accept and read loop (no sleep) over the blocking calls.
 static void *sleeper(void *arg) { (void)arg; sleep(60); return 0; }
 
-static void outside_server(int spin, int timer, const char *peer, int stop_before_read) {
+// `late`: the peer connects 1.5 s after a go sent just before the accept, so that the accept waits for the connection and is woken by it.
+// A peer that connects as soon as it starts can be there before the accept, which then does not wait at all.
+static void outside_server(int spin, int timer, const char *peer, int stop_before_read, int late) {
     struct sockaddr_storage la;
     int l = listener(AF_INET, "127.0.0.1", &la, 8);
     pthread_t t;
     if (timer) { pthread_create(&t, 0, sleeper, 0); pthread_detach(t); }
     if (spin) nb(l);
-    pid_t pid = spawn_peer_connect(peer, ntohs(portof(&la)));
+    int go = -1;
+    pid_t pid = late ? spawn_go_peer(peer, "lateconnect", ntohs(portof(&la)), &go) : spawn_peer_connect(peer, ntohs(portof(&la)));
     int c = -1;
     if (spin) {
         for (long i = 0; i < 20000000 && c < 0; i++) c = accept(l, 0, 0);
     } else {
+        if (late) go_now(go);
         c = accept(l, 0, 0);
     }
     if (c < 0) { RC("accept", c); exit(1); }
@@ -1120,10 +1125,10 @@ static void outside_server(int spin, int timer, const char *peer, int stop_befor
     RC("close listener", close(l));
 }
 
-static void mode_child(const char *peer) { outside_server(0, 0, peer, 0); }
-static void mode_childspin(const char *peer) { outside_server(1, 0, peer, 0); }
-static void mode_childtimer(const char *peer) { outside_server(0, 1, peer, 0); }
-static void mode_kqout(const char *peer) { outside_server(0, 0, peer, 1); }
+static void mode_child(const char *peer) { outside_server(0, 0, peer, 0, 1); }
+static void mode_childspin(const char *peer) { outside_server(1, 0, peer, 0, 0); }
+static void mode_childtimer(const char *peer) { outside_server(0, 1, peer, 0, 1); }
+static void mode_kqout(const char *peer) { outside_server(0, 0, peer, 1, 0); }
 
 static void *accepter(void *arg) {
     int l = *(int *)arg;
