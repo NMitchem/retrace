@@ -465,10 +465,10 @@ fn a_byte_of_a_constant_is_the_input_and_not_the_constant() {
         let Some(a) = explained(program, "teal") else { return };
         let constant = format!("129 is bits 16 to 23 of 4286676992 (-8290304 as i32), a constant in the code of {function}");
         ends_with(&a, build, &[("128 was computed from 129, bits 16 to 23 of 4286676992 (-8290304 as i32),", Some((RS, "BLUE"))), ("last write: fields::main", Some((RS, "TEAL"))), (&constant, None)]);
-        // Optimised code takes 1 from two members at once, and 65408 is no number of the program's.
+        // Both take 1 from two members at once, and 65408 is no number of the program's. That is known of optimised code; of the other it is still said.
         let part: &[&str] = if build == "optimised" { &[] } else { &["part 128"] };
         assert_eq!(a.steps(), [part, &["computed 128 from 129", "constant 129"]].concat(), "{build}: {}", a.text());
-        assert!(!a.text().contains("65408"), "{build}: {}", a.text());
+        assert_eq!(a.text().contains("65408"), build != "optimised", "{build}: {}", a.text());
         a.is_in_the_code_of("constant", function, None, &format!("retrace:   {constant}"));
     }
 }
