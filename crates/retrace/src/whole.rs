@@ -36,6 +36,7 @@ pub fn is_whole(steps: &[Step], trace: &Trace, listed: &[u64], zero: bool) -> bo
             Own::Unknown if !trace.kept.contains(&i) => return false,
             // Four equal bytes are made by one multiplication, by 0x01010101, and each is the byte as it was.
             Own::Factor if trace.kept.contains(&i) && !shifts_by(word) => Own::None,
+            Own::Factor if shifts_by(word) && by_a_number(steps, trace, i) => Own::None,
             Own::Factor if shifts_by(word) => if amount(steps, i).is_none_or(|of| is_listed(steps, &of, listed)) { Own::None } else { return false },
             Own::Factor if left_out(steps, trace, i).is_some_and(|out| out.iter().all(|&(r, v)| v == 0 && (listed.contains(&0) || !is_the_codes(steps, i, r)) || v != 0 && listed.contains(&v))) => Own::None,
             Own::Factor => return false,
@@ -79,6 +80,12 @@ fn shifts_by(word: u32) -> bool { word >> 24 & 0x1f == 0b1_1010 && word >> 21 & 
 fn amount(steps: &[Step], i: usize) -> Option<Trace> {
     let (word, rm) = (steps[i].word, (steps[i].word >> 16 & 31) as u8);
     (rm != 31 && steps[i].x[usize::from(rm)] & u64::from(bits_of(word) - 1) != 0).then(|| trace_bits(steps, i, rm, low(bits_of(word))))
+}
+
+/// Whether step `i` shifts by a number of a text that the trace ended at, which is one of the value's inputs.
+fn by_a_number(steps: &[Step], trace: &Trace, i: usize) -> bool {
+    let has = steps[i].x[(steps[i].word >> 16 & 31) as usize];
+    amount(steps, i).is_some_and(|of| trace.numbers.iter().any(|n| of.trail.contains(&n.at) && result(steps, n.at).is_some_and(|n| (n ^ has) & low(bits_of(steps[i].word)) == 0)))
 }
 
 /// The constants that a number of bits to shift by was made of. The 0 of 0 - 3, which is how the code turns to the left by 3, is none.

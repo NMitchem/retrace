@@ -448,12 +448,22 @@ impl Settled {
         slice::signed_by(steps, &self.trace, input.at, &slice::Whence::Memory(slice::bits_of(input)), f.width() > input.width() && input.cut.is_none()).or(f.signed_as(input.size as usize))
     }
 
+    /// Whether the lowest bits of a number of a text, which are all of it that went into the value `f`, have a sign: where an instruction filled what is above them with the last of
+    /// them, or a number with more bits was made of them and none did. Of one that was below 0 the latter says nothing.
+    fn sign_of_part(&self, steps: &[Step], n: &Number, f: &Followed) -> Option<bool> {
+        let bits = n.part()?.bits;
+        match slice::sign_width(steps, &self.trace, n.input.at, &slice::Whence::Step(n.input.at)) {
+            Some(width) => (width == bits.width).then_some(true),
+            None => (f.width() > bits.width && !n.num.neg).then_some(false),
+        }
+    }
+
     /// The memory inputs that `judge` found, with one in the place of those that are pieces of one number: it was put together before what computed with it.
     fn operands(&self, steps: &[Step], made: Made, f: &Followed) -> Made {
         let shown = |g: Given| match g.source {
             // Its sign is the expected number's.
             _ if g.expected => g,
-            Source::Memory(input) if self.number(&input).is_some() => Given { shown: self.number(&input).map(|n| n.shown(|size| f.signed_as(size))).unwrap_or_default(), ..g },
+            Source::Memory(input) if self.number(&input).is_some() => Given { shown: self.number(&input).map(|n| n.shown(|size| self.sign_of_part(steps, n, f).or(f.signed_as(size)))).unwrap_or_default(), ..g },
             Source::Memory(input) if !f.is_text() => Given { shown: made::show(&g.bytes, self.sign_of(steps, &input, f).or(self.word(&g).map(|_| false)), input.float, false), ..g },
             Source::Constant { at, .. } if !f.is_text() && f.what != What::Float && !self.constants.iter().any(|c| c.at == at && c.float) => {
                 let told = slice::signed_by(steps, &self.trace, at, &self.origin(steps, &g), false);
@@ -1383,7 +1393,7 @@ impl Exec {
                     };
                     let of = if entry.untold { &Vec::new() } else { &entry.of };
                     let part = |i: &Input| s.number(i).map_or_else(|| s.wider.iter().find(|(of, ..)| of == i).map(|(_, word, ..)| word.clone()), Number::part);
-                    let shown = |i: &Input, there: &Vec<u8>| s.number(i).map_or_else(|| made::show(&i.value(there.clone()), i.cut.map(|_| false), i.float, false), |n| n.shown(|_| None));
+                    let shown = |i: &Input, there: &Vec<u8>| s.number(i).map_or_else(|| made::show(&i.value(there.clone()), i.cut.map(|_| false), i.float, false), |n| n.shown(|_| n.part().filter(|_| !n.num.neg).map(|_| false)));
                     let of: Vec<(String, &Input)> = of.iter().map(|(i, there)| (shown(i, there), i)).collect();
                     let index = |(shown, i): &(String, &Input)| {
                         let word = part(i).map_or(String::new(), |word| format!(", {}", word.said()));
@@ -1758,7 +1768,9 @@ impl Exec {
             let mut seen: Vec<Input> = todo.clone();
             // The numbers of a text that the traces ended at.
             let mut given: Vec<Number> = numbers.as_ref().map(|numbers| numbers.of(w, &mut trace)).unwrap_or_default();
-            for n in &mut given { n.widen(&w.steps, &trace); }
+            // A field that has bits of a number as they were is a part of it, whatever a mask cleared beside the field.
+            let is_field = |n: &Number| f.cut.as_ref().is_some_and(|(_, bits)| bits.first > 0) && made::le(&n.input.value(n.word.clone())) == Some(f.word());
+            for n in given.iter_mut().filter(|n| !is_field(n)) { n.widen(&w.steps, &trace); }
             let (mut memory, mut literals, mut entries) = (Vec::new(), Vec::new(), Vec::new());
             // Of a number: the entries of tables with what their addresses were made of, and those that a comparison chose.
             let (mut chosen, mut by_comparison) = (Vec::<Entry>::new(), Vec::<Trace>::new());

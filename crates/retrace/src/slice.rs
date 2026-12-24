@@ -2170,7 +2170,7 @@ pub fn calculated_with(steps: &[Step], trace: &Trace, at: usize, (n, size): (u64
         let (step, all) = (&steps[i], low(8 * width_of(steps[i].word) as u32));
         sources(step.word, step.nzcv).is_some_and(|of| of.into_iter().any(|r| r != 31 && is_number(step.x[usize::from(r)] & all, all, (n, size)) && {
             let t = trace_bits(steps, i, r, all);
-            t.trail.contains(&at) || t.inputs.iter().any(|input| input.at == at)
+            t.trail.contains(&at) || t.inputs.iter().any(|input| input.at == at) || t.loads.contains(&at)
         }))
     })
 }
@@ -2200,8 +2200,10 @@ pub fn had_of(steps: &[Step], trace: &Trace, of: &Input, (n, size): (u64, u64), 
     });
     let lost = |i: usize, (r, by): (u8, u32)| {
         let width = 8 * width_of(steps[i].word) as u32;
-        let product = bits_at(i).filter(|&bits| bits != 0).map(Bits::of).is_some_and(|b| b.first == 0 && matches!(b.width, 8 | 16 | 32) && b.width < width);
-        (steps[i].x[usize::from(r)] & low(width)) >> (width - by) != 0 || product && !beside(i)
+        let made = bits_at(i).filter(|&bits| bits != 0).map(Bits::of);
+        let product = made.is_some_and(|b| b.first == 0 && matches!(b.width, 8 | 16 | 32) && b.width < width);
+        // All that there was room for went on: what is missing are the bits that had none, though they can have been 0.
+        (steps[i].x[usize::from(r)] & low(width)) >> (width - by) != 0 || made.is_some_and(|b| b.first + b.width == width) || product && !beside(i)
     };
     // What register `r` had of the number just before step `i`.
     let had = |i: usize, r: u8| {
@@ -2388,7 +2390,7 @@ pub fn put_together(steps: &[Step], trace: &Trace) -> Option<usize> {
     let kept = trace.trail.iter().take_while(|i| trace.kept.contains(i)).count();
     let bits = |i: &usize| trace.parts.get(i).map_or(0, |bits| bits.count_ones());
     let left = |i: usize| destination(steps[i].word).zip(steps.get(i + 1)).map(|(reg, after)| after.x[usize::from(reg)] & low(8 * width_of(steps[i].word) as u32));
-    let of_one = |join: &usize| match trace.trail.get(kept) { Some(i) => bits(i) >= bits(join) && left(*i) == left(*join), None => trace.inputs.len() == 1 };
+    let of_one = |join: &usize| match trace.trail.get(kept) { Some(i) => bits(i) >= bits(join) && left(*i) == left(*join), None => trace.inputs.len() + trace.numbers.len() == 1 };
     trace.trail[..kept].iter().copied().find(|i| trace.joins.contains(i)).filter(|j| !of_one(j))
 }
 

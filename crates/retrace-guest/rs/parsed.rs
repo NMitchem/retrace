@@ -472,6 +472,18 @@ fn cut_below(text: &str) -> i32 {
     i32::from(number(text) as i8) + 1 // CUT_BELOW
 }
 
+#[inline(never)]
+fn cut_above(text: &str) -> u32 {
+    u32::from(number(text) as u8) + 1 // CUT_ABOVE
+}
+
+/// A sum that has no more bits than the number was cut to.
+#[inline(never)]
+fn halves(text: &str) -> u8 {
+    let (a, b) = two(text, ' ');
+    (a as u8).wrapping_mul(b as u8 | 1).wrapping_div(2) // HALVES
+}
+
 /// A number that the program wrote as text itself, with the digits of a table of the library.
 #[inline(never)]
 fn written(n: &u32) -> u32 {
@@ -664,6 +676,8 @@ fn main() {
         "lifted" => check(lifted(&text, &odd), 5),
         "head" => check(head(&text), 5),
         "cutbelow" => check(cut_below(&text), 5),
+        "cutabove" => check(cut_above(&text), 5),
+        "halves" => check(halves(&text), 5),
         "written" => check(written(&forty), 5),
         "takenaway" => check(taken_away(&text), 5),
         "major" => check(major(&text), 3),

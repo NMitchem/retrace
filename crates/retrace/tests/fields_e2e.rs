@@ -1535,16 +1535,51 @@ fn a_shift_that_lost_bits_had_the_whole_number_and_one_that_lost_none_a_part() {
 #[test]
 fn a_shift_that_lost_bits_had_all_of_a_number_in_memory() {
     reads(&["doublethere", "3000000000"], ["1705032704 was computed from 3000000000 at DOUBLE_THERE"; 2]);
-    // Of one that was cut before the shift, what the cut left.
+    // Of one that was cut before the shift, what the cut left, whether the shift lost a 1 or a 0.
+    reads(&["cutthere", "5000000000"], ["1410065408 was computed from 705032704, the low 4 bytes of 5000000000, at CUT_THERE"; 2]);
     reads(&["cutthere", "7000000000"], ["1115098112 was computed from 2705032704, the low 4 bytes of 7000000000, at CUT_THERE"; 2]);
     reads(&["maskthere", "200"], ["32 is the low byte of 288 at HANDED\n32 was computed from 72, bits 0 to 6 of 200, at MASK_THERE", "32 is the low byte of 800 at HANDED\n32 was computed from 200 at MASK_THERE"]);
     let entry = "1705032704 was computed from 3000000000, an entry of a table in the code of parsed::double_entry, chosen by 1, parsed from the text \"1\" (1 byte at 0x), at DOUBLE_ENTRY";
     reads(&["doubleentry", "1"], [entry; 2]);
 }
 
-/// Where nothing tells whether a number that was cut has a sign, and it would be below 0, both are said.
+/// A mask that cleared the bits beside a field took none of the field's: that is a part of the number, and the chase goes on to the text.
+#[test]
+fn a_field_beside_bits_that_a_mask_cleared_is_a_part_of_the_number() {
+    for (build, a) in reads(&["head", "4660"], ["292 was computed from 291, bits 4 to 31 of 4663, at HEAD"; 2]) {
+        let line = |l: &str| a.text().contains(l);
+        assert!(line("291 is bits 4 to ") && line(" of 4660 at ") && line("parsed from the text \"4660\"") && !line("could not follow"), "{build}: {}", a.text());
+        assert!(a.lines_of(PARSED).contains(&marker_line(PARSED, "PUT_HEAD")), "{build}: {}", a.text());
+    }
+}
+
+/// An entry of an array in a frame that was calculated with is said with all of it, whatever a mask cleared of the sum.
+#[test]
+fn an_entry_of_an_array_that_was_added_to_is_whole() {
+    reads(&["lifted", "1"], ["48 was computed from 45, an entry of an array in parsed::lifted, chosen by 1, parsed from the text \"1\" (1 byte at 0x), at LIFTED"; 2]);
+}
+
+/// Whether a number that was cut has a sign is the instruction's to say, or the zeros above it. Where nothing does, and it would be below 0, both are said.
 #[test]
 fn a_number_that_a_cut_can_make_negative_is_said_both_ways() {
-    reads(&["cutbelow", "456"], ["-55 was computed from 200 (-56 as i8), the low byte of 456, parsed from the text \"456\" (3 bytes at 0x), at CUT_BELOW"; 2]);
+    reads(&["cutbelow", "456"], ["-55 was computed from -56, the low byte of 456, parsed from the text \"456\" (3 bytes at 0x), at CUT_BELOW"; 2]);
+    reads(&["cutabove", "456"], ["201 was computed from 200, the low byte of 456, parsed from the text \"456\" (3 bytes at 0x), at CUT_ABOVE"; 2]);
+    let halves = "100 was computed from 2 values at HALVES:\n200 (-56 as i8), the low byte of 456, parsed from the text \"456\" (3 bytes at 0x)\n1, parsed from the text \"1\" (1 byte at 0x)";
+    reads(&["halves", "456 1"], [halves; 2]);
     reads(&["cutbelow", "300"], ["45 was computed from 44, the low byte of 300, parsed from the text \"300\" (3 bytes at 0x), at CUT_BELOW"; 2]);
+}
+
+/// The digits of a number that the program wrote as text can come from a table of digits. What chose them there is no constant of the code.
+#[test]
+fn a_number_that_the_program_wrote_as_text_is_no_constant() {
+    reads(&["written"], ["80 was computed from 40, parsed from the text \"40\" (2 bytes at 0x), at WRITTEN"; 2]);
+}
+
+/// What a number of the code's own text was divided by is listed beside it, and so is what was shifted by such a number.
+#[test]
+fn a_number_of_the_codes_text_is_listed_with_what_it_was_divided_by() {
+    let listed = "12 was computed from 2 values at SEVENTH:\n84, parsed from the text \"84\" (2 bytes at 0x)\n7, a constant in the code of parsed::seventh";
+    reads(&["seventh"], [listed, "12 was computed from constants in the code at SEVENTH"]);
+    let shifted = "8 was computed from 2 values at SHIFTED:\n3, parsed from the text \"3\" (1 byte at 0x)\n1, a constant in the code of parsed::main";
+    reads(&["shifted"], [shifted, "8 was computed from constants in the code at SHIFTED"]);
 }

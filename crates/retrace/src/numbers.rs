@@ -249,7 +249,9 @@ impl Exec {
             if digits.of.iter().any(|(addr, _)| numbers.not.contains(addr)) { continue; }
             let Some((addr, text)) = self.text_of(w, &digits)? else { continue };
             let (first, load) = digits.of[0];
-            let code = self.address(w, load as u64, &Numbers::default())?.1 != Address::Pointer && self.unwritten(w, load as u64, first, 1)?;
+            // Digits that something in memory chose from a table are how the program wrote a number of its own: `to_string`.
+            let (of, what) = self.address(w, load as u64, &Numbers::default())?;
+            let code = what != Address::Pointer && of.inputs.is_empty() && self.unwritten(w, load as u64, first, 1)?;
             let optimised = code && self.is_optimised(w, &after)?;
             numbers.had.insert(k, Had { digits, addr, text, code, optimised });
             more = true;
