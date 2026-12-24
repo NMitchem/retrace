@@ -77,6 +77,16 @@ fn stores(mode: &str, at: &[(usize, &str)]) {
 #[test] fn stores_reach_the_file_at_an_abort() { stores("store_abort", &[(5, "XY")]); }
 #[test] fn stores_reach_the_file_when_the_program_kills_itself() { stores("store_kill", &[(5, "XY")]); }
 #[test] fn stores_reach_the_file_at_exec() { stores("store_exec", &[(5, "XY")]); }
+// Above the size written at every syscall, only the end of the run writes these: one row for each way it ends.
+#[test] fn a_large_mapping_is_written_at_exit() { stores("end_exit", &[(9 * PG + 5, "XY")]); }
+#[test] fn a_large_mapping_is_written_at_exec() { stores("end_exec", &[(9 * PG + 5, "XY")]); }
+#[test] fn a_large_mapping_is_written_at_a_crash() { stores("end_crash", &[(9 * PG + 5, "XY")]); }
+#[test] fn a_large_mapping_is_written_at_an_abort() { stores("end_abort", &[(9 * PG + 5, "XY")]); }
+#[test] fn a_large_mapping_is_written_when_the_program_kills_itself() { stores("end_kill", &[(9 * PG + 5, "XY")]); }
+#[test] fn a_large_mapping_is_written_when_the_recording_ends_at_a_wall() {
+    let file = walls_keeping("end_wall", "", "chroot");
+    assert_eq!(out(&file[9 * PG + 5..9 * PG + 7]), "XY");
+}
 #[test] fn stores_through_a_mapping_made_writable_later_reach_the_file() { stores("mprotect", &[(5, "XY")]); }
 #[test] fn a_store_past_the_end_of_the_file_stays_out_of_it() { stores("pasteof", &[(5, "XY")]); }
 #[test] fn an_unlinked_mapped_file_is_no_trouble() { reads("store_unlink", "unlinked\n"); }

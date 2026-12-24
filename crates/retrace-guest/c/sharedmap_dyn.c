@@ -165,6 +165,21 @@ int main(int argc, char **argv) {
         }
         return 0;
     }
+    // The ways a run ends, with a mapping too large to be written at every syscall and no call between the store and the end.
+    if (!strncmp(mode, "end_", 4)) {
+        int fd = make(path, 16 * PG);
+        char *p = map(fd, 16 * PG, rw, MAP_SHARED);
+        const char *how = mode + 4;
+        char *av[] = {argv[0], "child", (char *)path, 0};
+        memcpy(p + 9 * PG + 5, "XY", 2);
+        if (!strcmp(how, "exit")) _exit(0);
+        if (!strcmp(how, "exec")) { execv(argv[0], av); die("execv"); }
+        if (!strcmp(how, "crash")) *(volatile int *)0 = 1;
+        if (!strcmp(how, "abort")) abort();
+        if (!strcmp(how, "kill")) raise(SIGKILL);
+        if (!strcmp(how, "wall")) chroot("/");
+        return 4;
+    }
     if (!strcmp(mode, "mprotect")) {
         int fd = make(path, PG);
         char *p = map(fd, PG, PROT_READ, MAP_SHARED);
