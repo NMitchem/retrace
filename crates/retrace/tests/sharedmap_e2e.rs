@@ -181,6 +181,39 @@ fn a_tampered_outside_write_is_not_replayed() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+// A process that is no child of the program sets a mapped flag a second after the program starts to wait for it, between sleeps, with a budget of 5 s. Natively it is
+// seen; a recording whose sleeps took no time would run the budget out first.
+#[test]
+fn flag_from_outside() {
+    use std::io::{BufRead, Read};
+    use std::os::unix::fs::FileExt;
+    use std::process::{Command, Stdio};
+    let d = scratch("flag");
+    let trace = d.join("t.bin");
+    let waiting = |mut c: Command, file: &Path| -> (Option<i32>, String) {
+        let mut child = c.stdout(Stdio::piped()).stderr(Stdio::null()).spawn().expect("spawn");
+        let mut lines = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut got = String::new();
+        lines.read_line(&mut got).expect("the program's first line");
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        std::fs::OpenOptions::new().write(true).open(file).and_then(|f| f.write_all_at(b"C", 100)).expect("set the flag");
+        lines.read_to_string(&mut got).expect("the rest");
+        (child.wait().expect("wait").code(), got)
+    };
+    let (nfile, rfile) = (d.join("native.bin"), d.join("record.bin"));
+    let mut native = Command::new(retrace_guest::SHAREDMAP_DYN);
+    native.args(["flag_from_outside", &s(&nfile)]);
+    let native = waiting(native, &nfile);
+    assert_eq!(native, (Some(0), "waiting\nseen\n".to_string()));
+    let mut record = Command::new(util::bin());
+    record.args(["record", "-o", &s(&trace), retrace_guest::SHAREDMAP_DYN, "flag_from_outside", &s(&rfile)]);
+    assert_eq!(waiting(record, &rfile), native, "record");
+    std::fs::remove_file(&rfile).unwrap();
+    let rep = util::run_bounded(util::bin(), &["replay", &s(&trace)], &[], 120);
+    assert_eq!((rep.code, out(&rep.stdout)), native, "replay: {}", rep.stderr);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 // A 0x0018 recording is a 0x0019 one without outside writes, so it still replays.
 #[test]
 fn a_recording_of_the_format_before_still_replays() {

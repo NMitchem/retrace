@@ -74,6 +74,8 @@ struct SharedMap {
     /// The offset in the file of `ipa`.
     off: u64,
     writable: bool,
+    /// Can this user write the file (so another of their programs could)?
+    others_change: bool,
     /// Can retrace's own mapping be written (the descriptor was opened for writing)?
     host_writable: bool,
     /// The parts of the mapping still mapped, as offsets from `ipa` (`munmap` can take any of it).
@@ -293,6 +295,10 @@ impl Box_ {
     /// Does the program hold a shared file mapping now?
     pub fn shares_files(&self) -> bool { !self.shared.maps.is_empty() }
 
+    /// Does it hold one of a file that this user could change from outside? Then a wait takes its real time (`sleep_real_time_for_jump`): a program that looks
+    /// at a mapped flag between sleeps must give the writer the time it has natively. A file only the system can write is left out.
+    pub(crate) fn shares_files_others_change(&self) -> bool { self.shared.maps.iter().any(|m| m.others_change) }
+
     fn shared_of_fd(&self, gfd: u64) -> Option<(i32, File, u64)> {
         let host = self.fds.host(gfd)?;
         let (file, size) = self.shared_identity(host)?;
@@ -353,7 +359,10 @@ impl Box_ {
             0 => String::from_utf8_lossy(&name[..name.iter().position(|&c| c == 0).unwrap_or(0)]).into_owned(),
             _ => "a shared memory object".to_string(),
         };
-        self.shared.maps.push(SharedMap { ipa, len: len as u64, file, path, off, writable, host_writable, live: vec![(0, len as u64)], extent: size,
+        // A shared memory object is followed only when mapped writable, so it counts. SAFETY: `access` reads the NUL-terminated path `F_GETPATH` filled.
+        let others_change = file.0 < 0 || unsafe { libc::access(name.as_ptr() as *const libc::c_char, libc::W_OK) } == 0;
+        if retrace_arch::verbose() { eprintln!("retrace: shared mapping of {path} (writable {writable}, this user can write it {others_change})"); }
+        self.shared.maps.push(SharedMap { ipa, len: len as u64, file, path, off, writable, others_change, host_writable, live: vec![(0, len as u64)], extent: size,
             shadow: if writable { bytes.to_vec() } else { Vec::new() }, scratch: Vec::new(), stamp, suspect: true, doubt: false, read_at: (0, 0),
             host: host as *mut u8 });
     }

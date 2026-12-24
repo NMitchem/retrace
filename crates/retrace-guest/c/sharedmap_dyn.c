@@ -616,6 +616,17 @@ int main(int argc, char **argv) {
         wait_for(c);
         return 0;
     }
+    // A flag another program sets, watched between sleeps with a budget of 500 of them. No child: the test starts the writer beside the recorder.
+    if (!strcmp(mode, "flag_from_outside")) {
+        int fd = make(path, PG);
+        volatile char *p = map(fd, PG, PROT_READ, MAP_SHARED);
+        printf("waiting\n");
+        fflush(stdout);
+        int i = 0;
+        while (i < 500 && p[100] != 'C') { usleep(10000); i++; }
+        printf("%s\n", i < 500 ? "seen" : "timed out");
+        return 0;
+    }
     if (!strcmp(mode, "polls_memory")) {
         int fd = make(path, PG);
         volatile char *p = map(fd, PG, rw, MAP_SHARED);

@@ -71,6 +71,8 @@ program sees what it sees natively. Beside another process that writes the same 
 it sees the other's bytes from its next system call on, or stops at a [wall](walls.md#memory):
 
 - A program that watches the memory in a loop with no system call in it doesn't see the change.
+- While the program maps a file shared that you can write, its sleeps and timed waits take their real time when
+  recording, so that another program has the time it has natively.
 - Where the program stores the value a byte already holds, and another process changes that byte before the next
   comparison, the other's value stays.
 

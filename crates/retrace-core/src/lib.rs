@@ -578,8 +578,10 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
         if w.events() != compared {
             compared = w.events();
             if b.shares_files() {
-                b.settle_schedule().map_err(|u| u.marked())?;
+                let settled = b.settle_schedule();
+                // A wake the settle took goes in even where the settle then met a wall, so that replay reaches the same one.
                 if let Some(wake) = b.take_outside_wake() { append_wake(&mut w, wake, trace_log)?; }
+                settled.map_err(|u| u.marked())?;
                 let writes = b.shared_outside()?;
                 if !writes.is_empty() {
                     let write = OutsideWrite { after: compared, thread: last_thread, writes };

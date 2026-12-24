@@ -135,10 +135,13 @@ impl Box_ {
     /// open, sleep the host for the jumped duration (24 MHz ticks). The jump itself is unchanged, nothing new is recorded, replay never
     /// sleeps (`stall` is set by record alone), and the sleep is not added to `host_clock`.
     ///
+    /// The same while the program holds a shared mapping of a file this user can write (shared.rs): another of their programs
+    /// may be about to store what this one waits for.
+    ///
     /// The stall watch needs no restart for it: the sleep happens inside `schedule_after_block`, whose pick ends in
     /// `stall_switched_in`, so the watch starts again after the host time spent here, and no thread is running while the box waits.
     pub(crate) fn sleep_real_time_for_jump(&self, jump_ticks: u64) {
-        if self.stall.is_none() || !(self.has_live_child() || self.has_outside_connection()) || jump_ticks == 0 { return; }
+        if self.stall.is_none() || !(self.has_live_child() || self.has_outside_connection() || self.shares_files_others_change()) || jump_ticks == 0 { return; }
         // A wrapped (huge) difference is not a jump; the clock never moves backwards.
         if jump_ticks > (1 << 62) { return; }
         let ticks = u128::from(jump_ticks) * 1_000_000_000 / u128::from(stall::TICKS_PER_SEC);
