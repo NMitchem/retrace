@@ -102,6 +102,16 @@ fn all_of_it(v: u64, width: u32, all: u64, of: u32) -> bool {
 /// Whether the word puts bits of another register in the place of its own (`bfm`), and leaves the rest of them.
 pub fn inserts(w: u32) -> bool { w & 0x7f80_0000 == 0x3300_0000 }
 
+/// Whether step `at` puts the lowest bits of `reg` in the word that `reg` was calculated of: `s->id *= 3` multiplies all of a word where the compiler optimises, and puts the bits of
+/// the member back. What the others of the product are is of no number. The load of the word.
+pub fn goes_back(steps: &[Step], at: usize, reg: u8) -> Option<usize> {
+    let w = steps[at].word;
+    if !inserts(w) || (w >> 5 & 31) as u8 != reg { return None; }
+    let of = |r: u8| trace_bits(steps, at, r, low(8 * width_of(w) as u32)).inputs;
+    let word = of((w & 31) as u8);
+    of(reg).iter().find(|of| word.iter().any(|all| (of.at, of.addr) == (all.at, all.addr))).map(|of| of.at)
+}
+
 /// The same, or with a constant (`movk`).
 fn puts_in(w: u32) -> bool { inserts(w) || w & 0x7f80_0000 == 0x7280_0000 }
 
@@ -1104,6 +1114,13 @@ mod tests {
         let (all, sum) = (0x16_0d16_0000_0016u64, 0xfc00_0000_0000);
         let w = win(&[(0xd2df_8003, Some((3, sum))), (0xf940_08c0, Some((0, all))), (0x8b03_0009, Some((9, all + sum))), (0xd368_fd28, Some((8, (all + sum) >> 40))), (0xb358_1d00, Some((0, 0x16_0916_0000_0016)))]);
         assert_eq!(both(&w, w.len() - 1, 0, (40, 8), 64).0, How::Counted { load: 3, addr: 0x9015, by: By::Bits });
+    }
+
+    #[test]
+    fn a_product_that_goes_back_in_the_word_it_was_made_of_is_no_number() {
+        // ldr w8, [x7]; add w9, w8, w8, lsl #1; bfxil w8, w9, #0, #12: three times a 300 in 12 bits below another member. And of a number that another load read, w10.
+        let w = |of: u32| win(&[(0xb940_00e8, Some((8, 4_096_012_588))), (0xb940_04ea, Some((10, 300))), (of, Some((9, 3_698_103_172))), (0x3300_2d28, Some((8, 4_096_000_900)))]);
+        assert_eq!([0x0b08_0509, 0x0b0a_0549].map(|of| goes_back(&w(of), OPERANDS.len() + 3, 9)), [Some(OPERANDS.len()), None]);
     }
 
     #[test]

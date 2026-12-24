@@ -1299,7 +1299,19 @@ fn a_byte_of_a_number_that_fills_its_member_is_cut_and_has_no_sign() {
         // A byte that is below 0 is all of the number.
         let Some(a) = explained(program, "smallneg") else { return };
         assert_eq!(a.line_said("-24 was computed from 2 values at "), line("SMALL"), "{build}: {}", a.text());
+        assert!(["-20 ", "-4 "].iter().all(|n| a.text().contains(&format!("retrace:     {n}"))), "{build}: {}", a.text());
         assert!(!a.text().contains("low byte of"), "{build}: {}", a.text());
+    }
+}
+
+/// Optimised code multiplies all of a word for `s->id *= 3` and puts back the bits of the member: 3698103172, three times the word, was said to be the program's.
+#[test]
+fn a_member_that_was_multiplied_in_its_word_was_computed_from_the_member() {
+    let line = |marker| marker_line("c/cuts_c.c", marker);
+    for (mode, program) in [("c_triple0", retrace_guest::CUTS), ("c_triple2", retrace_guest::CUTS)] {
+        let Some(a) = explained(program, mode) else { return };
+        assert_eq!(a.line_said("900 was computed from 300, bits 0 to 11 of 4096012588, at "), line("CTRIPLE"), "{mode}: {}", a.text());
+        assert!(!a.text().contains("3698103172"), "{mode}: {}", a.text());
     }
 }
 

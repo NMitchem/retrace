@@ -76,8 +76,14 @@ fn in_both_builds(mode: &str, markers: &[&str], check: impl Fn(&[String], &serde
     }
 }
 
-/// One was added to 48 in one step, and that is all that is said of how 49 was made.
+/// One was added to 48 in one step, and that is all that is said of how 49 was made. Of the optimised build, whose message has no numbers here, it is that the code had them all.
 fn one_was_added(said: &[String], origin: &serde_json::Value) {
+    if said[0].starts_with("retrace:   last write: unfollowed::main") {
+        assert!(said.iter().any(|l| l.starts_with("retrace:   49 was computed from constants in the code at ")), "{said:#?}");
+        let steps = origin["steps"].as_array().unwrap();
+        assert!(steps.len() == 1 && steps[0]["kind"] == "computed" && steps[0]["unlisted_constants"] == true, "{origin}");
+        return;
+    }
     assert!(said.iter().any(|l| l.starts_with("retrace:   49 was computed from 48")), "{said:#?}");
     let steps = origin["steps"].as_array().unwrap();
     assert_eq!(steps.iter().map(|s| (&s["kind"], &s["inputs"][0]["value"])).collect::<Vec<_>>(), [(&"computed".into(), &"48".into())], "{origin}");
@@ -276,7 +282,9 @@ fn a_line_that_changed_what_lies_above_the_followed_bytes_made_the_number() {
 /// the first.
 #[test]
 fn a_number_that_was_put_beside_another_was_not_computed_there() {
-    for (said, _) in named_by_build("packed", &["ONEHIGH"], &["ONEHIGH"]) { assert!(said.iter().any(|l| l.starts_with("retrace:   6 was computed from 5")), "{said:#?}"); }
+    for ((said, _), from) in named_by_build("packed", &["ONEHIGH"], &["ONEHIGH"]).into_iter().zip(["5, the value the assert expected, at ", "constants in the code at "]) {
+        assert!(said.iter().any(|l| l.starts_with(&format!("retrace:   6 was computed from {from}"))), "{said:#?}");
+    }
 }
 
 /// The byte is on a page of a system library that is not in memory before the load that read it, or before the send. `explain` ended with an error of its own at

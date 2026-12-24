@@ -328,7 +328,9 @@ const UNLISTED: (&str, J) = ("unlisted_constants", J::Bool(true));
 impl Settled {
     /// Whether step `i` made the value `f`, by itself or as a member of a word, which it is not where a longer number was put there: 11, of which three bits went on, was cut later.
     fn made(&self, steps: &[Step], i: usize, f: &Followed) -> Option<bool> {
-        let part = self.trace.parts.get(&i).copied();
+        // One that put the bits in where they were, beside others, is no step that moved them.
+        let put = || self.trace.passed.iter().find(|take| take.at == i && cuts::inserts(steps[i].word)).map(|take| take.bits);
+        let part = self.trace.parts.get(&i).copied().or_else(put);
         check::made(steps, i, f.as_bits(), part).map(|did| did || check::made_member(steps, i, f.as_bits(), part) && !part.is_some_and(|part| slice::was_longer(steps, i, part)))
     }
 
@@ -415,7 +417,19 @@ impl Settled {
 
     /// The same of a number that can have been one of its own where it was written, though it was read as a part of a word.
     fn sign_told(&self, steps: &[Step], input: &Input, f: &Followed) -> Option<bool> {
+        // An instruction that read one byte of it without a sign says nothing of the number that was loaded.
+        if self.is_below_ones(steps, input) { return Some(true); }
         slice::signed_by(steps, &self.trace, input.at, &slice::Whence::Memory(slice::bits_of(input)), f.width() > input.width() && input.cut.is_none()).or(f.signed_as(input.size as usize))
+    }
+
+    /// Whether `input` is the lowest bytes of a longer number below 0 that its load read, whose others only have its sign: the 236 of an i32 of -20.
+    fn is_below_ones(&self, steps: &[Step], input: &Input) -> bool {
+        let part = self.trace.cut.iter().find(|part| part.input == *input && part.addr == input.addr && part.size > input.size && input.cut.is_none());
+        let Some((part, (reg, lo))) = part.zip(slice::read_into(&steps[input.at], input.addr, input.size)) else { return false };
+        let from = 8 * input.size as u32 - 1;
+        let left = steps.get(input.at + 1).map_or(0, |after| after.x[usize::from(reg)].checked_shr(8 * lo as u32 + from).unwrap_or(0));
+        let bits = low(8 * part.size as u32 - from);
+        left & bits == bits
     }
 
     /// The memory inputs that `judge` found, with one in the place of those that are pieces of one number: it was put together before what computed with it.
@@ -795,7 +809,7 @@ impl Exec {
             let t = slice::trace_bits(&w.steps, met.from, met.reg, low(met.bits));
             if again == f.word() & low(64 - again.leading_zeros()) && t.trail.first().is_some_and(|i| t.joins.contains(i)) { return Ok(Another::None); }
         }
-        if met.first == 0 && cuts::is_shifted_turn(&w.steps, met.from, met.reg, met.bits) { return Ok(Another::None); }
+        if met.first == 0 && (cuts::is_shifted_turn(&w.steps, met.from, met.reg, met.bits) || cuts::goes_back(&w.steps, met.from, met.reg).is_some()) { return Ok(Another::None); }
         // A load left out what lies beside a member, of which fewer bits are followed than it has.
         if met.at == cuts::At::LaterLoad && met.first == 0 && met.kept > f.width() && !f.is_all_of(met.word & low(met.kept), met.kept) { return Ok(Another::None); }
         // What was kept, with its sign in more bits, is another number than that, which the step made of it.
@@ -1528,6 +1542,7 @@ impl Exec {
     fn last_made(&self, w: &Window, s: &Settled, f: &Followed, by: Option<usize>) -> Option<usize> {
         let by = by?;
         let made = |i: usize| check::made(&w.steps, i, f.as_bits(), s.trace.parts.get(&i).copied()) != Some(false);
+        let put = |i: usize| cuts::inserts(w.steps[i].word) && s.made(&w.steps, i, f) == Some(true);
         // Of those that left the same number the first: `as u16` made 4485 of 70021, and the cast inside of `ntohs` found it so.
         let same = |a: usize, b: usize| slice::result(&w.steps, a).is_some_and(|left| slice::result(&w.steps, b) == Some(left));
         let (mut cut, mut end) = (None, w.steps.len());
@@ -1536,7 +1551,7 @@ impl Exec {
             end = i;
         }
         let given = |take: &Take| w.steps[take.at].x[usize::from(take.reg)] & !take.bits == 0 || slice::left_as_it_was(&w.steps, take);
-        let after = || s.trace.passed.iter().rev().filter(|take| !given(take)).map(|take| take.at).find(|&i| i > by && made(i));
+        let after = || s.trace.passed.iter().rev().filter(|take| !given(take)).map(|take| take.at).find(|&i| i > by && (made(i) || put(i)));
         // Code that is not optimised can leave a part of a number out by a load of fewer bytes, which is no step of the trace.
         let load = || s.trace.cleared.iter().rev().copied().find(|&i| i > by && matches!(decode(w.steps[i].word), Insn::Load { .. }) && check::gave(&w.steps, i, f.as_bits()) == Some(true));
         let there = s.made(&w.steps, by, f) != Some(false);
@@ -1951,9 +1966,10 @@ impl Exec {
             }
             // Some bits of a number that was calculated with are not what the program had: 13 in `(13 + 7) & !7`, of which the lowest three made the carry. Several parts of it
             // are one number.
+            let of_word: Vec<usize> = trace.passed.iter().filter_map(|take| cuts::goes_back(&w.steps, take.at, take.reg)).collect();
             let mut had: HashSet<(usize, u64)> = s.constants.iter().filter(|c| c.of.is_none()).map(|c| (c.at, c.value)).collect();
             s.constants.retain_mut(|c| {
-                let Some(of) = c.of.filter(|of| !f.is_text() && !slice::is_shortened(&w.steps, c.at, of) && c.place == 0 && slice::calculated_with(&w.steps, &trace, c.at, (of.value, of.size))) else { return true };
+                let Some(of) = c.of.filter(|of| !f.is_text() && !of_word.contains(&c.at) && !slice::is_shortened(&w.steps, c.at, of) && c.place == 0 && slice::calculated_with(&w.steps, &trace, c.at, (of.value, of.size))) else { return true };
                 s.words.retain(|(source, _)| *source != Source::Constant { at: c.at, first: of.bits.first.into() });
                 *c = Constant { value: of.value, size: of.size, of: None, ..*c };
                 had.insert((c.at, c.value))
@@ -1974,7 +1990,7 @@ impl Exec {
             for input in s.inputs.iter().map(|(i, _)| *i).collect::<Vec<_>>() {
                 // Another piece can have taken this one in.
                 if s.inputs.iter().all(|(i, _)| *i != input) { continue; }
-                let Some(cut) = input.cut.filter(|_| !f.is_text() && s.trace.joined.iter().all(|j| !j.of.contains(&input))) else { continue };
+                let Some(cut) = input.cut.filter(|_| !f.is_text() && !of_word.contains(&input.at) && s.trace.joined.iter().all(|j| !j.of.contains(&input))) else { continue };
                 let word_of = |input: &Input| words.iter().find(|(i, _)| i == input).map_or((input.addr, input.size), |(_, (addr, size, _))| (*addr, *size));
                 let (addr, size) = word_of(&input);
                 let place = |i: &Input, cut: Bits| cut.mask() << (8 * (i.addr - addr));
