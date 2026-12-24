@@ -1447,18 +1447,22 @@ fn a_sum_of_two_members_goes_back_into_the_place_of_one() {
     }
 }
 
-/// The upper half of a number that was made longer with its sign is no bit of the shorter one, whatever wrote that, and the shorter one's sum did not make it.
+/// The upper half of a number that was made longer with its sign was made of the last bit of the shorter one, but not by what stored or made that one.
 #[test]
-fn the_upper_half_of_a_widened_number_is_not_said_to_be_the_sign_of_the_shorter_one() {
+fn the_upper_half_of_a_widened_number_was_not_made_where_the_shorter_one_was_stored() {
     for (build, program) in BOTH_CUTS {
-        for (mode, value, short) in [("seekpos", "0", "28"), ("seekneg", "4294967295", "-12"), ("seekposfar", "0", "28"), ("seeknegfar", "4294967295", "-12")] {
+        for (mode, value) in [("seekpos", "0"), ("seekneg", "4294967295"), ("seekposfar", "0"), ("seeknegfar", "4294967295")] {
             let Some(a) = explained(program, mode) else { return };
             let text = a.text();
-            assert!(!text.contains(" is bit 31 of ") && !text.contains(", bit 31 of "), "{mode} {build}: {text}");
             // What is said of it is said of the line that made the number longer or of the one that read the half, and of no other.
             let lines: Vec<u64> = text.lines().filter(|l| l.starts_with(&format!("retrace:   {value} ")) && l.contains(" at ")).filter_map(|l| l.trim_end_matches(':').rsplit(':').next()?.parse().ok()).collect();
             assert!(lines.iter().all(|l| ["SEEKWIDEN", "SEEKSPLIT"].map(|m| marker_line(CUTS, m)).contains(l)), "{mode} {build}: {lines:?}: {text}");
-            assert!(!["seek_keep", "seek_make"].iter().any(|f| text.contains(&format!("retrace:   {value} is bits 32 to 63 of {short} in cuts::{f}"))), "{mode} {build}: {text}");
+            let made_in = |f: &str| text.lines().any(|l| [value, "1"].iter().any(|v| l.starts_with(&format!("retrace:   {v} "))) && l.ends_with(&format!(" in cuts::{f}")));
+            assert!(!["seek_keep", "seek_make"].into_iter().any(made_in), "{mode} {build}: {text}");
+            // Where nothing else had been loaded with it, the line that took the half says what it is of. The optimised build has that line from the function that called it.
+            let whole = match mode { "seekposfar" => "28", "seeknegfar" => "18446744073709551604 (-12 as i64)", _ => continue };
+            let place = if build == "debug" { format!("cuts.rs:{}", marker_line(CUTS, "SEEKSPLIT")) } else { "cuts::seek_split".into() };
+            assert!(text.lines().any(|l| l.starts_with(&format!("retrace:   {value} is bits 32 to 63 of {whole} ")) && l.ends_with(&place)), "{mode} {build}: {text}");
         }
     }
 }
