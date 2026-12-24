@@ -230,10 +230,10 @@ fn address_of(j: &J, key: &str) -> Option<u64> {
 }
 
 /// Whether `last-write` looked for the `size` bytes that `sent` sent as one: it follows only the first where they are not one run of one send, or lay where no
-/// watchpoint can hold them all.
+/// watchpoint can hold them all, unless it says that it has them (`sent_with_more`).
 fn sent_together(sent: &J, size: u64) -> bool {
     let fits = |at| check_watch_len(size).is_ok() && check_watch_align(at, size).is_ok();
-    get_of(sent, "whole") != Some(&J::Bool(false)) && address_of(sent, "source_address").is_none_or(fits)
+    get_of(sent, "whole").map_or_else(|| address_of(sent, "source_address").is_none_or(fits), |whole| *whole == J::Bool(true))
 }
 
 /// `read`, a read of bytes that the program sent, for a value of `size` bytes of which only the first is followed on.

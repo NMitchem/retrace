@@ -179,7 +179,8 @@ impl Exec {
                 }
             };
             match did {
-                Did::Write if !store || whole && held.all() => return Ok((lw, None)),
+                Did::Write if !store && !whole => return Ok((self.sent_with_more(lw, piece.0, addr, held)?, None)),
+                Did::Write if !store || held.all() && whole => return Ok((lw, None)),
                 Did::Write => { self.cmd_goto(wn as usize, wk, &mut std::io::sink())?; return Ok((self.beside_too(lw, addr, held), None)); }
                 Did::WriteSome(part) => return Ok((lw, Some(part))),
                 // The value was there all the same.
@@ -188,6 +189,19 @@ impl Exec {
             }
         }
         Err(format!("it was copied more than {CHASE_HOPS} times"))
+    }
+
+    /// `lw`, the read that wrote the bytes `held` at `addr` and others beside them, from `at` on, with the last write to these alone where this program had sent them: one to the
+    /// others there can have been later. The send says then that it has them all, whose number no watchpoint holds.
+    fn sent_with_more(&mut self, lw: J, at: u64, addr: u64, held: Kept) -> Result<J, String> {
+        let kind = |lw: &J| crate::explain::get_str(lw, "kind").map(str::to_string);
+        let of = get_of(&lw, "sent").zip(get_of(&lw, "sender_last_write")).filter(|(sent, by)| get_of(sent, "recording").is_none() && get_of(sent, "whole").is_none() && kind(by).as_deref() == Some("store"));
+        let Some((sent, (sn, sk), from)) = of.and_then(|(sent, _)| Some((sent.clone(), position_of(sent)?, address_of(sent, "source_address")? + (addr - at)))) else { return Ok(lw) };
+        let by = self.last_to((sn as usize, sk), from, held);
+        if let Some((n, k)) = position_of(&lw) { self.reseek(n as usize, k)?; }
+        let (Ok((by, None)), J::Obj(v), J::Obj(sent)) = (by, &lw, sent) else { return Ok(lw) };
+        if kind(&by).as_deref() != Some("store") { return Ok(lw); }
+        Ok(J::Obj(overlay(v.clone(), vec![("sent", J::Obj(overlay(sent, vec![("source_address", hex(from)), ("whole", J::Bool(true))]))), ("sender_last_write", by)])))
     }
 
     /// Which of the bytes that `held` has a part in at `addr` the write at `at` was the last to before `(n, k)`. How much a system call wrote is not known here,
