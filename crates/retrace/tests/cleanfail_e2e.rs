@@ -552,3 +552,85 @@ fn closing_a_kqueue_descriptor_a_thread_waits_on_stops_at_one_clean_line_and_rep
     assert_guest_wall(retrace_guest::KQDUP_DYN, &["closewait"], "closewait: closing\n",
         "close of kqueue descriptor ", "threads");
 }
+
+/// Records `cf_walls mode`, which waits on a program that says nothing, and ends the recorder with `signal` once it waits. Returns the trace and what the program
+/// had printed.
+fn stopped_while_it_waits(mode: &str, signal: i32) -> (PathBuf, String) {
+    use std::io::{BufRead, Read};
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let t = scratch(mode);
+    let mut c = Command::new(util::bin());
+    c.args(["record", "-o", t.to_str().unwrap(), retrace_guest::CF_WALLS, mode]).env_clear().stdout(Stdio::piped()).stderr(Stdio::null());
+    // A suite started with SIGINT ignored passes that on to its children.
+    // SAFETY: `signal` is async-signal-safe, and this runs in the child between fork and exec.
+    unsafe { c.pre_exec(|| { libc::signal(libc::SIGINT, libc::SIG_DFL); Ok(()) }) };
+    let mut child = c.spawn().expect("record");
+    let mut lines = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut printed = String::new();
+    while !printed.lines().any(|l| l.starts_with("port ")) {
+        assert_ne!(lines.read_line(&mut printed).expect("the program's output"), 0, "{mode}: it ended before it listened: {printed}");
+    }
+    let port: u16 = printed.lines().find_map(|l| l.strip_prefix("port ")).unwrap().parse().expect("a port");
+    // `wait_recv` needs somebody to connect and then say nothing.
+    let _silent = (mode == "wait_recv").then(|| std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect"));
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert!(child.try_wait().expect("wait").is_none(), "{mode}: the recorder did not wait");
+    // SAFETY: a signal to the child this test started.
+    unsafe { libc::kill(child.id() as i32, signal) };
+    child.wait().expect("wait");
+    lines.read_to_string(&mut printed).expect("the rest");
+    (t, printed)
+}
+
+/// A recorder stopped while its program waits on another program left a recording that stops there. The replay has nobody to wait for and finds nothing to run,
+/// which it must not report as the program's deadlock: it is the incomplete line of any cut recording, and `debug` says the recording stops without an ending.
+#[test]
+fn a_recording_stopped_while_the_program_waits_on_another_is_not_a_deadlock() {
+    let rows = [("wait_accept", libc::SIGINT), ("wait_accept", libc::SIGTERM), ("wait_accept", libc::SIGKILL), ("wait_recv", libc::SIGINT),
+        ("wait_kevent", libc::SIGINT), ("wait_poll", libc::SIGINT), ("wait_join", libc::SIGINT)];
+    let mut wrong = Vec::new();
+    for (mode, signal) in rows {
+        let (t, printed) = stopped_while_it_waits(mode, signal);
+        let tp = t.to_str().unwrap();
+        let rp = cli(&["replay", tp]);
+        assert_no_panic(&rp, mode);
+        assert_eq!(String::from_utf8_lossy(&rp.stdout), printed, "{mode}: replay prints what the program had printed");
+        let lines = retrace_lines(&rp.stderr);
+        let want = "retrace: incomplete recording: it ends at landmark ";
+        if !(rp.code == Some(4) && lines.len() == 1 && lines[0].starts_with(want) && !lines[0].contains("DEADLOCK")) {
+            wrong.push(format!("{mode} (signal {signal}): exit {:?}, {lines:?}", rp.code));
+        }
+        let v = summary_of(tp);
+        if v["ended"]["kind"] != "stopped" { wrong.push(format!("{mode} (signal {signal}): summary {}", v["ended"])); }
+        // The debugger and the gdbserver go to the end and stay there.
+        let how = "it stops without an ending: its process was killed, or its recorder stopped";
+        let r = util::run_bounded(util::bin(), &["debug", tp, "--script", "continue; where"], &[], 120);
+        assert_no_panic(&r, mode);
+        let said = String::from_utf8_lossy(&r.stdout).into_owned();
+        if !(r.code == Some(0) && said.lines().any(|l| l == format!("the recording ends here: {how}"))) {
+            wrong.push(format!("{mode} (signal {signal}): continue: exit {:?}, {said}{}", r.code, r.stderr));
+        }
+        let mut g = util::rsp::Rsp::spawn(&t, &[]);
+        // Not `assert_dead_stop`, which is for one thread: `wait_join` has two.
+        let stop = g.send("c");
+        assert_eq!(util::rsp::description(&stop).as_deref(), Some(format!("the recording ends here: {how}").as_str()), "{mode}: {stop}");
+        assert_eq!(g.kill().1, 0, "{mode}: the gdbserver's exit");
+        let _ = std::fs::remove_file(&t);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The program's own deadlock stays one, though a listener is open: no thread waits on it.
+#[test]
+fn a_deadlock_beside_an_idle_listener_is_still_a_deadlock() {
+    let t = scratch("deadlock-listening");
+    let tp = t.to_str().unwrap();
+    let rec = cli(&["record", "-o", tp, retrace_guest::CF_WALLS, "deadlock_listening"]);
+    assert_eq!(rec.code, Some(4), "{}", rec.stderr);
+    assert!(retrace_lines(&rec.stderr)[0].starts_with("retrace: unsupported: DEADLOCK - every thread is blocked"), "{}", rec.stderr);
+    let rp = cli(&["replay", tp]);
+    assert_eq!(rp.code, Some(4), "{}", rp.stderr);
+    assert!(rp.stderr.lines().any(|l| l.starts_with("retrace: incomplete recording: it ends at DEADLOCK - every thread is blocked")), "{}", rp.stderr);
+    let _ = std::fs::remove_file(&t);
+}

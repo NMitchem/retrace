@@ -7,13 +7,16 @@
 #include <mach/clock.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <netinet/in.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/event.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -30,6 +33,41 @@ static void *forever(void *arg) {
     return NULL;
 }
 
+// `wait_*`: the program waits on another program, which says nothing, so the recorder waits with it until the test stops it. `wait_accept` in `accept`, `wait_recv`
+// in `recv` on a connection it accepted, `wait_kevent` and `wait_poll` on its listener, `wait_join` in a `pthread_join` of a thread that sits in `accept`.
+// `deadlock_listening` is `deadlock` with a listener open that no thread waits on: that stays a deadlock.
+static int listening(void) {
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a = {.sin_len = sizeof a, .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t len = sizeof a;
+    if (s < 0 || bind(s, (struct sockaddr *)&a, sizeof a) || listen(s, 4) || getsockname(s, (struct sockaddr *)&a, &len)) exit(3);
+    printf("port %d\n", ntohs(a.sin_port));
+    fflush(stdout);
+    return s;
+}
+
+static void *acceptor(void *arg) { accept(*(int *)arg, 0, 0); return NULL; }
+
+static void waits(const char *mode) {
+    static int s;
+    s = listening();
+    char c;
+    if (!strcmp(mode, "wait_accept")) accept(s, 0, 0);
+    if (!strcmp(mode, "wait_recv")) recv(accept(s, 0, 0), &c, 1, 0);
+    if (!strcmp(mode, "wait_kevent")) {
+        int k = kqueue();
+        struct kevent e;
+        EV_SET(&e, s, EVFILT_READ, EV_ADD, 0, 0, 0);
+        kevent(k, &e, 1, &e, 1, 0);
+    }
+    if (!strcmp(mode, "wait_poll")) { struct pollfd q = {s, POLLIN, 0}; poll(&q, 1, -1); }
+    if (!strcmp(mode, "wait_join")) {
+        pthread_t t;
+        pthread_create(&t, 0, acceptor, &s);
+        pthread_join(t, 0);
+    }
+}
+
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "";
     printf("cf: %s\n", mode);
@@ -40,6 +78,8 @@ int main(int argc, char **argv) {
         pthread_t t;
         pthread_create(&t, NULL, chroot_worker, NULL);
         pthread_join(t, NULL);
+    } else if (!strncmp(mode, "wait_", 5)) {
+        waits(mode);
     } else if (!strcmp(mode, "pause")) {
         pause();
     } else if (!strcmp(mode, "socketpair")) {
@@ -66,7 +106,8 @@ int main(int argc, char **argv) {
     } else if (!strcmp(mode, "iomain")) {
         mach_port_t port;
         host_get_io_main(mach_host_self(), &port);
-    } else if (!strcmp(mode, "deadlock")) {
+    } else if (!strcmp(mode, "deadlock") || !strcmp(mode, "deadlock_listening")) {
+        if (mode[8]) listening();
         pthread_t t;
         pthread_create(&t, NULL, forever, NULL);
         pthread_join(t, NULL);

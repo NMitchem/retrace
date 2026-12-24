@@ -384,6 +384,9 @@ then one line, and exits with status 4:
 
     retrace: incomplete recording: it ends at landmark 342 (pc 0x1804b5478) - see https://github.com/NMitchem/retrace/blob/main/docs/walls.md#incomplete-recordings
 
+A recorder stopped (Ctrl-C, a kill) while every thread of the program waited, one of them on another program (an `accept`, a `recv`, a
+`kevent` or `poll` on such a connection), leaves such a recording too, and the line gives the landmark, as for any other.
+
 The line names the wall when replay meets it itself, in code the recording and the replay share, such as:
 
     retrace: incomplete recording: it ends at semaphore_signal_trap (-33) on port 0x1003 found 2 waiters parked ([1, 2]), but -33 wakes exactly ONE. ... - see https://github.com/NMitchem/retrace/blob/main/docs/walls.md#incomplete-recordings
