@@ -86,6 +86,7 @@ it sees the other's bytes from its next system call on, or stops at a [wall](wal
   unless that process is the program's own child, or the program has just taken or given up a lock and the mapping is
   writable, and in both cases the mappings come to 16 MiB or less.
 - A read of a mapped page past the end of its file gives zeros, where natively it ends the program with SIGBUS.
+- A writable mapping of a descriptor opened for reading only succeeds, where natively it is EACCES.
 - Stored bytes of a large mapping reach the file when something could read them there (a `read`, `msync`, `munmap`,
   a lock taken or given up, a message to another process), at most a tenth of a second or so after a system call, and when the run ends.
   Stopping retrace with Ctrl-C loses those of the last moment, and all of them if the program made no call since.

@@ -102,3 +102,5 @@ crates/retrace-core/src/lib.rs	advance	apply_and_return	internal: replay applies
 crates/retrace-box/src/lib.rs	forward_and_diff	read_guest	internal: socketpair's sv: the host kernel has just written it (the forward succeeded), so the pointer is proven; prepare_forward_pointers answered EFAULT first
 crates/retrace-box/src/lib.rs	forward_and_diff	write_guest	internal: socketpair's sv: the same proven pointer, rewritten with the guest numbers
 crates/retrace-box/src/lib.rs	apply_outside	write_guest	internal: the recorded bytes of another program's change, each region looked up before it is written
+crates/retrace-box/src/lib.rs	apply_outside	read_guest	internal: the bytes an outside write replaces, after each region was looked up
+crates/retrace-box/src/shared.rs	shared_outside	read_guest	internal: the bytes about to be replaced, in the same live range

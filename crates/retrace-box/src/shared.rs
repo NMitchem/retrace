@@ -381,7 +381,9 @@ impl Box_ {
             _ => "a shared memory object".to_string(),
         };
         // A shared memory object is followed only when mapped writable, so it counts. SAFETY: `access` reads the NUL-terminated path `F_GETPATH` filled.
-        let others_change = file.0 < 0 || unsafe { libc::access(name.as_ptr() as *const libc::c_char, libc::W_OK) } == 0;
+        // A deleted file that is still open has no path to ask: its owner counts.
+        let others_change = file.0 < 0 || unsafe { libc::access(name.as_ptr() as *const libc::c_char, libc::W_OK) } == 0
+            || fstat(fd).is_some_and(|st| st.st_nlink == 0 && st.st_uid == unsafe { libc::getuid() });
         if retrace_arch::verbose() { eprintln!("retrace: shared mapping of {path} (writable {writable}, this user can write it {others_change})"); }
         self.shared.maps.push(SharedMap { ipa, len: len as u64, file, path, off, writable, others_change, host_writable, live: vec![(0, len as u64)], extent: size,
             shadow: if writable { bytes.to_vec() } else { Vec::new() }, scratch: Vec::new(), stamp, suspect: true, doubt: false, read_at: (0, 0),
@@ -549,9 +551,9 @@ impl Box_ {
 
     /// RECORD, once after a landmark, with the schedule settled: what another process changed in a mapped file goes into the guest's copy, and these are the writes
     /// that say so. Where the program has stored into the same 4 bytes and that is not out yet, the order is unknown: a wall.
-    pub fn shared_outside(&mut self) -> Result<Vec<Region>, String> {
+    pub fn shared_outside(&mut self) -> Result<(Vec<Region>, Vec<Vec<u8>>), String> {
         self.shared_conflict()?;
-        let mut out = Vec::new();
+        let (mut out, mut replaced) = (Vec::new(), Vec::new());
         let mut maps = std::mem::take(&mut self.shared.maps);
         let every = self.shared_every_call(&maps);
         let mut lost = None;
@@ -564,6 +566,7 @@ impl Box_ {
                 }
                 let bytes = m.scratch[i..j].to_vec();
                 let ipa = m.ipa + i as u64;
+                replaced.push(self.read_guest(ipa, bytes.len()));
                 self.write_guest(ipa, &bytes);
                 if m.writable { m.shadow[i..j].copy_from_slice(&bytes); }
                 out.push(Region { ipa, bytes });
@@ -575,7 +578,7 @@ impl Box_ {
         match lost {
             Some(path) => Err(retrace_arch::wall(WallCategory::Memory, format!("another program changed {path} where this program had stored through its shared \
                 mapping too: which came last is not known, and retrace will not write over the other's bytes"))),
-            None => Ok(out),
+            None => Ok((out, replaced)),
         }
     }
 

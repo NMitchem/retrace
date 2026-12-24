@@ -209,9 +209,12 @@ pub enum Event {
 }
 
 /// See `Event::OutsideWrite`. `after` is the number of other events before it in the recording, so that a moved one
-/// is caught; `thread` is the thread that made the last landmark, before the schedule settled.
+/// is caught; `thread` is the thread that made the last landmark, before the schedule settled. `replaced` is what the
+/// guest held where each of `writes` goes, in the same order: replay compares it first, which checks everything up to
+/// here and catches a lost event that a later one covers. Not caught: a removed event whose bytes the program itself
+/// overwrites before the next one there, without having acted on them; and one moved together with its `after`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct OutsideWrite { pub after: u64, pub thread: u32, pub writes: Vec<Region> }
+pub struct OutsideWrite { pub after: u64, pub thread: u32, pub writes: Vec<Region>, pub replaced: Vec<Vec<u8>> }
 
 impl Event {
     /// Is this one of the recorded events that no debugger position counts?

@@ -582,9 +582,9 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 // A wake the settle took goes in even where the settle then met a wall, so that replay reaches the same one.
                 if let Some(wake) = b.take_outside_wake() { append_wake(&mut w, wake, trace_log)?; }
                 settled.map_err(|u| u.marked())?;
-                let writes = b.shared_outside()?;
+                let (writes, replaced) = b.shared_outside()?;
                 if !writes.is_empty() {
-                    let write = OutsideWrite { after: compared, thread: last_thread, writes };
+                    let write = OutsideWrite { after: compared, thread: last_thread, writes, replaced };
                     w.append(&Event::OutsideWrite(write)).map_err(|e| format!("append outside write: {e}"))?;
                 }
             }
@@ -3152,7 +3152,7 @@ impl ReplaySession {
                 d.detail = format!("the outside write after event {}: {}", self.idx, d.detail);
                 return Err(d);
             }
-            if let Some(why) = self.b.apply_outside(&write.writes) {
+            if let Some(why) = self.b.apply_outside(&write.writes, &write.replaced) {
                 return Err(Divergence { landmark: self.idx, pc: self.b.position(), detail: format!(
                     "the outside write after event {}: {why}", self.idx) });
             }

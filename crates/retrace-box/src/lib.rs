@@ -5700,12 +5700,16 @@ impl Box_ {
     /// Replay's half of `Box_::shared_outside`: the recorded bytes go into guest memory, and a watched range among them
     /// is noted as a kernel write's is. Some text if a region lies where nothing is mapped, which no recording of this
     /// retrace holds.
-    pub fn apply_outside(&mut self, writes: &[Region]) -> Option<String> {
-        for w in writes {
+    pub fn apply_outside(&mut self, writes: &[Region], replaced: &[Vec<u8>]) -> Option<String> {
+        if writes.len() != replaced.len() { return Some(format!("it holds {} writes and {} replaced ranges", writes.len(), replaced.len())); }
+        for (w, before) in writes.iter().zip(replaced) {
             let (mut at, end) = (w.ipa, w.ipa.saturating_add(w.bytes.len() as u64));
             while at < end { match self.host_span(at) { Some((_, n)) => at += n as u64, None => break } }
             if at < end {
                 return Some(format!("its bytes at {:#x} lie where nothing is mapped", w.ipa));
+            }
+            if before.len() != w.bytes.len() || self.read_guest(w.ipa, w.bytes.len()) != *before {
+                return Some(format!("the bytes it replaces at {:#x} are not what replay holds there", w.ipa));
             }
             self.note_watched_write(w);
             self.write_guest(w.ipa, &w.bytes);

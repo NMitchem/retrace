@@ -643,6 +643,21 @@ int main(int argc, char **argv) {
         wait_for(c);
         return 0;
     }
+    // Another process changes one byte three times, and the program never looks: only the recording's own check does.
+    if (!strcmp(mode, "steps")) {
+        int pp[2], fd = make(path, PG);
+        map(fd, PG, PROT_READ, MAP_SHARED);
+        if (pipe(pp)) die("pipe");
+        pid_t c = spawn(argv[0], "child_each", path, 0, pp[0]);
+        for (const char *g = "ABC"; *g; g++) {
+            if (write(pp[1], g, 1) != 1) die("go");
+            spin();
+            getppid();
+        }
+        if (write(pp[1], "q", 1) != 1) die("quit");
+        wait_for(c);
+        return 0;
+    }
     // A worker sleeps while another process writes, and main waits for the worker.
     if (!strcmp(mode, "worker_sleeps")) {
         int fd = make(path, PG);

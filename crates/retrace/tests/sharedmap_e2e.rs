@@ -214,6 +214,36 @@ fn flag_from_outside() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+// The bytes an outside write replaces are part of it: an earlier one taken out, emptied or altered is caught by the next, though the program never reads the byte.
+#[test]
+fn a_lost_outside_write_is_caught_by_the_next() {
+    use retrace_trace::{Event, Reader, Writer};
+    let d = scratch("lost");
+    let (file, trace, altered) = (d.join("record.bin"), d.join("t.bin"), d.join("a.bin"));
+    let rec = util::run_bounded(util::bin(), &["record", "-o", &s(&trace), retrace_guest::SHAREDMAP_DYN, "steps", &s(&file)], &[], 120);
+    assert_eq!(rec.code, Some(0), "{}", rec.stderr);
+    let events = Reader::open(&trace).expect("the recording");
+    let at: Vec<usize> = events.iter().enumerate().filter(|(_, e)| matches!(e, Event::OutsideWrite(_))).map(|(i, _)| i).collect();
+    assert_eq!(at.len(), 3, "one outside write for each change");
+    let changed = |i: usize, how: fn(&mut retrace_trace::OutsideWrite)| {
+        let mut e = events.clone();
+        if let Event::OutsideWrite(w) = &mut e[at[i]] { how(w); }
+        e
+    };
+    let removed = |i: usize| { let mut e = events.clone(); e.remove(at[i]); e };
+    let cases = [("removed first", removed(0)), ("removed middle", removed(1)),
+        ("emptied first", changed(0, |w| { w.writes.clear(); w.replaced.clear(); })), ("emptied middle", changed(1, |w| { w.writes.clear(); w.replaced.clear(); })),
+        ("altered first", changed(0, |w| w.writes[0].bytes[0] ^= 1)), ("altered middle", changed(1, |w| w.writes[0].bytes[0] ^= 1))];
+    for (name, events) in cases {
+        let mut w = Writer::create_with_host(&altered, &Reader::host(&trace).unwrap().expect("host")).expect("create");
+        for e in &events { w.append(e).expect("append"); }
+        drop(w);
+        let got = util::run_bounded(util::bin(), &["replay", &s(&altered)], &[], 120);
+        assert!(got.code != Some(0) && got.stderr.contains("the bytes it replaces"), "{name}: {:?} {}", got.code, got.stderr);
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 // A 0x0018 recording is a 0x0019 one without outside writes, so it still replays.
 #[test]
 fn a_recording_of_the_format_before_still_replays() {
