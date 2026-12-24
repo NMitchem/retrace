@@ -250,7 +250,7 @@ impl<'a> Server<'a> {
             }
             // §3h: the continue and step forms. A signal to deliver is ignored: a recording's signals
             // are its own.
-            _ if body == "c" || body.starts_with('C') => (vec![self.resume_forward()], false),
+            _ if body == "c" || body.starts_with('C') => (vec![self.resume_forward(None)], false),
             "s" => (vec![self.step(None)], false),
             _ if body.starts_with('S') => (vec![self.step(None)], false),
             _ if body.starts_with("vCont;") => {
@@ -264,7 +264,11 @@ impl<'a> Server<'a> {
                     let tid = act.split_once(':').and_then(|(_, t)| u32::from_str_radix(t, 16).ok());
                     (vec![self.step(tid)], false)
                 } else if acts.iter().all(|a| a.starts_with(['c', 'C'])) {
-                    (vec![self.resume_forward()], false)
+                    // With no default action, only the named threads are resumed, and lldb has suspended the rest.
+                    let named: Option<Vec<u32>> = acts.iter()
+                        .map(|a| a.split_once(':').and_then(|(_, t)| u32::from_str_radix(t, 16).ok()).filter(|&t| t != 0 && t != u32::MAX))
+                        .collect();
+                    (vec![self.resume_forward(named)], false)
                 } else {
                     one("") // an action `vCont?` does not offer
                 }
@@ -374,8 +378,20 @@ impl<'a> Server<'a> {
     }
 
     /// §3h: `continue`, forward, in any of its forms.
-    fn resume_forward(&mut self) -> String {
-        self.motion(|s| { let h = s.ex.cmd_continue(&mut std::io::sink())?; s.reply_forward(h) })
+    /// `named`: the RSP thread ids the packet resumed, or None when it resumed every thread. The recording's end on a thread that was not resumed is
+    /// answered on a resumed one, as a step is (`Exec::ended_before`).
+    fn resume_forward(&mut self, named: Option<Vec<u32>>) -> String {
+        self.motion(|s| {
+            let h = s.ex.cmd_continue(&mut std::io::sink())?;
+            if let (Halt::Terminal(r), Some(named)) = (&h, &named) {
+                let cur = s.ex.sess().current_thread();
+                if !named.contains(&(cur + 1)) {
+                    let refused = named.iter().find_map(|&r_tid| s.ex.ended_before(r_tid - 1, &r.outcome, false).map(|why| (r_tid - 1, why)));
+                    if let Some((t, why)) = refused { return Ok(s.stop(StopKind::Exception { signal: 5, text: why }, Some(t))); }
+                }
+            }
+            s.reply_forward(h)
+        })
     }
 
     /// §3c: forward. Each hit is re-parked and reported through `forward_hit`.

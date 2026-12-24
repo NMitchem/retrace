@@ -1635,7 +1635,13 @@ impl<'a> Exec<'a> {
     /// An instruction that branches to itself (`b .`) does retire with its pc unchanged and is
     /// `Stepped`: that is one real instruction, and lldb loops on it on a live target too.
     pub(crate) fn step_thread<W: Write>(&mut self, t: u32, out: &mut W) -> Result<Halt, String> {
-        if let Some(h) = self.step_at_pending_terminal(out)? { return Ok(h); }
+        // A step of another live thread at such a position is that thread's refusal, as a run that meets the end before `t` runs is.
+        if let Some(h) = self.step_at_pending_terminal(out)? {
+            return Ok(match h {
+                Halt::Terminal(r) => match self.ended_before(t, &r.outcome, false) { Some(why) => Halt::Refused(why), None => Halt::Terminal(r) },
+                other => other,
+            });
+        }
         let cur = self.sess().current_thread();
         if t != cur {
             // M44 B6(b): a live thread that is not running is run to until it is — the blocked
@@ -1722,6 +1728,24 @@ impl<'a> Exec<'a> {
         }
     }
 
+    /// Which thread a forward motion of thread `t` that reached the recording's end is answered on. None: the current thread is `t`, or `t` is not a live
+    /// thread, and the end is reported as itself. Else the text of a refusal on `t`, naming the end on the current thread: every forward motion that was
+    /// asked of one thread asks here, a step through `step_thread` and a `continue` of named threads through the server (Ruling T12-a).
+    pub(crate) fn ended_before(&self, t: u32, o: &Outcome, again: bool) -> Option<String> {
+        let cur = self.sess().current_thread();
+        let live = self.sess().thread_summaries().iter().any(|s| s.tid == t && !matches!(s.state, ThreadState::Exited(_)));
+        if cur == t || !live { return None; }
+        let by = cur + 1;
+        let what = match *o {
+            Outcome::Exit { code } => format!("the guest exited (code {code}) on thread {by}"),
+            Outcome::Crash { pc, esr, far, .. } => format!("thread {by} crashed: pc={pc:#x} far={far:#x} esr={esr:#x}"),
+            Outcome::Signal { sig } => format!("the guest was terminated by signal {sig} on thread {by}"),
+            // M66 (D9): the end of a recording without an ending, on the thread that was running.
+            Outcome::Refused(_) | Outcome::Incomplete(_) => format!("its last record is on thread {by}"),
+        };
+        Some(format!("the recording ended ({what}) before thread {} ran{}", t + 1, if again { " again" } else { "" }))
+    }
+
     /// Run until thread `t` is current (M43 §3d's until-run), with the user's hits armed: `again`
     /// after `t` blocked in its own step, or for the first time from the cursor in a step of a `t`
     /// that is not running (M44 B6(b)). A hit on the way ends the run as `StepInterrupted` on `t`
@@ -1749,18 +1773,10 @@ impl<'a> Exec<'a> {
                 Halt::StepInterrupted { thread: t, by, hit: Hit::Watch { watched } }
             }
             Halt::WatchSys { watched, thread: by } => Halt::StepInterrupted { thread: t, by, hit: Hit::WatchSys { watched } },
-            Halt::Terminal(r) if self.sess().current_thread() != t => {
-                let by = self.sess().current_thread() + 1;
-                let what = match r.outcome {
-                    Outcome::Exit { code } => format!("the guest exited (code {code}) on thread {by}"),
-                    Outcome::Crash { pc, esr, far, .. } => format!("thread {by} crashed: pc={pc:#x} far={far:#x} esr={esr:#x}"),
-                    Outcome::Signal { sig } => format!("the guest was terminated by signal {sig} on thread {by}"),
-                    // M66 (D9): the end of a recording without an ending, on the thread that was running.
-                    Outcome::Refused(_) | Outcome::Incomplete(_) => format!("its last record is on thread {by}"),
-                };
-                Halt::Refused(format!("the recording ended ({what}) before thread {} ran{}",
-                    t + 1, if again { " again" } else { "" }))
-            }
+            Halt::Terminal(r) => match self.ended_before(t, &r.outcome, again) {
+                Some(why) => Halt::Refused(why),
+                None => Halt::Terminal(r),
+            },
             other => other,
         })
     }
