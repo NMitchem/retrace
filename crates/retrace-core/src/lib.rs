@@ -556,8 +556,12 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
         // the next `run()` settles the schedule; replay adds each recorded `clock` in `finish_event`.
         // Must run before EVERY `b.run()` on record: it is the only place the owed ticks are advanced.
         { let owed = b.take_clock_owed(); b.advance_clock(owed); }
-        // Once the call is answered, before the program runs on: what another process wrote meanwhile (a child that was waited for, say) shows here.
-        if std::mem::take(&mut shared_check_due) { b.shared_check()?; }
+        // Once the call is answered, before the program runs on: what another process wrote meanwhile shows here. The schedule is settled first (`run()` would do
+        // it on entry, and then has nothing to do), so that a sleep or a wait for another program is over.
+        if std::mem::take(&mut shared_check_due) {
+            b.settle_schedule().map_err(|u| u.marked())?;
+            b.shared_check()?;
+        }
         let stop = b.run();
         // M66 (D3): another program answered at the scheduling point `run()` settled on entry. The wake follows the landmark whose
         // settle it belongs to and comes before whatever this stop appends, which is where replay's `finish_event` reads it. It is
@@ -622,8 +626,8 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
         // A call that reads a mapped file sees the program's stores through its shared mappings (shared.rs; record only).
         if let Stop::Syscall { num, args } = &stop {
             // Before the call: what the program stored is in its files, for the call and for any other process to see.
-            b.shared_store();
-            b.shared_before(*num, args);
+            b.shared_before(*num, args, retrace_arch::may_wait(*num));
+            b.shared_conflict()?;
             shared_check_due = true;
         }
         // M65 §3e: a blocking socket call that would wait for another thread of the program parks its thread: it
@@ -748,8 +752,10 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                     continue;
                 };
                 console.write(stream, &bytes);
+                flush_console();
                 let ret = args[2];
-                w.append(&Event::Syscall { num, args, ret, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock(), net: None }).map_err(|e| format!("append write: {e}"))?; count += 1;
+                let writes = b.shared_take_outside();
+                w.append(&Event::Syscall { num, args, ret, ret1: 0, err: false, writes, thread, clock: b.take_host_clock(), net: None }).map_err(|e| format!("append write: {e}"))?; count += 1;
                 b.set_x0_err_and_return(ret, false);
             }
             // A guest close of its identity console slot (0/1/2 while still the console) has its
@@ -813,7 +819,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
             Stop::Syscall { num, args } if num == retrace_arch::SYS_MMAP => {
                 // Same FIXED-address refusal as the anonymous path above; nothing was mapped, so
                 // there is no region to promote and no staged bytes to record.
-                b.shared_before_mmap(args)?;
+                b.shared_before_mmap(args);
                 let (ret, err, writes) = match b.guest_mmap_file(args[0], args[1], args[2], args[3], args[4] as i32, args[5]) {
                     Ok((ipa, writes)) => {
                         // PROT_EXEC (0x4): promote the freshly-mapped region to RO+exec (ATTR_CODE)
@@ -838,7 +844,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 b.set_x0_err_and_return(0, false);
             }
             Stop::Syscall { num, args } if num == retrace_arch::SYS_MPROTECT => {
-                b.shared_before_mprotect(args[0], args[1], args[2])?;
+                b.shared_before_mprotect(args[0], args[1], args[2]);
                 b.guest_mprotect(args[0], args[1], args[2]);
                 w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock(), net: None }).map_err(|e| format!("append mprotect: {e}"))?; count += 1;
                 b.set_x0_err_and_return(0, false);
@@ -980,7 +986,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
             // 0x1/0x3/0x13 and never 0. `set_maximum` (args[3]) is ignored: M13 models current
             // protection only. Writes nothing itself, so it records like mprotect.
             Stop::Syscall { num, args } if num == MACH_VM_PROTECT => {
-                b.shared_before_mprotect(args[1], args[2], args[4])?;
+                b.shared_before_mprotect(args[1], args[2], args[4]);
                 b.guest_mprotect(args[1], args[2], args[4]);
                 w.append(&Event::Syscall { num, args, ret: 0, ret1: 0, err: false, writes: vec![], thread, clock: b.take_host_clock(), net: None }).map_err(|e| format!("append mach_vm_protect: {e}"))?; count += 1;
                 b.set_x0_err_and_return(0, false);
@@ -2469,7 +2475,8 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
             // so nothing about either page enters the trace, then (M49 F2) the conversion of an EL0
             // touch of unbacked memory into the stage-1 fault native takes. Anything else is a real
             // bring-up failure, and its text names the ESR class and the faulting address.
-            Stop::Other { esr } => match b.resolve_stage2(esr) {
+            // A touch of a shared mapping's pages that were taken away (shared.rs) is a wall, before any pager looks.
+            Stop::Other { esr } => match b.shared_guard_fault().map(|()| b.resolve_stage2(esr))? {
                 Stage2::Resolved { committed } => {
                     // M13 t2: the retained PROT_NONE-reservation deviation is quantified rather
                     // than hand-waved (see the M13 spec). Record-only, like every other
@@ -2502,6 +2509,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
     }));
     // However the run ended, what the program stored through a shared mapping is in its file natively.
     b.shared_flush();
+    let ran = ran.map(|r| r.and_then(|outcome| b.shared_conflict().map(|()| outcome)));
     let outcome = match ran {
         Ok(Ok(outcome)) => outcome,
         Ok(Err(e)) => match Unsupported::from_marked(&e) {

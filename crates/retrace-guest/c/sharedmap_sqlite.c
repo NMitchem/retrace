@@ -15,6 +15,17 @@ static sqlite3 *db(void) { sqlite3 *d; if (sqlite3_open("t.db", &d)) exit(2); re
 int main(int c, char **v) {
   const char *m = v[1]; int rows = atoi(v[2]); int mm = c > 3;
   sqlite3 *a = db();
+  // A rollback journal and mmap_size, the database larger than what is compared at every call, held open while a child inserts.
+  if (!strcmp(m, "rollback_big")) {
+    q(a, "pragma mmap_size=268435456", 0);
+    q(a, "create table t(k integer primary key, v blob)", 0);
+    q(a, "with recursive n(i) as (select 1 union all select i+1 from n where i<200) insert into t select i, zeroblob(3000) from n", 0);
+    q(a, "select count(*) from t", 1); fflush(stdout);
+    if (system("/opt/homebrew/opt/sqlite/bin/sqlite3 t.db 'insert into t values(201,1),(202,1),(203,1)'")) printf("ERR child;");
+    q(a, "select count(*) from t", 1); q(a, "insert into t(v) values('parent')", 0);
+    q(a, "select count(*) from t", 1); q(a, "pragma integrity_check", 1);
+    printf("\n"); sqlite3_close(a); return 0;
+  }
   if (!strncmp(m, "child", 5)) {
     q(a, "pragma journal_mode=wal", 1); q(a, "create table t(k integer primary key)", 0); q(a, "insert into t values(1),(2),(3)", 0);
     fflush(stdout);

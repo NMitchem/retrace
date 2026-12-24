@@ -1592,6 +1592,11 @@ pub fn normalize_fd_operands(num: u64, args: &mut [u64; 8]) {
 }
 /// Does `num`'s RETURN value need binding to a fresh guest fd slot? View over `arg_kinds`.
 pub fn allocates_fd(num: u64) -> bool { arg_kinds(num).is_some_and(Shape::allocates_fd) }
+/// May the call pass real time, or wait for something outside the program, before it answers? A sleep, a condition variable, a poll or kevent, a wait for a signal,
+/// a parked thread, a timed semaphore wait.
+pub fn may_wait(num: u64) -> bool {
+    matches!(num, 93 | 111 | 230 | 305 | 334 | 363 | 368 | 369 | 374 | 394 | 395 | 407 | 410 | 417 | 423) || num == MACH_SEMAPHORE_TIMEDWAIT
+}
 /// Does `num` return TWO new descriptors in `x0`/`x1` (`pipe`)? View over `arg_kinds`. The pair
 /// is bound by `Box_::bind_returned_pair`, never by `bind_returned_fd`, and `x1` is written on
 /// both sides only for a row this answers true for (M38).

@@ -110,7 +110,9 @@ fn walls_keeping(mode: &str, before: &str, names: &str) -> Vec<u8> {
 }
 
 #[test] fn a_child_that_leaves_the_file_alone_records() { stores("spawn_harmless", &[(5, "XY"), (200, "ZW")]); }
-#[test] fn a_spawn_beside_more_mapping_than_retrace_compares_is_a_wall() { walls("spawn_big", "first=a\n", "posix_spawn while more than 128 KiB of writable shared file mappings are live"); }
+#[test] fn a_spawn_beside_more_mapping_than_retrace_compares_is_a_wall() { walls("spawn_big", "first=a\n", "posix_spawn while more than 16 MiB of writable shared file mappings are live"); }
+#[test] fn a_child_beside_a_large_writable_mapping_records() { stores("spawn_rwbig", &[(5, "XY"), (200, "ZW")]); }
+#[test] fn a_childs_store_through_its_own_large_mapping_is_read() { stores("big_child_store", &[(5, "P"), (100, "CH")]); }
 // Another process writes the mapped file: the program reads its bytes, as natively, and both writers' bytes are on disk. The bytes are the writes of the call at which
 // they were seen.
 #[test] fn a_childs_write_is_read_through_the_mapping() { stores("spawn_writes", &[(5, "XY"), (100, "CH"), (200, "ZW")]); }
@@ -122,19 +124,76 @@ fn walls_keeping(mode: &str, before: &str, names: &str) -> Vec<u8> {
 #[test] fn a_write_announced_over_a_socket_is_read_after_a_waitall_recv() { reads("told_waitall", "seen=CH\n"); }
 #[test] fn a_write_announced_over_a_socket_is_read_after_a_lock() { reads("told_then_locks", "seen=CH\n"); }
 #[test] fn a_write_announced_over_a_socket_is_read_after_poll_and_a_lock() { reads("told_poll_locks", "seen=CH\n"); }
-/// The documented limit (docs/limits.md): a `poll` that blocked on another program's connection wakes without a call that could carry the bytes, so a read of the
-/// memory straight after it sees the old ones, where natively it sees the new. The other program's bytes stay on disk. A fix turns this into the native line.
+#[test] fn a_read_straight_after_a_woken_poll_is_a_wall() { walls("told_poll", "", "while this program waited"); }
+#[test] fn a_program_that_waits_for_the_write_in_memory_alone_is_a_wall() { walls("polls_memory", "waiting\n", "read its shared mapping before any call could take the change in"); }
+
+// Two processes change the same bytes, or one reads what the other wrote while it slept: a wall, and the other process's bytes stay on disk.
+fn clash(mode: &str, names: &str, at_5: &str) {
+    let file = walls_keeping(mode, "", names);
+    assert_eq!(out(&file[5..6]), at_5, "{mode}: the file");
+}
+#[test] fn a_store_over_another_processs_byte_is_a_wall() { clash("spin_same", "where this program had stored", "N"); }
+#[test] fn two_adds_around_a_sleep_are_a_wall() { clash("sleep_inc", "while this program waited", "1"); }
+#[test] fn two_adds_around_a_timed_condition_wait_are_a_wall() { clash("cond_inc", "while this program waited", "1"); }
+#[test] fn an_exit_status_read_after_a_sleep_is_a_wall() { clash("sleep_exit", "while this program waited", "N"); }
+#[test] fn a_line_read_after_a_sleep_is_a_wall() { clash("sleep_print", "while this program waited", "N"); }
+#[test] fn a_hand_over_with_sleeps_is_a_wall() { walls("handover", "", "while this program waited"); }
+#[test] fn another_write_to_a_large_mapping_after_a_store_stays() { stores("big_over", &[(5, "N")]); }
+#[test] fn a_process_told_to_read_a_large_mapping_reads_the_store() { reads("tell_reader", "reader=P.\n"); }
+#[test] fn a_file_another_process_grew_is_read() { reads("grow_read", "read=NN\n"); }
+#[test] fn a_store_into_the_grown_part_reaches_the_file() { reads("grow_store", "read=PP\n"); }
+#[test] fn a_punched_hole_shows_in_a_small_mapping() { reads("punch_small", "seen=00\n"); }
+#[test] fn a_punched_hole_shows_in_a_large_mapping() { reads("punch_big", "seen=00\n"); }
+#[test] fn a_mapping_grown_by_mapping_again_records() { stores("remap", &[(5, "N"), (PG + 5, "M")]); }
+#[test] fn an_unmapped_overlap_is_no_clash() { reads("false_clash", "seen=Pa\n"); }
+#[test] fn a_second_store_into_one_shared_memory_object_is_a_wall() { walls("shm_two", "", "two of its shared mappings hold"); }
+#[test] fn a_childs_store_into_shared_memory_is_read() { reads("shm_child", "seen=N.\n"); }
+
+/// Standard output is the mapped file: what the program prints is in its mapping, as natively.
 #[test]
-fn a_read_straight_after_a_woken_poll_is_the_known_limit() {
-    let d = scratch("told-poll");
-    let (file, trace) = (d.join("record.bin"), d.join("t.bin"));
-    let rec = util::run_bounded(util::bin(), &["record", "-o", &s(&trace), retrace_guest::SHAREDMAP_DYN, "told_poll", &s(&file)], &[], 120);
-    assert_eq!((rec.code, out(&rec.stdout)), (Some(0), "seen=aa\n".to_string()), "{}", rec.stderr);
-    assert_eq!(out(&std::fs::read(&file).expect("the data file")[100..102]), "CH");
+fn a_print_to_the_mapped_file_shows_in_the_mapping() {
+    let d = scratch("stdout-mapped");
+    let trace = d.join("t.bin");
+    let run = |file: &Path, args: &[&str], prog: &str| {
+        std::fs::write(file, vec![b'a'; PG]).expect("data file");
+        let out_file = std::fs::OpenOptions::new().write(true).open(file).expect("open");
+        let done = std::process::Command::new(prog).args(args).env_clear().stdout(out_file).output().expect("run");
+        (done.status.code(), out(&done.stderr))
+    };
+    let (n, r) = (d.join("native.bin"), d.join("record.bin"));
+    let native = run(&n, &["stdout_mapped", &s(&n)], retrace_guest::SHAREDMAP_DYN);
+    let rec = run(&r, &["record", "-o", &s(&trace), retrace_guest::SHAREDMAP_DYN, "stdout_mapped", &s(&r)], util::bin());
+    assert_eq!(native, (Some(0), "seen=N\n".to_string()));
+    assert_eq!(rec.0, Some(0), "{}", rec.1);
+    assert!(rec.1.lines().any(|l| l == "seen=N"), "{}", rec.1);
+    assert_eq!(std::fs::read(&r).unwrap(), std::fs::read(&n).unwrap());
+    let rep = util::run_bounded(util::bin(), &["replay", &s(&trace)], &[], 120);
+    assert_eq!(rep.code, Some(0), "{}", rep.stderr);
     let _ = std::fs::remove_dir_all(&d);
 }
-#[test] fn a_program_that_waits_for_the_write_in_memory_alone_is_a_wall() { walls("polls_memory", "waiting\n", "calls in a row could not take the change in"); }
-#[test] fn a_second_mapping_of_a_writable_one_is_a_wall() { walls("tworiters", "first=a\n", "a second shared mapping of the same part of a file"); }
+
+/// A server stopped with Ctrl-C has what it answered for in its file, though the mapping is too large to be written at every call.
+#[test]
+fn a_server_stopped_by_an_interrupt_has_its_store_on_disk() {
+    use std::io::{BufRead, Read, Write};
+    let d = scratch("server");
+    let (file, trace) = (d.join("record.bin"), d.join("t.bin"));
+    let mut child = std::process::Command::new(util::bin()).args(["record", "-o", &s(&trace), retrace_guest::SHAREDMAP_DYN, "server", &s(&file)])
+        .env_clear().stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().expect("record");
+    let mut port = String::new();
+    std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut port).expect("the port");
+    let mut conn = std::net::TcpStream::connect(("127.0.0.1", port.trim().parse::<u16>().expect("a port"))).expect("connect");
+    conn.set_read_timeout(Some(std::time::Duration::from_secs(60))).unwrap();
+    conn.write_all(b"k").expect("send");
+    let mut ok = [0u8; 3];
+    conn.read_exact(&mut ok).expect("the answer");
+    // SAFETY: a signal to the child this test started.
+    unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    child.wait().expect("wait");
+    assert_eq!(out(&std::fs::read(&file).expect("the data file")[5..6]), "k");
+    let _ = std::fs::remove_dir_all(&d);
+}
+#[test] fn a_store_into_a_part_two_mappings_share_is_a_wall() { walls("tworiters", "first=a\n", "two of its shared mappings hold"); }
 
 /// The bytes a mapping took from the file are the call's writes, so the debugger names the call, going backwards from the end.
 #[test]
@@ -171,7 +230,7 @@ fn sqlite_fixture(d: &Path, test: &str) -> Option<PathBuf> {
 fn homebrew_sqlite_reads_what_it_wrote_through_its_mappings() {
     let d = scratch("sqlite");
     let Some(bin) = sqlite_fixture(&d, "homebrew_sqlite_reads_what_it_wrote_through_its_mappings") else { return };
-    for args in [&["delete", "100", "mm"][..], &["deletetwo", "100", "mm"], &["wal", "100", "mm"], &["waltwo", "100"], &["walnockpt", "3000"], &["child_true", "0"], &["child_insert", "0"], &["child_read", "0"], &["child_read2", "0"]] {
+    for args in [&["delete", "100", "mm"][..], &["deletetwo", "100", "mm"], &["wal", "100", "mm"], &["waltwo", "100"], &["walnockpt", "3000"], &["child_true", "0"], &["child_insert", "0"], &["child_read", "0"], &["child_read2", "0"], &["rollback_big", "0"]] {
         let (n, r) = (d.join(format!("n-{}", args.concat())), d.join(format!("r-{}", args.concat())));
         let trace = d.join("t.bin");
         for dir in [&n, &r] { std::fs::create_dir_all(dir).expect("run dir"); }

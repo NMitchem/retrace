@@ -66,18 +66,21 @@ elapsed time) can pass under recording, since CPU work does not advance the prog
 happens only after a failure. Benchmarks (a binary run with `--bench`) are not recorded: they run natively.
 
 **Shared file mappings.** A program reads through a `MAP_SHARED` mapping what the file holds, and what it stores
-through one reaches the file. retrace holds the mapping as a copy. While the live mappings come to 128 KiB or less, it
-writes the stored bytes to the file at each system call, and passes what another process (a child, or one already
-running) changed in the file into the program after the next call that reaches the host, as natively. A program that
-only sleeps and looks at the memory gets 64 such looks, then a [wall](walls.md#memory). A `poll` or `kevent` that
-waited for another program and was woken by it is one gap: until the program's next call that reaches the host (a
-`recv`, a lock), its memory still holds the old bytes, so a read of the mapping straight after the wake is stale. That costs up to about 20
-microseconds a system call. Above 128 KiB, retrace writes the stored bytes
-only when something could read them from the file (a `read` of that range, a second `mmap` of it, `msync`, `munmap`,
-`exec`, the end of the run) and doesn't see another process's writes: don't record a program that shares a large mapped
-file with a process that writes it. A child beside a large writable mapping is a [wall](walls.md#process-creation).
-Stores are lost if retrace itself is killed. A mapping made with `PROT_READ` alone can be written in a recording, where
-natively the store would fault.
+through one reaches the file. retrace holds the mapping as a copy and keeps the two in step at system calls. Alone, a
+program sees what it sees natively. Beside another process that writes the same file (a child, or one already running),
+it sees the other's bytes as natively or stops at a [wall](walls.md#memory):
+
+- Mappings up to 128 KiB are compared with their files at every system call, at up to about 20 microseconds a call.
+  Larger ones are compared when the file's size or times move, which a `write`, `pwrite` or `ftruncate` by another
+  process does at once.
+- Not seen: what another process stores through a mapping of its own into a large mapped file (more than 128 KiB),
+  unless that process is the program's own child and the writable mappings come to 16 MiB or less.
+- Stored bytes of a large mapping reach the file when something could read them there (a `read`, `msync`, `munmap`,
+  a message to another process), at most a tenth of a second or so after a system call, and when the run ends.
+  Stopping retrace with Ctrl-C loses those of the last moment, and all of them if the program made no call since.
+- A shared memory object (`shm_open`) is followed when the program maps it writable. One it only reads keeps the bytes
+  it had when mapped.
+- A mapping made with `PROT_READ` alone can be written in a recording, where natively the store would fault.
 
 **One process.** A program that replaces itself (`execve`, `posix_spawn` with `POSIX_SPAWN_SETEXEC`, a `#!` script)
 runs, recorded and replayed, and the debugger follows each image. A program that starts a child with `posix_spawn`,

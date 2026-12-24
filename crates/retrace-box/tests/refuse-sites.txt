@@ -39,6 +39,7 @@ crates/retrace-box/src/lib.rs	sigreturn_restore	Signals	sigreturn: the handler's
 crates/retrace-box/src/lib.rs	sleep_timed_out	Threads	sleep of thread
 crates/retrace-box/src/lib.rs	wq_qos_index	Threads	REQTHREADS priority
 crates/retrace-box/src/lib.rs	wq_qos_index	Threads	REQTHREADS priority
+crates/retrace-box/src/shared.rs	shared_after_mmap	Memory	a writable mapping of a shared memory ob
 crates/retrace-box/src/shared.rs	shared_after_mmap	Memory	a shared mapping of a file that retrace
 crates/retrace-box/src/sig.rs	idx	Signals	signal
 crates/retrace-box/src/thread.rs	set_mask_of	Signals	sigprocmask how=

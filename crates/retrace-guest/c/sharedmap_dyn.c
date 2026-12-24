@@ -1,6 +1,7 @@
 // Shared file mappings (crates/retrace-box/src/shared.rs): what a program reads through one after the file changes, and what reaches the file when it stores through one.
 // Usage: sharedmap_dyn <mode> <file>. Every mode makes the file itself. sharedmap_e2e runs each natively and under retrace and compares.
 #include <arpa/inet.h>
+#include <pthread.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -38,6 +39,24 @@ static char *map(int fd, size_t len, int prot, int flags) {
     return p;
 }
 
+static pid_t spawn(char *self, const char *mode, const char *file, const char *arg, int in) {
+    pid_t pid;
+    char *av[] = {self, (char *)mode, (char *)file, (char *)arg, 0};
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    if (in >= 0) posix_spawn_file_actions_adddup2(&fa, in, 0);
+    if (posix_spawn(&pid, self, &fa, 0, av, environ)) die("spawn");
+    return pid;
+}
+
+static void wait_for(pid_t pid) {
+    int st = 0;
+    if (waitpid(pid, &st, 0) != pid || st) die("child");
+}
+
+static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+
 // Two bytes, printable: a zero shows as '0'.
 static void show(const char *what, const char *p) {
     printf("%s=%c%c\n", what, p[0] ? p[0] : '0', p[1] ? p[1] : '0');
@@ -48,6 +67,53 @@ int main(int argc, char **argv) {
     const char *mode = argv[1], *path = argv[2];
     int rw = PROT_READ | PROT_WRITE;
     if (!strcmp(mode, "child")) return 0;
+    // Children that write 200 ms in: a byte, or one more than what is there. `child_go` and `child_reader` first wait for a byte on standard input.
+    if (!strcmp(mode, "child_set") || !strcmp(mode, "child_inc") || !strcmp(mode, "child_go")) {
+        char c = 'N', g;
+        if (!strcmp(mode, "child_go")) { if (read(0, &g, 1) != 1) die("go"); } else usleep(200000);
+        int w = open(path, O_RDWR);
+        if (!strcmp(mode, "child_inc")) { if (pread(w, &c, 1, 5) != 1) die("child read"); c++; }
+        if (w < 0 || pwrite(w, &c, 1, 5) != 1) die("child write");
+        return 0;
+    }
+    if (!strcmp(mode, "child_reader")) {
+        char g, c = 0, out[1100];
+        if (read(0, &g, 1) != 1) die("go");
+        snprintf(out, sizeof out, "%s.seen", path);
+        int r = open(path, O_RDONLY), w = open(out, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (pread(r, &c, 1, 5) != 1 || write(w, &c, 1) != 1) die("reader");
+        return 0;
+    }
+    // Makes the file longer, with an 'N' in the fourth page or with nothing in it.
+    if (!strcmp(mode, "child_grow")) {
+        int w = open(path, O_RDWR);
+        if (ftruncate(w, 4 * PG) || (argv[3][0] == 'w' && pwrite(w, "N", 1, 3 * PG + 5) != 1)) die("grow");
+        return 0;
+    }
+    if (!strcmp(mode, "child_shm")) {
+        int o = shm_open(path, O_RDWR, 0);
+        if (o < 0) die("child shm_open");
+        char *q = map(o, PG, rw, MAP_SHARED);
+        if (argc <= 3) q[5] = q[5] == 'a' ? 'N' : 'X';
+        shm_unlink(path);   // here: retrace has no model of `shm_unlink`
+        return 0;
+    }
+    // Stores through a mapping of its own, which moves no time on the file.
+    if (!strcmp(mode, "child_map")) {
+        int w = open(path, O_RDWR);
+        char *q = map(w, 16 * PG, rw, MAP_SHARED);
+        memcpy(q + 100, "CH", 2);
+        return 0;
+    }
+    // Waits for '1' in the shared page, counts, and answers '2'.
+    if (!strcmp(mode, "child_flag")) {
+        int w = open(path, O_RDWR);
+        volatile char *q = map(w, PG, rw, MAP_SHARED);
+        for (int i = 0; i < 20000 && q[0] != '1'; i++) usleep(500);
+        q[5]++;
+        q[0] = '2';
+        return 0;
+    }
     // Writes the file and says so over the connection, after a pause that lets the reader block first.
     if (!strcmp(mode, "child_tell")) {
         struct sockaddr_in a = {.sin_len = sizeof a, .sin_family = AF_INET, .sin_port = htons(atoi(argv[3])), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
@@ -224,8 +290,8 @@ int main(int argc, char **argv) {
     }
 
     // Children and other processes. A child that leaves the file alone is harmless; one that changes it, started while the file was mapped or before, is not.
-    if (!strcmp(mode, "spawn_harmless") || !strcmp(mode, "spawn_writes") || !strcmp(mode, "spawn_big")) {
-        size_t len = !strcmp(mode, "spawn_big") ? 512 * PG : PG;
+    if (!strcmp(mode, "spawn_harmless") || !strcmp(mode, "spawn_writes") || !strcmp(mode, "spawn_big") || !strcmp(mode, "spawn_rwbig")) {
+        size_t len = !strcmp(mode, "spawn_big") ? 1088 * PG : !strcmp(mode, "spawn_rwbig") ? 16 * PG : PG;
         int fd = make(path, len);
         char *p = map(fd, len, rw, MAP_SHARED);
         memcpy(p + 5, "XY", 2);
@@ -268,6 +334,167 @@ int main(int argc, char **argv) {
         show("seen", seen);
         waitpid(pid, 0, 0);
         return 0;
+    }
+    if (!strcmp(mode, "big_child_store")) {
+        int fd = make(path, 16 * PG);
+        volatile char *p = map(fd, 16 * PG, rw, MAP_SHARED);
+        p[5] = 'P';
+        wait_for(spawn(argv[0], "child_map", path, 0, -1));
+        show("seen", (char[]){p[100], p[101]});
+        return 0;
+    }
+    // Both processes store, or one stores where the other writes: what native does cannot be known, or depends on time passing.
+    if (!strcmp(mode, "spin_same")) {
+        int fd = make(path, PG);
+        volatile char *p = map(fd, PG, rw, MAP_SHARED);
+        pid_t c = spawn(argv[0], "child_set", path, 0, -1);
+        p[5] = 'P';
+        for (volatile unsigned long i = 0; i < 2000000000ul; i++) {}
+        wait_for(c);
+        show("seen", (char[]){p[5], '.'});
+        return 0;
+    }
+    if (!strcmp(mode, "sleep_inc") || !strcmp(mode, "cond_inc")) {
+        int fd = make(path, PG);
+        volatile char *p = map(fd, PG, rw, MAP_SHARED);
+        p[5] = '0';
+        pid_t c = spawn(argv[0], "child_inc", path, 0, -1);
+        if (!strcmp(mode, "sleep_inc")) sleep(1);
+        else {
+            struct timespec t = {1, 0};
+            pthread_mutex_lock(&mu);
+            pthread_cond_timedwait_relative_np(&cv, &mu, &t);
+            pthread_mutex_unlock(&mu);
+        }
+        p[5]++;
+        wait_for(c);
+        show("count", (char[]){p[5], '.'});
+        return 0;
+    }
+    if (!strcmp(mode, "sleep_exit") || !strcmp(mode, "sleep_print")) {
+        int fd = make(path, PG);
+        volatile char *p = map(fd, PG, PROT_READ, MAP_SHARED);
+        spawn(argv[0], "child_set", path, 0, -1);
+        sleep(1);
+        if (!strcmp(mode, "sleep_exit")) _exit(p[5] == 'N' ? 0 : 7);
+        show("seen", (char[]){p[5], '.'});
+        return 0;
+    }
+    // A large mapping: the program stores, then tells a running process, which writes the same byte, or reads it.
+    if (!strcmp(mode, "big_over") || !strcmp(mode, "tell_reader")) {
+        int pp[2], fd = make(path, 16 * PG);
+        if (pipe(pp)) die("pipe");
+        pid_t c = spawn(argv[0], !strcmp(mode, "big_over") ? "child_go" : "child_reader", path, 0, pp[0]);
+        volatile char *p = map(fd, 16 * PG, rw, MAP_SHARED);
+        p[5] = 'P';
+        if (write(pp[1], "g", 1) != 1) die("tell");
+        wait_for(c);
+        if (!strcmp(mode, "tell_reader")) {
+            char in[1100], got = 0;
+            snprintf(in, sizeof in, "%s.seen", path);
+            if (read(open(in, O_RDONLY), &got, 1) != 1) die("seen");
+            show("reader", (char[]){got, '.'});
+            unlink(in);
+        }
+        return 0;
+    }
+    // Another process makes the file longer.
+    if (!strcmp(mode, "grow_read") || !strcmp(mode, "grow_store")) {
+        int fd = make(path, 100);
+        volatile char *p = map(fd, 4 * PG, rw, MAP_SHARED);
+        wait_for(spawn(argv[0], "child_grow", path, !strcmp(mode, "grow_read") ? "w" : "z", -1));
+        if (!strcmp(mode, "grow_store")) p[3 * PG + 5] = 'P';
+        char b = 0;
+        if (pread(fd, &b, 1, 3 * PG + 5) != 1) die("pread");
+        show("read", (char[]){b ? b : '0', p[3 * PG + 5] ? p[3 * PG + 5] : '0'});
+        return 0;
+    }
+    if (!strcmp(mode, "punch_small") || !strcmp(mode, "punch_big")) {
+        size_t len = !strcmp(mode, "punch_big") ? 16 * PG : PG;
+        int fd = make(path, len);
+        char *p = map(fd, len, PROT_READ, MAP_SHARED);
+        fpunchhole_t h = {0, 0, 0, PG};
+        if (fcntl(fd, F_PUNCHHOLE, &h)) die("punch");
+        show("seen", p + 5);
+        return 0;
+    }
+    // Growing a mapping as `self.map = MmapMut::map_mut(&file)?` does: the new one is made before the old one goes.
+    if (!strcmp(mode, "remap")) {
+        int fd = make(path, PG);
+        volatile char *p = map(fd, PG, rw, MAP_SHARED);
+        p[5] = 'N';
+        if (ftruncate(fd, 2 * PG)) die("grow");
+        volatile char *q = map(fd, 2 * PG, rw, MAP_SHARED);
+        if (munmap((void *)p, PG)) die("munmap");
+        q[PG + 5] = 'M';
+        show("seen", (char[]){q[5], q[PG + 5]});
+        return 0;
+    }
+    // Two mappings, the overlapping part of one unmapped before it is made writable.
+    if (!strcmp(mode, "false_clash")) {
+        int fd = make(path, 2 * PG);
+        char *p = map(fd, 2 * PG, PROT_READ, MAP_SHARED), *q = map(fd, PG, PROT_READ, MAP_SHARED);
+        if (munmap(p, PG) || mprotect(q, PG, rw)) die("unmap");
+        q[5] = 'P';
+        show("seen", q + 5);
+        return 0;
+    }
+    // Standard output is the mapped file.
+    if (!strcmp(mode, "stdout_mapped")) {
+        int fd = open(path, O_RDWR);
+        char *p = map(fd, PG, PROT_READ, MAP_SHARED);
+        if (write(1, "N", 1) != 1) die("write");
+        fprintf(stderr, "seen=%c\n", p[0] ? p[0] : '0');
+        return 0;
+    }
+    // Shared memory objects. `path` only makes the name unlike another run's.
+    if (!strcmp(mode, "shm_two") || !strcmp(mode, "shm_child")) {
+        char name[32];
+        snprintf(name, sizeof name, "/rtsm.%d", getpid());
+        int o = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
+        if (o < 0 || ftruncate(o, PG)) die("shm_open");
+        volatile char *p = map(o, PG, rw, MAP_SHARED);
+        p[5] = 'a';
+        if (!strcmp(mode, "shm_two")) {
+            wait_for(spawn(argv[0], "child_shm", name, "unlink", -1));
+            volatile char *q = map(o, PG, rw, MAP_SHARED);
+            q[5] = 'N';
+        } else wait_for(spawn(argv[0], "child_shm", name, 0, -1));
+        show("seen", (char[]){p[5], '.'});
+        return 0;
+    }
+    // A request and its answer through the shared page, with sleeps between the looks.
+    if (!strcmp(mode, "handover")) {
+        int fd = make(path, PG);
+        volatile char *p = map(fd, PG, rw, MAP_SHARED);
+        p[5] = '0';
+        pid_t c = spawn(argv[0], "child_flag", path, 0, -1);
+        p[0] = '1';
+        for (int i = 0; i < 20000 && p[0] != '2'; i++) usleep(500);
+        p[5]++;
+        wait_for(c);
+        show("count", (char[]){p[5], '.'});
+        return 0;
+    }
+    // A server that stores what it is sent and answers, ended from outside.
+    if (!strcmp(mode, "server")) {
+        int fd = make(path, 16 * PG), l = socket(AF_INET, SOCK_STREAM, 0);
+        volatile char *p = map(fd, 16 * PG, rw, MAP_SHARED);
+        struct sockaddr_in a = {.sin_len = sizeof a, .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+        socklen_t n = sizeof a;
+        if (bind(l, (struct sockaddr *)&a, sizeof a) || listen(l, 1) || getsockname(l, (struct sockaddr *)&a, &n)) die("listen");
+        printf("%d\n", ntohs(a.sin_port));
+        fflush(stdout);
+        for (;;) {
+            int s = accept(l, 0, 0);
+            char k;
+            if (s < 0) die("accept");
+            if (read(s, &k, 1) == 1) {
+                p[5] = k;
+                if (write(s, "ok\n", 3) != 3) die("answer");
+            }
+            close(s);
+        }
     }
     // For the debugger: a byte that another process's write changes, seen at wait4.
     if (!strcmp(mode, "where_child")) {
