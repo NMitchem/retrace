@@ -279,6 +279,8 @@ impl SharedMap {
     /// Reads the file under the mapping into `scratch`, after moving `extent` past any pages the file has grown by.
     fn read_file(&mut self) { self.read_file_from(self.host as u64) }
 
+    /// `base` may be a frozen copy taken a moment ago while the size is asked now: a file that grew in between is read with zeros in its new pages, and the next
+    /// comparison takes their bytes.
     fn read_file_from(&mut self, base: u64) {
         let mut probe = [0u8; 1];
         while self.checked() < self.len && self.read(self.checked() as usize, &mut probe) {

@@ -74,7 +74,7 @@ it sees the other's bytes from its next system call on, or stops at a [wall](wal
   half, the recording can hold a mixture of the two.
 - Between 2 system calls the order of the program's stores isn't kept: they go out from the end of the file to its
   start. Another program that reads a header before what it counts is right. One that watches a flag lying behind its
-  data, or in another file, without a lock, can see the flag first. A 16-byte number can arrive as 2 halves of 8.
+  data, or in another file, without a lock, can see the flag first. A 16-byte number can arrive as 2 halves of 8, and so can an 8-byte number that does not lie at a multiple of 8.
 - A program that watches the memory in a loop with no system call in it doesn't see the change.
 - What the program is given of another process's changes stood in the file at one moment. Of a file retrace takes a
   frozen copy; of a shared memory object it reads until 2 reads in a row agree.

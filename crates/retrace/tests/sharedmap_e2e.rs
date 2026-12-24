@@ -306,13 +306,21 @@ fn a_print_to_the_mapped_file_shows_in_the_mapping() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Ctrl-C reaches the child even where this test was started with SIGINT ignored (a script's `&`), which a child inherits: without this the rows that send it would
+/// wait for ever.
+fn interruptible(c: &mut std::process::Command) -> &mut std::process::Command {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: `signal` is async-signal-safe, and this runs in the child between fork and exec.
+    unsafe { c.pre_exec(|| { libc::signal(libc::SIGINT, libc::SIG_DFL); Ok(()) }) }
+}
+
 /// A server stopped with Ctrl-C has what it answered for in its file, though the mapping is too large to be written at every call.
 #[test]
 fn a_server_stopped_by_an_interrupt_has_its_store_on_disk() {
     use std::io::{BufRead, Read, Write};
     let d = scratch("server");
     let (file, trace) = (d.join("record.bin"), d.join("t.bin"));
-    let mut child = std::process::Command::new(util::bin()).args(["record", "-o", &s(&trace), retrace_guest::SHAREDMAP_DYN, "server", &s(&file)])
+    let mut child = interruptible(&mut std::process::Command::new(util::bin())).args(["record", "-o", &s(&trace), retrace_guest::SHAREDMAP_DYN, "server", &s(&file)])
         .env_clear().stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn().expect("record");
     let mut port = String::new();
     std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut port).expect("the port");
@@ -545,7 +553,7 @@ fn started(mode: &str, d: &Path, args: &[&str]) -> (std::process::Child, std::io
     use std::io::BufRead;
     use std::process::Stdio;
     let (file, trace) = (d.join("record.bin"), d.join("t.bin"));
-    let mut child = std::process::Command::new(util::bin()).args(["record", "-o", &s(&trace), retrace_guest::SHAREDMAP_DYN, mode, &s(&file)]).args(args)
+    let mut child = interruptible(&mut std::process::Command::new(util::bin())).args(["record", "-o", &s(&trace), retrace_guest::SHAREDMAP_DYN, mode, &s(&file)]).args(args)
         .env_clear().stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().expect("record");
     let mut lines = std::io::BufReader::new(child.stdout.take().unwrap());
     let mut got = String::new();
