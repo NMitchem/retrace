@@ -202,7 +202,7 @@ stops where they were made and says so. An integer's digits are looked up in a t
 the chase ends at that read, in `core::fmt`, and says `no earlier write to it: it holds what it held when the
 program started`. A float's digits, or any value made by arithmetic, are computed: the chase ends at the store
 of the computed byte (for a float, in `core::num::flt2dec`, called from `core::fmt`). In `--json` the crossings are `origin.via`, one entry for each connection, and `origin.last_write` is the
-last writer found beyond them.
+last writer found beyond them; its `whole` is `false` if it wrote only some of the bits that were followed.
 
 The length is the size of the left side's type, which the assert line or the field's declaration
 gives: 1 for `u8`, `i8` or `bool`, 2 for `u16` or `i16`, 4 for `u32`, `i32`, `f32` or `char`, and 8 for

@@ -22,6 +22,13 @@ fn explained(program: &str, args: &[&str]) -> (String, serde_json::Value) {
 fn said_of(program: &str, args: &[&str]) -> (String, serde_json::Value) {
     let (run, trace) = util::record_dynamic_args(program, args);
     assert_eq!(run.code, 101, "the assert fails: {}", run.stderr);
+    let said = said_in(&trace);
+    std::fs::remove_file(&trace).unwrap();
+    said
+}
+
+/// What `explain` says of the recording `trace`, as `said_of` has it.
+fn said_in(trace: &std::path::Path) -> (String, serde_json::Value) {
     let debug = |extra: &[&str]| {
         let mut args = vec!["debug", trace.to_str().unwrap()];
         args.extend_from_slice(extra);
@@ -31,7 +38,6 @@ fn said_of(program: &str, args: &[&str]) -> (String, serde_json::Value) {
     };
     let text = debug(&["--script", "explain"]);
     let json: serde_json::Value = serde_json::from_str(debug(&["--json", "--script", "explain"]).lines().next().unwrap()).unwrap();
-    std::fs::remove_file(&trace).unwrap();
     (text, json["panics"][0]["operand"].clone())
 }
 
@@ -328,6 +334,153 @@ fn a_number_of_three_bytes_that_came_through_a_socket_is_followed_to_its_sender(
         let (text, _) = said_of(program, &["masked", "70001"]);
         assert!(text.contains("received from ") && says(&text, "copied by beside::set_colour ", "COLOUR"), "{program}\n{text}");
         assert!(text.contains("parsed from the text \"70001\"") && !text.contains("could not follow it further"), "{program}\n{text}");
+    }
+}
+
+/// A number that lies across a multiple of 8 is more than one watchpoint can hold, so its last write is looked for in two pieces. Of one whose halves two lines
+/// wrote, the upper first, the store that was named had the place of one and the bytes of the other: `put_lower, to the high 2 of the 4 bytes of the number`, and
+/// the low two were the line's that had filled the buffer before.
+#[test]
+fn of_a_number_across_two_words_each_half_is_named_with_the_line_that_wrote_it() {
+    for program in BUILDS {
+        for at in ["5", "6", "7"] {
+            let (text, _) = said_of(program, &["astride", at, "305419896"]);
+            assert!(names(&text, "PUT_LOWER") && !names(&text, "BLANK"), "{program} at {at}\n{text}");
+            // Without optimisation each byte is stored by itself, the second one last. It was said to be the high byte, which the other line wrote.
+            assert!(program == retrace_guest::BESIDE_O || text.contains(", to byte 1 of the 4 bytes of the number"), "{program} at {at}\n{text}");
+            // At 5 and 7 one of the halves lies across the two words too.
+            if at != "6" || program != retrace_guest::BESIDE_O { continue; }
+            let lines: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("retrace:")).map(str::trim).collect();
+            let last = lines.iter().position(|l| l.starts_with("last write: beside::put_lower ")).unwrap_or_else(|| panic!("{program} at {at}\n{text}"));
+            assert!(lines[last].ends_with(", to the low 2 of the 4 bytes of the number"), "{program} at {at}\n{text}");
+            assert!(lines[last + 1].starts_with("the high 2 bytes were last written by beside::put_upper at "), "{program} at {at}\n{text}");
+        }
+    }
+}
+
+/// The three bytes of a packet's length, where the packet starts six bytes into its buffer. One line writes them, in the optimised build with two stores, the third
+/// byte first. The later one was named with that third byte, and for the other two the function of `malloc` that had used the memory before.
+#[test]
+fn of_a_number_of_three_bytes_across_two_words_only_its_own_line_is_named() {
+    for program in BUILDS {
+        for above in ["0", "5"] {
+            let (text, _) = said_of(program, &["packetat", "6", "70001", above]);
+            assert!(names(&text, "PUT_THREE") && !names(&text, "PUT_SEQ"), "{program} {above}\n{text}");
+            let by = if program == retrace_guest::BESIDE_O { " last written by beside::put_three at " } else { " last written by _platform_memmove " };
+            assert!(text.lines().filter(|l| l.contains(" last written by ")).all(|l| l.contains(by)), "{program} {above}\n{text}");
+        }
+    }
+}
+
+/// A number that lies at an odd place in the buffer it was received in is looked for with what lies before it, as many bytes as a watchpoint holds. Where it was sent
+/// from was taken to be where that was. Mostly the bytes there are not the number's, and there was no answer. Where they are the same, the line that stored the tag
+/// before it was named.
+#[test]
+fn a_number_received_at_an_odd_place_was_sent_from_its_own_place() {
+    for program in BUILDS {
+        for (number, tag) in [("305419896", "2"), ("16843009", "1")] {
+            let (text, _) = said_of(program, &["tagged", number, tag]);
+            assert!(text.contains("received from ") && names(&text, "PUT_NUMBER") && !names(&text, "PUT_TAG"), "{program} {number} {tag}\n{text}");
+        }
+    }
+}
+
+/// The length of a packet was sent with the packet's number above it, which another line had stored after it. That line wrote nothing of the length. It was named for
+/// it where the number is 0, with the length as `value after`, and with a 5 there was no answer. The same of a pipe, and of a relay between two sockets.
+#[test]
+fn a_number_of_three_bytes_that_was_sent_was_not_written_by_the_line_that_stored_the_byte_above_it() {
+    for program in BUILDS {
+        for (mode, above, sends) in [("packetsent", "0", 1), ("packetsent", "5", 1), ("packetpiped", "0", 1), ("packetrelayed", "0", 2)] {
+            let (text, _) = said_of(program, &[mode, "70001", above]);
+            assert!(!names(&text, "PUT_SEQ"), "{program} {mode} {above}\n{text}");
+            assert_eq!(text.matches("received from ").count(), sends, "{program} {mode} {above}\n{text}");
+            assert!(names(&text, "PUT_THREE"), "{program} {mode} {above}\n{text}");
+        }
+    }
+}
+
+/// The same where another program sent it, whose own recording says who wrote it.
+#[test]
+fn a_number_of_three_bytes_that_another_program_sent_was_not_written_by_the_line_that_stored_the_byte_above_it() {
+    for (i, program) in BUILDS.into_iter().enumerate() {
+        for above in ["0", "5"] {
+            let dir = std::env::temp_dir().join(format!("retrace-beside-{}-{i}-{above}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let trace = dir.join("root.retrace");
+            let run = util::run_bounded(util::bin(), &["record", "--children", "-o", trace.to_str().unwrap(), program, "packetfrom", "70001", above], &[], 300);
+            assert_eq!(run.code, Some(101), "the assert fails: {}", run.stderr);
+            let (text, _) = said_in(&trace);
+            assert!(text.contains("in that recording: sent by ") && !names(&text, "PUT_SEQ"), "{program} {above}\n{text}");
+            assert!(names(&text, "PUT_THREE"), "{program} {above}\n{text}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+}
+
+/// A header's word has a field in some of its bits, and one line stored the word, which without optimisation a copy of the library's does in pieces. After a send the
+/// last piece that has some of the field was no longer named: `could not follow it further: the store does not cover the value` was all that was said.
+#[test]
+fn some_bits_of_a_word_that_was_sent_name_the_line_that_stored_the_word() {
+    for program in BUILDS {
+        let (text, _) = said_of(program, &["fieldsent", "3021"]);
+        assert!(text.contains("3021 is bits 4 to 15 of 48341") && text.contains("received from "), "{program}\n{text}");
+        assert!(names(&text, "PUT_FIELD") && !names(&text, "BLANK"), "{program}\n{text}");
+    }
+}
+
+/// The same where another program sent it.
+#[test]
+fn some_bits_of_a_word_that_another_program_sent_name_the_line_that_stored_the_word() {
+    for (i, program) in BUILDS.into_iter().enumerate() {
+        let dir = std::env::temp_dir().join(format!("retrace-field-{}-{i}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let trace = dir.join("root.retrace");
+        let run = util::run_bounded(util::bin(), &["record", "--children", "-o", trace.to_str().unwrap(), program, "fieldfrom", "3021"], &[], 300);
+        assert_eq!(run.code, Some(101), "the assert fails: {}", run.stderr);
+        let (text, _) = said_in(&trace);
+        assert!(text.contains("3021 is bits 4 to 15 of 48341") && text.contains("in that recording: sent by "), "{program}\n{text}");
+        assert!(names(&text, "PUT_FIELD") && !names(&text, "BLANK"), "{program}\n{text}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// Four bytes that a file was read into were sent from an odd place, where no watchpoint holds them, and the operand lies in the receive buffer. Only the first of them was
+/// asked about, and nothing said so, as the read of the file is the last write either way.
+#[test]
+fn where_only_the_first_byte_of_what_was_sent_is_followed_that_is_said() {
+    for program in BUILDS {
+        let (text, _) = said_of(program, &["filed", "3021"]);
+        assert!(text.contains("received from ") && text.contains("following the first byte of the 4") && text.contains("last write: syscall read "), "{program}\n{text}");
+    }
+}
+
+/// Two writes made that field, each a byte of it, and the header was sent. The last of them was named, and nothing said that it wrote only some of the field. That the
+/// store does not cover the value is not said of the line that copied all of the word.
+#[test]
+fn a_write_of_only_some_bits_of_what_was_sent_is_said_to_be_one() {
+    const WHY: &str = "could not follow it further: the store does not cover the value";
+    for program in BUILDS {
+        let (text, _) = said_of(program, &["fieldbytes", "3021"]);
+        assert!(says(&text, "last write: ", "FIELD_HIGH") && text.contains(WHY), "{program}\n{text}");
+        let (text, _) = said_of(program, &["fieldread", "3021"]);
+        assert!(text.contains("last write: syscall read ") && text.contains(WHY), "{program}\n{text}");
+        let (text, _) = said_of(program, &["fieldcopied", "3021"]);
+        assert!(says(&text, "last write: ", "COPY_WORD") && !text.contains(WHY), "{program}\n{text}");
+    }
+}
+
+/// A number whose halves two lines wrote, and that was sent as one. The line that wrote the upper half was named as if it had written the number.
+#[test]
+fn a_number_that_was_sent_after_two_lines_wrote_it_names_both() {
+    for program in BUILDS {
+        for (numbers, value) in [(["4", "0", "0"], "5"), (["4", "1", "0"], "4294967301")] {
+            let (text, origin) = explained(program, &[&["halvessent"], &numbers[..]].concat());
+            assert!(text.contains("received from ") && origin["stopped"] == "it was written in parts", "{program} {value}\n{text}");
+            let store = |lw: &serde_json::Value| (lw["line"].as_u64(), lw["part"]["bytes"].clone());
+            let last = &origin["last_write"];
+            assert_eq!(store(last), (Some(marker_line("SET_HIGH")), serde_json::json!([4, 5, 6, 7])), "{program} {value}\n{text}");
+            assert_eq!(store(&last["rest"]), (Some(marker_line("SET_LOW")), serde_json::json!([0, 1, 2, 3])), "{program} {value}\n{text}");
+        }
     }
 }
 

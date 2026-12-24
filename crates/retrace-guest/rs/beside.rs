@@ -30,6 +30,11 @@
 //! - `packet`: the length of a packet, three bytes that another line's number follows, is read with that one as four and masked. `pixel`: the same of the colour of
 //!   a pixel, that is stored as four bytes before the fourth is stored again. `shifted`: the same, that two shifts take out of the word.
 //! - `masked`: a word that one line stored is sent through a socket, and its lower three bytes are written as text.
+//! - `astride`: a `u32` in a buffer of bytes, so many bytes in, that one line writes the upper half of and then another the lower. `packetat`: the `packet`, so many
+//!   bytes into its buffer, is copied before it is read.
+//! - `tagged`: a `u32` is sent with a tag of one byte before it, that another line stored after it, and lies one byte into the buffer it is received in.
+//! - `packetsent`, `packetpiped`, `packetrelayed`: the `packet` goes through a socket, a pipe, or two sockets with a buffer between them, after which it is copied
+//!   before it is read. `packetfrom`: another program sends it, which is this one with `packetto`. `halvessent`: the `halves` go through a socket.
 //! - `parent`: the id of the parent process, which nothing in the program made. `early`, `made`: the same, and a product, each kept in a variable
 //!   before the assert.
 //! - `got`: the second of the `pair`, that a function takes out of the register and returns; `gotzero`: the same after another function has set it to 0.
@@ -201,6 +206,10 @@ fn turned(b: &[u8]) -> String {
 
 #[repr(C, align(8))]
 struct Halves([u32; 2]);
+
+impl Halves {
+    fn bytes(&mut self) -> &mut [u8; 8] { unsafe { &mut *(self as *mut Halves as *mut [u8; 8]) } }
+}
 
 #[inline(never)]
 fn set_low(p: &mut Halves, v: &[u32]) {
@@ -385,6 +394,118 @@ fn put_len(to: &mut Vec<u8>, n: u32) {
 #[inline(never)]
 fn put_seq(to: &mut Vec<u8>, n: u8) {
     to.push(n); // PUT_SEQ
+}
+
+#[inline(never)]
+fn put_three(to: &mut Vec<u8>, n: u32) {
+    to.extend_from_slice(&n.to_le_bytes()[..3]); // PUT_THREE
+}
+
+#[inline(never)]
+fn blank(to: &mut [u8]) {
+    for b in to { *b = 3; } // BLANK
+}
+
+#[inline(never)]
+fn put_upper(to: &mut [u8], n: u32) {
+    to[2..4].copy_from_slice(&((n >> 16) as u16).to_le_bytes()); // PUT_UPPER
+}
+
+#[inline(never)]
+fn put_lower(to: &mut [u8], n: u32) {
+    to[..2].copy_from_slice(&(n as u16).to_le_bytes()); // PUT_LOWER
+}
+
+// Read as they lie: without optimisation `try_into` makes a copy of its own, in two parts.
+#[inline(never)]
+fn four(b: &[u8]) -> u32 {
+    assert!(b.len() >= 4);
+    unsafe { std::ptr::read_unaligned(b.as_ptr() as *const u32) }
+}
+
+// Each of these asserts is in a function of its own: the compiler makes one of two that are alike in one function, and that has the line of neither.
+#[inline(never)]
+fn four_is_wrong(b: &[u8]) { assert_eq!(four(b), 99) }
+
+#[inline(never)]
+fn eight_is_wrong(p: &Halves) { assert_eq!(whole(p), 99) }
+
+#[inline(never)]
+fn first_is_wrong(p: &Halves) { assert_eq!(p.0[0], 99) }
+
+#[inline(never)]
+fn length_is_wrong(b: &[u8]) { assert_eq!((four(b) & 0xff_ffff).to_string(), "99") }
+
+#[inline(never)]
+fn put_number(to: &mut [u8; 8], n: u32) {
+    to[4..].copy_from_slice(&n.to_le_bytes()); // PUT_NUMBER
+}
+
+#[inline(never)]
+fn put_tag(to: &mut [u8; 8], tag: u8) {
+    to[3] = tag; // PUT_TAG
+}
+
+#[inline(never)]
+fn send_packet(mut to: impl std::io::Write, n: u32, seq: u32) {
+    let mut b = Vec::with_capacity(16);
+    put_three(&mut b, n);
+    put_seq(&mut b, seq as u8);
+    b.extend_from_slice(b"data");
+    to.write_all(&b).unwrap()
+}
+
+#[inline(never)]
+fn receive_packet(mut from: impl std::io::Read, copy: bool, then: impl FnOnce()) {
+    let (mut p, mut q) = black_box((Colour([0; 4]), Colour([0; 4])));
+    from.read_exact(&mut p.0).unwrap();
+    then();
+    println!("read");
+    if copy { *black_box(&mut q.0) = *black_box(&p.0); println!("copied"); }
+    assert_eq!(colour(if copy { q.word() } else { p.word() }).to_string(), "99")
+}
+
+#[repr(C, align(8))]
+struct Header([u8; 16]);
+
+#[inline(never)]
+fn put_field(to: &mut [u8], n: u32) {
+    to[..4].copy_from_slice(&(n << 4 | 5).to_le_bytes()); // PUT_FIELD
+}
+
+#[inline(never)]
+fn put_field_by_bytes(to: &mut [u8], n: u32) {
+    to[0] = (n << 4 | 5) as u8;
+    black_box(&mut *to)[1] = (n >> 4) as u8; // FIELD_HIGH
+}
+
+#[inline(never)]
+fn copy_word(to: &mut u32, b: &[u8]) {
+    *to = four(b); // COPY_WORD
+}
+
+#[inline(never)]
+fn word_is_wrong(n: &u32) { assert_eq!(*n >> 4 & 0xfff, 99) }
+
+#[inline(never)]
+fn field_is_wrong(b: &[u8]) { assert_eq!(four(b) >> 4 & 0xfff, 99) }
+
+#[inline(never)]
+fn send_field(mut to: impl std::io::Write, n: u32) {
+    let mut h = black_box(Header([0; 16]));
+    blank(&mut h.0[..8]);
+    put_field(&mut h.0[8..], n);
+    blank(&mut h.0[12..]);
+    to.write_all(&h.0).unwrap()
+}
+
+#[inline(never)]
+fn receive_field(mut from: impl std::io::Read, then: impl FnOnce()) {
+    let mut h = black_box(Header([0; 16]));
+    from.read_exact(&mut h.0).unwrap();
+    then();
+    println!("read");
+    field_is_wrong(&black_box(&h).0[8..])
 }
 
 #[inline(never)]
@@ -621,6 +742,120 @@ fn main() {
             to.read_exact(&mut p.0).unwrap();
             println!("read");
             assert_eq!(colour(p.word()).to_string(), "99")
+        }
+        "astride" => {
+            let (at, mut b) = (v[0] as usize, vec![0; 32]);
+            blank(&mut b);
+            println!("blank");
+            put_upper(&mut b[at..], v[1]);
+            put_lower(&mut b[at..], v[1]);
+            println!("put");
+            four_is_wrong(&black_box(b)[at..])
+        }
+        "packetat" => {
+            let (at, mut b) = (v[0] as usize, Vec::with_capacity(32));
+            b.resize(at, 3);
+            put_three(&mut b, v[1]);
+            put_seq(&mut b, v[2] as u8);
+            b.extend([0; 12]);
+            println!("put");
+            let b = black_box(&b[at..]).to_vec();
+            println!("copied");
+            length_is_wrong(&black_box(b))
+        }
+        "tagged" => {
+            use std::io::{Read, Write};
+            #[repr(C, align(8))]
+            struct Record([u8; 8]);
+            let (mut to, mut from) = std::os::unix::net::UnixStream::pair().unwrap();
+            let (mut a, mut b) = black_box((Record([0; 8]), Record([0; 8])));
+            put_number(&mut a.0, v[0]);
+            put_tag(&mut a.0, v[1] as u8);
+            to.write_all(&a.0[3..]).unwrap();
+            from.read_exact(&mut b.0[..5]).unwrap();
+            println!("read");
+            four_is_wrong(&black_box(&b.0)[1..])
+        }
+        "filed" => {
+            use std::io::{Read, Write};
+            let path = std::env::temp_dir().join(format!("beside-{}", std::process::id()));
+            let mut a = black_box(Header([0; 16]));
+            put_field(&mut a.0, v[0]);
+            std::fs::write(&path, &a.0[..4]).unwrap();
+            let (mut to, mut from) = std::os::unix::net::UnixStream::pair().unwrap();
+            let (mut b, mut p) = black_box((Header([0; 16]), Halves([0; 2])));
+            std::fs::File::open(&path).unwrap().read_exact(&mut b.0[5..9]).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            to.write_all(&b.0[5..9]).unwrap();
+            from.read_exact(&mut p.bytes()[..4]).unwrap();
+            println!("read");
+            first_is_wrong(black_box(&p))
+        }
+        "packetsent" => { let (to, from) = std::os::unix::net::UnixStream::pair().unwrap(); send_packet(to, v[0], v[1]); receive_packet(from, false, || ()) }
+        "packetpiped" => { let (from, to) = std::io::pipe().unwrap(); send_packet(to, v[0], v[1]); receive_packet(from, false, || ()) }
+        "packetrelayed" => {
+            use std::io::{Read, Write};
+            let ((to, mut by), (mut on, from)) = (std::os::unix::net::UnixStream::pair().unwrap(), std::os::unix::net::UnixStream::pair().unwrap());
+            send_packet(to, v[0], v[1]);
+            let mut b = black_box([0; 8]);
+            by.read_exact(&mut b).unwrap();
+            on.write_all(&b).unwrap();
+            receive_packet(from, true, || ())
+        }
+        "packetfrom" => {
+            let here = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let args: Vec<String> = std::iter::once(u32::from(here.local_addr().unwrap().port())).chain(v.iter().cloned()).map(|n| n.to_string()).collect();
+            let mut other = std::process::Command::new(std::env::current_exe().unwrap()).arg("packetto").args(&args).spawn().unwrap();
+            receive_packet(here.accept().unwrap().0, false, || assert!(other.wait().unwrap().success()))
+        }
+        "packetto" => send_packet(std::net::TcpStream::connect(("127.0.0.1", v[0] as u16)).unwrap(), v[1], v[2]),
+        "fieldsent" => { let (to, from) = std::os::unix::net::UnixStream::pair().unwrap(); send_field(to, v[0]); receive_field(from, || ()) }
+        "fieldbytes" => {
+            use std::io::Write;
+            let (mut to, from) = std::os::unix::net::UnixStream::pair().unwrap();
+            let mut h = black_box(Header([0; 16]));
+            put_field_by_bytes(&mut h.0[8..], v[0]);
+            to.write_all(&h.0).unwrap();
+            receive_field(from, || ())
+        }
+        "fieldread" => {
+            use std::io::{Read, Write};
+            let path = std::env::temp_dir().join(format!("beside-{}", std::process::id()));
+            std::fs::write(&path, (v[0] << 4 | 5).to_le_bytes()).unwrap();
+            let mut file = std::fs::File::open(&path).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            let (mut to, from) = std::os::unix::net::UnixStream::pair().unwrap();
+            // Not on the stack: a call is recorded as writing whole words, counted from what any argument register points at, a leftover one too.
+            let mut h = black_box(Box::new(Header([0; 16])));
+            for i in 8..10 { file.read_exact(&mut h.0[i..i + 1]).unwrap(); }
+            to.write_all(&h.0).unwrap();
+            receive_field(from, || ())
+        }
+        "fieldcopied" => {
+            let (mut h, mut word) = black_box((Header([0; 16]), 0));
+            put_field_by_bytes(&mut h.0[8..], v[0]);
+            copy_word(&mut word, &h.0[8..]);
+            println!("copied");
+            word_is_wrong(&word)
+        }
+        "fieldfrom" => {
+            let here = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let args = [here.local_addr().unwrap().port().to_string(), v[0].to_string()];
+            let mut other = std::process::Command::new(std::env::current_exe().unwrap()).arg("fieldto").args(&args).spawn().unwrap();
+            receive_field(here.accept().unwrap().0, || assert!(other.wait().unwrap().success()))
+        }
+        "fieldto" => send_field(std::net::TcpStream::connect(("127.0.0.1", v[0] as u16)).unwrap(), v[1]),
+        "halvessent" => {
+            use std::io::{Read, Write};
+            let (mut to, mut from) = std::os::unix::net::UnixStream::pair().unwrap();
+            let mut p = black_box(Halves([7; 2]));
+            set_low(&mut p, &v);
+            set_high(&mut p, &v);
+            to.write_all(p.bytes()).unwrap();
+            let mut q = black_box(Halves([0; 2]));
+            from.read_exact(q.bytes()).unwrap();
+            println!("read");
+            eight_is_wrong(black_box(&q))
         }
         "parent" => assert_eq!(unsafe { getppid() }, 0), // PARENT
         "early" | "made" => early(&mode, &v),

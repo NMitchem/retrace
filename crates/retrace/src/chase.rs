@@ -15,7 +15,7 @@ mod held;
 use held::{Kept, MAY_NOT_BE};
 #[path = "writer.rs"]
 mod writer;
-use writer::{of_the_low, part_of, rest_of, IN_PARTS, NOT_COVERED};
+use writer::{first_of, of_the_low, part_of, rest_of, IN_PARTS, NOT_COVERED};
 use crate::explain::Spot;
 
 /// How many instructions back `explain` follows a value before it gives up on the window.
@@ -227,15 +227,12 @@ fn address_of(j: &J, key: &str) -> Option<u64> {
     crate::explain::get_str(j, key).and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok())
 }
 
-/// Whether `last-write` looked for the `size` bytes that `sent` sent as one: it follows only the first where they are not one run of one send, or lay where no
-/// watchpoint can hold them all.
+/// Whether the `size` bytes that `sent` sent are followed as one: only the first is where they are not one run of one send, or lay where no watchpoint can hold
+/// them all. Three bytes, and five to seven, no watchpoint holds anywhere: they are what a number has of a word, and are looked for in pieces.
 fn sent_together(sent: &J, size: u64) -> bool {
-    let fits = |at| check_watch_len(size).is_ok() && check_watch_align(at, size).is_ok();
+    let fits = |at| matches!(size, 3 | 5..=7) || check_watch_len(size).is_ok() && check_watch_align(at, size).is_ok();
     get_of(sent, "whole") != Some(&J::Bool(false)) && address_of(sent, "source_address").is_none_or(fits)
 }
-
-/// `read`, a read of bytes that the program sent, for a value of `size` bytes of which only the first is followed on.
-fn first_of(read: J, size: u64) -> J { J::Obj(overlay(match read { J::Obj(v) => v, _ => Vec::new() }, vec![("first_byte_of", J::UInt(size))])) }
 
 /// That only the first of the bytes that `sent` sent is followed, `of` of them where it is known how many the value has. Nothing where all of them are.
 fn follows_the_first(sent: &J, of: Option<u64>) -> Option<String> {
@@ -488,6 +485,13 @@ fn cross<W: Write>(visit: &mut Visit, x: &Crossing, read: J, lw: &J, reached: &B
     if let (Ok(()), Some(sl)) = (&entered, get_of(lw, "sender_last_write")) {
         if let Err(why) = visit.here().held_at_send(&x.sent, sl, followed.bytes()) { went.stop(why, out)?; return Ok(None); }
     }
+    let (mut held, mut less) = (followed.bytes(), None);
+    let asked = match entered {
+        Ok(()) => visit.here().across_send(lw.clone(), &mut held, &mut less),
+        Err(_) if !sent_together(&x.sent, held.bytes.len() as u64) => Ok((first_of(lw.clone(), &mut held, &mut less), None)),
+        Err(_) => Ok((lw.clone(), None)),
+    };
+    followed.only(less);
     let call = get_of(&x.sent, "syscall");
     let name = call.and_then(|s| get_str(s, "name")).unwrap_or("a send");
     let num = call.and_then(|s| crate::explain::get_u64(s, "number")).map_or(String::new(), |n| format!(" ({n})"));
@@ -495,7 +499,7 @@ fn cross<W: Write>(visit: &mut Visit, x: &Crossing, read: J, lw: &J, reached: &B
     let mut text = format!("in that recording: sent by {name}{num} on thread {thread}, ({}, {})", x.send_at.0, x.send_at.1);
     if let Some(at) = program_line(&x.sent) { text += &format!(" at {at}"); }
     line(out, format_args!("retrace:   {text}"))?;
-    let first = (!sent_together(&x.sent, followed.size())).then(|| followed.size());
+    let first = asked.as_ref().ok().and_then(|(lw, _)| crate::explain::get_u64(lw, "first_byte_of"));
     if let Some(first) = first.and_then(|size| follows_the_first(&x.sent, Some(size))) { line(out, format_args!("retrace:     {first}"))?; }
     went.crossings += 1;
     let mut step = vec![
@@ -508,9 +512,8 @@ fn cross<W: Write>(visit: &mut Visit, x: &Crossing, read: J, lw: &J, reached: &B
     ];
     step.extend(first.map(|size| ("first_byte_of", J::UInt(size))));
     went.steps.push(J::Obj(step));
-    if first.is_some() { followed.only(Some(Less::First)); }
-    let follow = followed.size();
-    let Some(sl) = get_of(lw, "sender_last_write").cloned().filter(|s| *s != J::Null) else {
+    let (lw, parts) = match asked { Ok(asked) => asked, Err(why) => { went.stop(why, out)?; return Ok(None); } };
+    let Some(sl) = get_of(&lw, "sender_last_write").cloned().filter(|s| *s != J::Null) else {
         went.stop("the other program's last write to the bytes it sent is not known".into(), out)?;
         return Ok(None);
     };
@@ -534,17 +537,16 @@ fn cross<W: Write>(visit: &mut Visit, x: &Crossing, read: J, lw: &J, reached: &B
         // The recording was found good when the send was; a search in it that fails now is retrace's fault, as it is in the store branch, unless it is the
         // budget that has run out.
         let here = visit.here();
-        let asked = here.park_before_event(x.send_at.0 as usize)
-            .and_then(|()| here.cmd_last_write(&Operand::Addr(x.source), Some(follow), &mut std::io::sink()));
+        let asked = here.park_before_event(x.send_at.0 as usize).and_then(|()| here.last_to((here.n, here.k), x.source, followed.bytes()));
         let asked = match asked {
-            Ok(asked) => asked,
+            Ok((asked, _)) => asked,
             Err(e) if e.starts_with(TOO_FAR) => { went.stop(e, out)?; return Ok(None); }
             Err(e) => return Err(format!("following a relayed send into {}: {e}", x.recording.display())),
         };
-        Origin::at(x.source, J::Obj(overlay(here.state_fields(), asked)))
+        Origin::at(x.source, asked)
     } else {
         // A file read, a write the index lacks, no earlier write: the leg is that write, as `explain` ends a chase at one today.
-        Origin::at(x.source, sl)
+        Origin { stopped: parts, ..Origin::at(x.source, sl) }
     }))
 }
 
@@ -857,23 +859,12 @@ impl Exec {
                             None => Chase::Computed { pos: (at.0 as u64, k0 + i as u64), by: None, point: stored },
                         };
                     }
-                    if whole < size { (size, held, less) = (whole, held.first(whole as usize), Some(Less::Whole(whole))); }
+                    if whole < size { (held, less) = (held.first(whole as usize), Some(Less::Whole(whole))); }
                     let load = self.chase_loc(steps[i].pc);
-                    let mut found = self.last_to((at.0, k0 + i as u64), from, held);
-                    // A store to what can lie above the number did not write it, where nothing says how many of the bytes are its own: the last write to fewer that
-                    // hold it is looked for then.
-                    let (read, mut later) = (size, None);
-                    for fewer in held.fewer() {
-                        let Ok((lw, Some(_))) = &found else { break };
-                        later = later.or(position_of(lw));
-                        (size, held, less) = (fewer, held.first(fewer as usize), Some(Less::Whole(fewer)));
-                        found = self.last_to((at.0, k0 + i as u64), from, held);
-                    }
-                    let found = found.and_then(|(lw, part)| match part {
-                        None => Ok((of_the_low(lw, later, size, read), None)),
-                        Some(part) => self.in_parts(lw, part, from, held)?.map(|lw| (lw, Some(IN_PARTS.to_string()))).ok_or_else(|| NOT_COVERED.into()),
-                    });
-                    let (mut lw, stopped) = match found { Ok(found) => found, Err(e) => return stuck(last, e) };
+                    let there = (at.0, k0 + i as u64);
+                    let found = self.last_to(there, from, held).and_then(|found| self.all_of(there, from, found, &mut held, &mut less));
+                    let (mut lw, mut stopped) = match found { Ok(found) => found, Err(e) => return stuck(last, e) };
+                    size = held.bytes.len() as u64;
                     if let Err(why) = self.holds(&lw, held) { return stuck(last, why); }
                     // M65 D9: a byte a read took from a stream the program wrote is followed across to the send's buffer: the
                     // chase goes on from the store that filled it, as one more hop. A relay (the sender's own bytes were
@@ -881,19 +872,21 @@ impl Exec {
                     let mut crossed: Vec<J> = Vec::new();
                     let mut src = from;
                     let mut relays = 0;
-                    while get_of(&lw, "kind") == Some(&J::Str("received".into())) {
+                    while stopped.is_none() && get_of(&lw, "kind") == Some(&J::Str("received".into())) {
+                        let parts;
+                        (lw, parts) = match self.across_send(lw.clone(), &mut held, &mut less) {
+                            Ok(asked) => asked,
+                            // Who wrote the number there is not known, and that it was sent from there is.
+                            Err(why) => { (lw, stopped) = (without(&lw, "sender_last_write"), Some(why)); break; }
+                        };
+                        size = held.bytes.len() as u64;
                         let Some(sl) = get_of(&lw, "sender_last_write").cloned() else { break };
-                        // The search for that write was for the first byte where the others were not sent with it.
-                        if size > 1 && get_of(&lw, "sent").is_some_and(|sent| !sent_together(sent, size)) {
-                            lw = first_of(lw, size);
-                            (size, held, less) = (1, held.first(1), Some(Less::First));
-                        }
                         let entry = |lw: &J| J::Obj(vec![("address", hex(from)), ("load", load.clone()), ("last_write", without(lw, "sender_last_write"))]);
                         let source = get_of(&lw, "sent").and_then(|s| crate::explain::get_str(s, "source_address"))
                             .and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok());
                         match (get_of(&sl, "kind"), source) {
-                            (Some(J::Str(k)), Some(source)) if k == "store" => { seen.extend(sent_from(&lw)); crossed.push(entry(&lw)); src = source; lw = sl; break; }
-                            (Some(J::Str(k)), _) if k == "received" && hop + relays < CHASE_HOPS => {
+                            (Some(J::Str(k)), Some(source)) if k == "store" => { seen.extend(sent_from(&lw)); crossed.push(entry(&lw)); src = source; (lw, stopped) = (sl, parts); break; }
+                            (Some(J::Str(k)), _) if k == "received" && parts.is_none() && hop + relays < CHASE_HOPS => {
                                 relays += 1;
                                 crossed.push(entry(&lw));
                                 match self.relay(&sl, size) {
@@ -906,7 +899,7 @@ impl Exec {
                                     Err(e) => return Chase::Bug(format!("following a relayed send: {e}")),
                                 }
                             }
-                            _ => break,
+                            _ => { stopped = parts; break; }
                         }
                     }
                     let next = match (get_of(&lw, "found"), get_of(&lw, "kind")) {
@@ -968,27 +961,32 @@ impl Exec {
         let held = held.into();
         use crate::explain::{get_str, get_u64};
         if get_str(lw, "kind") != Some("received") { return None; }
-        let sl = get_of(lw, "sender_last_write").cloned()?;
         let src = get_of(lw, "sent").and_then(|s| address_of(s, "source_address"))?;
-        if get_str(&sl, "kind") != Some("store") { return None; }
+        let before = get_of(lw, "sender_last_write")?;
+        let (mut held, mut less) = (held, None);
+        let (from, parts) = match self.across_send(lw.clone(), &mut held, &mut less) {
+            Ok(asked) => asked,
+            Err(why) => return Some(Chase::Origin(Origin { stopped: Some(why), less, ..Origin::at(addr, without(lw, "sender_last_write")) })),
+        };
+        let sl = get_of(&from, "sender_last_write").cloned()?;
+        // A write that is no store is where the leg ends, as `lw` has it already, but not that only some of the bytes were asked about.
+        if get_str(&sl, "kind") != Some("store") { return (sl != *before || less.is_some()).then(|| Chase::Origin(Origin { stopped: parts, less, ..Origin::at(addr, from) })); }
         let (n, k) = position_of(&sl).unwrap_or((1, 0));
         let th = get_u64(&sl, "thread").unwrap_or(0) as u32;
         let sender_copy = crate::explain::own_copy(&sl);
-        let first = held.bytes.len() > 1 && get_of(lw, "sent").is_some_and(|sent| !sent_together(sent, held.bytes.len() as u64));
-        let read = without(lw, "sender_last_write");
-        let entry = J::Obj(vec![("address", hex(addr)), ("load", J::Null), ("last_write", if first { first_of(read, held.bytes.len() as u64) } else { read })]);
-        let (held, less) = if first { (held.first(1), Some(Less::First)) } else { (held, None) };
+        let entry = J::Obj(vec![("address", hex(addr)), ("load", J::Null), ("last_write", without(&from, "sender_last_write"))]);
+        if parts.is_some() { return Some(Chase::Origin(Origin { via: vec![entry], stopped: parts, less, ..Origin::at(src, sl) })); }
         Some(match self.chase_value(n as usize, k, th, src, held, 1) {
             Chase::Origin(mut o) => {
-                o.less = less.or(o.less);
+                o.less = o.less.or(less);
                 o.via.insert(0, entry);
                 o.seen.splice(0..0, sent_from(lw));
                 for c in &mut o.copies { c.0 += 1; }
                 if let Some(c) = sender_copy { o.copies.insert(0, (1, c)); }
                 Chase::Origin(o)
             }
-            Chase::Computed { by, point, .. } => Chase::Origin(Origin { via: vec![entry], less: less.or(held.less(point.size)), point: Some(point), ..Origin::at(src, with_computed(sl, by.as_ref())) }),
-            Chase::Stuck(why) => Chase::Origin(Origin { stopped: Some(why), ..Origin::at(addr, lw.clone()) }),
+            Chase::Computed { by, point, .. } => Chase::Origin(Origin { via: vec![entry], less: held.less(point.size).or(less), point: Some(point), ..Origin::at(src, with_computed(sl, by.as_ref())) }),
+            Chase::Stuck(why) => Chase::Origin(Origin { stopped: Some(why), less, ..Origin::at(addr, from) }),
             bug @ Chase::Bug(_) => bug,
         })
     }
@@ -1001,7 +999,7 @@ impl Exec {
         let nw = match get_of(sent, "position") { Some(J::Arr(p)) => match p[..] { [J::UInt(n), _] => n as usize, _ => 0 }, _ => 0 };
         let source = crate::explain::get_str(sent, "source_address").and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok())
             .ok_or("a send without its source address")?;
-        let size = if sent_together(sent, size) { size } else { 1 };
+        let size = if check_watch_len(size).is_ok() && sent_together(sent, size) { size } else { 1 };
         self.budget.borrow().may_search()?;
         self.park_before_event(nw)?;
         let was = std::mem::replace(&mut self.nested, true);
@@ -1665,8 +1663,12 @@ impl Budget {
 }
 
 /// Whether the line that says why the chase stopped is printed under a leg that ends at `lw`: where the last write has no source line to go by, and
-/// always where it was the budget, a place that did not hold the value or a number that was written in parts, which the reader has to be told of.
-fn says_why(why: &str, lw: &J) -> bool { why == MAY_NOT_BE || why == IN_PARTS || why.starts_with(TOO_FAR) || get_of(lw, "file").is_none_or(|f| *f == J::Null) }
+/// always where it was the budget, a place that did not hold the value or a number that was written in parts, which the reader has to be told of. That a store
+/// does not cover the value is said where it is `lw` that does not: it can be of one before it too, which is not named.
+fn says_why(why: &str, lw: &J) -> bool {
+    why == MAY_NOT_BE || why == IN_PARTS || why.starts_with(TOO_FAR) || get_of(lw, "file").is_none_or(|f| *f == J::Null)
+        || why == NOT_COVERED && get_of(lw, "whole") == Some(&J::Bool(false))
+}
 
 /// The windows and the budget over a recording: `longspin`, whose second landmark is 600,000 instructions.
 #[cfg(test)]
