@@ -386,7 +386,7 @@ impl<'a> Server<'a> {
             if let (Halt::Terminal(r), Some(named)) = (&h, &named) {
                 let cur = s.ex.sess().current_thread();
                 if !named.contains(&(cur + 1)) {
-                    let refused = named.iter().find_map(|&r_tid| s.ex.ended_before(r_tid - 1, &r.outcome, false).map(|why| (r_tid - 1, why)));
+                    let refused = named.iter().find_map(|&r_tid| s.ex.ended_before(r_tid - 1, &r.outcome, true).map(|why| (r_tid - 1, why)));
                     if let Some((t, why)) = refused { return Ok(s.stop(StopKind::Exception { signal: 5, text: why }, Some(t))); }
                 }
             }
