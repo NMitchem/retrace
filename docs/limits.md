@@ -72,6 +72,9 @@ it sees the other's bytes from its next system call on, or stops at a [wall](wal
 
 - When 2 processes change the same 8-byte number at the same moment without a lock, one its upper and one its lower
   half, the recording can hold a mixture of the two.
+- Between 2 system calls the order of the program's stores isn't kept: they go out from the end of the file to its
+  start. Another program that reads a header before what it counts is right. One that watches a flag lying behind its
+  data, or in another file, without a lock, can see the flag first. A 16-byte number can arrive as 2 halves of 8.
 - A program that watches the memory in a loop with no system call in it doesn't see the change.
 - What the program is given of another process's changes stood in the file at one moment. Of a file retrace takes a
   frozen copy; of a shared memory object it reads until 2 reads in a row agree.
@@ -85,14 +88,14 @@ it sees the other's bytes from its next system call on, or stops at a [wall](wal
   Larger ones are compared when the file's size or times move, which a `write`, `pwrite` or `ftruncate` by another
   process does at once.
 - Not seen: what another process stores through a mapping of its own into a large mapped file (more than 128 KiB),
-  unless that process is the program's own child, or the program has just taken or given up a lock and the mapping is
-  writable, and in both cases the mappings come to 16 MiB or less.
+  unless that process is the program's own child, or the program has just taken a lock, and in both cases the mappings
+  of files you can write come to 16 MiB or less.
 - Taking a lock beside writable mappings above 128 KiB makes retrace read them whole: about 0.13 ms a call beside
-  1 MiB, about 3 ms beside 16 MiB.
+  1 MiB, about 3 ms beside 16 MiB. A write to a file costs about 1.4 ms beside 16 MiB.
 - A read of a mapped page past the end of its file gives zeros, where natively it ends the program with SIGBUS.
 - A writable mapping of a descriptor opened for reading only succeeds, where natively it is EACCES.
 - Stored bytes of a large mapping reach the file when something could read them there (a `read`, `msync`, `munmap`,
-  a lock taken or given up, a message to another process), at most a tenth of a second or so after a system call, and when the run ends.
+  a lock taken or given up, a file created, renamed, removed or written, a message to another process), at most a tenth of a second or so after a system call, and when the run ends.
   Stopping retrace with Ctrl-C loses those of the last moment, and all of them if the program made no call since.
 - A shared memory object (`shm_open`) is followed when the program maps it writable. One it only reads keeps the bytes
   it had when mapped.

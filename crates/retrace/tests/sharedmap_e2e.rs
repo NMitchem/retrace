@@ -420,6 +420,21 @@ fn a_store_is_in_the_file_when_the_lock_is_given_up() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A program of its own reads, with no lock, what the recorded one stores: `writer`'s stores, looked at by `reader`, which counts the states that no store made.
+fn read_without_a_lock(writer: &str, reader: &str) {
+    let d = scratch(writer);
+    let (file, trace) = (d.join("record.bin"), d.join("t.bin"));
+    let mut beside = std::process::Command::new(retrace_guest::SHAREDMAP_DYN).args([reader, &s(&file)]).spawn().expect("the reader");
+    let rec = util::run_bounded(util::bin(), &["record", "-o", &s(&trace), retrace_guest::SHAREDMAP_DYN, writer, &s(&file)], &[], 120);
+    if rec.code != Some(0) { let _ = beside.kill(); }
+    let _ = beside.wait();
+    assert_eq!(rec.code, Some(0), "{}", rec.stderr);
+    assert_eq!(std::fs::read_to_string(d.join("record.bin.ans")).unwrap(), "0", "{writer}: how often the other program saw what was never stored");
+    let _ = std::fs::remove_dir_all(&d);
+}
+#[test] fn another_program_never_sees_half_a_64_bit_number() { read_without_a_lock("counter", "reader_counter"); }
+#[test] fn another_program_never_sees_a_count_before_its_entry() { read_without_a_lock("header", "reader_header"); }
+
 // The other way round: the recorded program reads, with no lock, a flag another program stores behind its number.
 fn reads_flag(writer: &str, reader: &str) {
     let d = scratch(reader);
@@ -436,6 +451,63 @@ fn reads_flag(writer: &str, reader: &str) {
 
 #[test] fn a_number_is_never_older_than_the_flag_read_before_it() { reads_flag("writer_flag", "reads_flag"); }
 #[test] fn the_same_in_a_shared_memory_object() { reads_flag("writer_flag_shm", "reads_flag_shm"); }
+
+/// Records `mode`, and once it has said "ready" runs `then` beside it. Returns the program's output after that line.
+fn beside_when_ready(mode: &str, d: &Path, then: impl FnOnce(&Path)) -> (Option<i32>, String) {
+    use std::io::{BufRead, Read};
+    use std::process::{Command, Stdio};
+    let (file, trace) = (d.join("record.bin"), d.join("t.bin"));
+    let mut child = Command::new(util::bin()).args(["record", "-o", &s(&trace), retrace_guest::SHAREDMAP_DYN, mode, &s(&file)])
+        .stdout(Stdio::piped()).stderr(Stdio::null()).spawn().expect("record");
+    let mut lines = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut got = String::new();
+    lines.read_line(&mut got).expect("the program's first line");
+    assert_eq!(got, "ready\n", "{mode}");
+    then(&file);
+    let mut rest = String::new();
+    lines.read_to_string(&mut rest).expect("the rest");
+    (child.wait().expect("wait").code(), rest)
+}
+
+// A name taken away tells another program that the bytes are there: they are in the file by then.
+#[test]
+fn a_store_is_in_the_file_when_a_name_is_removed() {
+    let d = scratch("unlink-tells");
+    let (code, _) = beside_when_ready("tell_unlink", &d, |file| {
+        let side = PathBuf::from(format!("{}.side", s(file)));
+        for _ in 0..2000 { if !side.exists() { break; } std::thread::sleep(std::time::Duration::from_millis(10)); }
+        assert_eq!(std::fs::read(file).expect("the file")[5], b'N', "what the other program reads when the name is gone");
+    });
+    assert_eq!(code, Some(0));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Another program stores under a lock; this one takes a lock and reads.
+fn reads_after_a_lock(mode: &str) {
+    let d = scratch(mode);
+    let got = beside_when_ready(mode, &d, |file| {
+        assert!(std::process::Command::new(retrace_guest::SHAREDMAP_DYN).args(["store_locked", &s(file)]).status().expect("the writer").success());
+    });
+    assert_eq!(got, (Some(0), "seen=N\n".to_string()), "{mode}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+#[test] fn a_read_only_mapping_sees_what_was_stored_under_a_lock() { reads_after_a_lock("take_flock"); }
+#[test] fn a_lock_file_taken_shows_what_was_stored() { reads_after_a_lock("take_excl"); }
+#[test] fn a_childs_store_is_seen_beside_a_large_file_of_the_systems() { reads("ro_beside_system_file", "before a\nafter N\n"); }
+
+// Another program takes half of a number that the recorded one counts in: a wall, and nothing of the number after it goes out.
+#[test]
+fn a_number_half_taken_by_another_program_is_never_mixed() {
+    let d = scratch("half");
+    let (file, trace) = (d.join("record.bin"), d.join("t.bin"));
+    let beside = std::process::Command::new(retrace_guest::SHAREDMAP_DYN).args(["takes_a_half", &s(&file)]).stdout(std::process::Stdio::piped()).spawn().expect("the other");
+    let rec = util::run_bounded(util::bin(), &["record", "-o", &s(&trace), retrace_guest::SHAREDMAP_DYN, "half", &s(&file)], &[], 120);
+    let other = beside.wait_with_output().expect("the other");
+    assert_eq!(rec.code, Some(4), "{}", rec.stderr);
+    assert!(rec.stderr.contains("where this program had stored"), "{}", rec.stderr);
+    assert_eq!(out(&other.stdout), "kept\n", "the number the other program holds");
+    let _ = std::fs::remove_dir_all(&d);
+}
 
 #[test] fn neighbouring_numbers_of_two_processes_are_both_kept() { reads("slots", "child 0, own kept\n"); }
 #[test] fn a_childs_store_under_a_large_read_only_mapping_is_read() { reads("ro_big_old", "before a\nafter N\n"); }

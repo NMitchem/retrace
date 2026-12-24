@@ -3,10 +3,12 @@
 #include <arpa/inet.h>
 #include <pthread.h>
 #include <fcntl.h>
+#include <glob.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -126,6 +128,8 @@ int main(int argc, char **argv) {
         while (stat(path, &st) || st.st_size < 2 * PG) usleep(1000);
         int w = open(path, O_RDWR);
         unsigned long *p = (unsigned long *)map(w, 2 * PG, PROT_READ, MAP_SHARED);
+        // Not before the program's own zeros are in the file.
+        while (__atomic_load_n(p, __ATOMIC_ACQUIRE) == 0x6161616161616161UL) usleep(100);
         close(open(ready, O_RDWR | O_CREAT, 0644));
         long wrong = 0, looks = 0;
         while (looks < 100000 || stat(done, &st))
@@ -154,6 +158,33 @@ int main(int argc, char **argv) {
             usleep(20);
         }
         if (mode[11]) shm_unlink("/retrace-flag");
+        return 0;
+    }
+    // Started beside the program: stores through a mapping of its own under a lock, then says so with a file.
+    if (!strcmp(mode, "store_locked")) {
+        char side[1024];
+        struct stat st;
+        snprintf(side, sizeof side, "%s.side", path);
+        int w = open(path, O_RDWR);
+        if (w < 0 || fstat(w, &st)) die("open");
+        char *p = map(w, st.st_size, rw, MAP_SHARED);
+        if (flock(w, LOCK_EX)) die("lock");
+        p[5] = 'N';
+        flock(w, LOCK_UN);
+        close(open(side, O_CREAT | O_RDWR, 0644));
+        return 0;
+    }
+    // Started beside the program: puts all ones into the lower half of the number at byte 512, once, and looks a second later whether the upper half is as it was then.
+    if (!strcmp(mode, "takes_a_half")) {
+        struct stat st;
+        while (stat(path, &st) || st.st_size < PG) usleep(1000);
+        int w = open(path, O_RDWR);
+        uint32_t *q = (uint32_t *)(map(w, PG, rw, MAP_SHARED) + 512);
+        while (__atomic_load_n(q + 1, __ATOMIC_ACQUIRE) == 0x61616161u || !__atomic_load_n(q + 1, __ATOMIC_ACQUIRE)) usleep(1000);
+        uint32_t was = __atomic_exchange_n(q, 0xffffffffu, __ATOMIC_ACQ_REL);
+        sleep(1);
+        uint32_t high = __atomic_load_n(q + 1, __ATOMIC_ACQUIRE), low = __atomic_load_n(q, __ATOMIC_ACQUIRE);
+        printf("%s\n", low == 0xffffffffu && high - was <= 1 ? "kept" : "mixed");
         return 0;
     }
     // Writes each byte it reads from standard input to byte 5 of the file, until a 'q'.
@@ -833,6 +864,69 @@ int main(int argc, char **argv) {
         snprintf(done, sizeof done, "%s.done", path);
         close(open(done, O_RDWR | O_CREAT, 0644));
         printf("older %ld%s\n", wrong, moved > 100 ? "" : " (the flag hardly moved)");
+        return 0;
+    }
+    // A number both of whose halves count up, at byte 512, while another program takes the lower one.
+    if (!strcmp(mode, "half")) {
+        int fd = make(path, PG);
+        uint64_t *q = (uint64_t *)(map(fd, PG, rw, MAP_SHARED) + 512);
+        __atomic_store_n(q, 0, __ATOMIC_RELEASE);
+        for (uint64_t i = 1; i <= 100000; i++) { __atomic_store_n(q, i << 32 | i, __ATOMIC_RELEASE); getppid(); }
+        return 0;
+    }
+    // A store and then a name taken away, which another program waits for: the store is in the file by then. The test looks.
+    if (!strcmp(mode, "tell_unlink")) {
+        int fd = make(path, 16 * PG);
+        volatile char *p = map(fd, 16 * PG, rw, MAP_SHARED);
+        char side[1024];
+        snprintf(side, sizeof side, "%s.side", path);
+        getppid();
+        close(open(side, O_CREAT | O_EXCL | O_RDWR, 0644));
+        printf("ready\n");
+        fflush(stdout);
+        getppid();
+        spin();
+        p[5] = 'N';
+        unlink(side);
+        sleep(2);
+        return 0;
+    }
+    // Another program stores under a lock (`store_locked`), and this one takes a lock and reads: a shared one over a mapping it only reads, or a lock file of its own.
+    if (!strcmp(mode, "take_flock") || !strcmp(mode, "take_excl")) {
+        int fd = make(path, 16 * PG);
+        volatile char *p = map(fd, 16 * PG, mode[5] == 'f' ? PROT_READ : rw, MAP_SHARED);
+        char side[1024];
+        struct stat st;
+        snprintf(side, sizeof side, "%s.side", path);
+        getppid();
+        printf("ready\n");
+        fflush(stdout);
+        while (stat(side, &st)) usleep(10000);
+        if (mode[5] == 'f') {
+            if (flock(fd, LOCK_SH)) die("lock");
+        } else {
+            strcat(side, ".mine");
+            if (open(side, O_CREAT | O_EXCL | O_RDWR, 0644) < 0) die("excl");
+        }
+        printf("seen=%c\n", p[5]);
+        return 0;
+    }
+    // A child's store under a small read-only mapping, beside a large one of a file that only the system can write.
+    if (!strcmp(mode, "ro_beside_system_file")) {
+        glob_t g;
+        if (glob("/usr/share/icu/*.dat", 0, 0, &g) || !g.gl_pathc) die("icu");
+        struct stat st;
+        int big = open(g.gl_pathv[0], O_RDONLY);
+        if (big < 0 || fstat(big, &st)) die("icu open");
+        map(big, st.st_size, PROT_READ, MAP_SHARED);
+        int fd = make(path, PG);
+        volatile char *p = map(fd, PG, PROT_READ, MAP_SHARED);
+        usleep(100000);
+        for (int i = 0; i < 5; i++) getppid();
+        printf("before %c\n", p[5]);
+        fflush(stdout);
+        wait_for(spawn(argv[0], "child_store", path, 0, -1));
+        printf("after %c\n", p[5]);
         return 0;
     }
     if (!strcmp(mode, "polls_memory")) {

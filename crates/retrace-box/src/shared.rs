@@ -15,8 +15,8 @@
 //!
 //! Replay builds no table (it never calls `guest_mmap_file`), so every method here does nothing there.
 //!
-//! All access to retrace's mapping goes through `mach_vm_read_overwrite` and `mach_vm_write`: a page past the end of the file answers with an error where a load or store
-//! would raise SIGBUS in retrace.
+//! Retrace's mapping is read through `mach_vm_read_overwrite`, where a page past the end of the file answers with an error and not with SIGBUS, and written through
+//! [`SharedMap::swap`], 8 bytes in one store: `mach_vm_write` copies less than 16 bytes byte by byte (measured), so that another process would see half a number.
 
 use crate::{Box_, GRANULE};
 use retrace_arch::WallCategory;
@@ -25,10 +25,59 @@ use retrace_trace::Region;
 extern "C" {
     static mach_task_self_: u32;
     fn clock_gettime_nsec_np(clock: libc::clockid_t) -> u64;
-    fn mach_vm_write(task: u32, address: u64, data: usize, count: u32) -> i32;
+    fn retrace_cas8(at: *mut u8, expected: u64, new: u64) -> Swapped;
+    static retrace_cas8_store: u8;
+    static retrace_cas8_fault: u8;
     fn mach_vm_read_overwrite(task: u32, address: u64, size: u64, data: u64, out: *mut u64) -> i32;
     fn mach_vm_remap(target: u32, at: *mut u64, size: u64, mask: u64, flags: i32, source: u32, from: u64, copy: i32, cur: *mut i32, max: *mut i32, inherit: u32) -> i32;
     fn mach_vm_deallocate(task: u32, address: u64, size: u64) -> i32;
+}
+
+// Compares the 8 bytes at x0 with x1 and stores x2 if they are equal; returns what was there, and 1 if the store raised SIGBUS (`on_bus_error`).
+std::arch::global_asm!(
+    ".arch_extension lse",
+    ".globl _retrace_cas8, _retrace_cas8_store, _retrace_cas8_fault",
+    ".p2align 2",
+    "_retrace_cas8:",
+    "_retrace_cas8_store: casal x1, x2, [x0]",
+    "mov x0, x1",
+    "mov x1, #0",
+    "ret",
+    "_retrace_cas8_fault: mov x1, #1",
+    "ret",
+);
+
+#[repr(C)]
+struct Swapped { was: u64, failed: u64 }
+
+/// SIGBUS while a [`BusGuard`] lives: at `retrace_cas8`'s store it makes the call return "failed"; anywhere else the default action is put back, and the fault comes again.
+extern "C" fn on_bus_error(_: i32, _: *mut libc::siginfo_t, context: *mut libc::c_void) {
+    // SAFETY: the kernel passes this thread's saved state, which a handler may change.
+    unsafe {
+        let state = &mut (*(*(context as *mut libc::ucontext_t)).uc_mcontext).__ss;
+        if state.__pc == std::ptr::addr_of!(retrace_cas8_store) as u64 { state.__pc = std::ptr::addr_of!(retrace_cas8_fault) as u64; } else { libc::signal(libc::SIGBUS, libc::SIG_DFL); }
+    }
+}
+
+/// While it lives, a store of `retrace_cas8` into a page that the file no longer has fails instead of ending retrace.
+struct BusGuard(libc::sigaction);
+
+impl BusGuard {
+    fn new() -> BusGuard {
+        // SAFETY: `on_bus_error` has the signature SA_SIGINFO asks for, and only its own two structures are written.
+        unsafe {
+            let (mut new, mut old): (libc::sigaction, libc::sigaction) = (std::mem::zeroed(), std::mem::zeroed());
+            new.sa_sigaction = on_bus_error as *const () as usize;
+            new.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+            libc::sigaction(libc::SIGBUS, &new, &mut old);
+            BusGuard(old)
+        }
+    }
+}
+
+impl Drop for BusGuard {
+    // SAFETY: puts back the action `new` found.
+    fn drop(&mut self) { unsafe { libc::sigaction(libc::SIGBUS, &self.0, std::ptr::null_mut()); } }
 }
 
 const PAGE: usize = GRANULE;
@@ -192,29 +241,13 @@ impl SharedMap {
         page[from - base..to - base].to_vec()
     }
 
-    /// Writes `bytes`, stored by the program at offset `at` of the mapping, to the file. False if the file would not take them.
-    fn put(&self, at: usize, bytes: &[u8]) -> bool {
-        // SAFETY: the source is `bytes`; the kernel checks the destination and answers an error.
-        unsafe { mach_vm_write(mach_task_self_, self.host as u64 + at as u64, bytes.as_ptr() as usize, bytes.len() as u32) == 0 }
-    }
-
-    /// `put` for what the program changed of `bytes` alone, as the smallest aligned store that holds it (so another process never sees half a number of 4 bytes or less): what lies beside
-    /// it can be another process's, written since the file was read.
-    fn put_changed(&self, at: usize, bytes: &[u8]) -> bool {
-        let old = &self.shadow[at..at + bytes.len()];
-        let mut i = 0;
-        while i < bytes.len() {
-            let word = (i + 8 - (at + i) % 8).min(bytes.len());
-            if let Some(a) = (i..word).find(|&k| bytes[k] != old[k]) {
-                let b = (i..word).rfind(|&k| bytes[k] != old[k]).expect("a first difference has a last");
-                let mut w = 1;
-                while (at + a) / w != (at + b) / w { w *= 2; }
-                let (lo, hi) = (((at + a) / w * w).saturating_sub(at).max(i), ((at + b) / w * w + w - at).min(word));
-                if !self.put(at + lo, &bytes[lo..hi]) { return false; }
-            }
-            i = word;
-        }
-        true
+    /// Puts `new` at offset `at` (a multiple of 8) of the file if it holds `expected` there, in one store. What it held, or `None` where the file has no such page.
+    /// Only while a [`BusGuard`] lives.
+    fn swap(&self, at: usize, expected: u64, new: u64) -> Option<u64> {
+        debug_assert!(at.is_multiple_of(8) && at + 8 <= round_up(self.len) as usize);
+        // SAFETY: the 8 bytes lie in this entry's own mapping, which is writable when the guest's is; a missing page is the guard's.
+        let s = unsafe { retrace_cas8(self.host.add(at), expected, new) };
+        (s.failed == 0).then_some(s.was)
     }
 
     /// `read_file` of the file as it stood at one moment. A read of the live mapping copies from low to high while other processes store, and can hold a new flag beside
@@ -275,9 +308,11 @@ impl Box_ {
 
     /// Is this mapping compared at every call, or only when the file's stamp moves?
     fn shared_every_call(&self, maps: &[SharedMap]) -> impl Fn(&SharedMap) -> bool {
-        let (writable, all) = (maps.iter().filter(|m| m.writable).map(SharedMap::checked).sum::<u64>(), maps.iter().map(SharedMap::checked).sum::<u64>());
-        let (children, locked) = (self.shared.child || self.has_live_child(), self.shared.locked);
-        move |m| if m.writable { writable <= CHECK_CAP || ((children || locked) && writable <= CHILD_CAP) } else { all <= CHECK_CAP || (children && all <= CHILD_CAP) }
+        let sum = |which: &dyn Fn(&&SharedMap) -> bool| maps.iter().filter(which).map(SharedMap::checked).sum::<u64>();
+        let (writable, all, change) = (sum(&|m| m.writable), sum(&|_| true), sum(&|m| m.others_change));
+        let close = self.shared.child || self.has_live_child() || self.shared.locked;
+        // A child or the holder of a lock runs as this user: a file that this user cannot write (the system's fonts, ICU's 36 MB) neither changes nor counts.
+        move |m| if m.writable { writable <= CHECK_CAP || (close && writable <= CHILD_CAP) } else { all <= CHECK_CAP || (close && m.others_change && change <= CHILD_CAP) }
     }
 
     fn shared_large_writable(&self) -> bool {
@@ -296,30 +331,49 @@ impl Box_ {
     fn shared_write_back(&mut self, m: &mut SharedMap, others: &[(File, u64, u64)], from: u64, to: u64) {
         if !m.writable { return; }
         let (lo, hi) = m.within(from, to.min(round_up(m.extent)));
-        for (at, end) in m.pieces(lo, hi) {
+        let mut guard = None;
+        // From the last word to the first: a program that stores data and then a header that counts or points to it (SQLite's WAL index, a ring buffer) has the header
+        // first in the file, and another process must not see it before its data. The memory doesn't say which store came first, so a flag BEHIND its data is seen too early.
+        for (at, end) in m.pieces(lo, hi).into_iter().rev() {
             if self.shared_bytes(m.ipa + at as u64, end - at) == &m.shadow[at..end] { continue; }
-            let guest = self.shared_bytes(m.ipa + at as u64, end - at).to_vec();
-            let file = m.file_bytes(at, end);
-            let mut i = 0;
-            while i < guest.len() {
-                // The next unit of the mapping (the first may start inside one).
-                let j = (i + UNIT - (at + i) % UNIT).min(guest.len());
-                let shadow = &m.shadow[at + i..at + j];
-                if guest[i..j] != *shadow {
-                    let here = m.off + (at + i) as u64;
-                    if others.iter().any(|&(f, a, b)| f == m.file && a < here + (j - i) as u64 && here < b) {
-                        self.shared.conflict.get_or_insert(format!("the program stored into a part of {} that two of its shared mappings hold: retrace holds each as its own copy, so \
-                            neither would see the other's stores", m.path));
-                    } else if file[i..j] != *shadow {
+            guard.get_or_insert_with(BusGuard::new);
+            let (first, last) = (at - at % 8, end.next_multiple_of(8).min(m.shadow.len()));
+            let guest = self.shared_bytes(m.ipa + first as u64, last - first).to_vec();
+            for w in (first..last).step_by(8).rev() {
+                let to = (w + 8).min(last);
+                let word = |bytes: &[u8]| { let mut b = [0u8; 8]; b[..bytes.len()].copy_from_slice(bytes); b };
+                let (stored, agreed) = (word(&guest[w - first..to - first]), word(&m.shadow[w..to]));
+                if stored == agreed { continue; }
+                let here = m.off + w as u64;
+                if others.iter().any(|&(f, a, b)| f == m.file && a < here + 8 && here < b) {
+                    self.shared.conflict.get_or_insert(format!("the program stored into a part of {} that two of its shared mappings hold: retrace holds each as its own copy, so \
+                        neither would see the other's stores", m.path));
+                    continue;
+                }
+                // The units of the word that the program changed. What the file holds is what both agreed on, or else `swap` says what it is.
+                let own: Vec<_> = (0..8).step_by(UNIT).map(|u| u..u + UNIT).filter(|u| stored[u.clone()] != agreed[u.clone()]).collect();
+                let mut file = agreed;
+                loop {
+                    let mut new = file;
+                    for u in &own { new[u.clone()].copy_from_slice(&stored[u.clone()]); }
+                    match m.swap(w, u64::from_le_bytes(file), u64::from_le_bytes(new)) {
+                        Some(was) if was == u64::from_le_bytes(file) => {
+                            for u in &own { m.shadow[w + u.start..w + u.end].copy_from_slice(&stored[u.clone()]); }
+                            break;
+                        }
+                        Some(was) => file = was.to_le_bytes(),
+                        None => {
+                            self.shared.conflict.get_or_insert(format!("what the program stored through its shared mapping of {} could not be written to the file", m.path));
+                            break;
+                        }
+                    }
+                    // Nothing of the word goes out where one of these units is another process's too: half of it would make a number that neither wrote.
+                    if own.iter().any(|u| file[u.clone()] != agreed[u.clone()]) {
                         self.shared.conflict.get_or_insert(format!("another program changed {} where this program had stored through its shared mapping too: which came last is not \
                             known, and retrace will not write over the other's bytes", m.path));
-                    } else if m.put_changed(at + i, &guest[i..j]) {
-                        m.shadow[at + i..at + j].copy_from_slice(&guest[i..j]);
-                    } else {
-                        self.shared.conflict.get_or_insert(format!("what the program stored through its shared mapping of {} could not be written to the file", m.path));
+                        break;
                     }
                 }
-                i = j;
             }
         }
     }
@@ -329,8 +383,11 @@ impl Box_ {
         let mut maps = std::mem::take(&mut self.shared.maps);
         let ranges: Vec<Vec<(File, u64, u64)>> = (0..maps.len()).map(|i| maps.iter().enumerate().filter(|&(j, _)| j != i)
             .flat_map(|(_, o)| o.live.iter().map(|&(s, l)| (o.file, o.off + s, o.off + s + l))).collect()).collect();
-        for (m, others) in maps.iter_mut().zip(&ranges) {
-            if let Some((from, to)) = which(m) { self.shared_write_back(m, others, from, to); }
+        // Several mappings of one file: from the last part of the file to the first, as within one (SQLite maps its WAL index in parts of 32 KiB, the header in the first).
+        let mut order: Vec<usize> = (0..maps.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(maps[i].off));
+        for i in order {
+            if let Some((from, to)) = which(&maps[i]) { self.shared_write_back(&mut maps[i], &ranges[i], from, to); }
         }
         self.shared.maps = maps;
     }
@@ -426,7 +483,7 @@ impl Box_ {
             host: host as *mut u8, noisy: 0 });
     }
 
-    /// Does the call take a lock, and does it give one up or weaken one?
+    /// Does the call take a lock, and does it give one up or weaken one, or do something else that another process can see and take for a sign?
     fn lock_call(&self, num: u64, args: &[u64; 8]) -> (bool, bool) {
         match num {
             // sem_wait, sem_wait_nocancel, sem_trywait.
@@ -443,6 +500,19 @@ impl Box_ {
                 }
                 None => (true, true),
             },
+            // semop: either.
+            256 => (true, true),
+            // An open that locks, or that only one process can do (O_EXCL): a lock taken. One that creates or empties a file: something others can see.
+            5 | 398 | 216 | 463 | 464 => {
+                let flags = args[if num == 463 || num == 464 { 2 } else { 1 }] as i32;
+                (flags & (libc::O_EXCL | libc::O_EXLOCK | libc::O_SHLOCK) != 0, flags & (libc::O_CREAT | libc::O_TRUNC) != 0)
+            }
+            // link, symlink, mkdir and their `at` forms: a name that only one process can make is a lock taken, and others can see it.
+            9 | 57 | 136 | 471 | 474 | 475 => (true, true),
+            // unlink, rename, rmdir and theirs, and dup2, which closes a descriptor.
+            10 | 472 | 128 | 465 | 488 | 137 | 90 => (false, true),
+            // A write to a file: a mark that others can look for. Beside more than `CHILD_CAP` it waits for the next write-out by time.
+            4 | 397 | 121 | 412 | 154 | 415 | 541 | 543 => (false, self.shared.maps.iter().filter(|m| m.writable).map(SharedMap::checked).sum::<u64>() <= CHILD_CAP),
             _ => (false, false),
         }
     }
@@ -465,11 +535,11 @@ impl Box_ {
             _ => false,
         };
         // A call that TAKES a lock learns what another process left: compare after it. One that gives a lock up or weakens it says the program's bytes are there:
-        // write them out before it. A call that may do either does both.
+        // write them out before it. So does one that takes a lock: another process that fails to get it knows the program is there. A call that may do either does both.
         let (takes, gives) = self.lock_call(num, args);
         self.shared.locked = takes;
         // F_PUNCHHOLE: `shared_after` reads the whole file again.
-        let tells = tells || gives || (matches!(num, 92 | 406) && args[1] == libc::F_PUNCHHOLE as u64);
+        let tells = tells || takes || gives || (matches!(num, 92 | 406) && args[1] == libc::F_PUNCHHOLE as u64);
         let due = now().saturating_sub(self.shared.flushed.0) > (20 * self.shared.flushed.1).max(100_000_000);
         if !self.shared_large_writable() || tells || due || self.has_live_child() { self.shared_flush(); }
         match num {
