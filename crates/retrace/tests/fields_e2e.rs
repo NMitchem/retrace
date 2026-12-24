@@ -1320,6 +1320,23 @@ fn a_member_that_was_multiplied_in_its_word_was_computed_from_the_member() {
     }
 }
 
+/// A byte that is written once more after it was read, the same one, is no part of the number, and neither is a zero that a system call wrote where one was. The line that put the bytes
+/// together is the answer there: the store that came after, or the line that zeroed the buffer, was named.
+#[test]
+fn only_a_store_that_the_number_was_read_from_is_named_for_its_byte() {
+    let line = |marker| marker_line(CUTS, marker);
+    for (build, program) in BOTH_CUTS {
+        for (mode, said, marker, not) in [("readtwice", "4485 was computed from 2 values at ", "READTWICE", "PUTOTHER"), ("readtaken", "200 was computed from 2 values at ", "READANDTAKE", "TAKEHIGH"),
+                                          ("pieces13", "70300 was computed from 4 values at ", "NET4", "ZEROED"), ("pieces1111", "70300 was computed from 4 values at ", "NET4", "ZEROED")] {
+            let Some(a) = explained(program, mode) else { return };
+            // An optimised build can have the end of the function for the step that puts them together.
+            let (at, end) = (a.line_said(said), u64::from(build != "debug" && marker != "NET4"));
+            assert!((line(marker)..=line(marker) + end).contains(&at), "{mode} {build}: {}", a.text());
+            assert!(!a.lines_of(CUTS).contains(&line(not)) && !a.text().contains("byte was last written by"), "{mode} {build}: {}", a.text());
+        }
+    }
+}
+
 /// `(a + b) & 0x1fff`: the mask cut the sum, and the sum's line made the longer number. So it does where the number was turned on the way: the value got the line of the sum there.
 #[test]
 fn a_mask_of_a_sum_made_the_value_and_the_sum_what_was_masked() {

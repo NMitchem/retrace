@@ -970,15 +970,25 @@ impl Exec {
         let Some(&(first, _)) = of.first().filter(|_| of.len() == s.turned.len() && (2..=8).contains(&of.len())) else { return Ok(None) };
         if of.iter().enumerate().any(|(n, (i, _))| i.addr != first.addr + n as u64) { return Ok(None); }
         let bytes: Vec<u8> = of.iter().map(|(_, b)| *b).collect();
-        // One by one they can have been read as well, and were all there when the last of them was.
-        let k = w.k(of.iter().map(|(i, _)| i.at).max().unwrap_or(first.at));
+        // One by one they can have been read as well, and were all there when the last of them was. What was stored in the place of one after that was read is not of the number, and
+        // it can be the same byte again: `mem::take` leaves a 0 where a 0 was.
+        let (from, to) = of.iter().fold((first.at, first.at), |(from, to), (i, _)| (from.min(i.at), to.max(i.at)));
+        let again = |s: usize| slice::written(&w.steps[s]).is_some_and(|(addr, size)| of.iter().any(|(i, _)| i.at < s && addr <= i.addr && i.addr < addr + size));
+        if (from..to).any(again) { return Ok(None); }
+        let k = w.k(to);
         if self.read_there(w, &[(k, first.addr, bytes.len() as u64)])?.remove(0) != bytes { return Ok(None); }
         let (mut at, mut lo) = ((w.n, k), first.addr);
         let mut on = (at, lo);
         for _ in 0..CHASE_HOPS {
             match self.last_to(at, lo, super::Kept::from(bytes.as_slice())) {
-                Ok((lw, Some(_))) => match self.moved_from(&lw, (lo, bytes.len() as u64))? {
-                    None => return Ok(Some(on)),
+                Ok((lw, Some(part))) => match self.moved_from(&lw, (lo, bytes.len() as u64))? {
+                    // How much a system call wrote is not known where it wrote what was there already, as the zeros of a number that is read into a zeroed buffer are: the line that
+                    // zeroed it would be named. There, and where nothing can be said of the other bytes, the line that put them together is the answer.
+                    None => {
+                        let store = |lw: &J| crate::explain::get_str(lw, "kind") == Some("store");
+                        let said = self.in_parts(lw, part, lo, bytes.as_slice().into())?;
+                        return Ok(said.filter(|lw| store(lw) && get_of(lw, "rest").is_some_and(store)).map(|_| on));
+                    }
                     Some(Some(from)) => { (at, lo) = from; on = from; }
                     Some(None) => return Ok(None),
                 },

@@ -163,6 +163,8 @@
 //   cuts wirelast 149, the lowest byte (WIRELAST) of 210000021 (PRODUCT4), which lies in the network's order
 //   cuts wirehigh 3204, the upper half (WIREHIGH) of that
 //   cuts wirelow  22677, its lower half, which `as` leaves (WIRELOW)
+//   cuts readtwice 4485 of two bytes that were stored one by one and are read one by one, with the first stored once more after that (PUTOTHER), the same byte; readtaken, 200 that way, where
+//                 `mem::take` leaves a 0 (TAKEHIGH); pieces13, 70300 that comes through a socket in 1 and 3 bytes into a zeroed buffer (ZEROED), and pieces1111, in four times one
 //   cuts wire13   6293, the lowest 13 bits of that (WIRE13), and wire11 149, the lowest 11 (WIRE11); flagged 4485, the lowest 13 of 20869 (FLAGGED, WITHOUTFLAGS), which was not turned
 //   cuts pairfar  4485 (PORT2) that was stored in two bytes, the high one first (PAIRHIGH, PAIRLOW), and is read after a system call; pairmoved, where a block copy brought them there
 //   cuts wiremoved  4485 (PORT2) that was stored at once in the network's order, where a block copy brought it there
@@ -588,6 +590,27 @@ impl Rgba {
     b[1] = black_box(n as u8); // PAIRLOW
 }
 #[inline(never)] fn net2(b: &[u8; 2]) -> u16 { u16::from_be_bytes(*b) } // NET2
+#[inline(never)] fn net4(b: &[u8; 4]) -> u32 { u32::from_be_bytes([b[0], b[1], b[2], b[3]]) } // NET4
+#[inline(never)] fn put_other(b: &mut [u8; 2], n: u8) { b[0] = n; } // PUTOTHER
+#[inline(never)] fn read_twice(b: &mut [u8; 2]) -> u16 {
+    let high = black_box(b[0]);
+    put_other(b, 17); // the byte that was there
+    let low = black_box(b[1]);
+    u16::from_be_bytes([high, low]) // READTWICE
+}
+#[inline(never)] fn read_and_take(b: &mut [u8; 2]) -> u16 {
+    let high = black_box(std::mem::take(&mut b[0])); // TAKEHIGH
+    let low = black_box(std::mem::take(&mut b[1])); // TAKELOW
+    u16::from_be_bytes([high, low]) // READANDTAKE
+}
+#[inline(never)] fn in_pieces(pieces: &[usize]) -> [u8; 4] {
+    use std::io::{Read, Write};
+    let (mut from, mut to) = std::os::unix::net::UnixStream::pair().unwrap();
+    from.write_all(&black_box(70_300u32).to_be_bytes()).unwrap();
+    let (mut b, mut at) = ([0u8; 4], 0); // ZEROED
+    for n in pieces { to.read_exact(&mut b[at..at + n]).unwrap(); at += n; }
+    b
+}
 #[inline(never)] fn pair2(b: &[u8; 2]) -> u16 { (b[0] as u16) << 8 | b[1] as u16 } // PAIR2
 #[inline(never)] fn product4(v: &[u32; 2]) -> u32 { v[0] * 3 + v[1] } // PRODUCT4
 #[inline(never)] fn wire_last(n: &u32) -> u32 { u32::from_be(*n) & 0xff } // WIRELAST
@@ -801,6 +824,15 @@ fn main() {
             if mode == "wiremoved" { b = black_box(port2(&v).to_be_bytes()); } else { put_apart(&mut b, port2(&v)); }
             if mode != "pairfar" { let len = black_box(2); there[3..3 + len].copy_from_slice(&black_box(&b)[..len]); }
             pause(); let n = black_box(net2(if mode == "pairfar" { black_box(&b) } else { std::convert::TryInto::try_into(&black_box(&there)[3..5]).unwrap() })); pause(); assert_eq!(n, 5, "the port of {:?}", there); return
+        }
+        "readtwice" | "readtaken" => {
+            let v = black_box([4464u32, 21]); pause(); let mut b = black_box([0u8; 2]);
+            put_apart(&mut b, if mode == "readtwice" { port2(&v) } else { black_box(200) }); pause();
+            let n = black_box(if mode == "readtwice" { read_twice(&mut b) } else { read_and_take(&mut b) }); pause(); assert_eq!(n, 5, "the port"); return
+        }
+        "pieces13" | "pieces1111" => {
+            let b = black_box(in_pieces(if mode == "pieces13" { &[1, 3] } else { &[1; 4] })); pause();
+            let n = black_box(net4(black_box(&b))); pause(); assert_eq!(n, 5, "the length"); return
         }
         "backward" => { let v = black_box(70_000u32); pause(); let b = black_box(again(v).to_le_bytes()); let n = black_box(backward(&b)); pause(); assert_eq!(n, 5, "the number"); return }
         "c_next0" | "c_plus0" | "c_size0" | "c_raw0" | "c_next2" | "c_plus2" | "c_size2" | "c_raw2" => {
