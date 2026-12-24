@@ -8,7 +8,7 @@
 //!   recorded `writes`. Replay applies them like any kernel write, and never opens the file.
 //! - **Stored bytes go out** (the guest's copy differs from the shadow): at every syscall stop for mappings up to [`CHECK_CAP`]; for larger ones where something could read
 //!   them (a `read`, `msync`, `munmap`, a message to another process, ...), from time to time, and always at the end of the run. Where another process changed the same
-//!   16 bytes, the order is unknown: a wall, and nothing of them is written.
+//!   4 bytes, the order is unknown: a wall, and nothing of them is written.
 //! - **Another process changes the file**: once after each landmark, with the schedule settled and before the program runs on, the file is compared with what both sides
 //!   last agreed on, and the other's bytes go into the guest's copy and into an event of their own (`Event::OutsideWrite`), which replay applies at the same place. A
 //!   large mapping is compared only when the file's size or times moved.
@@ -31,7 +31,7 @@ extern "C" {
 
 const PAGE: usize = GRANULE;
 /// What two processes may not both change between two comparisons: smaller would merge two updates of one value into a value neither wrote.
-const UNIT: usize = 16;
+const UNIT: usize = 4;
 /// The bytes of live mappings compared with their files after each call. Measured (release build, M-series): a syscall is slower by 4 microseconds with 32 KiB (SQLite's
 /// `-shm` region), 18 with 128 KiB, 59 with 512 KiB and 500 with 4 MiB.
 const CHECK_CAP: u64 = 128 << 10;
@@ -58,6 +58,8 @@ pub(crate) struct SharedState {
     shm: Vec<(i32, String)>,
     /// Did the program hold a child when the files were last compared? The comparison after the last one is reaped is still the whole one.
     child: bool,
+    /// Was the call before this comparison one that takes or gives up a lock?
+    locked: bool,
     /// The first wall found while writing stored bytes out.
     conflict: Option<String>,
     /// When the large mappings were last written, and what that cost (nanoseconds).
@@ -187,6 +189,25 @@ impl SharedMap {
         unsafe { mach_vm_write(mach_task_self_, self.host as u64 + at as u64, bytes.as_ptr() as usize, bytes.len() as u32) == 0 }
     }
 
+    /// `put` for what the program changed of `bytes` alone, as the smallest aligned store that holds it (so another process never sees half a number of 4 bytes or less): what lies beside
+    /// it can be another process's, written since the file was read.
+    fn put_changed(&self, at: usize, bytes: &[u8]) -> bool {
+        let old = &self.shadow[at..at + bytes.len()];
+        let mut i = 0;
+        while i < bytes.len() {
+            let word = (i + 8 - (at + i) % 8).min(bytes.len());
+            if let Some(a) = (i..word).find(|&k| bytes[k] != old[k]) {
+                let b = (i..word).rfind(|&k| bytes[k] != old[k]).expect("a first difference has a last");
+                let mut w = 1;
+                while (at + a) / w != (at + b) / w { w *= 2; }
+                let (lo, hi) = (((at + a) / w * w).saturating_sub(at).max(i), ((at + b) / w * w + w - at).min(word));
+                if !self.put(at + lo, &bytes[lo..hi]) { return false; }
+            }
+            i = word;
+        }
+        true
+    }
+
     /// Reads the file under the mapping into `scratch`, after moving `extent` past any pages the file has grown by.
     fn read_file(&mut self) {
         let mut probe = [0u8; 1];
@@ -219,8 +240,8 @@ impl Box_ {
     /// Is this mapping compared at every call, or only when the file's stamp moves?
     fn shared_every_call(&self, maps: &[SharedMap]) -> impl Fn(&SharedMap) -> bool {
         let (writable, all) = (maps.iter().filter(|m| m.writable).map(SharedMap::checked).sum::<u64>(), maps.iter().map(SharedMap::checked).sum::<u64>());
-        let children = self.shared.child || self.has_live_child();
-        move |m| if m.writable { writable <= CHECK_CAP || (children && writable <= CHILD_CAP) } else { all <= CHECK_CAP }
+        let (children, locked) = (self.shared.child || self.has_live_child(), self.shared.locked);
+        move |m| if m.writable { writable <= CHECK_CAP || ((children || locked) && writable <= CHILD_CAP) } else { all <= CHECK_CAP || (children && all <= CHILD_CAP) }
     }
 
     fn shared_large_writable(&self) -> bool {
@@ -245,7 +266,7 @@ impl Box_ {
             let file = m.file_bytes(at, end);
             let mut i = 0;
             while i < guest.len() {
-                // The next 16-byte unit of the mapping (the first may start inside one).
+                // The next unit of the mapping (the first may start inside one).
                 let j = (i + UNIT - (at + i) % UNIT).min(guest.len());
                 let shadow = &m.shadow[at + i..at + j];
                 if guest[i..j] != *shadow {
@@ -256,7 +277,7 @@ impl Box_ {
                     } else if file[i..j] != *shadow {
                         self.shared.conflict.get_or_insert(format!("another program changed {} where this program had stored through its shared mapping too: which came last is not \
                             known, and retrace will not write over the other's bytes", m.path));
-                    } else if m.put(at + i, &guest[i..j]) {
+                    } else if m.put_changed(at + i, &guest[i..j]) {
                         m.shadow[at + i..at + j].copy_from_slice(&guest[i..j]);
                     } else {
                         self.shared.conflict.get_or_insert(format!("what the program stored through its shared mapping of {} could not be written to the file", m.path));
@@ -384,6 +405,11 @@ impl Box_ {
             4 | 397 | 121 | 412 => self.fds.host(args[0]).and_then(fstat).is_some_and(|st| st.st_mode & libc::S_IFMT != libc::S_IFREG),
             _ => false,
         };
+        // fcntl's locks (F_SETLK, F_SETLKW, their OFD and timed forms), flock, sem_wait, sem_trywait, sem_post, and close, which gives up the file's locks.
+        let lock = matches!(num, 131 | 271 | 420 | 272 | 273 | 6 | 399) || (matches!(num, 92 | 406) && matches!(args[1], 8 | 9 | 10 | 90 | 91 | 93));
+        self.shared.locked = lock;
+        // F_PUNCHHOLE: `shared_after` reads the whole file again.
+        let tells = tells || lock || (matches!(num, 92 | 406) && args[1] == libc::F_PUNCHHOLE as u64);
         let due = now().saturating_sub(self.shared.flushed.0) > (20 * self.shared.flushed.1).max(100_000_000);
         if !self.shared_large_writable() || tells || due || self.has_live_child() { self.shared_flush(); }
         match num {
@@ -522,7 +548,7 @@ impl Box_ {
     }
 
     /// RECORD, once after a landmark, with the schedule settled: what another process changed in a mapped file goes into the guest's copy, and these are the writes
-    /// that say so. Where the program has stored into the same 16 bytes and that is not out yet, the order is unknown: a wall.
+    /// that say so. Where the program has stored into the same 4 bytes and that is not out yet, the order is unknown: a wall.
     pub fn shared_outside(&mut self) -> Result<Vec<Region>, String> {
         self.shared_conflict()?;
         let mut out = Vec::new();
@@ -545,6 +571,7 @@ impl Box_ {
         }
         self.shared.maps = maps;
         self.shared.child = self.has_live_child();
+        self.shared.locked = false;
         match lost {
             Some(path) => Err(retrace_arch::wall(WallCategory::Memory, format!("another program changed {path} where this program had stored through its shared \
                 mapping too: which came last is not known, and retrace will not write over the other's bytes"))),

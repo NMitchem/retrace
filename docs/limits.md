@@ -70,6 +70,8 @@ through one reaches the file. retrace holds the mapping as a copy and keeps the 
 program sees what it sees natively. Beside another process that writes the same file (a child, or one already running),
 it sees the other's bytes from its next system call on, or stops at a [wall](walls.md#memory):
 
+- When 2 processes change the same 8-byte number at the same moment without a lock, one its upper and one its lower
+  half, the recording can hold a mixture of the two.
 - A program that watches the memory in a loop with no system call in it doesn't see the change.
 - While the program maps a file shared that you can write, its sleeps and timed waits take their real time when
   recording, so that another program has the time it has natively.
@@ -77,12 +79,15 @@ it sees the other's bytes from its next system call on, or stops at a [wall](wal
   comparison, the other's value stays.
 
 - Mappings up to 128 KiB are compared with their files at every system call, at up to about 20 microseconds a call.
+  With hundreds of mappings a call can cost about 1 ms.
   Larger ones are compared when the file's size or times move, which a `write`, `pwrite` or `ftruncate` by another
   process does at once.
 - Not seen: what another process stores through a mapping of its own into a large mapped file (more than 128 KiB),
-  unless that process is the program's own child and the writable mappings come to 16 MiB or less.
+  unless that process is the program's own child, or the program has just taken or given up a lock and the mapping is
+  writable, and in both cases the mappings come to 16 MiB or less.
+- A read of a mapped page past the end of its file gives zeros, where natively it ends the program with SIGBUS.
 - Stored bytes of a large mapping reach the file when something could read them there (a `read`, `msync`, `munmap`,
-  a message to another process), at most a tenth of a second or so after a system call, and when the run ends.
+  a lock taken or given up, a message to another process), at most a tenth of a second or so after a system call, and when the run ends.
   Stopping retrace with Ctrl-C loses those of the last moment, and all of them if the program made no call since.
 - A shared memory object (`shm_open`) is followed when the program maps it writable. One it only reads keeps the bytes
   it had when mapped.

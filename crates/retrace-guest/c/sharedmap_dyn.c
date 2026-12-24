@@ -77,6 +77,44 @@ int main(int argc, char **argv) {
     const char *mode = argv[1], *path = argv[2];
     int rw = PROT_READ | PROT_WRITE;
     if (!strcmp(mode, "child")) return 0;
+    // A child that stores through a mapping of its own; `child_store_tell` then says so on standard output and lives until a byte arrives.
+    if (!strncmp(mode, "child_store", 11)) {
+        int w = open(path, O_RDWR);
+        struct stat st;
+        char g;
+        if (w < 0 || fstat(w, &st)) die("child open");
+        map(w, st.st_size, rw, MAP_SHARED)[5] = 'N';
+        if (mode[11] && (write(1, "x", 1) != 1 || read(0, &g, 1) != 1)) die("child tell");
+        return 0;
+    }
+    // A child with a slot of its own, 8 bytes beside the program's: it counts in it and looks whether each number is still there a little later.
+    if (!strcmp(mode, "child_slot")) {
+        int w = open(path, O_RDWR), lost = 0;
+        volatile long *p = (volatile long *)map(w, PG, rw, MAP_SHARED);
+        for (long i = 1; i <= 2000; i++) { p[1] = i; usleep(200); if (p[1] != i) lost++; }
+        return lost != 0;
+    }
+    // Started beside the program: takes the lock when the program gives it up, and reads the file at once, then ten times more.
+    if (!strcmp(mode, "reader_beside")) {
+        char lock[1024], ans[1024], g = '?';
+        struct stat st;
+        snprintf(lock, sizeof lock, "%s.lock", path);
+        snprintf(ans, sizeof ans, "%s.ans", path);
+        while (stat(lock, &st)) usleep(1000);
+        int w = open(lock, O_RDWR);
+        usleep(20000);
+        struct flock l = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+        if (fcntl(w, F_SETLKW, &l)) die("lock");
+        int fd = open(path, O_RDONLY);
+        FILE *f = fopen(ans, "w");
+        for (int i = 0; i < 11; i++) {
+            if (i) usleep(100000);
+            if (pread(fd, &g, 1, 5) != 1) die("read");
+            fputc(g, f);
+        }
+        fclose(f);
+        return 0;
+    }
     // Writes each byte it reads from standard input to byte 5 of the file, until a 'q'.
     if (!strcmp(mode, "child_each")) {
         int w = open(path, O_RDWR);
@@ -625,6 +663,74 @@ int main(int argc, char **argv) {
         int i = 0;
         while (i < 500 && p[100] != 'C') { usleep(10000); i++; }
         printf("%s\n", i < 500 ? "seen" : "timed out");
+        return 0;
+    }
+    // The program stores and then gives up a lock, which tells the other program that the byte is there.
+    if (!strcmp(mode, "unlock_big")) {
+        int fd = make(path, 16 * PG);
+        volatile char *p = map(fd, 16 * PG, rw, MAP_SHARED);
+        char lock[1024], tmp[1024];
+        snprintf(lock, sizeof lock, "%s.lock", path);
+        snprintf(tmp, sizeof tmp, "%s.t", path);
+        int w = open(tmp, O_RDWR | O_CREAT, 0644);
+        struct flock l = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+        if (fcntl(w, F_SETLK, &l) || rename(tmp, lock)) die("lock");
+        spin();
+        getppid();
+        p[5] = 'N';
+        l.l_type = F_UNLCK;
+        if (fcntl(w, F_SETLK, &l)) die("unlock");
+        sleep(1);
+        return 0;
+    }
+    // A child stores through a mapping of its own, under a large mapping the program only reads; the file is 100 ms old when the child starts.
+    if (!strcmp(mode, "ro_big_old") || !strcmp(mode, "ro_big_old_live")) {
+        int fd = make(path, 16 * PG), a[2], b[2];
+        volatile char *p = map(fd, 16 * PG, PROT_READ, MAP_SHARED);
+        char g;
+        if (pipe(a) || pipe(b)) die("pipe");
+        usleep(100000);
+        spin();
+        for (int i = 0; i < 5; i++) getppid();
+        printf("before %c\n", p[5]);
+        fflush(stdout);
+        if (strstr(mode, "live")) {
+            char *av[] = {argv[0], "child_store_tell", (char *)path, 0};
+            posix_spawn_file_actions_t fa;
+            posix_spawn_file_actions_init(&fa);
+            posix_spawn_file_actions_adddup2(&fa, b[0], 0);
+            posix_spawn_file_actions_adddup2(&fa, a[1], 1);
+            pid_t c;
+            if (posix_spawn(&c, argv[0], &fa, 0, av, environ) || read(a[0], &g, 1) != 1) die("spawn");
+            printf("while it lives %c\n", p[5]);
+            if (write(b[1], "x", 1) != 1) die("tell");
+            wait_for(c);
+        } else {
+            wait_for(spawn(argv[0], "child_store", path, 0, -1));
+        }
+        printf("after %c\n", p[5]);
+        return 0;
+    }
+    // A hole punched in a large mapped file beside a store that is not out yet.
+    if (!strcmp(mode, "punch_own")) {
+        int fd = make(path, 16 * PG);
+        volatile char *p = map(fd, 16 * PG, rw, MAP_SHARED);
+        getppid();
+        p[5] = 'N';
+        fpunchhole_t h = {.fp_offset = 4 * PG, .fp_length = PG};
+        if (fcntl(fd, F_PUNCHHOLE, &h)) die("punch");
+        printf("%c %d\n", p[5], p[4 * PG + 5]);
+        return 0;
+    }
+    // Two processes count in neighbouring 8-byte slots of one page: nobody loses anything.
+    if (!strcmp(mode, "slots")) {
+        int fd = make(path, PG), st;
+        volatile long *p = (volatile long *)map(fd, PG, rw, MAP_SHARED);
+        pid_t c = spawn(argv[0], "child_slot", path, 0, -1);
+        long n = 0;
+        while (waitpid(c, &st, WNOHANG) == 0) p[0] = ++n;
+        printf("child %d, own %s\n", WEXITSTATUS(st), p[0] == n ? "kept" : "lost");
+        p[0] = 7;
         return 0;
     }
     if (!strcmp(mode, "polls_memory")) {

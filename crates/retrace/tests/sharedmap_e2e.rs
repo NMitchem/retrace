@@ -354,6 +354,47 @@ fn homebrew_sqlite_reads_what_it_wrote_through_its_mappings() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Two programs, neither the other's child, write one SQLite database: `p` recorded, `q` native. Every insert either reported as successful is in the database, the database
+/// is sound, and the replay prints the same. `big` has a -shm above the size compared at every call, `five` is SQLite with everything at its default.
+fn two_writers(form: &str, test: &str) {
+    const N: &str = "500";
+    let d = scratch(&format!("two-{form}"));
+    let Some(bin) = sqlite_fixture(&d, test) else { return };
+    let trace = d.join("t.bin");
+    let mut q = std::process::Command::new(&bin).args(["two_q", N]).current_dir(&d).stdout(std::process::Stdio::piped()).spawn().expect("the other writer");
+    let rec = util::run_in(&d, &["record", "-o", trace.to_str().unwrap(), bin.to_str().unwrap(), "two_p", N, form], &[], 300);
+    if rec.code != Some(0) { let _ = q.kill(); }
+    let other = q.wait_with_output().expect("the other writer");
+    assert_eq!((rec.code, out(&rec.stdout)), (Some(0), "done\n".to_string()), "{}", rec.stderr);
+    assert_eq!((other.status.code(), out(&other.stdout)), (Some(0), "done\n".to_string()));
+    let has = util::run_bounded_in(&d, "/opt/homebrew/opt/sqlite/bin/sqlite3", &["t.db", "select who, count(distinct n) from t group by who; pragma integrity_check"], &[], 60);
+    assert_eq!(out(&has.stdout), format!("p|{N}\nq|{N}\nok\n"), "what is in the database");
+    let rep = util::run_bounded(util::bin(), &["replay", &s(&trace)], &[], 300);
+    assert_eq!((rep.code, out(&rep.stdout)), (Some(0), "done\n".to_string()), "{}", rep.stderr);
+    let _ = std::fs::remove_dir_all(&d);
+}
+#[test] fn two_programs_write_one_database_with_a_large_wal_index() { two_writers("big", "two_programs_write_one_database_with_a_large_wal_index"); }
+#[test] fn two_programs_write_one_database_at_its_defaults() { two_writers("five", "two_programs_write_one_database_at_its_defaults"); }
+
+// Another process is told that bytes are there by a lock given up: they are in the file by then.
+#[test]
+fn a_store_is_in_the_file_when_the_lock_is_given_up() {
+    let d = scratch("unlock");
+    let (file, trace) = (d.join("record.bin"), d.join("t.bin"));
+    let mut reader = std::process::Command::new(retrace_guest::SHAREDMAP_DYN).args(["reader_beside", &s(&file)]).spawn().expect("the reader");
+    let rec = util::run_bounded(util::bin(), &["record", "-o", &s(&trace), retrace_guest::SHAREDMAP_DYN, "unlock_big", &s(&file)], &[], 120);
+    if rec.code != Some(0) { let _ = reader.kill(); }
+    let _ = reader.wait();
+    assert_eq!(rec.code, Some(0), "{}", rec.stderr);
+    assert_eq!(std::fs::read_to_string(d.join("record.bin.ans")).unwrap(), "NNNNNNNNNNN", "what the other program read after each look");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test] fn neighbouring_numbers_of_two_processes_are_both_kept() { reads("slots", "child 0, own kept\n"); }
+#[test] fn a_childs_store_under_a_large_read_only_mapping_is_read() { reads("ro_big_old", "before a\nafter N\n"); }
+#[test] fn a_living_childs_store_under_a_large_read_only_mapping_is_read() { reads("ro_big_old_live", "before a\nwhile it lives N\nafter N\n"); }
+#[test] fn a_punched_hole_leaves_the_programs_own_store() { reads("punch_own", "N 0\n"); }
+
 /// Another process's bytes are writes of the call at which they were seen, and that call did not write them: the debugger says so.
 #[test]
 fn last_write_says_another_program_wrote_the_byte() {

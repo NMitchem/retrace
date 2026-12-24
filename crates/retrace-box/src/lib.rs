@@ -5702,7 +5702,9 @@ impl Box_ {
     /// retrace holds.
     pub fn apply_outside(&mut self, writes: &[Region]) -> Option<String> {
         for w in writes {
-            if self.host_span(w.ipa).is_none() || self.host_span(w.ipa + w.bytes.len().saturating_sub(1) as u64).is_none() {
+            let (mut at, end) = (w.ipa, w.ipa.saturating_add(w.bytes.len() as u64));
+            while at < end { match self.host_span(at) { Some((_, n)) => at += n as u64, None => break } }
+            if at < end {
                 return Some(format!("its bytes at {:#x} lie where nothing is mapped", w.ipa));
             }
             self.note_watched_write(w);

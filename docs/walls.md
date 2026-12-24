@@ -342,7 +342,7 @@ fixed mapping that straddles an existing one.
 Shared file mappings stop here where another process and the program cannot both be followed exactly, each line naming
 the file:
 
-- `another program changed <file> where this program had stored`: both wrote the same 16 bytes since they were last
+- `another program changed <file> where this program had stored`: both wrote the same 4 bytes since they were last
   compared. Which came last is not known, and retrace writes nothing over the other's bytes.
 - `two of its shared mappings hold`: the program stored into a part of a file that 2 of its own mappings hold. Each is
   a copy, and neither would see the other's stores.
