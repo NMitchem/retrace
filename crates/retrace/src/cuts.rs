@@ -1193,6 +1193,12 @@ mod tests {
         let word = 1234u64 << 20 | 300 << 11 | 295;
         let w = |take: u32, had: u64| win(&[(0xb940_00e8, Some((8, word))), (take, Some((9, had))), (0x0b09_0529, Some((9, 3 * had))), (0x3315_2128, Some((8, word & !(511 << 11) | (900 & 511) << 11)))]);
         assert_eq!([w(0x530b_7d09, word >> 11), w(0x530b_4d09, 300)].map(|w| goes_back(&w, OPERANDS.len() + 3, 9).is_some()), [true, false]);
+        // ldr w8, [x7]; lsr w9, w8, #18; add w9, w9, w9, lsl #2; and w10, w8, #0xffff; add w9, w9, w10; bfi w8, w9, #18, #8: five times a 60 and a 100 that has more bits than there are from
+        // the 60 on. The one that goes back is the 60, by its place.
+        let word = 5u64 << 26 | 60 << 18 | 100;
+        let w = win(&[(0xb940_00e8, Some((8, word))), (0x5312_7d09, Some((9, word >> 18))), (0x0b09_0929, Some((9, 5 * (word >> 18)))), (0x1200_3d0a, Some((10, 100))),
+                      (0x0b0a_0129, Some((9, 5 * (word >> 18) + 100))), (0x330e_1d28, Some((8, word & !(255 << 18) | (400 & 255) << 18)))]);
+        assert_eq!(goes_back(&w, OPERANDS.len() + 5, 9).map(|word| word.width()), Some(14));
     }
 
     #[test]

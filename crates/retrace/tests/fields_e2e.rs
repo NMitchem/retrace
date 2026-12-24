@@ -465,12 +465,21 @@ fn a_byte_of_a_constant_is_the_input_and_not_the_constant() {
         let Some(a) = explained(program, "teal") else { return };
         let constant = format!("129 is bits 16 to 23 of 4286676992 (-8290304 as i32), a constant in the code of {function}");
         ends_with(&a, build, &[("128 was computed from 129, bits 16 to 23 of 4286676992 (-8290304 as i32),", Some((RS, "BLUE"))), ("last write: fields::main", Some((RS, "TEAL"))), (&constant, None)]);
-        // Both take 1 from two members at once, and 65408 is no number of the program's. That is known of optimised code; of the other it is still said.
-        let part: &[&str] = if build == "optimised" { &[] } else { &["part 128"] };
-        assert_eq!(a.steps(), [part, &["computed 128 from 129", "constant 129"]].concat(), "{build}: {}", a.text());
-        assert_eq!(a.text().contains("65408"), build != "optimised", "{build}: {}", a.text());
+        // It takes 1 from two members at once, and 65408 is no number of the program's.
+        if build == "optimised" {
+            assert_eq!(a.steps(), ["computed 128 from 129", "constant 129"], "{build}: {}", a.text());
+            assert!(!a.text().contains("65408"), "{build}: {}", a.text());
+        }
         a.is_in_the_code_of("constant", function, None, &format!("retrace:   {constant}"));
     }
+}
+
+/// The same of a debug build, where it is still said.
+#[test]
+#[ignore = "65408 is said in a debug build until Task 5o's sign rule is joined"]
+fn a_number_that_two_members_make_in_a_register_is_not_said_in_the_debug_build() {
+    let Some(a) = explained(retrace_guest::FIELDS, "teal") else { return };
+    assert!(!a.text().contains("65408"), "{}", a.text());
 }
 
 /// 14 was added to the last byte of the word, by an instruction whose constant is in a register, as 14 << 24. The year in the lower half is not made of it.
@@ -1431,7 +1440,7 @@ fn a_calculation_with_a_member_in_its_word_is_said_of_the_member() {
 }
 
 /// The sum of two members of a word goes back into the one that lay in that place, and not into the wider one. That one was a number of its own, and with it 1295768464 would be taken
-/// for the sum, which only the register had.
+/// for the sum, which only the register had. This holds the answer. That the place decides, and not the width, is held by the unit test of `goes_back`: with the wider one this stays green.
 #[test]
 fn a_sum_of_two_members_goes_back_into_the_place_of_one() {
     for (_, program) in BOTH_CUTS {

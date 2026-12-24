@@ -1014,7 +1014,7 @@ impl Exec {
     /// store of a register in which one instruction had made both.
     fn was_one(&mut self, w: &Window, load: usize, addr: u64, part: Bits, of: u32) -> Result<cuts::How, String> {
         let Some(lo) = slice::loaded_with(&w.steps[load], addr, 1).filter(|(_, bytes)| *bytes <= 8) else { return Ok(cuts::How::Unknown) };
-        // What lies above all that was read is made by the load, of the last bit of that, or it is 0.
+        // What lies above all that was read is made by the load, of the last bit of that, or it is 0. No row is red without this.
         let (read, of) = (8 * lo.1 as u32, of.min(8 * lo.1 as u32));
         let part = if part.first >= read { Bits { first: read - 1, width: 1 } } else { part };
         self.written_as((w.n, w.k(load)), lo, part.mask(), of)
