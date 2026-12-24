@@ -396,6 +396,14 @@ fn lldb_steps_a_thread_the_recording_ends_before_without_looping() {
     assert_eq!(sel.1, me, "{tt}");
     assert!(sel.3.starts_with(&format!("the recording ended (thread {by} crashed: pc=0x"))
         && sel.3.ends_with(&format!(") before thread {me} ran")), "{sel:?}: {tt}");
+    // `thread continue` of main alone at the end: lldb sends `vCont;c:1`, and a stop named on the child was sent again for ever (more than a thousand
+    // times in 60 s on 0.5.1 and 0.5.2).
+    let cmds = vec!["process continue".into(), format!("thread continue {me}"), "thread list".into()];
+    let (code, out, err, sends) = packet_logged_session(tr, &cmds);
+    let tt = format!("exit {code:?}\n--- stdout\n{out}\n--- stderr\n{err}");
+    assert!(out.lines().any(|l| l.trim() == "END"), "the batch ran to its end, no loop: {tt}");
+    assert_eq!(code, Some(0), "{tt}");
+    assert_eq!(sends.iter().filter(|p| is_resume(p)).count(), 2, "the two continues, none re-sent: {sends:?}: {tt}");
 }
 
 #[test]

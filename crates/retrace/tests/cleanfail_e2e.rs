@@ -615,11 +615,11 @@ fn a_recording_stopped_while_the_program_waits_on_another_is_not_a_deadlock() {
             let last = util::rsp::key(&at_end, "thread").expect("a thread").to_string();
             assert_eq!(util::rsp::key(&at_end, "threads"), Some("1,2"), "{at_end}");
             let other = if last == "1" { "2" } else { "1" };
-            for packet in [format!("vCont;s:{other}"), format!("vCont;c:{other}")] {
+            for (packet, ran) in [(format!("vCont;s:{other}"), "ran"), (format!("vCont;c:{other}"), "ran again")] {
                 let stop = g.send(&packet);
                 let said = util::rsp::description(&stop).unwrap_or_default();
                 if !stop.starts_with("T05") || util::rsp::key(&stop, "thread") != Some(other)
-                    || said != format!("the recording ended (its last record is on thread {last}) before thread {other} ran") {
+                    || said != format!("the recording ended (its last record is on thread {last}) before thread {other} {ran}") {
                     wrong.push(format!("{mode} (signal {signal}): gdbserver {packet}: {said:?}: {stop}"));
                 }
             }

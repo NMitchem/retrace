@@ -692,6 +692,20 @@ fn a_step_of_a_thread_the_recording_ends_before_is_refused_on_that_thread() {
     assert_eq!(c.where_(), at, "parked at the terminal");
     assert_eq!(c.send(&step), s, "a second step: the same refusal");
     assert_eq!(c.where_(), at, "and no motion");
+    // `thread continue` of main alone (`vCont;c:1`, no default action: lldb has suspended the child) is answered the same way, from the end and from the
+    // start. Named on the child it looped lldb for ever.
+    for from in ["the end", "the start"] {
+        let mut c = Rsp::spawn(tr, &[]);
+        if from == "the end" { c.send("c"); }
+        let s = c.send(&format!("vCont;c:{:x}", t + 1));
+        assert_eq!(r::key(&s, "thread"), Some(format!("{:x}", t + 1).as_str()), "{from}: on the continued thread: {s}");
+        let d = r::description(&s).unwrap();
+        assert!(d.starts_with(&format!("the recording ended (thread {by} crashed: pc=0x"))
+            && d.ends_with(&format!(") before thread {} ran again", t + 1)), "{from}: {d}");
+        assert_eq!(c.where_(), at, "{from}: parked at the terminal");
+        // The thread that crashed keeps its own stop.
+        assert!(c.send(&format!("vCont;c:{by:x}")).starts_with("T0b"), "{from}");
+    }
 }
 
 #[test]
@@ -754,6 +768,10 @@ fn a_step_of_a_thread_the_guest_exits_before_is_refused_on_that_thread() {
     assert_eq!(r::description(&s).unwrap(),
         format!("the recording ended (the guest exited (code {code}) on thread {by}) before thread {worker} ran"));
     assert_eq!(c.where_(), at, "parked at the terminal");
+    let s = c.send(&format!("vCont;c:{worker:x}"));
+    assert_eq!(r::key(&s, "thread"), Some(format!("{worker:x}").as_str()), "on the continued thread: {s}");
+    assert_eq!(r::description(&s).unwrap(),
+        format!("the recording ended (the guest exited (code {code}) on thread {by}) before thread {worker} ran again"));
 }
 
 #[test]
