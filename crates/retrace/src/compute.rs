@@ -962,6 +962,9 @@ impl Exec {
     /// Say what the settled trace `s` of the value, in a register just before the step at `end`, was made of.
     fn tell<W: Write>(&mut self, mut w: Window, end: u64, s: Settled, f: &mut Followed, went: &mut Went, out: &mut W) -> Result<Turn, String> {
         if let Some(i) = s.table { return self.say(&w, w.k(i), "table", s.bases.get(&i), None, false, f, went, out); }
+        // What the value was put beside after it had been made is none of its numbers.
+        let mut s = s;
+        if !f.is_text() { for input in slice::put_beside(&w.steps, &s.trace) { s.leave_out(&input); } }
         let read = bytes_read(f, &s.constants, &s.bases);
         let made = made::judge(&s.trace, &s.inputs, if read.is_empty() { &s.constants } else { &read }, &f.value(), f.expected.as_ref());
         let made = if s.turned.is_empty() { s.operands(&w.steps, made, f) } else { Made::Several(s.turned.clone()) };
@@ -1091,7 +1094,7 @@ impl Exec {
                 // The last line that changed the number made the value. A number that the assert expected was right, and is wrong from the line on that comes after the last one that
                 // still had it.
                 let made = if given.expected { changed } else { maker.map_or(changed, |by| by.max(changed)) };
-                let at = self.place_made(&w, &computing, made)?;
+                let at = self.place(&w, w.k(made))?;
                 let (said, input) = self.input(&w, &s, &given)?;
                 let entry = matches!(given.source, Source::Memory(i) if s.chosen_by(&i).is_some());
                 let notes = format!("{}{}", if entry { said[given.shown.len()..].to_string() } else { s.notes(&given) }, if unlisted { AND_CONSTANTS } else { "" });
@@ -1354,16 +1357,6 @@ impl Exec {
     fn place(&mut self, w: &Window, k: u64) -> Result<Place, String> {
         let lined = self.has_line(&w.steps, w.at(k));
         self.place_with(w, k, lined)
-    }
-
-    /// Where the step `made` is, the last of those that computed the value. An optimising compiler can leave an instruction without a line, as one that stands for two branches:
-    /// it is near that of the one before it that has a line, of those in the same function.
-    fn place_made(&mut self, w: &Window, computing: &[usize], made: usize) -> Result<Place, String> {
-        let at = self.place(w, w.k(made))?;
-        if at.line.is_some() || !at.own || self.optimised(w.steps[made].pc) == Some(false) { return Ok(at); }
-        let own = self.own_lines(w, computing);
-        let line = computing.iter().filter(|&&i| i < made).find_map(|&i| own.get(&w.steps[i].pc)).filter(|l| crate::explain::get_str(l, "function") == Some(&at.nearest)).cloned();
-        Ok(Place { line, ..at })
     }
 
     /// Where the step at `k` is, which made a constant or read what is in the code: whatever line the debug info gives for it is not one to go by.

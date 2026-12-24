@@ -104,6 +104,12 @@
 //   cuts fragment 4485 again, of which a mask takes 13 bits (FRAGMENT) after its bytes are in their own order: that is all of it
 //   cuts pair2    4485 again, which is stored as two bytes and put together from them (PAIR2)
 //   cuts c_byte0  -56, the lowest byte of the sum of two numbers that were read from text, in C (CBYTE in c/cuts_c.c); c_byte2 the same in optimised C
+//   cuts brighter 42, twice a 21 (BRIGHTER), which goes into a word below two zeros (RGBWORD): the three come in one register
+//   cuts nexthost 22, one more than a 21 (HOSTADD), as the last of four bytes, the others of which are 0 (HOSTWORD)
+//   cuts topwords 5, which a line made of 17 and 4 (WORDS4), and which is taken out of a word that another number had no bits in the place of (TOPWORDS)
+//   cuts quadwords 20, four times (QUADWORDS) that 5, where it is the upper half of a byte
+//   cuts netprice 140, 7 less than three times 49 (FULLPRICE), by the same sum in two branches (NETLONG, NETSHORT)
+//   cuts halfif   50, one more than 49 (HALFIF1), and half of it where that is over 100 (HALFIF2)
 //   cuts wirelast 149, the lowest byte (WIRELAST) of 210000021 (PRODUCT4), which lies in the network's order
 //   cuts wirehigh 3204, the upper half (WIREHIGH) of that
 //   cuts lowest   201, the low byte (LOWEST) of a sum (AGAIN), where the number that the sum is one more than has the same upper byte
@@ -339,6 +345,38 @@ struct Peer { family: u16, port: u16 }
     let all = u16::from_be(p.port);
     all & 0x1fff // FRAGMENT
 }
+#[derive(Clone, Copy)] struct Rgba { r: u8, g: u8, b: u8, a: u8 }
+impl Rgba {
+    #[inline(never)] fn brighter(self) -> u32 {
+        let b = self.b.saturating_mul(2); // BRIGHTER
+        u32::from(self.r) << 16 | u32::from(self.g) << 8 | u32::from(b) // RGBWORD
+    }
+}
+#[inline(never)] fn next_host(ip: [u8; 4], by: u8) -> u32 {
+    let last = ip[3] + by; // HOSTADD
+    u32::from_be_bytes([ip[0], ip[1], ip[2], last]) // HOSTWORD
+}
+#[inline(never)] fn words4(v: &[u32; 2]) -> u32 { (v[0] + 3) / v[1] } // WORDS4
+#[inline(never)] fn flags2(v: &[u32; 2]) -> u32 { v[0] + v[1] }
+#[inline(never)] fn put_words(b: &mut [u8; 2], words: u32, flags: u32) { *b = ((words << 12 | flags) as u16).to_be_bytes(); }
+#[inline(never)] fn top_words(b: &[u8; 2]) -> u16 { u16::from_be_bytes(*b) >> 12 } // TOPWORDS
+#[inline(never)] fn quad_words(b: &[u8; 2]) -> u32 { u32::from(b[0] >> 4) * 4 } // QUADWORDS
+#[inline(never)] fn net_price(base: u32, long: bool, log: &mut Vec<u32>) -> u32 {
+    let full = base * 3; // FULLPRICE
+    let net;
+    if long {
+        log.push(1);
+        net = full - 7; // NETLONG
+    } else {
+        log.push(2);
+        net = full - 7; // NETSHORT
+    }
+    net
+}
+#[inline(never)] fn half_if(n: &u32) -> u32 {
+    let m = *n + 1; // HALFIF1
+    if m > 100 { m / 2 } else { m } // HALFIF2
+}
 #[inline(never)] fn put_pair(b: &mut [u8; 2], n: u16) { b[0] = (n >> 8) as u8; b[1] = n as u8; }
 #[inline(never)] fn pair2(b: &[u8; 2]) -> u16 { (b[0] as u16) << 8 | b[1] as u16 } // PAIR2
 #[inline(never)] fn product4(v: &[u32; 2]) -> u32 { v[0] * 3 + v[1] } // PRODUCT4
@@ -471,6 +509,22 @@ fn main() {
             let (v, mut b) = (black_box([70_000u32, 21]), black_box([1u8; 2])); pause();
             put_pair(&mut b, port2(&v)); let n = black_box(pair2(black_box(&b))); pause(); assert_eq!(n, 5, "the pair"); return
         }
+        "brighter" => {
+            let c = black_box(Rgba { r: 0, g: 0, b: 21, a: 255 }); pause();
+            let n = black_box(c.brighter()); pause(); assert_eq!(n, 5, "the word beside {}", c.a); return
+        }
+        "nexthost" => { let ip = black_box([0u8, 0, 0, 21]); pause(); let n = black_box(next_host(ip, black_box(1))); pause(); assert_eq!(n, 5, "the host"); return }
+        "topwords" | "quadwords" => {
+            let (v, of, mut b) = (black_box([17u32, 4]), black_box([16u32, 2]), black_box([1u8; 2])); pause();
+            put_words(&mut b, words4(&v), flags2(&of)); pause();
+            let n = if mode == "topwords" { u32::from(top_words(black_box(&b))) } else { quad_words(black_box(&b)) };
+            let n = black_box(n); pause(); assert_eq!(n, 9, "the words"); return
+        }
+        "netprice" => {
+            let (base, mut log) = (black_box(49u32), black_box(Vec::new())); pause();
+            let n = black_box(net_price(base, black_box(false), &mut log)); pause(); assert_eq!(n, 5, "the price after {:?}", log); return
+        }
+        "halfif" => { let v = black_box(49u32); pause(); let n = black_box(half_if(&v)); pause(); assert_eq!(n, 5, "the half"); return }
         "wirelast" | "wirehigh" => {
             let v = black_box([70_000_000u32, 21]); pause(); let wire = black_box(product4(&v).to_be());
             let n = black_box(if mode == "wirelast" { wire_last(&wire) } else { wire_high(&wire) as u32 }); pause(); assert_eq!(n, 5, "a part of {}", wire); return

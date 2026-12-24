@@ -1097,11 +1097,35 @@ fn the_last_line_that_changed_a_number_is_said() {
     for (build, program) in BOTH_CUTS {
         for (mode, start, marker) in [("port2", "4485 was computed from 2 values at ", "PORT2"), ("port1", "4465 was computed from ", "PORT1"), ("fragment", "4485 was computed from 2 values at ", "PORT2"),
                                         ("pair2", "4485 was computed from 2 values at ", "PORT2"), ("wirelast", "149 was computed from 2 values at ", "WIRELAST"),
-                                        ("wirehigh", "3204 was computed from 2 values at ", "WIREHIGH")] {
+                                        ("wirehigh", "3204 was computed from 2 values at ", "WIREHIGH"), ("brighter", "42 was computed from 3 values at ", "RGBWORD"),
+                                        ("nexthost", "22 was computed from ", "HOSTWORD"), ("halfif", "50 was computed from 49 at ", "HALFIF1")] {
             let Some(a) = explained(program, mode) else { return };
             assert_eq!(a.line_said(start), line(marker), "{mode} {build}: {}", a.text());
         }
     }
+}
+
+/// What a number was put beside in a word has no part in it: 17 and 4 made the 5 that another number, 18, lies below, and that is read back out of the upper half of a byte.
+#[test]
+fn a_number_is_not_made_of_what_it_was_put_beside() {
+    for (build, program) in BOTH_CUTS {
+        for (mode, said) in [("topwords", "topwords"), ("quadwords", "20 was computed from 5, bits 4 to 7 of 80, at ")] {
+            let Some(a) = explained(program, mode) else { return };
+            if mode == "quadwords" { assert_eq!(a.line_said(said), marker_line(CUTS, "QUADWORDS"), "{build}: {}", a.text()); }
+            assert_eq!(sorted(a.steps().iter().find(|s| s.starts_with("computed 5 ")).unwrap()), sorted("computed 5 from 17, 4"), "{mode} {build}: {}", a.text());
+            assert_eq!(a.line_said("5 was computed from 2 values at "), marker_line(CUTS, "WORDS4"), "{mode} {build}: {}", a.text());
+        }
+    }
+}
+
+/// One instruction of an optimised build stands for the same sum in two branches, and has no line. The one before it made another number.
+#[test]
+fn a_step_without_a_line_has_not_that_of_the_step_before() {
+    let line = |marker| marker_line(CUTS, marker);
+    let Some(a) = explained(retrace_guest::CUTS_O, "netprice") else { return };
+    assert!(a.text.iter().any(|l| l.starts_with("retrace:   140 was computed from 49") && l.ends_with(" in cuts::net_price")), "{}", a.text());
+    let Some(a) = explained(retrace_guest::CUTS, "netprice") else { return };
+    assert_eq!(a.line_said("140 was computed from 49 at "), line("NETSHORT"), "{}", a.text());
 }
 
 /// Of a number that was made of constants alone, the second operand of each step is as much of the answer as the first: 512 in `600 - 512`, whose low byte is that of 600, and the
