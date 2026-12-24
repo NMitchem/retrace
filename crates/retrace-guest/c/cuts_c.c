@@ -30,3 +30,9 @@ void F(c_sizes)(struct c_sized *s, const unsigned *v) { s->id = v[0]; s->len = v
 unsigned F(c_after)(const struct c_sized *s) { return (s->id + 1) & 0xfff; } // CAFTER
 void F(c_triplec)(struct c_bits *s) { s->c *= 3; } // CTRIPLEC
 unsigned F(c_c)(const struct c_bits *s) { return s->c; } // CC
+
+// A struct of three in one register: the compiler clears what lies above it before it hands it on.
+struct c_three { uint16_t a, b, c; };
+__attribute__((noinline)) struct c_three F(c_with)(const uint16_t *v) { return (struct c_three){9, v[0] + v[1], 4}; } // CWITH
+__attribute__((noinline)) uint8_t F(c_upper)(struct c_three d) { return d.b >> 8; } // CUPPER
+unsigned F(c_passes)(const uint16_t *v) { return F(c_upper)(F(c_with)(v)); } // CPASSES

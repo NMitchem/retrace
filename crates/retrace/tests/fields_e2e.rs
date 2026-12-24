@@ -1374,6 +1374,17 @@ fn a_number_that_was_calculated_in_a_word_is_the_member_alone() {
     }
 }
 
+/// What cleared the bits above a struct in its register took nothing out of its members: `and x0, x0, #0xffffffffffff` before a call was said to have taken the upper byte.
+#[test]
+fn a_mask_above_a_struct_took_no_byte_of_a_member() {
+    let line = |marker| marker_line("c/cuts_c.c", marker);
+    for mode in ["c_passes0", "c_passes2"] {
+        let Some(a) = explained(retrace_guest::CUTS, mode) else { return };
+        assert_eq!([a.line_said("35 is bits 8 to 31 of 9029 at "), a.line_said("9029 was computed from 2 values at ")], [line("CUPPER"), line("CWITH")], "{mode}: {}", a.text());
+        assert!(!a.lines_of("c/cuts_c.c").contains(&line("CPASSES")), "{mode}: {}", a.text());
+    }
+}
+
 /// Ones above a byte are its sign only where the number that was made of it has one: 250 is no -6, though the three bytes above it in the register are 255.
 #[test]
 fn a_byte_with_ones_beside_it_is_not_below_zero() {

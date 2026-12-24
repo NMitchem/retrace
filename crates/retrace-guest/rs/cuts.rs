@@ -123,6 +123,7 @@
 //   cuts smallneg -24, of -20 and -4 (SMALL), all of which the member of one byte has (SMALLB)
 //   cuts c_triplec0  388, the lowest 9 bits of three times a 300 that lies above two other members (CTRIPLEC, CC); c_triplec2 the same in optimised C
 //   cuts c_after0  301, the size after a 300 in a member of 12 bits (CAFTER), which optimised C, c_after2, calculates in its word
+//   cuts c_passes0  35, the upper byte (CUPPER) of 9029 (CWITH), the second of three members of two bytes in one register that CPASSES hands on; c_passes2 the same in optimised C
 //   cuts darker   240 of 250 (DARKER), the first of four bytes in a register of which the others are 255; less300  -50 of it, as an `i32` (LESS300)
 //   cuts flaggedk  as flagged, of two constants: nothing says there that the compiler did not calculate with several members in a word
 //   cuts c_triple0  900, three times a 300 (CTRIPLE) in a member of 12 bits (CID); c_triple2 the same in optimised C
@@ -454,6 +455,7 @@ struct Clipped { byte: i8, two: i16 }
 extern "C" { fn c_triple0(s: *mut u32); fn c_id0(s: *const u32) -> u32; fn c_triple2(s: *mut u32); fn c_id2(s: *const u32) -> u32; }
 extern "C" { fn c_sizes0(s: *mut u32, v: *const u32); fn c_after0(s: *const u32) -> u32; fn c_sizes2(s: *mut u32, v: *const u32); fn c_after2(s: *const u32) -> u32; }
 extern "C" { fn c_triplec0(s: *mut u32); fn c_c0(s: *const u32) -> u32; fn c_triplec2(s: *mut u32); fn c_c2(s: *const u32) -> u32; }
+extern "C" { fn c_passes0(v: *const u16) -> u32; fn c_passes2(v: *const u16) -> u32; }
 extern "C" { fn c_bits0(s: *mut u32, x: u32, y: u32); fn c_bit60(s: *const u32) -> u32; fn c_bits2(s: *mut u32, x: u32, y: u32); fn c_bit62(s: *const u32) -> u32; }
 #[inline(never)] fn rounded(n: &u32) -> u32 {
     let a = *n + 7; // ROUND1
@@ -973,6 +975,10 @@ fn main() {
             let n = black_box(size_low(w)); pause(); assert_eq!(n, 5, "the size"); return
         }
         "darker" => { let p = black_box([Rgba { r: 250, g: 255, b: 255, a: 255 }]); pause(); let n = black_box(darker(p[0])); pause(); assert_eq!(n, 5, "the red"); return }
+        "c_passes0" | "c_passes2" => {
+            let v = black_box([4000u16, 5029]); pause(); let n = black_box(unsafe { if mode == "c_passes0" { c_passes0(v.as_ptr()) } else { c_passes2(v.as_ptr()) } }); pause();
+            assert_eq!(n, 5, "the upper byte"); return
+        }
         "less300" => { let p = black_box([Rgba { r: 250, g: 255, b: 255, a: 255 }]); pause(); let n = black_box(less300(p[0])); pause(); assert_eq!(n, 5, "the red"); return }
         "c_after0" | "c_after2" => {
             let v = black_box([from_text("300") as u32, from_text("1000003") as u32]); let mut w = black_box(0u32);

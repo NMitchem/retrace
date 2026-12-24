@@ -119,13 +119,35 @@ pub fn part_of(n: Number, word: Number, first: u32) -> bool { first + n.width <=
 
 /// Whether `word` lies above other bits in `reg`, just before step `i`, and a step before that made it or loaded it by itself. What of it goes beyond the register, or
 /// beyond the 1, 2 or 4 bytes of a member that has another one above it, was left out when it was put there, as the upper half of -720 is where that is a member of two bytes: its lowest
-/// `least` bits have to be there.
+/// `least` bits have to be there, or all that are not 0.
 fn lies_there(steps: &[Step], i: usize, reg: u8, word: Number, least: u32) -> bool {
     let (x, of) = (steps[i].x[usize::from(reg)], 8 * width_of(steps[i].word) as u32);
     let room = |first: u32| word.width.min(of - first);
     let fits = |first: u32| [64, 32, 16, 8].into_iter().filter(move |&n| n == 64 || n < room(first)).map(move |n| (first, Number::new(word.word, room(first).min(n))));
-    let places = (1..of).map(|first| fits(first).filter(|(first, n)| n.word != 0 && n.width >= least && n.is_at(x, *first)).collect::<Vec<_>>()).filter(|at| !at.is_empty());
+    let places = (1..of).map(|first| fits(first).filter(|(first, n)| n.word != 0 && (n.width >= least || n.word == word.word) && n.is_at(x, *first)).collect::<Vec<_>>()).filter(|at| !at.is_empty());
     places.take(PLACES_MAX).flatten().any(|(first, n)| put_there(steps, i, &trace_bits(steps, i, reg, low(n.width) << first), word))
+}
+
+/// Those bits of `word` that go with `n`, which is from its bit `first` on: the ones below it, or one above it. A member of two bytes has no more of a number that fits them.
+fn with(word: Number, n: Number, first: u32) -> Number {
+    let member = [8, 16, 32].into_iter().find(|&of| of > first && word.word <= low(of)).unwrap_or(word.width);
+    Number::new(word.word, (first + n.width + u32::from(first == 0)).min(word.width).min(member))
+}
+
+/// The registers that step `i` read.
+fn had_in(steps: &[Step], i: usize) -> Vec<u64> { sources(steps[i].word, steps[i].nzcv).unwrap_or_default().into_iter().filter(|&r| r != 31).map(|r| steps[i].x[usize::from(r)]).collect() }
+
+/// Whether step `i` left `word` in the place where it had read it, so that it took `n`, which is from its bit `first` on, out of nothing.
+pub fn left_there(steps: &[Step], i: usize, word: Number, n: Number, first: u32) -> bool {
+    let of = with(word, n, first);
+    result(steps, i).is_some_and(|left| (0..=64 - of.width).any(|at| of.is_at(left, at) && had_in(steps, i).into_iter().any(|x| of.is_at(x, at))))
+}
+
+/// Whether step `i` had `word` and left `n` of it alone, or with what lies above the word: `ubfx x0, x0, #24, #24` of a member of two bytes from bit 16 on.
+pub fn took(steps: &[Step], i: usize, word: Number, n: Number, first: u32) -> bool {
+    let of = with(word, n, first);
+    let n = Number::new(n.word, n.width.min(of.width - first));
+    result(steps, i).is_some_and(|left| n.is_at(left, 0) && !of.is_at(left, 0)) && had_in(steps, i).into_iter().any(|x| of.lies_in(x))
 }
 
 /// How many places of a small number in a register are looked at.
@@ -331,6 +353,21 @@ mod tests {
         // which is not in the register.
         let sum = steps([34_565, 40_000, 4 << 32 | 9, 0], &[(0x0b02_0020, 0, 74_565), (0x5310_3c00, 0, 0x2345_0000), (0xaa03_0000, 0, 0x4_2345_0009), (0xd358_bc00, 0, 0x423)]);
         assert_eq!([(74_565, 8), (74_566, 8), (0x2345_0000, 24)].map(|(n, first)| had_whole(&sum, 3, Number::new(n, 32), Number::new(35, 8), first)), [Some(true), Some(false), Some(false)]);
+    }
+
+    #[test]
+    fn a_mask_of_what_lies_above_a_struct_took_no_member_out() {
+        // and x0, x1, #0xffffffffffff; ubfx x0, x0, #24, #24 of three members of two bytes, 9, 9029 and 4: the upper byte of the second, with the third above it.
+        let all = 4 << 32 | 9029 << 16 | 9;
+        let s = steps([all, 0, 0, 0], &[(0x9240_bc20, 0, all), (0xd358_bc00, 0, 4 << 8 | 35)]);
+        let (word, n) = (Number::new(9029, 32), Number::new(35, 8));
+        assert_eq!([0, 1].map(|i| (left_there(&s, i, word, n, 8), took(&s, i, word, n, 8))), [(true, false), (false, true)]);
+        // And where the 35 is a number of 4 bytes.
+        let n = Number::new(35, 24);
+        assert_eq!([0, 1].map(|i| (left_there(&s, i, word, n, 8), took(&s, i, word, n, 8))), [(true, false), (false, true)]);
+        // and w0, w1, #0xff of 300.
+        let s = steps([300, 0, 0, 0], &[(0x1200_1c20, 0, 44)]);
+        assert!(!left_there(&s, 0, Number::new(300, 32), Number::new(44, 8), 0) && took(&s, 0, Number::new(300, 32), Number::new(44, 8), 0));
     }
 
     #[test]
