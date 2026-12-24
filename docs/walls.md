@@ -193,6 +193,11 @@ A dylib, bundle or object file given to exec, a nested `#!`, a missing file and 
 errno instead. They aren't walls. A signal the new image would be stopped by stops the recording under
 [Signals](#signals), because stopping a process isn't modelled.
 
+- A `posix_spawn` of a child while the program has a writable shared mapping of a file (`posix_spawn while a
+  writable shared file mapping is live`): retrace holds the mapping as a copy, and cannot see what a child writes
+  to the file. An open SQLite database in WAL mode is such a mapping, whether or not the child ever opens the
+  database. Unmap the file, or close the database, before starting the child.
+
 With Xcode selected, `/usr/bin/git`, `/usr/bin/python3` and the other xcrun shims run
 `xcodebuild -license check` as a child first when xcrun's cache is cold, which ends at this wall. With a
 warm cache they exec the real tool in place. Run the tool itself (`$(xcrun -f git)`) or select the Command
@@ -332,7 +337,9 @@ proven, so it runs on to the time budget, then natively.
 The program asked for a kind of memory mapping retrace doesn't support yet, such as an unmodelled
 use of `MAP_JIT` memory, or a write to the per-thread JIT protection register with a value retrace
 doesn't admit. Other memory walls are a `vm_remap` or `mach_vm_map` option retrace doesn't model, a
-fixed mapping that straddles an existing one. A bad pointer the program passes to a call gets the error it gets natively, usually EFAULT, and the recording goes on.
+fixed mapping that straddles an existing one. 2 shared mappings of the same part of 1 file, 1 of them writable,
+stop here too (`a second shared mapping of the same part of a file`, or `mprotect made a shared file mapping
+writable`): retrace holds each as its own copy, and neither would see what is stored through the other. A bad pointer the program passes to a call gets the error it gets natively, usually EFAULT, and the recording goes on.
 
 malloc's reclaim ring is the other source. macOS's malloc queues freed large blocks in a ring the kernel
 empties, and retrace empties it when the program asks. A ring macOS would kill the program over stops the

@@ -65,6 +65,15 @@ run's, and the `retrace:` line is the only sign. A test that fails natively only
 elapsed time) can pass under recording, since CPU work does not advance the program's clock, and a native run
 happens only after a failure. Benchmarks (a binary run with `--bench`) are not recorded: they run natively.
 
+**Shared file mappings.** A program reads through a `MAP_SHARED` mapping what the file holds, and what it stores
+through one reaches the file, but not at once: retrace holds the mapping as a copy and writes the stored bytes to
+the file when something could read them from there (a `read` of that range, a second `mmap` of it, `msync`,
+`munmap`, `exec`, the end of the run). So another process that was already running and uses the same file sees
+neither side's changes in time, and stores are lost if retrace itself is killed. Don't record a program that
+shares a mapped file (a database, say) with a process that is running beside it. Starting a child while a writable
+mapping is live is a [wall](walls.md#process-creation). A mapping made with `PROT_READ` alone can be written in a
+recording, where natively the store would fault.
+
 **One process.** A program that replaces itself (`execve`, `posix_spawn` with `POSIX_SPAWN_SETEXEC`, a `#!` script)
 runs, recorded and replayed, and the debugger follows each image. A program that starts a child with `posix_spawn`,
 `system()`, `popen()` or Rust's `std::process::Command` records and replays, and `fork` fails with `EAGAIN` under
