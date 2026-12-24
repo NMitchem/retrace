@@ -31,6 +31,19 @@ unsigned F(c_after)(const struct c_sized *s) { return (s->id + 1) & 0xfff; } // 
 void F(c_triplec)(struct c_bits *s) { s->c *= 3; } // CTRIPLEC
 unsigned F(c_c)(const struct c_bits *s) { return s->c; } // CC
 
+// A member above another one and below a third, with a factor that is not known when it is compiled: the compiler shifts all that lies above it down with it and multiplies that.
+struct c_mid { uint32_t kind : 8, id : 12, len : 12; };
+void F(c_midtimes)(struct c_mid *s, uint32_t n) { s->id *= n; } // CMIDTIMES
+uint32_t F(c_midid)(const struct c_mid *s) { return s->id; }
+uint32_t F(c_midread)(const struct c_mid *s, uint32_t n) { return s->id * n & 0xfff; } // CMIDREAD
+// A narrow member that a wider one is added to.
+struct c_wide { uint32_t kind : 12, id : 8, len : 12; };
+void F(c_widesum)(struct c_wide *s) { s->id = s->id * 5 + s->kind; } // CWIDESUM
+uint32_t F(c_wideid)(const struct c_wide *s) { return s->id; }
+// No type has 24 bits.
+struct c_frame { uint32_t len : 24, type : 8; };
+uint32_t F(c_next24)(const struct c_frame *s) { return (s->len + 1) & 0xffffff; } // CNEXT24
+
 // A struct of three in one register: the compiler clears what lies above it before it hands it on.
 struct c_three { uint16_t a, b, c; };
 __attribute__((noinline)) struct c_three F(c_with)(const uint16_t *v) { return (struct c_three){9, v[0] + v[1], 4}; } // CWITH

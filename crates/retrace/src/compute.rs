@@ -824,9 +824,10 @@ impl Exec {
         }
         if met.first == 0 && cuts::is_shifted_turn(&w.steps, met.from, met.reg, met.bits) { return Ok(Another::None); }
         if let Some(word) = cuts::goes_back(&w.steps, met.from, met.reg).filter(|_| met.first == 0) { if !self.are_numbers(w, &[word], met.kept)? { return Ok(Another::None); } }
-        // So it does for `(s->seq + 1) & 0xfff`, which puts nothing back.
-        let calculated = cuts::calculated_of(&w.steps, met.from, met.reg, met.bits).filter(|_| met.first == 0 && !met.kept.is_multiple_of(8));
-        if let Some(of) = calculated.as_ref().filter(|_| self.optimised(w.steps[met.from].pc) != Some(false)) {
+        // So it does for `(s->seq + 1) & 0xfff`, which puts nothing back. A cast of what was calculated with whole words is one of a number. No type has 24 bits.
+        let masked = !matches!(met.kept, 8 | 16 | 32 | 64);
+        let calculated = cuts::calculated_of(&w.steps, met.from, met.reg, met.bits).filter(|(_, whole)| met.first == 0 && (masked || !whole));
+        if let Some((of, _)) = calculated.as_ref().filter(|_| self.optimised(w.steps[met.from].pc) != Some(false)) {
             if !self.are_numbers(w, of, met.kept)? {
                 // The mask is the line that made it, unless it came after a system call: the calculation made the longer number then.
                 if met.at != cuts::At::LaterLoad { return Ok(Another::None); }
@@ -853,7 +854,7 @@ impl Exec {
             how => how,
         };
         // A mask of 13 bits is no cast: the number that it cut is the program's where a calculation of whole numbers made it, `(a + b) & 0x1fff`.
-        let masked = calculated.is_some();
+        let masked = masked && calculated.is_some_and(|(_, whole)| whole || self.optimised(w.steps[met.from].pc) != Some(false));
         let how = if how == cuts::How::Unknown && met.first == 0 && (masked || self.is_a_sum(w, &met)?) { cuts::How::One } else { how };
         // So did a division by a constant, which is a product and a shift.
         if let (cuts::At::Step(i), false) = (met.at, met.first == 0 || said) { if self.on_its_makers_line(w, &met, i)? { return Ok(Another::None); } }
@@ -935,7 +936,11 @@ impl Exec {
     /// Whether each of the words that a calculation read was one number where it was written, of which `kept` bits went on: nothing else tells a number from the word of a bitfield, of
     /// which optimised code calculates with all, for `(s->seq + 1) & 0xfff` too.
     fn are_numbers(&mut self, w: &Window, words: &[Input], kept: u32) -> Result<bool, String> {
-        for word in words { if self.was_one(w, word.at, word.addr, Bits { first: 0, width: kept }, 8 * word.size as u32)? != cuts::How::One { return Ok(false); } }
+        // Of what the calculation had of the word: a member that was shifted down first has lost what lay below it, and the number in a `Result` lies above another one.
+        for word in words {
+            let own = low(kept) << word.cut.map_or(0, |cut| cut.first) & low(8 * word.size as u32);
+            if own == 0 || self.written_as((w.n, w.k(word.at)), (word.addr, word.size), own, 64)? != cuts::How::One { return Ok(false); }
+        }
         Ok(true)
     }
 
@@ -1114,6 +1119,8 @@ impl Exec {
                 let from = of.first().and_then(|input| slice::loaded_with(&steps[load], input.addr, 1)).filter(|(_, read)| up + bytes == *read || up == 0 && bytes <= *read);
                 from.map(|(from, _)| ((n as usize, k0 + load as u64), from + up)).ok_or(cuts::How::Unknown)
             }
+            // A byte of a text less 48 is the number that the digit spells.
+            cuts::How::Counted { by: cuts::By::All, .. } if cuts::is_a_digit(&steps, i, reg, low(8 * bytes as u32) << (8 * up)) => Err(cuts::How::One),
             how => Err(how),
         })
     }

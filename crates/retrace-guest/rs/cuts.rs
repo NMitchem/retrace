@@ -127,6 +127,10 @@
 //   cuts c_passes0  35, the upper byte (CUPPER) of 9029 (CWITH), the second of three members of two bytes in one register that CPASSES hands on; c_passes2 the same in optimised C
 //   cuts tobe2    9029 (BESUM2), written in network order in one piece with `to_be_bytes` (PUTBE2) and read (GETBE2); tobe4 70300 (BESUM4, PUTBE4, GETBE4); tobe8 5000000007
 //                 (BESUM8, PUTBE8, GETBE8); tobevec 70300 (BESUMV), appended to a vector (PUSHBE4) that moved before it was read; tobesocket 70300, through a socket of the program
+//   cuts flagged16  4485 as flagged (WITHOUTFLAGS, FLAGGED), of numbers that were parsed as two bytes; flaggedfour 1677, of a 9848 and a 21 that were; and flaggedone 4471, of 20848 and 7, a
+//                 number of one digit
+//   cuts c_midtimes0  1904, 12 bits of 300 times 20 (CMIDTIMES), a member above another one and below a third; c_midread0 the same, only read (CMIDREAD); c_widesum0 144, 8 bits of
+//                 60 times 5 and a 100 that is a wider member (CWIDESUM); c_next240 301, one more than a member of 24 bits (CNEXT24); and each with a 2 at the end, of optimised C
 //   cuts darker   240 of 250 (DARKER), the first of four bytes in a register of which the others are 255; less300  -50 of it, as an `i32` (LESS300)
 //   cuts flaggedk  as flagged, of two constants: nothing says there that the compiler did not calculate with several members in a word
 //   cuts c_triple0  900, three times a 300 (CTRIPLE) in a member of 12 bits (CID); c_triple2 the same in optimised C
@@ -460,6 +464,9 @@ struct Clipped { byte: i8, two: i16 }
 extern "C" { fn c_triple0(s: *mut u32); fn c_id0(s: *const u32) -> u32; fn c_triple2(s: *mut u32); fn c_id2(s: *const u32) -> u32; }
 extern "C" { fn c_sizes0(s: *mut u32, v: *const u32); fn c_after0(s: *const u32) -> u32; fn c_sizes2(s: *mut u32, v: *const u32); fn c_after2(s: *const u32) -> u32; }
 extern "C" { fn c_triplec0(s: *mut u32); fn c_c0(s: *const u32) -> u32; fn c_triplec2(s: *mut u32); fn c_c2(s: *const u32) -> u32; }
+extern "C" { fn c_midtimes0(s: *mut u32, n: u32); fn c_midtimes2(s: *mut u32, n: u32); fn c_midid0(s: *const u32) -> u32; fn c_midid2(s: *const u32) -> u32; }
+extern "C" { fn c_widesum0(s: *mut u32); fn c_widesum2(s: *mut u32); fn c_wideid0(s: *const u32) -> u32; fn c_wideid2(s: *const u32) -> u32; }
+extern "C" { fn c_midread0(s: *const u32, n: u32) -> u32; fn c_midread2(s: *const u32, n: u32) -> u32; fn c_next240(s: *const u32) -> u32; fn c_next242(s: *const u32) -> u32; }
 extern "C" { fn c_passes0(v: *const u16) -> u32; fn c_passes2(v: *const u16) -> u32; }
 extern "C" { fn c_bits0(s: *mut u32, x: u32, y: u32); fn c_bit60(s: *const u32) -> u32; fn c_bits2(s: *mut u32, x: u32, y: u32); fn c_bit62(s: *const u32) -> u32; }
 #[inline(never)] fn rounded(n: &u32) -> u32 {
@@ -694,6 +701,7 @@ struct Header { len: u16, id: u32 }
 #[inline(never)] fn again2(n: u32) -> u32 { n.wrapping_add(1) } // AGAIN2
 struct Signed { byte: i8, two: i16 }
 #[inline(never)] fn byte_of_sum(s: &mut Signed, v: &[i32; 2]) { s.byte = (v[0] + v[1]) as i8; } // BYTEOF
+#[inline(never)] fn short_text(text: &str) -> u16 { let Ok(n) = black_box(text).parse() else { panic!("a number") }; pause(); n }
 #[inline(never)] fn from_text(text: &str) -> i32 { let Ok(n) = black_box(text).parse() else { panic!("a number") }; pause(); n }
 extern "C" { fn c_byte0(p: *mut i8, x: i32, y: i32); fn c_byte2(p: *mut i8, x: i32, y: i32); }
 #[repr(C)] struct Addr { family: u16, port: u16, ip: u32 }
@@ -845,8 +853,12 @@ fn main() {
             let v = black_box([70_000_000u32, 21]); pause(); let wire = black_box(product4(&v).to_be());
             let n = black_box(if mode == "wirelast" { wire_last(&wire) } else { wire_high(&wire) as u32 }); pause(); assert_eq!(n, 5, "a part of {}", wire); return
         }
-        "flagged" | "flaggedk" => {
-            let v = if mode == "flagged" { [from_text("20848") as u16, from_text("21") as u16] } else { black_box([20_848u16, 21]) }; let v = black_box(v); pause(); let word = black_box(flagged(&v));
+        "flagged" | "flagged16" | "flaggedfour" | "flaggedone" | "flaggedk" => {
+            let v = match mode.as_str() {
+                "flagged" => [from_text("20848") as u16, from_text("21") as u16], "flagged16" => [short_text("20848"), short_text("21")],
+                "flaggedfour" => [short_text("9848"), short_text("21")], "flaggedone" => [from_text("20848") as u16, from_text("7") as u16],
+                _ => black_box([20_848u16, 21]),
+            }; let v = black_box(v); pause(); let word = black_box(flagged(&v));
             let n = black_box(without_flags(&word)); pause(); assert_eq!(n, 5, "the offset in {}", word); return
         }
         "wirelow" | "wire13" | "wire11" => {
@@ -1024,6 +1036,17 @@ fn main() {
                 }
             };
             assert_eq!(black_box(n), 5, "the length"); return
+        }
+        "c_midtimes0" | "c_midtimes2" | "c_midread0" | "c_midread2" | "c_widesum0" | "c_widesum2" | "c_next240" | "c_next242" => {
+            let mut w = black_box(match mode.as_str() { "c_next240" | "c_next242" => 7u32 << 24 | 300, "c_widesum0" | "c_widesum2" => 1234 << 20 | 60 << 12 | 100, _ => 1234 << 20 | 300 << 8 | 9 }); let by = black_box(20); pause();
+            let n = black_box(unsafe { match mode.as_str() {
+                "c_midtimes0" => { c_midtimes0(&mut w, by); pause(); c_midid0(black_box(&w)) }
+                "c_midtimes2" => { c_midtimes2(&mut w, by); pause(); c_midid2(black_box(&w)) }
+                "c_widesum0" => { c_widesum0(&mut w); pause(); c_wideid0(black_box(&w)) }
+                "c_widesum2" => { c_widesum2(&mut w); pause(); c_wideid2(black_box(&w)) }
+                "c_midread0" => c_midread0(&w, by), "c_midread2" => c_midread2(&w, by), "c_next240" => c_next240(&w), _ => c_next242(&w),
+            } });
+            pause(); assert_eq!(n, 5, "the member"); return
         }
         "less300" => { let p = black_box([Rgba { r: 250, g: 255, b: 255, a: 255 }]); pause(); let n = black_box(less300(p[0])); pause(); assert_eq!(n, 5, "the red"); return }
         "c_after0" | "c_after2" => {

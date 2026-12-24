@@ -465,7 +465,10 @@ fn a_byte_of_a_constant_is_the_input_and_not_the_constant() {
         let Some(a) = explained(program, "teal") else { return };
         let constant = format!("129 is bits 16 to 23 of 4286676992 (-8290304 as i32), a constant in the code of {function}");
         ends_with(&a, build, &[("128 was computed from 129, bits 16 to 23 of 4286676992 (-8290304 as i32),", Some((RS, "BLUE"))), ("last write: fields::main", Some((RS, "TEAL"))), (&constant, None)]);
-        assert_eq!(a.steps(), ["part 128", "computed 128 from 129", "constant 129"], "{build}: {}", a.text());
+        // Optimised code takes 1 from two members at once, and 65408 is no number of the program's.
+        let part: &[&str] = if build == "optimised" { &[] } else { &["part 128"] };
+        assert_eq!(a.steps(), [part, &["computed 128 from 129", "constant 129"]].concat(), "{build}: {}", a.text());
+        assert!(!a.text().contains("65408"), "{build}: {}", a.text());
         a.is_in_the_code_of("constant", function, None, &format!("retrace:   {constant}"));
     }
 }
@@ -1353,6 +1356,12 @@ fn a_mask_of_a_sum_made_the_value_and_the_sum_what_was_masked() {
         let Some(a) = explained(program, "flagged") else { return };
         assert_eq!((a.steps()[0].as_str(), sorted(&a.steps()[1])), ("part 4485", sorted("computed 20869 from 20848, 21")), "{build}: {}", a.text());
         assert_eq!([a.line_said("4485 is bits 0 to 12 of 20869 at "), a.line_said("20869 was computed from 2 values at ")], [line("WITHOUTFLAGS"), line("FLAGGED")], "{build}: {}", a.text());
+        // `parse` makes a number of one digit by no product at all, and a u16 of five by a loop of shifts and sums, of which nothing says in optimised code that it is one number.
+        for (mode, part, sum) in [("flagged16", 4485, 20_869), ("flaggedfour", 1677, 9869), ("flaggedone", 4471, 20_855)] {
+            let Some(a) = explained(program, mode) else { return };
+            if (mode, build) == ("flagged16", "optimised") { assert_eq!(a.line_said("4485 was computed from 2 values at "), line("WITHOUTFLAGS"), "{mode} {build}: {}", a.text()); continue; }
+            assert_eq!([a.line_said(&format!("{part} is bits 0 to 12 of {sum} at ")), a.line_said(&format!("{sum} was computed from 2 values at "))], [line("WITHOUTFLAGS"), line("FLAGGED")], "{mode} {build}: {}", a.text());
+        }
         // Of two constants nothing says that they are no words with several members, of which optimised code calculates with all. The line of the mask is right there too.
         let Some(a) = explained(program, "flaggedk") else { return };
         let (said, marker) = if build == "debug" { ("20869 was computed from 2 values at ", "FLAGGED") } else { ("4485 was computed from 2 values at ", "WITHOUTFLAGS") };
@@ -1389,6 +1398,20 @@ fn a_mask_above_a_struct_took_no_byte_of_a_member() {
         let Some(a) = explained(retrace_guest::CUTS, mode) else { return };
         assert_eq!([a.line_said("35 is bits 8 to 31 of 9029 at "), a.line_said("9029 was computed from 2 values at ")], [line("CUPPER"), line("CWITH")], "{mode}: {}", a.text());
         assert!(!a.lines_of("c/cuts_c.c").contains(&line("CPASSES")), "{mode}: {}", a.text());
+    }
+}
+
+/// A member that begins above another one is multiplied with all that lies above it, and one of 24 bits, which no type has, is counted up in its word: no number is said that only the register had.
+#[test]
+fn a_calculation_with_a_member_in_its_word_is_said_of_the_member() {
+    for (mode, n, by, marker) in [("c_midtimes", "1904", "300", "CMIDTIMES"), ("c_midread", "1904", "300", "CMIDREAD"), ("c_widesum", "144", "60", "CWIDESUM"), ("c_next24", "301", "300", "CNEXT24")] {
+        for built in ["0", "2"] {
+            let Some(a) = explained(retrace_guest::CUTS, &format!("{mode}{built}")) else { return };
+            let text = a.text();
+            for never in ["5054764", "101095280", "1579820", "1295768464", "117440813"] { assert!(!text.contains(never), "{mode}{built}: {never}: {text}"); }
+            assert!(text.contains(&format!("retrace:   {n} ")) && text.contains(&format!(" {by}")), "{mode}{built}: {text}");
+            assert!(a.lines_of("c/cuts_c.c").contains(&marker_line("c/cuts_c.c", marker)), "{mode}{built}: {text}");
+        }
     }
 }
 
