@@ -1656,8 +1656,12 @@ impl Budget {
 }
 
 /// Whether the line that says why the chase stopped is printed under a leg that ends at `lw`: where the last write has no source line to go by, and
-/// always where it was the budget, a place that did not hold the value or a number that was written in parts, which the reader has to be told of.
-fn says_why(why: &str, lw: &J) -> bool { why == MAY_NOT_BE || why == IN_PARTS || why.starts_with(TOO_FAR) || get_of(lw, "file").is_none_or(|f| *f == J::Null) }
+/// always where it was the budget, a place that did not hold the value or a number that was written in parts, which the reader has to be told of. That a store
+/// does not cover the value is said where it is `lw` that does not: it can be of one before it too, which is not named.
+fn says_why(why: &str, lw: &J) -> bool {
+    why == MAY_NOT_BE || why == IN_PARTS || why.starts_with(TOO_FAR) || get_of(lw, "file").is_none_or(|f| *f == J::Null)
+        || why == NOT_COVERED && get_of(lw, "whole") == Some(&J::Bool(false))
+}
 
 /// The windows and the budget over a recording: `longspin`, whose second landmark is 600,000 instructions.
 #[cfg(test)]

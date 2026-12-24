@@ -454,6 +454,21 @@ fn where_only_the_first_byte_of_what_was_sent_is_followed_that_is_said() {
     }
 }
 
+/// Two writes made that field, each a byte of it, and the header was sent. The last of them was named, and nothing said that it wrote only some of the field. That the
+/// store does not cover the value is not said of the line that copied all of the word.
+#[test]
+fn a_write_of_only_some_bits_of_what_was_sent_is_said_to_be_one() {
+    const WHY: &str = "could not follow it further: the store does not cover the value";
+    for program in BUILDS {
+        let (text, _) = said_of(program, &["fieldbytes", "3021"]);
+        assert!(says(&text, "last write: ", "FIELD_HIGH") && text.contains(WHY), "{program}\n{text}");
+        let (text, _) = said_of(program, &["fieldread", "3021"]);
+        assert!(text.contains("last write: syscall read ") && text.contains(WHY), "{program}\n{text}");
+        let (text, _) = said_of(program, &["fieldcopied", "3021"]);
+        assert!(says(&text, "last write: ", "COPY_WORD") && !text.contains(WHY), "{program}\n{text}");
+    }
+}
+
 /// A number whose halves two lines wrote, and that was sent as one. The line that wrote the upper half was named as if it had written the number.
 #[test]
 fn a_number_that_was_sent_after_two_lines_wrote_it_names_both() {

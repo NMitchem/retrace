@@ -474,6 +474,20 @@ fn put_field(to: &mut [u8], n: u32) {
 }
 
 #[inline(never)]
+fn put_field_by_bytes(to: &mut [u8], n: u32) {
+    to[0] = (n << 4 | 5) as u8;
+    black_box(&mut *to)[1] = (n >> 4) as u8; // FIELD_HIGH
+}
+
+#[inline(never)]
+fn copy_word(to: &mut u32, b: &[u8]) {
+    *to = four(b); // COPY_WORD
+}
+
+#[inline(never)]
+fn word_is_wrong(n: &u32) { assert_eq!(*n >> 4 & 0xfff, 99) }
+
+#[inline(never)]
 fn field_is_wrong(b: &[u8]) { assert_eq!(four(b) >> 4 & 0xfff, 99) }
 
 #[inline(never)]
@@ -796,6 +810,34 @@ fn main() {
         }
         "packetto" => send_packet(std::net::TcpStream::connect(("127.0.0.1", v[0] as u16)).unwrap(), v[1], v[2]),
         "fieldsent" => { let (to, from) = std::os::unix::net::UnixStream::pair().unwrap(); send_field(to, v[0]); receive_field(from, || ()) }
+        "fieldbytes" => {
+            use std::io::Write;
+            let (mut to, from) = std::os::unix::net::UnixStream::pair().unwrap();
+            let mut h = black_box(Header([0; 16]));
+            put_field_by_bytes(&mut h.0[8..], v[0]);
+            to.write_all(&h.0).unwrap();
+            receive_field(from, || ())
+        }
+        "fieldread" => {
+            use std::io::{Read, Write};
+            let path = std::env::temp_dir().join(format!("beside-{}", std::process::id()));
+            std::fs::write(&path, (v[0] << 4 | 5).to_le_bytes()).unwrap();
+            let mut file = std::fs::File::open(&path).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            let (mut to, from) = std::os::unix::net::UnixStream::pair().unwrap();
+            // Not on the stack: a call is recorded as writing whole words, counted from what any argument register points at, a leftover one too.
+            let mut h = black_box(Box::new(Header([0; 16])));
+            for i in 8..10 { file.read_exact(&mut h.0[i..i + 1]).unwrap(); }
+            to.write_all(&h.0).unwrap();
+            receive_field(from, || ())
+        }
+        "fieldcopied" => {
+            let (mut h, mut word) = black_box((Header([0; 16]), 0));
+            put_field_by_bytes(&mut h.0[8..], v[0]);
+            copy_word(&mut word, &h.0[8..]);
+            println!("copied");
+            word_is_wrong(&word)
+        }
         "fieldfrom" => {
             let here = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let args = [here.local_addr().unwrap().port().to_string(), v[0].to_string()];

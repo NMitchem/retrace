@@ -155,6 +155,11 @@ pub(super) fn first_of(read: J, held: &mut Kept, less: &mut Option<Less>) -> J {
     J::Obj(overlay(match read { J::Obj(v) => v, _ => Vec::new() }, of))
 }
 
+/// `lw`, a write to only some of the bits that are followed.
+fn of_some(lw: J) -> J {
+    match lw { J::Obj(v) => J::Obj(overlay(v, vec![("whole", J::Bool(false))])), lw => lw }
+}
+
 /// Whether one line of the program made both the last write `lw` to a number and the one before it to the others of its bytes.
 fn by_one_line(lw: &J) -> bool {
     let line = |lw: &J| crate::explain::own_copy(lw).map(|by| ["function", "file", "line", "thread"].map(|key| get_of(&by, key).cloned()));
@@ -282,8 +287,10 @@ impl Exec {
             read = first_of(read, held, less);
             found = self.last_to(at, addr, *held).map(|(lw, _)| (lw, None));
         }
-        // The last write wrote some of it, whatever is known of the rest: it is named, and the chase ends there.
-        if found.as_ref().is_err_and(|why| why == NOT_COVERED) { found = self.last_to(at, addr, *held).map(|(lw, some)| (lw, some.map(|_| NOT_COVERED.to_string()))); }
+        // The last write wrote some of it, whatever is known of the rest: it is named with that, and the chase ends there.
+        if found.as_ref().is_err_and(|why| why == NOT_COVERED) {
+            found = self.last_to(at, addr, *held).map(|(lw, some)| if some.is_some() { (of_some(lw), Some(NOT_COVERED.to_string())) } else { (lw, None) });
+        }
         self.nested = was;
         found.map(|(lw, parts)| (J::Obj(overlay(match read { J::Obj(v) => v, _ => Vec::new() }, vec![("sender_last_write", lw)])), parts))
     }

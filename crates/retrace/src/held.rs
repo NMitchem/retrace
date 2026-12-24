@@ -316,5 +316,8 @@ mod tests {
         let lw = |file: J| J::Obj(vec![("file", file)]);
         assert!(says_why("any", &lw(J::Null)) && says_why("any", &J::Null) && !says_why("any", &lw(J::Str("a.rs".into()))));
         assert!(says_why(MAY_NOT_BE, &lw(J::Str("a.rs".into()))));
+        // A store behind the one that is named can be the one that did not cover it.
+        let some = J::Obj(vec![("file", J::Str("a.rs".into())), ("whole", J::Bool(false))]);
+        assert!(says_why(NOT_COVERED, &some) && !says_why(NOT_COVERED, &lw(J::Str("a.rs".into()))) && !says_why("any", &some));
     }
 }
