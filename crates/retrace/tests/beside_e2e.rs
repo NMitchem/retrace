@@ -333,6 +333,16 @@ fn a_number_of_three_bytes_that_came_through_a_socket_is_followed_to_its_sender(
     }
 }
 
+/// One read can bring the bytes of two sends, and where they lie across a multiple of 8 no one watch holds them. The upper byte came by the second send, from a place that another line
+/// stored: `70001` was said to be of the line that had stored it beside the first two, which nobody sent.
+#[test]
+fn a_number_whose_bytes_came_by_two_sends_is_not_said_to_be_of_the_first() {
+    for program in BUILDS {
+        let (text, _) = said_of(program, &["twosends", "70001"]);
+        assert!(text.contains("bytes came from more than one send; following the first byte"), "{program}\n{text}");
+    }
+}
+
 /// Where the line that stored the number wrote the byte above it too, and another line that byte once more, the first of them is the one that the number is from.
 /// Both answers ended with `the store does not cover the value`.
 #[test]

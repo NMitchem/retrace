@@ -110,6 +110,20 @@ pub(super) fn rest_of(lw: &J) -> Option<(String, &J)> {
 /// The last write to a `piece` of memory, and its position, where there is one.
 struct Found { at: Option<(u64, u64)>, lw: J, piece: (u64, u64) }
 
+/// Whether the bytes of all pieces that were `found` came by one run of one send: by one call, from places that lie side by side as the pieces do. What came with a
+/// single piece did, unless the send says otherwise.
+fn is_one_run(found: &[Found]) -> bool {
+    let run = |f: &Found| get_of(&f.lw, "sent").and_then(|sent| Some((position_of(sent)?, address_of(sent, "source_address")?.wrapping_sub(f.piece.0))));
+    let whole = |f: &Found| get_of(&f.lw, "sent").and_then(|sent| get_of(sent, "whole")) != Some(&J::Bool(false));
+    found.len() == 1 || found.iter().all(|f| whole(f) && run(f).is_some() && run(f) == run(&found[0]))
+}
+
+/// `lw`, a read of bytes that did not come by one send: the send that it names has only the first of them.
+fn of_more_sends(lw: J) -> J {
+    let sent = get_of(&lw, "sent").cloned();
+    match (lw, sent) { (J::Obj(v), Some(J::Obj(sent))) => J::Obj(overlay(v, vec![("sent", J::Obj(overlay(sent, vec![("whole", J::Bool(false))])))])), (lw, _) => lw }
+}
+
 /// The pieces that a watchpoint can hold, of 1, 2, 4 or 8 bytes at a multiple of their size, which have the `size` bytes at `addr` in them: one, or two where
 /// those lie across a multiple of 8.
 fn watchable(addr: u64, size: u64) -> Vec<(u64, u64)> {
@@ -159,13 +173,15 @@ impl Exec {
         let (mut n, size) = (n, held.bytes.len() as u64);
         if size > 8 { return Ok((self.written_before(n, k, addr, size)?, None)); }
         for _ in 0..=CHASE_HOPS {
-            let mut last: Option<Found> = None;
+            let mut found = Vec::new();
             for piece in watchable(addr, size) {
                 let lw = self.written_before(n, k, piece.0, piece.1)?;
                 let at = position_of(&lw).filter(|_| get_of(&lw, "found") == Some(&J::Bool(true)));
-                if last.as_ref().is_none_or(|before| at > before.at) { last = Some(Found { at, lw, piece }); }
+                found.push(Found { at, lw, piece });
             }
-            let Found { at, lw, piece } = last.expect("a value has at least one byte");
+            let one = is_one_run(&found);
+            // The last of them, and of two that one call wrote the lower.
+            let Found { at, lw, piece } = found.into_iter().reduce(|before, f| if f.at > before.at { f } else { before }).expect("a value has at least one byte");
             let whole = piece == (addr, size);
             let lw = if whole { lw } else { narrowed_to(lw, piece, addr, size) };
             let Some((wn, wk)) = at else { return Ok((lw, None)) };
@@ -179,6 +195,8 @@ impl Exec {
                 }
             };
             match did {
+                // The first byte is followed then, and is looked for by itself at the sender.
+                Did::Write if !store && !one => return Ok((of_more_sends(self.written_before(n, k, addr, 1)?), None)),
                 Did::Write if !store && !whole => return Ok((self.sent_with_more(lw, piece.0, addr, held)?, None)),
                 Did::Write if !store || held.all() && whole => return Ok((lw, None)),
                 Did::Write => { self.cmd_goto(wn as usize, wk, &mut std::io::sink())?; return Ok((self.beside_too(lw, addr, held), None)); }
@@ -197,8 +215,10 @@ impl Exec {
         let kind = |lw: &J| crate::explain::get_str(lw, "kind").map(str::to_string);
         let of = get_of(&lw, "sent").zip(get_of(&lw, "sender_last_write")).filter(|(sent, by)| get_of(sent, "recording").is_none() && get_of(sent, "whole").is_none() && kind(by).as_deref() == Some("store"));
         let Some((sent, (sn, sk), from)) = of.and_then(|(sent, _)| Some((sent.clone(), position_of(sent)?, address_of(sent, "source_address")? + (addr - at)))) else { return Ok(lw) };
+        let phase = self.phase;
         let by = self.last_to((sn as usize, sk), from, held);
-        if let Some((n, k)) = position_of(&lw) { self.reseek(n as usize, k)?; }
+        if let Some((n, k)) = position_of(&lw) { self.recover((n as usize, k, phase))?; }
+        if let Err(why) = &by { if why.starts_with(super::TOO_FAR) { return Err(why.clone()); } }
         let (Ok((by, None)), J::Obj(v), J::Obj(sent)) = (by, &lw, sent) else { return Ok(lw) };
         if kind(&by).as_deref() != Some("store") { return Ok(lw); }
         Ok(J::Obj(overlay(v.clone(), vec![("sent", J::Obj(overlay(sent, vec![("source_address", hex(from)), ("whole", J::Bool(true))]))), ("sender_last_write", by)])))

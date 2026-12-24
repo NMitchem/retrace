@@ -30,6 +30,7 @@
 //! - `packet`: the length of a packet, three bytes that another line's number follows, is read with that one as four and masked. `pixel`: the same of the colour of
 //!   a pixel, that is stored as four bytes before the fourth is stored again. `shifted`: the same, that two shifts take out of the word.
 //! - `masked`: a word that one line stored is sent through a socket, and its lower three bytes are written as text.
+//! - `twosends`: the lower two bytes of a number and its third are sent through a socket one after the other, from places that two lines stored, and come with one read.
 //! - `parent`: the id of the parent process, which nothing in the program made. `early`, `made`: the same, and a product, each kept in a variable
 //!   before the assert.
 //! - `got`: the second of the `pair`, that a function takes out of the register and returns; `gotzero`: the same after another function has set it to 0.
@@ -403,6 +404,14 @@ fn set_alpha(to: &mut [u8; 4], n: u8) {
     to[3] = n; // ALPHA
 }
 
+#[inline(never)]
+fn set_third(to: &mut [u8; 16], n: u8) {
+    to[12] = n; // THIRD
+}
+
+#[inline(never)]
+fn three_from_6(b: &[u8; 16]) -> u32 { b[6] as u32 | (b[7] as u32) << 8 | (b[8] as u32) << 16 }
+
 #[repr(C, align(4))]
 struct Colour([u8; 4]);
 
@@ -621,6 +630,19 @@ fn main() {
             to.read_exact(&mut p.0).unwrap();
             println!("read");
             assert_eq!(colour(p.word()).to_string(), "99")
+        }
+        "twosends" => {
+            use std::io::{Read, Write};
+            #[repr(align(8))] struct Message([u8; 16]);
+            let (mut from, mut to) = std::os::unix::net::UnixStream::pair().unwrap();
+            let (mut m, mut p) = (black_box(Message([0; 16])), black_box(Message([0; 16])));
+            set_colour(std::convert::TryInto::try_into(&mut m.0[4..8]).unwrap(), v[0]);
+            set_third(&mut m.0, (v[0] >> 16) as u8);
+            from.write_all(&m.0[4..6]).unwrap();
+            from.write_all(&m.0[12..13]).unwrap();
+            to.read_exact(&mut p.0[6..9]).unwrap();
+            println!("read");
+            assert_eq!(three_from_6(&p.0).to_string(), "99")
         }
         "parent" => assert_eq!(unsafe { getppid() }, 0), // PARENT
         "early" | "made" => early(&mode, &v),
