@@ -1779,3 +1779,33 @@ fn an_entry_that_lost_bits_is_one_of_its_table() {
         }
     }
 }
+
+/// A calculation that left the number as it was did not make it, also where it asks for all 8 bytes of a number of which 4 go on: `(n % 1000) as u32` of 12. With a number of the program's
+/// that left it so, as a 0 that is added, the line is the one where they were used together: that number can be the fault.
+#[test]
+fn a_number_that_a_calculation_left_as_it_was_is_that_of_the_line_that_made_it() {
+    for (build, program) in BOTH_CUTS {
+        for (mode, value, of, marker) in [("down64", "12", &["11", "1"][..], "NEXT64"), ("rest64", "12", &["11", "1"], "NEXT64"), ("rest500", "12", &["11", "1"], "NEXT64"), ("below64", "-12", &["-11", "1"], "NEXTBELOW"),
+                                          ("once64", "12", &["11", "1", "1"], "ONCE64"), ("plus64", "12", &["11", "1", "0"], "PLUS64"), ("times64", "12", &["11", "1", "1"], "TIMES64"),
+                                          ("or64", "12", &["11", "1", "0"], "OR64"), ("shift64", "12", &["11", "1", "0"], "SHIFT64")] {
+            // An optimised build still names the line of the remainder.
+            if build == "optimised" && ["rest64", "rest500", "below64"].contains(&mode) { continue; }
+            let Some(a) = explained(program, mode) else { return };
+            assert_eq!(sorted(&a.steps()[0]), sorted(&format!("computed {value} from {}", of.join(", "))), "{mode} {build}: {}", a.text());
+            assert_eq!(a.line_said(&format!("{value} was computed from {} values at ", of.len())), marker_line(CUTS, marker), "{mode} {build}: {}", a.text());
+        }
+    }
+}
+
+/// The line that is said to have computed the number is not one that put it beside a 0, nor one that only made the member above it a 0. And 24 less 12 made a 12, though it had one already.
+#[test]
+fn a_member_with_a_0_above_it_was_not_made_by_the_line_that_put_it_there() {
+    for (build, program) in BOTH_CUTS {
+        for (mode, others) in [("withup0", &["TWOIN64"][..]), ("lessup", &["TWOIN64", "LESSUP"]), ("withup8", &["TWOIN64"]), ("lessup8", &["TWOIN64", "LESSUP"]), ("less64", &["NEXT64"])] {
+            let Some(a) = explained(program, mode) else { return };
+            let of = |l: &&String| l.starts_with("retrace:   12 was computed from ") || l.starts_with("retrace:   12 is ");
+            for l in a.text.iter().filter(of) { for other in others { assert!(!l.trim_end_matches(':').ends_with(&format!("{CUTS}:{}", marker_line(CUTS, other))), "{mode} {build}: {}", a.text()); } }
+            assert_eq!(a.text.iter().filter(of).count(), 1, "{mode} {build}: {}", a.text());
+        }
+    }
+}

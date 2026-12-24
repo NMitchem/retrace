@@ -34,6 +34,14 @@ impl Number {
         left == self.word || below && [32, 64].iter().any(|&of| self.width < of && left == (self.word | !low(self.width)) & low(of))
     }
 
+    /// Whether `left` is it in more bits, of which `part` are followed: with zeros above it, or, of a number that is known to be below 0, with copies of its sign. A division asks for all
+    /// 8 bytes of a number of which 4 go on.
+    fn is_all_of(self, left: u64, part: u64, below: bool) -> bool {
+        let above = part & !low(self.width);
+        let sign = below && self.word >> (self.width - 1) & 1 == 1;
+        above != 0 && part & low(self.width) != 0 && self.is_at(left, 0) && left & above == if sign { above } else { 0 }
+    }
+
     /// Whether the number of fewer bits that lies at `first` in `reg`, with nothing above it, was made longer with its sign to be it. The bits `part` of the register are
     /// all that is of it.
     fn is_longer(self, reg: u64, first: u32, part: u64) -> bool {
@@ -53,7 +61,25 @@ pub fn made(steps: &[Step], i: usize, n: Number, part: Option<u64>) -> Option<bo
     let fits = |first: u32| Number::new(n.word, if n.word <= low(64 - first) { n.width.min(64 - first) } else { n.width });
     // An insert cuts it out of a longer one and puts it in its member in one: what lies above it there is of other members. A shift by itself does not cut what goes on above its bits.
     let put_in = cuts::inserts(steps[i].word) && lies_beside(left, n, part);
-    Some(put_in || (0..=part.trailing_zeros()).filter(|&first| part >> first <= low(n.width)).any(|first| fits(first).is_at(left, first) || n.is_longer(left, first, part)))
+    Some(put_in || n.is_all_of(left, part, false) && is_new(steps, i, n) || (0..=part.trailing_zeros()).filter(|&first| part >> first <= low(n.width)).any(|first| fits(first).is_at(left, first) || n.is_longer(left, first, part)))
+}
+
+/// Whether step `i` made `n`, which is known to be below 0, in more bits than it has: -12 of 8 bytes, of which 4 go on.
+pub fn made_below(steps: &[Step], i: usize, n: Number, part: Option<u64>) -> bool { result(steps, i).zip(part).is_some_and(|(left, part)| n.is_all_of(left, part, true) && is_new(steps, i, n)) }
+
+/// Whether none of the registers that step `i` read had `n` as its lowest bits, where the step can have left it as it was: 12 less 0, or the 1 above a 12 that was counted down. What is
+/// taken away is none of those, nor what is divided by or the places of a shift: 24 less 12 made a 12.
+pub fn is_new(steps: &[Step], i: usize, n: Number) -> bool {
+    let (step, word) = (&steps[i], steps[i].word);
+    let read = low(8 * width_of(word) as u32);
+    let (rn, ra) = ((word >> 5 & 31) as u8, (word >> 10 & 31) as u8);
+    let only = match word >> 24 & 0x1f {
+        0b01011 if word >> 30 & 1 == 1 => Some(rn),
+        0b11011 if word >> 15 & 1 == 1 && ra != 31 => Some(ra),
+        0b11010 if word >> 21 & 7 == 0b110 => Some(rn),
+        _ => None,
+    };
+    sources(word, step.nzcv).is_some_and(|of| of.iter().filter(|&&r| only.is_none_or(|only| only == r)).all(|&r| r == 31 || !n.is_at(step.x[usize::from(r)] & read, 0)))
 }
 
 /// Whether the bits `part` of `left` are `n`, whatever lies above them.
@@ -276,6 +302,27 @@ mod tests {
         assert_eq!([-5i64, -6].map(|n| made(&sub, 0, Number::new(n as u64, 64), None)), [Some(true), Some(false)]);
         let mul = steps([200, 200, 0, 0], &[(0x1b02_7c20, 0, 40_000)]);
         assert_eq!([-25_536i32, 40_001].map(|n| made(&mul, 0, Number::new(n as u32 as u64, 32), None)), [Some(true), Some(false)]);
+    }
+
+    #[test]
+    fn a_number_was_made_in_more_bits_than_go_on_of_it() {
+        // add x0, x1, x2 of 11 and 1, of which a division asks for all 8 bytes; of -13 and 1; and of a 12 with a 1 above it.
+        let of = |a: i64, left: i64| { let s = steps([a as u64, 1, 0, 0], &[(ADD, 0, left as u64)]); let n = Number::new(left as u64, 32); [made(&s, 0, n, Some(!0)) == Some(true), made_below(&s, 0, n, Some(!0))] };
+        assert_eq!([of(11, 12), of(-13, -12), of(1 << 32 | 11, 1 << 32 | 12)], [[true, true], [false, true], [false, false]]);
+        // Of a member above it, which is 0, it made nothing.
+        assert_eq!(made(&steps([11, 1, 0, 0], &[(ADD, 0, 12)]), 0, Number::new(12, 32), Some(!low(32))), Some(false));
+        // Of 15 by a mask that leaves 8, it made 15.
+        assert_eq!(made(&steps([14, 1, 0, 0], &[(ADD, 0, 15)]), 0, Number::new(8, 32), Some(!7)), Some(false));
+        // subs x0, x1, x2 of 12 and 0 had the 12, and so had the same of a struct whose member above it, a 1, was counted down. That of 24 and 12 made one, as the `orr` of the two halves of a
+        // turned number did.
+        let less = |a: u64, b: u64| { let s = steps([a, b, 0, 0], &[(0xeb02_0020, 0, a - b)]); [is_new(&s, 0, Number::new(12, 32)), made(&s, 0, Number::new(12, 32), Some(!0)) == Some(true)] };
+        assert_eq!([less(12, 0), less(1 << 32 | 12, 1 << 32), less(24, 12), less(25, 13)], [[false; 2], [false; 2], [true; 2], [true; 2]]);
+        // msub x0, x1, x2, x3 of 0 times 1000 off 12, and of 1 times 12 off 24; udiv x0, x1, x2 of 144 by 12, and of 12 by 1.
+        let by = |word: u32, x: [u64; 4]| is_new(&steps(x, &[(word, 0, 12)]), 0, Number::new(12, 32));
+        assert_eq!([by(0x9b02_8c20, [0, 1000, 12, 0]), by(0x9b02_8c20, [1, 12, 24, 0]), by(0x9ac2_0820, [144, 12, 0, 0]), by(0x9ac2_0820, [12, 1, 0, 0])], [false, true, true, false]);
+        // orr x0, x1, x2 of 12 and the 0 above it.
+        assert_eq!(made(&steps([12, 0, 0, 0], &[(0xaa02_0020, 0, 12)]), 0, Number::new(12, 32), Some(!0)), Some(false));
+        assert!(is_new(&steps([0x2_0000, 5, 0, 0], &[(0x2a02_0020, 0, 0x2_0005)]), 0, Number::new(0x2_0005, 32)));
     }
 
     #[test]

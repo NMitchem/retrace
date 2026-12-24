@@ -141,6 +141,13 @@
 //   cuts darker   240 of 250 (DARKER), the first of four bytes in a register of which the others are 255; less300  -50 of it, as an `i32` (LESS300)
 //   cuts flaggedk  as flagged, of two constants: nothing says there that the compiler did not calculate with several members in a word
 //   cuts c_triple0  900, three times a 300 (CTRIPLE) in a member of 12 bits (CID); c_triple2 the same in optimised C
+//   cuts down64   12, a `u32` of the 12 that a sum of two `u64` made (NEXT64) and a calculation after it left as it was: less its remainder by 4 (DOWN64), its remainder by 1000 (REST64,
+//                 rest64) and the remainder of that by 500 (REST500, rest500), the same of -12 in an `i64` (NEXTBELOW, DOWNBELOW, below64); and by a number of the program's: divided by 1 (once64), with 0 added (plus64), times 1 (times64),
+//                 an `or` with 0 (or64), and a shift by 0 (shift64)
+//   cuts less64   12, the remainder by 1000 of the 24 of a sum less the program's own 12 (LESS64)
+//   cuts withup0  12, the first member of a struct of 8 bytes that has a 0 above it (TWOIN64): the whole of it is taken as one number, whose remainder by 1000 goes on (WHOLE64)
+//   cuts lessup   the same, where the member above was a 1 and was counted down before (LESSUP)
+//   cuts withup8, lessup8  the two with a remainder of 8 bytes (WHOLE8), of which 4 are taken later
 //   cuts eighths  1480, eight times the lowest 13 bits (EIGHTHS) of two bytes in network order: the offset of a fragment in an IPv4 header
 //   cuts rounded  33, of 16 that is 16 once more on its way (ROUND1 to ROUND4)
 //   cuts undone   32, of 16 by one more, one less and twice (UNDO1 to UNDO3)
@@ -462,6 +469,23 @@ struct Clipped { byte: i8, two: i16 }
 #[inline(never)] extern "C" fn hi_long(p: Pair) -> u64 { p.hi as u64 } // HILONG
 #[derive(Clone, Copy)] struct Small { a: i8, b: i8, c: i16 }
 #[inline(never)] fn small(v: &[i32; 2]) -> Small { Small { a: v[0] as i8, b: (v[0] + v[1]) as i8, c: v[1] as i16 } } // SMALL
+#[inline(never)] fn next_64(raw: &u64, by: &u64) -> u64 { raw + by } // NEXT64
+#[inline(never)] fn down_64(n: u64) -> u32 { (n - n % 4) as u32 } // DOWN64
+#[inline(never)] fn rest_64(n: u64) -> u32 { (n % 1000) as u32 } // REST64
+#[inline(never)] fn rest_500(n: u64) -> u32 { (n % 1000 % 500) as u32 } // REST500
+#[inline(never)] fn next_below(raw: &i64, by: &i32) -> i64 { raw - i64::from(*by) } // NEXTBELOW
+#[inline(never)] fn down_below(n: i64) -> i32 { (n - n % 4) as i32 } // DOWNBELOW
+#[inline(never)] fn less_64(n: u64, by: &u64) -> u32 { ((n - by) % 1000) as u32 } // LESS64
+#[repr(C)] #[derive(Clone, Copy)] struct TwoIn64 { n: u32, up: u32 }
+#[inline(never)] extern "C" fn two_in_64(n: u32, up: u32) -> TwoIn64 { TwoIn64 { n, up } } // TWOIN64
+#[inline(never)] extern "C" fn less_up(mut s: TwoIn64) -> TwoIn64 { s.up -= 1; s } // LESSUP
+#[inline(never)] extern "C" fn whole_64(s: TwoIn64) -> u32 { (unsafe { std::mem::transmute::<TwoIn64, u64>(s) } % 1000) as u32 } // WHOLE64
+#[inline(never)] extern "C" fn whole_8(s: TwoIn64) -> u64 { (unsafe { std::mem::transmute::<TwoIn64, u64>(s) }) % 1000 } // WHOLE8
+#[inline(never)] fn once_64(n: u64, by: &u64) -> u32 { (n / by) as u32 } // ONCE64
+#[inline(never)] fn plus_64(n: u64, by: &u64) -> u32 { (n + by) as u32 } // PLUS64
+#[inline(never)] fn times_64(n: u64, by: &u64) -> u32 { (n * by) as u32 } // TIMES64
+#[inline(never)] fn or_64(n: u64, by: &u64) -> u32 { (n | by) as u32 } // OR64
+#[inline(never)] fn shift_64(n: u64, by: &u64) -> u32 { (n >> by) as u32 } // SHIFT64
 #[inline(never)] fn eighths(b: &[u8; 4]) -> u16 { (u16::from_be_bytes([b[2], b[3]]) & 0x1fff) * 8 } // EIGHTHS
 #[inline(never)] fn timed(v: &[u32; 2]) -> u32 { v[0] * v[1] } // TIMED
 #[inline(never)] fn size10(kind: u32, n: u32) -> u32 { kind << 10 | n & 0x3ff } // SIZE10
@@ -1077,6 +1101,20 @@ fn main() {
             let v = black_box(if mode == "smallneg" { [-20i32, -4] } else { [300, 156] }); pause(); let s = black_box(small(&v));
             let n = black_box(if mode != "smallref" { small_b(s) } else { small_ref(black_box(&s)) }); pause(); assert_eq!(n, 5, "the second of {} and {}", s.a, s.c); return
         }
+        "down64" | "rest64" | "rest500" | "once64" | "plus64" | "times64" | "or64" | "shift64" => {
+            let v = black_box([11u64, 1, u64::from(matches!(mode.as_str(), "once64" | "times64"))]); pause(); let n = black_box(next_64(&v[0], &v[1]));
+            let n = black_box(match mode.as_str() {
+                "down64" => down_64(n), "rest64" => rest_64(n), "rest500" => rest_500(n), "once64" => once_64(n, &v[2]), "plus64" => plus_64(n, &v[2]), "times64" => times_64(n, &v[2]), "or64" => or_64(n, &v[2]), _ => shift_64(n, &v[2]),
+            });
+            pause(); assert_eq!(n, 5, "the lower half"); return
+        }
+        "less64" => { let v = black_box([23u64, 1, 12]); pause(); let n = black_box(next_64(&v[0], &v[1])); let n = black_box(less_64(n, &v[2])); pause(); assert_eq!(n, 5, "the lower half"); return }
+        "withup0" | "lessup" | "withup8" | "lessup8" => {
+            let (v, up) = (black_box([11u64, 1]), black_box(u32::from(mode.starts_with("lessup")))); pause(); let n = black_box(next_64(&v[0], &v[1]) as u32);
+            let mut s = black_box(two_in_64(n, up)); if up == 1 { s = black_box(less_up(s)); }
+            let n = if mode.ends_with('8') { black_box(whole_8(s)) as u32 } else { black_box(whole_64(s)) }; pause(); assert_eq!(n, 5, "the first member"); return
+        }
+        "below64" => { let (raw, by) = (black_box(-11i64), black_box(1i32)); pause(); let n = black_box(down_below(black_box(next_below(&raw, &by)))); pause(); assert_eq!(n, 5, "the lower half"); return }
         "eighths" => {
             let v = black_box([0x2000u32, 185]); pause();
             let mut b = black_box([69u8, 0, 0, 0]); b[2..].copy_from_slice(&((v[0] | v[1]) as u16).to_be_bytes()); pause();

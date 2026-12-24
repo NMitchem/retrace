@@ -331,7 +331,8 @@ impl Settled {
         // One that put the bits in where they were, beside others, is no step that moved them.
         let put = || self.trace.passed.iter().find(|take| take.at == i && cuts::inserts(steps[i].word)).map(|take| take.bits);
         let part = self.trace.parts.get(&i).copied().or_else(put);
-        check::made(steps, i, f.as_bits(), part).map(|did| did || check::made_member(steps, i, f.as_bits(), part) && !part.is_some_and(|part| slice::was_longer(steps, i, part)))
+        let below = || f.shown.starts_with('-') && check::made_below(steps, i, f.as_bits(), part);
+        check::made(steps, i, f.as_bits(), part).map(|did| did || below() || check::made_member(steps, i, f.as_bits(), part) && !part.is_some_and(|part| slice::was_longer(steps, i, part)))
     }
 
     /// The input is `all` of the number `there`, and not only some bits of it.
@@ -1644,8 +1645,8 @@ impl Exec {
             end = i;
         }
         let given = |take: &Take| w.steps[take.at].x[usize::from(take.reg)] & !take.bits == 0 || slice::left_as_it_was(&w.steps, take);
-        // Or it put the two halves of a turned one together, `x << 17 | x >> 15`, of which `by` made one.
-        let joined = || s.trace.trail.iter().rev().copied().find(|&i| i > by && s.made(&w.steps, i, f) == Some(true));
+        // Or it put the two halves of a turned one together, `x << 17 | x >> 15`, of which `by` made one. One that had the number already put nothing together: 12 less 0.
+        let joined = || s.trace.trail.iter().rev().copied().find(|&i| i > by && s.made(&w.steps, i, f) == Some(true) && check::is_new(&w.steps, i, f.as_bits()));
         let after = || s.trace.passed.iter().rev().filter(|take| !given(take)).map(|take| take.at).find(|&i| i > by && (made(i) || put(i))).or_else(joined);
         // Code that is not optimised can leave a part of a number out by a load of fewer bytes, which is no step of the trace.
         let load = || s.trace.cleared.iter().rev().copied().find(|&i| i > by && matches!(decode(w.steps[i].word), Insn::Load { .. }) && check::gave(&w.steps, i, f.as_bits()) == Some(true));
