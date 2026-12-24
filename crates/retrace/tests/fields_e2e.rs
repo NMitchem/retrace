@@ -15,12 +15,16 @@ fn lldb_runs() -> bool {
 }
 
 /// `None`, with a line that says so, without an lldb, which `explain` asks for the operand's type.
-fn explained(program: &str, mode: &str) -> Option<Answer> {
+fn explained(program: &str, mode: &str) -> Option<Answer> { explained_of(program, &[mode]) }
+
+/// The same with more arguments than the mode.
+fn explained_of(program: &str, args: &[&str]) -> Option<Answer> {
+    let mode = args[0];
     if !lldb_runs() {
         util::announce(&format!("SKIPPED fields {mode}: lldb did not run. This gate did NOT run."));
         return None;
     }
-    let (run, trace) = util::record_dynamic_args(program, &[mode]);
+    let (run, trace) = util::record_dynamic_args(program, args);
     assert_eq!(run.code, 101, "the assert fails: {}", run.stderr);
     let r = util::run_bounded(util::bin(), &["debug", trace.to_str().unwrap(), "--json", "--script", "explain"], &[], 300);
     assert_eq!(r.code, Some(0), "{}", r.stderr);
@@ -168,11 +172,11 @@ fn an_entry_whose_address_two_functions_made_is_only_said_to_be_read() {
     }
 }
 
-/// The digits of a number that was parsed are no numbers: '3' is 51, which is what the assert expected of the sum, and nothing says so of the two.
+/// The digits of a number that was parsed are no numbers: '3' is 51, which is what the assert expected of the sum, and nothing says so of the 33 that they spell.
 #[test]
 fn a_character_is_not_the_number_the_assert_expected() {
     let Some(a) = explained(retrace_guest::FIELDS, "commas") else { return };
-    assert_eq!(a.steps(), ["computed 50 from 49, 55, 51, 51"], "{}", a.text());
+    assert_eq!(a.steps(), ["computed 50 from 17, 33"], "{}", a.text());
     assert!(!a.text().contains("the value the assert expected"), "{}", a.text());
     assert!(a.op["origin"]["steps"][0]["inputs"].as_array().unwrap().iter().all(|i| i["expected"] == false), "{}", a.op);
 }
@@ -396,7 +400,7 @@ fn a_field_that_is_not_the_lowest_in_a_register_is_said_by_its_bits() {
         assert_eq!(a.steps()[0], "computed 5 from 4, 1", "{build}: {}", a.text());
         for (input, word) in a.op["origin"]["steps"][0]["inputs"].as_array().unwrap().iter().zip(&words) {
             assert_eq!((&input["of"], &input["bits"]), (&json!({"value": word, "size": 4}), &json!([16, 23])), "{build}: {input}");
-            let said = format!("retrace:     {} (1 bytes at {}), bits 16 to 23 of {word}", input["value"].as_str().unwrap(), input["address"].as_str().unwrap());
+            let said = format!("retrace:     {} (1 byte at {}), bits 16 to 23 of {word}", input["value"].as_str().unwrap(), input["address"].as_str().unwrap());
             assert_eq!(a.text.iter().filter(|l| **l == said).count(), 1, "{build}: {said}: {}", a.text());
         }
     }
@@ -583,7 +587,9 @@ fn a_negation_has_one_input() {
     for (build, program) in BOTH {
         let Some(a) = explained(program, "negated") else { return };
         assert_eq!(a.steps(), steps_in(build, ["computed 4294967213 from 83", "computed 83 from [80]"]), "{build}: {}", a.text());
-        ends_with(&a, build, &[("4294967213 was computed from 83", Some((RS, "NEGATED"))), ("last write: fields::more", Some((RS, "NEGATEDFROM"))), ("83 was computed from [80]", Some((RS, "NEGATEDFROM")))]);
+        // 83 is the code of a letter, too, and what is said of it is true of both.
+        assert!(a.text.iter().any(|l| l.starts_with("retrace:   4294967213 was computed from the byte 83 at 0x") && l.ends_with(&format!("/{RS}:{}", marker_line(RS, "NEGATED")))), "{build}: {}", a.text());
+        ends_with(&a, build, &[("last write: fields::more", Some((RS, "NEGATEDFROM"))), ("83 was computed from [80]", Some((RS, "NEGATEDFROM")))]);
     }
 }
 
@@ -1184,4 +1190,326 @@ fn an_entry_that_lost_bits_is_one_of_its_table() {
             assert_eq!(a.steps(), [format!("computed {value} from 13"), "constant 1".into()], "{mode} {build}: {}", a.text());
         }
     }
+}
+
+/// Numbers that the program read from text (`retrace-guest/rs/parsed.rs`).
+const PARSED: &str = "rs/parsed.rs";
+const BOTH_PARSED: [(&str, &str); 2] = [("debug", retrace_guest::PARSED), ("optimised", retrace_guest::PARSED_O)];
+
+/// What a mode says from the first statement of what a number was made of on, up to where the chase goes on in memory: an address is `0x`, and a line of the source its
+/// marker.
+fn made(a: &Answer) -> String {
+    let source = |file: &str| std::fs::read_to_string(format!("{}/../retrace-guest/{file}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let (rust, c) = (source(PARSED), source("c/parsed_c.c"));
+    let marker = |of: &str, line: usize| (if of == ".c:" { &c } else { &rust }).lines().nth(line - 1).and_then(|l| l.rsplit_once("// ")).map_or(line.to_string(), |(_, marker)| marker.to_string());
+    let plain = |l: &String| {
+        let l = l.strip_prefix("retrace:").unwrap().trim_start();
+        let words = l.split_inclusive([' ', '(', ')', ',', ':']).map(|w| if w.starts_with("0x") { format!("0x{}", w.trim_start_matches(|c: char| c.is_ascii_alphanumeric())) } else { w.to_string() }).collect::<String>();
+        match (words.split_once("/"), [".rs:", ".c:"].into_iter().find(|of| words.contains(of))) {
+            (Some((before, path)), Some(of)) => {
+                let (_, line) = path.rsplit_once(of).unwrap();
+                let digits: String = line.chars().take_while(char::is_ascii_digit).collect();
+                format!("{before}{}{}", marker(of, digits.parse().unwrap()), &line[digits.len()..])
+            }
+            _ => words,
+        }
+    };
+    let starts = |l: &String| [" was computed from ", " parsed from the text ", " is the low byte of "].iter().any(|w| l.contains(w));
+    let goes_on = |l: &String| ["retrace:   last write", "retrace:   copied by", "retrace:   no earlier", "retrace:   ask: ", "retrace:   could not"].iter().any(|w| l.starts_with(w));
+    a.text.iter().skip_while(|l| !starts(l)).take_while(|l| !goes_on(l)).filter(|l| !l.starts_with("retrace:     in ")).map(plain).collect::<Vec<_>>().join("\n")
+}
+
+/// That a mode says these things in the two builds, and the answers.
+fn reads(args: &[&str], said: [&str; 2]) -> Vec<(&'static str, Answer)> {
+    BOTH_PARSED.into_iter().zip(said).filter_map(|((build, program), said)| {
+        let a = explained_of(program, args)?;
+        assert_eq!(made(&a), said, "{args:?} {build}: {}", a.text());
+        Some((build, a))
+    }).collect()
+}
+
+/// A number that a text spells is an input as that number, however it was read: by the library, by a loop of the program's, or one digit. The line is the first that did
+/// something with it, and not that of the parser. The chase goes on into the text.
+#[test]
+fn a_number_that_was_parsed_from_text_is_the_input_and_not_its_characters() {
+    for (args, said) in [
+        (["eightfold", "30"], "240 was computed from 30, parsed from the text \"30\" (2 bytes at 0x), at EIGHTFOLD"),
+        (["digit", "a3"], "240 was computed from 3, parsed from the text \"3\" (1 byte at 0x), at DIGITS"),
+        // The parser has 3, -3, -30, 4 and -34, and never 34.
+        (["below", "-34"], "-68 was computed from -34, parsed from the text \"-34\" (3 bytes at 0x), at BELOW"),
+        (["twice", "10"], "20 was computed from 10, parsed from the text \"10\" (2 bytes at 0x), at TWICE"),
+        (["minutes", "12:34"], "754 was computed from 2 values at MINUTES:\n12, parsed from the text \"12\" (2 bytes at 0x)\n34, parsed from the text \"34\" (2 bytes at 0x)"),
+        // The first of them is there once more when it is added to 0, and is listed first all the same.
+        (["total", "30 41 85"], "156 was computed from 3 values at TOTAL:\n30, parsed from the text \"30\" (2 bytes at 0x)\n41, parsed from the text \"41\" (2 bytes at 0x)\n85, parsed from the text \"85\" (2 bytes at 0x)"),
+        (["clock", "12:34"], "754 was computed from 2 values at SUM:\n12, parsed from the text \"12\" (2 bytes at 0x)\n34, parsed from the text \"34\" (2 bytes at 0x)"),
+    ] {
+        for (build, a) in reads(&args, [said; 2]) {
+            let step = &a.op["origin"]["steps"][0];
+            for input in step["inputs"].as_array().unwrap() {
+                let text = input["text"].as_str().unwrap_or_else(|| panic!("{args:?} {build}: no text: {step}"));
+                assert_eq!((input["size"].as_u64(), input["value"].as_str().unwrap().trim_start_matches('0')), (Some(text.len() as u64), text.trim_start_matches('0')), "{args:?} {build}: {step}");
+            }
+            assert_eq!(a.text().contains("copied by parsed::read at "), step["inputs"].as_array().unwrap().len() == 1 && build == "debug", "{args:?} {build}: {}", a.text());
+        }
+    }
+}
+
+/// A value that is itself the parse says so as before, and one with a separator does too where the program read it digit by digit.
+#[test]
+fn a_value_that_a_text_spells_was_parsed_from_it() {
+    let library = "parsed from the text \"201\" in core::num::<impl u32>::from_ascii_radix, called from parsed::number at NUMBER";
+    reads(&["itself", "201"], [library, "parsed from the text \"201\" in parsed::number at NUMBER"]);
+    reads(&["digits", "1,234"], ["parsed from the text \"1,234\" in parsed::digits at EACH"; 2]);
+    for (_, a) in reads(&["comma"], ["parsed from the text \"1,234\" in parsed::digits at EACH"; 2]) { assert_eq!(a.steps(), ["parsed 1,234"], "{}", a.text()); }
+}
+
+/// The table that a parsed number chose from is the program's, whether it is a `static`, or a `const`, which a build without optimisation copies into the frame first.
+#[test]
+fn an_index_that_was_parsed_from_text_is_said_as_the_number() {
+    for (args, said) in [
+        (["rate", "2 3"], "105 was computed from 2 values at RATE:\n3, parsed from the text \"3\" (1 byte at 0x)\n35, an entry of a table in the code of parsed::rate, chosen by 2, parsed from the text \"2\" (1 byte at 0x)"),
+        (["order", "2 3"], "240 was computed from 2 values at ORDER:\n3, parsed from the text \"3\" (1 byte at 0x)\n80, an entry of a table in the code of parsed::order, chosen by 2, parsed from the text \"2\" (1 byte at 0x)"),
+        (["after", "2"], "81 was computed from 80, an entry of a table in the code of parsed::after, chosen by 2, parsed from the text \"2\" (1 byte at 0x), at AFTER"),
+        // The mask at the end cleared some of the entry's bits.
+        (["rounded", "1"], "24 was computed from 25, an entry of a table in the code of parsed::rounded, chosen by 1, parsed from the text \"1\" (1 byte at 0x), at ROUNDED"),
+        // 2 is what chose the entry, though the index is 1.
+        (["before", "2"], "75 was computed from 25, an entry of a table in the code of parsed::before, chosen by 2, parsed from the text \"2\" (1 byte at 0x), at BEFORE"),
+    ] {
+        for (build, a) in reads(&args, [said; 2]) {
+            let inputs = a.op["origin"]["steps"][0]["inputs"].as_array().unwrap();
+            let entry = inputs.last().unwrap();
+            assert_eq!((&entry["table"], &entry["chosen_by"][0]["value"], &entry["chosen_by"][0]["text"]), (&json!(true), &json!(args[1][..1]), &json!(args[1][..1])), "{args:?} {build}: {entry}");
+        }
+    }
+}
+
+/// The number is compared with what the assert expected, and not its character, which is 51. The input was right, and the chase ends.
+#[test]
+fn a_parsed_number_that_the_assert_expected_ends_the_chase() {
+    for (build, a) in reads(&["next", "3"], ["4 was computed from 3, the value the assert expected, parsed from the text \"3\" (1 byte at 0x), at NEXT"; 2]) {
+        assert_eq!((a.steps().len(), a.text().contains("copied by")), (1, false), "{build}: {}", a.text());
+    }
+}
+
+/// A number of which only a part went in is said with that part, and a cast after the parse does not change what was parsed.
+#[test]
+fn a_part_of_a_parsed_number_says_what_it_is_a_part_of() {
+    let month = "3 was computed from 2 values at MONTH:\n3, bits 0 to 2 of 11, parsed from the text \"11\" (2 bytes at 0x)\n0, bits 5 to 7 of 23, parsed from the text \"23\" (2 bytes at 0x)";
+    reads(&["month", "11 23"], [month; 2]);
+    let cast = |parsed: &str| format!("parsed from the text \"300\" in {parsed} at NUMBER");
+    for ((build, program), parsed) in BOTH_PARSED.into_iter().zip([cast("core::num::<impl u32>::from_ascii_radix, called from parsed::number"), cast("parsed::number")]) {
+        let Some(a) = explained_of(program, &["cast", "300"]) else { return };
+        assert!(made(&a).starts_with("44 is the low byte of 300 ") && made(&a).ends_with(&parsed), "{build}: {}", a.text());
+    }
+}
+
+/// The program makes a number of two of a text, and what it multiplies with can be wrong: with a separator between them the two were said to be one, `34, parsed from the text "3,4"`.
+#[test]
+fn two_numbers_of_a_text_are_not_one_for_what_lies_between_them() {
+    let two = |value: &str, at: &str, [a, b]: [&str; 2]| {
+        let of = |n: &str| format!("{n}, parsed from the text {n:?} ({} byte{} at 0x)", n.len(), if n.len() == 1 { "" } else { "s" });
+        format!("{value} was computed from 2 values at {at}:\n{}\n{}", of(a), of(b))
+    };
+    reads(&["cell", "3,4"], [&two("34", "CELL", ["3", "4"]); 2]);
+    reads(&["millis", "12,345"], [&two("12345", "MILLIS", ["12", "345"]); 2]);
+    let chosen = "chosen by 3, parsed from the text \"3\" (1 byte at 0x) and 4, parsed from the text \"4\" (1 byte at 0x)";
+    reads(&["grid", "3,4"], [&format!("3102 was computed from 1034, an entry of a table in the code of parsed::grid, {chosen}, at GRID"); 2]);
+}
+
+/// 5000000000 does not fit into 32 bits, and what is left of it is 705032704, which the program calculated with: that number is said beside the text, and the two show what went
+/// wrong. The text's number was said to be the program's, and where the value was the number itself, nothing was.
+#[test]
+fn a_number_that_went_over_its_register_is_shown_as_the_program_had_it() {
+    for (_, a) in reads(&["wrapped", "5000000000"], ["parsed from the text \"5000000000\" in parsed::wrapped at WRAPPED"; 2]) {
+        assert!(a.text().contains("value after: 705032704 ") && a.steps()[0] == "parsed 5000000000", "{}", a.text());
+    }
+    reads(&["wrappedtwice", "5000000000"], ["1410065408 was computed from 705032704, parsed from the text \"5000000000\" (10 bytes at 0x), at WRAPPED_TWICE"; 2]);
+}
+
+/// `n * 2` is a shift to the compiler, and what it dropped is what went wrong: 852516352, bits 0 to 30 of 3000000000, was nobody's number. In one byte the program had 144 of 400,
+/// which times 10 is as good as even: 16, bits 0 to 6 of it, was said.
+#[test]
+fn a_product_that_was_too_large_is_said_with_all_of_what_was_multiplied() {
+    reads(&["doubled", "3000000000"], ["1705032704 was computed from 3000000000, parsed from the text \"3000000000\" (10 bytes at 0x), at DOUBLED"; 2]);
+    let narrow = "161 was computed from 2 values at NARROWED:\n144, the low byte of 400, parsed from the text \"400\" (3 bytes at 0x)\n0, parsed from the text \"0\" (1 byte at 0x)";
+    // The optimised build has the number in a register of 32 bits, and cuts it at the end.
+    reads(&["narrow", "4000"], [narrow, "161 was computed from 160, the low byte of 4000, parsed from the text \"4000\" (4 bytes at 0x), at NARROWED"]);
+}
+
+/// -5000000000 is -705032704 in an `i32`, and not 3589934592: it is below 0 to the program before and after.
+#[test]
+fn a_number_below_0_that_was_cut_keeps_its_sign() {
+    let of = "-705032704, the low 4 bytes of -5000000000, parsed from the text \"-5000000000\" (11 bytes at 0x)";
+    reads(&["halved", "-5000000000"], [&format!("-705032705 was computed from {of}, at HALVED"); 2]);
+    reads(&["belowc", "-5000000000"], [&format!("-705032703 was computed from {of}, at BELOW_C"); 2]);
+}
+
+/// The byte before the `-` is the allocator's own, an `M`, and the program never read it. In `5-3` it read the two one after the other, and there the `-` is no sign.
+#[test]
+fn a_sign_is_the_numbers_whatever_ends_before_it() {
+    for (build, a) in reads(&["threefold"], ["-231 was computed from -77, parsed from the text \"-77\" (3 bytes at 0x), at THREE_OF"; 2]) {
+        assert_eq!(a.steps().last().map(String::as_str), Some("constant -77"), "the number that was formatted is followed, {build}: {}", a.text());
+    }
+    reads(&["takenaway", "5-3"], ["-15 was computed from 3, parsed from the text \"3\" (1 byte at 0x), at TAKEN_AWAY"; 2]);
+}
+
+/// Every bit of the 7 is shifted out, which a mask did before the shift in the optimised build: 7 was listed there as if it had been calculated with.
+#[test]
+fn a_number_of_which_nothing_is_left_is_said_with_what_is_left() {
+    let said = "768 was computed from 2 values at SHIFTED_OUT:\n3, the value the assert expected, parsed from the text \"3\" (1 byte at 0x)\n0, bits 8 to 15 of 7, parsed from the text \"7\" (1 byte at 0x)";
+    reads(&["major", "3.7"], [said; 2]);
+    // The only number of a step is said with all of it.
+    reads(&["lowered", "6"], ["0 was computed from 6, parsed from the text \"6\" (1 byte at 0x), at LOWERED"; 2]);
+}
+
+/// Bits 0 to 5 of 291 are 35, which nobody had: 3 and 2 went in, with two bits between them.
+#[test]
+fn two_parts_of_a_number_are_said_as_the_number() {
+    reads(&["apart", "291"], ["5 was computed from 291, parsed from the text \"291\" (3 bytes at 0x), at APART"; 2]);
+}
+
+/// The program had 13, and not the 1 that bits 3 to 31 of it are. An entry that a mask cleared bits of is still said with what chose it.
+#[test]
+fn a_number_that_a_mask_rounded_is_said_with_all_of_it() {
+    reads(&["lowered", "13"], ["8 was computed from 13, parsed from the text \"13\" (2 bytes at 0x), at LOWERED"; 2]);
+    reads(&["raised", "13"], ["16 was computed from 13, parsed from the text \"13\" (2 bytes at 0x), at RAISED"; 2]);
+    for (build, a) in reads(&["kept", "1"], ["40 was computed from 45, an entry of an array in parsed::kept, chosen by 1, parsed from the text \"1\" (1 byte at 0x), at CLEARED"; 2]) {
+        assert!(a.lines_of(PARSED).contains(&marker_line(PARSED, "KEPT")), "the entry is followed, {build}: {}", a.text());
+    }
+}
+
+/// An array is its function's, and not the one's that reads it without a frame of its own. That the others of its entries are constants is not said: a comparison of anything else
+/// was taken for that of the index, and the recording does not have an array's length.
+#[test]
+fn an_array_is_the_ones_that_filled_it() {
+    for (mode, said) in [
+        ("flagged", "27 was computed from 9, an entry of an array in parsed::flagged, chosen by 2 (8 bytes at 0x), at FLAGGED"),
+        ("caller", "46 was computed from 45, an entry of an array in parsed::caller, chosen by 1 (8 bytes at 0x), at LEAF"),
+    ] {
+        let Some(a) = explained_of(retrace_guest::PARSED_O, &[mode]) else { return };
+        assert_eq!(made(&a).lines().next(), Some(said), "{mode}: {}", a.text());
+    }
+}
+
+/// The function that stored the entries was given the array: it is that one's whose frame it is in. That is known where it was filled before the last system call, too.
+#[test]
+fn an_array_that_another_function_filled_is_the_ones_that_has_it() {
+    for (args, said) in [
+        (["filled", "1"], "91 was computed from 90, an entry of an array in parsed::filled, chosen by 1, parsed from the text \"1\" (1 byte at 0x), at FILLED_BY"),
+        (["table", "2"], "135 was computed from 45, an entry of an array in parsed::table, chosen by 2, parsed from the text \"2\" (1 byte at 0x), at GOT"),
+        (["scaled", "1"], "91 was computed from 90, an entry of an array in parsed::scaled, chosen by 1, parsed from the text \"1\" (1 byte at 0x), at SCALE"),
+        (["paused", "1"], "46 was computed from 45, an entry of an array in parsed::paused, chosen by 1, parsed from the text \"1\" (1 byte at 0x), at PAUSED"),
+    ] {
+        reads(&args, [said; 2]);
+    }
+}
+
+/// `of[b] += 1` with a 1 in the text counts to 1, and no digit was read: the 0 before is a number of its own, as is what a table has for a character that is not its digit. A
+/// parser that looks each digit up did read them.
+#[test]
+fn a_count_of_a_character_is_not_parsed_from_it() {
+    // The optimised build counts in the array of the caller, and neither function has it in its frame.
+    let count = |of: &str| format!("1 was computed from 0, an entry of an array{of}, chosen by the byte 49 at 0x, at COUNTS");
+    reads(&["counts", "a1b2"], [&count(" in parsed::counts"), &count("")]);
+    reads(&["hist", "0123"], ["1 was computed from 0, an entry of an array in _hist, chosen by the byte 49 at 0x, at HIST"; 2]);
+    reads(&["weighed", "1"], ["1 was computed from 0, an entry of a table in the code of parsed::weighed, chosen by the byte 49 at 0x, at WEIGHED"; 2]);
+    reads(&["lookedup", "12"], ["parsed from the text \"12\" in parsed::looked_up at LOOKED_UP"; 2]);
+}
+
+/// Where no step has the number that a text spells, what is said is the byte: the text of `both` was used as a character too, `05` was not 5 but a sum, the optimiser put the
+/// 48 into the address of a table, a letter is no digit, and a number of the program's that is 51 is no text.
+#[test]
+fn a_byte_of_a_number_that_no_step_has_is_said_to_be_a_byte() {
+    reads(&["crossfoot", "05"], ["15 was computed from 2 values at THREEFOLD:\nthe byte 48 at 0x\nthe byte 53 at 0x"; 2]);
+    reads(&["both", "30"], ["111 was computed from 2 values at BOTH:\nthe byte 48 at 0x\nthe byte 51 at 0x"; 2]);
+    reads(&["folded", "3"], ["105 was computed from 35, an entry of a table in the code of parsed::folded, chosen by the byte 51 at 0x, at FOLDED"; 2]);
+    reads(&["hex", "1f"], ["31 was computed from 2 values at HEX:\n1, parsed from the text \"1\" (1 byte at 0x)\nthe byte 102 at 0x"; 2]);
+    for (build, program) in BOTH_PARSED {
+        let Some(a) = explained_of(program, &["added"]) else { return };
+        assert!(made(&a).starts_with("251 was computed from the byte 51 at 0x at ADDED"), "{build}: {}", a.text());
+        assert_eq!(a.steps(), ["computed 251 from 51", "constant 51"], "{build}: {}", a.text());
+    }
+}
+
+/// Eight characters that were copied as one word are no number: the bits of one of them are said to be that byte's.
+#[test]
+fn a_word_that_only_carried_text_is_not_named() {
+    reads(&["carried", "200,100,"], ["3 was computed from 1, bits 0 to 3 of 49, at CARRIED"; 2]);
+}
+
+/// An index that a mask or a shift took out of a number is said with that number, which is what lies in memory and what the chase goes on with.
+#[test]
+fn an_index_that_was_cut_says_what_it_is_a_part_of() {
+    for (mode, entry, index, bits, of) in [("masked", "48 was computed from 16", "5", [0, 2], "13"), ("nibble", "69 was computed from 23", "3", [4, 7], "51")] {
+        for (build, program) in BOTH_PARSED {
+            let Some(a) = explained_of(program, &[mode]) else { return };
+            let said = format!("{entry}, an entry of a table in the code of parsed::{mode}, chosen by {index}, bits {} to {} of {of} (1 byte at 0x), at {}", bits[0], bits[1], mode.to_uppercase());
+            assert_eq!(made(&a).lines().next(), Some(said.as_str()), "{mode} {build}: {}", a.text());
+            let by = &a.op["origin"]["steps"][0]["inputs"][0]["chosen_by"][0];
+            assert_eq!((&by["value"], &by["of"]["value"], &by["bits"]), (&json!(index), &json!(of), &json!(bits)), "{mode} {build}: {by}");
+            assert!(a.text().contains(&format!("value after: {of} ")) && !a.text().contains(&format!("value after: {index} ")), "{mode} {build}: {}", a.text());
+            assert_eq!(a.steps()[1..], [format!("constant {of}")], "{mode} {build}: {}", a.text());
+        }
+    }
+    reads(&["ringed", "13"], ["75 was computed from 25, an entry of a table in the code of parsed::ringed, chosen by 1, bits 0 to 1 of 13, parsed from the text \"13\" (2 bytes at 0x), at RINGED"; 2]);
+}
+
+/// What chose an entry is only named where the entry's address is the table's and so many times that: here it is some bits of a product. The chase ends there.
+#[test]
+fn an_index_that_was_calculated_is_not_said_to_be_what_it_was_made_of() {
+    for (build, a) in reads(&["scattered"], ["75 was computed from 25, an entry of a table in the code of parsed::scattered that a value in memory chose, at SCATTERED"; 2]) {
+        let entry = &a.op["origin"]["steps"][0]["inputs"][0];
+        assert_eq!((&entry["chosen_by"], &entry["chosen_by_memory"], a.steps().len()), (&json!([]), &json!(true), 1), "{build}: {}", a.text());
+    }
+}
+
+/// An array that the function fills itself: where the entry is a constant of its own the index is followed, and one that it was given is what can be wrong.
+#[test]
+fn an_entry_of_an_array_in_the_frame_says_what_chose_it() {
+    let chosen = |by: &str| format!("chosen by {by}, parsed from the text \"{by}\" (1 byte at 0x)");
+    // The optimised build has the array in its data.
+    for (build, a) in reads(&["own", "1"], [&format!("33 was computed from 11, an entry of an array in parsed::own, {}, at OWN", chosen("1")), &format!("33 was computed from 11, an entry of a table in the code of parsed::own, {}, at OWN", chosen("1"))]) {
+        assert!(!a.steps().iter().any(|step| step.starts_with("constant ")), "the index is followed, {build}: {}", a.text());
+    }
+    for (by, all, entry) in [("1", "120", "40"), ("2", "27", "9")] {
+        let said = format!("{all} was computed from 2 values at CHOSEN:\n3, parsed from the text \"3\" (1 byte at 0x)\n{entry}, an entry of an array in parsed::among, {}", chosen(by));
+        for (build, a) in reads(&["among", &format!("{by} 3")], [&said; 2]) {
+            let entry = &a.op["origin"]["steps"][0]["inputs"][1];
+            assert_eq!((&entry["array"], &entry["function"], &entry["table"]), (&json!(true), &json!("parsed::among"), &Value::Null), "{by} {build}: {entry}");
+        }
+    }
+    for (build, a) in reads(&["picked", "1"], [&format!("41 was computed from 40, an entry of an array in parsed::picked, {}, at PICKED", chosen("1")); 2]) {
+        assert!(a.lines_of(PARSED).contains(&marker_line(PARSED, "FILLED")), "{build}: {}", a.text());
+        assert_eq!(a.steps().last().map(String::as_str), Some("constant 40"), "{build}: {}", a.text());
+    }
+    for (build, a) in reads(&["given", "1"], [&format!("41 was computed from 40, an entry of an array in parsed::given, {}, at TAKEN", chosen("1")); 2]) {
+        assert_eq!(a.steps().last().map(String::as_str), Some("constant 40"), "{build}: {}", a.text());
+    }
+    // A number of a struct that the code has is no entry of anything.
+    reads(&["sized", "3"], ["123 was computed from 3, parsed from the text \"3\" (1 byte at 0x), and constants in the code, at SIZED"; 2]);
+}
+
+/// Text that the code has is read like any other, and beside its numbers the code's others are listed, as there is nothing else. An optimised build has no such list, and
+/// neither build has one of characters.
+#[test]
+fn a_number_of_a_text_in_the_code_is_listed_in_a_build_without_optimisation() {
+    let constants = |value: &str, at: &str| format!("{value} was computed from constants in the code at {at}");
+    for (mode, listed, optimised) in [
+        ("version", "768 was computed from 2 values at MAJOR:\n3, the value the assert expected, parsed from the text \"3\" (1 byte at 0x)\n0, bits 8 to 31 of 7, parsed from the text \"7\" (1 byte at 0x)".to_string(), constants("768", "MAJOR")),
+        ("hours", "754 was computed from 3 values at SUM:\n12, parsed from the text \"12\" (2 bytes at 0x)\n34, parsed from the text \"34\" (2 bytes at 0x)\n60, a constant in the code of parsed::clock".to_string(), constants("754", "SUM")),
+        ("dozen", "96 was computed from 2 values at EIGHTFOLD:\n12, parsed from the text \"12\" (2 bytes at 0x)\n8, a constant in the code of parsed::eightfold".to_string(), constants("96", "EIGHTFOLD")),
+        ("color", constants("31", "HEX"), constants("31", "HEX")),
+        ("sum", constants("15", "THREEFOLD"), constants("15", "THREEFOLD")),
+    ] { reads(&[mode], [&listed, &optimised]); }
+    // A letter that a function was given is no text, and the list is where the wrong 25 shows.
+    let Some(a) = explained_of(retrace_guest::PARSED, &["letter"]) else { return };
+    let of = |n: u32, function: &str| format!("{n}, a constant in the code of parsed::{function}");
+    assert_eq!(made(&a), format!("99 was computed from 3 values at LETTER:\n{}\n{}\n{}", of(121, "main"), of(3, "main"), of(25, "letter")), "{}", a.text());
+    // And 50 less 48 is no digit of one.
+    let Some(a) = explained_of(retrace_guest::PARSED, &["less"]) else { return };
+    assert_eq!(made(&a), format!("2 was computed from 2 values at LESS:\n{}\n{}", of(50, "main"), of(48, "main")), "{}", a.text());
+    // What chose an entry is said of such a number too.
+    let entry = |n: u32| format!("{n}, an entry of a table in the code of parsed::plan, chosen by 1, parsed from the text \"1\" (1 byte at 0x)");
+    let Some(a) = explained_of(retrace_guest::PARSED, &["plan"]) else { return };
+    assert_eq!(made(&a), format!("298 was computed from 3 values at PLAN:\n{}\n{}\n4, a constant in the code of parsed::main", entry(250), entry(12)), "{}", a.text());
 }

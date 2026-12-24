@@ -158,7 +158,8 @@ pub fn judge(trace: &Trace, inputs: &[(Input, Vec<u8>)], constants: &[Constant],
     };
 
     if !inputs.is_empty() {
-        if let Some(num) = number {
+        // What was made of a number of a text is not that text's.
+        if let Some(num) = number.filter(|_| trace.numbers.is_empty()) {
             if let Some((text, addr)) = parsed(inputs, num) { return Made::Parsed { text, addr }; }
         }
         return match inputs {
@@ -358,7 +359,7 @@ mod tests {
     fn done() -> Trace {
         Trace {
             inputs: vec![], trail: vec![], bases: vec![], others: vec![], compared: vec![], zeros: vec![], cleared: vec![], float: false, seed: vec![], from: 0, end: End::Done,
-            parts: Default::default(), fixed: vec![], whole: vec![], packed: vec![], kept: vec![], joins: vec![], taken: vec![], passed: vec![], stays: vec![], sets: vec![], masks: vec![], aside: vec![], cut: vec![], joined: vec![], apart: Default::default(), memory: Default::default(), words: vec![],
+            parts: Default::default(), fixed: vec![], whole: vec![], packed: vec![], kept: vec![], joins: vec![], taken: vec![], passed: vec![], stays: vec![], sets: vec![], masks: vec![], aside: vec![], cut: vec![], joined: vec![], apart: Default::default(), memory: Default::default(), words: vec![], numbers: vec![], loads: vec![],
         }
     }
 

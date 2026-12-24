@@ -423,6 +423,10 @@ pub const FIELDS_O: &str = concat!(env!("OUT_DIR"), "/fields_o");
 pub const CUTS: &str = concat!(env!("OUT_DIR"), "/cuts");
 /// M67: `CUTS` built `-g -O`.
 pub const CUTS_O: &str = concat!(env!("OUT_DIR"), "/cuts_o");
+/// M67: a program whose failing assert is on a number that was computed from numbers in a text, by mode (see the source's header), built `-g`.
+pub const PARSED: &str = concat!(env!("OUT_DIR"), "/parsed");
+/// M67: `PARSED` built `-g -O`.
+pub const PARSED_O: &str = concat!(env!("OUT_DIR"), "/parsed_o");
 /// M65: the process outside the program for `tcp_dyn`'s child modes.
 pub const TCP_PEER_DYN: &str = concat!(env!("OUT_DIR"), "/tcp_peer_dyn");
 /// M66: a program that waits on another program (`TCP_PEER_DYN`, its path the next argument), by mode: `ctlshape`, `pumpread`,
