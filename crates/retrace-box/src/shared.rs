@@ -566,11 +566,13 @@ impl Box_ {
             5 | 398 | 463 | 464 => self.opens_fifo(args[if num == 463 || num == 464 { 1 } else { 0 }]),
             4 | 397 | 121 | 412 => self.fds.host(args[0]).and_then(fstat).is_some_and(|st| st.st_mode & libc::S_IFMT != libc::S_IFREG),
             // A read of a pipe or terminal from outside that has nothing yet: retrace itself waits in it. The `poll` asks the host only: it is not recorded and changes
-            // nothing for the program.
+            // nothing for the program. Only an answer that says there is something to read is believed: of `/dev/tty` opened by name the host's `poll` answers at once with
+            // `POLLNVAL` (it cannot poll that device), and the read then waits for the line to be typed. Any error counts as "may wait": a write-out too many costs little.
             3 | 396 | 120 | 411 => self.shared_large_writable() && self.fds.host(args[0]).is_some_and(|fd| {
                 let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
                 // SAFETY: `poll` writes only `p`, and doesn't wait.
-                unsafe { libc::poll(&mut p, 1, 0) == 0 }
+                let ready = unsafe { libc::poll(&mut p, 1, 0) } == 1 && p.revents & (libc::POLLIN | libc::POLLHUP) != 0 && p.revents & (libc::POLLERR | libc::POLLNVAL) == 0;
+                !ready
             }),
             _ => false,
         };

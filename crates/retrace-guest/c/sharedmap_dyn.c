@@ -941,18 +941,21 @@ int main(int argc, char **argv) {
         printf("after %c\n", p[5]);
         return 0;
     }
-    // A store into a large mapping, and then the program waits: by `sleep`, or with `wait_stdin` in a read of standard input. The test looks while it waits. The sleep
-    // before the store lets the last write-out age, so that the call after it writes out and the store that follows is not due by time.
-    if (!strcmp(mode, "wait_sleep") || !strcmp(mode, "wait_stdin")) {
+    // A store into a large mapping, and then the program waits: by `sleep`, with `wait_stdin` in a read of standard input, or with `wait_tty` in a read of
+    // `/dev/tty`, as a password prompt does. The test looks while it waits. The sleep before the store lets the last write-out age, so that the call after it writes
+    // out and the store that follows is not due by time.
+    if (!strcmp(mode, "wait_sleep") || !strcmp(mode, "wait_stdin") || !strcmp(mode, "wait_tty")) {
         int fd = make(path, 16 * PG);
         volatile char *p = map(fd, 16 * PG, rw, MAP_SHARED);
         char g;
+        int in = 0;
+        if (!strcmp(mode, "wait_tty") && (in = open("/dev/tty", O_RDWR)) < 0) die("tty");
         printf("ready\n");
         fflush(stdout);
         usleep(300000);
         getppid();
         p[5] = 'N';
-        if (!strcmp(mode, "wait_stdin")) { if (read(0, &g, 1) != 1) die("stdin"); }
+        if (strcmp(mode, "wait_sleep")) { if (read(in, &g, 1) != 1) die("read"); }
         else sleep(8);
         printf("done\n");
         return 0;

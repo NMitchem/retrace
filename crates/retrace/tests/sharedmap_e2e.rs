@@ -549,12 +549,19 @@ fn last_write_says_another_program_wrote_the_byte() {
 }
 
 /// Records `mode` with `args`, standard input a pipe, and reads the program's "ready" line. Returns the recorder, the rest of its output, and the data file.
-fn started(mode: &str, d: &Path, args: &[&str]) -> (std::process::Child, std::io::BufReader<std::process::ChildStdout>, PathBuf) {
+fn started(mode: &str, d: &Path, args: &[&str]) -> (std::process::Child, std::io::BufReader<std::process::ChildStdout>, PathBuf) { started_with(mode, d, args, |_| {}) }
+
+/// `started`, with `prepare` run on the recorder's command before it is spawned.
+fn started_with(mode: &str, d: &Path, args: &[&str], prepare: impl FnOnce(&mut std::process::Command))
+    -> (std::process::Child, std::io::BufReader<std::process::ChildStdout>, PathBuf) {
     use std::io::BufRead;
     use std::process::Stdio;
     let (file, trace) = (d.join("record.bin"), d.join("t.bin"));
-    let mut child = interruptible(&mut std::process::Command::new(util::bin())).args(["record", "-o", &s(&trace), retrace_guest::SHAREDMAP_DYN, mode, &s(&file)]).args(args)
-        .env_clear().stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().expect("record");
+    let mut command = std::process::Command::new(util::bin());
+    interruptible(&mut command).args(["record", "-o", &s(&trace), retrace_guest::SHAREDMAP_DYN, mode, &s(&file)]).args(args)
+        .env_clear().stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    prepare(&mut command);
+    let mut child = command.spawn().expect("record");
     let mut lines = std::io::BufReader::new(child.stdout.take().unwrap());
     let mut got = String::new();
     lines.read_line(&mut got).expect("the program's first line");
@@ -629,6 +636,44 @@ fn a_store_is_in_the_file_while_the_program_waits_for_a_grandchild() {
         ends_and_replays(child, lines, &d, call);
         let _ = std::fs::remove_dir_all(&d);
     }
+}
+
+// `/dev/tty` opened by name, as a password prompt does: the host's `poll` can't say of it whether there is something to read. The recorder gets a terminal of its own.
+#[test]
+fn a_store_is_in_the_file_while_the_program_waits_at_a_terminal() {
+    use std::io::{Read, Write};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+    let d = scratch("wait-tty");
+    let (mut master, mut slave) = (-1, -1);
+    // SAFETY: `openpty` writes the two descriptors; no name, settings or size are passed.
+    let made = unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) };
+    assert_eq!(made, 0, "openpty: {}", std::io::Error::last_os_error());
+    // SAFETY: both are open and nothing else owns them.
+    let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+    for fd in [&master, &slave] {
+        // SAFETY: an open descriptor.
+        unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+    let terminal = slave.as_raw_fd();
+    let (mut child, lines, file) = started_with("wait_tty", &d, &[], |c| {
+        // SAFETY: `setsid` and `ioctl` are async-signal-safe, and this runs in the child between fork and exec.
+        unsafe {
+            c.pre_exec(move || {
+                if libc::setsid() < 0 || libc::ioctl(terminal, libc::TIOCSCTTY.into(), 0) != 0 { return Err(std::io::Error::last_os_error()); }
+                Ok(())
+            })
+        };
+    });
+    // What the terminal echoes is read, or the program could not close it.
+    let mut master = std::fs::File::from(master);
+    let mut echoed = master.try_clone().expect("the terminal");
+    std::thread::spawn(move || { let mut b = [0u8; 64]; while echoed.read(&mut b).is_ok_and(|n| n > 0) {} });
+    stored_while_running(&mut child, &file, "a read of /dev/tty");
+    master.write_all(b"x\n").expect("type a line");
+    ends_and_replays(child, lines, &d, "tty");
+    drop(slave);
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
