@@ -329,10 +329,10 @@ const AND_CONSTANTS: &str = ", and constants in the code";
 const UNLISTED: (&str, J) = ("unlisted_constants", J::Bool(true));
 
 impl Settled {
-    /// The input is `all` of the number `there`, and not only some bits of it.
+    /// The input is `all`, which has more bits of the number than `input` and lies in the bytes `there`.
     fn take_as(&mut self, input: &Input, all: Input, there: Vec<u8>) {
         let Some(n) = self.inputs.iter().position(|(i, _)| i == input) else { return };
-        self.inputs[n] = (all, there.clone());
+        self.inputs[n] = (all, all.value(there.clone()));
         self.there[n] = there;
         for i in self.trace.inputs.iter_mut().chain(&mut self.through).chain(self.chosen.iter_mut().map(|e| &mut e.input)) { if i == input { *i = all; } }
         self.words.retain(|(source, _)| *source != Source::Memory(*input));
@@ -1927,12 +1927,21 @@ impl Exec {
                 let Some(number) = made::le(&there) else { continue };
                 // Whole bytes can be members of a struct that lie side by side.
                 let all_of_it = pieces.len() > 1 && !cut.is_bytes() && pieces.iter().filter_map(|i| Some(place(i, i.cut?))).fold(0, |all, bits| all | bits) == low(8 * size as u32);
-                if !all_of_it && !slice::calculated_with(&w.steps, &s.trace, input.at, (number, size)) { continue; }
+                let all = Input { addr, size, cut: None, ..input };
+                let is_whole = all_of_it || slice::calculated_with(&w.steps, &s.trace, input.at, (number, size));
+                // Or as many of its bits as it was cut to before that: 200 of 456 in `456 as u8 * 2`.
+                let whole = Bits { first: 0, width: 8 * size as u32 };
+                let own = Bits::of(place(&input, cut));
+                let part = || slice::had_of(&w.steps, &s.trace, &all, (number, size), own).filter(|had| *had != own);
+                let Some(had) = is_whole.then_some(whole).or_else(part) else { continue };
                 // What was only turned is one number to the code that turned it.
                 let turned = all_of_it && !s.trace.trail.iter().any(|&i| slice::calculates(w.steps[i].word));
                 match self.written_as((w.n, w.k(input.at)), (addr, size), place(&input, cut), 64)? { _ if turned => {} cuts::How::One => {} cuts::How::Apart => continue, _ if all_of_it || cut.is_bytes() => continue, _ => {} }
-                let all = Input { addr, size, cut: None, ..input };
-                if s.inputs.iter().any(|(i, _)| *i == all) { s.leave_out(&input); } else { s.take_as(&input, all, there); }
+                let (first, last) = (had.first / 8, (had.first + had.width).div_ceil(8));
+                let cut = Some(Bits { first: had.first % 8, width: had.width }).filter(|cut| !cut.is_bytes());
+                let all = Input { addr: addr + u64::from(first), size: u64::from(last - first), cut, ..input };
+                if s.inputs.iter().any(|(i, _)| *i == all) { s.leave_out(&input); } else { s.take_as(&input, all, there[first as usize..last as usize].to_vec()); }
+                if had != whole { s.words.extend(Word::new(&there, had, f.signed_as(there.len()), false).map(|word| (Source::Memory(all), word))); }
                 for piece in pieces.iter().filter(|&piece| all_of_it && *piece != input) { s.leave_out(piece); }
             }
             // Some bits of a number that went in whole as well are no other number.

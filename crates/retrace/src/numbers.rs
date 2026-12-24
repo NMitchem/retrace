@@ -71,14 +71,14 @@ impl Number {
         if self.part().is_some() {
             let bytes = self.input.value(self.word.clone());
             let is_number = self.input.cut.is_some_and(|bits| bits.first == 0 && bits.width == 8 * bytes.len() as u32);
-            let signed = if is_number { signed(bytes.len()).or((!self.num.neg).then_some(false)) } else { Some(false) };
+            let signed = if is_number { signed(bytes.len()) } else { Some(false) };
             return made::show(&bytes, signed, false, false);
         }
         if self.num.neg { self.num.text() } else { made::show(&self.word, signed(self.word.len()), false, false) }
     }
 
-    /// All of it where a step of `trace` calculated with that, and only what came of it lost some of the bits: 13 in `13 & !7` and in `(13 + 7) & !7`. Of one that the step had in
-    /// fewer bytes those: 144 of 400 in `400 as u8 * 10`.
+    /// All of it where a step of `trace` calculated with that, and only what came of it lost some of the bits: 13 in `13 & !7` and in `(13 + 7) & !7`. Of one that the step had
+    /// fewer bits of those: 144 of 400 in `400 as u8 * 10`, and 72 of 200 in `(200 & 0x7f) as u8 * 4`.
     pub fn widen(&mut self, steps: &[Step], trace: &Trace) {
         let (Some(cut), Some(n), size) = (self.input.cut, made::le(&self.word), self.word.len() as u64) else { return };
         // What lies above those bits is nothing, or they reach up to it.
@@ -86,13 +86,8 @@ impl Number {
         // Of one that a mask left nothing of beside others nothing went into the value.
         let is_left = cut.from(n) != 0 || trace.inputs.len() + trace.numbers.len() < 2;
         let cleared = is_upper && is_left && slice::cleared_below(steps, trace, self.input.at, (n, size), cut.first);
-        let is_bytes = cut.first.is_multiple_of(8) && cut.width.is_multiple_of(8);
-        let had = |&bytes: &u64| {
-            let of = (n & low(8 * bytes as u32), bytes);
-            !is_bytes && slice::calculated_with(steps, trace, self.input.at, of) || cut.first == 0 && slice::moved_up(steps, trace, self.input.at, of)
-        };
-        let bytes = if cleared { Some(size) } else { [8, 4, 2, 1].into_iter().filter(|&bytes| bytes <= size && u64::from(cut.first + cut.width) <= 8 * bytes).find(had) };
-        if let Some(bytes) = bytes { self.input.cut = Some(Bits { first: 0, width: 8 * bytes as u32 }); }
+        let had = if cleared { Some(all_of(&self.word)) } else { slice::had_of(steps, trace, &self.input, (n, size), cut) };
+        if had.is_some() { self.input.cut = had; }
     }
 
     /// What is said after its value and the word that it is a part of.
@@ -483,6 +478,13 @@ mod tests {
         let (large, doubled) = (3_000_000_000, Some((9, 1_705_032_704)));
         assert_eq!(widened(large, &[(0x531f_7909 /* lsl w9, w8, #1 */, doubled)], 31), 32);
         assert_eq!(widened(300, &[(0x2a08_6149 /* orr w9, w10, w8, lsl #24 */, Some((9, 44 << 24)))], 8), 32);
+        // eor w9, w10, w8, lsl #5: a hash. And what a mask left of 200: and w10, w8, #0x7f; lsl w9, w10, #2; and w9, w9, #0xff
+        assert_eq!(widened(1_000_000_000, &[(0x4a08_1549, Some((9, 1_935_228_928)))], 27), 32);
+        assert_eq!(widened(200, &[(0x1200_190a, Some((10, 72))), (0x531e_7549, Some((9, 288))), (0x1200_1d29, Some((9, 32)))], 6), 7);
+        // and w9, w10, w8, lsl #5: the bits that the other register leaves of a product.
+        assert_eq!(widened(1_000_000_000, &[(0x0a08_1549, Some((9, 0)))], 27), 32);
+        // Beside others where the register still has every bit: orr w9, w10, w8, lsl #8; lsr w9, w9, #4; and w9, w9, #0xff
+        assert_eq!(widened(100, &[(0x2a08_2149, Some((9, 100 << 8))), (0x5304_7d29, Some((9, 100 << 4))), (0x1200_1d29, Some((9, 64)))], 4), 4);
         // One that takes no more than 7 bits can be of a mask, `(n & 127) * 2`.
         assert_eq!(widened(200, &[(0x531f_1909 /* ubfiz w9, w8, #1, #7 */, Some((9, 144)))], 7), 7);
         // Put beside others, and taken out again: lsl w9, w8, #5; ubfx w9, w9, #5, #3

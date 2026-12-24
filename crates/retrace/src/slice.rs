@@ -2175,26 +2175,53 @@ pub fn calculated_with(steps: &[Step], trace: &Trace, at: usize, (n, size): (u64
     })
 }
 
-/// The register that the word moves up by a number in the instruction, all of it but the bits that its width has no room for: `lsl`, `bfi` to the last bit, and `orr` with
-/// `lsl #n`.
-fn moves_up(word: u32) -> Option<u8> {
-    let (first, last) = (word >> 16 & 0x3f, word >> 10 & 0x3f);
+/// The register that the word moves up by a number in the instruction, and how far, where only the width of the register drops bits of it: `lsl`, `bfi` to the last bit, and
+/// `orr`, `eor` and `and` with `lsl #n`.
+fn moves_up(word: u32) -> Option<(u8, u32)> {
+    let (first, last, width) = (word >> 16 & 0x3f, word >> 10 & 0x3f, 8 * width_of(word) as u32);
     match word & 0x7fe0_0000 {
-        0x2a00_0000 if last > 0 => Some((word >> 16 & 31) as u8),
-        _ if matches!(word & 0x7f80_0000, 0x5300_0000 | 0x3300_0000) && last + 1 == first => Some((word >> 5 & 31) as u8),
+        0x2a00_0000 | 0x4a00_0000 | 0x0a00_0000 if last > 0 => Some(((word >> 16 & 31) as u8, last)),
+        _ if matches!(word & 0x7f80_0000, 0x5300_0000 | 0x3300_0000) && last + 1 == first && first < width => Some(((word >> 5 & 31) as u8, width - first)),
         _ => None,
     }
 }
 
-/// `calculated_with` of a product by a power of two: such a step had the number in the lowest `size` bytes of its register, and the value has the lowest bit of what it left. One
-/// that has only bits from above that took out a field, which the step had put beside others.
-pub fn moved_up(steps: &[Step], trace: &Trace, at: usize, (n, size): (u64, u64)) -> bool {
-    trace.trail.iter().filter(|&&i| i > at && trace.parts.get(&i).is_some_and(|bits| bits & 1 == 1)).any(|&i| {
-        let (step, all) = (&steps[i], low(8 * width_of(steps[i].word) as u32));
-        moves_up(step.word).is_some_and(|r| r != 31 && step.x[usize::from(r)] & all == n & byte_mask(size) && {
-            let t = trace_bits(steps, i, r, all);
-            t.trail.contains(&at) || t.inputs.iter().any(|input| input.at == at)
-        })
+/// Whether the word puts bits of two registers together without a sum: `orr`, `eor` and `bfi`.
+fn puts_beside(word: u32) -> bool { matches!(word & 0x7f20_0000, 0x2a00_0000 | 0x4a00_0000) && word >> 5 & 31 != 31 || word & 0x7f80_0000 == 0x3300_0000 }
+
+/// The bits of the number `n`, of `size` bytes, that a step on the way of the value calculated with, where the value has only `some` of them. `of` says where the number lies, and
+/// which step loaded or made it. A sum, a product or a quotient had all that was in its register. So had a shift up, a product by a power of two, if it is the shift that lost the
+/// others: they had no room in the register, or none in the 8, 16 or 32 bits that the product is of. What it only put in a place beside other numbers can be a part.
+pub fn had_of(steps: &[Step], trace: &Trace, of: &Input, (n, size): (u64, u64), some: Bits) -> Option<Bits> {
+    let (at, own) = (of.at, byte_mask(size));
+    let bits_at = |i: usize| trace.parts.get(&i).copied();
+    let beside = |i: usize| puts_beside(steps[i].word) || trace.trail.iter().filter(|&&j| j > i && puts_beside(steps[j].word)).any(|&j| {
+        destination(steps[j].word).is_some_and(|rd| trace_bits(steps, j + 1, rd, bits_at(j).unwrap_or(u64::MAX)).trail.contains(&i))
+    });
+    let lost = |i: usize, (r, by): (u8, u32)| {
+        let width = 8 * width_of(steps[i].word) as u32;
+        let product = bits_at(i).filter(|&bits| bits != 0).map(Bits::of).is_some_and(|b| b.first == 0 && matches!(b.width, 8 | 16 | 32) && b.width < width);
+        (steps[i].x[usize::from(r)] & low(width)) >> (width - by) != 0 || product && !beside(i)
+    };
+    // What register `r` had of the number just before step `i`.
+    let had = |i: usize, r: u8| {
+        let all = low(8 * width_of(steps[i].word) as u32);
+        let t = trace_bits(steps, i, r, all);
+        let mask = match t.inputs.iter().find(|input| input.at == at) {
+            _ if t.trail.contains(&at) => t.parts.get(&at).map_or(own, |bits| bits & own),
+            Some(input) => input.addr.checked_sub(of.addr).filter(|by| *by < 8).map(|by| input.cut.map_or(byte_mask(input.size), Bits::mask) << (8 * by) & own)?,
+            // An entry of an array that was stored in the window.
+            None if t.loads.contains(&at) => own,
+            None => return None,
+        };
+        let bits = Some(mask).filter(|mask| *mask != 0).map(Bits::of).filter(|bits| bits.mask() == mask)?;
+        let is_it = is_number(steps[i].x[usize::from(r)] & all, all, (bits.from(n), u64::from(bits.width.div_ceil(8))));
+        (is_it && bits.first <= some.first && some.first + some.width <= bits.first + bits.width).then_some(bits)
+    };
+    trace.trail.iter().filter(|&&i| i > at).find_map(|&i| {
+        let word = steps[i].word;
+        let of = if calculates(word) { sources(word, steps[i].nzcv).filter(|_| !some.is_bytes()).unwrap_or_default() } else { moves_up(word).filter(|&up| up.0 != 31 && lost(i, up)).map(|up| up.0).into_iter().collect() };
+        of.into_iter().filter(|r| *r != 31).find_map(|r| had(i, r))
     })
 }
 

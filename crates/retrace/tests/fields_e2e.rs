@@ -1513,3 +1513,38 @@ fn a_number_of_a_text_in_the_code_is_listed_in_a_build_without_optimisation() {
     let Some(a) = explained_of(retrace_guest::PARSED, &["plan"]) else { return };
     assert_eq!(made(&a), format!("298 was computed from 3 values at PLAN:\n{}\n{}\n4, a constant in the code of parsed::main", entry(250), entry(12)), "{}", a.text());
 }
+
+/// A shift to the left that pushes bits out of its register had all of the number, and so had a product in fewer bits than the register has. Where the register still had them, and
+/// for a mask, the part is said.
+#[test]
+fn a_shift_that_lost_bits_had_the_whole_number_and_one_that_lost_none_a_part() {
+    let of = |n: u32| format!("{n}, parsed from the text \"{n}\" ({} byte{} at 0x)", n.to_string().len(), if n > 9 { "s" } else { "" });
+    let green = "76 was computed from 2 values at GREEN:\n4, bits 0 to 3 of 100, parsed from the text \"100\" (3 bytes at 0x)\n12, bits 4 to 11 of 200, parsed from the text \"200\" (3 bytes at 0x)";
+    let in_a_register = "76 is the low byte of 42572 at GREEN\n42572 was computed from 3 values at GREEN:\n10, parsed from the text \"10\" (2 bytes at 0x)\n100, parsed from the text \"100\" (3 bytes at 0x)\n12, bits 4 to 31 of 200, parsed from the text \"200\" (3 bytes at 0x)";
+    reads(&["green", "10 100 200"], [in_a_register, green]);
+    reads(&["hash", "1000000000 77"], [&format!("1935229005 was computed from 2 values at HASH:\n{}\n{}", of(1_000_000_000), of(77)); 2]);
+    reads(&["low7", "200"], ["73 was computed from 72, bits 0 to 6 of 200, parsed from the text \"200\" (3 bytes at 0x), at LOW7"; 2]);
+    let double8 = format!("144 was computed from {}, at DOUBLE8", of(200));
+    reads(&["double8", "200"], [&format!("144 is the low byte of 400 at HANDED\n{double8}"); 2]);
+    // The optimiser drops the mask: one shift of 200 is left.
+    let masked = ["72, bits 0 to 6 of 200, parsed from the text \"200\" (3 bytes at 0x)".to_string(), of(200)].map(|from| format!("32 was computed from {from}, at MASK_DOUBLE"));
+    reads(&["maskdouble", "200"], [&format!("32 is the low byte of 288 at HANDED\n{}", masked[0]), &format!("32 is the low byte of 800 at HANDED\n{}", masked[1])]);
+}
+
+/// The same of a number in memory and of an entry of a table.
+#[test]
+fn a_shift_that_lost_bits_had_all_of_a_number_in_memory() {
+    reads(&["doublethere", "3000000000"], ["1705032704 was computed from 3000000000 at DOUBLE_THERE"; 2]);
+    // Of one that was cut before the shift, what the cut left.
+    reads(&["cutthere", "7000000000"], ["1115098112 was computed from 2705032704, the low 4 bytes of 7000000000, at CUT_THERE"; 2]);
+    reads(&["maskthere", "200"], ["32 is the low byte of 288 at HANDED\n32 was computed from 72, bits 0 to 6 of 200, at MASK_THERE", "32 is the low byte of 800 at HANDED\n32 was computed from 200 at MASK_THERE"]);
+    let entry = "1705032704 was computed from 3000000000, an entry of a table in the code of parsed::double_entry, chosen by 1, parsed from the text \"1\" (1 byte at 0x), at DOUBLE_ENTRY";
+    reads(&["doubleentry", "1"], [entry; 2]);
+}
+
+/// Where nothing tells whether a number that was cut has a sign, and it would be below 0, both are said.
+#[test]
+fn a_number_that_a_cut_can_make_negative_is_said_both_ways() {
+    reads(&["cutbelow", "456"], ["-55 was computed from 200 (-56 as i8), the low byte of 456, parsed from the text \"456\" (3 bytes at 0x), at CUT_BELOW"; 2]);
+    reads(&["cutbelow", "300"], ["45 was computed from 44, the low byte of 300, parsed from the text \"300\" (3 bytes at 0x), at CUT_BELOW"; 2]);
+}

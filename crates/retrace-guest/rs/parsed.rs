@@ -383,6 +383,106 @@ fn major(text: &str) -> u32 {
     (u32::from(major) << 16 | u32::from(minor)) >> 8 // SHIFTED_OUT
 }
 
+/// Three numbers in one word, and a part of it that has some bits of two of them. Nothing is lost where they are put in their places.
+#[inline(never)]
+fn green(text: &str) -> u32 {
+    let (red, rest) = text.split_once(' ').unwrap();
+    let (red, (green, blue)) = (number(red), two(rest, ' '));
+    (red << 16 | green << 8 | blue) >> 4 & 0xff // GREEN
+}
+
+/// The step of a hash, whose shift loses the first bits.
+#[inline(never)]
+fn hash(text: &str) -> u32 {
+    let (h, c) = two(text, ' ');
+    (h << 5) ^ c // HASH
+}
+
+/// A mask takes a part of the number, and a product in one byte is of all of it.
+#[inline(never)]
+fn low7(text: &str) -> u32 {
+    (number(text) & 0x7f) + 1 // LOW7
+}
+
+#[inline(never)]
+fn double8(text: &str) -> u8 {
+    (number(text) as u8).wrapping_mul(2) // DOUBLE8
+}
+
+/// Both at once: the product is of what the mask left.
+#[inline(never)]
+fn mask_double(text: &str) -> u8 {
+    ((number(text) & 0x7f) as u8).wrapping_mul(4) // MASK_DOUBLE
+}
+
+/// The same of a number in memory, and of an entry.
+#[inline(never)]
+fn double_there(n: &u32) -> u32 {
+    n.wrapping_mul(2) // DOUBLE_THERE
+}
+
+#[inline(never)]
+fn mask_there(n: &u32) -> u8 {
+    ((*n & 0x7f) as u8).wrapping_mul(4) // MASK_THERE
+}
+
+#[inline(never)]
+fn cut_there(n: &u64) -> u32 {
+    (*n as u32).wrapping_mul(2) // CUT_THERE
+}
+
+#[inline(never)]
+fn double_entry(text: &str) -> u32 {
+    static LARGE: [u32; 3] = [1, 3_000_000_000, 2];
+    LARGE[number(text) as usize].wrapping_mul(2) // DOUBLE_ENTRY
+}
+
+/// An entry of an array in the frame that was added to before a mask cleared its lowest bits.
+#[inline(never)]
+fn lifted(text: &str, own: &u32) -> u32 {
+    let kind = number(text);
+    let of = [7, *own, 9]; // LIFTED_OF
+    (of[kind as usize] + 8) & !7 // LIFTED
+}
+
+#[inline(never)]
+fn shifted(text: &str, n: &u32) -> u32 {
+    *n << number(text) // SHIFTED
+}
+
+/// A field of a word that lies beside another one, whose bits a mask cleared.
+static mut HEAD: u32 = 0;
+
+#[inline(never)]
+fn put_head(text: &str) {
+    let n = number(text);
+    unsafe { HEAD = n & 0xfff0 | 7; } // PUT_HEAD
+}
+
+#[inline(never)]
+fn head(text: &str) -> u32 {
+    put_head(text);
+    pause();
+    unsafe { (HEAD >> 4) + 1 } // HEAD
+}
+
+/// A number above 0 that is below 0 in one byte.
+#[inline(never)]
+fn cut_below(text: &str) -> i32 {
+    i32::from(number(text) as i8) + 1 // CUT_BELOW
+}
+
+/// A number that the program wrote as text itself, with the digits of a table of the library.
+#[inline(never)]
+fn written(n: &u32) -> u32 {
+    number(&n.to_string()) * 2 // WRITTEN
+}
+
+#[inline(never)]
+fn seventh(text: &str) -> u32 {
+    number(text) / 7 // SEVENTH
+}
+
 /// Text at the start of a block of the heap: the byte before it is the allocator's own, an `M`.
 #[inline(never)]
 fn threefold(text: &str) -> i32 {
@@ -481,7 +581,7 @@ fn crossfoot(text: &str) -> u32 {
 /// `n` is wrong. The system call before keeps what comes out of the function apart from the assert.
 #[inline(never)]
 fn check<T: PartialEq + std::fmt::Debug>(n: T, right: T) {
-    let n = black_box(n);
+    let n = black_box(n); // HANDED
     pause();
     assert_eq!(n, right, "the number");
 }
@@ -545,6 +645,26 @@ fn main() {
             pause();
             check(threefold(&made), 5);
         }
+        "green" => check(green(&text), 5),
+        "hash" => check(hash(&text), 5),
+        "low7" => check(low7(&text), 5),
+        "double8" => check(double8(&text), 5),
+        "maskdouble" => check(mask_double(&text), 5),
+        "doublethere" | "maskthere" => {
+            let n = black_box(number(&text));
+            pause();
+            if args[1] == "maskthere" { check(mask_there(&n), 5) } else { check(double_there(&n), 5) }
+        }
+        "cutthere" => {
+            let n = black_box(text.parse::<u64>().unwrap());
+            pause();
+            check(cut_there(&n), 5);
+        }
+        "doubleentry" => check(double_entry(&text), 5),
+        "lifted" => check(lifted(&text, &odd), 5),
+        "head" => check(head(&text), 5),
+        "cutbelow" => check(cut_below(&text), 5),
+        "written" => check(written(&forty), 5),
         "takenaway" => check(taken_away(&text), 5),
         "major" => check(major(&text), 3),
         "flagged" => check(flagged(&last, &odd, &flag), 5),
@@ -570,6 +690,8 @@ fn main() {
         "less" => check(less(black_box(50), black_box(48)), 5),
         "plan" => check(plan(black_box("1"), 4), 5),
         "dozen" => check(eightfold(black_box("12")), 5),
+        "shifted" => check(shifted(black_box("3"), &black_box(1)), 5),
+        "seventh" => check(seventh(black_box("84")), 5),
         mode => panic!("no such mode: {mode}"),
     }
 }
