@@ -76,11 +76,13 @@ fn in_both_builds(mode: &str, markers: &[&str], check: impl Fn(&[String], &serde
     }
 }
 
-/// One was added to 48 in one step, and that is all that is said of how 49 was made.
+/// One was added to 48 in one step, and that is all that is said of how 49 was made. Both are constants of the program's, which an optimised build doesn't list.
 fn one_was_added(said: &[String], origin: &serde_json::Value) {
-    assert!(said.iter().any(|l| l.starts_with("retrace:   49 was computed from 48")), "{said:#?}");
-    let steps = origin["steps"].as_array().unwrap();
-    assert_eq!(steps.iter().map(|s| (&s["kind"], &s["inputs"][0]["value"])).collect::<Vec<_>>(), [(&"computed".into(), &"48".into())], "{origin}");
+    let optimised = said.iter().any(|l| l.starts_with("retrace:   last write: "));
+    let from = if optimised { "constants in the code at " } else { "48" };
+    assert!(said.iter().any(|l| l.starts_with(&format!("retrace:   49 was computed from {from}"))), "{said:#?}");
+    let steps: Vec<_> = origin["steps"].as_array().unwrap().iter().map(|s| (&s["kind"], &s["inputs"][0]["value"], s["unlisted_constants"] == true)).collect();
+    assert_eq!(steps, [(&"computed".into(), &if optimised { serde_json::Value::Null } else { "48".into() }, optimised)], "{origin}");
     assert!(origin["stopped"].is_null() && origin["stopped_at"].is_null(), "{origin}");
 }
 
@@ -276,7 +278,9 @@ fn a_line_that_changed_what_lies_above_the_followed_bytes_made_the_number() {
 /// the first.
 #[test]
 fn a_number_that_was_put_beside_another_was_not_computed_there() {
-    for (said, _) in named_by_build("packed", &["ONEHIGH"], &["ONEHIGH"]) { assert!(said.iter().any(|l| l.starts_with("retrace:   6 was computed from 5")), "{said:#?}"); }
+    for ((said, _), from) in named_by_build("packed", &["ONEHIGH"], &["ONEHIGH"]).into_iter().zip(["5", "constants in the code at "]) {
+        assert!(said.iter().any(|l| l.starts_with(&format!("retrace:   6 was computed from {from}"))), "{said:#?}");
+    }
 }
 
 /// The byte is on a page of a system library that is not in memory before the load that read it, or before the send. `explain` ended with an error of its own at
