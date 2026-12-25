@@ -432,11 +432,19 @@ impl Settled {
         format!("{expected}{joined}{}{}", self.word(given).map_or(String::new(), |word| format!(", {}", word.said())), number.unwrap_or_default())
     }
 
+    /// `given`, which is not what the assert expected where it is some bits of a longer number: that 45 without its lowest three is 5 is chance, and the line that made 45 is still
+    /// to be found. Whole bytes are a field of a struct, a number by itself.
+    fn of_chance(&self, given: Given) -> Given {
+        let some_bits = |word: &Word| !word.bits.is_bytes();
+        let part = self.word(&given).is_some_and(some_bits) || matches!(given.source, Source::Memory(input) if self.number(&input).and_then(Number::part).as_ref().is_some_and(some_bits));
+        Given { expected: given.expected && !part, ..given }
+    }
+
     /// `made`, of numbers that the code's own text has, with the code's other numbers beside them.
     fn with_constants(&self, made: Made, f: &Followed) -> Made {
         let numbers = match made { Made::From(given) => vec![given], Made::Several(givens) => givens, made => return made };
         let constants = match made::judge(&self.trace, &[], &self.constants, &f.value(), f.expected.as_ref()) { Made::From(given) => vec![given], Made::Several(givens) => givens, _ => vec![] };
-        let mut all: Vec<Given> = numbers.into_iter().chain(constants).collect();
+        let mut all: Vec<Given> = numbers.into_iter().chain(constants).map(|given| self.of_chance(given)).collect();
         if all.len() == 1 { Made::From(all.remove(0)) } else { Made::Several(all) }
     }
 
@@ -483,7 +491,7 @@ impl Settled {
             }
             _ => g,
         };
-        let mut givens = match made { Made::Several(givens) => givens.into_iter().map(shown).collect::<Vec<_>>(), Made::From(given) => vec![shown(given)], made => return made };
+        let mut givens = match made { Made::Several(givens) => givens.into_iter().map(|g| shown(self.of_chance(g))).collect::<Vec<_>>(), Made::From(given) => vec![shown(self.of_chance(given))], made => return made };
         for (i, joined) in self.trace.joined.iter().enumerate() {
             let is_piece = |g: &Given| match g.source { Source::Memory(input) => joined.of.contains(&input), Source::Constant { at, .. } => joined.of.iter().any(|i| i.at == at), Source::Joined(_) => false };
             let Some(first) = givens.iter().position(&is_piece).filter(|_| givens.iter().filter(|g| is_piece(g)).count() == joined.of.len()) else { continue };

@@ -16,6 +16,7 @@ extern "C" {
     fn seglonger(s: *mut u32, x: u32) -> u32;
     fn segplace(s: *mut u32, x: u32) -> u32;
     fn pagesum(s: *const u32, t: *const u32) -> u32;
+    fn nextin12(n: *const u32) -> u32;
     fn segadd(s: *mut u32, t: *const u32);
     fn segshift(s: *mut u32, x: u32) -> u32;
     fn segput(s: *mut u32, id: u32, len: u32);
@@ -704,7 +705,7 @@ fn main() {
         "rounded" => check(rounded(&text), 5),
         "lowered" => check(lowered(&text), 5),
         "raised" => check(raised(&text), 5),
-        "kept" => check(kept(&text, &odd), 99),
+        "kept" => check(kept(&text, &odd), 5),
         "cell" => check(cell(&text), 5),
         "grid" => check(grid(&text), 5),
         "millis" => check(millis(&text), 5),
@@ -816,6 +817,8 @@ fn main() {
             pause();
             check(double_there(&n[0]) as i32, 5);
         }
+        // 201 where the assert expected the 200 that it was made of, in 12 bits, which a mask left as it is.
+        "nextin12" => check(unsafe { nextin12(held(black_box(vec![200, 0, 0]), &text).as_ptr()) }, 200),
         // One number of the text, or the product of two.
         "downthere" => {
             let n = if text.contains(' ') { let (a, b) = two(&text, ' '); a * b } else { number(&text) };

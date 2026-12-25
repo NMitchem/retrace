@@ -1880,11 +1880,19 @@ fn a_field_beside_bits_that_a_mask_cleared_is_a_part_of_the_number() {
     }
 }
 
-/// An entry of an array in a frame that was calculated with is said, and where a mask then cleared bits of the sum, by those that are left. The 5 happens to be what the assert expected.
+/// An entry of an array in a frame that was calculated with is said, and where a mask then cleared bits of the sum, by those that are left. That the assert expected as many as those are
+/// is chance: it is not said, and the chase goes on to the line that filled the array.
 #[test]
 fn an_entry_of_an_array_that_was_added_to_is_said_with_all_of_it() {
-    let said = "48 was computed from 5, the value the assert expected, bits 3 to 31 of 45, an entry of an array in parsed::lifted, chosen by 1, parsed from the text \"1\" (1 byte at 0x), at LIFTED";
-    reads(&["lifted", "1"], [said; 2]);
+    let said = "48 was computed from 5, bits 3 to 31 of 45, an entry of an array in parsed::lifted, chosen by 1, parsed from the text \"1\" (1 byte at 0x), at LIFTED";
+    for (build, a) in reads(&["lifted", "1"], [said; 2]) {
+        assert!(a.lines_of(PARSED).contains(&marker_line(PARSED, "LIFTED_OF")), "the entry is followed, {build}: {}", a.text());
+        assert!(!a.text().contains("the value the assert expected"), "{build}: {}", a.text());
+    }
+    // A number that the mask left as it was is no part, and is the answer.
+    for (build, a) in reads(&["nextin12", "file"], ["201 was computed from 200, the value the assert expected, at NEXTIN12"; 2]) {
+        assert_eq!(a.steps(), ["computed 201 from 200"], "{build}: {}", a.text());
+    }
 }
 
 /// Whether a number that was cut has a sign is the instruction's to say, or the zeros above it. Where nothing does, and it would be below 0, both are said.

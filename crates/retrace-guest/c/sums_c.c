@@ -34,6 +34,9 @@ unsigned sum_avg(const unsigned *n, unsigned x) { return (n[0] + n[1]) / 2; } //
 unsigned sum_shl(const unsigned *n, unsigned x) { return ((n[0] << 1) + 2) & ~3u; } // SHL
 unsigned sum_hi(const unsigned *n, unsigned x) { return (n[4] + 1) >> 16; } // HI
 
+/// Every bit of a number that fits is all of it, whatever the mask can clear.
+unsigned nextin12(const unsigned *n) { return (n[0] + 1) & 0xfff; } // NEXTIN12
+
 /// 300 and 1000003 in the word 4096012588, which is no number of the program's.
 struct seg { unsigned id : 12, len : 20; };
 
