@@ -2257,7 +2257,11 @@ pub fn words_in(steps: &[Step], t: &Trace, bytes: u64) -> Option<Vec<(usize, u64
     let is_digit = |i: usize| steps[i].word & 0x7fff_fc00 == 0x5100_c000 && (0x30..=0x39).contains(&(steps[i].x[(steps[i].word >> 5 & 31) as usize] as u32));
     let parsed = t.trail.iter().any(|&i| is_digit(i));
     let mut words: Vec<(usize, u64)> = Vec::new();
+    // What a mask left in its place is the rest of a word, and not a number that was taken out: `s->last = 0` of a bitfield clears one member beside the others.
+    let in_place = !t.stays.is_empty() && t.kept.iter().all(|i| t.stays.contains(i));
     for input in t.inputs.iter().filter(|input| input.size > 1 || !parsed) {
+        let rest = loaded_with(&steps[input.at], input.addr, 1).filter(|(_, read)| in_place && *read == bytes && (input.cut.is_some() || input.size < bytes));
+        if let Some((lo, _)) = rest { if !words.contains(&(input.at, lo)) { words.push((input.at, lo)); } continue; }
         let whole = input.size == bytes && input.cut.is_none();
         // Several parts of one: a turn has all of them, and a mask that cleared a member the others.
         let parts: Vec<&Input> = t.inputs.iter().filter(|i| i.at == input.at && i.addr / bytes == input.addr / bytes).collect();
@@ -7017,6 +7021,10 @@ mod tests {
         assert_eq!(of(&[whole, (0x530c_7d00, &[(8, 4_096_012_588)])]), Some(vec![]));
         // and w0, w8, #0xffff0fff cleared a part of a member
         assert_eq!(of(&[whole, (0x1210_6d00, &[(8, 4_096_012_588)])]), Some(vec![(0, 0x9000)]));
+        // and w0, w8, #0x3fffffff and and w0, w8, #0xfffff000 cleared all of the last member and of the first, which says nothing of the two that are left; nor does and w0, w8, #0xffffff,
+        // or a sum after it: and w8, w8, #0x3fffffff; add w0, w8, #1
+        for and in [0x1200_7500, 0x1214_4d00, 0x1200_5d00] { assert_eq!(of(&[whole, (and, &[(8, 4_096_012_588)])]), Some(vec![(0, 0x9000)]), "{and:#x}"); }
+        assert_eq!(of(&[whole, (0x1200_7508, &[(8, 4_096_012_588)]), (0x1100_0500, &[(8, 300)])]), Some(vec![(0, 0x9000)]));
         // ldr w9, [x1, #4]; orr w0, w8, w9, lsl #12 put two together, and add w0, w8, w9 is their sum
         let second = (0xb940_0429, &[(1u8, 0x9000u64), (8, 300)][..]);
         assert_eq!(of(&[whole, second, (0x2a09_3100, &[(8, 300), (9, 1_000_003)])]), None);

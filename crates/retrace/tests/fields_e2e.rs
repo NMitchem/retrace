@@ -1154,8 +1154,10 @@ fn the_last_line_that_changed_a_number_is_said() {
     assert!(!a.lines_of(CUTS).contains(&line("BACKWARD")), "{}", a.text());
     // The same of the lowest two bytes of a number, as a port is.
     for (build, program) in BOTH_CUTS {
-        for (mode, start, marker) in [("port2", "4485 was computed from 2 values at ", "PORT2"), ("port1", "4465 was computed from ", "PORT1"), ("fragment", "4485 was computed from 2 values at ", "PORT2"),
-                                        ("pair2", "4485 was computed from 2 values at ", "PORT2"), ("wirelast", "149 was computed from 2 values at ", "WIRELAST"),
+        // Where the debug build has all of both numbers, the sum is said as long as it is, and the two bytes to be of that.
+        let (sum, next) = if build == "debug" { ("70021 was computed from 2 values at ", "70001 was computed from 70000 at ") } else { ("4485 was computed from 2 values at ", "4465 was computed from ") };
+        for (mode, start, marker) in [("port2", sum, "PORT2"), ("port1", next, "PORT1"), ("fragment", "4485 was computed from 2 values at ", "PORT2"),
+                                        ("pair2", sum, "PORT2"), ("wirelast", "149 was computed from 2 values at ", "WIRELAST"),
                                         ("wirehigh", "3204 was computed from 2 values at ", "WIREHIGH"), ("brighter", "42 was computed from 3 values at ", "RGBWORD"),
                                         ("nexthost", "22 was computed from ", "HOSTWORD"), ("halfif", "50 was computed from 49 at ", "HALFIF1")] {
             let Some(a) = explained(program, mode) else { return };
@@ -1377,11 +1379,13 @@ fn a_number_is_followed_after_its_low_byte_was_kept() {
 #[test]
 fn an_entry_that_lost_bits_is_one_of_its_table() {
     for (build, program) in BOTH_CUTS {
-        for (mode, value, marker) in [("slot", "16", "SLOT"), ("masked8", "8", "MASKED8")] {
+        // Nothing says that an entry is one number and not several members, so what the sum's result has of it is said with it.
+        let of_it = if build == "debug" { "1, bits 3 to 63 of 13" } else { "13" };
+        for (mode, value, from, marker) in [("slot", "16", of_it, "SLOT"), ("masked8", "8", "13", "MASKED8")] {
             let Some(a) = explained(program, mode) else { return };
-            let said = format!("retrace:   {value} was computed from 13, an entry of a table in the code of cuts::{}, chosen by 1 (8 bytes at ", mode);
+            let said = format!("retrace:   {value} was computed from {from}, an entry of a table in the code of cuts::{mode}, chosen by 1 (8 bytes at ");
             assert_eq!(a.text.iter().filter(|l| l.starts_with(&said) && l.ends_with(&format!("{CUTS}:{}", marker_line(CUTS, marker)))).count(), 1, "{mode} {build}: {}", a.text());
-            assert_eq!(a.steps(), [format!("computed {value} from 13"), "constant 1".into()], "{mode} {build}: {}", a.text());
+            assert_eq!(a.steps(), [format!("computed {value} from {}", from.split(',').next().unwrap()), "constant 1".into()], "{mode} {build}: {}", a.text());
         }
     }
 }
@@ -1394,16 +1398,19 @@ const BOTH_PARSED: [(&str, &str); 2] = [("debug", retrace_guest::PARSED), ("opti
 /// marker.
 fn made(a: &Answer) -> String {
     let source = |file: &str| std::fs::read_to_string(format!("{}/../retrace-guest/{file}", env!("CARGO_MANIFEST_DIR"))).unwrap();
-    let (rust, c) = (source(PARSED), source("c/parsed_c.c"));
-    let marker = |of: &str, line: usize| (if of == ".c:" { &c } else { &rust }).lines().nth(line - 1).and_then(|l| l.rsplit_once("// ")).map_or(line.to_string(), |(_, marker)| marker.to_string());
+    let files = [PARSED, "c/parsed_c.c", "c/sums_c.c"].map(|file| (file, source(file)));
+    let marker = |path: &str, line: usize| {
+        let of = files.iter().find(|(file, _)| path.ends_with(file)).and_then(|(_, text)| text.lines().nth(line - 1)?.rsplit_once("// "));
+        of.map_or(line.to_string(), |(_, marker)| marker.to_string())
+    };
     let plain = |l: &String| {
         let l = l.strip_prefix("retrace:").unwrap().trim_start();
         let words = l.split_inclusive([' ', '(', ')', ',', ':']).map(|w| if w.starts_with("0x") { format!("0x{}", w.trim_start_matches(|c: char| c.is_ascii_alphanumeric())) } else { w.to_string() }).collect::<String>();
         match (words.split_once("/"), [".rs:", ".c:"].into_iter().find(|of| words.contains(of))) {
             (Some((before, path)), Some(of)) => {
-                let (_, line) = path.rsplit_once(of).unwrap();
+                let (file, line) = path.rsplit_once(of).unwrap();
                 let digits: String = line.chars().take_while(char::is_ascii_digit).collect();
-                format!("{before}{}{}", marker(of, digits.parse().unwrap()), &line[digits.len()..])
+                format!("{before}{}{}", marker(&format!("{file}{}", of.trim_end_matches(':')), digits.parse().unwrap()), &line[digits.len()..])
             }
             _ => words,
         }
@@ -1759,16 +1766,68 @@ fn a_member_of_a_c_bitfield_is_not_the_word_that_a_sum_had() {
     for (mode, said) in [("segsum", "314572807 was computed from 300, bits 0 to 11 of 4096012588, at SEGSUM"), ("segnext", next)] {
         for from in ["code", "file"] { reads(&[mode, from], [said; 2]); }
     }
+    reads(&["seglonger", "file"], ["1000004 was computed from 1000003, bits 12 to 31 of 4096012588, at SEGLONGER"; 2]);
+    reads(&["segplace", "file"], ["4096012288 was computed from 1000003, bits 12 to 31 of 4096012588, at SEGPLACE"; 2]);
+    // Two words in one sum, and a mask for the member: copied together by one load of 8 bytes, and each by itself. Neither word is a number, whichever comes first.
+    for (build, program) in BOTH_PARSED {
+        for mode in ["pagesum", "secondsum", "pagesumk"] {
+            let Some(a) = explained_of(program, &[mode, "file"]) else { return };
+            let said = made(&a);
+            assert!(said.starts_with("4096327680 was computed from 2 values at PAGESUM:\n") && ["1000003", "77"].iter().all(|n| said.contains(&format!("\n{n} ("))), "{mode} {build}: {}", a.text());
+            assert!(!["4096012588", "315401"].iter().any(|word| said.contains(&format!("\n{word} ("))), "{mode} {build}: {}", a.text());
+        }
+    }
     reads(&["ahead", "file"], ["13 was computed from 12, bits 0 to 3 of 300, at AHEAD"; 2]);
     reads(&["ahead", "300"], ["301 was computed from 300 at AHEAD"; 2]);
 }
 
-/// Nor is it one where the program put the members together itself, or turned the bytes of a header, and the shift can lose bits of the member as well. A number that was calculated
-/// stays whole (`doublethere`), and so does one below 0 that was parsed.
+/// Sums and products that a mask, a shift or a division cuts, of numbers and of members of a bitfield, from a file: nothing says there that a word is one number. So where bits of it were lost,
+/// what is left is said with the word, `5, bits 3 to 31 of 45`, which is true of both. A real align-up, `(n + 7) & !7`, needs the bits that the mask clears, and has all of the number.
+/// Of two members in one sum neither is the word.
+#[test]
+fn a_sum_that_was_cut_names_the_word_only_where_all_of_it_was_used() {
+    let two = |n: &str, [a, b]: [&str; 2], at: &str| format!("{n} was computed from 2 values at {at}:\n{a}\n{b}");
+    let of = |n: u32| format!("{n} (4 bytes at 0x)");
+    let one = |n: &str, from: &str, at: &str| format!("{n} was computed from {from}{} at {at}", if from.contains(", bits") { "," } else { "" });
+    let len = "1000003, bits 12 to 31 of 4096012588";
+    let (len_at, id_at) = ("1000003 (3 bytes at 0x), bits 12 to 31 of 4096012588", "300 (2 bytes at 0x), bits 0 to 11 of 4096012588");
+    let (by3, by4, page) = ("5, bits 3 to 31 of 45", "2, bits 4 to 31 of 45", "17, bits 12 to 31 of 70021");
+    // The number, and what it was computed from in the two builds.
+    for (mode, n, [debug, optimised]) in [
+        ("up7", "48", ["45"; 2]), ("up8", "48", [by3, "45"]), ("up16", "48", [by4, "45"]), ("by15", "3", ["45"; 2]), ("by8", "6", ["45", by3]), ("dn1", "40", ["45"; 2]),
+        ("dn8", "32", [by3, "45"]), ("dbl", "88", ["45", "11, bits 2 to 30 of 45"]), ("selfs", "48", ["45"; 2]), ("mul3", "16", ["45"; 2]), ("mul24", "67", ["45"; 2]),
+        ("neg", "4294967248", ["45"; 2]), ("neg3", "536870906", ["45"; 2]), ("xor", "6", [by3; 2]), ("pgup", "18", ["70021"; 2]), ("pgnx", "18", [page; 2]), ("pgmk", "73728", [page; 2]),
+        ("two", "60", ["45"; 2]), ("shl", "92", ["45"; 2]), ("hi", "1", ["70021"; 2]), ("len1", "1000004", [len; 2]), ("lenm", "1000010", [len; 2]), ("lend", "1000002", [len; 2]),
+        ("len3", "3000009", [len; 2]), ("lens", "4096016384", [len; 2]), ("lenand", "1000000", [len; 2]), ("len8", "1000008", [len; 2]), ("halfu", "500002", [len; 2]),
+        ("lenpp", "4096016384", [len; 2]),
+    ] {
+        let said = [debug, optimised].map(|from| one(n, from, &mode.to_uppercase()));
+        reads(&[&format!("sum_{mode}"), "file"], [&said[0], &said[1]]);
+    }
+    for (mode, n, a, b) in [("upm7", "48", 45, 7), ("upm8", "48", 45, 8), ("shm7", "6", 45, 7), ("shm8", "6", 45, 8), ("mmn", "952", 1000, 45), ("sub", "40", 45, 7), ("add0", "40", 45, 0), ("avg", "26", 45, 7)] {
+        reads(&[&format!("sum_{mode}"), "file"], [&two(n, [&of(a), &of(b)], &mode.to_uppercase()); 2]);
+    }
+    for (mode, n) in [("lenid", "1000303"), ("lenby", "1000308")] {
+        let said = [[len_at, id_at], [id_at, len_at]].map(|of| two(n, of, &mode.to_uppercase()));
+        reads(&[&format!("sum_{mode}"), "file"], [&said[0], &said[1]]);
+    }
+    // One shift takes half of the member out where the code is optimised, and 45 + 45 + 1 halved is the 45 that was read.
+    for (build, a) in reads(&["sum_half", "file"], [&one("500001", len, "HALF"), ""]) {
+        assert!(build == "debug" || a.text().contains("retrace:   500001 is bits 13 to 31 of 4096012588 at "), "{build}: {}", a.text());
+    }
+    reads(&["sum_carry", "file"], [""; 2]);
+}
+
+/// Nor is it one where the program put the members together itself, cleared or counted up one of them, kept them in a register over a system call or turned the bytes of a header, and the
+/// shift can lose bits of the member as well. A number that was calculated stays whole (`doublethere`), and so does one below 0 that was parsed.
 #[test]
 fn a_word_of_members_that_the_program_put_together_is_no_number() {
     reads(&["segshift", "300 1000003"], ["1258291200 was computed from 300, bits 0 to 9 of 4096012588, at SEGSHIFT"; 2]);
     reads(&["red", "9 43"], ["32 was computed from 1, bits 0 to 2 of 44393 (-21143 as i16), at RED"; 2]);
+    reads(&["pxkeep", "9 43"], ["32 was computed from 1, bits 0 to 2 of 44393, at RED"; 2]);
+    reads(&["lastclear", "file"], ["314572807 was computed from 300, bits 0 to 11 of 184320300, at SEGKEY"; 2]);
+    reads(&["idclear", "file"], ["737280000 was computed from 45000, bits 12 to 29 of 2331803648, at LENUP"; 2]);
+    reads(&["segadd", "file"], ["314572807 was computed from 300, bits 0 to 11 of 4096327980, at SEGKEY"; 2]);
     reads(&["segturn", "file"], ["314572807 was computed from 300, bits 0 to 11 of 4096012588, at SEGKEY"; 2]);
     reads(&["segsigned", "file"], ["-222298112 was computed from 3884, bits 0 to 11 of -212, at SEGSIGNED"; 2]);
     reads(&["twicethere", "-2"], ["-4 was computed from -2 at DOUBLE_THERE"; 2]);
@@ -1796,10 +1855,12 @@ fn a_field_beside_bits_that_a_mask_cleared_is_a_part_of_the_number() {
     }
 }
 
-/// An entry of an array in a frame that was calculated with is said with all of it, whatever a mask cleared of the sum.
+/// An entry of an array in a frame that was calculated with is said, and where a mask then cleared bits of the sum, by those that are left. The 5 happens to be what the assert expected.
 #[test]
-fn an_entry_of_an_array_that_was_added_to_is_whole() {
-    reads(&["lifted", "1"], ["48 was computed from 45, an entry of an array in parsed::lifted, chosen by 1, parsed from the text \"1\" (1 byte at 0x), at LIFTED"; 2]);
+fn an_entry_of_an_array_that_was_added_to_is_said_with_all_of_it() {
+    let said = ["5, the value the assert expected, bits 3 to 31 of 45", "45"];
+    let said = said.map(|of| format!("48 was computed from {of}, an entry of an array in parsed::lifted, chosen by 1, parsed from the text \"1\" (1 byte at 0x), at LIFTED"));
+    reads(&["lifted", "1"], [&said[0], &said[1]]);
 }
 
 /// Whether a number that was cut has a sign is the instruction's to say, or the zeros above it. Where nothing does, and it would be below 0, both are said.

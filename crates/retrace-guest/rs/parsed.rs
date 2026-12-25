@@ -13,9 +13,18 @@ extern "C" {
     fn segshort(s: *const u32, x: u32) -> u32;
     fn segsum(s: *const u32, x: u32) -> u32;
     fn segnext(s: *mut u32, x: u32) -> u32;
+    fn seglonger(s: *mut u32, x: u32) -> u32;
+    fn segplace(s: *mut u32, x: u32) -> u32;
+    fn pagesum(s: *const u32, t: *const u32) -> u32;
+    fn segadd(s: *mut u32, t: *const u32);
     fn segshift(s: *mut u32, x: u32) -> u32;
     fn segput(s: *mut u32, id: u32, len: u32);
+    fn lastclear(s: *mut u32);
+    fn idclear(s: *mut u32);
+    fn lenup(s: *const u32, x: u32) -> u32;
     fn pxput(p: *mut u16, r: u32, g: u32, b: u32);
+    fn pxof(r: u32, g: u32, b: u32) -> u16;
+    fn pxkeep(p: u16, to: *mut u16);
     fn red(p: *const u16) -> u32;
     fn segturn(word: *mut u32);
     fn segsigned(s: *const u32) -> i32;
@@ -27,6 +36,24 @@ extern "C" {
     fn packed(n: *const u32, x: u32) -> u32;
     fn ring(n: u32) -> u32;
 }
+
+/// The sums of c/sums_c.c, each with the words that it is of.
+macro_rules! sums {
+    ($($words:expr => $($name:ident)*;)*) => {
+        extern "C" { $($(fn $name(n: *const u32, x: u32) -> u32;)*)* }
+        type Sum = unsafe extern "C" fn(*const u32, u32) -> u32;
+        fn sum(mode: &str) -> Option<(Sum, Vec<u32>)> {
+            match mode { $($(stringify!($name) => Some(($name, $words)),)*)* _ => None }
+        }
+    };
+}
+sums! {
+    vec![45, 7, 8, 1000, 70_021, 0] => sum_up7 sum_up8 sum_up16 sum_by15 sum_by8 sum_dn1 sum_dn8 sum_dbl sum_upm7 sum_upm8 sum_shm7 sum_shm8 sum_mmn sum_selfs sum_mul3 sum_mul24 sum_neg sum_neg3 sum_xor sum_pgup sum_pgnx sum_pgmk sum_two sum_sub sum_add0 sum_carry sum_avg sum_shl sum_hi;
+    vec![SEGMENT] => sum_len1 sum_lenm sum_lend sum_len3 sum_lenid sum_lens sum_lenand sum_len8 sum_half sum_halfu sum_lenby sum_lenpp;
+}
+/// 300 and 1000003 as members of one word, and 9 and 77.
+const SEGMENT: u32 = 300 | 1_000_003 << 12;
+const SECOND: u32 = 9 | 77 << 12;
 
 /// `f` of the text as C has it.
 fn in_c(text: &str, f: unsafe extern "C" fn(*const std::ffi::c_char) -> i32) -> i32 {
@@ -628,8 +655,8 @@ fn held(mut of: Vec<u32>, from: &str) -> Vec<u32> {
         std::fs::write(&path, of.iter().flat_map(|n| n.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
         let mut file = std::fs::File::open(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
-        of = vec![0; 3];
-        std::io::Read::read_exact(&mut file, unsafe { std::slice::from_raw_parts_mut(of.as_mut_ptr().cast::<u8>(), 12) }).unwrap();
+        of = vec![0; of.len()];
+        std::io::Read::read_exact(&mut file, unsafe { std::slice::from_raw_parts_mut(of.as_mut_ptr().cast::<u8>(), 4 * of.len()) }).unwrap();
     }
     pause();
     of
@@ -650,6 +677,7 @@ fn main() {
     let (one, last, odd, flag) = (black_box(1usize), black_box(2usize), black_box(45u32), black_box(0u32));
     let below_zero = black_box(-77);
     pause();
+    if let Some((of, words)) = sum(&args[1]) { return check(unsafe { of(held(black_box(words), &text).as_ptr(), 7) }, 99); }
     match args[1].as_str() {
         "order" => check(order(&text), 5),
         "rate" => check(rate(&text), 5),
@@ -662,7 +690,7 @@ fn main() {
         "cast" => check(cast(&text), 5),
         "both" => check(both(&text), 5),
         "digit" => check(digit(&text), 5),
-        "added" => check(added(&byte), 5),
+        "added" => check(added(black_box(&byte)), 5), // read here, and not before the last system call
         "folded" => check(folded(&text), 5),
         "digits" => check(digits(&text), 5),
         "clock" => check(clock(&text), 5),
@@ -725,6 +753,27 @@ fn main() {
         "segshort" => check(unsafe { segshort(&members(&text)[1], 7) }, 5),
         "segsum" => check(unsafe { segsum(&members(&text)[1], 7) }, 5),
         "segnext" => check(unsafe { segnext(&mut members(&text)[1], 7) }, 5),
+        "seglonger" => check(unsafe { seglonger(&mut members(&text)[1], 7) }, 5),
+        "segplace" => check(unsafe { segplace(&mut members(&text)[1], 7) }, 5),
+        "segadd" => {
+            let mut of = held(black_box(vec![SEGMENT, SECOND]), &text);
+            let t = of[1];
+            unsafe { segadd(&mut of[0], black_box(&t)) }
+            pause();
+            check(unsafe { segkey(&of[0], 7) }, 5);
+        }
+        // Copied together by one load of 8 bytes, one after the other, and each by itself.
+        "pagesum" | "secondsum" => {
+            let of = held(black_box(vec![SEGMENT, SECOND]), &text);
+            let of = black_box(of.clone());
+            let (s, t) = if args[1] == "pagesum" { (0, 1) } else { (1, 0) };
+            check(unsafe { pagesum(&of[s], &of[t]) }, 5);
+        }
+        "pagesumk" => {
+            let (s, t) = (Box::new(black_box(SEGMENT)), Box::new(black_box(SECOND)));
+            pause();
+            check(unsafe { pagesum(&*s, &*t) }, 5);
+        }
         "segshift" => {
             let (id, len) = two(&text, ' ');
             let mut word = 0;
@@ -737,6 +786,18 @@ fn main() {
             let mut word = 0;
             unsafe { pxput(&mut word, r, g, 21) }
             pause();
+            check(unsafe { red(black_box(&word)) }, 5);
+        }
+        "lastclear" | "idclear" => {
+            let mut words = held(black_box(vec![300 | 45_000 << 12 | 2 << 30, 0, 0]), &text);
+            unsafe { if args[1] == "idclear" { idclear(&mut words[0]) } else { lastclear(&mut words[0]) } }
+            pause();
+            check(unsafe { if args[1] == "idclear" { lenup(&words[0], 7) } else { segkey(&words[0], 7) } }, 5);
+        }
+        "pxkeep" => {
+            let (r, g) = two(&text, ' ');
+            let mut word = 0;
+            unsafe { pxkeep(pxof(r, g, 21), &mut word) }
             check(unsafe { red(black_box(&word)) }, 5);
         }
         "segturn" => {

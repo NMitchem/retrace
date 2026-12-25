@@ -1,4 +1,5 @@
 // M67: numbers of a text in C, and members of a bitfield, built `-g -O2`. For the modes of rs/parsed.rs that call them.
+#include <stdio.h>
 #include <stdlib.h>
 
 /// How many of its characters are a `1`: nothing is parsed here, and the count can be the digit whose count it is.
@@ -44,6 +45,20 @@ unsigned segnext(struct seg *s, unsigned x) {
     return ++s->id; // SEGNEXT
 }
 
+unsigned seglonger(struct seg *s, unsigned x) {
+    return ++s->len; // SEGLONGER
+}
+
+/// Up by as many places as it lies above the bottom, which only takes a mask.
+unsigned segplace(struct seg *s, unsigned x) {
+    return s->len << 12; // SEGPLACE
+}
+
+/// Two members where they lie: a sum of the words, and a mask after it.
+unsigned pagesum(const struct seg *s, const struct seg *t) {
+    return (s->len + t->len) << 12; // PAGESUM
+}
+
 /// A shift that loses bits of the member too.
 unsigned segshift(struct seg *s, unsigned x) {
     return s->id << 22; // SEGSHIFT
@@ -54,10 +69,35 @@ void segput(struct seg *s, unsigned id, unsigned len) {
     *s = (struct seg){id, len};
 }
 
+/// One member of three is cleared in its place, which takes no number out.
+struct seg3 { unsigned id : 12, len : 18, last : 2; };
+
+void lastclear(struct seg3 *s) {
+    s->last = 0;
+}
+
+void idclear(struct seg3 *s) {
+    s->id = 0;
+}
+
+unsigned lenup(const struct seg3 *s, unsigned x) {
+    return (unsigned)s->len << 14; // LENUP
+}
+
 struct px { unsigned short r : 5, g : 6, b : 5; };
 
 void pxput(struct px *p, unsigned r, unsigned g, unsigned b) {
     *p = (struct px){r, g, b};
+}
+
+struct px pxof(unsigned r, unsigned g, unsigned b) {
+    return (struct px){r, g, b};
+}
+
+/// In a register over a system call, which saves all 8 bytes of that.
+void pxkeep(struct px p, struct px *to) {
+    puts("-");
+    *to = p;
 }
 
 unsigned red(const struct px *p) {

@@ -1070,20 +1070,26 @@ fn main() {
         assert!(status.success(), "{name} guest build failed");
     }
 
-    // parsed: M67 — numbers that a program reads from text and computes with, and the tables that such a number chooses from. The C part is optimised in both.
-    let (src, object) = (format!("{}/c/parsed_c.c", env!("CARGO_MANIFEST_DIR")), format!("{out}/parsed_c.o"));
-    println!("cargo:rerun-if-changed={src}");
-    let status = Command::new("clang")
-        .args(["-target", "arm64-apple-macos", "-c", "-g", "-O2", "-o", &object, &src])
-        .status().unwrap_or_else(|e| panic!("clang parsed_c: {e}"));
-    assert!(status.success(), "parsed_c guest build failed");
-    for (name, flags) in [("parsed", &["-g"][..]), ("parsed_o", &["-g", "-O"][..])] {
+    // parsed: M67 — numbers that a program reads from text and computes with, and the tables that such a number chooses from. c/parsed_c.c is optimised in both, and c/sums_c.c as the
+    // program is.
+    let in_c = |name: &str, level: &str| {
+        let (src, object) = (format!("{}/c/{name}.c", env!("CARGO_MANIFEST_DIR")), format!("{out}/{name}{level}.o"));
+        println!("cargo:rerun-if-changed={src}");
+        let status = Command::new("clang")
+            .args(["-target", "arm64-apple-macos", "-c", "-g", level, "-o", &object, &src])
+            .status().unwrap_or_else(|e| panic!("clang {name}: {e}"));
+        assert!(status.success(), "{name} guest build failed");
+        object
+    };
+    let object = in_c("parsed_c", "-O2");
+    for (name, flags, level) in [("parsed", &["-g"][..], "-O0"), ("parsed_o", &["-g", "-O"][..], "-O2")] {
+        let sums = in_c("sums_c", level);
         let src = format!("{}/rs/parsed.rs", env!("CARGO_MANIFEST_DIR"));
         let bin = format!("{out}/{name}");
         println!("cargo:rerun-if-changed={src}");
         let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
         let status = Command::new(rustc)
-            .args(["--target", "aarch64-apple-darwin"]).args(flags).args(["-C", &format!("link-arg={object}"), "-o", &bin, &src])
+            .args(["--target", "aarch64-apple-darwin"]).args(flags).args(["-C", &format!("link-arg={object}"), "-C", &format!("link-arg={sums}"), "-o", &bin, &src])
             .status().unwrap_or_else(|e| panic!("rustc {name}: {e}"));
         assert!(status.success(), "{name} guest build failed");
     }

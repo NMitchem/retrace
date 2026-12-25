@@ -2045,7 +2045,10 @@ impl Exec {
                 if hows.contains(&cuts::How::Apart) { continue; }
                 match hows[0] { _ if turned => {} cuts::How::One => {} _ if all_of_it || cut.is_bytes() => continue, _ => {} }
                 // Without the types nothing tells a number that lost bits in a shift or after a sum from a C bitfield and its neighbours. The part is true of both, and says the word too.
-                if uncut && !turned && !self.is_one_number((w.n, w.k(input.at)), (addr, size))? { continue; }
+                // Nor where the load read more than the step had of it: whole bytes are only a copy of some, and say nothing of what they were copied from.
+                let copied = !uncut && had.is_bytes() && matches!(had.width, 8 | 16 | 32);
+                let asked = if copied { (addr + u64::from(had.first / 8), u64::from(had.width / 8)) } else { (addr, size) };
+                if (uncut || copied) && !turned && !self.is_one_number((w.n, w.k(input.at)), asked)? { continue; }
                 let (first, last) = (had.first / 8, (had.first + had.width).div_ceil(8));
                 let cut = Some(Bits { first: had.first % 8, width: had.width }).filter(|cut| !cut.is_bytes());
                 let all = Input { addr: addr + u64::from(first), size: u64::from(last - first), cut, ..input };
