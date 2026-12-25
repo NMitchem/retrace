@@ -304,7 +304,9 @@ fn a_number_without_a_type_that_was_stored_byte_by_byte_names_the_stores() {
         assert!(text.contains("beside::push_each at ") && text.contains(&format!("beside.rs:{}", marker_line("PUSH_HIGH"))), "{program}\n{text}");
         let (text, _) = said_of(program, &["length", "300"]);
         assert!(NOT_FOLLOWED.iter().all(|said| !text.contains(said)), "{program}\n{text}");
-        assert!(says(&text, "last write: beside::put_length ", "LENGTH_LOW") && says(&text, "the low byte was last written by beside::put_length ", "LENGTH_HIGH"), "{program}\n{text}");
+        assert!(says(&text, "last write: beside::put_length ", "LENGTH_LOW") && says(&text, "the high byte was last written by beside::put_length ", "LENGTH_HIGH"), "{program}\n{text}");
+        // They lie in memory with the highest first, so the last one that was stored is the low byte, and before it the number was 256.
+        assert!(text.contains(", to the low byte of the 2 bytes of the number") && text.contains("value after: 300 (before: 256)"), "{program}\n{text}");
     }
 }
 
@@ -481,6 +483,27 @@ fn a_number_that_was_sent_after_two_lines_wrote_it_names_both() {
             assert_eq!(store(last), (Some(marker_line("SET_HIGH")), serde_json::json!([4, 5, 6, 7])), "{program} {value}\n{text}");
             assert_eq!(store(&last["rest"]), (Some(marker_line("SET_LOW")), serde_json::json!([0, 1, 2, 3])), "{program} {value}\n{text}");
         }
+    }
+}
+
+
+/// One `writev` can take the bytes of a number from three places. The first and the last lay as far apart as in the number, and the one between them came from somewhere else: the line that
+/// had stored the same byte beside them was named for it, which nobody sent.
+#[test]
+fn a_number_whose_middle_byte_was_sent_from_another_place_is_not_followed_as_one() {
+    for program in BUILDS {
+        let (text, _) = said_of(program, &["gathered", "70001"]);
+        assert!(text.contains("following the first byte"), "{program}\n{text}");
+    }
+}
+
+/// One read can bring the bytes of two sends, and where they lie across a multiple of 8 no one watch holds them. The upper byte came by the second send, from a place that another line
+/// stored: `70001` was said to be of the line that had stored it beside the first two, which nobody sent.
+#[test]
+fn a_number_whose_bytes_came_by_two_sends_is_not_said_to_be_of_the_first() {
+    for program in BUILDS {
+        let (text, _) = said_of(program, &["twosends", "70001"]);
+        assert!(text.contains("bytes came from more than one send; following the first byte"), "{program}\n{text}");
     }
 }
 

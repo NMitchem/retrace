@@ -193,6 +193,11 @@ fn run_bounded_at(dir: Option<&std::path::Path>, prog: &str, args: &[&str], env:
     run_bounded_full(dir, prog, args, env, secs, false)
 }
 
+/// What `explain` says on stderr of a sentence that it took back (`check::stands` in the CLI).
+pub const NOT_BORNE_OUT: &str = "a sentence that its step does not bear out";
+/// The variable that has a debug build of the CLI say them.
+pub const SENTENCES: &str = "RETRACE_DEBUG_SENTENCES";
+
 fn run_bounded_full(dir: Option<&std::path::Path>, prog: &str, args: &[&str], env: &[(&str, &str)], secs: u64, quiet_stdin: bool) -> Bounded {
     use std::os::unix::process::ExitStatusExt;
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -204,6 +209,9 @@ fn run_bounded_full(dir: Option<&std::path::Path>, prog: &str, args: &[&str], en
         .stdout(std::fs::File::create(&out_p).expect("create stdout file"))
         .stderr(std::fs::File::create(&err_p).expect("create stderr file"));
     for (k, v) in env { c.env(k, v); }
+    // A debugger here says which of `explain`'s sentences the step that it named does not bear out, and none may be so in any suite but where the test asks for them.
+    let debugs = prog == bin() && args.first() == Some(&"debug") && !env.iter().any(|(k, _)| *k == SENTENCES);
+    if debugs { c.env(SENTENCES, "1"); }
     if let Some(d) = dir { c.current_dir(d); }
     let mut child = c.spawn().unwrap_or_else(|e| panic!("spawn {prog}: {e}"));
     let mut code = None;
@@ -225,6 +233,7 @@ fn run_bounded_full(dir: Option<&std::path::Path>, prog: &str, args: &[&str], en
     };
     let stdout = read(&out_p);
     let stderr = String::from_utf8_lossy(&read(&err_p)).into_owned();
+    if debugs { assert!(!stderr.contains(NOT_BORNE_OUT), "{args:?}\n{stderr}\n{}", String::from_utf8_lossy(&stdout)); }
     Bounded { code, stdout, stderr }
 }
 

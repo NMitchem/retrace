@@ -1088,14 +1088,15 @@ fn inexact(build: Build) {
 #[test] fn a_float_that_is_not_exact_in_the_debug_build() { inexact(Build::Debug); }
 #[test] fn a_float_that_is_not_exact_in_the_optimised_build() { inexact(Build::Optimised); }
 
-/// The number is sent as four bytes at an odd address, where only one byte at a time is followed: the first, a number of its own, to the line that made it.
+/// The number is sent as four bytes at an odd address, where only one byte at a time is followed: the first, which is said to be one of the number where it was sent, and then
+/// the number, to the line that made it.
 fn large(build: Build) {
     let Some(a) = computed("large", build) else { return };
     a.kinds(&[], &["part", "computed", "constant"]);
     assert_eq!((a.after[0]["value"].as_str(), lines_of(&a.after[0])), (Some("4"), vec![marker_line("LARGETEXT")]), "of 260: {}", a.text());
     let step = &a.after[1];
-    assert_eq!((step["value"].as_str(), step["inputs"][0]["value"].as_str()), (Some("4"), Some("2")), "260 is 4 and 1: {step}");
-    let at = a.at_line(step, "LARGE", "4 was computed from 2", "");
+    assert_eq!((step["value"].as_str(), step["inputs"][0]["value"].as_str()), (Some("260"), Some("2")), "260 is 4 and 1: {step}");
+    let at = a.at_line(step, "LARGE", "260 was computed from 2", "");
     a.under(at + 1, step, "large");
     a.in_the_code(&a.after[2], "2", "is a constant", "stored");
     // The optimised build's text is written four bytes at once, of which one was asked about, and `stored`'s `route`, four bytes, with four beside it.

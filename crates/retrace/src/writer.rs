@@ -68,6 +68,9 @@ impl Bytes {
         })
     }
 
+    /// The same of a number of `size` bytes that lies in memory in the other order.
+    fn turned(self, size: u64) -> Bytes { Bytes::of(self.each().map(|i| size - 1 - i)) }
+
     fn json(self, size: u64) -> J { J::Obj(vec![("bytes", J::Arr(self.each().map(J::UInt).collect())), ("of", J::UInt(size))]) }
 
     fn read(lw: &J) -> Option<(Bytes, u64)> {
@@ -77,9 +80,12 @@ impl Bytes {
     }
 }
 
+/// Whether the bytes that the last write `lw` is to are those of a number with the highest first.
+pub(super) fn in_network_order(lw: &J) -> bool { get_of(lw, "network_order") == Some(&J::Bool(true)) }
+
 /// After the last write `lw`, where it is one of only some of the bytes of a number: which.
 pub(super) fn part_of(lw: &J) -> String {
-    let of = |(part, size): (Bytes, u64)| Some(format!(", to {} of the {size} bytes of the number", part.named(size)?));
+    let of = |(part, size): (Bytes, u64)| Some(format!(", to {} of the {size} bytes of the number", if in_network_order(lw) { part.turned(size) } else { part }.named(size)?));
     Bytes::read(lw).and_then(of).unwrap_or_default()
 }
 
@@ -87,6 +93,7 @@ pub(super) fn part_of(lw: &J) -> String {
 pub(super) fn rest_of(lw: &J) -> Option<(String, &J)> {
     let rest = get_of(lw, "rest")?;
     let ((last, size), (part, _)) = (Bytes::read(lw)?, Bytes::read(rest)?);
+    let part = if in_network_order(lw) { part.turned(size) } else { part };
     let left = size - last.count();
     let were = |n: u64| if n == 1 { "was" } else { "were" };
     let which = if part.count() < left { format!("{} of the other {left} bytes {}", part.count(), were(part.count())) } else {
@@ -210,7 +217,7 @@ impl Exec {
                 }
             };
             match did {
-                Did::Write if !store || whole && held.all() => return Ok((lw, None)),
+                Did::Write if !store || held.all() && whole => return Ok((lw, None)),
                 Did::Write => { self.cmd_goto(wn as usize, wk, &mut std::io::sink())?; return Ok((self.beside_too(lw, addr, held), None)); }
                 Did::WriteSome(part) => return Ok((lw, Some(part))),
                 // The value was there all the same.
@@ -439,6 +446,9 @@ mod tests {
         assert_eq!(said(&[4, 5, 6, 7], &[2, 3], 8), words("the high 4 of the 8", "2 of the other 4 bytes were"));
         assert_eq!(said(&[1, 2, 3], &[0], 4), words("the high 3 of the 4", "the low byte was"));
         assert_eq!(said(&[4, 5, 6, 7], &[3], 8), words("the high 4 of the 8", "1 of the other 4 bytes was"));
+        // The same bytes of a number that lies in memory with the highest first.
+        let lw = J::Obj([store(&[1], 2), vec![("rest", J::Obj(store(&[0], 2))), ("network_order", J::Bool(true))]].concat());
+        assert_eq!((part_of(&lw), rest_of(&lw).unwrap().0), words("the low byte of the 2", "the high byte was"));
         assert_eq!((part_of(&J::Obj(vec![])), rest_of(&J::Obj(vec![]))), (String::new(), None));
         assert_eq!([0b1111_0000u8, 0b0000_1100, 0].map(|b| Bytes(b).others(8)), [vec![(0, 4)], vec![(0, 2), (4, 4)], vec![(0, 8)]]);
     }

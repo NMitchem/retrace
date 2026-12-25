@@ -278,7 +278,7 @@ fn a_line_that_changed_what_lies_above_the_followed_bytes_made_the_number() {
 /// the first.
 #[test]
 fn a_number_that_was_put_beside_another_was_not_computed_there() {
-    for ((said, _), from) in named_by_build("packed", &["ONEHIGH"], &["ONEHIGH"]).into_iter().zip(["5", "constants in the code at "]) {
+    for ((said, _), from) in named_by_build("packed", &["ONEHIGH"], &["ONEHIGH"]).into_iter().zip(["5, the value the assert expected, at ", "constants in the code at "]) {
         assert!(said.iter().any(|l| l.starts_with(&format!("retrace:   6 was computed from {from}"))), "{said:#?}");
     }
 }
@@ -343,10 +343,13 @@ fn a_stop_that_is_the_digits_says_so_after_the_line_of_the_sign() {
     }
 }
 
-/// One function makes a 0, the next adds one, and a third shifts it away, which leaves a 0 again: that is the third's. It was said to be the first's.
+/// One function makes a 0, the next adds one, and a third shifts it away, which leaves a 0 again: that is the upper half of the 1, as the third took it. It was said to be the
+/// first's.
 #[test]
 fn a_zero_that_was_computed_from_a_zero_is_not_that_zero() {
-    for (said, _) in named_by_build("cleared", &[], &[]) { assert!(said.iter().any(|l| l == "retrace:   0 is a constant in the code of _upper"), "{said:#?}"); }
+    for (said, _) in named_by_build("cleared", &[], &[]) {
+        assert!(said.iter().any(|l| l == "retrace:   0 is bits 32 to 63 of 1 in _upper") && !said.iter().any(|l| l.contains("_zero")), "{said:#?}");
+    }
 }
 
 /// Four digits of the string of all ten are copied. Printed before and now:
