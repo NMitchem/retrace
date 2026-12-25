@@ -991,12 +991,14 @@ impl Exec {
         Ok(cuts::How::Unknown)
     }
 
-    /// Whether the `bytes` at `lo`, as the step at `at` read them, were one number, and not the members of a bitfield, by what they were made of (`slice::words_in`). Nothing says so of a
-    /// word from the kernel, of a constant of the code's or of one that was put together, whoever did that.
-    fn is_one_number(&mut self, at: (usize, u64), (lo, bytes): (u64, u64)) -> Result<bool, String> {
-        let mut words = vec![(at, lo)];
+    /// Whether the word of `bytes` bytes at `lo`, as the step at `at` read it, was one number in the program, and not the members of a bitfield, with all of which optimised code calculates.
+    /// `own`: the bits of it that went on. Nothing says so of a word from the kernel, of a constant of the code's or of one that was put together, whoever did that. This is the only place
+    /// that answers it.
+    fn was_one_number(&mut self, at: (usize, u64), (lo, bytes): (u64, u64), own: u64) -> Result<bool, String> {
+        if own == 0 || self.written_as(at, (lo, bytes), own, 64)? == cuts::How::Apart { return Ok(false); }
+        let mut words = vec![(at, lo, bytes)];
         for _ in 0..CHASE_HOPS {
-            let Some((at, lo)) = words.pop() else { return Ok(true) };
+            let Some((at, lo, bytes)) = words.pop() else { return Ok(true) };
             self.reseek(at.0, at.1)?;
             let Some(word) = self.sess().read_mem(lo, bytes as usize) else { return Ok(false) };
             let lw = match self.last_to(at, lo, super::Kept::from(word.as_slice())) {
@@ -1010,10 +1012,11 @@ impl Exec {
                 let i = (k - k0) as usize;
                 let Some(live) = slice::stored(&steps[i], lo, bytes) else { return Ok(false) };
                 let t = trace_back(&steps, i, &[live]);
-                if !matches!(t.end, End::Window(_)) || k0 == 0 || self.grow_window(n as usize, thread, &mut k0, &mut steps).is_err() { break slice::words_in(&steps, &t, bytes); }
+                if matches!(t.end, End::Window(_)) && k0 > 0 && self.grow_window(n as usize, thread, &mut k0, &mut steps).is_ok() { continue; }
+                break slice::words_in(&steps, &t, bytes, self.optimised(steps[i].pc) == Some(false));
             };
             let Some(made) = made else { return Ok(false) };
-            words.extend(made.into_iter().map(|(i, lo)| ((n as usize, k0 + i as u64), lo)));
+            words.extend(made.into_iter().map(|(i, lo, bytes)| ((n as usize, k0 + i as u64), lo, bytes)));
         }
         Ok(false)
     }
@@ -1988,8 +1991,9 @@ impl Exec {
             // Some bits of a number that was calculated with are not what the program had: 13 in `(13 + 7) & !7`, of which the lowest three made the carry. Several parts of it
             // are one number.
             let mut had: HashSet<(usize, u64)> = s.constants.iter().filter(|c| c.of.is_none()).map(|c| (c.at, c.value)).collect();
+            // No store says of a constant whether it is one number. Optimised code calculates with all of a struct that it has as one.
             s.constants.retain_mut(|c| {
-                let Some(of) = c.of.filter(|of| !f.is_text() && !slice::is_shortened(&w.steps, c.at, of) && c.place == 0 && slice::calculated_with(&w.steps, &trace, c.at, (of.value, of.size))) else { return true };
+                let Some(of) = c.of.filter(|of| !f.is_text() && self.optimised(w.steps[c.at].pc) == Some(false) && !slice::is_shortened(&w.steps, c.at, of) && c.place == 0 && slice::calculated_with(&w.steps, &trace, c.at, (of.value, of.size))) else { return true };
                 s.words.retain(|(source, _)| *source != Source::Constant { at: c.at, first: of.bits.first.into() });
                 *c = Constant { value: of.value, size: of.size, of: None, ..*c };
                 had.insert((c.at, c.value))
@@ -2048,7 +2052,7 @@ impl Exec {
                 // Nor where the load read more than the step had of it: whole bytes are only a copy of some, and say nothing of what they were copied from.
                 let copied = !uncut && had.is_bytes() && matches!(had.width, 8 | 16 | 32);
                 let asked = if copied { (addr + u64::from(had.first / 8), u64::from(had.width / 8)) } else { (addr, size) };
-                if (uncut || copied) && !turned && !self.is_one_number((w.n, w.k(input.at)), asked)? { continue; }
+                if (uncut || copied) && !turned && !self.was_one_number((w.n, w.k(input.at)), asked, low(8 * asked.1 as u32))? { continue; }
                 let (first, last) = (had.first / 8, (had.first + had.width).div_ceil(8));
                 let cut = Some(Bits { first: had.first % 8, width: had.width }).filter(|cut| !cut.is_bytes());
                 let all = Input { addr: addr + u64::from(first), size: u64::from(last - first), cut, ..input };
@@ -2088,6 +2092,7 @@ impl Exec {
                 let (input, there) = (s.inputs[n].0, s.there[n].clone());
                 let Some(cut) = input.cut.filter(|cut| cut.first > 0 && u64::from(cut.first + cut.width) == 8 * input.size && s.trace.joined.iter().all(|j| !j.of.contains(&input))) else { continue };
                 if !made::le(&there).is_some_and(|number| slice::cleared_below(&w.steps, &s.trace, input.at, (number, input.size), cut.first)) { continue; }
+                if !self.was_one_number((w.n, w.k(input.at)), (input.addr, input.size), cut.mask())? { continue; }
                 let all = Input { cut: None, ..input };
                 s.take_as(&input, all, there);
                 // It can have been a part of a word itself.

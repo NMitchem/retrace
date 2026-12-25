@@ -48,8 +48,11 @@ macro_rules! sums {
     };
 }
 sums! {
-    vec![45, 7, 8, 1000, 70_021, 0] => sum_up7 sum_up8 sum_up16 sum_by15 sum_by8 sum_dn1 sum_dn8 sum_dbl sum_upm7 sum_upm8 sum_shm7 sum_shm8 sum_mmn sum_selfs sum_mul3 sum_mul24 sum_neg sum_neg3 sum_xor sum_pgup sum_pgnx sum_pgmk sum_two sum_sub sum_add0 sum_carry sum_avg sum_shl sum_hi;
+    vec![45, 7, 8, 1000, 70_021, 0] => sum_up7 sum_up8 sum_up16 sum_by15 sum_by8 sum_dn1 sum_dn7 sum_dn8 sum_dbl sum_upm7 sum_upm8 sum_shm7 sum_shm8 sum_mmn sum_selfs sum_mul3 sum_mul24 sum_neg sum_neg3 sum_xor sum_pgup sum_pgnx sum_pgmk sum_two sum_sub sum_add0 sum_carry sum_avg sum_shl sum_hi;
     vec![SEGMENT] => sum_len1 sum_lenm sum_lend sum_len3 sum_lenid sum_lens sum_lenand sum_len8 sum_half sum_halfu sum_lenby sum_lenpp;
+    vec![SEGMENT, SECOND] => sum_idsum;
+    vec![9 | 43 << 5 | 21 << 11] => sum_px27;
+    vec![5 | 1_000_003 << 3] => sum_len3up;
 }
 /// 300 and 1000003 as members of one word, and 9 and 77.
 const SEGMENT: u32 = 300 | 1_000_003 << 12;
@@ -701,7 +704,7 @@ fn main() {
         "rounded" => check(rounded(&text), 5),
         "lowered" => check(lowered(&text), 5),
         "raised" => check(raised(&text), 5),
-        "kept" => check(kept(&text, &odd), 5),
+        "kept" => check(kept(&text, &odd), 99),
         "cell" => check(cell(&text), 5),
         "grid" => check(grid(&text), 5),
         "millis" => check(millis(&text), 5),
@@ -812,6 +815,13 @@ fn main() {
             let n = black_box(vec![n as u32]);
             pause();
             check(double_there(&n[0]) as i32, 5);
+        }
+        // One number of the text, or the product of two.
+        "downthere" => {
+            let n = if text.contains(' ') { let (a, b) = two(&text, ' '); a * b } else { number(&text) };
+            let n = black_box(vec![n]);
+            pause();
+            check(unsafe { sum_dn7(n.as_ptr(), 7) }, 99);
         }
         "ahead" => {
             let n = if text == "file" { 300 } else { number(&text) };

@@ -2221,6 +2221,24 @@ fn puts_beside(word: u32) -> bool { matches!(word & 0x7f20_0000, 0x2a00_0000 | 0
 /// Whether the word sets bits of a register by a number in the instruction: `orr w8, w8, #1`.
 fn sets_bits(word: u32) -> bool { word & 0x7f80_0000 == 0x3200_0000 && word >> 5 & 31 != 31 }
 
+/// Whether the step added a number in the instruction below the lowest bit of another, as the compiler puts a member there too: `(struct seg){300, n}`.
+fn adds_below(step: &Step) -> bool {
+    let w = step.word;
+    let n = u64::from(w >> 10 & 0xfff) << (12 * (w >> 22 & 1));
+    w & 0x7f80_0000 == 0x1100_0000 && n.checked_shr(step.x[(w >> 5 & 31) as usize].trailing_zeros()).unwrap_or(0) == 0
+}
+
+/// By how many bits the word shifts a number up in its register, by itself or before it puts it beside another, or (negative) down. Not `add w0, w8, w8, lsl #2`, a product by five.
+fn shifts_by(word: u32) -> i32 {
+    let (first, last) = (word >> 16 & 63, word >> 10 & 63);
+    match word & 0x7f80_0000 {
+        0x5300_0000 | 0x1300_0000 if last < first => 8 * width_of(word) as i32 - first as i32,
+        0x5300_0000 | 0x1300_0000 => -(first as i32),
+        _ if word & 0x1fe0_0000 == 0x0a00_0000 => last as i32,
+        _ => 0,
+    }
+}
+
 /// Whether the step put a number of one register above that of another by `orr` or `eor`: the lowest bit of the one is above the highest of the other.
 fn puts_above(step: &Step) -> bool {
     let w = step.word;
@@ -2245,32 +2263,49 @@ pub struct HadOf {
     pub uncut: bool,
 }
 
-/// The words of so many bytes, each by its load and its address, on which it depends whether the word of which `t` is the trace was one number. Not whether the program calculated it
-/// tells that, as it calculates to put the members of a bitfield together, but what it came from: a sum and a product are one number, and so is what was taken out of a word, if no
-/// word went in as it was. A turn, a copy and a sum with one word leave open what that was. `None` where nothing says that it was one.
-pub fn words_in(steps: &[Step], t: &Trace, bytes: u64) -> Option<Vec<(usize, u64)>> {
-    let calculated = t.trail.iter().any(|&i| calculates(steps[i].word));
-    let packs = |&i: &usize| sets_bits(steps[i].word) || puts_above(&steps[i]);
+/// Whether the last step that made these `bytes` of a register moved a number of 8, 16 or 32 bits down and filled what lies above it with copies of its sign, as `asr w8, w8, #16` does. Two
+/// members of a word aren't moved like that: the copies would be of one of them alone. 48 bits can be {i16, i32}.
+fn ends_with_its_sign(steps: &[Step], t: &Trace, bytes: u64) -> bool {
+    t.trail.first().is_some_and(|&i| {
+        let (word, all) = (steps[i].word, 8 * bytes as u32);
+        let (first, last) = (word >> 16 & 63, word >> 10 & 63);
+        let is_a_number = last >= first && matches!(last - first + 1, 8 | 16 | 32) && last - first + 1 < all;
+        word & 0x7f80_0000 == 0x1300_0000 && is_a_number && t.parts.get(&i).is_some_and(|part| part & low(all) == low(all))
+    })
+}
+
+/// The words, each by its load, its address and its size, that have to have been one number for the word of so many bytes of which `t` is the trace to have been one. Not whether the
+/// program calculated it tells that, as it calculates to put the members of a bitfield together, but what it came from: what was taken out of a word as fewer bits than its bytes is a
+/// number, and a turn, a copy, a mask and a sum leave open what that was which they had. `None` where nothing says that it was one: the kernel or the code made it, or the program put
+/// it together. `plain`: code that isn't optimised stored it, which takes a member down before it calculates with it and widens only numbers.
+pub fn words_in(steps: &[Step], t: &Trace, bytes: u64, plain: bool) -> Option<Vec<(usize, u64, u64)>> {
+    let packs = |&i: &usize| sets_bits(steps[i].word) || puts_above(&steps[i]) || t.fixed.contains(&i) && adds_below(&steps[i]);
     if t.end != End::Done || !t.others.is_empty() || !t.joins.is_empty() || !t.packed.is_empty() || t.trail.iter().any(packs) { return None; }
-    if t.inputs.is_empty() && !calculated && t.taken.is_empty() { return None; }
+    if ends_with_its_sign(steps, t, bytes) { return Some(vec![]); }
+    let calculated = t.trail.iter().find(|i| !t.kept.contains(i)).is_some_and(|&i| calculates(steps[i].word));
+    if t.inputs.is_empty() && !calculated { return None; }
     // A character of the text that a number was parsed from is no word: sub w8, w8, #48
     let is_digit = |i: usize| steps[i].word & 0x7fff_fc00 == 0x5100_c000 && (0x30..=0x39).contains(&(steps[i].x[(steps[i].word >> 5 & 31) as usize] as u32));
     let parsed = t.trail.iter().any(|&i| is_digit(i));
-    let mut words: Vec<(usize, u64)> = Vec::new();
+    // A shift up makes room for another member below, `(struct seg){0, n}`. A parser multiplies by shifts, before the last sum.
+    // What came down again after that is where it was, as the number of a `Result` in the upper half of a register.
+    let last_sum = t.trail.iter().copied().find(|&i| calculates(steps[i].word)).filter(|_| parsed);
+    let mut moved: Vec<usize> = t.trail.iter().chain(&t.kept).copied().filter(|&i| last_sum.is_none_or(|sum| i > sum)).collect();
+    moved.sort_unstable();
+    moved.dedup();
+    if moved.into_iter().fold(0, |up: i32, i| (up + shifts_by(steps[i].word)).max(0)) > 0 { return None; }
     // What a mask left in its place is the rest of a word, and not a number that was taken out: `s->last = 0` of a bitfield clears one member beside the others.
     let in_place = !t.stays.is_empty() && t.kept.iter().all(|i| t.stays.contains(i));
+    let mut words: Vec<(usize, u64, u64)> = Vec::new();
+    let mut wholes = 0;
     for input in t.inputs.iter().filter(|input| input.size > 1 || !parsed) {
-        let rest = loaded_with(&steps[input.at], input.addr, 1).filter(|(_, read)| in_place && *read == bytes && (input.cut.is_some() || input.size < bytes));
-        if let Some((lo, _)) = rest { if !words.contains(&(input.at, lo)) { words.push((input.at, lo)); } continue; }
-        let whole = input.size == bytes && input.cut.is_none();
-        // Several parts of one: a turn has all of them, and a mask that cleared a member the others.
-        let parts: Vec<&Input> = t.inputs.iter().filter(|i| i.at == input.at && i.addr / bytes == input.addr / bytes).collect();
-        let lo = parts.iter().map(|i| i.addr).min().unwrap_or(input.addr);
-        if (whole || parts.len() > 1) && !words.contains(&(input.at, lo)) { words.push((input.at, lo)); }
+        // Several parts of one load: a turn has all of them, and a mask that cleared a member the others.
+        let several = t.inputs.iter().filter(|i| i.at == input.at).count() > 1;
+        if input.cut.is_some() && !in_place && !several || plain && !in_place && !several && input.size < bytes { continue; }
+        let (lo, size) = if in_place || several { loaded_with(&steps[input.at], input.addr, 1)? } else { (input.addr, input.size) };
+        if !words.contains(&(input.at, lo, size)) { words.push((input.at, lo, size)); wholes += u32::from(!in_place); }
     }
-    // The sum of two is a number of its own.
-    let summed = t.trail.iter().find(|i| !t.kept.contains(i)).is_some_and(|&i| calculates(steps[i].word));
-    Some(if words.len() > 1 && summed { vec![] } else { words })
+    Some(if plain && calculated && wholes > 1 { vec![] } else { words })
 }
 
 /// Whether `v`, the bits `all` of a register, can be some bits of the number `n`, of `size` bytes, that have `some` among them. That is cheap to see, and going back from each step
@@ -7005,30 +7040,53 @@ mod tests {
     /// What a word was made of says whether it was one number, and not that the program calculated it.
     #[test]
     fn a_word_that_was_put_together_is_no_number_whoever_did_that() {
-        let of = |words: &[(u32, &[(u8, u64)])]| {
+        let by = |plain: bool, words: &[(u32, &[(u8, u64)])]| {
             let w = win(&[words, &[(0xd503_201f, &[])]].concat());
-            words_in(&w, &trace_back(&w, w.len() - 1, &[live(0)]), 4)
+            words_in(&w, &trace_back(&w, w.len() - 1, &[live(0)]), 4, plain)
         };
+        let of = |words: &[(u32, &[(u8, u64)])]| by(false, words);
         let load = |word: u32| (word, &[(1u8, 0x9000u64)][..]); // ldr w8, [x1]
         let (whole, narrow) = (load(0xb940_0028), load(0x3940_0028 /* ldrb */));
-        // add w0, w8, #1 of a word is as that was, and of a byte it is a number. rev w0, w8 leaves it open too, and ubfx w0, w8, #12, #20 took it out.
-        assert_eq!(of(&[whole, (0x1100_0500, &[(8, 300)])]), Some(vec![(0, 0x9000)]));
-        assert_eq!(of(&[narrow, (0x1100_0500, &[(8, 44)])]), Some(vec![]));
-        assert_eq!(of(&[whole, (0x5ac0_0900, &[(8, 300)])]), Some(vec![(0, 0x9000)]));
+        let first = Some(vec![(0, 0x9000, 4)]);
+        // add w0, w8, #1 of a word is as that was, and so it is of a byte, which only code that isn't optimised widens as a number: a short struct is loaded like that too.
+        // rev w0, w8 leaves it open, and ubfx w0, w8, #12, #20 took it out.
+        assert_eq!(of(&[whole, (0x1100_0500, &[(8, 300)])]), first);
+        assert_eq!([false, true].map(|plain| by(plain, &[narrow, (0x1100_0500, &[(8, 44)])])), [Some(vec![(0, 0x9000, 1)]), Some(vec![])]);
+        assert_eq!(of(&[whole, (0x5ac0_0900, &[(8, 300)])]), first);
         // A digit is a number in one byte too, and a byte that was counted down by 48 is not: sub w0, w8, #48
-        let in_a_byte = |n: u64| { let w = win(&[narrow, (0x5100_c100, &[(8, n)]), (0xd503_201f, &[])]); words_in(&w, &trace_back(&w, 2, &[Live { reg: Reg::X(0), lo: 0, hi: 1 }]), 1) };
-        assert_eq!((in_a_byte(0x39), in_a_byte(0x5c)), (Some(vec![]), Some(vec![(0, 0x9000)])));
+        let in_a_byte = |n: u64| { let w = win(&[narrow, (0x5100_c100, &[(8, n)]), (0xd503_201f, &[])]); words_in(&w, &trace_back(&w, 2, &[Live { reg: Reg::X(0), lo: 0, hi: 1 }]), 1, false) };
+        assert_eq!((in_a_byte(0x39), in_a_byte(0x5c)), (Some(vec![]), Some(vec![(0, 0x9000, 1)])));
         assert_eq!(of(&[whole, (0x530c_7d00, &[(8, 4_096_012_588)])]), Some(vec![]));
+        // asr w0, w8, #16 took a number with a sign out of it, also out of a constant of the code's: mov w8, #0x9da1; movk w8, #0x8f8f, lsl #16. lsr w0, w8, #16 can have left two members of a byte.
+        let constant = [(0x5293_b428, &[][..]), (0x72b1_f1e8, &[(8, 0x9da1)][..])];
+        let half = |by: u32| [constant[0], constant[1], (by, &[(8, 0x8f8f_9da1)][..])];
+        assert_eq!([of(&[whole, (0x1310_7d00, &[(8, 0x8f8f_9da1)])]), of(&half(0x1310_7d00)), of(&half(0x5310_7d00))], [Some(vec![]), Some(vec![]), None]);
+        // orr w8, w8, w9, lsl #8 put two bytes together, and sxth w0, w8 makes no number of the two.
+        assert_eq!(of(&[narrow, (0x3940_0429, &[(1, 0x9000)]), (0x2a09_2108, &[(8, 7), (9, 0x81)]), (0x1300_3d00, &[(8, 0x8107)])]), None);
+        // asr x0, x8, #16 of {i16, i16, i32} leaves two of the three, and asr x0, x8, #32 one number of 32 bits.
+        let filled = |by: u32| { let w = win(&[load(0xf940_0028), (by, &[(8, 0x8000_0001_0002_0003)]), (0xd503_201f, &[])]); ends_with_its_sign(&w, &trace_back(&w, 2, &[live(0)]), 8) };
+        assert_eq!([filled(0x9350_fd00), filled(0x9360_fd00)], [false, true]);
         // and w0, w8, #0xffff0fff cleared a part of a member
-        assert_eq!(of(&[whole, (0x1210_6d00, &[(8, 4_096_012_588)])]), Some(vec![(0, 0x9000)]));
+        assert_eq!(of(&[whole, (0x1210_6d00, &[(8, 4_096_012_588)])]), first);
         // and w0, w8, #0x3fffffff and and w0, w8, #0xfffff000 cleared all of the last member and of the first, which says nothing of the two that are left; nor does and w0, w8, #0xffffff,
         // or a sum after it: and w8, w8, #0x3fffffff; add w0, w8, #1
-        for and in [0x1200_7500, 0x1214_4d00, 0x1200_5d00] { assert_eq!(of(&[whole, (and, &[(8, 4_096_012_588)])]), Some(vec![(0, 0x9000)]), "{and:#x}"); }
-        assert_eq!(of(&[whole, (0x1200_7508, &[(8, 4_096_012_588)]), (0x1100_0500, &[(8, 300)])]), Some(vec![(0, 0x9000)]));
-        // ldr w9, [x1, #4]; orr w0, w8, w9, lsl #12 put two together, and add w0, w8, w9 is their sum
+        for and in [0x1200_7500, 0x1214_4d00, 0x1200_5d00] { assert_eq!(of(&[whole, (and, &[(8, 4_096_012_588)])]), first, "{and:#x}"); }
+        assert_eq!(of(&[whole, (0x1200_7508, &[(8, 4_096_012_588)]), (0x1100_0500, &[(8, 300)])]), first);
+        // lsl w0, w8, #12 left room below it, and add w0, w8, #300 after that put a number there: (struct seg){0, n} and {300, n}
+        assert_eq!(of(&[whole, (0x5314_4d00, &[(8, 1_000_003)])]), None);
+        assert_eq!(of(&[whole, (0x5314_4d08, &[(8, 1_000_003)]), (0x1104_b100, &[(8, 1_000_003 << 12)])]), None);
+        // lsl x8, x8, #32; lsr x0, x8, #32 moved it back, and lsr w8, w8, #12; lsl w0, w8, #12 did not
+        assert_eq!(of(&[whole, (0xd360_7d08, &[(8, 45)]), (0xd360_fd00, &[(8, 45 << 32)])]), first);
+        assert_eq!(of(&[whole, (0x530c_7d08, &[(8, 4_096_012_588)]), (0x5314_4d00, &[(8, 1_000_003)])]), None);
+        // orr w0, w8, w8, lsl #12 of a word that is 0 is a shift all the same, and add w0, w8, w8, lsl #2 a product by five
+        assert_eq!((of(&[whole, (0x2a08_3100, &[(8, 0)])]), of(&[whole, (0x0b08_0900, &[(8, 9)])])), (None, first.clone()));
+        // add w0, w8, #300 of a byte that was 44 is a sum
+        assert_eq!(by(true, &[narrow, (0x1104_b100, &[(8, 44)])]), Some(vec![]));
+        // ldr w9, [x1, #4]; orr w0, w8, w9, lsl #12 put two together, and add w0, w8, w9 is their sum, which optimised code makes of the words
         let second = (0xb940_0429, &[(1u8, 0x9000u64), (8, 300)][..]);
         assert_eq!(of(&[whole, second, (0x2a09_3100, &[(8, 300), (9, 1_000_003)])]), None);
-        assert_eq!(of(&[whole, second, (0x0b09_0100, &[(9, 1_000_003)])]), Some(vec![]));
+        let sum: [(u32, &[(u8, u64)]); 3] = [whole, second, (0x0b09_0100, &[(9, 1_000_003)])];
+        assert_eq!((by(true, &sum), of(&sum).map(|words| words.len())), (Some(vec![]), Some(2)));
         // eor w0, w8, w9 of a hash and a letter mixes them, and what the two are says whether it is one number.
         assert_eq!(of(&[whole, second, (0x4a09_0100, &[(8, 2_166_136_261), (9, 0x41)])]).map(|words| words.len()), Some(2));
         // orr w0, w8, #0x1000, and a constant: mov w0, #300
