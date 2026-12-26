@@ -4400,7 +4400,8 @@ impl Exec {
                 s.chosen = by_memory.iter().map(|e| Chosen { input: e.input, of: index(e), untold: !e.told && !e.of.is_empty(), array: e.array.clone() }).collect();
                 s.loaded = literals.iter().zip(&bytes[memory.len()..]).map(|(i, bytes)| (*i, i.value(bytes.clone()))).chain(read.into_iter().filter(|(i, _)| texts.contains(i)).map(|(i, there)| (i, i.value(there)))).collect();
             }
-            for ((i, (addr, size, float)), word) in words.iter().zip(bytes.split_off(memory.len() + literals.len())) {
+            let in_words = bytes.split_off(memory.len() + literals.len());
+            for ((i, (addr, size, float)), word) in words.iter().zip(in_words.clone()) {
                 // Of a text the byte that some bits are of is all there is to say, and no word of eight characters.
                 let (addr, size, float, word) = if !literals.contains(i) && *size > i.size && is_carried_text(&w.steps, &trace, i.at, &word) {
                     let from = (i.addr - addr) as usize;
@@ -4469,11 +4470,11 @@ impl Exec {
             s.trace = trace;
             let (went, mut ends) = (s.trace.inputs.clone(), Vec::new());
             // Code that isn't optimised calculated with more of a number than went on: that is what the program had.
-            for (input, (addr, size, _)) in words.iter().filter(|(_, (_, _, float))| !f.is_text() && !float) {
+            for ((input, (addr, size, _)), there) in words.iter().zip(&in_words).filter(|((_, (_, _, float)), _)| !f.is_text() && !float) {
                 if s.inputs.iter().all(|(i, _)| i != input) || s.trace.joined.iter().any(|j| j.of.contains(input)) { continue; }
-                let (there, own) = (self.read_there(w, &[(w.k(input.at), *addr, *size)])?.remove(0), Bits::of(slice::place_in(input, *addr)));
+                let own = Bits::of(slice::place_in(input, *addr));
                 let of = Input { addr: *addr, size: *size, ..*input };
-                let had = made::le(&there).map(|n| slice::read_as(&w.steps, &s.trace, &of, (n, *size), own, Some(&|i: usize| self.bits_read(w, i)))).filter(|had| *had != [own]).unwrap_or_default();
+                let had = made::le(there).map(|n| slice::read_as(&w.steps, &s.trace, &of, (n, *size), own, Some(&|i: usize| self.bits_read(w, i)))).filter(|had| *had != [own]).unwrap_or_default();
                 let mut before = None;
                 for had in had {
                     let (first, last) = (had.first / 8, (had.first + had.width) / 8);
@@ -4481,7 +4482,7 @@ impl Exec {
                     if s.inputs.iter().any(|(i, _)| *i == all) { if before.is_none() { s.leave_out(input); } before = Some(all); continue; }
                     let bytes = there[first as usize..last as usize].to_vec();
                     match before { None => s.take_as(input, all, bytes), Some(before) => s.put_after(&before, all, bytes) }
-                    s.words.extend(f.word_of(&there, had, false).filter(|_| all.size < *size).map(|word| (Source::Memory(all), word)));
+                    s.words.extend(f.word_of(there, had, false).filter(|_| all.size < *size).map(|word| (Source::Memory(all), word)));
                     before = Some(all);
                 }
             }
