@@ -526,7 +526,7 @@ that picked the wrong number is not named as the cause.
   with its own `position`. The crossing's `recording` is the sender's; `read` has a `recording` of its own unless
   it's in the file you opened.
 - In a `last_write` that wrote a longer value, `bits` are the ones that were followed (first and last), and
-  `bits_before` and `bits_after`, decimal numbers, can stand in place of `value_before` and `value_after`. A `part`
+  `bits_before` and `bits_after`, strings that hold a decimal number, can stand in place of `value_before` and `value_after`. A `part`
   step can have `bits` too, where they aren't the lowest bytes.
 - `stopped` is the reason the chase ended, and `stopped_at` the place, where the reason has one.
 - **After a crossing, `origin.last_write` is in another recording**, the one its `recording` field names, and so is

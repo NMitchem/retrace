@@ -58,20 +58,21 @@ test again to record them.
 
 ## What it costs
 
-Median of 5 runs with `tools/bench.py`, Apple M4 Pro, release build, macOS 27.2 (26B123), 2026-11-10:
+Median of 5 runs with `tools/bench.py`, Apple M4 Pro, release build, macOS 27.2 (26B123), 2026-12-26:
 
 | workload | native | record | replay | recorder RSS | trace |
 |---|---|---|---|---|---|
-| `/bin/echo hi` | 0.002 s | 0.28 s | 0.28 s | 172 MiB | 37 MiB |
-| `/bin/ls /usr/bin` | 0.006 s | 0.33 s | 0.33 s | 175 MiB | 41 MiB |
-| `jq` filtering a 5 MB JSON file | 0.08 s | 1.12 s | 1.09 s | 599 MiB | 136 MiB |
-| CPython `-c 'print(1)'` | 0.017 s | 0.60 s | 0.59 s | 282 MiB | 78 MiB |
-| CPython, a 30M-step loop | 0.97 s | 1.66 s | 1.65 s | 284 MiB | 78 MiB |
-| node `-e 'console.log(1)'` | 0.050 s | 3.60 s | 3.62 s | 1006 MiB | 501 MiB |
+| `/bin/echo hi` | 0.002 s | 0.048 s | 0.056 s | 136 MiB | 41 MiB |
+| `/bin/ls /usr/bin` | 0.005 s | 0.064 s | 0.069 s | 138 MiB | 41 MiB |
+| `jq` filtering a 5 MB JSON file | 0.081 s | 0.247 s | 0.239 s | 478 MiB | 130 MiB |
+| CPython `-c 'print(1)'` | 0.014 s | 0.122 s | 0.124 s | 236 MiB | 82 MiB |
+| CPython, a 30M-step loop | 0.965 s | 1.169 s | 1.159 s | 238 MiB | 82 MiB |
+| node `-e 'console.log(1)'` | 0.048 s | 0.488 s | 0.533 s | 755 MiB | 505 MiB |
 
-Building the VM and paging in the shared cache costs about 0.3 s at startup: 0.6 s for CPython, 3.6 s for node.
-After that, computation runs within about 11% of native, because the program executes directly on the CPU. The
-slow case is a system call that moves a lot of memory: retrace diffs each one and stores it in the trace.
+Building the VM and paging in the shared cache costs about 0.05 s at startup for a program such as `echo`, 0.11 s
+for CPython and 0.44 s for node (record minus native). After that, computation runs within about 11% of native,
+because the program executes directly on the CPU. The slow case is a system call that moves a lot of memory:
+retrace diffs each one and stores it in the trace.
 
-Run the arithmetic on the CPython loop: 0.97 s native, 1.66 s recorded. The 0.69 s between them is 0.6 s of
-startup and 0.09 s of loop, about 9% on top of native.
+Run the arithmetic on the CPython loop: 0.965 s native, 1.169 s recorded. Of the 0.204 s between them, 0.108 s is
+startup and 0.096 s is loop, about 10% on top of native.

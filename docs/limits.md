@@ -320,7 +320,7 @@ retrace doesn't model (a workloop, a workqueue opcode).
 pass only what the program needs.
 
 **Traces are big:** tens of MiB to over a GiB, uncompressed. Each `ledger` recording in the guide is tens of MiB,
-and node's `console.log(1)` is about 501 MiB, because retrace backs V8's address-space reservations in full.
+and node's `console.log(1)` is about 505 MiB, because retrace backs V8's address-space reservations in full.
 `retrace test` keeps the newest 8 failing recordings per directory, and older ones only while the total stays under
 4 GiB. It never deletes one under 10 minutes old, or the one just kept, so a directory can exceed 4 GiB. Delete them
 when you're done. The format isn't stable: recordings from the format before this one still replay, and older ones are
