@@ -1254,15 +1254,16 @@ fn listed(mode: &str, step: &str, line: &str) -> Vec<(&'static str, Answer)> {
 }
 
 /// The numbers of an array that is written in the code are what a sum over it is made of, whether a `for` loop goes through them or an iterator counts up to each. It was
-/// said to be made of the 0 that the sum starts with. The optimised build adds up a sum over an array that it knows by itself. The length of the array went into a mean.
+/// said to be made of the 0 that the sum starts with. The optimised build adds up a sum over an array that it knows by itself, and of a loop only the line is said: how often it ran
+/// went into the sum too. The length of the array went into a mean.
 #[test]
 fn a_sum_over_an_array_in_the_code_is_made_of_its_numbers() {
     let Some(a) = explained(retrace_guest::CUTS, "cost") else { return };
     assert_eq!((a.steps(), a.lines_of_steps()), (vec!["computed 3900 from 2, 450, 3, 1000".into()], vec![vec![marker_line(CUTS, "COST")]]), "{}", a.text());
     let Some(a) = explained(retrace_guest::CUTS_O, "cost") else { return };
     assert_eq!(a.steps(), ["constant 3900"], "{}", a.text());
-    for mode in ["total", "hidden"] { listed(mode, "computed 156 from [30, 41, 85]", "TOTAL"); }
-    listed("mean", "computed 5 from [3, 3, 4, 8]", "MEAN");
+    for mode in ["total", "hidden"] { listed(mode, "computed 156[ from 30, 41, 85|]", "TOTAL"); }
+    listed("mean", "computed 5[ from 3, 3, 4, 8|]", "MEAN");
 }
 
 /// What an instruction adds is in no list, and one that ran four times added 4: a list of the 0 that it was added to was no answer. A list of constants is given only
