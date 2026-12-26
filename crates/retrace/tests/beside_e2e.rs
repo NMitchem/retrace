@@ -589,10 +589,11 @@ fn a_part_of_a_number_was_not_computed_where_the_number_was() {
         }
     }
     // 4294967289 is no difference of 3 and 10: the program had 18446744073709551609 for that.
-    let (text, _) = explained(retrace_guest::BESIDE, &["below"]);
-    assert_eq!(maker(&text), None, "{text}");
-    let (text, _) = explained(retrace_guest::BESIDE_O, &["below"]);
-    assert_eq!(maker(&text), Some("beside::widened"), "{text}");
+    for program in [retrace_guest::BESIDE, retrace_guest::BESIDE_O] {
+        let (text, _) = explained(program, &["below"]);
+        assert!(text.contains("4294967289 is the low 4 bytes of 18446744073709551609") && !text.contains("4294967289 was computed"), "{program}: {text}");
+        assert!(text.lines().any(|l| l.starts_with("retrace:   18446744073709551609") && l.contains(" was computed from ")), "{program}: {text}");
+    }
 }
 
 /// What was above a number can be replaced, whatever it was, and the number is still that of the line that made it. The optimised build stores the lower half of a

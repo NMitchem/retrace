@@ -458,3 +458,27 @@ fn beside(a: u64, ka: Known, nothing_a: u64, b: u64, kb: Known, nothing_b: u64, 
 fn handed_on(of: Operand, bits: u64, wanted: u64) -> bool {
     bits == wanted && bits != 0 && matches!(of, Operand::Field { from, len, to, .. } if from == to && bits & !up(low(len), to) == 0)
 }
+
+/// A run of bits of a register, as an instruction reads it: `len` of them from bit `first` up. `signed`: with copies of the last above them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Run { pub reg: u8, pub first: u32, pub len: u32, pub signed: bool }
+
+/// The run that is all there is in the result of a word that only takes it down to bit 0, as a mask, a shift to the right and an extension do, and a quotient by a power of
+/// two (`x` is the registers before it).
+pub fn taken(word: u32, nzcv: u8, x: &[u64; 32]) -> Option<Run> {
+    let (width, had) = (width_of(word), |r: u32| x[r as usize] & low(width_of(word)));
+    if word & 0x7fe0_f800 == 0x1ac0_0800 {
+        let (n, by) = (word >> 5 & 31, word >> 16 & 31);
+        if n == 31 || by == 31 || !had(by).is_power_of_two() { return None; }
+        // Of a number below 0, sdiv does not round down.
+        if word >> 10 & 1 == 1 && (had(n) | had(by)) >> (width - 1) != 0 { return None; }
+        let first = had(by).trailing_zeros();
+        return Some(Run { reg: n as u8, first, len: width - first, signed: false });
+    }
+    match op(word, nzcv, &mut |r| Some(if r == 31 { 0 } else { x[usize::from(r)] }))? {
+        Op::Taken { of: Operand::Field { reg, from: first, len, to: 0, signed }, not: false, .. } => Some(Run { reg, first, len, signed }),
+        Op::Logical { how: Logic::And, a: Operand::Field { reg, from: 0, to: 0, .. }, b: Operand::Word(mask), not: false } if mask != 0 && mask & mask.wrapping_add(1) == 0 =>
+            Some(Run { reg, first: 0, len: mask.trailing_ones(), signed: false }),
+        _ => None,
+    }
+}

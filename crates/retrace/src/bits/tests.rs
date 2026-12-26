@@ -625,3 +625,20 @@ fn a_copy_of_a_sign_is_made_of_the_sign() {
         assert_eq!(made.reads.iter().map(|r| (r.reg, r.bits)).collect::<Vec<_>>(), [(1, 0x80)], "{wanted:#x}");
     }
 }
+
+/// The bits that a step took out of a register, down to the lowest of its result: and w9, w0, #0xff; lsr w8, w0, #4; ubfx w8, w0, #8, #8; sxtb w8, w0; and udiv w8, w0, w9 of a w9 of 16. A mask
+/// of the upper bits leaves the number where it lies, asr of a number below 0 is no quotient, and a division by 10 takes no bits.
+#[test]
+fn the_bits_that_a_step_took_out() {
+    let mut x = [0u64; 32];
+    (x[0], x[9]) = (300, 16);
+    let run = |first, len, signed| Some(super::Run { reg: 0, first, len, signed });
+    assert_eq!([0x1200_1c09, 0x5304_7c08, 0x5308_3c08, 0x1300_1c08, 0x1ac9_0808].map(|w| super::taken(w, 0, &x)), [run(0, 8, false), run(4, 28, false), run(8, 8, false), run(0, 8, true), run(4, 28, false)]);
+    x[9] = 10;
+    assert_eq!([0x121c_6c08, 0x1ac9_0808].map(|w| super::taken(w, 0, &x)), [None, None]);
+    // sdiv w8, w0, w9 by 16: of 300, and of -300, which it does not round down.
+    x[9] = 16;
+    assert_eq!(super::taken(0x1ac9_0c08, 0, &x), run(4, 28, false));
+    x[0] = 0xffff_fed4;
+    assert_eq!(super::taken(0x1ac9_0c08, 0, &x), None);
+}

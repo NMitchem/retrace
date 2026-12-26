@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 #[path = "compute.rs"]
 mod compute;
+pub(crate) use compute::Named;
 use compute::{Followed, Point, Turn};
 
 #[path = "held.rs"]
@@ -176,8 +177,14 @@ pub(crate) struct Went {
     taken: Vec<compute::Taken>,
     /// The step that cut it out of a word that was read from memory, until it is known whether that was written as one number.
     wider: Option<compute::Taken>,
+    /// The same, where a sum in 4 bytes left that word, or a register that was only saved had it: what a sum leaves above the value can be no number of the program's.
+    held: Option<compute::Taken>,
+    /// One that a mask was proven to have made, and that a store had apart: what says it again says it with that line.
+    masked: Option<compute::Taken>,
     /// The last number that was said to be a part of a word: it, the word, and the bit of the word that it starts at.
     named: Option<(String, String, u32)>,
+    /// Whether that word is known to have been a number of the program's (`compute::Taken::is_known`).
+    known: bool,
     /// The number that it was then said to be a part of is the one that the assert expected: the answer is where it lost the rest.
     right: bool,
 }
@@ -204,6 +211,8 @@ impl Went {
 
     /// The chase ends here for a reason of its own, not a leg's: the line `explain` prints for every stop.
     fn stop<W: Write>(&mut self, why: String, out: &mut W) -> Result<(), String> {
+        // As `Exec::stop`: nobody looked to the end.
+        let why = if crate::slice::gone_back() { TOO_MANY.into() } else { why };
         line(out, format_args!("retrace:   could not follow it further: {why}"))?;
         self.stopped = Some(why);
         Ok(())
@@ -389,6 +398,11 @@ fn origin_json(at: J, first: Origin, copies: Vec<(usize, J)>, went: Option<Went>
 /// one or the other. Each crossing, each computed value and each leg is printed as it is found. `asked` is the position of the assert, whose operand the
 /// first leg started from. The opened recording is back at the cursor it had when this returns, whatever happened.
 fn go_on<W: Write>(root: &mut Exec, asked: (usize, u64), first: &Origin, followed: Followed, out: &mut W) -> Result<Went, String> {
+    // The line that wrote the value is out, and was found without them. A chase before this one can have used them up: that says nothing of this one.
+    let budget = root.budget.clone();
+    let back = budget.borrow().back.max(BACK_LEAST.min(explain_back()));
+    crate::slice::may_go_back(back);
+    compute::none_in_doubt();
     let mut visit = Visit::new(root);
     let went = follow(&mut visit, asked, first, followed, out).and_then(|mut w| {
         if let Some((recording, at)) = w.ask.clone() {
@@ -398,6 +412,7 @@ fn go_on<W: Write>(root: &mut Exec, asked: (usize, u64), first: &Origin, followe
         Ok(w)
     });
     let home = visit.home();
+    budget.borrow_mut().back = crate::slice::may_go_back(u64::MAX);
     // A debugger that could not be put back is reported before what the chase found: nothing after it can be trusted.
     match (went, home) { (_, Err(e)) | (Err(e), _) => Err(e), (Ok(w), Ok(())) => Ok(w) }
 }
@@ -445,20 +460,61 @@ fn follow<W: Write>(visit: &mut Visit, asked: (usize, u64), first: &Origin, mut 
             match here.wrote(n, k, addr, size, &mut followed) {
                 Ok(found) => {
                     let mut leg = here.leg(found, addr, followed.bytes())?;
-                    leg.last_write = followed.written(leg.last_write);
+                    let size = leg.point.map_or(followed.size(), |p| p.size);
+                    let under = if followed.is_some_bits() { here.bits_under(&leg.last_write, leg.address, size)? } else { None };
+                    leg.last_write = followed.written(leg.last_write, under);
                     // The bytes in their other order are no number, which could be followed on.
                     if followed.is_round() { leg.point = None; }
-                    let wider = went.wider.take();
+                    // The one that waited knows the line that took it.
+                    let wider = match (went.wider.take(), went.held.take()) { (Some(wider), Some(held)) if held.says(wider.named()) => Some(held), (wider, _) => wider };
                     // Where the step is known that took it, that one is named.
                     if wider.as_ref().is_some_and(|wider| went.taken.iter().any(|taken| wider.says(taken.named()))) { went.taken.clear(); }
                     if let (Some(place), Some(stored)) = (went.taken.last().map(compute::Taken::place), leg.point) {
-                        if here.part_of_more(stored, Point { n, k, addr, size, read: true, ..p }, place)? { went.say_taken(out)?; }
+                        if here.part_of_more(stored, Point { n, k, addr, size, read: true, ..p }, place)? {
+                            match here.wrote_as_one(stored, 8 * followed.size() as u32, (n, k, addr))? {
+                                compute::Wrote::Unsure => went.held = went.taken.pop(),
+                                compute::Wrote::Longer(v) => { went.taken = std::mem::take(&mut went.taken).into_iter().filter_map(|taken| taken.not_of(v)).collect(); went.say_taken(out)?; }
+                                compute::Wrote::One(v) => { went.taken = std::mem::take(&mut went.taken).into_iter().filter_map(|taken| taken.of_one(v)).collect(); went.say_taken(out)?; }
+                                compute::Wrote::Apart => went.say_taken(out)?,
+                                compute::Wrote::Short => went.taken.clear(),
+                            }
+                        }
                     }
                     went.taken.clear();
+                    let mut longer = wider.as_ref().filter(|wider| !wider.is_known() && !went.named.as_ref().is_some_and(|named| wider.says(named))).map(|wider| wider.named().clone());
                     if let Some(wider) = wider.filter(|wider| !went.named.as_ref().is_some_and(|named| wider.says(named))) {
-                        if leg.point.map_or(Ok(false), |p| here.wrote_as_one(p, 8 * followed.size() as u32))? { went.taken.push(wider); went.say_taken(out)?; }
+                        match leg.point.map_or(Ok(compute::Wrote::Apart), |p| here.wrote_as_one(p, 8 * followed.size() as u32, (n, k, addr)))? {
+                            compute::Wrote::Apart | compute::Wrote::Short if wider.is_masked() => went.masked = Some(wider),
+                            // Its line is that of a cut, whatever the rest is.
+                            compute::Wrote::Apart | compute::Wrote::Short => {
+                                went.masked = None;
+                                if let Some(wider) = wider.of_a_cut() {
+                                    // The value was a number by itself in that store: what made it is still followed.
+                                    longer = None;
+                                    went.taken.push(wider);
+                                    went.say_taken(out)?;
+                                }
+                            }
+                            compute::Wrote::Unsure => went.held = went.held.take().or(Some(wider)),
+                            compute::Wrote::Longer(v) => if let Some(wider) = wider.not_of(v).map_or(Ok(None), |wider| here.as_read((n, k), addr, &followed, v, wider))? {
+                                here.keep_wider((n, k), addr, &followed, &wider);
+                                went.taken.push(wider);
+                                went.say_taken(out)?;
+                            },
+                            compute::Wrote::One(v) => if let Some(wider) = wider.of_one(v).map_or(Ok(None), |wider| here.as_read((n, k), addr, &followed, v, wider))? {
+                                here.keep_wider((n, k), addr, &followed, &wider);
+                                went.taken.push(wider);
+                                went.say_taken(out)?;
+                            }
+                        }
                     }
                     if went.right { return Ok(went); }
+                    // Nothing is known of the longer value that it was said to be a part of, so the line that calculated that isn't said to have made this.
+                    if let Some((part, ..)) = longer.filter(|longer| went.named.as_ref() == Some(longer)) {
+                        if let Some(p) = leg.point { here.say_the_line_before(p, &followed, &mut went, out)?; }
+                        went.stop(format!("{part} may have been a number of its own in {}", crate::made::LONGER), out)?;
+                        return Ok(went);
+                    }
                     (leg, (n as u64, k), addr)
                 }
                 Err(why) => { went.stop(why, out)?; return Ok(went); }
@@ -796,6 +852,115 @@ impl Exec {
 
     fn word_at(&self, pc: u64) -> Option<u32> { self.sess().read_mem(pc, 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])) }
 
+    /// Whether step `j` took away the rest of a register that a function it had called left there: a caller's `and w0, w0, #0xff` widens a `u8` of 255, and computes nothing. Nor does its `strb`
+    /// cut that. `(n, k0)` is the position of the first of `steps`, which end where the cursor is, on thread `t`. Where what came back waited for step `j` over a system call, it is followed to
+    /// where it was put away. Where that can't be, `true`: no line is known to have cut it.
+    fn only_widens(&mut self, (n, k0, t): (usize, u64, u32), steps: &[crate::explain::Step], j: usize) -> Result<bool, String> {
+        let Some((reg, len)) = keeps_fewer(steps, j).or_else(|| keeps_lower_half(&steps[j])) else { return Ok(false) };
+        self.had_no_more((n, k0, t), steps, j, (reg, len), false)
+    }
+
+    /// Whether the number in `reg` just before step `j` has, or can have, no more than `len` bits: the function was given it so, or had it back so from one that it called. `doubt`: also where a function
+    /// that it had it back from returns something that is no number, or nothing says what. Where the number is known to have had more, the step is noted in `given_whole`. Moves the cursor as `only_widens` does.
+    fn had_no_more(&mut self, (n, k0, t): (usize, u64, u32), steps: &[crate::explain::Step], j: usize, (reg, len): (u8, u32), doubt: bool) -> Result<bool, String> {
+        let at = (n, k0 + j as u64);
+        if let Some(known) = self.widens_a_result((steps, j), reg, (len, doubt), at) { return Ok(known); }
+        let first = match crate::cuts::waited(steps, j, reg) { crate::cuts::Waited::No => return Ok(self.is_given_no_more(steps, j, (reg, len), at)), waited => waited };
+        // C widens its own results, and a caller in C the arguments: what C masks, it cuts. What lies above 4 bytes, nobody has cleared.
+        if !doubt && self.returns(steps[j].pc) == crate::source::Returned::Widened { return Ok(false); }
+        let key = (at.0, at.1, len, doubt);
+        if let Some(&known) = self.widening.get(&key) { return Ok(known); }
+        let known = self.came_back_with((n, k0, t), (steps, j), (first, reg), (len, doubt));
+        self.reseek(n, k0 + steps.len() as u64 - 1)?;
+        let known = match known { Err(why) if why.starts_with(TOO_FAR) => true, known => known? };
+        // With no steps left it is no answer, and none for a later command either.
+        if !crate::slice::gone_back() { self.widening.insert(key, known); }
+        Ok(known)
+    }
+
+    /// `given_short`. `asked` is noted where the function was given more.
+    fn is_given_no_more(&mut self, steps: &[crate::explain::Step], j: usize, (reg, len): (u8, u32), asked: (usize, u64)) -> bool {
+        let short = self.given_short(steps, j, reg, len);
+        if !short && crate::cuts::is_given(steps, j, reg) && !crate::slice::gone_back() { self.given_whole.insert(asked); }
+        short
+    }
+
+    /// Whether the function of step `j` was given the number in `reg` by a caller that can have cut it to `len` bits: one of its parameters is, or may be, shorter than 4 bytes, or 4 where `len` is
+    /// that. C widens what it hands over, but not to more than 4.
+    fn given_short(&self, steps: &[crate::explain::Step], j: usize, reg: u8, len: u32) -> bool {
+        // Of the one that has it, where the store of step `j` put away a register of its caller's.
+        let Some(pc) = crate::cuts::given_at(steps, j, reg).map(|at| steps[at].pc) else { return false };
+        if self.optimised(pc) == Some(false) && crate::cuts::is_given_as_more(steps, j, reg, len) { return false; }
+        if len == 32 { !self.takes_none_below(pc, 8) } else { self.returns(pc) != crate::source::Returned::Widened && !self.takes_no_short_number(pc) }
+    }
+
+    /// `had_no_more` of the number in `reg` just before step `j`, where a `ret` in `steps` left it there. `asked` is noted where that function is known to return more.
+    fn widens_a_result(&mut self, (steps, j): (&[crate::explain::Step], usize), reg: u8, (len, doubt): (u32, bool), asked: (usize, u64)) -> Option<bool> {
+        match crate::cuts::result_of(steps, j, reg, 32) {
+            Ok(ret) => ret.map(|ret| {
+                let pc = steps[ret].pc;
+                let known = len < 32 || self.bits_returned(pc).is_some();
+                let no_more = if known { self.returns_no_more(pc, len) } else { doubt };
+                if known && !no_more && !crate::slice::gone_back() { self.given_whole.insert(asked); }
+                no_more
+            }),
+            // Unoptimised code widens a result at the call, or puts it away while it makes one more: what waited for so many steps is the number.
+            Err(crate::cuts::TooMany) => Some(doubt || len < 32 && self.optimised(steps[j].pc) != Some(false)),
+        }
+    }
+
+    /// Whether the function that has the `ret` at `pc` returns no more than `len` bits. Where it returns a longer type, the mask is a cut of the caller's. In optimised code too: the compiler
+    /// makes one function of two only where their integers have as many bits. Of 4 bytes the type has to be known: nothing widens an `int` to 8.
+    fn returns_no_more(&self, pc: u64, len: u32) -> bool {
+        if len == 32 { return self.bits_returned(pc).is_some_and(|bits| bits <= len); }
+        match self.returns(pc) {
+            crate::source::Returned::Bits(bits) => bits <= len,
+            crate::source::Returned::Widened => false,
+            crate::source::Returned::Unknown => true,
+        }
+    }
+
+    /// `had_no_more` of the number in `reg` just before step `i`, which `waited` there from before `steps`, or before a load of them. Moves the cursor.
+    fn came_back_with(&mut self, (mut n, mut k0, mut t): (usize, u64, u32), (steps, mut i): (&[crate::explain::Step], usize), (mut waited, mut reg): (crate::cuts::Waited, u8), (len, doubt): (u32, bool)) -> Result<bool, String> {
+        use crate::cuts::{waited as wait, Waited};
+        let (asked, mut steps) = ((n, k0 + i as u64), std::borrow::Cow::Borrowed(steps));
+        for _ in 0..CHASE_HOPS {
+            let (load, addr) = match waited {
+                Waited::No => return Ok(self.is_given_no_more(&steps, i, (reg, len), asked)),
+                Waited::In(load, addr) => (load, addr),
+                Waited::Before => {
+                    // `i` is the step that is asked about: the mask, or the store that put the register away.
+                    if k0 == 0 { return Ok(true); }
+                    let k = k0 + i as u64;
+                    let mut longer = steps.into_owned();
+                    if self.grow_window(n, t, &mut k0, &mut longer).is_err() { return Ok(true); }
+                    let at = (k - k0) as usize;
+                    if let Some(known) = self.widens_a_result((&longer[..], at), reg, (len, doubt), asked) { return Ok(known); }
+                    (waited, i, steps) = (wait(&longer, at, reg), at, longer.into());
+                    continue;
+                }
+            };
+            let from = (n, k0 + load as u64);
+            self.reseek(from.0, from.1)?;
+            let Some(held) = self.sess().read_mem(addr, 4) else { return Ok(true) };
+            let lw = match self.last_to(from, addr, Kept::from(held.as_slice())) {
+                Ok((lw, None)) => lw,
+                Ok(_) => return Ok(false),
+                Err(why) if why.starts_with(TOO_FAR) => return Err(why),
+                Err(_) => return Ok(true),
+            };
+            // What a system call wrote is no result of a function.
+            let (Some("store"), Some((sn, k)), Some(thread)) = (crate::explain::get_str(&lw, "kind"), position_of(&lw), thread_of(&lw)) else { return Ok(false) };
+            let (start, there) = self.chase_window(sn as usize, k, thread)?;
+            (n, k0, t) = (sn as usize, start, thread);
+            let at = (k - k0) as usize;
+            let Some(crate::slice::Live { reg: crate::a64::Reg::X(r), lo: 0, .. }) = crate::slice::stored(&there[at], addr, 4) else { return Ok(false) };
+            if let Some(known) = self.widens_a_result((&there[..], at), r, (len, doubt), asked) { return Ok(known); }
+            (waited, reg, i, steps) = (wait(&there, at, r), r, at, there.into());
+        }
+        Ok(true)
+    }
+
     /// The registers of thread `t` before the instruction it is at, and the instruction's word, which is not in the `Step` because it may not be readable.
     pub(super) fn step_here(&self, t: u32) -> Result<(crate::explain::Step, Option<u32>), String> {
         let ctx = self.sess().thread_ctx(t as usize).ok_or_else(|| format!("no such thread: {t}"))?;
@@ -810,6 +975,37 @@ impl Exec {
     fn chase_loc(&self, pc: u64) -> J {
         let (f, _) = self.pc_fields(Some(pc));
         J::Obj(f.into_iter().filter(|(k, _)| matches!(*k, "function" | "file" | "line")).collect())
+    }
+
+    /// The mask or short store in a function of another language than Rust's that left what the last step of `steps` wrote at `addr`, in `own` bytes: the lowest byte or two of a register
+    /// that had more.
+    fn cut_in_c(&self, steps: &[crate::explain::Step], addr: u64, own: u64) -> Option<usize> {
+        let s = steps.len() - 1;
+        let crate::slice::Live { reg: crate::a64::Reg::X(r), lo: 0, .. } = crate::slice::stored(&steps[s], addr, own)? else { return None };
+        let all = crate::bits::low(8 * own as u32);
+        let t = crate::slice::trace_bits(steps, s, r, all);
+        let written = steps[s].x[usize::from(r)] & all;
+        t.trail.iter().chain(&t.kept).copied().filter(|&j| {
+            keeps_fewer(steps, j).is_some_and(|(reg, len)| len < 32 && u64::from(len) <= 8 * own && steps[j].x[usize::from(reg)] & crate::bits::low(len) == written)
+                && self.has_line(steps, j) && self.returns(steps[j].pc) == crate::source::Returned::Widened
+        }).max()
+    }
+
+    /// The `sxtb` or `sxth` among the steps that the walk went through (`spots`) that made another number of a parameter, in a function that takes no short one: `n as i8` of an `i32` of 237,
+    /// which is -19. The bytes that are followed it left as they were, so the walk went on past it.
+    /// The step has to have left the number that is `held`: where that is the 237 that a later cast made of the -19 again, the line made another number.
+    fn cut_by_its_sign(&self, steps: &[crate::explain::Step], spots: &[(usize, Spot, u64)], held: Kept) -> Option<usize> {
+        let number = crate::made::Num::read(held.bytes, Some(held.of_text.filter(|_| held.all())?))?;
+        spots.iter().find_map(|&(j, spot, _)| {
+            let Spot::Reg(crate::explain::Loc { reg: crate::a64::Reg::X(r), .. }) = spot else { return None };
+            let word = steps.get(j)?.word;
+            // sxtb and sxth, into 4 bytes or 8
+            if word & 0x7fbf_0000 != 0x1300_0000 || !matches!(word >> 10 & 63, 7 | 15) || word >> 5 & 31 != u32::from(r) { return None; }
+            let left = crate::slice::result(steps, j)? & crate::bits::low(32);
+            let changed = left != steps[j].x[usize::from(r)] & crate::bits::low(32);
+            let is_held = crate::made::Num::read(&(left as u32).to_le_bytes(), Some(true)) == Some(number);
+            (changed && is_held && crate::cuts::is_given(steps, j, r) && self.has_line(steps, j) && self.takes_no_short_number(steps[j].pc)).then_some(j)
+        })
     }
 
     /// M62 T3b: follow the value the store at `(n, k)` on thread `t` wrote to `addr` (`size` bytes) back to the
@@ -833,14 +1029,22 @@ impl Exec {
                 let (w, whole) = crate::explain::walk_from(&steps, s, a, (own, held.plain), &mut spots)?;
                 let read = match w { crate::explain::Walk::Mem { addr, at } => Some((at, Spot::Mem(addr), whole)), _ => None };
                 self.held_at((at.0, k0, at.2), spots.iter().copied().chain(read), held)?;
+                let signed = self.cut_by_its_sign(&steps, &spots, held);
                 let places = spots.into_iter().filter_map(|(i, spot, _)| match spot { Spot::Mem(addr) => Some((i, addr)), Spot::Reg(_) => None });
                 seen.extend(places.map(|(i, addr)| Seen { n: at.0, k: k0 + i as u64, addr, block: self.block_copied(at.0, &steps, i) }));
-                Ok((k0, steps, w, own, whole))
+                Ok((k0, steps, w, own, whole, signed))
             });
-            let (k0, steps, w, own, whole) = match walked { Ok(r) => r, Err(e) => return stuck(last, e) };
+            let (k0, steps, w, own, whole, signed) = match walked { Ok(r) => r, Err(e) => return stuck(last, e) };
             // What stored the value the walk is of, for the chase to go on from when it was computed there.
             let stored = Point { n: at.0, k: at.1, thread: at.2, addr: a, size: own, read: false };
             if own < size { (size, held, less) = (own, held.first(own as usize), Some(Less::Whole(own))); }
+            if let Some(j) = signed {
+                let by = Computed { at: self.chase_loc(steps[j].pc), lined: true };
+                return match last {
+                    Some(o) => Chase::Origin(Origin { last_write: with_computed(o.last_write, Some(&by)), point: Some(stored), less: less.or(o.less), ..o }),
+                    None => Chase::Computed { pos: (at.0 as u64, k0 + j as u64), by: Some(by), point: stored },
+                };
+            }
             match w {
                 crate::explain::Walk::Computed { at: i } | crate::explain::Walk::Unclear { at: i } => {
                     // A step that made the whole number did not make the part of it that is followed.
@@ -851,7 +1055,22 @@ impl Exec {
                     let made = |i: usize| number.and_then(|n| check::made(&steps, i, n, None));
                     let maker = if made(i) == Some(false) { (i + 1..steps.len() - 1).take(3).find(|&j| made(j) == Some(true)) } else { Some(i) };
                     let sure = sure && check::stands(Some(maker.is_some()), || format!("computed at {:#x}, of {:x?}: {}", steps[i].pc, held.bytes, check::at(&steps, i)));
-                    let by = maker.filter(|_| sure).map(|made| Computed { at: self.chase_loc(steps[made].pc), lined: self.has_line(&steps, made) });
+                    let widens = match maker.filter(|_| sure) { Some(made) => self.only_widens((at.0, k0, at.2), &steps, made).unwrap_or(true), None => false };
+                    // Of a value that is followed by the byte that a mask left, the register had that byte before: in C the mask is a cut all the same.
+                    let by = maker.filter(|_| sure && !widens).map(|made| Computed { at: self.chase_loc(steps[made].pc), lined: self.has_line(&steps, made) })
+                        .or_else(|| if maker.is_none() { self.cut_in_c(&steps, a, own).filter(|&j| j == i).map(|j| Computed { at: self.chase_loc(steps[j].pc), lined: true }) } else { None });
+                    // Nor is a step named that left another number in a longer type: the 237 of which the lowest byte is -19. A sum of two `i16` leaves 64536 for -1000, and made that number.
+                    let part = held.first(whole as usize);
+                    let bits = 8 * part.bytes.len() as u32;
+                    let below = crate::made::le(part.bytes).filter(|n| part.below && part.all() && bits < 32 && n >> (bits - 1) & 1 == 1).map(|n| (n | !crate::bits::low(bits)) as u32);
+                    let other = below.zip(maker).is_some_and(|(v, made)| {
+                        let pc = steps[made].pc;
+                        crate::slice::result(&steps, made).is_some_and(|left| left as u32 != v) && match crate::cast::checked_in(&steps, made).or_else(|| self.wraps_in(pc).map(|(n, _)| n)) {
+                            Some(n) => n > bits,
+                            None => self.bits_returned(pc).is_some_and(|n| n > bits) && self.takes_no_short_number(pc),
+                        }
+                    });
+                    let by = by.filter(|_| !other);
                     return match last {
                         // The value the last writer stored was made here: its line, when that is not the store's own.
                         Some(o) => Chase::Origin(Origin { last_write: with_computed(o.last_write, by.as_ref()), point: Some(stored), less: less.or(o.less), ..o }),
@@ -859,6 +1078,14 @@ impl Exec {
                     };
                 }
                 crate::explain::Walk::Before => {
+                    // What was cut can have come from before the window, over a system call. A mask in C is the program's own cut all the same, and its line is where the value was made.
+                    if let Some(j) = self.cut_in_c(&steps, a, own) {
+                        let by = Computed { at: self.chase_loc(steps[j].pc), lined: true };
+                        return match last {
+                            Some(o) => Chase::Origin(Origin { last_write: with_computed(o.last_write, Some(&by)), point: Some(stored), less: less.or(o.less), ..o }),
+                            None => Chase::Computed { pos: (at.0 as u64, k0 + j as u64), by: Some(by), point: stored },
+                        };
+                    }
                     return stuck(last, if k0 == 0 { "the value came from before the last system call".into() }
                                        else { format!("the value came from before the {CHASE_WINDOW}-instruction window") });
                 }
@@ -1025,8 +1252,17 @@ impl Exec {
     /// failing `assert_eq!` and the last write to it. Never fails for want of an operand: what it could not do it says.
     pub(crate) fn cmd_explain<W: Write>(&mut self, out: &mut W) -> Result<Vec<(&'static str, J)>, String> {
         *self.budget.borrow_mut() = Budget::explain();
+        self.named.clear();
         let explained = self.explain_within_budget(out);
+        // The answer is out: what is asked for the tests has a budget of its own.
+        if explained.is_ok() && !self.named.is_empty() {
+            *self.budget.borrow_mut() = Budget::explain();
+            self.budget.borrow_mut().begin();
+            crate::slice::may_go_back(EXPLAIN_BACK);
+            self.ask_what_was_named();
+        }
         *self.budget.borrow_mut() = Budget::unlimited();
+        crate::slice::may_go_back(u64::MAX);
         self.pins.clear();
         explained
     }
@@ -1541,6 +1777,16 @@ fn print_rest<W: Write>(out: &mut W, lw: &J) -> Result<(), String> {
     print_shared(out, rest)
 }
 
+/// The bits of a number that the last write `lw` is said to be of: `bits 0 to 2`.
+fn which_bits(lw: &J) -> Option<String> {
+    let Some(J::Arr(bits)) = get_of(lw, "bits") else { return None };
+    match bits[..] {
+        [J::UInt(first), J::UInt(last)] if first == last => Some(format!("bit {first}")),
+        [J::UInt(first), J::UInt(last)] => Some(format!("bits {first} to {last}")),
+        _ => None,
+    }
+}
+
 /// `explain`'s lines for a found last write `lw`, at `(n, k)`: a store with its value and callers, or a system call.
 pub(super) fn print_writer<W: Write>(out: &mut W, lw: &J, ty: &str, (sn, sk): (u64, u64)) -> Result<(), String> {
     use crate::explain::{bytes_of_hex, callers, decode_value, get, get_str, get_u64};
@@ -1555,6 +1801,11 @@ pub(super) fn print_writer<W: Write>(out: &mut W, lw: &J, ty: &str, (sn, sk): (u
             if let Some(after) = dec("value_after") {
                 let before = dec("value_before").map_or(String::new(), |b| format!(" (before: {b})"));
                 line(out, format_args!("retrace:     value after: {after}{before}"))?;
+            }
+            // Of some bits of a byte the bytes hold another number, so it is said which bits have this one.
+            if let (Some(after), Some(which)) = (get_str(lw, "bits_after"), which_bits(lw)) {
+                let before = get_str(lw, "bits_before").map_or(String::new(), |b| format!(" (before: {b})"));
+                line(out, format_args!("retrace:     value after: {after} in {which}{before}"))?;
             }
             print_shared(out, lw)?;
             if let Some(c) = get(lw, "computed") {
@@ -1609,6 +1860,23 @@ const WINDOW_GROWTH: u64 = 8;
 /// 510,000 instructions a second (a release build, a quiet Mac, small and large recordings alike), and 25 s of that is 12,750,000, taken to two
 /// digits. Nothing here may read a clock, so this is how all the chases of one `explain` end in time.
 const EXPLAIN_BUDGET: u64 = 12_000_000;
+/// The steps that the walks back of one whole `explain` may go, all together, which are no steps of the program and are not in `EXPLAIN_BUDGET`: a checksum over 3,200 numbers needs 250,000, and a
+/// loop over 60,000 of which a byte goes on 500,000,000. A walk goes 1,500,000 a second.
+const EXPLAIN_BACK: u64 = 16_000_000;
+
+/// The same, which `RETRACE_EXPLAIN_BACK` sets for the tests, in a build with debug assertions.
+fn explain_back() -> u64 {
+    #[cfg(debug_assertions)]
+    if let Some(steps) = std::env::var_os("RETRACE_EXPLAIN_BACK") { return steps.to_str().and_then(|v| v.parse().ok()).unwrap_or_else(|| panic!("RETRACE_EXPLAIN_BACK is not a number of steps: {steps:?}")); }
+    EXPLAIN_BACK
+}
+
+/// What the chase of each panic has of them at the least: twice what one of an ordinary program needs.
+const BACK_LEAST: u64 = 2_000_000;
+
+/// Why the chase stops where they are used up.
+pub(super) const TOO_MANY: &str = "it was computed in too many steps";
+
 /// How every refusal of the budget starts, which is how a stop it made is told from the others.
 const TOO_FAR: &str = "too far into the run";
 
@@ -1635,6 +1903,8 @@ pub(crate) struct Budget {
     left: u64,
     spent: u64,
     counting: bool,
+    /// The steps that the walks back may still go (`go_on`).
+    back: u64,
 }
 
 impl Budget {
@@ -1644,12 +1914,15 @@ impl Budget {
         #[cfg(debug_assertions)]
         if let Some(steps) = std::env::var_os("RETRACE_EXPLAIN_STEPS") {
             let steps = steps.to_str().and_then(|v| v.parse().ok()).unwrap_or_else(|| panic!("RETRACE_EXPLAIN_STEPS is not a number of instructions: {steps:?}"));
-            return Budget::of(steps);
+            return Budget { back: explain_back(), ..Budget::of(steps) };
         }
-        Budget::of(EXPLAIN_BUDGET)
+        Budget { back: explain_back(), ..Budget::of(EXPLAIN_BUDGET) }
     }
 
-    fn of(total: u64) -> Budget { Budget { left: total, spent: 0, counting: false } }
+    /// For what is asked beside a chain, counted from the start: about half a second. No chain ends earlier for it.
+    pub(crate) fn beside() -> Budget { Budget { counting: true, ..Budget::of(250_000) } }
+
+    fn of(total: u64) -> Budget { Budget { left: total, spent: 0, counting: false, back: u64::MAX } }
 
     /// Count from here on: a panic's own question is answered, and what follows is its chase.
     pub(crate) fn begin(&mut self) { self.counting = true; }
@@ -1675,11 +1948,31 @@ impl Budget {
     }
 }
 
+/// The register of which step `j` kept 1 or 2 bytes by themselves, with a mask or a store of so many, where it had more above them in its lowest 4, or 4 of a longer number; and how many bits.
+pub(super) fn keeps_fewer(steps: &[crate::explain::Step], j: usize) -> Option<(u8, u32)> {
+    let mask = crate::bits::taken(steps[j].word, steps[j].nzcv, &steps[j].x).filter(|run| run.first == 0).map(|run| (run.reg, run.len));
+    let store = || match crate::a64::decode(steps[j].word) {
+        crate::a64::Insn::Store { regs, .. } => match regs[..] { [(crate::a64::Reg::X(reg), bytes)] if reg != 31 => Some((reg, 8 * u32::from(bytes))), _ => None },
+        _ => None,
+    };
+    let (reg, len) = mask.or_else(store).filter(|(_, len)| matches!(len, 8 | 16 | 32))?;
+    let above = crate::bits::low(if len == 32 { 64 } else { 32 }) & !crate::bits::low(len);
+    (above & steps[j].x[usize::from(reg)] != 0).then_some((reg, len))
+}
+
+/// The register whose lower 4 bytes the step moved to a register by themselves, where it had more above them, as `keeps_fewer` has it: a caller's `mov w0, w0`, which makes a `u32` longer.
+fn keeps_lower_half(step: &crate::explain::Step) -> Option<(u8, u32)> {
+    match crate::a64::decode(step.word) {
+        crate::a64::Insn::Mov { rd: crate::a64::Reg::X(_), rm: crate::a64::Reg::X(reg), bytes: 4 } if reg != 31 && step.x[usize::from(reg)] >> 32 != 0 => Some((reg, 32)),
+        _ => None,
+    }
+}
+
 /// Whether the line that says why the chase stopped is printed under a leg that ends at `lw`: where the last write has no source line to go by, and
 /// always where it was the budget, a place that did not hold the value or a number that was written in parts, which the reader has to be told of. That a store
 /// does not cover the value is said where it is `lw` that does not: it can be of one before it too, which is not named.
 fn says_why(why: &str, lw: &J) -> bool {
-    why == MAY_NOT_BE || why == IN_PARTS || why.starts_with(TOO_FAR) || get_of(lw, "file").is_none_or(|f| *f == J::Null)
+    [MAY_NOT_BE, IN_PARTS, TOO_MANY].contains(&why) || why.starts_with(TOO_FAR) || get_of(lw, "file").is_none_or(|f| *f == J::Null)
         || why == NOT_COVERED && get_of(lw, "whole") == Some(&J::Bool(false))
 }
 
@@ -1966,6 +2259,13 @@ mod tests {
             ("function", J::Str(function.into())), ("file", file.map_or(J::Null, |f| J::Str(f.into()))), ("line", file.map_or(J::Null, |_| J::UInt(45))),
             ("source_address", J::Str("0x61d75".into())), ("recording", J::Str("/d/t.bin.child-7.retrace".into())),
         ])
+    }
+
+    #[test]
+    fn a_move_of_4_bytes_leaves_the_upper_half_out() {
+        // mov w0, w1 of 12885125583 and of its lower half; mov x0, x1; and w0, w1, #0xff
+        let of = |x1: u64, word: u32| { let mut x = [0; 32]; x[1] = x1; keeps_lower_half(&crate::explain::Step { pc: 0x4000, word, x, nzcv: 0 }) };
+        assert_eq!([of(12_885_125_583, 0x2a01_03e0), of(223_695, 0x2a01_03e0), of(12_885_125_583, 0xaa01_03e0), of(12_885_125_583, 0x1200_1c20)], [Some((1, 32)), None, None, None]);
     }
 
     /// A read of another program's bytes, as `last-write` answers one.

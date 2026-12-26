@@ -195,6 +195,20 @@ fn run_bounded_at(dir: Option<&std::path::Path>, prog: &str, args: &[&str], env:
 
 /// What `explain` says on stderr of a sentence that it took back (`check::stands` in the CLI).
 pub const NOT_BORNE_OUT: &str = "a sentence that its step does not bear out";
+/// What it says of one that named a word of which more came along than went on, where nothing says that the word was one number (`Exec::ask_what_was_named`).
+pub const NAMES_MORE: &str = "a sentence that names more than went on";
+/// What it says of a line that it names for a value of which its step left more (`Exec::ask_what_it_left`).
+pub const LEFT_MORE: &str = "a sentence that its step left more than";
+/// Whether a test looks at those of `LEFT_MORE` itself.
+static LOOKED_AT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// What `run` gives, where the net may say `LEFT_MORE` of a right answer: it wants the cut on the line of the sum, and a sum of two `u8` is cut by the caller.
+#[allow(dead_code)]
+pub fn where_more_is_left<T>(run: impl FnOnce() -> T) -> T {
+    LOOKED_AT.store(true, Ordering::Relaxed);
+    let out = run();
+    LOOKED_AT.store(false, Ordering::Relaxed);
+    out
+}
 /// The variable that has a debug build of the CLI say them.
 pub const SENTENCES: &str = "RETRACE_DEBUG_SENTENCES";
 
@@ -233,7 +247,8 @@ fn run_bounded_full(dir: Option<&std::path::Path>, prog: &str, args: &[&str], en
     };
     let stdout = read(&out_p);
     let stderr = String::from_utf8_lossy(&read(&err_p)).into_owned();
-    if debugs { assert!(!stderr.contains(NOT_BORNE_OUT), "{args:?}\n{stderr}\n{}", String::from_utf8_lossy(&stdout)); }
+    let mut faults = [NOT_BORNE_OUT, NAMES_MORE].into_iter().chain((!LOOKED_AT.load(Ordering::Relaxed)).then_some(LEFT_MORE));
+    if debugs { assert!(faults.all(|fault| !stderr.contains(fault)), "{args:?}\n{stderr}\n{}", String::from_utf8_lossy(&stdout)); }
     Bounded { code, stdout, stderr }
 }
 

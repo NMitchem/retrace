@@ -418,11 +418,15 @@ pub const BESIDE_NO: &str = concat!(env!("OUT_DIR"), "/beside_no");
 pub const FIELDS: &str = concat!(env!("OUT_DIR"), "/fields");
 /// M67: `FIELDS` built `-g -O`.
 pub const FIELDS_O: &str = concat!(env!("OUT_DIR"), "/fields_o");
+/// M67: a sum of two `u64` of which 4 bytes are kept (`rs/kept4.rs`), built `-g -O`.
+pub const KEPT4_O: &str = concat!(env!("OUT_DIR"), "/kept4_o");
 /// M67: a program whose failing assert is on a number that was cut out of another one, or changed above the bytes that hold it, by mode (see the source's header),
 /// built `-g`.
 pub const CUTS: &str = concat!(env!("OUT_DIR"), "/cuts");
 /// M67: `CUTS` built `-g -O`.
 pub const CUTS_O: &str = concat!(env!("OUT_DIR"), "/cuts_o");
+/// M67: a number that one callee subtracted and another one masked (`rs/cutline.rs`), built `-g -O`.
+pub const CUTLINE_O: &str = concat!(env!("OUT_DIR"), "/cutline_o");
 /// M67: a program whose failing assert is on a number that was computed from numbers in a text, by mode (see the source's header), built `-g`.
 pub const PARSED: &str = concat!(env!("OUT_DIR"), "/parsed");
 /// M67: `PARSED` built `-g -O`.

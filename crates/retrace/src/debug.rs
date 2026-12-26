@@ -473,6 +473,12 @@ pub(crate) struct Exec {
     pins: Vec<(usize, u64, Rc<SessionCheckpoint>)>,
     /// The bytes `pins` may hold together.
     pin_budget: usize,
+    /// For the tests: the sentences of the `explain` that is running that named more of a word than went on, to be asked about after it.
+    named: Vec<chase::Named>,
+    /// `only_widens`, by the step's position.
+    widening: std::collections::HashMap<(usize, u64, u32, bool), bool>,
+    /// The steps that cut a number which their function had been given whole, or had back whole from one that it called (`Exec::had_no_more`).
+    given_whole: std::collections::HashSet<(usize, u64)>,
     session: Option<ReplaySession>,
     n: usize,
     k: u64,
@@ -584,7 +590,7 @@ impl Exec {
         let start_cands = crate::image::start_candidates(&session);
         let sources = std::cell::RefCell::new((0..epochs.len().max(1)).map(|_| None).collect());
         Ok(Exec {
-            trace, run, budget: Rc::new(RefCell::new(chase::Budget::unlimited())), pins: Vec::new(), pin_budget: CHECKPOINT_BYTE_BUDGET, session: Some(session), n: 1, k: 0,
+            trace, run, budget: Rc::new(RefCell::new(chase::Budget::unlimited())), pins: Vec::new(), pin_budget: CHECKPOINT_BYTE_BUDGET, named: Vec::new(), widening: Default::default(), given_whole: Default::default(), session: Some(session), n: 1, k: 0,
             breakpoints: Vec::new(), watches: Vec::new(), phase: Phase::Bp, cache, readables, epochs,
             sources, start_cands, unconfirmed: Vec::new(), children: None, by_parent: None, nested: false, beside: false,
         })
@@ -2591,6 +2597,17 @@ impl Exec {
         self.with_sources(|m| m.optimised(start)).flatten()
     }
 
+    /// How many bits the type has, and whether it has a sign, of the `wrapping_...` of core's that the instruction at `pc`, in the cursor's epoch, is one of.
+    /// `SourceMap::returns` of the program at the cursor.
+    pub(crate) fn takes_no_short_number(&self, pc: u64) -> bool { self.takes_none_below(pc, 4) }
+    pub(crate) fn takes_none_below(&self, pc: u64, bytes: u32) -> bool { self.with_sources(|m| m.takes_none_below(pc, bytes)).unwrap_or(false) }
+    pub(crate) fn bits_returned(&self, pc: u64) -> Option<u32> { self.with_sources(|m| m.bits_returned(pc)).flatten() }
+    pub(crate) fn begins_on(&self, pc: u64) -> Option<u32> { self.with_sources(|m| m.begins_on(pc)).flatten() }
+    pub(crate) fn returns(&self, pc: u64) -> crate::source::Returned { self.with_sources(|m| m.returns(pc)).unwrap_or(crate::source::Returned::Unknown) }
+    pub(crate) fn is_c(&self, pc: u64) -> bool { self.with_sources(|m| m.is_c(pc)).unwrap_or(false) }
+    pub(crate) fn slots(&self, pc: u64) -> Option<std::rc::Rc<crate::slots::Slots>> { self.with_sources(|m| m.slots(pc)).flatten() }
+    pub(crate) fn wraps_in(&self, pc: u64) -> Option<(u32, bool)> { self.with_sources(|m| m.wraps_in(pc)).flatten() }
+
     /// `ask` the `SourceMap` of the cursor's epoch, which is made at the first call.
     fn with_sources<T>(&self, ask: impl FnOnce(&crate::source::SourceMap) -> T) -> Option<T> {
         let e = self.epoch_index();
@@ -2661,6 +2678,22 @@ mod tests {
         assert_eq!(String::from_utf8(out).unwrap(), "retrace:   last write: f at /w/a.rs:9 on thread 0, (1, 2)\n\
             retrace:     value after: 5\n\
             retrace:     one instruction wrote this and what is beside it (8 bytes at 0x1000), so the line may be the neighbour's\n");
+    }
+
+    /// The bytes that the store wrote hold 13 there, of which 5 are the lowest three bits.
+    #[test]
+    fn explain_says_which_bits_of_a_store_the_number_is() {
+        let said = |bits: [u64; 2], after: &str, before: Option<&str>| {
+            let mut lw = vec![("kind", J::Str("store".into())), ("thread", J::UInt(0)), ("function", J::Str("f".into())), ("file", J::Str("/w/a.rs".into())), ("line", J::UInt(9)),
+                ("bits_after", J::Str(after.into())), ("bits", J::Arr(bits.map(J::UInt).to_vec()))];
+            lw.extend(before.map(|b| ("bits_before", J::Str(b.into()))));
+            let mut out = Vec::new();
+            print_writer(&mut out, &J::Obj(lw), "u8", (1, 2)).unwrap();
+            String::from_utf8(out).unwrap().lines().nth(1).unwrap().to_string()
+        };
+        assert_eq!(said([0, 2], "5", Some("0")), "retrace:     value after: 5 in bits 0 to 2 (before: 0)");
+        assert_eq!(said([4, 15], "300", None), "retrace:     value after: 300 in bits 4 to 15");
+        assert_eq!(said([3, 3], "1", Some("0")), "retrace:     value after: 1 in bit 3 (before: 0)");
     }
 
     fn frame(function: Option<&str>, pc: u64, offset: Option<u64>) -> J {

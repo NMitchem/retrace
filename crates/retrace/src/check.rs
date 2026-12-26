@@ -67,6 +67,22 @@ pub fn made(steps: &[Step], i: usize, n: Number, part: Option<u64>) -> Option<bo
 /// Whether step `i` made `n`, which is known to be below 0, in more bits than it has: -12 of 8 bytes, of which 4 go on.
 pub fn made_below(steps: &[Step], i: usize, n: Number, part: Option<u64>) -> bool { result(steps, i).zip(part).is_some_and(|(left, part)| n.is_all_of(left, part, true) && is_new(steps, i, n)) }
 
+/// Whether a register that step `i` read had `n` and nothing above it: a mask that found 4485 so took nothing out of it.
+pub fn had_alone(steps: &[Step], i: usize, n: Number) -> bool {
+    let step = &steps[i];
+    // sxtb and sxth of what has the sign above it already
+    let signed = matches!(step.word & 0x7fbf_fc00, 0x1300_1c00 | 0x1300_3c00) && result(steps, i).is_some_and(|left| (left ^ step.x[(step.word >> 5 & 31) as usize]) & low(32) == 0);
+    // A mask, a shift or an extension of 4 bytes doesn't see what lies above them. One that keeps all 32 bits is `n as u32`.
+    let seen = if width_of(step.word) == 4 && crate::bits::taken(step.word, step.nzcv, &step.x).is_some_and(|run| run.len < 32) { low(32) } else { u64::MAX };
+    signed || sources(step.word, step.nzcv).is_some_and(|of| of.iter().any(|&r| r != 31 && step.x[usize::from(r)] & seen == n.word))
+}
+
+/// The same of `n` with copies of its sign above it, up to 4 bytes, where step `i` stored it: `n as i8` of the -5 that an `i32` has. Only where the value is known to have a sign: 251 is a part of 4294967291.
+pub fn had_signed(steps: &[Step], i: usize, n: Number) -> bool {
+    let all = if n.width < 32 && n.word >> (n.width - 1) & 1 == 1 { n.word | low(32) & !low(n.width) } else { n.word };
+    matches!(decode(steps[i].word), Insn::Store { ref regs, .. } if matches!(regs[..], [(Reg::X(r), _)] if r != 31 && steps[i].x[usize::from(r)] & low(32) == all))
+}
+
 /// Whether none of the registers that step `i` read had `n` as its lowest bits, where the step can have left it as it was: 12 less 0, or the 1 above a 12 that was counted down. What is
 /// taken away is none of those, nor what is divided by or the places of a shift: 24 less 12 made a 12.
 pub fn is_new(steps: &[Step], i: usize, n: Number) -> bool {
@@ -165,6 +181,15 @@ fn with(word: Number, n: Number, first: u32) -> Number {
 /// The registers that step `i` read.
 fn had_in(steps: &[Step], i: usize) -> Vec<u64> { sources(steps[i].word, steps[i].nzcv).unwrap_or_default().into_iter().filter(|&r| r != 31).map(|r| steps[i].x[usize::from(r)]).collect() }
 
+/// Whether step `i` left more of `word` than its lowest bits `n`, at any place, as `lsl x8, x9, #32` and `lsr x19, x8, #32` do of the upper of two numbers.
+pub fn left_whole(steps: &[Step], i: usize, word: Number, n: Number) -> bool {
+    let of = with(word, n, 0);
+    of.width > n.width && result(steps, i).is_some_and(|left| (0..=64 - of.width).any(|at| of.is_at(left, at)))
+}
+
+/// Whether step `i` left all of `word`, at any place.
+pub fn left_all(steps: &[Step], i: usize, word: Number) -> bool { result(steps, i).is_some_and(|left| word.lies_in(left)) }
+
 /// Whether step `i` left `word` in the place where it had read it, so that it took `n`, which is from its bit `first` on, out of nothing.
 pub fn left_there(steps: &[Step], i: usize, word: Number, n: Number, first: u32) -> bool {
     let of = with(word, n, first);
@@ -225,12 +250,38 @@ pub fn shows(shown: &str, n: Number) -> Option<bool> {
 /// Whether a sentence stands: `held` is what was found of it. One that does not has a fault in what led to it, and the tests ask for those by `RETRACE_DEBUG_SENTENCES`, in a
 /// build of retrace for tests: each is said on stderr then, by the words that `what` gives.
 pub fn stands(held: Option<bool>, what: impl FnOnce() -> String) -> bool {
+    // What was found with no more steps to go back is no answer.
+    if crate::slice::gone_back() { return false; }
     let stands = held != Some(false);
     #[cfg(debug_assertions)]
     if !stands && std::env::var_os("RETRACE_DEBUG_SENTENCES").is_some() { eprintln!("retrace: a sentence that its step does not bear out: {}", what()); }
     #[cfg(not(debug_assertions))]
     let _ = what;
     stands
+}
+
+/// Whether the tests ask which sentences do not stand, which only a build of retrace for tests says.
+pub fn asked_for() -> bool { cfg!(debug_assertions) && std::env::var_os("RETRACE_DEBUG_SENTENCES").is_some() }
+
+/// Say on stderr that a sentence names more of a word than went on, and that nothing says that the word was one number. The sentence is out by then.
+pub fn names_more(said: &str) { eprintln!("retrace: a sentence that names more than went on: {said}"); }
+
+/// Say on stderr that the step of a sentence left more than the value that it is said to have computed.
+pub fn left_more(said: &str) { eprintln!("retrace: a sentence that its step left more than: {said}"); }
+
+/// Whether `step` stored `n`, a value of `width` bits, in fewer bytes that hold all of it, by its sign where it is below 0. Where only the value says how wide it is, it is followed in all
+/// the bytes that the assert's function stored (`Exec::as_stored`), and the member that the line cut it for has fewer. Whether the stored register is the one that the value came by is not
+/// asked: another of the same number on the same line passes too.
+pub fn stores_in_member(step: &Step, n: u64, width: u32) -> bool {
+    let holds = |member: u32| n <= low(member) || n >> (member - 1) & 1 == 1 && n == (n | !low(member)) & low(width);
+    [8, 16, 32].into_iter().any(|member| member < width && holds(member) && cuts::stored_of(step, n, member))
+}
+
+/// Whether the net says `LEFT_MORE` of a step that left more than the value. `left`: what it left, and the bits of that which the value is. Not where the sentence itself says that its line
+/// cut: the sum was made inside one of `words`, the numbers that its inputs are named as parts of, so that all beside the value is still that number's; or a later step of the same line,
+/// one of `same_line`, stored the value in a member that holds it.
+pub fn net_speaks((left, part): (u64, u64), words: &[u64], n: u64, width: u32, same_line: &[&Step]) -> bool {
+    !words.iter().any(|word| (left ^ word) & !part == 0) && !same_line.iter().any(|step| stores_in_member(step, n, width))
 }
 
 /// Whether both hold, where both are known.
@@ -281,11 +332,36 @@ mod tests {
     }
 
     #[test]
+    fn a_step_that_only_moved_a_number_left_it_whole() {
+        // lsl x0, x1, #32 and lsr x0, x1, #32 of a 300, of which seven bits are followed; uxtb w0, w1 of it, which leaves 44; and bfi x0, x1, #32, #7, which puts those seven bits above a 1.
+        let (n, word) = (Number::new(44, 7), Number::new(300, 32));
+        let of = |x1: u64, asm: u32, left: u64| left_whole(&steps([x1, 0, 0, 0], &[(asm, 0, left)]), 0, word, n);
+        assert_eq!([of(300, 0xd360_7c20, 300 << 32), of(300 << 32 | 1, 0xd360_fc20, 300), of(300, 0x5300_1c20, 44), of(300, 0xb360_1820, 44 << 32 | 1)], [true, true, false, false]);
+        // The same of all 4 bytes, for which lsl x0, x1, #8 of a 70700 is one more, and uxth w0, w1 of it left only 5164, more than its lowest byte.
+        let all = |x1: u64, asm: u32, left: u64| left_all(&steps([x1, 0, 0, 0], &[(asm, 0, left)]), 0, Number::new(70700, 32));
+        assert_eq!([all(70700, 0xd360_7c20, 70700 << 32), all(70700, 0xd378_dc20, 70700 << 8), all(70700, 0x5300_3c20, 5164)], [true, true, false]);
+    }
+
+    #[test]
     fn a_number_that_was_too_long_was_cut_by_the_step_that_put_it_in_its_member() {
         // bfi w0, w1, #3, #5 of 456, which leaves 8 below another member, and lsl w0, w1, #3 of the same, above which the rest of the 456 is.
         let s = steps([456, 0, 0, 0], &[(0x331d_1020, 0, 1 << 20 | 8 << 3), (0x531d_7020, 0, 456 << 3)]);
         assert_eq!([0, 1].map(|i| made(&s, i, Number::new(8, 32), Some(0xf8))), [Some(true), Some(false)]);
         assert_eq!(made(&s, 0, Number::new(9, 32), Some(0xf8)), Some(false));
+    }
+
+    #[test]
+    fn a_mask_that_found_the_number_by_itself_took_nothing_out() {
+        // and w0, w1, #0xff of 13132850, which leaves its lowest byte; and w0, w1, #0x1fff of 4485, and of a number of 8 bytes that has it below a 1; and of 21000.
+        let of = |x1: u64, asm: u32, n: u64, width: u32| had_alone(&steps([x1, 0, 0, 0], &[(asm, 0, n)]), 0, Number::new(n, width));
+        assert_eq!([of(13_132_850, 0x1200_1c20, 50, 8), of(4485, 0x1200_3020, 4485, 13), of(1 << 32 | 4485, 0x1200_3020, 4485, 13), of(21_000, 0x1200_3020, 4616, 13)], [false, true, true, false]);
+        // The same mask of 8 bytes sees the 1.
+        assert!(!of(1 << 32 | 4485, 0x9240_3020, 4485, 13));
+        // sxtb w0, w1 of -5 in an `i32`, and of 1019, which has other bits above that byte; and strb w1, [x2] of both, of a value with a sign.
+        let below = |x1: u64| [had_alone(&steps([x1, 0, 0, 0], &[(0x1300_1c20, 0, 0xffff_fffb)]), 0, Number::new(0xfb, 8)), had_signed(&steps([x1, 0x9000, 0, 0], &[(0x3900_0041, 0, 0)]), 0, Number::new(0xfb, 8))];
+        assert_eq!([below(0xffff_fffb), below(0x3fb)], [[true; 2], [false; 2]]);
+        // mov w0, w1 of 12885125583, `n as u32`, which leaves out the upper half, and of 223695.
+        assert_eq!([of(12_885_125_583, 0x2a01_03e0, 223_695, 32), of(223_695, 0x2a01_03e0, 223_695, 32)], [false, true]);
     }
 
     #[test]
@@ -420,6 +496,33 @@ mod tests {
         // The next bit above the 44 of a 1068 is a 0, and the mask cut it all the same.
         let s = steps([1068, 0, 0, 0], &[(0x1200_1c20, 0, 44)]);
         assert!(!left_there(&s, 0, Number::new(1068, 32), Number::new(44, 8), 0) && took(&s, 0, Number::new(1068, 32), Number::new(44, 8), 0));
+    }
+
+    #[test]
+    fn the_net_is_silent_where_the_sentence_says_that_its_line_cut() {
+        const STRB: u32 = 0x3900_1808; // strb w8, [x0, #6]
+        const STRH: u32 = 0x7900_0808; // strh w8, [x0, #4]
+        const STR: u32 = 0xb900_0008; // str w8, [x0]
+        let store = |word: u32, left: u64| { let mut x = [0; 32]; x[8] = left; Step { pc: 0, word, x, nzcv: 0 } };
+        let speaks = |n: u64, width: u32, step: &Step| net_speaks((u64::MAX, low(width)), &[], n, width, &[step]);
+        // `addh`, `lenh` and `text`: a value that is followed in 4 bytes, of which the line stored 2 or 1.
+        assert!(!speaks(35_464, 32, &store(STRH, 0xffff_8a88)));
+        assert!(!speaks(4484, 32, &store(STRH, 70_020)));
+        assert!(!speaks(208, 32, &store(STRB, 976)));
+        // -300 as an `i16` that is followed in 4 bytes. 0xfed4 of 4 bytes is no number below 0, and is held as it is.
+        assert!(!speaks(0xffff_fed4, 32, &store(STRH, 0xfed4)) && !speaks(0xfed4, 32, &store(STRH, 0xfed4)));
+        // `due`, a year counted up in its date's word, and `monthup`, a month: all beside the value is still the word's.
+        assert!(!net_speaks((0x1904_07ea, 0xffff), &[0x1904_07e9], 2026, 16, &[]));
+        assert!(!net_speaks((0xf_d397, 0x1e0), &[0xf_d377], 12, 32, &[]));
+        // A line that stored all 70700, and 5164 is said to be computed there from 70000: another line cut it.
+        assert!(speaks(5164, 16, &store(STR, 70_700)));
+        assert!(speaks(5164, 32, &store(STR, 70_700)));
+        // The same where 4000 of the two that were added is a part of its word, `id` in bits 4 to 15 of it: the sum was not made in that word.
+        assert!(net_speaks((70_700, 0xffff), &[4000 << 4 | 7], 5164, 16, &[&store(STR, 70_700)]));
+        // Nor is a member that got another number, or one too short for it, or no member at all.
+        assert!(speaks(5164, 32, &store(STRH, 70_701)));
+        assert!(speaks(5164, 32, &store(STRB, 70_700)));
+        assert!(net_speaks((70_700, 0xffff), &[], 5164, 16, &[]));
     }
 
     #[test]

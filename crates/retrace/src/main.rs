@@ -4,6 +4,7 @@ use std::process::exit;
 mod a64;
 mod bits;
 mod cargo_layout;
+mod cast;
 mod check;
 mod childrec;
 mod childsum;
@@ -25,6 +26,8 @@ mod streams;
 mod tool;
 mod runner;
 mod slice;
+#[cfg_attr(not(test), allow(dead_code))] // Not every field is asked yet.
+mod slots;
 mod unwind;
 mod whole;
 mod lldbcmd;

@@ -305,7 +305,7 @@ fn a_page_that_nothing_read_before_is_read_after_the_load() {
 ///   received from sendto (133) ...
 ///     the 8 bytes came from more than one send; following the first byte
 ///   copied by unfollowed::halves at unfollowed.rs:FIRSTHALF
-///   9 is the low byte of 12884901897, a constant in the code of unfollowed::main
+///   9 is the low byte of a longer value, a constant in the code of unfollowed::main
 /// All eight bytes were looked for where the first half was sent from, and in the build without optimisation the last line was
 /// `could not follow it further: the store does not cover the value`. A relay that sends it on whole changes nothing, and nor
 /// does it that the assert compares what was received where it was received.
@@ -315,7 +315,7 @@ fn a_number_that_was_sent_in_two_halves_is_followed_by_its_first_byte() {
         for mode in ["twosends", "relayed", "inplace"] {
             let (said, named, origin) = explained_in(program, mode);
             assert!(named.contains(&marker_line("FIRSTHALF")) && !named.contains(&marker_line("REFILLED")), "{program}, {mode}: {said:#?}");
-            assert!(said.iter().any(|l| l == "retrace:   9 is the low byte of 12884901897, a constant in the code of unfollowed::main"), "{program}, {mode}: {said:#?}");
+            assert!(said.iter().any(|l| l == "retrace:   9 is the low byte of a longer value, a constant in the code of unfollowed::main"), "{program}, {mode}: {said:#?}");
             assert!(said.iter().any(|l| l == "retrace:     value after: 9" || l.starts_with("retrace:     value after: 9 (")), "{program}, {mode}: {said:#?}");
             assert!(origin["stopped"].is_null(), "{program}, {mode}: {origin}");
             // It is said once, of the read of what was sent in two.

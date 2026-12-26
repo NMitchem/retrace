@@ -535,7 +535,8 @@ fn a_value_that_nothing_computed_is_what_it_was_read_from() {
         assert!(text.contains(&format!("retrace:   {said}\n")), "{mode}: {said}\n{text}");
         op["origin"]["last_write"].clone()
     };
-    explained("part", "constant 7", "7 is the low byte of 263, a constant in the code of tcpchase::part");
+    // The code has 263, which could be a 7 and a 1 beside each other just as well, so it is not said.
+    explained("part", "constant 7", "7 is the low byte of a longer value, a constant in the code of tcpchase::part");
     explained("rate", "constant 7.25", "7.25 is a constant in the code of tcpchase::rate");
     explained("rates", "table 7.25", "7.25 was read from a table in the code of tcpchase::rate_of");
     let written = explained("positive", "constant 2.25", "2.25 is a constant in the code of tcpchase::main");

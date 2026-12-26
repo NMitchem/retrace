@@ -14,7 +14,7 @@
 //! the recording), and it is never written into a trace. Every failure degrades to "no file, no line" plus one
 //! note saying why; nothing here can fail a command, and every tool run is bounded (`tool.rs`).
 use std::cell::{OnceCell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,6 +37,19 @@ pub struct SourceMap {
     dsym: OnceCell<Result<Dsym, String>>,
     /// `optimised`'s answers.
     optimised: RefCell<HashMap<u64, Option<bool>>>,
+    /// `wraps_in`'s answers.
+    wraps: RefCell<HashMap<u64, Option<(u32, bool)>>>,
+    /// `returns`, by pc.
+    returned: RefCell<HashMap<u64, Returned>>,
+    /// Those of them that are in C (`is_c`).
+    in_c: RefCell<HashSet<u64>>,
+    long: RefCell<HashMap<(u64, u32), bool>>,
+    /// `bits_returned`, by pc.
+    bits: RefCell<HashMap<u64, Option<u32>>>,
+    /// The number of the entry of the function that has an instruction, by its address.
+    entries: RefCell<HashMap<u64, Option<String>>>,
+    /// `slots`, by the number of the function's entry.
+    slotted: RefCell<HashMap<String, std::rc::Rc<crate::slots::Slots>>>,
 }
 
 /// A dSYM for one image: where it is, the `-arch` of the slice, and the private directory to remove on drop when
@@ -75,7 +88,7 @@ impl Scratch {
 
 impl SourceMap {
     pub fn new(image: Result<String, String>, want: Option<[u8; 16]>, text_end: u64) -> SourceMap {
-        SourceMap { image: image.map(PathBuf::from), want, text_end, dsym: OnceCell::new(), optimised: RefCell::default() }
+        SourceMap { image: image.map(PathBuf::from), want, text_end, dsym: OnceCell::new(), optimised: RefCell::default(), wraps: RefCell::default(), returned: RefCell::default(), in_c: RefCell::default(), long: RefCell::default(), bits: RefCell::default(), entries: RefCell::default(), slotted: RefCell::default() }
     }
 
     /// The dSYM, made at the first call, or the note saying why there is none.
@@ -89,21 +102,137 @@ impl SourceMap {
     pub fn optimised(&self, pc: u64) -> Option<bool> {
         if !(EXE_BASE..self.text_end).contains(&pc) { return None; }
         if let Some(&known) = self.optimised.borrow().get(&pc) { return known; }
-        let ask = || {
-            let dsym = self.dsym().ok()?;
-            let mut cmd = Command::new("/usr/bin/dwarfdump");
-            cmd.arg(format!("--arch={}", dsym.arch)).arg(format!("--lookup={pc:#x}")).arg(&dsym.bundle);
-            let ran = tool::run(&mut cmd, None, DWARFDUMP_SECS);
-            if matches!(ran, Err(ToolError::TimedOut)) && retrace_arch::verbose() {
-                use std::io::Write;
-                let _ = writeln!(std::io::stderr(), "retrace: {}", tool::no_answer("dwarfdump", DWARFDUMP_SECS));
-            }
-            let found = ran.ok().filter(|r| r.status.success())?;
-            unit_is_optimised(&String::from_utf8_lossy(&found.stdout))
-        };
-        let known = ask();
+        let known = self.dwarfdump(&[&format!("--lookup={pc:#x}")]).as_deref().and_then(unit_is_optimised);
         self.optimised.borrow_mut().insert(pc, known);
         known
+    }
+
+    /// What `dwarfdump` prints of the dSYM.
+    fn dwarfdump(&self, what: &[&str]) -> Option<String> {
+        let dsym = self.dsym().ok()?;
+        let mut cmd = Command::new("/usr/bin/dwarfdump");
+        cmd.arg(format!("--arch={}", dsym.arch)).args(what).arg(&dsym.bundle);
+        let ran = tool::run(&mut cmd, None, DWARFDUMP_SECS);
+        if matches!(ran, Err(ToolError::TimedOut)) && retrace_arch::verbose() {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "retrace: {}", tool::no_answer("dwarfdump", DWARFDUMP_SECS));
+        }
+        let found = ran.ok().filter(|r| r.status.success())?;
+        Some(String::from_utf8_lossy(&found.stdout).into_owned())
+    }
+
+    /// How many bits the type has in which the instruction at `pc` calculated, and whether it has a sign, where that is one of core's `wrapping_...` or `unchecked_...` of an integer that was put into the function that
+    /// called it. Such a sum has no look for an overflow, whose width would say it. An ordinary `a + b` is no function's and has no answer here.
+    pub fn wraps_in(&self, pc: u64) -> Option<(u32, bool)> {
+        if !(EXE_BASE..self.text_end).contains(&pc) { return None; }
+        if let Some(&known) = self.wraps.borrow().get(&pc) { return known; }
+        let known = || {
+            let entry = |at: &str| self.dwarfdump(&[&format!("--debug-info={at}")]);
+            let of = self.dwarfdump(&[&format!("--lookup={pc:#x}")]).as_deref().and_then(put_in).and_then(entry)?;
+            // A method's name and type are where it is declared.
+            let declared = refers_to(&of, "DW_AT_specification").and_then(entry);
+            wrapping_type(declared.as_deref().unwrap_or(&of))
+        };
+        let known = known();
+        self.wraps.borrow_mut().insert(pc, known);
+        known
+    }
+
+    /// Whether every parameter of the function that has the instruction at `pc` is an integer of `bytes`, 4 or 8, or more, a pointer or a reference. `false` where nothing says.
+    pub fn takes_none_below(&self, pc: u64, bytes: u32) -> bool {
+        if let Some(&known) = self.long.borrow().get(&(pc, bytes)) { return known; }
+        let known = self.has_only_long_parameters(pc, bytes);
+        self.long.borrow_mut().insert((pc, bytes), known);
+        known
+    }
+
+    fn has_only_long_parameters(&self, pc: u64, bytes: u32) -> bool {
+        if !(EXE_BASE..self.text_end).contains(&pc) { return false; }
+        // Where a call was inlined there, the function is one of the parents of that.
+        let Some(found) = self.dwarfdump(&["--show-parents", &format!("--lookup={pc:#x}")]) else { return false };
+        // The number of the function's own entry stands before its tag.
+        let Some(tag) = found.rfind("DW_TAG_subprogram") else { return false };
+        let Some(at) = found[..tag].rsplit('\n').next().and_then(|l| l.split(':').next()) else { return false };
+        let entry = |at: &str| self.dwarfdump(&["--show-children", &format!("--debug-info={at}")]);
+        entry(at.trim()).is_some_and(|text| takes_only_long(&text, bytes, entry))
+    }
+
+    /// Where the function that has the instruction at `pc` keeps its variables. `None` where nothing says. Asked only when a cut in code that isn't optimised needs a line: one
+    /// `dwarfdump` for the address, one for the function's entry, and one for each type that only an entry elsewhere has; all kept.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn slots(&self, pc: u64) -> Option<std::rc::Rc<crate::slots::Slots>> {
+        if !(EXE_BASE..self.text_end).contains(&pc) { return None; }
+        let known = self.entries.borrow().get(&pc).cloned();
+        let at = known.unwrap_or_else(|| {
+            // Without its parents an address in a function that was put into another one names only that one.
+            let at = self.dwarfdump(&["--show-parents", &format!("--lookup={pc:#x}")]).as_deref().and_then(crate::slots::subprogram_at);
+            self.entries.borrow_mut().insert(pc, at.clone());
+            at
+        })?;
+        if let Some(known) = self.slotted.borrow().get(&at) { return Some(known.clone()); }
+        let text = self.dwarfdump(&["--show-children", &format!("--debug-info={at}")])?;
+        let mut types: HashMap<String, Option<String>> = HashMap::new();
+        let found = std::rc::Rc::new(crate::slots::read(&text, |origin| types.entry(origin.to_string())
+            .or_insert_with(|| self.dwarfdump(&[&format!("--debug-info={origin}")])).clone()));
+        self.slotted.borrow_mut().insert(at, found.clone());
+        Some(found)
+    }
+
+    /// What the function returns that has the instruction at `pc`, whatever was put into it.
+    pub fn returns(&self, pc: u64) -> Returned {
+        if !(EXE_BASE..self.text_end).contains(&pc) { return Returned::Widened; }
+        if let Some(&known) = self.returned.borrow().get(&pc) { return known; }
+        let known = match self.dwarfdump(&["--show-parents", &format!("--lookup={pc:#x}")]) {
+            Some(text) if is_of_another_language(&text) => {
+                if languages(&text).all(|l| l.contains("DW_LANG_C") || l.contains("DW_LANG_ObjC")) { self.in_c.borrow_mut().insert(pc); }
+                Returned::Widened
+            }
+            Some(text) => function_of(&text).and_then(|of| self.returned_bits(of.to_string())).map_or(Returned::Unknown, Returned::Bits),
+            None => Returned::Unknown,
+        };
+        self.returned.borrow_mut().insert(pc, known);
+        known
+    }
+
+    /// Whether the instruction at `pc` is the program's own and from C, C++ or Objective-C: a sum there is one of an `int` at least, whatever type it is made of or stored in. Swift has sums of one byte.
+    pub fn is_c(&self, pc: u64) -> bool { self.returns(pc) == Returned::Widened && self.in_c.borrow().contains(&pc) }
+
+    /// The line on which the function is declared that has the instruction at `pc`, whatever was put into it.
+    pub fn begins_on(&self, pc: u64) -> Option<u32> {
+        if !(EXE_BASE..self.text_end).contains(&pc) { return None; }
+        let mut of = function_of(&self.dwarfdump(&["--show-parents", &format!("--lookup={pc:#x}")])?)?.to_string();
+        // The entry of a method, or of a function that was put into others as well, refers to the one that has it.
+        for _ in 0..2 {
+            if let Some(line) = refers_to(&of, "DW_AT_decl_line") { return line.parse().ok(); }
+            let at = ["DW_AT_abstract_origin", "DW_AT_specification"].iter().find_map(|to| refers_to(&of, to))?.to_string();
+            of = self.dwarfdump(&[&format!("--debug-info={at}")])?.split("DW_TAG_").nth(1)?.to_string();
+        }
+        refers_to(&of, "DW_AT_decl_line")?.parse().ok()
+    }
+
+    /// How many bits the number has that the function returns which has the instruction at `pc`, in any language. `None` where nothing says, or it returns no number.
+    pub fn bits_returned(&self, pc: u64) -> Option<u32> {
+        if !(EXE_BASE..self.text_end).contains(&pc) { return None; }
+        if let Some(&known) = self.bits.borrow().get(&pc) { return known; }
+        let text = self.dwarfdump(&["--show-parents", &format!("--lookup={pc:#x}")]);
+        let known = text.as_deref().and_then(function_of).and_then(|of| self.returned_bits(of.to_string()));
+        self.bits.borrow_mut().insert(pc, known);
+        known
+    }
+
+    /// How many bits the number has that a function returns whose entry `dwarfdump` printed. `None` where it returns none, or more than one.
+    fn returned_bits(&self, mut of: String) -> Option<u32> {
+        let entry = |at: &str| self.dwarfdump(&["--show-children", &format!("--debug-info={at}")]);
+        // A method's type is where it is declared, and one that was put into others as well has its own entry for that.
+        for _ in 0..2 {
+            let Some(at) = ["DW_AT_abstract_origin", "DW_AT_specification"].iter().find_map(|to| refers_to(&of, to)) else { break };
+            of = entry(at)?.split("DW_TAG_").nth(1)?.to_string();
+        }
+        for _ in 0..TYPES_MAX {
+            let text = refers_to(&of, "DW_AT_type").and_then(entry)?;
+            match type_of(&text)? { Type::Bits(bits) => return Some(bits), Type::Of(next) => of = next.to_string() }
+        }
+        None
     }
 
     /// Per-pc `(absolute file, line)` for pcs inside the executable and `None` for the rest, plus at most one note
@@ -142,6 +271,113 @@ fn unit_is_optimised(text: &str) -> Option<bool> {
     });
     let first = units.next()??;
     units.all(|other| other == Some(first)).then_some(first)
+}
+
+/// The number of the entry of the function that holds the address that `dwarfdump --lookup` was asked about, where that one was put into another: of the innermost.
+fn put_in(text: &str) -> Option<&str> {
+    let last = text.split("DW_TAG_").filter(|entry| entry.starts_with("inlined_subroutine") || entry.starts_with("subprogram")).last()?;
+    refers_to(last, "DW_AT_abstract_origin").filter(|_| last.starts_with("inlined_subroutine"))
+}
+
+/// The entry of the function that holds the address that `dwarfdump --lookup` was asked about, and not one that was put into it.
+fn function_of(text: &str) -> Option<&str> { text.split("DW_TAG_").filter(|entry| entry.starts_with("subprogram")).last() }
+
+/// `takes_none_below`, of what `dwarfdump --show-children` printed of a function's entry. A struct is long where each of its members is; `entry` gives what is printed of its type.
+fn takes_only_long(text: &str, bytes: u32, entry: impl Fn(&str) -> Option<String>) -> bool {
+    const OF_8: [&str; 11] = ["i64", "u64", "isize", "usize", "long", "unsigned long", "long long", "unsigned long long", "int64_t", "uint64_t", "size_t"];
+    const OF_4: [&str; 6] = ["i32", "u32", "int", "unsigned int", "int32_t", "uint32_t"];
+    let is_long = |l: &str| {
+        let name = l.split('"').nth(1).unwrap_or("");
+        OF_8.contains(&name) || bytes <= 4 && OF_4.contains(&name) || name.ends_with('*') || name.starts_with('&')
+    };
+    let has_long = |l: &str| {
+        let of = refers_to(l, "DW_AT_type").and_then(&entry);
+        // An enum with a number in it is a struct too, and has other members in each of its variants. A bitfield has the type of its word.
+        of.is_some_and(|of| !["DW_TAG_variant_part", "DW_AT_bit_size"].iter().any(|not| of.contains(not)) && all_long(&of, ("DW_TAG_structure_type", "DW_TAG_member"), is_long).is_some_and(|members| members > 0))
+    };
+    all_long(text, ("DW_TAG_subprogram", "DW_TAG_formal_parameter"), |l| is_long(l) || has_long(l)).is_some()
+}
+
+/// How many children of the kind `tag` the entry of `text` has, which has to be an `own`, where the line that says the type of each is `long`. A child is one step further in than its entry.
+fn all_long(text: &str, (own, tag): (&str, &str), long: impl Fn(&str) -> bool) -> Option<usize> {
+    let depth = |l: &str| l.split_once(':').map(|(_, rest)| rest.len() - rest.trim_start().len());
+    let mut lines = text.lines().skip_while(|l| !l.contains("DW_TAG_"));
+    let of = lines.next().filter(|l| l.contains(own)).and_then(depth)?;
+    let (mut children, mut asked) = (0, false);
+    for l in lines {
+        if l.contains("DW_TAG_") {
+            if asked { return None; }
+            asked = l.contains(tag) && depth(l) == Some(of + 2);
+        } else if asked && l.trim_start().starts_with("DW_AT_type") {
+            if !long(l) { return None; }
+            (children, asked) = (children + 1, false);
+        }
+    }
+    (!asked).then_some(children)
+}
+
+/// What a function returns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Returned {
+    /// One number of so many bits, by a function of Rust's, which leaves anything above it in the register.
+    Bits(u32),
+    /// Another language's function, or one outside the program, widened its result itself, as Apple's arm64 has it.
+    Widened,
+    /// Several numbers, or nothing says what.
+    Unknown,
+}
+
+/// How many types that are made of one another are followed: a typedef, a const, a struct of one member.
+const TYPES_MAX: usize = 8;
+
+/// A type by its entry: so many bits, or the entry that has the type which it is made of.
+#[derive(Debug, PartialEq, Eq)]
+enum Type<'a> { Bits(u32), Of(&'a str) }
+
+/// The type that `dwarfdump` printed with its children. `None` for a struct of more than one member, and for an enum whose variants have some: those come back in more than one part.
+fn type_of(text: &str) -> Option<Type<'_>> {
+    let mut entries = text.split("DW_TAG_").skip(1);
+    let first = entries.next()?;
+    match first.split_whitespace().next()? {
+        "base_type" | "enumeration_type" | "pointer_type" => {
+            let size = first.lines().find_map(|l| l.trim_start().strip_prefix("DW_AT_byte_size")?.strip_prefix("\t("))?.split(')').next()?;
+            u32::from_str_radix(size.strip_prefix("0x")?, 16).ok()?.checked_mul(8).map(Type::Bits)
+        }
+        "typedef" | "const_type" | "volatile_type" => Some(Type::Of(first)),
+        "structure_type" => {
+            let rest: Vec<&str> = entries.collect();
+            let mut members = rest.iter().filter(|entry| entry.starts_with("member"));
+            let one = members.next().filter(|_| members.next().is_none())?;
+            (!rest.iter().any(|entry| entry.starts_with("variant") || entry.starts_with("structure_type"))).then_some(Type::Of(one))
+        }
+        _ => None,
+    }
+}
+
+/// Whether the units in what `dwarfdump --lookup` printed for an address say their language, and none is Rust.
+fn is_of_another_language(text: &str) -> bool {
+    let mut said = languages(text).peekable();
+    said.peek().is_some() && said.all(|l| !l.contains("DW_LANG_Rust"))
+}
+
+/// The line with the language of each compile unit in what `dwarfdump` printed.
+fn languages(text: &str) -> impl Iterator<Item = &str> {
+    text.split("DW_TAG_").filter(|entry| entry.starts_with("compile_unit")).filter_map(|unit| unit.lines().find(|l| l.trim_start().starts_with("DW_AT_language")))
+}
+
+/// The number of the entry that `attribute` of another one refers to.
+fn refers_to<'a>(entry: &'a str, attribute: &str) -> Option<&'a str> {
+    entry.lines().find_map(|l| l.trim_start().strip_prefix(attribute)?.strip_prefix("\t("))?.split([' ', ')']).next()
+}
+
+/// How many bits the integer has, and whether it has a sign, that a function returns whose entry `dwarfdump` printed, if it is one of core's `wrapping_...` or `unchecked_...` of an integer.
+fn wrapping_type(text: &str) -> Option<(u32, bool)> {
+    let has = |name: &str| text.lines().find_map(|l| l.trim_start().strip_prefix(name)?.strip_prefix("\t("));
+    let name = has("DW_AT_name")?;
+    if !["\"wrapping_", "\"unchecked_"].iter().any(|of| name.starts_with(of)) || !has("DW_AT_decl_file")?.contains("/library/core/src/num/") { return None; }
+    let ty = has("DW_AT_type")?.split('"').nth(1)?;
+    let bits = match ty.get(1..)? { "8" => 8, "16" => 16, "32" => 32, "64" | "size" => 64, _ => return None };
+    match &ty[..1] { "u" => Some((bits, false)), "i" => Some((bits, true)), _ => None }
 }
 
 /// The `-arch` name of the slice `resolve_image` checked (`try_slice_native`: arm64e when the file has one, else
@@ -348,6 +584,37 @@ mod tests {
                  Line info: file 'a.rs', line 193, column 5, start file 'a.rs', start line 192\n")
     }
     #[test]
+    fn a_sum_that_wraps_has_the_type_of_the_function_of_cores_that_it_is_in() {
+        let of = |tag: &str| format!("0x0000000b: DW_TAG_compile_unit\n              DW_AT_producer\t(\"clang LLVM (rustc version 1.95.0)\")\n\n0x00009d8f:   DW_TAG_{tag}\n\
+            \x20               DW_AT_abstract_origin\t(0x000008e7 \"_RNvMs6_NtCsl8K0bEFm1U0_4core3numm12wrapping_add\")\n                DW_AT_low_pc\t(0x0000000100014564)\n\
+            Line info: file 'uint_macros.rs', line 2457, column 13, start file 'uint_macros.rs', start line 2456\n");
+        assert_eq!([put_in(&of("inlined_subroutine")), put_in(&of("subprogram")), put_in(&of("lexical_block"))], [Some("0x000008e7"), None, None]);
+        let entry = |name: &str, file: &str, ty: &str| format!("0x000008e7: DW_TAG_subprogram\n              DW_AT_linkage_name\t(\"_RNvMs6\")\n              DW_AT_name\t(\"{name}\")\n\
+            \x20             DW_AT_decl_file\t(\"{file}\")\n              DW_AT_type\t(0x0000c649 \"{ty}\")\n              DW_AT_inline\t(DW_INL_inlined)\n");
+        let core = "/rustc/59807616e/library/core/src/num/uint_macros.rs";
+        assert_eq!(["u8", "i16", "u32", "usize", "isize", "f64", "*const u8"].map(|ty| wrapping_type(&entry("wrapping_add", core, ty))), [Some((8, false)), Some((16, true)), Some((32, false)), Some((64, false)), Some((64, true)), None, None]);
+        assert_eq!([("unchecked_sub", core), ("add", core), ("wrapping_add", "/w/src/num.rs")].map(|(name, file)| wrapping_type(&entry(name, file, "u16"))), [Some((16, false)), None, None]);
+        assert_eq!((refers_to(&of("subprogram"), "DW_AT_abstract_origin"), refers_to(&entry("add", core, "u8"), "DW_AT_specification")), (Some("0x000008e7"), None));
+    }
+
+    #[test]
+    fn a_function_returns_what_the_entry_of_its_type_says() {
+        let text = "0x0000000b: DW_TAG_compile_unit\n              DW_AT_language\t(DW_LANG_Rust)\n\n0x00000100:   DW_TAG_subprogram\n                DW_AT_name\t(\"dec\")\n                DW_AT_type\t(0x0000002a \"u8\")\n\n\
+            0x00000140:     DW_TAG_inlined_subroutine\n                  DW_AT_abstract_origin\t(0x000008e7 \"wrapping_sub\")\nLine info: file 'a.rs', line 3\n";
+        let of = function_of(text).unwrap();
+        assert_eq!((refers_to(of, "DW_AT_type"), refers_to(of, "DW_AT_abstract_origin")), (Some("0x0000002a"), None));
+        assert_eq!([text.to_string(), text.replace("Rust", "C11"), text.replace("DW_AT_language", "DW_AT_name")].map(|text| is_of_another_language(&text)), [false, true, false]);
+        let entry = |tag: &str, rest: &str| format!(".debug_info contents:\n\n0x0000002a: DW_TAG_{tag}\n              DW_AT_name\t(\"T\")\n              DW_AT_byte_size\t(0x02)\n{rest}\n");
+        assert_eq!(["base_type", "enumeration_type", "array_type"].map(|tag| type_of(&entry(tag, "")) == Some(Type::Bits(16))), [true, true, false]);
+        // Id(u32), which has the type of its one member, and what comes back in two parts: (u8, u16), Option<u8>.
+        let member = "\n0x00000030:   DW_TAG_member\n                DW_AT_name\t(\"__0\")\n                DW_AT_type\t(0x00000088 \"u32\")\n";
+        let one = entry("structure_type", &format!("{member}\n0x00000040:   NULL\n"));
+        let Some(Type::Of(of)) = type_of(&one) else { panic!("one member") };
+        assert_eq!(refers_to(of, "DW_AT_type"), Some("0x00000088"));
+        assert!([member.repeat(2), format!("\n0x00000030:   DW_TAG_variant_part\n{member}")].iter().all(|rest| type_of(&entry("structure_type", rest)).is_none()));
+    }
+
+    #[test]
     fn a_unit_is_optimised_when_it_says_so_and_not_only_when_it_would_have() {
         const FLAG: &str = "              DW_AT_APPLE_optimized\t(true)\n";
         const RUSTC: &str = "clang LLVM (rustc version 1.95.0 (59807616e 2026-04-14))";
@@ -380,5 +647,23 @@ mod tests {
         assert_eq!(ask(retrace_guest::CROSSCHASE, "flt2dec8strategy5grisu19format_shortest_opt").0, Some(true));
         let m = SourceMap::new(Err(String::new()), None, u64::MAX);
         assert_eq!(m.optimised(EXE_BASE), None, "no image");
+    }
+
+    #[test]
+    fn a_function_takes_no_short_number_where_each_parameter_is_long_or_a_pointer() {
+        // Pair { lo: u32, hi: u32 }, one with a u16 in it, one with none, and an Option<u32>
+        let of = |tag: &str, members: &[&str], more: &str| Some(members.iter().fold(format!("0x00000088: {tag}\n              DW_AT_name\t(\"Pair\")\n{more}"), |text, ty| {
+            format!("{text}\n0x00000090:   DW_TAG_member\n                DW_AT_type\t(0x00000099 \"{ty}\")\n")
+        }));
+        let taken = "0x0000002a:   DW_TAG_subprogram\n\n0x00000040:     DW_TAG_formal_parameter\n                  DW_AT_type\t(0x00000088 \"Pair\")\n";
+        let asks = |bytes: u32, of: Option<String>| takes_only_long(taken, bytes, |at| of.clone().filter(|_| at == "0x00000088"));
+        let (own, both) = ("DW_TAG_structure_type", ["u32", "u32"]);
+        assert_eq!([asks(4, of(own, &both, "")), asks(8, of(own, &both, "")), asks(8, of(own, &["u64"], "")), asks(4, of(own, &["u32", "u16"], "")), asks(4, of(own, &[], "")), asks(4, of("DW_TAG_union_type", &both, "")),
+            asks(4, of(own, &["u32"], "\n0x0000008c:   DW_TAG_variant_part\n"))], [true, false, true, false, false, false, false]);
+        let entry = |types: &[&str]| types.iter().fold("0x0000002a:   DW_TAG_subprogram\n                DW_AT_name\t(\"low\")\n".to_string(), |text, ty| {
+            format!("{text}\n0x00000040:     DW_TAG_formal_parameter\n                  DW_AT_type\t(0x00000088 \"{ty}\")\n")
+        });
+        assert_eq!([&["i32"][..], &["&Rec", "u64"], &[], &["u8"], &["i32", "i16"], &["Id"]].map(|types| takes_only_long(&entry(types), 4, |_| None)), [true, true, true, false, false, false]);
+        assert_eq!([&["i32"][..], &["&Rec", "u64"], &["usize", "u32"]].map(|types| takes_only_long(&entry(types), 8, |_| None)), [false, true, false]);
     }
 }

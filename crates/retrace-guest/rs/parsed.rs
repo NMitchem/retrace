@@ -527,6 +527,13 @@ fn cut_above(text: &str) -> u32 {
     u32::from(number(text) as u8) + 1 // CUT_ABOVE
 }
 
+/// Two bytes of an address, 192.168 of 192.168.1.1, and then the 168. That address has its highest bit set.
+#[inline(never)]
+fn host_part(text: &str) -> u32 {
+    let upper = text.parse::<u32>().unwrap() >> 16; // HOST_UPPER
+    upper & 0xff // HOST_PART
+}
+
 /// A sum that has no more bits than the number was cut to.
 #[inline(never)]
 fn halves(text: &str) -> u8 {
@@ -846,6 +853,7 @@ fn main() {
         }
         "cutbelow" => check(cut_below(&text), 5),
         "cutabove" => check(cut_above(&text), 5),
+        "hostpart" => check(host_part(&text), 5),
         "halves" => check(halves(&text), 5),
         "written" => check(written(&forty), 5),
         "takenaway" => check(taken_away(&text), 5),

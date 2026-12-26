@@ -63,6 +63,9 @@ pub enum Source {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Given { pub source: Source, pub bytes: Vec<u8>, pub shown: String, pub expected: bool }
 
+/// What a word is called that may have been no number of the program's.
+pub const LONGER: &str = "a longer value";
+
 /// The word that an input is some `bits` of, as the program had it in a register or in its code. Whether it was one number that lost the others (`500 as u8`) or
 /// a struct is not known, and not said. `value` is the word as a number, `all` its bits, and `size` its bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,6 +81,12 @@ impl Word {
         (!same || float).then(|| Word { value: show(word, signed, float, false), all, size: word.len() as u64, bits })
     }
 
+    /// The number that its lowest `bits` are in a type of so many, with a sign or without, of which it has the same part. `None` where that has more bits, or all of them.
+    pub fn in_a_type(&self, (bits, signed): (u32, bool)) -> Option<Word> {
+        let there = self.bits.first + self.bits.width <= bits && u64::from(bits) <= 8 * self.size;
+        there.then(|| Word::new(&self.all.to_le_bytes()[..bits as usize / 8], self.bits, Some(signed), false)).flatten()
+    }
+
     /// `the low byte of 500`, `bits 16 to 23 of 3368601`.
     pub fn said(&self) -> String {
         let Bits { first, width } = self.bits;
@@ -88,6 +97,15 @@ impl Word {
             _ => format!("bits {first} to {} of {}", first + width - 1, self.value),
         }
     }
+
+    /// The same where the word may have been no number of the program's, which is not to be named then: the low 2 bytes of a longer value.
+    pub fn said_of_longer(&self) -> String { Word { value: LONGER.into(), ..self.clone() }.said() }
+
+    /// Whether a constant of the code's, which this is a part of, can as well be several members of a struct or an array side by side, which the code has as one: 429496729600 is `0..100`, 50462983
+    /// four bytes, and 70000 a 4464 and a 1. Only where the part is all of it but the zeros above can it not, and in one byte. Ones above it are
+    /// no sign: 4294967290 is the colour 250, 255, 255 and 255 as well as -6. Code that isn't optimised is no exception. Apple clang 21.0.0 (-O0)
+    /// and rustc 1.95.0 load a struct there and build only numbers by `mov` and `movk`, but rustc 1.100.0 builds a struct of three members so too.
+    pub fn can_be_two(&self) -> bool { self.size > 1 && (self.bits.first > 0 || self.bits.from(self.all) != self.all) }
 
     /// The first and the last of the bits, where they are not the lowest bytes.
     pub fn range(&self) -> Option<(u32, u32)> {
@@ -260,10 +278,14 @@ pub fn show(bytes: &[u8], signed: Option<bool>, float: bool, text_byte: bool) ->
     Num::read(bytes, signed).map_or_else(|| format!("{:#x}", bytes.iter().rev().fold(0u128, |v, &b| (v << 8) | u128::from(b))), |n| n.text())
 }
 
-/// `value` of the JSON for a number that is shown as `shown`, and `as_signed` where the text has both.
-pub fn values(shown: &str) -> (&str, Option<&str>) {
-    let both = shown.split_once(" (").and_then(|(plain, below)| Some((plain, below.split_once(" as i").filter(|(below, bits)| below.starts_with('-') && bits.ends_with(')'))?.0)));
-    both.map_or((shown, None), |(plain, below)| (plain, Some(below)))
+/// `value` of the JSON for a number that is shown as `shown`, and where the text has both readings the other one with its key: `as_signed`, or `as_unsigned` where the one below 0 comes first.
+pub fn values(shown: &str) -> (&str, Option<(&'static str, &str)>) {
+    let both = shown.split_once(" (").and_then(|(first, other)| {
+        let (n, ty) = other.strip_suffix(')')?.split_once(" as ")?;
+        let key = if ty.starts_with('i') && n.starts_with('-') { "as_signed" } else if ty.starts_with('u') && first.starts_with('-') { "as_unsigned" } else { return None };
+        Some((first, Some((key, n))))
+    });
+    both.unwrap_or((shown, None))
 }
 
 /// A float's text with a decimal point: `7.0`, `1.0e21`. `NaN` and `inf` have none to give.
@@ -350,6 +372,15 @@ pub fn byte_to_follow(text: &str, expected: Option<&Num>) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bits 0 to 6 of 4294967295 are the same of the 255 that a `u8` has of it, and of the -1 of an `i8`. All of that is no part of it, and bits 6 to 9 are not in it.
+    #[test]
+    fn a_word_in_a_short_type_has_the_same_part() {
+        let word = |first, width| Word::new(&[0xff; 4], Bits { first, width }, None, false).unwrap();
+        let of = |first, width, ty| word(first, width).in_a_type(ty).map(|word| word.said());
+        assert_eq!([of(0, 7, (8, false)), of(0, 7, (8, true)), of(4, 4, (8, false))], ["bits 0 to 6 of 255", "bits 0 to 6 of -1", "bits 4 to 7 of 255"].map(|said| Some(said.into())));
+        assert_eq!([of(0, 8, (8, false)), of(6, 4, (8, false)), of(0, 7, (64, false))], [None, None, None]);
+    }
     use crate::a64::Reg;
     use crate::explain::Step;
     use crate::slice::{constants, trace_back, Live};
@@ -691,7 +722,8 @@ mod tests {
         assert_eq!(int(0x80, 1, None), "128 (-128 as i8)");
         assert_eq!(int(0x7fff_ffff, 4, None), "2147483647");
         // and the JSON has them apart
-        assert_eq!([values("4294967294 (-2 as i32)"), values("-2"), values("'('"), values("7.0")], [("4294967294", Some("-2")), ("-2", None), ("'('", None), ("7.0", None)]);
+        assert_eq!([values("4294967294 (-2 as i32)"), values("-2"), values("'('"), values("7.0")], [("4294967294", Some(("as_signed", "-2"))), ("-2", None), ("'('", None), ("7.0", None)]);
+        assert_eq!(values("-2 (4294967294 as u32)"), ("-2", Some(("as_unsigned", "4294967294"))));
         // wider than a register: hexadecimal
         let sixteen: Vec<u8> = (1..=16).collect();
         assert_eq!(show(&sixteen, None, false, false), "0x100f0e0d0c0b0a090807060504030201", "the last byte in memory first");
@@ -808,6 +840,15 @@ mod tests {
         assert_eq!([of(500, 4, 0, 3), of(500, 4, 5, 1), of(500, 4, 0, 8)].map(|w| w.range()), [Some((0, 2)), Some((5, 5)), None]);
         let float = Word::new(&(-2.0f32).to_le_bytes(), Bits { first: 31, width: 1 }, None, true).unwrap();
         assert_eq!(float.said(), "bit 31 of -2.0");
+    }
+
+    /// Bits that are followed in a constant tell nothing of whether it is one number, but where there are no others in it.
+    #[test]
+    fn a_constant_of_which_a_part_was_taken_can_be_two_numbers() {
+        let two = |n: u64, size: usize, first, width| Word::new(&n.to_le_bytes()[..size], Bits { first, width }, None, false).map(|word| word.can_be_two());
+        // The end of 0..100, each number of the two in 700 | 5 << 16, the first of the bytes 168 and 4, and a byte of an odd place; and the first of 250, 255, 255 and 255, which are no -6.
+        assert_eq!([two(100 << 32, 8, 32, 32), two(328_380, 4, 0, 16), two(328_380, 4, 16, 16), two(1192, 4, 0, 8), two(1192, 2, 0, 8), two(80, 4, 4, 8), two(0xffff_fffa, 4, 0, 8)], [Some(true); 7]);
+        assert_eq!([two(700, 4, 0, 16), two(700, 8, 0, 32), two(255, 1, 0, 1)], [None, None, Some(false)]);
     }
 
     /// Where the part is all that the word holds, there is one number to show.

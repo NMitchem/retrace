@@ -74,7 +74,9 @@ impl Number {
             let signed = if is_number { signed(bytes.len()) } else { Some(false) };
             return made::show(&bytes, signed, false, false);
         }
-        if self.num.neg { self.num.text() } else { made::show(&self.word, signed(self.word.len()), false, false) }
+        // Where those bytes are all of what the text says, the text decides: 4000000000 is that, though what was made of it has a sign.
+        let spelled = self.text.parse::<u64>().ok().is_some_and(|n| made::le(&self.word) == Some(n));
+        if self.num.neg || spelled { self.num.text() } else { made::show(&self.word, signed(self.word.len()), false, false) }
     }
 
     /// All of it where a step of `trace` calculated with that, and only what came of it lost some of the bits: 13 in `13 & !7` and in `(13 + 7) & !7`. Of one that the step had
@@ -450,6 +452,8 @@ mod tests {
         // Whether it has a sign is known where its type is.
         assert_eq!([None, Some(true), Some(false)].map(|signed| left("6442450944", 1 << 31, false).shown(|_| signed)), ["2147483648 (-2147483648 as i32)", "-2147483648", "2147483648"]);
         assert_eq!(left("-34", 34u32.wrapping_neg(), true).shown(|_| None), "-34");
+        // What the text says of all the bytes stands, whether the type of the result has a sign or none is known.
+        assert_eq!([Some(true), None].map(|signed| left("4000000000", 4_000_000_000, false).shown(|_| signed)), ["4000000000", "4000000000"]);
         // Two parts of 291 that do not lie side by side are no number of their own.
         assert_eq!((one_part(0b11_0011, &[0x23, 1, 0, 0]), one_part(0b1100, &[0x23, 1, 0, 0])), (Bits { first: 0, width: 32 }, Bits { first: 2, width: 2 }));
     }
