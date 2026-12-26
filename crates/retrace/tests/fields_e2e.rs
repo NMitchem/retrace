@@ -4878,6 +4878,13 @@ fn the_line_of_a_getter_is_said_before_the_line_that_put_the_word_together() {
         let Some(a) = explained(debug, mode) else { return };
         assert_eq!(a.line_said(sentence), marker_line(CUTS, marker), "{mode}: {}", a.text());
     }
+    // Of a member that came as a byte the answer goes on with the text that spells it, and not with the word.
+    let Some(a) = explained(debug, "huebyte") else { return };
+    assert_eq!(a.line_said("72 is bits 0 to 6 of a longer value at "), marker_line(CUTS, "HUEBLUE"), "{}", a.text());
+    assert!(a.text().contains("72 is bits 0 to 6 of 200\n") && a.text().contains("parsed from the text \"200\""), "{}", a.text());
+    let Some(a) = explained(debug, "huebytewhole") else { return };
+    assert_eq!(a.line_said("20 is bits 8 to 15 of a longer value at "), marker_line(CUTS, "HUEGREEN"), "{}", a.text());
+    assert!(a.text().contains("parsed from the text \"20\""), "{}", a.text());
     for mode in ["hueblue", "hueblue2"] {
         let Some(a) = explained(debug, mode) else { return };
         assert!(a.lines_about("72").contains(&marker_line(CUTS, "HUEBLUE")), "{mode}: {}", a.text());

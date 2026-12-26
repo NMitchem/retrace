@@ -1699,7 +1699,11 @@ impl Exec {
             // That word is said below, or was one number. What a calculation made as some bits of it is neither.
             if after.is_none() {
                 if s.words.iter().any(|(_, word)| word.all == all) || s.numbers.iter().filter_map(Number::part).any(|word| word.all == all) { return Ok(None); }
-                if self.is_one((w.n, w.k0, &w.steps), (take.at, take.reg), (take.bits, low(8 * of.len() as u32)), false)? { return Ok(None); }
+                // The digits of a number that a text spells were calculated with, so every word that it was put into looks like one number, and the answer goes on with the text and not with the word.
+                // The one digit of a text that was read here is taken out of its character, which is no such word.
+                let digit = (0x30..=0x39).contains(&all);
+                let of_a_text = s.itself.is_some() && !digit || s.inputs.iter().any(|(input, _)| s.number(input).is_some());
+                if !of_a_text && self.is_one((w.n, w.k0, &w.steps), (take.at, take.reg), (take.bits, low(8 * of.len() as u32)), false)? { return Ok(None); }
             }
             let at = self.place_of_cut(w, take.at)?;
             if at.line.is_none() || !at.own { continue; }

@@ -341,6 +341,7 @@
 //   cuts wrapped8 205, of -51 (WRAPPED8)
 //   cuts turn2    167, of 5 and 7 that come by one load (TURN2)
 //   cuts huered   10, huegreen 20, hueblue 72 and huelow 200, members of a word of three numbers that a getter takes out of it (HUERED, HUEGREEN, HUEBLUE, HUELOW), debug only; with a 2 behind it, after a print
+//                 huebyte 72 and huebytewhole 20 are hueblue and huegreen of members that came as bytes, debug only
 //   cuts ononeline 17, bits 8 to 15 of 70005, calculated and taken out on one line (ONONELINE), debug only
 //   cuts argcount  12, of how many arguments there are (OFARGS); seats N, fee N: 37 (SEATS) and 17 (FEE) of the text "12" and of whether N is more than 4; textonly 41, of that text alone (TEXTONLY)
 //   cuts topped    255, the most that fits, of 200 and 100 (TOPPED); topped16 65535 (TOPPED16), topped32 4294967295 (TOPPED32); fullest 255, which the code has
@@ -1648,6 +1649,9 @@ impl Hue {
     #[inline(never)] fn new(r: u32, g: u32, b: u32) -> Hue {
         Hue(r << 16 | g << 8 | b)
     }
+    #[inline(never)] fn of_bytes(red: u8, green: u8, blue: u8) -> Hue {
+        Hue(u32::from(red) << 16 | u32::from(green) << 8 | u32::from(blue))
+    }
     #[inline(never)] fn low(&self) -> u32 {
         self.0 & 0xff // HUELOW
     }
@@ -2689,6 +2693,21 @@ fn main() {
         "belowfield" => { let n = shifted(black_box(7)); pause(); assert_eq!(n, 5, "the shifted"); return }
         #[cfg(debug_assertions)]
         "quarterbelow" => { let n: i16 = black_box("-300").parse().unwrap(); let q = black_box(quartered(black_box(&n))); pause(); assert_eq!(q, 5, "the quarter"); return }
+        #[cfg(debug_assertions)]
+        "huebyte" => {
+            let [red, green, blue] = ["10", "20", "200"].map(|n| black_box(n).parse::<u32>().unwrap());
+            let c = Hue::of_bytes(red as u8, green as u8, blue as u8);
+            assert_eq!(black_box(&c).blue(), 5, "the member"); return
+        }
+        #[cfg(debug_assertions)]
+        "huebytewhole" => {
+            // Not by `map`, which stores the numbers through a pointer: each is then followed as a copy.
+            let red = black_box("10").parse::<u32>().unwrap() as u8;
+            let green = black_box("20").parse::<u32>().unwrap() as u8;
+            let blue = black_box("200").parse::<u32>().unwrap() as u8;
+            let c = Hue::of_bytes(red, green, blue);
+            assert_eq!(hue_green(black_box(&c).0), 5, "the member"); return
+        }
         #[cfg(debug_assertions)]
         "huelow" | "hueblue" | "huered" | "huegreen" | "huelow2" | "hueblue2" | "huered2" | "huegreen2" => {
             let c = Hue::new(number_in("10"), number_in("20"), number_in("200"));
