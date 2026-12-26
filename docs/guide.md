@@ -436,7 +436,7 @@ can: an optimised build gets far less.
 
 **"was computed from"** lists what went into a number. A number parsed from text is named with its text, and one
 written into the code is called a constant, with its function and, without optimisation, mostly its line. A number
-from a fixed list or table, or behind a reference, gets no line:
+from a `const` or `static` table, or from a list written as `&[10, 20, 30]`, gets no line:
 
 ```
 retrace:   528 was computed from 2 values at src/avg.rs:3:
