@@ -38,22 +38,41 @@ fn matches_native(args: &[&str]) -> String {
 
 /// Native, then record and two replays: stdout, stderr and the exit code agree in all four, and nothing stops
 /// at a wall. Returns the output and the recording's path, which the caller deletes.
-fn matches_native_keep(args: &[&str]) -> (String, PathBuf) {
+fn matches_native_keep(args: &[&str]) -> (String, PathBuf) { matches_native_showing(args, "") }
+
+/// `matches_native_keep`, against a native run whose stdout holds `shows`: native is run until one does, at most
+/// 20 times, and the row fails if none does. It is for a line that macOS decides anew in each run and the model
+/// does not.
+fn matches_native_showing(args: &[&str], shows: &str) -> (String, PathBuf) {
     let mode = args.join(" ");
-    let n = native(args);
-    assert!(n.code.is_some(), "{mode}: native hung");
-    let (rec, trace) = record(args);
-    assert!(!rec.stderr.contains("retrace: unsupported:"), "{mode}: no wall. stderr:\n{}", rec.stderr);
-    assert!(!rec.stderr.contains("internal error"), "{mode}: no bug banner. stderr:\n{}", rec.stderr);
+    let n = (0..20)
+        .map(|_| {
+            let n = native(args);
+            assert!(n.code.is_some(), "{mode}: native hung");
+            n
+        })
+        .find(|n| String::from_utf8_lossy(&n.stdout).contains(shows))
+        .unwrap_or_else(|| panic!("{mode}: none of 20 native runs printed {shows:?}"));
+    let (rec, trace) = records_and_replays(args);
     let out = String::from_utf8_lossy(&rec.stdout).into_owned();
     assert_eq!((rec.code, out.as_str(), rec.stderr.as_str()),
                (n.code, String::from_utf8_lossy(&n.stdout).as_ref(), n.stderr.as_str()), "{mode}: record against native");
+    (out, trace)
+}
+
+/// Record and two replays, which agree with the record in stdout and the exit code, and nothing stops at a wall.
+/// Returns the record's run and the recording's path, which the caller deletes.
+fn records_and_replays(args: &[&str]) -> (util::Bounded, PathBuf) {
+    let mode = args.join(" ");
+    let (rec, trace) = record(args);
+    assert!(!rec.stderr.contains("retrace: unsupported:"), "{mode}: no wall. stderr:\n{}", rec.stderr);
+    assert!(!rec.stderr.contains("internal error"), "{mode}: no bug banner. stderr:\n{}", rec.stderr);
     for k in 1..=2 {
         let rp = util::run_bounded(util::bin(), &["replay", trace.to_str().unwrap()], &[], BOUND);
         assert_eq!((rp.code, rp.stdout.as_slice(), rp.stderr.as_str()), (rec.code, rec.stdout.as_slice(), ""),
                    "{mode}: replay {k}");
     }
-    (out, trace)
+    (rec, trace)
 }
 
 macro_rules! row {
@@ -291,10 +310,11 @@ fn kqreset_matches_native() {
 
 /// The model's buffer holds TCP_CAPACITY bytes, and the host's is larger: a 1 MiB write on a non-blocking end is
 /// short by the model's count, and the writes after it are EAGAIN without reaching the host. The guest prints only
-/// what native prints too; the exact numbers are in the recording.
+/// what native prints too; the exact numbers are in the recording. Natively macOS takes the first write whole in
+/// some runs, so the run compared with is one where it did not.
 #[test]
 fn a_write_past_the_model_buffer_is_short_by_the_model_and_ends_in_eagain() {
-    let (out, trace) = matches_native_keep(&["fill"]);
+    let (out, trace) = matches_native_showing(&["fill"], "first write short: yes\n");
     assert!(out.contains("first write short: yes\nends in EAGAIN: yes\n"), "{out}");
     let writes: Vec<(u64, bool, u64)> = retrace_trace::Reader::open(&trace).unwrap().into_iter().filter_map(|e| match e {
         Event::Syscall { num: 4 | 397, ret, err, args, .. } if args[2] >= 1000 => Some((ret, err, args[2])),
@@ -329,10 +349,12 @@ fn a_clipped_writev_is_exact_and_reads_back_whole() {
 }
 
 /// R-T5b-exact: replay compares the model's answer. The first write's recorded return is 262143, not the
-/// model's 262144, so replay stops as a divergence.
+/// model's 262144, so replay stops as a divergence. Native is not asked: the recording, complete and replayed as
+/// it is, is the control.
 #[test]
 fn a_tampered_clipped_write_return_diverges() {
-    let (_, trace) = matches_native_keep(&["fill"]);
+    let (rec, trace) = records_and_replays(&["fill"]);
+    assert_eq!((rec.code, rec.stderr.as_str()), (Some(0), ""), "record");
     let t = tamper(&trace, "clip", |e| match e {
         Event::Syscall { num: 4 | 397, ret, err: false, args, .. } if args[2] == 1 << 20 && *ret == 262144 => {
             *ret = 262143;
