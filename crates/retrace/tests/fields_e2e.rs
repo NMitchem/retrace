@@ -207,19 +207,23 @@ const RS: &str = "rs/fields.rs";
 const C: &str = "c/fields_kind.c";
 
 /// A statement of a row, or a step, as `build` says it: `[700, 3]` stands for constants that a debug build lists. An optimised one has numbers of the compiler's among them,
-/// so it lists none, and has `words` there.
+/// so it lists none, and has `words` there. `[ from 2 values|]` has the words of each build itself: nothing more is said by an optimised one where a comparison chose the numbers.
 fn in_build(build: &str, said: &str, words: &str) -> String {
     match said.split_once('[').and_then(|(before, rest)| Some((before, rest.split_once(']')?))) {
-        Some((before, (list, after))) => format!("{before}{}{after}", if build.ends_with("optimised") { words } else { list }),
+        Some((before, (list, after))) => {
+            let (list, words) = list.split_once('|').unwrap_or((list, words));
+            format!("{before}{}{after}", if build.ends_with("optimised") { words } else { list })
+        }
         None => said.to_string(),
     }
 }
 fn steps_in<const N: usize>(build: &str, steps: [&str; N]) -> [String; N] { steps.map(|step| in_build(build, step, "constants")) }
 
-/// That the answer ends with these statements, and has no others between them.
+/// That the answer ends with these statements, and has no others between them. One that only says where a number was computed counts where the row asks for such a one.
 fn ends_with(a: &Answer, build: &str, said: &[Said]) {
+    let bare = said.iter().any(|(start, _)| in_build(build, start, "").ends_with(" was computed"));
     let is = |l: &&String| l.starts_with("retrace:   last write: ") || l.starts_with("retrace:   could not ") || l.starts_with("retrace:   ") && !l.starts_with("retrace:    ") && !l.starts_with("retrace:   left ")
-        && [" was computed from ", " is a constant", " is bits ", " is bit ", " is the low "].iter().any(|w| l.contains(w));
+        && ([" was computed from ", " is a constant", " is bits ", " is bit ", " is the low "].iter().any(|w| l.contains(w)) || bare && l.contains(" was computed at "));
     let all: Vec<&String> = a.text.iter().filter(is).collect();
     assert!(all.len() >= said.len(), "{build}: {}", a.text());
     for (l, (start, at)) in all[all.len() - said.len()..].iter().zip(said) {
@@ -1201,7 +1205,7 @@ fn the_upper_part_of_a_number_that_was_changed_below_it_is_followed_to_the_numbe
 /// A cast to half of the number's own width, and back: what it cut is said at its line.
 #[test]
 fn a_number_that_was_cast_to_half_of_its_width_is_followed_whole() {
-    cut("cast", &[("223695 is the low 4 bytes of 12885125583", Some((CUTS, "CAST"))), ("last write: cuts::fill", Some((CUTS, "FILL"))), ("12885125583 was computed from [2 values]", Some((CUTS, "FILL")))]);
+    cut("cast", &[("223695 is the low 4 bytes of 12885125583", Some((CUTS, "CAST"))), ("last write: cuts::fill", Some((CUTS, "FILL"))), ("12885125583 was computed[ from 2 values|]", Some((CUTS, "FILL")))]);
 }
 
 /// A number that was cut out of a sum of 8 bytes and widened again, with a 0 above it before the cut: the cut made the zeros of the wider one, and not what lay there.
@@ -1262,12 +1266,13 @@ fn a_sum_over_an_array_in_the_code_is_made_of_its_numbers() {
 }
 
 /// What an instruction adds is in no list, and one that ran four times added 4: a list of the 0 that it was added to was no answer. A list of constants is given only
-/// where it is whole.
+/// where it is whole, and `constants in the code` is not said either: how often the instruction ran is a number too.
 #[test]
 fn a_number_that_was_counted_up_has_no_list() {
-    for (build, a) in listed("tries", "computed 4 from constants", "AGAIN") {
-        assert!(a.text().contains("retrace:   4 was computed from constants in the code at "), "{build}: {}", a.text());
-        assert_eq!(a.op["origin"]["steps"][0]["inputs"], serde_json::json!([]), "{build}: {}", a.op);
+    for (build, a) in listed("tries", "computed 4", "AGAIN") {
+        assert!(a.text().contains("retrace:   4 was computed at "), "{build}: {}", a.text());
+        let step = &a.op["origin"]["steps"][0];
+        assert_eq!((&step["inputs"], &step["unlisted"]), (&serde_json::json!([]), &serde_json::json!(true)), "{build}: {}", a.op);
     }
 }
 
@@ -3574,7 +3579,9 @@ fn made(a: &Answer) -> String {
     };
     let starts = |l: &String| [" was computed from ", " parsed from the text ", " is the low byte of "].iter().any(|w| l.contains(w));
     let goes_on = |l: &String| ["retrace:   last write", "retrace:   copied by", "retrace:   no earlier", "retrace:   ask: ", "retrace:   could not"].iter().any(|w| l.starts_with(w));
-    a.text.iter().skip_while(|l| !starts(l)).take_while(|l| !goes_on(l)).filter(|l| !l.starts_with("retrace:     in ")).map(plain).collect::<Vec<_>>().join("\n")
+    // Where no number is said to have gone in, the statement of the line is all there is.
+    let first = a.text.iter().position(starts).or_else(|| a.text.iter().position(|l| l.contains(" was computed at "))).unwrap_or(a.text.len());
+    a.text[first..].iter().take_while(|l| !goes_on(l)).filter(|l| !l.starts_with("retrace:     in ")).map(plain).collect::<Vec<_>>().join("\n")
 }
 
 /// `reads` of a member of a C bitfield, whose word can be named, or of another part of a word that is left open.
@@ -3897,16 +3904,16 @@ fn a_number_whose_first_digits_were_read_before_the_window_is_not_said_in_parts(
 }
 
 /// Text that the code has is read like any other, and beside its numbers the code's others are listed, as there is nothing else. An optimised build has no such list, and
-/// neither build has one of characters.
+/// neither build has one of characters. Where a comparison chose among the numbers, only the line is said.
 #[test]
 fn a_number_of_a_text_in_the_code_is_listed_in_a_build_without_optimisation() {
-    let constants = |value: &str, at: &str| format!("{value} was computed from constants in the code at {at}");
+    let computed = |value: &str, at: &str| format!("{value} was computed at {at}");
     for (mode, listed, optimised) in [
-        ("version", "768 was computed from 2 values at MAJOR:\n3, the value the assert expected, parsed from the text \"3\" (1 byte at 0x)\n0, bits 8 to 31 of 7, parsed from the text \"7\" (1 byte at 0x)".to_string(), constants("768", "MAJOR")),
-        ("hours", "754 was computed from 3 values at SUM:\n12, parsed from the text \"12\" (2 bytes at 0x)\n34, parsed from the text \"34\" (2 bytes at 0x)\n60, a constant in the code of parsed::clock".to_string(), constants("754", "SUM")),
-        ("dozen", "96 was computed from 2 values at EIGHTFOLD:\n12, parsed from the text \"12\" (2 bytes at 0x)\n8, a constant in the code of parsed::eightfold".to_string(), constants("96", "EIGHTFOLD")),
-        ("color", constants("31", "HEX"), constants("31", "HEX")),
-        ("sum", constants("15", "THREEFOLD"), constants("15", "THREEFOLD")),
+        ("version", "768 was computed from 2 values at MAJOR:\n3, the value the assert expected, parsed from the text \"3\" (1 byte at 0x)\n0, bits 8 to 31 of 7, parsed from the text \"7\" (1 byte at 0x)".to_string(), computed("768", "MAJOR")),
+        ("hours", "754 was computed from 3 values at SUM:\n12, parsed from the text \"12\" (2 bytes at 0x)\n34, parsed from the text \"34\" (2 bytes at 0x)\n60, a constant in the code of parsed::clock".to_string(), computed("754", "SUM")),
+        ("dozen", "96 was computed from 2 values at EIGHTFOLD:\n12, parsed from the text \"12\" (2 bytes at 0x)\n8, a constant in the code of parsed::eightfold".to_string(), computed("96", "EIGHTFOLD")),
+        ("color", "31 was computed from numbers in a text of the code at HEX".to_string(), computed("31", "HEX")),
+        ("sum", computed("15", "THREEFOLD"), computed("15", "THREEFOLD")),
     ] { reads(&[mode], [&listed, &optimised]); }
     // A letter that a function was given is no text, and the list is where the wrong 25 shows.
     let Some(a) = explained_of(retrace_guest::PARSED, &["letter"]) else { return };
@@ -4176,9 +4183,9 @@ fn the_line_of_a_cut_is_said_where_a_function_that_was_given_the_number_whole_ma
 #[test]
 fn a_number_of_the_codes_text_is_listed_with_what_it_was_divided_by() {
     let listed = "12 was computed from 2 values at SEVENTH:\n84, parsed from the text \"84\" (2 bytes at 0x)\n7, a constant in the code of parsed::seventh";
-    reads(&["seventh"], [listed, "12 was computed from constants in the code at SEVENTH"]);
+    reads(&["seventh"], [listed, "12 was computed from numbers in a text of the code at SEVENTH"]);
     let shifted = "8 was computed from 2 values at SHIFTED:\n3, parsed from the text \"3\" (1 byte at 0x)\n1, a constant in the code of parsed::main";
-    reads(&["shifted"], [shifted, "8 was computed from constants in the code at SHIFTED"]);
+    reads(&["shifted"], [shifted, "8 was computed from numbers in a text of the code at SHIFTED"]);
 }
 
 /// A calculation that left the number as it was did not make it, also where it asks for all 8 bytes of a number of which 4 go on: `(n % 1000) as u32` of 12. With a number of the program's
