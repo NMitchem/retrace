@@ -136,6 +136,8 @@ checking too.
 A wrapper such as `cargo test --release` gets much less than a build without optimisation:
 
 - A line is often `near`, and a function can be one of the standard library.
+- `summary` can give a wrong address for the right side of an `assert_eq!` (`assert.right`), where the compiler
+  built that side into the code.
 - A number that the program did have can be `a longer value`: after `let t = a + b; println!("{t}");
   let k = t as u8;`, `explain` says that `k` is the low byte of a longer value and doesn't give `t`. Printing is not
   a proof that all of `t` was used.
@@ -246,11 +248,12 @@ the parent only. A child the program kills (a signal sent to it while it runs) i
 with the signal: `replay` runs it to its last record, and `debug` opens it and says which program killed it
 ([incomplete recordings](walls.md#incomplete-recordings)). A recorded child that closes its stdout gives its parent
 end-of-file only when it exits, and its writes to a pipe whose reader has closed don't fail with `EPIPE` or
-`SIGPIPE`: it runs on. Under plain `retrace record --children`, a child still running when the parent ends leaves
-its status file behind and its recording unrenamed. A recorded child's own children, recorded or not, write no
-crash report when they crash. A child is recorded only if its file actions touch just descriptors 0, 1 and 2, it
-takes no signal mask or ignored signals from the parent, it isn't put in its own process group, and its program
-path and arguments are UTF-8; otherwise it runs natively. A recording takes at most 32 children. A recorded child
+`SIGPIPE`: it runs on. Under plain `retrace record --children`, a child still running when the parent ends goes on
+recording into its kept file, and the run is reported as not fully recorded. A recorded child's own children,
+recorded or not, write no crash report when they crash. A child is recorded only if its file actions touch just
+descriptors 0, 1 and 2, it takes no signal mask or ignored signals from the parent, it isn't put in its own process
+group, and its program path and arguments are UTF-8; otherwise it runs natively.
+A recording takes at most 32 children. A recorded child
 starts about 0.3 s slower and runs slower, so a parent's timeout around it can fire where native would not. A
 `RETRACE_*` variable the parent sets for its child isn't passed to it. A handler in a recorded child for a signal
 sent from outside doesn't run, and its recording ends incomplete. Under `retrace test` the recording runs in its

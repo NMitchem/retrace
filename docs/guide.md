@@ -271,6 +271,10 @@ that came across a connection inside the program (below). Bytes from another pro
 `f401000000000000` is 500 and `6300000000000000` is 99. A command that fails prints
 `{"command":…,"ok":false,"error":"…"}` and retrace exits 5.
 
+Where one instruction of an optimised build wrote the watched bytes and others beside them, the line may be a
+neighbour's. The answer then has `line_shared: true` and `store`, the `address` and `size` of everything that
+instruction wrote.
+
 ### Which thread?
 
 `inventory`, the second example Homebrew installs, receives a delivery on a worker thread. Its test
@@ -333,13 +337,13 @@ the last write to the left operand, with its function, file and line, thread, th
 callers. An `ask:` line gives the command to go further, and names the recording. Explaining has 60 s by the clock,
 not counting time the Mac sleeps (`RETRACE_EXPLAIN_SECS`): past 5 s one line says retrace is still looking, and at
 the limit the lines it has are printed with `no explanation within 60 s`. Where that was a run of several tests,
-the line names a failing one to run by itself. If the left operand is a getter's result or was moved, explain
-follows it to the field or the copy's source and names the store that wrote that. If the operand is a string (a
-response body asserted as a `&str` or `String`), explain follows its first byte that differs from the other side,
-and names that byte's index in a `left is a string` line. Every copy the program's own code made along the way is
-listed as `copied by`, in the order the chase met them, with the connections it crossed; a dependency's copies are
-not. In `--json` they are `origin.copies` and the byte is `string` in the operand. Where the value was computed,
-`explain` goes on to what it was computed from
+the line names a failing one to run by itself. Started by hand, `retrace debug --script explain` has no time limit.
+If the left operand is a getter's result or was moved, explain follows it to the field or the copy's source and
+names the store that wrote that. If the operand is a string (a response body asserted as a `&str` or `String`),
+explain follows its first byte that differs from the other side, and names that byte's index in a `left is a
+string` line. Every copy the program's own code made along the way is listed as `copied by`, in the order the chase
+met them, with the connections it crossed; a dependency's copies are not. In `--json` they are `origin.copies` and
+the byte is `string` in the operand. Where the value was computed, `explain` goes on to what it was computed from
 ([Reading what `explain` says](#reading-what-explain-says)).
 
 Then retrace runs the binary again natively and prints one of two lines. `retrace: a native run fails too
@@ -508,6 +512,20 @@ function that was inlined.
 
 `explain` follows how a value was calculated and copied, not why it was chosen. A comparison, a `match` or an index
 that picked the wrong number is not named as the cause.
+
+**In `--json`** the answer is one object, and for an `assert_eq!` the chase is in `panics[].operand.origin`:
+
+- `steps` is what is told after the first writes, newest first. Each has a `kind`: `crossing` (into another program),
+  `computed`, `parsed`, `formatted`, `constant`, `table` or `part` (some bits of a longer number). All but
+  `crossing` have `position`, `thread` and `lines` (`file`, `line`, and `near` in optimised code), and most have the
+  `value`; a `parsed` step has the `text`. A `computed` step has `inputs`, the numbers that went in, `unlisted`
+  where not all of them are listed, and `unlisted_constants` where it came from constants in the code. A `part`
+  step can have `cut_before_or_when`, which isn't in `lines`.
+- `bits`, `bits_before` and `bits_after` stand in a `last_write` that wrote a longer value.
+- `stopped` is the reason the chase ended, and `stopped_at` the place, where the reason has one.
+- **After a crossing, `origin.last_write` is in another recording**, the one its `recording` field names, and so is
+  any step, copy or `stopped_at` that has a `recording` field. Open that file before you `goto` their `position`.
+  `operand.last_write` stays in the recording you opened.
 
 ## Debugging the same way in lldb
 
