@@ -68,6 +68,9 @@ checking too.
   unsigned 4-byte reading: `-75 is the low 2 bytes of 4294967221`.
 - **A sign that a later line gave can be said at the line of the sum.** After `int t = a + b;` and
   `int8_t c = (int8_t)t;`, with 200 and 37, the first line is said to give -19 where the program had 237.
+- **A subtraction can be compiled as an addition of another number**, and that one is then listed. Of a `u16`,
+  `n - 32_769` with `n` at 60000 lists `32767, a constant in the code`, beside a sum of 92767 that the program never
+  had.
 - A saturating sum that ended at the largest number of its type (255, 65535) can call that number a constant.
 - A number built with `u32::from_le_bytes` is listed as one number in a sum, not as its bytes.
 - A struct of two members, one of them 0, that was taken as one 8-byte number can show its other member as a third
@@ -99,6 +102,8 @@ checking too.
 - In optimised code, when a later line masks a sum, the numbers of the sum can be listed at the line of the mask.
 - In optimised code, where several functions wrote parts of one value, not every writer is named, and the first one
   named can be a neighbour's that wrote the whole word back.
+- **Where one `writev` sends the middle byte of a number from another place than the bytes beside it**, the number
+  is followed as one, and the line named for it can be wrong: it is the writer of the other bytes.
 - `#[inline(always)]` functions are inlined without optimisation too, so the line can be that of the call.
 - A statement over several lines gets one of them, not always the first. A cast inside a macro has the macro's line.
 - A cast of a number that a function returned as part of a struct or a tuple gets no line.
