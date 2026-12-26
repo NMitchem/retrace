@@ -420,7 +420,8 @@ retrace:   ask: retrace debug t.shop.bin.child-47543.retrace --script 'goto 422 
 Line 7 of the other program is `status += 1;`.
 
 Check a number named as `the low bytes of N` against the source: the line and the numbers that went in can be
-trusted more. In an optimised build the line needs checking too.
+trusted more. In an optimised build the line needs checking too
+([what `explain` can't tell you](limits.md#what-explain-cant-tell-you)).
 
 **What to do with an answer.** Open the lines it names and check them against what you expect there. The last
 `ask:` line takes you to the step it ended on. An answer can be incomplete, and in a few cases wrong
