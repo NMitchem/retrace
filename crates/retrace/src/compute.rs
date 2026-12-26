@@ -1689,7 +1689,7 @@ impl Exec {
         if f.what != What::Number || !s.turned.is_empty() { return Ok(None); }
         let mut found: Option<(usize, Place, Word)> = None;
         for take in s.trace.taken.iter().filter(|take| after.is_none_or(|after| take.at > after)) {
-            if !self.takes_bits_out(w, w.k(take.at)) { continue; }
+            if !self.takes_bits_out(w, w.k(take.at)) || after.is_some() && cuts::is_of_a_turn(&w.steps, take.at) { continue; }
             if let Some((i, ..)) = &found { if !self.on_one_line(w, *i, take.at)? { break; } }
             let bits = Bits::of(take.bits);
             let Some((of, all)) = take.of(&w.steps).and_then(|of| { let all = made::le(&of)?; Some((of, all)) }) else { continue };

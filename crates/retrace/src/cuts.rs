@@ -1137,6 +1137,12 @@ pub fn ends_a_turn(steps: &[Step], j: usize) -> bool {
     turns_a_load(steps, k).map_or(nothing_else, |(_, bits)| bits == run.len && bits + run.first == 8 * width_of(steps[k].word) as u32)
 }
 
+/// Whether step `j` is the shift that puts a port's two bytes back in their place after a `rev` of 4 bytes, also where the register held more than the port above them. Any other shift after a `rev`
+/// is the program's own: `u32::from_be(c) >> 24`.
+pub fn is_of_a_turn(steps: &[Step], j: usize) -> bool {
+    crate::bits::taken(steps[j].word, steps[j].nzcv, &steps[j].x).filter(|run| run.first == 16 && run.len == 16).and_then(|run| wrote(steps, j, run.reg)).is_some_and(|k| turns_round(steps[k].word))
+}
+
 /// How many bits the load at step `k` read into `reg`, if it did.
 fn read_bits(steps: &[Step], k: usize, reg: u8) -> Option<u32> {
     match decode(steps[k].word) {
@@ -1676,6 +1682,11 @@ mod tests {
         assert!(ends_a_turn(&of_a_parameter, shift(&of_a_parameter)));
         let of_four = win(&[(0x5ac0_0828, Some((8, 0x5334_0300))), (0x5310_7d09, Some((9, 0x5334)))]);
         assert!(!ends_a_turn(&of_four, shift(&of_four)));
+        // What it takes there lay in turned bytes all the same: 70021, handed over as a port, has a 1 above the port's two bytes.
+        assert!(is_of_a_turn(&of_four, shift(&of_four)) && !is_of_a_turn(&plain, shift(&plain)));
+        // rev w8, w1; lsr w9, w8, #24: the highest byte of a number of four, which the program took.
+        let highest = win(&[(0x5ac0_0828, Some((8, 0x5334_0300))), (0x5318_7d09, Some((9, 0x53)))]);
+        assert!(!is_of_a_turn(&highest, highest.iter().position(|s| s.word == 0x5318_7d09).unwrap()));
         let round = |w: &[Step], stored| is_round(w, &trace_bits(w, w.len() - 1, 9, 0xffff), stored);
         let (loaded, calculated) = (back(0x7940_00e8, 0x8511, 0x1185_0000), win(&[(0x7940_00e8, Some((8, 0x8511))), (0x5ac0_0908, Some((8, 0x1185_0000))), (0x5310_7d08, Some((8, 0x1185))), (0x1100_0509, Some((9, 0x1186)))]));
         assert_eq!([round(&of_a_parameter, false), round(&loaded, false), round(&loaded, true), round(&calculated, true)], [true, false, true, false]);
