@@ -219,11 +219,10 @@ fn in_build(build: &str, said: &str, words: &str) -> String {
 }
 fn steps_in<const N: usize>(build: &str, steps: [&str; N]) -> [String; N] { steps.map(|step| in_build(build, step, "constants")) }
 
-/// That the answer ends with these statements, and has no others between them. One that only says where a number was computed counts where the row asks for such a one.
+/// That the answer ends with these statements, and has no others between them.
 fn ends_with(a: &Answer, build: &str, said: &[Said]) {
-    let bare = said.iter().any(|(start, _)| in_build(build, start, "").ends_with(" was computed"));
     let is = |l: &&String| l.starts_with("retrace:   last write: ") || l.starts_with("retrace:   could not ") || l.starts_with("retrace:   ") && !l.starts_with("retrace:    ") && !l.starts_with("retrace:   left ")
-        && ([" was computed from ", " is a constant", " is bits ", " is bit ", " is the low "].iter().any(|w| l.contains(w)) || bare && l.contains(" was computed at "));
+        && [" was computed from ", " was computed at ", " is a constant", " is bits ", " is bit ", " is the low "].iter().any(|w| l.contains(w));
     let all: Vec<&String> = a.text.iter().filter(is).collect();
     assert!(all.len() >= said.len(), "{build}: {}", a.text());
     for (l, (start, at)) in all[all.len() - said.len()..].iter().zip(said) {
@@ -1262,8 +1261,11 @@ fn a_sum_over_an_array_in_the_code_is_made_of_its_numbers() {
     assert_eq!((a.steps(), a.lines_of_steps()), (vec!["computed 3900 from 2, 450, 3, 1000".into()], vec![vec![marker_line(CUTS, "COST")]]), "{}", a.text());
     let Some(a) = explained(retrace_guest::CUTS_O, "cost") else { return };
     assert_eq!(a.steps(), ["constant 3900"], "{}", a.text());
-    for mode in ["total", "hidden"] { listed(mode, "computed 156[ from 30, 41, 85|]", "TOTAL"); }
-    listed("mean", "computed 5[ from 3, 3, 4, 8|]", "MEAN");
+    for (mode, step, line, said) in [("total", "computed 156[ from 30, 41, 85|]", "TOTAL", "156 was computed at "), ("hidden", "computed 156[ from 30, 41, 85|]", "TOTAL", "156 was computed at "),
+                                     ("mean", "computed 5[ from 3, 3, 4, 8|]", "MEAN", "5 was computed at ")] {
+        // The step of an optimised build has the same words where a text of the code had the numbers.
+        for (build, a) in listed(mode, step, line) { assert!(build == "debug" || a.text().contains(said), "{mode} {build}: {}", a.text()); }
+    }
 }
 
 /// What an instruction adds is in no list, and one that ran four times added 4: a list of the 0 that it was added to was no answer. A list of constants is given only
@@ -3578,11 +3580,9 @@ fn made(a: &Answer) -> String {
             _ => words,
         }
     };
-    let starts = |l: &String| [" was computed from ", " parsed from the text ", " is the low byte of "].iter().any(|w| l.contains(w));
+    let starts = |l: &String| [" was computed from ", " was computed at ", " parsed from the text ", " is the low byte of "].iter().any(|w| l.contains(w));
     let goes_on = |l: &String| ["retrace:   last write", "retrace:   copied by", "retrace:   no earlier", "retrace:   ask: ", "retrace:   could not"].iter().any(|w| l.starts_with(w));
-    // Where no number is said to have gone in, the statement of the line is all there is.
-    let first = a.text.iter().position(starts).or_else(|| a.text.iter().position(|l| l.contains(" was computed at "))).unwrap_or(a.text.len());
-    a.text[first..].iter().take_while(|l| !goes_on(l)).filter(|l| !l.starts_with("retrace:     in ")).map(plain).collect::<Vec<_>>().join("\n")
+    a.text.iter().skip_while(|l| !starts(l)).take_while(|l| !goes_on(l)).filter(|l| !l.starts_with("retrace:     in ")).map(plain).collect::<Vec<_>>().join("\n")
 }
 
 /// `reads` of a member of a C bitfield, whose word can be named, or of another part of a word that is left open.
