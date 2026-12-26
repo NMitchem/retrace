@@ -68,9 +68,27 @@ pub(crate) struct Followed {
     /// A number of a text, or what one was computed from, whose size neither a type nor the formatter's code said: the bytes are those that a load read, and
     /// some of them can be another value's.
     of_text: bool,
+    /// How many bits its type has, by the name of the assert's function, where its bytes go by the value. Only the sentences ask it.
+    typed: Option<u32>,
 }
 
+/// `bytes`, the word that a load read from `at`, as a number below 0 where an instruction took all of it for a number with a sign, as `sxth` does after an `ldrh`. `None` where none did, or it isn't below 0.
+fn signed_there(signs: &slice::Signs, at: &Input, bytes: &[u8]) -> Option<String> {
+    let width = 8 * bytes.len() as u32;
+    let below = matches!(width, 8 | 16 | 32 | 64) && bytes.last().is_some_and(|&top| top >= 0x80);
+    (below && signs.sign_width(at.at, &slice::Whence::Memory(slice::bits_of(at))) == Some(width)).then(|| made::show(bytes, Some(true), false, false))
+}
+
+/// `word` with the value that `told` has for it, where it has one.
+fn with_sign(word: Word, told: &Option<String>) -> Word { match told { Some(value) => Word { value: value.clone(), ..word }, None => word } }
+
 impl Followed {
+    /// The assert's own value, of a type of `bytes` bytes where its function's name says one.
+    pub(super) fn of_a_type_of(self, bytes: Option<u64>) -> Self { Followed { typed: bytes.map(|bytes| 8 * bytes as u32), ..self } }
+
+    /// `word`, with no more of its bits than the value's type has: what lies above them is a neighbour's.
+    fn no_wider(&self, word: &Word) -> Word { Word { bits: Bits { width: word.bits.width.min(self.typed.unwrap_or(u32::MAX)), ..word.bits }, ..word.clone() } }
+
     /// The left operand of an assert, `bytes` of the type `ty`, whose message shows both sides.
     pub(super) fn operand(ty: &str, bytes: Vec<u8>, message: Option<&str>) -> Self {
         let (signed, what) = match ty.trim() {
@@ -80,7 +98,7 @@ impl Followed {
         let integer = matches!(ty.trim().as_bytes(), [b'i' | b'u', rest @ ..] if rest == b"size" || rest.iter().all(u8::is_ascii_digit));
         let shown = if integer || what == What::Float { made::show(&bytes, signed, what == What::Float, false) } else { crate::explain::decode_value(&bytes, ty).unwrap_or_default() };
         let expected = message.filter(|_| integer).and_then(crate::explain::right_value).filter(|e| Num::read(&bytes, signed) != Some(*e));
-        Followed { bytes, cut: None, shown, ty: ty.to_string(), signed, what, expected, most: None, guessed: false, round: false, sign: None, of_text: false }
+        Followed { bytes, cut: None, shown, ty: ty.to_string(), signed, what, expected, most: None, guessed: false, round: false, sign: None, of_text: false, typed: None }
     }
 
     /// The same number, where its type is not known and its bytes are the fewest that hold it.
@@ -102,7 +120,7 @@ impl Followed {
     }
 
     fn byte(b: u8, digit: Option<(Num, u32)>) -> Self {
-        Followed { bytes: vec![b], cut: None, shown: made::show(&[b], None, false, true), ty: "u8".into(), signed: None, what: What::Text { digit }, expected: None, most: None, guessed: false, round: false, sign: None, of_text: false }
+        Followed { bytes: vec![b], cut: None, shown: made::show(&[b], None, false, true), ty: "u8".into(), signed: None, what: What::Text { digit }, expected: None, most: None, guessed: false, round: false, sign: None, of_text: false, typed: None }
     }
 
     /// The number after its sign, which `sign` said where to find.
@@ -116,7 +134,7 @@ impl Followed {
 
     /// The value in `bytes`, an input's or a constant's.
     fn number(bytes: Vec<u8>, signed: Option<bool>, float: bool) -> Self {
-        let mut f = Followed { shown: made::show(&bytes, signed, float, false), bytes, cut: None, ty: String::new(), signed, what: if float { What::Float } else { What::Number }, expected: None, most: None, guessed: false, round: false, sign: None, of_text: false };
+        let mut f = Followed { shown: made::show(&bytes, signed, float, false), bytes, cut: None, ty: String::new(), signed, what: if float { What::Float } else { What::Number }, expected: None, most: None, guessed: false, round: false, sign: None, of_text: false, typed: None };
         f.ty = f.type_of(f.bytes.len());
         f
     }
@@ -164,8 +182,8 @@ impl Followed {
     /// The bytes that are followed, as they lie in memory, and which of their bits.
     pub(super) fn bytes(&self) -> Kept<'_> {
         match &self.cut {
-            Some((there, bits)) => Kept { cut: Some(*bits), ..Kept::from(there.as_slice()) },
-            None => Kept { of_text: self.of_text.then_some(self.signed == Some(true)), plain: self.what == What::Number && self.signed == Some(false), below: self.what == What::Number && self.is_below(), ..Kept::from(self.bytes.as_slice()) },
+            Some((there, bits)) => Kept { cut: Some(*bits), typed: self.typed, ..Kept::from(there.as_slice()) },
+            None => Kept { of_text: self.of_text.then_some(self.signed == Some(true)), plain: self.what == What::Number && self.signed == Some(false), below: self.what == What::Number && self.is_below(), typed: self.typed, ..Kept::from(self.bytes.as_slice()) },
         }
     }
 
@@ -186,8 +204,8 @@ impl Followed {
     /// How it is said to be some bits of `of`: with its sign alone where it has more bits than those, as the step that took them out filled the others with it.
     fn as_part(&self, of: &Word) -> &str { if of.bits.width < self.width() { self.as_below() } else { &self.shown } }
 
-    /// Whether `word`, a constant of the code's that it is a part of, is to be named: it can't be two numbers, or it is what the assert expected.
-    fn is_of_one(&self, word: &Word) -> bool { !word.can_be_two() || !self.is_text() && self.expected.is_some_and(|e| e.is_shown(&word.value)) }
+    /// Whether `word`, a constant of the code's that it is a part of, is to be named: it can't be two numbers.
+    fn is_of_one(&self, word: &Word) -> bool { !word.can_be_two() }
 
     /// How many bits it has.
     fn width(&self) -> u32 { self.cut.as_ref().map_or(8 * self.bytes.len() as u32, |(_, bits)| bits.width) }
@@ -421,6 +439,14 @@ impl Settled {
         self.words.retain(|(source, _)| *source != Source::Memory(*input));
     }
 
+    /// `more`, which lies in the bytes `there`, is an input of its own after `input`.
+    fn put_after(&mut self, input: &Input, more: Input, there: Vec<u8>) {
+        let Some(n) = self.inputs.iter().position(|(i, _)| i == input) else { return };
+        self.inputs.insert(n + 1, (more, there.clone()));
+        self.there.insert(n + 1, there);
+        for list in [&mut self.trace.inputs, &mut self.through] { list.push(more); }
+    }
+
     /// The input is a part of another one, and is not listed by itself.
     fn leave_out(&mut self, input: &Input) {
         let Some(n) = self.inputs.iter().position(|(i, _)| i == input) else { return };
@@ -501,6 +527,9 @@ impl Settled {
 
     /// Whether `given` is a part of a constant or of a word in memory that can be several numbers, which is not named then.
     fn is_of_several(&self, given: &Given) -> bool { self.several.contains(&given.source) || matches!(given.source, Source::Constant { .. }) && self.word(given).is_some_and(Word::can_be_two) }
+
+    /// Whether `given` is all that a load read of memory, an integer that no longer number is known of.
+    fn is_held(&self, given: &Given) -> bool { matches!(given.source, Source::Memory(i) if i.cut.is_none() && !i.float) && self.word(given).is_none() && !given.shown.starts_with('\'') }
 
     /// What a memory input or a constant is known by.
     fn origin(&self, steps: &[Step], given: &Given) -> slice::Whence {
@@ -606,8 +635,6 @@ impl Settled {
     fn operands(&self, steps: &[Step], made: Made, f: &Followed) -> Made {
         let signs = slice::Signs::of(steps, &self.trace);
         let shown = |g: Given| match g.source {
-            // Its sign is the expected number's.
-            _ if g.expected => g,
             Source::Memory(input) if self.number(&input).is_some() => {
                 // How many bytes it has, where the type is asked for them.
                 let asked = std::cell::Cell::new(0);
@@ -631,7 +658,10 @@ impl Settled {
                 let told = signs.signed_in(at, &self.origin(steps, &g), all, false);
                 // `mov w8, #236` is -20 where it is taken for a byte with a sign.
                 if let Some(width) = signs.sign_width(at, &self.origin(steps, &g)).filter(|&width| width < all && value >> (width - 1) == 1) {
-                    return Given { shown: made::show(&(value | !low(width)).to_le_bytes()[..g.bytes.len()], Some(true), false, false), ..g };
+                    let shown = made::show(&(value | !low(width)).to_le_bytes()[..g.bytes.len()], Some(true), false, false);
+                    // Its bits are those of the width that the sign was read in: what a step had of it is held against them.
+                    let bytes = if width.is_multiple_of(8) { g.bytes[..width as usize / 8].to_vec() } else { g.bytes.clone() };
+                    return Given { shown, bytes, ..g };
                 }
                 // The code has an i16 of -29006 as 36530, and that can be what the program has: it is as wide as the number that was made of it, or as what went on of it.
                 let short = |own: u32| matches!(own, 8 | 16 | 32) && own < all && value >> (own - 1) == 1;
@@ -872,9 +902,18 @@ impl Home {
 }
 
 impl Place {
-    /// ` at FILE:LINE`, or ` in F` where the program has no line.
+    /// ` at FILE:LINE`, ` near FILE:LINE` in optimised code, or ` in F` where the program has no line.
     fn at(&self) -> String {
-        match self.line.as_ref().and_then(crate::explain::frame_loc) { Some(at) => format!(" at {at}"), None if self.nearest.is_empty() => String::new(), None => format!(" in {}", self.nearest) }
+        match self.line.as_ref().and_then(at_or_near) { Some(at) => at, None if self.nearest.is_empty() => String::new(), None => format!(" in {}", self.nearest) }
+    }
+
+    /// Whether its line is one of optimised code.
+    fn is_near(&self) -> bool { self.line.as_ref().is_some_and(is_near) }
+
+    /// Whether another one is on the same line of the program, `near` it or `at` it, or in the same function where neither has one.
+    fn is_beside(&self, other: &Place) -> bool {
+        let line = |p: &Place| p.line.as_ref().and_then(crate::explain::frame_loc);
+        line(self) == line(other) && (line(self).is_some() || self.nearest == other.nearest)
     }
 
     /// The place of a step that isn't known, which was after the one at `k`.
@@ -882,10 +921,9 @@ impl Place {
 
     /// ` in F`, F the instruction's own function, and how the program got there. `what` is the words before F.
     fn within(&self, what: &str) -> String {
-        let at = self.line.as_ref().and_then(crate::explain::frame_loc);
-        match (at, self.own) {
-            (Some(at), true) => format!(" {what} {} at {at}", self.function),
-            (Some(at), false) => format!(" {what} {}, called from {} at {at}", self.function, self.nearest),
+        match (self.line.as_ref().and_then(at_or_near), self.own) {
+            (Some(at), true) => format!(" {what} {}{at}", self.function),
+            (Some(at), false) => format!(" {what} {}, called from {}{at}", self.function, self.nearest),
             (None, _) => format!(" {what} {}", self.function),
         }
     }
@@ -1017,13 +1055,14 @@ fn of_a_word(word: Option<&Word>, named: bool) -> Vec<(&'static str, J)> {
     [("of", J::Obj(value_of(&word.value).into_iter().filter(|_| named).chain([("size", J::UInt(word.size))]).collect()))].into_iter().chain(bits).collect()
 }
 
-/// That a value was taken out of a word, as text and as a step of the JSON, to be said now or when the word is named. `right`: the word is what the assert expected, so that
-/// is where the number went wrong. `longer`: the text and the step where the word may have been no number, if a line is known.
-pub(super) struct Taken { text: String, step: J, longer: Option<(String, J)>, ask: (Rc<Path>, (u64, u64)), thread: u32, named: (String, String, u32), size: u64, right: bool, known: bool,
+/// That a value was taken out of a word, as text and as a step of the JSON, to be said now or when the word is named. `longer`: the text and the step where the word may have been no number, if a line is known.
+pub(super) struct Taken { text: String, step: J, longer: Option<(String, J)>, ask: (Rc<Path>, (u64, u64)), thread: u32, named: (String, String, u32), size: u64, known: bool,
     /// Whether the step took the part out of a parameter of its function, which takes no short number: its line is that of a cut, whatever the register had above the part.
     cut: bool, masked: bool,
     /// Whether it says a line.
-    lined: bool }
+    lined: bool,
+    /// Whether a line it says is one of optimised code, and whether what that means was said.
+    near: (bool, Rc<Cell<bool>>) }
 
 impl Taken {
     /// The part, the word, and the bit of the word that the part starts at.
@@ -1034,13 +1073,13 @@ impl Taken {
     pub(super) fn is_known(&self) -> bool { self.known }
     /// Says where the word was read, where no line is known that cut it. The step's `lines` are those that made its value, and this one is none.
     fn read_at(&mut self, at: &Place) {
-        if self.lined || self.right || self.text.contains('\n') { return; }
+        if self.lined || self.text.contains('\n') { return; }
         self.text = format!("{},{}", self.text, at.within("read in"));
+        self.near.0 |= at.is_near();
         if let J::Obj(fields) = &mut self.step { fields.extend(at.line.iter().map(|line| ("read_at", line.clone()))); }
     }
-    /// The same sentence of a longer value, where the word is `v`, which is no number of the program's, or some whole bytes of that; `None` where no line is known. As it is, where it is another one, or
-    /// the one that the assert expected.
-    pub(super) fn not_of(self, v: u64) -> Option<Taken> { if self.right || !self.is_of(v) { Some(self) } else { self.of_longer() } }
+    /// The same sentence of a longer value, where the word is `v`, which is no number of the program's, or some whole bytes of that; `None` where no line is known. As it is, where it is another one.
+    pub(super) fn not_of(self, v: u64) -> Option<Taken> { if !self.is_of(v) { Some(self) } else { self.of_longer() } }
     /// Whether its word is `v`, or some whole bytes of that.
     fn is_of(&self, v: u64) -> bool { [1, 2, 4, 8].iter().any(|size| (0..=8 - size).any(|from| same_bits(&self.named.1, &(v >> (8 * from) & low(8 * size)).to_string()))) }
     /// Whether its word is a number of so many bits, with its sign or without.
@@ -1052,12 +1091,12 @@ impl Taken {
         Some(Taken { text, step, longer: None, known: false, ..self })
     }
     /// The same whatever the word is, where the line is that of a cut in the source.
-    pub(super) fn of_a_cut(self) -> Option<Taken> { if self.cut && !self.right { self.of_longer() } else { None } }
+    pub(super) fn of_a_cut(self) -> Option<Taken> { if self.cut { self.of_longer() } else { None } }
     /// The same where `v` is one number of the program's: as it is, if that is the word, with its sign or without. Half of a number is none.
     pub(super) fn of_one(self, v: u64) -> Option<Taken> { if same_bits(&self.named.1, &v.to_string()) { Some(if is_in_doubt(v) { self.in_doubt() } else { self }) } else { self.not_of(v) } }
-    /// The same sentence, where the word may itself be part of a longer number. One that the assert expected was one.
+    /// The same sentence, where the word may itself be part of a longer number.
     fn in_doubt(mut self) -> Taken {
-        if !self.known || self.right || self.text.contains(&may_be_part()) { return self; }
+        if !self.known || self.text.contains(&may_be_part()) { return self; }
         self.text = with_doubt(&self.text, &self.named.1);
         if let J::Obj(fields) = &mut self.step {
             for (name, of) in fields.iter_mut() { if let ("of", J::Obj(of)) = (*name, of) { of.push(("may_be_part", J::Bool(true))); } }
@@ -1091,10 +1130,19 @@ impl Went {
         if slice::gone_back() { self.taken.clear(); }
         for taken in std::mem::take(&mut self.taken) {
             for l in taken.text.lines() { line(out, format_args!("{l}"))?; }
+            say_near(out, taken.near.0, &taken.near.1)?;
             self.steps.push(taken.step);
-            (self.ask, self.thread, self.named, self.known, self.right) = (Some(taken.ask), Some(taken.thread), Some(taken.named), taken.known, taken.right);
-            if self.right { break; }
+            (self.ask, self.thread, self.named, self.known) = (Some(taken.ask), Some(taken.thread), Some(taken.named), taken.known);
         }
+        Ok(())
+    }
+
+    /// Says a line of a longer value that isn't named. Nothing after the sentence changes because of it: what was named before stays named.
+    pub(super) fn say_line<W: Write>(&mut self, taken: Taken, out: &mut W) -> Result<(), String> {
+        let (before, named, known) = (std::mem::take(&mut self.taken), self.named.clone(), self.known);
+        self.taken = vec![taken];
+        self.say_taken(out)?;
+        (self.taken, self.named, self.known) = (before, named, known);
         Ok(())
     }
 }
@@ -1160,6 +1208,7 @@ impl Exec {
                 }
                 let at = self.place(&w, at)?;
                 line(out, format_args!("retrace:   {} was written as text{}", num.text(), at.within("in")))?;
+                say_near(out, at.is_near(), &self.near)?;
                 let lines = at.line.iter().cloned().collect();
                 self.step(went, "formatted", vec![("value", J::Str(num.text()))], &w, &at, lines);
                 let bits = w.steps[next].x[match live.reg { Reg::X(r) => usize::from(r), crate::a64::Reg::V(_) => return Ok(Turn::End) }] >> (8 * live.lo);
@@ -1257,7 +1306,6 @@ impl Exec {
         }
         // Whole bytes that were taken out of a word are not said to be until the word is named.
         if let Some(met) = met { if went.taken.iter().any(|taken| said(Some(taken.named()), met.word, met.size, met.first)) { went.say_taken(out)?; } }
-        if went.right { return Ok(Another::End); }
         let most = f.most;
         f.most = f.most.and(loaded.map(|(_, most)| most));
         // The step that had another number first, after the one that had made it, where that is in this window.
@@ -1294,7 +1342,7 @@ impl Exec {
                 if let (true, Some(left), Some(reg)) = (f.cut.is_none() && 8 * size as u32 > f.width(), slice::result(&w.steps, i), rd) {
                     // All that it made has to be the value: of a longer number, 344 for one, no line made 88 before something cut it.
                     if !f.is_all_of(left & low(all), all) { self.stop(went, MAY_NOT_BE.into(), None, out)?; return Ok(Another::End); }
-                    *f = Followed { shown: f.shown.clone(), expected: f.expected, ..Followed::wide(left & low(8 * size as u32), size, None, f.signed.filter(|&signed| signed || !f.guessed)) };
+                    *f = Followed { shown: f.shown.clone(), expected: f.expected, typed: f.typed, ..Followed::wide(left & low(8 * size as u32), size, None, f.signed.filter(|&signed| signed || !f.guessed)) };
                     return Ok(Another::Of { k: w.k(i + 1), reg, size });
                 }
                 return Ok(Another::None);
@@ -1304,7 +1352,7 @@ impl Exec {
         if met.did == cuts::Did::Changed {
             let cuts::At::Step(i) = met.at else { return Ok(Another::None) };
             // `t & 0xff0` of a `t` that is `s->id * n`: the mask had all that the product left. What the value came from is said by its trace then.
-            if !expected && !self.was_a_number(w, &met, i, f.width())? { return self.past_longer(w, (end, live), f, went, out); }
+            if !self.was_a_number(w, &met, i, f.width())? { return self.past_longer(w, (end, live), i, f, went, out); }
             let before = check::Number::new(met.word, met.bits.min(8 * met.size as u32));
             let did = check::both(check::had(&w.steps, i, before), check::changed(&w.steps, i, before));
             // One that was right is wrong from that step on, whatever later ones made of it.
@@ -1430,8 +1478,8 @@ impl Exec {
         let needed = how == cuts::How::One && !plain && met.first == 0 && cuts::maker(&w.steps, met.from, met.reg, met.bits)
             .is_some_and(|i| 8 * slice::width_of(w.steps[i].word) as u32 == met.bits && cuts::is_with_the_codes(&w.steps, i) && self.was_needed_whole(w, i));
         let proven = match how {
-            // It was said to be a part of this word, which was known to be the program's where it was read. Or the assert expected it.
-            _ if said && went.known || expected || needed || short.is_some() => true,
+            // It was said to be a part of this word, which was known to be the program's where it was read.
+            _ if said && went.known || needed || short.is_some() => true,
             cuts::How::One | cuts::How::Unknown => self.came_alone(w, &met)?,
             _ => true,
         };
@@ -1529,7 +1577,6 @@ impl Exec {
             }
             _ => if let Some(taken) = taken { went.taken = vec![taken]; went.say_taken(out)?; }
         }
-        if went.right { return Ok(Another::End); }
         // The line that calculated the longer number didn't make the bits that a cast took out of it on another one.
         if !proven && met.first == 0 && self.is_of_another_line(w, &met)? {
             self.stop_in_longer(w, Some((met.from, met.reg)), f, went, out)?;
@@ -1542,7 +1589,7 @@ impl Exec {
             let below = f.signed == Some(true) && f.word() >> (f.width() - 1) & 1 == 1;
             if !below && cuts::is_made_in_place(&w.steps, met.from, met.reg, own.mask()) {
                 let part = Input { addr: 0, size: met.size, at: 0, float: false, cut: Some(own) };
-                *f = Followed { expected: f.expected, ..Followed::input(&part, bytes.to_vec(), f.signed.filter(|signed| !signed)) };
+                *f = Followed { expected: f.expected, typed: f.typed, ..Followed::input(&part, bytes.to_vec(), f.signed.filter(|signed| !signed)) };
                 return Ok(on);
             }
             // What made the word is no answer for a number of its own that lay in it, and the other way round.
@@ -1562,7 +1609,7 @@ impl Exec {
                 let positive = met.kept < f.width() && f.word() >> (met.kept - 1) == 1;
                 let next = lowest(met.kept, if positive { Some(false) } else { f.signed });
                 // One that is said both ways stays so.
-                *f = Followed { expected: f.expected, ..if f.is_both() && next.cut.is_none() { next.untold() } else { next } };
+                *f = Followed { expected: f.expected, typed: f.typed, ..if f.is_both() && next.cut.is_none() { next.untold() } else { next } };
             }
             // What was cut out of the word has got its sign after that, or by its type. It says nothing of what the word was made of: the lowest byte of an i32 of 156 is no -100.
             (f.most, f.signed) = (None, f.signed.filter(|signed| !signed));
@@ -1611,6 +1658,35 @@ impl Exec {
         had && self.optimised(step.pc) != Some(false) && self.returns(step.pc) != crate::source::Returned::Widened
     }
 
+    /// Whether step `k`, in code known to be unoptimised, took bits down out of its register as only a line of the program does there: a shift, or a mask that is no type's.
+    fn takes_bits_out(&self, w: &Window, k: u64) -> bool {
+        let Some(i) = k.checked_sub(w.k0).map(|i| i as usize).filter(|&i| i < w.steps.len()) else { return false };
+        let step = &w.steps[i];
+        self.optimised(step.pc) == Some(false) && !cuts::divides(step.word) && !cuts::ends_a_turn(&w.steps, i) && !cuts::is_of_a_product(&w.steps, i) && !cuts::lays_out(&w.steps, i)
+            && crate::bits::taken(step.word, step.nzcv, &step.x).is_some_and(|run| run.first > 0 || !matches!(run.len, 1 | 8 | 16 | 32))
+    }
+
+    /// The step nearest to the value that took it out of a register with other numbers beside it, of a longer value. `None` where the word is said with its number below, or no line is known.
+    fn taken_out_of_several(&mut self, w: &Window, s: &Settled, f: &Followed) -> Result<Option<Taken>, String> {
+        if f.what != What::Number || !s.turned.is_empty() { return Ok(None); }
+        for take in &s.trace.taken {
+            if !self.takes_bits_out(w, w.k(take.at)) { continue; }
+            let bits = Bits::of(take.bits);
+            let Some((of, all)) = take.of(&w.steps).and_then(|of| { let all = made::le(&of)?; Some((of, all)) }) else { continue };
+            let own = check::Number::new(f.word(), f.width().min(bits.width));
+            let whole = f.word() & !low(bits.width) == 0 || f.is_below();
+            if !whole || !check::part_of(own, check::Number::new(all, 8 * of.len() as u32), bits.first) { continue; }
+            // That word is said below, or was one number.
+            if s.words.iter().any(|(_, word)| word.all == all) || s.numbers.iter().filter_map(Number::part).any(|word| word.all == all) { return Ok(None); }
+            if self.is_one((w.n, w.k0, &w.steps), (take.at, take.reg), (take.bits, low(8 * of.len() as u32)), false)? { return Ok(None); }
+            let at = self.place_of_cut(w, take.at)?;
+            if at.line.is_none() { continue; }
+            let Some(word) = f.word_of(&of, bits, false) else { return Ok(None) };
+            return Ok(Some(self.part_at(w.n, w.thread, &at, f, &word, false)));
+        }
+        Ok(None)
+    }
+
     /// Whether the line of the step where `met` was cut is that of a cut in the source, whatever the number was, so that it can wait for the answer to stop (T5-ds): a mask, a field or a shift took bits out, and
     /// not a store, a load, a move or the end of a turn. The lowest 8, 16 or 32 bits can be a short type that is made longer, by its function too; there the function has to have cut a parameter of its own, and
     /// takes no short number. The shift after a product can be a division's.
@@ -1635,7 +1711,8 @@ impl Exec {
         let Some(met) = met.or(waits) else { return Ok(()) };
         let cuts::At::Step(i) = met.at else { return Ok(()) };
         if self.optimised(w.steps[i].pc) == Some(false) || met.first == 0 && self.had_alone(w, i, check::Number::new(f.word(), f.width().min(met.kept)))? { return Ok(()); }
-        if self.only_unpacked(w, i, f)? { return Ok(()); }
+        // `f` has the width of its type here, and a later step can have cut it: of a `u32` of 44 the walk found 8 bits, where `n as u8` had left them of 300.
+        if self.only_unpacked_to(w, i, f, f.width().min(met.kept)) { return Ok(()); }
         let in_c = || stored.and_then(|addr| self.cut_in_c(&w.steps[..=w.at(end)], addr, f.size())) == Some(i);
         let cut = self.is_the_sources_cut(w, &met) || in_c();
         let at = self.place_of_cut(w, i)?;
@@ -1659,11 +1736,13 @@ impl Exec {
         self.wraps_in(steps[i].pc).filter(|&(own, _)| own < bits.min(32) && word & all & !low(own) != 0)
     }
 
-    /// `met` with no more of its word than the type has in which a sum left it, where fewer bits than that are followed, and what the sum left. One that is followed by all of its bits is asked about by itself.
+    /// `met` with no more of its word than the type has in which a sum left it, where fewer bits than that are followed or were kept, and what the sum left. One that is followed by all of its bits is asked about by itself.
     fn in_its_type(&self, w: &Window, met: Option<cuts::Met>, width: u32) -> (Option<cuts::Met>, Option<Short>) {
         let cut = met.filter(|met| matches!(met.did, cuts::Did::Cut(_)) && met.round.is_none());
         let made = cut.and_then(|met| Some((met, cuts::maker(&w.steps, met.from, met.reg, met.bits)?)));
         let Some((met, bits, signed)) = made.and_then(|(met, i)| self.short_of(&w.steps, i, (met.word, met.bits)).map(|(bits, signed)| (met, bits, signed))) else { return (met, None) };
+        // The 2 of `d & 0x0f` is a `u8` and followed by 8 bits, of which the mask kept 4.
+        let width = width.min(met.kept);
         if met.first + width > bits || (met.first, width) == (0, bits) { return (Some(met), None); }
         let own = cuts::Met { word: met.word & low(bits), size: u64::from(bits) / 8, bits, kept: met.kept.min(bits - met.first), ..met };
         (Some(own), Some(Short { signed, left: (met.word, met.bits) }))
@@ -1695,6 +1774,27 @@ impl Exec {
 
     /// Whether step `i` calculated in an `int` or a longer type because C does so, in code that isn't optimised: all that its register has is the number then.
     fn sums_in_ints(&self, w: &Window, i: usize) -> bool { self.optimised(w.steps[i].pc) == Some(false) && self.is_c(w.steps[i].pc) }
+
+    /// Whether the number `n` lay whole in memory where a load read only the bits `had` of it: optimised code loads no more than the calculation needs, 4 bytes of a `u64` for a difference that is cut to them.
+    fn lay_whole(&mut self, w: &Window, trace: &Trace, n: &Number, had: Bits) -> Result<bool, String> {
+        for &i in trace.loads.iter().filter(|&&i| i > n.input.at) {
+            let Some(addr) = crate::a64::effective_address(&decode(w.steps[i].word), &w.steps[i].x) else { continue };
+            if slice::loaded_with(&w.steps[i], addr, 1) != Some((addr, had.bytes())) { continue; }
+            self.reseek(w.n, w.k(i))?;
+            // The rest of it can lie where nothing is readable.
+            if self.sess().read_mem(addr.wrapping_sub(u64::from(had.first / 8)), n.word.len()).is_some_and(|there| there == n.word) { return Ok(true); }
+        }
+        Ok(false)
+    }
+
+    /// How many bits step `i` read of the registers that it calculated with, in code that isn't optimised, where that is known: all of 8 bytes and of an `int` in C, and else those of its type. Of a
+    /// shift that is known only where it is a product of core's.
+    fn bits_read(&self, w: &Window, i: usize) -> Option<u32> {
+        let Step { pc, word, .. } = w.steps[i];
+        if self.optimised(pc) != Some(false) { return None; }
+        if !slice::calculates(word) { return self.wraps_in(pc).map(|(bits, _)| bits); }
+        if slice::width_of(word) == 8 { Some(64) } else if self.is_c(pc) { Some(32) } else { self.type_of_sum(w, i) }
+    }
 
     /// `cuts::are_whole` of what step `i` calculated with. `plain`: in code that isn't optimised.
     fn whole_operands(&self, w: &Window, i: usize, plain: bool, ends: (u32, bool)) -> cuts::Operands {
@@ -1795,7 +1895,6 @@ impl Exec {
             let found = went.masked.take().filter(|found| found.says(&(f.shown.clone(), of.value.clone(), first)) && !(i + 1..w.at(end) + 1).any(|j| keeps_short(&w.steps[j], all, width)));
             went.taken = vec![went.held.take().filter(|_| held).or(found).unwrap_or_else(|| self.part_at(w.n, w.thread, &at, f, &of, true))];
             went.say_taken(out)?;
-            if went.right { return Ok(Another::End); }
         }
         *f = Followed { expected: None, ..Followed::wide(all, size, None, None) };
         // What it was made of can have another type: `5i32.wrapping_sub_unsigned(4_000_000_000)`.
@@ -1860,6 +1959,7 @@ impl Exec {
         // One of a longer value has that as its text.
         let Some((text, step)) = (if held.known { held.longer } else { Some((held.text, held.step)) }) else { return Ok(()) };
         for l in text.lines() { line(out, format_args!("{l}"))?; }
+        say_near(out, held.near.0, &held.near.1)?;
         went.steps.push(step);
         (went.ask, went.thread) = (Some(held.ask), Some(held.thread));
         Ok(())
@@ -1882,7 +1982,8 @@ impl Exec {
         let Some(word) = Word::new(&left.to_le_bytes()[..slice::width_of(w.steps[i].word) as usize], Bits { first: 0, width }, None, false) else { return Ok(()) };
         let at = self.place_of_claim(w, i)?;
         if at.line.is_none() { return Ok(()); }
-        line(out, format_args!("retrace:   {} is {}, computed{} on thread {}, ({}, {})", f.shown, word.said_of_longer(), at.within("in"), w.thread, w.n, at.k))?;
+        line(out, format_args!("retrace:   {} is {}, computed{} on thread {}, ({}, {})", f.shown, f.no_wider(&word).said_of_longer(), at.within("in"), w.thread, w.n, at.k))?;
+        say_near(out, at.is_near(), &self.near)?;
         let lines = at.line.iter().cloned().collect();
         self.step(went, "computed", value_of(&f.shown).into_iter().chain([("inputs", J::Arr(vec![])), ("of_a_longer_value", J::Bool(true))]).collect(), w, &at, lines);
         Ok(())
@@ -2006,9 +2107,14 @@ impl Exec {
 
     /// Whether step `i` only took a member of 4 bytes whole out of its pair (`cuts::took_a_longer_half`), and its function returned that in a type with more bits than `f` has: what cut it comes later. Anywhere else
     /// the line stays, since `let a = (id >> 32) as u8;` leaves no step but the shift.
-    fn only_unpacked(&self, w: &Window, i: usize, f: &Followed) -> Result<bool, String> {
-        Ok(cuts::took_a_longer_half(&w.steps, i, f.word(), f.width()) && cuts::is_returned(&w.steps, i)
-            && matches!(self.returns(w.steps[i].pc), crate::source::Returned::Bits(bits) if bits > f.width()))
+    fn only_unpacked(&self, w: &Window, i: usize, f: &Followed) -> Result<bool, String> { Ok(self.only_unpacked_to(w, i, f, f.width())) }
+
+    /// The same, where only the lowest `width` bits of `f` are known to have come from that step. What the function returned counts in its own type: `(id >> 32) as u16` leaves the
+    /// rest of 65580 above its 44, and nothing after it cut that.
+    fn only_unpacked_to(&self, w: &Window, i: usize, f: &Followed, width: u32) -> bool {
+        let is_other = |bits: u32| slice::result(&w.steps, i).is_some_and(|left| (left ^ f.word()) & low(bits.min(32)) != 0);
+        cuts::took_a_longer_half(&w.steps, i, f.word(), width) && cuts::is_returned(&w.steps, i)
+            && matches!(self.returns(w.steps[i].pc), crate::source::Returned::Bits(bits) if bits > width && is_other(bits))
     }
 
     /// Whether a later step of the line of step `i`, in the same call, left `f` by itself or stored it. Not of a step without a line: two of those are not on one.
@@ -2214,7 +2320,7 @@ impl Exec {
             match slice::words_in(steps, &t, &went, u64::from(named.count_ones().div_ceil(8)), true) { Ok(words) => words, Err(_) => return Ok(false) }
         } else {
             // Where only a part of the word is needed and it has more above that, the number that a calculation made is said only where something shows it to be the program's.
-            if v & named & !needed != 0 && !self.is_shown_whole(steps, &t, (needed, named)) { return Ok(false); }
+            if v & named & !needed != 0 && !self.is_shown_whole(steps, &t, named) { return Ok(false); }
             match self.register_came((n, k0, steps), (at, reg), (needed, named)) {
                 Ok(Came::One) => {
                     // What a store wrote through a pointer in 4 bytes is a number of 4 bytes, whatever it was made of.
@@ -2237,11 +2343,11 @@ impl Exec {
         Ok(true)
     }
 
-    /// Whether the bits `named` that `t` traced, of which only `needed` went on, are shown to be a number of the program's, in optimised code. That calculates with registers that have more than the
+    /// Whether the bits `named` that `t` traced, of which only some went on, are shown to be a number of the program's, in optimised code. That calculates with registers that have more than the
     /// program's numbers (`!b`, `b * 3`, `b ^ c` after `let b = n as u8`), so a kind of step that nobody has thought of says less, and not a number that nobody had. Shown they are where nothing was
     /// calculated, and where all of the result was used, stored or given back. Or by what went in: a division needs all of its
     /// numbers, and the number of a text is one. The 300 of 200 and 100 isn't shown to be one, though it can be: a loop that counts a byte up 100 times is the same `add` (T5-ei).
-    fn is_shown_whole(&self, steps: &[Step], t: &Trace, (needed, named): (u64, u64)) -> bool {
+    fn is_shown_whole(&self, steps: &[Step], t: &Trace, named: u64) -> bool {
         let made: Vec<usize> = t.trail.iter().copied().filter(|&i| !matches!(decode(steps[i].word), Insn::Load { .. } | Insn::Store { .. })).collect();
         // The last step that calculated, and those after it that only moved what it left.
         let Some(at) = made.iter().position(|i| !t.kept.contains(i)) else { return true };
@@ -2299,7 +2405,7 @@ impl Exec {
         }))
     }
 
-    /// The same of a word in memory, as the step at `at` read it. What the kernel or another program put there has no store that says it, and is named as it lay there.
+    /// The same of a word in memory, as the step at `at` read it. What the kernel or another program put there has no store that says it, and is not named.
     fn is_one_there(&mut self, at: (usize, u64), word: slice::Asked) -> Result<bool, String> {
         match self.was_written_as_one(at, (word.addr, word.size), (word.needed, word.named), true) { Err(why) if why.starts_with(super::TOO_FAR) => Ok(false), one => one }
     }
@@ -2414,10 +2520,12 @@ impl Exec {
     }
 
     /// On from a value that was computed from what is not to be named: to the members of that, by its trace. Where the trace reaches nothing, this is all there is to say.
-    fn past_longer<W: Write>(&self, w: &Window, (end, live): (u64, Live), f: &Followed, went: &mut Went, out: &mut W) -> Result<Another, String> {
+    fn past_longer<W: Write>(&mut self, w: &Window, (end, live): (u64, Live), i: usize, f: &Followed, went: &mut Went, out: &mut W) -> Result<Another, String> {
         let t = slice::trace_some(&w.steps, w.at(end), live.reg, f.bits_in(live));
         if !t.inputs.is_empty() || matches!(t.end, End::Window(_)) { return Ok(Another::None); }
-        self.stop(went, format!("{} was computed from {}", f.shown, made::LONGER), None, out)?;
+        // Step `i` took the value out of it: the line stays where the number isn't named.
+        let at = self.place_of_claim(w, i)?;
+        self.stop(went, format!("{} was computed from {}{}", f.shown, made::LONGER, at.at()), Some((w, &at)), out)?;
         Ok(Another::End)
     }
 
@@ -2575,7 +2683,7 @@ impl Exec {
     fn on_its_makers_line(&mut self, w: &Window, met: &cuts::Met, i: usize) -> Result<bool, String> {
         let Some(maker) = cuts::maker(&w.steps, met.from, met.reg, 8 * met.size as u32) else { return Ok(false) };
         let (at, of) = (self.place(w, w.k(i))?, self.place(w, w.k(maker))?);
-        Ok(at.line == of.line && at.nearest == of.nearest)
+        Ok(at.is_beside(&of) && at.nearest == of.nearest)
     }
 
     /// Of the loads that read the value on its way from where it was written (`seen`, the last first), the first in time that left out what `word` had above its `width` bits
@@ -2685,7 +2793,7 @@ impl Exec {
     /// kernel or a constant of the code's, it is one if no other member can have come along (`slice::along`), as all of it is needed then. This is the only place that answers it.
     fn was_one_number(&mut self, at: (usize, u64), lies: (u64, u64), bits: (u64, u64)) -> Result<bool, String> { self.was_written_as_one(at, lies, bits, false) }
 
-    /// `named_by`: for a sentence that names the word (`is_one`). One from the kernel or another program is taken as it lay there then, and one that unoptimised code calculated is one, whatever it was made of.
+    /// `named_by`: for a sentence that names the word (`is_one`). One that unoptimised code calculated is one, whatever it was made of.
     fn was_written_as_one(&mut self, at: (usize, u64), (lo, bytes): (u64, u64), (needed, named): (u64, u64), named_by: bool) -> Result<bool, String> {
         let mut words = vec![(at, slice::Asked { load: 0, addr: lo, size: bytes, needed, named })];
         // 448 + 40 share no bit, as two members do. A sum of code that isn't optimised is one number all the same.
@@ -2706,8 +2814,8 @@ impl Exec {
                 Err(_) => return Ok(false),
             };
             let (Some("store"), Some((n, k)), Some(thread)) = (crate::explain::get_str(&lw, "kind"), position_of(&lw), thread_of(&lw)) else {
-                // What nothing wrote is a constant like those in the code: `{7, 1, 2, 3}` of a static has the bits of one number.
-                if alone || named_by && get_of(&lw, "found") == Some(&J::Bool(true)) { continue; }
+                // What nothing wrote is a constant like those in the code: `{7, 1, 2, 3}` of a static has the bits of one number. So has the head of a file, a length of 12 bits and a version.
+                if alone { continue; }
                 return Ok(false);
             };
             let (mut k0, mut steps) = self.chase_window(n as usize, k, thread)?;
@@ -2824,7 +2932,7 @@ impl Exec {
     /// `wider`, what is left of it after the store that wrote `v` was asked (`Taken::of_one`, `Taken::not_of`). That store can have written another word than the load at `at` read, 700 as a `u64` that was
     /// cut before it went into {700, 5}: it says nothing of the 328380 then, which is asked about by itself. `f` lies at `addr` in it.
     pub(super) fn as_read(&mut self, at: (usize, u64), addr: u64, f: &Followed, v: u64, wider: Taken) -> Result<Option<Taken>, String> {
-        if wider.right || !wider.known || wider.is_of(v) { return Ok(Some(wider)); }
+        if !wider.known || wider.is_of(v) { return Ok(Some(wider)); }
         self.reseek(at.0, at.1)?;
         let thread = self.sess().current_thread();
         let (step, insn) = self.step_here(thread)?;
@@ -2851,34 +2959,34 @@ impl Exec {
         Ok(slice::loaded_with(&Step { word: insn.unwrap_or(0), ..step }, addr, 1).is_some_and(|(_, size)| size < bytes))
     }
 
-    /// `f is the low byte of W, at FILE:LINE`, with its step of the JSON. Where W is the number that the assert expected, f was computed from it there, if the line is known. If not, W is
-    /// said to be that number, and the chase goes on to what made it.
+    /// `f is the low byte of W, at FILE:LINE`, with its step of the JSON. Where W is the number that the assert expected, that is said of it, and the chase goes on to what made it.
     /// Not `proven`: W may have been no number of the program's, and is not said.
     fn part_at(&self, n: usize, thread: u32, at: &Place, f: &Followed, of: &Word, proven: bool) -> Taken {
         let expected = proven && !f.is_text() && f.expected.is_some_and(|e| e.is_shown(&of.value));
-        let right = expected && at.line.is_some();
-        let said = match (right, expected) {
-            (true, _) => format!("was computed from {}, the value the assert expected,", of.value),
-            (_, true) => format!("is {}, the value the assert expected,", of.said()),
-            _ => format!("is {}", if proven { of.said() } else { of.said_of_longer() }),
+        let sized = f.no_wider(of);
+        let said = match expected {
+            true => format!("is {}, the value the assert expected,", sized.said()),
+            false => format!("is {}", if proven { sized.said() } else { sized.said_of_longer() }),
         };
         let under = if at.nearest.is_empty() { String::new() } else { format!("\nretrace:     in {} on thread {thread}, ({n}, {})", at.nearest, at.k) };
         // Its comma is for the place.
         let said = if at.at().is_empty() { said.trim_end_matches(',').to_string() } else { said };
+        // `by` is never a line of optimised code, nor of code that does not say: `cut_by` gives it where the code is known to be unoptimised (`place_of_cut_of`), of the step's own instruction.
+        let near = at.is_near();
         let by = at.by.as_ref().filter(|_| at.line.is_none()).and_then(crate::explain::frame_loc).map(|by| format!(", cut before or when {by} ran")).unwrap_or_default();
         let shown = f.as_part(of);
         let text = format!("retrace:   {shown} {said}{}{by}{under}", at.at());
-        let mut fields = vec![("kind", J::Str(if right { "computed" } else { "part" }.into()))];
+        let mut fields = vec![("kind", J::Str("part".into()))];
         fields.extend(value_of(shown));
-        if right { fields.push(("inputs", J::Arr(vec![J::Obj(value_of(&of.value).into_iter().chain([("expected", J::Bool(true))]).collect())]))); } else if proven { fields.extend(of_word(Some(of))); }
-        if expected && !right { fields.push(("expected", J::Bool(true))); }
+        if proven { fields.extend(of_word(Some(&sized))); }
+        if expected { fields.push(("expected", J::Bool(true))); }
         // Its own field: not the proven line, which `lines` holds.
         fields.extend(at.by.clone().filter(|_| at.line.is_none()).map(|by| ("cut_before_or_when", by)));
         fields.extend(self.whereabouts_of(n, thread, at));
         fields.push(("lines", J::Arr(at.line.iter().cloned().collect())));
-        let longer = Some(()).filter(|_| proven && !right && at.line.is_some()).map(|_| { let t = self.part_at(n, thread, at, f, of, false); (t.text, t.step) });
-        let taken = Taken { text, step: J::Obj(fields), longer, ask: (self.trace.clone(), (n as u64, at.k)), thread, named: (f.shown.clone(), of.value.clone(), of.bits.first), size: of.size, right, known: proven, cut: false, masked: false, lined: at.line.is_some() };
-        if !expected && is_in_doubt(of.all) { taken.in_doubt() } else { taken }
+        let longer = Some(()).filter(|_| proven && at.line.is_some()).map(|_| { let t = self.part_at(n, thread, at, f, of, false); (t.text, t.step) });
+        let taken = Taken { text, step: J::Obj(fields), longer, ask: (self.trace.clone(), (n as u64, at.k)), thread, named: (f.shown.clone(), of.value.clone(), of.bits.first), size: of.size, known: proven, cut: false, masked: false, lined: at.line.is_some(), near: (near, self.near.clone()) };
+        if is_in_doubt(of.all) { taken.in_doubt() } else { taken }
     }
 
     /// The number that a byte is a digit of, and its place in it, by the text around the byte where it lay (`texts_of`).
@@ -2931,6 +3039,25 @@ impl Exec {
     }
 
     /// Say what the settled trace `s` of the value, in a register just before the step at `end`, was made of.
+    /// Says the line that took the value out of several numbers in one register, where no sentence that waits to be said has one: one step gets one sentence.
+    fn say_its_line<W: Write>(&mut self, w: &Window, s: &Settled, f: &Followed, went: &mut Went, out: &mut W) -> Result<(), String> {
+        if went.taken.iter().any(|taken| taken.lined) { return Ok(()); }
+        if let Some(taken) = self.taken_out_of_several(w, s, f)? { went.say_line(taken, out)?; }
+        Ok(())
+    }
+
+    /// `parsed from the text "300" in F at FILE:LINE`, with its step; or, of `computed`, a value that the text's number is only without its minus, that it was computed from the text.
+    #[allow(clippy::too_many_arguments)]
+    fn say_of_the_text<W: Write>(&mut self, w: &Window, at: &Place, (text, addr): (&str, u64), computed: Option<&str>, lines: Vec<J>, went: &mut Went, out: &mut W) -> Result<(), String> {
+        let said = computed.map_or("parsed".into(), |value| format!("{value} was computed"));
+        line(out, format_args!("retrace:   {said} from the text {text:?}{}", at.within("in")))?;
+        say_near(out, at.is_near(), &self.near)?;
+        let mut fields = vec![("text", J::Str(text.to_string())), ("address", hex(addr))];
+        if let Some(value) = computed { fields.extend(value_of(value).into_iter().chain([("inputs", J::Arr(vec![]))])); }
+        self.step(went, if computed.is_some() { "computed" } else { "parsed" }, fields, w, at, lines);
+        Ok(())
+    }
+
     fn tell<W: Write>(&mut self, mut w: Window, end: u64, s: Settled, f: &mut Followed, went: &mut Went, out: &mut W) -> Result<Turn, String> {
         if let Some(i) = s.table { return self.say(&w, w.k(i), "table", s.bases.get(&i), None, false, f, went, out); }
         // What the value was put beside after it had been made is none of its numbers.
@@ -2942,7 +3069,7 @@ impl Exec {
             // What stored them is the answer: each by itself is no number of the program's.
             let bytes: Vec<u8> = s.turned.iter().flat_map(|g| g.bytes.iter().copied()).collect();
             let size = bytes.len() as u64;
-            *f = Followed { bytes, cut: None, round: true, most: None, of_text: false, ty: f.type_of(size as usize), ..f.clone() };
+            *f = Followed { bytes, cut: None, round: true, most: None, of_text: false, typed: None, ty: f.type_of(size as usize), ..f.clone() };
             return Ok(Turn::On { n, k, addr, size });
         }
         let made = if s.turned.is_empty() { s.operands(&w.steps, made, f) } else { Made::Several(s.turned.clone()) };
@@ -3007,8 +3134,7 @@ impl Exec {
         // What a list says that an operand is a part of has to have been one number too: {2025, 4, 11} was read as one word, and is none.
         for given in match &made { Made::From(given) => std::slice::from_ref(given), Made::Several(givens) => &givens[..], _ => &[] } {
             let (Source::Memory(input), Some(word)) = (given.source, s.word(given)) else { continue };
-            let shown = f.expected.is_some_and(|e| e.is_shown(&word.value));
-            if !shown && s.number(&input).is_none() && !self.is_one_word(&w, &input, word)? { s.several.push(given.source); }
+            if s.number(&input).is_none() && !self.is_one_word(&w, &input, word)? { s.several.push(given.source); }
         }
         // Beside memory they are not listed. One that was loaded is not in sight at the line, as the number of an instruction is.
         let unlisted = !f.is_text() && !s.inputs.is_empty() && (s.hidden || !s.loaded.is_empty() && !s.is_of_the_codes_text());
@@ -3018,8 +3144,9 @@ impl Exec {
                 // register's, where it was stored.
                 let k = at.or_else(|| computing.first().or(s.trace.cleared.first()).copied()).map_or(end.min(w.k(w.steps.len() - 1)), |i| w.k(i));
                 let word = s.words.iter().find(|(source, _)| matches!(source, Source::Constant { at: of, .. } if Some(*of) == at)).map(|(_, word)| word);
-                if let Some(word) = word { went.taken = self.taken_out(&w, &s, word, (true, f.is_of_one(word)), f, went.named.as_ref())?; went.say_taken(out)?; }
-                if went.right { return Ok(Turn::End); }
+                if let Some(word) = word { went.taken = self.taken_out(&w, &s, word, (true, f.is_of_one(word)), f, went.named.as_ref())?; }
+                self.say_its_line(&w, &s, f, went, out)?;
+                if word.is_some() { went.say_taken(out)?; }
                 // Of a literal of a SIMD&FP register nothing says how the code has it, and a part that was followed is of the bytes that it was a part of.
                 let literal = at.filter(|&i| slice::literal(&w.steps, &s.trace) == Some(i) && word.is_none());
                 // Nor is it of fewer bytes, which were loaded with their sign: what the code has is then the number with that sign, of which these are some bits.
@@ -3044,8 +3171,9 @@ impl Exec {
                         let at = Place::unknown(w.k(s.trace.passed.last().map_or(input.at, |t| t.at)));
                         if !(was_said && went.known) { went.taken = vec![self.part_at(w.n, w.thread, &at, f, &word, true)]; }
                     }
-                    went.say_taken(out)?;
                 }
+                self.say_its_line(&w, &s, f, went, out)?;
+                if number.part().is_some() { went.say_taken(out)?; }
                 let (end, size) = (w.k(input.at) + 1, number.word.len() as u64);
                 let Some(reg) = slice::destination(w.steps[input.at].word) else { return Ok(Turn::End) };
                 *f = Followed { expected: f.expected.filter(|_| number.part().is_none()), ..Followed::number(number.word.clone(), Some(number.num.neg), false) };
@@ -3054,11 +3182,13 @@ impl Exec {
                 if slice::gone_back() { return self.stop(went, MAY_NOT_BE.into(), None, out); }
                 // The step has the number, and nothing more is known of how.
                 let at = self.place(&w, end - 1)?;
-                line(out, format_args!("retrace:   parsed from the text {:?}{}", number.text, at.within("in")))?;
-                self.step(went, "parsed", vec![("text", J::Str(number.text.clone())), ("address", hex(number.input.addr))], &w, &at, vec![]);
+                self.say_of_the_text(&w, &at, (&number.text, number.input.addr), number.lost_its_minus().then_some(f.shown.as_str()), vec![], went, out)?;
                 Ok(self.on_to_the_text(&w, &number, f, went))
             }
-            Made::Same(input) if s.is_the_codes(&input) => self.say(&w, w.k(input.at), "table", s.bases.get(&input.at), None, false, f, went, out),
+            Made::Same(input) if s.is_the_codes(&input) => {
+                self.say_its_line(&w, &s, f, went, out)?;
+                self.say(&w, w.k(input.at), "table", s.bases.get(&input.at), None, false, f, went, out)
+            }
             Made::Same(input) => {
                 if went.quiet >= CHASE_HOPS { return self.stop(went, format!("it was copied more than {CHASE_HOPS} times"), None, out); }
                 went.quiet += 1;
@@ -3072,12 +3202,15 @@ impl Exec {
                     let short = if one { None } else { self.short_there(&w, &input)?.and_then(|of| word.in_a_type(of)) };
                     let (word, one) = short.as_ref().map_or((word, one), |short| (short, true));
                     went.taken = self.taken_out(&w, &s, word, (false, one), f, went.named.as_ref())?;
-                    if input.cut.is_some() || went.taken.iter().any(|taken| taken.right) {
+                    for taken in &mut went.taken { taken.cut = taken.lined && self.takes_bits_out(&w, taken.ask.1.1); }
+                    self.say_its_line(&w, &s, f, went, out)?;
+                    if input.cut.is_some() {
                         let of = Given { source: Source::Memory(input), shown: word.value.clone(), bytes: Vec::new(), expected: false };
                         if check::asked_for() && !went.taken.is_empty() { self.keep_operands(&w, &s, &[of], f); }
                         went.say_taken(out)?;
                     }
-                    if went.right { return Ok(Turn::End); }
+                } else {
+                    self.say_its_line(&w, &s, f, went, out)?;
                 }
                 if !f.is_text() {
                     let float = f.what == What::Float && input.cut.is_none();
@@ -3088,20 +3221,25 @@ impl Exec {
                     // The same bits, and a number that is below 0 is so by the last of them: of 12 bits that are -300 in two bytes, 65236 is no reading.
                     // But 200 is one of the 8 bits of a byte. One that is said both ways stays so.
                     let shown = if there.cut.is_some() && f.is_below() { if there.width() < f.width() { f.as_below().to_string() } else { f.shown.clone() } } else if f.is_both() && there.bytes == f.bytes { f.shown.clone() } else { there.shown.clone() };
-                    *f = Followed { expected: f.expected, shown, most: f.most.filter(|_| input.cut.is_none()), guessed: f.guessed, of_text: f.of_text && there.cut.is_none(), ..there };
+                    *f = Followed { expected: f.expected, shown, most: f.most.filter(|_| input.cut.is_none()), guessed: f.guessed, of_text: f.of_text && there.cut.is_none(), typed: f.typed, ..there };
                     f.ty = f.type_of(f.bytes.len());
                 }
                 // Of a character held in more bytes than it has, the first is the byte that is followed.
                 Ok(Turn::On { n: w.n, k: w.k(input.at), addr: input.addr, size: if f.is_text() { f.size() } else { input.size } })
             }
             Made::Parsed { text, addr } => {
+                let loaded = s.memory_inputs().into_iter().find(|(i, _)| i.addr <= addr && addr < i.addr + i.size).map(|(input, _)| input.at);
+                let (text, addr) = match loaded { Some(load) => self.with_its_sign(&w, load, text, addr)?, None => (text, addr) };
+                self.say_its_line(&w, &s, f, went, out)?;
                 let spells = s.itself.is_none().then(|| made::digits_at(text.as_bytes(), text.bytes().position(|b| b.is_ascii_digit()).unwrap_or(0)).map(|(_, n)| n).map(|n| f.what == What::Float || n.holds_bits(f.word(), f.width()) || Num { neg: false, ..n }.holds_bits(f.word(), f.width()))).flatten();
                 let at = self.made_at(&w, &s, &computing)?;
                 if !check::stands(spells, || format!("{} was parsed from {text:?}", f.shown)) { return self.stop(went, MAY_NOT_BE.into(), None, out); }
-                line(out, format_args!("retrace:   parsed from the text {text:?}{}", at.within("in")))?;
                 let lines = self.lines(&w, &s, &computing, &at);
-                self.step(went, "parsed", vec![("text", J::Str(text.clone())), ("address", hex(addr))], &w, &at, lines);
-                let Some((i, num, place)) = made::digit_to_follow(text.as_bytes(), made::byte_to_follow(&text, f.expected.as_ref())) else { return Ok(Turn::End) };
+                // Only without its minus is the text's number the value: it was computed from it. A float has that in its sign bit.
+                let digits = text.chars().filter(char::is_ascii_digit).collect::<String>().parse::<u64>().ok();
+                let lost = text.starts_with('-') && if f.what == What::Float { f.word() >> (f.width() - 1) & 1 == 0 } else { digits.is_some_and(|n| n != 0 && f.word() & low(f.width()) == n) };
+                self.say_of_the_text(&w, &at, (&text, addr), lost.then_some(f.shown.as_str()), lines, went, out)?;
+                let Some((i, num, place)) = made::digit_to_follow(text.as_bytes(), usize::from(lost) + made::byte_to_follow(&text[usize::from(lost)..], f.expected.as_ref())) else { return Ok(Turn::End) };
                 // Of a number with something between its digits nothing says how it was written.
                 let digit = Some((num, place)).filter(|_| numbers::is_plain(&text));
                 let byte = addr + i as u64;
@@ -3161,16 +3299,18 @@ impl Exec {
                 let at = self.place_of_claim(&w, made)?;
                 let shown_as = given.shown.clone();
                 self.name_the_longer(&w, &mut s, std::slice::from_mut(&mut given), f)?;
-                let (said, input) = self.input(&w, &s, &given)?;
+                let mut near = false;
+                let (said, input) = self.input(&w, &s, &given, made, &mut near)?;
                 let entry = matches!(given.source, Source::Memory(i) if s.entry(&i).is_some());
-                // A byte that can be a character is said to be one of memory's, with its place.
-                let byte = said.starts_with("the byte ");
-                let shown = if byte { "the byte " } else { "" };
-                let notes = format!("{}{}", if entry { said[given.shown.len()..].to_string() } else if byte { said[shown.len() + given.shown.len()..].to_string() } else { s.notes(&given) }, if unlisted { AND_CONSTANTS } else { "" });
+                // A byte that can be a character, and what optimised code loaded, are said to be memory's, with their place.
+                let placed = said.starts_with("the ");
+                let notes = format!("{}{}", if entry { said[given.shown.len()..].to_string() } else { s.notes(&given) }, if unlisted { AND_CONSTANTS } else { "" });
+                let shown = if placed { said.strip_suffix(s.notes(&given).as_str()).unwrap_or(&said) } else { &given.shown };
                 let in_4 = in_4_bytes(&w.steps, &s, made, f.width());
-                line(out, format_args!("retrace:   {} was computed{in_4} from {shown}{}{notes}{}{}", f.shown, given.shown, if notes.is_empty() || byte && !unlisted { "" } else { "," }, at.at()))?;
+                line(out, format_args!("retrace:   {} was computed{in_4} from {shown}{notes}{}{}", f.shown, if notes.is_empty() { "" } else { "," }, at.at()))?;
                 self.keep_operands(&w, &s, std::slice::from_ref(&given), f);
                 self.under(&w, &at, out)?;
+                say_near(out, near, &self.near)?;
                 let lines = self.lines(&w, &s, &computing, &at);
                 self.step(went, "computed", value_of(&f.shown).into_iter().chain([("inputs", J::Arr(vec![input]))]).chain(unlisted.then_some(UNLISTED)).collect(), &w, &at, lines);
                 went.known = false;
@@ -3200,14 +3340,17 @@ impl Exec {
                 line(out, format_args!("retrace:   {} was computed{in_4} from {} values{}{}:", f.shown, givens.len(), if unlisted { &AND_CONSTANTS[1..] } else { "" }, at.at()))?;
                 self.keep_operands(&w, &s, &givens, f);
                 self.name_the_longer(&w, &mut s, &mut givens, f)?;
+                let mut near = false;
                 let mut inputs = Vec::new();
                 for (i, given) in givens.iter().enumerate() {
                     if i == INPUTS_SHOWN { line(out, format_args!("retrace:     and {} more", givens.len() - INPUTS_SHOWN))?; }
-                    let (said, input) = self.input(&w, &s, given)?;
-                    if i < INPUTS_SHOWN { line(out, format_args!("retrace:     {said}"))?; }
+                    let mut line_near = false;
+                    let (said, input) = self.input(&w, &s, given, made, &mut line_near)?;
+                    if i < INPUTS_SHOWN { line(out, format_args!("retrace:     {said}"))?; near |= line_near; }
                     inputs.push(input);
                 }
                 self.under(&w, &at, out)?;
+                say_near(out, near, &self.near)?;
                 let lines = self.lines(&w, &s, &computing, &at);
                 self.step(went, "computed", value_of(&f.shown).into_iter().chain([("inputs", J::Arr(inputs))]).chain(unlisted.then_some(UNLISTED)).collect(), &w, &at, lines);
                 Ok(s.to_the_index(self, &w, f, went))
@@ -3243,18 +3386,23 @@ impl Exec {
         let home = self.home(w, k, bases)?;
         // Of two numbers that the code has as one constant, or as one entry of a table, only the part is known, and not which number it is of.
         let proven = word.is_none_or(|word| f.is_of_one(word));
-        let of = word.map(|w| if proven { w.said() } else { w.said_of_longer() });
+        let sized = word.map(|word| f.no_wider(word));
+        let of = sized.as_ref().map(|w| if proven { w.said() } else { w.said_of_longer() });
+        // One that isn't named may be a number of its own.
+        let is = if proven { "is" } else { "may be" };
         let (said, within) = match (kind, home.of.is_some()) {
-            ("table", known) => (format!("{}was read from a table", of.map_or(String::new(), |of| format!("is {of}, and "))), if known { "in the code of" } else { "in" }),
-            (_, known) => (format!("is {}{}{}", of.map_or(String::new(), |of| format!("{of}, ")), in_code(block), if known { "" } else { "," }), if known { "in the code of" } else { "read in" }),
+            ("table", known) => (format!("{}was read from a table", of.map_or(String::new(), |of| format!("{is} {of}, and "))), if known { "in the code of" } else { "in" }),
+            (_, known) => (format!("{is} {}{}{}", of.map_or(String::new(), |of| format!("{of}, ")), in_code(block), if known { "" } else { "," }), if known { "in the code of" } else { "read in" }),
         };
         // A part of a word has no sign.
         let shown = if word.is_some() { f.shown.split(" (").next().unwrap_or(&f.shown) } else { &f.shown };
         line(out, format_args!("retrace:   {shown} {said}{}", home.place().within(within)))?;
-        self.under(w, &home.read, out)?;
+        say_near(out, home.place().is_near(), &self.near)?;
+        // Not `under`, which would say what `near` means of a line that the sentence may not have: what it names is `home.place()`.
+        if let Some(under) = under_line(&home.read, w.thread, w.n) { line(out, format_args!("{under}"))?; }
         let lines = home.place().line.iter().cloned().collect();
         let mut fields = value_of(shown);
-        fields.extend(if proven { of_word(word) } else { of_longer(word) });
+        fields.extend(if proven { of_word(sized.as_ref()) } else { of_longer(sized.as_ref()) });
         if block { fields.push(("block", J::Bool(true))); }
         fields.extend(home.fields());
         self.step(went, kind, fields, w, &home.read, lines);
@@ -3341,7 +3489,11 @@ impl Exec {
     /// The step that made the number whose lowest `len` bits the register `reg` has just before step `i`, in the function that returned them, where it returns no more bits and its return
     /// register had more: the cast has no instruction of its own.
     fn cast_before(&self, w: &Window, i: usize, reg: u8, len: u32) -> Option<usize> {
-        let ret = cuts::result_of(&w.steps, i, reg, 32).ok().flatten()?;
+        self.cast_in(w, cuts::result_of(&w.steps, i, reg, 32).ok().flatten()?, len)
+    }
+
+    /// `cast_before` of the function that returned by step `ret`.
+    fn cast_in(&self, w: &Window, ret: usize, len: u32) -> Option<usize> {
         if self.optimised(w.steps[ret].pc) != Some(false) || !matches!(self.returns(w.steps[ret].pc), crate::source::Returned::Bits(bits) if bits <= len) { return None; }
         let all = w.steps[ret].x[0] & low(32);
         if all >> len == 0 || self.slots(w.steps[ret].pc).is_none_or(|fun| fun.slots.is_empty()) { return None; }
@@ -3372,8 +3524,14 @@ impl Exec {
         let way = slice::trace_bits(&w.steps, ret, 0, low(32));
         let had = |k: usize| slice::result(&w.steps, k).is_some_and(|v| v & low(32) == all);
         own.iter().copied().find(|&k| (way.trail.contains(&k) || way.inputs.iter().any(|input| input.at == k)) && had(k)).or_else(|| {
-            // The call that brought it: the function had it in its return register when it came back.
-            own.windows(2).rev().find(|pair| slice::links(w.steps[pair[0]].word) && w.steps[pair[1]].x[0] & low(32) == all).map(|pair| pair[0])
+            // The call that brought it: the function had it in its return register when it came back. Only the last call before the `ret` is asked: an earlier one can have had the whole number there.
+            own.windows(2).rev().find(|pair| slice::links(w.steps[pair[0]].word)).filter(|pair| w.steps[pair[1]].x[0] & low(32) == all).and_then(|pair| match self.returns(w.steps[pair[1] - 1].pc) {
+                // A function that gives back no more bits than are left had cut the number itself, and this one only hands on: its own line, or none.
+                crate::source::Returned::Bits(bits) if bits <= len => self.cast_in(w, pair[1] - 1, len),
+                // Several numbers, or nothing says what: the function that hands on is not named.
+                crate::source::Returned::Unknown => None,
+                _ => Some(pair[0]),
+            })
         })
     }
 
@@ -3388,7 +3546,7 @@ impl Exec {
         let mut on: Option<(Option<J>, String)> = None;
         // What a text spells has the text's sign, and what is found here has the one of the value's type: 3232235777 can be said both ways then. It is the same number, and said as the text has it. (In more bytes -300 is it by its text.)
         let spelled = s.numbers.iter().filter_map(Number::part).any(|n| (n.all, n.size, n.bits) == (word.all, word.size, word.bits));
-        let in_type = if spelled { f.as_word(&word.all.to_le_bytes()[..word.size as usize]) } else { word.value.clone() };
+        let in_type = if spelled || word.value.starts_with('-') { f.as_word(&word.all.to_le_bytes()[..word.size as usize]) } else { word.value.clone() };
         let spell = |of: Word| if of.value == in_type { Word { value: word.value.clone(), ..of } } else { of };
         // A number that was loaded into a wider register is still the number that was loaded: 253 there is an `i8` of -3.
         let had = |take: &Take| {
@@ -3459,7 +3617,7 @@ impl Exec {
         }
         let mut parts = Vec::new();
         for (mut at, of) in said {
-            let proven = one || !is_word(&of) || f.expected.is_some_and(|e| e.is_shown(&of.value));
+            let proven = one || !is_word(&of);
             let (all, own) = (check::Number::new(of.all, 8 * of.size as u32), check::Number::new(f.word(), f.width().min(of.bits.width)));
             let mut had = check::had_whole(&w.steps, w.at(at.k), all, own, of.bits.first);
             // One that only handed it on after a load of fewer bytes had taken it out: that load did.
@@ -3467,7 +3625,7 @@ impl Exec {
                 let load = s.inputs.iter().map(|(i, _)| i.at).find(|&i| i < w.at(at.k) && check::had_whole(&w.steps, i, all, own, of.bits.first) == Some(true));
                 if let Some(load) = load {
                     let by = self.place(w, w.k(load))?;
-                    if by.at() != at.at() { at = by; }
+                    if !by.is_beside(&at) { at = by; }
                     had = Some(true);
                 }
             }
@@ -3539,6 +3697,7 @@ impl Exec {
         // Then nobody looked to the end, whatever the search said.
         let why = if slice::gone_back() { super::TOO_MANY.into() } else { why };
         line(out, format_args!("retrace:   could not follow it further: {why}"))?;
+        say_near(out, at.is_some_and(|(_, at)| at.is_near() && why.contains(&at.at())), &self.near)?;
         went.stopped = Some(why);
         if let Some((w, at)) = at {
             let mut v = match at.line.clone() { Some(J::Obj(v)) => v, _ => vec![("function", J::Str(at.nearest.clone())), ("file", J::Null), ("line", J::Null)] };
@@ -3571,11 +3730,14 @@ impl Exec {
 
     /// The line under an answer: the function, thread and position of the step it names.
     fn under<W: Write>(&self, w: &Window, at: &Place, out: &mut W) -> Result<(), String> {
-        match under_line(at, w.thread, w.n) { Some(under) => line(out, format_args!("{under}")), None => Ok(()) }
+        if let Some(under) = under_line(at, w.thread, w.n) { line(out, format_args!("{under}"))?; }
+        say_near(out, at.is_near(), &self.near)
     }
 
     /// An input as the text lists it, with its notes, and as the JSON does.
-    fn input(&mut self, w: &Window, s: &Settled, given: &Given) -> Result<(String, J), String> {
+    /// `made`: the step that calculated with it. `near`: set where the text names a line of optimised code.
+    fn input(&mut self, w: &Window, s: &Settled, given: &Given, made: usize, near: &mut bool) -> Result<(String, J), String> {
+        let held = matches!(given.source, Source::Memory(i) if !given.expected && s.is_held(given) && s.number(&i).is_none() && s.entry(&i).is_none() && self.optimised(w.steps[made].pc) != Some(false));
         let mut v = value_of(&given.shown);
         v.push(("expected", J::Bool(given.expected)));
         v.extend(if s.is_of_several(given) { of_longer(s.word(given)) } else { of_word(s.word(given)) });
@@ -3619,10 +3781,18 @@ impl Exec {
                         return Ok((format!("{}{}, an entry of an array{of}{said}", given.shown, s.notes(given)), J::Obj(v)));
                     }
                     v.extend(home.fields());
+                    *near |= home.place().is_near();
                     // What the entry is a part of comes first, as it is said of the entry and not of its index.
                     return Ok((format!("{}{}, an entry of a table{}{said}", given.shown, s.notes(given), home.place().within(if home.of.is_some() { "in the code of" } else { "read in" })), J::Obj(v)));
                 }
                 if s.number(&i).is_some() { return Ok((format!("{}{}", given.shown, s.notes(given)), J::Obj(v))); }
+                // Optimised code loads two numbers side by side as one too, and calculates with both: `p[1] / 3` divides all of a `[u16; 2]`. So only what the memory held is said.
+                if held {
+                    v.push(("as_one_number", J::Bool(true)));
+                    let (first, other) = made::values(&given.shown);
+                    let other = other.map_or(String::new(), |(_, other)| format!(" or {other}"));
+                    return Ok((format!("the {} ({first}{other} as one number){}", at_place(i.size, i.addr).replace("1 byte ", "byte "), s.notes(given)), J::Obj(v)));
+                }
                 if i.cut.is_none() && !given.expected && s.word(given).is_none() && can_be_text(&given.bytes) && given.shown.parse() == Ok(given.bytes[0]) {
                     return Ok((format!("the byte {} at {:#x}", given.shown, i.addr), J::Obj(v)));
                 }
@@ -3639,6 +3809,7 @@ impl Exec {
                 v.insert(0, ("constant", J::Bool(true)));
                 if block { v.push(("block", J::Bool(true))); }
                 v.extend(home.fields());
+                *near |= home.place().is_near();
                 Ok((format!("{}, {}{}{}", given.shown, in_code(block), home.place().within(if home.of.is_some() { "in the code of" } else { "read in" }), s.notes(given)), J::Obj(v)))
             }
         }
@@ -3695,7 +3866,14 @@ impl Exec {
                         ("library", name.library.map_or(J::Null, J::Str)), ("file", file), ("line", l)])
         }).collect();
         let own = self.are_programs(&frames);
-        pcs.iter().zip(frames.iter().zip(own)).filter(|(_, (f, own))| *own && crate::explain::frame_loc(f).is_some()).map(|(&pc, (f, _))| (pc, line_of(f))).collect()
+        pcs.iter().zip(frames.iter().zip(own)).filter(|(_, (f, own))| *own && crate::explain::frame_loc(f).is_some()).map(|(&pc, (f, _))| (pc, self.line_at(pc, f))).collect()
+    }
+
+    /// Whether the instruction at `pc` is in the program's own code: `Place::own` of a step there, which is the same for each of them and needs no look at the program as it was then.
+    pub(super) fn is_programs(&self, n: usize, pc: u64) -> bool {
+        let name = self.pc_name(n, pc);
+        let frame = J::Obj(vec![("pc", hex(pc)), ("function", name.function.map_or(J::Null, J::Str)), ("offset", name.offset.map_or(J::Null, J::UInt)), ("library", name.library.map_or(J::Null, J::Str))]);
+        self.are_programs(&[frame])[0]
     }
 
     /// `programs` for each frame. The file a function is in is that of its first instruction, which its symbol names.
@@ -3705,11 +3883,15 @@ impl Exec {
         frames.iter().zip(files).map(|(f, file)| programs(f, file.as_ref().map(|(file, _)| file.as_str()))).collect()
     }
 
-    /// Whether the line that the debug info gives for the instruction of step `i` is one to go by. It has none of its own for one that makes a constant, and one
-    /// that compares or selects has its own only in code that was not optimised.
-    pub(super) fn has_line(&self, steps: &[Step], i: usize) -> bool {
-        !slice::makes_constant(steps, i) && (!slice::is_comparison(steps[i].word) || self.optimised(steps[i].pc) == Some(false))
-    }
+    /// Whether the line that the debug info gives for the instruction of step `i` is one to go by. It has none of its own for one that makes a constant. A compare or a select
+    /// has one even where it takes the zero register (`old && member` is `csel w0, w8, wzr, ne`): it is that of the statement which compares.
+    pub(super) fn has_line(&self, steps: &[Step], i: usize) -> bool { slice::is_comparison(steps[i].word) || !slice::makes_constant(steps, i) }
+
+    /// Whether the line of the instruction at `pc` can be another statement's: its code is optimised, or nothing says that it isn't.
+    pub(super) fn is_near(&self, pc: u64) -> bool { self.optimised(pc) != Some(false) }
+
+    /// `line_of` the frame of the instruction at `pc`, which is the frame's own or its call, and says where that is one of optimised code.
+    fn line_at(&self, pc: u64, frame: &J) -> J { if self.is_near(pc) { with_near(line_of(frame)) } else { line_of(frame) } }
 
     /// Where the step at `k` is. Leaves the cursor there.
     fn place(&mut self, w: &Window, k: u64) -> Result<Place, String> {
@@ -3729,9 +3911,11 @@ impl Exec {
         let name = |f: Option<&J>| f.and_then(|f| get_str(f, "function")).unwrap_or("an unknown function").to_string();
         let nearest = self.are_programs(&frames).iter().position(|&own| own);
         let frame = nearest.map(|i| &frames[i]);
+        // A call can have been inlined with the function it is in, and the line is that of the call of that then.
+        let ran = |f: &J| if nearest == Some(0) { w.steps[w.at(k)].pc } else { address_of(f, "pc").unwrap_or(0).saturating_sub(4) };
         Ok(Place {
             k,
-            line: frame.filter(|f| (lined || nearest != Some(0)) && frame_loc(f).is_some()).map(line_of),
+            line: frame.filter(|f| (lined || nearest != Some(0)) && frame_loc(f).is_some()).map(|f| self.line_at(ran(f), f)),
             function: name(frames.first()),
             own: nearest == Some(0),
             nearest: name(frame.or(frames.first())),
@@ -3924,7 +4108,7 @@ impl Exec {
                 },
                 _ => true,
             };
-            if whole { f.narrowed(size); return self.holds(&found, f.bytes()).map(|()| super::of_the_low(found, later, size, read)); }
+            if whole { f.narrowed(size); return self.holds(&found, f.bytes()).map(|()| super::of_the_low(found, later, size, read.min(f.typed.map_or(u64::MAX, |bits| u64::from(bits / 8))))); }
             later = later.or(position_of(&found));
             refused = Some(super::NOT_COVERED.into());
         }
@@ -4010,7 +4194,19 @@ impl Exec {
             let mut given: Vec<Number> = numbers.as_ref().map(|numbers| numbers.of(w, &mut trace)).unwrap_or_default();
             // A field that has bits of a number as they were is a part of it, whatever a mask cleared beside the field.
             let is_field = |n: &Number| f.cut.as_ref().is_some_and(|(_, bits)| bits.first > 0) && made::le(&n.input.value(n.word.clone())) == Some(f.word());
-            for n in given.iter_mut().filter(|n| !is_field(n)) { n.widen(&w.steps, &trace, false); }
+            let mut more: Vec<Number> = Vec::new();
+            for n in given.iter_mut().filter(|n| !is_field(n)) {
+                n.widen(&w.steps, &trace, false);
+                let (Some(cut), Some(word)) = (n.input.cut, made::le(&n.word)) else { continue };
+                // The library's code that read the text is optimised in every build. What calculated with the number says how it was built.
+                let plain = !trace.trail.iter().any(|&i| i > n.input.at && slice::calculates(w.steps[i].word) && self.optimised(w.steps[i].pc) != Some(false));
+                let bits = |i: usize| self.bits_read(w, i);
+                let had = slice::read_as(&w.steps, &trace, &n.input, (word, n.word.len() as u64), cut, plain.then_some(&bits as &dyn Fn(usize) -> Option<u32>));
+                let Some((one, others)) = had.split_first() else { continue };
+                n.input.cut = Some(if !plain && self.lay_whole(w, &trace, n, *one)? { Bits { first: 0, width: 8 * n.word.len() as u32 } } else { *one });
+                more.extend(others.iter().map(|had| Number { input: Input { cut: Some(*had), ..n.input }, ..n.clone() }));
+            }
+            given.extend(more);
             let (mut memory, mut literals, mut entries) = (Vec::new(), Vec::new(), Vec::new());
             // Of a number: the entries of tables with what their addresses were made of, and those that a comparison chose.
             let (mut chosen, mut by_comparison) = (Vec::<Entry>::new(), Vec::<Trace>::new());
@@ -4130,7 +4326,8 @@ impl Exec {
                     continue;
                 }
                 let source = if literals.contains(i) { Source::Constant { at: i.at, first: 8 * addr + u64::from(bits.first) } } else { Source::Memory(*i) };
-                s.words.extend(f.word_of(&word, bits, *float).map(|word| (source, word)));
+                let told = match source { Source::Memory(input) if !*float && !f.is_text() => signed_there(&slice::Signs::of(&w.steps, &trace), &Input { addr: *addr, size: *size, cut: None, ..input }, &word), _ => None };
+                s.words.extend(f.word_of(&word, bits, *float).map(|of| (source, with_sign(of, &told))));
                 if let (Source::Constant { .. }, Some(value)) = (source, made::le(&word)) { s.constants.push(Constant { at: i.at, value: bits.from(value), size: bits.bytes(), float: false, place: 8 * addr, of: Some(OfWord { value, size: word.len() as u64, bits }) }); }
             }
             let is_the_codes = |i: &Input| given.iter().any(|n| n.code && n.input == *i);
@@ -4181,6 +4378,23 @@ impl Exec {
             s.there = bytes;
             s.trace = trace;
             let (went, mut ends) = (s.trace.inputs.clone(), Vec::new());
+            // Code that isn't optimised calculated with more of a number than went on: that is what the program had.
+            for (input, (addr, size, _)) in words.iter().filter(|(_, (_, _, float))| !f.is_text() && !float) {
+                if s.inputs.iter().all(|(i, _)| i != input) || s.trace.joined.iter().any(|j| j.of.contains(input)) { continue; }
+                let (there, own) = (self.read_there(w, &[(w.k(input.at), *addr, *size)])?.remove(0), Bits::of(slice::place_in(input, *addr)));
+                let of = Input { addr: *addr, size: *size, ..*input };
+                let had = made::le(&there).map(|n| slice::read_as(&w.steps, &s.trace, &of, (n, *size), own, Some(&|i: usize| self.bits_read(w, i)))).filter(|had| *had != [own]).unwrap_or_default();
+                let mut before = None;
+                for had in had {
+                    let (first, last) = (had.first / 8, (had.first + had.width) / 8);
+                    let all = Input { addr: addr + u64::from(first), size: u64::from(last - first), cut: None, ..*input };
+                    if s.inputs.iter().any(|(i, _)| *i == all) { if before.is_none() { s.leave_out(input); } before = Some(all); continue; }
+                    let bytes = there[first as usize..last as usize].to_vec();
+                    match before { None => s.take_as(input, all, bytes), Some(before) => s.put_after(&before, all, bytes) }
+                    s.words.extend(f.word_of(&there, had, false).filter(|_| all.size < *size).map(|word| (Source::Memory(all), word)));
+                    before = Some(all);
+                }
+            }
             // The same of memory, where all of it was written as one number: some bits of it that were calculated with whole, or all of its bits in several pieces, as it is when
             // it was turned.
             for input in s.inputs.iter().map(|(i, _)| *i).collect::<Vec<_>>() {
@@ -4276,7 +4490,8 @@ impl Exec {
                 if let Some((_, (addr, size, float))) = words.iter().find(|(i, (_, size, _))| *i == input && *size > input.size) {
                     let word = self.read_there(w, &[(w.k(input.at), *addr, *size)])?.remove(0);
                     let bits = Bits { first: 8 * (input.addr - addr) as u32, width: 8 * input.size as u32 };
-                    s.words.extend(f.word_of(&word, bits, *float).map(|word| (Source::Memory(all), word)));
+                    let told = (!*float && !f.is_text()).then(|| signed_there(&slice::Signs::of(&w.steps, &s.trace), &Input { addr: *addr, size: *size, cut: None, ..input }, &word)).flatten();
+                    s.words.extend(f.word_of(&word, bits, *float).map(|of| (Source::Memory(all), with_sign(of, &told))));
                 }
             }
             // An arithmetic shift by a count in a register took the lowest bits of a number below 0: above the rest is its sign, and the rest alone is no number of the program's: -100, and not 2147483598.

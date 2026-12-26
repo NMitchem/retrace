@@ -44,10 +44,14 @@ fn explained_in(program: &str, mode: &str) -> (Vec<String>, Vec<u64>, serde_json
     let text = debug(&["--script", "explain"]);
     let json: serde_json::Value = serde_json::from_str(debug(&["--json", "--script", "explain"]).lines().next().unwrap()).unwrap();
     std::fs::remove_file(&trace).unwrap();
+    let text: Vec<String> = text.lines().map(String::from).collect();
+    util::optimised_lines_are_near(program, &text, &json["panics"]);
+    let text = util::read_as_at(text).join("\n");
     let said: Vec<String> = text.lines().skip_while(|l| !l.starts_with("retrace:   left is ")).skip(1).filter(|l| !l.starts_with("retrace:   ask: ")).map(String::from).collect();
     assert!(!said.is_empty(), "nothing was said:\n{text}");
     let named = said.iter().flat_map(|l| lines_of(l)).collect();
-    let origin = json["panics"][0]["operand"]["origin"].clone();
+    let mut origin = json["panics"][0]["operand"]["origin"].clone();
+    util::without_as_one_number(&mut origin);
     assert!(origin.is_object(), "{json}");
     (said, named, origin)
 }

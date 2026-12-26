@@ -123,7 +123,10 @@ fn explained(mode: &str, build: Build) -> Option<&'static Run> {
     let mut runs = RUNS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
     if let Some(run) = runs.get(&(mode.to_string(), build)) { return Some(run); }
     let (_dir, root, kids) = record(mode, build, true, mode);
-    let (json, text) = debug_json(&root, "explain");
+    let (mut json, text) = debug_json(&root, "explain");
+    util::without_as_one_number(&mut json);
+    util::optimised_lines_are_near(build.program(), &text, &json["panics"]);
+    let text = util::read_as_at(text);
     let run: &'static Run = Box::leak(Box::new(Run { root, kids, json, text }));
     runs.insert((mode.to_string(), build), run);
     Some(run)
@@ -549,15 +552,6 @@ impl Answer {
         self.under(found[0] + 1, step, reader);
     }
 
-    /// The value of `step` was computed in the program's `function` by an instruction with no line to go by: the text ends ` in F`, and the step lists no line.
-    fn computed_in(&self, step: &serde_json::Value, said: &str, function: &str) {
-        assert_eq!(step["lines"], serde_json::json!([]), "{step}\n{}", self.text());
-        let line = format!("retrace:   {said} in crosschase::{function}");
-        let found: Vec<usize> = (0..self.run.text.len()).filter(|&i| self.run.text[i] == line).collect();
-        assert_eq!(found.len(), 1, "{line:?} is said once:\n{}", self.text());
-        self.under(found[0] + 1, step, function);
-    }
-
     /// The number, a `ty`, was written as text at the line of `marker`, by the function of the standard library that the program called there.
     fn written(&self, step: &serde_json::Value, value: &str, ty: &str, marker: &str) {
         assert_eq!(step["value"], value, "{step}");
@@ -746,7 +740,7 @@ fn stops_at(a: &Answer, why: &str, marker: &str, function: &str) {
     assert!(is_fixture(at) && at["line"].as_u64() == Some(line) && at["thread"].is_u64(), "the line of {marker}, {line}: {o}");
     assert_eq!((at["recording"].as_str(), at["function"].as_str()), (a.server.to_str(), Some(format!("crosschase::{function}").as_str())), "{o}");
     let said = format!("{why} at {}:{line}", at["file"].as_str().unwrap());
-    assert_eq!(o["stopped"], said, "{o}");
+    assert_eq!(o["stopped"], if at["near"] == true { said.replace(" at ", " near ") } else { said.clone() }, "{o}");
     assert_eq!(a.run.text.iter().filter(|l| **l == format!("retrace:   could not follow it further: {said}")).count(), 1, "{}", a.text());
     a.names_only(&[marker]);
 }
@@ -758,6 +752,8 @@ fn price(build: Build) {
     a.kinds(&[], &[]);
     stops_at(&a, "it was decided by which branches ran,", "PRICETEXT", "serve_computed");
     assert!(!a.text().contains("computed from"), "no constant of the library's is called its source:\n{}", a.text());
+    // The line is that of the call, which an optimised build can have put into another function with the one it is in.
+    assert_eq!(a.origin()["stopped_at"]["near"].as_bool(), (build == Build::Optimised).then_some(true), "{}", a.origin());
 }
 #[test] fn a_float_with_two_decimals_in_the_debug_build() { price(Build::Debug); }
 #[test] fn a_float_with_two_decimals_in_the_optimised_build() { price(Build::Optimised); }
@@ -1025,38 +1021,33 @@ fn a_rebuilt_program_is_told_to_record_again() {
 }
 
 /// A number that a condition chose. The debug build adds one on the line of the condition. The optimised build takes the sum with a select, whose line in the
-/// debug info can be that of a neighbour (this one's is right, which nothing in the recording tells), so it names the function.
+/// debug info can be that of a neighbour, so it is said to be `near` there.
 fn chosen(build: Build) {
     let Some(a) = computed("chosen", build) else { return };
     a.kinds(&[], &["formatted", "computed", "constant"]);
     a.written(&a.after[0], "12", "i64", "CHOSENTEXT");
     let step = &a.after[1];
     assert_eq!((step["value"].as_str(), step["inputs"].as_array().unwrap().len(), step["inputs"][0]["value"].as_str()), (Some("12"), 1, Some("11")), "{step}");
-    match build {
-        Build::Debug => { let at = a.at_line(step, "CHOSEN", "12 was computed from 11", ""); a.under(at + 1, step, "chosen"); }
-        Build::Optimised => a.computed_in(step, "12 was computed from 11", "chosen"),
-    }
+    let at = a.at_line(step, "CHOSEN", "12 was computed from 11", "");
+    a.under(at + 1, step, "chosen");
     a.in_the_code(&a.after[2], "11", "is a constant", "stored");
     a.names_only(&["CHOSENTEXT", "CHOSEN"]);
 }
 #[test] fn a_number_a_condition_chose_in_the_debug_build() { chosen(Build::Debug); }
 #[test] fn a_number_a_condition_chose_in_the_optimised_build() { chosen(Build::Optimised); }
 
-/// A number that is a condition's answer: nothing in memory made it, so the chase stops, at the line of the comparison in the debug build and in its function in
-/// the optimised one.
+/// A number that is a condition's answer: nothing in memory made it, so the chase stops, at the line of the comparison, which is said to be `near` in the optimised build.
 fn compared(build: Build) {
     let Some(a) = computed("compared", build) else { return };
     a.kinds(&[], &["formatted"]);
     a.written(&a.after[0], "1", "i64", "COMPAREDTEXT");
     let (o, at) = (a.origin(), &a.origin()["stopped_at"]);
     assert_eq!(at["function"], "crosschase::compared", "{o}");
-    let place = match build {
-        Build::Debug => { assert_eq!(at["line"].as_u64(), Some(marker_line("COMPARED")), "{o}"); format!("at {}:{}", at["file"].as_str().unwrap(), at["line"]) }
-        Build::Optimised => { assert!(at["file"].is_null() && at["line"].is_null(), "{o}"); "in crosschase::compared".to_string() }
-    };
-    assert_eq!(o["stopped"], format!("it was decided by a comparison {place}"), "{o}");
-    assert_eq!(a.run.text.iter().filter(|l| **l == format!("retrace:   could not follow it further: it was decided by a comparison {place}")).count(), 1, "{}", a.text());
-    a.names_only(if build == Build::Debug { &["COMPAREDTEXT", "COMPARED"] } else { &["COMPAREDTEXT"] });
+    assert_eq!((at["line"].as_u64(), at["near"].as_bool()), (Some(marker_line("COMPARED")), (build == Build::Optimised).then_some(true)), "{o}");
+    let place = format!("{}:{}", at["file"].as_str().unwrap(), at["line"]);
+    assert_eq!(o["stopped"], format!("it was decided by a comparison {} {place}", if build == Build::Optimised { "near" } else { "at" }), "{o}");
+    assert_eq!(a.run.text.iter().filter(|l| **l == format!("retrace:   could not follow it further: it was decided by a comparison at {place}")).count(), 1, "{}", a.text());
+    a.names_only(&["COMPAREDTEXT", "COMPARED"]);
 }
 #[test] fn a_number_that_is_a_conditions_answer_in_the_debug_build() { compared(Build::Debug); }
 #[test] fn a_number_that_is_a_conditions_answer_in_the_optimised_build() { compared(Build::Optimised); }

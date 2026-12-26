@@ -453,3 +453,97 @@ pub fn budgets_around(trace: &str, said: &str) -> (u64, u64) {
 
 /// M67: the line that says why a chase stopped for its budget.
 pub const TOO_FAR_LINE: &str = "retrace:   could not follow it further: too far into the run (";
+
+/// What `explain` says once of the lines that are `near` and not `at`: those of instructions in optimised code.
+pub const NEAR: &str = "retrace:   near: this code is optimised, so the line can be a neighbouring statement's, or the call of a function that was inlined";
+
+/// A line of an `explain` with what optimised code loaded said as a number, as of a debug build, so that one row can read both: `the 4 bytes at 0x16fdfd0c (300 as one number)` is `300 (4 bytes at
+/// 0x16fdfd0c)` in a list and `300` after `computed from`, and a byte that can be a character `the byte 51 at 0x16fdfd0c`. The words themselves are held to by `what_optimised_code_loaded_is_what_the_memory_held`.
+pub fn memory_as_a_number(l: &str) -> String {
+    // The next sentence of the small gate's: `what the 4 bytes held (300 as one number) was computed from`.
+    if let Some((held, after)) = l.strip_prefix("retrace:   what the ").and_then(|l| l.split_once(" held (")?.1.split_once(" as one number)")) { return format!("retrace:   {}{after}", held.split(" or ").next().unwrap()); }
+    let list = l.starts_with("retrace:     the ");
+    let from = if list { Some("retrace:     ".len()) } else { l.find(" from the ").map(|i| i + " from ".len()) };
+    let Some(from) = from else { return l.to_string() };
+    let read = || {
+        let (place, rest) = l[from..].strip_prefix("the ")?.split_once(" (")?;
+        let (held, after) = rest.split_once(" as one number)")?;
+        let (bytes, at) = place.split_once(" at ")?;
+        let size: u32 = if bytes == "byte" { 1 } else { bytes.strip_suffix(" bytes")?.parse().ok()? };
+        let value = held.split_once(" or ").map_or(held.to_string(), |(first, other)| format!("{first} ({other} as {}{})", if other.starts_with('-') { 'i' } else { 'u' }, 8 * size));
+        let said = if size == 1 && value.parse().is_ok_and(|b: u8| b.is_ascii_alphanumeric()) { format!("the byte {value} at {at}") } else if list { format!("{value} ({size} byte{} at {at})", if size == 1 { "" } else { "s" }) } else { value };
+        Some(format!("{}{said}{after}", &l[..from]))
+    };
+    read().unwrap_or_else(|| l.to_string())
+}
+
+/// The JSON of an `explain` without the word that says the same of an input.
+pub fn without_as_one_number(v: &mut serde_json::Value) {
+    if let Some(o) = v.as_object_mut() { o.remove("as_one_number"); o.values_mut().for_each(without_as_one_number); }
+    if let Some(all) = v.as_array_mut() { all.iter_mut().for_each(without_as_one_number); }
+}
+
+/// The lines `text` of an `explain` as the rows that both builds share read them: `near FILE:LINE` is `at FILE:LINE`, and the line that says what `near` means is left out. That
+/// has to be there once where one of them is `near`, after the first, and else not. What the memory held is a number (`memory_as_a_number`).
+pub fn read_as_at(text: Vec<String>) -> Vec<String> { near_as_at(text).iter().map(|l| memory_as_a_number(l)).collect() }
+
+/// The same with what the memory held in its own words.
+pub fn near_as_at(text: Vec<String>) -> Vec<String> {
+    let place = |after: &str| after.split([' ', ',']).next().is_some_and(|word| word.trim_end_matches([':', ')']).rsplit_once(':').is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())));
+    let is_near = |l: &str| l.match_indices(" near ").any(|(i, near)| place(&l[i + near.len()..]));
+    let notes: Vec<usize> = (0..text.len()).filter(|&i| text[i] == NEAR).collect();
+    match text.iter().position(|l| is_near(l)) {
+        Some(first) => assert!(matches!(notes[..], [note] if note > first), "one line says what `near` is, after the first:\n{}", text.join("\n")),
+        None => assert!(notes.is_empty(), "nothing is `near`:\n{}", text.join("\n")),
+    }
+    let at = |l: String| {
+        let mut said = l.clone();
+        for (i, near) in l.match_indices(" near ").collect::<Vec<_>>().into_iter().rev() { if place(&l[i + near.len()..]) { said.replace_range(i..i + near.len(), " at "); } }
+        said
+    };
+    text.into_iter().filter(|l| l != NEAR).map(at).collect()
+}
+
+/// The lines of an `explain` of an optimised program that may say `at FILE:LINE`, by how they start, and what each line is of. None is of a calculation or of a cut, whose lines
+/// are `near` (Amendment 1, Amendment 2 point 1). A new one has to be named here. Beside these, a line that has ` last written by ` is let be: it says who stored the other bytes of
+/// a number, and how it starts varies (`the high byte was`, `the low 4 bytes were`).
+pub const MAY_SAY_AT: [(&str, &str); 5] = [
+    ("retrace:   last write: ", "a store of one field"),
+    ("retrace:     called from ", "a call"),
+    ("retrace:   in ", "the frame of a panic, and a call, the send (`in that recording: sent by`)"),
+    ("retrace:   copied by ", "a copy of a whole struct"),
+    ("retrace:   left is a value that the assert line itself stored", "the store of the assert's own line"),
+];
+
+/// That in the `explain` of `program` no line of a calculation or of a cut is said `at`, nor lacks `near` in the JSON, where the program is an optimised one (its name ends in `_o`).
+/// `text` is the lines as they were said, `json` the answer. And the line that says what `near` means stands where a line is `near`, and nowhere else.
+/// Two parts in C are built with `-O0`, and their lines are `at` in every program: `fields_kind.c`, and the copy of `cuts_c.c` whose functions' names end in 0 (the other copy is
+/// built with `-O2`). The text's lines of `cuts_c.c` don't name the function, so of them only the JSON is held to it.
+pub fn optimised_lines_are_near(program: &str, text: &[String], json: &serde_json::Value) {
+    if !program.ends_with("_o") { return; }
+    let name = |file: &str| file.trim_end_matches(|c: char| c == ':' || c.is_ascii_digit()).rsplit('/').next().unwrap_or("").to_string();
+    let notes = text.iter().filter(|l| *l == NEAR).count();
+    let place = |after: &str| after.split([' ', ',']).next().map(|word| word.trim_end_matches([':', ')'])).filter(|word| word.rsplit_once(':').is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))).is_some_and(|word| !["fields_kind.c", "cuts_c.c"].contains(&name(word).as_str()));
+    let near = |l: &String| *l != NEAR && l.match_indices(" near ").any(|(i, near)| l[i + near.len()..].split([' ', ',']).next().is_some_and(|word| word.trim_end_matches([':', ')']).rsplit_once(':').is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))));
+    assert_eq!(notes, usize::from(text.iter().any(near)), "{program}: the line that says what `near` is stands with a `near` line and only there:\n{}", text.join("\n"));
+    for l in text.iter().skip_while(|l| !l.starts_with("retrace:   left ")).filter(|l| l.starts_with("retrace:   ")) {
+        if l.contains(" last written by ") || MAY_SAY_AT.iter().any(|(start, _)| l.starts_with(start)) { continue; }
+        assert!(!l.match_indices(" at ").any(|(i, at)| place(&l[i + at.len()..])), "{program}: a line of optimised code is said `at`: {l}\n{}", text.join("\n"));
+    }
+    fn walk(v: &serde_json::Value, of_a_step: bool, found: &mut Vec<String>) {
+        match v {
+            serde_json::Value::Object(o) => {
+                let file = o.get("file").and_then(serde_json::Value::as_str);
+                let function = o.get("function").and_then(serde_json::Value::as_str).unwrap_or("");
+                let plain = file.is_some_and(|file| file.ends_with("/fields_kind.c") || file.ends_with("/cuts_c.c") && function.ends_with('0'));
+                if of_a_step && file.is_some() && !plain && o.get("near").and_then(serde_json::Value::as_bool) != Some(true) { found.push(v.to_string()); }
+                for (k, v) in o { walk(v, ["lines", "stopped_at", "computed", "read_at", "load", "cut_before_or_when"].contains(&k.as_str()), found); }
+            }
+            serde_json::Value::Array(a) => a.iter().for_each(|v| walk(v, of_a_step, found)),
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    walk(json, false, &mut found);
+    assert!(found.is_empty(), "{program}: lines of optimised code without `near` in the JSON: {found:?}");
+}

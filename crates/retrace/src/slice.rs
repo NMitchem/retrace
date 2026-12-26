@@ -2532,6 +2532,49 @@ pub fn calculated_with(steps: &[Step], trace: &Trace, at: usize, (n, size): (u64
     })
 }
 
+/// The bits that the first step which calculated with the number `n`, of `size` bytes, had of it in its register, where all of `some` are among them: 65000 in a sum of two `u32`s of which only the
+/// low byte goes on, and that byte alone where a mask had taken it. Of two registers of that step the one that had more. `of`: where the number lies, and which step loaded or made it. A step that
+/// has another number in its register, as 4800 of 300, says nothing. `width`, in code that isn't optimised: how many bits a step read, `None` where that isn't known. Optimised code reads less than
+/// the type has wherever that does, and what its register had counts, unless the step itself takes a part of it: an extension, `ubfiz`, `umull`.
+///
+/// Several, by their place, where the step had parts of the number in several registers that are all of `some` together: 184 and 130 in the sum of the two lowest bytes of 99000. A number that is
+/// put together of its bytes is one. None: nothing is known.
+pub fn read_as(steps: &[Step], trace: &Trace, of: &Input, (n, size): (u64, u64), some: Bits, width: Option<&dyn Fn(usize) -> Option<u32>>) -> Vec<Bits> {
+    let bytes = || (some.first / 8..(some.first + some.width).div_ceil(8)).map(|b| Bits { first: 8 * b, width: 8 });
+    let is_read = |word: u32| calculates(word) || cuts_and_moves_up(word) || width.is_some() && moves_up(word).is_some();
+    trace.trail.iter().rev().filter(|&&i| i > of.at && is_read(steps[i].word)).find_map(|&i| {
+        let (step, all) = (&steps[i], width.map_or(Some(64), |width| width(i)).map(low)?);
+        let had = |(r, bits): (u8, u64)| {
+            let bits = if width.is_none() && width_of(step.word) == 4 && bits == low(32) { all } else { bits & all };
+            let v = step.x[usize::from(r)] & bits;
+            if !bytes().any(|byte| can_be_of(v, bits, (n, size), byte)) { return None; }
+            let t = trace_bits(steps, i, r, bits);
+            let put = match t.parts.get(&of.at) {
+                Some(bits) if t.trail.contains(&of.at) => *bits,
+                // An entry of an array that was stored in the window.
+                _ if t.loads.contains(&of.at) && t.inputs.iter().all(|i| i.at != of.at) => u64::MAX,
+                _ => t.inputs.iter().filter(|i| i.at == of.at).fold(0, |all, i| all | place_in(i, of.addr)),
+            } & byte_mask(size);
+            let had = Bits::of(Some(put).filter(|put| put & some.mask() != 0)?);
+            (had.is_bytes() && had.mask() == put && is_number(v, bits, (had.from(n), u64::from(had.width / 8)))).then_some(had)
+        };
+        // A product by a power of two is a shift, and has all of its register.
+        let read = match moves_up(step.word) { Some(up) if width.is_some() => vec![(up.reg, all)], _ => needs(step.word, step.nzcv, &step.x, all, &mut |_| Known::default())?.regs };
+        let mut read: Vec<Bits> = read.into_iter().filter_map(had).collect();
+        if let Some(one) = read.iter().filter(|had| some.mask() & !had.mask() == 0).max_by_key(|had| had.width) { return Some(vec![*one]); }
+        read.sort_unstable_by_key(|had| had.first);
+        let all = read.iter().fold(0, |all, had| all | had.mask());
+        if all == 0 || some.mask() & !all != 0 || read.windows(2).any(|two| two[0].first + two[0].width > two[1].first) { return None; }
+        // A step that puts the number together of them, or turned round, calculates with one: `add w8, w9, w8, lsl #8`, which has the bytes in its registers as they are.
+        let (all, left) = (Bits::of(all), result(steps, i)?);
+        let one = all.from(n);
+        (![one, one.swap_bytes() >> (64 - all.width)].contains(&(left & low(all.width)))).then_some(read)
+    }).unwrap_or_default()
+}
+
+/// Whether the word is `ubfiz` or `sbfiz` of fewer bits than the register has left: a product by a power of two in optimised code, with the cut before it.
+fn cuts_and_moves_up(word: u32) -> bool { matches!(word & 0x7f80_0000, 0x5300_0000 | 0x1300_0000) && (word >> 10 & 0x3f) + 1 < word >> 16 & 0x3f }
+
 /// A shift up by a number in the instruction: of the register `reg`, by so many bits. `of`: how many of the lowest bits of its result it makes, which is all of the register, or
 /// fewer where it cuts as well.
 #[derive(Clone, Copy, Debug)]
@@ -7958,6 +8001,36 @@ mod tests {
         // ubfx w8, w8, #4, #8 has zeros above its 8 bits. And the 0x10001 itself, which the movk of w9 completed
         assert!(!more(&[(0x5304_2d08, &[(8, 300)][..]), (0xd503_201f, &[(8, 18)])], 0xff));
         assert!(!more(&[(0x5280_0029, &[][..]), (0x72a0_0029, &[(9, 1)]), (0xd503_201f, &[(9, 0x1_0001)])], 0xff));
+    }
+
+    /// In optimised code the plain width of a step says nothing of the number that it calculated with, and what the step itself takes of it does.
+    #[test]
+    fn a_step_that_cuts_what_it_calculates_with_had_the_part() {
+        let had = |(load, n, size): (u32, u64, u64), some: u32, width: Option<u32>, last: &[(u32, &[(u8, u64)])]| {
+            let w = win(&[&[(load, &[(1, 0x9000)][..])][..], last, &[(0xd503_201f, &[][..])][..]].concat());
+            let t = trace_back(&w, w.len() - 1, &[live(0)]);
+            let of = Input { addr: 0x9000, size, at: 0, float: false, cut: None };
+            let width = width.map(|bits| move |_: usize| Some(bits));
+            read_as(&w, &t, &of, (n, size), Bits { first: 0, width: some }, width.as_ref().map(|width| width as &dyn Fn(usize) -> Option<u32>)).first().map(|had| had.width)
+        };
+        // ldr w8, [x1], or ldr x8, [x1]
+        let (int, long) = ((0xb940_0028, 99_000, 4), (0xf940_0028, 5_000_099_000, 8));
+        let regs = |n: u64| [(8u8, n), (9, 7)];
+        for (word, optimised, debug) in [
+            (0x0b09_0100, Some(32), Some(32)), // add w0, w8, w9
+            (0x0b28_0120, Some(8), Some(8)),   // add w0, w9, w8, uxtb
+            (0x531c_1d00, Some(8), Some(8)),   // ubfiz w0, w8, #4, #8
+            (0x531c_6d00, None, Some(32)),     // lsl w0, w8, #4
+        ] {
+            assert_eq!((had(int, 8, None, &[(word, &regs(99_000))]), had(int, 8, Some(32), &[(word, &regs(99_000))])), (optimised, debug), "{word:#x}");
+        }
+        // and w9, w8, #0xff; add w0, w9, w8, uxtb #1
+        assert_eq!(had(int, 8, None, &[(0x1200_1d09, &[(8, 99_000)]), (0x0b28_0520, &[(9, 184)])]), Some(8));
+        // add w0, w8, w9; add x0, x9, w8, uxtw; umull x0, w8, w9
+        for (word, is) in [(0x0b09_0100, 64), (0x8b28_4120, 32), (0x9ba9_7d00, 32)] {
+            assert_eq!(had(long, 32, None, &[(word, &regs(5_000_099_000))]), Some(is), "{word:#x}");
+        }
+        assert_eq!(had(long, 32, Some(64), &[(0x9ba9_7d00, &regs(5_000_099_000))]), Some(32));
     }
 
     /// A shift or a sum alone does not say that a word is one number: s->id << 20, where `id` has 12 bits. What was taken out before it is one.

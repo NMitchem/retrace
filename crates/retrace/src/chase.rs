@@ -18,7 +18,7 @@ use held::{Kept, MAY_NOT_BE};
 mod writer;
 use writer::{first_of, of_the_low, part_of, rest_of, IN_PARTS, NOT_COVERED};
 use crate::check::{self, Number};
-use crate::explain::Spot;
+use crate::explain::{at_or_near, is_near, Spot};
 
 /// How many instructions back `explain` follows a value before it gives up on the window.
 const CHASE_WINDOW: u64 = 8192;
@@ -50,18 +50,25 @@ pub(crate) enum Chase {
     Bug(String),
 }
 
-/// The instruction that computed a value: `at`, its function, file and line as the debug info has them, and whether that line is one to go by
-/// (`has_line`).
-pub(crate) struct Computed { at: J, lined: bool }
+/// The instruction that computed a value: `at`, its function, file and line as the debug info has them, whether that line is one to go by (`has_line`), and whether it is one
+/// of optimised code.
+pub(crate) struct Computed { at: J, lined: bool, near: bool }
 
 impl Computed {
     /// Where it is, as far as that is known: `at`, whose file and line are null when they are not to go by.
     fn known(&self) -> J {
         match &self.at {
             J::Obj(v) if !self.lined => J::Obj(v.iter().map(|(k, x)| (*k, if *k == "function" { x.clone() } else { J::Null })).collect()),
+            at if self.near => with_near(at.clone()),
             at => at.clone(),
         }
     }
+}
+
+/// `place` with `near`, which says that its line is one of optimised code (`explain::is_near`).
+fn with_near(place: J) -> J {
+    if crate::explain::frame_loc(&place).is_none() { return place; }
+    match place { J::Obj(v) => J::Obj(overlay(v, vec![("near", J::Bool(true))])), place => place }
 }
 
 /// `via` are the connections the chase crossed to get here, oldest first: each the hop's `address`, its `load` and its
@@ -185,8 +192,6 @@ pub(crate) struct Went {
     named: Option<(String, String, u32)>,
     /// Whether that word is known to have been a number of the program's (`compute::Taken::is_known`).
     known: bool,
-    /// The number that it was then said to be a part of is the one that the assert expected: the answer is where it lost the rest.
-    right: bool,
 }
 
 impl Went {
@@ -311,11 +316,18 @@ fn program_line(sent: &J) -> Option<String> {
     (is_own_frame(sent) && !file.contains("/rustc/") && !file.contains("/rustlib/")).then(|| format!("{file}:{line}"))
 }
 
-fn print_copy<W: Write>(out: &mut W, c: &J) -> Result<(), String> {
+/// Under the first line of an `explain` that is `near` and not `at`: what that says. `said`: whether an earlier one had it.
+pub(super) fn say_near<W: Write>(out: &mut W, near: bool, said: &Cell<bool>) -> Result<(), String> {
+    if !near || said.replace(true) { return Ok(()); }
+    line(out, format_args!("retrace:   near: this code is optimised, so the line can be a neighbouring statement's, or the call of a function that was inlined"))
+}
+
+fn print_copy<W: Write>(out: &mut W, c: &J, near: &Cell<bool>) -> Result<(), String> {
     let th = crate::explain::get_u64(c, "thread").unwrap_or(0);
     let (cn, ck) = position_of(c).unwrap_or((0, 0));
     line(out, format_args!("retrace:   copied by {} on thread {th}, ({cn}, {ck})", loc_text(c)))?;
-    print_shared(out, c)
+    print_shared(out, c)?;
+    say_near(out, is_near(c), near)
 }
 
 /// Under the line of the store `lw`: that it may be the neighbour's, where the store wrote more than was asked about.
@@ -336,25 +348,27 @@ fn leg_copies(o: &Origin) -> Vec<(usize, J)> {
 }
 
 /// `copies`, of which only the one that wrote what was read where nothing had written (`last_write`) says that its line may be the neighbour's. An optimised build
-/// makes one such store of the assignments of several of the code's numbers. Any other store of more than is followed copied a struct, and has the line that did.
+/// makes one such store of the assignments of several of the code's numbers, and its line is `near`. Any other store of more than is followed copied a struct, and has the line
+/// that did.
 fn whose_lines(copies: Vec<(usize, J)>, last_write: &J) -> Vec<(usize, J)> {
     let of_the_codes = (get_of(last_write, "found") == Some(&J::Bool(false))).then(|| copies.len().saturating_sub(1));
-    copies.into_iter().enumerate().map(|(i, (n, c))| (n, if of_the_codes == Some(i) { c } else { without(&without(&c, "store"), "line_shared") })).collect()
+    let marked = |c: J| if get_of(&c, "line_shared").is_some() { with_near(c) } else { c };
+    copies.into_iter().enumerate().map(|(i, (n, c))| (n, if of_the_codes == Some(i) { marked(c) } else { without(&without(&c, "store"), "line_shared") })).collect()
 }
 
 /// A leg after the first, as text: the copies the program's own code made and the connections inside the recording, in the order the chase
 /// met them, then the writer where it ended.
-fn print_later_leg<W: Write>(out: &mut W, o: &Origin, ty: &str) -> Result<(), String> {
+fn print_later_leg<W: Write>(out: &mut W, o: &Origin, ty: &str, near: &Cell<bool>) -> Result<(), String> {
     let found = get_of(&o.last_write, "found") == Some(&J::Bool(true));
     let last_pos = if found { Some(need_position(&o.last_write, "the last write of a leg")?) } else { None };
     let copies = leg_copies(o);
     for (_, c) in &copies { need_position(c, "a copy in a leg")?; }
     for j in 0..=o.via.len() {
-        for (_, c) in copies.iter().filter(|(b, _)| *b == j) { print_copy(out, c)?; }
+        for (_, c) in copies.iter().filter(|(b, _)| *b == j) { print_copy(out, c, near)?; }
         if let Some(r) = o.via.get(j).and_then(|v| get_of(v, "last_write")) { print_received(out, r)?; }
     }
     if found {
-        print_writer(out, &o.last_write, ty, last_pos.expect("a found last write has its position, checked above"))?;
+        print_writer(out, &o.last_write, ty, last_pos.expect("a found last write has its position, checked above"), near)?;
     } else {
         line(out, format_args!("retrace:   no earlier write to it: it holds what it held when the program started"))?;
     }
@@ -480,7 +494,9 @@ fn follow<W: Write>(visit: &mut Visit, asked: (usize, u64), first: &Origin, mut 
                             }
                         }
                     }
-                    went.taken.clear();
+                    // The word is no number, and the line that took the value out of it made the value all the same.
+                    let took = std::mem::take(&mut went.taken).pop().filter(|_| wider.is_none()).and_then(compute::Taken::of_a_cut);
+                    if let Some(taken) = took { went.say_line(taken, out)?; }
                     let mut longer = wider.as_ref().filter(|wider| !wider.is_known() && !went.named.as_ref().is_some_and(|named| wider.says(named))).map(|wider| wider.named().clone());
                     if let Some(wider) = wider.filter(|wider| !went.named.as_ref().is_some_and(|named| wider.says(named))) {
                         match leg.point.map_or(Ok(compute::Wrote::Apart), |p| here.wrote_as_one(p, 8 * followed.size() as u32, (n, k, addr)))? {
@@ -508,7 +524,6 @@ fn follow<W: Write>(visit: &mut Visit, asked: (usize, u64), first: &Origin, mut 
                             }
                         }
                     }
-                    if went.right { return Ok(went); }
                     // Nothing is known of the longer value that it was said to be a part of, so the line that calculated that isn't said to have made this.
                     if let Some((part, ..)) = longer.filter(|longer| went.named.as_ref() == Some(longer)) {
                         if let Some(p) = leg.point { here.say_the_line_before(p, &followed, &mut went, out)?; }
@@ -524,7 +539,7 @@ fn follow<W: Write>(visit: &mut Visit, asked: (usize, u64), first: &Origin, mut 
         // Every position this leg holds is in the recording the chase is in, which the objects say once it has left the opened one.
         let rec: Rc<Path> = leg_in.as_deref().map_or_else(|| visit.root.trace.clone(), Rc::from);
         if leg_in.is_some() { o_tag(&mut origin, &rec); }
-        print_later_leg(out, &origin, &followed.ty)?;
+        print_later_leg(out, &origin, &followed.ty, &visit.root.near)?;
         reached.insert(crate::recordings::key_of(&rec), earliest(&origin).unwrap_or(from));
         (lw, point, seen) = (origin.last_write.clone(), origin.point, origin.seen.clone());
         seen.insert(0, Seen { n: from.0 as usize, k: from.1, addr, block: None });
@@ -1039,7 +1054,7 @@ impl Exec {
             let stored = Point { n: at.0, k: at.1, thread: at.2, addr: a, size: own, read: false };
             if own < size { (size, held, less) = (own, held.first(own as usize), Some(Less::Whole(own))); }
             if let Some(j) = signed {
-                let by = Computed { at: self.chase_loc(steps[j].pc), lined: true };
+                let by = Computed { at: self.chase_loc(steps[j].pc), lined: true, near: self.is_near(steps[j].pc) };
                 return match last {
                     Some(o) => Chase::Origin(Origin { last_write: with_computed(o.last_write, Some(&by)), point: Some(stored), less: less.or(o.less), ..o }),
                     None => Chase::Computed { pos: (at.0 as u64, k0 + j as u64), by: Some(by), point: stored },
@@ -1057,8 +1072,8 @@ impl Exec {
                     let sure = sure && check::stands(Some(maker.is_some()), || format!("computed at {:#x}, of {:x?}: {}", steps[i].pc, held.bytes, check::at(&steps, i)));
                     let widens = match maker.filter(|_| sure) { Some(made) => self.only_widens((at.0, k0, at.2), &steps, made).unwrap_or(true), None => false };
                     // Of a value that is followed by the byte that a mask left, the register had that byte before: in C the mask is a cut all the same.
-                    let by = maker.filter(|_| sure && !widens).map(|made| Computed { at: self.chase_loc(steps[made].pc), lined: self.has_line(&steps, made) })
-                        .or_else(|| if maker.is_none() { self.cut_in_c(&steps, a, own).filter(|&j| j == i).map(|j| Computed { at: self.chase_loc(steps[j].pc), lined: true }) } else { None });
+                    let by = maker.filter(|_| sure && !widens).map(|made| Computed { at: self.chase_loc(steps[made].pc), lined: self.has_line(&steps, made), near: self.is_near(steps[made].pc) })
+                        .or_else(|| if maker.is_none() { self.cut_in_c(&steps, a, own).filter(|&j| j == i).map(|j| Computed { at: self.chase_loc(steps[j].pc), lined: true, near: self.is_near(steps[j].pc) }) } else { None });
                     // Nor is a step named that left another number in a longer type: the 237 of which the lowest byte is -19. A sum of two `i16` leaves 64536 for -1000, and made that number.
                     let part = held.first(whole as usize);
                     let bits = 8 * part.bytes.len() as u32;
@@ -1080,7 +1095,7 @@ impl Exec {
                 crate::explain::Walk::Before => {
                     // What was cut can have come from before the window, over a system call. A mask in C is the program's own cut all the same, and its line is where the value was made.
                     if let Some(j) = self.cut_in_c(&steps, a, own) {
-                        let by = Computed { at: self.chase_loc(steps[j].pc), lined: true };
+                        let by = Computed { at: self.chase_loc(steps[j].pc), lined: true, near: self.is_near(steps[j].pc) };
                         return match last {
                             Some(o) => Chase::Origin(Origin { last_write: with_computed(o.last_write, Some(&by)), point: Some(stored), less: less.or(o.less), ..o }),
                             None => Chase::Computed { pos: (at.0 as u64, k0 + j as u64), by: Some(by), point: stored },
@@ -1100,6 +1115,7 @@ impl Exec {
                     }
                     if whole < size { (held, less) = (held.first(whole as usize), Some(Less::Whole(whole))); }
                     let load = self.chase_loc(steps[i].pc);
+                    let load = if self.is_near(steps[i].pc) { with_near(load) } else { load };
                     let there = (at.0, k0 + i as u64);
                     let found = self.last_to(there, from, held).and_then(|found| self.all_of(there, from, found, &mut held, &mut less));
                     let (mut lw, mut stopped) = match found { Ok(found) => found, Err(e) => return stuck(last, e) };
@@ -1252,6 +1268,7 @@ impl Exec {
     /// failing `assert_eq!` and the last write to it. Never fails for want of an operand: what it could not do it says.
     pub(crate) fn cmd_explain<W: Write>(&mut self, out: &mut W) -> Result<Vec<(&'static str, J)>, String> {
         *self.budget.borrow_mut() = Budget::explain();
+        self.near.set(false);
         self.named.clear();
         let explained = self.explain_within_budget(out);
         // The answer is out: what is asked for the tests has a budget of its own.
@@ -1449,6 +1466,8 @@ impl Exec {
                             let message = messages.get(pi).and_then(Option::as_deref);
                             let followed = followed.unwrap_or_else(|| {
                                 let of = Followed::operand(t, self.sess().read_mem_prefix(faddr, size as usize), message);
+                                let typed = assert_failed_name(&frames).and_then(crate::explain::left_type_of_name).and_then(|t| primitive_size(&t));
+                                let of = of.of_a_type_of(typed);
                                 if from_value.is_some() { of.of_any_width() } else { of }
                             });
                             let extra = self.cmd_last_write(&Operand::Addr(faddr), Some(size), &mut std::io::sink())?;
@@ -1502,21 +1521,22 @@ impl Exec {
                                         let copies = whose_lines(copies, &o.last_write);
                                         let own_first = copies.first().is_some_and(|(n0, c)| *n0 == 0 && get(c, "position") == get(&lw, "position"));
                                         if own_first {
-                                            print_copy(out, &copies[0].1)?;
+                                            print_copy(out, &copies[0].1, &self.near)?;
                                             if get(&copies[0].1, "store").is_some() { said_stores.push(store_key(&lw)); }
                                         }
                                         if load_shown == J::Null { line(out, format_args!("retrace:   left came from {at:#x}"))?; }
                                         else { line(out, format_args!("retrace:   left came from {at:#x} (read in {})", loc_text(&load_shown)))?; }
+                                        say_near(out, is_near(&load_shown), &self.near)?;
                                         let (wn, wk) = pos_of(&o.last_write);
                                         // The crossings and the copies, in the order the chase met them.
                                         let rest = &copies[usize::from(own_first)..];
                                         for j in 0..=o.via.len() {
-                                            for (_, c) in rest.iter().filter(|(b, _)| *b == j) { print_copy(out, c)?; }
+                                            for (_, c) in rest.iter().filter(|(b, _)| *b == j) { print_copy(out, c, &self.near)?; }
                                             if let Some(r) = o.via.get(j).and_then(|v| get(v, "last_write")) { print_received(out, r)?; }
                                         }
                                         if get(&o.last_write, "found") == Some(&J::Bool(true)) {
                                             answer = ((wn, wk), thread_of(&o.last_write));
-                                            print_writer(out, &o.last_write, &tyname, (wn, wk))?;
+                                            print_writer(out, &o.last_write, &tyname, (wn, wk), &self.near)?;
                                             said_by(&o.last_write, &mut said_stores);
                                             let children = self.children().to_vec();
                                             children_after_read(out, &o.last_write, &children, &threads, &trace, &mut children_listed)?;
@@ -1539,7 +1559,10 @@ impl Exec {
                                     }
                                     Some(Chase::Computed { pos, by, point }) if as_own => {
                                         let loc = by.as_ref().map(Computed::known);
-                                        if let Some(loc) = &loc { line(out, format_args!("retrace:   left was computed in {}: ask: {}", loc_text(loc), ask_of(pos.0, pos.1)))?; }
+                                        if let Some(loc) = &loc {
+                                            line(out, format_args!("retrace:   left was computed in {}: ask: {}", loc_text(loc), ask_of(pos.0, pos.1)))?;
+                                            say_near(out, is_near(loc), &self.near)?;
+                                        }
                                         op.push(("temporary", J::Bool(temporary)));
                                         let first = Origin { point: Some(point), ..Origin::at(faddr, lw.clone()) };
                                         answer = (pos, panic_thread);
@@ -1563,7 +1586,7 @@ impl Exec {
                                             line(out, format_args!("retrace:   left is a value that the assert line itself stored ({loc}): ask: {}", ask_of(sn, sk)))?;
                                         } else if get(&lw, "found") == Some(&J::Bool(true)) {
                                             answer = ((sn, sk), thread_of(&lw));
-                                            print_writer(out, &lw, &tyname, (sn, sk))?;
+                                            print_writer(out, &lw, &tyname, (sn, sk), &self.near)?;
                                             said_by(&lw, &mut said_stores);
                                             let children = self.children().to_vec();
                                             children_after_read(out, &lw, &children, &threads, &trace, &mut children_listed)?;
@@ -1691,13 +1714,10 @@ pub(super) fn child_list<W: Write>(out: &mut W, cs: &[&crate::childsum::Child], 
     Ok(())
 }
 
-/// `function at file:line` of a `{function, file, line}` object, as much of it as there is.
+/// `function at file:line` of a `{function, file, line}` object, as much of it as there is, or `function near file:line` (`explain::is_near`).
 fn loc_text(j: &J) -> String {
     let f = crate::explain::get_str(j, "function").unwrap_or("an unknown function");
-    match (crate::explain::get_str(j, "file"), crate::explain::get_u64(j, "line")) {
-        (Some(file), Some(l)) => format!("{f} at {file}:{l}"),
-        _ => f.to_string(),
-    }
+    format!("{f}{}", at_or_near(j).unwrap_or_default())
 }
 
 /// M65 D9: the line saying a `received` last write's bytes came through a send inside the program.
@@ -1788,7 +1808,8 @@ fn which_bits(lw: &J) -> Option<String> {
 }
 
 /// `explain`'s lines for a found last write `lw`, at `(n, k)`: a store with its value and callers, or a system call.
-pub(super) fn print_writer<W: Write>(out: &mut W, lw: &J, ty: &str, (sn, sk): (u64, u64)) -> Result<(), String> {
+/// `near`: whether what that word says was said (`say_near`).
+pub(super) fn print_writer<W: Write>(out: &mut W, lw: &J, ty: &str, (sn, sk): (u64, u64), near: &Cell<bool>) -> Result<(), String> {
     use crate::explain::{bytes_of_hex, callers, decode_value, get, get_str, get_u64};
     let thread = get_u64(lw, "thread").unwrap_or(0);
     match get_str(lw, "kind") {
@@ -1809,16 +1830,16 @@ pub(super) fn print_writer<W: Write>(out: &mut W, lw: &J, ty: &str, (sn, sk): (u
             }
             print_shared(out, lw)?;
             if let Some(c) = get(lw, "computed") {
-                match (get_str(c, "function"), crate::explain::frame_loc(c)) {
-                    (Some(func), Some(at)) => line(out, format_args!("retrace:     computed in {func} at {at}"))?,
-                    (Some(func), None) => line(out, format_args!("retrace:     computed in {func}"))?,
-                    (None, Some(at)) => line(out, format_args!("retrace:     computed at {at}"))?,
+                match (get_str(c, "function"), at_or_near(c)) {
+                    (Some(func), at) => line(out, format_args!("retrace:     computed in {func}{}", at.unwrap_or_default()))?,
+                    (None, Some(at)) => line(out, format_args!("retrace:     computed{at}"))?,
                     // The store's own function, at no line to go by, made a constant: the last write says all there is.
                     (None, None) => {}
                 }
             }
             let fr = get(lw, "frames").cloned().unwrap_or(J::Null);
             for c in callers(&fr, EXPLAIN_CALLERS) { line(out, format_args!("retrace:     called from {c}"))?; }
+            say_near(out, get(lw, "computed").is_some_and(is_near), near)?;
         }
         // M65 D9: the bytes came through a stream the program wrote: the send, then the sender's own last write.
         Some("received") => {
@@ -1826,7 +1847,7 @@ pub(super) fn print_writer<W: Write>(out: &mut W, lw: &J, ty: &str, (sn, sk): (u
             match get(lw, "sender_last_write") {
                 Some(sl) if get(sl, "found") == Some(&J::Bool(true)) => {
                     let pos = match get(sl, "position") { Some(J::Arr(p)) => match p[..] { [J::UInt(n), J::UInt(k)] => (n, k), _ => (sn, sk) }, _ => (sn, sk) };
-                    print_writer(out, sl, ty, pos)?;
+                    print_writer(out, sl, ty, pos, near)?;
                 }
                 Some(_) => line(out, format_args!("retrace:   no earlier write to the sent bytes: they held what they held when the program started"))?,
                 None => {}
@@ -2414,11 +2435,11 @@ mod tests {
             assert!(e.contains("has no position") && e.contains("a bug in retrace"), "{e}");
         }
         let origin = Origin { address: 0, load: J::Null, last_write: J::Obj(vec![("found", J::Bool(true)), ("kind", J::Str("store".into()))]), stopped: None, via: vec![], copies: vec![], point: None, seen: vec![], less: None };
-        let e = print_later_leg(&mut Vec::new(), &origin, "").unwrap_err();
+        let e = print_later_leg(&mut Vec::new(), &origin, "", &Cell::new(false)).unwrap_err();
         assert!(e.contains("a bug in retrace"), "a found last write with no position prints no `(0, 0)`: {e}");
         let copy = J::Obj(vec![("line", J::UInt(7))]);
         let origin = Origin { last_write: J::Obj(vec![("found", J::Bool(false))]), copies: vec![(0, copy)], ..origin };
-        let e = print_later_leg(&mut Vec::new(), &origin, "").unwrap_err();
+        let e = print_later_leg(&mut Vec::new(), &origin, "", &Cell::new(false)).unwrap_err();
         assert!(e.contains("a copy in a leg has no position"), "{e}");
     }
 
@@ -2426,7 +2447,7 @@ mod tests {
     fn store_with(by: &Computed) -> (J, Vec<String>) {
         let lw = with_computed(J::Obj(vec![("kind", J::Str("store".into())), ("thread", J::UInt(0)), ("function", J::Str("f".into())), ("file", J::Str("/w/a.rs".into())), ("line", J::UInt(30))]), Some(by));
         let mut out = Vec::new();
-        print_writer(&mut out, &lw, "u8", (1, 2)).unwrap();
+        print_writer(&mut out, &lw, "u8", (1, 2), &Cell::new(false)).unwrap();
         let said = String::from_utf8(out).unwrap().lines().skip(1).map(|l| l.trim_start_matches("retrace:").trim().to_string()).collect();
         (get_of(&lw, "computed").cloned().unwrap_or(J::Bool(false)), said)
     }
@@ -2434,7 +2455,7 @@ mod tests {
     /// The line of what made a constant is never said, nor in the JSON. Its function is, when that is not the store's.
     #[test]
     fn what_computed_a_stored_value_has_a_line_only_when_it_is_one_to_go_by() {
-        let by = |function: &str, line: u64, lined: bool| Computed { at: J::Obj(vec![("function", J::Str(function.into())), ("file", J::Str("/w/a.rs".into())), ("line", J::UInt(line))]), lined };
+        let by = |function: &str, line: u64, lined: bool| Computed { at: J::Obj(vec![("function", J::Str(function.into())), ("file", J::Str("/w/a.rs".into())), ("line", J::UInt(line))]), lined, near: false };
         let json = |function: Option<&str>, at: Option<u64>| {
             let mut v: Vec<(&'static str, J)> = function.map(|f| ("function", J::Str(f.into()))).into_iter().collect();
             v.extend([("file", at.map_or(J::Null, |_| J::Str("/w/a.rs".into()))), ("line", at.map_or(J::Null, J::UInt))]);
@@ -2445,6 +2466,15 @@ mod tests {
         assert_eq!(store_with(&by("g", 16, true)), (json(Some("g"), Some(16)), vec!["computed in g at /w/a.rs:16".to_string()]));
         assert_eq!(store_with(&by("g", 16, false)), (json(Some("g"), None), vec!["computed in g".to_string()]));
         assert_eq!(store_with(&by("f", 30, true)), (J::Bool(false), vec![]), "the store's own line says it");
+        // In optimised code the line can be another statement's, which is said, and what that means once.
+        let near = |function: &str, line: u64, lined: bool| store_with(&Computed { near: true, ..by(function, line, lined) });
+        let note = "near: this code is optimised, so the line can be a neighbouring statement's, or the call of a function that was inlined".to_string();
+        assert_eq!(near("g", 16, true), (with_near(json(Some("g"), Some(16))), vec!["computed in g near /w/a.rs:16".to_string(), note.clone()]));
+        assert_eq!(near("f", 29, true), (with_near(json(None, Some(29))), vec!["computed near /w/a.rs:29".to_string(), note]));
+        assert_eq!(near("g", 16, false), (json(Some("g"), None), vec!["computed in g".to_string()]));
+        let (mut out, said) = (Vec::new(), Cell::new(false));
+        for near in [false, true, true] { say_near(&mut out, near, &said).unwrap(); }
+        assert_eq!(String::from_utf8(out).unwrap().lines().count(), 1);
     }
 }
 

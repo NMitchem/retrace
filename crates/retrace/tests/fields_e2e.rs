@@ -17,11 +17,27 @@ fn lldb_runs() -> bool {
 /// `None`, with a line that says so, without an lldb, which `explain` asks for the operand's type.
 fn explained(program: &str, mode: &str) -> Option<Answer> { explained_of(program, &[mode]) }
 
+/// The same with the lines of instructions as they were said, `near` in optimised code and `at` in other.
+fn as_said(program: &str, mode: &str) -> Option<Answer> { said_with(program, &[mode], &[]).map(|(a, _)| a) }
+
+/// The same with `near` read as `at`, and with what optimised code loaded in the words that say it: `the 4 bytes at 0x16fdfd0c (300 as one number)`.
+fn with_memory(program: &str, mode: &str) -> Option<Answer> { as_said(program, mode).map(|a| Answer { text: util::near_as_at(a.text), ..a }) }
+
+/// The answer with its lines as the rows that both builds share read them (`util::read_as_at`), and its JSON without what says the same.
+fn read(mut a: Answer) -> Answer {
+    a.text = util::read_as_at(a.text);
+    util::without_as_one_number(&mut a.op);
+    a
+}
+
 /// The same with more arguments than the mode.
 fn explained_of(program: &str, args: &[&str]) -> Option<Answer> { explained_with(program, args, &[]).map(|(a, _)| a) }
 
 /// The same with `env` for the debugger, and what that wrote to stderr.
-fn explained_with(program: &str, args: &[&str], env: &[(&str, &str)]) -> Option<(Answer, String)> {
+fn explained_with(program: &str, args: &[&str], env: &[(&str, &str)]) -> Option<(Answer, String)> { said_with(program, args, env).map(|(a, stderr)| (read(a), stderr)) }
+
+/// The same with the lines as they were said.
+fn said_with(program: &str, args: &[&str], env: &[(&str, &str)]) -> Option<(Answer, String)> {
     let mode = args[0];
     if !lldb_runs() {
         util::announce(&format!("SKIPPED fields {mode}: lldb did not run. This gate did NOT run."));
@@ -29,15 +45,16 @@ fn explained_with(program: &str, args: &[&str], env: &[(&str, &str)]) -> Option<
     }
     let (run, trace) = util::record_dynamic_args(program, args);
     assert_eq!(run.code, 101, "the assert fails: {}", run.stderr);
-    let answer = answered(&trace, env);
+    let answer = answered(program, &trace, env);
     std::fs::remove_file(&trace).unwrap();
     Some(answer)
 }
 
 /// What `explain` says of a recording, where there is an lldb.
-fn asked(trace: &std::path::Path, env: &[(&str, &str)]) -> Option<Answer> { lldb_runs().then(|| answered(trace, env).0) }
+fn asked(program: &str, trace: &std::path::Path, env: &[(&str, &str)]) -> Option<Answer> { lldb_runs().then(|| read(answered(program, trace, env).0)) }
 
-fn answered(trace: &std::path::Path, env: &[(&str, &str)]) -> (Answer, String) {
+/// The lines as they were said. Of an optimised program they are held to `util::optimised_lines_are_near`, here, before any row reads `near` as `at`.
+fn answered(program: &str, trace: &std::path::Path, env: &[(&str, &str)]) -> (Answer, String) {
     let r = util::run_bounded(util::bin(), &["debug", trace.to_str().unwrap(), "--json", "--script", "explain"], env, 300);
     assert_eq!(r.code, Some(0), "{}", r.stderr);
     let json: Value = serde_json::from_str(String::from_utf8_lossy(&r.stdout).lines().next().unwrap()).unwrap();
@@ -54,6 +71,7 @@ fn answered(trace: &std::path::Path, env: &[(&str, &str)]) -> (Answer, String) {
             assert!(text.iter().any(|l| l.starts_with(&format!("retrace:     value after: {after} in {bits}"))), "{last}: {}", text.join("\n"));
         }
     }
+    util::optimised_lines_are_near(program, &text, &json["panics"]);
     (Answer { text, op: json["panics"][0]["operand"].clone() }, r.stderr)
 }
 
@@ -156,6 +174,14 @@ impl Answer {
     /// Whether the text has `n` as a word of its own: a line, a position or an address can have the same digits.
     fn says_number(&self, n: &str) -> bool { self.text().split_whitespace().any(|word| word.trim_matches(['(', ')', ',', ':', '.', ';']) == n) }
 
+    /// The line that the one sentence which starts with `said` has after `word`, `at` or `near`.
+    fn line_said_by(&self, said: &str, word: &str) -> u64 {
+        let found: Vec<&str> = self.text.iter().filter_map(|l| l.strip_prefix("retrace:   ")?.strip_prefix(said)).collect();
+        let &[one] = found.as_slice() else { panic!("{said:?} once:\n{}", self.text()) };
+        let place = one.rsplit_once(&format!(" {word} ")).unwrap_or_else(|| panic!("no `{word}`: {one}")).1;
+        place.trim_end_matches(':').rsplit(':').next().and_then(|line| line.parse().ok()).unwrap_or_else(|| panic!("no line: {one}"))
+    }
+
     /// The lines of each of `origin.steps`, which are of rs/fields.rs or of its parts in C.
     fn lines_of_steps(&self) -> Vec<Vec<u64>> {
         self.op["origin"]["steps"].as_array().into_iter().flatten().map(|s| s["lines"].as_array().unwrap().iter().map(|l| l["line"].as_u64().unwrap()).collect()).collect()
@@ -240,12 +266,28 @@ fn says(mode: &str, said: &[Said]) {
 }
 
 /// A comparison chose the value, in a unit that is optimised and tuned for gdb, which does not say so. The comparison's instruction has the line of the
-/// statement before it, where the value never was, so no line is given for it: the store's own is the only one of the file.
+/// statement before it, where the value never was, so that line is said to be `near` and never `at`.
 #[test]
-fn a_unit_that_does_not_say_whether_it_is_optimised_gives_a_comparison_no_line() {
-    let Some(a) = explained(retrace_guest::FIELDS, "pick") else { return };
-    assert_eq!(a.lines_of("fields_pick.c"), [marker_line("c/fields_pick.c", "PICKED")], "{}", a.text());
+fn a_unit_that_does_not_say_whether_it_is_optimised_gives_a_comparison_a_line_near() {
+    let Some(a) = as_said(retrace_guest::FIELDS, "pick") else { return };
+    let before = marker_line("c/fields_pick.c", "BEFORE");
     assert_eq!(a.steps(), ["constant 6"], "{}", a.text());
+    let named: Vec<&String> = a.text.iter().filter(|l| l.contains(&format!("fields_pick.c:{before}"))).collect();
+    assert!(named.len() == 1 && named[0].contains(" near ") && !named[0].contains(" at "), "{}", a.text());
+    assert_eq!(a.text.iter().filter(|l| *l == util::NEAR).count(), 1, "{}", a.text());
+    fn places(v: &Value, line: u64, found: &mut Vec<bool>) {
+        match v {
+            Value::Object(o) => {
+                if o.get("line").and_then(Value::as_u64) == Some(line) { found.push(o.get("near").and_then(Value::as_bool) == Some(true)); }
+                o.values().for_each(|v| places(v, line, found));
+            }
+            Value::Array(a) => a.iter().for_each(|v| places(v, line, found)),
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    places(&a.op, before, &mut found);
+    assert!(!found.is_empty() && found.iter().all(|&near| near), "{}", a.op);
 }
 
 /// A constant that is read through a reference is in the function that made the reference, and not in the one that read it there.
@@ -381,6 +423,8 @@ fn computed_in_its_place(mode: &str, steps: &[&str], value: &str, line: &str, en
         assert_eq!(a.steps(), steps.iter().map(|step| in_build(build, step, "constants")).collect::<Vec<_>>(), "{build}: {}", a.text());
         assert_eq!(a.lines_of_steps()[0], lines.iter().map(|l| marker_line("rs/fields.rs", l)).collect::<Vec<_>>(), "{build}: {}", a.text());
         assert_eq!(a.op["origin"]["steps"][0]["inputs"][0]["size"].as_u64().unwrap_or(1), 1, "{build}: the field is a byte");
+        // The line of the statement comes from `own_lines` and not from the place that the text names: in the optimised build it is `near` like that one.
+        assert!(a.op["origin"]["steps"][0]["lines"].as_array().unwrap().iter().all(|l| l["near"].as_bool() == (build == "optimised").then_some(true)), "{build}: {}", a.op);
         let (said, line) = (format!("retrace:   {} at ", in_build(build, value, "constants in the code")), format!("rs/fields.rs:{}", marker_line("rs/fields.rs", lines[lines.len() - 1])));
         assert_eq!(a.text.iter().filter(|l| l.starts_with(&said) && l.ends_with(&line)).count(), 1, "{build}: {said}..{line}: {}", a.text());
     }
@@ -707,13 +751,12 @@ fn a_byte_of_a_number_that_was_read_twice_has_one_input() {
 /// The remainder by 8 of a number below 0 is made of all of it. Optimised, the last three bits are taken of it and of what it negates to, and its sign says which.
 #[test]
 fn a_remainder_of_a_negative_number_is_no_part_of_it() {
-    // The last step picks one of the two there, and optimised code has no line of its own for that.
     for (build, program) in BOTH {
         let Some(a) = explained(program, "modulo") else { return };
-        let (made, at) = if build == "debug" { ("-1 was computed from -1888569993", Some((RS, "MODULO"))) } else { ("-1 was computed from -1888569993 (2406397303 as u32) in fields::modulo", None) };
+        let made = if build == "debug" { "-1 was computed from -1888569993" } else { "-1 was computed from -1888569993 (2406397303 as u32)" };
         // The division of the debug build tells the sign, and what the optimised one has in its place does not.
         let constant = if build == "debug" { "-1888569993 is a constant in the code of fields::main" } else { "-1888569993 (2406397303 as u32) is a constant in the code of fields::main" };
-        ends_with(&a, build, &[(made, at), ("last write: fields::main", Some((RS, "MODULOFROM"))), (constant, None)]);
+        ends_with(&a, build, &[(made, Some((RS, "MODULO"))), ("last write: fields::main", Some((RS, "MODULOFROM"))), (constant, None)]);
     }
 }
 
@@ -770,6 +813,13 @@ fn half_of_a_constant_is_said_at_the_line_that_took_it_out() {
 
 const CUTS: &str = "rs/cuts.rs";
 const BOTH_CUTS: [(&str, &str); 2] = [("debug", retrace_guest::CUTS), ("optimised", retrace_guest::CUTS_O)];
+
+/// A `-` that only lies before the digits is not the number's.
+#[test]
+fn a_minus_of_another_text_is_not_said() {
+    let Some(a) = explained(BOTH_CUTS[0].1, "dashes") else { return };
+    assert!(!a.text().contains("-301"), "{}", a.text());
+}
 
 /// Each of these with both builds of rs/cuts.rs. The C functions are the same in both, and what calls them and reads what they left is not. A test that fails shows the build that it was at.
 fn in_both<T: Copy, const N: usize>(modes: [T; N]) -> impl Iterator<Item = (T, &'static str)> {
@@ -1580,6 +1630,18 @@ fn a_sum_in_a_short_type_is_not_named_with_what_its_register_has_above_it() {
     }
 }
 
+/// 10 less 200 is 66 in a `u8`, and leaves 4294967106 in its register. A mask on another line that keeps fewer bits than the `u8` has took them out of the 66, also where all of a `u8` is followed
+/// after it. The line of the mask is not said to have computed anything of 10 and 200.
+#[test]
+fn a_mask_after_a_sum_that_wrapped_is_of_the_number_of_its_type() {
+    for (mode, cut, sum) in [("sixselfnow", "SIXSELFNOW", "HELDONE"), ("sixwide", "SIXWIDE", "HELDONE"), ("sixlines", "SIXLINES", "SIXLESS")] {
+        let Some(a) = explained(BOTH_CUTS[0].1, mode) else { return };
+        assert!(!a.text().contains("4294967106") && a.lines_claimed().contains(&marker_line(CUTS, cut)) && a.text().contains("2 is bits 0 to 3 of 66"), "{mode}: {}", a.text());
+        assert_eq!(a.line_said("66 was computed from 2 values at "), marker_line(CUTS, sum), "{mode}: {}", a.text());
+        assert!(!a.text().contains("retrace:   2 was computed"), "{mode}: {}", a.text());
+    }
+}
+
 /// What a function left in w0 was stored with 4 bytes before a system call, and cut after it. Only the part before the call has the sum, which made a 255 there and left 4294967295; of the 300
 /// another line made the 44.
 #[test]
@@ -1879,6 +1941,34 @@ fn a_byte_that_was_counted_up_in_one_branch_keeps_its_line() {
     let Some(a) = explained(BOTH_CUTS[1].1, "nextif") else { return };
     assert!(!a.says_number("301"), "{}", a.text());
     assert!(a.lines_of(CUTS).contains(&marker_line(CUTS, "NEXTIF")), "{}", a.text());
+}
+
+/// What picks one of two numbers is a select in optimised code, and its line is said, `near`: released 0.5.2 names the first. 301 is nobody's (T5-ek).
+#[test]
+fn a_number_that_a_select_picked_in_optimised_code_has_its_line_near() {
+    for (mode, said, marker) in [("rest500", "computed in cuts::rest_500 near ", "REST500"), ("nextif", " near ", "NEXTIF")] {
+        let Some(a) = as_said(BOTH_CUTS[1].1, mode) else { return };
+        let named = format!("{CUTS}:{}", marker_line(CUTS, marker));
+        let near = |l: &String| l.contains(said) && l.split(" near ").skip(1).any(|after| after.split([' ', ',']).next().is_some_and(|place| place.trim_end_matches([':', ')']).ends_with(&named)));
+        assert!(a.text.iter().any(near), "{mode}: {named}:\n{}", a.text());
+        assert!(!a.says_number("301"), "{mode}: {}", a.text());
+    }
+}
+
+/// A comparison or a select is what made the number in all of these: released 0.5.2 names the line that compares, and optimised code's is said `near` (ds31, T5-ek). `old && member` is a select that
+/// takes the zero register. Where a function compares on more than one line, any of them is the function's own.
+#[test]
+fn what_a_comparison_made_in_optimised_code_has_its_line_near() {
+    let modes: [(&str, &[&str]); 10] = [("cmp_equal", &["CMPEQUAL"]), ("cmp_less", &["CMPLESS"]), ("cmp_adult", &["CMPADULT"]), ("cmp_allowed", &["CMPALLOWED"]),
+        ("cmp_within", &["CMPLOW", "CMPHIGH", "CMPBOTH"]), ("cmp_grade", &["CMPGRADE80", "CMPGRADE60", "CMPGRADE3"]), ("cmp_bigger", &["CMPIF", "CMPTHEN", "CMPELSE"]), ("cmp_cap", &["CMPCAP"]),
+        ("cmp_pair", &["CMPPAIR"]), ("cmp_bytes", &["CMPBYTES"])];
+    for (mode, markers) in modes {
+        let Some(a) = as_said(BOTH_CUTS[1].1, mode) else { return };
+        let lines: Vec<u64> = markers.iter().map(|marker| marker_line(CUTS, marker)).collect();
+        let near = |l: &String| l.split(" near ").skip(1).any(|after| after.split([' ', ',']).next().and_then(|place| place.trim_end_matches([':', ')']).rsplit_once(':'))
+            .is_some_and(|(file, n)| file.ends_with(CUTS) && n.parse().is_ok_and(|n| lines.contains(&n))));
+        assert!(a.text.iter().any(near), "{mode}: {lines:?}:\n{}", a.text());
+    }
 }
 
 /// Optimised code shifts and adds in one instruction, or multiplies and adds, and leaves out the cut that the program makes between the two: 1800, 90005, 90000 and 99000 are nobody's. The line stays.
@@ -2954,12 +3044,52 @@ fn an_operand_has_the_sign_and_the_bits_that_the_program_has() {
             assert_eq!(sorted(&a.steps()[0]), sorted(&format!("computed {value} from 3000000000, -7, 3")), "{mode} {build}: {}", a.text());
             assert_eq!(a.line_said(&format!("{value} was computed from ")), marker_line(CUTS, &mode.to_uppercase()), "{mode} {build}: {}", a.text());
         }
-        // From memory, what the bytes are of is said where they were used and where the code has it.
+        // From memory, an optimised build loads 2 bytes of it, and what those are of is said where they were used and where the code has it. A debug build calculates with all 4.
         let Some(a) = explained(program, "angle16m") else { return };
-        let (a, named) = (open(a, "4294967266 (-30 as i32)"), "65506, the low 2 bytes of a longer value");
+        let (a, named) = if build == "debug" { (a, "4294967266 (-30 as i32)") } else { (open(a, "4294967266 (-30 as i32)"), "65506, the low 2 bytes of a longer value") };
         assert_eq!(a.line_said(&format!("330 was computed from {named}")), marker_line(CUTS, "ANGLE16"), "{build}: {}", a.text());
         assert!(a.text().contains(&format!("{}, a constant in the code of cuts::main", named.replacen(',', " is", 1))), "{build}: {}", a.text());
     }
+}
+
+/// Debug only: what a step calculated with is what its register had, however few bytes of it go on. 99000 and 1068 were added, and not the 184 and 44 that their low bytes are, whether they come from
+/// memory or from a text, and whether the cut and the next sum are on one line or in two functions.
+#[test]
+fn an_operand_is_what_the_step_that_calculated_with_it_had() {
+    for (mode, made) in [("gaugecut", "computed 233 from 99000, 1068"), ("gaugewrap", "computed 34537 from 99000, 1068"), ("gaugespan", "computed 3000000000 from 1703000000000, 1700000000000")] {
+        for mode in [mode.to_string(), format!("text{mode}")] {
+            let Some(a) = explained(BOTH_CUTS[0].1, &mode) else { return };
+            assert_eq!(sorted(&a.steps()[0]), sorted(made), "{mode}: {}", a.text());
+            for part in ["33464", "2192950784", "3487918080"] { a.never_has(part, &mode); }
+        }
+    }
+    // Two bytes of one number that are added are two numbers, and 33464 is none. A number that is put together of them is one.
+    for mode in ["gaugebytes", "textgaugebytes"] {
+        let Some(a) = explained(BOTH_CUTS[0].1, mode) else { return };
+        assert_eq!(a.steps()[0], "computed 314 from 184, 130", "{mode}: {}", a.text());
+        a.never_has("33464", mode);
+    }
+    // Of two bytes, of four, and of two turned round.
+    for (mode, made) in [("gaugejoined", "33465 from 33464"), ("textgaugejoined", "33465 from 33464"), ("textgaugewhole", "305419897 from 305419896"), ("textgaugeturned", "11269 from 1068")] {
+        let Some(a) = explained(BOTH_CUTS[0].1, mode) else { return };
+        assert_eq!(a.steps()[0], format!("computed {made}"), "{mode}: {}", a.text());
+    }
+    // The assert expected 44, which is the low byte of 1068: that is no reason to say it of the 1068.
+    let Some(a) = explained(BOTH_CUTS[0].1, "gaugelow") else { return };
+    assert!(sorted(&a.steps()[0]) == sorted("computed 233 from 99000, 1068") && !a.text().contains("the value the assert expected"), "{}", a.text());
+}
+
+/// Debug only: what the program had taken out of a number before it calculated is what it calculated with. A mask, a cast or a shift down that did that is no calculation, and its line's number
+/// stays the part. So does a number that a shift up had made another one of.
+#[test]
+fn a_part_that_was_taken_before_the_calculation_stays_a_part() {
+    for (mode, made) in [("masked", "552 from 184, 3"), ("low", "191 from 184"), ("third", "61 from 184, 3"), ("signed", "-65 from -72"), ("upper", "137 from 130"), ("both", "228 from 184, 44"), ("small", "201 from 200"),
+        ("clow", "187 from 184"), ("cint", "705032709 from 705032704")] {
+        let Some(a) = explained(BOTH_CUTS[0].1, &format!("textgauge{mode}")) else { return };
+        assert_eq!(sorted(&a.steps()[0]), sorted(&format!("computed {made}")), "{mode}: {}", a.text());
+    }
+    let Some(a) = explained(BOTH_CUTS[0].1, "c_upthree0") else { return };
+    assert_eq!(a.line_said("4803 was computed from 300 at "), marker_line("c/cuts_c.c", "CUPTHREEUP"), "{}", a.text());
 }
 
 /// Two numbers that one load read are two, also where a line turned one of them and so used it in two pieces.
@@ -3024,6 +3154,43 @@ fn sorted(step: &str) -> Vec<String> {
     words
 }
 
+/// Two numbers whose optimised code has, for the instruction that cut one, the line of the statement beside the cut: that line is `near`, and `at` would be wrong (ds20).
+#[test]
+fn a_cut_that_has_the_line_of_a_neighbour_is_said_near_it() {
+    for mode in ["kindtwo", "parsetwo"] {
+        let Some(a) = as_said(retrace_guest::CUTS_O, mode) else { return };
+        assert!(a.text.iter().any(|l| l.contains(" near ") && l.contains(CUTS)), "{mode}: {}", a.text());
+        assert_eq!(a.text.iter().filter(|l| *l == util::NEAR).count(), 1, "{mode}: {}", a.text());
+    }
+}
+
+/// The line that an optimised build has for an instruction can be that of the statement beside it, or the call of a function that was inlined, so it is `near` that one, in the
+/// text and in the JSON, and what that means is said once. In a debug build it is the statement's own.
+#[test]
+fn a_line_of_optimised_code_is_said_to_be_near() {
+    for (mode, said, own, others) in [
+        ("spent", "7 was computed from 2 values", "LEFT", &["ENOUGH"][..]),
+        ("twins", "42 was computed from 2 values", "TWIN2", &["TWIN1"]),
+        ("tripled", "12 was computed from 4", "INLOOP", &["STEPS"]),
+        ("taxed", "121 was computed from 2 values", "TAX", &["TAXED"]),
+        ("exceeds", "could not follow it further: it was decided by a comparison", "EXCEEDS", &[]),
+    ] {
+        for (build, program) in BOTH_CUTS {
+            let Some(a) = as_said(program, mode) else { return };
+            let word = if build == "optimised" { "near" } else { "at" };
+            let line = a.line_said_by(said, word);
+            let allowed: Vec<u64> = others.iter().filter(|_| build == "optimised").chain([&own]).map(|marker| marker_line(CUTS, marker)).collect();
+            assert!(allowed.contains(&line), "{mode} {build}: line {line} is none of {allowed:?}:\n{}", a.text());
+            assert_eq!(a.text.iter().filter(|l| *l == util::NEAR).count(), usize::from(build == "optimised"), "{mode} {build}: {}", a.text());
+            // Beside each line of the JSON.
+            let origin = &a.op["origin"];
+            let mut places: Vec<&Value> = origin["steps"].as_array().into_iter().flatten().flat_map(|s| s["lines"].as_array().unwrap()).collect();
+            places.extend(Some(&origin["stopped_at"]).filter(|at| at.is_object()));
+            assert!(!places.is_empty() && places.iter().all(|at| at["near"].as_bool() == (build == "optimised").then_some(true)), "{mode} {build}: {}", a.op);
+        }
+    }
+}
+
 /// Of a number that was made of constants alone, the second operand of each step is as much of the answer as the first: 512 in `600 - 512`, whose low byte is that of 600, and the
 /// 4 in `168 / 4`.
 #[test]
@@ -3045,6 +3212,29 @@ fn a_character_that_no_branch_decided_is_not_said_to_be_decided_by_one() {
     let Some(a) = explained(retrace_guest::CUTS_O, "rot") else { return };
     assert_eq!(a.steps(), ["computed 'O' from constants"], "{}", a.text());
     assert_eq!(a.line_said("'O' was computed from constants in the code at "), marker_line(CUTS, "ROT"), "{}", a.text());
+}
+
+/// Optimised code loads two numbers side by side as one too, and calculates with both, so of what it loaded only this is said: what the memory held there. A debug build loads each number by itself.
+#[test]
+fn what_optimised_code_loaded_is_what_the_memory_held() {
+    let [(_, debug), (_, optimised)] = BOTH_CUTS;
+    let is_said = |l: &str| l.strip_prefix("retrace:     the ").and_then(|l| l.split_once(" at 0x")).is_some_and(|(bytes, l)| (bytes == "byte" || bytes.ends_with(" bytes")) && l.contains(" as one number)"));
+    for (mode, listed) in [("summed", 3), ("divu", 2), ("one32", 2)] {
+        let Some(a) = with_memory(optimised, mode) else { return };
+        assert_eq!(a.text.iter().filter(|l| is_said(l)).count(), listed, "{mode}: {}", a.text());
+        for input in a.op["origin"]["steps"][0]["inputs"].as_array().unwrap() { assert_eq!(input["as_one_number"], true, "{mode}: {input}"); }
+        let Some(a) = with_memory(debug, mode) else { return };
+        assert!(!a.text().contains("as one number") && !a.op.to_string().contains("as_one_number"), "{mode} debug: {}", a.text());
+    }
+    // How every row that both builds share reads those words.
+    for (said, number) in [
+        ("retrace:   72 was computed from the byte at 0x16fdfd0c (6 as one number) at /w/a.rs:3", "retrace:   72 was computed from 6 at /w/a.rs:3"),
+        ("retrace:   251 was computed from the byte at 0x16fdfd0c (51 as one number) at /w/a.rs:3", "retrace:   251 was computed from the byte 51 at 0x16fdfd0c at /w/a.rs:3"),
+        ("retrace:   48 was computed in 4 bytes from the 4 bytes at 0x16fdfd0c (4294966996 or -300 as one number), and constants in the code, at /w/a.rs:3", "retrace:   48 was computed in 4 bytes from 4294966996 (-300 as i32), and constants in the code, at /w/a.rs:3"),
+        ("retrace:     the 2 bytes at 0x16fdfd0c (300 as one number), which may be part of a longer value", "retrace:     300 (2 bytes at 0x16fdfd0c), which may be part of a longer value"),
+        ("retrace:   what the 4 bytes held (300 as one number) was computed from 2 values at /w/a.rs:3:", "retrace:   300 was computed from 2 values at /w/a.rs:3:"),
+        ("retrace:     300 (4 bytes at 0x16fdfd0c)", "retrace:     300 (4 bytes at 0x16fdfd0c)"),
+    ] { assert_eq!(util::memory_as_a_number(said), number); }
 }
 
 /// The number that the assert expected was there, and a line made another one of it: by a division, by a shift, which is a division by 4 that the compiler knows, and by a cast.
@@ -3346,7 +3536,8 @@ fn an_entry_that_lost_bits_is_one_of_its_table() {
     for (build, program) in BOTH_CUTS {
         // Nothing says that an entry is one number and not several members, so what the sum's result has of it is said with it.
         for (mode, value, marker) in [("slot", "16", "SLOT"), ("masked8", "8", "MASKED8")] {
-            let from = "1, bits 3 to 63 of a longer value";
+            // The sum of a debug build had all of it.
+            let from = if (mode, build) == ("slot", "debug") { "13" } else { "1, bits 3 to 63 of a longer value" };
             let Some(a) = explained(program, mode) else { return };
             let a = open(a, "13");
             let said = format!("retrace:   {value} was computed from {from}, an entry of a table in the code of cuts::{mode}, chosen by 1 (8 bytes at ");
@@ -3518,9 +3709,11 @@ fn a_product_that_was_too_large_is_said_with_all_of_what_was_multiplied() {
 /// -5000000000 is -705032704 in an `i32`, which is said first. No instruction tells that it was no `u32` of 3589934592.
 #[test]
 fn a_number_below_0_that_was_cut_keeps_its_sign() {
-    let of = "-705032704 (3589934592 as u32), the low 4 bytes of -5000000000, parsed from the text \"-5000000000\" (11 bytes at 0x)";
-    reads(&["halved", "-5000000000"], [&format!("-705032705 was computed from {of}, at HALVED"); 2]);
-    reads(&["belowc", "-5000000000"], [&format!("-705032703 was computed from {of}, at BELOW_C"); 2]);
+    let text = "parsed from the text \"-5000000000\" (11 bytes at 0x)";
+    // Optimised, `sub w0, w9, #1` is the cast too, and its register has all of the number.
+    let of = [format!("-705032704 (3589934592 as u32), the low 4 bytes of -5000000000, {text}"), format!("-5000000000, {text}")];
+    reads(&["halved", "-5000000000"], of.each_ref().map(|of| format!("-705032705 was computed from {of}, at HALVED")).each_ref().map(String::as_str));
+    reads(&["belowc", "-5000000000"], of.each_ref().map(|of| format!("-705032703 was computed from {of}, at BELOW_C")).each_ref().map(String::as_str));
 }
 
 /// The byte before the `-` is the allocator's own, an `M`, and the program never read it. In `5-3` it read the two one after the other, and there the `-` is no sign.
@@ -3557,7 +3750,7 @@ fn a_number_that_a_mask_rounded_is_said_with_all_of_it() {
             assert!(made(&a).starts_with("40 was computed from 45 at DN7"), "{build} {text}: {}", a.text());
         }
     }
-    reads(&["sum_dn7", "file"], ["40 was computed from 5, bits 3 to 31 of 45, at DN7"; 2]);
+    reads(&["sum_dn7", "file"], ["40 was computed from 5, bits 3 to 31 of a longer value, at DN7"; 2]);
     reads(&["lowered", "13"], ["8 was computed from 13, parsed from the text \"13\" (2 bytes at 0x), at LOWERED"; 2]);
     reads(&["raised", "13"], ["16 was computed from 13, parsed from the text \"13\" (2 bytes at 0x), at RAISED"; 2]);
     for (build, a) in reads_a_member(&["kept", "1"], "45", "40 was computed from 5, bits 3 to 31 of a longer value, an entry of an array in parsed::kept, chosen by 1, parsed from the text \"1\" (1 byte at 0x), at CLEARED") {
@@ -3751,8 +3944,13 @@ fn a_shift_that_lost_bits_had_all_of_a_number_in_memory() {
         if build == "debug" { assert!(a.text().contains("retrace:   32 was computed from 72, bits 0 to 6 of 200, at "), "{}", a.text()); }
     }
     // An entry of a constant table can be two members of a bitfield (`segat`), so the part is said, and what it is a part of.
-    let entry = "1705032704 was computed from 852516352, bits 0 to 30 of a longer value, an entry of a table in the code of parsed::double_entry, chosen by 1, parsed from the text \"1\" (1 byte at 0x), at DOUBLE_ENTRY";
-    reads_a_member(&["doubleentry", "1"], "3000000000", entry);
+    // A debug build had all of it for the product, whichever sign it is said with.
+    let entry = |from: &str| format!("1705032704 was computed from {from}, an entry of a table in the code of parsed::double_entry, chosen by 1, parsed from the text \"1\" (1 byte at 0x), at DOUBLE_ENTRY");
+    for ((build, program), from) in BOTH_PARSED.into_iter().zip(["3000000000", "852516352, bits 0 to 30 of a longer value"]) {
+        let Some(a) = explained_of(program, &["doubleentry", "1"]) else { return };
+        let a = open(a, "3000000000");
+        assert_eq!(made(&a).replacen(" (-1294967296 as i32)", "", 1), entry(from), "{build}: {}", a.text());
+    }
 }
 
 /// Members of a C bitfield lie in one word, and a shift that pushes one out has the other. The program never had the word as a number, whether the code wrote it, a file had it, or
@@ -3786,27 +3984,26 @@ fn a_member_of_a_c_bitfield_is_not_the_word_that_a_sum_had() {
             assert!(!["4096012588", "315401"].iter().any(|word| said.contains(&format!("\n{word} ("))), "{mode} {build}: {}", a.text());
         }
     }
-    reads(&["ahead", "file"], ["13 was computed from 12, bits 0 to 3 of 300, at AHEAD"; 2]);
+    reads(&["ahead", "file"], ["13 was computed from 12, bits 0 to 3 of a longer value, at AHEAD"; 2]);
     reads(&["ahead", "300"], ["13 was computed from 300 at AHEAD"; 2]);
 }
 
 /// Sums and products that a mask, a shift or a division cuts, of numbers and of members of a bitfield, from a file: nothing says there that a word is one number. So where bits of it were lost,
-/// what is left is said with the word, `5, bits 3 to 31 of 45`, which is true of both. A real align-up, `(n + 7) & !7`, needs the bits that the mask clears, and has all of the number.
+/// what is left is said to be a part, `5, bits 3 to 31 of a longer value`, and the word isn't named: 4096012588 is an `id` and a `len`. A debug build takes a member out before it calculates, and what it calculated with is the number. A real align-up, `(n + 7) & !7`, needs the bits that the mask clears, and has all of the number.
 /// Of two members in one sum neither is the word.
 #[test]
 fn a_sum_that_was_cut_names_the_word_only_where_all_of_it_was_used() {
     let two = |n: &str, [a, b]: [&str; 2], at: &str| format!("{n} was computed from 2 values at {at}:\n{a}\n{b}");
     let of = |n: u32| format!("{n} (4 bytes at 0x)");
     let one = |n: &str, from: &str, at: &str| format!("{n} was computed from {from}{} at {at}", if from.contains(", bits") { "," } else { "" });
-    // The word is no number of the program's, and nothing says whether it would have a sign.
-    let len = "1000003, bits 12 to 31 of 4096012588 (-198954708 as i32)";
-    let (len_at, id_at) = ("1000003 (3 bytes at 0x), bits 12 to 31 of 4096012588 (-198954708 as i32)", "300 (2 bytes at 0x), bits 0 to 11 of 4096012588 (-198954708 as i32)");
-    let (by3, by4, page) = ("5, bits 3 to 31 of 45", "2, bits 4 to 31 of 45", "17, bits 12 to 31 of 70021");
+    let len = "1000003, bits 12 to 31 of a longer value";
+    let (len_at, id_at) = ("1000003 (3 bytes at 0x), bits 12 to 31 of a longer value", "300 (2 bytes at 0x), bits 0 to 11 of a longer value");
+    let (by3, by4, page) = ("5, bits 3 to 31 of a longer value", "2, bits 4 to 31 of a longer value", "17, bits 12 to 31 of a longer value");
     // The number, and what it was computed from in the two builds.
     for (mode, n, [debug, optimised]) in [
-        ("up7", "48", ["45"; 2]), ("up8", "48", [by3; 2]), ("up16", "48", [by4; 2]), ("by15", "3", ["45"; 2]), ("by8", "6", ["45", by3]), ("dn1", "40", ["45"; 2]),
-        ("dn8", "32", [by3; 2]), ("dbl", "88", ["45", "11, bits 2 to 30 of 45"]), ("selfs", "48", ["45"; 2]), ("mul3", "16", ["45"; 2]), ("mul24", "67", ["45"; 2]),
-        ("neg", "4294967248", ["45"; 2]), ("neg3", "536870906", ["45"; 2]), ("xor", "6", [by3; 2]), ("pgup", "18", ["70021"; 2]), ("pgnx", "18", [page; 2]), ("pgmk", "73728", [page; 2]),
+        ("up7", "48", ["45"; 2]), ("up8", "48", ["45", by3]), ("up16", "48", ["45", by4]), ("by15", "3", ["45"; 2]), ("by8", "6", ["45", by3]), ("dn1", "40", ["45"; 2]),
+        ("dn8", "32", ["45", by3]), ("dbl", "88", ["45", "11, bits 2 to 30 of a longer value"]), ("selfs", "48", ["45"; 2]), ("mul3", "16", ["45"; 2]), ("mul24", "67", ["45"; 2]),
+        ("neg", "4294967248", ["45"; 2]), ("neg3", "536870906", ["45"; 2]), ("xor", "6", [by3; 2]), ("pgup", "18", ["70021"; 2]), ("pgnx", "18", ["70021", page]), ("pgmk", "73728", ["70021", page]),
         ("two", "60", ["45"; 2]), ("shl", "92", ["45"; 2]), ("hi", "1", ["70021"; 2]), ("len1", "1000004", [len; 2]), ("lenm", "1000010", [len; 2]), ("lend", "1000002", [len; 2]),
         ("len3", "3000009", [len; 2]), ("lens", "4096016384", [len; 2]), ("lenand", "1000000", [len; 2]), ("len8", "1000008", [len; 2]), ("halfu", "500002", [len; 2]),
         ("lenpp", "4096016384", [len; 2]),
@@ -3823,7 +4020,7 @@ fn a_sum_that_was_cut_names_the_word_only_where_all_of_it_was_used() {
     }
     // One shift takes half of the member out where the code is optimised, and 45 + 45 + 1 halved is the 45 that was read.
     for (build, a) in reads(&["sum_half", "file"], [&one("500001", len, "HALF"), ""]) {
-        assert!(build == "debug" || a.text().contains("retrace:   500001 is bits 13 to 31 of 4096012588 (-198954708 as i32) at "), "{build}: {}", a.text());
+        assert!(build == "debug" || a.text().contains("retrace:   500001 is bits 13 to 31 of a longer value at "), "{build}: {}", a.text());
     }
     reads(&["sum_carry", "file"], [""; 2]);
 }
@@ -3836,7 +4033,7 @@ fn a_word_that_optimised_code_only_handed_on_is_no_number() {
         for (build, program) in BOTH_PARSED {
             let sum = if build == "debug" { "324009984 was computed from 309 at IDSUM" } else { "324009984 was computed from 309, bits 0 to 11 of a longer value, at IDSUM" };
             for (mode, said, words) in [("sum_idsum", sum, &["4096327989", "4096012588", "315401"][..]), ("sum_px27", "1207959552 was computed from 9, bits 0 to 4 of a longer value, at ", &["44393"][..]),
-                                        ("sum_len3up", "8000024 was computed from 1000003, bits 3 to 31 of 8000029, at LEN3UP", &["8000029"][..])] {
+                                        ("sum_len3up", "8000024 was computed from 1000003, bits 3 to 31 of ", &["8000029"][..])] {
                 let Some(a) = explained_of(program, &[mode, from]) else { return };
                 let a = match mode { "sum_idsum" => open(a, "4096327989"), "sum_px27" => open(a, "44393"), _ => a };
                 // Optimised, the answer may also say no more than that it was computed from 309, at the same line.
@@ -3870,7 +4067,7 @@ fn a_product_in_one_byte_is_of_the_whole_byte() {
     reads(&["setlowest", "456"], ["145 is the low byte of 401 at SETLOWEST\n145 was computed from 200 at SETLOWEST", "145 was computed from 200 (-56 as i8) at SETLOWEST"]);
     // But for a member that is put beside another by it, and an index that it scales.
     reads(&["nibbles", "44 3"], ["195 was computed from 2 values at NIBBLES:\n12, bits 0 to 3 of 44, parsed from the text \"44\" (2 bytes at 0x)\n3, parsed from the text \"3\" (1 byte at 0x)"; 2]);
-    reads(&["packed", "file"], ["195 was computed from 2 values at PACKED:\n12 (1 byte at 0x), bits 0 to 3 of 44\n3 (1 byte at 0x)"; 2]);
+    reads(&["packed", "file"], ["195 was computed from 2 values at PACKED:\n12 (1 byte at 0x), bits 0 to 3 of a longer value\n3 (1 byte at 0x)"; 2]);
     reads(&["ring", "200"], ["135 was computed from 45, an entry of a table in the code of _ring, chosen by 8, bits 0 to 4 of 200, parsed from the text \"200\" (3 bytes at 0x), at RING", "135 was computed in 4 bytes from 45, an entry of a table in the code of _ring, chosen by 8, bits 0 to 4 of 200, parsed from the text \"200\" (3 bytes at 0x), at RING"]);
 }
 
@@ -3885,12 +4082,15 @@ fn a_field_beside_bits_that_a_mask_cleared_is_a_part_of_the_number() {
     }
 }
 
-/// An entry of an array in a frame that was calculated with is said, and where a mask then cleared bits of the sum, by those that are left. That the assert expected as many as those are
+/// An entry of an array in a frame that was calculated with is said, and where a mask then cleared bits of the sum, by those that are left if the code is optimised. That the assert expected as many as those are
 /// is chance: it is not said, and the chase goes on to the line that filled the array.
 #[test]
 fn an_entry_of_an_array_that_was_added_to_is_said_with_all_of_it() {
-    let said = "48 was computed from 5, bits 3 to 31 of a longer value, an entry of an array in parsed::lifted, chosen by 1, parsed from the text \"1\" (1 byte at 0x), at LIFTED";
-    for (build, a) in reads_a_member(&["lifted", "1"], "45", said) {
+    let said = |from: &str| format!("48 was computed from {from}, an entry of an array in parsed::lifted, chosen by 1, parsed from the text \"1\" (1 byte at 0x), at LIFTED");
+    for ((build, program), from) in BOTH_PARSED.into_iter().zip(["45", "5, bits 3 to 31 of a longer value"]) {
+        let Some(a) = explained_of(program, &["lifted", "1"]) else { return };
+        let a = open(a, "45");
+        assert_eq!(made(&a), said(from), "{build}: {}", a.text());
         assert!(a.lines_of(PARSED).contains(&marker_line(PARSED, "LIFTED_OF")), "the entry is followed, {build}: {}", a.text());
         assert!(!a.text().contains("the value the assert expected"), "{build}: {}", a.text());
     }
@@ -3905,8 +4105,9 @@ fn an_entry_of_an_array_that_was_added_to_is_said_with_all_of_it() {
 fn a_number_that_a_cut_can_make_negative_is_said_both_ways() {
     reads(&["cutbelow", "456"], ["-55 was computed from -56, the low byte of 456, parsed from the text \"456\" (3 bytes at 0x), at CUT_BELOW"; 2]);
     reads(&["cutabove", "456"], ["201 was computed from 200, the low byte of 456, parsed from the text \"456\" (3 bytes at 0x), at CUT_ABOVE"; 2]);
-    let halves = "100 was computed from 2 values at HALVES:\n200 (-56 as i8), the low byte of 456, parsed from the text \"456\" (3 bytes at 0x)\n1, parsed from the text \"1\" (1 byte at 0x)";
-    reads(&["halves", "456 1"], [halves; 2]);
+    // Optimised, the product is of the whole registers, and only the shift after it cuts.
+    let halves = ["200 (-56 as i8), the low byte of 456", "456"].map(|of| format!("100 was computed from 2 values at HALVES:\n{of}, parsed from the text \"456\" (3 bytes at 0x)\n1, parsed from the text \"1\" (1 byte at 0x)"));
+    reads(&["halves", "456 1"], halves.each_ref().map(String::as_str));
     reads(&["cutbelow", "300"], ["45 was computed from 44, the low byte of 300, parsed from the text \"300\" (3 bytes at 0x), at CUT_BELOW"; 2]);
 }
 
@@ -4462,10 +4663,10 @@ fn a_checksum_over_many_numbers_needs_few_steps_back() {
 fn a_search_that_uses_up_its_steps_stops_and_says_so() {
     for (build, program, mode) in [("debug", retrace_guest::CUTS, "parts"), ("optimised", retrace_guest::CUTS_O, "loaded")] {
         let trace = util::record_dynamic_args(program, &[mode]).1;
-        let Some(whole) = asked(&trace, &[]) else { return };
+        let Some(whole) = asked(program, &trace, &[]) else { return };
         assert!(!whole.text().contains(TOO_MANY), "{mode} {build}: {}", whole.text());
         for steps in ["300", "3000"] {
-            let Some(a) = asked(&trace, &[("RETRACE_EXPLAIN_BACK", steps)]) else { return };
+            let Some(a) = asked(program, &trace, &[("RETRACE_EXPLAIN_BACK", steps)]) else { return };
             assert_eq!(a.text.iter().filter(|l| *l == TOO_MANY).count(), 1, "{mode} {build}, {steps} steps: {}", a.text());
             let mut left = whole.text.iter();
             for l in a.text.iter().take_while(|l| *l != TOO_MANY) { assert!(left.any(|of| of == l), "{mode} {build}, {steps} steps: {l:?}\n{}\n\n{}", a.text(), whole.text()); }
@@ -4479,7 +4680,7 @@ fn a_search_that_uses_up_its_steps_stops_and_says_so() {
 fn a_long_search_takes_nothing_from_the_next_panic() {
     for (build, program) in BOTH_CUTS {
         let trace = util::record_dynamic_args(program, &["twopanics"]).1;
-        let (Some(whole), Some(a)) = (asked(&trace, &[]), asked(&trace, &[("RETRACE_EXPLAIN_BACK", "10000")])) else { return };
+        let (Some(whole), Some(a)) = (asked(program, &trace, &[]), asked(program, &trace, &[("RETRACE_EXPLAIN_BACK", "10000")])) else { return };
         let second = |a: &Answer| a.text.iter().rposition(|l| l.starts_with("retrace:   left is ")).unwrap();
         assert!(second(&a) > 0 && a.text[second(&a)..].iter().any(|l| l.contains(" 47 was computed from 2 values")), "{build}: {}", a.text());
         // The last line, where to look further, is of the first panic: its search stopped somewhere else.
@@ -4562,5 +4763,100 @@ fn a_member_that_was_stored_with_others_is_a_number_of_its_own() {
         let input = a.op["origin"]["steps"][0]["inputs"].as_array().unwrap().iter().find(|input| input["value"] == "300").unwrap_or_else(|| panic!("{build}: {}", a.text())).clone();
         assert!(input["of"].is_null() && !a.text().contains("the low 4 bytes of"), "{build}: {}", a.text());
         assert_eq!(a.text.iter().any(|l| l.starts_with("retrace:     300 (") && l.ends_with(", which may be part of a longer value")), input["may_be_part"] == true, "{build}: {}", a.text());
+    }
+}
+
+/// `slot()` only hands on what `low()` cut, and the assert's `u32::from` only widens it: the line of `slot()` is not the cut's. The chase goes on to the sum that made 70000.
+#[test]
+fn a_function_that_only_hands_on_a_short_result_is_not_named_for_its_cut() {
+    let debug = BOTH_CUTS[0].1;
+    let Some(a) = explained(debug, "handed") else { return };
+    let lines: Vec<u64> = a.lines_of_steps().concat();
+    assert!(!lines.contains(&marker_line(CUTS, "HANDSLOT")), "{}", a.text());
+    assert!(lines.contains(&marker_line(CUTS, "HANDFILL")) && a.says_number("30000") && a.says_number("40000"), "{}", a.text());
+    // With a system call after the sum, `low()`'s load reads what was there before it: its own line.
+    let Some(a) = explained(debug, "handedlate") else { return };
+    let lines: Vec<u64> = a.lines_of_steps().concat();
+    // The chase may stop at that load, or reach the sum: either line is right.
+    assert!(!lines.contains(&marker_line(CUTS, "HANDSLOT")) && (lines.contains(&marker_line(CUTS, "HANDLOW")) || lines.contains(&marker_line(CUTS, "HANDFILL"))), "{}", a.text());
+    // Two levels of handing on, where the innermost calculates: its own line.
+    let Some(a) = explained(debug, "handedsum") else { return };
+    let lines: Vec<u64> = a.lines_of_steps().concat();
+    assert!(!lines.contains(&marker_line(CUTS, "SUMMID")) && !lines.contains(&marker_line(CUTS, "SUMSLOT")), "{}", a.text());
+    assert!(lines.contains(&marker_line(CUTS, "SUMLOW")), "{}", a.text());
+}
+
+/// A function that hands on a member of what another returned: a tuple, a struct, a struct with a float, whose number comes back beside the float, and `(n, n as u16)`, of which the second
+/// comes back in x1. The one that hands on is not named for the cut.
+#[test]
+fn a_member_that_is_handed_on_is_not_named_for_its_cut() {
+    let debug = BOTH_CUTS[0].1;
+    for (mode, never) in [("handfirst", "HANDFIRST"), ("handmember", "HANDMEMBER"), ("handfloat", "HANDCOUNT"), ("handpair", "HANDPAIR")] {
+        let Some(a) = explained(debug, mode) else { return };
+        assert!(!a.lines_of_steps().concat().contains(&marker_line(CUTS, never)) && a.says_number("4464"), "{mode}: {}", a.text());
+    }
+}
+
+/// `self.checked().0 as u16` cuts on its own line, and a tuple came back to it. Its machine code is that of `self.low_high().0`, which only hands on, so that line is not said: it is right and is missing.
+/// No line of `checked()`, which cut nothing, is said in its place.
+#[test]
+fn a_cut_of_a_member_of_what_was_returned_has_no_wrong_line() {
+    let Some(a) = explained(BOTH_CUTS[0].1, "handown") else { return };
+    assert!(!a.lines_of_steps().concat().contains(&(marker_line(CUTS, "HANDOWN") - 3)) && a.says_number("4464"), "{}", a.text());
+}
+
+/// `halves_of(self.whole()).1`: after the last call `x0` has the upper half, and after the call before it the whole number. That earlier call is not what brought the number: the function that
+/// hands on is not named. The line of `halves_of`, which cut, may be missing.
+#[test]
+fn only_the_last_call_before_the_return_can_have_brought_the_number() {
+    let Some(a) = explained(BOTH_CUTS[0].1, "handhalf") else { return };
+    assert!(!a.lines_of_steps().concat().contains(&marker_line(CUTS, "HANDHALF")) && a.says_number("4464"), "{}", a.text());
+}
+
+/// A getter that takes a member out of a word of several: the word is no number of the program's and isn't named, and the line that took the value out of it is said all the same, with a system
+/// call between the word and the getter and without one (4c).
+#[test]
+fn the_line_that_took_a_member_out_of_a_word_is_said() {
+    let debug = BOTH_CUTS[0].1;
+    for (mode, sentence, marker) in [("rednow", "10 is bits 16 to 23 of a longer value at ", "DYERED"), ("redlater", "10 is bits 16 to 23 of a longer value at ", "DYERED"),
+                                     ("bluenow", "72 is bits 0 to 6 of a longer value at ", "DYEBLUE"), ("bluelater", "72 is bits 0 to 6 of a longer value at ", "DYEBLUE")] {
+        let Some(a) = explained(debug, mode) else { return };
+        assert_eq!(a.line_said(sentence), marker_line(CUTS, marker), "{mode}: {}", a.text());
+    }
+    let Some(a) = explained(retrace_guest::FIELDS, "tinted") else { return };
+    assert_eq!(a.line_said("6 is bits 8 to 15 of a longer value at "), marker_line(RS, "GETGREEN"), "{}", a.text());
+}
+
+/// A shift that only lays out a struct of three bytes which came in one register took nothing out for the program: no line of the function's `fn` is said for it.
+#[test]
+fn a_shift_that_lays_a_struct_out_is_not_a_line_of_the_programs() {
+    let debug = BOTH_CUTS[0].1;
+    let Some(a) = explained(debug, "patchof") else { return };
+    assert!(!a.lines_of(CUTS).contains(&marker_line(CUTS, "PATCHFN")), "{}", a.text());
+    let Some(a) = explained(debug, "third2") else { return };
+    assert!(!a.text().contains(" is bits 16 to 23 of a longer value"), "{}", a.text());
+}
+
+/// One step gets one sentence: where the sentence with the number has the line, no other says that line of a longer value.
+#[test]
+fn one_step_is_said_in_one_sentence() {
+    let Some(a) = explained(retrace_guest::CUTS, "blue") else { return };
+    assert!(!a.text().contains("72 is bits 0 to 6 of a longer value"), "{}", a.text());
+}
+
+/// A constant below 0 in an `i16` is held against the step that had it in the 2 bytes of its type (A8).
+#[test]
+fn a_constant_below_0_in_a_short_type_is_not_struck() {
+    let Some(a) = explained(BOTH_CUTS[0].1, "belowfield") else { return };
+    assert!(!a.text().contains("does not follow"), "{}", a.text());
+    assert!(a.lines_of(CUTS).contains(&marker_line(CUTS, "SHIFTSUM")), "{}", a.text());
+}
+
+/// What `>> 2` of an `i16` of -300 took bits out of is -300, never 65236 alone (A7).
+#[test]
+fn a_word_that_the_code_shows_to_have_a_sign_is_not_said_without_it() {
+    let Some(a) = explained(BOTH_CUTS[0].1, "quarterbelow") else { return };
+    for line in a.text().lines().filter(|line| !line.starts_with("retrace:   ask: ")) {
+        assert!(!line.contains("65236") || line.contains("-300"), "{}", a.text());
     }
 }

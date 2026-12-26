@@ -213,6 +213,13 @@ pub fn frame_loc(frame: &J) -> Option<String> {
     Some(format!("{}:{}", get_str(frame, "file")?, get_u64(frame, "line")?))
 }
 
+/// Whether the line of `place` is that of an instruction in optimised code (`near` in the JSON), which can be a neighbouring statement's, or the call of a function that was
+/// inlined.
+pub fn is_near(place: &J) -> bool { get(place, "near") == Some(&J::Bool(true)) }
+
+/// ` at FILE:LINE` of `place`, or ` near FILE:LINE` in optimised code (`is_near`).
+pub fn at_or_near(place: &J) -> Option<String> { frame_loc(place).map(|at| format!(" {} {at}", if is_near(place) { "near" } else { "at" })) }
+
 /// `function at file:line` (or what of it there is) of a frame.
 pub fn frame_text(frame: &J) -> String {
     let f = get_str(frame, "function").map_or_else(|| "(unknown)".to_string(), str::to_string);

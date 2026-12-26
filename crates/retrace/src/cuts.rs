@@ -83,6 +83,20 @@ pub enum From {
     Memory { addr: u64, narrow: bool },
 }
 
+/// Whether the shift at step `i` only lays out a struct that came in a register: what it left is stored right above the lowest bytes of what it read. No line of the program's took anything out there.
+pub fn lays_out(steps: &[Step], i: usize) -> bool {
+    let Some(run) = crate::bits::taken(steps[i].word, steps[i].nzcv, &steps[i].x).filter(|run| run.first > 0) else { return false };
+    let Some(rd) = destination(steps[i].word) else { return false };
+    let stored = |reg: u8| steps[i.saturating_sub(8)..steps.len().min(i + 9)].iter().filter_map(|step| {
+        let insn = decode(step.word);
+        let Insn::Store { regs, .. } = &insn else { return None };
+        let at = effective_address(&insn, &step.x)?;
+        laid_out(regs).into_iter().find(|&(r, ..)| r == Reg::X(reg)).map(|(_, up, _)| at.wrapping_add(up))
+    }).collect::<Vec<u64>>();
+    let (lower, upper) = (stored(run.reg), stored(rd));
+    upper.iter().any(|at| lower.iter().any(|low| low.wrapping_add(u64::from(run.first / 8)) == *at))
+}
+
 /// Whether the word is an unsigned division (`udiv`).
 pub fn divides(word: u32) -> bool { word & 0x7fe0_fc00 == 0x1ac0_0800 }
 

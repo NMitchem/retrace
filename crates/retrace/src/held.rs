@@ -25,10 +25,12 @@ pub(super) struct Kept<'a> {
     pub plain: bool,
     /// Whether the text shows it below 0: its highest bit is its sign.
     pub below: bool,
+    /// How many bits its type has, where that is known: no more of what it was read with are its own.
+    pub typed: Option<u32>,
 }
 
-impl<'a> From<&'a [u8]> for Kept<'a> { fn from(bytes: &'a [u8]) -> Self { Kept { bytes, cut: None, of_text: None, plain: false, below: false } } }
-impl<'a, const N: usize> From<&'a [u8; N]> for Kept<'a> { fn from(bytes: &'a [u8; N]) -> Self { Kept { bytes, cut: None, of_text: None, plain: false, below: false } } }
+impl<'a> From<&'a [u8]> for Kept<'a> { fn from(bytes: &'a [u8]) -> Self { Kept { bytes, cut: None, of_text: None, plain: false, below: false, typed: None } } }
+impl<'a, const N: usize> From<&'a [u8; N]> for Kept<'a> { fn from(bytes: &'a [u8; N]) -> Self { Kept { bytes, cut: None, of_text: None, plain: false, below: false, typed: None } } }
 
 impl<'a> Kept<'a> {
     /// Whether all of the bytes are.
@@ -191,7 +193,7 @@ mod tests {
     /// Of the number of a text, the bytes that hold it by themselves. Of any other value, all.
     #[test]
     fn the_first_bytes_of_a_number_can_hold_it() {
-        let holding = |bytes: &[u8], of_text| [1, 2, 4, 8].into_iter().filter(|&size| Kept { bytes, cut: None, of_text, plain: false, below: false }.holds(size)).collect::<Vec<_>>();
+        let holding = |bytes: &[u8], of_text| [1, 2, 4, 8].into_iter().filter(|&size| Kept { bytes, cut: None, of_text, plain: false, below: false, typed: None }.holds(size)).collect::<Vec<_>>();
         assert_eq!(holding(&5u64.to_le_bytes(), Some(false)), [1, 2, 4, 8]);
         assert_eq!(holding(&300u32.to_le_bytes(), Some(false)), [2, 4], "and no more than there are");
         assert_eq!(holding(&(-5i32).to_le_bytes(), Some(true)), [1, 2, 4]);
@@ -203,7 +205,7 @@ mod tests {
     /// another's. Of a number that needs three bytes four were the fewest that were tried, and the 0 in the fourth passed for a part of it.
     #[test]
     fn the_fewest_bytes_that_hold_a_number_are_among_those_tried() {
-        let fewer = |bytes: &[u8], of_text| Kept { bytes, cut: None, of_text, plain: false, below: false }.fewer();
+        let fewer = |bytes: &[u8], of_text| Kept { bytes, cut: None, of_text, plain: false, below: false, typed: None }.fewer();
         assert_eq!(fewer(&70001u32.to_le_bytes(), Some(false)), [3]);
         assert_eq!(fewer(&70001u64.to_le_bytes(), Some(false)), [4, 3]);
         for need in 1..=8 {

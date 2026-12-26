@@ -8,7 +8,7 @@ use crate::json::{hex, J};
 use crate::recordings::{Recordings, Shared};
 use std::path::Path;
 use std::rc::Rc;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use retrace_core::{checkpointed_seek, Advance, Armed, CheckpointCache, Outcome, ReplayReport, ReplaySession, SessionCheckpoint, Stepped, ThreadState};
 use retrace_core::symbols::Symbols;
 use retrace_core::{exec_epochs, Epoch};
@@ -468,6 +468,8 @@ pub(crate) struct Exec {
     run: Shared,
     /// What is left of the instructions of the `explain` that is running, shared by every debugger it opens.
     budget: Rc<RefCell<chase::Budget>>,
+    /// Whether the `explain` that is running has said what `near` means, shared in the same way.
+    near: Rc<Cell<bool>>,
     /// The checkpoints kept for the windows of the chase in this recording, as `(landmark, step, checkpoint)`. Unlike the cache's, they stay until
     /// the chase leaves the recording.
     pins: Vec<(usize, u64, Rc<SessionCheckpoint>)>,
@@ -543,6 +545,7 @@ impl Exec {
         assert!(self.session.is_none(), "a recording was opened beside one that still holds its session");
         let mut other = Self::open(trace, self.run.clone(), BESIDE_CHECKPOINT_BYTE_BUDGET)?;
         other.budget = self.budget.clone();
+        other.near = self.near.clone();
         other.beside = true;
         Ok(other)
     }
@@ -590,7 +593,7 @@ impl Exec {
         let start_cands = crate::image::start_candidates(&session);
         let sources = std::cell::RefCell::new((0..epochs.len().max(1)).map(|_| None).collect());
         Ok(Exec {
-            trace, run, budget: Rc::new(RefCell::new(chase::Budget::unlimited())), pins: Vec::new(), pin_budget: CHECKPOINT_BYTE_BUDGET, named: Vec::new(), widening: Default::default(), given_whole: Default::default(), session: Some(session), n: 1, k: 0,
+            trace, run, budget: Rc::new(RefCell::new(chase::Budget::unlimited())), pins: Vec::new(), pin_budget: CHECKPOINT_BYTE_BUDGET, near: Rc::default(), named: Vec::new(), widening: Default::default(), given_whole: Default::default(), session: Some(session), n: 1, k: 0,
             breakpoints: Vec::new(), watches: Vec::new(), phase: Phase::Bp, cache, readables, epochs,
             sources, start_cands, unconfirmed: Vec::new(), children: None, by_parent: None, nested: false, beside: false,
         })
@@ -2674,7 +2677,7 @@ mod tests {
         let lw = J::Obj(vec![("kind", J::Str("store".into())), ("thread", J::UInt(0)), ("function", J::Str("f".into())), ("file", J::Str("/w/a.rs".into())),
             ("line", J::UInt(9)), ("value_after", J::Str("05000000".into())), ("store", J::Obj(vec![("address", J::Str("0x1000".into())), ("size", J::UInt(8))]))]);
         let mut out = Vec::new();
-        print_writer(&mut out, &lw, "u32", (1, 2)).unwrap();
+        print_writer(&mut out, &lw, "u32", (1, 2), &Cell::new(false)).unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "retrace:   last write: f at /w/a.rs:9 on thread 0, (1, 2)\n\
             retrace:     value after: 5\n\
             retrace:     one instruction wrote this and what is beside it (8 bytes at 0x1000), so the line may be the neighbour's\n");
@@ -2688,7 +2691,7 @@ mod tests {
                 ("bits_after", J::Str(after.into())), ("bits", J::Arr(bits.map(J::UInt).to_vec()))];
             lw.extend(before.map(|b| ("bits_before", J::Str(b.into()))));
             let mut out = Vec::new();
-            print_writer(&mut out, &J::Obj(lw), "u8", (1, 2)).unwrap();
+            print_writer(&mut out, &J::Obj(lw), "u8", (1, 2), &Cell::new(false)).unwrap();
             String::from_utf8(out).unwrap().lines().nth(1).unwrap().to_string()
         };
         assert_eq!(said([0, 2], "5", Some("0")), "retrace:     value after: 5 in bits 0 to 2 (before: 0)");
@@ -3316,7 +3319,7 @@ mod tests {
         let lw = J::Obj(vec![("found", J::Bool(true)), ("kind", J::Str("syscall".into())), ("thread", J::UInt(0)),
             ("syscall", J::Obj(vec![("number", J::UInt(3)), ("name", J::Str("read".into()))])), ("received", r)]);
         let mut out = Vec::new();
-        print_writer(&mut out, &lw, "u8", (428, 0)).unwrap();
+        print_writer(&mut out, &lw, "u8", (428, 0), &Cell::new(false)).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert_eq!(text, "retrace:   last write: syscall read on thread 0, (428, 0)\n\
             retrace:   it came from another program over 127.0.0.1:5000 <-> 127.0.0.1:50321, byte 2 of what it sent; that program was not recorded\n");
@@ -3324,7 +3327,7 @@ mod tests {
         let plain = J::Obj(vec![("found", J::Bool(true)), ("kind", J::Str("syscall".into())), ("thread", J::UInt(0)),
             ("syscall", J::Obj(vec![("number", J::UInt(3)), ("name", J::Str("read".into()))]))]);
         let mut out = Vec::new();
-        print_writer(&mut out, &plain, "u8", (428, 0)).unwrap();
+        print_writer(&mut out, &plain, "u8", (428, 0), &Cell::new(false)).unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "retrace:   last write: syscall read on thread 0, (428, 0)\n");
     }
 }

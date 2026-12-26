@@ -137,6 +137,11 @@
 //   cuts inwire   112, the last byte of 70000 (WIRELEN) in network order, where it was put
 //   cuts counted  13631489, of 13 and 7020 (HIGH32, LOW32) that were stored side by side, and counted up as one number (PLUS5, SHIFT12)
 //   cuts round8   55834581872, the same number rounded up (ROUND8)
+//   cuts spent    7, a difference (LEFT) after a check of the same two (ENOUGH), which an optimising compiler makes one instruction of
+//   cuts twins    42, the second (TWIN2) of two products of the same numbers (TWIN1)
+//   cuts tripled  12, computed in a loop (STEPS, INLOOP)
+//   cuts taxed    121, of 100 and 29 by an eor (TAX) in a function that an optimising compiler puts into the one that calls it (TAXED)
+//   cuts exceeds  1, the answer of a comparison (EXCEEDS)
 //   cuts upper16  253, the upper byte (UPPER16) of -720 (STEP16), which is a member of two bytes between two others
 //   cuts summed   156, the sum (TOTAL) of three numbers in a vector
 //   cuts quad     309, 9 more (QUAD) than a number that is read as four bytes
@@ -308,6 +313,7 @@
 //   cuts heldbits 127, the lowest 7 bits (HELDBITS) of that 255; heldnow the same without a call between (HELDNOW), heldself taken of the `u8` itself (HELDSELF); held16 127 of the 65535 that 0 less 1 is in a `u16` (HELDTWO, HELD16);
 //                 held32 127 of the 4294967295 that it is in a `u32` (HELDFOUR, HELD32); heldwide that 255 in an `i64`; heldbelow the -1 that 0 less 1 is in an `i8` (HELDBELOW), in an `i64`
 //   cuts sixbits  2, the lowest 4 bits (SIXBITS) of the 66 that 10 less 200 is in a `u8`; sixnow without a call between (SIXNOW), sixself of the `u8` itself (SIXSELF) and sixselfnow without
+//   cuts sixwide  2 like sixselfnow, in a `u32` (SIXWIDE); sixlines where one function has the sum (SIXLESS) and the mask on two lines (SIXLINES)
 //                 a call (SIXSELFNOW); heldsix all of it; six16 the lowest byte (SIX16) of the 65346 that it is in a `u16` (HELDTWO)
 //   cuts slotof   4464, the low 2 bytes of 70000 that a function returns as a `u16` (SLOTOF), and main widens (SLOTMAIN); slotcut the same of a `u32` (SLOTALL) that main cuts (SLOTCUT)
 //   cuts widened  255, of 0 less 1 in a `u8`, which main widens; keepslow 44, the lowest byte of a parameter of 300 (KEEPSLOW); maincuts 188, that of 700, which a function made in a `u16`
@@ -326,6 +332,12 @@
 //   cuts tenths16 6523, a tenth of one more than 65236 in two bytes (TENTHS16)
 //   cuts angle16  330, of -30 (ANGLE16)
 //   cuts angle16m the same of -30 in memory
+//   cuts gaugecut  233, the low byte of 99000 and 1068 (GAUGERAW) and 5 more (GAUGECUT); gaugelow the same with 44 expected; gaugewrap 34537, the same with 2 bytes on one line (GAUGEWRAP)
+//   cuts gaugebytes 314, the sum of the two lowest bytes of 99000; gaugejoined 33465, 1 more than the number of the two; gaugewhole 305419897, the same of all four of 305419896;
+//                 gaugeturned 11269, of the two of 1068 turned round; textgaugebytes and so on the same of numbers that were parsed
+//   cuts gaugespan 3000000000, the difference of 1703000000000 and 1700000000000 as a u32 (GAUGESPAN)
+//   cuts textgaugecut, textgaugewrap, textgaugespan the same of numbers that were parsed; and of the low byte of 99000 and of other parts: textgaugemasked, textgaugelow, textgaugethird,
+//                 textgaugesigned, textgaugeupper, textgaugeboth, textgaugesmall (200), and in C textgaugeclow and textgaugecint, which takes 4 bytes of 5000000000
 //   cuts wrapped8 205, of -51 (WRAPPED8)
 //   cuts turn2    167, of 5 and 7 that come by one load (TURN2)
 //   cuts turn17   585105410, of 70000 that is turned by hand (TURN17)
@@ -356,6 +368,10 @@ use std::hint::black_box;
 #[repr(C)] #[derive(Clone, Copy)] struct Bytes { before: u8, n: u8, after: u8, last: u8 }
 
 fn pause() { println!("."); } // a system call
+
+// Text literals lie side by side: the "-" of one can be before the digits of the next.
+#[cfg(debug_assertions)]
+#[inline(never)] fn amount(s: &str) -> Option<i64> { s.parse().ok() }
 
 #[inline(never)] fn fill(s: &mut Sum, a: u64, b: u64) { s.all = a.wrapping_mul(b); } // FILL
 #[inline(never)] fn short(s: &Sum) -> Row { Row { id: 1, n: s.all as u16 as u64 } } // SHORT
@@ -462,6 +478,11 @@ static PALETTE: [Rgba; 2] = [Rgba { r: 9, g: 8, b: 6, a: 5 }, Rgba { r: 7, g: 1,
     (of >> 4) & 0xff // GREEN
 }
 #[inline(never)] fn held_one(a: u8, b: u8) -> u8 { a.wrapping_sub(b) } // HELDONE
+#[cfg(debug_assertions)]
+#[inline(never)] fn six_lines(a: u8, b: u8) -> u8 {
+    let d = a.wrapping_sub(b); // SIXLESS
+    d & 0x0f // SIXLINES
+}
 #[inline(never)] fn held_two(a: u16, b: u16) -> u16 { a.wrapping_sub(b) } // HELDTWO
 #[inline(never)] fn held_four(a: u32, b: u32) -> u32 { a.wrapping_sub(b) } // HELDFOUR
 #[inline(never)] fn held_below(a: i8, b: i8) -> i8 { a.wrapping_sub(b) } // HELDBELOW
@@ -595,6 +616,28 @@ struct Framed { kind: u32, len_be: [u8; 4] }
     s >> 12 // SHIFT12
 }
 #[inline(never)] fn round8(w: &u64) -> u64 { (*w + 7) & !7 } // ROUND8
+#[inline(never)] fn spent(bal: u64, amt: u64) -> Option<u64> {
+    if amt > bal { return None; } // ENOUGH
+    let left = bal - amt; // LEFT
+    Some(left)
+}
+struct Twins { a: u64, b: u64, first: u64, second: u64 }
+#[inline(never)] fn twins(s: &mut Twins) {
+    s.first = s.a * s.b; // TWIN1
+    s.second = s.a * s.b; // TWIN2
+}
+#[inline(never)] fn put(to: &mut [u64; 8], i: usize, n: u64) { to[i] = n; }
+#[inline(never)] fn tripled(from: &[u64; 5], to: &mut [u64; 8]) {
+    for i in 0..from.len() { // STEPS
+        let t = from[i] * 3; // INLOOP
+        put(to, i, t);
+    }
+}
+fn with_tax(n: u64, tax: u64) -> u64 { n ^ tax } // TAX
+#[inline(never)] fn taxed(v: &[u64; 2]) -> u64 {
+    with_tax(v[0], v[1]) // TAXED
+}
+#[inline(never)] fn exceeds(v: &[u64; 2]) -> u64 { u64::from(v[0] > v[1]) } // EXCEEDS
 #[inline(never)] fn step16(n: i32) -> [i16; 3] { [9, (n * -72) as i16, 4] } // STEP16
 #[inline(never)] fn upper16(d: [i16; 3]) -> u8 { (d[1] >> 8) as u8 } // UPPER16
 #[inline(never)] fn quad(b: &[u8]) -> u32 { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) + 9 } // QUAD
@@ -660,6 +703,80 @@ struct Clipped { byte: i8, two: i16 }
 #[inline(never)] extern "C" fn hi_up(p: Pair) -> Pair { Pair { lo: p.lo, hi: p.hi + 1 } } // HIUP
 #[inline(never)] extern "C" fn hi_long(p: Pair) -> u64 { p.hi as u64 } // HILONG
 fn number_in<T: std::str::FromStr>(text: &str) -> T { let Ok(n) = black_box(text).parse() else { panic!("a number") }; println!("read"); n } // NUMBERIN
+// A function that only hands on what another has cut.
+#[cfg(debug_assertions)]
+struct Ledger { written: u64, extra: u64 }
+#[cfg(debug_assertions)]
+struct Span { low: u16, high: u16 }
+#[cfg(debug_assertions)]
+struct Reading { mean: f32, count: u16 }
+#[cfg(debug_assertions)]
+#[inline(never)] fn halves_of(n: u32) -> (u16, u16) {
+    ((n >> 16) as u16, n as u16) // HALVESOF
+}
+#[cfg(debug_assertions)]
+impl Ledger {
+    #[inline(never)] fn low(&self) -> u16 {
+        self.written as u16 // HANDLOW
+    }
+    #[inline(never)] fn slot(&self) -> u16 {
+        self.low() // HANDSLOT
+    }
+    #[inline(never)] fn low_sum(&self) -> u16 {
+        (self.written + self.extra) as u16 // SUMLOW
+    }
+    #[inline(never)] fn whole_short(&self) -> (u32, u16) {
+        let n = self.written as u32;
+        (n, n as u16)
+    }
+    #[inline(never)] fn short(&self) -> u16 {
+        self.whole_short().1 // HANDPAIR
+    }
+    #[inline(never)] fn checked(&self) -> (u32, bool) {
+        (self.written as u32, self.extra == 0)
+    }
+    #[inline(never)] fn own_cut(&self) -> u16 {
+        self.checked().0 as u16 // HANDOWN
+    }
+    #[inline(never)] fn whole(&self) -> u32 {
+        self.written as u32
+    }
+    #[inline(never)] fn lower_half(&self) -> u16 {
+        halves_of(self.whole()).1 // HANDHALF
+    }
+    #[inline(never)] fn mid_sum(&self) -> u16 {
+        self.low_sum() // SUMMID
+    }
+    #[inline(never)] fn slot_sum(&self) -> u16 {
+        self.mid_sum() // SUMSLOT
+    }
+    #[inline(never)] fn low_high(&self) -> (u16, u16) {
+        (self.written as u16, self.extra as u16)
+    }
+    #[inline(never)] fn first(&self) -> u16 {
+        self.low_high().0 // HANDFIRST
+    }
+    #[inline(never)] fn span(&self) -> Span {
+        Span { low: self.written as u16, high: self.extra as u16 }
+    }
+    #[inline(never)] fn member(&self) -> u16 {
+        self.span().low // HANDMEMBER
+    }
+    #[inline(never)] fn reading(&self) -> Reading {
+        Reading { mean: self.extra as f32, count: self.written as u16 }
+    }
+    #[inline(never)] fn count(&self) -> u16 {
+        self.reading().count // HANDCOUNT
+    }
+}
+#[cfg(debug_assertions)]
+#[inline(never)] fn ledger(sizes: &[u64]) -> Ledger {
+    let mut l = Ledger { written: 0, extra: black_box(5) };
+    for size in sizes {
+        l.written += size; // HANDFILL
+    }
+    l
+}
 #[inline(never)] fn twice_low(n: u32) -> u8 { let b = n as u8; b << 1 ^ 5 } // TWICELOW
 #[inline(never)] extern "C" fn hi_low(p: Pair) -> u16 { p.lo as u16 } // HILOW
 #[inline(never)] fn double_cut(n: u32) -> u8 { let b = n as u8; b << 1 } // DOUBLECUT
@@ -1162,6 +1279,31 @@ impl Lock {
 #[inline(never)] fn percent8(n: u8) -> i32 { i32::from(n) * 100 / 255 } // PERCENT8
 #[inline(never)] fn tenths16(n: u16) -> i32 { (i32::from(n) + 1) / 10 } // TENTHS16
 #[inline(never)] fn angle16(h: i32) -> u16 { (h + 360) as u16 } // ANGLE16
+#[cfg(debug_assertions)]
+struct Gauge { start: u64, end: u64, long: i64, sum: u32, offset: u32, small: u32, all: u32 }
+#[cfg(debug_assertions)]
+extern "C" { fn c_lowplus0(n: *const u32) -> u32; fn c_intplus0(n: *const i64) -> i32; }
+#[cfg(debug_assertions)]
+impl Gauge {
+    #[inline(never)] fn raw(&self) -> u8 { (self.sum + self.offset) as u8 } // GAUGERAW
+    #[inline(never)] fn cut(&self) -> u8 { self.raw() + 5 } // GAUGECUT
+    #[inline(never)] fn wrap(&self) -> u16 { ((self.sum + self.offset) as u16).wrapping_add(5) } // GAUGEWRAP
+    #[inline(never)] fn span(&self) -> u32 { (self.end - self.start) as u32 } // GAUGESPAN
+    #[inline(never)] fn bytes(&self) -> u32 { let b = self.sum.to_le_bytes(); u32::from(b[0]) + u32::from(b[1]) }
+    #[inline(never)] fn joined(&self) -> u32 { let b = self.sum.to_le_bytes(); u32::from(b[0]) + (u32::from(b[1]) << 8) + 1 }
+    #[inline(never)] fn whole(&self) -> u32 { let b = self.all.to_le_bytes(); u32::from(b[0]) + (u32::from(b[1]) << 8) + (u32::from(b[2]) << 16) + (u32::from(b[3]) << 24) + 1 }
+    #[inline(never)] fn turned(&self) -> u32 { let b = (self.offset as u16).to_le_bytes(); u32::from(b[1]) + (u32::from(b[0]) << 8) + 1 }
+    #[inline(never)] fn masked(&self) -> u32 { (self.sum & 0xff) * 3 }
+    #[inline(never)] fn low(&self) -> u32 { u32::from(self.sum as u8) + 7 }
+    #[inline(never)] fn third(&self) -> u8 { self.sum as u8 / 3 }
+    #[inline(never)] fn signed(&self) -> i32 { i32::from(self.sum as i8) + 7 }
+    #[inline(never)] fn upper(&self) -> u32 { (self.sum >> 8 & 0xff) + 7 }
+    #[inline(never)] fn both(&self) -> u8 { (self.sum as u8).wrapping_add(self.offset as u8) }
+    #[inline(never)] fn small(&self) -> u32 { u32::from(self.small as u8) + 1 }
+}
+/// Parsed without a system call after it.
+#[cfg(debug_assertions)]
+#[inline(never)] fn num_of<T: std::str::FromStr>(text: &str) -> T { let Ok(n) = black_box(text).parse() else { panic!("a number") }; n }
 #[inline(never)] fn wrapped8(step: i32) -> u8 { (step + 256) as u8 } // WRAPPED8
 #[inline(never)] fn turn2(t: [u32; 2]) -> u32 { t[0].rotate_left(5) ^ t[1] } // TURN2
 #[inline(never)] fn turn17(x: u32) -> u32 { (x << 17) | (x >> 15) } // TURN17
@@ -1399,8 +1541,122 @@ came! {
 #[inline(never)] fn byte_returned(w: u32) -> u8 {
     (w + 1000) as u8 // BYRET
 }
+// kindtwo, parsetwo: 44, the low byte of 70700, which was the upper half of a product and a number parsed from text. In optimised code the line of the cut is a neighbour's (ds20).
+struct OfId { a: u8, id: u64 }
+#[inline(never)] fn kind_two(id: u64) -> u8 {
+    let hi = (id >> 32) as u32; // NOTKIND
+    hi as u8 // CUTKIND
+}
+#[inline(never)] fn parse_two(s: &str) -> u8 {
+    let n: u32 = s.parse().unwrap(); // PARSEKIND
+    n as u8 // CUTPARSE
+}
+#[inline(never)] fn made_id(v: &[u64; 2]) -> u64 {
+    v[0] * v[1] // MADEID
+}
+
+// Results of comparisons and selects (ds31).
+#[derive(Clone, Copy, PartialEq)] struct Two { a: u16, b: u16 }
+#[inline(never)] fn cmp_equal(a: u32, b: u32) -> bool {
+    a == b // CMPEQUAL
+}
+#[inline(never)] fn cmp_less(a: u32, b: u32) -> bool {
+    a < b // CMPLESS
+}
+#[inline(never)] fn cmp_adult(age: u32) -> bool {
+    age >= 18 // CMPADULT
+}
+#[inline(never)] fn cmp_allowed(age: u32, member: bool) -> bool {
+    let old = age >= 18;
+    old && member // CMPALLOWED
+}
+#[inline(never)] fn cmp_within(a: u32) -> bool {
+    let low = a > 10; // CMPLOW
+    let high = a < 90; // CMPHIGH
+    low && high // CMPBOTH
+}
+#[inline(never)] fn cmp_grade(points: u32) -> u32 {
+    if points > 80 { // CMPGRADE80
+        1
+    } else if points > 60 { // CMPGRADE60
+        2
+    } else {
+        3 // CMPGRADE3
+    }
+}
+#[inline(never)] fn cmp_bigger(a: u32, b: u32) -> u32 {
+    if a > b { // CMPIF
+        a // CMPTHEN
+    } else {
+        b // CMPELSE
+    }
+}
+#[inline(never)] fn cmp_cap(a: u32) -> u32 {
+    let most = 255;
+    a.min(most) // CMPCAP
+}
+#[inline(never)] fn cmp_pair(p: &Two, q: &Two) -> bool {
+    p == q // CMPPAIR
+}
+#[inline(never)] fn cmp_bytes(p: &[u8; 4], q: &[u8; 4]) -> bool {
+    p == q // CMPBYTES
+}
+
+fn compared(mode: &str) {
+    let (a, b): (u32, u32) = (number_in("17"), number_in("300"));
+    pause();
+    let n: i32 = match mode {
+        "cmp_equal" => cmp_equal(a, b).into(),
+        "cmp_less" => cmp_less(a, b).into(),
+        "cmp_adult" => cmp_adult(a).into(),
+        "cmp_allowed" => cmp_allowed(a, black_box(true)).into(),
+        "cmp_within" => cmp_within(a).into(),
+        "cmp_grade" => cmp_grade(a) as i32,
+        "cmp_bigger" => cmp_bigger(a, b) as i32,
+        "cmp_cap" => cmp_cap(b) as i32,
+        "cmp_pair" => cmp_pair(black_box(&Two { a: 40, b: 300 }), black_box(&Two { a: 40, b: 301 })).into(),
+        "cmp_bytes" => cmp_bytes(black_box(&[1, 2, 3, 4]), black_box(&[1, 2, 3, 5])).into(),
+        _ => panic!("no such mode: {}", mode),
+    };
+    let n = black_box(n); pause(); assert_eq!(n, 9999, "the part");
+}
+
+// Members of one word that a getter takes out of it (4c), and a struct of three bytes that comes in one register.
+#[cfg(debug_assertions)]
+struct Dye(u32);
+#[cfg(debug_assertions)]
+impl Dye {
+    #[inline(never)] fn new(r: u8, g: u8, b: u8) -> Dye { Dye((u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b)) }
+    #[inline(never)] fn blue(&self) -> u32 {
+        self.0 & 0x7f // DYEBLUE
+    }
+    #[inline(never)] fn red(&self) -> u32 {
+        self.0 >> 16 & 0xff // DYERED
+    }
+}
+#[cfg(debug_assertions)]
+#[derive(Clone, Copy)] struct Version { major: u8, minor: u8, patch: u8 }
+#[cfg(debug_assertions)]
+#[inline(never)] fn patch_of(v: Version) -> u32 { // PATCHFN
+    u32::from(v.patch) + u32::from(v.minor > v.major)
+}
+
+// A constant below 0 put into an `i16` field and calculated with right after (A8).
+#[cfg(debug_assertions)]
+struct Shift { from: i16, by: i16 }
+#[cfg(debug_assertions)]
+#[inline(never)] fn shifted(by: i16) -> i16 {
+    let s = Shift { from: -300, by }; // SHIFTFROM
+    s.from + s.by // SHIFTSUM
+}
+
+// An `i16` below 0 that is loaded without its sign and gets it by an instruction of its own (A7).
+#[cfg(debug_assertions)]
+#[inline(never)] fn quartered(n: &i16) -> i16 { *n >> 2 } // QUARTERED
+
 fn main() {
     let mode = std::env::args().nth(1).unwrap();
+    if mode.starts_with("cmp_") { return compared(&mode) }
     if let Some((of, word, by)) = came(&mode) {
         let (mut word, by) = (black_box(word), black_box(by));
         // The word of c_usedseg is a constant that is stored with no system call before the product.
@@ -1488,6 +1744,8 @@ fn main() {
         "joined" => { let v = black_box([10u32, 20]); pause(); let n = black_box(joined(&v)); pause(); assert_eq!(n, 5, "the whole"); return }
         "across" => { let v = black_box([10u32, 20]); pause(); let n = black_box(across(&v)); pause(); assert_eq!(n, 5, "the middle"); return }
         "green" => { let v = black_box([200u32, 100, 50]); pause(); let n = black_box(green(&v)); pause(); assert_eq!(n, 100, "the green"); return }
+        #[cfg(debug_assertions)]
+        "dashes" => { assert_eq!(amount(black_box("--")), None); let n = amount(black_box("301")).unwrap(); pause(); assert_eq!(n, 5, "the amount"); return }
         "blue" => { let n = black_box(Rgb::new(10, 20, 200).blue()); pause(); assert_eq!(n, 200, "the blue"); return }
         "positive" => { let v = black_box([9u32, 9]); pause(); let n = black_box(positive(&v)); pause(); assert_eq!(n, 5, "the second byte"); return }
         "network" => { let (v, i) = black_box((70u32, 3usize)); pause(); let n = black_box(wire(&black_box(v), i)); pause(); assert_eq!(n, 5, "the last byte"); return }
@@ -1880,6 +2138,19 @@ fn main() {
         "tenths16" => { let n = black_box(tenths16(65236)); pause(); assert_eq!(n, 5, "the tenth"); return }
         "angle16" => { let n = black_box(angle16(-30)); pause(); assert_eq!(n, 5, "the angle"); return }
         "angle16m" => { let h = black_box(-30i32); pause(); let n = black_box(angle16(*black_box(&h))); pause(); assert_eq!(n, 5, "the angle"); return }
+        #[cfg(debug_assertions)]
+        "gaugelow" => { let g = black_box(Gauge { start: 0, end: 0, long: 0, sum: 99_000, offset: 1068, small: 200, all: 305_419_896 }); pause(); let n = black_box(g.cut()); pause(); assert_eq!(n, 44, "the gauge"); return }
+        #[cfg(debug_assertions)]
+        of if of.contains("gauge") => {
+            let g = if of.starts_with("text") { Gauge { start: num_of("1700000000000"), end: num_of("1703000000000"), long: num_of("5000000000"), sum: num_of("99000"), offset: num_of("1068"), small: num_of("200"), all: num_of("305419896") } }
+                else { let g = black_box(Gauge { start: 1_700_000_000_000, end: 1_703_000_000_000, long: 0, sum: 99_000, offset: 1068, small: 200, all: 305_419_896 }); pause(); g };
+            let n: i64 = match of.trim_start_matches("text") {
+                "gaugecut" => g.cut().into(), "gaugewrap" => g.wrap().into(), "gaugespan" => g.span().into(), "gaugebytes" => g.bytes().into(), "gaugejoined" => g.joined().into(), "gaugewhole" => g.whole().into(), "gaugeturned" => g.turned().into(), "gaugemasked" => g.masked().into(), "gaugelow" => g.low().into(), "gaugethird" => g.third().into(),
+                "gaugesigned" => g.signed().into(), "gaugeupper" => g.upper().into(), "gaugeboth" => g.both().into(), "gaugesmall" => g.small().into(),
+                "gaugeclow" => unsafe { c_lowplus0(&g.sum) }.into(), "gaugecint" => unsafe { c_intplus0(&g.long) }.into(), _ => panic!("no such mode: {}", of),
+            };
+            assert_eq!(n, 5, "the gauge"); return
+        }
         "wrapped8" => { let n = black_box(wrapped8(-51)); pause(); assert_eq!(n, 5, "the step"); return }
         "turn17" => { let x = black_box(70000u32); pause(); let n = black_box(turn17(x)); pause(); assert_eq!(n, 5, "the turn"); return }
         "turn33" => { let x = black_box(5_000_000_000u64); pause(); let n = black_box(turn33(x)); pause(); assert_eq!(n, 5, "the turn"); return }
@@ -1911,6 +2182,13 @@ fn main() {
         }
         "counted" => { let v = black_box([10u32, 20]); let mut w = black_box(0u64); side32(&v, &mut w); pause(); let n = black_box(counted(black_box(&w))); pause(); assert_eq!(n, 5, "the count"); return }
         "round8" => { let v = black_box([10u32, 20]); let mut w = black_box(0u64); side32(&v, &mut w); pause(); let n = black_box(round8(black_box(&w))); pause(); assert_eq!(n, 5, "the rounded"); return }
+        "kindtwo" => { let v = black_box([70700u64, 4294967311]); let mut o = black_box(OfId { a: 1, id: 6 }); pause(); let id = made_id(&v); black_box(&mut o).id = id; pause(); let id = black_box(&o).id; black_box(&mut o).a = kind_two(id); pause(); let n = black_box(black_box(&o).a); pause(); assert_eq!(n, 5, "the part"); return }
+        "parsetwo" => { let mut o = black_box(OfId { a: 1, id: 6 }); pause(); black_box(&mut o).a = parse_two(black_box("70700")); pause(); let n = black_box(black_box(&o).a); pause(); assert_eq!(n, 5, "the part of {}", o.id); return }
+        "spent" => { let v = black_box([12u64, 5]); pause(); let n = black_box(spent(v[0], v[1])); pause(); assert_eq!(n.unwrap(), 5, "the rest"); return }
+        "twins" => { let mut s = black_box(Twins { a: 6, b: 7, first: 0, second: 0 }); pause(); twins(&mut s); let s = black_box(s); pause(); assert_eq!(s.second, 5, "the second, not {}", s.first); return }
+        "tripled" => { let v = black_box([1u64, 2, 3, 4, 5]); let mut to = black_box([0u64; 8]); pause(); tripled(&v, &mut to); let to = black_box(to); pause(); assert_eq!(to[3], 5, "the fourth"); return }
+        "taxed" => { let v = black_box([100u64, 29]); pause(); let n = black_box(taxed(&v)); pause(); assert_eq!(n, 5, "the total"); return }
+        "exceeds" => { let v = black_box([9u64, 4]); pause(); let n = black_box(exceeds(&v)); pause(); assert_eq!(n, 5, "the answer"); return }
         "upper16" => { let n = black_box(10i32); pause(); let n = black_box(upper16(step16(n))); pause(); assert_eq!(n, 5, "the upper byte"); return }
         "summed" => { let v = black_box(vec![30u64, 41, 85]); pause(); let n = black_box(total(black_box(&v))); pause(); assert_eq!(n, 5, "the sum"); return }
         "quad" => { let v = black_box(vec![44u8, 1, 0, 0]); pause(); let n = black_box(quad(black_box(&v))); pause(); assert_eq!(n, 5, "the count"); return }
@@ -2098,6 +2376,14 @@ fn main() {
             let n = black_box(d & 0x0f); // SIXSELFNOW
             pause(); assert_eq!(n, 99, "four bits"); return
         }
+        #[cfg(debug_assertions)]
+        "sixwide" => {
+            let v = black_box([10u8, 200]); pause(); let d = held_one(v[0], v[1]);
+            let n = black_box(u32::from(d & 0x0f)); // SIXWIDE
+            pause(); assert_eq!(n, 99, "four bits"); return
+        }
+        #[cfg(debug_assertions)]
+        "sixlines" => { let v = black_box([10u8, 200]); pause(); let n = black_box(six_lines(v[0], v[1])); pause(); assert_eq!(n, 99, "four bits"); return }
         "six16" => {
             let v = black_box([10u16, 200]); pause(); let d = held_two(v[0], v[1]); pause();
             let n = black_box(d as u8); // SIX16
@@ -2315,6 +2601,38 @@ fn main() {
         }
         "lowandwide" => { let (a, b) = (black_box(4660u32), black_box(9u8)); pause(); let n = black_box(u32::from(low_and(a, b))); pause(); assert_eq!(n, 99, "a byte"); return }
         "lowand" => { let (a, b) = (black_box(4660u32), black_box(9u8)); pause(); let n = black_box(low_and(a, b)); pause(); assert_eq!(n, 99, "a byte"); return }
+        #[cfg(debug_assertions)]
+        "handed" => { let l = ledger(&[number_in("30000"), number_in("40000")]); assert_eq!(u32::from(l.slot()), 70000, "the low part"); return }
+        #[cfg(debug_assertions)]
+        "handedsum" => { let l = ledger(&[number_in("30000"), number_in("40000")]); assert_eq!(u32::from(l.slot_sum()), 70005, "the low part"); return }
+        #[cfg(debug_assertions)]
+        "handfirst" => { let l = ledger(&[number_in("30000"), number_in("40000")]); assert_eq!(u32::from(l.first()), 70000, "the low part"); return }
+        #[cfg(debug_assertions)]
+        "handmember" => { let l = ledger(&[number_in("30000"), number_in("40000")]); assert_eq!(u32::from(l.member()), 70000, "the low part"); return }
+        #[cfg(debug_assertions)]
+        "handfloat" => { let l = ledger(&[number_in("30000"), number_in("40000")]); assert_eq!(u32::from(l.count()), 70000, "the low part"); return }
+        #[cfg(debug_assertions)]
+        "handpair" => { let l = ledger(&[number_in("30000"), number_in("40000")]); assert_eq!(u32::from(l.short()), 70000, "the low part"); return }
+        #[cfg(debug_assertions)]
+        "handown" => { let l = ledger(&[number_in("30000"), number_in("40000")]); assert_eq!(u32::from(l.own_cut()), 70000, "the low part"); return }
+        #[cfg(debug_assertions)]
+        "handhalf" => { let l = ledger(&[number_in("30000"), number_in("40000")]); assert_eq!(u32::from(l.lower_half()), 70000, "the low part"); return }
+        #[cfg(debug_assertions)]
+        "handedlate" => { let l = ledger(&[number_in("30000"), number_in("40000")]); pause(); assert_eq!(u32::from(l.slot()), 70000, "the low part"); return }
+        #[cfg(debug_assertions)]
+        "rednow" => { let c = Dye::new(number_in("10"), number_in("20"), number_in("200")); let r = black_box(&c).red(); assert_eq!(black_box(r), 9, "the red"); return }
+        #[cfg(debug_assertions)]
+        "bluenow" => { let c = Dye::new(number_in("10"), number_in("20"), number_in("200")); let b = black_box(&c).blue(); assert_eq!(black_box(b), 200, "the blue"); return }
+        #[cfg(debug_assertions)]
+        "redlater" => { let c = Dye::new(number_in("10"), number_in("20"), number_in("200")); pause(); let r = black_box(&c).red(); pause(); assert_eq!(black_box(r), 9, "the red"); return }
+        #[cfg(debug_assertions)]
+        "bluelater" => { let c = Dye::new(number_in("10"), number_in("20"), number_in("200")); pause(); let b = black_box(&c).blue(); pause(); assert_eq!(black_box(b), 200, "the blue"); return }
+        #[cfg(debug_assertions)]
+        "patchof" => { let v = Version { major: black_box(1), minor: black_box(2), patch: number_in("3") }; pause(); let n = black_box(patch_of(black_box(v))); pause(); assert_eq!(n, 99, "the patch"); return }
+        #[cfg(debug_assertions)]
+        "belowfield" => { let n = shifted(black_box(7)); pause(); assert_eq!(n, 5, "the shifted"); return }
+        #[cfg(debug_assertions)]
+        "quarterbelow" => { let n: i16 = black_box("-300").parse().unwrap(); let q = black_box(quartered(black_box(&n))); pause(); assert_eq!(q, 5, "the quarter"); return }
         _ => panic!("no such mode: {}", mode),
     };
     let row = black_box(row);

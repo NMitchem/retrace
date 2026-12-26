@@ -222,6 +222,8 @@ int32_t F(c_signed)(int32_t n) {
     int8_t c = (int8_t)n; // CSIGNED
     return c;
 }
+uint32_t F(c_lowplus)(const uint32_t *n) { return (uint8_t)*n + 3; } // CLOWPLUS
+int32_t F(c_intplus)(const int64_t *n) { return (int32_t)*n + 5; } // CINTPLUS
 uint32_t F(c_upthree)(const uint32_t *m, const uint32_t *n) {
     uint32_t t = (*m << 4) + 3; // CUPTHREEUP
     F(c_out) = t;

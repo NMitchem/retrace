@@ -22,13 +22,13 @@ fn explained(program: &str, args: &[&str]) -> (String, serde_json::Value) {
 fn said_of(program: &str, args: &[&str]) -> (String, serde_json::Value) {
     let (run, trace) = util::record_dynamic_args(program, args);
     assert_eq!(run.code, 101, "the assert fails: {}", run.stderr);
-    let said = said_in(&trace);
+    let said = said_in(program, &trace);
     std::fs::remove_file(&trace).unwrap();
     said
 }
 
 /// What `explain` says of the recording `trace`, as `said_of` has it.
-fn said_in(trace: &std::path::Path) -> (String, serde_json::Value) {
+fn said_in(program: &str, trace: &std::path::Path) -> (String, serde_json::Value) {
     let debug = |extra: &[&str]| {
         let mut args = vec!["debug", trace.to_str().unwrap()];
         args.extend_from_slice(extra);
@@ -38,7 +38,11 @@ fn said_in(trace: &std::path::Path) -> (String, serde_json::Value) {
     };
     let text = debug(&["--script", "explain"]);
     let json: serde_json::Value = serde_json::from_str(debug(&["--json", "--script", "explain"]).lines().next().unwrap()).unwrap();
-    (text, json["panics"][0]["operand"].clone())
+    let text: Vec<String> = text.lines().map(String::from).collect();
+    util::optimised_lines_are_near(program, &text, &json["panics"]);
+    let mut operand = json["panics"][0]["operand"].clone();
+    util::without_as_one_number(&mut operand);
+    (util::read_as_at(text).join("\n"), operand)
 }
 
 /// What each number that was computed was computed from, from the one that is written as text back.
@@ -411,7 +415,7 @@ fn a_number_of_three_bytes_that_another_program_sent_was_not_written_by_the_line
             let trace = dir.join("root.retrace");
             let run = util::run_bounded(util::bin(), &["record", "--children", "-o", trace.to_str().unwrap(), program, "packetfrom", "70001", above], &[], 300);
             assert_eq!(run.code, Some(101), "the assert fails: {}", run.stderr);
-            let (text, _) = said_in(&trace);
+            let (text, _) = said_in(program, &trace);
             assert!(text.contains("in that recording: sent by ") && !names(&text, "PUT_SEQ"), "{program} {above}\n{text}");
             assert!(names(&text, "PUT_THREE"), "{program} {above}\n{text}");
             std::fs::remove_dir_all(&dir).unwrap();
@@ -425,7 +429,7 @@ fn a_number_of_three_bytes_that_another_program_sent_was_not_written_by_the_line
 fn some_bits_of_a_word_that_was_sent_name_the_line_that_stored_the_word() {
     for program in BUILDS {
         let (text, _) = said_of(program, &["fieldsent", "3021"]);
-        assert!(text.contains("3021 is bits 4 to 15 of 48341") && text.contains("received from "), "{program}\n{text}");
+        assert!(text.contains("3021 is bits 4 to 15 of a longer value") && text.contains("received from "), "{program}\n{text}");
         assert!(names(&text, "PUT_FIELD") && !names(&text, "BLANK"), "{program}\n{text}");
     }
 }
@@ -439,8 +443,8 @@ fn some_bits_of_a_word_that_another_program_sent_name_the_line_that_stored_the_w
         let trace = dir.join("root.retrace");
         let run = util::run_bounded(util::bin(), &["record", "--children", "-o", trace.to_str().unwrap(), program, "fieldfrom", "3021"], &[], 300);
         assert_eq!(run.code, Some(101), "the assert fails: {}", run.stderr);
-        let (text, _) = said_in(&trace);
-        assert!(text.contains("3021 is bits 4 to 15 of 48341") && text.contains("in that recording: sent by "), "{program}\n{text}");
+        let (text, _) = said_in(program, &trace);
+        assert!(text.contains("3021 is bits 4 to 15 of a longer value") && text.contains("in that recording: sent by "), "{program}\n{text}");
         assert!(names(&text, "PUT_FIELD") && !names(&text, "BLANK"), "{program}\n{text}");
         std::fs::remove_dir_all(&dir).unwrap();
     }

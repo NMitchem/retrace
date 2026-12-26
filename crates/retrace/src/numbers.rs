@@ -93,7 +93,10 @@ impl Number {
     }
 
     /// What is said after its value and the word that it is a part of.
-    pub fn said(&self) -> String { format!(", parsed from the text {:?} ({})", self.text, at_place(self.input.size, self.input.addr)) }
+    pub fn said(&self) -> String { format!(", {} from the text {:?} ({})", if self.lost_its_minus() { "computed" } else { "parsed" }, self.text, at_place(self.input.size, self.input.addr)) }
+
+    /// Whether the text has a `-` and the number doesn't: it was computed from the text then, and not parsed from it.
+    pub fn lost_its_minus(&self) -> bool { self.text.starts_with('-') && !self.num.neg }
 }
 
 /// All the bits of the number in `word`.
@@ -264,7 +267,10 @@ impl Exec {
     /// Whether one of the `steps` is in code that was optimised, or that does not say. What a library did before the last of them is still the reading of the text.
     pub(super) fn is_optimised(&mut self, w: &Window, steps: &[u64]) -> Result<bool, String> {
         let last = steps.iter().max();
-        for k in steps { if self.optimised(w.steps[w.at(*k)].pc) != Some(false) && (Some(k) == last || self.place(w, *k)?.own) { return Ok(true); } }
+        for k in steps {
+            let pc = w.steps[w.at(*k)].pc;
+            if self.optimised(pc) != Some(false) && (Some(k) == last || self.is_programs(w.n, pc)) { return Ok(true); }
+        }
         Ok(false)
     }
 
@@ -390,7 +396,20 @@ impl Exec {
         // A `-` after a letter or a digit is no sign: `5-3`, `x-5`.
         let follows = digits.neg && self.sess().read_mem(start - 1, 1).is_some_and(|b| b[0].is_ascii_alphanumeric());
         if follows && is_read_on_to(w, w.at(load as u64), start) { return Ok(None); }
-        Ok(is_text_of(digits, &text).then(|| (start, String::from_utf8_lossy(&text).into_owned())))
+        if !is_text_of(digits, &text) { return Ok(None); }
+        let (text, start) = self.with_its_sign(w, w.at(load as u64), String::from_utf8_lossy(&text).into_owned(), start)?;
+        Ok(Some((start, text)))
+    }
+
+    /// `text`, a number's digits at `addr`, with the `-` before them where that is a sign: no letter, digit or point comes before it, as in `made::digits_at`, and the function whose step `load` read
+    /// the first digit had read it before. A program that reads the sign by itself leaves it out of the digits. A `-` that only lies there, as where the literals `"--"` and `"301"` are side by side,
+    /// is not the number's.
+    pub(super) fn with_its_sign(&mut self, w: &Window, load: usize, text: String, addr: u64) -> Result<(String, u64), String> {
+        if text.starts_with('-') || !activation(&w.steps, load).0.into_iter().any(|j| j < load && slice::loaded_with(&w.steps[j], addr - 1, 1).is_some()) { return Ok((text, addr)); }
+        self.reseek(w.n, w.k(load))?;
+        let minus = self.sess().read_mem(addr - 1, 1).is_some_and(|b| b[0] == b'-');
+        let is_sign = minus && !self.sess().read_mem(addr - 2, 1).is_some_and(|b| b[0].is_ascii_alphanumeric() || b[0] == b'.');
+        Ok(if is_sign { (format!("-{text}"), addr - 1) } else { (text, addr) })
     }
 
     /// On with the text of a number, as from one that was parsed.

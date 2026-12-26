@@ -166,11 +166,9 @@ pub fn judge(trace: &Trace, inputs: &[(Input, Vec<u8>)], constants: &[Constant],
     // Whether an integer of `size` bytes is the number the assert expected. A byte of text is compared with no number, and nor is a byte beside a wider number,
     // which can be a character.
     let is_expected = |v: Option<u64>, bits: u32| number.is_some() && (bits > 8 || !wide) && expected.is_some_and(|e| v.is_some_and(|v| bits <= 64 && e.holds_bits(v, bits)));
-    // The number that the assert expected has that number's sign.
-    let sign = |expects: bool| expected.filter(|_| expects).map_or(signed, |e| Some(e.neg));
     let input_given = |(input, bytes): &(Input, Vec<u8>)| {
         let expected = !input.float && is_expected(le(bytes), input.width());
-        Given { source: Source::Memory(*input), shown: show(bytes, sign(expected), input.float, text_byte), expected, bytes: bytes.clone() }
+        Given { source: Source::Memory(*input), shown: show(bytes, signed, input.float, text_byte), expected, bytes: bytes.clone() }
     };
     let constant_given = |c: &Constant| {
         let bytes = c.value.to_le_bytes()[..(c.size as usize).min(8)].to_vec();
@@ -178,7 +176,7 @@ pub fn judge(trace: &Trace, inputs: &[(Input, Vec<u8>)], constants: &[Constant],
         let shown_bytes = if text_byte && !c.float && c.value <= 0xff { &bytes[..1] } else { &bytes[..] };
         let first = c.place + c.of.map_or(0, |of| u64::from(of.bits.first));
         let expected = !c.float && is_expected(Some(c.value), 8 * c.size as u32);
-        Given { source: Source::Constant { at: c.at, first }, shown: show(shown_bytes, sign(expected), c.float, text_byte), expected, bytes }
+        Given { source: Source::Constant { at: c.at, first }, shown: show(shown_bytes, signed, c.float, text_byte), expected, bytes }
     };
 
     if !inputs.is_empty() {

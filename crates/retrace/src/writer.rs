@@ -264,7 +264,7 @@ impl Exec {
             found = self.last_to(at, addr, *held)?;
         }
         match found {
-            (lw, None) => Ok((of_the_low(lw, later, held.bytes.len() as u64, read), None)),
+            (lw, None) => Ok((of_the_low(lw, later, held.bytes.len() as u64, read.min(held.typed.map_or(u64::MAX, |bits| u64::from(bits / 8)))), None)),
             (lw, Some(part)) => self.in_parts(lw, part, addr, *held)?.map(|lw| (lw, Some(IN_PARTS.to_string()))).ok_or_else(|| NOT_COVERED.into()),
         }
     }

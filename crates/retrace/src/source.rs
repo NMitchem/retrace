@@ -59,6 +59,8 @@ struct Dsym {
     arch: &'static str,
     /// Held for its `Drop`.
     _scratch: Option<Scratch>,
+    /// What `atos` said of each pc: its file and line, or that it has none.
+    located: RefCell<HashMap<u64, Option<(String, u32)>>>,
 }
 
 /// A private temp directory (`retrace-dsym-<pid>-<n>` under `std::env::temp_dir()`), removed with everything in it
@@ -236,22 +238,33 @@ impl SourceMap {
     }
 
     /// Per-pc `(absolute file, line)` for pcs inside the executable and `None` for the rest, plus at most one note
-    /// explaining an absence. One `atos` run per call, over only the pcs inside the executable.
+    /// explaining an absence. One `atos` run per call at the most, over only the pcs inside the executable that it was
+    /// not asked about before: what it says of a pc is kept, that it has no line too.
     pub fn lines(&self, pcs: &[u64]) -> (Vec<Option<(String, u32)>>, Option<String>) {
-        let mut out = vec![None; pcs.len()];
-        let inside: Vec<usize> = (0..pcs.len()).filter(|&i| (EXE_BASE..self.text_end).contains(&pcs[i])).collect();
-        if inside.is_empty() { return (out, None); }
-        let dsym = match self.dsym() { Ok(d) => d, Err(note) => return (out, note) };
-        let mut cmd = Command::new("/usr/bin/atos");
-        cmd.args(["-fullPath", "-o"]).arg(&dsym.bundle).args(["-arch", dsym.arch, "-l", &format!("{EXE_BASE:#x}")]);
-        for &i in &inside { cmd.arg(format!("{:#x}", pcs[i])); }
-        let res = match tool::run(&mut cmd, None, tool::ATOS_SECS) {
-            Ok(r) if r.status.success() => r,
-            Ok(r) => return (out, Some(format!("atos is not available: {}", String::from_utf8_lossy(&r.stderr).trim()))),
-            Err(ToolError::Spawn(e)) => return (out, Some(format!("atos is not available: {e}"))),
-            Err(ToolError::TimedOut) => return (out, Some(format!("atos timed out after {} s", tool::ATOS_SECS))),
-        };
-        let note = assign(&inside, &String::from_utf8_lossy(&res.stdout), &mut out);
+        let none = vec![None; pcs.len()];
+        let inside: Vec<u64> = pcs.iter().copied().filter(|pc| (EXE_BASE..self.text_end).contains(pc)).collect();
+        if inside.is_empty() { return (none, None); }
+        let dsym = match self.dsym() { Ok(d) => d, Err(note) => return (none, note) };
+        let mut new: Vec<u64> = inside.into_iter().filter(|pc| !dsym.located.borrow().contains_key(pc)).collect();
+        new.sort_unstable();
+        new.dedup();
+        if !new.is_empty() {
+            let mut cmd = Command::new("/usr/bin/atos");
+            cmd.args(["-fullPath", "-o"]).arg(&dsym.bundle).args(["-arch", dsym.arch, "-l", &format!("{EXE_BASE:#x}")]);
+            for pc in &new { cmd.arg(format!("{pc:#x}")); }
+            // Where it does not answer, the whole call has no line and says why, and the next one asks again.
+            let res = match tool::run(&mut cmd, None, tool::ATOS_SECS) {
+                Ok(r) if r.status.success() => r,
+                Ok(r) => return (none, Some(format!("atos is not available: {}", String::from_utf8_lossy(&r.stderr).trim()))),
+                Err(ToolError::Spawn(e)) => return (none, Some(format!("atos is not available: {e}"))),
+                Err(ToolError::TimedOut) => return (none, Some(format!("atos timed out after {} s", tool::ATOS_SECS))),
+            };
+            let Some(found) = located(new.len(), &String::from_utf8_lossy(&res.stdout)) else { return (none, Some(NO_LINE.to_string())) };
+            dsym.located.borrow_mut().extend(new.into_iter().zip(found));
+        }
+        let known = dsym.located.borrow();
+        let out: Vec<Option<(String, u32)>> = pcs.iter().map(|pc| known.get(pc).cloned().flatten()).collect();
+        let note = if out.iter().any(Option::is_some) { None } else { Some(NO_LINE.to_string()) };
         (out, note)
     }
 }
@@ -409,7 +422,7 @@ fn make_dsym(image: &Path, want: Option<[u8; 16]>) -> Result<Dsym, String> {
     beside.push(".dSYM");
     let beside = PathBuf::from(beside);
     if want.is_some() && dsym_matches(&beside, want) {
-        return Ok(Dsym { bundle: beside, arch, _scratch: None });
+        return Ok(Dsym { bundle: beside, arch, _scratch: None, located: RefCell::default() });
     }
     make_dsym_with(Path::new("/usr/bin/dsymutil"), image, want, arch, tool::DSYMUTIL_SECS)
 }
@@ -437,7 +450,7 @@ fn make_dsym_with(dsymutil: &Path, image: &Path, want: Option<[u8; 16]>, arch: &
         return Err(if bundle.exists() { REBUILT.into() }
             else { "dsymutil failed: it wrote no dSYM".into() });
     }
-    Ok(Dsym { bundle, arch, _scratch: Some(scratch) })
+    Ok(Dsym { bundle, arch, _scratch: Some(scratch), located: RefCell::default() })
 }
 
 /// Ruling P12: the note when the image is trusted and atos ran but gave no `(file:line)` for any queried pc.
@@ -446,17 +459,11 @@ pub const NO_LINE: &str = "no line information at this address";
 /// The note when the file at the recorded path is another program now.
 pub const REBUILT: &str = "the binary changed since the recording";
 
-/// Map atos's output lines to the `inside` slots of `out` by order; the note is `NO_LINE` when none got a location.
-/// The match is by position alone, so output with another line count than the pcs asked for is dropped whole,
-/// rather than a line given to the wrong frame.
-fn assign(inside: &[usize], text: &str, out: &mut [Option<(String, u32)>]) -> Option<String> {
-    if text.lines().count() != inside.len() { return Some(NO_LINE.to_string()); }
-    let mut any = false;
-    for (&i, l) in inside.iter().zip(text.lines()) {
-        out[i] = parse_atos_line(l);
-        any |= out[i].is_some();
-    }
-    if any { None } else { Some(NO_LINE.to_string()) }
+/// The location in each of atos's output lines, by order, for the `asked` pcs. The match is by position alone, so
+/// output with another line count than the pcs asked for is dropped whole (`None`), rather than a line given to the
+/// wrong pc.
+fn located(asked: usize, text: &str) -> Option<Vec<Option<(String, u32)>>> {
+    (text.lines().count() == asked).then(|| text.lines().map(parse_atos_line).collect())
 }
 
 /// `resolve_image`'s stderr line, as the note of a session that has no trusted image.
@@ -523,23 +530,32 @@ mod tests {
         assert_eq!(note_of(""), None);
     }
     #[test]
-    fn a_symbol_without_a_location_gets_the_no_line_note() {
-        let mut out = vec![None];
-        assert_eq!(assign(&[0], "__rustc::rust_panic (in x) + 0\n", &mut out).as_deref(), Some("no line information at this address"));
-        assert_eq!(out, vec![None]);
-        let mut out = vec![None, None];
-        assert_eq!(assign(&[0, 1], "f (in x) (/a/b.rs:3)\ng (in x) + 4\n", &mut out), None);
-        assert_eq!(out[0], Some(("/a/b.rs".to_string(), 3)));
+    fn a_symbol_without_a_location_has_no_line() {
+        assert_eq!(located(1, "__rustc::rust_panic (in x) + 0\n"), Some(vec![None]));
+        assert_eq!(located(2, "f (in x) (/a/b.rs:3)\ng (in x) + 4\n"), Some(vec![Some(("/a/b.rs".to_string(), 3)), None]));
     }
     #[test]
     fn output_of_another_line_count_is_dropped_whole() {
         // One line short, or one line over: no frame gets a line that might be another frame's.
-        let mut out = vec![None, None];
-        assert_eq!(assign(&[0, 1], "f (in x) (/a/b.rs:3)\n", &mut out).as_deref(), Some("no line information at this address"));
-        assert_eq!(out, vec![None, None]);
-        assert_eq!(assign(&[0, 1], "f (in x) (/a/b.rs:3)\ng (in x) (/a/c.rs:4)\nwarning\n", &mut out).as_deref(),
-                   Some("no line information at this address"));
-        assert_eq!(out, vec![None, None]);
+        assert_eq!(located(2, "f (in x) (/a/b.rs:3)\n"), None);
+        assert_eq!(located(2, "f (in x) (/a/b.rs:3)\ng (in x) (/a/c.rs:4)\nwarning\n"), None);
+    }
+    #[test]
+    fn what_atos_said_of_a_pc_is_kept() {
+        let want = retrace_guest::file_uuid(&std::fs::read(retrace_guest::CUTS).unwrap());
+        let mut m = SourceMap::new(Ok(retrace_guest::CUTS.to_string()), want, EXE_BASE + 0x100_0000);
+        // From the first page of the program's code on, some with a line and some without.
+        let pcs: Vec<u64> = (0..256).map(|i| EXE_BASE + 0x4000 + 0x400 * i).collect();
+        let (lines, note) = m.lines(&pcs);
+        assert!(note.is_none() && lines.iter().any(Option::is_some), "{note:?}");
+        let Some(at) = lines.iter().position(Option::is_none) else { panic!("every pc has a line") };
+        // With nothing left to ask, all of it is still known: in another order, twice, and the note where none has a line.
+        let Some(Ok(dsym)) = m.dsym.get_mut() else { panic!("no dSYM") };
+        dsym.bundle = PathBuf::from("/nonexistent.dSYM");
+        assert_eq!(m.lines(&pcs), (lines.clone(), None));
+        let (back, twice): (Vec<u64>, Vec<_>) = pcs.iter().rev().chain(&pcs).copied().zip(lines.iter().rev().chain(&lines).cloned()).unzip();
+        assert_eq!(m.lines(&back), (twice, None));
+        assert_eq!(m.lines(&[pcs[at], 0x1000]), (vec![None, None], Some("no line information at this address".to_string())));
     }
     #[test]
     fn pcs_outside_the_executable_cost_no_atos_run() {
