@@ -438,11 +438,12 @@ retrace:     7, parsed from the text "7" (1 byte at 0x10007d90a)
 The line is `total / n + 100`. A constant that the code adds is often left out of the list, so the listed values
 needn't add up to the result. At most 8 are shown, then `and N more`. A list can also say `, and constants in
 the code`. `N was computed at LINE`, with no list, means that something that isn't listed went into the number or
-decided it, such as how often a loop ran. `from constants in the code` is said only where nothing else went in.
+decided it, such as how often a loop ran. `from constants in the code` is said only where nothing else went in, and
+`from numbers in a text of the code` where the numbers came from a text written into the program.
 
 **"the low byte of", "bits 20 to 31 of"**: the program had the longer number and kept only those bits of it, by a
 cast such as `as u16`, a mask, a shorter field or a shift. Bit 0 is the lowest. Of a 16-byte number the bits are
-counted within its upper or lower 8 bytes.
+counted within its upper or lower 8 bytes: `(id >> 76) & 0xf` of a `u128` is shown from bit 12.
 
 ```
 retrace:   4464 is the low 2 bytes of 70000, the value the assert expected, at casts/src/lib.rs:13
@@ -472,7 +473,7 @@ Where an optimised build loads only some bytes of a number, an operand can be li
 or with `which may be part of a longer value` (`may_be_part` in JSON).
 
 **Two readings.** `4294967293 (-3 as i32)` is one set of bytes, read without and with a sign, given where the
-compiled program doesn't show which the type has. A byte can be `206 (-50 as i8)` in the same way.
+compiled program doesn't show which the type has. A byte can be `200 (-56 as i8)` in the same way.
 
 **"value after: 5 in bits 0 to 2 (before: 0)"**: the store wrote a longer value, and 5 is those bits of it, counted
 from the lowest. The memory holds the longer value. In `explain`'s JSON that step has `bits` (first and last),

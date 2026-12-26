@@ -55,7 +55,7 @@ you change anything.
   result without a sign was made from it.
 - **A sign that a later line gave can be said at the line of the sum.** After `int t = a + b;` and
   `int8_t c = (int8_t)t;`, with 200 and 37, the first line is said to give -19 where the program had 237.
-- A saturating sum in an optimised build, or where 255 is one of several values, can call the 255 a constant.
+- In an optimised build a saturating sum that ended at 255 can call the 255 a constant.
 - A number read from a very long text can end at `was computed at`, or at `it was computed in too many steps`.
 - `, and constants in the code` in an optimised build can mean a number from a text written in the code.
 - `n as u16 | 1` can be shown as computed from `bits 1 to 31` of `n`: true of the bits, but no number of yours.
@@ -77,37 +77,31 @@ you change anything.
   made it. A number narrowed into a variable and then used again, or copied, may get no line, or `cut before or when`.
 - **A getter that takes one member out of a packed word can lack its line** without optimisation: the lowest
   member (`self.0 & 0xff`), where it lay in memory before the last system call, and the lowest of numbers packed
-  into a word that was kept in memory (a `Vec`), where `explain` shows the line that called the constructor.
-- **The function named for a written 0 can be the caller** of the one that has the 0, where the caller takes that
-  member out of a small struct with a shift.
+  into a word that was kept in memory (a `Vec`).
 - In optimised code the line of a cast can be the line on which its result is used next.
-- In optimised code the line of a sum can be missing when a later line masks the sum: the numbers of the sum are
-  then listed at the line of the mask.
-- In optimised code the line of a caller that only widens a short result can be named for the calculation.
+- In optimised code, when a later line masks a sum, the numbers of the sum can be listed at the line of the mask.
 - In optimised code, where several functions wrote parts of one value, not every writer is named, and the first one
   named can be a neighbour's that wrote the whole word back.
-- A vectorised sum, or a sum made in 4 bytes and then cut in an optimised build, can name the sum's line and not
-  mention the cut.
 - `#[inline(always)]` functions are inlined without optimisation too, so the line can be that of the call.
-- A statement over several lines gets one of them, usually the first. A cast inside a macro has the macro's line.
+- A statement over several lines gets one of them, not always the first. A cast inside a macro has the macro's line.
 - A cast of a number that a function returned as part of a struct or a tuple gets no line.
 - Clang can give an instruction the line of the `return` below it.
 - Without full debug info (`debug = 1`, `line-tables-only`, an optimised dependency with `debug = false`) there are
-  fewer lines, and an optimised library without debug info can give a wrong number.
+  fewer lines.
 
 ### Where it stops
 
 - **Why a value was chosen is not followed**: a comparison, a `match`, an index. A value picked by an `if` can also
   be called a constant in the code of the function that picked it.
+- **After a long loop a list can look complete and isn't:** `computed from 179 values` for a loop over 1,000 words,
+  where one entry is the running total the loop had reached and the earlier words are not listed.
 - **A long calculation ends at `it was computed in too many steps`.** In a test program, an FNV hash over 2,500
   bytes was followed and one over 3,000 was not (without optimisation); optimised, 40,000 were followed and
   200,000 were not. Checksums made of two sums (Adler, Fletcher) over a long text can end there too.
-- In an optimised build a loop that the compiler turned into vector instructions, such as an XOR over a few words,
-  ends at `it came from an instruction retrace does not follow`.
+- In an optimised build a loop that the compiler turned into vector instructions, such as an XOR or a sum over a few
+  words, ends at `it came from an instruction retrace does not follow`.
 - Of a number that came in a register with others, `explain` can stop where it was taken out.
-- A value that was packed with others, sent, and masked out again is followed only to the mask.
-- A number whose bytes were turned round (`to_be_bytes`, `htons`): what the turn leaves is never named.
-- A 32-bit or 64-bit constant of which only a part was kept is `a longer value`, not a number.
+- A constant of which only a part was kept is said `may be the low 2 bytes of a longer value`.
 - **When another program changes a number in a file that both have mapped**, `explain` says that it did, but not
   whether it wrote all of the number or only a part.
 - **If a program panics twice at the same source line, the first panic can be shown with the second one's
