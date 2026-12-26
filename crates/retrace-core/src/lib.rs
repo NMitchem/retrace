@@ -2768,6 +2768,9 @@ impl ReplaySession {
         }
     }
 
+    /// At the end of a recording whose recorder was stopped while the program waited on another program: every record is consumed and nothing can run.
+    pub fn at_stopped_end(&self) -> bool { self.idx >= self.events.len() && !trace_complete(&self.events) && self.b.stopped_while_waiting() }
+
     /// Whether a stop replay cannot continue past is the end of a recording without an ending, and which end:
     /// `(Some(wall), _)` when replay met a wall itself, `(None, at)` with the landmark and pc when the recording
     /// simply stops. Anywhere else it is the divergence, with a wall's marker made readable.
@@ -2779,6 +2782,9 @@ impl ReplaySession {
         let at_end = self.idx >= self.events.len()
             || (wall.is_some() && self.idx + 1 == self.events.len());
         if at_end && !trace_complete(&self.events) {
+            // A recorder stopped while the program waited on another program: replay, which has nobody to wait for, calls that a deadlock. It is where the
+            // recording stops, like any other cut.
+            let wall = wall.filter(|_| !self.b.stopped_while_waiting());
             let at = match &wall {
                 Some(u) => u.what.clone(),
                 None => format!("landmark {} (pc {:#x})", d.landmark, d.pc),
@@ -3127,7 +3133,11 @@ impl ReplaySession {
             if wake_thread.is_some() && self.b.take_replay_wake().is_some() {
                 return Err(self.wake_left_over());
             }
-            return Err(Divergence { landmark: self.idx, pc: self.b.position(), detail: u.marked() });
+            // Where a recorder was stopped while the program waited on another program, the last landmark itself is whole: the position after it is one the debugger
+            // can stand at, step windows from and search back from. The next `advance` meets the stop and ends there.
+            if !self.at_stopped_end() {
+                return Err(Divergence { landmark: self.idx, pc: self.b.position(), detail: u.marked() });
+            }
         }
         if let Some(recorded) = wake_thread {
             // M66, the tenth thread-identity site (CLAUDE.md, symmetry rule 3): a wake is consumed here and not in an arm of `advance`,

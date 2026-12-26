@@ -552,3 +552,94 @@ fn closing_a_kqueue_descriptor_a_thread_waits_on_stops_at_one_clean_line_and_rep
     assert_guest_wall(retrace_guest::KQDUP_DYN, &["closewait"], "closewait: closing\n",
         "close of kqueue descriptor ", "threads");
 }
+
+/// A recorder stopped while its program waits on another program left a recording that stops there. The replay has nobody to wait for and finds nothing to run,
+/// which it must not report as the program's deadlock: it is the incomplete line of any cut recording, and `debug` says the recording stops without an ending.
+#[test]
+fn a_recording_stopped_while_the_program_waits_on_another_is_not_a_deadlock() {
+    let rows = [("wait_accept", libc::SIGINT), ("wait_accept", libc::SIGTERM), ("wait_accept", libc::SIGKILL), ("wait_recv", libc::SIGINT),
+        ("wait_kevent", libc::SIGINT), ("wait_poll", libc::SIGINT), ("wait_join", libc::SIGINT)];
+    let mut wrong = Vec::new();
+    for (mode, signal) in rows {
+        let t = scratch(mode);
+        let printed = util::stopped_while_it_waits(&t, mode, signal);
+        let tp = t.to_str().unwrap();
+        let rp = cli(&["replay", tp]);
+        assert_no_panic(&rp, mode);
+        assert_eq!(String::from_utf8_lossy(&rp.stdout), printed, "{mode}: replay prints what the program had printed");
+        let lines = retrace_lines(&rp.stderr);
+        let want = "retrace: incomplete recording: it ends at landmark ";
+        if !(rp.code == Some(4) && lines.len() == 1 && lines[0].starts_with(want) && !lines[0].contains("DEADLOCK")) {
+            wrong.push(format!("{mode} (signal {signal}): exit {:?}, {lines:?}", rp.code));
+        }
+        let v = summary_of(tp);
+        if v["ended"]["kind"] != "stopped" { wrong.push(format!("{mode} (signal {signal}): summary {}", v["ended"])); }
+        // The debugger and the gdbserver go to the end and stay there.
+        let how = "it stops without an ending: its process was killed, or its recorder stopped";
+        let r = util::run_bounded(util::bin(), &["debug", tp, "--script", "continue; where"], &[], 120);
+        assert_no_panic(&r, mode);
+        let said = String::from_utf8_lossy(&r.stdout).into_owned();
+        if !(r.code == Some(0) && said.lines().any(|l| l == format!("the recording ends here: {how}"))) {
+            wrong.push(format!("{mode} (signal {signal}): continue: exit {:?}, {said}{}", r.code, r.stderr));
+        }
+        // Searches back through the recording reach that end and answer from it, from the end and from the start. A step there ends as `continue` does.
+        let at = printed.lines().find_map(|l| l.strip_prefix("at=")).unwrap_or_else(|| panic!("{printed}"));
+        let found = format!("last write to {at} (8 bytes): store at");
+        let ended = format!("retrace: ended: {how}");
+        let searches = [("reverse-continue".to_string(), None), ("continue; reverse-continue".to_string(), Some("no earlier hit")),
+            (format!("last-write {at}"), Some(found.as_str())), (format!("continue; last-write {at}"), Some(found.as_str())),
+            ("continue; stepi; reverse-stepi; where".to_string(), None), ("explain".to_string(), Some(ended.as_str()))];
+        for (script, says) in searches {
+            let r = util::run_bounded(util::bin(), &["debug", tp, "--script", &script], &[], 120);
+            assert_no_panic(&r, mode);
+            let said = String::from_utf8_lossy(&r.stdout).into_owned();
+            let failed = [&said, &r.stderr].iter().any(|o| o.contains("DEADLOCK") || o.contains("diverged"));
+            if r.code != Some(0) || failed || says.is_some_and(|w| !said.contains(w)) {
+                wrong.push(format!("{mode} (signal {signal}): {script}: exit {:?}, {said}{}", r.code, r.stderr));
+            }
+        }
+        // The same through the gdbserver: back from the start, then a step and `continue` to the end and back from there. Not `assert_dead_stop`, which is for
+        // one thread: `wait_join` has two.
+        let mut g = util::rsp::Rsp::spawn(&t, &[]);
+        for packet in ["bc", "s", "c", "bc", "c"] {
+            let stop = g.send(packet);
+            let said = util::rsp::description(&stop).unwrap_or_default();
+            if !stop.starts_with("T05") || said.contains("DEADLOCK") || said.contains("diverged") || (packet == "c" && said != format!("the recording ends here: {how}")) {
+                wrong.push(format!("{mode} (signal {signal}): gdbserver {packet}: {said:?}: {stop}"));
+            }
+        }
+        // With two threads, a step or a continue of the thread that did not make the last record ends here too, and is answered on THAT thread: lldb has
+        // suspended the other one, ignores a stop named on it, and resumes again without end.
+        if mode == "wait_join" {
+            let at_end = g.send("c");
+            let last = util::rsp::key(&at_end, "thread").expect("a thread").to_string();
+            assert_eq!(util::rsp::key(&at_end, "threads"), Some("1,2"), "{at_end}");
+            let other = if last == "1" { "2" } else { "1" };
+            for (packet, ran) in [(format!("vCont;s:{other}"), "ran"), (format!("vCont;c:{other}"), "ran again")] {
+                let stop = g.send(&packet);
+                let said = util::rsp::description(&stop).unwrap_or_default();
+                if !stop.starts_with("T05") || util::rsp::key(&stop, "thread") != Some(other)
+                    || said != format!("the recording ended (its last record is on thread {last}) before thread {other} {ran}") {
+                    wrong.push(format!("{mode} (signal {signal}): gdbserver {packet}: {said:?}: {stop}"));
+                }
+            }
+        }
+        assert_eq!(g.kill().1, 0, "{mode}: the gdbserver's exit");
+        let _ = std::fs::remove_file(&t);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The program's own deadlock stays one, though a listener is open: no thread waits on it.
+#[test]
+fn a_deadlock_beside_an_idle_listener_is_still_a_deadlock() {
+    let t = scratch("deadlock-listening");
+    let tp = t.to_str().unwrap();
+    let rec = cli(&["record", "-o", tp, retrace_guest::CF_WALLS, "deadlock_listening"]);
+    assert_eq!(rec.code, Some(4), "{}", rec.stderr);
+    assert!(retrace_lines(&rec.stderr)[0].starts_with("retrace: unsupported: DEADLOCK - every thread is blocked"), "{}", rec.stderr);
+    let rp = cli(&["replay", tp]);
+    assert_eq!(rp.code, Some(4), "{}", rp.stderr);
+    assert!(rp.stderr.lines().any(|l| l.starts_with("retrace: incomplete recording: it ends at DEADLOCK - every thread is blocked")), "{}", rp.stderr);
+    let _ = std::fs::remove_file(&t);
+}

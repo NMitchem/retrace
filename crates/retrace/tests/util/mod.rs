@@ -553,3 +553,32 @@ pub fn optimised_lines_are_near(program: &str, text: &[String], json: &serde_jso
     walk(json, false, &mut found);
     assert!(found.is_empty(), "{program}: lines of optimised code without `near` in the JSON: {found:?}");
 }
+
+/// Records `cf_walls mode` into `t`, which waits on a program that says nothing, and ends the recorder with `signal` once it waits. Returns what the program
+/// had printed.
+pub fn stopped_while_it_waits(t: &std::path::Path, mode: &str, signal: i32) -> String {
+    use std::io::{BufRead, Read};
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let mut c = Command::new(bin());
+    c.args(["record", "-o", t.to_str().unwrap(), retrace_guest::CF_WALLS, mode]).env_clear().stdout(Stdio::piped()).stderr(Stdio::null());
+    // A suite started with SIGINT ignored passes that on to its children.
+    // SAFETY: `signal` is async-signal-safe, and this runs in the child between fork and exec.
+    unsafe { c.pre_exec(|| { libc::signal(libc::SIGINT, libc::SIG_DFL); Ok(()) }) };
+    let mut child = c.spawn().expect("record");
+    let mut lines = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut printed = String::new();
+    while !printed.lines().any(|l| l.starts_with("port ")) {
+        assert_ne!(lines.read_line(&mut printed).expect("the program's output"), 0, "{mode}: it ended before it listened: {printed}");
+    }
+    let port: u16 = printed.lines().find_map(|l| l.strip_prefix("port ")).unwrap().parse().expect("a port");
+    // `wait_recv` needs somebody to connect and then say nothing.
+    let _silent = (mode == "wait_recv").then(|| std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect"));
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert!(child.try_wait().expect("wait").is_none(), "{mode}: the recorder did not wait");
+    // SAFETY: a signal to the child this test started.
+    unsafe { libc::kill(child.id() as i32, signal) };
+    child.wait().expect("wait");
+    lines.read_to_string(&mut printed).expect("the rest");
+    printed
+}
