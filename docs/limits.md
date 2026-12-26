@@ -66,6 +66,8 @@ you change anything.
   given as `the low 4 bytes of` a longer number that the program never had.
 - A neighbour that holds exactly the upper half of the expected number, beside a value that is its lower half, can
   make the two pass for one number.
+- A small struct of two members, one of them 0, can show up as a third number of a calculation.
+- A number that came from the bytes of a file can end at `a longer value`.
 
 ### Lines and functions
 
@@ -125,6 +127,7 @@ A wrapper such as `cargo test --release` gets much less than a build without opt
 - A number that the program did have can be `a longer value`: after `let t = a + b; println!("{t}");
   let k = t as u8;`, `explain` says that `k` is the low byte of a longer value and doesn't give `t`. Printing is not
   a proof that all of `t` was used.
+- `N is the low byte of a longer value` can be said of a number that had no longer form in your source.
 - Where only part of an operand was loaded, it is listed as its low bytes, and may be marked
   `which may be part of a longer value`.
 - A test whose numbers are all written into it is often calculated by the compiler. `explain` then names no line of

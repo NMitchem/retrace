@@ -3,8 +3,8 @@
 Time-travel debugging for Apple Silicon Macs.
 
 retrace records one run of a program or a test suite. Then you, or your coding agent, ask the recording what
-happened: how the run ended, and which line wrote any value, on which thread. Each question is one command, and
-the recording gives the same answer every time.
+happened: how the run ended, which line wrote any value, on which thread, and how a wrong value was calculated.
+Each question is one command, and the recording gives the same answer every time.
 
 https://github.com/user-attachments/assets/d08d8c7b-f46d-4a16-896f-70bd3541ce7c
 
@@ -104,7 +104,7 @@ lines to paste into `AGENTS.md`.
 retrace record ./prog args        # run it once, recorded, into prog.retrace
 retrace debug prog.retrace        # how it ended: the crash or panic, its thread and backtrace
 retrace debug prog.retrace --script 'last-write counter'   # which line last wrote a global (or an address)
-retrace debug prog.retrace --script explain                 # a failed assert: the line that wrote or computed the bad value
+retrace debug prog.retrace --script explain                 # a failed assert: trace the bad value back to what made it
 retrace lldb prog.retrace         # lldb, with reverse-continue and reverse-step
 CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER="retrace record" cargo test   # record every test binary
 CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER="retrace test" cargo test   # record every test; a failure explains itself
@@ -152,6 +152,9 @@ retrace is a technical preview. These are the limits you'll hit first:
   `RETRACE_CHILDREN=0` never. Plain `retrace record` records the parent only. Any other child runs natively and
   isn't recorded.
 - Threads switch only when one blocks, so a race that needs 2 threads running at once won't reproduce.
+- `explain` often says less than you would like, much more so in optimised builds, and it can be wrong: without
+  optimisation, it can show a short number that was calculated with as a number your program never had. Check the
+  lines it names ([what it can't tell you](docs/limits.md#what-explain-cant-tell-you)).
 
 When a program reaches something retrace can't run, retrace prints 1 line naming the call and a link to
 [what that means](docs/walls.md), then exits with status 4. [Every limit](docs/limits.md).
