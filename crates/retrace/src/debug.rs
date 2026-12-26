@@ -2635,6 +2635,8 @@ impl Exec {
     pub(crate) fn takes_none_below(&self, pc: u64, bytes: u32) -> bool { self.with_sources(|m| m.takes_none_below(pc, bytes)).unwrap_or(false) }
     pub(crate) fn bits_returned(&self, pc: u64) -> Option<u32> { self.with_sources(|m| m.bits_returned(pc)).flatten() }
     pub(crate) fn begins_on(&self, pc: u64) -> Option<u32> { self.with_sources(|m| m.begins_on(pc)).flatten() }
+    /// `source::Sources::returns_of`.
+    pub(crate) fn returns_of(&self, pc: u64) -> Vec<u64> { self.with_sources(|m| m.returns_of(pc)).unwrap_or_default() }
     pub(crate) fn returns(&self, pc: u64) -> crate::source::Returned { self.with_sources(|m| m.returns(pc)).unwrap_or(crate::source::Returned::Unknown) }
     pub(crate) fn is_c(&self, pc: u64) -> bool { self.with_sources(|m| m.is_c(pc)).unwrap_or(false) }
     pub(crate) fn slots(&self, pc: u64) -> Option<std::rc::Rc<crate::slots::Slots>> { self.with_sources(|m| m.slots(pc)).flatten() }

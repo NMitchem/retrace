@@ -48,6 +48,9 @@ pub struct SourceMap {
     bits: RefCell<HashMap<u64, Option<u32>>>,
     /// The number of the entry of the function that has an instruction, by its address.
     entries: RefCell<HashMap<u64, Option<String>>>,
+    /// `begins_on`, by pc, and `returns_of`, by the number of the function's entry.
+    begun: RefCell<HashMap<u64, Option<u32>>>,
+    rets: RefCell<HashMap<String, Vec<u64>>>,
     /// `slots`, by the number of the function's entry.
     slotted: RefCell<HashMap<String, std::rc::Rc<crate::slots::Slots>>>,
 }
@@ -90,7 +93,7 @@ impl Scratch {
 
 impl SourceMap {
     pub fn new(image: Result<String, String>, want: Option<[u8; 16]>, text_end: u64) -> SourceMap {
-        SourceMap { image: image.map(PathBuf::from), want, text_end, dsym: OnceCell::new(), optimised: RefCell::default(), wraps: RefCell::default(), returned: RefCell::default(), in_c: RefCell::default(), long: RefCell::default(), bits: RefCell::default(), entries: RefCell::default(), slotted: RefCell::default() }
+        SourceMap { image: image.map(PathBuf::from), want, text_end, dsym: OnceCell::new(), optimised: RefCell::default(), wraps: RefCell::default(), returned: RefCell::default(), in_c: RefCell::default(), long: RefCell::default(), bits: RefCell::default(), entries: RefCell::default(), slotted: RefCell::default(), begun: RefCell::default(), rets: RefCell::default() }
     }
 
     /// The dSYM, made at the first call, or the note saying why there is none.
@@ -201,6 +204,13 @@ impl SourceMap {
 
     /// The line on which the function is declared that has the instruction at `pc`, whatever was put into it.
     pub fn begins_on(&self, pc: u64) -> Option<u32> {
+        if let Some(&known) = self.begun.borrow().get(&pc) { return known; }
+        let known = self.declared_on(pc);
+        self.begun.borrow_mut().insert(pc, known);
+        known
+    }
+
+    fn declared_on(&self, pc: u64) -> Option<u32> {
         if !(EXE_BASE..self.text_end).contains(&pc) { return None; }
         let mut of = function_of(&self.dwarfdump(&["--show-parents", &format!("--lookup={pc:#x}")])?)?.to_string();
         // The entry of a method, or of a function that was put into others as well, refers to the one that has it.
@@ -210,6 +220,26 @@ impl SourceMap {
             of = self.dwarfdump(&[&format!("--debug-info={at}")])?.split("DW_TAG_").nth(1)?.to_string();
         }
         refers_to(&of, "DW_AT_decl_line")?.parse().ok()
+    }
+
+    /// Where the `ret`s are of the function that has the instruction at `pc`, by the code in the program's file, whose dSYM this is. Empty where that isn't known.
+    pub fn returns_of(&self, pc: u64) -> Vec<u64> {
+        if !(EXE_BASE..self.text_end).contains(&pc) || self.dsym().is_err() { return Vec::new(); }
+        let known = self.entries.borrow().get(&pc).cloned();
+        let at = known.unwrap_or_else(|| {
+            let at = self.dwarfdump(&["--show-parents", &format!("--lookup={pc:#x}")]).as_deref().and_then(crate::slots::subprogram_at);
+            self.entries.borrow_mut().insert(pc, at.clone());
+            at
+        });
+        let Some(at) = at else { return Vec::new() };
+        if let Some(known) = self.rets.borrow().get(&at) { return known.clone(); }
+        let Some(bytes) = self.image.as_ref().ok().and_then(|image| std::fs::read(image).ok()) else { return Vec::new() };
+        let Some(code) = retrace_guest::try_slice_native(&bytes).ok() else { return Vec::new() };
+        let Some(of) = self.dwarfdump(&[&format!("--debug-info={at}")]) else { return Vec::new() };
+        let returns = |at: &u64| code.get((at - EXE_BASE) as usize..).and_then(|w| w.first_chunk()).is_some_and(|w| crate::slice::returns(u32::from_le_bytes(*w)));
+        let found: Vec<u64> = crate::slots::addresses(&of).into_iter().filter(|&(low, high)| EXE_BASE <= low && high <= self.text_end).flat_map(|(low, high)| (low..high).step_by(4)).filter(returns).collect();
+        self.rets.borrow_mut().insert(at, found.clone());
+        found
     }
 
     /// How many bits the number has that the function returns which has the instruction at `pc`, in any language. `None` where nothing says, or it returns no number.

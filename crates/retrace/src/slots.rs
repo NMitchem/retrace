@@ -113,7 +113,7 @@ fn of_type(mut at: String, entry_at: &mut impl FnMut(&str) -> Option<String>) ->
 }
 
 /// The addresses of an entry: the ranges of `DW_AT_ranges`, `[0x.., 0x..)` each, else from `DW_AT_low_pc` to `DW_AT_high_pc`.
-fn addresses(entry: &str) -> Vec<(u64, u64)> {
+pub(crate) fn addresses(entry: &str) -> Vec<(u64, u64)> {
     let hex = |v: &str| u64::from_str_radix(v.trim().split(')').next()?.strip_prefix("0x")?, 16).ok();
     if let Some((_, ranges)) = entry.split_once("DW_AT_ranges") {
         return ranges.split('[').skip(1).filter_map(|range| { let (low, rest) = range.split_once(',')?; Some((hex(low)?, hex(rest)?)) }).collect();

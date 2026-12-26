@@ -509,6 +509,12 @@ pub fn makes_constant(steps: &[Step], i: usize) -> bool {
     add && rn != 31 && { let t = before(rn); t.end == End::Done && by_the_code_but_for_its_base(&t) }
 }
 
+/// Whether step `i` makes a constant that its own word holds (`mov w8, #7`, a `movk` after it, a stored 0). One that lies in the code's data is loaded, by an instruction that can be of another
+/// statement than the `adrp` and `add` of its address.
+pub fn holds_constant(steps: &[Step], i: usize) -> bool {
+    makes_constant(steps, i) && { let w = steps[i].word; !is_base(w) && !is_literal_load(w) && w & 0x7f80_0000 != 0x1100_0000 }
+}
+
 /// Whether the word compares or selects by a comparison: `cmp`, `cmn` and `tst` (which write only the flags), `ccmp` and `ccmn`, `csel` and its family with
 /// `cset` and `cinc`, and the scalar float compares and select. A subtraction that sets the flags too is arithmetic.
 ///

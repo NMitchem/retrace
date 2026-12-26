@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::bits::low;
-use crate::a64::{decode, Insn, Reg};
+use crate::a64::{decode, Addr, Insn, Reg};
 use crate::cuts;
 use crate::explain::Step;
 use crate::made::{self, Given, Made, Num, Source, Value, Why, Word};
@@ -982,6 +982,51 @@ fn texts_of(seen: &[Seen]) -> &[Seen] {
 /// Whether a source file is the Rust distribution's, a dependency's, or a header of Apple's SDK or of the compiler, as `htons` of C has its shifts in, and not the program's.
 fn of_a_library(file: &str) -> bool {
     ["/rustc/", "/rustlib/", "/.cargo/registry/", "/.cargo/git/", ".sdk/usr/", ".xctoolchain/usr/", "/CommandLineTools/usr/"].iter().any(|dir| file.contains(dir))
+}
+
+/// The general registers that the instruction of `step` reads. `None` for one of which that isn't known.
+fn reads_of(step: &Step) -> Option<Vec<u8>> {
+    let word = step.word;
+    let (low, mid, high) = ((word & 31) as u8, (word >> 5 & 31) as u8, (word >> 16 & 31) as u8);
+    let index = |addr: &Addr| match addr { Addr::Reg { rm, .. } => Some(*rm), _ => None };
+    Some(match decode(word) {
+        Insn::Load { base, ref addr, .. } => [Some(base), index(addr)].into_iter().flatten().collect(),
+        Insn::Store { ref regs, base, ref addr } => regs.iter().filter_map(|&(r, _)| match r { Reg::X(r) => Some(r), _ => None }).chain([Some(base), index(addr)].into_iter().flatten()).collect(),
+        Insn::Mov { rm: Reg::X(rm), .. } => vec![rm],
+        // `cbz`, `tbz`; `br`, `blr`; `ccmp`, `ccmn`, of which one form has a number where the other has a register.
+        _ if word & 0x7c00_0000 == 0x3400_0000 => vec![low],
+        _ if word & 0xff9f_fc1f == 0xd61f_0000 => vec![mid],
+        _ if word & 0x3fe0_0410 == 0x3a40_0000 => if word & 0x800 == 0 { vec![mid, high] } else { vec![mid] },
+        // `b`, `bl`, `b.cond`, `ret`, a hint: no register that could be followed.
+        _ if word & 0x7c00_0000 == 0x1400_0000 || word & 0xff00_0010 == 0x5400_0000 || word & 0xffff_f01f == 0xd503_201f || slice::returns(word) => Vec::new(),
+        _ => return slice::sources(word, step.nzcv),
+    })
+}
+
+/// The instructions that read the register into which step `i` made a constant, until it is written again. A call reads what is in `x0` to `x7`, and ends the search. `None` where nothing reads it,
+/// where one moves it into another register, which can be read on any line, or where it isn't known what one reads.
+fn readers(steps: &[Step], i: usize) -> Option<Vec<u64>> {
+    // A 0 that is stored is made and read by one instruction.
+    if matches!(decode(steps[i].word), Insn::Store { ref regs, .. } if regs.iter().any(|&(r, _)| r == Reg::X(31))) { return Some(vec![steps[i].pc]); }
+    let rd = slice::destination(steps[i].word)?;
+    let mut read = Vec::new();
+    for step in &steps[i + 1..] {
+        let word = step.word;
+        let reads = reads_of(step)?.contains(&rd);
+        if slice::links(word) {
+            // One that the call keeps can be read after it.
+            if rd >= 19 { return None; }
+            if reads || rd < 8 { read.push(step.pc); }
+            break;
+        }
+        if reads {
+            if matches!(decode(word), Insn::Mov { .. }) { return None; }
+            read.push(step.pc);
+        }
+        // `movk` goes on with the same constant.
+        if slice::returns(word) || word & 0x7f80_0000 != 0x7280_0000 && slice::writes(word, rd) { break; }
+    }
+    (!read.is_empty()).then_some(read)
 }
 
 /// Whether the function of `frame` is the program's own, by its symbol: its image, and `source`, the file the function itself is in, where that is known, and
@@ -3958,7 +4003,25 @@ impl Exec {
 
     /// Whether the line that the debug info gives for the instruction of step `i` is one to go by. It has none of its own for one that makes a constant. A compare or a select
     /// has one even where it takes the zero register (`old && member` is `csel w0, w8, wzr, ne`): it is that of the statement which compares.
-    pub(super) fn has_line(&self, steps: &[Step], i: usize) -> bool { slice::is_comparison(steps[i].word) || !slice::makes_constant(steps, i) }
+    pub(super) fn has_line(&self, steps: &[Step], i: usize) -> bool { slice::is_comparison(steps[i].word) || !slice::makes_constant(steps, i) || self.constant_has_line(steps, i) }
+
+    /// A constant has its line in code that is known not to be optimised, and nowhere else (Task 5m): where the instruction that made it and every one that reads its register have one line, which is
+    /// neither the one that the function is declared on nor that of one of its `ret`s. A function on one line has all of them there. One `mov` can serve two statements, so the first reader is not enough.
+    /// One that is loaded from the code's data has none: the line of its address can be the statement's before.
+    fn constant_has_line(&self, steps: &[Step], i: usize) -> bool {
+        let Some(step) = steps.get(i) else { return false };
+        if !slice::holds_constant(steps, i) || self.optimised(step.pc) != Some(false) { return false; }
+        let Some(read) = readers(steps, i) else { return false };
+        let Some(begins) = self.begins_on(step.pc) else { return false };
+        // Every `ret` that the function has, whether the run came to it or not: a test that panics never does to its own.
+        let backs = self.returns_of(step.pc);
+        if backs.is_empty() { return false; }
+        let lines = self.source_lines(&[&[step.pc], &read[..], &backs[..]].concat()).0;
+        let Some(lines) = lines.iter().map(Option::as_ref).collect::<Option<Vec<_>>>() else { return false };
+        let (made, rest) = (lines[0], &lines[1..]);
+        let (read, backs) = rest.split_at(read.len().min(rest.len()));
+        read.iter().all(|&of| of == made) && (backs.iter().all(|back| back.1 == begins) || made.1 != begins && !backs.contains(&made))
+    }
 
     /// Whether the line of the instruction at `pc` can be another statement's: its code is optimised, or nothing says that it isn't.
     pub(super) fn is_near(&self, pc: u64) -> bool { self.optimised(pc) != Some(false) }
@@ -3973,7 +4036,10 @@ impl Exec {
     }
 
     /// Where the step at `k` is, which made a constant or read what is in the code: whatever line the debug info gives for it is not one to go by.
-    fn place_in_code(&mut self, w: &Window, k: u64) -> Result<Place, String> { self.place_with(w, k, false) }
+    fn place_in_code(&mut self, w: &Window, k: u64) -> Result<Place, String> {
+        let lined = self.constant_has_line(&w.steps, w.at(k));
+        self.place_with(w, k, lined)
+    }
 
     /// `lined`: the instruction's own line is one to go by.
     fn place_with(&mut self, w: &Window, k: u64, lined: bool) -> Result<Place, String> {
