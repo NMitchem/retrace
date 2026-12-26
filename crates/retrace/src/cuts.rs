@@ -1111,7 +1111,8 @@ fn division_shift(steps: &[Step], trail: &[usize], from: usize, word: u64, by: u
     (from..steps.len()).find(|&j| {
         let w = steps[j].word;
         // lsr by a constant, in 8 bytes or in 4
-        if !trail.contains(&j) || !matches!(w & 0xffc0_fc00, 0xd340_fc00 | 0x5300_7c00) || w >> 16 & 63 != by || steps[j].x[(w >> 5 & 31) as usize] & low(if w >> 31 == 1 { 64 } else { 32 }) != word { return false; }
+        // The trail is asked last: a sum of `x >> 4` asks this of every step for every number.
+        if !matches!(w & 0xffc0_fc00, 0xd340_fc00 | 0x5300_7c00) || w >> 16 & 63 != by || steps[j].x[(w >> 5 & 31) as usize] & low(if w >> 31 == 1 { 64 } else { 32 }) != word || !trail.contains(&j) { return false; }
         let left = w & 31;
         // umulh, or umull. The constant that it multiplies by is made in between, and whatever else the compiler puts there: looked for until the register is written again.
         let multiplies = |next: &Step| matches!(next.word & 0xffe0_fc00, 0x9bc0_7c00 | 0x9ba0_7c00) && (next.word >> 5 & 31 == left || next.word >> 16 & 31 == left);
