@@ -3150,6 +3150,16 @@ impl Exec {
         // Beside memory they are not listed. One that was loaded is not in sight at the line, as the number of an instruction is.
         let unlisted = !f.is_text() && !s.inputs.is_empty() && (s.hidden || !s.loaded.is_empty() && !s.is_of_the_codes_text());
         match made {
+            // What a saturating sum left where its number has no room is nothing that the code has.
+            Made::Constant { at: Some(i) } if self.optimised(w.steps[i].pc) == Some(false) && slice::saturated(&w.steps, i) == Some(f.size()) => {
+                if let Some(end) = self.one_more(went, out)? { return Ok(end); }
+                let at = self.place(&w, w.k(i))?;
+                line(out, format_args!("retrace:   {} was computed{}", f.shown, at.at()))?;
+                self.under(&w, &at, out)?;
+                let lines = self.lines(&w, &s, &[i], &at);
+                self.step(went, "computed", value_of(&f.shown).into_iter().chain([("inputs", J::Arr(vec![])), ("unlisted", J::Bool(true))]).collect(), &w, &at, lines);
+                Ok(Turn::End)
+            }
             Made::Constant { at } => {
                 // With no constant that it is, it is what the last step that computed made of them; or a zero above what a step copied or loaded, or the zero
                 // register's, where it was stored.

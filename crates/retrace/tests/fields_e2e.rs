@@ -4877,6 +4877,19 @@ fn a_number_that_something_else_decided_is_not_said_to_be_of_constants() {
     }
 }
 
+/// Where a sum has no room `saturating_add` leaves the most that fits, which is written nowhere in the program: the line that added is said, and no constant. One that is written there is one.
+#[test]
+fn the_most_that_fits_is_not_said_to_be_a_constant() {
+    let debug = BOTH_CUTS[0].1;
+    for (mode, value, marker) in [("topped", "255", "TOPPED"), ("topped16", "65535", "TOPPED16"), ("topped32", "4294967295", "TOPPED32")] {
+        let Some(a) = explained(debug, mode) else { return };
+        assert!(!a.text().contains("a constant"), "{mode}: {}", a.text());
+        assert_eq!(a.line_said(&format!("{value} was computed at ")), marker_line(CUTS, marker), "{mode}: {}", a.text());
+    }
+    let Some(a) = explained(debug, "fullest") else { return };
+    assert!(a.text().contains("255 is a constant in the code of cuts::fullest"), "{}", a.text());
+}
+
 /// What sscanf read out of a text is no constant, whether the two numbers are named or not.
 #[test]
 fn a_number_that_c_read_from_a_text_is_not_said_to_be_a_constant() {

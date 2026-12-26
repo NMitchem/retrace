@@ -1758,6 +1758,21 @@ pub(crate) fn flags_are_read(steps: &[Step], i: usize) -> bool {
     sets_flags(steps[i].word) && destination(steps[i].word).is_some() && near.map(|s| s.word).find(|&w| sets_flags(w) || reads_flags(w)).is_some_and(reads_flags)
 }
 
+/// The bytes of the number that a saturating sum left all ones in at step `i`, `csinv w8, w8, wzr, eq`, as the sum in the select's other register was more than they hold. The code has no such number. Only in
+/// unoptimised code does it say that: an `if` is a branch there, and `? :` in C chooses between numbers that were loaded.
+pub(crate) fn saturated(steps: &[Step], i: usize) -> Option<u64> {
+    let (step, sum) = (steps.get(i)?, (steps.get(i)?.word >> 5 & 31) as u8);
+    if step.word & 0x7fff_0c00 != 0x5a9f_0000 || sum == 31 || !constant_word(step.word, step.nzcv) { return None; }
+    let at = (i.saturating_sub(FLAGS_NEAR)..i).rev().find(|&j| destination(steps[j].word) == Some(sum))?;
+    let word = steps[at].word;
+    // add, and not sub, of a register or of a number
+    if !matches!(word >> 24 & 0x5f, 0x0b | 0x11) { return None; }
+    if sets_flags(word) { return Some(width_of(word)); }
+    // subs w9, w8, w8, uxtb or uxth: whether the sum is more than its lowest 1 or 2 bytes
+    let same = 0x6b20_0000 | u32::from(sum) << 16 | u32::from(sum) << 5;
+    steps[at + 1..i].iter().find(|s| s.word & 0xffff_dfe0 == same).map(|s| 1 + u64::from(s.word >> 13 & 1))
+}
+
 /// Whether the word is a conditional select of two zero registers, whose 0, 1 or -1 is the flag and no register (`cset`,
 /// `csetm`, `cneg x0, xzr`).
 fn select_of_flag(word: u32) -> bool {
@@ -5768,6 +5783,23 @@ mod tests {
         for (word, name) in [(0x11000020u32, "add w0, w1, #0"), (0x1a820020, "csel w0, w1, w2, eq"), (0x53001c20, "uxtb w0, w1")] {
             assert_eq!(beside(word, &[(1, 7), (2, 7)], 1), Some(vec![]), "{name}: the word itself says why");
         }
+    }
+
+    #[test]
+    fn all_ones_of_a_saturating_sum_are_told() {
+        // The flags are those before the step: Z (4) where the sum fits, for `eq`.
+        let of = |words: &[u32], nzcv: u8| {
+            let steps: Vec<Step> = words.iter().enumerate().map(|(i, &word)| Step { pc: 4 * i as u64, word, x: [0; 32], nzcv }).collect();
+            saturated(&steps, words.len() - 1)
+        };
+        let (byte, short) = ([0x0b21_0108, 0x6b28_0109, 0x5a9f_0108], [0x0b21_2108, 0x6b28_2109, 0x5a9f_0108]);
+        assert_eq!((of(&byte, 0), of(&short, 0)), (Some(1), Some(2)), "add w8, w8, w1, uxtb; subs w9, w8, w8, uxtb; csinv w8, w8, wzr, eq, and with uxth");
+        assert_eq!(of(&byte, 4), None, "a sum that fits is the sum");
+        // adds x8, x8, x9; cset w9, hs; ands w9, w9, #1; csinv x8, x8, xzr, eq
+        assert_eq!(of(&[0xab09_0108, 0x1a9f_37e9, 0x7200_0129, 0xda9f_0108], 0), Some(8));
+        assert_eq!(of(&[0xb940_0008, 0x6b28_0109, 0x5a9f_0108], 0), None, "ldr w8, [x0]: C chose between -1 and what it loaded");
+        assert_eq!(of(&[0x4b09_0108, 0x6b28_0109, 0x5a9f_0108], 0), None, "sub w8, w8, w9");
+        assert_eq!(of(&[0x0b21_0108, 0x7100_0509, 0x5a9f_0108], 0), None, "the flags of another comparison");
     }
 
     type KeptCase = (u32, &'static str, &'static [(u8, u64)], u8, u64, Option<u8>);

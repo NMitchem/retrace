@@ -341,6 +341,7 @@
 //   cuts wrapped8 205, of -51 (WRAPPED8)
 //   cuts turn2    167, of 5 and 7 that come by one load (TURN2)
 //   cuts argcount  12, of how many arguments there are (OFARGS); seats N, fee N: 37 (SEATS) and 17 (FEE) of the text "12" and of whether N is more than 4; textonly 41, of that text alone (TEXTONLY)
+//   cuts topped    255, the most that fits, of 200 and 100 (TOPPED); topped16 65535 (TOPPED16), topped32 4294967295 (TOPPED32); fullest 255, which the code has
 //   cuts c_meter0 -12334, the difference (CMETER in c/cuts_c.c) of two numbers that sscanf read out of a text; c_meter2 the same in optimised C
 //   cuts turn17   585105410, of 70000 that is turned by hand (TURN17)
 //   cuts turn33   the same of a number of 8 bytes (TURN33)
@@ -1658,6 +1659,10 @@ struct Shift { from: i16, by: i16 }
 
 // Numbers of the code's that something else decided, and one that nothing else did.
 #[inline(never)] fn of_arguments(n: u8) -> u8 { n + 4 } // OFARGS
+#[inline(never)] fn topped(a: u8, b: u8) -> u8 { a.saturating_add(b) } // TOPPED
+#[inline(never)] fn topped16(a: u16, b: u16) -> u16 { a.saturating_add(b) } // TOPPED16
+#[inline(never)] fn topped32(a: u32, b: u32) -> u32 { a.saturating_add(b) } // TOPPED32
+#[inline(never)] fn fullest(n: u8) -> u8 { if n > 4 { 255 } else { n } }
 #[inline(never)] fn seats(text: &str, guests: &u32) -> u32 {
     let base: u32 = text.parse().unwrap();
     base * 3 + u32::from(*guests > 4) // SEATS
@@ -2653,6 +2658,10 @@ fn main() {
         #[cfg(debug_assertions)]
         "quarterbelow" => { let n: i16 = black_box("-300").parse().unwrap(); let q = black_box(quartered(black_box(&n))); pause(); assert_eq!(q, 5, "the quarter"); return }
         "argcount" => { let n = of_arguments(std::env::args().count() as u8 + 6); assert_eq!(n, 80, "the count"); return }
+        "topped" => { let n = topped(number_in("200"), number_in("100")); assert_eq!(n, 44, "the sum"); return }
+        "topped16" => { let n = topped16(number_in("60000"), number_in("10000")); assert_eq!(n, 4464, "the sum"); return }
+        "topped32" => { let n = topped32(number_in("4000000000"), number_in("1000000000")); assert_eq!(n, 705032704, "the sum"); return }
+        "fullest" => { let n = fullest(number_in("200")); assert_eq!(n, 200, "the level"); return }
         "seats" => { let guests = second_argument(); pause(); assert_eq!(seats(black_box("12"), black_box(&guests)), 36, "the seats"); return }
         "fee" => { let late = second_argument(); pause(); assert_eq!(fee(black_box("12"), black_box(&late)), 12, "the fee"); return }
         "textonly" => { assert_eq!(text_only(black_box("12")), 36, "the number"); return }
