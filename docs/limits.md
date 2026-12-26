@@ -258,18 +258,18 @@ recording into its kept file, and the run is reported as not fully recorded. A r
 recorded or not, write no crash report when they crash. A child is recorded only if its file actions touch just
 descriptors 0, 1 and 2, it takes no signal mask or ignored signals from the parent, it isn't put in its own process
 group, and its program path and arguments are UTF-8; otherwise it runs natively.
-A recording takes at most 32 children. A recorded child
-starts about 0.3 s slower and runs slower, so a parent's timeout around it can fire where native would not. A
-`RETRACE_*` variable the parent sets for its child isn't passed to it. A handler in a recorded child for a signal
-sent from outside doesn't run, and its recording ends incomplete. Under `retrace test` the recording runs in its
-own process group, so a test that reads or configures the terminal is stopped by `SIGTTIN` or `SIGTTOU`. While the
-parent waits for a child, or reads a pipe the child holds, no other thread of the parent runs. What a child writes
-to an inherited terminal is shown while recording and is absent on replay. A child gets only the descriptors the
-spawn's file actions name and the parent's standard descriptors that are still open, whatever their close-on-exec
-flag; natively a descriptor without the flag would be inherited too. Rust's `Command` never relies on that. A sleep
-or timed wait in the parent while a child runs takes the real time it names (the recorder sleeps the host for it),
-so a timeout around a child sees time pass as it does natively; a replay never sleeps. A few shapes still stop at a
-wall (a `SIGCHLD` handler, `waitid`, a `kevent` on a child's pipe): see [walls](walls.md#process-creation).
+A recording takes at most 32 children. A recorded child starts later and runs slower than it does natively, so a
+parent's timeout around it can fire where native would not. A `RETRACE_*` variable the parent sets for its child
+isn't passed to it. A handler in a recorded child for a signal sent from outside doesn't run, and its recording
+ends incomplete. Under `retrace test` the recording runs in its own process group, so a test that reads or
+configures the terminal is stopped by `SIGTTIN` or `SIGTTOU`. While the parent waits for a child, or reads a pipe
+the child holds, no other thread of the parent runs. What a child writes to an inherited terminal is shown while
+recording and is absent on replay. A child gets only the descriptors the spawn's file actions name and the parent's
+standard descriptors that are still open, whatever their close-on-exec flag; natively a descriptor without the flag
+would be inherited too. Rust's `Command` never relies on that. A sleep or timed wait in the parent while a child
+runs takes the real time it names (the recorder sleeps the host for it), so a timeout around a child sees time pass
+as it does natively; a replay never sleeps. A few shapes still stop at a wall (a `SIGCHLD` handler, `waitid`, a
+`kevent` on a child's pipe): see [walls](walls.md#process-creation).
 
 **Command-line programs only.** XPC service lookups, I/O Kit and GUI frameworks aren't modelled. kqueue, `poll`
 and `select` readiness cover a program's own pipes, `socketpair`s and TCP connections. A `poll`, `select` or `pselect`
@@ -320,7 +320,7 @@ retrace doesn't model (a workloop, a workqueue opcode).
 pass only what the program needs.
 
 **Traces are big:** tens of MiB to over a GiB, uncompressed. Each `ledger` recording in the guide is tens of MiB,
-and node's `console.log(1)` is about 501 MiB, because retrace backs V8's address-space reservations in full.
+and node's `console.log(1)` is about 505 MiB, because retrace backs V8's address-space reservations in full.
 `retrace test` keeps the newest 8 failing recordings per directory, and older ones only while the total stays under
 4 GiB. It never deletes one under 10 minutes old, or the one just kept, so a directory can exceed 4 GiB. Delete them
 when you're done. The format isn't stable: recordings from the format before this one still replay, and older ones are

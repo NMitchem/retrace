@@ -131,8 +131,8 @@ macOS. It differs in 2 ways: threads switch only when one blocks, and a child pr
 only if it is one of the program's own binaries, and only under `retrace record --children`, or under `retrace
 test`, which runs a failing test again to record them.
 
-The cost: about 0.3 s to start, then computation within about 11% of native. System calls that move a lot of
-memory are the slow part. [More](docs/how-it-works.md).
+The cost: about 0.05 s to start a small program (0.11 s for CPython, 0.44 s for node), then computation within
+about 10% of native. System calls that move a lot of memory are the slow part. [More](docs/how-it-works.md).
 
 ## Limits
 
