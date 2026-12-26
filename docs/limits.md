@@ -26,6 +26,127 @@ And when not to:
   those are recorded, and only under `retrace record --children`, or under `retrace test`, which runs a failing
   test again to record them.
 
+## What `explain` can't tell you
+
+[`explain`](guide.md#reading-what-explain-says) often says less than you would like: a number with no line, a
+function with no line, "a longer value", or a stop part of the way. In optimised builds this happens much more
+often. It can also be wrong. The known cases are listed here, so check a number or a line against the source before
+you change anything.
+
+Most reliable is `last write`: it comes from the recording, so that write to that memory did happen in this run. It
+doesn't prove that the write set your number: in an optimised build it can be a register that a function saved, and
+after the first step retrace has worked out which memory to look at. A write that retrace makes itself, such as a
+`poll` result, isn't seen, and an earlier one is named instead. `computed from`, `copied by` and `the low byte of`
+are worked out from the machine code, and in an optimised build the function and line shown for a write need
+checking too.
+
+### Numbers
+
+- **A short number that was calculated with can be shown as a number your program never had.** Without
+  optimisation this happens for an 8-bit or 16-bit number that was masked, negated or inverted (`!b`), multiplied, divided or
+  shifted, or that lies in a bit-field. With `n` at 600, `(n as u8) << 1` gives `176 is the low byte of 1200`; the
+  program calculated with 88 and never had 1200. `(a as u8) ^ (b as u8)` of 308 and 513 is shown as the low byte
+  of 821, the result without the casts. The line is right. A 64-bit result cut straight to 8 or 16 bits can also
+  show a 4-byte number in between that the program never had (`145 is the low byte of 2596069009`, and
+  `2596069009 is the low 4 bytes of 1311768467463790225`); the longer number after it is right. Optimised builds do
+  it in other shapes: two short numbers side by side in one word, such as a `[u16; 2]` or a C bit-field, where one
+  was set after the other; a short difference beside a comparison of the whole numbers
+  (`(now as u16).wrapping_sub(last as u16)` and `now < last` give `the low 2 bytes of` `now - last`); and a `u8` that
+  counts the rounds of a loop.
+- **"0 is a constant in the code of F" can mean a 0 that nobody wrote**: a `saturating_sub` that ended at 0 (with
+  3 and 9 from texts, the answer is this sentence alone), a `contains` that found nothing, the empty upper half of
+  a number that was made longer, and in an optimised build a 0 that the compiler worked out. Where the caller takes
+  that 0 out of a small struct with a shift, the function named may be the caller.
+- **A cut inside a called function can be missing.** `self.raw() + 5`, where `raw()` cuts 66068 to a `u16`, is
+  shown as `537 was computed from 2 values: 65000, 1068`, which don't add up to 537. The same happens to a cut
+  between two rounds of a loop.
+- **Constants that the code adds are often not listed**, so a list needn't add up to the result.
+- **Two texts that lie side by side in the program can be read as one.** `row * 10 + col`, parsed from the literals
+  `"3"` and `"7"`, is shown as `parsed from the text "37"`.
+- **A number below 0 can be listed without its sign** in an optimised build: an `i16` of -300 as `65236`, where a
+  result without a sign was made from it. A negative short number can also be said to be the low bytes of its
+  unsigned 4-byte reading: `-75 is the low 2 bytes of 4294967221`.
+- **A sign that a later line gave can be said at the line of the sum.** After `int t = a + b;` and
+  `int8_t c = (int8_t)t;`, with 200 and 37, the first line is said to give -19 where the program had 237.
+- A saturating sum that ended at the largest number of its type (255, 65535) can call that number a constant.
+- A number built with `u32::from_le_bytes` is listed as one number in a sum, not as its bytes.
+- A struct of two members, one of them 0, that was taken as one 8-byte number can show its other member as a third
+  input of a calculation.
+- A number read from a very long text can end at `was computed at`, or at `it was computed in too many steps`.
+- `, and constants in the code` in an optimised build can mean a number from a text written in the code.
+- `n as u16 | 1` can be shown as computed from `bits 1 to 31` of `n`: true of the bits, but no number of yours.
+- **Of a `u128` above 2^64 read from a text, one half can be shown as a number of its own**, parsed from that text.
+- In an optimised build two small members side by side can be shown as one number (`2621740 as one number`, for a
+  300 and a 40), and a number can be given as `the low 4 bytes of` a longer number that the program never had.
+- A number that came from the bytes of a file can end at `a longer value`.
+
+### Lines and functions
+
+- **In optimised code a function can be named that didn't touch your value.** A function saves a register for its
+  caller when it starts and takes it back when it ends. If your value was in that register, `explain` can name the
+  function, one of yours at the line of its `fn`, or a system one such as `mfm_free`, as the last write or as a
+  copy. Go by `computed in`, `called from` and the sentences after them.
+- **In optimised code a function your program didn't call can be named.** Where two functions have the same machine
+  code, the compiler keeps one, and its name and line stand for both: a call of `readers` is shown as computed in
+  `tint_green`. lldb and atos name the same line. A build without optimisation keeps both.
+- **Many casts get no line**, also without optimisation. A line that cut a value can be missing beside the line that
+  made it. A number narrowed into a variable and then used again, or copied, may get no line, or `cut before or when`.
+- **A getter that takes one member out of a packed word can lack its line** without optimisation: the lowest
+  member (`self.0 & 0xff`), where it lay in memory before the last system call, and the lowest of numbers packed
+  into a word that was kept in memory (a `Vec`).
+- In optimised code the line of a cast can be the line on which its result is used next, or the line where the
+  number was parsed.
+- In optimised code, when a later line masks a sum, the numbers of the sum can be listed at the line of the mask.
+- In optimised code, where several functions wrote parts of one value, not every writer is named, and the first one
+  named can be a neighbour's that wrote the whole word back.
+- `#[inline(always)]` functions are inlined without optimisation too, so the line can be that of the call.
+- A statement over several lines gets one of them, not always the first. A cast inside a macro has the macro's line.
+- A cast of a number that a function returned as part of a struct or a tuple gets no line.
+- In optimised code the line of a caller that only widens a short result can be named for the calculation (seen
+  where 3 or 4 bytes were XORed and the caller made the `u8` longer).
+- A sum made in 4 bytes and then cut, in an optimised build, can name the sum's line and not mention the cut.
+- Clang can give an instruction the line of the `return` below it.
+- Without full debug info (`debug = 1`, `line-tables-only`, an optimised dependency with `debug = false`) there are
+  fewer lines.
+
+### Where it stops
+
+- **Why a value was chosen is not followed**: a comparison, a `match`, an index. A value picked by an `if` can also
+  be called a constant in the code of the function that picked it.
+- **After a long loop a list can look complete and not be:** `computed from 179 values` for a loop over 1,000 words,
+  where one entry is the running total the loop had reached and the earlier words are not listed.
+- **A long calculation ends at `it was computed in too many steps`.** In a test program, an FNV hash over 2,500
+  bytes was followed and one over 3,000 was not (without optimisation); optimised, the line was still named for
+  40,000 bytes and not for 200,000. Checksums made of two sums (Adler, Fletcher) over a long text can end there too.
+- In an optimised build a loop that the compiler turned into vector instructions, such as an XOR or a sum over a few
+  words, ends at `it came from an instruction retrace does not follow`.
+- Of a number that came in a register with others, `explain` can stop where it was taken out.
+- In a number taken from one whose bytes were turned round (`to_be_bytes`, `htons`), the longer number can be left
+  unnamed: `a longer value`.
+- A value that was packed with others, sent, and masked out again is followed only to the mask.
+- A constant of which only a part was kept is said `may be the low 2 bytes of a longer value`.
+- **When another program changes a number in a file that both have mapped**, `explain` says that it did, but not
+  whether it wrote all of the number or only a part.
+- **If a program panics twice at the same source line, the first panic can be shown with the second one's
+  message.** `explain` then says `could not find where left is in memory`. The second panic is shown without its
+  message, and its value is followed as usual.
+
+### Optimised builds
+
+A wrapper such as `cargo test --release` gets much less than a build without optimisation:
+
+- A line is often `near`, and a function can be one of the standard library.
+- A number that the program did have can be `a longer value`: after `let t = a + b; println!("{t}");
+  let k = t as u8;`, `explain` says that `k` is the low byte of a longer value and doesn't give `t`. Printing is not
+  a proof that all of `t` was used.
+- `N is the low byte of a longer value` can be said of a number that had no longer form in your source.
+- Where only part of an operand was loaded, it is listed as its low bytes, and may be marked
+  `which may be part of a longer value`.
+- A number that was formatted can end at `no earlier write to it: it holds what it held when the program started`,
+  at the standard library's table of digits.
+- A test whose numbers are all written into it is often calculated by the compiler. `explain` then names no line of
+  yours and may only say that the number is a constant in the code.
+
 ## What it runs, and where it stops
 
 Besides programs you build yourself, retrace runs Homebrew's `jq`, the CPython interpreter, Homebrew's `node`
