@@ -116,11 +116,11 @@ stdout (last 20 lines):
 
 `retrace debug <trace> --script explain` explains a failing test: the panic, the program's own frame, and for an
 `assert_eq!` on a primitive value or a string (its first differing byte) the last write to the left operand, the
-program's own copies on the way, plus an `ask:` command. `explain` also says what a number was computed from, and
-follows it into another recorded program (in `--json`, `operand.origin.last_write.recording` names it). A number
-written in the code gets its line only without optimisation, and not from a `const` or `static` table or a `&[…]` list.
-`a longer value` means it can't name the longer number; `could not follow it further` means it stops. It follows how a
-value was made, not why it was chosen, and it can be wrong, so check the lines: a short (8 or 16 bit) number masked,
+program's own copies on the way and an `ask:` command. `explain` also says what a number was computed from (an address
+is where it was read, maybe long before the position shown) and follows it into another recorded program (in `--json`,
+`operand.origin.last_write.recording` names it). A number in the code gets its line only without optimisation, and not
+from a `const` or `static` table or a `&[…]` list. `a longer value` means it can't name the longer number. It follows
+how a value was made, not why it was chosen, and can be wrong, so check the lines: a short (8 or 16 bit) number masked,
 divided or shifted can be shown as one the program never had, and optimised code can name the wrong function
 ([what `explain` can't tell you](https://github.com/NMitchem/retrace/blob/main/docs/limits.md#what-explain-cant-tell-you)).
 `no explanation within 60 s` usually means that the test calculates for long. The recording is kept: run the command
