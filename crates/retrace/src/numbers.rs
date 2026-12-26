@@ -259,18 +259,17 @@ impl Exec {
         for i in new {
             match reader.left(i) { Some(d) => found.push((w.k(i), in_landmark(w, d))), None => numbers.goes_on = numbers.goes_on || reader.goes_on(i) }
         }
-        // The steps nearer to the value than the number.
-        let after = |w: &Window, k: u64| -> Vec<u64> { trace.trail.iter().map(|&i| w.k(i)).filter(|&i| i > k).collect() };
-        let found: Vec<(u64, Digits, Vec<u64>)> = found.into_iter().map(|(k, d)| { let after = after(w, k); (k, d, after) }).collect();
+        let trail: Vec<u64> = trace.trail.iter().map(|&i| w.k(i)).collect();
         let mut more = false;
-        for (k, digits, after) in found {
+        for (k, digits) in found {
             if digits.of.iter().any(|(addr, _)| numbers.not.contains(addr)) { continue; }
             let Some((addr, text)) = self.text_of(w, &digits)? else { continue };
             let (first, load) = digits.of[0];
             // Digits that something in memory chose from a table are how the program wrote a number of its own: `to_string`.
             let (of, what) = self.address(w, load as u64, &Numbers::default())?;
             let code = what != Address::Pointer && of.inputs.is_empty() && self.unwritten(w, load as u64, first, 1)?;
-            let optimised = code && self.is_optimised(w, &after)?;
+            // Of the steps nearer to the value than the number.
+            let optimised = code && self.is_optimised(w, &trail.iter().copied().filter(|&i| i > k).collect::<Vec<_>>())?;
             numbers.had.insert(k, Had { digits, addr, text, code, optimised });
             more = true;
         }
