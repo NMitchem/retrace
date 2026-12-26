@@ -695,6 +695,8 @@ impl<'a> Signs<'a> {
 
     /// Whether the first step that calculated with the number `of`, which the load at step `at` read in `width` bits, read the zeros above it too: `n & 1` has no use for them.
     fn zeros_read(&self, at: usize, of: &Whence, width: u32) -> bool {
+        // No walk goes back any more, so none of the steps would be found. The same below: each of the numbers of a long sum would go through all of them.
+        if gone_back() { return true; }
         let steps = self.steps;
         let read = |i: usize| {
             let step = &steps[i];
@@ -710,6 +712,7 @@ impl<'a> Signs<'a> {
 
     /// Whether the first step that calculated with the number `of`, which the load at step `at` read in `width` bits, made no more bits than that of it: `(a + b) as i8`.
     pub fn made_no_more(&self, at: usize, of: &Whence, width: u32) -> bool {
+        if gone_back() { return false; }
         let of_it = |i: usize| sources(self.steps[i].word, self.steps[i].nzcv).unwrap_or_default().into_iter().any(|r| r != 31 && self.made_of(i, r, low(width), of));
         let first = Self::after(&self.trail, at).iter().copied().find(|&i| calculates(self.steps[i].word) && of_it(i));
         first.and_then(|i| self.trace.parts.get(&i)).is_some_and(|&part| Bits::of(part).width <= width)
@@ -772,7 +775,7 @@ impl<'a> Signs<'a> {
             Whence::Step(_) => self.is_fixed_itself(i, ((reg & 31) as u8, first, last), at),
         });
         let proves = |width: u32, itself: bool| itself || match of { Whence::Memory(_) => !short && width >= 32, Whence::Step(_) => true };
-        let on = Self::after(&self.telling, at);
+        let on = if gone_back() { &[][..] } else { Self::after(&self.telling, at) };
         // Whether an instruction with a sign was passed over, as it read what had been made of the number.
         let mut passed = false;
         let (before, later) = on.split_at(again.map_or(on.len(), |again| on.partition_point(|&i| i < again)));
