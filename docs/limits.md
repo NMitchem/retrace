@@ -130,8 +130,12 @@ checking too.
   computed from thousands of numbers takes up to about half a minute; `explain` can then end with `it was computed
   in too many steps`, and names the function and a line near the computation where it can. A hand-written parser
   over a file of about 50 KB (some 8,500 numbers), in an optimised program, takes up to about two minutes and 0.7
-  GB of memory. `retrace test` ends `explain` after 60 seconds (`RETRACE_EXPLAIN_SECS` changes that), and the
-  test's own result stays. Started by hand, it has no limit.
+  GB of memory. Where a loop also shifts each number (`t * 31 + (x >> 4)`), 2,000 entries without optimisation take
+  about 45 seconds, and the answer ends with the line for too many steps. Without optimisation, a value computed
+  from a static table (atomics, or entries written in a loop) of about 500 entries or more ends with `it was
+  computed in too many steps`, so the numbers behind it aren't listed; 100 entries are fine, and so are 500
+  optimised. `retrace test` ends `explain` after 60 seconds (`RETRACE_EXPLAIN_SECS` changes that), and the test's
+  own result stays. Started by hand, it has no limit.
 - In an optimised build a loop that the compiler turned into vector instructions, such as an XOR or a sum over a few
   words, ends at `it came from an instruction retrace does not follow`.
 - Of a number that came in a register with others, `explain` can stop where it was taken out.
