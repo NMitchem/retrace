@@ -495,7 +495,7 @@ function that was inlined.
 
 | The reason | What it means |
 |---|---|
-| `it came from` / `may have come from an instruction retrace does not follow` | The known steps don't add up to the value, so nothing is claimed. |
+| `it came from`, or `may have come from`, an instruction retrace does not follow | The known steps don't add up to the value, so nothing is claimed. |
 | `may have been a number of its own in a longer value` | retrace can't tell the value from its neighbours. |
 | `it was computed in floating point` | Floating point isn't followed. |
 | `it was decided by a comparison`, `by which branches ran` | An `if` or a `match` chose the value. No calculation made it. |
