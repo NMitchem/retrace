@@ -415,10 +415,9 @@ impl Exec {
 
     /// `text`, a number's digits at `addr`, with the `-` before them where that is a sign: no letter, digit or point comes before it, as in `made::digits_at`, and the function whose step `load` read
     /// the first digit had read it before. A program that reads the sign by itself leaves it out of the digits. A `-` that only lies there, as where the literals `"--"` and `"301"` are side by side,
-    /// is not the number's.
+    /// is not the number's. The session stands at `load`: for a sum of a file's numbers `text_of` has just gone there for each of them.
     pub(super) fn with_its_sign(&mut self, w: &Window, load: usize, text: String, addr: u64) -> Result<(String, u64), String> {
         if text.starts_with('-') || !activation(&w.steps, load).0.into_iter().any(|j| j < load && slice::loaded_with(&w.steps[j], addr - 1, 1).is_some()) { return Ok((text, addr)); }
-        self.reseek(w.n, w.k(load))?;
         let minus = self.sess().read_mem(addr - 1, 1).is_some_and(|b| b[0] == b'-');
         let is_sign = minus && !self.sess().read_mem(addr - 2, 1).is_some_and(|b| b[0].is_ascii_alphanumeric() || b[0] == b'.');
         Ok(if is_sign { (format!("-{text}"), addr - 1) } else { (text, addr) })

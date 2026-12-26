@@ -3300,7 +3300,7 @@ impl Exec {
             }
             Made::Parsed { text, addr } => {
                 let loaded = s.memory_inputs().into_iter().find(|(i, _)| i.addr <= addr && addr < i.addr + i.size).map(|(input, _)| input.at);
-                let (text, addr) = match loaded { Some(load) => self.with_its_sign(&w, load, text, addr)?, None => (text, addr) };
+                let (text, addr) = match loaded { Some(load) => { self.reseek(w.n, w.k(load))?; self.with_its_sign(&w, load, text, addr)? } None => (text, addr) };
                 self.say_its_line(&w, &s, f, None, went, out)?;
                 let spells = s.itself.is_none().then(|| made::digits_at(text.as_bytes(), text.bytes().position(|b| b.is_ascii_digit()).unwrap_or(0)).map(|(_, n)| n).map(|n| f.what == What::Float || n.holds_bits(f.word(), f.width()) || Num { neg: false, ..n }.holds_bits(f.word(), f.width()))).flatten();
                 let at = self.made_at(&w, &s, &computing)?;
