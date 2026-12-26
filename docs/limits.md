@@ -105,7 +105,8 @@ checking too.
 - **Where one `writev` sends the middle byte of a number from another place than the bytes beside it**, the number
   is followed as one, and the line named for it can be wrong: it is the writer of the other bytes.
 - **A number written in the code can be named without a line**, as a constant in the code of a function: one from a
-  `const` or `static` table, one from a list written as `&[10, 20, 30]`, any in optimised code, and some others.
+  `const` or `static` table, one from a list written as `&[10, 20, 30]`, often a `u64`, `i64` or `u16` number, as
+  in `with_tax(1200)`, any in optimised code, and some others.
 - `#[inline(always)]` functions are inlined without optimisation too, so the line can be that of the call.
 - A statement over several lines gets one of them, not always the first. A cast inside a macro has the macro's line.
 - A cast of a number that a function returned as part of a struct or a tuple gets no line.
