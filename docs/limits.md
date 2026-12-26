@@ -68,6 +68,9 @@ checking too.
   unsigned 4-byte reading: `-75 is the low 2 bytes of 4294967221`.
 - **A sign that a later line gave can be said at the line of the sum.** After `int t = a + b;` and
   `int8_t c = (int8_t)t;`, with 200 and 37, the first line is said to give -19 where the program had 237.
+- **A subtraction can be compiled as an addition of another number**, and that one is then listed. Of a `u16`,
+  `n - 32_769` with `n` at 60000 lists `32767, a constant in the code`, beside a sum of 92767 that the program never
+  had.
 - A saturating sum that ended at the largest number of its type (255, 65535) can call that number a constant.
 - A number built with `u32::from_le_bytes` is listed as one number in a sum, not as its bytes.
 - A struct of two members, one of them 0, that was taken as one 8-byte number can show its other member as a third
@@ -99,6 +102,8 @@ checking too.
 - In optimised code, when a later line masks a sum, the numbers of the sum can be listed at the line of the mask.
 - In optimised code, where several functions wrote parts of one value, not every writer is named, and the first one
   named can be a neighbour's that wrote the whole word back.
+- **Where one `writev` sends the middle byte of a number from another place than the bytes beside it**, the number
+  is followed as one, and the line named for it can be wrong: it is the writer of the other bytes.
 - `#[inline(always)]` functions are inlined without optimisation too, so the line can be that of the call.
 - A statement over several lines gets one of them, not always the first. A cast inside a macro has the macro's line.
 - A cast of a number that a function returned as part of a struct or a tuple gets no line.
@@ -136,6 +141,8 @@ checking too.
 A wrapper such as `cargo test --release` gets much less than a build without optimisation:
 
 - A line is often `near`, and a function can be one of the standard library.
+- `summary` can give a wrong address for the right side of an `assert_eq!` (`assert.right`), where the compiler
+  built that side into the code.
 - A number that the program did have can be `a longer value`: after `let t = a + b; println!("{t}");
   let k = t as u8;`, `explain` says that `k` is the low byte of a longer value and doesn't give `t`. Printing is not
   a proof that all of `t` was used.
@@ -246,11 +253,12 @@ the parent only. A child the program kills (a signal sent to it while it runs) i
 with the signal: `replay` runs it to its last record, and `debug` opens it and says which program killed it
 ([incomplete recordings](walls.md#incomplete-recordings)). A recorded child that closes its stdout gives its parent
 end-of-file only when it exits, and its writes to a pipe whose reader has closed don't fail with `EPIPE` or
-`SIGPIPE`: it runs on. Under plain `retrace record --children`, a child still running when the parent ends leaves
-its status file behind and its recording unrenamed. A recorded child's own children, recorded or not, write no
-crash report when they crash. A child is recorded only if its file actions touch just descriptors 0, 1 and 2, it
-takes no signal mask or ignored signals from the parent, it isn't put in its own process group, and its program
-path and arguments are UTF-8; otherwise it runs natively. A recording takes at most 32 children. A recorded child
+`SIGPIPE`: it runs on. Under plain `retrace record --children`, a child still running when the parent ends goes on
+recording into its kept file, and the run is reported as not fully recorded. A recorded child's own children,
+recorded or not, write no crash report when they crash. A child is recorded only if its file actions touch just
+descriptors 0, 1 and 2, it takes no signal mask or ignored signals from the parent, it isn't put in its own process
+group, and its program path and arguments are UTF-8; otherwise it runs natively.
+A recording takes at most 32 children. A recorded child
 starts about 0.3 s slower and runs slower, so a parent's timeout around it can fire where native would not. A
 `RETRACE_*` variable the parent sets for its child isn't passed to it. A handler in a recorded child for a signal
 sent from outside doesn't run, and its recording ends incomplete. Under `retrace test` the recording runs in its
