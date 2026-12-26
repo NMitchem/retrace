@@ -1677,10 +1677,14 @@ impl Exec {
 
     /// Whether step `k`, in code known to be unoptimised, took bits down out of its register as only a line of the program does there: a shift, or a mask that is no type's.
     fn takes_bits_out(&self, w: &Window, k: u64) -> bool {
-        let Some(i) = k.checked_sub(w.k0).map(|i| i as usize).filter(|&i| i < w.steps.len()) else { return false };
-        let step = &w.steps[i];
-        self.optimised(step.pc) == Some(false) && !cuts::divides(step.word) && !cuts::ends_a_turn(&w.steps, i) && !cuts::is_of_a_product(&w.steps, i) && !cuts::lays_out(&w.steps, i)
-            && crate::bits::taken(step.word, step.nzcv, &step.x).is_some_and(|run| run.first > 0 || !matches!(run.len, 1 | 8 | 16 | 32))
+        k.checked_sub(w.k0).map(|i| i as usize).filter(|&i| i < w.steps.len()).is_some_and(|i| self.step_takes_bits_out(&w.steps, i))
+    }
+
+    /// The same of step `i` of `steps`.
+    pub(super) fn step_takes_bits_out(&self, steps: &[Step], i: usize) -> bool {
+        let step = &steps[i];
+        crate::bits::taken(step.word, step.nzcv, &step.x).is_some_and(|run| run.first > 0 || !matches!(run.len, 1 | 8 | 16 | 32))
+            && self.optimised(step.pc) == Some(false) && !cuts::divides(step.word) && !cuts::ends_a_turn(steps, i) && !cuts::is_of_a_product(steps, i) && !cuts::lays_out(steps, i)
     }
 
     /// The step nearest to the value that took it out of a register with other numbers beside it, of a longer value, or the first such step on its line: `w >> 5 & 7` takes the value out in two. `after`: the step that

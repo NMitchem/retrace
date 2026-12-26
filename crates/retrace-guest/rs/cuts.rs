@@ -1641,6 +1641,24 @@ impl Dye {
         self.0 >> 16 & 0xff // DYERED
     }
 }
+/// A pixel of a file's bytes, whose `red` is a `u32` with no cast and whose `green` is cut by one.
+#[cfg(debug_assertions)]
+struct Pixel(u32);
+#[cfg(debug_assertions)]
+impl Pixel {
+    fn new(px: &[u8]) -> Pixel {
+        Pixel(u32::from(px[0]) << 16 | u32::from(px[1]) << 8 | u32::from(px[2])) // PIXELPUT
+    }
+    fn red(&self) -> u32 {
+        self.0 >> 16 & 0xff // PIXELRED
+    }
+    fn green(&self) -> u8 {
+        (self.0 >> 8) as u8 // PIXELGREEN
+    }
+}
+/// The mask leaves nothing out of a small number.
+#[cfg(debug_assertions)]
+fn ring_slot(head: u32) -> u32 { head & 63 }
 // The same of three `u32`, where no type says where a member ends.
 #[cfg(debug_assertions)]
 struct Hue(u32);
@@ -2683,6 +2701,20 @@ fn main() {
         "rednow" => { let c = Dye::new(number_in("10"), number_in("20"), number_in("200")); let r = black_box(&c).red(); assert_eq!(black_box(r), 9, "the red"); return }
         #[cfg(debug_assertions)]
         "bluenow" => { let c = Dye::new(number_in("10"), number_in("20"), number_in("200")); let b = black_box(&c).blue(); assert_eq!(black_box(b), 200, "the blue"); return }
+        #[cfg(debug_assertions)]
+        "pixelred" | "pixelgreen" | "ringslot" => {
+            let path = std::env::temp_dir().join(format!("cuts-pixel-{}", std::process::id()));
+            std::fs::write(&path, [10u8, 20, 200]).unwrap();
+            let bytes = std::fs::read(&path).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            let c = Pixel::new(&bytes);
+            match mode.as_str() {
+                "pixelred" => assert_eq!(c.red(), 9, "the red"),
+                "pixelgreen" => assert_eq!(c.green(), 21, "the green"),
+                _ => assert_eq!(ring_slot(u32::from(bytes[1])), 21, "the slot"),
+            }
+            return
+        }
         #[cfg(debug_assertions)]
         "redlater" => { let c = Dye::new(number_in("10"), number_in("20"), number_in("200")); pause(); let r = black_box(&c).red(); pause(); assert_eq!(black_box(r), 9, "the red"); return }
         #[cfg(debug_assertions)]

@@ -4873,11 +4873,34 @@ fn the_line_that_took_a_member_out_of_a_word_is_said() {
     assert_eq!(a.line_said("6 is bits 8 to 15 of a longer value at "), marker_line(RS, "GETGREEN"), "{}", a.text());
 }
 
+/// Where the member lay in memory before the last system call, nothing calculated it, and the way back to that memory goes through a getter without a cast as through a copy: the getter's line is one of
+/// the program's own copies.
 #[test]
-#[ignore = "the number is followed to memory as a plain copy, and the line of the getter that took it out of the word isn't asked for on that way (huelow is the same)"]
-fn the_line_that_took_a_member_out_of_a_word_is_said_of_one_that_was_copied() {
-    let Some(a) = explained(BOTH_CUTS[0].1, "rednow") else { return };
-    assert_eq!(a.line_said("10 is bits 16 to 23 of a longer value at "), marker_line(CUTS, "DYERED"), "{}", a.text());
+fn the_getter_of_a_member_that_was_read_before_the_last_system_call_is_one_of_the_copies() {
+    let (mut found, mut texts) = (Vec::new(), String::new());
+    for (mode, function, marker) in [("rednow", "cuts::Dye::red", "DYERED"), ("pixelred", "cuts::Pixel::red", "PIXELRED")] {
+        let Some(a) = explained(BOTH_CUTS[0].1, mode) else { return };
+        let (by, line) = (format!("retrace:   copied by {function} at "), format!("/{CUTS}:{} on thread ", marker_line(CUTS, marker)));
+        found.push((mode, a.text.iter().filter(|l| l.starts_with(&by) && l.contains(&line)).count()));
+        texts += &a.text();
+    }
+    assert_eq!(found, [("rednow", 1), ("pixelred", 1)], "{texts}");
+}
+
+/// And what stood beside it stays: the line that read the number for the word, and the read of the file. A getter with a cast has its line in the sentence of the bits, and a mask that left nothing out
+/// has none.
+#[test]
+fn the_lines_beside_the_one_of_a_getter_stay_as_they_are() {
+    let debug = BOTH_CUTS[0].1;
+    let Some(a) = explained(debug, "pixelred") else { return };
+    let put = format!("/{CUTS}:{})", marker_line(CUTS, "PIXELPUT"));
+    assert!(a.text.iter().any(|l| l.starts_with("retrace:   left came from ") && l.contains(" (read in cuts::Pixel::new at ") && l.ends_with(&put)), "{}", a.text());
+    assert!(a.text().contains("retrace:   last write: syscall read"), "{}", a.text());
+    let Some(a) = explained(debug, "pixelgreen") else { return };
+    assert_eq!(a.line_said("20 is bits 8 to 15 of a longer value at "), marker_line(CUTS, "PIXELGREEN"), "{}", a.text());
+    assert!(!a.text().contains("retrace:   copied by cuts::Pixel::green at "), "{}", a.text());
+    let Some(a) = explained(debug, "ringslot") else { return };
+    assert!(!a.text().contains("retrace:   copied by cuts::ring_slot at "), "{}", a.text());
 }
 
 /// The same where the word was put together of three `u32`, so that the answer names the line that did, or where the number was too long for its member and was cut there: the line of the getter is said

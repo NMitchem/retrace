@@ -1045,11 +1045,19 @@ impl Exec {
                 let read = match w { crate::explain::Walk::Mem { addr, at } => Some((at, Spot::Mem(addr), whole)), _ => None };
                 self.held_at((at.0, k0, at.2), spots.iter().copied().chain(read), held)?;
                 let signed = self.cut_by_its_sign(&steps, &spots, held);
+                // The steps that took it out of a word with others in it, from the value back to the memory that the walk ends at. A mask that left nothing out took it out of nothing.
+                let left_out = |s: &crate::explain::Step| crate::bits::taken(s.word, s.nzcv, &s.x)
+                    .is_some_and(|run| run.first > 0 || s.x[usize::from(run.reg)] & crate::bits::low(8 * crate::slice::width_of(s.word) as u32) & !crate::bits::low(run.len) != 0);
+                let took: Vec<usize> = match w {
+                    crate::explain::Walk::Mem { at, .. } => spots.iter().filter(|(i, spot, _)| *i > at && matches!(spot, Spot::Reg(_))).map(|(i, ..)| *i)
+                        .filter(|&i| left_out(&steps[i]) && self.step_takes_bits_out(&steps, i)).collect(),
+                    _ => vec![],
+                };
                 let places = spots.into_iter().filter_map(|(i, spot, _)| match spot { Spot::Mem(addr) => Some((i, addr)), Spot::Reg(_) => None });
                 seen.extend(places.map(|(i, addr)| Seen { n: at.0, k: k0 + i as u64, addr, block: self.block_copied(at.0, &steps, i) }));
-                Ok((k0, steps, w, own, whole, signed))
+                Ok((k0, steps, w, own, whole, signed, took))
             });
-            let (k0, steps, w, own, whole, signed) = match walked { Ok(r) => r, Err(e) => return stuck(last, e) };
+            let (k0, steps, w, own, whole, signed, took) = match walked { Ok(r) => r, Err(e) => return stuck(last, e) };
             // What stored the value the walk is of, for the chase to go on from when it was computed there.
             let stored = Point { n: at.0, k: at.1, thread: at.2, addr: a, size: own, read: false };
             if own < size { (size, held, less) = (own, held.first(own as usize), Some(Less::Whole(own))); }
@@ -1169,6 +1177,18 @@ impl Exec {
                     via.extend(crossed);
                     // The writer the chase goes on from is a copy; when the program's own line made it, that line is named.
                     let mut copies = last.as_ref().map(|o| o.copies.clone()).unwrap_or_default();
+                    // What a line of the program's took out of a word, as a getter does, it copied. It is nearer to the value than what this hop crossed.
+                    let here = last.as_ref().map_or(0, |o| o.via.len());
+                    let line_of = |j: &J| (get_of(j, "file").cloned(), get_of(j, "line").cloned());
+                    let stored_by = self.chase_loc(steps[steps.len() - 1].pc);
+                    for j in took {
+                        let by = self.chase_loc(steps[j].pc);
+                        // The line of the store that this hop starts at is named already.
+                        if !crate::explain::is_own_line(&by) || line_of(&by) == line_of(&stored_by) { continue; }
+                        let J::Obj(mut by) = by else { continue };
+                        by.extend([("thread", J::UInt(at.2.into())), ("position", J::Arr(vec![J::UInt(at.0 as u64), J::UInt(k0 + j as u64)]))]);
+                        push_copy(&mut copies, here, J::Obj(by));
+                    }
                     if next.is_some() { if let Some(c) = crate::explain::own_copy(&lw) { push_copy(&mut copies, via.len(), c); } }
                     // Nothing wrote it: what the memory is depends on how the load's address was made.
                     let unwritten = get_of(&lw, "found") == Some(&J::Bool(false));
