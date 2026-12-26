@@ -119,10 +119,10 @@ stdout (last 20 lines):
 `retrace debug <trace> --script explain` does the next step for a failing test in one command: the panic, the
 program's own frame, and for an `assert_eq!` on a primitive value or a string (its first differing byte) the last write to the left operand, the program's own copies on the way, plus an
 `ask:` command to go further.
-`explain` also says what a number was computed from, and follows it into another recorded program. `a longer value` or
-`could not follow it further` means it names no number; what is above stands. It says how a value was calculated and
+`explain` also says what a number was computed from, and follows it into another recorded program. `a longer value` means it can't name the
+longer number; `could not follow it further` means it stops there; what is above stands. It says how a value was calculated and
 copied, not why it was chosen, and it can be wrong, so check the lines: a short (8 or 16 bit) number masked, divided or
-shifted without optimisation can be shown as one the program never had, and optimised code can name the wrong function
+shifted can be shown as one the program never had, and optimised code can name the wrong function
 ([what `explain` can't tell you](https://github.com/NMitchem/retrace/blob/main/docs/limits.md#what-explain-cant-tell-you)).
 
 ### Who wrote this value

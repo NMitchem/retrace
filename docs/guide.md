@@ -396,7 +396,7 @@ recording: `retrace debug <trace> --script explain` prints the explanation again
 
 `retrace debug <trace> --script explain` starts at the value an `assert_eq!` saw and goes back: through copies,
 through the arithmetic that made it, through texts it was parsed from, and across a connection into another
-program's recording. Each step is one `retrace:` line, newest first.
+program's recording. Each step starts a new `retrace:` line and may have more under it, newest first.
 
 Here a test compares a status with 200 and gets 201. The status was sent as text by a second copy of the program.
 Both were recorded with `retrace record --children` (abridged):
@@ -418,6 +418,9 @@ retrace:   ask: retrace debug t.shop.bin.child-47543.retrace --script 'goto 422 
 ```
 
 Line 7 of the other program is `status += 1;`.
+
+Check a number named as `the low bytes of N` against the source: the line and the numbers that went in can be
+trusted more. In an optimised build the line needs checking too.
 
 **What to do with an answer.** Open the lines it names and check them against what you expect there. The last
 `ask:` line takes you to the step it ended on. An answer can be incomplete, and in a few cases wrong
@@ -441,7 +444,8 @@ the code`. `N was computed at LINE`, with no list, means that something that isn
 decided it, such as how often a loop ran. `from constants in the code` is said only where nothing else went in, and
 `from numbers in a text of the code` where the numbers came from a text written into the program.
 
-**"the low byte of", "bits 20 to 31 of"**: the program had the longer number and kept only those bits of it, by a
+**"the low byte of", "bits 20 to 31 of"**: normally the program had the longer number and kept only those bits of
+it ([not always](limits.md#numbers)), by a
 cast such as `as u16`, a mask, a shorter field or a shift. Bit 0 is the lowest. Of a 16-byte number the bits are
 counted within its upper or lower 8 bytes: `(id >> 76) & 0xf` of a `u128` is shown from bit 12.
 
@@ -450,7 +454,8 @@ retrace:   4464 is the low 2 bytes of 70000, the value the assert expected, at c
 retrace:   3337 is bits 20 to 31 of 3500000000 at gatec/c/sizes.c:8
 ```
 
-A line named for a cut is the line that cut the number. Many cuts get no line.
+A line named for a cut is the line that cut the number. In an optimised build it can also be the line where the
+number was parsed, or where the result is used next. Many cuts get no line.
 
 **"cut before or when F:L ran"**: the number had been cut by the time that line ran, on that line or earlier in the
 run (in the caller, for one). retrace can't tell which. It isn't "above this line in the file". In JSON the line
@@ -461,7 +466,8 @@ retrace:   6464 is the low 2 bytes of 72000, the value the assert expected, cut 
 ```
 
 **"a longer value"**: the number is part of something wider, and retrace can't tell that the wider thing was one
-number. In a compiled program two small fields side by side look like one big number, so it doesn't name one.
+number. In a compiled program two small fields side by side look like one big number, so it mostly doesn't name
+one.
 Optimised builds say this much more often.
 
 ```
@@ -471,6 +477,9 @@ retrace:   could not follow it further: 176 may have been a number of its own in
 
 Where an optimised build loads only some bytes of a number, an operand can be listed as `the low 4 bytes of N`,
 or with `which may be part of a longer value` (`may_be_part` in JSON).
+
+**"the 4 bytes at 0x60f30 (19660840 as one number)"**: the code read these bytes at once. They can be one number,
+or several small ones side by side.
 
 **Two readings.** `4294967293 (-3 as i32)` is one set of bytes, read without and with a sign, given where the
 compiled program doesn't show which the type has. A byte can be `200 (-56 as i8)` in the same way.
@@ -493,6 +502,7 @@ function that was inlined.
 | `it is an address on the stack` | A pointer, not a number. |
 | `the value came from before the last system call` | It was made before the stretch that was searched. |
 | `it was written in parts` | Several stores made it. |
+| `the store does not cover the value` | The last write changed only a part of the value, or other bytes beside it. |
 | `it was computed more than 8 times`, `copied more than 16 times`, `crossed from one program to another more than 8 times` | The chain is longer than retrace goes. |
 | `it was computed in too many steps`, `too far into the run` | The search would cost too much: a long loop changed the value, or it lies late in a long run. |
 

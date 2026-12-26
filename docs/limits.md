@@ -35,13 +35,17 @@ you change anything.
 
 ### Numbers
 
-- **A short number that was calculated with can be shown as a number your program never had.** This happens without
-  optimisation, for an 8-bit or 16-bit number that was masked, negated or inverted (`!b`), multiplied, divided or
+- **A short number that was calculated with can be shown as a number your program never had.** Without
+  optimisation this happens for an 8-bit or 16-bit number that was masked, negated or inverted (`!b`), multiplied, divided or
   shifted, or that lies in a bit-field. With `n` at 600, `(n as u8) << 1` gives `176 is the low byte of 1200`; the
   program calculated with 88 and never had 1200. `(a as u8) ^ (b as u8)` of 308 and 513 is shown as the low byte
   of 821, the result without the casts. The line is right. A 64-bit result cut straight to 8 or 16 bits can also
   show a 4-byte number in between that the program never had (`145 is the low byte of 2596069009`, and
-  `2596069009 is the low 4 bytes of 1311768467463790225`); the longer number after it is right.
+  `2596069009 is the low 4 bytes of 1311768467463790225`); the longer number after it is right. Optimised builds do
+  it in other shapes: two short numbers side by side in one word, such as a `[u16; 2]` or a C bit-field, where one
+  was set after the other; a short difference beside a comparison of the whole numbers
+  (`(now as u16).wrapping_sub(last as u16)` and `now < last` give `the low 2 bytes of` `now - last`); and a `u8` that
+  counts the rounds of a loop.
 - **"0 is a constant in the code of F" can mean a 0 that nobody wrote**: a `saturating_sub` that ended at 0 (with
   3 and 9 from texts, the answer is this sentence alone), a `contains` that found nothing, the empty upper half of
   a number that was made longer, and in an optimised build a 0 that the compiler worked out. Where the caller takes
@@ -52,7 +56,8 @@ you change anything.
 - **Two texts that lie side by side in the program can be read as one.** `row * 10 + col`, parsed from the literals
   `"3"` and `"7"`, is shown as `parsed from the text "37"`.
 - **A number below 0 can be listed without its sign** in an optimised build: an `i16` of -300 as `65236`, where a
-  result without a sign was made from it.
+  result without a sign was made from it (without optimisation this can happen after `a.wrapping_sub(b) as u8`). A negative short number can also be said to be the low bytes of its
+  unsigned 4-byte reading: `-75 is the low 2 bytes of 4294967221`.
 - **A sign that a later line gave can be said at the line of the sum.** After `int t = a + b;` and
   `int8_t c = (int8_t)t;`, with 200 and 37, the first line is said to give -19 where the program had 237.
 - In an optimised build a saturating sum that ended at 255 can call the 255 a constant.
@@ -78,7 +83,8 @@ you change anything.
 - **A getter that takes one member out of a packed word can lack its line** without optimisation: the lowest
   member (`self.0 & 0xff`), where it lay in memory before the last system call, and the lowest of numbers packed
   into a word that was kept in memory (a `Vec`).
-- In optimised code the line of a cast can be the line on which its result is used next.
+- In optimised code the line of a cast can be the line on which its result is used next, or the line where the
+  number was parsed.
 - In optimised code, when a later line masks a sum, the numbers of the sum can be listed at the line of the mask.
 - In optimised code, where several functions wrote parts of one value, not every writer is named, and the first one
   named can be a neighbour's that wrote the whole word back.
@@ -93,11 +99,11 @@ you change anything.
 
 - **Why a value was chosen is not followed**: a comparison, a `match`, an index. A value picked by an `if` can also
   be called a constant in the code of the function that picked it.
-- **After a long loop a list can look complete and isn't:** `computed from 179 values` for a loop over 1,000 words,
+- **After a long loop a list can look complete and not be:** `computed from 179 values` for a loop over 1,000 words,
   where one entry is the running total the loop had reached and the earlier words are not listed.
 - **A long calculation ends at `it was computed in too many steps`.** In a test program, an FNV hash over 2,500
-  bytes was followed and one over 3,000 was not (without optimisation); optimised, 40,000 were followed and
-  200,000 were not. Checksums made of two sums (Adler, Fletcher) over a long text can end there too.
+  bytes was followed and one over 3,000 was not (without optimisation); optimised, the line was still named for
+  40,000 bytes and not for 200,000. Checksums made of two sums (Adler, Fletcher) over a long text can end there too.
 - In an optimised build a loop that the compiler turned into vector instructions, such as an XOR or a sum over a few
   words, ends at `it came from an instruction retrace does not follow`.
 - Of a number that came in a register with others, `explain` can stop where it was taken out.
@@ -119,6 +125,8 @@ A wrapper such as `cargo test --release` gets much less than a build without opt
 - `N is the low byte of a longer value` can be said of a number that had no longer form in your source.
 - Where only part of an operand was loaded, it is listed as its low bytes, and may be marked
   `which may be part of a longer value`.
+- A number that was formatted can end at `no earlier write to it: it holds what it held when the program started`,
+  at the standard library's table of digits.
 - A test whose numbers are all written into it is often calculated by the compiler. `explain` then names no line of
   yours and may only say that the number is a constant in the code.
 

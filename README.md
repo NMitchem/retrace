@@ -152,8 +152,7 @@ retrace is a technical preview. These are the limits you'll hit first:
   `RETRACE_CHILDREN=0` never. Plain `retrace record` records the parent only. Any other child runs natively and
   isn't recorded.
 - Threads switch only when one blocks, so a race that needs 2 threads running at once won't reproduce.
-- `explain` often says less than you would like, much more so in optimised builds, and it can be wrong: without
-  optimisation, it can show a short number that was calculated with as a number your program never had. Check the
+- `explain` often says less than you would like, much more so in optimised builds, and it can be wrong: it can show a short number that was calculated with as a number your program never had. Check the
   lines it names ([what it can't tell you](docs/limits.md#what-explain-cant-tell-you)).
 
 When a program reaches something retrace can't run, retrace prints 1 line naming the call and a link to
