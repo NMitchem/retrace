@@ -1882,8 +1882,9 @@ const WINDOW_GROWTH: u64 = 8;
 /// digits. Nothing here may read a clock, so this is how all the chases of one `explain` end in time.
 const EXPLAIN_BUDGET: u64 = 12_000_000;
 /// The steps that the walks back of one whole `explain` may go, all together, which are no steps of the program and are not in `EXPLAIN_BUDGET`: a checksum over 3,200 numbers needs 250,000, and a
-/// loop over 60,000 of which a byte goes on 500,000,000. A walk goes 1,500,000 a second.
-const EXPLAIN_BACK: u64 = 16_000_000;
+/// loop over 60,000 of which a byte goes on 500,000,000. A walk goes 1,500,000 a second. Of the programs without a long loop that are known, not optimised, one needs 22,400,000 (`sizes`: a
+/// number of a text, which C shifts). Another needs 45,300,000 (`hostpart`: one byte of an address that a text gave) and is not followed to its end, as one with a long loop would keep its user waiting twice as long.
+const EXPLAIN_BACK: u64 = 25_000_000;
 
 /// The same, which `RETRACE_EXPLAIN_BACK` sets for the tests, in a build with debug assertions.
 fn explain_back() -> u64 {
