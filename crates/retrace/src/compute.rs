@@ -4505,7 +4505,11 @@ impl Exec {
                 let (all_of_it, (addr, size)) = (fewest.is_some(), fewest.unwrap_or((addr, size)));
                 let place = |i: &Input, cut: Bits| cut.mask() << (8 * (i.addr - addr));
                 let pieces: Vec<Input> = pieces.into_iter().filter(|i| (addr..addr + size).contains(&i.addr)).collect();
-                let there = self.read_there(w, &[(w.k(input.at), addr, size)])?.remove(0);
+                // The bytes of its word were read above, those of all numbers in one pass.
+                let there = match words.iter().zip(&in_words).find(|((i, _), _)| *i == input) {
+                    Some(((_, (from, ..)), word)) => word[(addr - from) as usize..][..size as usize].to_vec(),
+                    None => self.read_there(w, &[(w.k(input.at), addr, size)])?.remove(0),
+                };
                 let Some(number) = made::le(&there) else { continue };
                 let all = Input { addr, size, cut: None, ..input };
                 let is_whole = all_of_it || slice::calculated_with(&w.steps, &s.trace, input.at, (number, size));
