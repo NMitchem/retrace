@@ -468,8 +468,7 @@ retrace:   6464 is the low 2 bytes of 72000, the value the assert expected, cut 
 
 **"a longer value"**: the number is part of something wider, and retrace can't tell that the wider thing was one
 number. In a compiled program two small fields side by side look like one big number, so it mostly doesn't name
-one.
-Optimised builds say this much more often.
+one. Optimised builds say this much more often.
 
 ```
 retrace:   176 is the low byte of a longer value

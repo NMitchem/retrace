@@ -33,10 +33,12 @@ function with no line, "a longer value", or a stop part of the way. In optimised
 often. It can also be wrong. The known cases are listed here, so check a number or a line against the source before
 you change anything.
 
-What you can rely on is `last write`: it comes from the recording, so that write to that memory did happen in this
-run. (A write that retrace makes itself, such as a `poll` result, isn't seen.) `computed from`, `copied by` and `the
-low byte of` are worked out from the machine code, and in an optimised build so is the function and line a write is
-shown at.
+Most reliable is `last write`: it comes from the recording, so that write to that memory did happen in this run. It
+doesn't prove that the write set your number: in an optimised build it can be a register that a function saved, and
+after the first step retrace has worked out which memory to look at. A write that retrace makes itself, such as a
+`poll` result, isn't seen, and an earlier one is named instead. `computed from`, `copied by` and `the low byte of`
+are worked out from the machine code, and in an optimised build the function and line shown for a write need
+checking too.
 
 ### Numbers
 
@@ -62,11 +64,11 @@ shown at.
 - **Two texts that lie side by side in the program can be read as one.** `row * 10 + col`, parsed from the literals
   `"3"` and `"7"`, is shown as `parsed from the text "37"`.
 - **A number below 0 can be listed without its sign** in an optimised build: an `i16` of -300 as `65236`, where a
-  result without a sign was made from it (without optimisation this can happen after `a.wrapping_sub(b) as u8`). A negative short number can also be said to be the low bytes of its
+  result without a sign was made from it. A negative short number can also be said to be the low bytes of its
   unsigned 4-byte reading: `-75 is the low 2 bytes of 4294967221`.
 - **A sign that a later line gave can be said at the line of the sum.** After `int t = a + b;` and
   `int8_t c = (int8_t)t;`, with 200 and 37, the first line is said to give -19 where the program had 237.
-- In an optimised build a saturating sum that ended at 255 can call the 255 a constant.
+- A saturating sum that ended at the largest number of its type (255, 65535) can call that number a constant.
 - A number built with `u32::from_le_bytes` is listed as one number in a sum, not as its bytes.
 - A struct of two members, one of them 0, that was taken as one 8-byte number can show its other member as a third
   input of a calculation.
