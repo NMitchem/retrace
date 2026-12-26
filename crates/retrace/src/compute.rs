@@ -4195,6 +4195,8 @@ impl Exec {
         let (mut by_code, mut asked) = (HashSet::<(u64, u8)>::new(), HashSet::<(u64, u8)>::new());
         // Of what a character of a text was made is the character's own affair.
         let mut numbers = (!f.is_text()).then(Numbers::default);
+        // Where the window began when those were asked about, and whether it was made longer for one of them, which is done once.
+        let (mut from, mut longer) = (w.k0, false);
         'longer: loop {
             let mut trace = match f.cut {
                 _ if numbers.as_ref().is_some_and(|numbers| !numbers.is_empty()) => {
@@ -4207,6 +4209,7 @@ impl Exec {
                 _ if by_code.is_empty() => self.trace_by(w, end, |steps, end| trace_some(steps, end, live.reg, f.bits_in(live)))?,
                 _ => self.trace_by(w, end, |steps, at| trace_by_code(steps, at, live.reg, f.bits_in(live), by_code.iter().filter_map(|&(k, reg)| (at as u64).checked_sub(end - k).map(|i| (i as usize, reg))).collect()))?,
             };
+            if std::mem::replace(&mut from, w.k0) != w.k0 { if let Some(numbers) = numbers.as_mut() { numbers.ask_again(); } }
             if trace.end == End::Done && trace.masks.len() < trace.inputs.len() {
                 let mut found = false;
                 for m in &trace.masks {
@@ -4217,7 +4220,11 @@ impl Exec {
             }
             if let Some(numbers) = numbers.as_mut().filter(|_| trace.end == End::Done) {
                 if numbers.is_empty() && numbers.itself.is_none() { self.is_a_number(w, end, live, f, numbers)?; }
-                if numbers.itself.is_none() && (self.more_numbers(w, &trace, numbers)? || self.more_arrays(w, &trace, f, numbers)?) { continue; }
+                if numbers.itself.is_none() {
+                    let more = self.more_numbers(w, &trace, numbers)?;
+                    if numbers.goes_on && w.k0 > 0 && !std::mem::replace(&mut longer, true) && self.grow_window(w.n, w.thread, &mut w.k0, &mut w.steps).is_ok() { continue; }
+                    if more || self.more_arrays(w, &trace, f, numbers)? { continue; }
+                }
             }
             let divided = if trace.end == End::Done { cuts::shifted_for_a_division(&w.steps, &trace) } else { None };
             let mut s = Settled { divided, maker: None, came: vec![], hidden: false, several: vec![], unsure: vec![], numbers: vec![], itself: numbers.as_ref().and_then(|numbers| numbers.itself.clone()), wider: vec![], inputs: vec![], there: vec![], constants: vec![], words: vec![], through: vec![], table: None, chosen: vec![], loaded: vec![], bases: HashMap::new(), blocks: HashSet::new(), turned: vec![], trace: trace.clone() };

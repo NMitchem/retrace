@@ -54,6 +54,8 @@ pub(super) struct Numbers {
     not: HashSet<u64>,
     /// The steps that were asked about.
     asked: HashSet<u64>,
+    /// One of them went on with a number whose first digits were read before the window.
+    pub goes_on: bool,
     /// The number of a text that the value itself is, which is said to be parsed.
     pub itself: Option<(String, u64)>,
 }
@@ -125,6 +127,14 @@ impl Numbers {
     fn places(&self, w: &Window) -> HashMap<usize, u64> { self.had.iter().filter(|(k, _)| w.k0 <= **k).map(|(&k, had)| (w.at(k), place_of(had.addr))).collect() }
 
     pub fn is_empty(&self) -> bool { self.had.is_empty() && self.arrays.is_empty() }
+
+    /// The window has grown: a step that went on with a number from before it can have all of that number now, so each is asked again. What was found stays, as the numbers nearer to the value are the ones
+    /// that a trace ends at.
+    pub fn ask_again(&mut self) {
+        self.not.clear();
+        self.asked.clear();
+        self.goes_on = false;
+    }
 
     /// Those that `trace` ended at. One that was read of the same digits again is the same number, and is left out of the trace.
     pub fn of(&self, w: &Window, trace: &mut Trace) -> Vec<Number> {
@@ -240,12 +250,15 @@ impl Exec {
     /// The steps of `trace` that have a number of a text are added to `numbers`. Whether there was a new one.
     pub(super) fn more_numbers(&mut self, w: &mut Window, trace: &Trace, numbers: &mut Numbers) -> Result<bool, String> {
         if trace.end != End::Done || trace.inputs.is_empty() { return Ok(false); }
-        let mut new: Vec<usize> = trace.trail.iter().copied().filter(|&i| numbers.asked.insert(w.k(i))).collect();
+        let mut new: Vec<usize> = trace.trail.iter().copied().filter(|&i| !numbers.had.contains_key(&w.k(i)) && numbers.asked.insert(w.k(i))).collect();
         // The first of them first: what a later one was made of is known by then.
         new.sort_unstable();
         // By their steps in the landmark: the window can grow.
         let mut reader = Reader::new(&w.steps);
-        let found: Vec<(u64, Digits)> = new.into_iter().filter_map(|i| reader.left(i).map(|d| (w.k(i), in_landmark(w, d)))).collect();
+        let mut found: Vec<(u64, Digits)> = Vec::new();
+        for i in new {
+            match reader.left(i) { Some(d) => found.push((w.k(i), in_landmark(w, d))), None => numbers.goes_on = numbers.goes_on || reader.goes_on(i) }
+        }
         // The steps nearer to the value than the number.
         let after = |w: &Window, k: u64| -> Vec<u64> { trace.trail.iter().map(|&i| w.k(i)).filter(|&i| i > k).collect() };
         let found: Vec<(u64, Digits, Vec<u64>)> = found.into_iter().map(|(k, d)| { let after = after(w, k); (k, d, after) }).collect();
@@ -280,7 +293,7 @@ impl Exec {
         if trace.end != End::Done { return Ok(false); }
         let code = self.in_the_code(w.n);
         let mut reader = Reader::with(&w.steps, numbers.places(w));
-        let new: Vec<usize> = trace.loads.iter().copied().filter(|&i| numbers.asked.insert(w.k(i))).collect();
+        let new: Vec<usize> = trace.loads.iter().copied().filter(|&i| !numbers.arrays.contains_key(&w.k(i)) && numbers.asked.insert(w.k(i))).collect();
         let found: Vec<(u64, Live, crate::parsed::Place)> = new.into_iter().filter_map(|i| {
             let Insn::Load { regs, .. } = decode(w.steps[i].word) else { return None };
             let [(Reg::X(r), size)] = regs[..] else { return None };

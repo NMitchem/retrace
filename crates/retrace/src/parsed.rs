@@ -223,6 +223,28 @@ impl<'a> Reader<'a> {
         self.held(i + 1, destination(word)?, width_of(word))
     }
 
+    /// Whether step `i` added a digit of a text to a multiple of ten, for one of which `left` found no number: the 480, the ten or a copy of a digit was in memory when the window began.
+    pub fn goes_on(&mut self, i: usize) -> bool {
+        let (word, x) = (self.steps[i].word, self.steps[i].x);
+        // add and sub of two registers, and madd
+        let by: &[u32] = match word >> 24 & 0x1f { 0b0_1011 => &[5, 16], 0b1_1011 => &[10], _ => return false };
+        let (Some(rd), Some(left)) = (destination(word), result(self.steps, i)) else { return false };
+        let is_digits = |sum: &Sum| sum.cut.is_empty() && !sum.of.is_empty() && sum.of.values().all(|b| b.value.is_ascii_digit());
+        // A sum of digits, as of an ISBN, is no number of a text: in one each of them is there 1, 10, 100 times and so on.
+        if let Some(sum) = self.ask(|reader| reader.register(i + 1, rd)).filter(is_digits) {
+            let mut times: Vec<i128> = sum.of.values().map(|b| b.times.abs()).collect();
+            times.sort_unstable();
+            if !times.iter().zip(std::iter::successors(Some(1i128), |ten| ten.checked_mul(10))).all(|(a, b)| *a == b) { return false; }
+        }
+        let bits = low(8 * width_of(word) as u32);
+        by.iter().map(|at| (word >> at & 31) as u8).any(|r| {
+            if !self.ask(|reader| reader.register(i, r)).is_some_and(|sum| sum.own == -48 && sum.of.len() == 1 && is_digits(&sum)) { return false; }
+            let digit = x[usize::from(r)];
+            let rest = bits & if word >> 30 & 1 == 1 { left.wrapping_add(digit) } else { left.wrapping_sub(digit) };
+            [rest, rest.wrapping_neg() & bits].iter().any(|n| *n != 0 && n % 10 == 0)
+        })
+    }
+
     /// The number of a text that is in the lowest `size` bytes of register `r` just before step `i`. They have all of it, or what a calculation in as many bits left of it: where a
     /// register had more of it than they have, the number was in that one.
     pub fn held(&mut self, i: usize, r: u8, size: u64) -> Option<Digits> {
@@ -536,10 +558,13 @@ mod tests {
 
     const TEXT: u64 = 0x1000;
 
-    fn ran(text: &[u8], words: &[u32]) -> Ran {
+    fn ran(text: &[u8], words: &[u32]) -> Ran { ran_with(text, &[], words) }
+
+    /// The same where memory has `there` from 0x2000 on, to which x2 points.
+    fn ran_with(text: &[u8], there: &[u8], words: &[u32]) -> Ran {
         let mut x = [0u64; 32];
         (x[1], x[2], x[31]) = (TEXT, 0x2000, 0x8000);
-        let mut memory: HashMap<u64, u8> = (0x2000..0x2400).chain(0x8000..0x8100).map(|at| (at, 0)).chain(text.iter().enumerate().map(|(i, &b)| (TEXT + i as u64, b))).collect();
+        let mut memory: HashMap<u64, u8> = (0x2000..0x2400).chain(0x8000..0x8100).map(|at| (at, 0)).chain(text.iter().enumerate().map(|(i, &b)| (TEXT + i as u64, b))).chain(there.iter().enumerate().map(|(i, &b)| (0x2000 + i as u64, b))).collect();
         let mut steps = Vec::new();
         for (i, &word) in words.iter().enumerate() {
             steps.push(Step { pc: 0x100 + 4 * i as u64, word, x, nzcv: 0 });
@@ -600,6 +625,30 @@ mod tests {
         assert_eq!(made("1234", &[0, 1]), Some(("12".into(), vec![0, 1])));
         // Not in the text's order, and one that is no digit.
         assert_eq!([made("30", &[1, 0]), made("3a", &[0, 1])], [None, None]);
+    }
+
+    #[test]
+    fn a_digit_that_goes_on_with_a_number_from_memory_is_told() {
+        // What was read before the window lies in memory: 480, 10 and a copy of a digit.
+        let there = [0xe0, 1, 0, 0, 10, 0, 0, 0, b'3'];
+        let on = |text: &[u8], words: &[u32]| {
+            let ran = ran_with(text, &there, words);
+            let (mut reader, last) = (Reader::new(&ran.steps), ran.steps.len() - 2);
+            reader.left(last).is_none() && reader.goes_on(last)
+        };
+        // ldr w10, [x2]; ldr w9, [x2, #4]; ldrb w10, [x2, #8]
+        let (kept, ten, copy, digit) = (0xb940_004a, 0xb940_0449, 0x3940_204a, |at| [ldrb(8, at), sub(8, 8, 48), madd(10, 10, 9, 8)]);
+        assert!(on(b"307", &[&[mov(9, 10), kept][..], &digit(0)].concat()));
+        assert!(on(b"307", &[&[mov(9, 10), kept][..], &digit(0), &digit(1)].concat()));
+        assert!(on(b"307", &[&[ten, kept][..], &digit(0)].concat()), "a product of two numbers from memory");
+        assert!(on(b"307", &[&[mov(9, 10), copy, sub(10, 10, 48)][..], &digit(1)].concat()), "digits that don't lie side by side");
+        // The digits of a number below 0 are taken away: sub w10, w10, w8.
+        assert!(on(b"307", &[mov(9, 10), kept, ldrb(8, 0), sub(8, 8, 48), madd(10, 10, 9, 31), 0x4b08_014a]));
+        // All of the number is in the window; the digit alone; and 7 + 3 + 5, of which the first two are ten.
+        assert!(!on(b"307", &read(&[0, 1])));
+        assert!(!on(b"307", &[ldrb(8, 0), sub(10, 8, 48)]));
+        let next = |at| [ldrb(8, at), sub(8, 8, 48), add(10, 10, 8, 0)];
+        assert!(!on(b"735", &[&[mov(10, 0)][..], &next(0), &next(1), &next(2)].concat()));
     }
 
     #[test]

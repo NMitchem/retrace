@@ -3879,6 +3879,23 @@ fn an_entry_of_an_array_in_the_frame_says_what_chose_it() {
     reads(&["sized", "3"], ["123 was computed from 3, parsed from the text \"3\" (1 byte at 0x), and constants in the code, at SIZED"; 2]);
 }
 
+/// The steps that are looked at can begin in the middle of a number that the program reads digit by digit. They are made longer then, and all of the number is asked for again: no text is said that is only
+/// a part of one, as `"480"` and `"7"` of 4807. They are made longer once: where a number begins even further back, a part of it can still be said as if it were all (docs: a known limit).
+/// The rounds are those of a sweep over 112 to 400 at which a part was said before. They depend on how many instructions the program runs, so look for new ones where `edge` or what it calls has changed.
+#[test]
+fn a_number_whose_first_digits_were_read_before_the_window_is_not_said_in_parts() {
+    for (mode, all) in [("edge", ["180", "352", "357", "363"]), ("edgeparse", ["178", "362", "364", "367"])] {
+        for rounds in all {
+            let Some(a) = explained_of(retrace_guest::PARSED, &[mode, "45 3 4807", rounds]) else { return };
+            assert!(a.text().contains("4942 was computed from "), "{mode} {rounds}: {}", a.text());
+            for l in &a.text {
+                let Some((_, said)) = l.split_once("from the text \"") else { continue };
+                assert!(["45", "3", "4807"].contains(&said.split('"').next().unwrap()), "{mode} {rounds}: {}", a.text());
+            }
+        }
+    }
+}
+
 /// Text that the code has is read like any other, and beside its numbers the code's others are listed, as there is nothing else. An optimised build has no such list, and
 /// neither build has one of characters.
 #[test]

@@ -647,6 +647,25 @@ fn crossfoot(text: &str) -> u32 {
     sum * 3 // THREEFOLD
 }
 
+/// The digits of a number, each added to ten times what was read before it.
+#[inline(never)]
+fn by_hand(text: &str) -> u32 {
+    let mut n = 0;
+    for b in text.bytes() { n = n * 10 + u32::from(b - b'0'); }
+    n
+}
+
+/// Three numbers that `read` reads, and then so many `rounds` that do nothing: the steps that are looked at can begin in the middle of a number.
+#[inline(never)]
+fn edge(text: &str, rounds: &str, read: fn(&str) -> u32) -> u32 {
+    let mut words = text.split_whitespace().map(read);
+    let (each, count, ship) = (words.next().unwrap(), words.next().unwrap(), words.next().unwrap());
+    let rounds: u32 = rounds.parse().unwrap();
+    let mut i = 0;
+    while i < rounds { i = black_box(i + 1); }
+    each * count + ship // EDGE
+}
+
 /// The code sets the bit that the product leaves.
 #[inline(never)]
 fn set_lowest(n: &u8) -> u32 {
@@ -871,6 +890,8 @@ fn main() {
         "hex" => check(hex(&text), 5),
         "crossfoot" => check(crossfoot(&text), 5),
         "itself" => check(number(&text), 5),
+        "edge" => check(edge(&text, &args[3], by_hand), 5),
+        "edgeparse" => check(edge(&text, &args[3], number), 5),
         // The same of text that the code has.
         "version" => check(version(black_box("3.7")), 3),
         "comma" => check(digits(black_box("1,234")), 5),
