@@ -470,6 +470,9 @@ pub(crate) struct Exec {
     budget: Rc<RefCell<chase::Budget>>,
     /// Whether the `explain` that is running has said what `near` means, shared in the same way.
     near: Rc<Cell<bool>>,
+    /// The searches that were made for what that `explain` asks beside its chains (`Exec::ask_beside`), shared in the same way, and whether one of those questions is being asked.
+    beside_searches: Rc<Cell<u32>>,
+    asks_beside: bool,
     /// The checkpoints kept for the windows of the chase in this recording, as `(landmark, step, checkpoint)`. Unlike the cache's, they stay until
     /// the chase leaves the recording.
     pins: Vec<(usize, u64, Rc<SessionCheckpoint>)>,
@@ -546,6 +549,7 @@ impl Exec {
         let mut other = Self::open(trace, self.run.clone(), BESIDE_CHECKPOINT_BYTE_BUDGET)?;
         other.budget = self.budget.clone();
         other.near = self.near.clone();
+        other.beside_searches = self.beside_searches.clone();
         other.beside = true;
         Ok(other)
     }
@@ -593,7 +597,7 @@ impl Exec {
         let start_cands = crate::image::start_candidates(&session);
         let sources = std::cell::RefCell::new((0..epochs.len().max(1)).map(|_| None).collect());
         Ok(Exec {
-            trace, run, budget: Rc::new(RefCell::new(chase::Budget::unlimited())), pins: Vec::new(), pin_budget: CHECKPOINT_BYTE_BUDGET, near: Rc::default(), named: Vec::new(), widening: Default::default(), given_whole: Default::default(), session: Some(session), n: 1, k: 0,
+            trace, run, budget: Rc::new(RefCell::new(chase::Budget::unlimited())), pins: Vec::new(), pin_budget: CHECKPOINT_BYTE_BUDGET, near: Rc::default(), beside_searches: Rc::default(), asks_beside: false, named: Vec::new(), widening: Default::default(), given_whole: Default::default(), session: Some(session), n: 1, k: 0,
             breakpoints: Vec::new(), watches: Vec::new(), phase: Phase::Bp, cache, readables, epochs,
             sources, start_cands, unconfirmed: Vec::new(), children: None, by_parent: None, nested: false, beside: false,
         })
@@ -1114,6 +1118,7 @@ impl Exec {
         }
         // A search inside another is for the sender of a byte, and the answer around it is already found.
         if !self.nested { self.budget.borrow().may_search()?; }
+        if self.asks_beside { self.beside_searches.set(self.beside_searches.get() + 1); }
         let at = (self.n, self.k, self.phase);
         let (bps, ws) = (std::mem::take(&mut self.breakpoints), std::mem::take(&mut self.watches));
         // Nothing comes before the start of the recording, so from there the search runs back from its end.

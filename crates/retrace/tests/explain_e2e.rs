@@ -258,6 +258,21 @@ fn a_checksum_with_a_table_is_answered_within_a_minute() {
     assert!(out.lines().any(|l| l.starts_with(&format!("retrace:   {crc} was computed from 4 values"))), "{crc}\n{out}");
 }
 
+/// The sum of a byte of each word of an array in a static, filled before a system call: of every entry it was asked by a search of the recording whether anything had written it, and whether the
+/// word that the byte is a part of was one number. That used up the steps that the sum itself needs (`BESIDE_SEARCHES`).
+#[test]
+fn a_sum_over_an_array_in_a_static_names_its_values() {
+    if skip("a_sum_over_an_array_in_a_static_names_its_values") { return; }
+    let out = within_a_minute("        use std::sync::atomic::{AtomicU32, Ordering::Relaxed};\n        \
+        static PIXELS: [AtomicU32; 150] = [const { AtomicU32::new(0) }; 150];\n        \
+        for (i, pixel) in PIXELS.iter().enumerate() { pixel.store(0x4000_0005 | (1 + i as u32 % 7) << 8, Relaxed); }\n        \
+        let _ = std::fs::metadata(\".\");\n        \
+        let mut sum = 0;\n        \
+        for pixel in &PIXELS { sum += pixel.load(Relaxed) >> 8 & 0xff; }\n        \
+        assert_eq!(sum, 100);");
+    assert!(out.lines().any(|l| l.starts_with("retrace:   594 was computed from 150 values")), "{out}");
+}
+
 /// Three tests that fail alike, each with a loop of 100,000 instructions before the store it asserts on, and a budget, set by the seam, that the first
 /// one's chase nearly spends: the first is answered in full, and the others have their panic, operand and last write, which are never refused, and
 /// say why their chase did not go on.

@@ -21,6 +21,12 @@ use numbers::{at_place, can_be_text, is_carried_text, is_chosen_by, Array, Numbe
 
 /// The most times one `explain` says that a value was computed.
 const COMPUTED_MAX: usize = 8;
+/// The most questions of one kind that one step of a chain asks beside it (`Exec::ask_beside`). Each is a search of the recording back to a last write, or to its start, or several, and a sum over an
+/// array can have one or more for every entry. Past that the answer claims less: a place counts as written, and a part of a longer number is said to be one without the number.
+const ASKED_MAX: usize = 16;
+/// How many searches one whole `explain` makes for such questions, whatever recording they are of, before only the first `INPUTS_SHOWN` of each kind at a step are asked, which are those that the text
+/// can show. A search takes about a quarter of a second. What finds the next step of a chain is not among them, and is never refused.
+const BESIDE_SEARCHES: u32 = 40;
 /// The most inputs the text lists.
 const INPUTS_SHOWN: usize = 8;
 /// How far the walks back may go for what is asked beside a chain (`Exec::beside_the_chain`).
@@ -407,6 +413,8 @@ struct Settled {
     wider: Vec<(Input, Word, u64, Vec<u8>)>,
     /// The bytes that the value is, the highest first, where they lay in memory in another order (`slice::turned`).
     turned: Vec<Given>,
+    /// How many questions of each kind were asked beside the chain (`Exec::ask_beside`).
+    asked: std::cell::RefCell<HashMap<&'static str, usize>>,
 }
 
 /// Whether the load at `step` read the `size` bytes at `addr` into a register that is wider than a number, with what lies beside them, as one that copies a
@@ -455,6 +463,14 @@ impl Settled {
         for list in [&mut self.trace.inputs, &mut self.through] { list.retain(|i| i != input); }
         self.chosen.retain(|e| e.input != *input);
         self.words.retain(|(source, _)| *source != Source::Memory(*input));
+    }
+
+    /// How many questions of this kind were asked before this one.
+    fn nth(&self, what: &'static str) -> usize {
+        let mut asked = self.asked.borrow_mut();
+        let n = asked.entry(what).or_default();
+        *n += 1;
+        *n - 1
     }
 
     /// The number of a text that `input` stands for.
@@ -1554,7 +1570,7 @@ impl Exec {
         };
         // A word that a load read has to have been there as the program's.
         let there = match how {
-            cuts::How::Loaded(_) => match slice::trace_bits(&w.steps, met.from, met.reg, low(met.kept) << met.first).inputs.first().copied() { Some(input) => self.was_there(w, &input)?, None => false },
+            cuts::How::Loaded(_) => match slice::trace_bits(&w.steps, met.from, met.reg, low(met.kept) << met.first).inputs.first().copied() { Some(input) => self.was_there(w, &input, None)?, None => false },
             _ => true,
         };
         // Where the line that cut the number which the assert expected calculated it too, what it calculated with says more than that the number was right there. That is so where each of
@@ -2515,6 +2531,15 @@ impl Exec {
         found
     }
 
+    /// What `ask` finds of one of many inputs, or `less`, which claims less, where enough were asked about: `before` it at this step, and in the whole `explain`. The chain goes on either way.
+    fn ask_beside<T>(&mut self, before: usize, less: T, ask: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
+        if before >= ASKED_MAX || before >= INPUTS_SHOWN && self.beside_searches.get() >= BESIDE_SEARCHES { return Ok(less); }
+        let was = std::mem::replace(&mut self.asks_beside, true);
+        let found = ask(self);
+        self.asks_beside = was;
+        found
+    }
+
     /// Whether what `t` traced was calculated from a part of a longer number, of which optimised code had loaded no more: 3301102108, the sum of two halves, is no number of the program's either.
     /// `None` where the budget ended before that was known.
     fn is_of_parts(&mut self, (n, k0, steps): (usize, u64, &[Step]), t: &Trace) -> Result<Option<bool>, String> {
@@ -2595,12 +2620,15 @@ impl Exec {
         Ok(slice::through_a_pointer(&steps, (at.1 - k0) as usize))
     }
 
-    /// Whether the word that `input` lies in, as its load read it, was there (`word_was_there`), and can be named with the input.
-    fn was_there(&mut self, w: &Window, input: &Input) -> Result<bool, String> {
+    /// Whether the word that `input` lies in, as its load read it, was there (`word_was_there`), and can be named with the input. `beside`: it is one of many, of this kind, and what to say of
+    /// it where that isn't known (`ask_beside`).
+    fn was_there(&mut self, w: &Window, input: &Input, beside: Option<(&Settled, &'static str, bool)>) -> Result<bool, String> {
         if self.optimised(w.steps[input.at].pc) == Some(false) { return Ok(true); }
         let Some((lo, size)) = slice::loaded_with(&w.steps[input.at], input.addr, 1).filter(|(_, size)| *size <= 8) else { return Ok(true) };
         let word = slice::Asked { load: input.at, addr: lo, size, needed: slice::place_in(input, lo), named: low(8 * size as u32) };
-        match self.word_was_there((w.n, w.k(input.at)), word) { Err(why) if why.starts_with(super::TOO_FAR) => Ok(false), there => there }
+        let less = beside.is_some_and(|(.., less)| less);
+        let ask = |e: &mut Self| match e.word_was_there((w.n, w.k(input.at)), word) { Err(why) if why.starts_with(super::TOO_FAR) => Ok(less), there => there };
+        match beside { Some((s, what, _)) => self.ask_beside(s.nth(what), less, ask), None => ask(self) }
     }
 
     /// Keep that `said` named the number that `met` has, of which what `went` traced went on, to be asked about after the answer.
@@ -3167,7 +3195,7 @@ impl Exec {
         // What a list says that an operand is a part of has to have been one number too: {2025, 4, 11} was read as one word, and is none.
         for given in match &made { Made::From(given) => std::slice::from_ref(given), Made::Several(givens) => &givens[..], _ => &[] } {
             let (Source::Memory(input), Some(word)) = (given.source, s.word(given)) else { continue };
-            if s.number(&input).is_none() && !self.is_one_word(&w, &input, word)? { s.several.push(given.source); }
+            if s.number(&input).is_none() && !self.ask_beside(s.nth("operand"), false, |e| e.is_one_word(&w, &input, word))? { s.several.push(given.source); }
         }
         // Beside memory they are not listed. One that was loaded is not in sight at the line, as the number of an instruction is.
         let unlisted = !f.is_text() && !s.inputs.is_empty() && (s.hidden || !s.loaded.is_empty() && !s.is_of_the_codes_text());
@@ -3800,7 +3828,7 @@ impl Exec {
                     let part = |i: &Input| s.number(i).map_or_else(|| s.wider.iter().find(|(of, ..)| of == i).map(|(_, word, ..)| word.clone()), Number::part);
                     let shown = |i: &Input, there: &Vec<u8>| s.number(i).map_or_else(|| made::show(&i.value(there.clone()), i.cut.map(|_| false), i.float, false), |n| n.shown(|_| n.part().filter(|_| !n.num.neg).map(|_| false)));
                     let mut several = Vec::new();
-                    for (i, _) in of { if let (None, Some(word)) = (s.number(i), part(i)) { if !self.is_one_word(w, i, &word)? { several.push(*i); } } }
+                    for (i, _) in of { if let (None, Some(word)) = (s.number(i), part(i)) { if !self.ask_beside(s.nth("index"), false, |e| e.is_one_word(w, i, &word))? { several.push(*i); } } }
                     let of: Vec<(String, &Input)> = of.iter().map(|(i, there)| (shown(i, there), i)).collect();
                     let index = |(shown, i): &(String, &Input)| {
                         let word = part(i).map_or(String::new(), |word| format!(", {}", if several.contains(i) { word.said_of_longer() } else { word.said() }));
@@ -4084,19 +4112,21 @@ impl Exec {
     fn in_the_code(&mut self, n: usize) -> std::ops::Range<u64> { retrace_core::EXE_BASE..self.syms_at(n).exe().map_or(0, |t| t.text_end()) }
 
     /// Whether nothing wrote the `size` bytes at `addr` before the step at `k`, so that they are as the program was loaded. The program's own `__TEXT` is
-    /// never written; anything else is searched, in pieces a watchpoint can hold.
+    /// never written; anything else is searched, in pieces a watchpoint can hold, and counts as written where it isn't asked any more, which says no more than that it is memory.
     fn unwritten(&mut self, w: &mut Window, k: u64, addr: u64, size: u64) -> Result<bool, String> {
+        if self.in_the_code(w.n).contains(&addr) { return Ok(true); }
         if let Some(&known) = w.unwritten.get(&(addr, size)) { return Ok(known); }
-        let text = self.in_the_code(w.n);
-        let mut unwritten = true;
-        let mut at = addr;
-        while unwritten && at < addr + size && !text.contains(&at) {
-            let piece = [8, 4, 2, 1].into_iter().find(|&p| at.is_multiple_of(p) && at + p <= addr + size).unwrap_or(1);
-            unwritten = get_of(&self.written_before(w.n, k, at, piece)?, "found") == Some(&J::Bool(false));
-            at += piece;
-        }
-        w.unwritten.insert((addr, size), unwritten);
-        Ok(unwritten)
+        let found = self.ask_beside(w.unwritten.len(), None, |e| {
+            let mut at = addr;
+            while at < addr + size {
+                let piece = [8, 4, 2, 1].into_iter().find(|&p| at.is_multiple_of(p) && at + p <= addr + size).unwrap_or(1);
+                if get_of(&e.written_before(w.n, k, at, piece)?, "found") != Some(&J::Bool(false)) { return Ok(Some(false)); }
+                at += piece;
+            }
+            Ok(Some(true))
+        })?;
+        if let Some(known) = found { w.unwritten.insert((addr, size), known); }
+        Ok(found == Some(true))
     }
 
     /// The last write to the `size` bytes at `addr` before `(n, k)`. Leaves the cursor at it.
@@ -4222,7 +4252,7 @@ impl Exec {
                 let mut found = false;
                 for m in &trace.masks {
                     let load = (w.k(m.at), m.reg);
-                    if asked.insert(load) && self.put_by_the_code(w.n, load.0, m.addr, m.size)? { found = by_code.insert(load); }
+                    if asked.insert(load) && self.ask_beside(asked.len() - 1, false, |e| e.put_by_the_code(w.n, load.0, m.addr, m.size))? { found = by_code.insert(load); }
                 }
                 if found { continue; }
             }
@@ -4235,7 +4265,7 @@ impl Exec {
                 }
             }
             let divided = if trace.end == End::Done { cuts::shifted_for_a_division(&w.steps, &trace) } else { None };
-            let mut s = Settled { divided, maker: None, came: vec![], hidden: false, several: vec![], unsure: vec![], numbers: vec![], itself: numbers.as_ref().and_then(|numbers| numbers.itself.clone()), wider: vec![], inputs: vec![], there: vec![], constants: vec![], words: vec![], through: vec![], table: None, chosen: vec![], loaded: vec![], bases: HashMap::new(), blocks: HashSet::new(), turned: vec![], trace: trace.clone() };
+            let mut s = Settled { divided, maker: None, came: vec![], hidden: false, several: vec![], asked: Default::default(), unsure: vec![], numbers: vec![], itself: numbers.as_ref().and_then(|numbers| numbers.itself.clone()), wider: vec![], inputs: vec![], there: vec![], constants: vec![], words: vec![], through: vec![], table: None, chosen: vec![], loaded: vec![], bases: HashMap::new(), blocks: HashSet::new(), turned: vec![], trace: trace.clone() };
             if trace.end != End::Done { return Ok(s); }
             let mut words = Self::words_of(w, &trace);
             let k0 = w.k0;
@@ -4382,7 +4412,7 @@ impl Exec {
                 let bits = Bits { first: 8 * (i.addr - addr) as u32 + first, width: i.width() };
                 // Of what only chose an entry the word is said there.
                 if !memory.contains(i) && !literals.contains(i) {
-                    if self.was_there(w, i)? { s.wider.extend(Word::new(&word, bits, None, *float).map(|of| (*i, of, *addr, word))); }
+                    if self.was_there(w, i, Some((&s, "chose", true)))? { s.wider.extend(Word::new(&word, bits, None, *float).map(|of| (*i, of, *addr, word))); }
                     continue;
                 }
                 let source = if literals.contains(i) { Source::Constant { at: i.at, first: 8 * addr + u64::from(bits.first) } } else { Source::Memory(*i) };
@@ -4416,7 +4446,7 @@ impl Exec {
             let mut of_word: Vec<usize> = Vec::new();
             for take in trace.passed.iter().filter(|_| !f.is_text()) {
                 let Some(word) = cuts::goes_back(&w.steps, take.at, take.reg).filter(|word| !of_word.contains(&word.at)) else { continue };
-                if !self.are_numbers(w, &[word], take.bits.count_ones())? { of_word.push(word.at); }
+                if !self.ask_beside(s.nth("take"), false, |e| e.are_numbers(w, &[word], take.bits.count_ones()))? { of_word.push(word.at); }
             }
             let mut had: HashSet<(usize, u64)> = s.constants.iter().filter(|c| c.of.is_none()).map(|c| (c.at, c.value)).collect();
             // No store says of a constant whether it is one number. Optimised code calculates with all of a struct that it has as one.
@@ -4470,7 +4500,7 @@ impl Exec {
                 // Whole bytes can be members of a struct that lie side by side.
                 let fewest = fewest(own, &some, &all, size).filter(|_| pieces.len() > 1 && !cut.is_bytes()).map(|(from, n)| (addr + from, n));
                 // Fewer bytes than were read are no number where what was read was written as one.
-                if fewest.is_some_and(|(_, n)| n < size) && self.written_as((w.n, w.k(input.at)), (addr, size), own, 64)? == cuts::How::One { continue; }
+                if fewest.is_some_and(|(_, n)| n < size) && self.ask_beside(s.nth("fewer"), cuts::How::One, |e| e.written_as((w.n, w.k(input.at)), (addr, size), own, 64))? == cuts::How::One { continue; }
                 let (all_of_it, (addr, size)) = (fewest.is_some(), fewest.unwrap_or((addr, size)));
                 let place = |i: &Input, cut: Bits| cut.mask() << (8 * (i.addr - addr));
                 let pieces: Vec<Input> = pieces.into_iter().filter(|i| (addr..addr + size).contains(&i.addr)).collect();
@@ -4487,9 +4517,9 @@ impl Exec {
                 // two shifts, and what the line then makes of that is another matter.
                 let turned = all_of_it && (!s.trace.trail.iter().any(|&i| slice::calculates(w.steps[i].word)) || slice::is_turned(&w.steps, &s.trace, &pieces, (number, size)));
                 // Of several that fill it each can be the one that was put there apart from the others: of the three that `a | b << 4 | c << 12` puts together one can have been longer.
-                let mut hows = Vec::new();
+                let (mut hows, nth) = (Vec::new(), s.nth("piece"));
                 for own in std::iter::once(place(&input, cut)).chain(pieces.iter().filter(|piece| all_of_it && **piece != input).filter_map(|piece| Some(place(piece, piece.cut?)))) {
-                    hows.push(self.written_as((w.n, w.k(input.at)), (addr, size), own, 64)?);
+                    hows.push(self.ask_beside(nth, cuts::How::Apart, |e| e.written_as((w.n, w.k(input.at)), (addr, size), own, 64))?);
                     if hows.contains(&cuts::How::Apart) { break; }
                 }
                 if hows.contains(&cuts::How::Apart) { continue; }
@@ -4502,7 +4532,7 @@ impl Exec {
                 let more = self.optimised(w.steps[input.at].pc) != Some(false) && slice::along(number, needed, had.mask(), ended) != 0;
                 let asked = if copied { (addr + u64::from(had.first / 8), u64::from(had.width / 8)) } else { (addr, size) };
                 let [needed, named] = [needed, had.mask()].map(|bits| bits >> (8 * (asked.0 - addr)) & low(8 * asked.1 as u32));
-                if (uncut || copied || more) && !turned && !self.was_one_number((w.n, w.k(input.at)), asked, (needed, named))? { continue; }
+                if (uncut || copied || more) && !turned && !self.ask_beside(s.nth("whole"), false, |e| e.was_one_number((w.n, w.k(input.at)), asked, (needed, named)))? { continue; }
                 let (first, last) = (had.first / 8, (had.first + had.width).div_ceil(8));
                 let cut = Some(Bits { first: had.first % 8, width: had.width }).filter(|cut| !cut.is_bytes());
                 let all = Input { addr: addr + u64::from(first), size: u64::from(last - first), cut, ..input };
@@ -4519,7 +4549,7 @@ impl Exec {
                 let of: Vec<Input> = s.inputs.iter().map(|(i, _)| *i).filter(|i| i.at == at && (addr..addr + size).contains(&i.addr)).collect();
                 let whole = |i: &&Input| i.cut.is_none() && i.size < size && i.size.is_power_of_two() && (i.addr - addr).is_multiple_of(i.size);
                 let Some(one) = of.iter().find(whole).filter(|_| of.iter().filter(whole).count() > 1) else { continue };
-                if self.written_as((w.n, w.k(at)), (addr, size), low(8 * one.size as u32) << (8 * (one.addr - addr)), 64)? == cuts::How::One { continue; }
+                if self.ask_beside(s.nth("members"), cuts::How::One, |e| e.written_as((w.n, w.k(at)), (addr, size), low(8 * one.size as u32) << (8 * (one.addr - addr)), 64))? == cuts::How::One { continue; }
                 s.words.retain(|(source, _)| !matches!(source, Source::Memory(i) if of.iter().filter(whole).any(|of| of == i)));
                 // One of which fewer bits were asked for is all of its bytes where the others are 0 and no other's: the seven bits of a 21 that go on below two members.
                 for input in of.iter().filter(|i| i.cut.is_some()) {
@@ -4543,7 +4573,7 @@ impl Exec {
                 let (input, there) = (s.inputs[n].0, s.there[n].clone());
                 let Some(cut) = input.cut.filter(|cut| cut.first > 0 && u64::from(cut.first + cut.width) == 8 * input.size && s.trace.joined.iter().all(|j| !j.of.contains(&input))) else { continue };
                 if !made::le(&there).is_some_and(|number| slice::cleared_below(&w.steps, &s.trace, input.at, (number, input.size), cut.first)) { continue; }
-                if !self.was_one_number((w.n, w.k(input.at)), (input.addr, input.size), (cut.mask(), low(8 * input.size as u32)))? { continue; }
+                if !self.ask_beside(s.nth("cleared"), false, |e| e.was_one_number((w.n, w.k(input.at)), (input.addr, input.size), (cut.mask(), low(8 * input.size as u32))))? { continue; }
                 let all = Input { cut: None, ..input };
                 s.take_as(&input, all, there);
                 // It can have been a part of a word itself.
@@ -4562,9 +4592,9 @@ impl Exec {
                 s.take_as(&input, Input { cut: None, ..input }, there);
                 s.words.retain(|(source, _)| *source != Source::Memory(input));
             }
-            // A word that was never there is not to be named with the part of it.
+            // A word that was never there is not to be named with the part of it. One that isn't asked about stays: whether it was one number isn't asked any more either, and it is not named.
             for input in s.words.iter().filter_map(|(source, _)| match source { Source::Memory(input) if !f.is_text() => Some(*input), _ => None }).collect::<Vec<_>>() {
-                if !self.was_there(w, &input)? { s.words.retain(|(source, _)| *source != Source::Memory(input)); }
+                if !self.was_there(w, &input, Some((&s, "named", true)))? { s.words.retain(|(source, _)| *source != Source::Memory(input)); }
             }
             // The numbers of a text are inputs like the others, and in their order.
             let of_value: Vec<&Number> = given.iter().filter(|n| s.trace.numbers.iter().any(|t| t.at == n.input.at)).collect();

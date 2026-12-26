@@ -1289,6 +1289,7 @@ impl Exec {
     pub(crate) fn cmd_explain<W: Write>(&mut self, out: &mut W) -> Result<Vec<(&'static str, J)>, String> {
         *self.budget.borrow_mut() = Budget::explain();
         self.near.set(false);
+        self.beside_searches.set(0);
         self.named.clear();
         let explained = self.explain_within_budget(out);
         // The answer is out: what is asked for the tests has a budget of its own.
