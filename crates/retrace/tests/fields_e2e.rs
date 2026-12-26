@@ -4942,6 +4942,13 @@ fn the_most_that_fits_is_not_said_to_be_a_constant() {
     assert!(a.text().contains("255 is a constant in the code of cuts::fullest"), "{}", a.text());
 }
 
+/// A 0 that is the upper half of a number of the code's stands where that number is made, and not in the function that read it out of the struct.
+#[test]
+fn a_zero_above_a_number_of_the_codes_is_in_the_function_that_has_the_number() {
+    let Some(a) = explained(BOTH_CUTS[0].1, "oneword") else { return };
+    assert!(a.text().contains("retrace:   0 is a constant in the code of cuts::in_one_word\nretrace:     in cuts::in_one_word on thread 0, "), "{}", a.text());
+}
+
 /// What sscanf read out of a text is no constant, whether the two numbers are named or not.
 #[test]
 fn a_number_that_c_read_from_a_text_is_not_said_to_be_a_constant() {

@@ -3176,8 +3176,8 @@ impl Exec {
             }
             Made::Constant { at } => {
                 // With no constant that it is, it is what the last step that computed made of them; or a zero above what a step copied or loaded, or the zero
-                // register's, where it was stored.
-                let k = at.or_else(|| computing.first().or(s.trace.cleared.first()).copied()).map_or(end.min(w.k(w.steps.len() - 1)), |i| w.k(i));
+                // register's, where it was stored. Of a member whose 0 is the upper half of the number beside it (`mov w8, #4`, all 8 bytes of which a struct is), the step that made that number.
+                let k = at.or_else(|| computing.first().or(s.trace.cleared.first()).or(s.trace.trail.last()).copied()).map_or(end.min(w.k(w.steps.len() - 1)), |i| w.k(i));
                 let word = s.words.iter().find(|(source, _)| matches!(source, Source::Constant { at: of, .. } if Some(*of) == at)).map(|(_, word)| word);
                 if let Some(word) = word { went.taken = self.taken_out(&w, &s, word, (true, f.is_of_one(word)), f, went.named.as_ref())?; }
                 self.say_its_line(&w, &s, f, None, went, out)?;

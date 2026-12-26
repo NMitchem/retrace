@@ -344,6 +344,7 @@
 //   cuts ononeline 17, bits 8 to 15 of 70005, calculated and taken out on one line (ONONELINE), debug only
 //   cuts argcount  12, of how many arguments there are (OFARGS); seats N, fee N: 37 (SEATS) and 17 (FEE) of the text "12" and of whether N is more than 4; textonly 41, of that text alone (TEXTONLY)
 //   cuts topped    255, the most that fits, of 200 and 100 (TOPPED); topped16 65535 (TOPPED16), topped32 4294967295 (TOPPED32); fullest 255, which the code has
+//   cuts oneword 0, a member of a struct that is written as one number (INONEWORD), debug only
 //   cuts c_meter0 -12334, the difference (CMETER in c/cuts_c.c) of two numbers that sscanf read out of a text; c_meter2 the same in optimised C
 //   cuts turn17   585105410, of 70000 that is turned by hand (TURN17)
 //   cuts turn33   the same of a number of 8 bytes (TURN33)
@@ -1703,6 +1704,9 @@ struct Shift { from: i16, by: i16 }
     let base: u32 = text.parse().unwrap();
     base * 3 + 5 // TEXTONLY
 }
+// The 0 of `kind` is in the upper half of a `mov w8, #4`: so a newer rustc writes `OneWord { id: 4, kind: 0, flags: 0, level: 0 }`, where this one stores each member.
+#[repr(C)] struct OneWord { id: u32, kind: u16, flags: u8, level: u8 }
+#[inline(never)] fn in_one_word() -> OneWord { unsafe { std::mem::transmute(4u64) } } // INONEWORD
 fn second_argument() -> u32 { black_box(std::env::args().nth(2).unwrap()).parse().unwrap() }
 extern "C" { fn c_meter0(text: *const std::ffi::c_char) -> i64; fn c_meter2(text: *const std::ffi::c_char) -> i64; }
 
@@ -2702,6 +2706,7 @@ fn main() {
         "fullest" => { let n = fullest(number_in("200")); assert_eq!(n, 200, "the level"); return }
         "seats" => { let guests = second_argument(); pause(); assert_eq!(seats(black_box("12"), black_box(&guests)), 36, "the seats"); return }
         "fee" => { let late = second_argument(); pause(); assert_eq!(fee(black_box("12"), black_box(&late)), 12, "the fee"); return }
+        "oneword" => { let w = in_one_word(); black_box((w.id, w.flags, w.level)); assert_eq!(w.kind, 4, "the kind"); return }
         "textonly" => { assert_eq!(text_only(black_box("12")), 36, "the number"); return }
         "c_meter0" => { let n = unsafe { c_meter0(black_box(b"123456 135790\0").as_ptr().cast()) }; assert_eq!(n, 12334, "the difference"); return }
         "c_meter2" => { let n = unsafe { c_meter2(black_box(b"123456 135790\0").as_ptr().cast()) }; assert_eq!(n, 12334, "the difference"); return }
