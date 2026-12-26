@@ -132,9 +132,9 @@ checking too.
   over a file of about 50 KB (some 8,500 numbers), in an optimised program, takes up to about two minutes and 0.7
   GB of memory. Where a loop also shifts each number (`t * 31 + (x >> 4)`), 2,000 numbers without optimisation take
   45 to 55 seconds and end with `it was computed in too many steps`. Without optimisation, a sum over 500 atomics
-  in a `static` array ends there too, after a few seconds, so the numbers behind it aren't named; 300 were
-  followed, and 2,000 in an optimised program. `retrace test` ends `explain` after 60 seconds
-  (`RETRACE_EXPLAIN_SECS` changes that), and the test's own result stays. Started by hand, it has no limit.
+  in a `static` array ends there too, so the numbers behind it aren't named; 300 were followed, and 2,000 in an
+  optimised program. `retrace test` ends `explain` after 60 seconds (`RETRACE_EXPLAIN_SECS` changes that), and the
+  test's own result stays. Started by hand, it has no limit.
 - In an optimised build a loop that the compiler turned into vector instructions, such as an XOR or a sum over a few
   words, ends at `it came from an instruction retrace does not follow`.
 - Of a number that came in a register with others, `explain` can stop where it was taken out.
