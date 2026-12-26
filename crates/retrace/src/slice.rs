@@ -8892,7 +8892,8 @@ mod tests {
             let w = win(&spec);
             let t = trace_back(&w, spec.len() - 1, &[Live { reg: X(0), lo: 0, hi: 4 }]);
             let of = t.inputs.iter().find(|i| i.addr == 0x9000).unwrap_or_else(|| panic!("{t:?}"));
-            let (signs, bits) = (Signs::of(&w, &t), Whence::Memory(bits_of(of)));
+            // All of the word is asked about: a shift to the right has no use for its lowest bit.
+            let (signs, bits) = (Signs::of(&w, &t), Whence::Memory(bits_of(&input(0x9000, 4, of.at))));
             (signs.signed_by(of.at, &bits, false), signs.is_own(of.at, &bits, false))
         };
         // sub w8, w9, w8; and then lsr and asr w0, w8, #1, sdiv w0, w8, w9

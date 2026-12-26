@@ -768,7 +768,7 @@ mod tests {
         let c = constant(2, 0xffff_fffb, 4);
         assert_eq!(judge(&done(), &[], &[c], &number(-5), None), Made::Constant { at: Some(2) });
         let Made::From(g) = judge(&done(), &[], &[c], &number(7), Some(&num(-5))) else { panic!() };
-        assert_eq!((g.shown.as_str(), g.expected), ("-5", true), "the sign is the expected number's");
+        assert_eq!((g.shown.as_str(), g.expected), ("4294967291 (-5 as i32)", true), "the expected number says nothing of the sign: both readings");
         // and a constant of a byte is a byte of text
         assert_eq!(judge(&done(), &[], &[constant(2, 98, 1)], &Value::Byte(b'b'), None), Made::Constant { at: Some(2) });
     }
