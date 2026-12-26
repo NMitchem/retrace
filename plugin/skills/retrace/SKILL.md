@@ -106,8 +106,7 @@ stdout (last 20 lines):
 - A failing `assert_eq!` adds the addresses of the two values it compared. For `assert_eq!(x.field, 100)`, `left` is
   the field itself. For `assert_eq!(f(), x)` it's a temporary, whose last write is on the assert's own line: watch
   where the value lives instead, by its `{:p}` address (below).
-- The last 20 lines of the program's stdout and stderr follow. libtest prints a failing test's panic message on
-  stdout.
+- The last 20 lines of the program's stdout and stderr follow. libtest prints a failing test's panic message on stdout.
 - For a crash or a signal, the lines after `ended:` say where it stopped: the thread, the position and the backtrace
   (`crash on thread 0 at (<n>, <k>)` or `signal on …`, then `#0 …`).
 - `summary` leaves the cursor at the end of the recording (for a crash, the faulting instruction). `goto` goes back.
@@ -194,9 +193,10 @@ readable name alone), `offset` (into the function), `file` and `line`. Beyond th
 `where`, `bt [<thread>]`, `goto <n> <k>` (also `goto (n, k)`), `continue`, `reverse-continue`, `stepi [n]`,
 `reverse-stepi [n]`, `break <name or address>`, `delete <name or address>`, `watch <address> [size] [thread <n>]`,
 `unwatch <address>`, `threads`, `regs [thread]`, `x <address> <length>`. Function names are readable (Rust and C++
-demangled, the Rust hash dropped), and `break` takes them: `break rust_panic`, `break
-ledger::tests::settling_four_hundred_leaves_the_rest`. There are at most six breakpoints. Commands are separated by
-`;` and run in order.
+demangled, the Rust hash dropped), and `break` takes the whole name or its last parts: `break restock::add` finds
+`inventory::restock::add` (`add` alone is read as a hex address). A C function is `_main`. A hit going forward prints
+`(n, +?)`, then `resolved (n, k)`: `goto` takes that. At most six breakpoints. Commands are separated by `;` and run
+in order.
 
 ### The address of a value no assertion names
 

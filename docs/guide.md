@@ -643,9 +643,9 @@ The debugger's commands, for `--script`:
 | `bt [<thread>]` | the backtrace of the current thread or of another, a blocked one included, with file and line where the debug info has them |
 | `goto <n> <k>` | move to position `(n, k)`, as `summary`, `where` and `last-write` print it |
 | `where` | the cursor's position, pc, thread and function |
-| `continue`, `reverse-continue` | run forward or backward to the next breakpoint, watch hit or end |
+| `continue`, `reverse-continue` | run forward or backward to the next breakpoint, watch hit or end. A hit going forward can print its position as `(n, +?)`; the next line, `resolved (n, k)`, has the whole one, for `goto`. The cursor is already there |
 | `stepi [<n>]`, `reverse-stepi [<n>]` | step instructions forward or backward |
-| `break <addr or name>`, `delete <addr or name>` | set or clear a breakpoint, at most six. Names are readable: `break rust_panic` |
+| `break <addr or name>`, `delete <addr or name>` | set or clear a breakpoint, at most six. Names are readable: `break rust_panic`. The last parts of a name are enough: `break restock::add` finds `inventory::restock::add`, and if several functions fit, the error lists their addresses. Give two parts for a short name, since `add` alone is read as a hex address. A C function has an underscore in front: `break _main` |
 | `watch <addr> [<len>] [thread <n>]`, `unwatch <addr>` | stop on writes to memory. There are four watch slots, and `last-write` uses one |
 | `threads`, `regs [<thread>]`, `x <addr> <len>` | the threads and their states, registers, memory |
 
