@@ -311,3 +311,11 @@ unsigned F(c_plusb)(unsigned n)
     unsigned char b = n;
     return b + 1; // CPLUSB
 }
+
+// Two numbers that sscanf reads out of a text.
+long F(c_meter)(const char *readings)
+{
+    long previous = 0, current = 0;
+    sscanf(readings, "%ld %ld", &previous, &current);
+    return previous - current; // CMETER
+}

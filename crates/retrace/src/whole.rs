@@ -5,7 +5,7 @@
 //! list without it (`4 was computed from 0`) is wrong. What this does not know is not whole. It judges code that isn't optimised: an optimising compiler works some of the
 //! program's numbers out, and has others in their place, so no list of its constants is given at all.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::bits::{self, low};
 use crate::explain::Step;
@@ -50,6 +50,12 @@ pub fn is_whole(steps: &[Step], trace: &Trace, listed: &[u64], zero: bool) -> bo
         }
     }
     true
+}
+
+/// Whether a step that computes ran more than once on the way, as in a loop: how often it did is a number too, and what decided that is not known.
+pub fn counts(steps: &[Step], trace: &Trace) -> bool {
+    let mut ran = HashSet::new();
+    arithmetic(steps, trace).into_iter().any(|i| !ran.insert(steps[i].pc))
 }
 
 /// The class of `word`, an instruction of integer arithmetic.
@@ -219,8 +225,8 @@ mod tests {
     /// A register and what an instruction left in it.
     type Set = Option<(usize, u64)>;
 
-    /// The steps of `words`, each with what it leaves in a register, and w0 of the end traced back: the constants found, and whether they are all.
-    fn whole(words: &[(u64, u32, Set)]) -> (Vec<u64>, bool) {
+    /// The steps of `words`, each with what it leaves in a register, and w0 of the end traced back.
+    fn traced(words: &[(u64, u32, Set)]) -> (Vec<Step>, Trace) {
         let mut x = [0u64; 32];
         x[31] = 0x8000;
         let mut steps = Vec::new();
@@ -230,8 +236,14 @@ mod tests {
         }
         steps.push(Step { pc: 0x5000, word: 0xb900_0020, x, nzcv: 0 }); // str w0, [x1]
         let t = trace_back(&steps, steps.len() - 1, &[Live { reg: Reg::X(0), lo: 0, hi: 4 }]);
+        (steps, t)
+    }
+
+    /// The constants found, and whether they are all.
+    fn whole(words: &[(u64, u32, Set)]) -> (Vec<u64>, bool) {
+        let (steps, t) = traced(words);
         let listed: Vec<u64> = constants(&steps, &t).iter().chain(&factors(&steps, &t)).map(|c| c.value).collect();
-        let is = is_whole(&steps, &t, &listed, x[0] & low(32) == 0);
+        let is = is_whole(&steps, &t, &listed, steps[steps.len() - 1].x[0] & low(32) == 0);
         (listed, is)
     }
 
@@ -243,6 +255,19 @@ mod tests {
         assert_eq!(whole(&[(0, mov(8, 5), Some((8, 5))), (4, 0x1100_0500, Some((0, 6)))]), (vec![5], true));
         // mov w8, #30; mov w9, #41; add w0, w8, w9
         assert_eq!(whole(&[(0, mov(8, 30), Some((8, 30))), (4, mov(9, 41), Some((9, 41))), (8, 0x0b09_0100, Some((0, 71)))]), (vec![30, 41], true));
+    }
+
+    #[test]
+    fn a_loop_counts_and_a_select_chooses() {
+        // mov w0, #5; add w0, w0, #1, twice by one instruction, and once by each of two; the same of add w0, w0, w9; cinc w0, w0, ne
+        let of = |more: &[(u64, u32, Set)]| { let (steps, t) = traced(&[&[(0, mov(0, 5), Some((0, 5)))][..], more].concat()); (counts(&steps, &t), t.chosen) };
+        let add = |pc, v| (pc, 0x1100_0400, Some((0, v)));
+        assert_eq!(of(&[add(4, 6), add(4, 7)]), (true, false));
+        assert_eq!(of(&[add(4, 6), add(8, 7)]), (false, false));
+        let (one, sum) = ((4, mov(9, 1), Some((9, 1))), |pc, v| (pc, 0x0b09_0000, Some((0, v))));
+        assert_eq!(of(&[one, sum(8, 6), sum(8, 7)]), (true, false));
+        assert_eq!(of(&[one, sum(8, 6), sum(12, 7)]), (false, false));
+        assert_eq!(of(&[(4, 0x1a80_0400, Some((0, 6)))]), (false, true));
     }
 
     #[test]

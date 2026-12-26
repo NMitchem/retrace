@@ -158,6 +158,8 @@ pub struct Trace {
     /// The steps of `others` that are a select of two zero registers (`cset`): their 0, 1 or -1 is a comparison's answer, where
     /// the other steps of `others` are the stack pointer. Last to first.
     pub compared: Vec<usize>,
+    /// A conditional select is on the way: a comparison decided something, and what it compared is not followed.
+    pub chosen: bool,
     /// Steps, last to first, where the zero register wrote a value that the trace reached: a store of it (`str wzr`), and a move of it into a SIMD&FP register,
     /// which is how a float zero is made. They are not in `trail`: nothing was computed.
     pub zeros: Vec<usize>,
@@ -1181,6 +1183,7 @@ struct Slice {
     cleared: Vec<usize>,
     /// A select that was followed took its side by the flags, which no step has set yet, going back.
     selected: bool,
+    chosen: bool,
 }
 
 /// Operand `it` of the step `at`, which makes operand `of` of it and of another. If the other has no bits where this one has, this one's first bit is at place `up`
@@ -1435,7 +1438,8 @@ impl Slice {
                         drop(known);
                         self.live.remove(&k);
                         let (stack, flag) = (reads_stack_pointer(w), select_of_flag(w));
-                        self.selected |= w & 0x1fe0_0000 == 0x1a80_0000;
+                        let selects = w & 0x1fe0_0000 == 0x1a80_0000;
+                        (self.selected, self.chosen) = (self.selected | selects, self.chosen | selects);
                         let (straight, packed) = (made.iter().all(|m| m.straight), made.iter().any(|m| m.packed));
                         // An address built from a constant in the code is not arithmetic on a value, and nor is an instruction that did nothing to the bits
                         // that are followed: it changed another field of the register.
@@ -1607,8 +1611,8 @@ impl Slice {
             for p in of { *each.entry(p.of).or_insert(0) |= p.bits as u64; }
             (each.len() > 1).then(|| (i, each.into_values().collect()))
         }).collect();
-        let Slice { trail, parts, fixed, whole, packed, kept, joins, taken, passed, stays, sets, aside, words, bases, others, compared, zeros, cleared, numbers, loads, .. } = self;
-        Trace { inputs: found.iter().map(|p| p.input).collect(), cut, joined, apart, memory, trail, parts, fixed, whole, packed, kept, joins, taken, passed, stays, sets, masks, aside, words, bases, others, compared, zeros, cleared, numbers, loads, float: false, seed: Vec::new(), asked: None, from: 0, end }
+        let Slice { trail, parts, fixed, whole, packed, kept, joins, taken, passed, stays, sets, aside, words, bases, others, compared, chosen, zeros, cleared, numbers, loads, .. } = self;
+        Trace { inputs: found.iter().map(|p| p.input).collect(), cut, joined, apart, memory, trail, parts, fixed, whole, packed, kept, joins, taken, passed, stays, sets, masks, aside, words, bases, others, compared, chosen, zeros, cleared, numbers, loads, float: false, seed: Vec::new(), asked: None, from: 0, end }
     }
 }
 

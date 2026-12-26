@@ -340,6 +340,8 @@
 //                 textgaugesigned, textgaugeupper, textgaugeboth, textgaugesmall (200), and in C textgaugeclow and textgaugecint, which takes 4 bytes of 5000000000
 //   cuts wrapped8 205, of -51 (WRAPPED8)
 //   cuts turn2    167, of 5 and 7 that come by one load (TURN2)
+//   cuts argcount  12, of how many arguments there are (OFARGS); seats N, fee N: 37 (SEATS) and 17 (FEE) of the text "12" and of whether N is more than 4; textonly 41, of that text alone (TEXTONLY)
+//   cuts c_meter0 -12334, the difference (CMETER in c/cuts_c.c) of two numbers that sscanf read out of a text; c_meter2 the same in optimised C
 //   cuts turn17   585105410, of 70000 that is turned by hand (TURN17)
 //   cuts turn33   the same of a number of 8 bytes (TURN33)
 //   cuts mixed3   645, of 5, 60 and 700 by an exclusive or (MIXED3), which are members of 4, 8 and 20 bits of one word (PACKED20)
@@ -1654,6 +1656,23 @@ struct Shift { from: i16, by: i16 }
 #[cfg(debug_assertions)]
 #[inline(never)] fn quartered(n: &i16) -> i16 { *n >> 2 } // QUARTERED
 
+// Numbers of the code's that something else decided, and one that nothing else did.
+#[inline(never)] fn of_arguments(n: u8) -> u8 { n + 4 } // OFARGS
+#[inline(never)] fn seats(text: &str, guests: &u32) -> u32 {
+    let base: u32 = text.parse().unwrap();
+    base * 3 + u32::from(*guests > 4) // SEATS
+}
+#[inline(never)] fn fee(text: &str, late: &u32) -> u32 {
+    let base: u32 = text.parse().unwrap();
+    if *late > 4 { base + 5 } else { base } // FEE
+}
+#[inline(never)] fn text_only(text: &str) -> u32 {
+    let base: u32 = text.parse().unwrap();
+    base * 3 + 5 // TEXTONLY
+}
+fn second_argument() -> u32 { black_box(std::env::args().nth(2).unwrap()).parse().unwrap() }
+extern "C" { fn c_meter0(text: *const std::ffi::c_char) -> i64; fn c_meter2(text: *const std::ffi::c_char) -> i64; }
+
 fn main() {
     let mode = std::env::args().nth(1).unwrap();
     if mode.starts_with("cmp_") { return compared(&mode) }
@@ -2633,6 +2652,12 @@ fn main() {
         "belowfield" => { let n = shifted(black_box(7)); pause(); assert_eq!(n, 5, "the shifted"); return }
         #[cfg(debug_assertions)]
         "quarterbelow" => { let n: i16 = black_box("-300").parse().unwrap(); let q = black_box(quartered(black_box(&n))); pause(); assert_eq!(q, 5, "the quarter"); return }
+        "argcount" => { let n = of_arguments(std::env::args().count() as u8 + 6); assert_eq!(n, 80, "the count"); return }
+        "seats" => { let guests = second_argument(); pause(); assert_eq!(seats(black_box("12"), black_box(&guests)), 36, "the seats"); return }
+        "fee" => { let late = second_argument(); pause(); assert_eq!(fee(black_box("12"), black_box(&late)), 12, "the fee"); return }
+        "textonly" => { assert_eq!(text_only(black_box("12")), 36, "the number"); return }
+        "c_meter0" => { let n = unsafe { c_meter0(black_box(b"123456 135790\0").as_ptr().cast()) }; assert_eq!(n, 12334, "the difference"); return }
+        "c_meter2" => { let n = unsafe { c_meter2(black_box(b"123456 135790\0").as_ptr().cast()) }; assert_eq!(n, 12334, "the difference"); return }
         _ => panic!("no such mode: {}", mode),
     };
     let row = black_box(row);

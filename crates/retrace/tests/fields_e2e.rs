@@ -4860,3 +4860,30 @@ fn a_word_that_the_code_shows_to_have_a_sign_is_not_said_without_it() {
         assert!(!line.contains("65236") || line.contains("-300"), "{}", a.text());
     }
 }
+
+/// `from constants in the code` is said only where nothing else went into a number or decided it. A number from outside the code that chose one side (`seats`, `fee`) and how many arguments there are
+/// (`argcount`) are not named, so the number is only said to be computed. So is one that a text of the code alone gave (`textonly`), where nothing that made it can be listed.
+#[test]
+fn a_number_that_something_else_decided_is_not_said_to_be_of_constants() {
+    let [(_, debug), (_, optimised)] = BOTH_CUTS;
+    for (program, args, value, marker) in [(debug, &["argcount"][..], "12", Some("OFARGS")), (optimised, &["seats", "5"], "37", None), (optimised, &["fee", "5"], "17", Some("FEE")),
+                                           (optimised, &["textonly"], "41", Some("TEXTONLY"))] {
+        let Some(a) = explained_of(program, args) else { return };
+        let said: Vec<&str> = a.text.iter().filter_map(|l| l.strip_prefix(&format!("retrace:   {value} was computed"))).collect();
+        assert!(matches!(said[..], [at] if at.is_empty() || at.starts_with(" at ")), "{args:?}: {}", a.text());
+        if let Some(marker) = marker { assert!(a.lines_about(value).contains(&marker_line(CUTS, marker)), "{args:?}: {}", a.text()); }
+        let steps = a.op["origin"]["steps"].as_array().unwrap();
+        assert!(steps.iter().any(|s| s["value"] == value && s["unlisted"] == true && s["unlisted_constants"].is_null()), "{args:?}: {}", a.op);
+    }
+}
+
+/// What sscanf read out of a text is no constant, whether the two numbers are named or not.
+#[test]
+fn a_number_that_c_read_from_a_text_is_not_said_to_be_a_constant() {
+    let [(_, debug), (_, optimised)] = BOTH_CUTS;
+    for (program, mode) in [(debug, "c_meter0"), (optimised, "c_meter2")] {
+        let Some(a) = explained(program, mode) else { return };
+        assert!(!a.text().contains("constants in the code"), "{mode}: {}", a.text());
+        assert_eq!(a.line_said("-12334 was computed"), marker_line("c/cuts_c.c", "CMETER"), "{mode}: {}", a.text());
+    }
+}

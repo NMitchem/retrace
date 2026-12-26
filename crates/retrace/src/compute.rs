@@ -473,6 +473,16 @@ impl Settled {
         !self.inputs.is_empty() && self.inputs.iter().all(|(i, _)| text(i) || entry(i))
     }
 
+    /// How a value is said to be computed whose numbers are not listed: `from constants in the code` only where nothing else can have gone into it or decided it, and `from numbers in a text of the code` where one of
+    /// those is known. A number of a text that wasn't found, how often a loop ran and what a comparison chose are none of the two: then it is only said to be computed. `followed`: whether all of it was.
+    fn unlisted(&self, steps: &[Step], followed: bool) -> (&'static str, (&'static str, J)) {
+        let went_in = |n: &Number| n.code && self.trace.numbers.iter().any(|t| t.at == n.input.at);
+        if !followed || self.trace.chosen { return ("", ("unlisted", J::Bool(true))); }
+        if self.numbers.iter().any(went_in) { return (" from numbers in a text of the code", ("unlisted", J::Bool(true))); }
+        let else_is = !self.inputs.is_empty() || !self.numbers.is_empty() || self.trace.trail.iter().any(|&i| slice::is_digit(&steps[i])) || whole::counts(steps, &self.trace);
+        if else_is { ("", ("unlisted", J::Bool(true))) } else { (" from constants in the code", UNLISTED) }
+    }
+
     /// The memory that the value came from, and that the entries of tables were chosen by, with its bytes.
     fn memory_inputs(&self) -> Vec<(Input, Vec<u8>)> {
         let itself = self.inputs.iter().filter(|(i, _)| !self.is_the_codes(i)).cloned();
@@ -3119,15 +3129,16 @@ impl Exec {
             let steps: Vec<u64> = computing.iter().map(|&i| w.k(i)).collect();
             if !f.is_text() && listed.is_some_and(|listed| s.hidden || !whole::is_whole(&w.steps, &s.trace, &listed, parts || f.word() == 0))
                 || of_compiler && self.is_optimised(&w, &steps)? {
+                let (from, how) = s.unlisted(&w.steps, !matches!(made, Made::Unfollowed(_)));
                 let moved = || s.trace.taken.last().or(s.trace.passed.last()).map(|t| t.at);
                 let Some(made) = self.last_made(&w, &s, f, made_by(&w.steps, &s.trace, &computing).or_else(moved)).filter(|&i| self.bears_out(&w, &s, i, f)) else { return self.stop(went, MAY_NOT_BE.into(), None, out) };
                 if let Some(end) = self.one_more(went, out)? { return Ok(end); }
                 self.ask_what_it_left(&w, &s, made, f, &words)?;
                 let at = self.place(&w, w.k(made))?;
-                line(out, format_args!("retrace:   {} was computed from constants in the code{}", f.shown, at.at()))?;
+                line(out, format_args!("retrace:   {} was computed{from}{}", f.shown, at.at()))?;
                 self.under(&w, &at, out)?;
                 let lines = self.lines(&w, &s, &computing, &at);
-                self.step(went, "computed", value_of(&f.shown).into_iter().chain([("inputs", J::Arr(vec![])), UNLISTED]).collect(), &w, &at, lines);
+                self.step(went, "computed", value_of(&f.shown).into_iter().chain([("inputs", J::Arr(vec![])), how]).collect(), &w, &at, lines);
                 return Ok(Turn::End);
             }
         }
