@@ -119,6 +119,15 @@ checking too.
 
 ### Where it stops
 
+- **A long calculation with no system call in it makes `explain` slow**, whether it ends at the failing assert or
+  at a write that `explain` has to find. retrace finds a place in the run by single steps from the last system call
+  before it. Where such a calculation ends at the assert, the 60 seconds of `retrace test` are used up after about
+  10 million instructions, roughly half a millisecond of a tight loop run natively (without optimisation), and it
+  says `no explanation within 60 s`. A simulation, a hash over much data or the parsing of a large text can be
+  enough. Set `RETRACE_EXPLAIN_SECS` higher, or give the test a smaller input, so that it calculates less. A
+  panic's position in `retrace debug` is found the same way, so it is slow there too.
+- **A whole `Vec`, struct, tuple or enum is not followed.** `explain` and `retrace test` print both sides and the
+  address. Follow one element by hand, with `x` and `last-write`.
 - **Why a value was chosen is not followed**: a comparison, a `match`, an index. A value picked by an `if` can also
   be called a constant in the code of the function that picked it.
 - **After a long loop a list can look complete and not be:** `computed from 179 values` for a loop over 1,000 words,
@@ -126,15 +135,17 @@ checking too.
 - **A long calculation ends at `it was computed in too many steps`.** In a test program, an FNV hash over 2,500
   bytes was followed and one over 3,000 was not (without optimisation); optimised, the line was still named for
   40,000 bytes and not for 200,000. Checksums made of two sums (Adler, Fletcher) over a long text can end there too.
-- **A long computation also takes long to explain.** An ordinary failing test takes 1 to 4 seconds. A value
-  computed from thousands of numbers takes up to about half a minute; `explain` can then end with `it was computed
-  in too many steps`, and names the function and a line near the computation where it can. A hand-written parser
-  over a file of about 50 KB (some 8,500 numbers), in an optimised program, takes up to about two minutes and 0.7
-  GB of memory. Where a loop also shifts each number (`t * 31 + (x >> 4)`), 2,000 numbers without optimisation take
-  45 to 55 seconds and end with `it was computed in too many steps`. Without optimisation, a sum over 500 atomics
-  in a `static` array ends there too, so the numbers behind it aren't named; 300 were followed, and 2,000 in an
-  optimised program. `retrace test` ends `explain` after 60 seconds (`RETRACE_EXPLAIN_SECS` changes that), and the
-  test's own result stays. Started by hand, it has no limit.
+- **A long computation also takes long to explain.** A failing test that compares a number or a string and doesn't
+  calculate for long usually takes a few seconds. A value computed from a few thousand numbers takes up to about
+  half a minute; `explain` can then end with `it was computed in too many steps`, and names the function and a line
+  near the computation where it can. Some shapes take minutes: a hash over 20,000 numbers in an optimised program,
+  compared as fewer bits than it has, takes 2 min 40 s and 0.9 GB. A hand-written parser over a file of about 50 KB
+  (some 8,500 numbers), in an optimised program, takes up to about two minutes and 0.7 GB of memory. Where a loop
+  also shifts each number (`t * 31 + (x >> 4)`), 2,000 numbers without optimisation take 45 to 55 seconds and 5,000
+  almost 3 minutes, and both end with `it was computed in too many steps`. Without optimisation, a sum over 500
+  atomics in a `static` array ends there too, so the numbers behind it aren't named; 300 were followed, and 2,000
+  in an optimised program. `retrace test` ends `explain` after 60 seconds (`RETRACE_EXPLAIN_SECS` changes that),
+  and the test's own result stays. Started by hand, it has no limit.
 - In an optimised build a loop that the compiler turned into vector instructions, such as an XOR or a sum over a few
   words, ends at `it came from an instruction retrace does not follow`.
 - Of a number that came in a register with others, `explain` can stop where it was taken out.
