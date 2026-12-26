@@ -126,8 +126,8 @@ fn a_counted_number_that_was_written_as_text_ends_at_the_table_of_digits() {
 #[test]
 fn a_store_beside_the_number_is_passed_by_on_the_way_from_its_text() {
     let (said, named, origin) = explained("lane");
-    assert_eq!(named, marker_lines(&["LANETEXT", "LANETEXT"]), "{said:#?}");
-    assert!(said.iter().any(|l| l == "retrace:   49 is a constant in the code of unfollowed::main"), "{said:#?}");
+    assert_eq!(named, marker_lines(&["LANETEXT", "LANETEXT", "LANEFROM"]), "{said:#?}");
+    assert!(said.iter().any(|l| l.starts_with("retrace:   49 is a constant in the code of unfollowed::main at ")), "{said:#?}");
     assert_eq!(origin["steps"].as_array().unwrap().iter().map(|s| (s["kind"].as_str().unwrap(), s["value"].as_str().unwrap())).collect::<Vec<_>>(),
                [("formatted", "49"), ("constant", "49")], "{origin}");
 }
@@ -242,8 +242,9 @@ fn named_by_build(mode: &str, plain: &[&str], optimised: &[&str]) -> [(Vec<Strin
 /// Before, the second line was `computed in unfollowed::widened at unfollowed.rs:WIDENED`; of a number below zero, in both builds, so was the third.
 #[test]
 fn a_number_that_was_widened_was_not_computed_there() {
-    named_by_build("widened", &["SUMMED"], &["SUMMED"]);
-    named_by_build("signed", &["TAKEN"], &["TAKEN"]);
+    // Without optimisation the 0 that the sum began with is listed with the line that wrote it.
+    named_by_build("widened", &["SUMMED", "ZEROSUM"], &["SUMMED"]);
+    named_by_build("signed", &["TAKEN", "ZERODIFF"], &["TAKEN"]);
     // A field that was loaded and widened. The build without optimisation names the read at WIDER, and always did.
     let (said, named, _) = explained_in(retrace_guest::UNFOLLOWED_O, "field");
     assert_eq!(named, [vec![assert_line("field")], marker_lines(&["FIELD", "FIELD"])].concat(), "{said:#?}");

@@ -189,15 +189,27 @@ impl Answer {
 
     /// That the last step is of `kind` and in `function`, with `read_in`, where it is given, as the function that read it there; and that the text says `line`,
     /// once, with the function that read it, which is where the step is, under it.
-    fn is_in_the_code_of(&self, kind: &str, function: &str, read_in: Option<&str>, line: &str) {
+    fn is_in_the_code_of(&self, kind: &str, function: &str, read_in: Option<&str>, line: &str) { self.is_in_the_code_at(kind, function, read_in, line, None) }
+
+    /// The same, where the sentence names the line that wrote the constant: `at` is its file and the marker there.
+    fn is_in_the_code_at(&self, kind: &str, function: &str, read_in: Option<&str>, line: &str, at: Option<(&str, &str)>) {
         let step = self.op["origin"]["steps"].as_array().and_then(|s| s.last()).unwrap_or_else(|| panic!("no step:\n{}", self.text()));
         assert_eq!((step["kind"].as_str(), step["function"].as_str(), step["read_in"].as_str()), (Some(kind), Some(function), read_in), "{step}");
-        assert_eq!(step["lines"], serde_json::json!([]), "no line of the program's made it: {step}");
-        let at: Vec<usize> = (0..self.text.len()).filter(|&i| self.text[i] == line).collect();
+        let marked = at.map(|(file, marker)| (file, marker_line(file, marker)));
+        let lines: Vec<u64> = step["lines"].as_array().unwrap().iter().map(|l| l["line"].as_u64().unwrap()).collect();
+        assert_eq!(lines, marked.map(|(_, n)| n).into_iter().collect::<Vec<_>>(), "the line that wrote it, or none: {step}");
+        let is = |said: &str| marked.map_or(said == line, |(file, n)| said.starts_with(&format!("{line} at ")) && said.ends_with(&format!("{file}:{n}")));
+        let at: Vec<usize> = (0..self.text.len()).filter(|&i| is(&self.text[i])).collect();
         let &[at] = at.as_slice() else { panic!("{line:?} once:\n{}", self.text()) };
         let (n, k, reader) = (&step["position"][0], &step["position"][1], read_in.unwrap_or(function));
         assert_eq!(self.text[at + 1], format!("retrace:     in {reader} on thread 0, ({n}, {k})"), "{}", self.text());
     }
+}
+
+/// That a line of the answer says of a constant in cuts.rs' `function` the line that wrote it, at `marker`.
+fn constant_at(a: &Answer, function: &str, marker: &str) {
+    let (said, line) = (format!("a constant in the code of cuts::{function} at "), format!("{CUTS}:{}", marker_line(CUTS, marker)));
+    assert!(a.text.iter().any(|l| l.contains(&said) && l.ends_with(&line)), "{said}{line}:\n{}", a.text());
 }
 
 /// A statement of the answer: how it starts, and the line it names, by its file and the marker there, where it names one.
@@ -379,7 +391,7 @@ fn a_member_of_a_bitfield_is_followed_without_those_beside_it() {
     for (build, program) in BOTH {
         let Some(a) = explained(program, "kind") else { return };
         assert_eq!(a.steps(), ["constant 5"], "{build}: {}", a.text());
-        a.is_in_the_code_of("constant", "_kind_of", None, "retrace:   5 may be bits 4 to 11 of a longer value, a constant in the code of _kind_of");
+        a.is_in_the_code_at("constant", "_kind_of", None, "retrace:   5 may be bits 4 to 11 of a longer value, a constant in the code of _kind_of", Some((C, "KIND")));
         let step = &a.op["origin"]["steps"][0];
         assert_eq!((&step["of"], &step["bits"]), (&json!({"size": 4}), &json!([4, 11])), "{build}: {step}");
     }
@@ -389,7 +401,7 @@ fn a_member_of_a_bitfield_is_followed_without_those_beside_it() {
 /// member was taken out of it, which is said, and its last write is the one that made its bits, and not the later one that read them there and put them back.
 #[test]
 fn a_member_of_a_bitfield_that_was_in_memory_is_followed_to_the_write_of_its_own_bits() {
-    says_of_a_member("crossed", "172113", &[("5 is bits 4 to 11 of a longer value", Some((C, "KINDIN"))), ("last write: _fill", Some((C, "FILLKIND"))), ("5 may be bits 4 to 11 of a longer value, a constant in the code of _fill", None)]);
+    says_of_a_member("crossed", "172113", &[("5 is bits 4 to 11 of a longer value", Some((C, "KINDIN"))), ("last write: _fill", Some((C, "FILLKIND"))), ("5 may be bits 4 to 11 of a longer value, a constant in the code of _fill", Some((C, "FILLKIND")))]);
 }
 
 /// A number that C takes the lowest bits off: the line that took them is said, and the number is followed, which another line made.
@@ -408,7 +420,7 @@ fn a_field_is_not_made_of_the_field_beside_it_in_a_register() {
     for (build, program) in BOTH {
         let Some(a) = explained(program, "status") else { return };
         assert_eq!(a.steps(), ["constant 500"], "{build}: {}", a.text());
-        a.is_in_the_code_of("constant", "fields::status", None, "retrace:   500 is a constant in the code of fields::status");
+        a.is_in_the_code_at("constant", "fields::status", None, "retrace:   500 is a constant in the code of fields::status", (build == "debug").then_some((RS, "STATUSCODE")));
     }
 }
 
@@ -517,7 +529,7 @@ fn a_member_that_was_set_in_its_place_is_the_number_the_program_has() {
 /// followed through the copy to its own write, and so is what is a number of its own there.
 #[test]
 fn a_member_of_a_bitfield_in_a_block_that_was_copied_is_followed_to_its_own_write() {
-    says_of_a_member("block", "172113", &[("6 was computed from 5, bits 4 to 11 of a longer value,", Some((C, "COPIEDKIND"))), ("last write: _fill", Some((C, "FILLKIND"))), ("5 may be bits 4 to 11 of a longer value, a constant in the code of _fill", None)]);
+    says_of_a_member("block", "172113", &[("6 was computed from 5, bits 4 to 11 of a longer value,", Some((C, "COPIEDKIND"))), ("last write: _fill", Some((C, "FILLKIND"))), ("5 may be bits 4 to 11 of a longer value, a constant in the code of _fill", Some((C, "FILLKIND")))]);
     for (build, program) in BOTH {
         let Some(a) = explained(program, "rest") else { return };
         assert_eq!(a.steps()[0], "computed 10 from 9", "{build}: {}", a.text());
@@ -588,7 +600,8 @@ fn a_field_of_a_constant_is_no_part_of_a_word_that_the_program_has() {
             for (input, value) in all.iter().zip(inputs) {
                 assert_eq!((&input["of"], &input["bits"]), (&Value::Null, &Value::Null), "{mode} {build}: {input}");
                 let said = format!("retrace:     {value}, a constant in the code of fields::main");
-                assert_eq!(a.text.iter().filter(|l| **l == said).count(), 1, "{mode} {build}: {said}: {}", a.text());
+                let line = format!("{RS}:{}", marker_line(RS, "MAJORMADE"));
+                assert_eq!(a.text.iter().filter(|l| l.starts_with(&format!("{said} at ")) && l.ends_with(&line)).count(), 1, "{mode} {build}: {said} at {line}: {}", a.text());
             }
         }
     }
@@ -676,11 +689,11 @@ fn a_byte_that_was_put_in_a_word_four_times_is_that_byte() {
 /// The last of four bytes is a constant that an instruction set in its place. Optimised, that is an `orr` of 0xff000000, a number that the program doesn't have.
 #[test]
 fn a_byte_that_the_code_set_beside_computed_ones_is_the_codes() {
-    for (program, said) in [(retrace_guest::FIELDS, "255 is a constant in the code of fields::opaque"), (retrace_guest::FIELDS_O, "255 may be bits 24 to 31 of a longer value, a constant in the code of fields::opaque")] {
+    for (program, said, at) in [(retrace_guest::FIELDS, "255 is a constant in the code of fields::opaque", Some((RS, "OPAQUEFULL"))), (retrace_guest::FIELDS_O, "255 may be bits 24 to 31 of a longer value, a constant in the code of fields::opaque", None)] {
         let Some(a) = explained(program, "alpha") else { return };
         a.never_has("4278190080", "alpha");
         assert_eq!(a.steps(), ["constant 255"], "{}", a.text());
-        a.is_in_the_code_of("constant", "fields::opaque", None, &format!("retrace:   {said}"));
+        a.is_in_the_code_at("constant", "fields::opaque", None, &format!("retrace:   {said}"), at);
     }
 }
 
@@ -691,13 +704,16 @@ fn the_upper_part_of_a_number_is_taken_out_of_it_at_its_own_line() {
     // 0x336699 is a number here, and can as well be the four bytes 0x99, 0x66, 0x33 and 0, which a build has as the same constant. So the number is lost, and the line is not.
     for (build, program) in BOTH {
         let Some(a) = explained(program, "red") else { return };
-        ends_with(&a, &format!("red {build}"), &[("51 is bits 16 to 23 of a longer value", Some((RS, "RED"))), ("last write: fields::main", Some((RS, "REDFROM"))), ("51 may be bits 16 to 23 of a longer value, a constant in the code of fields::main", None)]);
+        ends_with(&a, &format!("red {build}"), &[("51 is bits 16 to 23 of a longer value", Some((RS, "RED"))), ("last write: fields::main", Some((RS, "REDFROM"))), ("51 may be bits 16 to 23 of a longer value, a constant in the code of fields::main", (build == "debug").then_some((RS, "REDFROM")))]);
     }
     // The same of 7 << 32 | 9 and the two numbers 9 and 7.
-    says("tall", &[("7 is bits 32 to 63 of a longer value", Some((RS, "TALL"))), ("last write: fields::main", Some((RS, "TALLFROM"))), ("7 may be bits 32 to 63 of a longer value, a constant in the code of fields::main", None)]);
+    for (build, program) in BOTH {
+        let Some(a) = explained(program, "tall") else { return };
+        ends_with(&a, &format!("tall {build}"), &[("7 is bits 32 to 63 of a longer value", Some((RS, "TALL"))), ("last write: fields::main", Some((RS, "TALLFROM"))), ("7 may be bits 32 to 63 of a longer value, a constant in the code of fields::main", (build == "debug").then_some((RS, "TALLFROM")))]);
+    }
     let [divided, shifted] = [retrace_guest::FIELDS, retrace_guest::FIELDS_O].map(|program| explained(program, "hundreds"));
     let (Some(divided), Some(shifted)) = (divided, shifted) else { return };
-    ends_with(&divided, "debug", &[("1 was computed from 500", Some((RS, "HUNDREDS"))), ("last write: fields::main", Some((RS, "HUNDREDSFROM"))), ("500 is a constant in the code of fields::main", None)]);
+    ends_with(&divided, "debug", &[("1 was computed from 500", Some((RS, "HUNDREDS"))), ("last write: fields::main", Some((RS, "HUNDREDSFROM"))), ("500 is a constant in the code of fields::main", Some((RS, "HUNDREDSFROM")))]);
     ends_with(&shifted, "optimised", &[("1 is bits 8 to 31 of a longer value", Some((RS, "HUNDREDS"))), ("last write: fields::main", Some((RS, "HUNDREDSFROM"))), ("1 may be bits 8 to 31 of a longer value, a constant in the code of fields::main", None)]);
 }
 
@@ -705,7 +721,10 @@ fn the_upper_part_of_a_number_is_taken_out_of_it_at_its_own_line() {
 /// field changed, by bits and by whole bytes. Optimised, a load of the one byte takes nothing out of the word.
 #[test]
 fn a_field_that_is_packed_by_hand_was_written_by_its_own_setter() {
-    says("packed", &[("last write: fields::Packed::set_kind", Some((RS, "SETKIND"))), ("5 is a constant in the code of fields::main", None)]);
+    for (build, program) in BOTH {
+        let Some(a) = explained(program, "packed") else { return };
+        ends_with(&a, &format!("packed {build}"), &[("last write: fields::Packed::set_kind", Some((RS, "SETKIND"))), ("5 is a constant in the code of fields::main", (build == "debug").then_some((RS, "PACKEDMADE")))]);
+    }
     says("tinted", &[("last write: fields::Packed::set_green", Some((RS, "SETGREEN"))), ("6 is a constant in the code of fields::main", None)]);
     let Some(a) = explained(retrace_guest::FIELDS, "packed") else { return };
     assert_eq!((a.steps(), a.lines_of_steps()[0].clone()), (vec!["part 5".into(), "constant 5".into()], vec![marker_line(RS, "GETKIND")]), "{}", a.text());
@@ -732,7 +751,7 @@ fn two_members_of_a_word_that_are_added_are_two_inputs() {
 fn a_change_of_the_other_bits_of_a_number_is_not_named() {
     // The type of the bit is in the debug info of the optimised build alone, and says that the byte has no sign.
     let changed = |byte| [(byte, Some((RS, "LASTBIT"))), ("last write: fields::main", Some((RS, "FLIPCOPY")))];
-    let from: [&[Said]; 2] = [&[("last write: fields::main", Some((RS, "FLIPPEDFROM"))), ("1 is bit 0 of 255, a constant in the code of fields::main", None)],
+    let from: [&[Said]; 2] = [&[("last write: fields::main", Some((RS, "FLIPPEDFROM"))), ("1 is bit 0 of 255, a constant in the code of fields::main", Some((RS, "FLIPPEDFROM")))],
                               &[("1 may be bit 8 of a longer value, a constant in the code of fields::main", None)]];
     for ((build, program), from) in BOTH.into_iter().zip(from) {
         let Some(a) = explained(program, "flipped") else { return };
@@ -742,7 +761,7 @@ fn a_change_of_the_other_bits_of_a_number_is_not_named() {
         let mut said = [&changed(of)[..], from].concat();
         // So is the 255 that main wrote, in the debug build.
         let open = "1 may be bit 0 of a longer value, a constant in the code of fields::main";
-        if build == "debug" && a.text().contains(open) { *said.last_mut().unwrap() = (open, None); }
+        if build == "debug" && a.text().contains(open) { *said.last_mut().unwrap() = (open, Some((RS, "FLIPPEDFROM"))); }
         ends_with(&a, build, &said);
     }
 }
@@ -753,7 +772,9 @@ fn a_number_that_was_copied_in_a_block_of_the_code_is_said_to_be_in_one() {
     for ((build, program), last) in BOTH.into_iter().zip(["71234 is a constant in the code of fields::main", "71234 is in a block of constants in the code of fields::main"]) {
         let Some(a) = explained(program, "words") else { return };
         assert_eq!(a.steps(), ["computed 71235 from 71234", "constant 71234"], "{build}: {}", a.text());
-        assert!(a.text.iter().any(|l| l == &format!("retrace:   {last}")), "{build}: {}", a.text());
+        // Without optimisation the number is written by itself, and its line is said.
+        let (said, line) = (format!("retrace:   {last}"), format!("{RS}:{}", marker_line(RS, "WORDS")));
+        assert!(a.text.iter().any(|l| if build == "debug" { l.starts_with(&format!("{said} at ")) && l.ends_with(&line) } else { *l == said }), "{build}: {}", a.text());
         assert_eq!(a.op["origin"]["steps"][1]["block"], if build == "debug" { Value::Null } else { Value::Bool(true) }, "{build}: {}", a.op);
     }
 }
@@ -761,7 +782,10 @@ fn a_number_that_was_copied_in_a_block_of_the_code_is_said_to_be_in_one() {
 /// Three times a number is it and twice it, of one register: one input, of which all the bits were used up to the ones that are followed.
 #[test]
 fn a_byte_of_a_number_that_was_read_twice_has_one_input() {
-    says("thrice", &[("11 was computed from 1000", Some((RS, "THRICE"))), ("last write: fields::main", Some((RS, "THRICEFROM"))), ("1000 is a constant in the code of fields::main", None)]);
+    for (build, program) in BOTH {
+        let Some(a) = explained(program, "thrice") else { return };
+        ends_with(&a, &format!("thrice {build}"), &[("11 was computed from 1000", Some((RS, "THRICE"))), ("last write: fields::main", Some((RS, "THRICEFROM"))), ("1000 is a constant in the code of fields::main", (build == "debug").then_some((RS, "THRICEFROM")))]);
+    }
 }
 
 /// The remainder by 8 of a number below 0 is made of all of it. Optimised, the last three bits are taken of it and of what it negates to, and its sign says which.
@@ -772,7 +796,7 @@ fn a_remainder_of_a_negative_number_is_no_part_of_it() {
         let made = if build == "debug" { "-1 was computed from -1888569993" } else { "-1 was computed from -1888569993 (2406397303 as u32)" };
         // The division of the debug build tells the sign, and what the optimised one has in its place does not.
         let constant = if build == "debug" { "-1888569993 is a constant in the code of fields::main" } else { "-1888569993 (2406397303 as u32) is a constant in the code of fields::main" };
-        ends_with(&a, build, &[(made, Some((RS, "MODULO"))), ("last write: fields::main", Some((RS, "MODULOFROM"))), (constant, None)]);
+        ends_with(&a, build, &[(made, Some((RS, "MODULO"))), ("last write: fields::main", Some((RS, "MODULOFROM"))), (constant, (build == "debug").then_some((RS, "MODULOFROM")))]);
     }
 }
 
@@ -1771,6 +1795,7 @@ fn a_sum_before_a_system_call_is_asked_what_it_made() {
         let Some(a) = explained(program, "heldread") else { return };
         assert!(a.text().contains("61 may be the low byte of ") && !a.text().contains("429496734269"), "{build}: {}", a.text());
         assert!(build != "debug" || a.text().contains("61 may be the low byte of a longer value, a constant in the code of cuts::main"), "{}", a.text());
+        if build == "debug" { constant_at(&a, "main", "HELDFROM"); }
     }
 }
 
@@ -2208,6 +2233,7 @@ fn a_sum_that_is_too_long_for_its_member_was_cut_by_the_line_that_put_it_there()
         assert!(!a.text().contains("30064841073"), "{build}: {}", a.text());
         // Optimised, the two are one constant of the code's, 6 << 32 | 70001, which is no number of the program's either. In the debug build it is 70001, which could be two numbers of 2 bytes.
         assert!(a.text().contains("4465 may be the low 2 bytes of a longer value, a constant in the code of cuts::main") && !a.text().contains("25769873777"), "{build}: {}", a.text());
+        if debug { constant_at(&a, "main", "HILOWFROM"); }
         if !debug { assert!(a.lines_claimed().contains(&line("HILOW")), "{}", a.text()); }
         // The debug build has the 456 in a register of its own.
         let Some(a) = explained(program, "dayput") else { return };
@@ -3779,7 +3805,9 @@ fn a_mask_in_c_after_a_system_call_has_its_line() {
         if mode == "c_bare0" {
             let others = a.text.iter().filter(|l| l.contains("cuts_c.c:") && !l.starts_with("retrace:   copied by ")).any(|l| !l.trim_end_matches(':').ends_with(&format!("cuts_c.c:{cut}")));
             let of = a.text().contains("232 is the low byte of 1000") || a.text().contains("232 may be the low byte of a longer value, a constant in the code of cuts::main");
-            assert!(of && !others && a.lines_about("232").is_empty(), "{}", a.text());
+            // The 1000 that Rust wrote for it has its line, without optimisation. No other line is said of the 232.
+            let written: Vec<u64> = (program == BOTH_CUTS[0].1).then(|| marker_line(CUTS, "BAREFROM")).into_iter().collect();
+            assert!(of && !others && a.lines_about("232") == written, "{}", a.text());
             continue;
         }
         assert!(a.lines_of("c/cuts_c.c").contains(&cut), "{mode}: {}", a.text());
@@ -4215,22 +4243,24 @@ fn a_number_of_a_text_in_the_code_is_listed_in_a_build_without_optimisation() {
     let computed = |value: &str, at: &str| format!("{value} was computed at {at}");
     for (mode, listed, optimised) in [
         ("version", "768 was computed from 2 values at MAJOR:\n3, the value the assert expected, parsed from the text \"3\" (1 byte at 0x)\n0, bits 8 to 31 of 7, parsed from the text \"7\" (1 byte at 0x)".to_string(), computed("768", "MAJOR")),
-        ("hours", "754 was computed from 3 values at SUM:\n12, parsed from the text \"12\" (2 bytes at 0x)\n34, parsed from the text \"34\" (2 bytes at 0x)\n60, a constant in the code of parsed::clock".to_string(), computed("754", "SUM")),
-        ("dozen", "96 was computed from 2 values at EIGHTFOLD:\n12, parsed from the text \"12\" (2 bytes at 0x)\n8, a constant in the code of parsed::eightfold".to_string(), computed("96", "EIGHTFOLD")),
+        ("hours", "754 was computed from 3 values at SUM:\n12, parsed from the text \"12\" (2 bytes at 0x)\n34, parsed from the text \"34\" (2 bytes at 0x)\n60, a constant in the code of parsed::clock at CLOCK".to_string(), computed("754", "SUM")),
+        ("dozen", "96 was computed from 2 values at EIGHTFOLD:\n12, parsed from the text \"12\" (2 bytes at 0x)\n8, a constant in the code of parsed::eightfold at EIGHTFOLD".to_string(), computed("96", "EIGHTFOLD")),
         ("color", "31 was computed from numbers in a text of the code at HEX".to_string(), computed("31", "HEX")),
         ("sum", computed("15", "THREEFOLD"), computed("15", "THREEFOLD")),
     ] { reads(&[mode], [&listed, &optimised]); }
     // A letter that a function was given is no text, and the list is where the wrong 25 shows.
     let Some(a) = explained_of(retrace_guest::PARSED, &["letter"]) else { return };
     let of = |n: u32, function: &str| format!("{n}, a constant in the code of parsed::{function}");
-    assert_eq!(made(&a), format!("99 was computed from 3 values at LETTER:\n{}\n{}\n{}", of(121, "main"), of(3, "main"), of(25, "letter")), "{}", a.text());
+    // Where the instruction holds the number, the line that wrote it follows.
+    let at = |n: u32, function: &str, line: &str| format!("{} at {line}", of(n, function));
+    assert_eq!(made(&a), format!("99 was computed from 3 values at LETTER:\n{}\n{}\n{}", of(121, "main"), of(3, "main"), at(25, "letter", "LETTER")), "{}", a.text());
     // And 50 less 48 is no digit of one.
     let Some(a) = explained_of(retrace_guest::PARSED, &["less"]) else { return };
-    assert_eq!(made(&a), format!("2 was computed from 2 values at LESS:\n{}\n{}", of(50, "main"), of(48, "main")), "{}", a.text());
+    assert_eq!(made(&a), format!("2 was computed from 2 values at LESS:\n{}\n{}", at(50, "main", "LESSFROM"), at(48, "main", "LESSFROM")), "{}", a.text());
     // What chose an entry is said of such a number too.
     let entry = |n: u32| format!("{n}, an entry of a table in the code of parsed::plan, chosen by 1, parsed from the text \"1\" (1 byte at 0x)");
     let Some(a) = explained_of(retrace_guest::PARSED, &["plan"]) else { return };
-    assert_eq!(made(&a), format!("298 was computed from 3 values at PLAN:\n{}\n{}\n4, a constant in the code of parsed::main", entry(250), entry(12)), "{}", a.text());
+    assert_eq!(made(&a), format!("298 was computed from 3 values at PLAN:\n{}\n{}\n4, a constant in the code of parsed::main at PLANFOUR", entry(250), entry(12)), "{}", a.text());
 }
 
 /// A shift to the left that pushes bits out of its register had all of the number, and so had a product in fewer bits than the register has. Where the register still had them, and
@@ -4506,9 +4536,9 @@ fn the_line_of_a_cut_is_said_where_a_function_that_was_given_the_number_whole_ma
 /// What a number of the code's own text was divided by is listed beside it, and so is what was shifted by such a number.
 #[test]
 fn a_number_of_the_codes_text_is_listed_with_what_it_was_divided_by() {
-    let listed = "12 was computed from 2 values at SEVENTH:\n84, parsed from the text \"84\" (2 bytes at 0x)\n7, a constant in the code of parsed::seventh";
+    let listed = "12 was computed from 2 values at SEVENTH:\n84, parsed from the text \"84\" (2 bytes at 0x)\n7, a constant in the code of parsed::seventh at SEVENTH";
     reads(&["seventh"], [listed, "12 was computed from numbers in a text of the code at SEVENTH"]);
-    let shifted = "8 was computed from 2 values at SHIFTED:\n3, parsed from the text \"3\" (1 byte at 0x)\n1, a constant in the code of parsed::main";
+    let shifted = "8 was computed from 2 values at SHIFTED:\n3, parsed from the text \"3\" (1 byte at 0x)\n1, a constant in the code of parsed::main at ONEFROM";
     reads(&["shifted"], [shifted, "8 was computed from numbers in a text of the code at SHIFTED"]);
 }
 
@@ -4589,6 +4619,7 @@ fn a_line_does_not_name_a_constant_that_can_be_two_numbers() {
             // Optimised, rustc 1.95 keeps the word in a register over the system call of the other two, and it is not followed there. Not so rustc 1.100, which has the line.
             if build == "optimised" && mode != "constsecondnow" { continue; }
             assert!(a.text().contains(last), "{mode} {build}: {}", a.text());
+            if build == "debug" { constant_at(&a, "main", if mode == "constupper" { "UPPERFROM" } else { "SECONDFROM" }); }
             // The debug build has a pair in two registers.
             if build == "debug" && marker == "SECOND" { continue; }
             assert_eq!(a.line_said("100 is bits 32 to 63 of a longer value at "), marker_line(CUTS, marker), "{mode} {build}: {}", a.text());
@@ -4614,6 +4645,9 @@ fn a_part_of_a_constant_does_not_name_all_of_it() {
             let said = [format!("{part} may be {place} a longer value, {last}"), format!("{part} is {last}")];
             assert!(a.text().contains(&said[0]) || build == "debug" && a.text().contains(&said[1]), "{mode} {build}: {}", a.text());
             assert!(!a.text().contains(all), "{mode} {build}: {}", a.text());
+            // Where the debug build stores the members by themselves, each has the line that wrote it.
+            let written = match mode { "constend" => Some("ENDFROM"), "constred" | "constgreen" => Some("COLOURFROM"), _ => None };
+            if let Some(marker) = written.filter(|_| build == "debug") { constant_at(&a, "main", marker); }
         }
     }
 }
@@ -5371,13 +5405,16 @@ fn the_most_that_fits_is_not_said_to_be_a_constant() {
     }
     let Some(a) = explained(debug, "fullest") else { return };
     assert!(a.text().contains("255 is a constant in the code of cuts::fullest"), "{}", a.text());
+    constant_at(&a, "fullest", "FULLEST");
 }
 
 /// A 0 that is the upper half of a number of the code's stands where that number is made, and not in the function that read it out of the struct.
 #[test]
 fn a_zero_above_a_number_of_the_codes_is_in_the_function_that_has_the_number() {
     let Some(a) = explained(BOTH_CUTS[0].1, "oneword") else { return };
-    assert!(a.text().contains("retrace:   0 is a constant in the code of cuts::in_one_word\nretrace:     in cuts::in_one_word on thread 0, "), "{}", a.text());
+    let line = format!("{CUTS}:{}", marker_line(CUTS, "INONEWORD"));
+    let at = a.text.iter().position(|l| l.starts_with("retrace:   0 is a constant in the code of cuts::in_one_word at ") && l.ends_with(&line));
+    assert!(at.is_some_and(|i| a.text[i + 1].starts_with("retrace:     in cuts::in_one_word on thread 0, ")), "{line}: {}", a.text());
 }
 
 /// What sscanf read out of a text is no constant, whether the two numbers are named or not.

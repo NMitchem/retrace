@@ -899,10 +899,10 @@ fn main() {
         "color" => check(hex(black_box("1f")), 5),
         "sum" => check(crossfoot(black_box("05")), 5),
         "letter" => check(letter(b'y', 3).into(), 98),
-        "less" => check(less(black_box(50), black_box(48)), 5),
-        "plan" => check(plan(black_box("1"), 4), 5),
+        "less" => check(less(black_box(50), black_box(48)), 5), // LESSFROM
+        "plan" => check(plan(black_box("1"), 4), 5), // PLANFOUR
         "dozen" => check(eightfold(black_box("12")), 5),
-        "shifted" => check(shifted(black_box("3"), &black_box(1)), 5),
+        "shifted" => check(shifted(black_box("3"), &black_box(1)), 5), // ONEFROM
         "seventh" => check(seventh(black_box("84")), 5),
         mode => panic!("no such mode: {mode}"),
     }

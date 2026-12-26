@@ -70,7 +70,7 @@ fn serve_relay(l: TcpListener, upstream: u16) {
 
 fn serve_table(l: TcpListener) {
     let (mut s, _) = l.accept().unwrap();
-    let n = std::hint::black_box(7u32);
+    let n = std::hint::black_box(7u32); // TABLESEVEN
     let text = format!("{}", n); // FORMAT
     s.write_all(text.as_bytes()).unwrap(); // SEND
 }
@@ -300,7 +300,7 @@ fn main() {
         _ => {}
     }
     if mode == "digit" {
-        let n = std::hint::black_box(107u32);
+        let n = std::hint::black_box(107u32); // DIGITFROM
         let text = format!("{}", n); // DIGITTEXT
         let last = text.as_bytes()[2];
         assert_eq!(last, b'3', "the last digit");

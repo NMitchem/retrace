@@ -71,7 +71,7 @@ struct Status { code: u16, level: u8, kind: u8 }
 #[inline(never)]
 fn status(from: &Status) -> Status {
     let level = from.level + 1; // LEVEL
-    Status { code: 500, level, kind: 0 }
+    Status { code: 500, level, kind: 0 } // STATUSCODE
 } // STATED
 
 struct Date { year: u16, month: u8, day: u8 }
@@ -221,7 +221,7 @@ fn brighter(p: [u8; 4]) -> u8 {
 #[inline(never)]
 fn opaque(v: &u8) -> [u8; 4] {
     let g = *v + 1;
-    [g, g, g, 255]
+    [g, g, g, 255] // OPAQUEFULL
 }
 
 #[inline(never)]
@@ -473,7 +473,7 @@ fn main() {
         "major" | "minor" => {
             pause();
             // Through a pointer, so that the optimiser does not know the sums.
-            let v = black_box(black_box(both as fn(Version, Version) -> Version)(Version { major: 4, minor: 11, patch: 0 }, Version { major: 1, minor: 2, patch: 0 }));
+            let v = black_box(black_box(both as fn(Version, Version) -> Version)(Version { major: 4, minor: 11, patch: 0 }, Version { major: 1, minor: 2, patch: 0 })); // MAJORMADE
             if mode == "major" { assert_eq!(v.major, 6, "the major version, beside {}", v.minor); }
             assert_eq!(v.minor, 12, "the minor version, beside {} and {}", v.major, v.patch);
         }
@@ -520,7 +520,7 @@ fn main() {
             assert_eq!(tall(black_box(&n)), 9, "the upper half");
         }
         "packed" => {
-            let (version, kind, length, mut h) = (black_box(1u32), black_box(5u32), black_box(40u32) + 2, black_box(Packed(0)));
+            let (version, kind, length, mut h) = (black_box(1u32), black_box(5u32), black_box(40u32) + 2, black_box(Packed(0))); // PACKEDMADE
             h.set_version(black_box(&version));
             h.set_kind(black_box(&kind));
             h.set_length(black_box(&length));

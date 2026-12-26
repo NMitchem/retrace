@@ -268,18 +268,24 @@ fn explain_crosses_the_connection_to_a_copy() {
     let _ = std::fs::remove_file(&trace);
 }
 
-/// The server's field was set from a constant in `serve_copy`, and the answer says so and names no line for it: the debug info has none of its own for the
-/// instruction that makes a constant. `computed` in the JSON keeps its fields and the text has no `computed` line, since the store is in that function too.
+/// The server's field was set from a constant in `serve_copy`, and the answer says so with the line that wrote it, FIELD: without optimisation the instruction that
+/// makes the constant has that line. `computed` in the JSON has it too, and the text has a `computed at` line under the last write, which is the copy into `bytes` on the next line.
 fn is_the_fields_constant(o: &serde_json::Value, text: &str) {
     let origin = &o["panics"][0]["operand"]["origin"];
-    assert_eq!(origin["last_write"]["computed"], serde_json::json!({"file": null, "line": null}), "{o}");
-    assert!(!text.contains("retrace:     computed "), "{text}");
+    let computed = &origin["last_write"]["computed"];
+    assert_eq!(computed["line"].as_u64(), Some(source_line("rs/tcpchase.rs", "// FIELD")), "{o}");
+    assert!(computed["file"].as_str().is_some_and(|f| f.ends_with("tcpchase.rs")), "{o}");
+    let made = format!("tcpchase.rs:{}", source_line("rs/tcpchase.rs", "// FIELD"));
+    assert_eq!(text.lines().filter(|l| l.starts_with("retrace:     computed at ") && l.ends_with(&made)).count(), 1, "{made}:\n{text}");
+    assert_eq!(text.lines().filter(|l| l.starts_with("retrace:     computed ")).count(), 1, "one computed line:\n{text}");
     let [step] = origin["steps"].as_array().unwrap().as_slice() else { panic!("one step: {o}") };
     let value = 0x1122_3344_5566_7788u64.to_string();
     assert_eq!((step["kind"].as_str(), step["value"].as_str(), step["function"].as_str()), (Some("constant"), Some(value.as_str()), Some("tcpchase::serve_copy")), "{o}");
-    assert_eq!(step["lines"], serde_json::json!([]), "{o}");
-    let said = format!("retrace:   {value} is a constant in the code of tcpchase::serve_copy");
-    assert_eq!(text.lines().filter(|l| *l == said).count(), 1, "{said}:\n{text}");
+    let field = source_line("rs/tcpchase.rs", "// FIELD");
+    let lines: Vec<Option<u64>> = step["lines"].as_array().unwrap().iter().map(|l| l["line"].as_u64()).collect();
+    assert_eq!(lines, [Some(field)], "{o}");
+    let said = format!("retrace:   {value} is a constant in the code of tcpchase::serve_copy at ");
+    assert_eq!(text.lines().filter(|l| l.starts_with(&said) && l.ends_with(&format!("tcpchase.rs:{field}"))).count(), 1, "{said}{field}:\n{text}");
 }
 
 /// The digit `value` that the library made of a float of the program's `function`: it was computed at the program's own line `at`, and nothing is listed for it. It isn't said to be of constants, as
@@ -340,16 +346,23 @@ fn explain_follows_the_senders_copies_when_the_assert_reads_the_receive_buffer()
 
 /// The answer goes on from a table of digits to the number they spell: a `ty`, it was written as text at the line `at` of tcpchase.rs, and is a constant in
 /// the code of the program's `function`.
-fn names_the_number(o: &serde_json::Value, text: &str, (value, ty): (&str, &str), function: &str, at: u64) {
+fn names_the_number(o: &serde_json::Value, text: &str, (value, ty): (&str, &str), function: &str, at: u64, made_at: Option<&str>) {
     let origin = &o["panics"][0]["operand"]["origin"];
     let steps = origin["steps"].as_array().unwrap_or_else(|| panic!("no steps: {o}"));
     assert_eq!(steps.iter().map(|s| (s["kind"].as_str().unwrap(), s["value"].as_str().unwrap())).collect::<Vec<_>>(), [("formatted", value), ("constant", value)], "{o}");
-    assert_eq!((steps[1]["function"].as_str(), &steps[1]["lines"]), (Some(function), &serde_json::json!([])), "{o}");
+    // The line that wrote the constant, where its instruction holds it.
+    let made_at = made_at.map(|marker| source_line("rs/tcpchase.rs", marker));
+    let lines: Vec<u64> = steps[1]["lines"].as_array().unwrap().iter().map(|l| l["line"].as_u64().unwrap()).collect();
+    assert_eq!((steps[1]["function"].as_str(), lines), (Some(function), made_at.into_iter().collect()), "{o}");
     let file = steps[0]["lines"][0]["file"].as_str().unwrap();
     let line = |p: &str| text.lines().position(|l| l == p).unwrap_or_else(|| panic!("no {p:?}:\n{text}"));
     let table = line("retrace:   no earlier write to it: it holds what it held when the program started");
     let written = line(&format!("retrace:   {value} was written as text in <{ty} as core::fmt::Display>::fmt, called from {function} at {file}:{at}"));
-    let constant = line(&format!("retrace:   {value} is a constant in the code of {function}"));
+    let said = format!("retrace:   {value} is a constant in the code of {function}");
+    let constant = match made_at {
+        None => line(&said),
+        Some(n) => text.lines().position(|l| l.starts_with(&format!("{said} at ")) && l.ends_with(&format!("tcpchase.rs:{n}"))).unwrap_or_else(|| panic!("no {said:?} at {n}:\n{text}")),
+    };
     assert!(table < written && written < constant, "{text}");
     let at = steps[1]["position"].as_array().unwrap();
     assert!(text.lines().last().unwrap().ends_with(&format!("--script 'goto {} {}; bt'", at[0], at[1])), "ask: opens it there:\n{text}");
@@ -367,7 +380,7 @@ fn explain_stops_at_a_formatting_table_and_says_so() {
     assert_eq!(op["origin"]["last_write"]["found"], false, "{o}");
     assert!(text.contains("no earlier write to it: it holds what it held when the program started"), "{text}");
     assert!(text.lines().any(|l| l.starts_with("retrace:   received from sendto (133) on thread 1, (")), "{text}");
-    names_the_number(&o, &text, ("7", "u32"), "tcpchase::serve_table", source_line("rs/tcpchase.rs", "format!(\"{}\", n); // FORMAT"));
+    names_the_number(&o, &text, ("7", "u32"), "tcpchase::serve_table", source_line("rs/tcpchase.rs", "format!(\"{}\", n); // FORMAT"), Some("// TABLESEVEN"));
     let _ = std::fs::remove_file(&trace);
 }
 
@@ -391,7 +404,7 @@ fn explain_follows_a_string_through_a_message_with_a_blank_line() {
     // The blank line prints as a bare `retrace:` line, and no line of the text ends in spaces.
     assert!(text.lines().any(|l| l == "retrace:"), "{text}");
     assert!(text.lines().all(|l| l == l.trim_end()), "{text}");
-    names_the_number(&o, &text, ("3", "u64"), "tcpchase::serve_strcopy", source_line("rs/tcpchase.rs", "black_box(3u64)"));
+    names_the_number(&o, &text, ("3", "u64"), "tcpchase::serve_strcopy", source_line("rs/tcpchase.rs", "black_box(3u64)"), None);
     let _ = std::fs::remove_file(&trace);
 }
 
@@ -1027,7 +1040,7 @@ fn an_unrecorded_peer_has_no_sent() {
 #[test]
 fn explain_takes_a_digit_for_part_of_the_text_it_was_copied_from() {
     let Some((trace, o, text)) = chase("digit") else { return };
-    names_the_number(&o, &text, ("107", "u32"), "tcpchase::main", source_line("rs/tcpchase.rs", "// DIGITTEXT"));
+    names_the_number(&o, &text, ("107", "u32"), "tcpchase::main", source_line("rs/tcpchase.rs", "// DIGITTEXT"), Some("// DIGITFROM"));
     assert_eq!(o["panics"][0]["operand"]["origin"]["last_write"]["found"], false, "{o}");
     let _ = std::fs::remove_file(&trace);
 }

@@ -1713,7 +1713,7 @@ struct Shift { from: i16, by: i16 }
 #[inline(never)] fn topped(a: u8, b: u8) -> u8 { a.saturating_add(b) } // TOPPED
 #[inline(never)] fn topped16(a: u16, b: u16) -> u16 { a.saturating_add(b) } // TOPPED16
 #[inline(never)] fn topped32(a: u32, b: u32) -> u32 { a.saturating_add(b) } // TOPPED32
-#[inline(never)] fn fullest(n: u8) -> u8 { if n > 4 { 255 } else { n } }
+#[inline(never)] fn fullest(n: u8) -> u8 { if n > 4 { 255 } else { n } } // FULLEST
 #[inline(never)] fn seats(text: &str, guests: &u32) -> u32 {
     let base: u32 = text.parse().unwrap();
     base * 3 + u32::from(*guests > 4) // SEATS
@@ -2011,7 +2011,7 @@ fn main() {
             let v = black_box([700_000_000u64, 5]); pause(); let n = black_box(unsafe { if mode == "c_blocknext0" { c_blocknext0(v.as_ptr()) } else { c_blocknext2(v.as_ptr()) } }); pause();
             assert_eq!(n, 99, "the blocks"); return
         }
-        "c_bare0" | "c_bare2" => { let x = black_box(1000u32); pause(); check(unsafe { if mode == "c_bare0" { c_bare0(x) } else { c_bare2(x) } }.into(), 99); return }
+        "c_bare0" | "c_bare2" => { let x = black_box(1000u32); pause(); check(unsafe { if mode == "c_bare0" { c_bare0(x) } else { c_bare2(x) } }.into(), 99); return } // BAREFROM
         "rightcut" => { let v = black_box([270_003u64, 100_000]); pause(); check(right_cut(&v).into(), 70_003); return } // RIGHTCALL
         "lastone" => { let all = black_box(1192u64); pause(); check(lastone(*black_box(&all)).into(), 1192); return } // LASTCALL
         "rot" => { let t = black_box([rot(black_box(b'L'), black_box(3)), rot(black_box(b'M'), black_box(3))]); pause(); assert_eq!(String::from_utf8(t.to_vec()).unwrap(), "NO", "the letters"); return }
@@ -2374,7 +2374,7 @@ fn main() {
             let n = black_box(unsafe { if mode == "c_bits0" { c_bits0(&mut w, v[0], v[1]); c_bit60(black_box(&w)) } else { c_bits2(&mut w, v[0], v[1]); c_bit62(black_box(&w)) } });
             pause(); assert_eq!(n, 5, "the bits"); return
         }
-        "hilow" => { let v = black_box([70_001u32, 6]); pause(); let n = black_box(hi_low(black_box(hi_up(Pair { lo: v[0], hi: v[1] })))); pause(); assert_eq!(n, 5, "the first"); return }
+        "hilow" => { let v = black_box([70_001u32, 6]); pause(); let n = black_box(hi_low(black_box(hi_up(Pair { lo: v[0], hi: v[1] })))); pause(); assert_eq!(n, 5, "the first"); return } // HILOWFROM
         "hilong" => { let v = black_box([201u32, 6]); pause(); let n = black_box(hi_long(black_box(hi_up(Pair { lo: v[0], hi: v[1] })))); pause(); assert_eq!(n, 5, "the second"); return }
         "size10" | "size12" | "size9" => {
             let v = black_box(match mode.as_str() { "size10" => [125u32, 8], "size12" => [125, 32], _ => [125, 4] }); pause();
@@ -2434,13 +2434,13 @@ fn main() {
         "constpair" => { let v = black_box([4669u32, 100]); pause(); let d = black_box(&v)[0]; pause(); let n = black_box(d as u8); pause(); assert_eq!(n, 99, "a byte"); return }
         "constlong" => { let v = black_box(429_496_734_269u64); pause(); let d = *black_box(&v); pause(); let n = black_box(d as u8); pause(); assert_eq!(n, 99, "a byte"); return }
         "constsecond" | "constsecondnow" => {
-            let p = black_box(Pair { lo: 4669, hi: 100 }); if mode == "constsecond" { pause(); }
+            let p = black_box(Pair { lo: 4669, hi: 100 }); if mode == "constsecond" { pause(); } // SECONDFROM
             let n = black_box(second(p)); pause(); assert_eq!(n, 99, "the second"); return
         }
         "constthree" => { let t = black_box(ONES); pause(); let n = black_box(of_ones(t)); pause(); assert_eq!(n, 99, "the third of {} and {}", t.a, t.b); return }
-        "constend" => { let r = black_box(0u32..100); let n = black_box(end_of(&r)); pause(); assert_eq!(n, 99, "from {}", r.start); return }
+        "constend" => { let r = black_box(0u32..100); let n = black_box(end_of(&r)); pause(); assert_eq!(n, 99, "from {}", r.start); return } // ENDFROM
         "constred" | "constgreen" => {
-            let c = black_box(Rgba { r: 7, g: 1, b: 2, a: 3 }); let n = black_box(if mode == "constred" { red_of(&c) } else { green_of(&c) });
+            let c = black_box(Rgba { r: 7, g: 1, b: 2, a: 3 }); let n = black_box(if mode == "constred" { red_of(&c) } else { green_of(&c) }); // COLOURFROM
             pause(); assert_eq!(n, 99, "with {} and {}", c.b, c.a); return
         }
         "constblue" => { let c = black_box(Rgba { r: 0x20, g: 0x90, b: 255, a: 255 }); let n = black_box(red_of(&c)); pause(); assert_eq!(n, 99, "with {}, {} and {}", c.g, c.b, c.a); return }
@@ -2466,7 +2466,7 @@ fn main() {
         "consttable" => { let c = black_box(PALETTE[black_box(1)]); let n = black_box(green_of(&c)); pause(); assert_eq!(n, 99, "with {}, {} and {}", c.r, c.b, c.a); return }
         "constshown" => { let n = black_box(half_of(*black_box(&LIMIT))); pause(); assert_eq!(u32::from(n), LIMIT, "all of it"); return }
         "constreal" => { let v = black_box(70_000u32); let n = black_box(as_half(&v)); pause(); assert_eq!(n, 99, "the lower half"); return }
-        "constupper" => { let v = black_box(429_496_734_269u64); pause(); let n = black_box(upper_half(v)); pause(); assert_eq!(n, 99, "the upper half"); return }
+        "constupper" => { let v = black_box(429_496_734_269u64); pause(); let n = black_box(upper_half(v)); pause(); assert_eq!(n, 99, "the upper half"); return } // UPPERFROM
         "constbelow" => { let v = black_box(-1000i64); pause(); let d = *black_box(&v); pause(); let n = black_box(d as u8); pause(); assert_eq!(n, 99, "a byte"); return }
         "constsigns" => { let v = black_box([-1000i32, -1]); pause(); let d = black_box(&v)[0]; pause(); let n = black_box(d as u8); pause(); assert_eq!(n, 99, "a byte"); return }
         "smallb" | "smallref" | "smallneg" => {
@@ -2561,7 +2561,7 @@ fn main() {
         }
         "sizecut" => { let v = black_box([200usize, 100]); pause(); let len = black_box((v[0] + v[1]) as u32); pause(); assert_eq!(len as usize, 99, "a length"); return }
         "heldread" => {
-            let v = black_box([4669u32, 100]); pause(); let d = black_box(&v)[0]; pause();
+            let v = black_box([4669u32, 100]); pause(); let d = black_box(&v)[0]; pause(); // HELDFROM
             let n = black_box(d as u8); // HELDREAD
             pause(); assert_eq!(n, 99, "a byte"); return
         }

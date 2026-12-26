@@ -115,7 +115,10 @@ fn explain_says_a_temporary_is_a_temporary() {
     assert!(lines[at].starts_with("retrace:   99 was computed from 4 values at ") && lines[at].ends_with(&bad), "{text}");
     let test = "tests::settling_four_hundred_leaves_the_rest";
     let parts = [("0", "Ledger::new"), ("500", test), ("400", test), ("1", "fees::fee_for")].map(|(value, function)| format!("retrace:     {value}, a constant in the code of ledger::{function}"));
-    assert_eq!(lines[at + 1..at + 5], parts, "{text}");
+    assert_eq!(lines[at + 1..at + 4], parts[..3], "{text}");
+    // The 1 of the fee has the line that wrote it.
+    let line = format!("fees.rs:{}", line_of("fees.rs", "// ONEFEE"));
+    assert!(lines[at + 4].starts_with(&format!("{} at ", parts[3])) && lines[at + 4].ends_with(&line), "{line}:\n{text}");
     assert!(lines[at + 5].starts_with("retrace:     in ledger::fees::charge on thread "), "{text}");
     let (_, js, _) = debug(trace, &["--json", "--script", "explain"]);
     let o: serde_json::Value = serde_json::from_str(js.lines().next().unwrap()).unwrap();
@@ -354,7 +357,11 @@ fn made_of_three_constants(out: &str, op: &serde_json::Value, at: &str, amount: 
     let head = lines.iter().position(|l| l.starts_with("retrace:   99 was computed from 3 values at ") && l.ends_with(&format!("{at}:"))).unwrap_or_else(|| panic!("no list at {at}:\n{out}"));
     for (i, (value, function)) in [("500", amount), ("400", amount), ("1", "getter::fees::fee_for")].into_iter().enumerate() {
         assert_eq!(inputs[i], serde_json::json!({"constant": true, "value": value, "expected": false, "function": function}), "{step}");
-        assert_eq!(lines[head + 1 + i], format!("retrace:     {value}, a constant in the code of {function}"), "{out}");
+        // The 1 of the fee has the line that wrote it.
+        let said = format!("retrace:     {value}, a constant in the code of {function}");
+        if value != "1" { assert_eq!(lines[head + 1 + i], said, "{out}"); continue; }
+        let line = format!("fees.rs:{}", getter_line("fees.rs", "// ONEFEE"));
+        assert!(lines[head + 1 + i].starts_with(&format!("{said} at ")) && lines[head + 1 + i].ends_with(&line), "{said} at {line}:\n{out}");
     }
 }
 
@@ -572,16 +579,20 @@ fn a_value_that_nothing_computed_is_what_it_was_read_from() {
     let explained = |mode: &str, step: &str, said: &str| {
         let (op, text) = tcpchase(mode);
         assert_eq!(steps_of(&op), [step], "{mode}:\n{text}");
-        assert!(text.contains(&format!("retrace:   {said}\n")), "{mode}: {said}\n{text}");
+        // `said` ends with a marker after `@` where the sentence names the line that wrote the constant.
+        let (said, line) = said.split_once('@').map_or((said, None), |(said, marker)| (said, Some(format!("tcpchase.rs:{}", tcpchase_line(marker)))));
+        let start = format!("retrace:   {said}");
+        let has = |l: &str| line.as_ref().map_or(l == start, |line| l.starts_with(&format!("{start} at ")) && l.ends_with(line));
+        assert!(text.lines().any(has), "{mode}: {said} {line:?}\n{text}");
         op["origin"]["last_write"].clone()
     };
     // The code has 263, which could be a 7 and a 1 beside each other just as well, so it is not said.
-    explained("part", "constant 7", "7 may be the low byte of a longer value, a constant in the code of tcpchase::part");
+    explained("part", "constant 7", "7 may be the low byte of a longer value, a constant in the code of tcpchase::part@// PART");
     explained("rate", "constant 7.25", "7.25 is a constant in the code of tcpchase::rate");
     explained("rates", "table 7.25", "7.25 was read from a table in the code of tcpchase::rate_of");
     let written = explained("positive", "constant 2.25", "2.25 is a constant in the code of tcpchase::main");
     assert_eq!(written["line"].as_u64(), Some(tcpchase_line("// POSITIVEOF")), "{written}");
-    let written = explained("wide", "constant 'X'", "'X' is a constant in the code of tcpchase::main");
+    let written = explained("wide", "constant 'X'", "'X' is a constant in the code of tcpchase::main@// WIDE");
     assert_eq!((written["line"].as_u64(), written["value_after"].as_str()), (Some(tcpchase_line("// WIDE")), Some("58")), "the one byte that is followed: {written}");
 }
 

@@ -219,7 +219,7 @@ struct Wide { id: u32, wide: u64 }
 
 #[inline(never)]
 fn total(v: &[u32]) -> u32 {
-    let mut t = 0;
+    let mut t = 0; // ZEROSUM
     for x in v { t += x; }
     t + 1 // SUMMED
 }
@@ -233,7 +233,7 @@ fn widened(v: &[u32]) -> Items {
 
 #[inline(never)]
 fn change(v: &[i32]) -> i32 {
-    let mut t = 0;
+    let mut t = 0; // ZERODIFF
     for x in v { t += x; }
     t - 1 // TAKEN
 }
@@ -388,7 +388,7 @@ fn main() {
         "ones" => assert_eq!(ones(black_box(0xffff_ffff_ffff)), "s=47"),
         "drifted" => assert_eq!(drifted(black_box(0x7fff_ffff_ffff)), 47),
         "beside" => assert_eq!(beside(black_box(4)), 48),
-        "lane" => assert_eq!(lane(black_box(49)), "s=48"),
+        "lane" => assert_eq!(lane(black_box(49)), "s=48"), // LANEFROM
         "below" => assert_eq!(below(black_box(48)), 48),
         "swapped" => assert_eq!(swapped(black_box(48)), 48),
         "converted" => assert_eq!(converted(black_box(48)), 48),

@@ -219,7 +219,14 @@ fn check_with(mode: &str, build: Build, hops: &[Hop], end: &str, stop: Stop) {
     if let Stop::Constant(value, function) = stop {
         let made = &steps[hops.len()];
         assert_eq!((made["kind"].as_str(), made["value"].as_str(), made["function"].as_str()), (Some("constant"), Some(value), Some(function)), "{made}");
-        let said = format!("retrace:   {value} is a constant in the code of {function}");
+        // Without optimisation the constant has the line that wrote it into the body.
+        let (mut said, mut lines) = (format!("retrace:   {value} is a constant in the code of {function}"), Vec::new());
+        if build == Build::Debug {
+            lines.push(marker_line("LATEBYTE"));
+            assert!(made["lines"][0]["file"].as_str().is_some_and(|f| f.ends_with("crosschase.rs")), "{made}");
+            said = format!("{said} at {}:{}", made["lines"][0]["file"].as_str().unwrap_or_default(), lines[0]);
+        }
+        assert_eq!(lines_of(made), lines, "{made}");
         assert_eq!(text.iter().filter(|l| **l == said).count(), 1, "{said}:\n{}", text.join("\n"));
     }
     // The recordings, in order, from the recordings' own landmarks: each crossing's reader is where the one before went.
