@@ -106,8 +106,7 @@ stdout (last 20 lines):
 - A failing `assert_eq!` adds the addresses of the two values it compared. For `assert_eq!(x.field, 100)`, `left` is
   the field itself. For `assert_eq!(f(), x)` it's a temporary, whose last write is on the assert's own line: watch
   where the value lives instead, by its `{:p}` address (below).
-- The last 20 lines of the program's stdout and stderr follow. libtest prints a failing test's panic message on
-  stdout.
+- The last 20 lines of the program's stdout and stderr follow. libtest prints a failing test's panic message on stdout.
 - For a crash or a signal, the lines after `ended:` say where it stopped: the thread, the position and the backtrace
   (`crash on thread 0 at (<n>, <k>)` or `signal on …`, then `#0 …`).
 - `summary` leaves the cursor at the end of the recording (for a crash, the faulting instruction). `goto` goes back.
@@ -115,16 +114,17 @@ stdout (last 20 lines):
   libtest's `thread '<name>' (1048578)`, which is Rust's `ThreadId`, or lldb's `thread #N`.
 - Only the program the recording started as is searched for panics, not one that it execs.
 
-`retrace debug <trace> --script explain` does the next step for a failing test: the panic, the program's own frame, and
-for an `assert_eq!` on a primitive value or a string (its first differing byte) the last write to the left operand, the
-program's own copies on the way, plus an `ask:` command to go further. `explain` also says what a number was computed
-from, and follows it into another recorded program (in `--json`, `operand.origin.last_write` then names that file as
-`recording`). A number written in the code gets its line only without optimisation, and not from a `const` or `static`
-table or a `&[…]` list. `a longer value` means it can't name the longer number; `could not follow it further` means it
-stops there; what is above stands. It says how a value was calculated and copied, not why it was chosen, and it can be
-wrong, so check the lines: a short (8 or 16 bit) number masked, divided or shifted can be shown as one the program
-never had, and optimised code can name the wrong function
+`retrace debug <trace> --script explain` explains a failing test: the panic, the program's own frame, and for an
+`assert_eq!` on a primitive value or a string (its first differing byte) the last write to the left operand, the
+program's own copies on the way and an `ask:` command. `explain` also says what a number was computed from (an address
+is where it was read, maybe long before the position shown) and follows it into another recorded program (in `--json`,
+`operand.origin.last_write.recording` names it). A number in the code gets its line only without optimisation, and not
+from a `const` or `static` table or a `&[…]` list. `a longer value` means it can't name the longer number. It follows
+how a value was made, not why it was chosen, and can be wrong, so check the lines: a short (8 or 16 bit) number masked,
+divided or shifted can be shown as one the program never had, and optimised code can name the wrong function
 ([what `explain` can't tell you](https://github.com/NMitchem/retrace/blob/main/docs/limits.md#what-explain-cant-tell-you)).
+`no explanation within 60 s` usually means that the test calculates for long. The recording is kept: run the command
+above on it in the background (it has no time limit and can take minutes), or shrink the test's input.
 
 ### Who wrote this value
 
@@ -135,10 +135,10 @@ retrace debug <trace> --script 'goto <n> <k>; last-write <address> <size>'
 `<n> <k>` is the panic's position and `<address>` the left operand's address, both from the summary. `<size>` is the
 size of the left side's type in bytes, from the assert line or the field's declaration (8 if omitted): 1 for `u8`,
 `i8`, `bool`; 2 for `u16`, `i16`; 4 for `u32`, `i32`, `f32`, `char`; 8 for `u64`, `i64`, `usize`, `isize`, `f64`, a
-reference or a pointer. retrace refuses any other size (`watch len must be 1, 2, 4, or 8`) and an address that isn't a
-multiple of the size (`watch address 0x… must be 4-byte aligned`), with exit 5. A size larger than the value also
-watches the bytes beside it, so it can report a write to a neighbour. A larger value (a `u128`, a struct) can't be
-watched whole: print the address of one of its fields with `{:p}` and watch that.
+reference or a pointer. Any other size, or an address that isn't a multiple of it, is refused (exit 5). A size larger
+than the value also watches the bytes beside it and can report a write to those. `explain` doesn't follow a `Vec`,
+struct, tuple, enum or `u128`. Of a `Vec`, `x <address> 24` shows its pointer (and, in some order, capacity and
+length): `x` that, then `last-write` one element. Of the others, watch up to 8 bytes at `<address>` or a field's `{:p}`.
 
 On the example above, `l.balance` is an `i64`, and `goto 462 12447; last-write 0x304125c0 8` prints:
 
@@ -194,9 +194,9 @@ readable name alone), `offset` (into the function), `file` and `line`. Beyond th
 `where`, `bt [<thread>]`, `goto <n> <k>` (also `goto (n, k)`), `continue`, `reverse-continue`, `stepi [n]`,
 `reverse-stepi [n]`, `break <name or address>`, `delete <name or address>`, `watch <address> [size] [thread <n>]`,
 `unwatch <address>`, `threads`, `regs [thread]`, `x <address> <length>`. Function names are readable (Rust and C++
-demangled, the Rust hash dropped), and `break` takes them: `break rust_panic`, `break
-ledger::tests::settling_four_hundred_leaves_the_rest`. There are at most six breakpoints. Commands are separated by
-`;` and run in order.
+demangled, the Rust hash dropped), and `break` takes the whole name or its last parts: `break restock::add` finds
+`inventory::restock::add` (`add` alone is read as a hex address). A C function is `_main`. A hit going forward prints
+`(n, +?)`, then `resolved (n, k)`: `goto` takes that. At most six breakpoints. Separate commands with `;`.
 
 ### The address of a value no assertion names
 

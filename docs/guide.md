@@ -338,14 +338,15 @@ callers. An `ask:` line gives the command to go further, and names the recording
 not counting time the Mac sleeps (`RETRACE_EXPLAIN_SECS`): past 5 s one line says retrace is still looking, and at
 the limit the lines it has are printed with `no explanation within 60 s`. Where that was a run of several tests,
 the line names a failing one to run by itself. Started by hand, `retrace debug <trace> --script explain` has no
-time limit. An ordinary failing test takes 1 to 4 seconds to explain; [a long computation takes
-longer](limits.md#where-it-stops). If the left operand is a getter's result or was moved, explain follows it to the
-field or the copy's source and names the store that wrote that. If the operand is a string (a response body
-asserted as a `&str` or `String`), explain follows its first byte that differs from the other side, and names that
-byte's index in a `left is a string` line. Every copy the program's own code made along the way is listed as
-`copied by`, in the order the chase met them, with the connections it crossed; a dependency's copies are not. In
-`--json` they are `origin.copies` and the byte is `string` in the operand. Where the value was computed, `explain`
-goes on to what it was computed from ([Reading what `explain` says](#reading-what-explain-says)).
+time limit. A failing test that compares a number or a string and doesn't calculate for long usually takes a few
+seconds to explain; [a long computation takes longer](limits.md#where-it-stops). If the left operand is a getter's
+result or was moved, explain follows it to the field or the copy's source and names the store that wrote that. If
+the operand is a string (a response body asserted as a `&str` or `String`), explain follows its first byte that
+differs from the other side, and names that byte's index in a `left is a string` line. The copies the program's own
+code made along the way are listed as `copied by`, in the order the chase met them, with the connections it
+crossed. A dependency's copies are not, and one made with `to_string()` can be missing. In `--json` they are
+`origin.copies` and the byte is `string` in the operand. Where the value was computed, `explain` goes on to what it
+was computed from ([Reading what `explain` says](#reading-what-explain-says)).
 
 Then retrace runs the binary again natively and prints one of two lines. `retrace: a native run fails too
 (exit <n>)` means the failure is real. `retrace: a native run passed; this failure happened only under
@@ -450,6 +451,11 @@ needn't add up to the result. At most 8 are shown, then `and N more`. A list can
 the code`. `N was computed at LINE`, with no list, means that something that isn't listed went into the number or
 decided it, such as how often a loop ran. `from constants in the code` is said only where nothing else went in, and
 `from numbers in a text of the code` where the numbers came from a text written into the program.
+
+The address beside a number is where the program read it. That can be long before the position under the list,
+which is the place of the calculation. The number may have been copied since then and its old memory freed or used
+again, so `x` at that position can show something else there. `last-write <address> <size>`, repeated from that
+position, goes back to the write of the number; that can take several.
 
 **"the low byte of", "bits 20 to 31 of"**: normally the program had the longer number and kept only those bits of
 it ([not always](limits.md#numbers)), by a
@@ -643,9 +649,9 @@ The debugger's commands, for `--script`:
 | `bt [<thread>]` | the backtrace of the current thread or of another, a blocked one included, with file and line where the debug info has them |
 | `goto <n> <k>` | move to position `(n, k)`, as `summary`, `where` and `last-write` print it |
 | `where` | the cursor's position, pc, thread and function |
-| `continue`, `reverse-continue` | run forward or backward to the next breakpoint, watch hit or end |
+| `continue`, `reverse-continue` | run forward or backward to the next breakpoint, watch hit or end. A hit going forward can print its position as `(n, +?)`; the next line, `resolved (n, k)`, has the whole one, for `goto`. The cursor is already there |
 | `stepi [<n>]`, `reverse-stepi [<n>]` | step instructions forward or backward |
-| `break <addr or name>`, `delete <addr or name>` | set or clear a breakpoint, at most six. Names are readable: `break rust_panic` |
+| `break <addr or name>`, `delete <addr or name>` | set or clear a breakpoint, at most six. Names are readable: `break rust_panic`. The last parts of a name are enough: `break restock::add` finds `inventory::restock::add`, and if several functions fit, the error lists their addresses. Give two parts for a short name, since `add` alone is read as a hex address. A C function has an underscore in front: `break _main` |
 | `watch <addr> [<len>] [thread <n>]`, `unwatch <addr>` | stop on writes to memory. There are four watch slots, and `last-write` uses one |
 | `threads`, `regs [<thread>]`, `x <addr> <len>` | the threads and their states, registers, memory |
 
