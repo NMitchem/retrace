@@ -33,6 +33,11 @@ function with no line, "a longer value", or a stop part of the way. In optimised
 often. It can also be wrong. The known cases are listed here, so check a number or a line against the source before
 you change anything.
 
+What you can rely on is `last write`: it comes from the recording, so that write to that memory did happen in this
+run. (A write that retrace makes itself, such as a `poll` result, isn't seen.) `computed from`, `copied by` and `the
+low byte of` are worked out from the machine code, and in an optimised build so is the function and line a write is
+shown at.
+
 ### Numbers
 
 - **A short number that was calculated with can be shown as a number your program never had.** Without
@@ -51,7 +56,8 @@ you change anything.
   a number that was made longer, and in an optimised build a 0 that the compiler worked out. Where the caller takes
   that 0 out of a small struct with a shift, the function named may be the caller.
 - **A cut inside a called function can be missing.** `self.raw() + 5`, where `raw()` cuts 66068 to a `u16`, is
-  shown as `537 was computed from 2 values: 65000, 1068`, which don't add up to 537.
+  shown as `537 was computed from 2 values: 65000, 1068`, which don't add up to 537. The same happens to a cut
+  between two rounds of a loop.
 - **Constants that the code adds are often not listed**, so a list needn't add up to the result.
 - **Two texts that lie side by side in the program can be read as one.** `row * 10 + col`, parsed from the literals
   `"3"` and `"7"`, is shown as `parsed from the text "37"`.
@@ -61,6 +67,9 @@ you change anything.
 - **A sign that a later line gave can be said at the line of the sum.** After `int t = a + b;` and
   `int8_t c = (int8_t)t;`, with 200 and 37, the first line is said to give -19 where the program had 237.
 - In an optimised build a saturating sum that ended at 255 can call the 255 a constant.
+- A number built with `u32::from_le_bytes` is listed as one number in a sum, not as its bytes.
+- A struct of two members, one of them 0, that was taken as one 8-byte number can show its other member as a third
+  input of a calculation.
 - A number read from a very long text can end at `was computed at`, or at `it was computed in too many steps`.
 - `, and constants in the code` in an optimised build can mean a number from a text written in the code.
 - `n as u16 | 1` can be shown as computed from `bits 1 to 31` of `n`: true of the bits, but no number of yours.
@@ -91,6 +100,9 @@ you change anything.
 - `#[inline(always)]` functions are inlined without optimisation too, so the line can be that of the call.
 - A statement over several lines gets one of them, not always the first. A cast inside a macro has the macro's line.
 - A cast of a number that a function returned as part of a struct or a tuple gets no line.
+- In optimised code the line of a caller that only widens a short result can be named for the calculation (seen
+  where 3 or 4 bytes were XORed and the caller made the `u8` longer).
+- A sum made in 4 bytes and then cut, in an optimised build, can name the sum's line and not mention the cut.
 - Clang can give an instruction the line of the `return` below it.
 - Without full debug info (`debug = 1`, `line-tables-only`, an optimised dependency with `debug = false`) there are
   fewer lines.
@@ -107,6 +119,9 @@ you change anything.
 - In an optimised build a loop that the compiler turned into vector instructions, such as an XOR or a sum over a few
   words, ends at `it came from an instruction retrace does not follow`.
 - Of a number that came in a register with others, `explain` can stop where it was taken out.
+- In a number taken from one whose bytes were turned round (`to_be_bytes`, `htons`), the longer number can be left
+  unnamed: `a longer value`.
+- A value that was packed with others, sent, and masked out again is followed only to the mask.
 - A constant of which only a part was kept is said `may be the low 2 bytes of a longer value`.
 - **When another program changes a number in a file that both have mapped**, `explain` says that it did, but not
   whether it wrote all of the number or only a part.
