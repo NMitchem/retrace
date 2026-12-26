@@ -40,33 +40,28 @@ you change anything.
   shifted, or that lies in a bit-field. With `n` at 600, `(n as u8) << 1` gives `176 is the low byte of 1200`; the
   program calculated with 88 and never had 1200. `(a as u8) ^ (b as u8)` of 308 and 513 is shown as the low byte
   of 821, the result without the casts. The line is right. A 64-bit result cut straight to 8 or 16 bits can also
-  show a 4-byte number in between that the program never had; the longer number after it is right.
+  show a 4-byte number in between that the program never had (`145 is the low byte of 2596069009`, and
+  `2596069009 is the low 4 bytes of 1311768467463790225`); the longer number after it is right.
 - **"0 is a constant in the code of F" can mean a 0 that nobody wrote**: a `saturating_sub` that ended at 0 (with
-  3 and 9 from texts, the answer is this sentence alone), a `false` of `&&` or `contains`, the empty upper half of
-  a number that was made longer, and in an optimised build a 0 that the compiler worked out.
+  3 and 9 from texts, the answer is this sentence alone), a `contains` that found nothing, the empty upper half of
+  a number that was made longer, and in an optimised build a 0 that the compiler worked out. Where the caller takes
+  that 0 out of a small struct with a shift, the function named may be the caller.
 - **A cut inside a called function can be missing.** `self.raw() + 5`, where `raw()` cuts 66068 to a `u16`, is
-  shown as `537 was computed from 2 values: 65000, 1068`, which don't add up to 537. The same can happen to a cut
-  between two rounds of a loop.
+  shown as `537 was computed from 2 values: 65000, 1068`, which don't add up to 537.
 - **Constants that the code adds are often not listed**, so a list needn't add up to the result.
 - **Two texts that lie side by side in the program can be read as one.** `row * 10 + col`, parsed from the literals
   `"3"` and `"7"`, is shown as `parsed from the text "37"`.
-- **After a long loop the list starts part of the way.** One of its entries is then the running total the loop had
-  reached, not one of your inputs, and the count in `computed from N values` is of what is listed from there.
-- **A small number below 0 can be shown without its sign** in an optimised build: an `i8` of -20 as `236`, an
-  `i16` of -300 as `65236`, where it was an operand of an unsigned result. Subtract 256 from a 1-byte number, or
-  65536 from a 2-byte one.
+- **A number below 0 can be listed without its sign** in an optimised build: an `i16` of -300 as `65236`, where a
+  result without a sign was made from it.
 - **A sign that a later line gave can be said at the line of the sum.** After `int t = a + b;` and
-  `int8_t c = (int8_t)t;`, the first line can be said to give -19 where the program had 237.
+  `int8_t c = (int8_t)t;`, with 200 and 37, the first line is said to give -19 where the program had 237.
 - A saturating sum in an optimised build, or where 255 is one of several values, can call the 255 a constant.
-- A text of more than about 65,000 parsing steps, or one that begins even further back, can be said in part.
+- A number read from a very long text can end at `was computed at`, or at `it was computed in too many steps`.
 - `, and constants in the code` in an optimised build can mean a number from a text written in the code.
-- A number built from bytes by `u32::from_le_bytes` is followed as one number, not as bytes.
 - `n as u16 | 1` can be shown as computed from `bits 1 to 31` of `n`: true of the bits, but no number of yours.
-- In an optimised build the lower half of a `u128` can pass as an 8-byte number of its own, and a number can be
-  given as `the low 4 bytes of` a longer number that the program never had.
-- A neighbour that holds exactly the upper half of the expected number, beside a value that is its lower half, can
-  make the two pass for one number.
-- A small struct of two members, one of them 0, can show up as a third number of a calculation.
+- **Of a `u128` above 2^64 read from a text, one half can be shown as a number of its own**, parsed from that text.
+- In an optimised build two small members side by side can be shown as one number (`2621740 as one number`, for a
+  300 and a 40), and a number can be given as `the low 4 bytes of` a longer number that the program never had.
 - A number that came from the bytes of a file can end at `a longer value`.
 
 ### Lines and functions
