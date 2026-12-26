@@ -856,11 +856,12 @@ fn a_number_that_a_mask_cut_is_said_at_the_mask_and_followed_whole() {
     }
 }
 
-/// 4148 and 52 have the same last byte, which is all that has to be followed of 52: the operation that made one of the other changed only what is above it.
+/// 4148 and 52 have the same last byte, which is all that has to be followed of 52: the operation that made one of the other changed only what is above it. Which numbers the optimised build made 4148 of
+/// is not listed, and that they were constants is only said of `minus`, where nothing else is known to have decided it.
 #[test]
 fn an_operation_that_changed_what_is_above_the_last_byte_made_the_number() {
-    for (mode, line) in [("flipped", "FLIPPED"), ("cleared", "CLEARED"), ("minus", "MINUS")] {
-        cut(mode, &[("52 was computed from 4148", Some((CUTS, line))), ("last write: cuts::fill", Some((CUTS, "FILL"))), ("4148 was computed from [2 values]", Some((CUTS, "FILL")))]);
+    for (mode, line, made) in [("flipped", "FLIPPED", "4148 was computed[ from 2 values|]"), ("cleared", "CLEARED", "4148 was computed[ from 2 values|]"), ("minus", "MINUS", "4148 was computed from [2 values]")] {
+        cut(mode, &[("52 was computed from 4148", Some((CUTS, line))), ("last write: cuts::fill", Some((CUTS, "FILL"))), (made, Some((CUTS, "FILL")))]);
     }
 }
 
@@ -1574,7 +1575,8 @@ fn a_sentence_that_its_step_does_not_bear_out_is_not_printed() {
 }
 
 /// In a debug build the constants are the program's, and all of them are listed: a divisor of 4, which the code shifts by, too; and a number that was calculated with is named
-/// whole, whatever a mask left of the result. An optimised build has numbers of the compiler's, and gets the line without them.
+/// whole, whatever a mask left of the result. An optimised build has numbers of the compiler's, and gets the line without them. That they were constants is said only where nothing else can have
+/// decided the number: `dotted` is made of the numbers of a text, and where anything else can have, the line stands alone.
 #[test]
 fn constants_are_listed_whole_or_not_at_all() {
     let line = |marker| marker_line(CUTS, marker);
@@ -1587,17 +1589,21 @@ fn constants_are_listed_whole_or_not_at_all() {
         assert_eq!(a.line_said(&format!("{value} was computed from ")), line(marker), "{mode}: {}", a.text());
     }
     // The code turns to the left by `by` as `n << (by & 31) | n >> 1 >> (31 - (by & 31))`.
-    for (mode, value, marker) in [("rotated", "40", "ROTATED"), ("dotted", "167772423", "DOTTED")] {
+    for (mode, value, step, words, marker) in [("rotated", "40", " from constants", " from constants in the code", "ROTATED"), ("dotted", "167772423", "", " from numbers in a text of the code", "DOTTED")] {
         let Some(a) = explained(retrace_guest::CUTS, mode) else { return };
-        assert_eq!(a.steps(), [format!("computed {value} from constants")], "{mode}: {}", a.text());
-        assert_eq!(a.line_said(&format!("{value} was computed from constants in the code at ")), line(marker), "{mode}: {}", a.text());
+        assert_eq!(a.steps(), [format!("computed {value}{step}")], "{mode}: {}", a.text());
+        assert_eq!(a.line_said(&format!("{value} was computed{words} at ")), line(marker), "{mode}: {}", a.text());
     }
     // 225 is 250 less a tenth, which an optimised build has as a product with 3435973837. Characters are no exception.
-    for (mode, value, marker) in [("share", "42", "SHARE"), ("dotted", "167772423", "DOTTED"), ("pages", "512", "PAGES"), ("carry", "1", "CARRY"), ("twice", "21", "TWOFOLD"), ("disc", "225", "DISC"),
-                                  ("rest", "88", "LEFTOVER"), ("clear", "52", "CLEAR"), ("split", "42", "SPLIT"), ("mix", "')'", "MIX"), ("sumup8c", "8", "SUMUP8")] {
+    for (mode, value, marker) in [("pages", "512", "PAGES"), ("carry", "1", "CARRY"), ("twice", "21", "TWOFOLD"), ("disc", "225", "DISC"), ("mix", "')'", "MIX"), ("sumup8c", "8", "SUMUP8")] {
         let Some(a) = explained(retrace_guest::CUTS_O, mode) else { return };
         assert_eq!(a.steps(), [format!("computed {value} from constants")], "optimised {mode}: {}", a.text());
         assert_eq!(a.line_said(&format!("{value} was computed from constants in the code at ")), line(marker), "optimised {mode}: {}", a.text());
+    }
+    for (mode, value, marker) in [("share", "42", "SHARE"), ("dotted", "167772423", "DOTTED"), ("rest", "88", "LEFTOVER"), ("clear", "52", "CLEAR"), ("split", "42", "SPLIT")] {
+        let Some(a) = explained(retrace_guest::CUTS_O, mode) else { return };
+        assert_eq!(a.steps(), [format!("computed {value}")], "optimised {mode}: {}", a.text());
+        assert_eq!(a.line_said(&format!("{value} was computed at ")), line(marker), "optimised {mode}: {}", a.text());
     }
 }
 

@@ -282,15 +282,16 @@ fn is_the_fields_constant(o: &serde_json::Value, text: &str) {
     assert_eq!(text.lines().filter(|l| *l == said).count(), 1, "{said}:\n{text}");
 }
 
-/// The digit `value` that the library made of a float of the program's `function`: it was computed from constants, at the program's own line `at`. Which they are is not said, as
-/// the library, which is optimised, has most of them.
-fn is_of_constants(o: &serde_json::Value, text: &str, value: &str, (function, at): (&str, u64)) {
+/// The digit `value` that the library made of a float of the program's `function`: it was computed at the program's own line `at`, and nothing is listed for it. It isn't said to be of constants, as
+/// something else can have decided it in the library.
+fn is_computed_at(o: &serde_json::Value, text: &str, value: &str, (function, at): (&str, u64)) {
     let steps = o["panics"][0]["operand"]["origin"]["steps"].as_array().unwrap_or_else(|| panic!("no steps: {o}"));
     let step = steps.last().unwrap();
-    assert_eq!((step["kind"].as_str(), step["value"].as_str(), &step["inputs"], &step["unlisted_constants"]), (Some("computed"), Some(value), &serde_json::json!([]), &serde_json::json!(true)), "{o}");
+    assert_eq!((step["kind"].as_str(), step["value"].as_str(), &step["inputs"], &step["unlisted"]), (Some("computed"), Some(value), &serde_json::json!([]), &serde_json::json!(true)), "{o}");
     let [line] = step["lines"].as_array().unwrap().as_slice() else { panic!("one line: {step}") };
     assert_eq!((line["function"].as_str(), line["line"].as_u64()), (Some(function), Some(at)), "{step}");
-    let (from, at) = (format!("retrace:   {value} was computed from constants in the code at "), format!("tcpchase.rs:{at}"));
+    assert!(step.get("unlisted_constants").is_none(), "{step}");
+    let (from, at) = (format!("retrace:   {value} was computed at "), format!("tcpchase.rs:{at}"));
     assert_eq!(text.lines().filter(|l| l.starts_with(&from) && l.ends_with(&at)).count(), 1, "{from}{at}:\n{text}");
 }
 
@@ -315,7 +316,7 @@ fn explain_stops_at_computed_bytes_and_says_so() {
     // Arithmetic made the character, not a table: it is the byte 55, and not a digit of a number that a formatter held.
     let step = &op["origin"]["steps"][0];
     assert_eq!((step["kind"].as_str(), step["value"].as_str()), (Some("computed"), Some("55")), "{text}");
-    is_of_constants(&o, &text, "55", ("tcpchase::serve_computed", source_line("rs/tcpchase.rs", "format!(\"{}\", digit); // FORMAT")));
+    is_computed_at(&o, &text, "55", ("tcpchase::serve_computed", source_line("rs/tcpchase.rs", "format!(\"{}\", digit); // FORMAT")));
     let _ = std::fs::remove_file(&trace);
 }
 
@@ -444,7 +445,7 @@ fn explain_follows_a_string_to_where_it_was_computed() {
     assert!(lw["function"].as_str().is_some_and(|f| f.starts_with("core::num::flt2dec")), "{o}");
     assert!(lw["frames"].as_array().is_some_and(|fs| fs.iter().any(|f| f["function"].as_str().is_some_and(|n| n.contains("core::fmt")))), "{o}");
     assert!(text.lines().any(|l| l.starts_with("retrace:   received from sendto (133) on thread 1, (")), "{text}");
-    is_of_constants(&o, &text, "7", ("tcpchase::serve_strcopy", source_line("rs/tcpchase.rs", "black_box(7.0f64))")));
+    is_computed_at(&o, &text, "7", ("tcpchase::serve_strcopy", source_line("rs/tcpchase.rs", "black_box(7.0f64))")));
     let _ = std::fs::remove_file(&trace);
 }
 
