@@ -5390,3 +5390,40 @@ fn a_number_that_c_read_from_a_text_is_not_said_to_be_a_constant() {
         assert_eq!(a.line_said("-12334 was computed"), marker_line("c/cuts_c.c", "CMETER"), "{mode}: {}", a.text());
     }
 }
+
+/// Without optimisation a number that an instruction makes has the line of its statement, as in version 0.5.2: the character of a match's arm, the 0 of an array, a price of a list in the function that panics.
+#[test]
+fn a_constant_has_the_line_of_its_statement_where_the_code_is_not_optimised() {
+    for (mode, said, marker) in [("litgrade", "'B' is a constant in the code of cuts::grade at ", "LITGRADE"),
+                                 ("litzeros", "0 is a constant in the code of cuts::transposed at ", "LITZEROS"),
+                                 ("litprices", "720 is a constant in the code of cuts::dearest at ", "LITPRICES")] {
+        let Some(a) = explained(BOTH_CUTS[0].1, mode) else { return };
+        assert_eq!(a.line_said(said), marker_line(CUTS, marker), "{mode}: {}", a.text());
+    }
+}
+
+/// A number that is loaded from the code's data has no line. The address of the table is made on the line of the statement before (`billed`), which has nothing to do with the number. The line of the
+/// calculation stands.
+#[test]
+fn a_number_from_a_table_of_the_code_has_not_the_line_of_the_statement_before() {
+    for (mode, entry, before, made) in [
+        ("litstay", "85, a constant in the code of cuts::stay, ", "LITBILLED", "LITSTAY"),
+        ("litstayread", "85, an entry of a table in the code of cuts::stay_read, chosen by 1 (8 bytes at ", "LITBILLEDREAD", "LITSTAYREAD"),
+    ] {
+        let Some(a) = explained(BOTH_CUTS[0].1, mode) else { return };
+        let said: Vec<&String> = a.text.iter().filter(|l| l.starts_with("retrace:     85, ")).collect();
+        assert!(matches!(said.as_slice(), [one] if one.starts_with(&format!("retrace:     {entry}"))), "{mode}: {}", a.text());
+        assert!(!a.lines_of(CUTS).contains(&marker_line(CUTS, before)), "{mode}: {}", a.text());
+        assert!(a.lines_claimed().contains(&marker_line(CUTS, made)), "{mode}: {}", a.text());
+    }
+}
+
+/// The same for the numbers of a list that is handed on by reference: they are loaded in the function that adds them, and are called constants of the one that has the list, with no line.
+#[test]
+fn a_number_behind_a_reference_is_a_constant_without_a_line() {
+    let Some(a) = explained(BOTH_CUTS[0].1, "mean") else { return };
+    for number in ["4", "8"] {
+        let said: Vec<&String> = a.text.iter().filter(|l| l.starts_with(&format!("retrace:     {number}, "))).collect();
+        assert!(matches!(said.as_slice(), [one] if **one == format!("retrace:     {number}, a constant in the code of cuts::main")), "{}", a.text());
+    }
+}

@@ -1732,6 +1732,60 @@ struct Shift { from: i16, by: i16 }
 fn second_argument() -> u32 { black_box(std::env::args().nth(2).unwrap()).parse().unwrap() }
 extern "C" { fn c_meter0(text: *const std::ffi::c_char) -> i64; fn c_meter2(text: *const std::ffi::c_char) -> i64; }
 
+// Numbers of the code's in a build that is not optimised: one that an instruction makes has the line of its statement, one that is loaded from the code's data has none.
+#[cfg(debug_assertions)]
+#[inline(never)] fn grade(points: u32) -> char {
+    match points {
+        91..=100 => 'A',
+        80..=90 => 'B', // LITGRADE
+        70..=79 => 'C',
+        _ => 'F',
+    }
+}
+#[cfg(debug_assertions)]
+#[inline(never)] fn transposed(m: &[[i32; 3]; 3]) -> [[i32; 3]; 3] {
+    let mut out = [[0; 3]; 3]; // LITZEROS
+    for i in 0..3 {
+        for j in 0..i {
+            out[i][j] = m[j][i];
+            out[j][i] = m[i][j];
+        }
+    }
+    out
+}
+#[cfg(debug_assertions)]
+#[inline(never)] fn highest(prices: &[u32]) -> u32 {
+    let mut best = 0;
+    for &p in &prices[1..] {
+        if p > best { best = p; }
+    }
+    best
+}
+// The function that panics never comes to its `ret`.
+#[cfg(debug_assertions)]
+#[inline(never)] fn dearest() {
+    let prices = [990, 450, 720, 130]; // LITPRICES
+    let top = highest(&prices);
+    assert_eq!(top, 990, "the highest price");
+}
+// The address of the table is made on the line of the statement before the one that reads it.
+#[cfg(debug_assertions)]
+const NIGHTLY: [u32; 3] = [60, 85, 140];
+#[cfg(debug_assertions)]
+struct Booking { room: usize, nights: u32 }
+#[cfg(debug_assertions)]
+#[inline(never)] fn stay(bookings: &[Booking]) -> u32 {
+    let booking = &bookings[0];
+    let billed = booking.nights + 1; // LITBILLED
+    NIGHTLY[booking.room] * billed // LITSTAY
+}
+#[cfg(debug_assertions)]
+#[inline(never)] fn stay_read(room: &str, nights: &str) -> u32 {
+    let (room, nights): (usize, u32) = (number_in(room), number_in(nights));
+    let billed = nights + 1; // LITBILLEDREAD
+    NIGHTLY[room] * billed // LITSTAYREAD
+}
+
 fn main() {
     let mode = std::env::args().nth(1).unwrap();
     if mode.starts_with("cmp_") { return compared(&mode) }
@@ -2758,6 +2812,16 @@ fn main() {
         "seats" => { let guests = second_argument(); pause(); assert_eq!(seats(black_box("12"), black_box(&guests)), 36, "the seats"); return }
         "fee" => { let late = second_argument(); pause(); assert_eq!(fee(black_box("12"), black_box(&late)), 12, "the fee"); return }
         "oneword" => { let w = in_one_word(); black_box((w.id, w.flags, w.level)); assert_eq!(w.kind, 4, "the kind"); return }
+        #[cfg(debug_assertions)]
+        "litgrade" => { let n = grade(black_box(90)); pause(); assert_eq!(n, 'A', "the grade"); return }
+        #[cfg(debug_assertions)]
+        "litzeros" => { let n = transposed(black_box(&[[1, 2, 3], [4, 5, 6], [7, 8, 10]])); pause(); assert_eq!(n[1][1], 5, "the corner"); return }
+        #[cfg(debug_assertions)]
+        "litprices" => { dearest(); return }
+        #[cfg(debug_assertions)]
+        "litstay" => { let bookings = vec![Booking { room: 1, nights: 3 }]; let n = stay(&bookings); pause(); assert_eq!(n, 255, "the price of the stay"); return }
+        #[cfg(debug_assertions)]
+        "litstayread" => { let n = stay_read("1", "3"); pause(); assert_eq!(n, 255, "the price of the stay"); return }
         "textonly" => { assert_eq!(text_only(black_box("12")), 36, "the number"); return }
         "c_meter0" => { let n = unsafe { c_meter0(black_box(b"123456 135790\0").as_ptr().cast()) }; assert_eq!(n, 12334, "the difference"); return }
         "c_meter2" => { let n = unsafe { c_meter2(black_box(b"123456 135790\0").as_ptr().cast()) }; assert_eq!(n, 12334, "the difference"); return }
