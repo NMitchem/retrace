@@ -119,10 +119,11 @@ stdout (last 20 lines):
 for an `assert_eq!` on a primitive value or a string (its first differing byte) the last write to the left operand, the
 program's own copies on the way, plus an `ask:` command to go further. `explain` also says what a number was computed
 from, and follows it into another recorded program (in `--json`, `operand.origin.last_write` then names that file as
-`recording`). `a longer value` means it can't name the longer number; `could not follow it further` means it stops
-there; what is above stands. It says how a value was calculated and copied, not why it was chosen, and it can be wrong,
-so check the lines: a short (8 or 16 bit) number masked, divided or shifted can be shown as one the program never had,
-and optimised code can name the wrong function
+`recording`). A number written in the code gets its line only without optimisation, and not from a table or behind a
+reference. `a longer value` means it can't name the longer number; `could not follow it further` means it stops there;
+what is above stands. It says how a value was calculated and copied, not why it was chosen, and it can be wrong, so
+check the lines: a short (8 or 16 bit) number masked, divided or shifted can be shown as one the program never had, and
+optimised code can name the wrong function
 ([what `explain` can't tell you](https://github.com/NMitchem/retrace/blob/main/docs/limits.md#what-explain-cant-tell-you)).
 
 ### Who wrote this value
@@ -229,18 +230,17 @@ retrace lldb crash.retrace -- --batch -o 'process continue' -k 'bt' -k 'frame va
 
 ## When a failing test prints retrace: lines
 
-With `CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER="retrace test"` set, which the plugin's hook does in every
-session (`RETRACE_AMBIENT=0` turns it off), `cargo test` keeps the recording of a failing
-test binary and prints `retrace:` lines: the panic, the program's own frame, the last write to an `assert_eq!`'s
-primitive left operand, and an `ask:` command. The `ask:` line names the recording, and every command above works
-on it. A line follows: `a native run fails too (exit <n>)`, or `a native run passed; this failure happened only
-under recording (…)`, whose exit status is 0, so the line is the only sign. `retrace: not recorded (<reason>)…` means
-the binary ran natively and there is no recording. When a failing test started one of the program's own binaries,
-retrace runs up to three failing tests again, hidden, with the children recorded (`retrace: running the failing tests
-again…`, then `failed again: <tests>; the recording kept has its child processes`, naming the tests that failed
-again and, in parentheses, any that passed this time, or a line saying the first run's recording is kept). A kept
-rerun recording holds only the tests run again, so its `summary` differs from the output you saw.
-A passing binary leaves nothing. The rest is in
+With `CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER="retrace test"` set, which the plugin's hook does in every session
+(`RETRACE_AMBIENT=0` turns it off), `cargo test` keeps the recording of a failing test binary and prints `retrace:`
+lines: the panic, the program's own frame, the last write to an `assert_eq!`'s primitive left operand, and an `ask:`
+command. The `ask:` line names the recording, and every command above works on it. A line follows: `a native run fails
+too (exit <n>)`, or `a native run passed; this failure happened only under recording (…)`, whose exit status is 0, so
+the line is the only sign. `retrace: not recorded (<reason>)…` means the binary ran natively and there is no recording.
+When a failing test started one of the program's own binaries, retrace runs up to three failing tests again, hidden,
+with the children recorded (`retrace: running the failing tests again…`, then `failed again: <tests>; the recording
+kept has its child processes`, naming the tests that failed again and, in parentheses, any that passed this time, or a
+line saying the first run's recording is kept). A kept rerun recording holds only the tests run again, so its `summary`
+differs from the output you saw. A passing binary leaves nothing. The rest is in
 [docs/guide.md](https://github.com/NMitchem/retrace/blob/main/docs/guide.md#recording-every-test-as-it-runs).
 
 ## Read the result
