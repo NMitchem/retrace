@@ -508,8 +508,9 @@ fn a_float_made_of_two_is_computed_where_they_were_put_together() {
     assert_eq!(steps_of(&op), ["computed -2.25"], "{text}");
     let step = &op["origin"]["steps"][0];
     // All of the one but its sign, and the sign of the other: each input is the part that was used, beside the number that it is a part of.
-    let inputs: Vec<_> = step["inputs"].as_array().unwrap().iter().map(|i| (i["value"].as_str().unwrap(), i["of"]["value"].as_str().unwrap(), i["bits"].to_string())).collect();
-    assert_eq!(inputs, [("4612248968380809216", "2.25", "[0,62]".to_string()), ("1", "-1.0", "[63,63]".to_string())], "{step}");
+    let inputs: Vec<_> = step["inputs"].as_array().unwrap().iter().map(|i| (i["value"].as_str().unwrap(), i["of"]["value"].as_str(), i["bits"].to_string())).collect();
+    // The number that the sign is of is not given.
+    assert_eq!(inputs, [("4612248968380809216", Some("2.25"), "[0,62]".to_string()), ("1", None, "[63,63]".to_string())], "{step}");
     let line = tcpchase_line("// SIGNED");
     assert_eq!(step["lines"].as_array().unwrap().iter().map(|l| l["line"].as_u64().unwrap()).collect::<Vec<_>>(), [line], "{step}");
     assert!(text.lines().any(|l| l.starts_with("retrace:   -2.25 was computed from 2 values at ") && l.ends_with(&format!("tcpchase.rs:{line}:"))), "{text}");
@@ -536,7 +537,7 @@ fn a_value_that_nothing_computed_is_what_it_was_read_from() {
         op["origin"]["last_write"].clone()
     };
     // The code has 263, which could be a 7 and a 1 beside each other just as well, so it is not said.
-    explained("part", "constant 7", "7 is the low byte of a longer value, a constant in the code of tcpchase::part");
+    explained("part", "constant 7", "7 may be the low byte of a longer value, a constant in the code of tcpchase::part");
     explained("rate", "constant 7.25", "7.25 is a constant in the code of tcpchase::rate");
     explained("rates", "table 7.25", "7.25 was read from a table in the code of tcpchase::rate_of");
     let written = explained("positive", "constant 2.25", "2.25 is a constant in the code of tcpchase::main");
