@@ -123,8 +123,8 @@ written in the code gets its line only without optimisation, and not from a `con
 value was made, not why it was chosen, and it can be wrong, so check the lines: a short (8 or 16 bit) number masked,
 divided or shifted can be shown as one the program never had, and optimised code can name the wrong function
 ([what `explain` can't tell you](https://github.com/NMitchem/retrace/blob/main/docs/limits.md#what-explain-cant-tell-you)).
-`no explanation within 60 s` means a long calculation without a system call: set `RETRACE_EXPLAIN_SECS=300`, or shrink
-the test's input.
+`no explanation within 60 s` usually means that the test calculates for long. The recording is kept: run the command
+above on it in the background (it has no time limit and can take minutes), or shrink the test's input.
 
 ### Who wrote this value
 
@@ -135,10 +135,10 @@ retrace debug <trace> --script 'goto <n> <k>; last-write <address> <size>'
 `<n> <k>` is the panic's position and `<address>` the left operand's address, both from the summary. `<size>` is the
 size of the left side's type in bytes, from the assert line or the field's declaration (8 if omitted): 1 for `u8`,
 `i8`, `bool`; 2 for `u16`, `i16`; 4 for `u32`, `i32`, `f32`, `char`; 8 for `u64`, `i64`, `usize`, `isize`, `f64`, a
-reference or a pointer. Any other size, or an address that isn't a multiple of the size, is refused (exit 5). A size
-larger than the value also watches the bytes beside it, so it can report a write to a neighbour. A `Vec`, struct,
-tuple, enum or `u128` isn't followed or watched whole. Of a `Vec`, `x <address> 24` shows its pointer (and, in some
-order, capacity and length): `x` that, then `last-write` one element. Of the others, watch a field by its `{:p}`.
+reference or a pointer. Any other size, or an address that isn't a multiple of it, is refused (exit 5). A size larger
+than the value also watches the bytes beside it and can report a write to those. `explain` doesn't follow a `Vec`,
+struct, tuple, enum or `u128`. Of a `Vec`, `x <address> 24` shows its pointer (and, in some order, capacity and
+length): `x` that, then `last-write` one element. Of the others, watch up to 8 bytes at `<address>` or a field's `{:p}`.
 
 On the example above, `l.balance` is an `i64`, and `goto 462 12447; last-write 0x304125c0 8` prints:
 
