@@ -132,7 +132,7 @@ only if it is one of the program's own binaries, and only under `retrace record 
 test`, which runs a failing test again to record them.
 
 The cost: about 0.05 s to start a small program (0.11 s for CPython, 0.44 s for node), then computation within
-about 11% of native. System calls that move a lot of memory are the slow part. [More](docs/how-it-works.md).
+about 10% of native. System calls that move a lot of memory are the slow part. [More](docs/how-it-works.md).
 
 ## Limits
 

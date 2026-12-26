@@ -70,7 +70,7 @@ Median of 5 runs with `tools/bench.py`, Apple M4 Pro, release build, macOS 27.2 
 | node `-e 'console.log(1)'` | 0.048 s | 0.488 s | 0.533 s | 755 MiB | 505 MiB |
 
 Building the VM and paging in the shared cache costs about 0.05 s at startup for a program such as `echo`, 0.11 s
-for CPython and 0.44 s for node (record minus native). After that, computation runs within about 11% of native,
+for CPython and 0.44 s for node (record minus native). After that, computation runs within about 10% of native,
 because the program executes directly on the CPU. The slow case is a system call that moves a lot of memory:
 retrace diffs each one and stores it in the trace.
 
