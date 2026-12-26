@@ -4320,18 +4320,26 @@ impl Exec {
             // A character that went into the value some other way too is no digit of a number that did.
             if let Some(numbers) = numbers.as_mut() { if numbers.leave_out(&given, &seen) { continue; } }
             let is_given = |i: &Input| given.iter().any(|n| n.input == *i);
-            // The tables that an index came through, and what chose from those.
-            loop {
-                let more = |e: &Entry| e.of.iter().find_map(|i| chosen.iter().find(|t| t.input == *i && !memory.contains(i))).map(|t| (t.input, t.of.clone(), t.told));
-                let Some((e, (table, of, told))) = chosen.iter().enumerate().find_map(|(n, e)| more(e).map(|t| (n, t))) else { break };
-                chosen[e].told &= told;
-                let e = &mut chosen[e].of;
-                e.retain(|i| *i != table);
-                for i in of { if i != table && !e.contains(&i) { e.push(i); } }
+            // The tables that an index came through, and what chose from those: of the entries that the value itself was made of, as nothing is said of the others. In a checksum with a table
+            // every entry was chosen by the one before it.
+            let of_it: HashSet<Input> = trace.inputs.iter().copied().collect();
+            let in_memory: HashSet<Input> = memory.iter().copied().collect();
+            let mut tables = HashMap::new();
+            for (n, t) in chosen.iter().enumerate().filter(|(_, t)| !in_memory.contains(&t.input)) { tables.entry(t.input).or_insert(n); }
+            for e in 0..chosen.len() {
+                if !of_it.contains(&chosen[e].input) { continue; }
+                let (mut todo, mut met) = (chosen[e].of.clone(), HashSet::new());
+                let (mut of, mut told) = (Vec::new(), chosen[e].told);
+                while let Some(i) = todo.pop() {
+                    if !met.insert(i) { continue; }
+                    let Some(&t) = tables.get(&i) else { of.push(i); continue };
+                    told &= chosen[t].told;
+                    todo.extend(&chosen[t].of);
+                }
+                (chosen[e].of, chosen[e].told) = (of, told);
             }
             // What the value itself was made of. An index is not, but for one that was used as a number too.
             let (indices, mut texts): (Vec<Input>, Vec<Input>) = (memory.clone(), literals.clone());
-            let of_it: HashSet<Input> = trace.inputs.iter().copied().collect();
             memory.retain(|i| f.is_text() || of_it.contains(i));
             literals.retain(|i| f.is_text() || of_it.contains(i));
             texts.retain(|i| !literals.contains(i));

@@ -234,6 +234,30 @@ fn explain_gives_up_far_into_the_run() {
     assert!(out.lines().any(|l| l.starts_with("retrace:   ask: retrace debug ")), "{out}");
 }
 
+/// What `explain` says of a test with `body`, which it has a minute for: in these rows something was asked again for every number of a loop.
+fn within_a_minute(body: &str) -> String {
+    let trace = edited_getter_trace("getter_fails", "        assert_eq!(acct.balance(), 100);", body);
+    let r = util::run_bounded(util::bin(), &["debug", &trace, "--script", "explain"], &[], 60);
+    let out = String::from_utf8_lossy(&r.stdout).into_owned();
+    assert_eq!(r.code, Some(0), "explain within 60 s: {}\n{out}", r.stderr);
+    out
+}
+
+/// A checksum with a table: every entry was chosen by the one before it.
+#[test]
+fn a_checksum_with_a_table_is_answered_within_a_minute() {
+    if skip("a_checksum_with_a_table_is_answered_within_a_minute") { return; }
+    let table: Vec<u32> = (0..256u32).map(|n| (0..8).fold(n, |c, _| if c & 1 == 1 { c >> 1 ^ 0xedb8_8320 } else { c >> 1 })).collect();
+    let crc = !(0..300u32).map(|i| (i * 7 + 13) as u8).fold(!0u32, |c, b| table[((c ^ u32::from(b)) & 0xff) as usize] ^ c >> 8);
+    let out = within_a_minute("        static TABLE: [u32; 256] = { let (mut of, mut n) = ([0; 256], 0); while n < 256 { let (mut c, mut k) = (n as u32, 0); \
+        while k < 8 { c = if c & 1 == 1 { c >> 1 ^ 0xedb8_8320 } else { c >> 1 }; k += 1; } of[n] = c; n += 1; } of };\n        \
+        let bytes: Vec<u8> = (0..300u32).map(|i| (i * 7 + 13) as u8).collect();\n        \
+        let _ = std::fs::metadata(\".\");\n        \
+        #[inline(never)] fn crc_of(data: &[u8]) -> u32 { let mut c = !0u32; for &b in data { c = TABLE[((c ^ b as u32) & 0xff) as usize] ^ (c >> 8); } !c }\n        \
+        assert_eq!(crc_of(&bytes), 1);");
+    assert!(out.lines().any(|l| l.starts_with(&format!("retrace:   {crc} was computed from 4 values"))), "{crc}\n{out}");
+}
+
 /// Three tests that fail alike, each with a loop of 100,000 instructions before the store it asserts on, and a budget, set by the seam, that the first
 /// one's chase nearly spends: the first is answered in full, and the others have their panic, operand and last write, which are never refused, and
 /// say why their chase did not go on.
