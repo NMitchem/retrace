@@ -1790,6 +1790,7 @@ fn print_rest<W: Write>(out: &mut W, lw: &J) -> Result<(), String> {
     let Some((words, rest)) = rest_of(lw) else { return Ok(()) };
     let by = match get_str(rest, "kind") {
         Some("store") => stored_at(rest),
+        Some("another_program") => format!("another program, seen after {}", get(rest, "syscall").and_then(|s| get_str(s, "name")).unwrap_or("a system call")),
         _ => format!("syscall {}", get(rest, "syscall").and_then(|s| get_str(s, "name")).unwrap_or("a system call")),
     };
     let (n, k) = need_position(rest, "the last write to the rest of a number")?;
@@ -1852,6 +1853,11 @@ pub(super) fn print_writer<W: Write>(out: &mut W, lw: &J, ty: &str, (sn, sk): (u
                 Some(_) => line(out, format_args!("retrace:   no earlier write to the sent bytes: they held what they held when the program started"))?,
                 None => {}
             }
+        }
+        Some("another_program") => {
+            let name = get(lw, "syscall").and_then(|s| get_str(s, "name")).unwrap_or("a system call");
+            line(out, format_args!("retrace:   last write: another program changed the file, seen after {name} on thread {thread}, ({sn}, {sk}){}{}", low_of(lw), part_of(lw)))?;
+            print_rest(out, lw)?;
         }
         _ => {
             let name = get(lw, "syscall").and_then(|s| get_str(s, "name")).unwrap_or("a system call");
@@ -2442,6 +2448,18 @@ mod tests {
         let origin = Origin { last_write: J::Obj(vec![("found", J::Bool(false))]), copies: vec![(0, copy)], ..origin };
         let e = print_later_leg(&mut Vec::new(), &origin, "", &Cell::new(false)).unwrap_err();
         assert!(e.contains("a copy in a leg has no position"), "{e}");
+    }
+
+    /// Both bytes of a number in a mapped file that another program changed, one after the other: neither is said to be what the program's own call wrote.
+    #[test]
+    fn what_another_program_changed_is_printed_as_that() {
+        let seen = |byte: u64, more: Vec<(&'static str, J)>| J::Obj([vec![("found", J::Bool(true)), ("kind", J::Str("another_program".into())), ("thread", J::UInt(0)), ("position", pos(440 + byte, 0)),
+            ("syscall", J::Obj(vec![("number", J::UInt(7)), ("name", J::Str("wait4".into()))])), ("part", J::Obj(vec![("bytes", J::Arr(vec![J::UInt(byte)])), ("of", J::UInt(2))]))], more].concat());
+        let mut out = Vec::new();
+        print_writer(&mut out, &seen(1, vec![("rest", seen(0, vec![]))]), "u16", (441, 0), &Cell::new(false)).unwrap();
+        let said = String::from_utf8(out).unwrap();
+        assert_eq!(said.lines().collect::<Vec<_>>(), ["retrace:   last write: another program changed the file, seen after wait4 on thread 0, (441, 0), to the high byte of the 2 bytes of the number",
+                                                      "retrace:     the low byte was last written by another program, seen after wait4 on thread 0, (440, 0)"]);
     }
 
     /// A store in `f` at line 30 of `/w/a.rs`, and the lines that `print_writer` says of it when `by` computed what it stored.

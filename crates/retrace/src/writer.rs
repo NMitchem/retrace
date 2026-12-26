@@ -136,7 +136,7 @@ fn sent_from_there(lw: J, by_it: &[(u64, J)]) -> J {
     const OF_A_SEND: [&str; 3] = ["received", "sent", "sender_last_write"];
     let J::Obj(v) = lw else { return lw };
     let mut v: Vec<(&'static str, J)> = v.into_iter().filter(|(key, _)| !OF_A_SEND.contains(key)).collect();
-    v = overlay(v, vec![("kind", J::Str("syscall".into()))]);
+    if !v.contains(&("kind", J::Str("another_program".into()))) { v = overlay(v, vec![("kind", J::Str("syscall".into()))]); }
     let (Some((0, first)), Some((last, end))) = (by_it.first(), by_it.last()) else { return J::Obj(v) };
     v = overlay(v, ["kind"].iter().chain(&OF_A_SEND).filter_map(|&key| Some((key, get_of(first, key)?.clone()))).collect());
     // As one it came where the first and the last byte were in one send, as far apart as here.
@@ -477,6 +477,15 @@ mod tests {
         // The number did not come through a stream though what lies before it did, and the read did not write all of it.
         assert_eq!(from(&[(0, read("syscall", None)), (1, read("syscall", None))]), (call.clone(), None));
         assert_eq!(from(&[]), (call, None));
+    }
+
+    /// What another program changed in a mapped file was seen after a call, which did not write it: that stays so where more was looked at than the number.
+    #[test]
+    fn what_another_program_changed_is_not_said_to_be_the_calls() {
+        let seen = || J::Obj(vec![("kind", J::Str("another_program".into())), ("value_after", J::Str("0a0b".into()))]);
+        for by_it in [vec![], vec![(0, seen()), (1, seen())]] {
+            assert_eq!(crate::explain::get_str(&sent_from_there(seen(), &by_it), "kind"), Some("another_program"));
+        }
     }
 
     /// Two stores of one line, or of a copy of the library's that it called, and those of two lines. The library's own code is no line of the program's.

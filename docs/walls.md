@@ -193,6 +193,11 @@ A dylib, bundle or object file given to exec, a nested `#!`, a missing file and 
 errno instead. They aren't walls. A signal the new image would be stopped by stops the recording under
 [Signals](#signals), because stopping a process isn't modelled.
 
+- A `posix_spawn` of a child while more than 16 MiB of writable shared file mappings are live (`posix_spawn while more
+  than 16 MiB of writable shared file mappings are live`): a child can store into them through a mapping of its own,
+  which only comparing them whole at every system call would show, and above this that costs too much. Unmap the file,
+  or close the database, before starting the child.
+
 With Xcode selected, `/usr/bin/git`, `/usr/bin/python3` and the other xcrun shims run
 `xcodebuild -license check` as a child first when xcrun's cache is cold, which ends at this wall. With a
 warm cache they exec the real tool in place. Run the tool itself (`$(xcrun -f git)`) or select the Command
@@ -332,7 +337,19 @@ proven, so it runs on to the time budget, then natively.
 The program asked for a kind of memory mapping retrace doesn't support yet, such as an unmodelled
 use of `MAP_JIT` memory, or a write to the per-thread JIT protection register with a value retrace
 doesn't admit. Other memory walls are a `vm_remap` or `mach_vm_map` option retrace doesn't model, a
-fixed mapping that straddles an existing one. A bad pointer the program passes to a call gets the error it gets natively, usually EFAULT, and the recording goes on.
+fixed mapping that straddles an existing one.
+
+Shared file mappings stop here where another process and the program cannot both be followed exactly, each line naming
+the file:
+
+- `another program changed <file> where this program had stored`: both wrote the same 4 bytes since they were last
+  compared. Which came last is not known, and retrace writes nothing over the other's bytes.
+- `has written ... for a second without a pause`: another process writes a shared memory object the program maps, with
+  no moment in which all of it could be read as it stood.
+- `two of its shared mappings hold`: the program stored into a part of a file that 2 of its own mappings hold. Each is
+  a copy, and neither would see the other's stores.
+
+A bad pointer the program passes to a call gets the error it gets natively, usually EFAULT, and the recording goes on.
 
 malloc's reclaim ring is the other source. macOS's malloc queues freed large blocks in a ring the kernel
 empties, and retrace empties it when the program asks. A ring macOS would kill the program over stops the
@@ -353,7 +370,7 @@ and a misaligned PC or stack pointer (SIGBUS, 138).
 
 retrace runs on macOS 26 and 27, at any point release. 27.2 and 26.5.2 are the measured builds, and other point releases are untested. On another major every command ends at one line, `macOS <product> (<build>) is not supported: retrace runs on macOS 26 and 27`, with exit 4, before any VM exists.
 
-Every recording of a dynamic program carries the macOS version, build and shared-cache UUID of the Mac that made it, and **such a recording replays only on the macOS build that made it**. A static recording carries no UUID and isn't pinned. Replaying one on a Mac with a different shared cache is refused with `<trace> was recorded on macOS <product> (<build>) with a different shared cache`, exit 2. A recording made by an earlier retrace is refused by its format, as before.
+Every recording of a dynamic program carries the macOS version, build and shared-cache UUID of the Mac that made it, and **such a recording replays only on the macOS build that made it**. A static recording carries no UUID and isn't pinned. Replaying one on a Mac with a different shared cache is refused with `<trace> was recorded on macOS <product> (<build>) with a different shared cache`, exit 2. A recording of a format older than the one before this is refused by its format.
 
 retrace reads the dyld shared cache's own header to find its files, and checks each file against the subcache table there. A cache laid out in a way retrace hasn't met is refused, exit 4, with `has a shared cache retrace does not recognise: <why>`, naming the host's macOS version and build, rather than mis-read.
 

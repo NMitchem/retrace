@@ -583,13 +583,24 @@ fn child_with_no_timer_accepts_from_the_host() {
     assert_eq!(accepted[0], retrace_trace::NetNote::OutsideParked { sent: 0 });
     assert!(matches!(&accepted[1], retrace_trace::NetNote::Accepted(retrace_trace::AcceptFrom::Outside { .. })),
         "the accept parks, then lands as an accept from outside: {accepted:?}");
-    assert_eq!(outside_wakes(&trace), 1, "one wake, which ended the park");
+    // The peer's line follows its connect at once, so the read after the accept may find it there or wait for it: a second wake, or none.
+    assert_eq!(wakes_naming(&trace, CHILD_LISTENER), 1, "one wake on the listener, which ended the accept's park");
+    assert!(outside_wakes(&trace) <= 2, "at most the read's beside it: {}", outside_wakes(&trace));
     let _ = std::fs::remove_file(&trace);
 }
 
 /// The `OutsideWake`s in the recording, in order (a raw read: a wake is not a landmark, so no debugger position counts one).
 fn outside_wakes(trace: &Path) -> usize {
     retrace_trace::Reader::open(trace).unwrap().into_iter().filter(|e| matches!(e, Event::OutsideWake(_))).count()
+}
+
+/// The listener of `tcp_dyn`'s child modes, the first descriptor they open.
+const CHILD_LISTENER: u64 = 3;
+
+/// The `OutsideWake`s that name descriptor `fd` as ready.
+fn wakes_naming(trace: &Path, fd: u64) -> usize {
+    retrace_trace::Reader::open(trace).unwrap().into_iter().filter(|e| matches!(e, Event::OutsideWake(w)
+        if w.ready.iter().any(|r| matches!(r, retrace_trace::WakeReady::Fd { fd: f, .. } if *f == fd)))).count()
 }
 
 /// The `OutsideParked` landmarks in the recording as `(syscall, sent)`.
@@ -636,7 +647,7 @@ fn a_spin_like_ctls_records() {
 fn an_outside_connection_while_a_timer_runs_records() {
     let (out, trace) = matches_native_keep(&["childtimer", PEER]);
     assert_eq!(out, CHILD_LINES);
-    assert!(outside_wakes(&trace) >= 1, "the connection is a wake in the recording");
+    assert_eq!(wakes_naming(&trace, CHILD_LISTENER), 1, "the connection is a wake in the recording");
     assert!(outside_parks(&trace).iter().any(|&(num, sent)| num == 30 && sent == 0), "the accept parked: {:?}", outside_parks(&trace));
     let _ = std::fs::remove_file(&trace);
 }

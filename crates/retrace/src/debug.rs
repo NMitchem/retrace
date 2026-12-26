@@ -1204,9 +1204,14 @@ impl Exec {
                 self.phase = Phase::Sys;
                 let name = retrace_arch::syscall_name(num).map_or_else(|| format!("syscall{num}"), str::to_string);
                 let after = self.sess().read_mem(addr, len as usize);
-                line(out, format_args!("last write to {addr:#x}: syscall {name} ({num}) on thread {thread}, ({n}, 0)"))?;
+                // Bytes another process changed in a mapped file are an event of their own, after the landmark the
+                // position is past. The call did not write them.
+                let outside = self.cache.decoded(&self.trace).is_ok_and(|t| t.outside_writes().get(&n)
+                    .is_some_and(|w| w.writes.iter().any(|r| r.ipa < addr + len && addr < r.ipa + r.bytes.len() as u64)));
+                let what = if outside { "another program changed the file, seen after" } else { "syscall" };
+                line(out, format_args!("last write to {addr:#x}: {what} {name} ({num}) on thread {thread}, ({n}, 0)"))?;
                 f.push(("found", J::Bool(true)));
-                f.push(("kind", J::Str("syscall".into())));
+                f.push(("kind", J::Str(if outside { "another_program" } else { "syscall" }.into())));
                 f.push(("thread", J::UInt(u64::from(thread))));
                 // pc, function, file and line are the writer's, as `thread` is: at (n, 0) the current thread is the
                 // one that runs next, which a call that blocked or switched leaves another. Null when the writer's
@@ -1220,7 +1225,8 @@ impl Exec {
                 f.push(("syscall", J::Obj(vec![("number", J::UInt(num)), ("name", J::Str(name))])));
                 f.push(("value_before", J::Null));
                 f.push(("value_after", hex_of(after)));
-                self.follow_received(n, addr, len, &mut f, out)?;
+                // Another program's change to a mapped file came through no stream, whatever call it was seen after.
+                if !outside { self.follow_received(n, addr, len, &mut f, out)?; }
             }
             h => return Err(format!("last-write: unexpected stop {h:?}")),
         }

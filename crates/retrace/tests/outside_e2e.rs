@@ -452,9 +452,19 @@ fn first_wake(ev: &[Event]) -> usize {
     ev.iter().position(|e| matches!(e, Event::OutsideWake(_))).expect("the recording holds an outside wake")
 }
 
-/// The raw position of the wake taken at the entry of a scheduling decision.
-fn entry_wake(ev: &[Event]) -> usize {
-    ev.iter().position(|e| matches!(e, Event::OutsideWake(OutsideWake { at: WakeAt::Entry, .. }))).expect("the recording holds an Entry wake")
+/// The connection `entrywake` accepts; the listener before it is 3.
+const ENTRYWAKE_CONNECTION: u64 = 4;
+
+/// Whether `w` is the wake that ends `entrywake`'s read. Its accept may have a wake too, taken at either point: the peer connects while
+/// main is still on its way to the accept, so the accept finds the connection made (no wake), or parks and finds it made at the entry of
+/// its own scheduling decision (an `Entry` wake), or waits for it at the idle point. Only the read's wake is fixed by the program.
+fn ends_the_read(w: &OutsideWake) -> bool {
+    w.ready.iter().any(|r| matches!(r, WakeReady::Fd { fd: ENTRYWAKE_CONNECTION, .. }))
+}
+
+/// The raw position of the wake that ends `entrywake`'s read.
+fn read_wake(ev: &[Event]) -> usize {
+    ev.iter().position(|e| matches!(e, Event::OutsideWake(w) if ends_the_read(w))).expect("the recording holds the read's wake")
 }
 
 /// Replay `tampered` and assert it ends as a divergence (exit 3) naming `detail`, never as the clean run (exit 0) the recording made.
@@ -512,13 +522,12 @@ fn assert_replays_clean(trace: &Path) {
 fn a_wake_taken_while_another_thread_computes_is_an_entry_wake() {
     let (out, trace) = matches_native_keep("entrywake");
     assert_eq!(out, "accepted\nA read 6 bytes\nA waited less than 2 s: yes\npeer ended exit=0 said: sent 6 bytes\n");
-    // Two wakes: the accept that waited for the peer's connect (an idle pass, with nothing else able to run), and the read.
     let w = wakes(&trace);
-    assert_eq!(w.len(), 2, "the accept and the read: {w:?}");
-    assert!(matches!(w[0].at, WakeAt::Idle { .. }) && w[0].clock > 0, "the accept waited at the idle point: {w:?}");
-    assert!(matches!(w[1].at, WakeAt::Entry), "the read was taken at the entry of main's block, not at an idle pass: {w:?}");
-    assert_eq!(w[1].clock, 0, "a look that waits for nothing moves the clock by nothing: {w:?}");
-    assert!(w[1].ready.iter().any(|r| matches!(r, WakeReady::Fd { revents, .. } if revents & POLLIN != 0)), "the connection is readable: {w:?}");
+    let (read, accept): (Vec<_>, Vec<_>) = w.iter().partition(|w| ends_the_read(w));
+    assert!(accept.len() <= 1 && read.len() == 1, "the read's wake, and at most one for the accept: {w:?}");
+    assert!(matches!(read[0].at, WakeAt::Entry), "the read was taken at the entry of main's block, not at an idle pass: {w:?}");
+    assert_eq!(read[0].clock, 0, "a look that waits for nothing moves the clock by nothing: {w:?}");
+    assert!(read[0].ready.iter().any(|r| matches!(r, WakeReady::Fd { revents, .. } if revents & POLLIN != 0)), "the connection is readable: {w:?}");
     assert!(outside_parks(&trace).iter().any(|&(t, num, _)| t != 0 && matches!(num, 3 | 396)), "thread A's read parked: {:?}", parks(&trace));
     let _ = std::fs::remove_file(&trace);
 }
@@ -531,7 +540,7 @@ fn an_entry_wake_retagged_as_an_idle_wake_diverges() {
     let trace = entrywake();
     assert_replays_clean(&trace);
     let t = rewrite(&trace, "entry-idle", |ev| {
-        let i = entry_wake(ev);
+        let i = read_wake(ev);
         let Event::OutsideWake(w) = &mut ev[i] else { unreachable!() };
         assert!(matches!(w.at, WakeAt::Entry), "the wake under test is an Entry wake: {w:?}");
         w.at = WakeAt::Idle { pass: 0 };
@@ -549,9 +558,9 @@ fn an_entry_wake_with_another_clock_diverges() {
     let trace = entrywake();
     assert_replays_clean(&trace);
     let t = rewrite(&trace, "entry-clock", |ev| {
-        let i = entry_wake(ev);
+        let i = read_wake(ev);
         let Event::OutsideWake(w) = &mut ev[i] else { unreachable!() };
-        assert_eq!(w.clock, 0, "an entry wake took no time: {w:?}");
+        assert!(matches!(w.at, WakeAt::Entry) && w.clock == 0, "the wake under test is an Entry wake, which took no time: {w:?}");
         w.clock = 5 * TICKS_PER_SEC;
     });
     assert_diverges(&t, "syscall mismatch: live (num=397");

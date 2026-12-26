@@ -28,6 +28,7 @@ pub mod iov;
 pub mod psynch;
 pub mod sleep;
 pub mod sema;
+mod shared;
 pub mod timer;
 mod excl;
 pub mod stall;
@@ -653,6 +654,8 @@ pub struct Box_ {
     // Next fresh IPA for guest_mmap. Plain u64 (no Drop), declared after `backings` so the
     // load-bearing vcpu-before-vm drop order is unaffected.
     mmap_next: u64,
+    /// Shared file mappings (record only; see `shared.rs`).
+    shared: shared::SharedState,
     // M2-xpcport: the name of a real kernel-valid send right minted in retrace's OWN IPC space (==
     // the guest's, since Mach traps forward through), handed back as the task_get_special_port(
     // BOOTSTRAP) reply's port name so libxpc's mach_port_mod_refs(SEND,+1) succeeds. Nondeterministic
@@ -2132,7 +2135,7 @@ impl Box_ {
         vcpu.set_sys(sysreg::SP_EL0, STACK_TOP_IPA).unwrap();
         vcpu.set_reg(reg::CPSR, 0x0).unwrap();                  // EL0t
         vcpu.set_reg(reg::PC, loaded.entry).unwrap();
-        Box_ { vm, vcpu, backings, reservations: Vec::new(), noaccess: Vec::new(), mmap_next: MMAP_BASE, bootstrap_port: None, l2_host, next_l3, last_far: 0, synthetic_tsc: SYNTH_TSC_START, cache_refault_ipa: 0, cache_refault_count: 0, cache: None, bps_armed: false, wps_armed: false, watch_ranges: Vec::new(), syscall_watch_hit: None, pac_enabled: pac, stack_top: STACK_TOP_IPA, stack_size: GRANULE as u64, tlbi_stub_ready: false, fds: FdTable::new(), sigtable: SigTable::default(), threads: thread::ThreadTable::new(thread::ThreadCtx::zeroed()), thread_start_pc: None, wq_thread_pc: None, pthread_size: None, fall_throughs: 0, window_cap: PTR_WINDOW_CAP, canary_disturbances: 0, kq: kq::WorkqKqueue::default(), excl: None, gkq: gkq::GuestKqueues::default(), psynch: psynch::Psynch::default(), jit: jit::JitSet::default(), sleep: sleep::SleepModel::default(), sems: sema::Semaphores::default(), itimer: timer::RealTimer::default(), sockpark: net::SockPark::default(), children: children::Children::default(), child_rec: record_children::ChildRec::default(), stall: None, stream_log: None, net_held: net::Held::default(), host_clock: 0, clock_owed: 0, reclaim: None, shared_region_end: SHARED_REGION_END_MIN }
+        Box_ { vm, vcpu, backings, reservations: Vec::new(), noaccess: Vec::new(), mmap_next: MMAP_BASE, shared: Default::default(), bootstrap_port: None, l2_host, next_l3, last_far: 0, synthetic_tsc: SYNTH_TSC_START, cache_refault_ipa: 0, cache_refault_count: 0, cache: None, bps_armed: false, wps_armed: false, watch_ranges: Vec::new(), syscall_watch_hit: None, pac_enabled: pac, stack_top: STACK_TOP_IPA, stack_size: GRANULE as u64, tlbi_stub_ready: false, fds: FdTable::new(), sigtable: SigTable::default(), threads: thread::ThreadTable::new(thread::ThreadCtx::zeroed()), thread_start_pc: None, wq_thread_pc: None, pthread_size: None, fall_throughs: 0, window_cap: PTR_WINDOW_CAP, canary_disturbances: 0, kq: kq::WorkqKqueue::default(), excl: None, gkq: gkq::GuestKqueues::default(), psynch: psynch::Psynch::default(), jit: jit::JitSet::default(), sleep: sleep::SleepModel::default(), sems: sema::Semaphores::default(), itimer: timer::RealTimer::default(), sockpark: net::SockPark::default(), children: children::Children::default(), child_rec: record_children::ChildRec::default(), stall: None, stream_log: None, net_held: net::Held::default(), host_clock: 0, clock_owed: 0, reclaim: None, shared_region_end: SHARED_REGION_END_MIN }
     }
 
     pub fn sp(&self) -> u64 { self.vcpu.get_sys(sysreg::SP_EL0).unwrap() }
@@ -2875,7 +2878,7 @@ impl Box_ {
         Self::start_sysregs(&vcpu, &st);
         let StagedImage { l2_host, next_l3, pac, cache: cache_meta, .. } = st;
         let shared_region_end = { let (base, size) = cache_meta.window(); shared_region_end_for(base, size) };
-        let mut b = Box_ { vm, vcpu, backings, reservations: Vec::new(), noaccess: Vec::new(), mmap_next: MMAP_BASE, bootstrap_port: None, l2_host, next_l3, last_far: 0, synthetic_tsc: SYNTH_TSC_START, cache_refault_ipa: 0, cache_refault_count: 0, cache: Some(cache_meta), bps_armed: false, wps_armed: false, watch_ranges: Vec::new(), syscall_watch_hit: None, pac_enabled: pac, stack_top: DYN_STACK_TOP, stack_size: DYN_STACK_SIZE, tlbi_stub_ready: false, fds: FdTable::new(), sigtable: SigTable::default(), threads: thread::ThreadTable::new(thread::ThreadCtx::zeroed()), thread_start_pc: None, wq_thread_pc: None, pthread_size: None, fall_throughs: 0, window_cap: PTR_WINDOW_CAP, canary_disturbances: 0, kq: kq::WorkqKqueue::default(), excl: None, gkq: gkq::GuestKqueues::default(), psynch: psynch::Psynch::default(), jit: jit::JitSet::default(), sleep: sleep::SleepModel::default(), sems: sema::Semaphores::default(), itimer: timer::RealTimer::default(), sockpark: net::SockPark::default(), children: children::Children::default(), child_rec: record_children::ChildRec::default(), stall: None, stream_log: None, net_held: net::Held::default(), host_clock: 0, clock_owed: 0, reclaim: None, shared_region_end };
+        let mut b = Box_ { vm, vcpu, backings, reservations: Vec::new(), noaccess: Vec::new(), mmap_next: MMAP_BASE, shared: Default::default(), bootstrap_port: None, l2_host, next_l3, last_far: 0, synthetic_tsc: SYNTH_TSC_START, cache_refault_ipa: 0, cache_refault_count: 0, cache: Some(cache_meta), bps_armed: false, wps_armed: false, watch_ranges: Vec::new(), syscall_watch_hit: None, pac_enabled: pac, stack_top: DYN_STACK_TOP, stack_size: DYN_STACK_SIZE, tlbi_stub_ready: false, fds: FdTable::new(), sigtable: SigTable::default(), threads: thread::ThreadTable::new(thread::ThreadCtx::zeroed()), thread_start_pc: None, wq_thread_pc: None, pthread_size: None, fall_throughs: 0, window_cap: PTR_WINDOW_CAP, canary_disturbances: 0, kq: kq::WorkqKqueue::default(), excl: None, gkq: gkq::GuestKqueues::default(), psynch: psynch::Psynch::default(), jit: jit::JitSet::default(), sleep: sleep::SleepModel::default(), sems: sema::Semaphores::default(), itimer: timer::RealTimer::default(), sockpark: net::SockPark::default(), children: children::Children::default(), child_rec: record_children::ChildRec::default(), stall: None, stream_log: None, net_held: net::Held::default(), host_clock: 0, clock_owed: 0, reclaim: None, shared_region_end };
         b.reserve_believed_stack();
         // M14: thread 0's context was zeroed above (the table exists before the vCPU does); overwrite
         // it with the real startup state just written to the vCPU so it reflects reality from the
@@ -3497,6 +3500,8 @@ impl Box_ {
             retrace_arch::refuse!(Memory, "FIXED map at {addr:#x}..{:#x} is not 16 KiB-aligned or lies outside the guest's {IPA_BITS}-bit \
                  IPA space", addr.saturating_add(rlen as u64));
         }
+        // A shared file mapping this one covers ends here, as at munmap (record only).
+        self.shared_release(addr, rlen as u64);
         // M48 §3f (Ruling T6-c): every FIXED path funnels through here, and none may land on a
         // MAP_JIT range, whose view would stay stamped over the new mapping's pages.
         if let Err(m) = self.jit.refuse_overlap(addr, rlen as u64, "a FIXED mapping") { panic!("{m}"); }
@@ -3779,6 +3784,7 @@ impl Box_ {
         // backing instead), so touching `host` here would be a use-after-free. read_guest is correct
         // for every case and is what actually lands in the trace.
         let bytes = self.read_guest(ipa, rlen);
+        self.shared_after_mmap(fd, ipa, off, prot, flags, &bytes);
         Ok((ipa, vec![Region { ipa, bytes }]))
     }
     /// REPLAY: anon-alloc (zeroed), address identically (no file access); caller applies the
@@ -3814,6 +3820,8 @@ impl Box_ {
         // this rounding keeps whole), but the kernel rounds, so the box does.
         let start = ipa & !(g - 1);
         let end = ipa.saturating_add(len).saturating_add(g - 1) & !(g - 1);
+        // Stores through a shared file mapping go to the file while the pages are still there.
+        self.shared_release(start, end - start);
         self.subtract_reservations(ipa, len);
         // M13: the pages are gone, so the protection goes with them — otherwise the next mapping at
         // this address inherits a no-access extent its guest never asked for. Runs BEFORE the
@@ -4568,7 +4576,7 @@ impl Box_ {
             let h = host_cache_header();
             shared_region_end_for(h.base, h.size)
         } else { SHARED_REGION_END_MIN };
-        let mut b = Box_ { vm, vcpu, backings, reservations: Vec::new(), noaccess: Vec::new(), mmap_next: MMAP_BASE, bootstrap_port: None, l2_host, next_l3, last_far: 0, synthetic_tsc: SYNTH_TSC_START, cache_refault_ipa: 0, cache_refault_count: 0, cache: None, bps_armed: false, wps_armed: false, watch_ranges: Vec::new(), syscall_watch_hit: None, pac_enabled: pac, stack_top, stack_size, tlbi_stub_ready: false, fds: FdTable::new(), sigtable: SigTable::default(), threads: thread::ThreadTable::new(thread::ThreadCtx::zeroed()), thread_start_pc: None, wq_thread_pc: None, pthread_size: None, fall_throughs: 0, window_cap: PTR_WINDOW_CAP, canary_disturbances: 0, kq: kq::WorkqKqueue::default(), excl: None, gkq: gkq::GuestKqueues::default(), psynch: psynch::Psynch::default(), jit: jit::JitSet::default(), sleep: sleep::SleepModel::default(), sems: sema::Semaphores::default(), itimer: timer::RealTimer::default(), sockpark: net::SockPark::default(), children: children::Children::default(), child_rec: record_children::ChildRec::default(), stall: None, stream_log: None, net_held: net::Held::default(), host_clock: 0, clock_owed: 0, reclaim: None, shared_region_end };
+        let mut b = Box_ { vm, vcpu, backings, reservations: Vec::new(), noaccess: Vec::new(), mmap_next: MMAP_BASE, shared: Default::default(), bootstrap_port: None, l2_host, next_l3, last_far: 0, synthetic_tsc: SYNTH_TSC_START, cache_refault_ipa: 0, cache_refault_count: 0, cache: None, bps_armed: false, wps_armed: false, watch_ranges: Vec::new(), syscall_watch_hit: None, pac_enabled: pac, stack_top, stack_size, tlbi_stub_ready: false, fds: FdTable::new(), sigtable: SigTable::default(), threads: thread::ThreadTable::new(thread::ThreadCtx::zeroed()), thread_start_pc: None, wq_thread_pc: None, pthread_size: None, fall_throughs: 0, window_cap: PTR_WINDOW_CAP, canary_disturbances: 0, kq: kq::WorkqKqueue::default(), excl: None, gkq: gkq::GuestKqueues::default(), psynch: psynch::Psynch::default(), jit: jit::JitSet::default(), sleep: sleep::SleepModel::default(), sems: sema::Semaphores::default(), itimer: timer::RealTimer::default(), sockpark: net::SockPark::default(), children: children::Children::default(), child_rec: record_children::ChildRec::default(), stall: None, stream_log: None, net_held: net::Held::default(), host_clock: 0, clock_owed: 0, reclaim: None, shared_region_end };
         // M21 task 2.5: replay never runs `load_dynamic`, so the believed-stack reservation it makes
         // would not exist here and the first stack-growth fault would go unserviced and report as a
         // divergence — M21 would be record-only. Re-establish it, gated on the DYNAMIC geometry so a
@@ -5683,22 +5691,42 @@ impl Box_ {
     /// Replay-side: apply recorded writes to guest memory, then resume. Never executes a syscall.
     pub fn apply_and_return(&mut self, ret: u64, err: bool, writes: &[Region]) {
         for w in writes {
-            // M5: watched-range intersection (observation only — the copy below is unconditional).
-            // Empty watch_ranges on record and plain replay => this is a no-op is_empty check there.
-            if self.syscall_watch_hit.is_none() && !self.watch_ranges.is_empty() {
-                let end = w.ipa + w.bytes.len() as u64;
-                if let Some(&(va, _)) = self.watch_ranges.iter().find(|&&(va, len)| {
-                    // M6: translate the armed VA through the guest's own tables (identity when the
-                    // MMU is off); an unmapped VA translates to None and cannot match.
-                    self.va_to_ipa(va).is_some_and(|ipa| w.ipa < ipa + len && ipa < end)
-                })
-                {
-                    self.syscall_watch_hit = Some((va, w.ipa));
-                }
-            }
+            self.note_watched_write(w);
             self.write_guest(w.ipa, &w.bytes);
         }
         self.set_x0_err_and_return(ret, err);
+    }
+
+    /// Replay's half of `Box_::shared_outside`: the recorded bytes go into guest memory, and a watched range among them
+    /// is noted as a kernel write's is. Some text if a region lies where nothing is mapped, which no recording of this
+    /// retrace holds.
+    pub fn apply_outside(&mut self, writes: &[Region], replaced: &[Vec<u8>]) -> Option<String> {
+        if writes.len() != replaced.len() { return Some(format!("it holds {} writes and {} replaced ranges", writes.len(), replaced.len())); }
+        for (w, before) in writes.iter().zip(replaced) {
+            let (mut at, end) = (w.ipa, w.ipa.saturating_add(w.bytes.len() as u64));
+            while at < end { match self.host_span(at) { Some((_, n)) => at += n as u64, None => break } }
+            if at < end {
+                return Some(format!("its bytes at {:#x} lie where nothing is mapped", w.ipa));
+            }
+            if before.len() != w.bytes.len() || self.read_guest(w.ipa, w.bytes.len()) != *before {
+                return Some(format!("the bytes it replaces at {:#x} are not what replay holds there", w.ipa));
+            }
+            self.note_watched_write(w);
+            self.write_guest(w.ipa, &w.bytes);
+        }
+        None
+    }
+
+    /// M5: does a write from outside the guest's own instructions overlap a watched range? Observation only. An empty
+    /// `watch_ranges` (record and plain replay) makes it a no-op.
+    fn note_watched_write(&mut self, w: &Region) {
+        if self.syscall_watch_hit.is_some() || self.watch_ranges.is_empty() { return; }
+        let end = w.ipa + w.bytes.len() as u64;
+        // M6: translate the armed VA through the guest's own tables (identity when the MMU is off); an unmapped VA
+        // translates to None and cannot match.
+        if let Some(&(va, _)) = self.watch_ranges.iter().find(|&&(va, len)| self.va_to_ipa(va).is_some_and(|ipa| w.ipa < ipa + len && ipa < end)) {
+            self.syscall_watch_hit = Some((va, w.ipa));
+        }
     }
 
     /// Copy `bytes` into guest memory at `ipa`. The write path `apply_and_return` uses, minus the
@@ -9708,8 +9736,11 @@ impl Box_ {
             if next.is_some() { break; }
             let earliest = [self.kq.earliest_deadline(), self.threads.earliest_deadline(), self.itimer.deadline()]
                 .into_iter().flatten().min();
-            let Some(deadline) = earliest else { idle_pass = Some(pass); break };
-            let target = kq::tsc_for_deadline(self.synthetic_tsc, self.timebase_offset(), deadline);
+            let target = earliest.map(|d| kq::tsc_for_deadline(self.synthetic_tsc, self.timebase_offset(), d));
+            // Nothing can run now, so the wait takes its time on the host too: what the program stored must not stay behind in retrace meanwhile. Asked at every pass:
+            // a timer that goes off and wakes nobody (an ignored SIGALRM) makes one long wait of many short ones, with no system call in between.
+            self.shared_before_wait(target.map(|t| t.wrapping_sub(self.synthetic_tsc)))?;
+            let Some(target) = target else { idle_pass = Some(pass); break };
             let jump = target.wrapping_sub(self.synthetic_tsc);
             // Record waits the whole jump on the host when something is parked on another program.
             let waited = !woke && self.stall.is_some() && !self.watched().is_empty();
@@ -10249,6 +10280,7 @@ impl Box_ {
             reservations: state.reservations.clone(),
             noaccess: state.noaccess.clone(),
             mmap_next: state.mmap_next,
+            shared: Default::default(),
             bootstrap_port: state.bootstrap_port,
             l2_host, next_l3,
             last_far: state.last_far,

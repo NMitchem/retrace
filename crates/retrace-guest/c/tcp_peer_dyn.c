@@ -9,6 +9,8 @@
 // Stdin at EOF means the program is gone, and the peer ends (exit 4) without sending.
 //
 //   tcp_peer_dyn connect <port>   connect to 127.0.0.1:<port>, send "hello\n", read the reply line, exit 0 if it is "hi\n"
+//   tcp_peer_dyn lateconnect <port>  read the go, sleep 1.5 s, then as `connect`: the program's accept is waiting by then (tcp_dyn's
+//                                 `child` and `childtimer`)
 //   tcp_peer_dyn send <port>      connect to 127.0.0.1:<port>, send the 16 bytes "0123456789abcdef", exit 0 (stream_dyn's `outside` mode)
 //   tcp_peer_dyn slowsend <port>  connect to 127.0.0.1:<port>, read the go, sleep 1.5 s, send "late\n", exit 0 (tcp_dyn's `childread*` modes)
 //   tcp_peer_dyn slowdrain <port> connect to 127.0.0.1:<port>, read the go, sleep 1.5 s, read until the other end closes, exit 0 (tcp_dyn's `childwriterun`)
@@ -80,7 +82,13 @@ int main(int argc, char **argv) {
         return 0;
     }
     alarm(30);
-    if (argc >= 3 && !strcmp(argv[1], "connect")) {
+    int late = argc >= 3 && !strcmp(argv[1], "lateconnect");
+    if (late || (argc >= 3 && !strcmp(argv[1], "connect"))) {
+        if (late) {
+            if (!await_go()) return 4;
+            struct timespec t = { 1, 500000000L };
+            nanosleep(&t, 0);
+        }
         struct sockaddr_in a;
         memset(&a, 0, sizeof a);
         a.sin_len = sizeof a;
