@@ -518,12 +518,13 @@ that picked the wrong number is not named as the cause.
 **In `--json`** the answer is one object, and for an `assert_eq!` the chase is in `panics[].operand.origin`:
 
 - `steps` is what is told after the first writes, in the order of the text, which goes back in time. Each has a
-  `kind`: `crossing` (into another program), `computed`, `parsed`, `formatted`, `constant`, `table` or `part`
-  (some bits of a longer number). All but `crossing` have `position`, `thread` and `lines` (`file`, `line`, and
-  `near` in optimised code), and most have the `value`; a `parsed` step has the `text`. A `computed` step has
-  `inputs`, the numbers that went in: `unlisted: true` with empty `inputs` where the numbers aren't listed, and
-  `unlisted_constants: true` where constants of the code went in that aren't listed. A `part` step can have
-  `cut_before_or_when`, which isn't in `lines`.
+  `kind`: `crossing` (into another program), `computed`, `parsed`, `formatted`, `constant`, `table` or `part` (some
+  bits of a longer number). All but `crossing` have `position`, `thread` and `lines` (`file`, `line`, and `near` in
+  optimised code), and most have the `value`; a `parsed` step has the `text`. A `computed` step has `inputs`, the
+  numbers that went in: `unlisted: true` with empty `inputs` where the numbers aren't listed, and
+  `unlisted_constants: true` where constants of the code went in that aren't listed. An input that is a number
+  written in the code has its `function` and no line, even where the text gives the line; a script that needs the
+  line reads the text. A `part` step can have `cut_before_or_when`, which isn't in `lines`.
 - A `crossing` has `read`, the read that got the bytes, and `sent`, the send in the other program's recording, each
   with its own `position`. The crossing's `recording` is the sender's; `read` has a `recording` of its own unless
   it's in the file you opened.
