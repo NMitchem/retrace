@@ -674,3 +674,27 @@ fn a_number_that_was_taken_out_from_above_another_was_not_computed_there() {
         assert_eq!(maker(&text), (program == retrace_guest::BESIDE).then_some("_beside_empty"), "{program}\n{text}");
     }
 }
+
+/// Of another program's change to a mapped file only the bytes that differ are recorded: a child that stores 500 over a 0 changes two of the four, and one that stores 65538 over a 1 the first and
+/// the third. The number is its, and it was not `written in parts`, with the others left by `mmap`.
+#[test]
+fn a_number_that_another_program_stored_in_a_mapped_file_is_all_its_own() {
+    for program in BUILDS {
+        for args in [["mapped", "0", "500"], ["mappedcopied", "0", "500"], ["mapped", "1", "65538"], ["mappedcopied", "1", "65538"]] {
+            let (text, _) = said_of(program, &args);
+            let by: Vec<&str> = text.lines().filter(|l| l.contains("last write: another program changed the file, seen after wait4 on thread 0, (")).collect();
+            assert!(matches!(by[..], [l] if l.ends_with(')')), "{program} {args:?}: all of it, and once\n{text}");
+            assert!(["in parts", "last written by", "does not cover"].iter().all(|w| !text.contains(w)), "{program} {args:?}\n{text}");
+        }
+    }
+}
+
+/// A part that the program stored itself after that is its own, and the other part the other program's.
+#[test]
+fn a_number_whose_upper_half_the_program_stored_after_another_is_still_followed_in_parts() {
+    for program in BUILDS {
+        let (text, _) = said_of(program, &["mappedhalf", "0", "500"]);
+        assert!(names(&text, "OWN_HALF") && text.contains("to the high 2 of the 4 bytes of the number"), "{program}\n{text}");
+        assert!(text.contains("the low 2 bytes were last written by another program, seen after wait4 on thread 0, (") && text.contains("it was written in parts"), "{program}\n{text}");
+    }
+}

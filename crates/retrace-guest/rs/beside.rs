@@ -42,6 +42,8 @@
 //! - `got`: the second of the `pair`, that a function takes out of the register and returns; `gotzero`: the same after another function has set it to 0.
 //! - `below`: a difference below zero, of 64 bits, is cut to 32 and widened again.
 //! - `rounded`: one number of 64 bits, of which the low half is used.
+//! - `mapped`: a `u32` in a file that is mapped, where another program, which is this one with `mapput`, stores the second number over the first. `mappedcopied`: the same, copied before the
+//!   assert. `mappedhalf`: the same, and then the program itself stores a 1 in the upper half.
 use std::hint::black_box;
 
 #[allow(dead_code)]
@@ -549,7 +551,23 @@ fn shifted(p: &u32) -> u32 { *p << 8 >> 8 }
 
 extern "C" {
     fn getppid() -> i32;
+    fn mmap(at: *mut u8, len: usize, may: i32, how: i32, file: i32, from: i64) -> *mut u32;
 }
+
+/// The file that the program `owner` made for another to write in.
+fn page_of(owner: u32) -> std::path::PathBuf { std::env::temp_dir().join(format!("beside-page-{}", owner)) }
+
+/// Its page, mapped so that both see what either stores: `PROT_READ | PROT_WRITE`, `MAP_SHARED`.
+fn shared_page(owner: u32) -> *mut u32 {
+    use std::os::unix::io::AsRawFd;
+    let file = std::fs::OpenOptions::new().read(true).write(true).open(page_of(owner)).unwrap();
+    let page = unsafe { mmap(std::ptr::null_mut(), 1 << 14, 3, 1, file.as_raw_fd(), 0) };
+    assert!(page as isize != -1, "the page was mapped");
+    page
+}
+
+#[inline(never)]
+fn put_upper_half(page: *mut u32) { unsafe { *(page as *mut u16).offset(1) = black_box(1) } } // OWN_HALF
 
 #[inline(never)]
 fn parent() -> i32 { unsafe { getppid() } }
@@ -819,6 +837,27 @@ fn main() {
             receive_packet(here.accept().unwrap().0, false, || assert!(other.wait().unwrap().success()))
         }
         "packetto" => send_packet(std::net::TcpStream::connect(("127.0.0.1", v[0] as u16)).unwrap(), v[1], v[2]),
+        "mapped" | "mappedcopied" | "mappedhalf" => {
+            let owner = std::process::id();
+            let mut file = vec![0; 1 << 14];
+            file[..4].copy_from_slice(&v[0].to_le_bytes());
+            std::fs::write(page_of(owner), &file).unwrap();
+            let page = shared_page(owner);
+            let put = std::process::Command::new(std::env::current_exe().unwrap()).arg("mapput").args([owner, v[1]].iter().map(|n| n.to_string()))
+                .env("TMPDIR", std::env::temp_dir()).status().unwrap(); // without one, a recorded program and a native one have two folders
+            std::fs::remove_file(page_of(owner)).unwrap();
+            assert!(put.success());
+            if mode == "mappedhalf" { put_upper_half(page); }
+            if mode == "mappedcopied" {
+                let n = black_box(unsafe { page.read_volatile() });
+                println!("copied");
+                assert_eq!(n, 1)
+            } else {
+                let n: &u32 = unsafe { &*page };
+                assert_eq!(*n, 1)
+            }
+        }
+        "mapput" => unsafe { shared_page(v[0]).write_volatile(v[1]) },
         "fieldsent" => { let (to, from) = std::os::unix::net::UnixStream::pair().unwrap(); send_field(to, v[0]); receive_field(from, || ()) }
         "fieldbytes" => {
             use std::io::Write;

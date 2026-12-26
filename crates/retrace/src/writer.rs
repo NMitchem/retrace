@@ -243,6 +243,8 @@ impl Exec {
     /// a stream is told by the first of them, and where it did not come as one that is said.
     fn a_call_wrote(&mut self, (n, k): (usize, u64), lw: &J, addr: u64, held: Kept) -> Result<Option<Bytes>, String> {
         let (at, size) = (position_of(lw), held.bytes.len() as u64);
+        // Of another program's change to a mapped file only the bytes that differ are recorded, not how many it wrote: a number whose size is known is its.
+        if crate::explain::get_str(lw, "kind") == Some("another_program") && held.all() && held.fewer().is_empty() { return Ok(None); }
         if size == 1 || get_of(lw, "received").is_some() || get_of(lw, "sent").is_some() { return Ok(None); }
         // It wrote what lies between two bytes that it wrote.
         let mut ends = true;
