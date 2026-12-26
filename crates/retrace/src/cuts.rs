@@ -86,14 +86,14 @@ pub enum From {
 /// Whether the shift at step `i` only lays out a struct that came in a register: what it left is stored right above the lowest bytes of what it read. No line of the program's took anything out there.
 pub fn lays_out(steps: &[Step], i: usize) -> bool {
     let Some(run) = crate::bits::taken(steps[i].word, steps[i].nzcv, &steps[i].x).filter(|run| run.first > 0) else { return false };
-    let Some(rd) = destination(steps[i].word) else { return false };
-    let stored = |reg: u8| steps[i.saturating_sub(8)..steps.len().min(i + 9)].iter().filter_map(|step| {
+    let (Some(rd), Some(left)) = (destination(steps[i].word), result(steps, i)) else { return false };
+    let stored = |reg: u8, value: u64| steps[i.saturating_sub(8)..steps.len().min(i + 9)].iter().filter_map(|step| {
         let insn = decode(step.word);
         let Insn::Store { regs, .. } = &insn else { return None };
         let at = effective_address(&insn, &step.x)?;
-        laid_out(regs).into_iter().find(|&(r, ..)| r == Reg::X(reg)).map(|(_, up, _)| at.wrapping_add(up))
+        laid_out(regs).into_iter().find(|&(r, _, bytes)| r == Reg::X(reg) && (step.x[usize::from(reg)] ^ value) & low(8 * bytes as u32) == 0).map(|(_, up, _)| at.wrapping_add(up))
     }).collect::<Vec<u64>>();
-    let (lower, upper) = (stored(run.reg), stored(rd));
+    let (lower, upper) = (stored(run.reg, steps[i].x[usize::from(run.reg)]), stored(rd, left));
     upper.iter().any(|at| lower.iter().any(|low| low.wrapping_add(u64::from(run.first / 8)) == *at))
 }
 

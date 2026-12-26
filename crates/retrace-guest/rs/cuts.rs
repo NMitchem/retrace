@@ -340,6 +340,8 @@
 //                 textgaugesigned, textgaugeupper, textgaugeboth, textgaugesmall (200), and in C textgaugeclow and textgaugecint, which takes 4 bytes of 5000000000
 //   cuts wrapped8 205, of -51 (WRAPPED8)
 //   cuts turn2    167, of 5 and 7 that come by one load (TURN2)
+//   cuts huered   10, huegreen 20, hueblue 72 and huelow 200, members of a word of three numbers that a getter takes out of it (HUERED, HUEGREEN, HUEBLUE, HUELOW), debug only; with a 2 behind it, after a print
+//   cuts ononeline 17, bits 8 to 15 of 70005, calculated and taken out on one line (ONONELINE), debug only
 //   cuts argcount  12, of how many arguments there are (OFARGS); seats N, fee N: 37 (SEATS) and 17 (FEE) of the text "12" and of whether N is more than 4; textonly 41, of that text alone (TEXTONLY)
 //   cuts topped    255, the most that fits, of 200 and 100 (TOPPED); topped16 65535 (TOPPED16), topped32 4294967295 (TOPPED32); fullest 255, which the code has
 //   cuts c_meter0 -12334, the difference (CMETER in c/cuts_c.c) of two numbers that sscanf read out of a text; c_meter2 the same in optimised C
@@ -1637,6 +1639,32 @@ impl Dye {
         self.0 >> 16 & 0xff // DYERED
     }
 }
+// The same of three `u32`, where no type says where a member ends.
+#[cfg(debug_assertions)]
+struct Hue(u32);
+#[cfg(debug_assertions)]
+impl Hue {
+    #[inline(never)] fn new(r: u32, g: u32, b: u32) -> Hue {
+        Hue(r << 16 | g << 8 | b)
+    }
+    #[inline(never)] fn low(&self) -> u32 {
+        self.0 & 0xff // HUELOW
+    }
+    #[inline(never)] fn blue(&self) -> u32 {
+        self.0 & 0x7f // HUEBLUE
+    }
+    #[inline(never)] fn red(&self) -> u32 {
+        self.0 >> 16 & 0xff // HUERED
+    }
+}
+#[cfg(debug_assertions)]
+#[inline(never)] fn hue_green(c: u32) -> u32 {
+    c >> 8 & 0xff // HUEGREEN
+}
+#[cfg(debug_assertions)]
+#[inline(never)] fn on_one_line(v: &[u32; 2]) -> u32 {
+    (v[0] ^ v[1]) >> 8 & 0xff // ONONELINE
+}
 #[cfg(debug_assertions)]
 #[derive(Clone, Copy)] struct Version { major: u8, minor: u8, patch: u8 }
 #[cfg(debug_assertions)]
@@ -2657,6 +2685,16 @@ fn main() {
         "belowfield" => { let n = shifted(black_box(7)); pause(); assert_eq!(n, 5, "the shifted"); return }
         #[cfg(debug_assertions)]
         "quarterbelow" => { let n: i16 = black_box("-300").parse().unwrap(); let q = black_box(quartered(black_box(&n))); pause(); assert_eq!(q, 5, "the quarter"); return }
+        #[cfg(debug_assertions)]
+        "huelow" | "hueblue" | "huered" | "huegreen" | "huelow2" | "hueblue2" | "huered2" | "huegreen2" => {
+            let c = Hue::new(number_in("10"), number_in("20"), number_in("200"));
+            if mode.ends_with('2') { pause(); }
+            let c = black_box(&c);
+            let n = match mode.trim_end_matches('2') { "huelow" => c.low(), "hueblue" => c.blue(), "huered" => c.red(), _ => hue_green(c.0) };
+            assert_eq!(n, 5, "the member"); return
+        }
+        #[cfg(debug_assertions)]
+        "ononeline" => { let v = black_box([70000u32, 5]); pause(); let n = on_one_line(&v); assert_eq!(n, 5, "the byte"); return }
         "argcount" => { let n = of_arguments(std::env::args().count() as u8 + 6); assert_eq!(n, 80, "the count"); return }
         "topped" => { let n = topped(number_in("200"), number_in("100")); assert_eq!(n, 44, "the sum"); return }
         "topped16" => { let n = topped16(number_in("60000"), number_in("10000")); assert_eq!(n, 4464, "the sum"); return }

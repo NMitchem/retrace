@@ -4841,6 +4841,27 @@ fn the_line_that_took_a_member_out_of_a_word_is_said() {
     assert_eq!(a.line_said("6 is bits 8 to 15 of a longer value at "), marker_line(RS, "GETGREEN"), "{}", a.text());
 }
 
+/// The same where the word was put together of three `u32`, so that the answer names the line that did, or where the number was too long for its member and was cut there: the line of the getter is said
+/// before that one (4c). `hueblue` is some bits of a number, and what it is bits of is said as before.
+#[test]
+fn the_line_of_a_getter_is_said_before_the_line_that_put_the_word_together() {
+    let debug = BOTH_CUTS[0].1;
+    for (mode, sentence, marker) in [("huered", "10 is bits 16 to 23 of a longer value at ", "HUERED"), ("huered2", "10 is bits 16 to 23 of a longer value at ", "HUERED"),
+                                     ("huegreen", "20 is bits 8 to 15 of a longer value at ", "HUEGREEN"), ("huegreen2", "20 is bits 8 to 15 of a longer value at ", "HUEGREEN"),
+                                     ("tint", "132 is bits 8 to 15 of a longer value at ", "TINTREAD"), ("dayput", "8 is bits 3 to 7 of a longer value at ", "DAYREAD"),
+                                     ("monthin", "4 is bits 5 to 7 of a longer value at ", "MONTH")] {
+        let Some(a) = explained(debug, mode) else { return };
+        assert_eq!(a.line_said(sentence), marker_line(CUTS, marker), "{mode}: {}", a.text());
+    }
+    for mode in ["hueblue", "hueblue2"] {
+        let Some(a) = explained(debug, mode) else { return };
+        assert!(a.lines_about("72").contains(&marker_line(CUTS, "HUEBLUE")), "{mode}: {}", a.text());
+    }
+    // One line that calculates the number and takes the byte out of it gets one sentence.
+    let Some(a) = explained(debug, "ononeline") else { return };
+    assert!(!a.text().contains("17 is bits 8 to 15 of a longer value") || !a.text().contains("17 was computed from"), "{}", a.text());
+}
+
 /// A shift that only lays out a struct of three bytes which came in one register took nothing out for the program: no line of the function's `fn` is said for it.
 #[test]
 fn a_shift_that_lays_a_struct_out_is_not_a_line_of_the_programs() {
