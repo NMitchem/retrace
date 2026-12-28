@@ -484,6 +484,7 @@ one. Optimised builds say this much more often.
 
 ```
 retrace:   176 is the low byte of a longer value
+retrace:   176 is the low byte of a longer value, computed in shift::shifted at src/shift.rs:5 on thread 1, (436, 3106)
 retrace:   could not follow it further: 176 may have been a number of its own in a longer value
 ```
 
