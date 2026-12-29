@@ -8,6 +8,7 @@ wrote each bad value, then ask the same questions in lldb. Every command is list
 
 - [The loop: record, summarise, find the writer](#the-loop)
 - [Recording every test as it runs](#recording-every-test-as-it-runs)
+- [Reading what `explain` says](#reading-what-explain-says)
 - [Debugging the same way in lldb](#debugging-the-same-way-in-lldb)
 - [Commands and exit codes](#commands-and-exit-codes)
 - [Telling your agent about retrace](#telling-your-agent-about-retrace)
@@ -197,12 +198,9 @@ client's recording names the same connection `127.0.0.1:5000`, and the two are s
 
 `explain` crosses the connection as one more step. The `retrace:` lines name the read, then `received from
 sendto (133) on thread 1`, then the sender's lines: the store that copied the bytes into the send buffer, and
-where the value was made if it was copied on from somewhere. Where the sent bytes were computed, `explain`
-stops where they were made and says so. An integer's digits are looked up in a table in the standard library, so
-the chase ends at that read, in `core::fmt`, and says `no earlier write to it: it holds what it held when the
-program started`. A float's digits, or any value made by arithmetic, are computed: the chase ends at the store
-of the computed byte (for a float, in `core::num::flt2dec`, called from `core::fmt`). In `--json` the crossings are `origin.via`, one entry for each connection, and `origin.last_write` is the
-last writer found beyond them.
+where the value was made if it was copied on from somewhere. If the other end is in a program that was recorded, `explain` goes on inside that program's recording
+([Reading what `explain` says](#reading-what-explain-says)). In `--json` the crossings are `origin.via`, one entry for each connection, and `origin.last_write` is the
+last writer found beyond them; its `whole` is `false` if it wrote only some of the bits that were followed.
 
 The length is the size of the left side's type, which the assert line or the field's declaration
 gives: 1 for `u8`, `i8` or `bool`, 2 for `u16` or `i16`, 4 for `u32`, `i32`, `f32` or `char`, and 8 for
@@ -220,23 +218,26 @@ instruction, so a `last-write` after it in the same script starts from there.
 ### A recording that stopped or was killed
 
 A recording has no ending when the program stopped at a wall, when its process or retrace was killed, or when the
-program that started the process killed it. `retrace debug`, `retrace gdbserver` and `retrace lldb` open it like
-any other and run it to its last record. In `summary`, the `ended:` line then has one of three forms, in place of
-`exited with <code>` and `killed by <signal>`:
+program that started the process killed it, or ended while it was still running. `retrace debug`, `retrace gdbserver`
+and `retrace lldb` open it like any other and run it to its last record. In `summary`, the `ended:` line then has one of
+these forms, in place of `exited with <code>` and `killed by <signal>`:
 
 ```
 ended: killed by the program that started it (t.bin.child-60062.retrace at landmark 433)
 ended: stopped at a wall: <the wall>
 ended: it stops without an ending: its process was killed, or its recorder stopped
+ended: it stops without an ending: the program that started it (orders.4242.retrace) ended without killing it or collecting its exit
 ```
 
-The first is a child its program killed: under `record --children` the child's recording is kept beside the
-parent's, and the parent's summary lists the child in nearly the same words (the third form without its leading
-`it`). The second is a program that stopped at a wall `retrace replay` meets itself too (the deadlock wall, for
-one), with the line `retrace record` printed. The third is a recorder that stopped of its own bug, or at a wall only
-`retrace record` meets (`chroot`, for one), which can't be told from a process killed from outside. With `--json` the
-summary has an `ended` object in place of `ending`: `{"kind": "killed", "parent": …, "at": …, "landmark": …}`,
-`{"kind": "wall", "line": …}` or `{"kind": "stopped", "landmark": …}`.
+The first is a child its program killed: under `record --children` the child's recording is kept beside the parent's,
+and the parent's summary lists the child in nearly the same words (the last two without their leading `it`). The second
+is a program that stopped at a wall `retrace replay` meets itself too (the deadlock wall, for one), with the line
+`retrace record` printed. The third is a recorder that stopped of its own bug, or at a wall only `retrace record` meets
+(`chroot`, for one), which can't be told from a process killed from outside. The fourth is such a recording of a child
+whose parent's program ended without killing it or collecting its exit, as when a failing test never stops its server:
+`retrace test` ends the server and keeps its recording up to there. With `--json` the summary has an `ended` object in
+place of `ending`: `{"kind": "killed", "parent": …, "at": …, "landmark": …}`, `{"kind": "wall", "line": …}` or
+`{"kind": "stopped", "landmark": …}`, the last with a `parent` in the fourth case.
 
 A position past the last record is not an error. `continue`, a step into it and a `goto` beyond it stop at the last
 record and print `the recording ends here: <how>`, with the same words as `ended:`, and under lldb the stop reason is
@@ -269,6 +270,10 @@ that came across a connection inside the program (below). Bytes from another pro
 `value_after` are the watched bytes in memory order, in hex. Apple Silicon is little-endian, so
 `f401000000000000` is 500 and `6300000000000000` is 99. A command that fails prints
 `{"command":…,"ok":false,"error":"…"}` and retrace exits 5.
+
+Where one instruction of an optimised build wrote the watched bytes and others beside them, the line may be a
+neighbour's. The answer then has `line_shared: true` and `store`, the `address` and `size` of everything that
+instruction wrote.
 
 ### Which thread?
 
@@ -327,16 +332,21 @@ CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER="retrace test" cargo test
 ```
 
 A passing test binary leaves nothing. A failing one keeps its recording and prints `retrace:` lines under its
-failure: the panic, the program's own frame with its file and line, and for an `assert_eq!` on a primitive
-value the last write to the left operand, with its function, file and line, thread, the value after the write
-and its callers. An `ask:` line gives the command to go further, and names the recording. If the left operand
-is a getter's result or was moved, explain follows it to the field or the copy's source and names the store that
-wrote that. If the operand is a string (a response body asserted as a `&str` or `String`), explain follows its
-first byte that differs from the other side, and names that byte's index in a `left is a string` line. Every copy
-the program's own code made along the way is listed as `copied by`, in the order the chase met them, with the
-connections it crossed; a dependency's copies are not. In `--json` they are `origin.copies` and the byte is
-`string` in the operand. Where the value was computed instead (arithmetic in the assert's own function, say), the output says
-where, and the `ask:` command goes further.
+failure: the panic, the program's own frame with its file and line, and for an `assert_eq!` on a primitive value
+the last write to the left operand, with its function, file and line, thread, the value after the write and its
+callers. An `ask:` line gives the command to go further, and names the recording. Explaining has 60 s by the clock,
+not counting time the Mac sleeps (`RETRACE_EXPLAIN_SECS`): past 5 s one line says retrace is still looking, and at
+the limit the lines it has are printed with `no explanation within 60 s`. Where that was a run of several tests,
+the line names a failing one to run by itself. Started by hand, `retrace debug <trace> --script explain` has no
+time limit. A failing test that compares a number or a string and doesn't calculate for long usually takes a few
+seconds to explain; [a long computation takes longer](limits.md#where-it-stops). If the left operand is a getter's
+result or was moved, explain follows it to the field or the copy's source and names the store that wrote that. If
+the operand is a string (a response body asserted as a `&str` or `String`), explain follows its first byte that
+differs from the other side, and names that byte's index in a `left is a string` line. The copies the program's own
+code made along the way are listed as `copied by`, in the order the chase met them, with the connections it
+crossed. A dependency's copies are not, and one made with `to_string()` can be missing. In `--json` they are
+`origin.copies` and the byte is `string` in the operand. Where the value was computed, `explain` goes on to what it
+was computed from ([Reading what `explain` says](#reading-what-explain-says)).
 
 Then retrace runs the binary again natively and prints one of two lines. `retrace: a native run fails too
 (exit <n>)` means the failure is real. `retrace: a native run passed; this failure happened only under
@@ -358,9 +368,10 @@ The second line names the tests that failed again. A test that failed the first 
 named after them: `failed again: panic (<test> passed this time); …`.
 
 If the test fails again with a child recorded, that recording is kept. If it doesn't, the first run's recording
-is kept and a line says why: the rerun passed (a test that fails only after other tests, or a flaky one), or it
-started none of the program's own binaries. A passing suite costs nothing more, and the exit status and the
-native confirmation run are the same. `RETRACE_CHILDREN=1` records children in every run, with no second run,
+is kept and a line says why: the rerun passed (a test that fails only after other tests, or a flaky one), it
+started none of the program's own binaries, or no recording of its child processes could be kept. A passing suite
+costs nothing more, and the exit status and the native confirmation run are the same. `RETRACE_CHILDREN=1` records
+children in every run, with no second run,
 and `RETRACE_CHILDREN=0` never records them. The failure output names the child: `retrace: child <pid>
 (<program>) panicked at <file>:<line>: <message>`, or how it exited or which signal killed it and what it wrote
 to stderr, then an `ask:` line with the `retrace debug` command for the child's trace. When the wrong value came
@@ -378,7 +389,7 @@ neither is the recording just kept.
 
 Some programs can't be recorded. These are the ones that look up host names, the ones that need a GUI, a thread
 that spins while others wait (it ends the recording once retrace can see the loop never ends, checked from 20 s
-on), a run past `RETRACE_TEST_BUDGET` (300 s by default), and a disk with under 2 GiB free. Each runs natively after one line,
+on), a run past `RETRACE_TEST_BUDGET` (300 s by default, by the clock), and a disk with under 2 GiB free. Each runs natively after one line,
 `retrace: not recorded (<reason>)…`. A test that was part-way through runs again natively, so anything it
 writes to disk happens twice. A project's own cargo runner is honoured: `retrace test` runs the binary through
 it, unrecorded, and says so in one line.
@@ -386,6 +397,151 @@ it, unrecorded, and says so in one line.
 The Claude Code plugin sets the runner variable for each session unless `RETRACE_AMBIENT=0` is set, and tells
 the agent. `RETRACE_AMBIENT=0` turns that off; in a shell, unset the variable. The same questions work on a kept
 recording: `retrace debug <trace> --script explain` prints the explanation again.
+
+## Reading what `explain` says
+
+`retrace debug <trace> --script explain` starts at the value an `assert_eq!` saw and goes back: through copies,
+through the arithmetic that made it, through texts it was parsed from, and across a connection into another
+program's recording. Each step starts a new `retrace:` line and may have more under it, newest first.
+
+Here a test compares a status with 200 and gets 201. The status was sent as text by a second copy of the program.
+Both were recorded with `retrace record --children` (abridged):
+
+```
+retrace:   left: 201
+retrace:   right: 200
+retrace:   in shop::main at src/shop.rs:23
+retrace:   copied by shop::main at src/shop.rs:20 on thread 0, (431, 830)
+retrace:   last write: syscall recvfrom on thread 0, (431, 0)
+retrace:   it came from another program over 127.0.0.1:51086 <-> 127.0.0.1:51087, byte 2 of what it sent; its recording is t.shop.bin.child-47543.retrace
+retrace:   in that recording: sent by sendto (133) on thread 0, (427, 0) at src/shop.rs:9
+retrace:   201 was written as text in <u32>::_fmt, called from shop::serve at src/shop.rs:9
+retrace:   last write: shop::serve at src/shop.rs:7 on thread 0, (422, 3129)
+retrace:     value after: 201 (before: 200)
+retrace:   201 was computed from 200, the value the assert expected, parsed from the text "200" (3 bytes at 0x10004912f), at src/shop.rs:7
+retrace:     in shop::serve on thread 0, (422, 3122)
+retrace:   ask: retrace debug t.shop.bin.child-47543.retrace --script 'goto 422 3122; bt'
+```
+
+Line 7 of the other program is `status += 1;`.
+
+Check a number named as `the low bytes of N` against the source: the line and the numbers that went in can be
+trusted more. In an optimised build the line needs checking too
+([what `explain` can't tell you](limits.md#what-explain-cant-tell-you)).
+
+**What to do with an answer.** Open the lines it names and check them against what you expect there. The last
+`ask:` line takes you to the step it ended on. An answer can be incomplete, and in a few cases wrong
+([what `explain` can't tell you](limits.md#what-explain-cant-tell-you)). Build without optimisation where you
+can: an optimised build gets far less.
+
+### What the sentences mean
+
+**"was computed from"** lists what went into a number. A number parsed from text is named with its text, and one
+written into the code is called a constant, with its function and, without optimisation, mostly its line. A number
+from a `const` or `static` table, or from a list written as `&[10, 20, 30]`, gets no line:
+
+```
+retrace:   528 was computed from 2 values at src/avg.rs:3:
+retrace:     3000, parsed from the text "3000" (4 bytes at 0x10007ddc8)
+retrace:     7, parsed from the text "7" (1 byte at 0x10007d90a)
+```
+
+The line is `total / n + 100`. A constant that the code adds is often left out of the list, so the listed values
+needn't add up to the result. At most 8 are shown, then `and N more`. A list can also say `, and constants in
+the code`. `N was computed at LINE`, with no list, means that something that isn't listed went into the number or
+decided it, such as how often a loop ran. `from constants in the code` is said only where nothing else went in, and
+`from numbers in a text of the code` where the numbers came from a text written into the program.
+
+The address beside a number is where the program read it. That can be long before the position under the list,
+which is the place of the calculation. The number may have been copied since then and its old memory freed or used
+again, so `x` at that position can show something else there. `last-write <address> <size>`, repeated from that
+position, goes back to the write of the number; that can take several.
+
+**"the low byte of", "bits 20 to 31 of"**: normally the program had the longer number and kept only those bits of
+it ([not always](limits.md#numbers)), by a
+cast such as `as u16`, a mask, a shorter field or a shift. Bit 0 is the lowest. Of a 16-byte number the bits are
+counted within its upper or lower 8 bytes: `(id >> 76) & 0xf` of a `u128` is shown from bit 12.
+
+```
+retrace:   4464 is the low 2 bytes of 70000, the value the assert expected, at casts/src/lib.rs:13
+retrace:   3337 is bits 20 to 31 of 3500000000 at gatec/c/sizes.c:8
+```
+
+A line named for a cut is the line that cut the number. In an optimised build it can also be the line where the
+number was parsed, or where the result is used next. Many cuts get no line.
+
+**"cut before or when F:L ran"**: the number had been cut by the time that line ran, on that line or earlier in the
+run (in the caller, for one). retrace can't tell which. It isn't "above this line in the file". In JSON the line
+is in `cut_before_or_when`, not in `lines`.
+
+```
+retrace:   6464 is the low 2 bytes of 72000, the value the assert expected, cut before or when gate10/src/lib.rs:159 ran
+```
+
+**"a longer value"**: the number is part of something wider, and retrace can't tell that the wider thing was one
+number. In a compiled program two small fields side by side look like one big number, so it mostly doesn't name
+one. Optimised builds say this much more often.
+
+```
+retrace:   176 is the low byte of a longer value
+retrace:   176 is the low byte of a longer value, computed in shift::shifted at src/shift.rs:5 on thread 1, (436, 3106)
+retrace:   could not follow it further: 176 may have been a number of its own in a longer value
+```
+
+Where an optimised build loads only some bytes of a number, an operand can be listed as `the low 4 bytes of N`,
+or with `which may be part of a longer value` (`may_be_part` in JSON).
+
+**"the 4 bytes at 0x60f30 (19660840 as one number)"**: the code read these bytes at once. They can be one number,
+or several small ones side by side.
+
+**Two readings.** `4294967293 (-3 as i32)` is one set of bytes, read without and with a sign, given where the
+compiled program doesn't show which the type has. A byte can be `200 (-56 as i8)` in the same way.
+
+**"value after: 5 in bits 0 to 2 (before: 0)"**: the store wrote a longer value, and 5 is those bits of it, counted
+from the lowest. The memory holds the longer value. In `explain`'s JSON that step has `bits` (first and last),
+`bits_after` and `bits_before`, and no `value_after` or `value_before`.
+
+**"near FILE:LINE"**: the code is optimised, so the line can be a neighbouring statement's, or the call of a
+function that was inlined.
+
+**"could not follow it further"** gives the reason. What is above that line stands.
+
+| The reason | What it means |
+|---|---|
+| `it came from`, or `may have come from`, an instruction retrace does not follow | The known steps don't add up to the value, so nothing is claimed. |
+| `may have been a number of its own in a longer value` | retrace can't tell the value from its neighbours. |
+| `it was computed in floating point` | Floating point isn't followed. |
+| `it was decided by a comparison`, `by which branches ran` | An `if` or a `match` chose the value. No calculation made it. |
+| `it is an address on the stack` | A pointer, not a number. |
+| `the value came from before the last system call` | It was made before the stretch that was searched. |
+| `it was written in parts` | Several stores made it. |
+| `the store does not cover the value` | The last write changed only a part of the value, or other bytes beside it. |
+| `it was computed more than 8 times`, `copied more than 16 times`, `crossed from one program to another more than 8 times` | The chain is longer than retrace goes. |
+| `it was computed in too many steps`, `too far into the run` | The search would cost too much: a long loop changed the value, or it lies late in a long run. |
+
+`explain` follows how a value was calculated and copied, not why it was chosen. A comparison, a `match` or an index
+that picked the wrong number is not named as the cause.
+
+**In `--json`** the answer is one object, and for an `assert_eq!` the chase is in `panics[].operand.origin`:
+
+- `steps` is what is told after the first writes, in the order of the text, which goes back in time. Each has a
+  `kind`: `crossing` (into another program), `computed`, `parsed`, `formatted`, `constant`, `table` or `part` (some
+  bits of a longer number). All but `crossing` have `position`, `thread` and `lines` (`file`, `line`, and `near` in
+  optimised code), and most have the `value`; a `parsed` step has the `text`. A `computed` step has `inputs`, the
+  numbers that went in: `unlisted: true` with empty `inputs` where the numbers aren't listed, and
+  `unlisted_constants: true` where constants of the code went in that aren't listed. An input that is a number
+  written in the code has its `function` and no line, even where the text gives the line; a script that needs the
+  line reads the text. A `part` step can have `cut_before_or_when`, which isn't in `lines`.
+- A `crossing` has `read`, the read that got the bytes, and `sent`, the send in the other program's recording, each
+  with its own `position`. The crossing's `recording` is the sender's; `read` has a `recording` of its own unless
+  it's in the file you opened.
+- In a `last_write` that wrote a longer value, `bits` are the ones that were followed (first and last), and
+  `bits_before` and `bits_after`, strings that hold a decimal number, can stand in place of `value_before` and `value_after`. A `part`
+  step can have `bits` too, where they aren't the lowest bytes.
+- `stopped` is the reason the chase ended, and `stopped_at` the place, where the reason has one.
+- **After a crossing, `origin.last_write` is in another recording**, the one its `recording` field names, and so is
+  any step, copy or `stopped_at` that has a `recording` field. Open that file before you `goto` their `position`.
+  `operand.last_write` stays in the recording you opened.
 
 ## Debugging the same way in lldb
 
@@ -494,9 +650,9 @@ The debugger's commands, for `--script`:
 | `bt [<thread>]` | the backtrace of the current thread or of another, a blocked one included, with file and line where the debug info has them |
 | `goto <n> <k>` | move to position `(n, k)`, as `summary`, `where` and `last-write` print it |
 | `where` | the cursor's position, pc, thread and function |
-| `continue`, `reverse-continue` | run forward or backward to the next breakpoint, watch hit or end |
+| `continue`, `reverse-continue` | run forward or backward to the next breakpoint, watch hit or end. A hit going forward can print its position as `(n, +?)`; the next line, `resolved (n, k)`, has the whole one, for `goto`. The cursor is already there |
 | `stepi [<n>]`, `reverse-stepi [<n>]` | step instructions forward or backward |
-| `break <addr or name>`, `delete <addr or name>` | set or clear a breakpoint, at most six. Names are readable: `break rust_panic` |
+| `break <addr or name>`, `delete <addr or name>` | set or clear a breakpoint, at most six. Names are readable: `break rust_panic`. The last parts of a name are enough: `break restock::add` finds `inventory::restock::add`, and if several functions fit, the error lists their addresses. Give two parts for a short name, since `add` alone is read as a hex address. A C function has an underscore in front: `break _main` |
 | `watch <addr> [<len>] [thread <n>]`, `unwatch <addr>` | stop on writes to memory. There are four watch slots, and `last-write` uses one |
 | `threads`, `regs [<thread>]`, `x <addr> <len>` | the threads and their states, registers, memory |
 
@@ -554,6 +710,6 @@ For an `AGENTS.md` or `CLAUDE.md`, these lines tell an agent that retrace is the
 ```markdown
 retrace records a failing Rust, C or C++ program or test on an Apple Silicon Mac, once, and replays it exactly, so you can ask the recording which instruction last wrote a value, from which line and on which thread.
 Reach for it when a value is wrong and the code that set it isn't obvious, or a crash happens long after its cause. Skip it for logic errors a rerun will solve, Python or JavaScript bugs, a bug inside a child process that isn't one of the program's own binaries (only those are recorded, and only under `retrace record --children`, or under `retrace test`, which runs a failing test again to record them), and programs that look up host names (`curl` included) or need a GUI.
-Record: `CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER="retrace record" RETRACE_DIR="$PWD/target/retrace" cargo test --no-fail-fast`, or `retrace record ./prog`. Then `retrace debug <trace>` says how the run ended, with each panic's backtrace, and `retrace debug <trace> --script 'goto <n> <k>; last-write <address> 8'` finds the last write to a value. Add `--json` for JSON.
+Record: `CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER="retrace record" RETRACE_DIR="$PWD/target/retrace" cargo test --no-fail-fast`, or `retrace record ./prog`. Then `retrace debug <trace>` says how the run ended, with each panic's backtrace, and `retrace debug <trace> --script 'goto <n> <k>; last-write <address> 8'` finds the last write to a value, and `retrace debug <trace> --script explain` traces the value a failed `assert_eq!` saw back to what made it (check the lines it names). Add `--json` for JSON.
 The full recipe is the retrace skill (`claude plugin install retrace@retrace`), also installed at `$(brew --prefix)/share/retrace/skills/retrace/SKILL.md`.
 ```

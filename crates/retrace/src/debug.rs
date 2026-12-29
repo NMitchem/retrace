@@ -5,10 +5,17 @@
 
 use std::io::Write;
 use crate::json::{hex, J};
+use crate::recordings::{Recordings, Shared};
 use std::path::Path;
-use retrace_core::{checkpointed_seek, Advance, Armed, CheckpointCache, Outcome, ReplayReport, ReplaySession, Stepped, ThreadState};
+use std::rc::Rc;
+use std::cell::{Cell, RefCell};
+use retrace_core::{checkpointed_seek, Advance, Armed, CheckpointCache, Outcome, ReplayReport, ReplaySession, SessionCheckpoint, Stepped, ThreadState};
 use retrace_core::symbols::Symbols;
 use retrace_core::{exec_epochs, Epoch};
+
+// The chase and `explain` work on an `Exec`'s private cursor, session and symbols, so their file is a child of this one.
+#[path = "chase.rs"]
+mod chase;
 
 /// The `x <addr> <len>` length ceiling: a larger span is a *parse* error (deterministic Err → exit
 /// 5), guarding the inherited u64 span-overflow edge at the CLI boundary before any VM work.
@@ -20,6 +27,9 @@ const MAX_EXAMINE_LEN: usize = 65536;
 /// excluded from this count).
 const CHECKPOINT_BYTE_BUDGET: usize = 256 * 1024 * 1024;
 const CHECKPOINT_COST_GATE_STEPS: u64 = 64;
+/// M67: the budget of a recording opened `beside` another. A command that follows a value into other programs' recordings holds
+/// the cursors of several at once; the first keeps today's budget and each of the others a quarter of it.
+const BESIDE_CHECKPOINT_BYTE_BUDGET: usize = 64 * 1024 * 1024;
 
 /// One parsed debugger command. `Break`/`Delete` carry a guest VA; `Examine` carries (VA, len);
 /// `Stepi`/`ReverseStepi` carry a repeat count (default 1); `RegsOf` carries a thread id (M15).
@@ -310,12 +320,16 @@ enum HitKind<'a> { Watch(&'a [(u64, u64)]), Break(&'a [u64]) }
 /// resolved to an earlier run that never wrote the watched range (t0 M6/M7: rung 8's `continue`
 /// landed 1.7 M instructions early). Deterministic; runs on its own transient session, so the
 /// caller must hold NO other live session (one VM per process).
-fn resolve_nth(trace: &Path, cache: &mut CheckpointCache, n: usize, from_k: u64, kind: HitKind,
+#[allow(clippy::too_many_arguments)]
+fn resolve_nth(trace: &Path, cache: &mut CheckpointCache, budget: &RefCell<chase::Budget>, n: usize, from_k: u64, kind: HitKind,
                ordinal: u64, expect_pc: u64) -> Result<u64, String> {
     debug_assert!(ordinal >= 1, "ordinals are 1-based");
+    let before = cache.total_single_steps();
     let mut s = checkpointed_seek(trace, cache, n, from_k)?;
+    budget.borrow_mut().charge(cache.total_single_steps() - before);
     let (mut k, mut seen) = (from_k, 0u64);
     let found = |s: &ReplaySession, k: u64| -> Result<u64, String> {
+        budget.borrow_mut().charge(k - from_k);
         if s.pc() == expect_pc { Ok(k) } else { Err(format!(
             "resolve hit #{ordinal} in window {n}: the scan saw pc {expect_pc:#x}, the resolver reached {:#x} at K={k}",
             s.pc())) }
@@ -445,8 +459,31 @@ pub(crate) enum Hit {
 /// live `ReplaySession` parked exactly at (`n`, `k`) (one VM per process → every command that MOVES
 /// drops the old session before seeking a fresh one). `breakpoints` is kept sorted + deduped (≤ 6,
 /// enforced by `break`) so the hardware-slot assignment and any iteration are deterministic.
-pub(crate) struct Exec<'a> {
-    trace: &'a Path,
+///
+/// M67: an `Exec` is one recording's debugger, and a command can hold several (`beside`), of which at most one has a live session
+/// (`release` and `resume`). What the command has learned about the run's recordings is in `run`, shared by all of them.
+pub(crate) struct Exec {
+    trace: Rc<Path>,
+    /// M67: the recordings of this run that the command has looked at: each decoded once, its stream index replayed once.
+    run: Shared,
+    /// What is left of the instructions of the `explain` that is running, shared by every debugger it opens.
+    budget: Rc<RefCell<chase::Budget>>,
+    /// Whether the `explain` that is running has said what `near` means, shared in the same way.
+    near: Rc<Cell<bool>>,
+    /// The searches that were made for what that `explain` asks beside its chains (`Exec::ask_beside`), shared in the same way, and whether one of those questions is being asked.
+    beside_searches: Rc<Cell<u32>>,
+    asks_beside: bool,
+    /// The checkpoints kept for the windows of the chase in this recording, as `(landmark, step, checkpoint)`. Unlike the cache's, they stay until
+    /// the chase leaves the recording.
+    pins: Vec<(usize, u64, Rc<SessionCheckpoint>)>,
+    /// The bytes `pins` may hold together.
+    pin_budget: usize,
+    /// For the tests: the sentences of the `explain` that is running that named more of a word than went on, to be asked about after it.
+    named: Vec<chase::Named>,
+    /// `only_widens`, by the step's position.
+    widening: std::collections::HashMap<(usize, u64, u32, bool), bool>,
+    /// The steps that cut a number which their function had been given whole, or had back whole from one that it called (`Exec::had_no_more`).
+    given_whole: std::collections::HashSet<(usize, u64)>,
     session: Option<ReplaySession>,
     n: usize,
     k: u64,
@@ -480,34 +517,71 @@ pub(crate) struct Exec<'a> {
     /// M58 B3: file and line, one lazy `SourceMap` per epoch, built on the first pc that needs one so a session
     /// that never asks for a line never runs `atos`. Host-derived and never written into a trace.
     sources: std::cell::RefCell<Vec<Option<crate::source::SourceMap>>>,
+    /// Of each panic of the last `summary` (in its order): where `assert_failed_inner` without its kind would have left's address, for `explain` to
+    /// confirm against the panic's message. `summary` itself prints none of these.
+    unconfirmed: Vec<Option<u64>>,
     /// M58 B3: epoch 0's candidate paths for its program, read from the opening start stack.
     start_cands: Vec<String>,
     /// M63b: the recording's recorded children (direct ones), read on the first `summary` or `explain` and kept.
     children: Option<Vec<crate::childsum::Child>>,
-    /// M65 D9: the stream index, built by one replay pass at the first read that needs it and kept.
-    streams: Option<crate::streams::StreamIndex>,
-    /// M66 D9: whether the program that started this recording's process killed it (`ending::killed_given`), read on the
-    /// first stop at the end of a recording without one and kept.
-    killed: Option<Option<(std::path::PathBuf, usize)>>,
+    /// M66 D9: what the recording of the program that started this process shows became of it (`ending::parent_given`),
+    /// read on the first stop at the end of a recording without one and kept.
+    by_parent: Option<Option<crate::ending::ByParent>>,
     /// M65 D9: set while a `last-write` runs as the sender-side half of another, which then follows no further
     /// connection: a relay reports its own `received` and `sent` and nests no deeper.
     nested: bool,
+    /// M67: this recording was opened `beside` the one the user opened, by a crossing into it. What it says about its own positions
+    /// names the recording, because they are not the ones the user's command is in.
+    beside: bool,
 }
 
-impl<'a> Exec<'a> {
+impl Exec {
     /// Open at the recording start: P = (1, 0), the first landmark's window, step 0.
-    pub(crate) fn new(trace: &'a Path) -> Result<Self, String> {
-        let mut cache = CheckpointCache::new(CHECKPOINT_BYTE_BUDGET, CHECKPOINT_COST_GATE_STEPS);
+    pub(crate) fn new(trace: &Path) -> Result<Self, String> {
+        Self::open(trace, Recordings::shared(), CHECKPOINT_BYTE_BUDGET)
+    }
+
+    /// M67: another recording of the same run, opened at its start, with a quarter of this one's checkpoint budget. It shares what
+    /// the command has learned about the run's recordings, so one this command has decoded is not decoded again. The caller has
+    /// released its own session first: a process holds one VM, so one that did not is a bug in retrace, which is the banner and exit 70.
+    pub(crate) fn beside(&self, trace: &Path) -> Result<Exec, String> {
+        assert!(self.session.is_none(), "a recording was opened beside one that still holds its session");
+        let mut other = Self::open(trace, self.run.clone(), BESIDE_CHECKPOINT_BYTE_BUDGET)?;
+        other.budget = self.budget.clone();
+        other.near = self.near.clone();
+        other.beside_searches = self.beside_searches.clone();
+        other.beside = true;
+        Ok(other)
+    }
+
+    /// M67: give up the VM and keep everything else: the cursor, the armed stops and what is known about the symbols. A live session
+    /// is always hit-clean between commands, so nothing in it is lost. `resume` takes it back.
+    pub(crate) fn release(&mut self) { self.session = None; }
+
+    /// M67: the session back at the cursor `release` left: the same position, thread and phase, with the same stops armed (they are
+    /// the executor's, and a session is armed only while a motion runs). A session that is live is already there.
+    pub(crate) fn resume(&mut self) -> Result<(), String> {
+        if self.session.is_some() { return Ok(()); }
+        let at = (self.n, self.k, self.phase);
+        self.recover(at)
+    }
+
+    fn open(trace: &Path, run: Shared, byte_budget: usize) -> Result<Self, String> {
+        // The decode is the run's: a recording the command has opened before is not read again, and one that failed to open says
+        // the same words as the first time without being tried again.
+        let decoded = run.borrow_mut().decoded(trace)?;
+        let mut cache = CheckpointCache::for_trace(trace, decoded, byte_budget, CHECKPOINT_COST_GATE_STEPS);
         // M66 (D9), withdrawing M50's R5: a recording without an ending (it stopped at a wall, its recorder was
         // killed, or its program killed it) opens like any other, for `debug` and `gdbserver` alike, whose records
         // are intact; it ends where its records end, and says how (`ended`).
         let session = checkpointed_seek(trace, &mut cache, 1, 0)?;
+        let trace: Rc<Path> = Rc::from(trace);
         // M19: build the symbol table from the OPENING snapshot, once. It is the image as loaded,
         // which is what every pc in the session refers to. Any failure here — unreadable trace, no
         // Snapshot, stripped binary — yields an empty table and bare-hex output rather than an
         // error: symbolication is presentation, and must never be able to fail a debug session.
         // M40: from the cache's one decode, not a second read of the file.
-        let epochs = cache.decoded(trace).ok().map(|t| {
+        let epochs = cache.decoded(&trace).ok().map(|t| {
             let ev = t.events();
             exec_epochs(ev).into_iter().map(|e| {
                 let syms = if e.first_event == 0 {
@@ -523,9 +597,9 @@ impl<'a> Exec<'a> {
         let start_cands = crate::image::start_candidates(&session);
         let sources = std::cell::RefCell::new((0..epochs.len().max(1)).map(|_| None).collect());
         Ok(Exec {
-            trace, session: Some(session), n: 1, k: 0,
+            trace, run, budget: Rc::new(RefCell::new(chase::Budget::unlimited())), pins: Vec::new(), pin_budget: CHECKPOINT_BYTE_BUDGET, near: Rc::default(), beside_searches: Rc::default(), asks_beside: false, named: Vec::new(), widening: Default::default(), given_whole: Default::default(), session: Some(session), n: 1, k: 0,
             breakpoints: Vec::new(), watches: Vec::new(), phase: Phase::Bp, cache, readables, epochs,
-            sources, start_cands, children: None, streams: None, killed: None, nested: false,
+            sources, start_cands, unconfirmed: Vec::new(), children: None, by_parent: None, nested: false, beside: false,
         })
     }
 
@@ -624,12 +698,12 @@ impl<'a> Exec<'a> {
     /// decision is `ending::ended_with`'s, which `replay` and the gdbserver use too.
     pub(crate) fn ended_of(&mut self, outcome: &Outcome) -> Option<crate::ending::Ended> {
         if matches!(outcome, Outcome::Exit { .. } | Outcome::Crash { .. } | Outcome::Signal { .. }) { return None; }
-        let own = self.cache.decoded(self.trace).ok()?;
+        let own = self.cache.decoded(&self.trace).ok()?;
         // The parent's recording is read once per session, not at every stop at the end.
-        if self.killed.is_none() {
-            self.killed = Some(crate::ending::killed_given(self.trace, &own));
+        if self.by_parent.is_none() {
+            self.by_parent = Some(crate::ending::parent_given(&self.trace, &own, &self.run));
         }
-        crate::ending::ended_with(outcome, self.killed.clone().flatten(), own.events().len())
+        crate::ending::ended_with(outcome, self.by_parent.clone().flatten(), own.events().len())
     }
 
     /// M66 (D9): `ended_of`'s text, for the gdb-remote server's stop at a terminal it has just parked on.
@@ -646,7 +720,9 @@ impl<'a> Exec<'a> {
     /// it after.
     fn reseek(&mut self, n: usize, k: u64) -> Result<(), String> {
         self.session = None; // free the old VM BEFORE opening a new one
-        self.session = Some(checkpointed_seek(self.trace, &mut self.cache, n, k)?);
+        let before = self.cache.total_single_steps();
+        self.session = Some(checkpointed_seek(&self.trace, &mut self.cache, n, k)?);
+        self.budget.borrow_mut().charge(self.cache.total_single_steps() - before);
         self.n = n;
         self.k = k;
         self.phase = Phase::Bp; // an arrival (R4); a hit's or a terminal's park sets its phase after
@@ -666,17 +742,9 @@ impl<'a> Exec<'a> {
     /// M43 §3c: set the cursor's phase without moving (a reverse store watch becomes `Bp`).
     pub(crate) fn set_phase(&mut self, phase: Phase) { self.phase = phase; }
 
-    /// M65 D9: a fresh session at the recording's start, for the stream index's pass. The live session is dropped
-    /// first (one VM per process), so the caller puts the cursor back with `recover`.
-    pub(crate) fn fresh_session(&mut self) -> Result<ReplaySession, String> {
-        self.session = None;
-        let t = self.cache.decoded(self.trace)?;
-        ReplaySession::open_decoded(&t)
-    }
-
     /// M65 D9: the system call event at index `idx` of the recording: its number and arguments.
     fn syscall_event(&mut self, idx: usize) -> Option<(u64, [u64; 8])> {
-        let t = self.cache.decoded(self.trace).ok()?;
+        let t = self.cache.decoded(&self.trace).ok()?;
         match t.events().get(idx)? { retrace_trace::Event::Syscall { num, args, .. } => Some((*num, *args)), _ => None }
     }
 
@@ -699,7 +767,10 @@ impl<'a> Exec<'a> {
     /// `reseek`.
     fn probe_window_len(&mut self, n: usize) -> Result<u64, String> {
         self.session = None; // free the live VM before any probe (one VM per process)
-        self.cache.window_len(self.trace, n)
+        let before = self.cache.window_probe_steps();
+        let len = self.cache.window_len(&self.trace, n);
+        self.budget.borrow_mut().charge(self.cache.window_probe_steps() - before);
+        len
     }
 
     fn exec<W: Write>(&mut self, cmd: &Cmd, out: &mut W) -> Result<(), String> {
@@ -1045,6 +1116,9 @@ impl<'a> Exec<'a> {
         if self.watches.iter().any(|&(a, _, _)| a == addr) {
             return Err(format!("{addr:#x} is already watched; `unwatch {addr:#x}` before `last-write`"));
         }
+        // A search inside another is for the sender of a byte, and the answer around it is already found.
+        if !self.nested { self.budget.borrow().may_search()?; }
+        if self.asks_beside { self.beside_searches.set(self.beside_searches.get() + 1); }
         let at = (self.n, self.k, self.phase);
         let (bps, ws) = (std::mem::take(&mut self.breakpoints), std::mem::take(&mut self.watches));
         // Nothing comes before the start of the recording, so from there the search runs back from its end.
@@ -1094,6 +1168,8 @@ impl<'a> Exec<'a> {
                 let (n, k) = (self.n, self.k);
                 let (pc, thread) = (self.sess().pc(), self.sess().current_thread());
                 let before = self.sess().read_mem(addr, len as usize);
+                // Where the store writes is in its registers before it runs.
+                let written = self.step_here(thread).ok().and_then(|(step, word)| crate::slice::written(&crate::explain::Step { word: word?, ..step }));
                 // One step of the writing thread retires the store; a window end leaves `value_after` null.
                 let after = match self.cmd_stepi(1, &mut std::io::sink())? {
                     Halt::Stepped => self.sess().read_mem(addr, len as usize),
@@ -1105,6 +1181,10 @@ impl<'a> Exec<'a> {
                 let (lines, _) = self.source_lines(&[pc]);
                 let loc = lines.into_iter().next().flatten();
                 let mut text = format!("last write to {addr:#x} ({len} bytes): store at {pc:#x}{}", name.text());
+                let text_of = |s: &Option<String>| s.clone().map_or(J::Null, J::Str);
+                let here = J::Obj(vec![("function", text_of(&name.function)), ("library", text_of(&name.library)),
+                    ("file", loc.as_ref().map_or(J::Null, |(file, _)| J::Str(file.clone()))),
+                    ("line", loc.as_ref().map_or(J::Null, |(_, l)| J::UInt(u64::from(*l))))]);
                 if let Some((file, l)) = &loc { text += &format!(" at {file}:{l}"); }
                 text += &format!(" on thread {thread}, ({n}, {k})");
                 line(out, format_args!("{text}"))?;
@@ -1113,6 +1193,11 @@ impl<'a> Exec<'a> {
                 f.push(("value_before", hex_of(before)));
                 f.push(("value_after", hex_of(after)));
                 f.extend(self.cmd_bt(None, out)?);
+                if let Some((at, size)) = neighbours_line(crate::explain::is_own_line(&here), written, addr, len, || self.optimised(pc)) {
+                    line(out, format_args!("{}", neighbours_text(size, &format!("{at:#x}"))))?;
+                    f.push(("store", J::Obj(vec![("address", hex(at)), ("size", J::UInt(size))])));
+                    f.push(("line_shared", J::Bool(true)));
+                }
             }
             Halt::WatchSys { thread, .. } => {
                 let n = self.n;
@@ -1126,7 +1211,7 @@ impl<'a> Exec<'a> {
                 let after = self.sess().read_mem(addr, len as usize);
                 // Bytes another process changed in a mapped file are an event of their own, after the landmark the
                 // position is past. The call did not write them.
-                let outside = self.cache.decoded(self.trace).is_ok_and(|t| t.outside_writes().get(&n)
+                let outside = self.cache.decoded(&self.trace).is_ok_and(|t| t.outside_writes().get(&n)
                     .is_some_and(|w| w.writes.iter().any(|r| r.ipa < addr + len && addr < r.ipa + r.bytes.len() as u64)));
                 let what = if outside { "another program changed the file, seen after" } else { "syscall" };
                 line(out, format_args!("last write to {addr:#x}: {what} {name} ({num}) on thread {thread}, ({n}, 0)"))?;
@@ -1153,15 +1238,15 @@ impl<'a> Exec<'a> {
         Ok(f)
     }
 
-    /// M66: the recording of this run that holds the other end of `conn`, which this recording's read took the byte at `offset` from. Looking
-    /// at other recordings may replay them (a connection two recordings hold is told apart by what each carried), and a process holds one
-    /// VM, so the live session is released first and the cursor put back, as the stream index's pass does.
-    fn find_peer_recording(&mut self, conn: &retrace_trace::ConnAddrs, offset: u64) -> Result<crate::peers::PeerLookup, String> {
-        let at = self.cursor();
-        self.session = None;
-        let found = crate::peers::find_peer(self.trace, conn, offset, true);
-        self.recover(at)?;
-        found
+    /// M65 D9: this recording's stream index, from one replay pass the first time the command asks and from the run's own record of it
+    /// after that. The live session is released for the pass (one VM per process) and the cursor put back, whether or not the pass
+    /// worked; a pass that failed is an error here and in every later ask, never a silent fallback, because it means replay went wrong.
+    fn stream_index(&mut self) -> Result<Rc<crate::streams::StreamIndex>, String> {
+        let held = self.run.borrow().has_index(&self.trace);
+        if !held { self.release(); }
+        let built = self.run.borrow_mut().index(&self.trace);
+        if !held { self.resume()?; }
+        built
     }
 
     /// M65 D9: a byte a read call wrote, at the cursor `(n, 0)` after that read, may have come through a stream the
@@ -1174,74 +1259,29 @@ impl<'a> Exec<'a> {
     /// positions from the JSON) and a repeated `last-write` agree with it.
     fn follow_received<W: Write>(&mut self, n: usize, addr: u64, len: u64, f: &mut Vec<(&'static str, J)>, out: &mut W)
         -> Result<(), String> {
-        use crate::streams::{Received, StreamIndex};
+        use crate::streams::Received;
         let Some((rnum, rargs)) = self.syscall_event(n - 1) else { return Ok(()) };
         let read_family = matches!(rnum, 3 | 396 | 120 | 411 | 29 | 403);
         // Ask the model at the read, never the index: a file or tty read builds nothing.
         if !read_family || !self.sess().is_stream_fd(rargs[0]) { return Ok(()); }
-        if self.streams.is_none() { self.streams = Some(StreamIndex::build(self)?); }
-        let found = self.streams.as_ref().expect("built just above").sender_of(n as u64, addr, len);
+        let found = self.stream_index()?.sender_of(n as u64, addr, len);
         match found {
             Received::Unknown => Ok(()),
-            Received::Outside { fd, conn, offset } => {
-                // The other program's recording, when the run holds one. A pipe a child holds names no connection, so no recording.
-                let lookup = match &conn {
-                    Some(c) => Some(self.find_peer_recording(c, offset)?),
-                    None => None,
-                };
-                let r = outside_json(fd, conn.as_ref(), offset, lookup.as_ref());
-                line(out, format_args!("{}", outside_line(&r)))?;
-                f.push(("received", r));
-                Ok(())
+            Received::Outside { fd, conn, offset, room } => {
+                // One release for the whole hop: finding the other program's recording may replay others to see what each sent, crossing
+                // into it opens one, and a process holds one VM. This recording's session is back before anything is returned, an
+                // error from the other recording included.
+                self.release();
+                let hopped = self.hop_outside(fd, conn.as_ref(), (offset, room, len), f, out);
+                self.resume()?;
+                hopped
             }
             Received::Sent(sent) => {
-                let nw = sent.landmark as usize;
-                let (snum, _) = self.syscall_event(nw - 1).ok_or_else(|| format!("last-write: landmark {nw} is not the send the stream index names"))?;
-                let sname = retrace_arch::syscall_name(snum).map_or_else(|| format!("syscall{snum}"), str::to_string);
-                // The sender at its send: parked before the call, where its frames show the line that sent.
-                self.park_before_event(nw)?;
-                let tid = sent.thread as u32;
-                let frames = self.cmd_bt(Some(tid), &mut std::io::sink())?.into_iter().find(|(k, _)| *k == "frames")
-                    .map_or(J::Null, |(_, v)| v);
-                let at = match &frames {
-                    // The send's own line: the first frame of the program's code that has one, else any frame that has.
-                    J::Arr(fs) => {
-                        let lined = |fr: &&J| get_of(fr, "line").is_some_and(|l| *l != J::Null);
-                        fs.iter().find(|fr| lined(fr) && crate::explain::is_own_frame(fr)).or_else(|| fs.iter().find(lined)).or(fs.first()).cloned()
-                    }
-                    _ => None,
-                };
-                let field = |k: &str| at.as_ref().and_then(|a| get_of(a, k)).cloned().unwrap_or(J::Null);
-                let mut text = format!("received from {sname} ({snum}) on thread {}, ({nw}, 0): sent from {:#x}", sent.thread, sent.source);
-                if let (Some(J::Str(file)), Some(J::UInt(l))) = (at.as_ref().and_then(|a| get_of(a, "file")), at.as_ref().and_then(|a| get_of(a, "line"))) {
-                    text += &format!(" at {file}:{l}");
-                }
-                line(out, format_args!("{text}"))?;
-                // Asked bytes that are not one run of one send: the first byte is the one followed.
-                let mut follow = len;
-                if !sent.whole {
-                    line(out, format_args!("(the {len} bytes came from more than one send; following the first byte)"))?;
-                    follow = 1;
-                }
-                if check_watch_len(follow).is_err() || check_watch_align(sent.source, follow).is_err() { follow = 1; }
-                let mut sent_json = vec![
-                    ("syscall", J::Obj(vec![("number", J::UInt(snum)), ("name", J::Str(sname))])),
-                    ("thread", J::UInt(u64::from(tid))),
-                    ("position", J::Arr(vec![J::UInt(nw as u64), J::UInt(0)])),
-                    ("function", field("function")), ("file", field("file")), ("line", field("line")),
-                    ("source_address", hex(sent.source)),
-                ];
-                if !sent.whole { sent_json.push(("whole", J::Bool(false))); }
-                // The search from before the send, for the bytes where the sender had them. One level: a relay's
-                // own sender is the next `explain` hop's to find.
-                let was = std::mem::replace(&mut self.nested, true);
-                let inner = if was { Ok(Vec::new()) } else { self.cmd_last_write(&Operand::Addr(sent.source), Some(follow), out) };
-                self.nested = was;
-                let inner = inner?;
+                let (sent_json, sender) = self.describe_send(&sent, len, out)?;
                 f.iter_mut().for_each(|(k, v)| if *k == "kind" { *v = J::Str("received".into()); });
                 f.push(("position", J::Arr(vec![J::UInt(n as u64), J::UInt(0)])));
-                f.push(("sent", J::Obj(sent_json)));
-                if !was { f.push(("sender_last_write", J::Obj(overlay(self.state_fields(), inner)))); }
+                f.push(("sent", sent_json));
+                if sender != J::Null { f.push(("sender_last_write", sender)); }
                 // Back to the read, where a plain syscall outcome leaves the cursor and where the JSON's `position` says
                 // it is, so that another `last-write` on the address finds the write before the read.
                 self.reseek(n, 0)?;
@@ -1249,6 +1289,96 @@ impl<'a> Exec<'a> {
                 Ok(())
             }
         }
+    }
+
+    /// M66, M67: a byte read from another program, called with this recording's session released (a process holds one VM, and finding the other
+    /// recording may replay others). Looks for the recording of this run that holds the other end of `conn` and sent the byte, says where the byte
+    /// came from, and, when exactly one recording is the answer and this is not already the sender-side half of another answer, opens it and
+    /// describes the send there. `at` is `(offset, room, len)`: the byte's offset in what the other program sent, how many bytes of the read's
+    /// buffer lie from the asked byte to the end of the run the read wrote, and how many bytes were asked about. A pipe a child holds names no
+    /// connection, so it has no recording to look for.
+    fn hop_outside<W: Write>(&mut self, fd: u64, conn: Option<&retrace_trace::ConnAddrs>, at: (u64, u64, u64), f: &mut Vec<(&'static str, J)>, out: &mut W)
+        -> Result<(), String> {
+        use crate::peers::PeerLookup;
+        let (offset, room, len) = at;
+        let lookup = match conn {
+            Some(c) => Some(crate::peers::find_peer(&self.run, &self.trace, c, offset, true)?),
+            None => None,
+        };
+        let r = outside_json(fd, conn, offset, lookup.as_ref());
+        line(out, format_args!("{}", outside_line(&r)))?;
+        f.push(("received", r));
+        let (Some(PeerLookup::Found(peer)), Some(conn), false) = (&lookup, conn, self.nested) else { return Ok(()) };
+        // The index of the recording is held: the search just asked it what it sent.
+        let index = self.run.borrow_mut().index(peer)?;
+        // The send is the one whose bytes cover the offset on a connection that mirrors this one. A read that did not itself hold all the bytes
+        // asked about (the buffer ends first) makes them more than one run, as a send's own edge does.
+        let Some(sent) = index.outside_send(offset, len, |theirs| crate::peers::mirrors(conn, theirs)) else { return Ok(()) };
+        let sent = sent.within_read(len, room);
+        let mut there = self.beside(peer)?;
+        let (sent_json, sender) = there.describe_send(&sent, len, out)?;
+        f.push(("sent", sent_json));
+        f.push(("sender_last_write", sender));
+        Ok(())
+    }
+
+    /// M65 D9, M67: the send `sent` of this recording (`len` bytes asked about, from its first): the call, its thread and position, and the
+    /// line of the program that made it, as one line of text; then the last write before the send to the bytes it sent, from the same search
+    /// `last-write` makes. Returns the `sent` object and the `sender_last_write` object, `Null` for the second when this is itself the
+    /// sender-side half of another answer, which nests no deeper. A recording opened beside the user's names itself in the line and in both objects.
+    /// The cursor is left wherever the search ended: the caller puts it back.
+    fn describe_send<W: Write>(&mut self, sent: &crate::streams::Sent, len: u64, out: &mut W) -> Result<(J, J), String> {
+        let nw = sent.landmark as usize;
+        let (snum, _) = self.syscall_event(nw - 1).ok_or_else(|| format!("last-write: landmark {nw} is not the send the stream index names"))?;
+        let sname = retrace_arch::syscall_name(snum).map_or_else(|| format!("syscall{snum}"), str::to_string);
+        // The sender at its send: parked before the call, where its frames show the line that sent.
+        self.park_before_event(nw)?;
+        let tid = sent.thread as u32;
+        let frames = self.cmd_bt(Some(tid), &mut std::io::sink())?.into_iter().find(|(k, _)| *k == "frames")
+            .map_or(J::Null, |(_, v)| v);
+        let at = match &frames {
+            // The send's own line: the first frame of the program's code that has one, else any frame that has.
+            J::Arr(fs) => {
+                let lined = |fr: &&J| get_of(fr, "line").is_some_and(|l| *l != J::Null);
+                fs.iter().find(|fr| lined(fr) && crate::explain::is_own_frame(fr)).or_else(|| fs.iter().find(lined)).or(fs.first()).cloned()
+            }
+            _ => None,
+        };
+        let field = |k: &str| at.as_ref().and_then(|a| get_of(a, k)).cloned().unwrap_or(J::Null);
+        let mut text = format!("received from {sname} ({snum}) on thread {}, ({nw}, 0): sent from {:#x}", sent.thread, sent.source);
+        if let (Some(J::Str(file)), Some(J::UInt(l))) = (at.as_ref().and_then(|a| get_of(a, "file")), at.as_ref().and_then(|a| get_of(a, "line"))) {
+            text += &format!(" at {file}:{l}");
+        }
+        if self.beside { text += &format!(", in {}", self.trace.display()); }
+        line(out, format_args!("{text}"))?;
+        // Asked bytes that are not one run of one send: the first byte is the one followed.
+        let mut follow = len;
+        if !sent.whole {
+            line(out, format_args!("(the {len} bytes came from more than one send; following the first byte)"))?;
+            follow = 1;
+        }
+        if check_watch_len(follow).is_err() || check_watch_align(sent.source, follow).is_err() { follow = 1; }
+        let mut sent_json = vec![
+            ("syscall", J::Obj(vec![("number", J::UInt(snum)), ("name", J::Str(sname))])),
+            ("thread", J::UInt(u64::from(tid))),
+            ("position", J::Arr(vec![J::UInt(nw as u64), J::UInt(0)])),
+            ("function", field("function")), ("file", field("file")), ("line", field("line")),
+            ("source_address", hex(sent.source)),
+        ];
+        if !sent.whole { sent_json.push(("whole", J::Bool(false))); }
+        // The search from before the send, for the bytes where the sender had them. One level: a relay's
+        // own sender is the next `explain` hop's to find.
+        let was = std::mem::replace(&mut self.nested, true);
+        let inner = if was { Ok(Vec::new()) } else { self.cmd_last_write(&Operand::Addr(sent.source), Some(follow), out) };
+        self.nested = was;
+        let inner = inner?;
+        let mut sender = if was { J::Null } else { J::Obj(overlay(self.state_fields(), inner)) };
+        if self.beside {
+            let recording = || J::Str(self.trace.to_string_lossy().into_owned());
+            sent_json.push(("recording", recording()));
+            if let J::Obj(v) = &mut sender { v.push(("recording", recording())); }
+        }
+        Ok((J::Obj(sent_json), sender))
     }
 
     fn cmd_where<W: Write>(&mut self, out: &mut W) -> Result<(), String> {
@@ -1276,6 +1406,7 @@ impl<'a> Exec<'a> {
     pub(crate) fn cmd_stepi<W: Write>(&mut self, count: u64, out: &mut W) -> Result<Halt, String> {
         if count > 0 { if let Some(h) = self.step_at_pending_terminal(out)? { return Ok(h); } }
         let res = self.sess_mut().step_insns(count);
+        if res.is_ok() { self.budget.borrow_mut().charge(count); }
         match res {
             // An arrival (R4) only if it moved: `stepi 0` stands still, so the cursor stays (§3b).
             Ok(()) => { self.k += count; if count > 0 { self.phase = Phase::Bp; } Ok(Halt::Stepped) }
@@ -1316,7 +1447,9 @@ impl<'a> Exec<'a> {
     /// signal, parked at its exec stop `(n, 0)`), the process is already dead natively, so a forward step runs
     /// nothing: it reports the terminal as `continue` does and the cursor stays at `(n, 0)`. `None` anywhere else.
     fn step_at_pending_terminal<W: Write>(&mut self, out: &mut W) -> Result<Option<Halt>, String> {
-        if self.sess().terminal_pending().is_none() { return Ok(None); }
+        // The same at the end of a recording whose recorder was stopped while the program waited: there is no instruction to run, and the step ends as `continue`
+        // does, not at the deadlock the box would report.
+        if self.sess().terminal_pending().is_none() && !self.sess().at_stopped_end() { return Ok(None); }
         match self.sess_mut().advance_or_end().map_err(|d| format!("step diverged at landmark {} pc {:#x}: {}", d.landmark, d.pc, d.detail))? {
             Advance::Exited(report) => self.park_at_terminal(report, out).map(Some),
             _ => Err("step: a pending terminal did not end the run".into()),
@@ -1390,7 +1523,7 @@ impl<'a> Exec<'a> {
         // blocked its last thread) fails that landmark's own seek, as it fails replay's: the last position a session
         // reaches is the window before it, parked at its trap.
         if matches!(report.outcome, Outcome::Refused(_)) {
-            let events = self.cache.decoded(self.trace)?.events().len();
+            let events = self.cache.decoded(&self.trace)?.events().len();
             t = t.min(events.saturating_sub(1)).max(1);
         }
         let kf = self.probe_window_len(t)?; // drops the live session (one VM per process)
@@ -1537,7 +1670,7 @@ impl<'a> Exec<'a> {
                         // (n, 0) is found rather than skipped.
                         let kctx = if n == start_n { start_k } else { 0 };
                         self.session = None; // free the VM before the resolution seek
-                        let k = resolve_nth(self.trace, &mut self.cache, n, kctx, HitKind::Break(&[p_hit]), 1, p_hit)?;
+                        let k = resolve_nth(&self.trace, &mut self.cache, &self.budget, n, kctx, HitKind::Break(&[p_hit]), 1, p_hit)?;
                         line(out, format_args!("resolved ({n}, {k})"))?;
                         self.reseek(n, k)?; // phase Bp
                         return Ok(Halt::Break);
@@ -1585,7 +1718,7 @@ impl<'a> Exec<'a> {
                         // the vCPU is physically parked pre-retire at the store either way.
                         let kctx = if n == start_n { start_k } else { 0 };
                         self.session = None; // free the VM before the resolution seek
-                        let k = resolve_nth(self.trace, &mut self.cache, n, kctx, HitKind::Watch(&ws), 1, p_hit)?;
+                        let k = resolve_nth(&self.trace, &mut self.cache, &self.budget, n, kctx, HitKind::Watch(&ws), 1, p_hit)?;
                         if matched {
                             line(out, format_args!("resolved ({n}, {k})"))?;
                         }
@@ -1633,7 +1766,13 @@ impl<'a> Exec<'a> {
     /// An instruction that branches to itself (`b .`) does retire with its pc unchanged and is
     /// `Stepped`: that is one real instruction, and lldb loops on it on a live target too.
     pub(crate) fn step_thread<W: Write>(&mut self, t: u32, out: &mut W) -> Result<Halt, String> {
-        if let Some(h) = self.step_at_pending_terminal(out)? { return Ok(h); }
+        // A step of another live thread at such a position is that thread's refusal, as a run that meets the end before `t` runs is.
+        if let Some(h) = self.step_at_pending_terminal(out)? {
+            return Ok(match h {
+                Halt::Terminal(r) => match self.ended_before(t, &r.outcome, false) { Some(why) => Halt::Refused(why), None => Halt::Terminal(r) },
+                other => other,
+            });
+        }
         let cur = self.sess().current_thread();
         if t != cur {
             // M44 B6(b): a live thread that is not running is run to until it is — the blocked
@@ -1720,6 +1859,24 @@ impl<'a> Exec<'a> {
         }
     }
 
+    /// Which thread a forward motion of thread `t` that reached the recording's end is answered on. None: the current thread is `t`, or `t` is not a live
+    /// thread, and the end is reported as itself. Else the text of a refusal on `t`, naming the end on the current thread: every forward motion that was
+    /// asked of one thread asks here, a step through `step_thread` and a `continue` of named threads through the server (Ruling T12-a).
+    pub(crate) fn ended_before(&self, t: u32, o: &Outcome, again: bool) -> Option<String> {
+        let cur = self.sess().current_thread();
+        let live = self.sess().thread_summaries().iter().any(|s| s.tid == t && !matches!(s.state, ThreadState::Exited(_)));
+        if cur == t || !live { return None; }
+        let by = cur + 1;
+        let what = match *o {
+            Outcome::Exit { code } => format!("the guest exited (code {code}) on thread {by}"),
+            Outcome::Crash { pc, esr, far, .. } => format!("thread {by} crashed: pc={pc:#x} far={far:#x} esr={esr:#x}"),
+            Outcome::Signal { sig } => format!("the guest was terminated by signal {sig} on thread {by}"),
+            // M66 (D9): the end of a recording without an ending, on the thread that was running.
+            Outcome::Refused(_) | Outcome::Incomplete(_) => format!("its last record is on thread {by}"),
+        };
+        Some(format!("the recording ended ({what}) before thread {} ran{}", t + 1, if again { " again" } else { "" }))
+    }
+
     /// Run until thread `t` is current (M43 §3d's until-run), with the user's hits armed: `again`
     /// after `t` blocked in its own step, or for the first time from the cursor in a step of a `t`
     /// that is not running (M44 B6(b)). A hit on the way ends the run as `StepInterrupted` on `t`
@@ -1747,18 +1904,10 @@ impl<'a> Exec<'a> {
                 Halt::StepInterrupted { thread: t, by, hit: Hit::Watch { watched } }
             }
             Halt::WatchSys { watched, thread: by } => Halt::StepInterrupted { thread: t, by, hit: Hit::WatchSys { watched } },
-            Halt::Terminal(r) if self.sess().current_thread() != t => {
-                let by = self.sess().current_thread() + 1;
-                let what = match r.outcome {
-                    Outcome::Exit { code } => format!("the guest exited (code {code}) on thread {by}"),
-                    Outcome::Crash { pc, esr, far, .. } => format!("thread {by} crashed: pc={pc:#x} far={far:#x} esr={esr:#x}"),
-                    Outcome::Signal { sig } => format!("the guest was terminated by signal {sig} on thread {by}"),
-                    // M66 (D9): the end of a recording without an ending, on the thread that was running.
-                    Outcome::Refused(_) | Outcome::Incomplete(_) => format!("its last record is on thread {by}"),
-                };
-                Halt::Refused(format!("the recording ended ({what}) before thread {} ran{}",
-                    t + 1, if again { " again" } else { "" }))
-            }
+            Halt::Terminal(r) => match self.ended_before(t, &r.outcome, again) {
+                Some(why) => Halt::Refused(why),
+                None => Halt::Terminal(r),
+            },
             other => other,
         })
     }
@@ -1786,7 +1935,7 @@ impl<'a> Exec<'a> {
         self.session = None; // the scan and the resolution use their own transient sessions
         let mut last: Option<(usize, RHit)> = None;
         {
-            let mut s = checkpointed_seek(self.trace, &mut self.cache, 1, 0)?;
+            let mut s = checkpointed_seek(&self.trace, &mut self.cache, 1, 0)?;
             s.arm_breakpoints(&bps);
             s.arm_watchpoints(&ws);
             let mut win = s.landmark();
@@ -1823,6 +1972,7 @@ impl<'a> Exec<'a> {
                                 }
                                 s.clear_watchpoints();
                                 s.step_insns(1)?;
+                                self.budget.borrow_mut().charge(1);
                                 s.arm_watchpoints(&ws);
                                 s.arm_breakpoints(&bps);
                             }
@@ -1847,6 +1997,7 @@ impl<'a> Exec<'a> {
                         s.clear_breakpoints();
                         s.clear_watchpoints();
                         s.step_insns(1)?;
+                        self.budget.borrow_mut().charge(1);
                         s.arm_breakpoints(&bps);
                         s.arm_watchpoints(&ws);
                     }
@@ -1898,6 +2049,7 @@ impl<'a> Exec<'a> {
                             "reverse-continue: window {pn} ended after {k} instruction(s), before P's {pk}")),
                     }
                 }
+                self.budget.borrow_mut().charge(k);
                 // M41 §3d: at K = pk itself, a breakpoint comes before a cursor that is ON the
                 // store's watch (t0 M4). The pc is read before any step, as the loop above does.
                 if pphase == Phase::Watch {
@@ -1929,7 +2081,7 @@ impl<'a> Exec<'a> {
         match last {
             Some((n, RHit::Exec)) => exec_hit(self, n, out),
             Some((n, RHit::Bp { pc, ord })) => {
-                let k = resolve_nth(self.trace, &mut self.cache, n, 0, HitKind::Break(&bps), ord, pc)?;
+                let k = resolve_nth(&self.trace, &mut self.cache, &self.budget, n, 0, HitKind::Break(&bps), ord, pc)?;
                 before_p(n, k, Phase::Bp)?;
                 if k == 0 && self.exec_at(n).is_some() { return exec_hit(self, n, out); }
                 let a = self.annot(n, pc);
@@ -1938,7 +2090,7 @@ impl<'a> Exec<'a> {
                 Ok(Halt::Break)
             }
             Some((n, RHit::Watch { watched, pc, ord })) => {
-                let k = resolve_nth(self.trace, &mut self.cache, n, 0, HitKind::Watch(&ws), ord, pc)?;
+                let k = resolve_nth(&self.trace, &mut self.cache, &self.budget, n, 0, HitKind::Watch(&ws), ord, pc)?;
                 before_p(n, k, Phase::Watch)?;
                 let a = self.annot(n, pc);
                 line(out, format_args!("hit watch {watched:#x} (write at {pc:#x}) at ({n}, {k}){a}"))?;
@@ -1964,8 +2116,8 @@ impl<'a> Exec<'a> {
     }
 }
 
-/// M58 B6: a hit of `summary`'s scans. `pc` is the breakpoint's address.
-struct SumHit { pos: (usize, u64), thread: u32, pc: u64, x1: u64, x2: u64, text: Vec<String>, frames: J }
+/// M58 B6: a hit of `summary`'s scans. `operands` are what `assert_failed_inner` was given, of a hit there.
+struct SumHit { pos: (usize, u64), thread: u32, lr: u64, operands: Option<Operands>, text: Vec<String>, frames: J }
 
 const SUMMARY_PANIC_CAP: usize = 16;
 const SUMMARY_TAIL_LINES: usize = 20;
@@ -1975,6 +2127,12 @@ const SUMMARY_TAIL_LINES: usize = 20;
 /// `assert_failed_inner`, the non-generic function it calls.
 fn is_assert_failed(name: &str) -> bool {
     name == "core::panicking::assert_failed" || name.starts_with("core::panicking::assert_failed::")
+}
+
+/// The readable name of the `assert_failed` instantiation in a panic's backtrace.
+fn assert_failed_name(frames: &J) -> Option<&str> {
+    let J::Arr(fs) = frames else { return None };
+    fs.iter().find_map(|f| crate::explain::get_str(f, "function").filter(|n| is_assert_failed(n)))
 }
 
 /// M58 final review: the start of the `assert_failed` instantiation in a panic's backtrace (`bt`'s frames, as JSON):
@@ -1992,7 +2150,29 @@ fn assert_failed_start(frames: &J) -> Option<u64> {
     })
 }
 
-impl Exec<'_> {
+/// The function every `assert_failed` instantiation hands its operands to, `assert_failed_inner(kind, &&T, &&U, ..)`: each `&T` as a pointer and a
+/// vtable. It is one precompiled function, so the optimiser drops none of its arguments, as it does those of an instantiation in the program's own
+/// code, a constant side and the kind among them; except under fat LTO, which compiles std with the program and there drops the kind when every
+/// assert has the same one.
+const ASSERT_FAILED_INNER: &str = "core::panicking::assert_failed_inner";
+
+/// What the registers at the entry of `assert_failed_inner` give of the operands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Operands {
+    /// The addresses of left and right.
+    Both(u64, u64),
+    /// x0 is no kind, as under fat LTO where the kind is gone and left comes first: what would then be left's address. Nothing here says it is.
+    Unconfirmed(u64),
+}
+
+/// The operands by those registers: the kind (Eq, Ne or Match) in x0, and in x1 and x3 where each operand's address is, which `read` follows; without
+/// the kind, left's is where x0 says. `None` when an address cannot be read.
+fn inner_operands(x: &[u64], read: impl Fn(u64) -> Option<u64>) -> Option<Operands> {
+    if x[0] > 2 { return Some(Operands::Unconfirmed(read(x[0])?)); }
+    Some(Operands::Both(read(x[1])?, read(x[3])?))
+}
+
+impl Exec {
     /// The executable's addresses whose readable name (hash dropped) `pred` accepts, ascending. A raw name must
     /// contain `needle` first, so no name is demangled that cannot match.
     fn exe_addrs(&self, needle: &str, pred: impl Fn(&str) -> bool) -> Vec<u64> {
@@ -2023,15 +2203,17 @@ impl Exec<'_> {
                         self.breakpoints.clear();
                         continue;
                     }
-                    let (thread, pc) = (self.sess().current_thread(), self.sess().pc());
-                    let (x1, x2) = self.sess().thread_ctx(thread as usize).map_or((0, 0), |c| (c.regs.x[1], c.regs.x[2]));
+                    let thread = self.sess().current_thread();
+                    let x = self.sess().thread_ctx(thread as usize).map_or([0; 31], |c| c.regs.x);
+                    let sess = self.sess();
+                    let operands = inner_operands(&x, |va| sess.read_mem(va, 8).and_then(|b| Some(u64::from_le_bytes(b.try_into().ok()?))));
                     let (text, fr) = if frames {
                         let mut buf = Vec::new();
                         let f = self.cmd_bt(None, &mut buf)?;
                         let text = String::from_utf8_lossy(&buf).lines().filter(|l| l.starts_with('#')).map(str::to_string).collect();
                         (text, f.into_iter().find(|(k, _)| *k == "frames").map_or(J::Arr(Vec::new()), |(_, v)| v))
                     } else { (Vec::new(), J::Null) };
-                    hits.push(SumHit { pos: (self.n, self.k), thread, pc, x1, x2, text, frames: fr });
+                    hits.push(SumHit { pos: (self.n, self.k), thread, lr: x[30], operands, text, frames: fr });
                 }
                 // The addresses are the first image's: past an exec they name whatever the new image holds there, so
                 // nothing stays armed and an exec'd program never shows a false panic.
@@ -2046,14 +2228,21 @@ impl Exec<'_> {
     /// M58 B6: how the run ended and every Rust panic, from the recording's start. The user's breakpoints and
     /// watches are set aside for it and come back; the cursor is left at the recording's end.
     pub(crate) fn cmd_summary<W: Write>(&mut self, out: &mut W) -> Result<Vec<(&'static str, J)>, String> {
+        self.summary(out, true)
+    }
+
+    /// `summary` of the recording alone, with its children neither summarised nor listed.
+    fn summary_of_the_run<W: Write>(&mut self, out: &mut W) -> Result<Vec<(&'static str, J)>, String> { self.summary(out, false) }
+
+    fn summary<W: Write>(&mut self, out: &mut W, with_children: bool) -> Result<Vec<(&'static str, J)>, String> {
         let (bps, ws) = (std::mem::take(&mut self.breakpoints), std::mem::take(&mut self.watches));
-        let r = self.summary_inner(out);
+        let r = self.summary_inner(out, with_children);
         self.breakpoints = bps;
         self.watches = ws;
         r
     }
 
-    fn summary_inner<W: Write>(&mut self, out: &mut W) -> Result<Vec<(&'static str, J)>, String> {
+    fn summary_inner<W: Write>(&mut self, out: &mut W, with_children: bool) -> Result<Vec<(&'static str, J)>, String> {
         let mut programs: Vec<String> = Vec::new();
         for (i, (e, _)) in self.epochs.iter().enumerate() {
             programs.push(if i == 0 { self.start_cands.first().cloned().unwrap_or_default() } else { String::from_utf8_lossy(&e.path).into_owned() });
@@ -2068,36 +2257,39 @@ impl Exec<'_> {
         }
         let (mut panics, truncated, mut report) = self.scan_hits(&panic_at, SUMMARY_PANIC_CAP, true)?;
         let mut asserts: Vec<Option<(u64, u64)>> = vec![None; panics.len()];
-        // Each panic's own `assert_failed`, from its backtrace. A test binary has one instantiation per type pair it
-        // asserts on, so arming every symbol of that name (the first six by address) missed the failing one, and under
-        // v0 mangling no symbol has the bare name at all; both silently.
+        // Each panic's own `assert_failed`, from its backtrace: the instantiation that says its operand types. Its operands are read where it hands them
+        // on, in `assert_failed_inner`.
         let starts: Vec<Option<u64>> = panics.iter().map(|p| assert_failed_start(&p.frames)).collect();
-        let mut assert_at: Vec<u64> = starts.iter().flatten().copied().collect();
-        assert_at.sort_unstable();
-        assert_at.dedup();
-        if assert_at.len() > 6 {
-            notes.push(format!("{} assert_failed instantiations among the panics; only the first 6 by address are armed, so the panics in the others have no operands", assert_at.len()));
-            assert_at.truncate(6);
-        }
-        if !assert_at.is_empty() {
-            // `scan_hits`'s truncated flag is dropped: 256 hits is enough. Only the panics' own instantiations are
-            // armed, and `assert_failed` never returns (it panics), so each hit is followed on its thread by a
-            // `rust_panic` hit. The panics listed are the first SUMMARY_PANIC_CAP, so the hits they pair with are among
-            // the first SUMMARY_PANIC_CAP plus one per other thread inside a failing assert at that moment.
-            let (ahits, _, r) = self.scan_hits(&assert_at, 256, false)?;
+        let mut unconfirmed: Vec<Option<u64>> = vec![None; panics.len()];
+        let mut inner_at = self.exe_addrs("assert_failed_inner", |r| r == ASSERT_FAILED_INNER);
+        inner_at.truncate(6);
+        if starts.iter().any(Option::is_some) && !inner_at.is_empty() {
+            // `scan_hits`'s truncated flag is dropped: 256 hits is enough. `assert_failed_inner` never returns (it panics), so each hit is followed on
+            // its thread by a `rust_panic` hit. The panics listed are the first SUMMARY_PANIC_CAP, so the hits they pair with are among the first
+            // SUMMARY_PANIC_CAP plus one per other thread inside a failing assert at that moment.
+            let (ahits, _, r) = self.scan_hits(&inner_at, 256, false)?;
             report = r;
+            // The instantiation a hit was called from: the function of the instruction before the one it returns to.
+            let syms = self.syms_at(1);
+            let callers: Vec<Option<u64>> = ahits.iter().map(|h| { let call = h.lr.checked_sub(4)?; syms.resolve(call).map(|(_, off)| call - off) }).collect();
             let mut used = vec![false; ahits.len()];
             for (pi, p) in panics.iter().enumerate() {
-                let Some(start) = starts[pi].filter(|s| assert_at.contains(s)) else { continue };
-                // The latest unused entry of this panic's own assert_failed on its thread before the panic.
+                let Some(start) = starts[pi] else { continue };
+                // The latest unused hit from this panic's own assert_failed on its thread before the panic.
                 if let Some(ai) = (0..ahits.len()).rev()
-                    .find(|&i| !used[i] && ahits[i].pc == start && ahits[i].thread == p.thread && ahits[i].pos <= p.pos) {
+                    .find(|&i| !used[i] && callers[i] == Some(start) && ahits[i].thread == p.thread && ahits[i].pos <= p.pos) {
                     used[ai] = true;
-                    asserts[pi] = Some((ahits[ai].x1, ahits[ai].x2));
+                    match ahits[ai].operands {
+                        Some(Operands::Both(l, r)) => asserts[pi] = Some((l, r)),
+                        Some(Operands::Unconfirmed(l)) => unconfirmed[pi] = Some(l),
+                        None => {}
+                    }
                 }
             }
         }
         panics.truncate(SUMMARY_PANIC_CAP);
+        unconfirmed.truncate(SUMMARY_PANIC_CAP);
+        self.unconfirmed = unconfirmed;
 
         // The cursor is at the terminal. M66 (D9): or at the last record of a recording without an ending, which
         // `ended` describes in place of `ending`, and whose end has no crash to show a backtrace of.
@@ -2164,7 +2356,7 @@ impl Exec<'_> {
         }
         line(out, format_args!("threads:"))?;
         for (t, s, cur) in &threads { line(out, format_args!("  {}thread {t}: {s}", if *cur { "* " } else { "  " }))?; }
-        let children = self.children();
+        let children: &[crate::childsum::Child] = if with_children { self.children() } else { &[] };
         if !children.is_empty() {
             line(out, format_args!("children:"))?;
             for c in children {
@@ -2194,14 +2386,14 @@ impl Exec<'_> {
             ("truncated", J::Bool(truncated)),
         ];
         if !notes.is_empty() { v.push(("notes", J::Arr(notes.into_iter().map(J::Str).collect()))); }
-        let children = self.children();
+        let children: &[crate::childsum::Child] = if with_children { self.children() } else { &[] };
         if !children.is_empty() { v.push(("children", J::Arr(children.iter().map(|c| c.to_json()).collect()))); }
         Ok(v)
     }
 
     /// M63b: the recording's direct recorded children, each summarised once per session.
     fn children(&mut self) -> &[crate::childsum::Child] {
-        let trace = self.trace;
+        let trace: &Path = &self.trace;
         let nested = std::env::var_os("RETRACE_CHILD_SUMMARY").is_some();
         let cache = &mut self.cache;
         self.children.get_or_insert_with(|| {
@@ -2217,79 +2409,22 @@ impl Exec<'_> {
     }
 }
 
-/// The most panics `explain` digs into.
-/// How many instructions back `explain` follows a value before it gives up on the window.
-const CHASE_WINDOW: u64 = 8192;
-/// How many copies of a value `explain` follows.
-const CHASE_HOPS: usize = 8;
-/// The most instructions, counted whole for every window, the chase steps before it gives up.
-const CHASE_BUDGET: u64 = 200_000;
-
-/// What `explain` made of a left operand that may be a string.
-enum StrOp {
-    /// Not a string.
-    No,
-    /// A string whose bytes could not be followed, and why.
-    Missed(String),
-    /// A string of `len` bytes at `p`; byte `i`, `byte`, is the first that differs from the right side.
-    Found { p: u64, len: usize, i: usize, byte: u8, equal: bool },
+/// Whether the line of a store may be a neighbouring statement's, for a question about the `len` bytes at `addr`. An optimised build writes several
+/// fields with one instruction, and the debug info gives that the line of one of them. The answer is what the store wrote, `written` (its address
+/// and size), when the line shown is the program's own (`own_line`), it wrote a byte that was not asked about, and its compile unit is optimised or
+/// that cannot be told.
+fn neighbours_line(own_line: bool, written: Option<(u64, u64)>, addr: u64, len: u64, optimised: impl FnOnce() -> Option<bool>) -> Option<(u64, u64)> {
+    let (at, size) = written?;
+    let beside = at < addr || at.saturating_add(size) > addr.saturating_add(len);
+    (own_line && beside && optimised() != Some(false)).then_some((at, size))
 }
 
-/// Where `explain`'s chase of a value ended.
-enum Chase {
-    /// Read from `address`, whose last writer is `last_write`.
-    Origin(Origin),
-    /// Computed by the instruction at this position.
-    Computed { pos: (u64, u64), loc: J },
-    /// The chase could not start or go on, and why.
-    Stuck(String),
-    /// A search the chase relies on failed: retrace's own error, which `explain` returns.
-    Bug(String),
-}
-
-/// `via` are the connections the chase crossed to get here, oldest first: each the hop's `address`, its `load` and its
-/// `last_write` as the `received` report (without the nested search, which `last_write` carries on).
-/// `copies` are the program's own copies the chase went through (`explain::own_copy`), in walk order, each with how many
-/// of `via`'s crossings came before it.
-struct Origin { address: u64, load: J, last_write: J, stopped: Option<String>, via: Vec<J>, copies: Vec<(usize, J)> }
-
-/// `lw` with a `computed` field `{file, line}` from `loc`, when `loc` is in the same function as the store on another line.
-fn with_computed(lw: J, loc: Option<&J>) -> J {
-    use crate::explain::{get, get_str, get_u64};
-    let (J::Obj(mut v), Some(loc)) = (lw.clone(), loc) else { return lw };
-    let (file, line) = (get_str(loc, "file"), get_u64(loc, "line"));
-    let named = get(loc, "function").is_some_and(|f| *f != J::Null);
-    let same_fn = named && get(loc, "function") == get(&lw, "function");
-    if let (true, Some(file), Some(line)) = (named, file, line) {
-        let mut c = Vec::new();
-        // A callee whose return value was stored is named; the writer's own function needs only the line.
-        if !same_fn { c.push(("function", get(loc, "function").cloned().unwrap_or(J::Null))); }
-        c.push(("file", J::Str(file.to_string())));
-        c.push(("line", J::UInt(line)));
-        if !same_fn || get(&lw, "line") != Some(&J::UInt(line)) || get_str(&lw, "file") != Some(file) {
-            v.push(("computed", J::Obj(c)));
-        }
-    }
-    J::Obj(v)
-}
-
-/// `c` at the end of `copies` after `crossings` crossings, unless the one before it is the same line on the same thread.
-fn push_copy(copies: &mut Vec<(usize, J)>, crossings: usize, c: J) {
-    let key = |j: &J| (get_of(j, "file").cloned(), get_of(j, "line").cloned(), get_of(j, "thread").cloned());
-    if copies.last().is_some_and(|(n, p)| *n == crossings && key(p) == key(&c)) { return; }
-    copies.push((crossings, c));
+/// What `last-write` and `explain` say under a store for which `neighbours_line` answers.
+fn neighbours_text(size: u64, at: &str) -> String {
+    format!("one instruction wrote this and what is beside it ({size} bytes at {at}), so the line may be the neighbour's")
 }
 
 fn get_of<'a>(j: &'a J, key: &str) -> Option<&'a J> { crate::explain::get(j, key) }
-
-/// `j`, an object, without its field `key`.
-fn without(j: &J, key: &str) -> J {
-    match j { J::Obj(v) => J::Obj(v.iter().filter(|(k, _)| *k != key).cloned().collect()), other => other.clone() }
-}
-
-const EXPLAIN_PANIC_CAP: usize = 3;
-/// The most caller frames `explain` prints under a store.
-const EXPLAIN_CALLERS: usize = 3;
 
 /// `extra` laid over `base`: a field of a name `base` has replaces it.
 fn overlay(mut base: Vec<(&'static str, J)>, extra: Vec<(&'static str, J)>) -> Vec<(&'static str, J)> {
@@ -2297,544 +2432,6 @@ fn overlay(mut base: Vec<(&'static str, J)>, extra: Vec<(&'static str, J)>) -> V
         match base.iter_mut().find(|(bk, _)| *bk == k) { Some(slot) => slot.1 = v, None => base.push((k, v)) }
     }
     base
-}
-
-impl Exec<'_> {
-    /// The type `T` of the left operand of the `assert_failed` instantiation starting at `start`, from the
-    /// recorded program's debug info: lldb lists the instantiation's parameters, and `left` is a `&T`.
-    fn assert_left_type(&self, start: u64) -> Result<String, String> {
-        let image = self.epoch_image().map_err(|e| if e.is_empty() { "the program's path is not in the recording".into() }
-                                                   else { e.trim_start_matches("retrace: ").to_string() })?;
-        let lldb = crate::lldbcmd::lldb_usable()?;
-        let arch = std::fs::read(&image).ok().and_then(|b| crate::source::arch_of(&b)).unwrap_or("arm64");
-        let mut cmd = std::process::Command::new(lldb);
-        cmd.args(["-x", "-b", "-a", arch, "-o", &format!("image lookup -v -a {start:#x}"), "--"]).arg(&image);
-        let res = match crate::tool::run(&mut cmd, None, crate::tool::ATOS_SECS) {
-            Ok(r) => r,
-            Err(crate::tool::ToolError::TimedOut) => return Err(format!("lldb timed out after {} s", crate::tool::ATOS_SECS)),
-            Err(e) => return Err(format!("lldb did not run: {e:?}")),
-        };
-        let text = format!("{}{}", String::from_utf8_lossy(&res.stdout), String::from_utf8_lossy(&res.stderr));
-        crate::explain::left_type(&text).ok_or_else(|| "the debug info does not list the assert's left operand".to_string())
-    }
-
-    /// Whether the left operand at `addr` is a string and where its bytes are: its type says so, or the panic message's
-    /// left value is a quoted string when the debug info has no type. The bytes are found by matching, never by a field order.
-    fn string_operand(&mut self, n: usize, k: u64, addr: u64, ty: &Result<String, String>, message: Option<&str>) -> StrOp {
-        use crate::explain::{find_string, first_difference, is_str_type, quoted_value};
-        let left = message.and_then(|m| quoted_value(m, "left:"));
-        let typed = ty.as_ref().is_ok_and(|t| is_str_type(t));
-        if !(typed || ty.is_err() && left.is_some()) { return StrOp::No; }
-        let missed = |why: &str| StrOp::Missed(format!("the operand is a string, but {why}"));
-        let (Some(left), Some(right)) = (left, message.and_then(|m| quoted_value(m, "right:"))) else {
-            return missed("the panic message does not show both sides as strings");
-        };
-        // Under `assert_ne!` the two sides are equal: byte 0 is followed, and the line says so.
-        let equal = left == right && !left.is_empty();
-        let i = if equal { 0 } else { first_difference(&left, &right) };
-        if left.is_empty() { return missed("the left string is empty"); }
-        if i >= left.len() { return missed("the left string is a prefix of the right one, so none of its bytes differs"); }
-        if self.cmd_goto(n, k, &mut std::io::sink()).is_err() { return missed("the position could not be reached"); }
-        let sess = self.sess();
-        match find_string(&mut |va, len| sess.read_mem_prefix(va, len), addr, &left) {
-            Some(p) => StrOp::Found { p, len: left.len(), i, byte: left[i], equal },
-            None => missed(&format!("its {} bytes were not found at {addr:#x} or one pointer away", left.len())),
-        }
-    }
-
-    /// The window of up to `CHASE_WINDOW` instructions that ends at `(n, k)`, single-stepped on thread `t`: each
-    /// instruction's pc, word and general registers before it, the last being the instruction at `(n, k)` itself.
-    /// Returns the position of the first. Within one landmark only one thread runs, so these are its own, callees
-    /// included.
-    fn chase_window(&mut self, n: usize, k: u64, t: u32, spent: &mut u64) -> Result<(u64, Vec<crate::explain::Step>), String> {
-        let k0 = k.saturating_sub(CHASE_WINDOW);
-        // Reaching (n, k0) steps up to k0 instructions from the landmark's start (a cached checkpoint may spare some),
-        // and the window steps the rest: k in all, counted whole so the worst case is bounded.
-        *spent += k;
-        if *spent > CHASE_BUDGET { return Err(format!("too far into the run ({} instructions)", *spent)); }
-        self.reseek(n, k0)?;
-        if self.sess().current_thread() != t { return Err(format!("thread {t} is not the one running at ({n}, {k0})")); }
-        let mut steps = Vec::with_capacity((k - k0 + 1) as usize);
-        for j in 0..=(k - k0) {
-            let ctx = self.sess().thread_ctx(t as usize).ok_or_else(|| format!("no such thread: {t}"))?;
-            let pc = ctx.regs.pc;
-            let word = self.sess().read_mem(pc, 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                .ok_or_else(|| format!("the instruction at {pc:#x} is not readable"))?;
-            let mut x = [0u64; 32];
-            x[..31].copy_from_slice(&ctx.regs.x);
-            x[31] = ctx.regs.sp_el0;
-            steps.push(crate::explain::Step { pc, word, x });
-            if j < k - k0 { self.sess_mut().step_insns(1)?; }
-        }
-        Ok((k0, steps))
-    }
-
-    /// `function`, `file` and `line` of the instruction at `pc`, as the cursor's epoch names them.
-    fn chase_loc(&self, pc: u64) -> J {
-        let (f, _) = self.pc_fields(Some(pc));
-        J::Obj(f.into_iter().filter(|(k, _)| matches!(*k, "function" | "file" | "line")).collect())
-    }
-
-    /// M62 T3b: follow the value the store at `(n, k)` on thread `t` wrote to `addr` (`size` bytes) back to the
-    /// memory it was read from, through registers, spills, copies and `memcpy`, and name that memory's writer; and
-    /// again from that writer if it too only copied the value, up to `CHASE_HOPS` times. Leaves the cursor at the
-    /// last writer it found.
-    fn chase_value(&mut self, n: usize, k: u64, t: u32, addr: u64, size: u64, hop0: usize) -> Chase {
-        let (mut at, mut a) = ((n, k, t), addr);
-        let mut spent = 0u64;
-        let mut last: Option<Origin> = None;
-        for hop in hop0..=CHASE_HOPS {
-            let stuck = |last: Option<Origin>, why: String| match last {
-                Some(o) => Chase::Origin(Origin { stopped: Some(why), ..o }),
-                None => Chase::Stuck(why),
-            };
-            let walked = self.chase_window(at.0, at.1, at.2, &mut spent).and_then(|(k0, steps)| {
-                let s = steps.len() - 1;
-                crate::explain::walk(&steps, s, a, size).map(|w| (k0, steps, w))
-            });
-            let (k0, steps, w) = match walked { Ok(r) => r, Err(e) => return stuck(last, e) };
-            match w {
-                crate::explain::Walk::Computed { at: i } => {
-                    let loc = self.chase_loc(steps[i].pc);
-                    return match last {
-                        // The value the last writer stored was made here: its line, when that is not the store's own.
-                        Some(o) => Chase::Origin(Origin { last_write: with_computed(o.last_write, Some(&loc)), ..o }),
-                        None => Chase::Computed { pos: (at.0 as u64, k0 + i as u64), loc },
-                    };
-                }
-                crate::explain::Walk::Before => {
-                    return stuck(last, if k0 == 0 { "the value came from before the last system call".into() }
-                                       else { format!("the value came from before the {CHASE_WINDOW}-instruction window") });
-                }
-                crate::explain::Walk::Mem { addr: from, at: i } => {
-                    if hop == CHASE_HOPS { return stuck(last, format!("it was copied more than {CHASE_HOPS} times")); }
-                    let moved = self.cmd_goto(at.0, k0 + i as u64, &mut std::io::sink())
-                        .and_then(|()| { let load = self.chase_loc(steps[i].pc);
-                                         self.cmd_last_write(&Operand::Addr(from), Some(size), &mut std::io::sink()).map(|e| (load, e)) });
-                    let (load, extra) = match moved { Ok(r) => r, Err(e) => return stuck(last, e) };
-                    let mut lw = J::Obj(overlay(self.state_fields(), extra));
-                    // M65 D9: a byte a read took from a stream the program wrote is followed across to the send's buffer: the
-                    // chase goes on from the store that filled it, as one more hop. A relay (the sender's own bytes were
-                    // received) is crossed too, each crossing counted against the hop limit.
-                    let mut crossed: Vec<J> = Vec::new();
-                    let mut src = from;
-                    let mut relays = 0;
-                    while get_of(&lw, "kind") == Some(&J::Str("received".into())) {
-                        let Some(sl) = get_of(&lw, "sender_last_write").cloned() else { break };
-                        let entry = |lw: &J| J::Obj(vec![("address", hex(from)), ("load", load.clone()), ("last_write", without(lw, "sender_last_write"))]);
-                        let source = get_of(&lw, "sent").and_then(|s| crate::explain::get_str(s, "source_address"))
-                            .and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok());
-                        match (get_of(&sl, "kind"), source) {
-                            (Some(J::Str(k)), Some(source)) if k == "store" => { crossed.push(entry(&lw)); src = source; lw = sl; break; }
-                            (Some(J::Str(k)), _) if k == "received" && hop + relays < CHASE_HOPS => {
-                                relays += 1;
-                                crossed.push(entry(&lw));
-                                match self.relay(&sl, size) {
-                                    Ok(next) => lw = next,
-                                    // A relay search that fails is a bug to report, not a place to stop quietly.
-                                    Err(e) => return Chase::Bug(format!("following a relayed send: {e}")),
-                                }
-                            }
-                            _ => break,
-                        }
-                    }
-                    let next = match (get_of(&lw, "found"), get_of(&lw, "kind")) {
-                        (Some(J::Bool(true)), Some(J::Str(k))) if k == "store" => {
-                            let pos = match get_of(&lw, "position") { Some(J::Arr(p)) => match p[..] { [J::UInt(n), J::UInt(k)] => Some((n as usize, k)), _ => None }, _ => None };
-                            let th = match get_of(&lw, "thread") { Some(J::UInt(t)) => Some(*t as u32), _ => None };
-                            pos.zip(th)
-                        }
-                        _ => None,
-                    };
-                    let mut via = last.as_ref().map(|o| o.via.clone()).unwrap_or_default();
-                    via.extend(crossed);
-                    // The writer the chase goes on from is a copy; when the program's own line made it, that line is named.
-                    let mut copies = last.as_ref().map(|o| o.copies.clone()).unwrap_or_default();
-                    if next.is_some() { if let Some(c) = crate::explain::own_copy(&lw) { push_copy(&mut copies, via.len(), c); } }
-                    last = Some(Origin { address: from, load, last_write: lw, stopped: None, via, copies });
-                    match next {
-                        Some(((wn, wk), wt)) => { at = (wn, wk, wt); a = src; }
-                        None => return Chase::Origin(last.expect("just set")),
-                    }
-                }
-            }
-        }
-        Chase::Stuck("the hop limit".into())
-    }
-
-    /// M65 D9: the sender-side half of a relay: `rl` is a `received` report that has `sent` but no `sender_last_write`
-    /// (its search was the nested one). Search back from before its send for the bytes where the sender had them, and
-    /// return `rl` with the answer in `sender_last_write`. Leaves the cursor where the search left it.
-    fn relay(&mut self, rl: &J, size: u64) -> Result<J, String> {
-        let sent = get_of(rl, "sent").ok_or("a received report without its send")?;
-        let nw = match get_of(sent, "position") { Some(J::Arr(p)) => match p[..] { [J::UInt(n), _] => n as usize, _ => 0 }, _ => 0 };
-        let source = crate::explain::get_str(sent, "source_address").and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok())
-            .ok_or("a send without its source address")?;
-        let size = if check_watch_len(size).is_ok() && check_watch_align(source, size).is_ok() { size } else { 1 };
-        self.park_before_event(nw)?;
-        let was = std::mem::replace(&mut self.nested, true);
-        let found = self.cmd_last_write(&Operand::Addr(source), Some(size), &mut std::io::sink());
-        self.nested = was;
-        let sender = J::Obj(overlay(self.state_fields(), found?));
-        Ok(J::Obj(overlay(match rl { J::Obj(v) => v.clone(), _ => Vec::new() }, vec![("sender_last_write", sender)])))
-    }
-
-    /// M62 T3: how the run ended, and for each of its first 3 panics the program's own frame, the left operand of a
-    /// failing `assert_eq!` and the last write to it. Never fails for want of an operand: what it could not do it says.
-    pub(crate) fn cmd_explain<W: Write>(&mut self, out: &mut W) -> Result<Vec<(&'static str, J)>, String> {
-        use crate::explain::{frame_loc, frame_text, get, get_str, get_u64, own_frame, pair_messages, panic_blocks, primitive_size};
-        let summary = self.cmd_summary(&mut std::io::sink())?;
-        let field = |k: &str| summary.iter().find(|(key, _)| *key == k).map(|(_, v)| v.clone());
-        let ending = field("ending").unwrap_or(J::Null);
-        // M66 (D9): a recording without an ending has `ended` in its summary, and no crash or exit to explain.
-        let no_ending = field("ended").and_then(|j| crate::ending::Ended::from_json(&j));
-        let panics = match field("panics") { Some(J::Arr(p)) => p, _ => Vec::new() };
-        let tails = format!("{}\n{}", get_str_of(&summary, "stdout_tail"), get_str_of(&summary, "stderr_tail"));
-        let own_locs: Vec<Option<(String, u64)>> = panics.iter().take(EXPLAIN_PANIC_CAP).map(|p| {
-            let frames = get(p, "frames").cloned().unwrap_or(J::Null);
-            let J::Arr(fs) = &frames else { return None };
-            let f = fs.get(own_frame(&frames)?)?;
-            Some((get_str(f, "file")?.to_string(), get_u64(f, "line")?))
-        }).collect();
-        let messages = pair_messages(&panic_blocks(&tails), &own_locs);
-        let children: Vec<crate::childsum::Child> = self.children().to_vec();
-        let threads: Vec<u32> = panics.iter().take(EXPLAIN_PANIC_CAP).filter_map(|p| get_u64(p, "thread")).map(|t| t as u32).collect();
-        let mut children_listed = false;
-        let trace = self.trace.display().to_string();
-        let ask_of = |n: u64, k: u64| format!("retrace debug {trace} --script 'goto {n} {k}; bt'");
-        let pos_of = |j: &J| match get(j, "position") { Some(J::Arr(p)) => match p[..] { [J::UInt(n), J::UInt(k)] => (n, k), _ => (1, 0) }, _ => (1, 0) };
-
-        let kind = if no_ending.is_some() { "ended".to_string() } else { get_str(&ending, "kind").unwrap_or("exit").to_string() };
-        let ended = match kind.as_str() {
-            "ended" => no_ending.as_ref().map(|e| e.how()).unwrap_or_default(),
-            "exit" => format!("exited with {}", get_u64(&ending, "code").unwrap_or(0)),
-            "crash" => format!("killed by {}, fault at {}", get_str(&ending, "signal").unwrap_or("a signal"), get_str(&ending, "fault_address").unwrap_or("?")),
-            _ => format!("killed by {}", get_str(&ending, "signal").unwrap_or("a signal")),
-        };
-        line(out, format_args!("retrace: ended: {ended}"))?;
-        let mut ask = format!("retrace debug {trace} --script 'summary'");
-        let mut notes: Vec<String> = Vec::new();
-        let mut jpanics: Vec<J> = Vec::new();
-
-        if kind != "exit" && no_ending.is_none() {
-            let t = get_u64(&ending, "thread").unwrap_or(0);
-            let (n, k) = pos_of(&ending);
-            let frames = get(&ending, "frames").cloned().unwrap_or(J::Null);
-            let sig = get_str(&ending, "signal").unwrap_or("a signal");
-            match get_str(&ending, "fault_address") {
-                Some(a) => line(out, format_args!("retrace: crash on thread {t}: {sig} at fault address {a}"))?,
-                None => line(out, format_args!("retrace: crash on thread {t}: {sig}"))?,
-            }
-            if let J::Arr(fs) = &frames {
-                if let Some(f0) = fs.first() {
-                    let pc = get_str(f0, "pc").unwrap_or("?");
-                    line(out, format_args!("retrace:   #0 {pc} {}", frame_text(f0)))?;
-                }
-                if let Some(i) = own_frame(&frames).filter(|&i| i > 0) {
-                    line(out, format_args!("retrace:   in {}", frame_text(&fs[i])))?;
-                }
-            }
-            ask = ask_of(n, k);
-        }
-
-        for (pi, p) in panics.iter().take(EXPLAIN_PANIC_CAP).enumerate() {
-            let t = get_u64(p, "thread").unwrap_or(0);
-            let (n, k) = pos_of(p);
-            let frames = get(p, "frames").cloned().unwrap_or(J::Null);
-            let own = own_frame(&frames).and_then(|i| match &frames { J::Arr(fs) => fs.get(i).cloned(), _ => None });
-            line(out, format_args!("retrace: panic on thread {t} at ({n}, {k})"))?;
-            let mut jp = vec![("thread", J::UInt(t)), ("position", J::Arr(vec![J::UInt(n), J::UInt(k)]))];
-            if let Some(m) = messages.get(pi).and_then(Option::as_ref) {
-                // An assertion's message may hold blank lines: one prints as a bare `retrace:`, with no trailing spaces.
-                for l in m.lines() { if l.is_empty() { line(out, format_args!("retrace:"))?; } else { line(out, format_args!("retrace:   {l}"))?; } }
-                jp.push(("message", J::Str(m.clone())));
-            }
-            match &own {
-                Some(f) => {
-                    line(out, format_args!("retrace:   in {}", frame_text(f)))?;
-                    jp.push(("frame", J::Obj(vec![("function", get(f, "function").cloned().unwrap_or(J::Null)),
-                        ("file", get(f, "file").cloned().unwrap_or(J::Null)), ("line", get(f, "line").cloned().unwrap_or(J::Null))])));
-                }
-                None => line(out, format_args!("retrace:   no frame in the program's own code"))?,
-            }
-            let panic_ask = ask_of(n, k);
-            if pi == 0 { ask = panic_ask.clone(); }
-
-            // The left operand of a failing assert_eq!/assert_ne!.
-            let left = get(p, "assert").and_then(|a| get_str(a, "left")).and_then(|l| u64::from_str_radix(l.trim_start_matches("0x"), 16).ok());
-            if let Some(addr) = left {
-                let ty = match assert_failed_start(&frames) {
-                    Some(start) => self.assert_left_type(start),
-                    None => Err("the panic's backtrace has no assert_failed frame".to_string()),
-                };
-                let mut op = vec![("address", hex(addr))];
-                let orig_ty = ty.clone();
-                let mut ty = ty;
-                let mut size = ty.as_ref().ok().and_then(|t| primitive_size(t));
-                // No type in the debug info (an `assert_failed` shared from the standard library has none): an integer
-                // is told by the value the assert printed. The smallest size that holds it is the safe watch, since
-                // any store to the whole variable covers those bytes.
-                let mut from_value: Option<String> = None;
-                if let (Err(why), Some(v)) = (&ty, messages.get(pi).and_then(Option::as_ref).and_then(|m| crate::explain::left_value(m))) {
-                    if self.cmd_goto(n as usize, k, &mut std::io::sink()).is_ok() {
-                        let bytes = self.sess().read_mem_prefix(addr, 8);
-                        if let Some((s, tn)) = crate::explain::integer_size(&v, &bytes) {
-                            let _ = why;
-                            (ty, size, from_value) = (Ok(tn.to_string()), Some(s), Some(v));
-                        }
-                    }
-                }
-                // A string: its first byte that differs from the right side is the value followed.
-                let mut faddr = addr;
-                let mut string: Option<(u64, usize, usize, u8, bool)> = None;
-                let mut string_note: Option<String> = None;
-                if size.is_none() {
-                    match self.string_operand(n as usize, k, addr, &orig_ty, messages.get(pi).and_then(Option::as_ref).map(String::as_str)) {
-                        StrOp::Found { p, len, i, byte, equal } => {
-                            string = Some((p, len, i, byte, equal));
-                            faddr = p + i as u64;
-                            size = Some(1);
-                            ty = Ok("u8".to_string());
-                        }
-                        StrOp::Missed(why) => string_note = Some(why),
-                        StrOp::No => {}
-                    }
-                }
-                if let Some(why) = string_note { notes.push(why); }
-                match (&ty, size) {
-                    (Ok(t), Some(size)) => {
-                        if let Some((p, len, i, byte, equal)) = string {
-                            let shown = if byte.is_ascii() { format!("{:?}", byte as char) } else { format!("{byte:#04x}") };
-                            op.push(("type", match &orig_ty { Ok(t) => J::Str(t.clone()), Err(_) => J::Null }));
-                            op.push(("size", J::UInt(1)));
-                            op.push(("string", J::Obj(vec![("address", hex(addr)), ("len", J::UInt(len as u64)), ("byte_index", J::UInt(i as u64)), ("byte_address", hex(p + i as u64))])));
-                            line(out, format_args!("retrace:   left is a string of {len} bytes at {p:#x}; following byte {i} ({shown}), {}", if equal { "the strings are equal" } else { "the first that differs from right" }))?;
-                        } else if let Some(v) = &from_value {
-                            op.push(("type", J::Null));
-                            op.push(("size", J::UInt(size)));
-                            op.push(("size_from", J::Str("value".into())));
-                            line(out, format_args!("retrace:   left is an integer at {addr:#x} (its type is not in the debug info; watching the {} that {} {v})", if size == 1 { "byte" } else { "bytes" }, if size == 1 { "holds" } else { "hold" }))?;
-                        } else {
-                            op.push(("type", J::Str(t.clone())));
-                            op.push(("size", J::UInt(size)));
-                            line(out, format_args!("retrace:   left is a value of type {t} at {addr:#x} ({size} bytes)"))?;
-                        }
-                        let found = self.cmd_goto(n as usize, k, &mut std::io::sink())
-                            .and_then(|()| self.cmd_last_write(&Operand::Addr(faddr), Some(size), &mut std::io::sink()));
-                        match found {
-                            Ok(extra) => {
-                                let lw = J::Obj(overlay(self.state_fields(), extra));
-                                let temporary = get(&lw, "kind") == Some(&J::Str("store".into())) && own.as_ref().is_some_and(|o|
-                                    get(o, "function") == get(&lw, "function") && get(o, "function").is_some_and(|f| *f != J::Null)
-                                    && get(o, "file") == get(&lw, "file") && get(o, "line") == get(&lw, "line"));
-                                let (sn, sk) = pos_of(&lw);
-                                let stored = get(&lw, "found") == Some(&J::Bool(true)) && get_str(&lw, "kind") == Some("store");
-                                // A store's value is followed back to the memory it was copied or read from.
-                                let mut chase = if stored { Some(self.chase_value(sn as usize, sk, get_u64(&lw, "thread").unwrap_or(0) as u32, faddr, size, 0)) } else { None };
-                                // The operand is itself in a receive buffer: the chase starts at the sender's store, as it
-                                // does after a client-side copy, and the read is its first crossing (one hop).
-                                if !stored && get_str(&lw, "kind") == Some("received") {
-                                    let sl = get(&lw, "sender_last_write").cloned();
-                                    let src = get(&lw, "sent").and_then(|s| get_str(s, "source_address"))
-                                        .and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok());
-                                    if let (Some(sl), Some(src)) = (sl, src) {
-                                        if get_str(&sl, "kind") == Some("store") {
-                                            let (p, th) = (pos_of(&sl), get_u64(&sl, "thread").unwrap_or(0) as u32);
-                                            let entry = J::Obj(vec![("address", hex(faddr)), ("load", J::Null), ("last_write", without(&lw, "sender_last_write"))]);
-                                            let sender_copy = crate::explain::own_copy(&sl);
-                                            chase = Some(match self.chase_value(p.0 as usize, p.1, th, src, size, 1) {
-                                                Chase::Origin(mut o) => {
-                                                    o.via.insert(0, entry);
-                                                    for c in &mut o.copies { c.0 += 1; }
-                                                    if let Some(c) = sender_copy { o.copies.insert(0, (1, c)); }
-                                                    Chase::Origin(o)
-                                                }
-                                                Chase::Computed { loc, .. } => Chase::Origin(Origin { address: src, load: J::Null, last_write: with_computed(sl, Some(&loc)), stopped: None, via: vec![entry], copies: vec![] }),
-                                                Chase::Stuck(why) => Chase::Origin(Origin { address: faddr, load: J::Null, last_write: lw.clone(), stopped: Some(why), via: vec![], copies: vec![] }),
-                                                bug @ Chase::Bug(_) => bug,
-                                            });
-                                        }
-                                    }
-                                }
-                                if let Some(Chase::Bug(e)) = &chase { return Err(e.clone()); }
-                                let tyname = ty.as_ref().map(String::as_str).unwrap_or("");
-                                let no_source = |w: &J| get(w, "file").is_none_or(|f| *f == J::Null);
-                                match chase {
-                                    Some(Chase::Origin(o)) => {
-                                        // Across a connection the read that took the bytes is the program's own: it is named first, the
-                                        // sender's side after the `received from` line.
-                                        let first = o.via.first();
-                                        let at = first.and_then(|v| get(v, "address")).and_then(|a| match a { J::Str(s) => u64::from_str_radix(s.trim_start_matches("0x"), 16).ok(), _ => None }).unwrap_or(o.address);
-                                        let load_shown = first.and_then(|v| get(v, "load")).unwrap_or(&o.load).clone();
-                                        // Every copy the program's own code made, from the operand back: the operand's own first.
-                                        let mut copies: Vec<(usize, J)> = Vec::new();
-                                        if !temporary { if let Some(c) = crate::explain::own_copy(&lw) { copies.push((0, c)); } }
-                                        let last_pos = get(&o.last_write, "position").cloned();
-                                        let last_found = get(&o.last_write, "found") == Some(&J::Bool(true));
-                                        // The origin's own writer is the `last write:` line below, not a copy.
-                                        copies.extend(o.copies.iter().filter(|(_, c)| !(last_found && get(c, "position") == last_pos.as_ref())).cloned());
-                                        let print_copy = |out: &mut W, c: &J| -> Result<(), String> {
-                                            let th = get_u64(c, "thread").unwrap_or(0);
-                                            let (cn, ck) = pos_of(c);
-                                            line(out, format_args!("retrace:   copied by {} on thread {th}, ({cn}, {ck})", loc_text(c)))
-                                        };
-                                        let own_first = copies.first().is_some_and(|(n0, c)| *n0 == 0 && get(c, "position") == get(&lw, "position"));
-                                        if own_first { print_copy(out, &copies[0].1)?; }
-                                        if load_shown == J::Null { line(out, format_args!("retrace:   left came from {at:#x}"))?; }
-                                        else { line(out, format_args!("retrace:   left came from {at:#x} (read in {})", loc_text(&load_shown)))?; }
-                                        let (wn, wk) = pos_of(&o.last_write);
-                                        // The crossings and the copies, in the order the chase met them.
-                                        let rest = &copies[usize::from(own_first)..];
-                                        for j in 0..=o.via.len() {
-                                            for (_, c) in rest.iter().filter(|(b, _)| *b == j) { print_copy(out, c)?; }
-                                            if let Some(r) = o.via.get(j).and_then(|v| get(v, "last_write")) { print_received(out, r)?; }
-                                        }
-                                        if get(&o.last_write, "found") == Some(&J::Bool(true)) {
-                                            print_writer(out, &o.last_write, tyname, (wn, wk))?;
-                                            children_after_read(out, &o.last_write, &children, &threads, &trace, &mut children_listed)?;
-                                            if pi == 0 { ask = ask_of(wn, wk); }
-                                        } else {
-                                            line(out, format_args!("retrace:   no earlier write to it: it holds what it held when the program started"))?;
-                                        }
-                                        if let Some(why) = o.stopped.as_ref().filter(|_| no_source(&o.last_write)) {
-                                            line(out, format_args!("retrace:   could not follow it further: {why}"))?;
-                                        }
-                                        op.push(("temporary", J::Bool(temporary)));
-                                        let mut origin = vec![("address", hex(at)), ("load", o.load), ("last_write", o.last_write.clone())];
-                                        if !o.via.is_empty() { origin.push(("via", J::Arr(o.via))); }
-                                        if !copies.is_empty() { origin.push(("copies", J::Arr(copies.into_iter().map(|(_, c)| c).collect()))); }
-                                        if let Some(why) = o.stopped { origin.push(("stopped", J::Str(why))); }
-                                        op.push(("origin", J::Obj(origin)));
-                                        op.push(("last_write", lw));
-                                    }
-                                    Some(Chase::Computed { pos, loc }) if temporary => {
-                                        line(out, format_args!("retrace:   left was computed in {}: ask: {}", loc_text(&loc), ask_of(pos.0, pos.1)))?;
-                                        op.push(("temporary", J::Bool(true)));
-                                        op.push(("origin", J::Obj(vec![("computed", loc)])));
-                                        op.push(("last_write", lw));
-                                    }
-                                    other => {
-                                        let lw = match &other {
-                                            Some(Chase::Computed { loc, .. }) if !temporary => with_computed(lw, Some(loc)),
-                                            _ => lw,
-                                        };
-                                        if temporary {
-                                            let loc = own.as_ref().and_then(frame_loc).unwrap_or_default();
-                                            line(out, format_args!("retrace:   left is a value computed on the assert line ({loc}), not stored elsewhere: ask: {}", ask_of(sn, sk)))?;
-                                        } else if get(&lw, "found") == Some(&J::Bool(true)) {
-                                            print_writer(out, &lw, tyname, (sn, sk))?;
-                                            children_after_read(out, &lw, &children, &threads, &trace, &mut children_listed)?;
-                                            if pi == 0 { ask = ask_of(sn, sk); }
-                                        } else {
-                                            line(out, format_args!("retrace:   no earlier write to it: it holds what it held when the program started"))?;
-                                        }
-                                        if let Some(Chase::Stuck(why)) = other {
-                                            if temporary || no_source(&lw) { line(out, format_args!("retrace:   could not follow it further: {why}"))?; }
-                                        }
-                                        op.push(("temporary", J::Bool(temporary)));
-                                        op.push(("last_write", lw));
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                line(out, format_args!("retrace:   could not find the last write: {e}"))?;
-                                notes.push(format!("last-write: {e}"));
-                            }
-                        }
-                    }
-                    (Ok(t), None) => {
-                        op.push(("type", J::Str(t.clone())));
-                        line(out, format_args!("retrace:   left is a value of type {t} at {addr:#x}: watch one of its fields with last-write <field address> <size>"))?;
-                    }
-                    (Err(why), _) => {
-                        op.push(("type", J::Null));
-                        line(out, format_args!("retrace:   left is a value of unknown type at {addr:#x}: watch one of its fields with last-write <field address> <size>"))?;
-                        notes.push(format!("the operand's type: {why}"));
-                    }
-                }
-                jp.push(("operand", J::Obj(op)));
-            }
-            jpanics.push(J::Obj(jp));
-        }
-        if panics.len() > EXPLAIN_PANIC_CAP {
-            line(out, format_args!("retrace: {} more panics not explained: summary lists them", panics.len() - EXPLAIN_PANIC_CAP))?;
-        }
-        // A child that ended badly, unless the lines above already listed every child.
-        if !children_listed {
-            let (bad, others) = crate::childsum::for_panics(&children, &threads, true);
-            child_list(out, &bad, &trace)?;
-            other_threads_line(out, others, &trace)?;
-        }
-        for n in &notes { line(out, format_args!("retrace:   note: {n}"))?; }
-        line(out, format_args!("retrace:   ask: {ask}"))?;
-        let end_field = match &no_ending { Some(e) => ("ended", e.json()), None => ("ending", ending) };
-        let mut v = vec![end_field, ("panics", J::Arr(jpanics)), ("ask", J::Str(ask)),
-                ("notes", J::Arr(notes.into_iter().map(J::Str).collect()))];
-        if !children.is_empty() { v.push(("children", J::Arr(children.iter().map(|c| c.to_json()).collect()))); }
-        Ok(v)
-    }
-}
-
-/// `explain`'s lines for a recorded child: how it ended, its panic or what it printed on stderr, and the command that
-/// debugs it.
-fn child_lines<W: Write>(out: &mut W, c: &crate::childsum::Child) -> Result<(), String> {
-    if let Some(p) = c.panics.first() {
-        line(out, format_args!("retrace: child {} ({}) panicked at {}", c.pid, c.name(), crate::childsum::Child::panic_text(p)))?;
-    } else {
-        line(out, format_args!("retrace: child {} ({}) {}", c.pid, c.name(), c.ended))?;
-        let lines: Vec<&str> = c.stderr_tail.lines().filter(|l| !l.trim().is_empty()).collect();
-        for l in &lines[lines.len().saturating_sub(3)..] { line(out, format_args!("retrace:   stderr: {}", l.trim_end()))?; }
-    }
-    line(out, format_args!("retrace:   ask: retrace debug {}", c.trace.display()))
-}
-
-/// After `print_writer` named a `read`-family system call as the last write of the operand: the bytes came from a
-/// file or a pipe, which `explain` does not follow, so with recorded children it lists them: the panicking threads'
-/// children when they started any, else all of them, and one line counting the other threads' children.
-fn children_after_read<W: Write>(out: &mut W, lw: &J, children: &[crate::childsum::Child], threads: &[u32], trace: &str, listed: &mut bool) -> Result<(), String> {
-    use crate::explain::{get, get_str};
-    let name = get(lw, "syscall").and_then(|s| get_str(s, "name")).unwrap_or("");
-    let read = matches!(name.strip_suffix("_nocancel").unwrap_or(name), "read" | "readv" | "pread" | "preadv");
-    // A read from a connection to another program was named by its connection and recording (`outside_line`), not a file or a pipe.
-    let connection = get(lw, "received").and_then(|r| get(r, "conn")).is_some_and(|c| *c != J::Null);
-    if get_str(lw, "kind") != Some("syscall") || !read || children.is_empty() || *listed || connection { return Ok(()); }
-    *listed = true;
-    line(out, format_args!("retrace:   it was read from a file or pipe; this run's recorded children:"))?;
-    let (all, others) = crate::childsum::for_panics(children, threads, false);
-    child_list(out, &all, trace)?;
-    other_threads_line(out, others, trace)
-}
-
-/// M63d: the line counting the children `explain` left out because other threads started them.
-fn other_threads_line<W: Write>(out: &mut W, k: usize, trace: &str) -> Result<(), String> {
-    match k {
-        0 => Ok(()),
-        1 => line(out, format_args!("retrace:   and 1 more child of another thread: retrace debug {trace}")),
-        k => line(out, format_args!("retrace:   and {k} more children of other threads: retrace debug {trace}")),
-    }
-}
-
-/// The most children `explain` describes; the rest are one line naming the command that lists them.
-const EXPLAIN_CHILD_CAP: usize = 3;
-
-/// `child_lines` for at most `EXPLAIN_CHILD_CAP` children, in the order given, then one line for the rest. The order
-/// comes from `for_panics`: within the panicking threads' children the abnormal ones first, else the fallback list
-/// in the kept traces' pid order.
-fn child_list<W: Write>(out: &mut W, cs: &[&crate::childsum::Child], trace: &str) -> Result<(), String> {
-    for c in cs.iter().take(EXPLAIN_CHILD_CAP) { child_lines(out, c)?; }
-    if cs.len() > EXPLAIN_CHILD_CAP {
-        line(out, format_args!("retrace:   and {} more: retrace debug {trace}", cs.len() - EXPLAIN_CHILD_CAP))?;
-    }
-    Ok(())
-}
-
-/// `function at file:line` of a `{function, file, line}` object, as much of it as there is.
-fn loc_text(j: &J) -> String {
-    let f = crate::explain::get_str(j, "function").unwrap_or("an unknown function");
-    match (crate::explain::get_str(j, "file"), crate::explain::get_u64(j, "line")) {
-        (Some(file), Some(l)) => format!("{f} at {file}:{l}"),
-        _ => f.to_string(),
-    }
 }
 
 /// M66 (D8): the `received` object of a byte another program sent: the descriptor read, the connection (`null` for a pipe a child holds), the
@@ -2872,79 +2469,6 @@ fn outside_line(r: &J) -> String {
         (None, _) => text += "; that program was not recorded",
     }
     text
-}
-
-/// M65 D9: the line saying a `received` last write's bytes came through a send inside the program.
-fn print_received<W: Write>(out: &mut W, lw: &J) -> Result<(), String> {
-    use crate::explain::{get, get_str, get_u64};
-    let Some(sent) = get(lw, "sent") else { return Ok(()) };
-    let call = get(sent, "syscall");
-    let name = call.and_then(|s| get_str(s, "name")).unwrap_or("a send");
-    let num = call.and_then(|s| get_u64(s, "number")).map_or(String::new(), |n| format!(" ({n})"));
-    let pos = match get(sent, "position") { Some(J::Arr(p)) => match p[..] { [J::UInt(n), J::UInt(k)] => (n, k), _ => (0, 0) }, _ => (0, 0) };
-    line(out, format_args!("retrace:   received from {name}{num} on thread {}, ({}, {})", get_u64(sent, "thread").unwrap_or(0), pos.0, pos.1))
-}
-
-/// `explain`'s lines for a found last write `lw`, at `(n, k)`: a store with its value and callers, or a system call.
-fn print_writer<W: Write>(out: &mut W, lw: &J, ty: &str, (sn, sk): (u64, u64)) -> Result<(), String> {
-    use crate::explain::{bytes_of_hex, callers, decode_value, frame_text, get, get_str, get_u64};
-    let thread = get_u64(lw, "thread").unwrap_or(0);
-    match get_str(lw, "kind") {
-        Some("store") => {
-            let wf = match get(lw, "frames") { Some(J::Arr(fs)) => fs.first().cloned(), _ => None };
-            let at = match (get_str(lw, "function"), crate::explain::frame_loc(lw)) {
-                (Some(f), Some(l)) => format!("{f} at {l}"),
-                (Some(f), None) => f.to_string(),
-                _ => wf.as_ref().map_or_else(|| "an unknown function".into(), frame_text),
-            };
-            line(out, format_args!("retrace:   last write: {at} on thread {thread}, ({sn}, {sk})"))?;
-            let dec = |key: &str| get_str(lw, key).and_then(bytes_of_hex).and_then(|b| decode_value(&b, ty));
-            if let Some(after) = dec("value_after") {
-                let before = dec("value_before").map_or(String::new(), |b| format!(" (before: {b})"));
-                line(out, format_args!("retrace:     value after: {after}{before}"))?;
-            }
-            if let Some(c) = get(lw, "computed") {
-                if let (Some(f), Some(l)) = (get_str(c, "file"), get_u64(c, "line")) {
-                    match get_str(c, "function") {
-                        Some(func) => line(out, format_args!("retrace:     computed in {func} at {f}:{l}"))?,
-                        None => line(out, format_args!("retrace:     computed at {f}:{l}"))?,
-                    }
-                }
-            }
-            let fr = get(lw, "frames").cloned().unwrap_or(J::Null);
-            for c in callers(&fr, EXPLAIN_CALLERS) { line(out, format_args!("retrace:     called from {c}"))?; }
-        }
-        // M65 D9: the bytes came through a stream the program wrote: the send, then the sender's own last write.
-        Some("received") => {
-            print_received(out, lw)?;
-            match get(lw, "sender_last_write") {
-                Some(sl) if get(sl, "found") == Some(&J::Bool(true)) => {
-                    let pos = match get(sl, "position") { Some(J::Arr(p)) => match p[..] { [J::UInt(n), J::UInt(k)] => (n, k), _ => (sn, sk) }, _ => (sn, sk) };
-                    print_writer(out, sl, ty, pos)?;
-                }
-                Some(_) => line(out, format_args!("retrace:   no earlier write to the sent bytes: they held what they held when the program started"))?,
-                None => {}
-            }
-        }
-        Some("another_program") => {
-            let name = get(lw, "syscall").and_then(|s| get_str(s, "name")).unwrap_or("a system call");
-            line(out, format_args!("retrace:   last write: another program changed the file, seen after {name} on thread {thread}, ({sn}, {sk})"))?;
-        }
-        _ => {
-            let name = get(lw, "syscall").and_then(|s| get_str(s, "name")).unwrap_or("a system call");
-            line(out, format_args!("retrace:   last write: syscall {name} on thread {thread}, ({sn}, {sk})"))?;
-            // M66: a read of another program's bytes says over which connection, at which offset, and in whose recording.
-            if let Some(r) = get(lw, "received").filter(|r| get(r, "outside") == Some(&J::Bool(true))) {
-                line(out, format_args!("retrace:   {}", outside_line(r)))?;
-            }
-        }
-    }
-    Ok(())
-}
-
-/// A string field of a command's extra fields, or "".
-fn get_str_of(fields: &[(&'static str, J)], key: &str) -> String {
-    match fields.iter().find(|(k, _)| *k == key) { Some((_, J::Str(s))) => s.clone(), _ => String::new() }
 }
 
 /// Output mode of a script run (M58 B1).
@@ -3018,7 +2542,7 @@ pub fn run_script_mode(trace: &Path, script: &str, mode: Mode, out: &mut impl Wr
     Ok(())
 }
 
-impl Exec<'_> {
+impl Exec {
     /// Today's `exec` into `out`, plus the extra fields a command contributes (none yet; B2-B6 add them).
     pub fn exec_structured(&mut self, cmd: &Cmd, out: &mut Vec<u8>) -> Result<Vec<(&'static str, J)>, String> {
         if let Cmd::Bt(tid) = cmd { return self.cmd_bt(*tid, out); }
@@ -3074,17 +2598,62 @@ impl Exec<'_> {
         crate::image::resolve_for_source(&cands, &trace_dir, crate::image::recorded_uuid(self.sess()))
     }
 
+    /// The path of the cursor's program as the recording has it, whatever is at it now.
+    fn program_path(&self) -> Option<std::path::PathBuf> {
+        let e = self.epoch_index();
+        let path = if e == 0 { self.start_cands.first().cloned() } else { self.epochs.get(e).map(|(ep, _)| String::from_utf8_lossy(&ep.path).into_owned()) };
+        path.filter(|p| !p.is_empty()).map(std::path::PathBuf::from)
+    }
+
+    /// The sentence saying how to get the program's lines, when the frames that `thread` (default: the one running) has in the program's own binary at
+    /// `(n, k)` have none. The cursor is left as it was.
+    pub(crate) fn missing_lines_at(&mut self, (n, k): (u64, u64), thread: Option<u32>) -> Result<Option<String>, String> {
+        let at = self.cursor();
+        let said = self.cmd_goto(n as usize, k, &mut std::io::sink()).and_then(|()| self.cmd_bt(thread, &mut std::io::sink())).map(|bt| {
+            let note = bt.iter().find_map(|(key, v)| match v { J::Str(s) if *key == "source_note" => Some(s.as_str()), _ => None });
+            crate::explain::missing_lines(&self.program_path()?, note?)
+        });
+        self.recover(at)?;
+        // A position that could not be looked at says nothing: the sentence is advice, and no reason to fail `explain`.
+        Ok(said.unwrap_or(None))
+    }
+
     pub(crate) fn source_lines(&self, pcs: &[u64]) -> (Vec<Option<(String, u32)>>, Option<String>) {
+        self.with_sources(|m| m.lines(pcs)).unwrap_or((vec![None; pcs.len()], None))
+    }
+
+    /// Whether the code at `pc`, in the cursor's epoch, was built with optimisation; `None` when that is not known. A function is compiled whole in one unit,
+    /// so its first instruction answers for all of it.
+    pub(crate) fn optimised(&self, pc: u64) -> Option<bool> {
+        let start = pc - self.pc_name(self.n, pc).offset?;
+        self.with_sources(|m| m.optimised(start)).flatten()
+    }
+
+    /// How many bits the type has, and whether it has a sign, of the `wrapping_...` of core's that the instruction at `pc`, in the cursor's epoch, is one of.
+    /// `SourceMap::returns` of the program at the cursor.
+    pub(crate) fn takes_no_short_number(&self, pc: u64) -> bool { self.takes_none_below(pc, 4) }
+    pub(crate) fn takes_none_below(&self, pc: u64, bytes: u32) -> bool { self.with_sources(|m| m.takes_none_below(pc, bytes)).unwrap_or(false) }
+    pub(crate) fn bits_returned(&self, pc: u64) -> Option<u32> { self.with_sources(|m| m.bits_returned(pc)).flatten() }
+    pub(crate) fn begins_on(&self, pc: u64) -> Option<u32> { self.with_sources(|m| m.begins_on(pc)).flatten() }
+    /// `source::Sources::returns_of`.
+    pub(crate) fn returns_of(&self, pc: u64) -> Vec<u64> { self.with_sources(|m| m.returns_of(pc)).unwrap_or_default() }
+    pub(crate) fn returns(&self, pc: u64) -> crate::source::Returned { self.with_sources(|m| m.returns(pc)).unwrap_or(crate::source::Returned::Unknown) }
+    pub(crate) fn is_c(&self, pc: u64) -> bool { self.with_sources(|m| m.is_c(pc)).unwrap_or(false) }
+    pub(crate) fn slots(&self, pc: u64) -> Option<std::rc::Rc<crate::slots::Slots>> { self.with_sources(|m| m.slots(pc)).flatten() }
+    pub(crate) fn wraps_in(&self, pc: u64) -> Option<(u32, bool)> { self.with_sources(|m| m.wraps_in(pc)).flatten() }
+
+    /// `ask` the `SourceMap` of the cursor's epoch, which is made at the first call.
+    fn with_sources<T>(&self, ask: impl FnOnce(&crate::source::SourceMap) -> T) -> Option<T> {
         let e = self.epoch_index();
         let mut maps = self.sources.borrow_mut();
-        let Some(slot) = maps.get_mut(e) else { return (vec![None; pcs.len()], None) };
+        let slot = maps.get_mut(e)?;
         if slot.is_none() {
             let want = crate::image::recorded_uuid(self.sess());
             let image = self.epoch_image();
             let text_end = self.syms_at(self.n).exe().map_or(0, |t| t.text_end());
             *slot = Some(crate::source::SourceMap::new(image, want, text_end));
         }
-        slot.as_ref().map_or((vec![None; pcs.len()], None), |m| m.lines(pcs))
+        slot.as_ref().map(ask)
     }
 }
 
@@ -3099,6 +2668,67 @@ mod tests {
     }
 
     use super::*;
+    use super::chase::{child_list, other_threads_line, print_writer};
+
+    /// What a store wrote, asked about: 8 bytes at 0x1000, as an `stp` of two words writes them.
+    const STP: Option<(u64, u64)> = Some((0x1000, 8));
+
+    #[test]
+    fn a_store_of_more_than_was_asked_may_have_its_neighbours_line() {
+        let optimised = || Some(true);
+        // Either field of the two, and one byte in the middle.
+        for (addr, len) in [(0x1000, 4), (0x1004, 4), (0x1003, 1)] { assert_eq!(neighbours_line(true, STP, addr, len, optimised), STP, "{addr:#x} {len}"); }
+        // As many bytes as were written, or more than it wrote: nothing is beside what was asked about.
+        for (addr, len) in [(0x1000, 8), (0x1000, 16), (0xff8, 16)] { assert_eq!(neighbours_line(true, STP, addr, len, || panic!("asked")), None, "{addr:#x} {len}"); }
+        // Part of what was asked about, and bytes outside it.
+        assert_eq!(neighbours_line(true, STP, 0x1004, 8, optimised), STP);
+        assert_eq!(neighbours_line(true, STP, 0xffc, 8, optimised), STP);
+    }
+
+    #[test]
+    fn a_store_says_nothing_of_its_neighbour_when_no_line_of_the_programs_is_shown() {
+        // Nor is the unit's debug info read for it.
+        assert_eq!(neighbours_line(false, STP, 0x1000, 4, || panic!("asked")), None);
+    }
+
+    #[test]
+    fn a_store_that_is_not_decoded_says_nothing_of_its_neighbour() {
+        assert_eq!(neighbours_line(true, None, 0x1000, 4, || Some(true)), None);
+    }
+
+    /// An optimised unit, and one that cannot be told apart from one; a unit that is not optimised has a line for each store.
+    #[test]
+    fn a_store_says_nothing_of_its_neighbour_in_code_that_is_not_optimised() {
+        assert_eq!(neighbours_line(true, STP, 0x1000, 4, || Some(false)), None);
+        assert_eq!(neighbours_line(true, STP, 0x1000, 4, || None), STP);
+    }
+
+    #[test]
+    fn explain_says_under_a_stores_value_that_its_line_may_be_the_neighbours() {
+        let lw = J::Obj(vec![("kind", J::Str("store".into())), ("thread", J::UInt(0)), ("function", J::Str("f".into())), ("file", J::Str("/w/a.rs".into())),
+            ("line", J::UInt(9)), ("value_after", J::Str("05000000".into())), ("store", J::Obj(vec![("address", J::Str("0x1000".into())), ("size", J::UInt(8))]))]);
+        let mut out = Vec::new();
+        print_writer(&mut out, &lw, "u32", (1, 2), &Cell::new(false)).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), "retrace:   last write: f at /w/a.rs:9 on thread 0, (1, 2)\n\
+            retrace:     value after: 5\n\
+            retrace:     one instruction wrote this and what is beside it (8 bytes at 0x1000), so the line may be the neighbour's\n");
+    }
+
+    /// The bytes that the store wrote hold 13 there, of which 5 are the lowest three bits.
+    #[test]
+    fn explain_says_which_bits_of_a_store_the_number_is() {
+        let said = |bits: [u64; 2], after: &str, before: Option<&str>| {
+            let mut lw = vec![("kind", J::Str("store".into())), ("thread", J::UInt(0)), ("function", J::Str("f".into())), ("file", J::Str("/w/a.rs".into())), ("line", J::UInt(9)),
+                ("bits_after", J::Str(after.into())), ("bits", J::Arr(bits.map(J::UInt).to_vec()))];
+            lw.extend(before.map(|b| ("bits_before", J::Str(b.into()))));
+            let mut out = Vec::new();
+            print_writer(&mut out, &J::Obj(lw), "u8", (1, 2), &Cell::new(false)).unwrap();
+            String::from_utf8(out).unwrap().lines().nth(1).unwrap().to_string()
+        };
+        assert_eq!(said([0, 2], "5", Some("0")), "retrace:     value after: 5 in bits 0 to 2 (before: 0)");
+        assert_eq!(said([4, 15], "300", None), "retrace:     value after: 300 in bits 4 to 15");
+        assert_eq!(said([3, 3], "1", Some("0")), "retrace:     value after: 1 in bit 3 (before: 0)");
+    }
 
     fn frame(function: Option<&str>, pc: u64, offset: Option<u64>) -> J {
         J::Obj(vec![("pc", hex(pc)), ("function", function.map_or(J::Null, |f| J::Str(f.into()))),
@@ -3138,6 +2768,17 @@ mod tests {
         assert_eq!(assert_failed_start(&plain), None);
         assert_eq!(assert_failed_start(&J::Arr(Vec::new())), None);
         assert!(!is_assert_failed("core::panicking::assert_failed_inner"));
+    }
+
+    #[test] fn the_operands_are_read_where_assert_failed_inner_is_given_them() {
+        let memory = |va: u64| match va { 0x100 => Some(0x1111), 0x108 => Some(0x2222), _ => None };
+        let regs = |kind, left, right| [kind, left, 7, right];
+        for kind in 0..=2 { assert_eq!(inner_operands(&regs(kind, 0x100, 0x108), memory), Some(Operands::Both(0x1111, 0x2222))); }
+        assert_eq!(inner_operands(&regs(0, 0x200, 0x108), memory), None, "left's address is not there");
+        assert_eq!(inner_operands(&regs(0, 0x100, 0x200), memory), None, "nor right's");
+        // No kind in x0: what it points at may be left's address, and no other register is taken.
+        assert_eq!(inner_operands(&regs(0x100, 0x500, 0x108), memory), Some(Operands::Unconfirmed(0x1111)));
+        assert_eq!(inner_operands(&regs(3, 0x100, 0x108), memory), None, "x0 points at nothing");
     }
 
     #[test] fn parses_commands() {
@@ -3455,6 +3096,221 @@ mod tests {
         assert_eq!(ex.cursor(), (1, 9, Phase::Bp));
     }
 
+    // ---- M67: several recordings of one run in one command ----
+
+    /// A second recording beside `trace`: the same file under another name, which is all `beside` needs to hold two recordings at once.
+    fn copy_beside(trace: &Path) -> std::path::PathBuf {
+        let copy = trace.with_extension("beside.bin");
+        std::fs::copy(trace, &copy).unwrap();
+        copy
+    }
+
+    /// A recording given up for another and taken back is where it was: the cursor, the thread and pc, and the stops that were armed,
+    /// seen by what `continue` does from there, which is what a recording that was never given up does.
+    #[test]
+    fn a_released_recording_resumes_where_it_was() {
+        let trace = record_watchsweep("released");
+        let copy = copy_beside(&trace);
+        let t = watchsweep_target(&trace);
+        let script = |store: u64| format!("break 0x{store:x}; watch 0x{t:x}; goto 1 20");
+
+        // What `continue` prints from the cursor, for a recording that was never released.
+        let (store, expected) = {
+            let mut ex = Exec::new(&trace).unwrap();
+            let mut sink = Vec::new();
+            run_cmds(&mut ex, "stepi 8", &mut sink);
+            let store = ex.sess().pc();
+            run_cmds(&mut ex, &script(store), &mut sink);
+            let mut after = Vec::new();
+            run_cmds(&mut ex, "continue", &mut after);
+            (store, String::from_utf8(after).unwrap())
+        };
+        assert!(expected.contains("hit "), "the control stops on something: {expected}");
+
+        let mut ex = Exec::new(&trace).unwrap();
+        let mut sink = Vec::new();
+        run_cmds(&mut ex, "stepi 8", &mut sink);
+        run_cmds(&mut ex, &script(store), &mut sink);
+        let (cursor, state) = (ex.cursor(), ex.state_fields());
+        assert_eq!(cursor.0, 1);
+        ex.release();
+        assert!(ex.session.is_none(), "a released recording holds no VM");
+        // The copy opens with the first one's VM gone, and moves.
+        let mut other = ex.beside(&copy).unwrap();
+        run_cmds(&mut other, "stepi 5; reverse-stepi 2; goto 1 3", &mut sink);
+        assert_ne!(other.state_fields(), state, "the copy is somewhere else");
+        other.release();
+        ex.resume().unwrap();
+        assert_eq!(ex.cursor(), cursor, "the same position and phase");
+        assert_eq!(ex.state_fields(), state, "the same thread and pc");
+        let mut after = Vec::new();
+        run_cmds(&mut ex, "continue", &mut after);
+        assert_eq!(String::from_utf8(after).unwrap(), expected, "the same stops are armed");
+        // A recording whose session is live is already resumed, and one released twice is as released as once.
+        ex.resume().unwrap();
+        ex.release();
+        ex.release();
+        assert!(ex.session.is_none());
+        let _ = std::fs::remove_file(&copy);
+    }
+
+    /// A chase that goes into another recording and back: the one it enters is opened once and resumed where it was left when it is entered again,
+    /// the opened recording is the debugger the command holds and not a second one on its file, and `home` puts the opened one back as it was when
+    /// the chase began (its cursor, thread and pc, and the stops that were armed) even when the chase moved it while it was in it, and after an
+    /// entry that failed.
+    #[test]
+    fn a_visit_goes_into_a_recording_and_home_again() {
+        use super::chase::Visit;
+        let trace = record_watchsweep("visit");
+        let copy = copy_beside(&trace);
+        let script = |store: u64, t: u64| format!("break 0x{store:x}; watch 0x{t:x}; goto 1 20");
+        let t = watchsweep_target(&trace);
+        // What `continue` prints from the cursor, for a recording that was never visited.
+        let (store, expected) = {
+            let mut ex = Exec::new(&trace).unwrap();
+            let mut sink = Vec::new();
+            run_cmds(&mut ex, "stepi 8", &mut sink);
+            let store = ex.sess().pc();
+            run_cmds(&mut ex, &script(store, t), &mut sink);
+            let mut after = Vec::new();
+            run_cmds(&mut ex, "continue", &mut after);
+            (store, String::from_utf8(after).unwrap())
+        };
+        assert!(expected.contains("hit "), "the control stops on something: {expected}");
+
+        let mut ex = Exec::new(&trace).unwrap();
+        let mut sink = Vec::new();
+        run_cmds(&mut ex, "stepi 8", &mut sink);
+        run_cmds(&mut ex, &script(store, t), &mut sink);
+        let (cursor, state) = (ex.cursor(), ex.state_fields());
+        {
+            let mut visit = Visit::new(&mut ex);
+            assert_eq!(visit.here().cursor(), cursor, "it begins in the opened recording");
+            visit.enter(&copy).unwrap();
+            assert_eq!(visit.here().cursor().0, 1, "a recording entered is at its start");
+            run_cmds(visit.here(), "stepi 5; goto 1 3", &mut sink);
+            let there = visit.here().state_fields();
+            // Back in the opened recording, which is the debugger the command holds, resumed where it was; and the chase moves it there.
+            visit.enter(&trace).unwrap();
+            assert_eq!(visit.here().cursor(), cursor);
+            assert_eq!(visit.here().state_fields(), state);
+            run_cmds(visit.here(), "stepi 5; reverse-stepi 2; goto 1 3", &mut sink);
+            assert_ne!(visit.here().state_fields(), state, "the chase moved the opened recording");
+            // The other one again is resumed where it was left, not opened at its start.
+            visit.enter(&copy).unwrap();
+            assert_eq!(visit.here().state_fields(), there);
+            // A recording that cannot be opened is an error that leaves the chase where it was, and home still brings the opened one back.
+            assert!(visit.enter(&trace.with_extension("missing.bin")).is_err());
+            visit.home().unwrap();
+        }
+        assert!(ex.session.is_some(), "the opened recording holds the VM again");
+        assert_eq!(ex.cursor(), cursor, "the cursor it had when the chase began");
+        assert_eq!(ex.state_fields(), state, "the same thread and pc");
+        let mut after = Vec::new();
+        run_cmds(&mut ex, "continue", &mut after);
+        assert_eq!(String::from_utf8(after).unwrap(), expected, "the same stops are armed");
+        let _ = std::fs::remove_file(&copy);
+    }
+
+    /// Two recordings are decoded once each however many debuggers are opened on them and however often each is moved: the second
+    /// debugger on a recording starts its checkpoint cache from the run's decode.
+    #[test]
+    fn two_recordings_are_decoded_once_each() {
+        let trace = record_watchsweep("decoded-once");
+        let copy = copy_beside(&trace);
+        let before = retrace_trace::decode_count();
+        let mut sink = Vec::new();
+        let mut a = Exec::new(&trace).unwrap();
+        for k in [9, 2, 14] { run_cmds(&mut a, &format!("goto 1 {k}"), &mut sink); }
+        a.release();
+        let mut b = a.beside(&copy).unwrap();
+        for k in [4, 1, 12] { run_cmds(&mut b, &format!("goto 1 {k}"), &mut sink); }
+        b.release();
+        a.resume().unwrap();
+        for k in [6, 0, 10] { run_cmds(&mut a, &format!("goto 1 {k}"), &mut sink); }
+        a.release();
+        // The copy again: its own checkpoint cache, and no second read of it.
+        let mut again = a.beside(&copy).unwrap();
+        run_cmds(&mut again, "goto 1 7", &mut sink);
+        assert_eq!(a.run.borrow().work(), (2, 0), "two recordings decoded, none indexed");
+        assert!(Rc::ptr_eq(&a.run, &b.run) && Rc::ptr_eq(&a.run, &again.run), "one command, one record of the run");
+        assert_eq!(retrace_trace::decode_count() - before, 2, "and the files were read twice in all");
+        // Another spelling of a recording the command holds is the same recording.
+        let dotted = trace.parent().unwrap().join(".").join(trace.file_name().unwrap());
+        a.run.borrow_mut().decoded(&dotted).unwrap();
+        assert_eq!(a.run.borrow().work().0, 2, "{dotted:?} is {trace:?}");
+        let _ = std::fs::remove_file(&copy);
+    }
+
+    /// A debugger that cannot be opened says what it always said, and the run does not try the file again.
+    #[test]
+    fn a_recording_that_cannot_be_opened_is_not_opened_twice() {
+        let trace = record_watchsweep("unopenable-base");
+        let mut base = Exec::new(&trace).unwrap();
+        base.release();
+        let missing = trace.with_file_name("retrace-m67-not-here.bin");
+        let first = base.beside(&missing).err().expect("no such recording");
+        let second = base.beside(&missing).err().expect("still none");
+        assert_eq!(first, second);
+        assert!(first.starts_with("cannot open trace"), "{first}");
+        assert_eq!(base.run.borrow().work(), (2, 0), "the base, and the missing one once");
+    }
+
+    /// The stream index of the recording a debugger holds is one replay for the command: the first ask releases the session for it and
+    /// puts the cursor back, and the next asks answer from the run's record, without touching the session.
+    #[test]
+    fn the_stream_index_is_replayed_once_and_the_cursor_comes_back() {
+        let trace = record_watchsweep("stream-index");
+        let mut ex = Exec::new(&trace).unwrap();
+        run_cmds(&mut ex, "goto 1 13", &mut Vec::new());
+        let (cursor, state) = (ex.cursor(), ex.state_fields());
+        assert!(!ex.run.borrow().has_index(&trace));
+        let first = ex.stream_index().unwrap();
+        assert!(ex.run.borrow().has_index(&trace));
+        assert_eq!((ex.cursor(), ex.state_fields()), (cursor, state.clone()), "the session is back where it was");
+        let second = ex.stream_index().unwrap();
+        assert!(Rc::ptr_eq(&first, &second));
+        assert_eq!((ex.cursor(), ex.state_fields()), (cursor, state));
+        assert_eq!(ex.run.borrow().work(), (1, 1), "one decode and one replay");
+    }
+
+    /// A recording that does not replay gives the same failure to every ask, replays once, and leaves the cursor where it was.
+    #[test]
+    fn a_stream_index_that_fails_is_not_tried_again() {
+        let good = record_watchsweep("stream-index-bad");
+        let mut ev = retrace_trace::Reader::open(&good).unwrap();
+        let i = ev.iter().rposition(|e| matches!(e, retrace_trace::Event::Syscall { num: 4, .. })).unwrap();
+        if let retrace_trace::Event::Syscall { args, .. } = &mut ev[i] { args[2] += 1; }
+        let bad = good.with_extension("tampered-index.bin");
+        let mut w = retrace_trace::Writer::create(&bad).unwrap();
+        for e in &ev { w.append(e).unwrap(); }
+        drop(w);
+        let mut ex = Exec::new(&bad).unwrap();
+        run_cmds(&mut ex, "stepi 4", &mut Vec::new());
+        let cursor = ex.cursor();
+        let first = ex.stream_index().expect_err("the replay diverges");
+        assert!(first.starts_with("the stream index's replay diverged at landmark"), "no path in front of it: {first}");
+        assert_eq!(ex.cursor(), cursor, "the session is back after a pass that failed");
+        assert_eq!(ex.stream_index().expect_err("held"), first);
+        assert_eq!(ex.run.borrow().work(), (1, 1), "replayed once");
+        run_cmds(&mut ex, "stepi 1", &mut Vec::new());
+        assert_eq!(ex.cursor(), (1, 5, Phase::Bp), "and the session is usable");
+    }
+
+    /// A debugger opened beside one that still holds its VM would find the process's one VM taken. That is a bug in retrace, not an error
+    /// of the user's command, so it is a panic (the banner and exit 70) that names the misuse, and it comes before anything is opened.
+    #[test]
+    fn a_recording_is_not_opened_beside_one_that_holds_the_vm() {
+        let trace = record_watchsweep("holds-vm");
+        let copy = copy_beside(&trace);
+        let ex = Exec::new(&trace).unwrap();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ex.beside(&copy).map(|_| ())));
+        let _ = std::fs::remove_file(&copy);
+        let payload = caught.expect_err("a bug in retrace panics, it is not an error of the command");
+        let said = payload.downcast_ref::<String>().cloned().or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string())).unwrap_or_default();
+        assert!(said.contains("still holds its session"), "{said}");
+    }
+
     // ---- M66 (D8): the words and the object for a byte another program sent ----
 
     fn conn_of(local_port: u16, peer_port: u16) -> retrace_trace::ConnAddrs {
@@ -3494,7 +3350,7 @@ mod tests {
         let lw = J::Obj(vec![("found", J::Bool(true)), ("kind", J::Str("syscall".into())), ("thread", J::UInt(0)),
             ("syscall", J::Obj(vec![("number", J::UInt(3)), ("name", J::Str("read".into()))])), ("received", r)]);
         let mut out = Vec::new();
-        print_writer(&mut out, &lw, "u8", (428, 0)).unwrap();
+        print_writer(&mut out, &lw, "u8", (428, 0), &Cell::new(false)).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert_eq!(text, "retrace:   last write: syscall read on thread 0, (428, 0)\n\
             retrace:   it came from another program over 127.0.0.1:5000 <-> 127.0.0.1:50321, byte 2 of what it sent; that program was not recorded\n");
@@ -3502,7 +3358,7 @@ mod tests {
         let plain = J::Obj(vec![("found", J::Bool(true)), ("kind", J::Str("syscall".into())), ("thread", J::UInt(0)),
             ("syscall", J::Obj(vec![("number", J::UInt(3)), ("name", J::Str("read".into()))]))]);
         let mut out = Vec::new();
-        print_writer(&mut out, &plain, "u8", (428, 0)).unwrap();
+        print_writer(&mut out, &plain, "u8", (428, 0), &Cell::new(false)).unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "retrace:   last write: syscall read on thread 0, (428, 0)\n");
     }
 }

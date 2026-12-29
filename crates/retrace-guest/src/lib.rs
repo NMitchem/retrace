@@ -263,8 +263,11 @@ pub const RESERVECOMMIT: &str = concat!(env!("OUT_DIR"), "/reservecommit");
 pub const WILDSTORE: &str = concat!(env!("OUT_DIR"), "/wildstore");
 pub const CARVEOUT: &str = concat!(env!("OUT_DIR"), "/carveout");
 pub const SPINLOOP: &str = concat!(env!("OUT_DIR"), "/spinloop");
+/// M67: two stores, a `gettimeofday`, and 600,000 instructions with no system call.
+pub const LONGSPIN: &str = concat!(env!("OUT_DIR"), "/longspin");
 pub const WATCHLOOP: &str = concat!(env!("OUT_DIR"), "/watchloop");
 pub const WATCHSWEEP: &str = concat!(env!("OUT_DIR"), "/watchsweep");
+pub const COPYCHAIN: &str = concat!(env!("OUT_DIR"), "/copychain");
 pub const LLSC: &str = concat!(env!("OUT_DIR"), "/llsc");
 /// M42 final-review F1: a load-exclusive left by a branch, then more than 16 instructions before a
 /// breakpoint target. The witness for `run()`'s 16-step pair prologue; behaviour is `llsc_e2e`'s.
@@ -378,6 +381,58 @@ pub const TCPCHASE: &str = concat!(env!("OUT_DIR"), "/tcpchase");
 /// M66: a Rust client asserting on a byte that `TCP_PEER_DYN` (its path the next argument) sent it, read with `read(2)`, so that `explain`
 /// meets a read from another program's connection when the peer is a recorded child.
 pub const OUTCHASE: &str = concat!(env!("OUT_DIR"), "/outchase");
+/// M67: a client that starts a server (the same binary, `crosschase serve <role>`), talks to it over loopback and asserts on what it sent back, built
+/// `-g`: modes `copystr`, `echo`, `sibling`, `second`, `pieces` and `killed` (see the source's header). Run under `record --children`, the server
+/// is a program of its own, and `explain` follows a wrong value into its recording.
+pub const CROSSCHASE: &str = concat!(env!("OUT_DIR"), "/crosschase");
+/// M67: `CROSSCHASE` built `-g -O`, the code a release build runs.
+pub const CROSSCHASE_O: &str = concat!(env!("OUT_DIR"), "/crosschase_o");
+/// M67: `CROSSCHASE` built without `-g`.
+pub const CROSSCHASE_S: &str = concat!(env!("OUT_DIR"), "/crosschase_s");
+/// M67: `CROSSCHASE` built from a changed source: what a rebuild leaves at its path.
+pub const CROSSCHASE_R: &str = concat!(env!("OUT_DIR"), "/crosschase_r");
+/// M67: two statements, `// FIRST` and `// SECOND`, that write two neighbouring fields.
+pub const SHAREDLINE: &str = concat!(env!("OUT_DIR"), "/sharedline");
+/// M67: `SHAREDLINE` built `-g -O`, where one `stp` writes both fields.
+pub const SHAREDLINE_O: &str = concat!(env!("OUT_DIR"), "/sharedline_o");
+/// M67: the addresses of a failed assert's operands, built `-g`.
+pub const OPERAND: &str = concat!(env!("OUT_DIR"), "/operand");
+/// M67: asserts under fat LTO, all `assert_eq!`.
+pub const LTO: &str = concat!(env!("OUT_DIR"), "/lto");
+/// M67: the same source with an `assert_ne!` alone.
+pub const LTO_NE: &str = concat!(env!("OUT_DIR"), "/lto_ne");
+/// M67: `OPERAND` built `-g -C opt-level=3`, which passes `assert_failed` only the addresses it does not know.
+pub const OPERAND_O: &str = concat!(env!("OUT_DIR"), "/operand_o");
+/// M67: a program whose failing assert is on a value whose past holds something `explain` does not follow, by mode (see the source's header).
+pub const UNFOLLOWED: &str = concat!(env!("OUT_DIR"), "/unfollowed");
+/// M67: `UNFOLLOWED` built `-g -O` and without the `cas` instructions.
+pub const UNFOLLOWED_O: &str = concat!(env!("OUT_DIR"), "/unfollowed_o");
+/// M67: a program whose failing assert is on a number that lies with others in one register or word, by mode and numbers (see the source's header), built
+/// `-g`.
+pub const BESIDE: &str = concat!(env!("OUT_DIR"), "/beside");
+/// M67: `BESIDE` built `-g -C opt-level=3`.
+pub const BESIDE_O: &str = concat!(env!("OUT_DIR"), "/beside_o");
+/// M67: the two builds without line information.
+pub const BESIDE_N: &str = concat!(env!("OUT_DIR"), "/beside_n");
+pub const BESIDE_NO: &str = concat!(env!("OUT_DIR"), "/beside_no");
+/// M67: a program whose failing assert is on a value that shares a register or a word with others, or that the code has at an address, by mode (see the
+/// source's header), built `-g`.
+pub const FIELDS: &str = concat!(env!("OUT_DIR"), "/fields");
+/// M67: `FIELDS` built `-g -O`.
+pub const FIELDS_O: &str = concat!(env!("OUT_DIR"), "/fields_o");
+/// M67: a sum of two `u64` of which 4 bytes are kept (`rs/kept4.rs`), built `-g -O`.
+pub const KEPT4_O: &str = concat!(env!("OUT_DIR"), "/kept4_o");
+/// M67: a program whose failing assert is on a number that was cut out of another one, or changed above the bytes that hold it, by mode (see the source's header),
+/// built `-g`.
+pub const CUTS: &str = concat!(env!("OUT_DIR"), "/cuts");
+/// M67: `CUTS` built `-g -O`.
+pub const CUTS_O: &str = concat!(env!("OUT_DIR"), "/cuts_o");
+/// M67: a number that one callee subtracted and another one masked (`rs/cutline.rs`), built `-g -O`.
+pub const CUTLINE_O: &str = concat!(env!("OUT_DIR"), "/cutline_o");
+/// M67: a program whose failing assert is on a number that was computed from numbers in a text, by mode (see the source's header), built `-g`.
+pub const PARSED: &str = concat!(env!("OUT_DIR"), "/parsed");
+/// M67: `PARSED` built `-g -O`.
+pub const PARSED_O: &str = concat!(env!("OUT_DIR"), "/parsed_o");
 /// M65: the process outside the program for `tcp_dyn`'s child modes.
 pub const TCP_PEER_DYN: &str = concat!(env!("OUT_DIR"), "/tcp_peer_dyn");
 /// M66: a program that waits on another program (`TCP_PEER_DYN`, its path the next argument), by mode: `ctlshape`, `pumpread`,
@@ -710,6 +765,12 @@ mod tests {
     #[test]
     fn watchloop_guest_parses() {
         let l = parse_macho(&std::fs::read(WATCHLOOP).unwrap());
+        assert!(l.segments.iter().any(|s| l.entry >= s.vaddr && l.entry < s.vaddr + s.memsz as u64));
+    }
+
+    #[test]
+    fn copychain_guest_parses() {
+        let l = parse_macho(&std::fs::read(COPYCHAIN).unwrap());
         assert!(l.segments.iter().any(|s| l.entry >= s.vaddr && l.entry < s.vaddr + s.memsz as u64));
     }
 

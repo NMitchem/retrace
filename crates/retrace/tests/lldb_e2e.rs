@@ -399,6 +399,71 @@ fn lldb_steps_a_thread_the_recording_ends_before_without_looping() {
 }
 
 #[test]
+fn lldb_steps_the_other_thread_at_the_end_of_a_stopped_recording_without_looping() {
+    // At the end of a recording whose recorder was stopped while the program waited, `thread step-inst` of the thread that did not make the last record has
+    // nothing to run. The stop is named on the thread lldb stepped: named on the other one, which lldb has suspended, it is ignored, and lldb steps again for
+    // ever. (`thread continue` of that thread is the next row's.) The session is bounded (BOUND), so a loop fails as a killed session with no END.
+    if !lldb_runs() {
+        util::announce("SKIPPED lldb_steps_the_other_thread_at_the_end…: `/usr/bin/lldb --version` did not run. This gate did NOT run.");
+        return;
+    }
+    let tr = std::env::temp_dir().join(format!("retrace-lldb-stopped-{}.bin", std::process::id()));
+    util::stopped_while_it_waits(&tr, "wait_join", libc::SIGINT);
+    let cmds = vec!["process continue".into(), "thread select 1".into(), "thread step-inst".into(), "thread list".into()];
+    let (code, out, err, sends) = packet_logged_session(&tr, &cmds);
+    let tt = format!("exit {code:?}\n--- stdout\n{out}\n--- stderr\n{err}");
+    assert!(out.lines().any(|l| l.trim() == "END"), "the batch ran to its end, no loop: {tt}");
+    assert_eq!(code, Some(0), "{tt}");
+    let steps = sends.iter().filter(|p| is_step(p)).count();
+    assert_eq!(steps, 1, "one step, not re-sent: {sends:?}: {tt}");
+    let rows = thread_rows(&out);
+    let asked: Vec<_> = rows.iter().filter(|r| r.1 == 1).collect();
+    assert_eq!(asked.len(), 1, "thread 1's stop after the step: {rows:?}: {tt}");
+    assert!(asked.iter().all(|r| r.3.starts_with("the recording ended (its last record is on thread 2) before thread 1 ran")), "{rows:?}: {tt}");
+    let _ = std::fs::remove_file(&tr);
+}
+
+#[test]
+fn lldb_continues_the_other_thread_at_every_end_without_looping() {
+    // `thread continue` of a live thread that did not make the recording's last record, at its end: lldb sends `vCont;c:<tid>`, with no default action, and
+    // has suspended the rest. A stop named on the thread of the last record was ignored and the `c` sent again for ever (more than a thousand times in 60 s on
+    // 0.5.1 and 0.5.2, at each of these four ends). Each session is bounded (BOUND) and its end kills the server and lldb, so a loop fails and does not stall.
+    if !lldb_runs() {
+        util::announce("SKIPPED lldb_continues_the_other_thread_at_every_end…: `/usr/bin/lldb --version` did not run. This gate did NOT run.");
+        return;
+    }
+    let stopped = std::env::temp_dir().join(format!("retrace-lldb-ends-stopped-{}.bin", std::process::id()));
+    util::stopped_while_it_waits(&stopped, "wait_join", libc::SIGINT);
+    let (rec, exited) = util::record_dynamic(retrace_guest::DISPATCH_DYN);
+    assert_eq!(rec.code, 0, "record dispatch_dyn: {}", rec.stderr);
+    let (rec, walled) = util::record_dynamic_args(retrace_guest::CF_WALLS, &["threadchroot"]);
+    assert_eq!(rec.code, 4, "record threadchroot ends at its wall: {}", rec.stderr);
+    let crashed = util::rsp::crashthread_block().0.to_path_buf();
+    let mut wrong = Vec::new();
+    for (end, tr) in [("interrupted", &stopped), ("exit", &exited), ("crash", &crashed), ("wall", &walled)] {
+        // Which thread the end is on, and another live one, asked of the server.
+        let (last, other) = {
+            let mut g = util::rsp::Rsp::spawn(tr, &[]);
+            let stop = g.send("c");
+            let last = u64::from_str_radix(util::rsp::key(&stop, "thread").expect("a thread"), 16).unwrap();
+            let live = util::rsp::key(&stop, "threads").expect("the threads").split(',').map(|t| u64::from_str_radix(t, 16).unwrap());
+            (last, live.into_iter().find(|&t| t != last).unwrap_or_else(|| panic!("{end}: a second live thread: {stop}")))
+        };
+        let resume = format!("script lldb.debugger.HandleCommand('thread continue %d' % lldb.process.GetThreadByID({other}).GetIndexID())");
+        let (code, out, err, sends) = packet_logged_session(tr, &["process continue".into(), resume, "thread list".into()]);
+        let tt = format!("exit {code:?}, {} packets\n--- stdout\n{out}\n--- stderr\n{err}", sends.len());
+        let alone = sends.iter().filter(|p| p.starts_with(&format!("vCont;c:{other:x}#"))).count();
+        let said = thread_rows(&out).into_iter().any(|r| r.1 == other && r.3.starts_with("the recording ended ("));
+        if !(code == Some(0) && out.lines().any(|l| l.trim() == "END") && alone == 1 && said) {
+            let short: String = tt.chars().take(3000).collect();
+            wrong.push(format!("{end} (end on thread {last}, continued {other}): the resume sent {alone} times, its stop on that thread {said}: {short}"));
+        }
+    }
+    let _ = std::fs::remove_file(&stopped);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
+#[test]
 fn lldb_continues_to_the_end_of_a_walled_recording_and_back_without_looping() {
     // M66 (D9): a recording a wall ended is opened by `gdbserver` up to its last record. The end is an exception stop on the thread that
     // made that record, with the wall's text, and the session is alive, so lldb goes on to it and back from it. The row guards what a

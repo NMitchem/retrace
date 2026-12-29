@@ -9640,6 +9640,11 @@ impl Box_ {
         (0, woken)
     }
 
+    /// Is the box where a pick is still owed, because nothing could run, and a thread waits on another program? Only replay can be there: the recorder waits for
+    /// that program instead of stopping, so the recording ends here because its recorder was stopped, and the deadlock the pick reports is not what happened.
+    /// Read from the box's state, so it holds after a checkpoint too.
+    pub fn stopped_while_waiting(&self) -> bool { self.threads.needs_reschedule() && !self.watched().is_empty() }
+
     /// M41 §3a: make a pending reschedule NOW — the switch `run()` and `step()` would otherwise
     /// make on their next entry. Idempotent (a no-op while the current thread is runnable), and it
     /// is the same switch at the same point in the guest's own syscall sequence, so the schedule

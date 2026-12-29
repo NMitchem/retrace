@@ -8,8 +8,7 @@ description: Use when a Rust, C or C++ test or program on an Apple Silicon Mac c
 retrace runs a program inside a small virtual machine, records everything the outside world gave it (system calls,
 signals, the kernel's writes to memory), and can replay the run bit for bit. Each question about the recording is one
 command: how did the run end, which instruction last wrote this value, from which line, on which thread. A recording
-gives the same answer every time. It's the macOS counterpart of rr on Linux. It needs Apple Silicon and macOS 26 or
-27.
+gives the same answer every time. It's the macOS counterpart of rr on Linux. It needs Apple Silicon and macOS 26 or 27.
 
 ## When to use it
 
@@ -107,21 +106,25 @@ stdout (last 20 lines):
 - A failing `assert_eq!` adds the addresses of the two values it compared. For `assert_eq!(x.field, 100)`, `left` is
   the field itself. For `assert_eq!(f(), x)` it's a temporary, whose last write is on the assert's own line: watch
   where the value lives instead, by its `{:p}` address (below).
-- The last 20 lines of the program's stdout and stderr follow. libtest prints a failing test's panic message on
-  stdout.
+- The last 20 lines of the program's stdout and stderr follow. libtest prints a failing test's panic message on stdout.
 - For a crash or a signal, the lines after `ended:` say where it stopped: the thread, the position and the backtrace
   (`crash on thread 0 at (<n>, <k>)` or `signal on …`, then `#0 …`).
-- `summary` leaves the cursor at the end of the recording, which for a crash is the faulting instruction. `goto` goes
-  back to a panic.
-- `thread N` is retrace's own index: 0 is the program's main thread, then threads in the order they were created. It
-  doesn't match the number in libtest's `thread '<name>' (1048578)`, which is Rust's `ThreadId`, or lldb's `thread
-  #N`.
-- Only the program the recording started as is searched for panics. If it execs another program, the new program's
-  panics aren't listed.
+- `summary` leaves the cursor at the end of the recording (for a crash, the faulting instruction). `goto` goes back.
+- `thread N` is retrace's own index (0 is the main thread, then in the order of creation). It isn't the number in
+  libtest's `thread '<name>' (1048578)`, which is Rust's `ThreadId`, or lldb's `thread #N`.
+- Only the program the recording started as is searched for panics, not one that it execs.
 
-`retrace debug <trace> --script explain` does the next step for a failing test in one command: the panic, the
-program's own frame, and for an `assert_eq!` on a primitive value or a string (its first differing byte) the last write to the left operand, the program's own copies on the way, plus an
-`ask:` command to go further.
+`retrace debug <trace> --script explain` explains a failing test: the panic, the program's own frame, and for an
+`assert_eq!` on a primitive value or a string (its first differing byte) the last write to the left operand, the
+program's own copies on the way and an `ask:` command. `explain` also says what a number was computed from (an address
+is where it was read, maybe long before the position shown) and follows it into another recorded program (in `--json`,
+`operand.origin.last_write.recording` names it). A number in the code gets its line only without optimisation, and not
+from a `const` or `static` table or a `&[…]` list. `a longer value` means it can't name the longer number. It follows
+how a value was made, not why it was chosen, and can be wrong, so check the lines: a short (8 or 16 bit) number masked,
+divided or shifted can be shown as one the program never had, and optimised code can name the wrong function
+([what `explain` can't tell you](https://github.com/NMitchem/retrace/blob/main/docs/limits.md#what-explain-cant-tell-you)).
+`no explanation within 60 s` usually means that the test calculates for long. The recording is kept: run the command
+above on it in the background (it has no time limit and can take minutes), or shrink the test's input.
 
 ### Who wrote this value
 
@@ -132,10 +135,10 @@ retrace debug <trace> --script 'goto <n> <k>; last-write <address> <size>'
 `<n> <k>` is the panic's position and `<address>` the left operand's address, both from the summary. `<size>` is the
 size of the left side's type in bytes, from the assert line or the field's declaration (8 if omitted): 1 for `u8`,
 `i8`, `bool`; 2 for `u16`, `i16`; 4 for `u32`, `i32`, `f32`, `char`; 8 for `u64`, `i64`, `usize`, `isize`, `f64`, a
-reference or a pointer. retrace refuses any other size (`watch len must be 1, 2, 4, or 8`) and an address that isn't a
-multiple of the size (`watch address 0x… must be 4-byte aligned`), with exit 5. A size larger than the value also
-watches the bytes beside it, so it can report a write to a neighbour. A larger value (a `u128`, a struct) can't be
-watched whole: print the address of one of its fields with `{:p}` and watch that.
+reference or a pointer. Any other size, or an address that isn't a multiple of it, is refused (exit 5). A size larger
+than the value also watches the bytes beside it and can report a write to those. `explain` doesn't follow a `Vec`,
+struct, tuple, enum or `u128`. Of a `Vec`, `x <address> 24` shows its pointer (and, in some order, capacity and
+length): `x` that, then `last-write` one element. Of the others, watch up to 8 bytes at `<address>` or a field's `{:p}`.
 
 On the example above, `l.balance` is an `i64`, and `goto 462 12447; last-write 0x304125c0 8` prints:
 
@@ -174,10 +177,10 @@ readable name alone), `offset` (into the function), `file` and `line`. Beyond th
   `stopped`); `panics` (each with `position`, `thread`, `frames` and, for an `assert_eq!`, `assert` with `left` and
   `right`); `threads`; `stdout_tail`; `stderr_tail`; `children` when child processes were recorded (each with `pid`,
   `thread`, the parent's thread that started it or null, `trace`, `ended` and `panics`).
-- `last-write`: `found`. When true, `kind` (`store`, `syscall` or `received`), `value_before`, `value_after`, and `frames` for a
-  store, `syscall` (`number`, `name`) for a kernel write, and for `received` (sent inside the program) `sent` and
-  `sender_last_write`. A byte another program sent is a `syscall` with a `received` object: `outside`, `fd`, `conn`
-  (`local`, `peer`), `offset`, `recording` (null if not recorded) and `candidates`. When false, `reason` (`start`, `exec`).
+- `last-write`: `found`. When true, `kind` (`store`, `syscall`, `received` or `another_program`: a shared file another process changed), `value_before`,
+  `value_after`, and `frames` for a store, `syscall` (`number`, `name`) for a kernel write, and for `received` (sent inside the program) `sent` and
+  `sender_last_write`; a line that may be a neighbour's adds `line_shared` and `store`. A byte another program sent is a `syscall` with a `received` object:
+  `outside`, `fd`, `conn` (`local`, `peer`), `offset`, `recording` (null if not recorded) and `candidates`. When false, `reason` (`start`, `exec`).
 - `bt`: `frames`, each with `index`, `pc`, `function`, `offset`, `file` and `line`.
 - `value_before` and `value_after` are the bytes in memory order, in hex. Apple Silicon is little-endian, so
   `f401000000000000` is 500.
@@ -191,21 +194,19 @@ readable name alone), `offset` (into the function), `file` and `line`. Beyond th
 `where`, `bt [<thread>]`, `goto <n> <k>` (also `goto (n, k)`), `continue`, `reverse-continue`, `stepi [n]`,
 `reverse-stepi [n]`, `break <name or address>`, `delete <name or address>`, `watch <address> [size] [thread <n>]`,
 `unwatch <address>`, `threads`, `regs [thread]`, `x <address> <length>`. Function names are readable (Rust and C++
-demangled, the Rust hash dropped), and `break` takes them: `break rust_panic`, `break
-ledger::tests::settling_four_hundred_leaves_the_rest`. There are at most six breakpoints. Commands are separated by
-`;` and run in order.
+demangled, the Rust hash dropped), and `break` takes the whole name or its last parts: `break restock::add` finds
+`inventory::restock::add` (`add` alone is read as a hex address). A C function is `_main`. A hit going forward prints
+`(n, +?)`, then `resolved (n, k)`: `goto` takes that. At most six breakpoints. Separate commands with `;`.
 
 ### The address of a value no assertion names
 
 A Rust local has no name in `retrace debug`, so print its address from the test and record again. The address it
-prints is the address in that recording:
+prints is the address in that recording. Read it from the recording's output and use it with `last-write`.
 
 ```rust
 eprintln!("{:p}", &account.balance);
 assert_eq!(account.balance, 100);
 ```
-
-Read the address from the recording's output and use it with `last-write`.
 
 ### Variables: lldb
 
@@ -229,18 +230,17 @@ retrace lldb crash.retrace -- --batch -o 'process continue' -k 'bt' -k 'frame va
 
 ## When a failing test prints retrace: lines
 
-With `CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER="retrace test"` set, which the plugin's hook does in every
-session (`RETRACE_AMBIENT=0` turns it off), `cargo test` keeps the recording of a failing
-test binary and prints `retrace:` lines: the panic, the program's own frame, the last write to an `assert_eq!`'s
-primitive left operand, and an `ask:` command. The `ask:` line names the recording, and every command above works
-on it. A line follows: `a native run fails too (exit <n>)`, or `a native run passed; this failure happened only
-under recording (…)`, whose exit status is 0, so the line is the only sign. `retrace: not recorded (<reason>)…` means
-the binary ran natively and there is no recording. When a failing test started one of the program's own binaries,
-retrace runs up to three failing tests again, hidden, with the children recorded (`retrace: running the failing tests
-again…`, then `failed again: <tests>; the recording kept has its child processes`, naming the tests that failed
-again and, in parentheses, any that passed this time, or a line saying the first run's recording is kept). A kept
-rerun recording holds only the tests run again, so its `summary` differs from the output you saw.
-A passing binary leaves nothing. The rest is in
+With `CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER="retrace test"` set, which the plugin's hook does in every session
+(`RETRACE_AMBIENT=0` turns it off), `cargo test` keeps the recording of a failing test binary and prints `retrace:`
+lines: the panic, the program's own frame, the last write to an `assert_eq!`'s primitive left operand, and an `ask:`
+command. The `ask:` line names the recording, and every command above works on it. A line follows: `a native run fails
+too (exit <n>)`, or `a native run passed; this failure happened only under recording (…)`, whose exit status is 0, so
+the line is the only sign. `retrace: not recorded (<reason>)…` means the binary ran natively and there is no recording.
+When a failing test started one of the program's own binaries, retrace runs up to three failing tests again, hidden,
+with the children recorded (`retrace: running the failing tests again…`, then `failed again: <tests>; the recording
+kept has its child processes`, naming the tests that failed again and, in parentheses, any that passed this time, or a
+line saying the first run's recording is kept). A kept rerun recording holds only the tests run again, so its `summary`
+differs from the output you saw. A passing binary leaves nothing. The rest is in
 [docs/guide.md](https://github.com/NMitchem/retrace/blob/main/docs/guide.md#recording-every-test-as-it-runs).
 
 ## Read the result

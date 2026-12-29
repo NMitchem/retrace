@@ -255,25 +255,56 @@ fn explain_crosses_the_connection_to_a_copy() {
     assert_eq!(via[0]["last_write"]["kind"], "received", "{o}");
     assert_eq!(via[0]["last_write"]["sent"]["thread"], 1, "{o}");
     assert!(via[0]["last_write"]["sent"]["file"].as_str().unwrap().ends_with("tcpchase.rs"), "the send is the program's own line: {o}");
-    // The server copied the field into its reply (the copy's own line), and the chase follows that copy back to the
-    // line that set the field: the sender's last write carries it as where the value was made.
-    let field = source_line("rs/tcpchase.rs", "// FIELD");
+    // The server copied the field into its reply (the copy's own line), and the chase follows that copy back to the constant that set the field.
     let lw = &op["origin"]["last_write"];
     assert_eq!(lw["kind"], "store", "{o}");
     assert_eq!(lw["thread"], 1, "{o}");
-    assert!(lw["file"].as_str().unwrap().ends_with("tcpchase.rs"), "{o}");
-    assert_eq!(lw["computed"]["line"].as_u64(), Some(field), "the marked field line: {o}");
+    assert_eq!((lw["file"].as_str().unwrap().ends_with("tcpchase.rs"), lw["line"].as_u64()), (true, Some(source_line("rs/tcpchase.rs", "reply.field.to_le_bytes()"))), "{o}");
+    is_the_fields_constant(&o, &text);
     assert!(text.lines().any(|l| l.starts_with("retrace:   received from sendto (133) on thread 1, (")), "{text}");
-    assert!(text.contains("computed at ") && text.contains(&format!("tcpchase.rs:{field}")), "{text}");
     // The client's own read is named first, then the crossing, then the server's lines.
     let at = |needle: &str| text.find(needle).unwrap_or_else(|| panic!("{needle:?} not in:\n{text}"));
     assert!(at("left came from") < at("received from sendto") && at("received from sendto") < at("last write: "), "{text}");
     let _ = std::fs::remove_file(&trace);
 }
 
+/// The server's field was set from a constant in `serve_copy`, and the answer says so with the line that wrote it, FIELD: without optimisation the instruction that
+/// makes the constant has that line. `computed` in the JSON has it too, and the text has a `computed at` line under the last write, which is the copy into `bytes` on the next line.
+fn is_the_fields_constant(o: &serde_json::Value, text: &str) {
+    let origin = &o["panics"][0]["operand"]["origin"];
+    let computed = &origin["last_write"]["computed"];
+    assert_eq!(computed["line"].as_u64(), Some(source_line("rs/tcpchase.rs", "// FIELD")), "{o}");
+    assert!(computed["file"].as_str().is_some_and(|f| f.ends_with("tcpchase.rs")), "{o}");
+    let made = format!("tcpchase.rs:{}", source_line("rs/tcpchase.rs", "// FIELD"));
+    assert_eq!(text.lines().filter(|l| l.starts_with("retrace:     computed at ") && l.ends_with(&made)).count(), 1, "{made}:\n{text}");
+    assert_eq!(text.lines().filter(|l| l.starts_with("retrace:     computed ")).count(), 1, "one computed line:\n{text}");
+    let [step] = origin["steps"].as_array().unwrap().as_slice() else { panic!("one step: {o}") };
+    let value = 0x1122_3344_5566_7788u64.to_string();
+    assert_eq!((step["kind"].as_str(), step["value"].as_str(), step["function"].as_str()), (Some("constant"), Some(value.as_str()), Some("tcpchase::serve_copy")), "{o}");
+    let field = source_line("rs/tcpchase.rs", "// FIELD");
+    let lines: Vec<Option<u64>> = step["lines"].as_array().unwrap().iter().map(|l| l["line"].as_u64()).collect();
+    assert_eq!(lines, [Some(field)], "{o}");
+    let said = format!("retrace:   {value} is a constant in the code of tcpchase::serve_copy at ");
+    assert_eq!(text.lines().filter(|l| l.starts_with(&said) && l.ends_with(&format!("tcpchase.rs:{field}"))).count(), 1, "{said}{field}:\n{text}");
+}
+
+/// The digit `value` that the library made of a float of the program's `function`: it was computed at the program's own line `at`, and nothing is listed for it. It isn't said to be of constants, as
+/// something else can have decided it in the library.
+fn is_computed_at(o: &serde_json::Value, text: &str, value: &str, (function, at): (&str, u64)) {
+    let steps = o["panics"][0]["operand"]["origin"]["steps"].as_array().unwrap_or_else(|| panic!("no steps: {o}"));
+    let step = steps.last().unwrap();
+    assert_eq!((step["kind"].as_str(), step["value"].as_str(), &step["inputs"], &step["unlisted"]), (Some("computed"), Some(value), &serde_json::json!([]), &serde_json::json!(true)), "{o}");
+    let [line] = step["lines"].as_array().unwrap().as_slice() else { panic!("one line: {step}") };
+    assert_eq!((line["function"].as_str(), line["line"].as_u64()), (Some(function), Some(at)), "{step}");
+    assert!(step.get("unlisted_constants").is_none(), "{step}");
+    let (from, at) = (format!("retrace:   {value} was computed at "), format!("tcpchase.rs:{at}"));
+    assert_eq!(text.lines().filter(|l| l.starts_with(&from) && l.ends_with(&at)).count(), 1, "{from}{at}:\n{text}");
+}
+
 /// Where the sent bytes were computed, `explain` stops at the instruction that computed them and says so. The server
 /// formats 7.0: the digit is made by `b'0' + d` in `core::num::flt2dec`, called from `core::fmt::float`. (An integer's
-/// digits come from a table in the standard library, so the chase would end at that read instead.)
+/// digits come from a table in the standard library, so the chase would end at that read instead.) After that answer it names the
+/// program's line that formatted the 7.0.
 #[test]
 fn explain_stops_at_computed_bytes_and_says_so() {
     let Some((trace, o, text)) = chase("computed") else { return };
@@ -288,11 +319,15 @@ fn explain_stops_at_computed_bytes_and_says_so() {
     assert!(frames.iter().any(|f| f.starts_with("core::fmt::")), "called from core::fmt: {frames:?}");
     assert!(text.lines().any(|l| l.starts_with("retrace:   received from sendto (133) on thread 1, (")), "{text}");
     assert!(text.contains("last write: core::num::flt2dec"), "{text}");
+    // Arithmetic made the character, not a table: it is the byte 55, and not a digit of a number that a formatter held.
+    let step = &op["origin"]["steps"][0];
+    assert_eq!((step["kind"].as_str(), step["value"].as_str()), (Some("computed"), Some("55")), "{text}");
+    is_computed_at(&o, &text, "55", ("tcpchase::serve_computed", source_line("rs/tcpchase.rs", "format!(\"{}\", digit); // FORMAT")));
     let _ = std::fs::remove_file(&trace);
 }
 
 /// The assert reads the receive buffer directly, with no copy first: `explain` still crosses the connection and
-/// follows the sender's copy of the field back to the line that set it.
+/// follows the sender's copy of the field back to the constant that set it.
 #[test]
 fn explain_follows_the_senders_copies_when_the_assert_reads_the_receive_buffer() {
     let Some((trace, o, text)) = chase("direct") else { return };
@@ -300,18 +335,41 @@ fn explain_follows_the_senders_copies_when_the_assert_reads_the_receive_buffer()
     let via = op["origin"]["via"].as_array().unwrap_or_else(|| panic!("no received hop: {o}"));
     assert_eq!(via[0]["last_write"]["kind"], "received", "{o}");
     assert_eq!(via[0]["last_write"]["sent"]["thread"], 1, "{o}");
-    let field = source_line("rs/tcpchase.rs", "// FIELD");
     let lw = &op["origin"]["last_write"];
     assert_eq!(lw["kind"], "store", "{o}");
     assert_eq!(lw["thread"], 1, "{o}");
-    assert_eq!(lw["computed"]["line"].as_u64(), Some(field), "the marked field line: {o}");
+    assert_eq!(lw["line"].as_u64(), Some(source_line("rs/tcpchase.rs", "reply.field.to_le_bytes()")), "the copy: {o}");
+    is_the_fields_constant(&o, &text);
     assert!(text.lines().any(|l| l.starts_with("retrace:   received from sendto (133) on thread 1, (")), "{text}");
-    assert!(text.contains(&format!("tcpchase.rs:{field}")), "{text}");
     let _ = std::fs::remove_file(&trace);
 }
 
-/// An integer's digits are looked up in a table in the standard library: the chase crosses the connection and ends at
-/// that read, which nothing wrote.
+/// The answer goes on from a table of digits to the number they spell: a `ty`, it was written as text at the line `at` of tcpchase.rs, and is a constant in
+/// the code of the program's `function`.
+fn names_the_number(o: &serde_json::Value, text: &str, (value, ty): (&str, &str), function: &str, at: u64, made_at: Option<&str>) {
+    let origin = &o["panics"][0]["operand"]["origin"];
+    let steps = origin["steps"].as_array().unwrap_or_else(|| panic!("no steps: {o}"));
+    assert_eq!(steps.iter().map(|s| (s["kind"].as_str().unwrap(), s["value"].as_str().unwrap())).collect::<Vec<_>>(), [("formatted", value), ("constant", value)], "{o}");
+    // The line that wrote the constant, where its instruction holds it.
+    let made_at = made_at.map(|marker| source_line("rs/tcpchase.rs", marker));
+    let lines: Vec<u64> = steps[1]["lines"].as_array().unwrap().iter().map(|l| l["line"].as_u64().unwrap()).collect();
+    assert_eq!((steps[1]["function"].as_str(), lines), (Some(function), made_at.into_iter().collect()), "{o}");
+    let file = steps[0]["lines"][0]["file"].as_str().unwrap();
+    let line = |p: &str| text.lines().position(|l| l == p).unwrap_or_else(|| panic!("no {p:?}:\n{text}"));
+    let table = line("retrace:   no earlier write to it: it holds what it held when the program started");
+    let written = line(&format!("retrace:   {value} was written as text in <{ty} as core::fmt::Display>::fmt, called from {function} at {file}:{at}"));
+    let said = format!("retrace:   {value} is a constant in the code of {function}");
+    let constant = match made_at {
+        None => line(&said),
+        Some(n) => text.lines().position(|l| l.starts_with(&format!("{said} at ")) && l.ends_with(&format!("tcpchase.rs:{n}"))).unwrap_or_else(|| panic!("no {said:?} at {n}:\n{text}")),
+    };
+    assert!(table < written && written < constant, "{text}");
+    let at = steps[1]["position"].as_array().unwrap();
+    assert!(text.lines().last().unwrap().ends_with(&format!("--script 'goto {} {}; bt'", at[0], at[1])), "ask: opens it there:\n{text}");
+}
+
+/// An integer's digits are looked up in a table in the standard library: the chase crosses the connection and comes to
+/// that read, which nothing wrote. The bytes there are the ten digits or their pairs, so it goes on with the number, to the function that has it.
 #[test]
 fn explain_stops_at_a_formatting_table_and_says_so() {
     let Some((trace, o, text)) = chase("table") else { return };
@@ -322,6 +380,7 @@ fn explain_stops_at_a_formatting_table_and_says_so() {
     assert_eq!(op["origin"]["last_write"]["found"], false, "{o}");
     assert!(text.contains("no earlier write to it: it holds what it held when the program started"), "{text}");
     assert!(text.lines().any(|l| l.starts_with("retrace:   received from sendto (133) on thread 1, (")), "{text}");
+    names_the_number(&o, &text, ("7", "u32"), "tcpchase::serve_table", source_line("rs/tcpchase.rs", "format!(\"{}\", n); // FORMAT"), Some("// TABLESEVEN"));
     let _ = std::fs::remove_file(&trace);
 }
 
@@ -345,11 +404,12 @@ fn explain_follows_a_string_through_a_message_with_a_blank_line() {
     // The blank line prints as a bare `retrace:` line, and no line of the text ends in spaces.
     assert!(text.lines().any(|l| l == "retrace:"), "{text}");
     assert!(text.lines().all(|l| l == l.trim_end()), "{text}");
+    names_the_number(&o, &text, ("3", "u64"), "tcpchase::serve_strcopy", source_line("rs/tcpchase.rs", "black_box(3u64)"), None);
     let _ = std::fs::remove_file(&trace);
 }
 
 /// Two connections: the client's bytes were received by a relay thread and sent on from the same buffer. `explain` crosses
-/// both (two `received` hops) and ends at the line that set the field on the first server, as in `copy`.
+/// both (two `received` hops) and ends at the constant that set the field on the first server, as in `copy`.
 #[test]
 fn explain_crosses_a_relay_to_the_store() {
     let Some((trace, o, text)) = chase("relay") else { return };
@@ -358,10 +418,9 @@ fn explain_crosses_a_relay_to_the_store() {
     assert_eq!(via.len(), 2, "{o}");
     assert!(via.iter().all(|v| v["last_write"]["kind"] == "received"), "{o}");
     assert_ne!(via[0]["last_write"]["sent"]["thread"], via[1]["last_write"]["sent"]["thread"], "{o}");
-    let field = source_line("rs/tcpchase.rs", "// FIELD");
     let lw = &op["origin"]["last_write"];
-    assert_eq!(lw["kind"], "store", "{o}");
-    assert_eq!(lw["computed"]["line"].as_u64(), Some(field), "the marked field line: {o}");
+    assert_eq!((lw["kind"].as_str(), lw["line"].as_u64()), (Some("store"), Some(source_line("rs/tcpchase.rs", "reply.field.to_le_bytes()"))), "{o}");
+    is_the_fields_constant(&o, &text);
     assert_eq!(text.matches("retrace:   received from sendto (133)").count(), 2, "{text}");
     let _ = std::fs::remove_file(&trace);
 }
@@ -387,7 +446,8 @@ fn explain_follows_a_string_to_the_line_that_copied_it() {
     let _ = std::fs::remove_file(&trace);
 }
 
-/// The same for a body the standard library computed: the chase crosses the connection and ends at the digit store.
+/// The same for a body the standard library computed: the chase crosses the connection and comes to the digit store, and names the
+/// program's line that formatted the float after it.
 #[test]
 fn explain_follows_a_string_to_where_it_was_computed() {
     let Some((trace, o, text)) = chase("strcomputed") else { return };
@@ -398,6 +458,7 @@ fn explain_follows_a_string_to_where_it_was_computed() {
     assert!(lw["function"].as_str().is_some_and(|f| f.starts_with("core::num::flt2dec")), "{o}");
     assert!(lw["frames"].as_array().is_some_and(|fs| fs.iter().any(|f| f["function"].as_str().is_some_and(|n| n.contains("core::fmt")))), "{o}");
     assert!(text.lines().any(|l| l.starts_with("retrace:   received from sendto (133) on thread 1, (")), "{text}");
+    is_computed_at(&o, &text, "7", ("tcpchase::serve_strcopy", source_line("rs/tcpchase.rs", "black_box(7.0f64))")));
     let _ = std::fs::remove_file(&trace);
 }
 
@@ -442,20 +503,30 @@ fn came_from(c: &Conn, offset: u64) -> String {
     format!("it came from another program over {} <-> {}, byte {offset} of what it sent", show(&c.conn.local), show(&c.conn.peer))
 }
 
-/// `last-write` on the byte `r` read, in JSON and in text. Returns `received` and the text.
-fn ask_read(trace: &Path, r: &ConnRead) -> (serde_json::Value, String) {
+/// `last-write` on the byte `r` read, in JSON and in text. Returns the whole answer and the text.
+fn ask_read_whole(trace: &Path, r: &ConnRead) -> (serde_json::Value, String) {
     let go = format!("goto {} 0; last-write {:#x} 1", r.landmark, r.buf);
     let (_, o) = script(trace, &go, true);
     assert_eq!(o["found"], true, "{o}");
     assert_eq!(o["kind"], "syscall", "a byte another program sent is where the read ends the chase: {o}");
     let (text, _) = script(trace, &go, false);
+    (o, text)
+}
+
+/// `ask_read_whole`'s `received` and the text.
+fn ask_read(trace: &Path, r: &ConnRead) -> (serde_json::Value, String) {
+    let (o, text) = ask_read_whole(trace, r);
     (o["received"].clone(), text)
 }
 
 /// What every row asserts of a read from another program: the descriptor, the connection as the recorder noted it, the offset the sum of
 /// the earlier reads gives, and (for `recording`) the file the answer names; then the same sentence in text.
+///
+/// M67: when the answer names a recording it goes into it: `sent` and `sender_last_write` are that recording's, each saying so, and the send's
+/// position is inside it. When it names none there is no `sent`.
 fn assert_names(trace: &Path, c: &Conn, r: &ConnRead, tail: &str, recording: Option<&Path>) {
-    let (rv, text) = ask_read(trace, r);
+    let (o, text) = ask_read_whole(trace, r);
+    let rv = &o["received"];
     assert_eq!(rv["outside"], true, "{rv}");
     assert_eq!(rv["fd"], c.fd, "{rv}");
     assert_eq!(rv["conn"]["local"], show(&c.conn.local), "{rv}");
@@ -465,8 +536,18 @@ fn assert_names(trace: &Path, c: &Conn, r: &ConnRead, tail: &str, recording: Opt
         Some(p) => {
             assert_eq!(rv["recording"], p.to_str().unwrap(), "{rv}");
             assert!(p.is_file(), "the recording it names exists: {p:?}");
+            assert_eq!(o["sent"]["recording"], p.to_str().unwrap(), "the send is in the recording the answer names: {o}");
+            assert_eq!(o["sender_last_write"]["recording"], p.to_str().unwrap(), "{o}");
+            let (events, _) = retrace_trace::Reader::open_checked(p).unwrap();
+            let at = &o["sent"]["position"];
+            let n = at[0].as_u64().unwrap_or_else(|| panic!("no position of the send: {o}"));
+            assert!(n >= 2 && n as usize <= events.len() && at[1] == 0, "({n}, 0) is a position of {p:?}, which holds {} events: {o}", events.len());
+            assert!(text.lines().any(|l| l.starts_with("received from ") && l.ends_with(&format!(", in {}", p.display()))), "the text names the send and its recording:\n{text}");
         }
-        None => assert!(rv["recording"].is_null(), "{rv}"),
+        None => {
+            assert!(rv["recording"].is_null(), "{rv}");
+            assert!(o.get("sent").is_none() && o.get("sender_last_write").is_none(), "no recording to cross into, so no send: {o}");
+        }
     }
     let want = format!("{}{tail}", came_from(c, r.offset));
     assert!(text.lines().any(|l| l == want), "want {want:?} in:\n{text}");
@@ -595,6 +676,53 @@ fn a_candidate_that_does_not_replay_is_named_and_left_out() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// M67: a command that asks about several bytes another program sent answers each as a script of its own would: the recordings it looks at
+/// (this one's index, and the child's, which the lookup replays to see what it sent) are each read and replayed once for the command, and
+/// the answers do not depend on which question came first. One script asks three reads of the one connection of `exchange`'s root, in
+/// JSON and in text, and every answer is the one three separate scripts give. This row passes without the refactor; it pins it.
+#[test]
+fn every_outside_read_of_a_run_is_answered_from_one_index() {
+    let (dir, root, kids) = record_with_peers("exchange", "oneindex");
+    let parent = only_connection(&root);
+    let reads = [&parent.reads[0], &parent.reads[2], parent.reads.last().unwrap()];
+    assert!(reads.windows(2).all(|w| w[0].offset < w[1].offset), "three different bytes: {reads:?}");
+    let ask = |r: &ConnRead| format!("goto {} 0; last-write {:#x} 1", r.landmark, r.buf);
+    let together = reads.iter().map(|r| ask(r)).collect::<Vec<_>>().join("; ");
+
+    // JSON: the script's lines are goto, last-write, goto, last-write, goto, last-write.
+    let (code, out, err) = debug(root.to_str().unwrap(), &["--json", "--script", &together]);
+    assert_eq!(code, 0, "{err}\n{out}");
+    let all = json_lines(&out);
+    assert_eq!(all.len(), 6, "{out}");
+    for (i, r) in reads.iter().enumerate() {
+        let (_, alone) = script(&root, &ask(r), true);
+        let answer = &all[2 * i + 1];
+        assert_eq!(answer["received"]["recording"], kids[0].to_str().unwrap(), "{answer}");
+        assert_eq!(answer["received"]["offset"], r.offset, "{answer}");
+        assert_eq!(*answer, alone, "read {i} of the one script is read {i} of a script of its own");
+    }
+
+    // Text: what each `last-write` printed, from its echoed command to the next one's.
+    let blocks = |text: &str| -> Vec<Vec<String>> {
+        let mut v: Vec<Vec<String>> = Vec::new();
+        for l in text.lines() {
+            if l.starts_with("> ") { v.push(Vec::new()); }
+            v.last_mut().expect("the output begins with an echoed command").push(l.to_string());
+        }
+        v
+    };
+    let (text, _) = script(&root, &together, false);
+    let all = blocks(&text);
+    assert_eq!(all.len(), 6, "{text}");
+    for (i, r) in reads.iter().enumerate() {
+        let (alone, _) = script(&root, &ask(r), false);
+        let alone = blocks(&alone);
+        assert_eq!(all[2 * i + 1], alone[1], "read {i}");
+        assert!(all[2 * i + 1].iter().any(|l| l.contains(&format!("byte {} of what it sent; its recording is {}", r.offset, kids[0].display()))), "{:?}", all[2 * i + 1]);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// What the replay of `trace` logged as stream ops, each with the landmark it ended at and, for a write, the bytes it sent as the guest held
 /// them right after the call.
 fn stream_ops(trace: &Path) -> Vec<(u64, retrace_core::StreamOp, Vec<u8>)> {
@@ -617,17 +745,30 @@ fn stream_ops(trace: &Path) -> Vec<(u64, retrace_core::StreamOp, Vec<u8>)> {
     }
 }
 
+/// A run of `killchild`: the program kills its child as soon as it has read what the child sent. The kill can reach the child's recorder after the kernel took
+/// the bytes and before the send is in the recording, which then ends inside that write (once in 64 runs, four at a time). Nothing was recorded there that a
+/// chase could name, so such a run is made again, and says so.
+fn record_a_killed_child(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+    for run in 1..=3 {
+        let (dir, root, mut kids) = record_with_peers("killchild", tag);
+        assert_eq!(kids.len(), 1, "the killed child's recording is kept: {kids:?}");
+        if !only_connection(&kids[0]).writes.is_empty() { return (dir, root, kids.remove(0)); }
+        let _ = std::fs::remove_dir_all(&dir);
+        util::announce(&format!("killchild ({tag}), run {run} of 3: the child was killed before its send was in its recording"));
+    }
+    panic!("in three runs, no recording of the killed child holds its send")
+}
+
 /// A child its program killed right after it sent: its recording is kept, its stream index holds the send at offset 0 with the bytes the
 /// parent read, on the connection the parent holds the other end of, and the parent's chase at the first byte it read names that recording.
 #[test]
 fn a_killed_childs_send_is_found_in_its_recording() {
-    let (dir, root, kids) = record_with_peers("killchild", "killed");
-    assert_eq!(kids.len(), 1, "the killed child's recording is kept: {kids:?}");
-    let (parent, child) = (only_connection(&root), only_connection(&kids[0]));
+    let (dir, root, kid) = record_a_killed_child("killed");
+    let (parent, child) = (only_connection(&root), only_connection(&kid));
     let heard = parent.reads.iter().map(|r| r.ret).sum::<u64>();
     assert_eq!(heard, 6, "\"alive\\n\"");
     // The child's stream index: one send, at offset 0, of the bytes the parent read, on the connection the parent holds the other end of.
-    let sends: Vec<_> = stream_ops(&kids[0]).into_iter().filter(|(_, op, _)| op.write && matches!(op.key, Some(retrace_core::StreamKey::Outside { write: true, .. }))).collect();
+    let sends: Vec<_> = stream_ops(&kid).into_iter().filter(|(_, op, _)| op.write && matches!(op.key, Some(retrace_core::StreamKey::Outside { write: true, .. }))).collect();
     assert_eq!(sends.len(), 1, "{sends:?}");
     let (_, op, bytes) = &sends[0];
     assert_eq!(op.offset, 0);
@@ -638,7 +779,7 @@ fn a_killed_childs_send_is_found_in_its_recording() {
     // The parent's chase at the first byte it read.
     let first = &parent.reads[0];
     assert_eq!(first.offset, 0);
-    assert_names(&root, &parent, first, &format!("; its recording is {}", kids[0].display()), Some(&kids[0]));
+    assert_names(&root, &parent, first, &format!("; its recording is {}", kid.display()), Some(&kid));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -662,15 +803,15 @@ fn with_connection(src: &Path, dst: &Path, conn: &retrace_trace::ConnAddrs) {
 /// same connection by its addresses and sent only 5 bytes on it: the `exchange` child's recording, made in another run and rewritten to the
 /// first run's addresses. Returns the directory, the parent's recording, the real child's, the short one's and the parent's connection.
 fn run_with_a_short_peer(tag: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf, Conn) {
-    let (dir, root, kids) = record_with_peers("killchild", tag);
+    let (dir, root, kid) = record_a_killed_child(tag);
     let (other, _, other_kids) = record_with_peers("exchange", &format!("{tag}-short"));
-    let (parent, child, short) = (only_connection(&root), only_connection(&kids[0]), only_connection(&other_kids[0]));
+    let (parent, child, short) = (only_connection(&root), only_connection(&kid), only_connection(&other_kids[0]));
     let (heard, sent) = (parent.reads.iter().map(|r| r.ret).sum::<u64>(), short.writes.iter().map(|w| w.2).sum::<u64>());
     assert_eq!((heard, sent), (6, 5), "\"alive\\n\" heard, \"ping\\n\" sent");
     let short_path = dir.join("t.bin.child-77777.retrace");
     with_connection(&other_kids[0], &short_path, &child.conn);
     let _ = std::fs::remove_dir_all(&other);
-    (dir, root, kids[0].clone(), short_path, parent)
+    (dir, root, kid, short_path, parent)
 }
 
 /// A recording that holds the other end of the connection, by its addresses, but never sent the byte is not where the byte came from: the
@@ -761,9 +902,145 @@ fn explain_names_the_connection_and_the_childs_recording() {
     assert!(lines[at - 1].starts_with("retrace:   last write: syscall read on thread "), "it is the line under the read that took the byte: {text}");
     assert!(!text.contains("file or pipe"), "the byte is not from a file or a pipe: {text}");
     assert!(!text.contains("recorded children"), "{text}");
+    // The chase goes on in the child's recording: under that line is the child's send, at the line of the program that made it.
+    let send = format!("tcp_peer_dyn.c:{}", source_line("c/tcp_peer_dyn.c", "/* GOEXCHANGE SEND */"));
+    assert!(lines[at + 1].starts_with("retrace:   in that recording: sent by write (4) on thread 0, (") && lines[at + 1].ends_with(&send), "the child's send: {}", lines[at + 1]);
     let (_, o) = script(&trace, "explain", true);
-    let lw = &o["panics"][0]["operand"]["origin"]["last_write"];
-    assert_eq!(lw["received"]["recording"], kids[0].to_str().unwrap(), "{o}");
-    assert_eq!(lw["received"]["offset"], 0, "{o}");
+    let origin = &o["panics"][0]["operand"]["origin"];
+    // What the crossing says is in `steps`; the answer's last write is the child's, since the chase went on there.
+    let step = &origin["steps"][0];
+    assert_eq!(origin["steps"].as_array().map(Vec::len), Some(1), "{o}");
+    assert_eq!(step["recording"], kids[0].to_str().unwrap(), "{o}");
+    assert_eq!(step["offset"], 0, "{o}");
+    // The step names the read it was made at, the parent's own read, in the opened recording, which is where `explain` leaves the cursor.
+    assert_eq!(step["read"]["position"], o["position"], "{o}");
+    assert!(step["read"].get("recording").is_none(), "{o}");
+    assert_eq!(step["connection"]["local"], show(&c.conn.local), "{o}");
+    assert_eq!(step["connection"]["peer"], show(&c.conn.peer), "{o}");
+    assert_eq!(origin["last_write"]["recording"], kids[0].to_str().unwrap(), "{o}");
+    assert!(origin["copies"].as_array().is_some_and(|cs| cs.iter().any(|c| c["recording"] == kids[0].to_str().unwrap() && c["file"].as_str().is_some_and(|f| f.ends_with("tcp_peer_dyn.c")))),
+            "the child's own copy is named: {o}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- M67: the answer goes on into the other program's recording ----
+
+/// The parent's read of a byte its child sent: `last-write` goes into the child's recording, to the call that sent the byte (the child's
+/// `write`, at the line that made it) and to the child's own last write of the bytes it sent. The oracle is the child's own landmarks
+/// (`util::conns`): the write whose bytes cover the offset, never the debugger's answer. The same two commands typed by hand on the child's
+/// recording give the same writer.
+#[test]
+fn last_write_names_the_childs_send_and_store() {
+    let (dir, root, kids) = record_with_peers("exchange", "crossing");
+    let (parent, child) = (only_connection(&root), only_connection(&kids[0]));
+    // "ping\n" went one byte at a time: the third read is the byte at offset 2.
+    let r = &parent.reads[2];
+    assert_eq!(r.offset, 2);
+    let w = child.writes.iter().find(|w| (w.1..w.1 + w.2).contains(&r.offset)).unwrap_or_else(|| panic!("the child sent byte 2: {:?}", child.writes));
+    let (o, text) = ask_read_whole(&root, r);
+    let kid = kids[0].to_str().unwrap();
+    let sent = &o["sent"];
+    assert_eq!(sent["recording"], kid, "{o}");
+    assert_eq!(sent["position"], serde_json::json!([w.0, 0]), "the position after the child's write: {o}");
+    assert!(matches!(sent["syscall"]["number"].as_u64(), Some(4 | 398)), "the child's write: {o}");
+    assert_eq!(sent["thread"], 0, "{o}");
+    assert!(sent["file"].as_str().is_some_and(|f| f.ends_with("tcp_peer_dyn.c")), "{o}");
+    assert_eq!(sent["line"].as_u64(), Some(source_line("c/tcp_peer_dyn.c", "/* GOEXCHANGE SEND */")), "the child's send line: {o}");
+    let source = sent["source_address"].as_str().unwrap_or_else(|| panic!("no source address: {o}"));
+    let sl = &o["sender_last_write"];
+    assert_eq!(sl["found"], true, "{o}");
+    assert_eq!(sl["recording"], kid, "{o}");
+    // Independent of the by-hand run below: the store the child's answer names left the byte the parent then read.
+    assert!(o["value_after"].as_str().is_some_and(|v| !v.is_empty()), "the parent's read has a byte: {o}");
+    assert_eq!(sl["value_after"], o["value_after"], "the child's store left the byte the parent read: {o}");
+    // Still the parent's read, in the recording that was opened.
+    assert_eq!(o["syscall"]["number"], 3, "{o}");
+    assert_eq!(o["position"], serde_json::json!([r.landmark, 0]), "{o}");
+    // The same two commands on the child's recording by hand.
+    let (_, by_hand) = script(&kids[0], &format!("goto {} 0; last-write {source} 1", w.0), true);
+    assert_eq!(by_hand["found"], true, "{by_hand}");
+    for key in ["kind", "pc", "function", "file", "line", "position", "thread", "value_after"] {
+        assert_eq!(sl[key], by_hand[key], "the writer's {key}: {sl} against {by_hand}");
+    }
+    // The text says it in this order: the read, the connection, the send, the store.
+    let lines: Vec<&str> = text.lines().collect();
+    let at = |pred: &dyn Fn(&str) -> bool, from: usize| from + lines[from..].iter().position(|l| pred(l)).unwrap_or_else(|| panic!("no such line after {from} in:\n{text}"));
+    let came = at(&|l| l == format!("{}; its recording is {}", came_from(&parent, r.offset), kids[0].display()), 0);
+    let received = at(&|l| l.starts_with(&format!("received from write ({}) on thread 0, ({}, 0): sent from {source} at ", sent["syscall"]["number"], w.0))
+        && l.contains("tcp_peer_dyn.c:") && l.ends_with(&format!(", in {}", kids[0].display())), came + 1);
+    let store = at(&|l| l.starts_with("last write to ") && l.contains(": store at "), received + 1);
+    assert!(came < received && received < store, "{text}");
+    assert!(lines[received].contains(&format!("tcp_peer_dyn.c:{}", source_line("c/tcp_peer_dyn.c", "/* GOEXCHANGE SEND */"))), "{}", lines[received]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A byte another program sent leaves the cursor where the read ended it, in the recording that was opened, as it did before `last-write` went
+/// into the other one: `where` before and after are the same, and a second `last-write` finds the read before this one, which is the answer a
+/// recording with nothing to go into (the root alone, copied to a directory of its own) gives to the same script. The child's recording was
+/// opened and let go in between, which the cursor must not show.
+#[test]
+fn last_write_at_an_outside_byte_leaves_the_cursor_at_the_read() {
+    let (dir, root, _kids) = record_with_peers("exchange", "cursor");
+    let parent = only_connection(&root);
+    let r = &parent.reads[2];
+    let ask = format!("last-write {:#x} 1", r.buf);
+    let go = format!("goto {} 0; where; {ask}; where; {ask}; where", r.landmark);
+    let (text, _) = script(&root, &go, true);
+    let rows = json_lines(&text);
+    assert_eq!(rows.len(), 6, "goto, where, last-write, where, last-write, where:\n{text}");
+    let (before, first, mid, second, last) = (&rows[1], &rows[2], &rows[3], &rows[4], &rows[5]);
+    assert!(first.get("sent").is_some() && second.get("sent").is_some(), "both answers went into the other recording, or this row proves nothing: {first}\n{second}");
+    assert_eq!(before["position"], serde_json::json!([r.landmark, 0]), "{before}");
+    assert_eq!(first["position"], before["position"], "the first last-write is at the read: {first}");
+    // The second finds the read before this one, one byte earlier, and the cursor is there.
+    let earlier = &parent.reads[1];
+    assert_eq!(second["position"], serde_json::json!([earlier.landmark, 0]), "{second}");
+    assert_eq!(second["received"]["offset"], earlier.offset, "{second}");
+    for key in ["position", "thread", "pc"] { assert_eq!(mid[key], before[key], "`where` after the first last-write: {key}\n{text}"); }
+    for key in ["position", "thread", "pc"] { assert_eq!(last[key], second[key], "`where` after the second: {key}\n{text}"); }
+
+    // The control: the same recording with no other recording beside it. The cursor is wherever `last-write` leaves it there, and it is the same.
+    let alone_dir = fresh_dir("cursor-alone");
+    let alone = alone_dir.join("t.bin");
+    std::fs::copy(&root, &alone).unwrap();
+    let (ctl, _) = script(&alone, &go, true);
+    let ctl = json_lines(&ctl);
+    assert_eq!(ctl.len(), 6, "{ctl:?}");
+    assert!(ctl[2].get("sent").is_none(), "nothing to go into: {}", ctl[2]);
+    for (i, key) in [(1, "position"), (1, "thread"), (1, "pc"), (3, "position"), (3, "thread"), (3, "pc"), (5, "position"), (5, "thread"), (5, "pc"),
+                     (2, "position"), (2, "thread"), (2, "value_after"), (4, "position"), (4, "thread"), (4, "value_after")] {
+        assert_eq!(rows[i][key], ctl[i][key], "row {i}'s {key}");
+    }
+    assert_eq!(rows[4]["received"]["offset"], ctl[4]["received"]["offset"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&alone_dir);
+}
+
+/// A peer that was not recorded has no recording to go into: no `sent` and no `sender_last_write`, and the text ends at the sentence it
+/// ended at before.
+#[test]
+fn an_unrecorded_peer_has_no_sent() {
+    let dir = fresh_dir("nosent");
+    let trace = dir.join("t.bin");
+    let r = util::run_bounded(util::bin(), &["record", "-o", trace.to_str().unwrap(), retrace_guest::OUTSIDE_DYN, "exchange", retrace_guest::TCP_PEER_DYN], &[], 300);
+    assert_eq!(r.code, Some(0), "{}\n{}", r.stderr, String::from_utf8_lossy(&r.stdout));
+    let c = only_connection(&trace);
+    let read = &c.reads[3];
+    let (o, text) = ask_read_whole(&trace, read);
+    assert!(o.get("sent").is_none() && o.get("sender_last_write").is_none(), "{o}");
+    assert!(o["received"]["recording"].is_null(), "{o}");
+    let want = format!("{}; that program was not recorded", came_from(&c, read.offset));
+    assert_eq!(text.lines().last(), Some(want.as_str()), "the sentence is still the last line:\n{text}");
+    assert!(!text.contains("received from") && !text.contains("sent from"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A byte copied out of a text alone: it is the 7 of 107, which the text it was copied from says and nothing beside the byte does. The table that it was read
+/// from has the pair `07`, so a 7 taken for the whole number would be found there too, and would be wrong.
+#[test]
+fn explain_takes_a_digit_for_part_of_the_text_it_was_copied_from() {
+    let Some((trace, o, text)) = chase("digit") else { return };
+    names_the_number(&o, &text, ("107", "u32"), "tcpchase::main", source_line("rs/tcpchase.rs", "// DIGITTEXT"), Some("// DIGITFROM"));
+    assert_eq!(o["panics"][0]["operand"]["origin"]["last_write"]["found"], false, "{o}");
+    let _ = std::fs::remove_file(&trace);
 }

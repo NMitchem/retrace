@@ -26,14 +26,33 @@ pub mod conns;
 // one) could observe it briefly missing and fail with "No such file or directory". Instead,
 // copy it to a pid-unique path beside the original and sign the copy: two test processes can
 // never write the same path, so the race is eliminated by construction rather than narrowed.
-// The copy lives under `target/`, so `cargo clean` collects it and no caller's path
-// assumptions change. Signed once per process via OnceLock, since every caller in a process
-// wants the same signed copy.
+// The copy lives under `target/`, so no caller's path assumptions change. It is 14 MB and a gate
+// makes one per test process, so before a process makes its own it removes those of processes
+// that are gone (`remove_dead_copies`). Signed once per process via OnceLock, since every caller
+// in a process wants the same signed copy.
+/// Removes the signed copies of `binary` that test processes now gone left beside it: files named
+/// `<binary>-signed-<pid>` where no process has that number.
+pub fn remove_dead_copies(binary: &std::path::Path) {
+    let (Some(dir), Some(name)) = (binary.parent(), binary.file_name().and_then(|n| n.to_str())) else { return };
+    let prefix = format!("{name}-signed-");
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let n = e.file_name();
+        let Some(digits) = n.to_str().and_then(|n| n.strip_prefix(&prefix)) else { continue };
+        if !digits.bytes().all(|b| b.is_ascii_digit()) { continue; }
+        let Ok(pid) = digits.parse::<libc::pid_t>() else { continue };
+        // SAFETY: signal 0 sends nothing; it only asks whether there is such a process.
+        let gone = unsafe { libc::kill(pid, 0) } != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        // Another test process may remove the same file first.
+        if gone { let _ = std::fs::remove_file(e.path()); }
+    }
+}
+
 pub fn bin() -> &'static str {
     static SIGNED: OnceLock<String> = OnceLock::new();
     SIGNED.get_or_init(|| {
         let p = env!("CARGO_BIN_EXE_retrace");
         let ent = concat!(env!("CARGO_MANIFEST_DIR"), "/../../retrace.entitlements");
+        remove_dead_copies(std::path::Path::new(p));
         let copy = format!("{p}-signed-{}", std::process::id());
         std::fs::copy(p, &copy).unwrap_or_else(|e| panic!("copy {p} -> {copy}: {e}"));
         let out = Command::new("codesign")
@@ -180,6 +199,25 @@ fn run_bounded_at(dir: Option<&std::path::Path>, prog: &str, args: &[&str], env:
     run_bounded_full(dir, prog, args, env, secs, false)
 }
 
+/// What `explain` says on stderr of a sentence that it took back (`check::stands` in the CLI).
+pub const NOT_BORNE_OUT: &str = "a sentence that its step does not bear out";
+/// What it says of one that named a word of which more came along than went on, where nothing says that the word was one number (`Exec::ask_what_was_named`).
+pub const NAMES_MORE: &str = "a sentence that names more than went on";
+/// What it says of a line that it names for a value of which its step left more (`Exec::ask_what_it_left`).
+pub const LEFT_MORE: &str = "a sentence that its step left more than";
+/// Whether a test looks at those of `LEFT_MORE` itself.
+static LOOKED_AT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// What `run` gives, where the net may say `LEFT_MORE` of a right answer: it wants the cut on the line of the sum, and a sum of two `u8` is cut by the caller.
+#[allow(dead_code)]
+pub fn where_more_is_left<T>(run: impl FnOnce() -> T) -> T {
+    LOOKED_AT.store(true, Ordering::Relaxed);
+    let out = run();
+    LOOKED_AT.store(false, Ordering::Relaxed);
+    out
+}
+/// The variable that has a debug build of the CLI say them.
+pub const SENTENCES: &str = "RETRACE_DEBUG_SENTENCES";
+
 fn run_bounded_full(dir: Option<&std::path::Path>, prog: &str, args: &[&str], env: &[(&str, &str)], secs: u64, quiet_stdin: bool) -> Bounded {
     use std::os::unix::process::ExitStatusExt;
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -191,6 +229,9 @@ fn run_bounded_full(dir: Option<&std::path::Path>, prog: &str, args: &[&str], en
         .stdout(std::fs::File::create(&out_p).expect("create stdout file"))
         .stderr(std::fs::File::create(&err_p).expect("create stderr file"));
     for (k, v) in env { c.env(k, v); }
+    // A debugger here says which of `explain`'s sentences the step that it named does not bear out, and none may be so in any suite but where the test asks for them.
+    let debugs = prog == bin() && args.first() == Some(&"debug") && !env.iter().any(|(k, _)| *k == SENTENCES);
+    if debugs { c.env(SENTENCES, "1"); }
     if let Some(d) = dir { c.current_dir(d); }
     let mut child = c.spawn().unwrap_or_else(|e| panic!("spawn {prog}: {e}"));
     let mut code = None;
@@ -212,6 +253,8 @@ fn run_bounded_full(dir: Option<&std::path::Path>, prog: &str, args: &[&str], en
     };
     let stdout = read(&out_p);
     let stderr = String::from_utf8_lossy(&read(&err_p)).into_owned();
+    let mut faults = [NOT_BORNE_OUT, NAMES_MORE].into_iter().chain((!LOOKED_AT.load(Ordering::Relaxed)).then_some(LEFT_MORE));
+    if debugs { assert!(faults.all(|fault| !stderr.contains(fault)), "{args:?}\n{stderr}\n{}", String::from_utf8_lossy(&stdout)); }
     Bounded { code, stdout, stderr }
 }
 
@@ -391,4 +434,151 @@ pub fn assert_trace_reproducible(guest: &str) {
 /// debugger line contains — symbol names never contain spaces.
 pub fn strip_annot(line: &str) -> &str {
     line.split("  in ").next().unwrap_or(line)
+}
+
+/// M67: `explain` of `trace` under a budget of `steps` instructions, which a debug build takes from the environment: its lines. It must not fail,
+/// whatever is refused.
+pub fn explain_under(trace: &str, steps: u64) -> Vec<String> {
+    let r = run_bounded(bin(), &["debug", trace, "--script", "explain"], &[("RETRACE_EXPLAIN_STEPS", &steps.to_string())], 300);
+    assert_eq!(r.code, Some(0), "explain under {steps} instructions: {}\n{}", r.stderr, String::from_utf8_lossy(&r.stdout));
+    String::from_utf8_lossy(&r.stdout).lines().map(str::to_string).collect()
+}
+
+/// M67: where `explain` of `trace` starts to say a line holding `said`: a budget, of up to 100,000 instructions, under which it does not, and one
+/// no more than 128 above it under which it does. A search costs far more than that, so under either of them a search made next has nothing left.
+pub fn budgets_around(trace: &str, said: &str) -> (u64, u64) {
+    let says = |steps| explain_under(trace, steps).iter().any(|l| l.contains(said));
+    let (mut without, mut with) = (0, 100_000);
+    assert!(says(with), "explain never says `{said}`");
+    while with - without > 128 {
+        let middle = (without + with) / 2;
+        if says(middle) { with = middle; } else { without = middle; }
+    }
+    (without, with)
+}
+
+/// M67: the line that says why a chase stopped for its budget.
+pub const TOO_FAR_LINE: &str = "retrace:   could not follow it further: too far into the run (";
+
+/// What `explain` says once of the lines that are `near` and not `at`: those of instructions in optimised code.
+pub const NEAR: &str = "retrace:   near: this code is optimised, so the line can be a neighbouring statement's, or the call of a function that was inlined";
+
+/// A line of an `explain` with what optimised code loaded said as a number, as of a debug build, so that one row can read both: `the 4 bytes at 0x16fdfd0c (300 as one number)` is `300 (4 bytes at
+/// 0x16fdfd0c)` in a list and `300` after `computed from`, and a byte that can be a character `the byte 51 at 0x16fdfd0c`. The words themselves are held to by `what_optimised_code_loaded_is_what_the_memory_held`.
+pub fn memory_as_a_number(l: &str) -> String {
+    // The next sentence of the small gate's: `what the 4 bytes held (300 as one number) was computed from`.
+    if let Some((held, after)) = l.strip_prefix("retrace:   what the ").and_then(|l| l.split_once(" held (")?.1.split_once(" as one number)")) { return format!("retrace:   {}{after}", held.split(" or ").next().unwrap()); }
+    let list = l.starts_with("retrace:     the ");
+    let from = if list { Some("retrace:     ".len()) } else { l.find(" from the ").map(|i| i + " from ".len()) };
+    let Some(from) = from else { return l.to_string() };
+    let read = || {
+        let (place, rest) = l[from..].strip_prefix("the ")?.split_once(" (")?;
+        let (held, after) = rest.split_once(" as one number)")?;
+        let (bytes, at) = place.split_once(" at ")?;
+        let size: u32 = if bytes == "byte" { 1 } else { bytes.strip_suffix(" bytes")?.parse().ok()? };
+        let value = held.split_once(" or ").map_or(held.to_string(), |(first, other)| format!("{first} ({other} as {}{})", if other.starts_with('-') { 'i' } else { 'u' }, 8 * size));
+        let said = if size == 1 && value.parse().is_ok_and(|b: u8| b.is_ascii_alphanumeric()) { format!("the byte {value} at {at}") } else if list { format!("{value} ({size} byte{} at {at})", if size == 1 { "" } else { "s" }) } else { value };
+        Some(format!("{}{said}{after}", &l[..from]))
+    };
+    read().unwrap_or_else(|| l.to_string())
+}
+
+/// The JSON of an `explain` without the word that says the same of an input.
+pub fn without_as_one_number(v: &mut serde_json::Value) {
+    if let Some(o) = v.as_object_mut() { o.remove("as_one_number"); o.values_mut().for_each(without_as_one_number); }
+    if let Some(all) = v.as_array_mut() { all.iter_mut().for_each(without_as_one_number); }
+}
+
+/// The lines `text` of an `explain` as the rows that both builds share read them: `near FILE:LINE` is `at FILE:LINE`, and the line that says what `near` means is left out. That
+/// has to be there once where one of them is `near`, after the first, and else not. What the memory held is a number (`memory_as_a_number`).
+pub fn read_as_at(text: Vec<String>) -> Vec<String> { near_as_at(text).iter().map(|l| memory_as_a_number(l)).collect() }
+
+/// The same with what the memory held in its own words.
+pub fn near_as_at(text: Vec<String>) -> Vec<String> {
+    let place = |after: &str| after.split([' ', ',']).next().is_some_and(|word| word.trim_end_matches([':', ')']).rsplit_once(':').is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())));
+    let is_near = |l: &str| l.match_indices(" near ").any(|(i, near)| place(&l[i + near.len()..]));
+    let notes: Vec<usize> = (0..text.len()).filter(|&i| text[i] == NEAR).collect();
+    match text.iter().position(|l| is_near(l)) {
+        Some(first) => assert!(matches!(notes[..], [note] if note > first), "one line says what `near` is, after the first:\n{}", text.join("\n")),
+        None => assert!(notes.is_empty(), "nothing is `near`:\n{}", text.join("\n")),
+    }
+    let at = |l: String| {
+        let mut said = l.clone();
+        for (i, near) in l.match_indices(" near ").collect::<Vec<_>>().into_iter().rev() { if place(&l[i + near.len()..]) { said.replace_range(i..i + near.len(), " at "); } }
+        said
+    };
+    text.into_iter().filter(|l| l != NEAR).map(at).collect()
+}
+
+/// The lines of an `explain` of an optimised program that may say `at FILE:LINE`, by how they start, and what each line is of. None is of a calculation or of a cut, whose lines
+/// are `near` (Amendment 1, Amendment 2 point 1). A new one has to be named here. Beside these, a line that has ` last written by ` is let be: it says who stored the other bytes of
+/// a number, and how it starts varies (`the high byte was`, `the low 4 bytes were`).
+pub const MAY_SAY_AT: [(&str, &str); 5] = [
+    ("retrace:   last write: ", "a store of one field"),
+    ("retrace:     called from ", "a call"),
+    ("retrace:   in ", "the frame of a panic, and a call, the send (`in that recording: sent by`)"),
+    ("retrace:   copied by ", "a copy of a whole struct"),
+    ("retrace:   left is a value that the assert line itself stored", "the store of the assert's own line"),
+];
+
+/// That in the `explain` of `program` no line of a calculation or of a cut is said `at`, nor lacks `near` in the JSON, where the program is an optimised one (its name ends in `_o`).
+/// `text` is the lines as they were said, `json` the answer. And the line that says what `near` means stands where a line is `near`, and nowhere else.
+/// Two parts in C are built with `-O0`, and their lines are `at` in every program: `fields_kind.c`, and the copy of `cuts_c.c` whose functions' names end in 0 (the other copy is
+/// built with `-O2`). The text's lines of `cuts_c.c` don't name the function, so of them only the JSON is held to it.
+pub fn optimised_lines_are_near(program: &str, text: &[String], json: &serde_json::Value) {
+    if !program.ends_with("_o") { return; }
+    let name = |file: &str| file.trim_end_matches(|c: char| c == ':' || c.is_ascii_digit()).rsplit('/').next().unwrap_or("").to_string();
+    let notes = text.iter().filter(|l| *l == NEAR).count();
+    let place = |after: &str| after.split([' ', ',']).next().map(|word| word.trim_end_matches([':', ')'])).filter(|word| word.rsplit_once(':').is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))).is_some_and(|word| !["fields_kind.c", "cuts_c.c"].contains(&name(word).as_str()));
+    let near = |l: &String| *l != NEAR && l.match_indices(" near ").any(|(i, near)| l[i + near.len()..].split([' ', ',']).next().is_some_and(|word| word.trim_end_matches([':', ')']).rsplit_once(':').is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))));
+    assert_eq!(notes, usize::from(text.iter().any(near)), "{program}: the line that says what `near` is stands with a `near` line and only there:\n{}", text.join("\n"));
+    for l in text.iter().skip_while(|l| !l.starts_with("retrace:   left ")).filter(|l| l.starts_with("retrace:   ")) {
+        if l.contains(" last written by ") || MAY_SAY_AT.iter().any(|(start, _)| l.starts_with(start)) { continue; }
+        assert!(!l.match_indices(" at ").any(|(i, at)| place(&l[i + at.len()..])), "{program}: a line of optimised code is said `at`: {l}\n{}", text.join("\n"));
+    }
+    fn walk(v: &serde_json::Value, of_a_step: bool, found: &mut Vec<String>) {
+        match v {
+            serde_json::Value::Object(o) => {
+                let file = o.get("file").and_then(serde_json::Value::as_str);
+                let function = o.get("function").and_then(serde_json::Value::as_str).unwrap_or("");
+                let plain = file.is_some_and(|file| file.ends_with("/fields_kind.c") || file.ends_with("/cuts_c.c") && function.ends_with('0'));
+                if of_a_step && file.is_some() && !plain && o.get("near").and_then(serde_json::Value::as_bool) != Some(true) { found.push(v.to_string()); }
+                for (k, v) in o { walk(v, ["lines", "stopped_at", "computed", "read_at", "load", "cut_before_or_when"].contains(&k.as_str()), found); }
+            }
+            serde_json::Value::Array(a) => a.iter().for_each(|v| walk(v, of_a_step, found)),
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    walk(json, false, &mut found);
+    assert!(found.is_empty(), "{program}: lines of optimised code without `near` in the JSON: {found:?}");
+}
+
+/// Records `cf_walls mode` into `t`, which waits on a program that says nothing, and ends the recorder with `signal` once it waits. Returns what the program
+/// had printed.
+pub fn stopped_while_it_waits(t: &std::path::Path, mode: &str, signal: i32) -> String {
+    use std::io::{BufRead, Read};
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let mut c = Command::new(bin());
+    c.args(["record", "-o", t.to_str().unwrap(), retrace_guest::CF_WALLS, mode]).env_clear().stdout(Stdio::piped()).stderr(Stdio::null());
+    // A suite started with SIGINT ignored passes that on to its children.
+    // SAFETY: `signal` is async-signal-safe, and this runs in the child between fork and exec.
+    unsafe { c.pre_exec(|| { libc::signal(libc::SIGINT, libc::SIG_DFL); Ok(()) }) };
+    let mut child = c.spawn().expect("record");
+    let mut lines = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut printed = String::new();
+    while !printed.lines().any(|l| l.starts_with("port ")) {
+        assert_ne!(lines.read_line(&mut printed).expect("the program's output"), 0, "{mode}: it ended before it listened: {printed}");
+    }
+    let port: u16 = printed.lines().find_map(|l| l.strip_prefix("port ")).unwrap().parse().expect("a port");
+    // `wait_recv` needs somebody to connect and then say nothing.
+    let _silent = (mode == "wait_recv").then(|| std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect"));
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert!(child.try_wait().expect("wait").is_none(), "{mode}: the recorder did not wait");
+    // SAFETY: a signal to the child this test started.
+    unsafe { libc::kill(child.id() as i32, signal) };
+    child.wait().expect("wait");
+    lines.read_to_string(&mut printed).expect("the rest");
+    printed
 }

@@ -7,7 +7,7 @@
 mod util;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use util::cargo::{cargo_path, copy_fixture, LEDGER_BAD_STORE, LEDGER_MANIFEST};
+use util::cargo::{cargo_path, copy_fixture, GETTER_MANIFEST, LEDGER_BAD_STORE, LEDGER_MANIFEST};
 use util::Bounded;
 
 const BOUND: u64 = 300;
@@ -170,6 +170,164 @@ fn explain_past_its_bound_keeps_the_exit_status() {
     assert_eq!(r.code, Some(101), "stderr: {}", r.stderr);
     assert!(r.stderr.contains("no explanation within 0 s"), "{}", r.stderr);
     assert_eq!(recordings(dir).len(), 1);
+}
+
+/// A failing run whose `explain` never finishes, with its limit at `secs`: what it printed, and how long it went on by
+/// the clock after its recording was kept, which is where `explain` starts. The recording itself is left out of the
+/// time: at background priority the debug build takes half a minute to write it. `front` comes before `retrace` on the
+/// command line.
+#[allow(clippy::disallowed_methods)] // the row is about the user's time, so it reads the clock
+fn hung_explain(front: &[&str], secs: &str) -> Option<(Bounded, std::time::Duration)> {
+    let (exe, _) = ledger_binary()?;
+    let dir = scratch(&format!("ambient-hang-{secs}"));
+    let env = env_with(&[("RETRACE_DIR", dir.to_str().unwrap()), ("RETRACE_EXPLAIN_SECS", secs), ("RETRACE_DEBUG_EXPLAIN_HANG", "1")]);
+    let envr: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let mut a: Vec<&str> = front.to_vec();
+    a.extend([util::bin(), "test", exe.to_str().unwrap()]);
+    let over = std::sync::atomic::AtomicBool::new(false);
+    let (r, took) = std::thread::scope(|s| {
+        let kept = s.spawn(|| {
+            while !over.load(std::sync::atomic::Ordering::SeqCst) {
+                let named = |p: &PathBuf| p.file_name().is_some_and(|n| !n.to_string_lossy().starts_with('.'))
+                    && p.extension().is_some_and(|e| e == "retrace");
+                if recordings(&dir).iter().any(named) { return Some(std::time::Instant::now()); }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            None
+        });
+        let r = util::run_bounded(a[0], &a[1..], &envr, BOUND);
+        let end = std::time::Instant::now();
+        over.store(true, std::sync::atomic::Ordering::SeqCst);
+        let kept = kept.join().unwrap().unwrap_or_else(|| panic!("no recording was kept: {}", r.stderr));
+        (r, end.saturating_duration_since(kept))
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    println!("{took:?}\n{}", r.stderr);
+    Some((r, took))
+}
+
+/// A process at background priority has its short sleeps stretched about 20 times over, so a limit counted in
+/// sleeps does not hold there: 5 s of them came to minutes.
+#[test]
+fn explain_at_background_priority_still_ends_at_its_limit() {
+    let Some((r, took)) = hung_explain(&["/usr/sbin/taskpolicy", "-b"], "5") else { return };
+    assert_eq!(r.code, Some(101), "stderr: {}", r.stderr);
+    assert!(r.stderr.contains(&long_run_line(5, "tests::settling_four_hundred_leaves_the_rest")), "{}", r.stderr);
+    assert!(took < std::time::Duration::from_secs(20), "{took:?}: {}", r.stderr);
+    // The limit is at 5 s, when the line about looking would come: it is not said of a wait that is over.
+    assert_eq!(lines_of(&r.stderr, "retrace: looking for "), 0, "{}", r.stderr);
+}
+
+/// The line at the limit for a run of several tests, up to the recording's path.
+fn long_run_line(secs: u64, test: &str) -> String {
+    format!("retrace: no explanation within {secs} s: this run is long, so run one failing test by itself ({test}), or ask retrace debug ")
+}
+
+/// Whether a process whose command line has `needle` is running.
+fn running_with(needle: &str) -> bool {
+    let o = std::process::Command::new("pgrep").args(["-f", needle]).output().expect("run pgrep");
+    !o.stdout.is_empty()
+}
+
+/// An `explain` ended at its limit leaves none of the `dsymutil` output it was making.
+#[test]
+fn explain_at_its_limit_leaves_no_file() {
+    let Some((exe, _)) = ledger_binary() else { return };
+    let (dir, tmp) = (scratch("ambient-nofile"), scratch("ambient-nofile-tmp"));
+    let r = retrace_test(exe.to_str().unwrap(), &[], &[("RETRACE_DIR", dir.to_str().unwrap()), ("TMPDIR", tmp.to_str().unwrap()),
+        ("RETRACE_EXPLAIN_SECS", "3"), ("RETRACE_DEBUG_EXPLAIN_HANG", "1")]);
+    assert!(r.stderr.contains("no explanation within 3 s"), "{}", r.stderr);
+    let left: Vec<PathBuf> = recordings(&tmp);
+    assert!(left.is_empty(), "{left:?}");
+    let _ = (std::fs::remove_dir_all(&dir), std::fs::remove_dir_all(&tmp));
+}
+
+/// ^C while `explain` works: it is in a process group of its own, so the runner passes the signal on, and ends by it
+/// once nothing of the explanation is left.
+#[test]
+#[allow(clippy::disallowed_methods)] // the wait is bounded by the clock
+fn an_interrupt_while_explain_works_leaves_nothing_running() {
+    use std::os::unix::process::ExitStatusExt;
+    let Some((exe, _)) = ledger_binary() else { return };
+    let (dir, tmp) = (scratch("ambient-sigint"), scratch("ambient-sigint-tmp"));
+    let env = env_with(&[("RETRACE_DIR", dir.to_str().unwrap()), ("TMPDIR", tmp.to_str().unwrap()), ("RETRACE_DEBUG_EXPLAIN_HANG", "1")]);
+    let mut run = std::process::Command::new(util::bin()).arg("test").arg(exe).env_clear().envs(env)
+        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+    // The explaining process is the one that debugs a recording of this directory.
+    let explaining = format!("debug {}", dir.display());
+    let start = std::time::Instant::now();
+    while !running_with(&explaining) {
+        assert!(start.elapsed().as_secs() < BOUND && run.try_wait().unwrap().is_none(), "explain never started");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    // SAFETY: kill(2) of the runner this row started, not of its group.
+    unsafe { libc::kill(run.id() as i32, libc::SIGINT); }
+    let status = run.wait().unwrap();
+    let left = running_with(dir.to_str().unwrap());
+    // Whatever the row's run left goes, so that a failure leaves nothing running.
+    let _ = std::process::Command::new("pkill").args(["-9", "-f", dir.to_str().unwrap()]).status();
+    assert_eq!(status.signal(), Some(libc::SIGINT), "{status:?}");
+    assert!(!left, "explain is still running");
+    assert_eq!(recordings(&tmp), Vec::<PathBuf>::new());
+    let _ = (std::fs::remove_dir_all(&dir), std::fs::remove_dir_all(&tmp));
+}
+
+/// An `explain` that has run for 5 s says what it is doing, once, and how long it may take.
+#[test]
+fn a_long_explain_says_that_it_is_working() {
+    let Some((r, _)) = hung_explain(&[], "9") else { return };
+    let at = |needle: &str| r.stderr.lines().position(|l| l.starts_with(needle)).unwrap_or_else(|| panic!("no `{needle}`:\n{}", r.stderr));
+    let said = at("retrace: looking for the line that wrote the value (at most 9 s); RETRACE_EXPLAIN_SECS changes that");
+    assert!(said < at("retrace: no explanation within 9 s: "), "{}", r.stderr);
+    assert_eq!(lines_of(&r.stderr, "retrace: looking for "), 1, "{}", r.stderr);
+}
+
+/// The getter fixture's test `getter_fails` made to write one value 1,638,400 times and then fail on it: `explain` prints the
+/// panic and the operand at once, and its search for the last write, which steps through all of those writes, takes much
+/// longer. A write to stdout after the loop, a system call that libtest's capture does not catch, keeps the panic's own window
+/// short, so that its lines come early. The test binary, or `None` (announced) without cargo or lldb.
+fn long_chase_binary() -> Option<PathBuf> {
+    let Some(cargo) = cargo_path().filter(|_| Path::new("/usr/bin/lldb").exists()) else {
+        util::announce("SKIPPED: ambient_e2e out_of_time_prints_what_was_found needs cargo and lldb. This gate did NOT run.");
+        return None;
+    };
+    let dir = copy_fixture(GETTER_MANIFEST, "ambient-long-chase");
+    let lib = dir.join("src/lib.rs");
+    let src = std::fs::read_to_string(&lib).unwrap();
+    let edited = src.replace("        assert_eq!(acct.balance(), 100);", "        let mut total = 0u64;\n        \
+        unsafe { std::arch::asm!(\"2:\", \"str {i}, [{p}]\", \"add {i}, {i}, #1\", \"cmp {i}, #400, lsl #12\", \"b.lo 2b\", i = inout(reg) 0u64 => _, p = in(reg) &mut total) };\n        \
+        let _ = std::io::Write::write_all(&mut std::io::stdout(), b\"written\\n\");\n        assert_eq!(total, 100);");
+    assert_ne!(src, edited, "the fixture's text moved");
+    std::fs::write(&lib, edited).unwrap();
+    let mut env: Vec<(String, String)> = env_with(&[]);
+    for k in ["CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"] {
+        if let Ok(v) = std::env::var(k) { env.push((k.into(), v)); }
+    }
+    let envr: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let r = util::run_bounded(&cargo, &["test", "--offline", "--lib", "--no-run", "--message-format=json", "--manifest-path",
+        dir.join("Cargo.toml").to_str().unwrap(), "--target-dir", dir.join("target").to_str().unwrap()], &envr, 600);
+    assert_eq!(r.code, Some(0), "building the getter fixture: {}", r.stderr);
+    Some(String::from_utf8_lossy(&r.stdout).lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find_map(|v| v["executable"].as_str().map(PathBuf::from))
+        .expect("the getter's unit-test executable in cargo's JSON"))
+}
+
+/// The deadline is set between `explain`'s first lines and its end, measured on a busy machine (load 7) with the debug build
+/// at 6 s and 74 s.
+#[test]
+fn out_of_time_prints_what_was_found() {
+    let Some(exe) = long_chase_binary() else { return };
+    let dir = scratch("ambient-out-of-time");
+    let r = retrace_test(exe.to_str().unwrap(), &["getter_fails"], &[("RETRACE_DIR", dir.to_str().unwrap()), ("RETRACE_EXPLAIN_SECS", "25")]);
+    println!("{}", r.stderr);
+    assert_eq!(r.code, Some(101), "stderr: {}", r.stderr);
+    let at = |needle: &str| r.stderr.lines().position(|l| l.starts_with(needle)).unwrap_or_else(|| panic!("no `{needle}` line:\n{}", r.stderr));
+    let out_of_time = at("retrace: no explanation within 25 s: ask retrace debug ");
+    for l in ["retrace: ended: exited with 101", "retrace: panic on thread ", "retrace:   left: 1638399", "retrace:   in getter::tests::getter_fails at ", "retrace:   left is an integer at "] {
+        assert!(at(l) < out_of_time, "`{l}` comes first:\n{}", r.stderr);
+    }
+    assert!(!r.stderr.contains("retrace:   last write: "), "the deadline fell before the end, or this case is no longer long:\n{}", r.stderr);
+    assert!(!r.stderr.contains("retrace:   ask: "), "{}", r.stderr);
 }
 
 #[test]

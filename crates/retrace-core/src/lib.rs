@@ -2768,6 +2768,9 @@ impl ReplaySession {
         }
     }
 
+    /// At the end of a recording whose recorder was stopped while the program waited on another program: every record is consumed and nothing can run.
+    pub fn at_stopped_end(&self) -> bool { self.idx >= self.events.len() && !trace_complete(&self.events) && self.b.stopped_while_waiting() }
+
     /// Whether a stop replay cannot continue past is the end of a recording without an ending, and which end:
     /// `(Some(wall), _)` when replay met a wall itself, `(None, at)` with the landmark and pc when the recording
     /// simply stops. Anywhere else it is the divergence, with a wall's marker made readable.
@@ -2779,6 +2782,9 @@ impl ReplaySession {
         let at_end = self.idx >= self.events.len()
             || (wall.is_some() && self.idx + 1 == self.events.len());
         if at_end && !trace_complete(&self.events) {
+            // A recorder stopped while the program waited on another program: replay, which has nobody to wait for, calls that a deadlock. It is where the
+            // recording stops, like any other cut.
+            let wall = wall.filter(|_| !self.b.stopped_while_waiting());
             let at = match &wall {
                 Some(u) => u.what.clone(),
                 None => format!("landmark {} (pc {:#x})", d.landmark, d.pc),
@@ -3127,7 +3133,11 @@ impl ReplaySession {
             if wake_thread.is_some() && self.b.take_replay_wake().is_some() {
                 return Err(self.wake_left_over());
             }
-            return Err(Divergence { landmark: self.idx, pc: self.b.position(), detail: u.marked() });
+            // Where a recorder was stopped while the program waited on another program, the last landmark itself is whole: the position after it is one the debugger
+            // can stand at, step windows from and search back from. The next `advance` meets the stop and ends there.
+            if !self.at_stopped_end() {
+                return Err(Divergence { landmark: self.idx, pc: self.b.position(), detail: u.marked() });
+            }
         }
         if let Some(recorded) = wake_thread {
             // M66, the tenth thread-identity site (CLAUDE.md, symmetry rule 3): a wake is consumed here and not in an arm of `advance`,
@@ -5516,7 +5526,7 @@ pub struct SessionCheckpoint {
 }
 
 impl SessionCheckpoint {
-    fn approx_bytes(&self) -> usize { self.box_state.mem.iter().map(|r| r.bytes.len()).sum() }
+    pub fn approx_bytes(&self) -> usize { self.box_state.mem.iter().map(|r| r.bytes.len()).sum() }
 }
 
 /// A session-scoped, single-trace cache of `SessionCheckpoint`s keyed by trace-execution-order
@@ -5544,6 +5554,15 @@ impl CheckpointCache {
                           byte_budget, used_bytes: 0, cost_gate_steps, total_single_steps: 0,
                           window_lens: std::collections::BTreeMap::new(), window_probe_steps: 0,
                           seeks: 0, trace: None }
+    }
+
+    /// M67: a cache for the recording at `trace_path` that is already decoded, so that a debugger holding several
+    /// recordings of one run, or one recording twice, decodes each file once. `trace_path` is the path `decoded` and
+    /// `checkpointed_seek` will be asked for, as the single-trace check compares it.
+    pub fn for_trace(trace_path: &Path, trace: DecodedTrace, byte_budget: usize, cost_gate_steps: u64) -> Self {
+        let mut cache = Self::new(byte_budget, cost_gate_steps);
+        cache.trace = Some((trace_path.to_path_buf(), trace));
+        cache
     }
 
     /// M40: the decoded trace this cache serves, decoding it on first use. The cache is
@@ -5607,7 +5626,7 @@ impl CheckpointCache {
 
     /// Record `steps_paid` toward the running total, and — only if it clears the cost gate — store
     /// `checkpoint` at `(n, k)`, evicting least-recently-used entries first while over budget.
-    fn record_and_maybe_insert(&mut self, n: usize, k: u64, steps_paid: u64, checkpoint: Rc<SessionCheckpoint>) {
+    pub fn record_and_maybe_insert(&mut self, n: usize, k: u64, steps_paid: u64, checkpoint: Rc<SessionCheckpoint>) {
         self.total_single_steps += steps_paid;
         if steps_paid < self.cost_gate_steps { return; }
         let bytes = checkpoint.approx_bytes();

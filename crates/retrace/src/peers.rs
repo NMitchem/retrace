@@ -6,10 +6,10 @@
 
 use std::path::{Path, PathBuf};
 
-use retrace_core::{canon_addr, DecodedTrace};
-use retrace_trace::{AcceptFrom, ConnAddrs, ConnectVerdict, Event, NetNote};
+use retrace_core::canon_addr;
+use retrace_trace::ConnAddrs;
 
-use crate::streams::StreamIndex;
+use crate::recordings::Shared;
 
 /// The recordings of a run that hold the other end of a connection, for one byte of it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -92,19 +92,17 @@ fn run_recordings(trace: &Path) -> Vec<PathBuf> {
 fn is_recording(path: &Path) -> bool { matches!(retrace_trace::Reader::host(path), Ok(Some(_))) }
 
 /// Whether the recording at `path` noted a connection that is the other end of `ours`. A file that is not a recording, and a recording that
-/// cannot be read, is not one.
-fn holds(path: &Path, ours: &ConnAddrs) -> bool {
+/// cannot be read, is not one. The connections a recording noted are read from it once per command, whoever asks.
+fn holds(run: &Shared, path: &Path, ours: &ConnAddrs) -> bool {
     if !is_recording(path) { return false; }
-    let Ok(t) = DecodedTrace::load(path) else { return false };
-    t.events().iter().any(|e| matches!(e,
-        Event::Syscall { net: Some(NetNote::Accepted(AcceptFrom::Outside { conn }) | NetNote::Connect(ConnectVerdict::Outside { conn })), .. }
-            if mirrors(ours, conn)))
+    let noted = run.borrow_mut().connections(path);
+    noted.iter().any(|theirs| mirrors(ours, theirs))
 }
 
 /// The recordings of the run, other than `trace` itself, that noted a connection which is the other end of `conn`: those that hold it by
 /// its addresses, whether or not they sent anything on it.
-fn holders(trace: &Path, conn: &ConnAddrs) -> Vec<PathBuf> {
-    run_recordings(trace).into_iter().filter(|p| holds(p, conn)).collect()
+fn holders(run: &Shared, trace: &Path, conn: &ConnAddrs) -> Vec<PathBuf> {
+    run_recordings(trace).into_iter().filter(|p| holds(run, p, conn)).collect()
 }
 
 /// The recording of the run that sent the byte at `offset` of the direction named by `dir_sent_by_peer` (true: what the other program sent,
@@ -115,16 +113,18 @@ fn holders(trace: &Path, conn: &ConnAddrs) -> Vec<PathBuf> {
 /// one of the program's, and a port reused within a run, or a recording that was copied from another run, can hold them without the byte.
 /// Each recording that holds the mirror is replayed for its own stream index, which keeps those whose calls in that direction covered the
 /// offset. None left is `NotRecorded`, one is the answer and several are all named. A candidate that does not replay is named on stderr and
-/// left out. A caller holds no VM of its own while this runs: it replays the candidates, and a process holds one.
-pub fn find_peer(trace: &Path, conn: &ConnAddrs, offset: u64, dir_sent_by_peer: bool) -> Result<PeerLookup, String> {
+/// left out. A caller holds no VM of its own while this runs: it replays the candidates, and a process holds one. Each recording is decoded
+/// and replayed once per command, however often this is asked: `run` holds what was learned, and a candidate that failed is not tried again.
+pub fn find_peer(run: &Shared, trace: &Path, conn: &ConnAddrs, offset: u64, dir_sent_by_peer: bool) -> Result<PeerLookup, String> {
     if !nameable(conn) { return Ok(PeerLookup::NotRecorded); }
     let mut carried = Vec::new();
-    for p in holders(trace, conn) {
+    for p in holders(run, trace, conn) {
         // A recording of the run that does not replay (a copy that was edited, one from another build) cannot say what it carried. The
         // others still can, so it is named in one line and left out, not the end of the search.
-        match StreamIndex::of_recording(&p) {
+        let index = run.borrow_mut().index(&p);
+        match index {
             Ok(index) => if index.outside_carried(dir_sent_by_peer, offset, |theirs| mirrors(conn, theirs)) { carried.push(p); },
-            Err(e) => eprintln!("retrace: left out of the search for the other program's recording, because it does not replay: {e}"),
+            Err(e) => eprintln!("retrace: left out of the search for the other program's recording, because it does not replay: {}: {e}", p.display()),
         }
     }
     Ok(match carried.len() {
@@ -137,6 +137,8 @@ pub fn find_peer(trace: &Path, conn: &ConnAddrs, offset: u64, dir_sent_by_peer: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::recordings::Recordings;
+    use retrace_trace::{AcceptFrom, ConnectVerdict, Event, NetNote};
 
     fn v4(port: u16, last: u8) -> Vec<u8> {
         let mut v = vec![16, 2, (port >> 8) as u8, port as u8, 127, 0, 0, last];
@@ -188,7 +190,7 @@ mod tests {
         assert!(!mirrors(&conn(vec![], vec![]), &conn(vec![], vec![])));
         assert!(nameable(&named));
         // And it never reaches the directory: nothing is read for a connection that cannot be named.
-        assert_eq!(find_peer(Path::new("/nonexistent/t.retrace"), &no_peer, 0, true), Ok(PeerLookup::NotRecorded));
+        assert_eq!(find_peer(&Recordings::shared(), Path::new("/nonexistent/t.retrace"), &no_peer, 0, true), Ok(PeerLookup::NotRecorded));
     }
 
     #[test]
@@ -264,15 +266,17 @@ mod tests {
         recording_with(&d.join("t.child-1.retrace"), vec![NetNote::Connect(ConnectVerdict::Outside { conn: theirs.clone() })]);
         recording_with(&d.join("t.child-2.retrace"), vec![NetNote::Accepted(AcceptFrom::Outside { conn: conn(v4(7000, 1), v4(7001, 1)) })]);
         let from = d.join("t.retrace");
-        assert_eq!(holders(&from, &ours), [d.join("t.child-1.retrace")]);
+        let run = Recordings::shared();
+        assert_eq!(holders(&run, &from, &ours), [d.join("t.child-1.retrace")]);
         // Asked from the child that holds `theirs`, the same connection has no mirror anywhere: the root holds none, and the other child's pair is
         // another connection.
-        assert_eq!(holders(&d.join("t.child-1.retrace"), &theirs), Vec::<PathBuf>::new());
-        // An accept noted for the same pair is as good as a connect.
+        assert_eq!(holders(&run, &d.join("t.child-1.retrace"), &theirs), Vec::<PathBuf>::new());
+        // An accept noted for the same pair is as good as a connect. A command that has read a recording keeps what it read, so this is
+        // a new command's view of the directory.
         recording_with(&d.join("t.child-2.retrace"), vec![NetNote::Accepted(AcceptFrom::Outside { conn: theirs.clone() })]);
-        assert_eq!(holders(&from, &ours), [d.join("t.child-1.retrace"), d.join("t.child-2.retrace")]);
+        assert_eq!(holders(&Recordings::shared(), &from, &ours), [d.join("t.child-1.retrace"), d.join("t.child-2.retrace")]);
         // A connection that cannot be named has no holder, and no directory is read for it.
-        assert_eq!(find_peer(&from, &conn(v4(5000, 1), vec![]), 0, true), Ok(PeerLookup::NotRecorded));
+        assert_eq!(find_peer(&run, &from, &conn(v4(5000, 1), vec![]), 0, true), Ok(PeerLookup::NotRecorded));
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -294,8 +298,13 @@ mod tests {
         std::fs::write(d.join("prog.child-3.retrace"), b"").unwrap();
         let from = d.join("prog.retrace");
         let decodes = retrace_trace::decode_count();
-        assert_eq!(holders(&from, &ours), [d.join("prog.child-1.retrace")]);
+        let run = Recordings::shared();
+        assert_eq!(holders(&run, &from, &ours), [d.join("prog.child-1.retrace")]);
         assert_eq!(retrace_trace::decode_count() - decodes, 1, "only the one recording was decoded");
+        assert_eq!(run.borrow().work(), (1, 0), "and none was indexed");
+        // Asked again, in the same command, nothing is read again.
+        assert_eq!(holders(&run, &from, &ours), [d.join("prog.child-1.retrace")]);
+        assert_eq!(retrace_trace::decode_count() - decodes, 1, "a second question decoded nothing");
         assert!(is_recording(&d.join("prog.child-1.retrace")));
         for not in ["prog", "prog.child-2.retrace", "prog.child-3.retrace"] { assert!(!is_recording(&d.join(not)), "{not}"); }
         let _ = std::fs::remove_dir_all(&d);

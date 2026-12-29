@@ -5,7 +5,7 @@ fn fee_for(amount: i64) -> i64 {
     if amount < FREE_LIMIT {
         0
     } else {
-        1
+        1 // ONEFEE
     }
 }
 

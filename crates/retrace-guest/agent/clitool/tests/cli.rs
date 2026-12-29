@@ -203,3 +203,60 @@ fn expects_exit2() {
     let o = tool().arg("exit2").output().unwrap();
     assert_eq!(o.status.code(), Some(2));
 }
+
+/// The test fails while its server (`clitool serve`, which has started a program of its own) still runs: std's `Child`
+/// does not stop a process when it is dropped. The server says `serving`; the test wants `served`. `CLITOOL_SPINS` here is how long the two run natively: a few seconds.
+#[test]
+#[allow(clippy::zombie_processes)]
+fn leftserver() {
+    let mut c = tool().arg("serve").env("CLITOOL_SPINS", "3000000").stdin(Stdio::null()).stdout(Stdio::piped())
+        .stderr(Stdio::null()).spawn().unwrap();
+    let mut first = String::new();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(c.stdout.take().unwrap()), &mut first).unwrap();
+    assert_eq!(first, "served\n");
+}
+
+/// Starts a child whose recorder dies before it records (`RETRACE_DEBUG_PANIC`, retrace's own bug control, which the
+/// child itself ignores) and does not collect it. The read ends when the child's process has closed its stdout.
+#[test]
+#[allow(clippy::zombie_processes)]
+fn recorderdies() {
+    let mut c = tool().arg("ok").env("RETRACE_DEBUG_PANIC", "1").stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    let mut s = Vec::new();
+    std::io::Read::read_to_end(&mut c.stdout.take().unwrap(), &mut s).unwrap();
+    // The pipe closes a moment before the process has ended; `stat` calls take real time under recording.
+    for _ in 0..20000 { let _ = std::fs::metadata("/"); }
+}
+
+/// A child retrace cannot record (`clitool bind`) beside one that is still running (`clitool spin`): the run falls back
+/// while a child recorder is at work.
+#[test]
+#[allow(clippy::zombie_processes)]
+fn wallbeside() {
+    let mut c = tool().arg("spin").env("CLITOOL_SPINS", "3000000").stdin(Stdio::null()).stdout(Stdio::piped())
+        .stderr(Stdio::null()).spawn().unwrap();
+    let mut first = String::new();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(c.stdout.take().unwrap()), &mut first).unwrap();
+    let o = tool().arg("bind").output().unwrap();
+    assert!(o.status.success());
+}
+
+/// Fails at once beside a child whose recorder has not made its file yet (`RETRACE_DEBUG_CHILD_STALL`, retrace's own
+/// control, which the child itself ignores and which holds its recorder there).
+#[test]
+#[allow(clippy::zombie_processes)]
+fn leftstalled() {
+    let _c = tool().arg("ok").env("RETRACE_DEBUG_CHILD_STALL", "1").stdin(Stdio::null()).stdout(Stdio::null())
+        .stderr(Stdio::null()).spawn().unwrap();
+    panic!("leftstalled");
+}
+
+/// The same with the child killed and collected before the test fails, as a guard that stops its server does.
+#[test]
+fn killstalled() {
+    let mut c = tool().arg("ok").env("RETRACE_DEBUG_CHILD_STALL", "1").stdin(Stdio::null()).stdout(Stdio::null())
+        .stderr(Stdio::null()).spawn().unwrap();
+    c.kill().unwrap();
+    c.wait().unwrap();
+    panic!("killstalled");
+}

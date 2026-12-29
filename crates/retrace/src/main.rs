@@ -2,15 +2,22 @@ use std::path::{Path, PathBuf};
 use std::process::exit;
 
 mod a64;
+mod bits;
 mod cargo_layout;
+mod cast;
+mod check;
 mod childrec;
 mod childsum;
+mod cuts;
 mod debug;
 mod demangle;
 mod ending;
 mod explain;
 mod json;
+mod made;
+mod parsed;
 mod peers;
+mod recordings;
 mod rsp;
 mod gdbserver;
 mod image;
@@ -18,7 +25,11 @@ mod source;
 mod streams;
 mod tool;
 mod runner;
+mod slice;
+#[cfg_attr(not(test), allow(dead_code))] // Not every field is asked yet.
+mod slots;
 mod unwind;
+mod whole;
 mod lldbcmd;
 
 /// Where the bug banner sends a report.
@@ -27,6 +38,9 @@ const USAGE: &str = "usage: retrace <record [-o <trace>] <program> [<args>...] |
                      | lldb <trace> [--exe <path>] [-- <lldb args>...] | debug <trace> [--json] [--script '...'] \
                      | gdbserver <trace> [--port <n>] [--exe <path>]>";
 const RECORD_USAGE: &str = "usage: retrace record [-o <trace>] <program> [<args>...]";
+/// How long after its caller's limit a `debug` that `retrace test` started ends itself: the caller speaks first.
+const ALARM_AFTER_SECS: u32 = 5;
+
 /// The text of `--help`, and of `retrace` with no command.
 fn help() -> String {
     format!("usage: retrace <command>
@@ -494,6 +508,11 @@ fn record(a: &[String]) -> i32 {
     }
     #[cfg(debug_assertions)]
     let forced_err = debug_failure.as_deref() == Some("err");
+    // The control for a child that is ended before its recorder has made its file; debug builds only, as above.
+    #[cfg(debug_assertions)]
+    if r.child && std::env::var_os("RETRACE_DEBUG_CHILD_STALL").is_some() {
+        std::thread::sleep(std::time::Duration::from_secs(600));
+    }
     #[cfg(not(debug_assertions))]
     let forced_err = false;
     // M63b: the program's own child binaries are recorded beside it, under the directory of its cargo target (or
@@ -522,7 +541,12 @@ fn record(a: &[String]) -> i32 {
             let code = finish(s.fall_throughs, &s.outcome, quiet);
             // M63b: read the children's statuses, keep their traces (unless this recording is itself a partial)
             // and say which were not fully recorded.
-            let gaps = childrec::finish_children(&abs_out, &s.children);
+            let gaps = childrec::finish_children(&abs_out, &s.children, childrec::End {
+                // Only the run's own recorder has the variable: it is not the program's, so no child recorder gets it.
+                runner: std::env::var("RETRACE_RUNNER").ok().and_then(|p| p.parse().ok()),
+                program_ended: matches!(s.outcome, retrace_core::Outcome::Exit { .. } | retrace_core::Outcome::Crash { .. }
+                    | retrace_core::Outcome::Signal { .. }),
+            });
             if !quiet { for g in &gaps { say(&g.line()); } }
             let skipped = s.unrecorded.iter().filter(|u| u.2 == "skipped").count();
             if r.child { childrec::exit_like(&s.outcome, r.status.as_deref(), &gaps) }
@@ -531,7 +555,10 @@ fn record(a: &[String]) -> i32 {
                 retrace_core::Outcome::Crash { .. } | retrace_core::Outcome::Signal { .. } => runner::libtest_failures(&s.stdout),
                 _ => Vec::new(),
             };
-            if let Some(f) = r.status.as_deref() { write_status(f, &s.outcome, &gaps, skipped, &failed); }
+            if let Some(f) = r.status.as_deref() {
+                let ran = if failed.is_empty() { 0 } else { runner::libtest_ran(&s.stdout) };
+                write_status(f, &s.outcome, &gaps, skipped, &failed, ran);
+            }
             if !named { say(&format!("retrace: saved the recording to {out}")); }
             code
         }
@@ -540,7 +567,10 @@ fn record(a: &[String]) -> i32 {
             bail("", &format!("retrace failed before the program started: {e}"))
         }
         // A child recorder's own lines stay off the child's stderr; the status carries what matters.
-        Err(_) if r.child => 2,
+        Err(e) if r.child => {
+            if let Some(f) = r.status.as_deref() { write_status_text(f, &childrec::failed_status(&e)); }
+            2
+        }
         Err(e) => bad_input(&format!("cannot write the trace {out}: {e}")),
     }
 }
@@ -549,7 +579,7 @@ fn record(a: &[String]) -> i32 {
 /// `kind` (exit, crash, signal, wall, stall or incomplete), `code` for an exit, `signal` for a crash or a
 /// signal, and `line`, retrace's own closing line or empty. It is the only input of `retrace test`'s
 /// supervisor, so its keys and kind strings are a contract.
-fn status_json(outcome: &retrace_core::Outcome, gaps: &[childrec::Gap], skipped: usize, failed: &[String]) -> String {
+fn status_json(outcome: &retrace_core::Outcome, gaps: &[childrec::Gap], skipped: usize, failed: &[String], tests_ran: u64) -> String {
     use json::J;
     use retrace_core::Outcome;
     let mut o: Vec<(&'static str, J)> = Vec::new();
@@ -579,13 +609,14 @@ fn status_json(outcome: &retrace_core::Outcome, gaps: &[childrec::Gap], skipped:
     // M63c: the children a count-only recording ran natively, and libtest's failing tests; absent when empty.
     if skipped > 0 { o.push(("children_skipped", J::UInt(skipped as u64))); }
     if !failed.is_empty() { o.push(("failed_tests", J::Arr(failed.iter().map(|t| J::Str(t.clone())).collect()))); }
+    if tests_ran > 0 { o.push(("tests_ran", J::UInt(tests_ran))); }
     J::Obj(o).render()
 }
 
 /// Write the status file whole or not at all: to `<file>.tmp`, then a rename. A failure is retrace's own
 /// line on stderr and changes nothing else about the recording.
-fn write_status(file: &str, outcome: &retrace_core::Outcome, gaps: &[childrec::Gap], skipped: usize, failed: &[String]) {
-    write_status_text(file, &status_json(outcome, gaps, skipped, failed));
+fn write_status(file: &str, outcome: &retrace_core::Outcome, gaps: &[childrec::Gap], skipped: usize, failed: &[String], ran: u64) {
+    write_status_text(file, &status_json(outcome, gaps, skipped, failed, ran));
 }
 
 /// `write_status` for a status object already rendered (a child recorder's `kind: native`).
@@ -604,10 +635,10 @@ fn replay(a: &[String]) -> i32 {
     if let Err(code) = host_pin(trace) { return code; }
     match retrace_core::replay_opts(Path::new(trace), Some(Box::new(LiveOutput::default()))) {
         Ok(mut r) => {
-            // M66 (D9): the incomplete line of a process its parent killed says so, in place of `landmark <n> (pc <hex>)`.
+            // M66 (D9): the incomplete line of a process its parent killed, or neither killed nor collected, says so, in place of `landmark <n> (pc <hex>)`.
             // `ending::ended_with` decides, as it does for `debug` and the gdbserver.
-            if let Some(killed) = ending::replay_killed_at(Path::new(trace), &r.outcome) {
-                r.outcome = retrace_core::Outcome::Incomplete(killed);
+            if let Some(at) = ending::replay_by_parent(Path::new(trace), &r.outcome) {
+                r.outcome = retrace_core::Outcome::Incomplete(at);
             }
             finish(r.fall_throughs, &r.outcome, false)
         }
@@ -663,6 +694,14 @@ fn debug_cmd(a: &[String]) -> i32 {
             other => return unknown(other),
         }
     }
+    // Marked here, so that what this command starts later knows how much of its caller's limit is left.
+    tool::since_start();
+    // Started by `retrace test`, whose limit ends this process and what it started. A runner killed with its group keeps
+    // no limit, so this ends itself a little after it; a command typed by hand has none.
+    if let Some(limit) = std::env::var("RETRACE_EXPLAIN_LIMIT").ok().and_then(|v| v.parse::<u32>().ok()) {
+        // SAFETY: alarm(2); SIGALRM keeps its default, which ends the process.
+        unsafe { libc::alarm(limit.saturating_add(ALARM_AFTER_SECS)); }
+    }
     if let Err(e) = check_recording(trace) { return bad_input(&e); }
     if let Err(code) = vm_preflight() { return code; }
     if let Err(code) = host_pin(trace) { return code; }
@@ -672,6 +711,13 @@ fn debug_cmd(a: &[String]) -> i32 {
         // What a hung `dsymutil` leaves: a `retrace-dsym-` directory in this process's TMPDIR.
         let _ = std::fs::create_dir_all(std::env::temp_dir().join("retrace-dsym-hang"));
         std::thread::sleep(std::time::Duration::from_secs(n));
+    }
+    // The control for an `explain` that runs past its limit, under `retrace test`; debug builds only, as above.
+    #[cfg(debug_assertions)]
+    if script == "explain" && std::env::var_os("RETRACE_DEBUG_EXPLAIN_HANG").is_some() {
+        // What a `dsymutil` at work leaves behind a killed `explain`.
+        let _ = std::fs::create_dir_all(std::env::temp_dir().join("retrace-dsym-hang"));
+        std::thread::sleep(std::time::Duration::from_secs(600));
     }
     let mode = if json { debug::Mode::Json } else { debug::Mode::Text };
     match debug::run_script_mode(Path::new(trace), script, mode, &mut std::io::stdout()) {
@@ -767,10 +813,10 @@ mod record_args_tests {
         assert!(record_wants_help(&v(&["retrace", "record", "--count-children", "--help"])));
         let out = retrace_core::Outcome::Exit { code: 101 };
         let failed = vec!["a".to_string(), "b\"c".to_string()];
-        assert_eq!(status_json(&out, &[], 2, &failed), r#"{"kind":"exit","code":101,"line":"","children_skipped":2,"failed_tests":["a","b\"c"]}"#);
-        assert_eq!(status_json(&out, &[], 0, &[]), r#"{"kind":"exit","code":101,"line":""}"#);
+        assert_eq!(status_json(&out, &[], 2, &failed, 0), r#"{"kind":"exit","code":101,"line":"","children_skipped":2,"failed_tests":["a","b\"c"]}"#);
+        assert_eq!(status_json(&out, &[], 0, &[], 0), r#"{"kind":"exit","code":101,"line":""}"#);
         let g = [childrec::Gap { pid: 7, program: "p".into(), reason: "r".into() }];
-        let s = status_json(&out, &g, 1, &failed);
+        let s = status_json(&out, &g, 1, &failed, 0);
         assert!(s.find("children_incomplete").unwrap() < s.find("children_skipped").unwrap());
     }
 

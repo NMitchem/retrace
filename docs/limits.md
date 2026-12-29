@@ -26,6 +26,160 @@ And when not to:
   those are recorded, and only under `retrace record --children`, or under `retrace test`, which runs a failing
   test again to record them.
 
+## What `explain` can't tell you
+
+[`explain`](guide.md#reading-what-explain-says) often says less than you would like: a number with no line, a
+function with no line, "a longer value", or a stop part of the way. In optimised builds this happens much more
+often. It can also be wrong. The known cases are listed here, so check a number or a line against the source before
+you change anything.
+
+Most reliable is `last write`: it comes from the recording, so that write to that memory did happen in this run. It
+doesn't prove that the write set your number: in an optimised build it can be a register that a function saved, and
+after the first step retrace has worked out which memory to look at. A write that retrace makes itself, such as a
+`poll` result, isn't seen, and an earlier one is named instead. `computed from`, `copied by` and `the low byte of`
+are worked out from the machine code, and in an optimised build the function and line shown for a write need
+checking too.
+
+### Numbers
+
+- **A short number that was calculated with can be shown as a number your program never had.** Without
+  optimisation this happens for an 8-bit or 16-bit number that was masked, negated or inverted (`!b`), multiplied, divided or
+  shifted, or that lies in a bit-field. With `n` at 600, `(n as u8) << 1` gives `176 is the low byte of 1200`; the
+  program calculated with 88 and never had 1200. `(a as u8) ^ (b as u8)` of 308 and 513 is shown as the low byte
+  of 821, the result without the casts. The line is right. A 64-bit result cut straight to 8 or 16 bits can also
+  show a 4-byte number in between that the program never had (`145 is the low byte of 2596069009`, and
+  `2596069009 is the low 4 bytes of 1311768467463790225`); the longer number after it is right. Optimised builds do
+  it in other shapes: two short numbers side by side in one word, such as a `[u16; 2]` or a C bit-field, where one
+  was set after the other; a short difference beside a comparison of the whole numbers
+  (`(now as u16).wrapping_sub(last as u16)` and `now < last` give `the low 2 bytes of` `now - last`); and a `u8` that
+  counts the rounds of a loop.
+- **"0 is a constant in the code of F" can mean a 0 that nobody wrote**: a `saturating_sub` that ended at 0 (with
+  3 and 9 from texts, the answer is this sentence alone), a `contains` that found nothing, the empty upper half of
+  a number that was made longer, and in an optimised build a 0 that the compiler worked out. Where the caller takes
+  that 0 out of a small struct with a shift, the function named may be the caller.
+- **A cut inside a called function can be missing.** `self.raw() + 5`, where `raw()` cuts 66068 to a `u16`, is
+  shown as `537 was computed from 2 values: 65000, 1068`, which don't add up to 537. The same happens to a cut
+  between two rounds of a loop.
+- **Constants that the code adds are often not listed**, so a list needn't add up to the result.
+- **Two texts that lie side by side in the program can be read as one.** `row * 10 + col`, parsed from the literals
+  `"3"` and `"7"`, is shown as `parsed from the text "37"`.
+- **A number below 0 can be listed without its sign** in an optimised build: an `i16` of -300 as `65236`, where a
+  result without a sign was made from it. A negative short number can also be said to be the low bytes of its
+  unsigned 4-byte reading: `-75 is the low 2 bytes of 4294967221`.
+- **A sign that a later line gave can be said at the line of the sum.** After `int t = a + b;` and
+  `int8_t c = (int8_t)t;`, with 200 and 37, the first line is said to give -19 where the program had 237.
+- **A subtraction can be compiled as an addition of another number**, and that one is then listed. Of a `u16`,
+  `n - 32_769` with `n` at 60000 lists `32767, a constant in the code`, beside a sum of 92767 that the program never
+  had.
+- A saturating sum that ended at the largest number of its type (255, 65535) can call that number a constant.
+- A number built with `u32::from_le_bytes` is listed as one number in a sum, not as its bytes.
+- A struct of two members, one of them 0, that was taken as one 8-byte number can show its other member as a third
+  input of a calculation.
+- A number read from a very long text can end at `was computed at`, or at `it was computed in too many steps`.
+- `, and constants in the code` in an optimised build can mean a number from a text written in the code.
+- `n as u16 | 1` can be shown as computed from `bits 1 to 31` of `n`: true of the bits, but no number of yours.
+- **Of a `u128` above 2^64 read from a text, one half can be shown as a number of its own**, parsed from that text.
+- In an optimised build two small members side by side can be shown as one number (`2621740 as one number`, for a
+  300 and a 40), and a number can be given as `the low 4 bytes of` a longer number that the program never had.
+- A number that came from the bytes of a file can end at `a longer value`.
+
+### Lines and functions
+
+- **In optimised code a function can be named that didn't touch your value.** A function saves a register for its
+  caller when it starts and takes it back when it ends. If your value was in that register, `explain` can name the
+  function, one of yours at the line of its `fn`, or a system one such as `mfm_free`, as the last write or as a
+  copy. Go by `computed in`, `called from` and the sentences after them.
+- **In optimised code a function your program didn't call can be named.** Where two functions have the same machine
+  code, the compiler keeps one, and its name and line stand for both: a call of `readers` is shown as computed in
+  `tint_green`. lldb and atos name the same line. A build without optimisation keeps both.
+- **Many casts get no line**, also without optimisation. A line that cut a value can be missing beside the line that
+  made it. A number narrowed into a variable and then used again, or copied, may get no line, or `cut before or when`.
+- **A getter that takes one member out of a packed word can lack its line** without optimisation: the lowest
+  member (`self.0 & 0xff`), where it lay in memory before the last system call, and the lowest of numbers packed
+  into a word that was kept in memory (a `Vec`).
+- In optimised code the line of a cast can be the line on which its result is used next, or the line where the
+  number was parsed.
+- In optimised code, when a later line masks a sum, the numbers of the sum can be listed at the line of the mask.
+- In optimised code, where several functions wrote parts of one value, not every writer is named, and the first one
+  named can be a neighbour's that wrote the whole word back.
+- **Where one `writev` sends the middle byte of a number from another place than the bytes beside it**, the number
+  is followed as one, and the line named for it can be wrong: it is the writer of the other bytes.
+- **A number written in the code can be named without a line**, as a constant in the code of a function: one from a
+  `const` or `static` table, one from a list written as `&[10, 20, 30]`, often a `u64`, `i64` or `u16` number, as
+  in `with_tax(1200)`, any in optimised code, and some others.
+- `#[inline(always)]` functions are inlined without optimisation too, so the line can be that of the call.
+- A statement over several lines gets one of them, not always the first. A cast inside a macro has the macro's line.
+- A cast of a number that a function returned as part of a struct or a tuple gets no line.
+- In optimised code the line of a caller that only widens a short result can be named for the calculation (seen
+  where 3 or 4 bytes were XORed and the caller made the `u8` longer).
+- A sum made in 4 bytes and then cut, in an optimised build, can name the sum's line and not mention the cut.
+- Clang can give an instruction the line of the `return` below it.
+- Without full debug info (`debug = 1`, `line-tables-only`, an optimised dependency with `debug = false`) there are
+  fewer lines.
+
+### Where it stops
+
+- **A long calculation with no system call in it makes `explain` slow**, whether it ends at the failing assert or
+  at a write that `explain` has to find. retrace finds a place in the run by single steps from the last system call
+  before it. Where such a calculation ends at the assert, the 60 seconds of `retrace test` are used up after about
+  10 million instructions, roughly half a millisecond of a tight loop run natively (without optimisation), and it
+  says `no explanation within 60 s`. A simulation, a hash over much data or the parsing of a large text can be
+  enough. Set `RETRACE_EXPLAIN_SECS` higher, or give the test a smaller input, so that it calculates less. A
+  panic's position in `retrace debug` is found the same way, so it is slow there too.
+- **A whole `Vec`, struct, tuple or enum is not followed.** `explain` and `retrace test` print both sides and the
+  address. Follow one element by hand, with `x` and `last-write`.
+- **Why a value was chosen is not followed**: a comparison, a `match`, an index. A value picked by an `if` can also
+  be called a constant in the code of the function that picked it.
+- **After a long loop a list can look complete and not be:** `computed from 179 values` for a loop over 1,000 words,
+  where one entry is the running total the loop had reached and the earlier words are not listed.
+- **A long calculation ends at `it was computed in too many steps`.** In a test program, an FNV hash over 2,500
+  bytes was followed and one over 3,000 was not (without optimisation); optimised, the line was still named for
+  40,000 bytes and not for 200,000. Checksums made of two sums (Adler, Fletcher) over a long text can end there too.
+- **A long computation also takes long to explain.** A failing test that compares a number or a string and doesn't
+  calculate for long usually takes a few seconds. A value computed from a few thousand numbers takes up to about
+  half a minute; `explain` can then end with `it was computed in too many steps`, and names the function and a line
+  near the computation where it can. Some shapes take minutes: a hash over 20,000 numbers in an optimised program,
+  compared as fewer bits than it has, takes 2 min 40 s of processor time and 0.9 GB, and ends without the numbers.
+  That time grows about with the square of the count: 60,000 numbers were not done after more than 20 minutes of
+  it. Ctrl-C ends it; the lines printed until then stand, but with `--json` nothing is printed before the end. A
+  hand-written parser over a file of about 50 KB (some 8,500 numbers), in an optimised program, takes up to about
+  two minutes and 0.7 GB of memory. Where a loop also shifts each number (`t * 31 + (x >> 4)`), 2,000 numbers
+  without optimisation take 45 to 55 seconds and 5,000 almost 3 minutes, and both end with `it was computed in too
+  many steps`. Without optimisation, a sum over 500 atomics in a `static` array ends there too, so the numbers
+  behind it aren't named; 300 were followed, and 2,000 in an optimised program. `retrace test` ends `explain` after
+  60 seconds (`RETRACE_EXPLAIN_SECS` changes that), and the test's own result stays. Started by hand, it has no
+  limit.
+- In an optimised build a loop that the compiler turned into vector instructions, such as an XOR or a sum over a few
+  words, ends at `it came from an instruction retrace does not follow`.
+- Of a number that came in a register with others, `explain` can stop where it was taken out.
+- In a number taken from one whose bytes were turned round (`to_be_bytes`, `htons`), the longer number can be left
+  unnamed: `a longer value`.
+- A value that was packed with others, sent, and masked out again is followed only to the mask.
+- A constant of which only a part was kept is said `may be the low 2 bytes of a longer value`.
+- **When another program changes a number in a file that both have mapped**, `explain` says that it did, but not
+  whether it wrote all of the number or only a part.
+- **If a program panics twice at the same source line, the first panic can be shown with the second one's
+  message.** `explain` then says `could not find where left is in memory`. The second panic is shown without its
+  message, and its value is followed as usual.
+
+### Optimised builds
+
+A wrapper such as `cargo test --release` gets much less than a build without optimisation:
+
+- A line is often `near`, and a function can be one of the standard library.
+- `summary` can give a wrong address for the right side of an `assert_eq!` (`assert.right`), where the compiler
+  built that side into the code.
+- A number that the program did have can be `a longer value`: after `let t = a + b; println!("{t}");
+  let k = t as u8;`, `explain` says that `k` is the low byte of a longer value and doesn't give `t`. Printing is not
+  a proof that all of `t` was used.
+- `N is the low byte of a longer value` can be said of a number that had no longer form in your source.
+- Where only part of an operand was loaded, it is listed as its low bytes, and may be marked
+  `which may be part of a longer value`.
+- A number that was formatted can end at `no earlier write to it: it holds what it held when the program started`,
+  at the standard library's table of digits.
+- A test whose numbers are all written into it is often calculated by the compiler. `explain` then names no line of
+  yours and may only say that the number is a constant in the code.
+
 ## What it runs, and where it stops
 
 Besides programs you build yourself, retrace runs Homebrew's `jq`, the CPython interpreter, Homebrew's `node`
@@ -125,22 +279,23 @@ the parent only. A child the program kills (a signal sent to it while it runs) i
 with the signal: `replay` runs it to its last record, and `debug` opens it and says which program killed it
 ([incomplete recordings](walls.md#incomplete-recordings)). A recorded child that closes its stdout gives its parent
 end-of-file only when it exits, and its writes to a pipe whose reader has closed don't fail with `EPIPE` or
-`SIGPIPE`: it runs on. Under plain `retrace record --children`, a child still running when the parent ends leaves
-its status file behind and its recording unrenamed. A recorded child's own children, recorded or not, write no
-crash report when they crash. A child is recorded only if its file actions touch just descriptors 0, 1 and 2, it
-takes no signal mask or ignored signals from the parent, it isn't put in its own process group, and its program
-path and arguments are UTF-8; otherwise it runs natively. A recording takes at most 32 children. A recorded child
-starts about 0.3 s slower and runs slower, so a parent's timeout around it can fire where native would not. A
-`RETRACE_*` variable the parent sets for its child isn't passed to it. A handler in a recorded child for a signal
-sent from outside doesn't run, and its recording ends incomplete. Under `retrace test` the recording runs in its
-own process group, so a test that reads or configures the terminal is stopped by `SIGTTIN` or `SIGTTOU`. While the
-parent waits for a child, or reads a pipe the child holds, no other thread of the parent runs. What a child writes
-to an inherited terminal is shown while recording and is absent on replay. A child gets only the descriptors the
-spawn's file actions name and the parent's standard descriptors that are still open, whatever their close-on-exec
-flag; natively a descriptor without the flag would be inherited too. Rust's `Command` never relies on that. A sleep
-or timed wait in the parent while a child runs takes the real time it names (the recorder sleeps the host for it),
-so a timeout around a child sees time pass as it does natively; a replay never sleeps. A few shapes still stop at a
-wall (a `SIGCHLD` handler, `waitid`, a `kevent` on a child's pipe): see [walls](walls.md#process-creation).
+`SIGPIPE`: it runs on. Under plain `retrace record --children`, a child still running when the parent ends goes on
+recording into its kept file, and the run is reported as not fully recorded. A recorded child's own children,
+recorded or not, write no crash report when they crash. A child is recorded only if its file actions touch just
+descriptors 0, 1 and 2, it takes no signal mask or ignored signals from the parent, it isn't put in its own process
+group, and its program path and arguments are UTF-8; otherwise it runs natively.
+A recording takes at most 32 children. A recorded child starts later and runs slower than it does natively, so a
+parent's timeout around it can fire where native would not. A `RETRACE_*` variable the parent sets for its child
+isn't passed to it. A handler in a recorded child for a signal sent from outside doesn't run, and its recording
+ends incomplete. Under `retrace test` the recording runs in its own process group, so a test that reads or
+configures the terminal is stopped by `SIGTTIN` or `SIGTTOU`. While the parent waits for a child, or reads a pipe
+the child holds, no other thread of the parent runs. What a child writes to an inherited terminal is shown while
+recording and is absent on replay. A child gets only the descriptors the spawn's file actions name and the parent's
+standard descriptors that are still open, whatever their close-on-exec flag; natively a descriptor without the flag
+would be inherited too. Rust's `Command` never relies on that. A sleep or timed wait in the parent while a child
+runs takes the real time it names (the recorder sleeps the host for it), so a timeout around a child sees time pass
+as it does natively; a replay never sleeps. A few shapes still stop at a wall (a `SIGCHLD` handler, `waitid`, a
+`kevent` on a child's pipe): see [walls](walls.md#process-creation).
 
 **Command-line programs only.** XPC service lookups, I/O Kit and GUI frameworks aren't modelled. kqueue, `poll`
 and `select` readiness cover a program's own pipes, `socketpair`s and TCP connections. A `poll`, `select` or `pselect`
@@ -191,7 +346,7 @@ retrace doesn't model (a workloop, a workqueue opcode).
 pass only what the program needs.
 
 **Traces are big:** tens of MiB to over a GiB, uncompressed. Each `ledger` recording in the guide is tens of MiB,
-and node's `console.log(1)` is about 501 MiB, because retrace backs V8's address-space reservations in full.
+and node's `console.log(1)` is about 505 MiB, because retrace backs V8's address-space reservations in full.
 `retrace test` keeps the newest 8 failing recordings per directory, and older ones only while the total stays under
 4 GiB. It never deletes one under 10 minutes old, or the one just kept, so a directory can exceed 4 GiB. Delete them
 when you're done. The format isn't stable: recordings from the format before this one still replay, and older ones are

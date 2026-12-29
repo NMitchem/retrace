@@ -50,7 +50,7 @@ pub fn serve(trace: &Path, port: u16, exe: Option<String>) -> Result<(), String>
 }
 
 /// The packet loop over one accepted connection, until `k`, `D` or the peer closes.
-fn session(srv: &mut Server<'_>, mut sock: TcpStream) -> std::io::Result<()> {
+fn session(srv: &mut Server, mut sock: TcpStream) -> std::io::Result<()> {
     let mut dec = Decoder::default();
     let mut buf = vec![0u8; 64 * 1024];
     let mut last_sent: Vec<u8> = Vec::new();
@@ -81,8 +81,8 @@ fn session(srv: &mut Server<'_>, mut sock: TcpStream) -> std::io::Result<()> {
     }
 }
 
-pub(crate) struct Server<'a> {
-    ex: Exec<'a>,
+pub(crate) struct Server {
+    ex: Exec,
     /// §3g: the exe's one-image JSON, built once from the opening snapshot's `mach_header_64` and
     /// load commands. None when no path is known or that header does not parse, and then lldb gets
     /// neither `os_version` nor an image list. Advertising `os_version` without an image to answer
@@ -112,8 +112,8 @@ pub(crate) struct Server<'a> {
     dead: Option<String>,
 }
 
-impl<'a> Server<'a> {
-    fn new(trace: &'a Path, exe_arg: Option<String>) -> Result<Self, String> {
+impl Server {
+    fn new(trace: &Path, exe_arg: Option<String>) -> Result<Self, String> {
         let ex = Exec::new(trace)?;
         let mut exe_images = vec![None; ex.epoch_count()];
         let trace_dir = match trace.parent() { Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(), _ => PathBuf::from(".") };
@@ -250,7 +250,7 @@ impl<'a> Server<'a> {
             }
             // §3h: the continue and step forms. A signal to deliver is ignored: a recording's signals
             // are its own.
-            _ if body == "c" || body.starts_with('C') => (vec![self.resume_forward()], false),
+            _ if body == "c" || body.starts_with('C') => (vec![self.resume_forward(None)], false),
             "s" => (vec![self.step(None)], false),
             _ if body.starts_with('S') => (vec![self.step(None)], false),
             _ if body.starts_with("vCont;") => {
@@ -264,7 +264,11 @@ impl<'a> Server<'a> {
                     let tid = act.split_once(':').and_then(|(_, t)| u32::from_str_radix(t, 16).ok());
                     (vec![self.step(tid)], false)
                 } else if acts.iter().all(|a| a.starts_with(['c', 'C'])) {
-                    (vec![self.resume_forward()], false)
+                    // With no default action, only the named threads are resumed, and lldb has suspended the rest.
+                    let named: Option<Vec<u32>> = acts.iter()
+                        .map(|a| a.split_once(':').and_then(|(_, t)| u32::from_str_radix(t, 16).ok()).filter(|&t| t != 0 && t != u32::MAX))
+                        .collect();
+                    (vec![self.resume_forward(named)], false)
                 } else {
                     one("") // an action `vCont?` does not offer
                 }
@@ -374,8 +378,20 @@ impl<'a> Server<'a> {
     }
 
     /// §3h: `continue`, forward, in any of its forms.
-    fn resume_forward(&mut self) -> String {
-        self.motion(|s| { let h = s.ex.cmd_continue(&mut std::io::sink())?; s.reply_forward(h) })
+    /// `named`: the RSP thread ids the packet resumed, or None when it resumed every thread. The recording's end on a thread that was not resumed is
+    /// answered on a resumed one, as a step is (`Exec::ended_before`).
+    fn resume_forward(&mut self, named: Option<Vec<u32>>) -> String {
+        self.motion(|s| {
+            let h = s.ex.cmd_continue(&mut std::io::sink())?;
+            if let (Halt::Terminal(r), Some(named)) = (&h, &named) {
+                let cur = s.ex.sess().current_thread();
+                if !named.contains(&(cur + 1)) {
+                    let refused = named.iter().find_map(|&r_tid| s.ex.ended_before(r_tid - 1, &r.outcome, true).map(|why| (r_tid - 1, why)));
+                    if let Some((t, why)) = refused { return Ok(s.stop(StopKind::Exception { signal: 5, text: why }, Some(t))); }
+                }
+            }
+            s.reply_forward(h)
+        })
     }
 
     /// §3c: forward. Each hit is re-parked and reported through `forward_hit`.
@@ -515,7 +531,7 @@ fn is_resume(body: &str) -> bool {
     matches!(body, "c" | "s" | "bc" | "bs") || body.starts_with("vCont;") || body.starts_with('C') || body.starts_with('S')
 }
 
-impl Server<'_> {
+impl Server {
     /// §3b: after a failed re-seek there is no session. Every resume repeats why, `?` repeats the
     /// last stop, `k` and `D` still end the session, and everything else is refused.
     fn handle_dead(&self, body: &str, why: &str) -> (Vec<String>, bool) {
