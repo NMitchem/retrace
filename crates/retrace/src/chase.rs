@@ -927,9 +927,7 @@ impl Exec {
         let (mut j, mut log) = (k0, Vec::new());
         loop {
             let (mut step, word) = self.step_here(t)?;
-            if j < k {
-                if self.sess_mut().step_watched()? != Stepped::Retired { return Err(format!("window {n} ends after {} instruction(s); cannot step {}", j - k0, k - k0)); }
-            }
+            if j < k && self.sess_mut().step_watched()? != Stepped::Retired { return Err(format!("window {n} ends after {} instruction(s); cannot step {}", j - k0, k - k0)); }
             // The first instruction to run in a page of a system library is not in memory before it runs, and is after.
             step.word = word.or_else(|| self.word_at(step.pc)).ok_or_else(|| format!("the instruction at {:#x} is not readable", step.pc))?;
             steps.push(step);
@@ -1425,7 +1423,7 @@ impl Exec {
         if addr % size != 0 { return Err(format!("{addr:#x} must be {size}-byte aligned")); }
         if (self.n, self.k) == (1, 0) {
             let (bps, ws) = (std::mem::take(&mut self.breakpoints), std::mem::take(&mut self.watches));
-            let ended = self.to_the_end();
+            let ended = self.run_to_the_end();
             (self.breakpoints, self.watches) = (bps, ws);
             ended?;
             line(out, format_args!("at the start of the recording: explaining what it holds at the end"))?;

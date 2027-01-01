@@ -24,10 +24,11 @@ const PIECES: usize = 8;
 pub(super) struct Whole { pub addr: u64, pub at: (usize, u64), pub thread: u32, pub pc: u64, pub seen: Vec<Seen> }
 
 /// From where the bytes that the last of the steps stored at an address were copied: their place, the loads that read them there, and where they were on the way.
-type WayBack = fn(&[Step], u64, u64) -> Option<(u64, Vec<usize>, Vec<(usize, Spot, u64)>)>;
+type Copied = (u64, Vec<usize>, Vec<(usize, Spot, u64)>);
+type WayBack = fn(&[Step], u64, u64) -> Option<Copied>;
 
 /// By registers, as a whole value is followed.
-fn walked_back(steps: &[Step], addr: u64, len: u64) -> Option<(u64, Vec<usize>, Vec<(usize, Spot, u64)>)> {
+fn walked_back(steps: &[Step], addr: u64, len: u64) -> Option<Copied> {
     let mut spots = Vec::new();
     match crate::explain::walk_from(steps, steps.len() - 1, addr, (len, false), &mut spots) {
         Ok((crate::explain::Walk::Mem { addr, at }, read)) if read == len => Some((addr, vec![at], spots)),
@@ -36,7 +37,7 @@ fn walked_back(steps: &[Step], addr: u64, len: u64) -> Option<(u64, Vec<usize>, 
 }
 
 /// By their bits, each byte by itself: they may have been moved, and nothing else.
-fn traced_back(steps: &[Step], addr: u64, len: u64) -> Option<(u64, Vec<usize>, Vec<(usize, Spot, u64)>)> {
+fn traced_back(steps: &[Step], addr: u64, len: u64) -> Option<Copied> {
     let (end, mut from, mut loads) = (steps.len() - 1, None, Vec::new());
     for i in 0..len {
         let Live { reg, lo, .. } = slice::stored(&steps[end], addr + i, 1)?;

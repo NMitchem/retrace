@@ -228,7 +228,7 @@ impl Box_ {
         if self.fast_off || max < WORTH || self.excl.is_some() || self.next_l3 > IPA { return 0; }
         if self.fast_rest.left > 0 { self.fast_rest.left -= 1; return 0; }
         // A page that isn't there, or an exclusive, which is `step()`'s.
-        if !self.insn_at(self.pc()).is_some_and(|w| w >> 23 & 0x7f != 0x10) { return 0; }
+        if self.insn_at(self.pc()).is_none_or(|w| w >> 23 & 0x7f == 0x10) { return 0; }
         if self.faststep.is_none() { self.faststep = Some(FastStep::make(&self.vm)); }
         let ran = self.fast_run_in_guest(max, log);
         self.fast_rest = if ran >= WORTH { Rest::default() } else {

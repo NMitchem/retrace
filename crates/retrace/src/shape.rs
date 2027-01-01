@@ -58,10 +58,13 @@ pub enum What {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Place { pub path: String, pub addr: u64, pub size: u64, pub what: What }
 
+/// A variant's number, if it has one, with how many bits that is written in, and its fields.
+type RawVariant = (Option<(u64, u32)>, Option<(String, u64, Ref)>);
+
 /// What a field of a type is before it is given its number.
 #[derive(Default)]
 struct Raw { tag: Option<gimli::DwTag>, name: String, size: Option<u64>, signed: bool, of: Option<Ref>, members: Vec<(String, u64, Ref)>, param: Option<Ref>, count: u64,
-    discr: Option<(u64, Ref)>, variants: Option<Vec<(Option<(u64, u32)>, Option<(String, u64, Ref)>)>>, names: Vec<(u64, String)> }
+    discr: Option<(u64, Ref)>, variants: Option<Vec<RawVariant>>, names: Vec<(u64, String)> }
 
 struct Reader<'a> { dwarf: gimli::Dwarf<R<'a>>, units: Vec<gimli::Unit<R<'a>>>, known: HashMap<(usize, usize), usize>, types: Vec<Type>, todo: Vec<(usize, Ref)>,
     /// Of each unit that a type was read in, where its entries of Rust's own begin and end.

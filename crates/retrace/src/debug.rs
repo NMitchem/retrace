@@ -1161,7 +1161,7 @@ impl Exec {
         -> Result<Vec<(&'static str, J)>, String> {
         if from_end {
             line(out, format_args!("at the start of the recording: searching back from its end"))?;
-            self.to_the_end()?;
+            self.run_to_the_end()?;
         }
         self.watches = vec![(addr, len, None)];
         let halt = self.cmd_reverse_continue(&mut std::io::sink());
@@ -1576,7 +1576,7 @@ impl Exec {
     pub(crate) fn cmd_continue<W: Write>(&mut self, out: &mut W) -> Result<Halt, String> { self.continue_until(None, out) }
 
     /// On to the end of the recording, past every `exec` in it. Nothing is armed.
-    fn to_the_end(&mut self) -> Result<(), String> {
+    fn run_to_the_end(&mut self) -> Result<(), String> {
         while let Halt::Exec { .. } = self.cmd_continue(&mut std::io::sink())? {}
         Ok(())
     }
