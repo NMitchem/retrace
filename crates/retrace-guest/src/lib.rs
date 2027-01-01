@@ -397,6 +397,10 @@ pub const SHAREDLINE: &str = concat!(env!("OUT_DIR"), "/sharedline");
 pub const SHAREDLINE_O: &str = concat!(env!("OUT_DIR"), "/sharedline_o");
 /// M67: the addresses of a failed assert's operands, built `-g`.
 pub const OPERAND: &str = concat!(env!("OUT_DIR"), "/operand");
+/// M69: failing asserts on values with parts, by mode (see the source's header), built `-g`.
+pub const COMPOUND: &str = concat!(env!("OUT_DIR"), "/compound");
+/// M69: the same built `-g -C opt-level=3`.
+pub const COMPOUND_O: &str = concat!(env!("OUT_DIR"), "/compound_o");
 /// M67: asserts under fat LTO, all `assert_eq!`.
 pub const LTO: &str = concat!(env!("OUT_DIR"), "/lto");
 /// M67: the same source with an `assert_ne!` alone.

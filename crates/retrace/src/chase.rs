@@ -19,6 +19,7 @@ mod writer;
 use writer::{first_of, of_the_low, part_of, rest_of, IN_PARTS, NOT_COVERED};
 use crate::check::{self, Number};
 use crate::explain::{at_or_near, is_near, Spot};
+use crate::shape::What;
 
 /// How many instructions back `explain` follows a value before it gives up on the window.
 const CHASE_WINDOW: u64 = 8192;
@@ -687,6 +688,15 @@ fn without(j: &J, key: &str) -> J {
     match j { J::Obj(v) => J::Obj(v.iter().filter(|(k, _)| *k != key).cloned().collect()), other => other.clone() }
 }
 
+/// A number of 16 bytes of the type `ty`, or the bytes of what is none.
+fn wide_text(bytes: &[u8], ty: &str) -> String {
+    match (ty, <[u8; 16]>::try_from(bytes)) {
+        ("u128", Ok(n)) => u128::from_le_bytes(n).to_string(),
+        ("i128", Ok(n)) => i128::from_le_bytes(n).to_string(),
+        _ => bytes.iter().map(|b| format!("{b:02x}")).collect(),
+    }
+}
+
 /// What `explain` says for an operand whose address does not hold the value the panic message shows.
 const NOT_FOUND: &str = "could not find where left is in memory";
 
@@ -745,6 +755,15 @@ impl Exec {
             (None, Some(t)) => shows(&read(addr, 8), t, shown) == Some(true),
             (None, None) => false,
         }).then_some(addr)
+    }
+
+    /// M69: the first place in the operands at `left` and `right` where they differ, at the panic at `(n, k)`, by the types that the `assert_failed`
+    /// starting at `start` has for them. `None` where no place that can be compared does.
+    fn place_that_differs(&mut self, (n, k): (usize, u64), start: u64, (left, right): (u64, u64)) -> Result<Option<crate::shape::Place>, String> {
+        let types = self.with_sources(|sources| sources.operands(start)).unwrap_or_else(|| Err("the program has no image at the panic".into()))?;
+        self.cmd_goto(n, k, &mut std::io::sink())?;
+        let sess = self.sess();
+        Ok(types.first_difference((left, right), &mut |va, len| sess.read_mem_prefix(va, len)))
     }
 
     /// Whether the left operand at `addr` is a string and where its bytes are: its type says so, or the panic message's
@@ -1413,7 +1432,8 @@ impl Exec {
             let mut further: Option<Option<String>> = None;
 
             // The left operand of a failing assert_eq!/assert_ne!.
-            let left = get(p, "assert").and_then(|a| get_str(a, "left")).and_then(|l| u64::from_str_radix(l.trim_start_matches("0x"), 16).ok());
+            let side = |side: &str| get(p, "assert").and_then(|a| get_str(a, side)).and_then(|l| u64::from_str_radix(l.trim_start_matches("0x"), 16).ok());
+            let (left, right) = (side("left"), side("right"));
             let start = assert_failed_start(&frames);
             let listed = match start {
                 Some(start) if left.is_some() || self.unconfirmed.get(pi).is_some_and(Option::is_some) => self.assert_left_type(start),
@@ -1472,9 +1492,52 @@ impl Exec {
                         StrOp::No => {}
                     }
                 }
+                // A value of a type that is no number and no text, or a text that is the start of the other: the first place where the two differ.
+                let mut message = messages.get(pi).and_then(Option::as_deref).map(str::to_string);
+                let mut name = "left".to_string();
+                let mut place = None;
+                if let (None, false, Some(start), Some(right)) = (size, lost, start, right) {
+                    match self.place_that_differs((n as usize, k), start, (addr, right)) { Ok(found) => place = found, Err(why) => if orig_ty.is_ok() { notes.push(format!("the operand's fields: {why}")); } }
+                }
+                if let Some(at) = &place {
+                    string_note = None;
+                    name += &at.path;
+                    faddr = at.addr;
+                    let (of, is, other) = match &at.what {
+                        What::Value { ty: of, left, right } => {
+                            let shown = |bytes: &[u8]| crate::explain::decode_value(bytes, of).unwrap_or_else(|| wide_text(bytes, of));
+                            (of.clone(), shown(left), shown(right))
+                        }
+                        What::Text { left, right, i } => {
+                            string = Some((at.addr - *i as u64, left.len(), *i, left[*i], false));
+                            followed = Some(Followed::text(left, right, *i, at.addr));
+                            ("u8".into(), String::new(), String::new())
+                        }
+                        What::Variant { left, right } => (format!("u{}", 8 * at.size), left.clone(), right.clone()),
+                        What::Length { left, right, .. } => ("usize".into(), left.to_string(), right.to_string()),
+                    };
+                    size = primitive_size(&of).filter(|&bytes| bytes == at.size);
+                    message = Some(format!("left: {is}\nright: {other}"));
+                    // What the panic passed, and where in it the two differ.
+                    match &orig_ty { Ok(t) => line(out, format_args!("retrace:   left is a value of type {t} at {addr:#x}"))?, Err(_) => line(out, format_args!("retrace:   left is a value at {addr:#x}"))? }
+                    let differs = match &at.what {
+                        What::Text { .. } => name.clone(),
+                        What::Length { text, .. } => format!("{name}: {is} {}, where right has {other}", match (text, is.as_str()) { (true, "1") => "byte", (true, _) => "bytes", (false, "1") => "element", (false, _) => "elements" }),
+                        _ => format!("{name}: {is}, where right has {other}"),
+                    };
+                    line(out, format_args!("retrace:   it differs from right at {differs}"))?;
+                    op.push(("place", J::Obj(vec![("path", J::Str(name.clone())), ("address", hex(at.addr)), ("size", J::UInt(at.size)),
+                        ("kind", J::Str(match &at.what { What::Value { .. } => "value", What::Text { .. } => "text", What::Variant { .. } => "variant", What::Length { .. } => "length" }.into())),
+                        ("type", if matches!(at.what, What::Value { .. }) { J::Str(of.clone()) } else { J::Null }),
+                        ("left", match &at.what { What::Text { left, .. } => J::Str(String::from_utf8_lossy(left).into_owned()), _ => J::Str(is) }),
+                        ("right", match &at.what { What::Text { right, .. } => J::Str(String::from_utf8_lossy(right).into_owned()), _ => J::Str(other) })])));
+                    ty = Ok(of);
+                }
+                // The number that says which variant it is is none of the program's: it is not shown, and nothing is said to have calculated it.
+                let tag = matches!(&place, Some(at) if matches!(at.what, What::Variant { .. }));
                 if let Some(why) = string_note { notes.push(why); }
                 // Compared only where the message shows the value exactly; a value found by the message itself was compared already.
-                if let (Ok(t), Some(size), None, None) = (&ty, size, &string, &from_value) {
+                if let (Ok(t), Some(size), None, None, None) = (&ty, size, &string, &from_value, &place) {
                     if let Some(shown) = messages.get(pi).and_then(Option::as_deref).and_then(crate::explain::shown_left) {
                         // A position that cannot be reached leaves the value uncompared, so it is not followed.
                         lost = self.cmd_goto(n as usize, k, &mut std::io::sink()).map_or(true, |()| {
@@ -1492,22 +1555,25 @@ impl Exec {
                             op.push(("type", match &orig_ty { Ok(t) => J::Str(t.clone()), Err(_) => J::Null }));
                             op.push(("size", J::UInt(1)));
                             op.push(("string", J::Obj(vec![("address", hex(addr)), ("len", J::UInt(len as u64)), ("byte_index", J::UInt(i as u64)), ("byte_address", hex(p + i as u64))])));
-                            line(out, format_args!("retrace:   left is a string of {len} bytes at {p:#x}; following byte {i} ({shown}), {}", if equal { "the strings are equal" } else { "the first that differs from right" }))?;
+                            line(out, format_args!("retrace:   {name} is a string of {len} bytes at {p:#x}; following byte {i} ({shown}), {}", if equal { "the strings are equal" } else { "the first that differs from right" }))?;
                         } else if let Some(v) = &from_value {
                             op.push(("type", J::Null));
                             op.push(("size", J::UInt(size)));
                             op.push(("size_from", J::Str("value".into())));
                             line(out, format_args!("retrace:   left is an integer at {addr:#x} ({no_type}; watching the {} that {} {v})", if size == 1 { "byte" } else { "bytes" }, if size == 1 { "holds" } else { "hold" }))?;
                         } else {
-                            op.push(("type", J::Str(t.clone())));
+                            op.push(("type", J::Str(if place.is_some() { orig_ty.clone().unwrap_or_else(|_| t.clone()) } else { t.clone() })));
                             op.push(("size", J::UInt(size)));
-                            line(out, format_args!("retrace:   left is a value of type {t} at {addr:#x} ({size} bytes)"))?;
+                            match place.as_ref().map(|at| &at.what) {
+                                Some(What::Variant { .. }) => line(out, format_args!("retrace:   following the {} at {faddr:#x} that {} which it is", if size == 1 { "byte".into() } else { format!("{size} bytes") }, if size == 1 { "says" } else { "say" }))?,
+                                Some(What::Length { .. }) => line(out, format_args!("retrace:   following the length, {size} bytes at {faddr:#x}"))?,
+                                _ => line(out, format_args!("retrace:   {name} is a value of type {t} at {faddr:#x} ({size} bytes)"))?,
+                            }
                         }
                         let found = self.cmd_goto(n as usize, k, &mut std::io::sink()).and_then(|()| {
-                            let message = messages.get(pi).and_then(Option::as_deref);
                             let followed = followed.unwrap_or_else(|| {
-                                let of = Followed::operand(t, self.sess().read_mem_prefix(faddr, size as usize), message);
-                                let typed = assert_failed_name(&frames).and_then(crate::explain::left_type_of_name).and_then(|t| primitive_size(&t));
+                                let of = Followed::operand(t, self.sess().read_mem_prefix(faddr, size as usize), message.as_deref());
+                                let typed = assert_failed_name(&frames).filter(|_| place.is_none()).and_then(crate::explain::left_type_of_name).or_else(|| place.is_some().then(|| t.clone())).and_then(|t| primitive_size(&t));
                                 let of = of.of_a_type_of(typed);
                                 if from_value.is_some() { of.of_any_width() } else { of }
                             });
@@ -1544,7 +1610,7 @@ impl Exec {
                                     Some(Chase::Computed { point, .. }) => followed.only(Some(Less::Whole(point.size))),
                                     _ => {}
                                 }
-                                let tyname = if matches!(chase, Some(Chase::Origin(_))) { followed.ty.clone() } else { t.clone() };
+                                let tyname = if tag { String::new() } else if matches!(chase, Some(Chase::Origin(_))) { followed.ty.clone() } else { t.clone() };
                                 match chase {
                                     Some(Chase::Origin(o)) => {
                                         // Across a connection the read that took the bytes is the program's own: it is named first, the
@@ -1565,8 +1631,8 @@ impl Exec {
                                             print_copy(out, &copies[0].1, &self.near)?;
                                             if get(&copies[0].1, "store").is_some() { said_stores.push(store_key(&lw)); }
                                         }
-                                        if load_shown == J::Null { line(out, format_args!("retrace:   left came from {at:#x}"))?; }
-                                        else { line(out, format_args!("retrace:   left came from {at:#x} (read in {})", loc_text(&load_shown)))?; }
+                                        if load_shown == J::Null { line(out, format_args!("retrace:   {name} came from {at:#x}"))?; }
+                                        else { line(out, format_args!("retrace:   {name} came from {at:#x} (read in {})", loc_text(&load_shown)))?; }
                                         say_near(out, is_near(&load_shown), &self.near)?;
                                         let (wn, wk) = pos_of(&o.last_write);
                                         // The crossings and the copies, in the order the chase met them.
@@ -1590,7 +1656,7 @@ impl Exec {
                                         }
                                         // The bytes came from another recorded program, or were computed: the chase goes on in its recording, and back, and
                                         // with what they were computed from.
-                                        let went = if o.goes_on() { Some(go_on(self, (n as usize, k), &o, followed, out)?).filter(|w| !w.is_empty()) } else { None };
+                                        let went = if o.goes_on() && !tag { Some(go_on(self, (n as usize, k), &o, followed, out)?).filter(|w| !w.is_empty()) } else { None };
                                         if let Some(w) = &went { w.said_by(&mut said_stores); }
                                         further = went.as_ref().filter(|w| w.ask.is_some()).map(|w| w.missing.clone());
                                         if let (0, Some(a)) = (pi, went.as_ref().and_then(Went::ask)) { ask = a; }
@@ -1601,13 +1667,13 @@ impl Exec {
                                     Some(Chase::Computed { pos, by, point }) if as_own => {
                                         let loc = by.as_ref().map(Computed::known);
                                         if let Some(loc) = &loc {
-                                            line(out, format_args!("retrace:   left was computed in {}: ask: {}", loc_text(loc), ask_of(pos.0, pos.1)))?;
+                                            line(out, format_args!("retrace:   {name} was computed in {}: ask: {}", loc_text(loc), ask_of(pos.0, pos.1)))?;
                                             say_near(out, is_near(loc), &self.near)?;
                                         }
                                         op.push(("temporary", J::Bool(temporary)));
                                         let first = Origin { point: Some(point), ..Origin::at(faddr, lw.clone()) };
                                         answer = (pos, panic_thread);
-                                        let went = go_on(self, (n as usize, k), &first, followed, out)?;
+                                        let went = if tag { Went::default() } else { go_on(self, (n as usize, k), &first, followed, out)? };
                                         went.said_by(&mut said_stores);
                                         further = went.ask.is_some().then(|| went.missing.clone());
                                         if let (0, Some(a)) = (pi, went.ask()) { ask = a; }
@@ -1624,7 +1690,7 @@ impl Exec {
                                         if temporary {
                                             // Whether it was computed there or copied from another place is not known where the chase stopped.
                                             let loc = own.as_ref().and_then(frame_loc).unwrap_or_default();
-                                            line(out, format_args!("retrace:   left is a value that the assert line itself stored ({loc}): ask: {}", ask_of(sn, sk)))?;
+                                            line(out, format_args!("retrace:   {name} is a value that the assert line itself stored ({loc}): ask: {}", ask_of(sn, sk)))?;
                                         } else if get(&lw, "found") == Some(&J::Bool(true)) {
                                             answer = ((sn, sk), thread_of(&lw));
                                             print_writer(out, &lw, &tyname, (sn, sk), &self.near)?;
@@ -1642,7 +1708,7 @@ impl Exec {
                                         }
                                         // The operand is in the buffer a read of another recorded program's bytes filled, and the chase starts at the
                                         // crossing; or the store that is its last write is of a value that was computed.
-                                        let crossed = if direct || point.is_some() {
+                                        let crossed = if direct || point.is_some() && !tag {
                                             let first = Origin { point, ..Origin::at(faddr, lw.clone()) };
                                             let went = go_on(self, (n as usize, k), &first, followed, out)?;
                                             went.said_by(&mut said_stores);
@@ -1663,8 +1729,9 @@ impl Exec {
                         }
                     }
                     (Ok(t), None) => {
-                        op.push(("type", J::Str(t.clone())));
-                        line(out, format_args!("retrace:   left is a value of type {t} at {addr:#x}: watch one of its fields with last-write <field address> <size>"))?;
+                        op.push(("type", J::Str(orig_ty.clone().unwrap_or_else(|_| t.clone()))));
+                        let how = if place.is_some() { "a part of it with last-write <address> <size>, 8 bytes at the most" } else { "one of its fields with last-write <field address> <size>" };
+                        line(out, format_args!("retrace:   {name} is a value of type {t} at {faddr:#x}: watch {how}"))?;
                     }
                     (Err(why), _) => {
                         op.push(("type", J::Null));

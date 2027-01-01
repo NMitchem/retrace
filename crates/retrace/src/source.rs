@@ -102,6 +102,19 @@ impl SourceMap {
         self.dsym.get_or_init(|| make_dsym(image, self.want)).as_ref().map_err(|note| Some(note.clone()))
     }
 
+    /// M69: the types of both operands of the `assert_failed` that starts at `start`.
+    pub fn operands(&self, start: u64) -> Result<crate::shape::Operands, String> {
+        let dsym = self.dsym().map_err(|note| note.unwrap_or_else(|| "the program is not at the recorded path".into()))?;
+        let files = std::fs::read_dir(dsym.bundle.join("Contents/Resources/DWARF")).map_err(|e| format!("the dSYM could not be read: {e}"))?;
+        let mut why = "the dSYM holds no debug info".to_string();
+        for file in files.flatten().filter_map(|f| std::fs::read(f.path()).ok()) {
+            if self.want.is_some() && retrace_guest::file_uuid(&file) != self.want { continue; }
+            let bytes = retrace_guest::try_slice_native(&file).unwrap_or(&file);
+            match crate::shape::operands(bytes, start) { Ok(found) => return Ok(found), Err(e) => why = e }
+        }
+        Err(why)
+    }
+
     /// Whether the compile unit that holds `pc` was built with optimisation; `None` when that is not known: a pc outside the executable or in no unit, a
     /// unit that does not tell, no dSYM, or no `dwarfdump`. Of one program some units are and some are not: the standard library in a debug build is.
     pub fn optimised(&self, pc: u64) -> Option<bool> {

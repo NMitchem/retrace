@@ -1,0 +1,114 @@
+//! M69: `explain` on an `assert_eq!` whose sides are values with parts: it names the first place where the two differ, with what each side has there, and
+//! goes on from that place as it does from a number or a text. The programs are the modes of `retrace-guest/rs/compound.rs`; each row has the place, both
+//! values and the line that made left's wrong. Without optimisation that line is the first one named that is not the assert's own copy; with it, that it
+//! is named at all is asked only where `explain` gets that far.
+mod util;
+use serde_json::Value;
+
+struct Answer { text: Vec<String>, operand: Value }
+
+impl Answer {
+    fn text(&self) -> String { self.text.join("\n") }
+
+    /// The lines of the fixture that are named for what was written, copied or calculated, in their order, each once.
+    fn lines(&self) -> Vec<u64> {
+        let mut lines = Vec::new();
+        for l in self.text.iter().skip_while(|l| !l.starts_with("retrace:   left is ")).filter(|l| !l.contains("called from")) {
+            for after in l.split("compound.rs:").skip(1) {
+                let n = after.chars().take_while(char::is_ascii_digit).collect::<String>().parse().unwrap();
+                if !lines.contains(&n) { lines.push(n); }
+            }
+        }
+        lines
+    }
+}
+
+fn marker_line(marker: &str) -> u64 {
+    let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../retrace-guest/rs/compound.rs")).unwrap();
+    1 + source.lines().position(|l| l.ends_with(&format!("// {marker}"))).unwrap_or_else(|| panic!("no line {marker}")) as u64
+}
+
+fn explained(program: &str, mode: &str) -> Answer {
+    let (run, trace) = util::record_dynamic_args(program, &[mode]);
+    assert_eq!(run.code, 101, "the assert fails: {}", run.stderr);
+    let debug = |extra: &[&str]| {
+        let mut args = vec!["debug", trace.to_str().unwrap()];
+        args.extend_from_slice(extra);
+        let r = util::run_bounded(util::bin(), &args, &[], 300);
+        assert_eq!(r.code, Some(0), "{}", r.stderr);
+        String::from_utf8_lossy(&r.stdout).into_owned()
+    };
+    let text = debug(&["--script", "explain"]).lines().map(String::from).collect();
+    let json: Value = serde_json::from_str(debug(&["--json", "--script", "explain"]).lines().next().unwrap()).unwrap();
+    std::fs::remove_file(&trace).unwrap();
+    Answer { text, operand: json["panics"][0]["operand"].clone() }
+}
+
+const BOTH: [(&str, &str); 2] = [("debug", retrace_guest::COMPOUND), ("optimised", retrace_guest::COMPOUND_O)];
+
+/// Both builds name the place `path` with `left` and `right` in it, in the words `differs` after `it differs from right at `. The line with `marker` is named without
+/// optimisation, and with it where `optimised`.
+fn place(mode: &str, (path, kind): (&str, &str), (left, right): (&str, &str), differs: &str, marker: &str, optimised: bool) {
+    for (build, program) in BOTH {
+        let a = explained(program, mode);
+        let place = &a.operand["place"];
+        assert_eq!((place["path"].as_str(), place["kind"].as_str()), (Some(path), Some(kind)), "{build}: {place}\n{}", a.text());
+        assert_eq!((place["left"].as_str(), place["right"].as_str()), (Some(left), Some(right)), "{build}: {place}\n{}", a.text());
+        assert!(a.text.iter().any(|l| l == &format!("retrace:   it differs from right at {differs}")), "{build}:\n{}", a.text());
+        assert!(!a.text().contains("watch one of its fields"), "{build}:\n{}", a.text());
+        let line = marker_line(marker);
+        if build == "debug" || optimised { assert!(a.lines().contains(&line), "{build}: {marker} is line {line}, and {:?} are named:\n{}", a.lines(), a.text()); }
+    }
+}
+
+#[test] fn a_number_in_a_tuple() { place("tuple", ("left.1", "value"), ("7", "4"), "left.1: 7, where right has 4", "TUPLE", true); }
+#[test] fn a_field_of_an_element() { place("vec", ("left[1].at.nanos", "value"), ("67", "72"), "left[1].at.nanos: 67, where right has 72", "VEC", true); }
+#[test] fn a_field_of_an_element_of_a_slice() { place("slice", ("left[1].at.nanos", "value"), ("67", "72"), "left[1].at.nanos: 67, where right has 72", "VEC", true); }
+#[test] fn an_element_beside_an_array() { place("array", ("left[2]", "value"), ("12", "3"), "left[2]: 12, where right has 3", "ARRAY", true); }
+#[test] fn a_byte() { place("bytes", ("left[3]", "value"), ("7", "6"), "left[3]: 7, where right has 6", "BYTES", true); }
+#[test] fn a_length() { place("veclen", ("left", "length"), ("2", "3"), "left: 2 elements, where right has 3", "VECLEN", false); }
+#[test] fn a_text_in_a_struct() { place("text", ("left.name", "text"), ("row Zumber 1", "row number 1"), "left.name", "TEXT", true); }
+#[test] fn a_text_that_was_cut() { place("prefix", ("left.name", "length"), ("5", "12"), "left.name: 5 bytes, where right has 12", "PREFIX", false); }
+#[test] fn nothing_where_something_is_expected() { place("none", ("left", "variant"), ("None", "Some"), "left: None, where right has Some", "NONE", false); }
+#[test] fn something_where_nothing_is_expected() { place("some", ("left", "variant"), ("Some", "None"), "left: Some, where right has None", "SOME", false); }
+#[test] fn another_variant() { place("variant", ("left[2].state", "variant"), ("Waiting", "Held"), "left[2].state: Waiting, where right has Held", "VARIANT", false); }
+#[test] fn a_number_in_a_variant() { place("payload", ("left[2].state.Held.times", "value"), ("8", "2"), "left[2].state.Held.times: 8, where right has 2", "PAYLOAD", true); }
+#[test] fn an_enum_without_fields() { place("plain", ("left", "variant"), ("High", "Middle"), "left: High, where right has Middle", "PLAIN", false); }
+#[test] fn a_value_in_a_box() { place("boxed", ("left.next.Some.value", "value"), ("42", "2"), "left.next.Some.value: 42, where right has 2", "BOXED", true); }
+#[test] fn a_value_that_is_shared() { place("shared", ("left.id", "value"), ("51", "1"), "left.id: 51, where right has 1", "SHARED", true); }
+#[test] fn a_float_after_two_that_are_equal() { place("float", ("left.level", "value"), ("3", "1.5"), "left.level: 3, where right has 1.5", "FLOAT", true); }
+#[test] fn a_number_after_a_map_that_is_equal() { place("beside", ("left.count", "value"), ("23", "30"), "left.count: 23, where right has 30", "BESIDE", true); }
+
+/// The texts of two errors are in the code, and which of them was given is no line's calculation: the byte that differs is named.
+#[test]
+fn a_text_in_an_error() {
+    for (build, program) in BOTH {
+        let a = explained(program, "err");
+        let place = &a.operand["place"];
+        assert_eq!((place["path"].as_str(), place["kind"].as_str()), (Some("left.Err"), Some("text")), "{build}: {place}\n{}", a.text());
+        assert!(a.text.iter().any(|l| l.starts_with("retrace:   left.Err is a string of 8 bytes at ") && l.ends_with("; following byte 4 ('l'), the first that differs from right")), "{build}:\n{}", a.text());
+    }
+}
+
+/// Of a number that is too long to be watched both values are said, and where it is.
+#[test]
+fn a_number_of_16_bytes_is_shown() {
+    for (build, program) in BOTH {
+        let a = explained(program, "wide");
+        assert_eq!(a.operand["place"]["path"], "left.big", "{build}:\n{}", a.text());
+        assert!(a.text.iter().any(|l| l == "retrace:   it differs from right at left.big: 1180591620717411303429, where right has 1180591620717411303424"), "{build}:\n{}", a.text());
+        assert!(a.text.iter().any(|l| l.starts_with("retrace:   left.big is a value of type u128 at ") && l.ends_with("watch a part of it with last-write <address> <size>, 8 bytes at the most")), "{build}:\n{}", a.text());
+    }
+}
+
+/// Nothing in a map can be compared, and two equal sides have no place that differs: what is said is the type, and no place.
+#[test]
+fn what_can_not_be_compared_or_does_not_differ_has_no_place() {
+    for (build, program) in BOTH {
+        for mode in ["map", "ne"] {
+            let a = explained(program, mode);
+            assert!(a.operand["place"].is_null(), "{build} {mode}: {}", a.operand);
+            assert!(a.text.iter().any(|l| l.starts_with("retrace:   left is a value of type ") && l.contains(": watch one of its fields with ")), "{build} {mode}:\n{}", a.text());
+        }
+    }
+}
