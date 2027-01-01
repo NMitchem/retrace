@@ -1223,7 +1223,7 @@ impl Exec {
                         let Ok((next, parts)) = self.last_to(w.at, w.addr, held).and_then(|found| self.all_of(w.at, w.addr, found, &mut fewer, &mut short)) else { break };
                         if fewer.bytes.len() != held.bytes.len() || self.holds(&next, held).is_err() { break; }
                         seen.push(Seen { n: there.0, k: there.1, addr: from, block: None });
-                        in_pieces.extend(crate::explain::own_copy(&lw));
+                        in_pieces.extend(w.copies);
                         pieced += 1;
                         (from, pc, there, reader) = (w.addr, w.pc, w.at, w.thread);
                         seen.extend(w.seen);
@@ -1315,9 +1315,7 @@ impl Exec {
         let held = held.into();
         use crate::explain::{get_str, get_u64, own_copy};
         if get_of(&lw, "part").is_some() {
-            let Some(mut o) = self.leg_of_pieces(&lw, addr, held)? else { return Ok(Origin { stopped: Some(IN_PARTS.into()), ..Origin::at(addr, lw) }) };
-            if let Some(c) = own_copy(&lw) { o.copies.insert(0, (0, c)); }
-            return Ok(o);
+            return Ok(self.leg_of_pieces(&lw, addr, held)?.unwrap_or_else(|| Origin { stopped: Some(IN_PARTS.into()), ..Origin::at(addr, lw) }));
         }
         if get_str(&lw, "kind") != Some("store") {
             return match self.chase_received(&lw, addr, held) { Some(Chase::Origin(o)) => Ok(o), Some(Chase::Bug(e)) => Err(e), _ => Ok(Origin::at(addr, lw)) };
@@ -1352,6 +1350,7 @@ impl Exec {
         } else if parts.is_some() { Origin { stopped: parts, ..Origin::at(w.addr, before) } } else { self.leg(before, w.addr, held)? };
         if o.load == J::Null { o.load = load; }
         o.seen.splice(0..0, w.seen);
+        o.copies.splice(0..0, w.copies.into_iter().map(|c| (0, c)));
         Ok(Some(o))
     }
 
@@ -1528,7 +1527,8 @@ impl Exec {
                         let load_shown = first.and_then(|v| get(v, "load")).unwrap_or(&o.load).clone();
                         // Every copy the program's own code made, from the operand back: the operand's own first.
                         let mut copies: Vec<(usize, J)> = Vec::new();
-                        if !temporary { if let Some(c) = crate::explain::own_copy(&lw) { copies.push((0, c)); } }
+                        // Those of one that came in pieces are all in `o`.
+                        if !temporary && !parted { if let Some(c) = crate::explain::own_copy(&lw) { copies.push((0, c)); } }
                         let last_pos = get(&o.last_write, "position").cloned();
                         let last_found = get(&o.last_write, "found") == Some(&J::Bool(true));
                         // The origin's own writer is the `last write:` line below, not a copy.

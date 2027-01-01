@@ -139,23 +139,18 @@ checking too.
   be called a constant in the code of the function that picked it.
 - **After a long loop a list can look complete and not be:** `computed from 179 values` for a loop over 1,000 words,
   where one entry is the running total the loop had reached and the earlier words are not listed.
-- **A long calculation ends at `it was computed in too many steps`.** In a test program, an FNV hash over 2,500
-  bytes was followed and one over 3,000 was not (without optimisation); optimised, the line was still named for
-  40,000 bytes and not for 200,000. Checksums made of two sums (Adler, Fletcher) over a long text can end there too.
-- **A long computation also takes long to explain.** A failing test that compares a number or a string and doesn't
-  calculate for long usually takes a few seconds. A value computed from a few thousand numbers takes up to about
-  half a minute; `explain` can then end with `it was computed in too many steps`, and names the function and a line
-  near the computation where it can. Some shapes take minutes: a hash over 20,000 numbers in an optimised program,
-  compared as fewer bits than it has, takes 2 min 40 s of processor time and 0.9 GB, and ends without the numbers.
-  That time grows about with the square of the count: 60,000 numbers were not done after more than 20 minutes of
-  it. Ctrl-C ends it; the lines printed until then stand, but with `--json` nothing is printed before the end. A
-  hand-written parser over a file of about 50 KB (some 8,500 numbers), in an optimised program, takes up to about
-  two minutes and 0.7 GB of memory. Where a loop also shifts each number (`t * 31 + (x >> 4)`), 2,000 numbers
-  without optimisation take 45 to 55 seconds and 5,000 almost 3 minutes, and both end with `it was computed in too
-  many steps`. Without optimisation, a sum over 500 atomics in a `static` array ends there too, so the numbers
-  behind it aren't named; 300 were followed, and 2,000 in an optimised program. `retrace test` ends `explain` after
-  60 seconds (`RETRACE_EXPLAIN_SECS` changes that), and the test's own result stays. Started by hand, it has no
-  limit.
+- **A long calculation ends at `it was computed in too many steps`.** In test programs without optimisation, an FNV
+  hash over 30,000 bytes was followed; a sum over 5,000 numbers, an Adler checksum over 300 bytes, the sum of 1,000
+  parsed lines and `t * 31 + (x >> 4)` over 500 numbers ended there, after 6 to 13 s of processor time, with the
+  function that calculated them and its line. So did a sum
+  over 500 atomics in a `static` array; 300 were followed. An optimised loop of millions of instructions can end at
+  `too far into the run`.
+- **It can also take long.** A failing test that compares a number or a string and doesn't calculate for long usually
+  takes a few seconds. In optimised test programs a hash or a sum over 20,000 numbers, compared as fewer bits than it
+  has, took up to 31 s of processor time and 0.8 GB, and a sum over 60,000 was not done after two minutes.
+  `retrace test` ends `explain` after 60 seconds (`RETRACE_EXPLAIN_SECS` changes that), and the test's own result
+  stays. Started by hand, it has no limit. Ctrl-C ends it; the lines printed until then stand, but with `--json`
+  nothing is printed before the end.
 - In an optimised build a loop that the compiler turned into vector instructions, such as an XOR or a sum over a few
   words, ends at `it came from an instruction retrace does not follow`.
 - Of a number that came in a register with others, `explain` can stop where it was taken out.

@@ -79,10 +79,10 @@ pub(crate) struct Followed {
 }
 
 /// `bytes`, the word that a load read from `at`, as a number below 0 where an instruction took all of it for a number with a sign, as `sxth` does after an `ldrh`. `None` where none did, or it isn't below 0.
-fn signed_there(signs: &slice::Signs, at: &Input, bytes: &[u8]) -> Option<String> {
+fn signed_there<'a>(signs: &std::cell::OnceCell<slice::Signs<'a>>, (steps, trace): (&'a [Step], &'a Trace), at: &Input, bytes: &[u8]) -> Option<String> {
     let width = 8 * bytes.len() as u32;
     let below = matches!(width, 8 | 16 | 32 | 64) && bytes.last().is_some_and(|&top| top >= 0x80);
-    (below && signs.sign_width(at.at, &slice::Whence::Memory(slice::bits_of(at))) == Some(width)).then(|| made::show(bytes, Some(true), false, false))
+    (below && signs.get_or_init(|| slice::Signs::of(steps, trace)).sign_width(at.at, &slice::Whence::Memory(slice::bits_of(at))) == Some(width)).then(|| made::show(bytes, Some(true), false, false))
 }
 
 /// `word` with the value that `told` has for it, where it has one.
@@ -4470,13 +4470,21 @@ impl Exec {
                 s.loaded = literals.iter().zip(&bytes[memory.len()..]).map(|(i, bytes)| (*i, i.value(bytes.clone()))).chain(read.into_iter().filter(|(i, _)| texts.contains(i)).map(|(i, there)| (i, i.value(there)))).collect();
             }
             let in_words = bytes.split_off(memory.len() + literals.len());
-            for ((i, (addr, size, float)), word) in words.iter().zip(in_words.clone()) {
+            // What a long sum's numbers ask of the whole window is made once for all of them, and only where one can be below 0.
+            let all_told: Vec<Option<String>> = {
+                let signs = std::cell::OnceCell::new();
+                let there = |(i, (addr, size, _)): &(Input, (u64, u64, bool)), word: &Vec<u8>| signed_there(&signs, (&w.steps, &trace), &Input { addr: *addr, size: *size, cut: None, ..*i }, word);
+                words.iter().zip(&in_words).map(|(of, word)| if of.1.2 || f.is_text() || !memory.contains(&of.0) { None } else { there(of, word) }).collect()
+            };
+            for (((i, (addr, size, float)), word), told) in words.iter().zip(in_words.clone()).zip(all_told) {
                 // Of a text the byte that some bits are of is all there is to say, and no word of eight characters.
-                let (addr, size, float, word) = if !literals.contains(i) && *size > i.size && is_carried_text(&w.steps, &trace, i.at, &word) {
+                let (addr, size, float, word, told) = if !literals.contains(i) && *size > i.size && is_carried_text(&w.steps, &trace, i.at, &word) {
                     let from = (i.addr - addr) as usize;
                     if i.cut.is_none() { continue; }
-                    (&i.addr, &i.size, &false, word[from..from + i.size as usize].to_vec())
-                } else { (addr, size, float, word) };
+                    let word = word[from..from + i.size as usize].to_vec();
+                    let told = if f.is_text() { None } else { signed_there(&Default::default(), (&w.steps, &trace), &Input { cut: None, ..*i }, &word) };
+                    (&i.addr, &i.size, &false, word, told)
+                } else { (addr, size, float, word, told) };
                 if literals.contains(i) && in_a_block(&w.steps[i.at], *addr, *size) { s.blocks.insert(i.at); }
                 let first = i.cut.map_or(0, |c| c.first);
                 let bits = Bits { first: 8 * (i.addr - addr) as u32 + first, width: i.width() };
@@ -4486,7 +4494,7 @@ impl Exec {
                     continue;
                 }
                 let source = if literals.contains(i) { Source::Constant { at: i.at, first: 8 * addr + u64::from(bits.first) } } else { Source::Memory(*i) };
-                let told = match source { Source::Memory(input) if !*float && !f.is_text() => signed_there(&slice::Signs::of(&w.steps, &trace), &Input { addr: *addr, size: *size, cut: None, ..input }, &word), _ => None };
+                let told = told.filter(|_| matches!(source, Source::Memory(_)));
                 s.words.extend(f.word_of(&word, bits, *float).map(|of| (source, with_sign(of, &told))));
                 if let (Source::Constant { .. }, Some(value)) = (source, made::le(&word)) { s.constants.push(Constant { at: i.at, value: bits.from(value), size: bits.bytes(), float: false, place: 8 * addr, of: Some(OfWord { value, size: word.len() as u64, bits }) }); }
             }
@@ -4654,7 +4662,7 @@ impl Exec {
                 if let Some((_, (addr, size, float))) = words.iter().find(|(i, (_, size, _))| *i == input && *size > input.size) {
                     let word = self.read_there(w, &[(w.k(input.at), *addr, *size)])?.remove(0);
                     let bits = Bits { first: 8 * (input.addr - addr) as u32, width: 8 * input.size as u32 };
-                    let told = (!*float && !f.is_text()).then(|| signed_there(&slice::Signs::of(&w.steps, &s.trace), &Input { addr: *addr, size: *size, cut: None, ..input }, &word)).flatten();
+                    let told = (!*float && !f.is_text()).then(|| signed_there(&Default::default(), (&w.steps, &s.trace), &Input { addr: *addr, size: *size, cut: None, ..input }, &word)).flatten();
                     s.words.extend(f.word_of(&word, bits, *float).map(|of| (Source::Memory(all), with_sign(of, &told))));
                 }
             }

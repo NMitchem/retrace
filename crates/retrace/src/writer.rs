@@ -20,8 +20,9 @@ pub(super) const IN_PARTS: &str = "it was written in parts";
 /// How many pieces a copy of one number is taken to come in.
 const PIECES: usize = 8;
 
-/// Where a number lay whole before a copy brought it on in pieces: its place, and the last of the loads that read it there.
-pub(super) struct Whole { pub addr: u64, pub at: (usize, u64), pub thread: u32, pub pc: u64, pub seen: Vec<Seen> }
+/// Where a number lay whole before a copy brought it on in pieces: its place, and the last of the loads that read it there. `copies` are the program's own
+/// lines that wrote the pieces, the last first.
+pub(super) struct Whole { pub addr: u64, pub at: (usize, u64), pub thread: u32, pub pc: u64, pub seen: Vec<Seen>, pub copies: Vec<J> }
 
 /// From where the bytes that the last of the steps stored at an address were copied: their place, the loads that read them there, and where they were on the way.
 type Copied = (u64, Vec<usize>, Vec<(usize, Spot, u64)>);
@@ -361,7 +362,7 @@ impl Exec {
     /// where a number doesn't lie on its boundary, and as a small enum with a number in it is handed on in registers. `None` where a piece was made rather than
     /// copied, where they came from places that don't lie as the pieces do, and where something wrote there between the first load of it and the last.
     pub(super) fn whole_before(&mut self, (n, k): (usize, u64), addr: u64, held: Kept) -> Result<Option<Whole>, String> {
-        let (size, mut runs, mut pieces) = (held.bytes.len() as u64, vec![(0, held.bytes.len() as u64)], Vec::new());
+        let (size, mut runs, mut pieces, mut copies) = (held.bytes.len() as u64, vec![(0, held.bytes.len() as u64)], Vec::new(), Vec::new());
         if !held.all() || size > 8 { return Ok(None); }
         for _ in 0..PIECES {
             let Some((from, len)) = runs.pop() else { break };
@@ -370,14 +371,20 @@ impl Exec {
             runs.extend([(from, lo), (from + hi + 1, len - 1 - hi)].into_iter().filter(|&(_, len)| len > 0));
             let (Some("store"), Some((sn, sk)), Some(thread)) = (crate::explain::get_str(&lw, "kind"), position_of(&lw), thread_of(&lw)) else { return Ok(None) };
             pieces.push((from + lo, hi + 1 - lo, (sn as usize, sk), thread));
+            if let Some(copy) = crate::explain::own_copy(&lw) { copies.push(((sn, sk), copy)); }
         }
         if !runs.is_empty() { return Ok(None); }
+        copies.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+        // One line that wrote several pieces is named once.
+        let mut lines: Vec<(usize, J)> = Vec::new();
+        for (_, copy) in copies { push_copy(&mut lines, 0, copy); }
+        let copies: Vec<J> = lines.into_iter().map(|(_, copy)| copy).collect();
         // The nearest place first, which names more of the copies on the way. Bits that went through a register beside others are followed one byte at a time.
         for way in [walked_back, traced_back] {
             let Some((w, first)) = self.lay_at(&pieces, addr, held, way)? else { continue };
             // All of it was there at once if nothing was written to it since the first load.
             let (lw, _) = self.last_to(w.at, w.addr, held)?;
-            if position_of(&lw).is_none_or(|(n, k)| (n as usize, k) < first) { return Ok(Some(w)); }
+            if position_of(&lw).is_none_or(|(n, k)| (n as usize, k) < first) { return Ok(Some(Whole { copies, ..w })); }
         }
         Ok(None)
     }
@@ -397,7 +404,7 @@ impl Exec {
                 first = first.min(at);
                 let seen = Seen { n, k: at.1, addr: there, block: self.block_copied(n, &steps, i) };
                 match &mut whole {
-                    None => whole = Some(Whole { addr: there, at, thread, pc: steps[i].pc, seen: vec![seen] }),
+                    None => whole = Some(Whole { addr: there, at, thread, pc: steps[i].pc, seen: vec![seen], copies: Vec::new() }),
                     Some(w) if w.addr == there => { w.seen.push(seen); if at > w.at { (w.at, w.thread, w.pc) = (at, thread, steps[i].pc); } }
                     Some(_) => return Ok(None),
                 }

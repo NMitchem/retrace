@@ -412,8 +412,10 @@ fn a_number_without_a_type_that_was_stored_byte_by_byte_names_the_stores() {
     for program in BUILDS {
         let (text, _) = said_of(program, &["pushed", "300"]);
         assert!(text.contains("its type is not in the debug info") && NOT_FOLLOWED.iter().all(|said| !text.contains(said)), "{program}\n{text}");
-        assert!(text.contains(", to the high byte of the 2 bytes of the number") && text.contains("the low byte was last written by "), "{program}\n{text}");
-        assert!(text.contains("beside::push_each at ") && text.contains(&format!("beside.rs:{}", marker_line("PUSH_HIGH"))), "{program}\n{text}");
+        // Both are of one number, which `explain` goes on with: the last store first, and then the text it was parsed from.
+        let place = |marker: &str| text.lines().position(|l| l.contains("copied by beside::push_each at ") && l.contains(&format!("beside.rs:{} ", marker_line(marker))));
+        assert!(place("PUSH_HIGH").is_some() && place("PUSH_HIGH") < place("PUSH_LOW"), "{program}\n{text}");
+        assert!(text.contains("parsed from the text \"300\""), "{program}\n{text}");
         let (text, _) = said_of(program, &["length", "300"]);
         assert!(NOT_FOLLOWED.iter().all(|said| !text.contains(said)), "{program}\n{text}");
         assert!(says(&text, "last write: beside::put_length ", "LENGTH_LOW") && says(&text, "the high byte was last written by beside::put_length ", "LENGTH_HIGH"), "{program}\n{text}");
@@ -459,15 +461,10 @@ fn of_a_number_across_two_words_each_half_is_named_with_the_line_that_wrote_it()
     for program in BUILDS {
         for at in ["5", "6", "7"] {
             let (text, _) = said_of(program, &["astride", at, "305419896"]);
-            assert!(names(&text, "PUT_LOWER") && !names(&text, "BLANK"), "{program} at {at}\n{text}");
-            // Without optimisation each byte is stored by itself, the second one last. It was said to be the high byte, which the other line wrote.
-            assert!(program == retrace_guest::BESIDE_O || text.contains(", to byte 1 of the 4 bytes of the number"), "{program} at {at}\n{text}");
-            // At 5 and 7 one of the halves lies across the two words too.
-            if at != "6" || program != retrace_guest::BESIDE_O { continue; }
-            let lines: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("retrace:")).map(str::trim).collect();
-            let last = lines.iter().position(|l| l.starts_with("last write: beside::put_lower ")).unwrap_or_else(|| panic!("{program} at {at}\n{text}"));
-            assert!(lines[last].ends_with(", to the low 2 of the 4 bytes of the number"), "{program} at {at}\n{text}");
-            assert!(lines[last + 1].starts_with("the high 2 bytes were last written by beside::put_upper at "), "{program} at {at}\n{text}");
+            assert!(says(&text, "copied by beside::put_lower ", "PUT_LOWER") && says(&text, "copied by beside::put_upper ", "PUT_UPPER"), "{program} at {at}\n{text}");
+            assert!(!names(&text, "BLANK"), "{program} at {at}\n{text}");
+            // The halves are of one number, and `explain` goes on with it.
+            assert!(text.contains("parsed from the text \"305419896\""), "{program} at {at}\n{text}");
         }
     }
 }
