@@ -306,7 +306,7 @@ fn a_pending_signal_the_new_image_would_take_ends_the_run_as_natively() {
 fn assert_terminal_signal(trace: &Path, sig: u64) {
     let ev: Vec<Event> = retrace_trace::Reader::open(trace).unwrap().into_iter().collect();
     let n = ev.len();
-    assert!(matches!(ev[n - 1], Event::Snapshot { .. }), "the final snapshot is last");
+    assert!(matches!(ev[n - 1], Event::FinalMemory { .. }), "the final snapshot is last");
     assert!(matches!(&ev[n - 2], Event::Signal { sig: s, .. } if *s == sig), "Event::Signal {{ sig: {sig} }} before it: {:?}", ev[n - 2]);
     let Event::Exec { dylinker, .. } = &ev[n - 3] else { panic!("the Exec landmark before that: {:?}", ev[n - 3]) };
     // M54 final review I2: the terminal pc is the new image's first instruction, dyld's slid entry, not the

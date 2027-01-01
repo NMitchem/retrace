@@ -284,7 +284,7 @@ fn terminal_mismatch(trace: &Path, want: i32) -> Option<String> {
     // dies of is a hardware fault.
     let raised = matches!(want, 6 | 13);
     let (events, torn) = retrace_trace::Reader::open_checked(trace).expect("read the recording");
-    let got = match events.iter().rev().find(|e| !matches!(e, Event::Snapshot { .. })) {
+    let got = match events.iter().rev().find(|e| !e.is_memory()) {
         _ if torn => "a torn trace".to_owned(),
         Some(Event::Crash { esr, sig, .. }) => {
             let sig = *sig;

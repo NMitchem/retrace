@@ -19,7 +19,7 @@ fn a_self_raised_sigabrt_is_a_recorded_terminal_signal_not_a_dead_recorder() {
     assert!(!torn, "a complete recording must not be torn");
     assert!(matches!(events[events.len() - 2], retrace_trace::Event::Signal { sig: 6, .. }),
             "second-to-last event must be Signal, got {:?}", events[events.len() - 2]);
-    assert!(matches!(events[events.len() - 1], retrace_trace::Event::Snapshot { .. }),
+    assert!(matches!(events[events.len() - 1], retrace_trace::Event::FinalMemory { .. }),
             "last event must be the final memory snapshot");
     std::fs::remove_file(&trace).ok();
 }
@@ -199,7 +199,7 @@ fn a_wild_store_below_the_ipa_ceiling_records_and_replays_as_a_crash() {
     let (events, torn) = retrace_trace::Reader::open_checked(&trace).unwrap();
     assert!(!torn, "the recording must be complete");
     assert!(matches!(events[events.len() - 2], retrace_trace::Event::Crash { thread: 0, .. }));
-    assert!(matches!(events[events.len() - 1], retrace_trace::Event::Snapshot { .. }));
+    assert!(matches!(events[events.len() - 1], retrace_trace::Event::FinalMemory { .. }));
     for _ in 0..2 {
         let rep = retrace_core::replay(&trace).expect("the crash replays");
         assert_eq!(rep.outcome, outcome);

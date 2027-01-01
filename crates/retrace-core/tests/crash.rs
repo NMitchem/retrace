@@ -25,7 +25,7 @@ fn data_abort_records_as_crash_and_replays() {
     // The trace's terminal events are Crash then the final Snapshot.
     let events = Reader::open(&trace).unwrap();
     assert!(matches!(events[events.len() - 2], Event::Crash { .. }));
-    assert!(matches!(events[events.len() - 1], Event::Snapshot { .. }));
+    assert!(matches!(events[events.len() - 1], Event::FinalMemory { .. }));
     // Replay verifies the identical triple (the divergence oracle) — twice.
     for _ in 0..2 {
         let rep = replay(&trace).expect("replay of a crash trace succeeds");

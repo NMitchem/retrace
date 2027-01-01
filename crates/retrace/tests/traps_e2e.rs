@@ -29,7 +29,8 @@ fn record(mode: &str, extra: &[&str], t: &Path) -> util::Bounded {
 fn crash_of(t: &Path) -> (u64, u64, u64, u64, String) {
     let (events, torn) = Reader::open_checked(t).unwrap();
     assert!(!torn, "a complete recording");
-    let Event::Snapshot { mem, .. } = &events[events.len() - 1] else { panic!("the final snapshot last") };
+    assert!(matches!(events[events.len() - 1], Event::FinalMemory { .. }), "the final memory last");
+    let Event::Snapshot { mem, .. } = &events[0] else { panic!("the opening snapshot first") };
     match &events[events.len() - 2] {
         Event::Crash { pc, esr, far, sig, .. } => {
             let f = retrace_core::symbols::Symbols::from_snapshot(mem).resolve(*pc).map_or(String::new(), |(n, _)| n.to_owned());

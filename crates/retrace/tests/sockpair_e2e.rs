@@ -88,7 +88,7 @@ fn the_default_sigpipe_on_a_socket_ends_the_process_with_141() {
         assert_eq!((rp.code, rp.stdout.as_slice()), (Some(141), rec.stdout.as_slice()), "replay {k}: {}", rp.stderr);
     }
     let ev = retrace_trace::Reader::open(&trace).unwrap();
-    let last = ev.iter().rev().find(|e| !matches!(e, Event::Snapshot { .. })).unwrap();
+    let last = ev.iter().rev().find(|e| !e.is_memory()).unwrap();
     assert!(matches!(last, Event::Signal { sig: 13, .. }), "the terminal is SIGPIPE: {last:?}");
 }
 

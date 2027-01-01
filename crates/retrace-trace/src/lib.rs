@@ -204,8 +204,47 @@ pub enum Event {
     OutsideWake(OutsideWake),
     /// Another process changed a file the program has mapped `MAP_SHARED` (`retrace-box`, `shared.rs`): the bytes it now
     /// holds, to be put into the guest's memory before the program runs on. Not a landmark, as `OutsideWake` is not:
-    /// split out at load, keyed by the number of other events before it. LAST variant: bincode numbers them.
+    /// split out at load, keyed by the number of other events before it.
     OutsideWrite(OutsideWrite),
+    /// The registers and the memory at the end of the run, which replay compares its own with (`Digests`). Up to 0.7.0 this was a second
+    /// `Snapshot`, with every byte. LAST variant: bincode numbers them.
+    FinalMemory { regs: Regs, mem: Vec<Digests> },
+}
+
+/// What a piece of memory held, so that it can be compared and not read back: one digest for each `DIGEST_PAGE` bytes from `ipa` on, the last of
+/// which may be shorter.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Digests { pub ipa: u64, pub len: u64, pub pages: Vec<[u8; 16]> }
+
+/// How much memory one digest stands for. A difference is found to this: less would make a recording longer (this is 0.4 % of the memory).
+pub const DIGEST_PAGE: usize = 4096;
+
+impl Digests {
+    pub fn of(ipa: u64, bytes: &[u8]) -> Digests {
+        Digests { ipa, len: bytes.len() as u64, pages: bytes.chunks(DIGEST_PAGE).map(digest).collect() }
+    }
+    /// The offset of the first page of `bytes` that isn't what this was made of. `bytes` are as many as it was.
+    pub fn first_difference(&self, bytes: &[u8]) -> Option<usize> {
+        assert_eq!(bytes.len() as u64, self.len, "compared with as many bytes as were recorded");
+        if self.pages.len() != bytes.len().div_ceil(DIGEST_PAGE) { return Some(0); }
+        bytes.chunks(DIGEST_PAGE).zip(&self.pages).position(|(b, d)| digest(b) != *d).map(|n| n * DIGEST_PAGE)
+    }
+}
+
+/// The first 16 bytes of the SHA-256 of `bytes`, by macOS's own CommonCrypto, or 16 zeros where they are all zero: that is half of an ordinary
+/// program's memory, and quicker to see than to hash.
+fn digest(bytes: &[u8]) -> [u8; 16] {
+    extern "C" { fn CC_SHA256(data: *const u8, len: u32, md: *mut u8) -> *mut u8; }
+    if all_zero(bytes) { return [0; 16]; }
+    let mut md = [0u8; 32];
+    // SAFETY: `data` is valid for `len` bytes, and CC_SHA256 writes 32 bytes to `md`.
+    unsafe { CC_SHA256(bytes.as_ptr(), u32::try_from(bytes.len()).expect("a page"), md.as_mut_ptr()); }
+    md[..16].try_into().expect("16 of 32 bytes")
+}
+
+fn all_zero(bytes: &[u8]) -> bool {
+    let mut words = bytes.chunks_exact(64);
+    words.all(|w| w.iter().fold(0, |a, b| a | b) == 0) && words.remainder().iter().all(|b| *b == 0)
 }
 
 /// See `Event::OutsideWrite`. `after` is the number of other events before it in the recording, so that a moved one
@@ -219,9 +258,11 @@ pub struct OutsideWrite { pub after: u64, pub thread: u32, pub writes: Vec<Regio
 impl Event {
     /// Is this one of the recorded events that no debugger position counts?
     pub fn is_host_event(&self) -> bool { matches!(self, Event::OutsideWake(_) | Event::OutsideWrite(_)) }
+    /// Is this the program's memory, at its start or at its end, and nothing that the program did?
+    pub fn is_memory(&self) -> bool { matches!(self, Event::Snapshot { .. } | Event::FinalMemory { .. }) }
 }
 
-pub const TRACE_MAGIC: [u8;4] = *b"RT\x00\x19"; // "RT" + format version 0x0019: a recording may now hold `Event::OutsideWrite` (another process's bytes in a shared file mapping), which an older retrace cannot replay. A 0x0018 recording is a 0x0019 one without that event, so it is still read (`readable_magic`). 0x0018 was M66's: M66 bumped it because a recording now holds outside wakes (when another program answered, at a scheduling point), the host readiness a `kevent`, `poll` or `select` saw, outside parks, and each outside connection's two addresses, so a pre-M66 recording would replay without them. 0x0017 was M65's: M65 bumped it because a recording now carries what replay cannot ask the host about a socket (bound addresses, connect verdicts, accept kinds), in `Event::Syscall`'s new `net`, so a pre-M65 recording would replay without them. It also carries a `NetNote::Parked` landmark, which a blocking socket call that parks its thread leaves (the guest's own `num` and `args`, no return), and `write_nocancel` (397) now raises SIGPIPE through `sigpipe_due` as `write` does, so a pre-M65 recording of an `EPIPE` on it would replay without the signal. 0x0016 was M64's: M64 bumped it for two reasons. Every snapshot's EL1 vector table (and the TLBI stub) now ends in `hvc #2` instead of `hvc #0`, and restore asserts the table equals this build's, so a 0x0015 recording is refused by name rather than at that assert. And an event record's length is a `u64`, so a snapshot over 4 GiB keeps its length (charpente_sim's final snapshot is about 4.8 GB). 0x0015 was M63's: M63 bumped it because a recording may now hold a successful child spawn, a `wait4` of it and a `kill` of it, and a pre-M63 retrace would replay those landmarks into a false divergence (its box has no child to reap or signal, and its pipe model counts a child's bytes as lost). It also changed what a recorded `args` means: a descriptor operand (and dup2's target and F_DUPFD's minimum) is now normalised to its low 32 bits before the landmark is built, so a pre-M63 recording of a call with garbage in the upper half holds the 64-bit value. 0x0014 was M62's: M62 bumped it because `Event::Syscall` gained `clock`, the host ticks the call took, which advances the guest's synthetic clock on record and replay, so a pre-M62 recording replays with a clock it never had. 0x0013 was M59's: M59 bumped it because xzone malloc's deferred-reclamation ring (MIG 4822) is now granted where every earlier retrace refused it, so a pre-M59 recording's 4822 landmark holds a refusal this retrace recomputes as a ring, and replay would diverge at the first malloc instead of being refused by name. 0x0012 was M57's: M57 bumped it for two reasons. The header now carries a host record (the macOS product, build and shared-cache UUID) after the magic, which changes its layout, so a recording replays only on the macOS build that made it. And the guest address space is 40 bits, which moved retrace's L2 page-table array from IPA 0x8000 to `PT_L2_IPA`, so a snapshot's page-table bytes mean something different and a pre-M57 snapshot restored under the new layout would be wrong. 0x0011 was M55's: M55 bumped it because a write that returns `EPIPE` on a guest pipe or socket end raises SIGPIPE, so a pre-M55 recording's `EPIPE` would replay with a signal its recording never took. 0x0010 was M54's: M54 bumped it because a successful exec is an `Event::Exec` carrying the new image, and a pre-M54 recording's exec landmark is the M38 refusal. 0x000f was M53's: M53 bumped it because `readv`, `writev`, `preadv` and `pwritev` are translated (a console `writev` is a console write; a forwarded iovec lands as per-entry writes), so a pre-M53 recording of one holds an EFAULT or a wall where this retrace records the transfer. 0x000e was M52's: M52 bumped it because the synthetic clock moves 5 ticks per timebase read, not 0x2400, so a pre-M52 recording carries a clock whose meaning differs (the clock is regenerated, not recorded, but every recorded timeout, sleep deadline and `gettimeofday` out-parameter was computed against it). 0x000d was M51's: M51 bumped it because `Event::Crash` gained `sig` and J1 changes the ESR a recorded instruction abort carries, so a pre-M51 recording is refused whole. 0x000c was M49's: a translation fault's SignalDelivery frame carries SEGV_ACCERR and the store-exclusive rewrite changes the code bytes a snapshot holds, so a pre-M49 recording would replay into a false divergence. 0x000b was M47's, for `mach_vm_map`'s mask.
+pub const TRACE_MAGIC: [u8;4] = *b"RT\x00\x1a"; // "RT" + format version 0x001a: the memory at the end of a run is `Event::FinalMemory`, which an older retrace cannot read. One with a second `Snapshot` there replays as before, so 0x0018 and 0x0019 are still read (`readable_magic`). 0x0019 was 0.5.2's: a recording may now hold `Event::OutsideWrite` (another process's bytes in a shared file mapping), which an older retrace cannot replay. A 0x0018 recording is a 0x0019 one without that event, so it is still read (`readable_magic`). 0x0018 was M66's: M66 bumped it because a recording now holds outside wakes (when another program answered, at a scheduling point), the host readiness a `kevent`, `poll` or `select` saw, outside parks, and each outside connection's two addresses, so a pre-M66 recording would replay without them. 0x0017 was M65's: M65 bumped it because a recording now carries what replay cannot ask the host about a socket (bound addresses, connect verdicts, accept kinds), in `Event::Syscall`'s new `net`, so a pre-M65 recording would replay without them. It also carries a `NetNote::Parked` landmark, which a blocking socket call that parks its thread leaves (the guest's own `num` and `args`, no return), and `write_nocancel` (397) now raises SIGPIPE through `sigpipe_due` as `write` does, so a pre-M65 recording of an `EPIPE` on it would replay without the signal. 0x0016 was M64's: M64 bumped it for two reasons. Every snapshot's EL1 vector table (and the TLBI stub) now ends in `hvc #2` instead of `hvc #0`, and restore asserts the table equals this build's, so a 0x0015 recording is refused by name rather than at that assert. And an event record's length is a `u64`, so a snapshot over 4 GiB keeps its length (charpente_sim's final snapshot is about 4.8 GB). 0x0015 was M63's: M63 bumped it because a recording may now hold a successful child spawn, a `wait4` of it and a `kill` of it, and a pre-M63 retrace would replay those landmarks into a false divergence (its box has no child to reap or signal, and its pipe model counts a child's bytes as lost). It also changed what a recorded `args` means: a descriptor operand (and dup2's target and F_DUPFD's minimum) is now normalised to its low 32 bits before the landmark is built, so a pre-M63 recording of a call with garbage in the upper half holds the 64-bit value. 0x0014 was M62's: M62 bumped it because `Event::Syscall` gained `clock`, the host ticks the call took, which advances the guest's synthetic clock on record and replay, so a pre-M62 recording replays with a clock it never had. 0x0013 was M59's: M59 bumped it because xzone malloc's deferred-reclamation ring (MIG 4822) is now granted where every earlier retrace refused it, so a pre-M59 recording's 4822 landmark holds a refusal this retrace recomputes as a ring, and replay would diverge at the first malloc instead of being refused by name. 0x0012 was M57's: M57 bumped it for two reasons. The header now carries a host record (the macOS product, build and shared-cache UUID) after the magic, which changes its layout, so a recording replays only on the macOS build that made it. And the guest address space is 40 bits, which moved retrace's L2 page-table array from IPA 0x8000 to `PT_L2_IPA`, so a snapshot's page-table bytes mean something different and a pre-M57 snapshot restored under the new layout would be wrong. 0x0011 was M55's: M55 bumped it because a write that returns `EPIPE` on a guest pipe or socket end raises SIGPIPE, so a pre-M55 recording's `EPIPE` would replay with a signal its recording never took. 0x0010 was M54's: M54 bumped it because a successful exec is an `Event::Exec` carrying the new image, and a pre-M54 recording's exec landmark is the M38 refusal. 0x000f was M53's: M53 bumped it because `readv`, `writev`, `preadv` and `pwritev` are translated (a console `writev` is a console write; a forwarded iovec lands as per-entry writes), so a pre-M53 recording of one holds an EFAULT or a wall where this retrace records the transfer. 0x000e was M52's: M52 bumped it because the synthetic clock moves 5 ticks per timebase read, not 0x2400, so a pre-M52 recording carries a clock whose meaning differs (the clock is regenerated, not recorded, but every recorded timeout, sleep deadline and `gettimeofday` out-parameter was computed against it). 0x000d was M51's: M51 bumped it because `Event::Crash` gained `sig` and J1 changes the ESR a recorded instruction abort carries, so a pre-M51 recording is refused whole. 0x000c was M49's: a translation fault's SignalDelivery frame carries SEGV_ACCERR and the store-exclusive rewrite changes the code bytes a snapshot holds, so a pre-M49 recording would replay into a false divergence. 0x000b was M47's, for `mach_vm_map`'s mask.
 
 // CRC32 (IEEE, the reflected polynomial 0xEDB88320), in tree with no checksum dependency. It runs over every record on
 // write and on read, a snapshot of tens of MiB among them, so it uses the processor's `crc32x`, which is this
@@ -248,11 +289,11 @@ pub struct Host { pub product: String, pub build: String, pub cache_uuid: Option
 /// The longest host body a reader will believe.
 const HOST_BODY_MAX: usize = 4096;
 
-/// The one older format this retrace still reads: see `TRACE_MAGIC`.
-const PRIOR_MAGIC: [u8;4] = *b"RT\x00\x18";
+/// The older formats this retrace still reads: see `TRACE_MAGIC`.
+const PRIOR_MAGICS: [[u8;4]; 2] = [*b"RT\x00\x18", *b"RT\x00\x19"];
 
 /// Does `head` begin a recording this retrace reads?
-pub fn readable_magic(head: &[u8]) -> bool { head.len() >= 4 && (head[0..4] == TRACE_MAGIC || head[0..4] == PRIOR_MAGIC) }
+pub fn readable_magic(head: &[u8]) -> bool { head.len() >= 4 && (head[0..4] == TRACE_MAGIC || PRIOR_MAGICS.iter().any(|m| head[0..4] == *m)) }
 
 /// The length of an event record's header: a `u64` body length, then the body's `u32` CRC32. M64: the length
 /// was a `u32`, so a final snapshot over 4 GiB wrapped it and was dropped as a torn tail.
@@ -409,6 +450,35 @@ mod tests {
         ConnAddrs { local: vec![16, 2, 0x1f, 0x90, 127, 0, 0, 1], peer: vec![16, 2, 0xc3, 0x50, 127, 0, 0, 1] }
     }
     fn hk(fd: u64) -> HostKevent { HostKevent { fd, filter: -1, flags: 0x21, fflags: 7, data: 4096 } }
+    /// Every byte counts: of a whole page, of the short last one, and of a page that was all zero. A page is named by where it starts.
+    #[test]
+    fn a_digest_sees_every_byte_and_names_its_page() {
+        let mut was = vec![0u8; 3 * DIGEST_PAGE + 100];
+        for (i, b) in was.iter_mut().enumerate() { if i / DIGEST_PAGE != 1 { *b = (i * 7) as u8; } }
+        let d = Digests::of(0x4000, &was);
+        assert_eq!((d.ipa, d.len, d.pages.len(), d.pages[1]), (0x4000, was.len() as u64, 4, [0; 16]));
+        assert!([0, 2, 3].iter().all(|n| d.pages[*n] != [0; 16]), "only the zero page is told by zeros");
+        assert_eq!(d.first_difference(&was), None);
+        for at in (0..was.len()).step_by(61).chain([DIGEST_PAGE - 1, DIGEST_PAGE, 2 * DIGEST_PAGE - 1, was.len() - 1]) {
+            was[at] ^= 1;
+            assert_eq!(d.first_difference(&was), Some(at / DIGEST_PAGE * DIGEST_PAGE), "byte {at}");
+            was[at] ^= 1;
+        }
+        // SHA-256 of "abc" begins ba7816bf 8f01cfea 414140de 5dae2223 (FIPS 180-2).
+        assert_eq!(digest(b"abc"), [0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22, 0x23]);
+        assert_eq!(Digests::of(0, &[]).first_difference(&[]), None);
+        // A record with a page too few is no match, and no panic.
+        let short = Digests { pages: d.pages[..3].to_vec(), ..d };
+        assert_eq!(short.first_difference(&was), Some(0));
+    }
+
+    #[test]
+    fn recordings_of_the_two_formats_before_are_read() {
+        for (v, read) in [(0x17, false), (0x18, true), (0x19, true), (0x1a, true), (0x1b, false)] {
+            assert_eq!(readable_magic(&[b'R', b'T', 0, v]), read, "{v:#x}");
+        }
+    }
+
     #[test]
     fn an_outside_wake_and_the_new_notes_round_trip() {
         let notes = [
@@ -643,7 +713,7 @@ mod tests {
     }
 
     #[test]
-    fn the_magic_is_0x19() {
+    fn the_magic_is_0x1a() {
         // M24: the trampoline page's vector padding changed from `UDF #0` to `hvc #1` (M23),
         // which is snapshot *content*, not `Event` shape — a pre-M24 snapshot is not merely
         // older, it means something different at the bytes `Box_::restore` re-applies. Two
@@ -669,8 +739,9 @@ mod tests {
         // M64: every snapshot's vector table ends in `hvc #2`, so a 0x0015 recording is refused by name.
         // M65: a recording carries socket notes (bound addresses, connect verdicts, accept kinds).
         // M66: a recording carries outside wakes, host readiness, outside parks and each outside connection's addresses.
-        // Another process's bytes in a shared file mapping are events of their own; 0x0018 recordings are still read.
-        assert_eq!(TRACE_MAGIC, *b"RT\x00\x19");
+        // 0x0019: another process's bytes in a shared file mapping are events of their own; 0x0018 recordings are still read.
+        // A recording ends in digests of the memory; 0x0018 and 0x0019 recordings, which end in a copy, are still read.
+        assert_eq!(TRACE_MAGIC, *b"RT\x00\x1a");
     }
 
     fn host() -> Host { Host { product: "27.2".into(), build: "26B123".into(), cache_uuid: Some([0x11; 16]) } }
@@ -685,7 +756,7 @@ mod tests {
         body.extend_from_slice(&6u64.to_le_bytes()); body.extend_from_slice(b"26B123");
         body.push(1); body.extend_from_slice(&[0x11; 16]);
         assert_eq!(body.len(), 43);
-        let mut want = b"RT\x00\x19".to_vec();
+        let mut want = b"RT\x00\x1a".to_vec();
         want.extend_from_slice(&43u32.to_le_bytes());
         want.extend_from_slice(&crc32(&body).to_le_bytes());
         want.extend_from_slice(&body);
@@ -728,7 +799,7 @@ mod tests {
         let f = named_tempfile("prem57");
         std::fs::write(&f, b"RT\x00\x11rest-of-a-pre-M57-trace").unwrap();
         let msg = Reader::format_skew(&f).unwrap().expect("skew");
-        assert!(msg.contains(r"RT\x00\x11") && msg.contains(r"RT\x00\x19"), "{msg}");
+        assert!(msg.contains(r"RT\x00\x11") && msg.contains(r"RT\x00\x1a"), "{msg}");
         assert_eq!(Reader::host(&f).unwrap(), None);
         std::fs::remove_file(&f).ok();
     }

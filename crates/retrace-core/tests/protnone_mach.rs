@@ -36,7 +36,7 @@ fn mach_vm_protect_is_routed_into_the_box_on_both_sides() {
     // Terminal shape: the fault has no handler disposition, so it stays on M6's Crash path.
     let events = Reader::open(&trace).unwrap();
     assert!(matches!(events[events.len() - 2], Event::Crash { .. }));
-    assert!(matches!(events[events.len() - 1], Event::Snapshot { .. }));
+    assert!(matches!(events[events.len() - 1], Event::FinalMemory { .. }));
 
     // The replay arm is what makes this reproduce; twice, like the other crash gates.
     for _ in 0..2 {

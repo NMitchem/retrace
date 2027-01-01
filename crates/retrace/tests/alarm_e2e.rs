@@ -88,7 +88,7 @@ fn an_alarm_with_no_handler_kills_the_program_as_natively() {
     let ev = events(&trace);
     let sigs: Vec<_> = ev.iter().filter_map(|e| match e { Event::Signal { sig, thread, .. } => Some((*sig, *thread)), _ => None }).collect();
     assert_eq!(sigs, [(14, 0)], "one terminal Event::Signal, SIGALRM, on the thread that was current");
-    assert!(matches!(ev.last(), Some(Event::Snapshot { .. })), "the final memory snapshot follows");
+    assert!(matches!(ev.last(), Some(Event::FinalMemory { .. })), "the final memory snapshot follows");
 }
 
 #[test]

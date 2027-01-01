@@ -78,7 +78,7 @@ fn check_addr(case: &str, addr: &Addr, got: u64, events: &[Event]) {
 
 /// The trace's terminal pair: the `Crash` (its pc, esr, far and thread), then the final snapshot.
 fn terminal_crash(case: &str, events: &[Event]) -> (u64, u64, u64, u32) {
-    assert!(matches!(events[events.len() - 1], Event::Snapshot { .. }), "{case}: the final snapshot last");
+    assert!(matches!(events[events.len() - 1], Event::FinalMemory { .. }), "{case}: the final snapshot last");
     match &events[events.len() - 2] {
         Event::Crash { pc, esr, far, thread, .. } => (*pc, *esr, *far, *thread),
         other => panic!("{case}: the second-to-last event must be the Crash, got {other:?}"),
@@ -204,15 +204,19 @@ fn a_store_to_a_table_page_faults_and_its_handler_replays(target: u64, case: &st
     assert_eq!(rec.stdout, want);
     let ev = Reader::open(&trace).unwrap();
     assert!(ev.iter().any(|e| matches!(e, Event::SignalDelivery { sig: 11, si_addr, .. } if *si_addr == target)), "a delivery at {target:#x}");
-    // The first word of the table page is the same in the opening and the final snapshot, and never the 7 the
+    // The first word of the table page is the same in the opening and the final memory, and never the 7 the
     // guest stored.
-    let word0 = |e: &Event| match e {
-        Event::Snapshot { mem, .. } => mem.iter()
-            .find(|r| r.ipa <= target && target < r.ipa + r.bytes.len() as u64)
-            .map(|r| { let o = (target - r.ipa) as usize; u64::from_le_bytes(r.bytes[o..o + 8].try_into().unwrap()) }),
-        other => panic!("not a snapshot: {other:?}"),
+    let word0 = |mem: &[retrace_trace::Region]| mem.iter()
+        .find(|r| r.ipa <= target && target < r.ipa + r.bytes.len() as u64)
+        .map(|r| { let o = (target - r.ipa) as usize; u64::from_le_bytes(r.bytes[o..o + 8].try_into().unwrap()) });
+    let Event::Snapshot { mem: opening, .. } = &ev[0] else { panic!("the opening snapshot first") };
+    // The recording keeps digests of the final memory. A replay that reaches its end has the same one.
+    let ending = {
+        let mut s = retrace_core::ReplaySession::open(&trace).unwrap();
+        while !matches!(s.advance().unwrap(), Advance::Exited(_)) {}
+        s.snapshot().1
     };
-    let (first, last) = (word0(&ev[0]), word0(&ev[ev.len() - 1]));
+    let (first, last) = (word0(opening), word0(&ending));
     if at.is_some() {
         let (f, l) = (first.expect("the live table page is in the opening snapshot"), last.expect("and in the final one"));
         assert_eq!(f, l, "the table word is unchanged");

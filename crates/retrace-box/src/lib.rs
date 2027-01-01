@@ -6208,6 +6208,27 @@ impl Box_ {
         None
     }
 
+    /// `diff_memory` against what a recording keeps of the memory at its end.
+    pub fn diff_digests(&self, expected: &[retrace_trace::Digests]) -> Option<String> {
+        for d in expected {
+            let Some((hp, avail)) = self.host_span(d.ipa) else {
+                return Some(format!("expected region at {:#x} is not mapped in replay", d.ipa));
+            };
+            if d.len > avail as u64 {
+                return Some(format!(
+                    "recorded region at ipa {:#x} is {} bytes but its replay backing holds only {avail} from that address — the \
+                     recording and the replay disagree about the guest's memory layout, which no compare can settle", d.ipa, d.len));
+            }
+            // SAFETY: `host_span` vouches for `avail` bytes at `hp`, and `len` is no more.
+            let now = unsafe { std::slice::from_raw_parts(hp, d.len as usize) };
+            if let Some(off) = d.first_difference(now) {
+                let n = (now.len() - off).min(retrace_trace::DIGEST_PAGE);
+                return Some(format!("memory divergence in the {n} bytes at ipa {:#x}: they are not what the recording ended with", d.ipa + off as u64));
+            }
+        }
+        None
+    }
+
     /// Read `len` bytes of guest memory at `ipa` (1:1, so directly from the backing).
     ///
     /// M44 B1: by the index beside the Vec (backings.rs).
@@ -10021,6 +10042,14 @@ impl Box_ {
             mem.push(Region { ipa: bk.ipa, bytes });
         }
         retrace_trace::Event::Snapshot { regs: self.regs_snapshot(), mem }
+    }
+    /// The memory and registers as a recording ends with: for replay to compare (`diff_digests`), not to restore.
+    pub fn final_memory(&self) -> retrace_trace::Event {
+        let mem = self.backings.iter().map(|bk| {
+            // SAFETY: a backing holds `len` bytes at `host` as long as the box lives.
+            retrace_trace::Digests::of(bk.ipa, unsafe { std::slice::from_raw_parts(bk.host, bk.len) })
+        }).collect();
+        retrace_trace::Event::FinalMemory { regs: self.regs_snapshot(), mem }
     }
     /// The post-`svc` return address (ELR_EL1) — the execution position at a syscall trap.
     pub fn position(&self) -> u64 { self.vcpu.get_sys(sysreg::ELR_EL1).unwrap() }

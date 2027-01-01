@@ -72,7 +72,7 @@ fn the_trimmed_head_and_the_rounded_tail_are_gone() {
         let target = if mode == "head" { head } else { tail_start + 0x2c000 - 8 };
         assert_eq!(rec.code, 139, "{mode}: the touch of a released page is a recorded crash: {}", rec.stderr);
         let ev = Reader::open(&trace).unwrap();
-        assert!(matches!(ev[ev.len() - 1], Event::Snapshot { .. }), "{mode}: the final snapshot last");
+        assert!(matches!(ev[ev.len() - 1], Event::FinalMemory { .. }), "{mode}: the final snapshot last");
         match &ev[ev.len() - 2] {
             Event::Crash { esr, far, .. } => assert_eq!((*esr, *far), (0x9200_0007, target),
                 "{mode}: a load fault at the released word {target:#x}"),

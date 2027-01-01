@@ -46,6 +46,6 @@ fn the_headline_trace_is_complete_and_ends_with_signal_then_snapshot() {
     let n = events.len();
     assert!(matches!(events[n - 2], retrace_trace::Event::Signal { sig: 6, .. }),
             "expected Event::Signal at n-2, got {:?}", events[n - 2]);
-    assert!(matches!(events[n - 1], retrace_trace::Event::Snapshot { .. }),
+    assert!(matches!(events[n - 1], retrace_trace::Event::FinalMemory { .. }),
             "expected the final memory Snapshot at n-1, got {:?}", events[n - 1]);
 }
