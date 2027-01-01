@@ -6,6 +6,7 @@
 //   operand f32, f64, bool, char   the same with those types
 //   operand ne        the same with `assert_ne!`, so both sides are equal and no comparison of values can tell one from the other
 //   operand hook      as swapped, under a panic hook whose output holds no message to compare with
+//   operand several   two asserts that fail and are caught, each with a left of its own (7 and 8), and a third that ends the program (9)
 //   operand forged    a hook that prints a message whose left side is not the value the assert compared (FORGED)
 use std::hint::black_box;
 struct Sum { a: u16, b: u16, out: u16 }
@@ -64,6 +65,15 @@ fn forged() {
     let got: &str = black_box("abc");
     assert_eq!(got, black_box("abd"));
 }
+#[inline(never)]
+fn several(lines: u32) {
+    for i in 7..10u8 {
+        let got: u8 = black_box(i);
+        for n in 0..lines { println!("line {n} before {i}"); eprintln!("line {n} before {i}"); }
+        let check = || assert_eq!(got, 100);
+        if i < 9 { let _ = std::panic::catch_unwind(check); } else { check() }
+    }
+}
 fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("swapped") => swapped(),
@@ -74,6 +84,8 @@ fn main() {
         Some("ne") => ne(),
         Some("hook") => hook(),
         Some("forged") => forged(),
+        Some("several") => several(0),
+        Some("noisy") => several(30),
         _ => direct(),
     }
 }

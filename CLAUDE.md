@@ -58,7 +58,8 @@ programs it runs can have many threads).
 - `retrace-guest`: the Mach-O loader, and the test programs (assembly, C, C++, Rust, Swift, Python, node) that
   its `build.rs` compiles.
 - `retrace-box`: the VM. Guest memory and page tables, PAC, the vCPU loop (`Box_::run`), syscall forwarding with
-  memory diffing, the shared-cache pager and re-signer, threads, signals, kqueues. The largest crate; start here.
+  memory diffing, the shared-cache pager and re-signer, threads, signals, kqueues. The largest crate; start here. Most
+  of the debugger's single steps run inside the guest (`faststep.rs`); recording and plain replay never do.
 - `retrace-core`: record and replay (`record_box`, `ReplaySession`), and the Mach message codec.
 - `retrace-sim`: a deterministic RNG and fault injection for tests.
 - `retrace`: the CLI (`record`, `replay`, `debug`, `lldb`, `gdbserver`) and the end-to-end tests.

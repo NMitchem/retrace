@@ -19,11 +19,12 @@ mod writer;
 use writer::{first_of, of_the_low, part_of, rest_of, IN_PARTS, NOT_COVERED};
 use crate::check::{self, Number};
 use crate::explain::{at_or_near, is_near, Spot};
+use crate::shape::What;
 
 /// How many instructions back `explain` follows a value before it gives up on the window.
 const CHASE_WINDOW: u64 = 8192;
 /// How many copies of a value `explain` follows.
-const CHASE_HOPS: usize = 16;
+const CHASE_HOPS: usize = 64;
 
 /// What `explain` made of a left operand that may be a string.
 enum StrOp {
@@ -687,6 +688,15 @@ fn without(j: &J, key: &str) -> J {
     match j { J::Obj(v) => J::Obj(v.iter().filter(|(k, _)| *k != key).cloned().collect()), other => other.clone() }
 }
 
+/// A number of 16 bytes of the type `ty`, or the bytes of what is none.
+fn wide_text(bytes: &[u8], ty: &str) -> String {
+    match (ty, <[u8; 16]>::try_from(bytes)) {
+        ("u128", Ok(n)) => u128::from_le_bytes(n).to_string(),
+        ("i128", Ok(n)) => i128::from_le_bytes(n).to_string(),
+        _ => bytes.iter().map(|b| format!("{b:02x}")).collect(),
+    }
+}
+
 /// What `explain` says for an operand whose address does not hold the value the panic message shows.
 const NOT_FOUND: &str = "could not find where left is in memory";
 
@@ -706,6 +716,40 @@ fn no_type_words(why: &str) -> String {
 fn say_once<W: Write>(out: &mut W, done: &mut BTreeSet<String>, said: Option<String>) -> Result<(), String> {
     match said { Some(s) if done.insert(s.clone()) => line(out, format_args!("retrace:   {s}")), _ => Ok(()) }
 }
+
+/// A value to follow back: where it lies, just before the step `at` on `thread`, and what is known of it.
+struct Subject<'a> {
+    /// What the lines call it: `left`, or a place in it.
+    name: &'a str,
+    at: (u64, u64),
+    thread: Option<u32>,
+    addr: u64,
+    size: u64,
+    ty: &'a str,
+    /// As what it is followed, where that is not the number that `message` shows.
+    followed: Option<Followed>,
+    message: Option<&'a str>,
+    /// How many bytes its type has, where a type says so.
+    typed: Option<u64>,
+    /// Whether its size is only the least that holds it.
+    guessed: bool,
+    /// Whether the size is that of its type.
+    known: bool,
+    /// Whether it says which variant an enum is, and is no number of the program's.
+    tag: bool,
+    /// The program's own frame that the value was compared in.
+    own: Option<&'a J>,
+}
+
+/// What a chase said: the fields of its JSON, the stores whose lines it gave, the position it ended at with the thread, the sentence on missing lines
+/// where it went on from there, the command to go on with, and its notes.
+struct Told { fields: Vec<(&'static str, J)>, stores: Vec<StoreKey>, answer: ((u64, u64), Option<u32>), further: Option<Option<String>>, ask: Option<String>, notes: Vec<String> }
+
+/// The command that shows a position of the recording `trace`.
+fn ask_for(trace: &str, n: u64, k: u64) -> String { format!("retrace debug {trace} --script 'goto {n} {k}; bt'") }
+
+/// The position in a report of the debugger's.
+fn pos_of(j: &J) -> (u64, u64) { match crate::explain::get(j, "position") { Some(J::Arr(p)) => match p[..] { [J::UInt(n), J::UInt(k)] => (n, k), _ => (1, 0) }, _ => (1, 0) } }
 
 const EXPLAIN_PANIC_CAP: usize = 3;
 /// The most caller frames `explain` prints under a store.
@@ -745,6 +789,32 @@ impl Exec {
             (None, Some(t)) => shows(&read(addr, 8), t, shown) == Some(true),
             (None, None) => false,
         }).then_some(addr)
+    }
+
+    /// M69: the first place in the operands at `left` and `right` where they differ, at the panic at `(n, k)`, by the types that the `assert_failed`
+    /// starting at `start` has for them. `None` where no place that can be compared does. One whose two values `message` shows comes first.
+    fn place_that_differs(&mut self, (n, k): (usize, u64), start: u64, (left, right): (u64, u64), message: Option<&str>) -> Result<Option<crate::shape::Place>, String> {
+        use crate::{explain::{decode_value, has_word, sides}, shape::What};
+        let types = self.with_sources(|sources| sources.operands(start)).unwrap_or_else(|| Err("the program has no image at the panic".into()))?;
+        self.cmd_goto(n, k, &mut std::io::sink())?;
+        let sess = self.sess();
+        let shown = |what: &What| sides(message.unwrap_or_default()).is_none_or(|(left, right)| {
+            let both = |l: &str, r: &str| has_word(left, l) && has_word(right, r);
+            match what {
+                What::Value { ty, left, right } if left.len() <= 16 => {
+                    let text = |v: &[u8]| match (ty.as_str(), v) {
+                        ("f32", &[a, b, c, d]) => format!("{:?}", f32::from_le_bytes([a, b, c, d])),
+                        ("f64", _) if v.len() == 8 => format!("{:?}", f64::from_le_bytes(v.try_into().expect("8 bytes"))),
+                        _ => decode_value(v, ty).unwrap_or_else(|| wide_text(v, ty)),
+                    };
+                    // A character is printed between quotes.
+                    ty == "char" || both(&text(left), &text(right))
+                }
+                What::Variant { left, right } => both(left, right),
+                What::Value { .. } | What::Text { .. } | What::Length { .. } => true,
+            }
+        });
+        Ok(types.first_difference((left, right), &mut |va, len| sess.read_mem_prefix(va, len), &shown))
     }
 
     /// Whether the left operand at `addr` is a string and where its bytes are: its type says so, or the panic message's
@@ -796,9 +866,9 @@ impl Exec {
         for (i, &s) in starts.iter().enumerate() {
             let stepped = self.reach(n, s)?;
             if i == 0 { self.pins.retain(|p| p.0 == n && older.contains(&p.1)); }
-            let checkpoint = Rc::new(self.sess().checkpoint());
+            let checkpoint = Rc::new(self.cache.checkpoint_of(n, s, self.sess()));
             // The cache has it too, as it has what a seek steps to: what seeks on its own, as a search does, then starts from it.
-            if stepped > 0 { self.cache.record_and_maybe_insert(n, s, stepped, checkpoint.clone()); }
+            if stepped > 0 { self.cache.record_and_maybe_insert(n, s, stepped, |_| checkpoint.clone()); }
             self.pins.push((n, s, checkpoint));
         }
         let steps = self.stepped(n, t, k0, k)?;
@@ -811,10 +881,10 @@ impl Exec {
     }
 
     /// How many checkpoints of landmark `n` `pin_budget` holds, up to `PINS`. No system call falls inside a landmark, so all of one have about the
-    /// same memory, and the one that is taken to measure it is where the cursor is, or at the landmark's start, which no step is run to reach.
+    /// same memory, which is measured where the cursor is, or at the landmark's start, which no step is run to reach.
     fn pin_room(&mut self, n: usize) -> Result<usize, String> {
         if self.session.is_none() || self.n != n { self.reseek(n, 0)?; }
-        let each = self.sess().checkpoint().approx_bytes().max(1);
+        let each = self.sess().memory_bytes().max(1);
         Ok((self.pin_budget / each).min(PINS))
     }
 
@@ -854,13 +924,31 @@ impl Exec {
         self.reach(n, k0)?;
         if self.sess().current_thread() != t { return Err(format!("thread {t} is not the one running at ({n}, {k0})")); }
         let mut steps = Vec::with_capacity((k - k0 + 1) as usize);
-        for j in k0..=k {
+        let (mut j, mut log) = (k0, Vec::new());
+        loop {
             let (mut step, word) = self.step_here(t)?;
-            if j < k { self.sess_mut().step_insns(1)?; }
+            if j < k && self.sess_mut().step_watched()? != Stepped::Retired { return Err(format!("window {n} ends after {} instruction(s); cannot step {}", j - k0, k - k0)); }
             // The first instruction to run in a page of a system library is not in memory before it runs, and is after.
             step.word = word.or_else(|| self.word_at(step.pc)).ok_or_else(|| format!("the instruction at {:#x} is not readable", step.pc))?;
             steps.push(step);
+            if j == k { break; }
+            j += 1;
+            // A run logs what the instructions after its first found, and its first is the one here.
+            let (mut first, word) = self.step_here(t)?;
+            log.clear();
+            let ran = self.sess_mut().run_ahead_logged(k - j, &mut log);
+            if ran == 0 { continue; }
+            first.word = word.ok_or_else(|| bug(format_args!("the instruction at {:#x} ran and is not readable", first.pc)))?;
+            steps.push(first);
+            j += ran;
+            steps.extend(log.iter().map(|r| {
+                let mut x = [0u64; 32];
+                x[..31].copy_from_slice(&r.x);
+                x[31] = r.sp;
+                crate::explain::Step { pc: r.pc, word: r.word, x, nzcv: ((r.pstate >> 28) & 0xf) as u8 }
+            }));
         }
+        if steps.len() as u64 != k - k0 + 1 { return Err(bug(format_args!("a window of {} steps holds {}", k - k0 + 1, steps.len()))); }
         self.budget.borrow_mut().charge(k - k0);
         Ok(steps)
     }
@@ -1032,6 +1120,7 @@ impl Exec {
         let (mut at, mut a, mut size, mut less) = ((n, k, t), addr, held.bytes.len() as u64, None);
         let mut last: Option<Origin> = None;
         let mut seen: Vec<Seen> = Vec::new();
+        let mut pieced = 0;
         for hop in hop0..=CHASE_HOPS {
             let stuck = |last: Option<Origin>, why: String| match last {
                 Some(o) => Chase::Origin(Origin { stopped: Some(why), ..o }),
@@ -1113,7 +1202,7 @@ impl Exec {
                                        else { format!("the value came from before the {CHASE_WINDOW}-instruction window") });
                 }
                 crate::explain::Walk::Mem { addr: from, at: i } => {
-                    if hop == CHASE_HOPS { return stuck(last, format!("it was copied more than {CHASE_HOPS} times")); }
+                    if hop + pieced >= CHASE_HOPS { return stuck(last, format!("it was copied more than {CHASE_HOPS} times")); }
                     // Some of its bits are above what the number had before a step made it longer: that step made them, and the arithmetic says of what.
                     if held.cut.is_some_and(|bits| u64::from(bits.first + bits.width) > 8 * whole) {
                         return match last {
@@ -1122,12 +1211,26 @@ impl Exec {
                         };
                     }
                     if whole < size { (held, less) = (held.first(whole as usize), Some(Less::Whole(whole))); }
-                    let load = self.chase_loc(steps[i].pc);
-                    let load = if self.is_near(steps[i].pc) { with_near(load) } else { load };
-                    let there = (at.0, k0 + i as u64);
+                    let (mut from, mut pc, mut there, mut reader) = (from, steps[i].pc, (at.0, k0 + i as u64), at.2);
                     let found = self.last_to(there, from, held).and_then(|found| self.all_of(there, from, found, &mut held, &mut less));
                     let (mut lw, mut stopped) = match found { Ok(found) => found, Err(e) => return stuck(last, e) };
                     size = held.bytes.len() as u64;
+                    // Where several stores only brought it on in pieces, it is followed from where it was whole.
+                    let mut in_pieces: Vec<J> = Vec::new();
+                    while stopped.as_deref() == Some(IN_PARTS) && hop + pieced < CHASE_HOPS {
+                        let Ok(Some(w)) = self.whole_before(there, from, held) else { break };
+                        let (mut fewer, mut short) = (held, less);
+                        let Ok((next, parts)) = self.last_to(w.at, w.addr, held).and_then(|found| self.all_of(w.at, w.addr, found, &mut fewer, &mut short)) else { break };
+                        if fewer.bytes.len() != held.bytes.len() || self.holds(&next, held).is_err() { break; }
+                        seen.push(Seen { n: there.0, k: there.1, addr: from, block: None });
+                        in_pieces.extend(w.copies);
+                        pieced += 1;
+                        (from, pc, there, reader) = (w.addr, w.pc, w.at, w.thread);
+                        seen.extend(w.seen);
+                        (lw, stopped) = (next, parts);
+                    }
+                    let load = self.chase_loc(pc);
+                    let load = if self.is_near(pc) { with_near(load) } else { load };
                     if let Err(why) = self.holds(&lw, held) { return stuck(last, why); }
                     // M65 D9: a byte a read took from a stream the program wrote is followed across to the send's buffer: the
                     // chase goes on from the store that filled it, as one more hop. A relay (the sender's own bytes were
@@ -1149,7 +1252,7 @@ impl Exec {
                             .and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok());
                         match (get_of(&sl, "kind"), source) {
                             (Some(J::Str(k)), Some(source)) if k == "store" => { seen.extend(sent_from(&lw)); crossed.push(entry(&lw)); src = source; (lw, stopped) = (sl, parts); break; }
-                            (Some(J::Str(k)), _) if k == "received" && parts.is_none() && hop + relays < CHASE_HOPS => {
+                            (Some(J::Str(k)), _) if k == "received" && parts.is_none() && hop + pieced + relays < CHASE_HOPS => {
                                 relays += 1;
                                 crossed.push(entry(&lw));
                                 match self.relay(&sl, size) {
@@ -1189,11 +1292,12 @@ impl Exec {
                         by.extend([("thread", J::UInt(at.2.into())), ("position", J::Arr(vec![J::UInt(at.0 as u64), J::UInt(k0 + j as u64)]))]);
                         push_copy(&mut copies, here, J::Obj(by));
                     }
+                    for c in in_pieces { push_copy(&mut copies, here, c); }
                     if next.is_some() { if let Some(c) = crate::explain::own_copy(&lw) { push_copy(&mut copies, via.len(), c); } }
                     // Nothing wrote it: what the memory is depends on how the load's address was made.
                     let unwritten = get_of(&lw, "found") == Some(&J::Bool(false));
-                    if !unwritten { seen.push(Seen { n: at.0, k: k0 + i as u64, addr: from, block: self.block_copied(at.0, &steps, i) }); }
-                    let point = unwritten.then_some(Point { n: at.0, k: k0 + i as u64, thread: at.2, addr: from, size, read: true });
+                    if !unwritten && there == (at.0, k0 + i as u64) { seen.push(Seen { n: at.0, k: there.1, addr: from, block: self.block_copied(at.0, &steps, i) }); }
+                    let point = unwritten.then_some(Point { n: there.0, k: there.1, thread: reader, addr: from, size, read: true });
                     last = Some(Origin { address: from, load, last_write: lw, stopped, via, copies, point, seen: seen.clone(), less });
                     match next {
                         Some(((wn, wk), wt)) => { at = (wn, wk, wt); a = src; }
@@ -1210,7 +1314,9 @@ impl Exec {
     fn leg<'a>(&mut self, lw: J, addr: u64, held: impl Into<Kept<'a>>) -> Result<Origin, String> {
         let held = held.into();
         use crate::explain::{get_str, get_u64, own_copy};
-        if get_of(&lw, "part").is_some() { return Ok(Origin { stopped: Some(IN_PARTS.into()), ..Origin::at(addr, lw) }); }
+        if get_of(&lw, "part").is_some() {
+            return Ok(self.leg_of_pieces(&lw, addr, held)?.unwrap_or_else(|| Origin { stopped: Some(IN_PARTS.into()), ..Origin::at(addr, lw) }));
+        }
         if get_str(&lw, "kind") != Some("store") {
             return match self.chase_received(&lw, addr, held) { Some(Chase::Origin(o)) => Ok(o), Some(Chase::Bug(e)) => Err(e), _ => Ok(Origin::at(addr, lw)) };
         }
@@ -1227,6 +1333,25 @@ impl Exec {
             if !o.copies.first().is_some_and(|(b, p)| *b == 0 && key(p) == key(&c)) { o.copies.insert(0, (0, c)); }
         }
         Ok(o)
+    }
+
+    /// The leg of a number that several stores wrote to `addr`, the last of them `lw`, where they only brought it on in pieces: from where it was whole.
+    fn leg_of_pieces(&mut self, lw: &J, addr: u64, held: Kept) -> Result<Option<Origin>, String> {
+        let Some((n, k)) = position_of(lw) else { return Ok(None) };
+        let Ok(Some(w)) = self.whole_before((n as usize, k + 1), addr, held) else { return Ok(None) };
+        let (mut fewer, mut less) = (held, None);
+        let Ok((before, parts)) = self.last_to(w.at, w.addr, held).and_then(|found| self.all_of(w.at, w.addr, found, &mut fewer, &mut less)) else { return Ok(None) };
+        if fewer.bytes.len() != held.bytes.len() || self.holds(&before, held).is_err() { return Ok(None); }
+        let load = self.chase_loc(w.pc);
+        let load = if self.is_near(w.pc) { with_near(load) } else { load };
+        let mut o = if get_of(&before, "found") == Some(&J::Bool(false)) {
+            let point = Point { n: w.at.0, k: w.at.1, thread: w.thread, addr: w.addr, size: held.bytes.len() as u64, read: true };
+            Origin { point: Some(point), ..Origin::at(w.addr, before) }
+        } else if parts.is_some() { Origin { stopped: parts, ..Origin::at(w.addr, before) } } else { self.leg(before, w.addr, held)? };
+        if o.load == J::Null { o.load = load; }
+        o.seen.splice(0..0, w.seen);
+        o.copies.splice(0..0, w.copies.into_iter().map(|c| (0, c)));
+        Ok(Some(o))
     }
 
     /// The chase of a value in a receive buffer, whose last write `lw` is a read of what the program itself sent: it starts at the sender's store, as it
@@ -1286,12 +1411,54 @@ impl Exec {
 
     /// M62 T3: how the run ended, and for each of its first 3 panics the program's own frame, the left operand of a
     /// failing `assert_eq!` and the last write to it. Never fails for want of an operand: what it could not do it says.
-    pub(crate) fn cmd_explain<W: Write>(&mut self, out: &mut W) -> Result<Vec<(&'static str, J)>, String> {
+    pub(crate) fn cmd_explain<W: Write>(&mut self, out: &mut W) -> Result<Vec<(&'static str, J)>, String> { self.within_budget(|s| s.explain_within_budget(out)) }
+
+    /// M69: the number at an address, as it is at the cursor, explained as the operand of an assert is; from the start of the recording, as it is at the
+    /// end. The cursor stays where it was.
+    pub(crate) fn cmd_explain_at<W: Write>(&mut self, op: &Operand, of: &Result<String, u64>, out: &mut W) -> Result<Vec<(&'static str, J)>, String> {
+        use crate::explain::primitive_size;
+        let back = (self.n, self.k, self.phase);
+        let (addr, size) = self.last_write_target(op, Some(of.as_ref().map_or_else(|&size| size, |t| primitive_size(t).unwrap_or(8))))?;
+        if addr % size != 0 { return Err(format!("{addr:#x} must be {size}-byte aligned")); }
+        if (self.n, self.k) == (1, 0) {
+            let (bps, ws) = (std::mem::take(&mut self.breakpoints), std::mem::take(&mut self.watches));
+            let ended = self.run_to_the_end();
+            (self.breakpoints, self.watches) = (bps, ws);
+            ended?;
+            line(out, format_args!("at the start of the recording: explaining what it holds at the end"))?;
+        }
+        let (at, thread) = ((self.n as u64, self.k), self.sess().current_thread());
+        let bytes = self.sess().read_mem(addr, size as usize).ok_or_else(|| format!("{addr:#x} is not readable here ({size} bytes)"))?;
+        let explained = self.within_budget(|s| {
+            s.budget.borrow_mut().pause();
+            let ty = of.clone().unwrap_or_else(|size| format!("u{}", 8 * size));
+            let followed = Followed::operand(&ty, bytes.clone(), None);
+            // Of a number that only its size is known of, the other reading is said too where it has its highest bit.
+            let followed = if of.is_ok() { followed } else { followed.untold() };
+            let shown = followed.said().to_string();
+            line(out, format_args!("retrace: {shown} is the {} at {addr:#x}, at ({}, {})", if of.is_ok() { ty.clone() } else if size == 1 { "byte".into() } else { format!("number in the {size} bytes") }, at.0, at.1))?;
+            let told = s.follow(Subject { name: "it", at, thread: Some(thread), addr, size, ty: &ty, followed: Some(followed), message: None, typed: Some(size), guessed: false, known: true, tag: false, own: None }, &[], &mut true, out)?;
+            let missing = match told.further { Some(missing) => missing, None => s.missing_lines_at(told.answer.0, told.answer.1)? };
+            say_once(out, &mut BTreeSet::new(), missing)?;
+            for n in &told.notes { line(out, format_args!("retrace:   note: {n}"))?; }
+            let ask = told.ask.unwrap_or_else(|| ask_for(&s.trace.display().to_string(), at.0, at.1));
+            line(out, format_args!("retrace:   ask: {ask}"))?;
+            let mut v = vec![("address", hex(addr)), ("size", J::UInt(size)), ("type", of.clone().map_or(J::Null, J::Str)), ("value", J::Str(shown))];
+            v.extend(said_only(told.fields, &told.stores));
+            v.extend([("ask", J::Str(ask)), ("notes", J::Arr(told.notes.into_iter().map(J::Str).collect()))]);
+            Ok(v)
+        });
+        self.recover(back)?;
+        explained
+    }
+
+    /// What `ask` gives, whose searches together may take as many steps as one `explain` may.
+    fn within_budget<T>(&mut self, ask: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
         *self.budget.borrow_mut() = Budget::explain();
         self.near.set(false);
         self.beside_searches.set(0);
         self.named.clear();
-        let explained = self.explain_within_budget(out);
+        let explained = ask(self);
         // The answer is out: what is asked for the tests has a budget of its own.
         if explained.is_ok() && !self.named.is_empty() {
             *self.budget.borrow_mut() = Budget::explain();
@@ -1305,8 +1472,174 @@ impl Exec {
         explained
     }
 
+    /// The chase of one value: its last write, and back from there, with the lines and the fields that say so.
+    fn follow<W: Write>(&mut self, of: Subject, threads: &[u32], listed: &mut bool, out: &mut W) -> Result<Told, String> {
+        use crate::explain::{frame_loc, get, get_str, get_u64};
+        let Subject { name, at: (n, k), thread: panic_thread, addr: faddr, size, ty: t, followed, message, typed, guessed, known, tag, own } = of;
+        let trace = self.trace.display().to_string();
+        let ask_of = |n: u64, k: u64| ask_for(&trace, n, k);
+        let mut told = Told { fields: Vec::new(), stores: Vec::new(), answer: ((n, k), panic_thread), further: None, ask: None, notes: Vec::new() };
+        let found = self.cmd_goto(n as usize, k, &mut std::io::sink()).and_then(|()| {
+            let followed = followed.unwrap_or_else(|| {
+                let of = Followed::operand(t, self.sess().read_mem_prefix(faddr, size as usize), message);
+                let of = of.of_a_type_of(typed);
+                if guessed { of.of_any_width() } else { of }
+            });
+            let extra = self.cmd_last_write(&Operand::Addr(faddr), Some(size), &mut std::io::sink())?;
+            let lw = J::Obj(overlay(self.state_fields(), extra));
+            self.holds(&lw, followed.bytes()).map(|()| (lw, followed))
+        });
+        // That was the panic's own question; what is done from here on is its chase, which is counted.
+        self.budget.borrow_mut().begin();
+        match found {
+            Ok((lw, mut followed)) => {
+                let as_own = get(&lw, "kind") == Some(&J::Str("store".into())) && own.is_some_and(|o|
+                    get(o, "function") == get(&lw, "function") && get(o, "function").is_some_and(|f| *f != J::Null)
+                    && get(o, "file") == get(&lw, "file") && get(o, "line") == get(&lw, "line"));
+                // Without line information every store of the assert's function is as its own, and nothing says which its line made.
+                let temporary = as_own && own.and_then(frame_loc).is_some();
+                let (sn, sk) = pos_of(&lw);
+                let stored = get(&lw, "found") == Some(&J::Bool(true)) && get_str(&lw, "kind") == Some("store");
+                // A store's value is followed back to the memory it was copied or read from.
+                // One that wrote only a part of a number, where the type says how wide that is, is named with the store of the rest.
+                                                // Where only the value says how wide it is, the store that wrote it can have written more of it.
+                if guessed && stored { followed = self.as_stored(followed, (sn as usize, sk), get_u64(&lw, "thread").unwrap_or(0) as u32, faddr)?; }
+                let part = if known { self.wrote_some((n as usize, k), &lw, faddr, followed.bytes()).unwrap_or(None) } else { None };
+                let in_parts = part.and_then(|part| self.in_parts(lw.clone(), part, faddr, followed.bytes()).unwrap_or(None));
+                let parted = in_parts.is_some();
+                let lw = in_parts.unwrap_or(lw);
+                let mut chase = if parted { Some(self.leg_of_pieces(&lw, faddr, followed.bytes())?.map_or_else(|| Chase::Stuck(IN_PARTS.into()), Chase::Origin)) } else if stored { Some(self.chase_value(sn as usize, sk, get_u64(&lw, "thread").unwrap_or(0) as u32, faddr, followed.bytes(), 0)) } else { None };
+                // The operand is itself in a receive buffer.
+                if !stored && !parted { chase = self.chase_received(&lw, faddr, followed.bytes()); }
+                if let Some(Chase::Bug(e)) = &chase { return Err(e.clone()); }
+                match &chase {
+                    Some(Chase::Origin(o)) => followed.only(o.less),
+                    Some(Chase::Computed { point, .. }) => followed.only(Some(Less::Whole(point.size))),
+                    _ => {}
+                }
+                let tyname = if tag { String::new() } else if matches!(chase, Some(Chase::Origin(_))) { followed.ty.clone() } else { t.to_string() };
+                match chase {
+                    Some(Chase::Origin(o)) => {
+                        // Across a connection the read that took the bytes is the program's own: it is named first, the
+                        // sender's side after the `received from` line.
+                        let first = o.via.first();
+                        let at = first.and_then(|v| get(v, "address")).and_then(|a| match a { J::Str(s) => u64::from_str_radix(s.trim_start_matches("0x"), 16).ok(), _ => None }).unwrap_or(o.address);
+                        let load_shown = first.and_then(|v| get(v, "load")).unwrap_or(&o.load).clone();
+                        // Every copy the program's own code made, from the operand back: the operand's own first.
+                        let mut copies: Vec<(usize, J)> = Vec::new();
+                        // Those of one that came in pieces are all in `o`.
+                        if !temporary && !parted { if let Some(c) = crate::explain::own_copy(&lw) { copies.push((0, c)); } }
+                        let last_pos = get(&o.last_write, "position").cloned();
+                        let last_found = get(&o.last_write, "found") == Some(&J::Bool(true));
+                        // The origin's own writer is the `last write:` line below, not a copy.
+                        copies.extend(o.copies.iter().filter(|(_, c)| !(last_found && get(c, "position") == last_pos.as_ref())).cloned());
+                        let copies = whose_lines(copies, &o.last_write);
+                        let own_first = copies.first().is_some_and(|(n0, c)| *n0 == 0 && get(c, "position") == get(&lw, "position"));
+                        if own_first {
+                            print_copy(out, &copies[0].1, &self.near)?;
+                            if get(&copies[0].1, "store").is_some() { told.stores.push(store_key(&lw)); }
+                        }
+                        if load_shown == J::Null { line(out, format_args!("retrace:   {name} came from {at:#x}"))?; }
+                        else { line(out, format_args!("retrace:   {name} came from {at:#x} (read in {})", loc_text(&load_shown)))?; }
+                        say_near(out, is_near(&load_shown), &self.near)?;
+                        let (wn, wk) = pos_of(&o.last_write);
+                        // The crossings and the copies, in the order the chase met them.
+                        let rest = &copies[usize::from(own_first)..];
+                        for j in 0..=o.via.len() {
+                            for (_, c) in rest.iter().filter(|(b, _)| *b == j) { print_copy(out, c, &self.near)?; }
+                            if let Some(r) = o.via.get(j).and_then(|v| get(v, "last_write")) { print_received(out, r)?; }
+                        }
+                        if get(&o.last_write, "found") == Some(&J::Bool(true)) {
+                            told.answer = ((wn, wk), thread_of(&o.last_write));
+                            print_writer(out, &o.last_write, &tyname, (wn, wk), &self.near)?;
+                            said_by(&o.last_write, &mut told.stores);
+                            let children = self.children().to_vec();
+                            children_after_read(out, &o.last_write, &children, threads, &trace, listed)?;
+                            told.ask = Some(ask_of(wn, wk));
+                        } else {
+                            line(out, format_args!("retrace:   no earlier write to it: it holds what it held when the program started"))?;
+                        }
+                        if let Some(why) = o.stopped.as_ref().filter(|why| says_why(why, &o.last_write)) {
+                            line(out, format_args!("retrace:   could not follow it further: {why}"))?;
+                        }
+                        // The bytes came from another recorded program, or were computed: the chase goes on in its recording, and back, and
+                        // with what they were computed from.
+                        let went = if o.goes_on() && !tag { Some(go_on(self, (n as usize, k), &o, followed, out)?).filter(|w| !w.is_empty()) } else { None };
+                        if let Some(w) = &went { w.said_by(&mut told.stores); }
+                        told.further = went.as_ref().filter(|w| w.ask.is_some()).map(|w| w.missing.clone());
+                        if let Some(a) = went.as_ref().and_then(Went::ask) { told.ask = Some(a); }
+                        told.fields.push(("temporary", J::Bool(temporary)));
+                        told.fields.push(("origin", origin_json(hex(at), o, copies, went)));
+                        told.fields.push(("last_write", lw));
+                    }
+                    Some(Chase::Computed { pos, by, point }) if as_own => {
+                        let loc = by.as_ref().map(Computed::known);
+                        if let Some(loc) = &loc {
+                            line(out, format_args!("retrace:   {name} was computed in {}: ask: {}", loc_text(loc), ask_of(pos.0, pos.1)))?;
+                            say_near(out, is_near(loc), &self.near)?;
+                        }
+                        told.fields.push(("temporary", J::Bool(temporary)));
+                        let first = Origin { point: Some(point), ..Origin::at(faddr, lw.clone()) };
+                        told.answer = (pos, panic_thread);
+                        let went = if tag { Went::default() } else { go_on(self, (n as usize, k), &first, followed, out)? };
+                        went.said_by(&mut told.stores);
+                        told.further = went.ask.is_some().then(|| went.missing.clone());
+                        if let Some(a) = went.ask() { told.ask = Some(a); }
+                        let mut origin: Vec<(&'static str, J)> = loc.map(|loc| ("computed", loc)).into_iter().collect();
+                        if !went.is_empty() { if let J::Obj(v) = origin_json(hex(faddr), first, vec![], Some(went)) { origin.extend(v); } }
+                        told.fields.push(("origin", J::Obj(origin)));
+                        told.fields.push(("last_write", lw));
+                    }
+                    other => {
+                        let lw = match &other {
+                            Some(Chase::Computed { by, .. }) if !temporary => with_computed(lw, by.as_ref()),
+                            _ => lw,
+                        };
+                        if temporary {
+                            // Whether it was computed there or copied from another place is not known where the chase stopped.
+                            let loc = own.and_then(frame_loc).unwrap_or_default();
+                            line(out, format_args!("retrace:   {name} is a value that the assert line itself stored ({loc}): ask: {}", ask_of(sn, sk)))?;
+                        } else if get(&lw, "found") == Some(&J::Bool(true)) {
+                            told.answer = ((sn, sk), thread_of(&lw));
+                            print_writer(out, &lw, &tyname, (sn, sk), &self.near)?;
+                            said_by(&lw, &mut told.stores);
+                            let children = self.children().to_vec();
+                            children_after_read(out, &lw, &children, threads, &trace, listed)?;
+                            told.ask = Some(ask_of(sn, sk));
+                        } else {
+                            line(out, format_args!("retrace:   no earlier write to it: it holds what it held when the program started"))?;
+                        }
+                        let direct = other.is_none() && !temporary && crossing_of(&lw).is_some();
+                        let point = match &other { Some(Chase::Computed { point, .. }) => Some(*point), _ => None };
+                        if let Some(Chase::Stuck(why)) = other {
+                            if temporary || says_why(&why, &lw) { line(out, format_args!("retrace:   could not follow it further: {why}"))?; }
+                        }
+                        // The operand is in the buffer a read of another recorded program's bytes filled, and the chase starts at the
+                        // crossing; or the store that is its last write is of a value that was computed.
+                        let crossed = if direct || point.is_some() && !tag {
+                            let first = Origin { point, ..Origin::at(faddr, lw.clone()) };
+                            let went = go_on(self, (n as usize, k), &first, followed, out)?;
+                            went.said_by(&mut told.stores);
+                            told.further = went.ask.is_some().then(|| went.missing.clone());
+                            if let Some(a) = went.ask() { told.ask = Some(a); }
+                            (!went.is_empty()).then(|| origin_json(hex(faddr), first, vec![], Some(went)))
+                        } else { None };
+                        told.fields.push(("temporary", J::Bool(temporary)));
+                        if let Some(origin) = crossed { told.fields.push(("origin", origin)); }
+                        told.fields.push(("last_write", lw));
+                    }
+                }
+            }
+            Err(e) => {
+                line(out, format_args!("retrace:   could not find the last write: {e}"))?;
+                told.notes.push(format!("last-write: {e}"));
+            }
+        }
+        Ok(told)
+    }
+
     fn explain_within_budget<W: Write>(&mut self, out: &mut W) -> Result<Vec<(&'static str, J)>, String> {
-        use crate::explain::{frame_loc, frame_text, get, get_str, get_u64, own_frame, pair_messages, panic_blocks, primitive_size};
+        use crate::explain::{frame_text, get, get_str, get_u64, own_frame, pair_messages, panic_blocks, primitive_size};
         // Without the children, which take long to summarise: they are asked for below, after the lines that do not need them.
         let summary = self.summary_of_the_run(&mut std::io::sink())?;
         let field = |k: &str| summary.iter().find(|(key, _)| *key == k).map(|(_, v)| v.clone());
@@ -1314,19 +1647,18 @@ impl Exec {
         // M66 (D9): a recording without an ending has `ended` in its summary, and no crash or exit to explain.
         let no_ending = field("ended").and_then(|j| crate::ending::Ended::from_json(&j));
         let panics = match field("panics") { Some(J::Arr(p)) => p, _ => Vec::new() };
-        let tails = format!("{}\n{}", get_str_of(&summary, "stdout_tail"), get_str_of(&summary, "stderr_tail"));
         let own_locs: Vec<Option<(String, u64)>> = panics.iter().take(EXPLAIN_PANIC_CAP).map(|p| {
             let frames = get(p, "frames").cloned().unwrap_or(J::Null);
             let J::Arr(fs) = &frames else { return None };
             let f = fs.get(own_frame(&frames)?)?;
             Some((get_str(f, "file")?.to_string(), get_u64(f, "line")?))
         }).collect();
-        let messages = pair_messages(&panic_blocks(&tails), &own_locs);
+        // From all that the program printed: where several tests fail at one line, which message is whose goes by their order.
+        let messages = pair_messages(&panic_blocks(&std::mem::take(&mut self.printed)), &own_locs);
         let threads: Vec<u32> = panics.iter().take(EXPLAIN_PANIC_CAP).filter_map(|p| get_u64(p, "thread")).map(|t| t as u32).collect();
         let mut children_listed = false;
         let trace = self.trace.display().to_string();
-        let ask_of = |n: u64, k: u64| format!("retrace debug {trace} --script 'goto {n} {k}; bt'");
-        let pos_of = |j: &J| match get(j, "position") { Some(J::Arr(p)) => match p[..] { [J::UInt(n), J::UInt(k)] => (n, k), _ => (1, 0) }, _ => (1, 0) };
+        let ask_of = |n: u64, k: u64| ask_for(&trace, n, k);
 
         let kind = if no_ending.is_some() { "ended".to_string() } else { get_str(&ending, "kind").unwrap_or("exit").to_string() };
         let ended = match kind.as_str() {
@@ -1393,7 +1725,8 @@ impl Exec {
             let mut further: Option<Option<String>> = None;
 
             // The left operand of a failing assert_eq!/assert_ne!.
-            let left = get(p, "assert").and_then(|a| get_str(a, "left")).and_then(|l| u64::from_str_radix(l.trim_start_matches("0x"), 16).ok());
+            let side = |side: &str| get(p, "assert").and_then(|a| get_str(a, side)).and_then(|l| u64::from_str_radix(l.trim_start_matches("0x"), 16).ok());
+            let (left, right) = (side("left"), side("right"));
             let start = assert_failed_start(&frames);
             let listed = match start {
                 Some(start) if left.is_some() || self.unconfirmed.get(pi).is_some_and(Option::is_some) => self.assert_left_type(start),
@@ -1452,9 +1785,52 @@ impl Exec {
                         StrOp::No => {}
                     }
                 }
+                // A value of a type that is no number and no text, or a text that is the start of the other: the first place where the two differ.
+                let mut message = messages.get(pi).and_then(Option::as_deref).map(str::to_string);
+                let mut name = "left".to_string();
+                let mut place = None;
+                if let (None, false, Some(start), Some(right)) = (size, lost, start, right) {
+                    match self.place_that_differs((n as usize, k), start, (addr, right), message.as_deref()) { Ok(found) => place = found, Err(why) => if orig_ty.is_ok() { notes.push(format!("the operand's fields: {why}")); } }
+                }
+                if let Some(at) = &place {
+                    string_note = None;
+                    name += &at.path;
+                    faddr = at.addr;
+                    let (of, is, other) = match &at.what {
+                        What::Value { ty: of, left, right } => {
+                            let shown = |bytes: &[u8]| crate::explain::decode_value(bytes, of).unwrap_or_else(|| wide_text(bytes, of));
+                            (of.clone(), shown(left), shown(right))
+                        }
+                        What::Text { left, right, i } => {
+                            string = Some((at.addr - *i as u64, left.len(), *i, left[*i], false));
+                            followed = Some(Followed::text(left, right, *i, at.addr));
+                            ("u8".into(), String::new(), String::new())
+                        }
+                        What::Variant { left, right } => (format!("u{}", 8 * at.size), left.clone(), right.clone()),
+                        What::Length { left, right, .. } => ("usize".into(), left.to_string(), right.to_string()),
+                    };
+                    size = primitive_size(&of).filter(|&bytes| bytes == at.size);
+                    message = Some(format!("left: {is}\nright: {other}"));
+                    // What the panic passed, and where in it the two differ.
+                    match &orig_ty { Ok(t) => line(out, format_args!("retrace:   left is a value of type {t} at {addr:#x}"))?, Err(_) => line(out, format_args!("retrace:   left is a value at {addr:#x}"))? }
+                    let differs = match &at.what {
+                        What::Text { .. } => name.clone(),
+                        What::Length { text, .. } => format!("{name}: {is} {}, where right has {other}", match (text, is.as_str()) { (true, "1") => "byte", (true, _) => "bytes", (false, "1") => "element", (false, _) => "elements" }),
+                        _ => format!("{name}: {is}, where right has {other}"),
+                    };
+                    line(out, format_args!("retrace:   it differs from right at {differs}"))?;
+                    op.push(("place", J::Obj(vec![("path", J::Str(name.clone())), ("address", hex(at.addr)), ("size", J::UInt(at.size)),
+                        ("kind", J::Str(match &at.what { What::Value { .. } => "value", What::Text { .. } => "text", What::Variant { .. } => "variant", What::Length { .. } => "length" }.into())),
+                        ("type", if matches!(at.what, What::Value { .. }) { J::Str(of.clone()) } else { J::Null }),
+                        ("left", match &at.what { What::Text { left, .. } => J::Str(String::from_utf8_lossy(left).into_owned()), _ => J::Str(is) }),
+                        ("right", match &at.what { What::Text { right, .. } => J::Str(String::from_utf8_lossy(right).into_owned()), _ => J::Str(other) })])));
+                    ty = Ok(of);
+                }
+                // The number that says which variant it is is none of the program's: it is not shown, and nothing is said to have calculated it.
+                let tag = matches!(&place, Some(at) if matches!(at.what, What::Variant { .. }));
                 if let Some(why) = string_note { notes.push(why); }
                 // Compared only where the message shows the value exactly; a value found by the message itself was compared already.
-                if let (Ok(t), Some(size), None, None) = (&ty, size, &string, &from_value) {
+                if let (Ok(t), Some(size), None, None, None) = (&ty, size, &string, &from_value, &place) {
                     if let Some(shown) = messages.get(pi).and_then(Option::as_deref).and_then(crate::explain::shown_left) {
                         // A position that cannot be reached leaves the value uncompared, so it is not followed.
                         lost = self.cmd_goto(n as usize, k, &mut std::io::sink()).map_or(true, |()| {
@@ -1472,179 +1848,34 @@ impl Exec {
                             op.push(("type", match &orig_ty { Ok(t) => J::Str(t.clone()), Err(_) => J::Null }));
                             op.push(("size", J::UInt(1)));
                             op.push(("string", J::Obj(vec![("address", hex(addr)), ("len", J::UInt(len as u64)), ("byte_index", J::UInt(i as u64)), ("byte_address", hex(p + i as u64))])));
-                            line(out, format_args!("retrace:   left is a string of {len} bytes at {p:#x}; following byte {i} ({shown}), {}", if equal { "the strings are equal" } else { "the first that differs from right" }))?;
+                            line(out, format_args!("retrace:   {name} is a string of {len} bytes at {p:#x}; following byte {i} ({shown}), {}", if equal { "the strings are equal" } else { "the first that differs from right" }))?;
                         } else if let Some(v) = &from_value {
                             op.push(("type", J::Null));
                             op.push(("size", J::UInt(size)));
                             op.push(("size_from", J::Str("value".into())));
                             line(out, format_args!("retrace:   left is an integer at {addr:#x} ({no_type}; watching the {} that {} {v})", if size == 1 { "byte" } else { "bytes" }, if size == 1 { "holds" } else { "hold" }))?;
                         } else {
-                            op.push(("type", J::Str(t.clone())));
+                            op.push(("type", J::Str(if place.is_some() { orig_ty.clone().unwrap_or_else(|_| t.clone()) } else { t.clone() })));
                             op.push(("size", J::UInt(size)));
-                            line(out, format_args!("retrace:   left is a value of type {t} at {addr:#x} ({size} bytes)"))?;
-                        }
-                        let found = self.cmd_goto(n as usize, k, &mut std::io::sink()).and_then(|()| {
-                            let message = messages.get(pi).and_then(Option::as_deref);
-                            let followed = followed.unwrap_or_else(|| {
-                                let of = Followed::operand(t, self.sess().read_mem_prefix(faddr, size as usize), message);
-                                let typed = assert_failed_name(&frames).and_then(crate::explain::left_type_of_name).and_then(|t| primitive_size(&t));
-                                let of = of.of_a_type_of(typed);
-                                if from_value.is_some() { of.of_any_width() } else { of }
-                            });
-                            let extra = self.cmd_last_write(&Operand::Addr(faddr), Some(size), &mut std::io::sink())?;
-                            let lw = J::Obj(overlay(self.state_fields(), extra));
-                            self.holds(&lw, followed.bytes()).map(|()| (lw, followed))
-                        });
-                        // That was the panic's own question; what is done from here on is its chase, which is counted.
-                        self.budget.borrow_mut().begin();
-                        match found {
-                            Ok((lw, mut followed)) => {
-                                let as_own = get(&lw, "kind") == Some(&J::Str("store".into())) && own.as_ref().is_some_and(|o|
-                                    get(o, "function") == get(&lw, "function") && get(o, "function").is_some_and(|f| *f != J::Null)
-                                    && get(o, "file") == get(&lw, "file") && get(o, "line") == get(&lw, "line"));
-                                // Without line information every store of the assert's function is as its own, and nothing says which its line made.
-                                let temporary = as_own && own.as_ref().and_then(frame_loc).is_some();
-                                let (sn, sk) = pos_of(&lw);
-                                let stored = get(&lw, "found") == Some(&J::Bool(true)) && get_str(&lw, "kind") == Some("store");
-                                // A store's value is followed back to the memory it was copied or read from.
-                                // One that wrote only a part of a number, where the type says how wide that is, is named with the store of the rest.
-                                let known = from_value.is_none() && string.is_none();
-                                // Where only the value says how wide it is, the store that wrote it can have written more of it.
-                                if from_value.is_some() && stored { followed = self.as_stored(followed, (sn as usize, sk), get_u64(&lw, "thread").unwrap_or(0) as u32, faddr)?; }
-                                let part = if known { self.wrote_some((n as usize, k), &lw, faddr, followed.bytes()).unwrap_or(None) } else { None };
-                                let in_parts = part.and_then(|part| self.in_parts(lw.clone(), part, faddr, followed.bytes()).unwrap_or(None));
-                                let parted = in_parts.is_some();
-                                let lw = in_parts.unwrap_or(lw);
-                                let mut chase = if parted { Some(Chase::Stuck(IN_PARTS.into())) } else if stored { Some(self.chase_value(sn as usize, sk, get_u64(&lw, "thread").unwrap_or(0) as u32, faddr, followed.bytes(), 0)) } else { None };
-                                // The operand is itself in a receive buffer.
-                                if !stored && !parted { chase = self.chase_received(&lw, faddr, followed.bytes()); }
-                                if let Some(Chase::Bug(e)) = &chase { return Err(e.clone()); }
-                                match &chase {
-                                    Some(Chase::Origin(o)) => followed.only(o.less),
-                                    Some(Chase::Computed { point, .. }) => followed.only(Some(Less::Whole(point.size))),
-                                    _ => {}
-                                }
-                                let tyname = if matches!(chase, Some(Chase::Origin(_))) { followed.ty.clone() } else { t.clone() };
-                                match chase {
-                                    Some(Chase::Origin(o)) => {
-                                        // Across a connection the read that took the bytes is the program's own: it is named first, the
-                                        // sender's side after the `received from` line.
-                                        let first = o.via.first();
-                                        let at = first.and_then(|v| get(v, "address")).and_then(|a| match a { J::Str(s) => u64::from_str_radix(s.trim_start_matches("0x"), 16).ok(), _ => None }).unwrap_or(o.address);
-                                        let load_shown = first.and_then(|v| get(v, "load")).unwrap_or(&o.load).clone();
-                                        // Every copy the program's own code made, from the operand back: the operand's own first.
-                                        let mut copies: Vec<(usize, J)> = Vec::new();
-                                        if !temporary { if let Some(c) = crate::explain::own_copy(&lw) { copies.push((0, c)); } }
-                                        let last_pos = get(&o.last_write, "position").cloned();
-                                        let last_found = get(&o.last_write, "found") == Some(&J::Bool(true));
-                                        // The origin's own writer is the `last write:` line below, not a copy.
-                                        copies.extend(o.copies.iter().filter(|(_, c)| !(last_found && get(c, "position") == last_pos.as_ref())).cloned());
-                                        let copies = whose_lines(copies, &o.last_write);
-                                        let own_first = copies.first().is_some_and(|(n0, c)| *n0 == 0 && get(c, "position") == get(&lw, "position"));
-                                        if own_first {
-                                            print_copy(out, &copies[0].1, &self.near)?;
-                                            if get(&copies[0].1, "store").is_some() { said_stores.push(store_key(&lw)); }
-                                        }
-                                        if load_shown == J::Null { line(out, format_args!("retrace:   left came from {at:#x}"))?; }
-                                        else { line(out, format_args!("retrace:   left came from {at:#x} (read in {})", loc_text(&load_shown)))?; }
-                                        say_near(out, is_near(&load_shown), &self.near)?;
-                                        let (wn, wk) = pos_of(&o.last_write);
-                                        // The crossings and the copies, in the order the chase met them.
-                                        let rest = &copies[usize::from(own_first)..];
-                                        for j in 0..=o.via.len() {
-                                            for (_, c) in rest.iter().filter(|(b, _)| *b == j) { print_copy(out, c, &self.near)?; }
-                                            if let Some(r) = o.via.get(j).and_then(|v| get(v, "last_write")) { print_received(out, r)?; }
-                                        }
-                                        if get(&o.last_write, "found") == Some(&J::Bool(true)) {
-                                            answer = ((wn, wk), thread_of(&o.last_write));
-                                            print_writer(out, &o.last_write, &tyname, (wn, wk), &self.near)?;
-                                            said_by(&o.last_write, &mut said_stores);
-                                            let children = self.children().to_vec();
-                                            children_after_read(out, &o.last_write, &children, &threads, &trace, &mut children_listed)?;
-                                            if pi == 0 { ask = ask_of(wn, wk); }
-                                        } else {
-                                            line(out, format_args!("retrace:   no earlier write to it: it holds what it held when the program started"))?;
-                                        }
-                                        if let Some(why) = o.stopped.as_ref().filter(|why| says_why(why, &o.last_write)) {
-                                            line(out, format_args!("retrace:   could not follow it further: {why}"))?;
-                                        }
-                                        // The bytes came from another recorded program, or were computed: the chase goes on in its recording, and back, and
-                                        // with what they were computed from.
-                                        let went = if o.goes_on() { Some(go_on(self, (n as usize, k), &o, followed, out)?).filter(|w| !w.is_empty()) } else { None };
-                                        if let Some(w) = &went { w.said_by(&mut said_stores); }
-                                        further = went.as_ref().filter(|w| w.ask.is_some()).map(|w| w.missing.clone());
-                                        if let (0, Some(a)) = (pi, went.as_ref().and_then(Went::ask)) { ask = a; }
-                                        op.push(("temporary", J::Bool(temporary)));
-                                        op.push(("origin", origin_json(hex(at), o, copies, went)));
-                                        op.push(("last_write", lw));
-                                    }
-                                    Some(Chase::Computed { pos, by, point }) if as_own => {
-                                        let loc = by.as_ref().map(Computed::known);
-                                        if let Some(loc) = &loc {
-                                            line(out, format_args!("retrace:   left was computed in {}: ask: {}", loc_text(loc), ask_of(pos.0, pos.1)))?;
-                                            say_near(out, is_near(loc), &self.near)?;
-                                        }
-                                        op.push(("temporary", J::Bool(temporary)));
-                                        let first = Origin { point: Some(point), ..Origin::at(faddr, lw.clone()) };
-                                        answer = (pos, panic_thread);
-                                        let went = go_on(self, (n as usize, k), &first, followed, out)?;
-                                        went.said_by(&mut said_stores);
-                                        further = went.ask.is_some().then(|| went.missing.clone());
-                                        if let (0, Some(a)) = (pi, went.ask()) { ask = a; }
-                                        let mut origin: Vec<(&'static str, J)> = loc.map(|loc| ("computed", loc)).into_iter().collect();
-                                        if !went.is_empty() { if let J::Obj(v) = origin_json(hex(faddr), first, vec![], Some(went)) { origin.extend(v); } }
-                                        op.push(("origin", J::Obj(origin)));
-                                        op.push(("last_write", lw));
-                                    }
-                                    other => {
-                                        let lw = match &other {
-                                            Some(Chase::Computed { by, .. }) if !temporary => with_computed(lw, by.as_ref()),
-                                            _ => lw,
-                                        };
-                                        if temporary {
-                                            // Whether it was computed there or copied from another place is not known where the chase stopped.
-                                            let loc = own.as_ref().and_then(frame_loc).unwrap_or_default();
-                                            line(out, format_args!("retrace:   left is a value that the assert line itself stored ({loc}): ask: {}", ask_of(sn, sk)))?;
-                                        } else if get(&lw, "found") == Some(&J::Bool(true)) {
-                                            answer = ((sn, sk), thread_of(&lw));
-                                            print_writer(out, &lw, &tyname, (sn, sk), &self.near)?;
-                                            said_by(&lw, &mut said_stores);
-                                            let children = self.children().to_vec();
-                                            children_after_read(out, &lw, &children, &threads, &trace, &mut children_listed)?;
-                                            if pi == 0 { ask = ask_of(sn, sk); }
-                                        } else {
-                                            line(out, format_args!("retrace:   no earlier write to it: it holds what it held when the program started"))?;
-                                        }
-                                        let direct = other.is_none() && !temporary && crossing_of(&lw).is_some();
-                                        let point = match &other { Some(Chase::Computed { point, .. }) => Some(*point), _ => None };
-                                        if let Some(Chase::Stuck(why)) = other {
-                                            if temporary || says_why(&why, &lw) { line(out, format_args!("retrace:   could not follow it further: {why}"))?; }
-                                        }
-                                        // The operand is in the buffer a read of another recorded program's bytes filled, and the chase starts at the
-                                        // crossing; or the store that is its last write is of a value that was computed.
-                                        let crossed = if direct || point.is_some() {
-                                            let first = Origin { point, ..Origin::at(faddr, lw.clone()) };
-                                            let went = go_on(self, (n as usize, k), &first, followed, out)?;
-                                            went.said_by(&mut said_stores);
-                                            further = went.ask.is_some().then(|| went.missing.clone());
-                                            if let (0, Some(a)) = (pi, went.ask()) { ask = a; }
-                                            (!went.is_empty()).then(|| origin_json(hex(faddr), first, vec![], Some(went)))
-                                        } else { None };
-                                        op.push(("temporary", J::Bool(temporary)));
-                                        if let Some(origin) = crossed { op.push(("origin", origin)); }
-                                        op.push(("last_write", lw));
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                line(out, format_args!("retrace:   could not find the last write: {e}"))?;
-                                notes.push(format!("last-write: {e}"));
+                            match place.as_ref().map(|at| &at.what) {
+                                Some(What::Variant { .. }) => line(out, format_args!("retrace:   following the {} at {faddr:#x} that {} which it is", if size == 1 { "byte".into() } else { format!("{size} bytes") }, if size == 1 { "says" } else { "say" }))?,
+                                Some(What::Length { .. }) => line(out, format_args!("retrace:   following the length, {size} bytes at {faddr:#x}"))?,
+                                _ => line(out, format_args!("retrace:   {name} is a value of type {t} at {faddr:#x} ({size} bytes)"))?,
                             }
                         }
+                        let typed = if place.is_some() { Some(t.clone()) } else { assert_failed_name(&frames).and_then(crate::explain::left_type_of_name) }.and_then(|t| primitive_size(&t));
+                        let told = self.follow(Subject { name: &name, at: (n, k), thread: panic_thread, addr: faddr, size, ty: t, followed, message: message.as_deref(), typed,
+                            guessed: from_value.is_some(), known: from_value.is_none() && string.is_none(), tag, own: own.as_ref() }, &threads, &mut children_listed, out)?;
+                        op.extend(told.fields);
+                        said_stores = told.stores;
+                        (answer, further) = (told.answer, told.further);
+                        notes.extend(told.notes);
+                        if let (0, Some(a)) = (pi, told.ask) { ask = a; }
                     }
                     (Ok(t), None) => {
-                        op.push(("type", J::Str(t.clone())));
-                        line(out, format_args!("retrace:   left is a value of type {t} at {addr:#x}: watch one of its fields with last-write <field address> <size>"))?;
+                        op.push(("type", J::Str(orig_ty.clone().unwrap_or_else(|_| t.clone()))));
+                        let how = if place.is_some() { "a part of it with last-write <address> <size>, 8 bytes at the most" } else { "one of its fields with last-write <field address> <size>" };
+                        line(out, format_args!("retrace:   {name} is a value of type {t} at {faddr:#x}: watch {how}"))?;
                     }
                     (Err(why), _) => {
                         op.push(("type", J::Null));
@@ -1893,21 +2124,16 @@ pub(super) fn print_writer<W: Write>(out: &mut W, lw: &J, ty: &str, (sn, sk): (u
     Ok(())
 }
 
-/// A string field of a command's extra fields, or "".
-fn get_str_of(fields: &[(&'static str, J)], key: &str) -> String {
-    match fields.iter().find(|(k, _)| *k == key) { Some((_, J::Str(s))) => s.clone(), _ => String::new() }
-}
-
 /// The most checkpoints a debugger keeps for its windows: one where a window starts and one for each length it may grow to.
 const PINS: usize = 3;
 /// The longest a window grows: at about 280 bytes a step, 150 MB.
 const WINDOW_MAX: u64 = 524_288;
 /// How much longer a window is made each time it has to grow.
 const WINDOW_GROWTH: u64 = 8;
-/// The instructions the chases of one whole `explain` may step, shared by its panics, its crossings and its arithmetic. Task 0 measured
-/// 510,000 instructions a second (a release build, a quiet Mac, small and large recordings alike), and 25 s of that is 12,750,000, taken to two
-/// digits. Nothing here may read a clock, so this is how all the chases of one `explain` end in time.
-const EXPLAIN_BUDGET: u64 = 12_000_000;
+/// The instructions the chases of one whole `explain` may step, shared by its panics, its crossings and its arithmetic. They run inside the guest
+/// (`retrace-box`'s `faststep.rs`), 24,000,000 a second on an M4 Pro, so this is 12 s of them, and twice that on a busy Mac. Nothing here may read a
+/// clock, so this is how all the chases of one `explain` end in time.
+const EXPLAIN_BUDGET: u64 = 300_000_000;
 /// The steps that the walks back of one whole `explain` may go, all together, which are no steps of the program and are not in `EXPLAIN_BUDGET`: a checksum over 3,200 numbers needs 250,000, and a
 /// loop over 60,000 of which a byte goes on 500,000,000. A walk goes 1,500,000 a second. Of the programs without a long loop that are known, not optimised, one needs 22,400,000 (`sizes`: a
 /// number of a text, which C shifts). Another needs 45,300,000 (`hostpart`: one byte of an address that a text gave) and is not followed to its end, as one with a long loop would keep its user waiting twice as long.
@@ -2099,7 +2325,34 @@ mod window_tests {
     }
 
     /// The steps of the landmark's second that have a window kept from them, and the bytes all the kept ones hold.
-    fn pins_of(e: &Exec) -> (Vec<u64>, usize) {
+/// The steps of a window are the same whether they run inside the guest or one exit at a time.
+    fn a_window(slow: bool) -> Vec<crate::explain::Step> {
+        let mut e = Exec::new(&longspin(if slow { "windowslow" } else { "windowfast" })).unwrap();
+        e.reseek(1, 0).unwrap();
+        e.sess_mut().set_fast_steps_for_test(!slow);
+        let end = 210;
+        let mut steps = Vec::new();
+        if slow {
+            for j in 0..=end {
+                let (mut step, word) = e.step_here(0).unwrap();
+                step.word = word.unwrap();
+                steps.push(step);
+                if j < end { e.sess_mut().step_insns(1).unwrap(); }
+            }
+        } else {
+            steps = e.stepped(1, 0, 0, end).unwrap();
+        }
+        steps
+    }
+
+    #[test]
+    fn a_window_holds_every_step_whichever_way_they_ran() {
+        let (slow, fast) = (a_window(true), a_window(false));
+        assert_eq!(slow.len(), 211);
+        assert_eq!(format!("{slow:?}"), format!("{fast:?}"));
+    }
+
+        fn pins_of(e: &Exec) -> (Vec<u64>, usize) {
         let mut at: Vec<u64> = e.pins.iter().map(|p| p.1).collect();
         at.sort_unstable();
         (at, e.pins.iter().map(|p| p.2.approx_bytes()).sum())
@@ -2279,10 +2532,10 @@ mod budget_tests {
     #[test]
     fn one_budget_is_shared_by_two_chases() {
         let mut b = begun(EXPLAIN_BUDGET);
-        b.fits(7_000_000).unwrap();
-        b.charge(7_000_000);
-        assert_eq!(b.fits(7_000_000), Err("too far into the run (14000000 instructions)".into()));
-        b.fits(5_000_000).unwrap();
+        b.fits(200_000_000).unwrap();
+        b.charge(200_000_000);
+        assert_eq!(b.fits(200_000_000), Err("too far into the run (400000000 instructions)".into()));
+        b.fits(100_000_000).unwrap();
     }
 
     /// A window starts where it would if it had grown, and the longest is `WINDOW_MAX`.

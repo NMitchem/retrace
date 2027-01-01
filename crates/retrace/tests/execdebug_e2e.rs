@@ -126,6 +126,20 @@ fn continue_stops_at_the_exec_and_says_so() {
     let _ = (std::fs::remove_file(&t), std::fs::remove_file(&target));
 }
 
+/// From the start of a recording both ask about its end, which is past every exec in it, and not about what the first image held when it ended.
+#[test]
+fn explain_and_last_write_at_the_start_go_to_the_end_past_an_exec() {
+    let (trace, target) = record_copy(retrace_guest::EXEC_TARGET_DYN, 0);
+    let exec = exec_n(&trace);
+    for command in ["explain 0x27ff000 8", "last-write 0x27ff000 8"] {
+        let out = dbg(&trace, command);
+        // `… at (n, k)`, the position that it is about or the write's.
+        let n: usize = out.lines().filter_map(|l| l.rsplit_once('(')?.1.split_once(", ")?.0.parse().ok()).next().unwrap_or_else(|| panic!("no position: {out}"));
+        assert!(n >= exec, "({n}, _) is before the exec at {exec}:\n{out}");
+    }
+    let _ = (std::fs::remove_file(&trace), std::fs::remove_file(&target));
+}
+
 #[test]
 fn reverse_continue_from_after_an_exec_stops_at_it() {
     // Reverse is followed in full by `retrace debug` (it holds every epoch's symbols), Ruling T6-e.

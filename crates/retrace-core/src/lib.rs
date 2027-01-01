@@ -5324,7 +5324,7 @@ impl ReplaySession {
     /// Disarm every hardware watchpoint (single-step-safe again).
     pub fn clear_watchpoints(&mut self) { self.b.clear_hw_watchpoints(); }
     /// The fault/watch address of the last `Stop::Other` (for a watchpoint hit: the accessed VA).
-    pub fn far(&self) -> u64 { self.b.fault_ipa() }
+    pub fn far(&self) -> u64 { self.b.watch_far() }
     /// Bring-up register dump (x0..x30, SP, PC, ELR, FAR).
     pub fn dbg_regs(&self) -> String { self.b.dbg_regs() }
     /// M42: the box's exclusive-monitor shadow (spec §3a).
@@ -5357,11 +5357,12 @@ impl ReplaySession {
         if k > 0 && self.terminal_pending().is_some() {
             return Err(format!("window {} ends after 0 instruction(s); cannot step {k}", self.idx));
         }
-        for done in 0..k {
+        let mut done = 0;
+        while done < k {
             loop {
                 match self.b.step() {
                     Stop::Unsupported(u) => return Err(u.line()),
-                    Stop::Step => break,
+                    Stop::Step => { done += 1; done += self.b.run_steps(k - done); break; }
                     Stop::Other { esr } => match self.b.resolve_stage2(esr) {
                         Stage2::Resolved { .. } => continue,
                         // M49 F2 (Ruling T3-c): the guest is parked at its EL1 vector, as a stepped
@@ -5385,6 +5386,27 @@ impl ReplaySession {
         }
         Ok(())
     }
+
+    /// Retire up to `max` more instructions, as many calls of `step_insns(1)` would, and say how many: any number from 0 up, because it stops before
+    /// whatever needs a closer look, an instruction at one of `stops` included. What is armed stays armed, and a stop it makes is left for the step
+    /// that comes next. `stops` is for breakpoints that aren't armed.
+    ///
+    /// Only right after a step that retired (`Box_::run_steps`).
+    pub fn run_ahead(&mut self, stops: &[u64], max: u64) -> u64 {
+        if stops.contains(&self.b.pc()) || stops.len() > 6 { return 0; }
+        for (slot, &va) in stops.iter().enumerate() { self.b.arm_hw_breakpoint(slot, va); }
+        let ran = self.b.run_steps(max);
+        if !stops.is_empty() { self.b.clear_hw_breakpoints(); }
+        ran
+    }
+
+    /// `run_ahead` with no stops, with what each instruction found when it ran (`Box_::run_steps_logged`).
+    pub fn run_ahead_logged(&mut self, max: u64, log: &mut Vec<retrace_box::StepRegs>) -> u64 { self.b.run_steps_logged(max, log) }
+
+    /// Every step the slow way, to compare the two.
+    pub fn set_fast_steps_for_test(&mut self, on: bool) { self.b.set_fast_steps_for_test(on); }
+
+    pub fn miscount_fast_steps_for_test(&mut self) { self.b.miscount_fast_steps_for_test(); }
 
     /// M40: single-step one instruction with whatever watchpoints are armed, and REPORT a
     /// watchpoint stop rather than treating it as a fault. `step_insns` hands every `Stop::Other`
@@ -5474,7 +5496,7 @@ impl ReplaySession {
                 // M66 (D9): an instruction retrace cannot run ends the window of a recording that stopped at that
                 // wall, as a fault ends a crash's. A complete recording never reaches one: record ended at it.
                 Stop::Unsupported(_) => return Ok(n),
-                Stop::Step => n += 1,
+                Stop::Step => { n += 1; n += self.b.run_steps(u64::MAX); }
                 Stop::Other { esr } => match self.b.resolve_stage2(esr) {
                     Stage2::Resolved { .. } => continue,
                     // M49 F2 (Ruling T3-c): a converted fault ends the window as a stage-1 crash does.
@@ -5492,7 +5514,7 @@ impl ReplaySession {
 
     /// Re-open a session's trace-level constants (`events`, `truncated`) and restore a `Box_` +
     /// position from a previously captured checkpoint, skipping the landmark-0 replay a cold `open`
-    /// would pay. `stdout` starts empty — no checkpoint consumer reads it.
+    /// would pay.
     pub fn from_checkpoint(trace_path: &Path, checkpoint: &SessionCheckpoint) -> Result<Self, String> {
         Self::from_checkpoint_decoded(&DecodedTrace::load(trace_path)?, checkpoint)
     }
@@ -5500,14 +5522,21 @@ impl ReplaySession {
     /// M40: `from_checkpoint` over an already-decoded trace.
     pub fn from_checkpoint_decoded(trace: &DecodedTrace, checkpoint: &SessionCheckpoint) -> Result<Self, String> {
         let b = Box_::from_checkpoint(&checkpoint.box_state);
-        Ok(ReplaySession { b, events: Rc::clone(&trace.events), wakes: Rc::clone(&trace.wakes), wakes_offered: BTreeSet::new(), outside: Rc::clone(&trace.outside), outside_applied: BTreeSet::new(), idx: checkpoint.idx, console: Console::default(),
+        Ok(ReplaySession { b, events: Rc::clone(&trace.events), wakes: Rc::clone(&trace.wakes), wakes_offered: BTreeSet::new(), outside: Rc::clone(&trace.outside), outside_applied: BTreeSet::new(), idx: checkpoint.idx,
+                            console: Console { stdout: checkpoint.stdout.clone(), stderr: checkpoint.stderr.clone(), sink: None },
                             guest_task_port: checkpoint.guest_task_port, truncated: trace.truncated })
     }
 
+    /// How much memory the program has, which is what a checkpoint holds.
+    pub fn memory_bytes(&self) -> usize { self.b.memory_bytes() }
+
     /// Capture this session's current position as a `SessionCheckpoint`.
-    pub fn checkpoint(&self) -> SessionCheckpoint {
-        SessionCheckpoint { box_state: self.b.checkpoint(), idx: self.idx,
-                            guest_task_port: self.guest_task_port }
+    pub fn checkpoint(&self) -> SessionCheckpoint { self.checkpoint_like(None) }
+
+    /// M68: the same, which shares with `like` the memory that is the same in both.
+    pub fn checkpoint_like(&self, like: Option<&SessionCheckpoint>) -> SessionCheckpoint {
+        SessionCheckpoint { box_state: self.b.checkpoint_like(like.map(|l| &l.box_state)), idx: self.idx, guest_task_port: self.guest_task_port,
+                            stdout: self.console.stdout.clone(), stderr: self.console.stderr.clone() }
     }
 
     /// FP/SIMD register dump — the checkpoint determinism tests' FP half of `dbg_regs()`.
@@ -5515,18 +5544,32 @@ impl ReplaySession {
 }
 
 /// An in-memory-only capture of a `ReplaySession`'s complete position-varying state: `Box_`'s full
-/// internal state (`BoxState`) plus the two `ReplaySession` fields that vary by position (`idx`,
-/// `guest_task_port`). `stdout` is deliberately not captured — nothing that reads a
-/// checkpoint-restored session inspects it.
+/// internal state (`BoxState`) plus the `ReplaySession` fields that vary by position: `idx`,
+/// `guest_task_port`, and what the program had printed, which the report at the recording's end holds
+/// whole however that end was reached (the debugger's summary reads a panic's message from it).
 #[derive(Clone)]
 pub struct SessionCheckpoint {
     box_state: retrace_box::BoxState,
     idx: usize,
     guest_task_port: Option<u64>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
 }
 
 impl SessionCheckpoint {
-    pub fn approx_bytes(&self) -> usize { self.box_state.mem.iter().map(|r| r.bytes.len()).sum() }
+    /// How much it holds, what it shares included.
+    pub fn approx_bytes(&self) -> usize {
+        self.box_state.mem.iter().map(|r| r.len()).sum::<usize>() + self.stdout.len() + self.stderr.len()
+    }
+}
+
+fn unique_bytes<'a>(checkpoints: impl Iterator<Item = &'a SessionCheckpoint>) -> usize {
+    let (mut seen, mut held) = (std::collections::HashSet::new(), 0);
+    for c in checkpoints {
+        held += c.stdout.len() + c.stderr.len();
+        for (at, len) in c.box_state.mem.iter().flat_map(|r| r.held()) { if seen.insert(at) { held += len; } }
+    }
+    held
 }
 
 /// A session-scoped, single-trace cache of `SessionCheckpoint`s keyed by trace-execution-order
@@ -5611,6 +5654,23 @@ impl CheckpointCache {
     /// Total single-steps ever paid by `window_len`'s discovery probes against this cache.
     pub fn window_probe_steps(&self) -> u64 { self.window_probe_steps }
 
+    /// Keep `s`, which stands at step `k` of landmark `n`, whatever it took to get there: the steps are counted by whoever made them. Not where the
+    /// program's memory has no room: what one shares with the last is known only once it is made.
+    pub fn keep(&mut self, n: usize, k: u64, s: &ReplaySession) {
+        if s.memory_bytes() > self.byte_budget || self.entries.contains_key(&(n, k)) { return; }
+        let checkpoint = Rc::new(self.checkpoint_of(n, k, s));
+        self.insert(n, k, checkpoint);
+    }
+
+    /// A checkpoint of `s`, which stands at `(n, k)`. It shares its memory with the one before it, where there is one.
+    pub fn checkpoint_of(&self, n: usize, k: u64, s: &ReplaySession) -> SessionCheckpoint {
+        let near = self.entries.range(..=(n, k)).next_back().or_else(|| self.entries.iter().next());
+        s.checkpoint_like(near.map(|(_, entry)| &**entry))
+    }
+
+    /// The last step at or before `k` of landmark `n` that is kept.
+    pub fn kept_before(&self, n: usize, k: u64) -> Option<u64> { self.entries.range((n, 0)..=(n, k)).next_back().map(|(key, _)| key.1) }
+
     fn touch(&mut self, key: (usize, u64)) {
         self.recency.retain(|&k| k != key);
         self.recency.push(key);
@@ -5626,21 +5686,33 @@ impl CheckpointCache {
 
     /// Record `steps_paid` toward the running total, and — only if it clears the cost gate — store
     /// `checkpoint` at `(n, k)`, evicting least-recently-used entries first while over budget.
-    pub fn record_and_maybe_insert(&mut self, n: usize, k: u64, steps_paid: u64, checkpoint: Rc<SessionCheckpoint>) {
+    pub fn record_and_maybe_insert(&mut self, n: usize, k: u64, steps_paid: u64, checkpoint: impl FnOnce(&Self) -> Rc<SessionCheckpoint>) {
         self.total_single_steps += steps_paid;
         if steps_paid < self.cost_gate_steps { return; }
-        let bytes = checkpoint.approx_bytes();
-        while self.used_bytes + bytes > self.byte_budget && !self.recency.is_empty() {
-            let oldest = self.recency.remove(0);
-            if let Some(evicted) = self.entries.remove(&oldest) { self.used_bytes -= evicted.approx_bytes(); }
-        }
-        if bytes > self.byte_budget { return; } // a single entry over budget is never cached
-        if let Some(old) = self.entries.insert((n, k), checkpoint) {
-            self.used_bytes -= old.approx_bytes(); // same-key overwrite: retire the old entry's bytes
-        }
-        self.used_bytes += bytes;
-        self.touch((n, k));
+        let checkpoint = checkpoint(self);
+        self.insert(n, k, checkpoint);
     }
+
+    fn insert(&mut self, n: usize, k: u64, checkpoint: Rc<SessionCheckpoint>) {
+        self.entries.remove(&(n, k)); // same-key overwrite: retire the old entry first
+        self.recency.retain(|&key| key != (n, k));
+        while self.held_with(&checkpoint) > self.byte_budget && !self.recency.is_empty() {
+            let oldest = self.recency.remove(0);
+            self.entries.remove(&oldest);
+        }
+        // A single entry over budget is never cached.
+        if self.held_with(&checkpoint) <= self.byte_budget {
+            self.entries.insert((n, k), checkpoint);
+            self.touch((n, k));
+        }
+        self.used_bytes = self.held();
+    }
+
+    /// The bytes that the entries hold, each block once however many of them share it.
+    fn held(&self) -> usize { unique_bytes(self.entries.values().map(|entry| &**entry)) }
+
+    /// The same with `another` among them.
+    fn held_with(&self, another: &SessionCheckpoint) -> usize { unique_bytes(self.entries.values().map(|entry| &**entry).chain([another])) }
 }
 
 /// Same contract as `seek` — the cache is purely an accelerator; a miss falls back to the cold path,
@@ -5673,7 +5745,7 @@ pub fn checkpointed_seek(trace_path: &Path, cache: &mut CheckpointCache, n: usiz
             (s, k)
         }
     };
-    cache.record_and_maybe_insert(n, k, steps_paid, Rc::new(s.checkpoint()));
+    cache.record_and_maybe_insert(n, k, steps_paid, |cache| Rc::new(cache.checkpoint_of(n, k, &s)));
     Ok(s)
 }
 

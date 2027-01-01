@@ -271,6 +271,26 @@ pub fn shown_left(message: &str) -> Option<&str> {
     message.lines().rev().find_map(|l| l.trim().strip_prefix("left:")).map(str::trim)
 }
 
+/// Both sides of a failing assert as its message prints them.
+pub fn sides(message: &str) -> Option<(&str, &str)> {
+    let (before, right) = message.rsplit_once("\nright:")?;
+    let left = before.strip_prefix("left:").or_else(|| before.rsplit_once("\nleft:").map(|(_, left)| left))?;
+    Some((left, right))
+}
+
+/// Whether `text`, a value as `Debug` prints it, has the number or the name `word` in it, by itself: 7 is not in 7.5, in -7 or in `x7`.
+pub fn has_word(text: &str, word: &str) -> bool {
+    let part = |c: char| c.is_alphanumeric() || c == '_';
+    let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
+    !word.is_empty() && text.match_indices(word).any(|(at, _)| {
+        let (before, after) = (&text[..at], &text[at + word.len()..]);
+        let (mut back, mut on) = (before.chars().rev(), after.chars());
+        let (last, next) = (back.next(), on.next());
+        let inside = last.is_some_and(part) || next.is_some_and(part) || last == Some('-') || last == Some('.') && digit(back.next()) || next == Some('.') && digit(on.next());
+        !inside
+    })
+}
+
 /// Whether the value in `bytes`, of the Rust type `ty`, is the one `shown`, as `Debug` prints it. `None` for a type whose text does not give the
 /// value back exactly, and for too few bytes to read one.
 pub fn shows(bytes: &[u8], ty: &str, shown: &str) -> Option<bool> {

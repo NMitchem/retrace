@@ -324,8 +324,8 @@ impl Exec {
     fn is_a_constant(&mut self, w: &Window, i: usize, addr: u64, t: &Trace) -> Result<bool, String> {
         if t.end != End::Done || !slice::by_the_code(t) || !slice::arithmetic(&w.steps, t).is_empty() { return Ok(false); }
         let Some(store) = stored_at(w, i, addr) else { return Ok(false) };
-        let function = self.place(w, w.k(store))?.function;
-        for c in slice::constants(&w.steps, t) { if self.place(w, w.k(c.at))?.function != function { return Ok(false); } }
+        let function = self.place(w, w.k(store))?.symbol;
+        for c in slice::constants(&w.steps, t) { if self.place(w, w.k(c.at))?.symbol != function { return Ok(false); } }
         Ok(true)
     }
 
@@ -371,7 +371,8 @@ impl Exec {
         for i in stored_at(w, i, addr).into_iter().chain([i]) {
             if !self.is_in_its_frame(w, i, addr)? { continue; }
             let by = self.place(w, w.k(i))?;
-            if by.own { return Ok(Some(by.nearest)); }
+            // The frame is that of the function whose symbol holds the instruction, and not of one that was put into it, if that function is the program's.
+            if by.own { return Ok(Some(if self.is_programs(w.n, w.steps[i].pc) { by.symbol } else { by.nearest })); }
         }
         Ok(None)
     }

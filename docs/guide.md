@@ -264,7 +264,9 @@ From the summary's object and from `last-write`'s (excerpts):
 ```
 
 `function` is the readable name alone, and `offset` is how far into it the instruction is (the text's
-`+0x78`). `kind` is `store` for an instruction, `syscall` for a kernel write, `another_program` for bytes of a shared file mapping that another process changed (`syscall` then names the call after which the program saw them, which did not write them), and `received` for a read of bytes
+`+0x78`). In an optimised build, where a function of your program was inlined into another, `function`, `file`
+and `line` are the inlined one's, `inlined_into` names the function that holds the instruction, `offset` is null,
+and the text has no `+0x…`. `bt` gives one frame for that instruction, not one for each function. `kind` is `store` for an instruction, `syscall` for a kernel write, `another_program` for bytes of a shared file mapping that another process changed (`syscall` then names the call after which the program saw them, which did not write them), and `received` for a read of bytes
 that came across a connection inside the program (below). Bytes from another program over a connection keep `syscall`, with
 `received` beside it. `value_before` and
 `value_after` are the watched bytes in memory order, in hex. Apple Silicon is little-endian, so
@@ -342,7 +344,10 @@ time limit. A failing test that compares a number or a string and doesn't calcul
 seconds to explain; [a long computation takes longer](limits.md#where-it-stops). If the left operand is a getter's
 result or was moved, explain follows it to the field or the copy's source and names the store that wrote that. If
 the operand is a string (a response body asserted as a `&str` or `String`), explain follows its first byte that
-differs from the other side, and names that byte's index in a `left is a string` line. The copies the program's own
+differs from the other side, and names that byte's index in a `left is a string` line. If it is a struct, a tuple,
+an enum or a `Vec`, explain names the first place where the two sides differ (`it differs from right at
+left.rows[2].at: 67, where right has 72`; `place` in the operand's JSON) and follows that. If one side is longer, it
+follows the length, and if one is `None` or another variant, what made it that. The copies the program's own
 code made along the way are listed as `copied by`, in the order the chase met them, with the connections it
 crossed. A dependency's copies are not, and one made with `to_string()` can be missing. In `--json` they are
 `origin.copies` and the byte is `string` in the operand. Where the value was computed, `explain` goes on to what it
@@ -502,7 +507,8 @@ from the lowest. The memory holds the longer value. In `explain`'s JSON that ste
 `bits_after` and `bits_before`, and no `value_after` or `value_before`.
 
 **"near FILE:LINE"**: the code is optimised, so the line can be a neighbouring statement's, or the call of a
-function that was inlined.
+function that was inlined. A function of your own that was inlined is named with its own name and line; a function
+of the standard library or of a dependency that was inlined into yours is told by the line of the call.
 
 **"could not follow it further"** gives the reason. What is above that line stands.
 
@@ -514,9 +520,9 @@ function that was inlined.
 | `it was decided by a comparison`, `by which branches ran` | An `if` or a `match` chose the value. No calculation made it. |
 | `it is an address on the stack` | A pointer, not a number. |
 | `the value came from before the last system call` | It was made before the stretch that was searched. |
-| `it was written in parts` | Several stores made it. |
+| `it was written in parts` | Several stores made it, of bytes that weren't side by side before. |
 | `the store does not cover the value` | The last write changed only a part of the value, or other bytes beside it. |
-| `it was computed more than 8 times`, `copied more than 16 times`, `crossed from one program to another more than 8 times` | The chain is longer than retrace goes. |
+| `it was computed more than 8 times`, `copied more than 64 times`, `crossed from one program to another more than 8 times` | The chain is longer than retrace goes. |
 | `it was computed in too many steps`, `too far into the run` | The search would cost too much: a long loop changed the value, or it lies late in a long run. |
 
 `explain` follows how a value was calculated and copied, not why it was chosen. A comparison, a `match` or an index
@@ -646,6 +652,7 @@ The debugger's commands, for `--script`:
 | Command | What it does |
 |---|---|
 | `summary` | what `retrace debug <trace>` prints. It leaves the cursor at the end of the recording |
+| `explain <addr> [<len>\|<type>]` | explain the number at `addr`, as it is at the cursor, as `explain` does for a failed assert: what wrote it and what it was made of. 1, 2, 4 or 8 bytes (8 if omitted), or its type: `explain 0x304125c0 i64` |
 | `last-write <addr> [<len>]` | from the cursor, run back to the last write to `len` bytes at `addr` (1, 2, 4 or 8, and 8 if omitted) and print the writer: a store with its function, file and line, thread, position and backtrace, or the system call that wrote it. The cursor moves to the write, so another `last-write` finds the one before. When the bytes came through a pipe, socket pair or TCP connection inside the program, it also names the send and the sender's last write, and when they came from another program, the connection and that program's recording (see "A byte that came across a connection"). If nothing wrote it since the program started or since an exec, it says so and the cursor stays. At the start of the recording it searches back from the end. In a C or C++ program built with `-g`, `addr` can be a global variable or a field or element of one (`app.insert`, `table[3]`), and its size is the length |
 | `bt [<thread>]` | the backtrace of the current thread or of another, a blocked one included, with file and line where the debug info has them |
 | `goto <n> <k>` | move to position `(n, k)`, as `summary`, `where` and `last-write` print it |

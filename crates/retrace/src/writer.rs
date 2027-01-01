@@ -17,6 +17,40 @@ pub(super) const NOT_COVERED: &str = "the store does not cover the value";
 /// Why the chase of a number ends at its last write where that wrote only some of its bytes, and another store the others.
 pub(super) const IN_PARTS: &str = "it was written in parts";
 
+/// How many pieces a copy of one number is taken to come in.
+const PIECES: usize = 8;
+
+/// Where a number lay whole before a copy brought it on in pieces: its place, and the last of the loads that read it there. `copies` are the program's own
+/// lines that wrote the pieces, the last first.
+pub(super) struct Whole { pub addr: u64, pub at: (usize, u64), pub thread: u32, pub pc: u64, pub seen: Vec<Seen>, pub copies: Vec<J> }
+
+/// From where the bytes that the last of the steps stored at an address were copied: their place, the loads that read them there, and where they were on the way.
+type Copied = (u64, Vec<usize>, Vec<(usize, Spot, u64)>);
+type WayBack = fn(&[Step], u64, u64) -> Option<Copied>;
+
+/// By registers, as a whole value is followed.
+fn walked_back(steps: &[Step], addr: u64, len: u64) -> Option<Copied> {
+    let mut spots = Vec::new();
+    match crate::explain::walk_from(steps, steps.len() - 1, addr, (len, false), &mut spots) {
+        Ok((crate::explain::Walk::Mem { addr, at }, read)) if read == len => Some((addr, vec![at], spots)),
+        _ => None,
+    }
+}
+
+/// By their bits, each byte by itself: they may have been moved, and nothing else.
+fn traced_back(steps: &[Step], addr: u64, len: u64) -> Option<Copied> {
+    let (end, mut from, mut loads) = (steps.len() - 1, None, Vec::new());
+    for i in 0..len {
+        let Live { reg, lo, .. } = slice::stored(&steps[end], addr + i, 1)?;
+        let t = slice::trace_some(steps, end, reg, 0xff << (8 * lo));
+        let moved = t.end == End::Done && !t.chosen && t.trail.iter().all(|i| t.kept.contains(i)) && [&t.fixed, &t.bases, &t.others, &t.zeros].iter().all(|made| made.is_empty());
+        let &[slice::Input { addr: there, size: 1, at, cut: None, .. }] = t.inputs.as_slice() else { return None };
+        if !moved || *from.get_or_insert(there.wrapping_sub(i)) != there.wrapping_sub(i) { return None; }
+        if !loads.contains(&at) { loads.push(at); }
+    }
+    Some((from?, loads, Vec::new()))
+}
+
 /// What a store did with the bits that are followed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Did {
@@ -322,6 +356,61 @@ impl Exec {
         if (0..size).any(|i| held.mask(i) != 0 && slice::stored(&step, addr + i as u64, 1).is_none()) { return Ok(false); }
         let same = before.iter().zip(&after).take(size).all(|(before, after)| before == after);
         Ok(!same || !matches!(self.what_it_did((n as usize, k), thread, addr, held), Ok(Did::PutBack(_))))
+    }
+
+    /// Where the number `held`, which several stores wrote to `addr` before `(n, k)`, lay whole before them: a copy can move its bytes in pieces, as `memcpy` does
+    /// where a number doesn't lie on its boundary, and as a small enum with a number in it is handed on in registers. `None` where a piece was made rather than
+    /// copied, where they came from places that don't lie as the pieces do, and where something wrote there between the first load of it and the last.
+    pub(super) fn whole_before(&mut self, (n, k): (usize, u64), addr: u64, held: Kept) -> Result<Option<Whole>, String> {
+        let (size, mut runs, mut pieces, mut copies) = (held.bytes.len() as u64, vec![(0, held.bytes.len() as u64)], Vec::new(), Vec::new());
+        if !held.all() || size > 8 { return Ok(None); }
+        for _ in 0..PIECES {
+            let Some((from, len)) = runs.pop() else { break };
+            let (lw, some) = self.last_to((n, k), addr + from, held.bytes[from as usize..(from + len) as usize].into())?;
+            let (lo, hi) = match some { None => (0, len - 1), Some(some) => match some.run() { Some(run) => run, None => return Ok(None) } };
+            runs.extend([(from, lo), (from + hi + 1, len - 1 - hi)].into_iter().filter(|&(_, len)| len > 0));
+            let (Some("store"), Some((sn, sk)), Some(thread)) = (crate::explain::get_str(&lw, "kind"), position_of(&lw), thread_of(&lw)) else { return Ok(None) };
+            pieces.push((from + lo, hi + 1 - lo, (sn as usize, sk), thread));
+            if let Some(copy) = crate::explain::own_copy(&lw) { copies.push(((sn, sk), copy)); }
+        }
+        if !runs.is_empty() { return Ok(None); }
+        copies.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+        // One line that wrote several pieces is named once.
+        let mut lines: Vec<(usize, J)> = Vec::new();
+        for (_, copy) in copies { push_copy(&mut lines, 0, copy); }
+        let copies: Vec<J> = lines.into_iter().map(|(_, copy)| copy).collect();
+        // The nearest place first, which names more of the copies on the way. Bits that went through a register beside others are followed one byte at a time.
+        for way in [walked_back, traced_back] {
+            let Some((w, first)) = self.lay_at(&pieces, addr, held, way)? else { continue };
+            // All of it was there at once if nothing was written to it since the first load.
+            let (lw, _) = self.last_to(w.at, w.addr, held)?;
+            if position_of(&lw).is_none_or(|(n, k)| (n as usize, k) < first) { return Ok(Some(Whole { copies, ..w })); }
+        }
+        Ok(None)
+    }
+
+    /// The one place that all of `pieces` came from by `way`, each an offset into the number, a length, and the store that wrote it, and the first load of them.
+    #[allow(clippy::type_complexity)]
+    fn lay_at(&mut self, pieces: &[(u64, u64, (usize, u64), u32)], addr: u64, held: Kept, way: WayBack) -> Result<Option<(Whole, (usize, u64))>, String> {
+        let (mut whole, mut first) = (None::<Whole>, (usize::MAX, u64::MAX));
+        for &(from, len, (n, k), thread) in pieces {
+            let (k0, steps) = self.chase_window(n, k, thread)?;
+            let Some((there, loads, mut spots)) = way(&steps, addr + from, len) else { return Ok(None) };
+            spots.extend(loads.iter().map(|&i| (i, Spot::Mem(there), len)));
+            self.held_at((n, k0, thread), spots.into_iter(), &held.bytes[from as usize..(from + len) as usize])?;
+            let there = there.wrapping_sub(from);
+            for i in loads {
+                let at = (n, k0 + i as u64);
+                first = first.min(at);
+                let seen = Seen { n, k: at.1, addr: there, block: self.block_copied(n, &steps, i) };
+                match &mut whole {
+                    None => whole = Some(Whole { addr: there, at, thread, pc: steps[i].pc, seen: vec![seen], copies: Vec::new() }),
+                    Some(w) if w.addr == there => { w.seen.push(seen); if at > w.at { (w.at, w.thread, w.pc) = (at, thread, steps[i].pc); } }
+                    Some(_) => return Ok(None),
+                }
+            }
+        }
+        Ok(whole.map(|w| (w, first)))
     }
 
     /// Which of the bytes `held` at `addr` the write `lw` wrote, the last to them before `(n, k)`, where that is not all.

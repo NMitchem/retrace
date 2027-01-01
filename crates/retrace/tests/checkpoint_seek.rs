@@ -44,35 +44,46 @@ fn checkpointed_seek_same_and_earlier_window_hits_match_cold() {
     assert!(cold_b.diff_memory(&mem_b).is_none(), "memory diverged (earlier-window hit): checkpointed vs cold");
 }
 
+/// Checkpoints of one program share the memory that is the same in both, so the budget is filled by what each has changed.
 #[test]
 fn checkpoint_cache_respects_byte_budget_and_evicts_lru() {
-    let (rec, trace) = util::record(retrace_guest::SPINLOOP);
+    // Its loop stores to a new place every five instructions.
+    let (rec, trace) = util::record(retrace_guest::WATCHSWEEP);
     assert_eq!(rec.code, 0, "record failed: {}", rec.stderr);
     let trace = Path::new(&trace);
+    let places = [50u64, 100, 150, 200, 250];
 
-    // Measure one checkpoint's real footprint first (cost_gate_steps=1: always cached).
+    // Measure the real footprint of one, and of each that is added to it (cost_gate_steps=1: always cached).
     let mut probe = retrace_core::CheckpointCache::new(usize::MAX, 1);
-    let _ = retrace_core::checkpointed_seek(trace, &mut probe, 1, 50).unwrap();
-    let one_checkpoint_bytes = probe.used_bytes();
-    assert!(one_checkpoint_bytes > 0, "a cached checkpoint must have nonzero measured size");
+    let held = places.map(|k| { let _ = retrace_core::checkpointed_seek(trace, &mut probe, 1, k).unwrap(); probe.used_bytes() });
+    let (one, more) = (held[0], held[1] - held[0]);
+    assert!(more > 0 && more < one / 2, "the second holds only what differs from the first: {held:?}");
+    assert_eq!(held.map(|h| h - one), [0, more, 2 * more, 3 * more, 4 * more]);
 
-    // A budget that comfortably fits ONE checkpoint but not three: repeated inserts must evict,
-    // never exceed budget, and keep only the most recently used entries.
-    let budget = one_checkpoint_bytes + one_checkpoint_bytes / 2;
+    // A budget for one and what two more add: repeated inserts must evict, never exceed budget, and keep only the most recently used entries.
+    let budget = one + 2 * more + more / 2;
     let mut cache = retrace_core::CheckpointCache::new(budget, 1);
-    for k in [50u64, 150, 250, 350, 450] {
+    for k in places {
         let _ = retrace_core::checkpointed_seek(trace, &mut cache, 1, k).unwrap();
-        assert!(cache.used_bytes() <= budget,
-            "cache exceeded its byte budget after seeking to (1,{k}): {} > {budget}", cache.used_bytes());
+        assert!(cache.used_bytes() <= budget, "cache exceeded its byte budget after seeking to (1,{k}): {} > {budget}", cache.used_bytes());
     }
-    assert!(cache.len() < 5,
-        "5 inserts into a ~1.5-checkpoint budget must have evicted at least one entry, got {} entries", cache.len());
+    assert_eq!(cache.len(), 3, "the budget holds three of the five");
 
-    // The MOST RECENT position (1, 450) must still be resident (LRU keeps the freshest).
+    // The MOST RECENT position (1, 250) must still be resident (LRU keeps the freshest).
     let before = cache.total_single_steps();
-    let _ = retrace_core::checkpointed_seek(trace, &mut cache, 1, 455).unwrap();
+    let _ = retrace_core::checkpointed_seek(trace, &mut cache, 1, 255).unwrap();
     let paid = cache.total_single_steps() - before;
-    assert!(paid <= 10, "the most recent checkpoint should still be resident: expected ~5 steps, paid {paid}");
+    assert_eq!(paid, 5, "the most recent checkpoint is resident");
+
+    // What is put back from a checkpoint that shares memory is what a cold seek has.
+    for k in [150, 200, 250] {
+        let mut warm = retrace_core::checkpointed_seek(trace, &mut cache, 1, k).unwrap();
+        let (memory, regs) = (warm.snapshot().1, warm.dbg_regs());
+        drop(warm);
+        let cold = retrace_core::seek(trace, 1, k).unwrap();
+        assert_eq!(cold.dbg_regs(), regs, "registers at (1,{k})");
+        assert!(cold.diff_memory(&memory).is_none(), "memory at (1,{k})");
+    }
 }
 
 /// Probe increasing landmarks for one whose window is at least `min` instructions long (one

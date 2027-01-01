@@ -31,6 +31,22 @@ fn rust(s: &str) -> Option<String> {
     (r != s).then_some(r)
 }
 
+/// M70: a name as `atos -i` prints it for a function that was put into another one, as `readable` would name its symbol. Of Rust's legacy names
+/// it decodes nothing but prints the hash, of v0 ones it prints the symbol, and a C name has no underscore.
+pub fn of_atos(name: &str) -> String {
+    if name.starts_with("_R") || name.starts_with("_ZN") {
+        return rustc_demangle::try_demangle(name).map_or_else(|_| name.to_string(), |d| format!("{d:#}"));
+    }
+    let path = strip_hash(name);
+    if path != name {
+        let mangled: String = path.split("::").map(|s| format!("{}{s}", s.len())).collect();
+        if let Some(r) = rust(&format!("_ZN{mangled}17{}E", &name[path.len() + 2..])) { return r; }
+    }
+    // A function of C's, whose symbol has an underscore before it.
+    if name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') { return format!("_{name}"); }
+    name.to_string()
+}
+
 /// One `c++filt` call for the whole batch, names on stdin one per line. Any failure: all `None`.
 /// A failure says why once per process, on stderr (stdout stays pure for `--json`).
 pub fn cxx_batch(raws: &[&str]) -> Vec<Option<String>> {
@@ -167,6 +183,14 @@ mod tests {
 
     #[test] fn rust_v0() {
         assert_eq!(readable("__RNvCsfLfy6EI15iL_7___rustc10rust_panic").as_deref(), Some("__rustc::rust_panic"));
+    }
+    #[test] fn atos_names_are_named_as_their_symbols() {
+        assert_eq!(of_atos("t::main::_$u7b$$u7b$closure$u7d$$u7d$::h3496f17ede5c40a8"), "t::main::{{closure}}");
+        assert_eq!(of_atos("_$LT$alloc..raw_vec..RawVec$LT$T$C$A$GT$$u20$as$u20$core..ops..drop..Drop$GT$::drop::ha585a9dfc53b806d"),
+                   "<alloc::raw_vec::RawVec<T,A> as core::ops::drop::Drop>::drop");
+        assert_eq!(of_atos("_RNvCsfLfy6EI15iL_7___rustc10rust_panic"), "__rustc::rust_panic");
+        assert_eq!(of_atos("helper"), "_helper");
+        assert_eq!(of_atos("ns::S::bump(int)"), "ns::S::bump(int)");
     }
     #[test] fn rust_legacy() {
         assert_eq!(readable("__ZN8rt_probe5tests16fails_on_purpose17h64099bb73bd71502E").as_deref(),

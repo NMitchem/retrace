@@ -26,6 +26,7 @@ mod streams;
 mod tool;
 mod runner;
 mod slice;
+mod shape;
 #[cfg_attr(not(test), allow(dead_code))] // Not every field is asked yet.
 mod slots;
 mod unwind;

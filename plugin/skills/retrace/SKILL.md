@@ -115,10 +115,12 @@ stdout (last 20 lines):
 - Only the program the recording started as is searched for panics, not one that it execs.
 
 `retrace debug <trace> --script explain` explains a failing test: the panic, the program's own frame, and for an
-`assert_eq!` on a primitive value or a string (its first differing byte) the last write to the left operand, the
-program's own copies on the way and an `ask:` command. `explain` also says what a number was computed from (an address
-is where it was read, maybe long before the position shown) and follows it into another recorded program (in `--json`,
-`operand.origin.last_write.recording` names it). A number in the code gets its line only without optimisation, and not
+`assert_eq!` the last write to the left operand, the program's own copies on the way and an `ask:` command. Of a
+string, struct, tuple, enum or `Vec` it follows the first place where the sides differ (`operand.place` in `--json`),
+but doesn't compare maps or sets. `explain` also says what a number was computed from (an address is where it was
+read, maybe long before the position shown) and follows it into another recorded program (in `--json`,
+`operand.origin.last_write.recording` names it). `goto <n> <k>; explain <address> <type>` (`u32`, `f64`, … or a size
+in bytes) explains any other number in memory the same way. A number in the code gets its line only without optimisation, and not
 from a `const` or `static` table or a `&[…]` list. `a longer value` means it can't name the longer number. It follows
 how a value was made, not why it was chosen, and can be wrong, so check the lines: a short (8 or 16 bit) number masked,
 divided or shifted can be shown as one the program never had, and optimised code can name the wrong function
@@ -136,9 +138,7 @@ retrace debug <trace> --script 'goto <n> <k>; last-write <address> <size>'
 size of the left side's type in bytes, from the assert line or the field's declaration (8 if omitted): 1 for `u8`,
 `i8`, `bool`; 2 for `u16`, `i16`; 4 for `u32`, `i32`, `f32`, `char`; 8 for `u64`, `i64`, `usize`, `isize`, `f64`, a
 reference or a pointer. Any other size, or an address that isn't a multiple of it, is refused (exit 5). A size larger
-than the value also watches the bytes beside it and can report a write to those. `explain` doesn't follow a `Vec`,
-struct, tuple, enum or `u128`. Of a `Vec`, `x <address> 24` shows its pointer (and, in some order, capacity and
-length): `x` that, then `last-write` one element. Of the others, watch up to 8 bytes at `<address>` or a field's `{:p}`.
+than the value also watches the bytes beside it and can report a write to those.
 
 On the example above, `l.balance` is an `i64`, and `goto 462 12447; last-write 0x304125c0 8` prints:
 

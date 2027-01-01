@@ -3952,7 +3952,7 @@ fn a_number_that_was_parsed_from_text_is_the_input_and_not_its_characters() {
                 let text = input["text"].as_str().unwrap_or_else(|| panic!("{args:?} {build}: no text: {step}"));
                 assert_eq!((input["size"].as_u64(), input["value"].as_str().unwrap().trim_start_matches('0')), (Some(text.len() as u64), text.trim_start_matches('0')), "{args:?} {build}: {step}");
             }
-            assert_eq!(a.text().contains("copied by parsed::read at "), step["inputs"].as_array().unwrap().len() == 1 && build == "debug", "{args:?} {build}: {}", a.text());
+            assert_eq!(a.text().contains("copied by parsed::read at "), step["inputs"].as_array().unwrap().len() == 1, "{args:?} {build}: {}", a.text());
         }
     }
 }

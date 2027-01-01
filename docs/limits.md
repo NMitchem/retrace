@@ -119,36 +119,37 @@ checking too.
 
 ### Where it stops
 
-- **A long calculation with no system call in it makes `explain` slow**, whether it ends at the failing assert or
-  at a write that `explain` has to find. retrace finds a place in the run by single steps from the last system call
-  before it. Where such a calculation ends at the assert, the 60 seconds of `retrace test` are used up after about
-  10 million instructions, roughly half a millisecond of a tight loop run natively (without optimisation), and it
-  says `no explanation within 60 s`. A simulation, a hash over much data or the parsing of a large text can be
-  enough. Set `RETRACE_EXPLAIN_SECS` higher, or give the test a smaller input, so that it calculates less. A
-  panic's position in `retrace debug` is found the same way, so it is slow there too.
-- **A whole `Vec`, struct, tuple or enum is not followed.** `explain` and `retrace test` print both sides and the
-  address. Follow one element by hand, with `x` and `last-write`.
+- **A long calculation with no system call in it makes `explain` slow.** retrace finds a place in the run by single
+  steps from the last system call before it, about 24 million a second. A loop of a million rounds (without
+  optimisation: 240 million instructions, 14 ms natively) before the failing assert took 25 s of processor time
+  to explain; one of 100,000 rounds took 4 s. A simulation, a hash over much data or the parsing of a large text
+  can be longer, and then `retrace test` says `no explanation within 60 s`. Set `RETRACE_EXPLAIN_SECS` higher, or
+  give the test a smaller input, so that it calculates less.
+- **Of a struct, tuple, enum, `Vec` or other value with parts, the first place where the two sides differ is
+  followed**, and no second one: `it differs from right at left.rows[2].at`. A place whose two values are in the
+  panic message comes before one whose values aren't. Not compared are the standard library's maps, sets and
+  `VecDeque`, types that hold raw pointers, and two different types whose fields don't lie alike; if nothing else
+  differs, `explain` prints the type and the address. So it does without debug info and for `assert_ne!`. A `u128` is
+  shown and not followed. `explain` doesn't run the type's `==`: if that skips a field and the message shows no other
+  difference, the skipped field can be the place named. An `IndexMap`'s stored hashes are such a field.
+- **Of `None`, `Ok` or another variant, `explain` names the write that made it that variant**, not why the program
+  chose it. Where the variant is told by its own contents, as `Some` of a `String` is, the lines go on to where
+  those were written.
 - **Why a value was chosen is not followed**: a comparison, a `match`, an index. A value picked by an `if` can also
   be called a constant in the code of the function that picked it.
 - **After a long loop a list can look complete and not be:** `computed from 179 values` for a loop over 1,000 words,
   where one entry is the running total the loop had reached and the earlier words are not listed.
-- **A long calculation ends at `it was computed in too many steps`.** In a test program, an FNV hash over 2,500
-  bytes was followed and one over 3,000 was not (without optimisation); optimised, the line was still named for
-  40,000 bytes and not for 200,000. Checksums made of two sums (Adler, Fletcher) over a long text can end there too.
-- **A long computation also takes long to explain.** A failing test that compares a number or a string and doesn't
-  calculate for long usually takes a few seconds. A value computed from a few thousand numbers takes up to about
-  half a minute; `explain` can then end with `it was computed in too many steps`, and names the function and a line
-  near the computation where it can. Some shapes take minutes: a hash over 20,000 numbers in an optimised program,
-  compared as fewer bits than it has, takes 2 min 40 s of processor time and 0.9 GB, and ends without the numbers.
-  That time grows about with the square of the count: 60,000 numbers were not done after more than 20 minutes of
-  it. Ctrl-C ends it; the lines printed until then stand, but with `--json` nothing is printed before the end. A
-  hand-written parser over a file of about 50 KB (some 8,500 numbers), in an optimised program, takes up to about
-  two minutes and 0.7 GB of memory. Where a loop also shifts each number (`t * 31 + (x >> 4)`), 2,000 numbers
-  without optimisation take 45 to 55 seconds and 5,000 almost 3 minutes, and both end with `it was computed in too
-  many steps`. Without optimisation, a sum over 500 atomics in a `static` array ends there too, so the numbers
-  behind it aren't named; 300 were followed, and 2,000 in an optimised program. `retrace test` ends `explain` after
-  60 seconds (`RETRACE_EXPLAIN_SECS` changes that), and the test's own result stays. Started by hand, it has no
-  limit.
+- **A long calculation ends at `it was computed in too many steps`.** In test programs without optimisation, an FNV
+  hash over 30,000 bytes was followed; a sum over 5,000 numbers, an Adler checksum over 300 bytes, the sum of 1,000
+  parsed lines and `t * 31 + (x >> 4)` over 500 numbers ended there, after 5 to 13 s of processor time, mostly
+  with the function that calculated them and its line. So did a sum over 500 atomics in a `static` array; 300 were
+  followed. An optimised loop of millions of instructions can end at `too far into the run`.
+- **It can also take long.** A failing test that compares a number or a string and doesn't calculate for long usually
+  takes a few seconds. In optimised test programs a hash or a sum over 20,000 numbers, compared as fewer bits than it
+  has, took up to 34 s of processor time and 0.9 GB, and a sum over 60,000 was not done after two minutes.
+  `retrace test` ends `explain` after 60 seconds (`RETRACE_EXPLAIN_SECS` changes that), and the test's own result
+  stays. Started by hand, it has no limit. Ctrl-C ends it; the lines printed until then stand, but with `--json`
+  nothing is printed before the end.
 - In an optimised build a loop that the compiler turned into vector instructions, such as an XOR or a sum over a few
   words, ends at `it came from an instruction retrace does not follow`.
 - Of a number that came in a register with others, `explain` can stop where it was taken out.
@@ -158,15 +159,20 @@ checking too.
 - A constant of which only a part was kept is said `may be the low 2 bytes of a longer value`.
 - **When another program changes a number in a file that both have mapped**, `explain` says that it did, but not
   whether it wrote all of the number or only a part.
-- **If a program panics twice at the same source line, the first panic can be shown with the second one's
-  message.** `explain` then says `could not find where left is in memory`. The second panic is shown without its
-  message, and its value is followed as usual.
 
 ### Optimised builds
 
 A wrapper such as `cargo test --release` gets much less than a build without optimisation:
 
 - A line is often `near`, and a function can be one of the standard library.
+- A function of yours that the compiler put into another one (inlined) is named by its own name and line. Only one
+  name is given for the instruction: the functions it was put into get no frame in the backtrace, so a caller can
+  be missing from `bt`. In `--json`, `inlined_into` names the outermost of them, the function that holds the
+  instruction; any in between aren't named.
+- An inlined method of `PartialEq`, `PartialOrd`, `Ord`, `Clone`, `Hash`, `Default` or `Debug` is told by the line that
+  calls it, whether it was derived or you wrote it.
+- A constant is still said to be in the function that holds the instruction, not in one that was inlined into it.
+  In a test that can be the standard library's `FnOnce::call_once`.
 - `summary` can give a wrong address for the right side of an `assert_eq!` (`assert.right`), where the compiler
   built that side into the code.
 - A number that the program did have can be `a longer value`: after `let t = a + b; println!("{t}");

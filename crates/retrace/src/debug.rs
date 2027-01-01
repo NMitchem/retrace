@@ -27,6 +27,12 @@ const MAX_EXAMINE_LEN: usize = 65536;
 /// excluded from this count).
 const CHECKPOINT_BYTE_BUDGET: usize = 256 * 1024 * 1024;
 const CHECKPOINT_COST_GATE_STEPS: u64 = 64;
+/// How far apart checkpoints are kept on a long way through one landmark: a sixth of a second of steps.
+const KEEP_EVERY: u64 = 4_000_000;
+/// The least that is worth starting from a kept place for: making its session takes as long as so many steps.
+const WORTH_A_SESSION: u64 = 500_000;
+/// The steps from `k` to the next place to keep.
+fn to_keep(k: u64) -> u64 { KEEP_EVERY - k % KEEP_EVERY }
 /// M67: the budget of a recording opened `beside` another. A command that follows a value into other programs' recordings holds
 /// the cursors of several at once; the first keeps today's budget and each of the others a quarter of it.
 const BESIDE_CHECKPOINT_BYTE_BUDGET: usize = 64 * 1024 * 1024;
@@ -63,6 +69,8 @@ pub enum Cmd {
     /// M62 T3: a failure's cause in one command: the panic or crash, its place in the program's own code, and for a
     /// failing `assert_eq!` the last write to its left operand.
     Explain,
+    /// M69: `explain <address> [<len>|<type>]`: the number there at the cursor, by its Rust type, or by its size where no type was given.
+    ExplainAt(Operand, Result<String, u64>),
 }
 
 /// The non-empty, trimmed command segments of a script, in order. `break;;continue;` → the two
@@ -101,10 +109,10 @@ pub enum Operand {
 
 /// What names a pc: a function and the offset into it, and the system library it is in when it is not in the program.
 #[derive(Debug, Default)]
-struct PcName {
-    function: Option<String>,
-    offset: Option<u64>,
-    library: Option<String>,
+pub(crate) struct PcName {
+    pub(crate) function: Option<String>,
+    pub(crate) offset: Option<u64>,
+    pub(crate) library: Option<String>,
 }
 
 impl PcName {
@@ -113,12 +121,22 @@ impl PcName {
     fn text(&self) -> String {
         let off = self.offset.unwrap_or(0);
         match (&self.function, &self.library) {
+            // A function that was put into another one: the instruction's offset is into that one.
+            (Some(f), None) if self.offset.is_none() => format!(" in {f}"),
             (Some(f), None) => format!(" in {f}+{off:#x}"),
             (Some(f), Some(l)) => format!(" in {f}+{off:#x} ({l})"),
             (None, Some(l)) => format!(" in {l}"),
             (None, None) => String::new(),
         }
     }
+}
+
+/// M70: what `bt`, `where`, `last-write` and `explain` say of one pc.
+pub(crate) struct Told {
+    pub(crate) name: PcName,
+    pub(crate) loc: Option<(String, u32)>,
+    /// Where `name` and `loc` are those of a function that was put into another one, the name of that one, whose symbol holds the instruction.
+    pub(crate) inlined_into: Option<String>,
 }
 
 /// Classify a `break`/`delete` operand. **Total — never fails**, because an unknown name is not a
@@ -223,7 +241,16 @@ fn parse_one(seg: &str) -> Result<Cmd, String> {
         }
         "unwatch"         => { one_operand(verb, &ops)?; Ok(Cmd::Unwatch(parse_addr(ops[0])?)) }
         "summary"         => expect_none(Cmd::Summary, &ops),
-        "explain"         => expect_none(Cmd::Explain, &ops),
+        "explain"         => {
+            let Some(at) = ops.first() else { return Ok(Cmd::Explain) };
+            if ops.len() > 2 { return Err("`explain` takes an address and a length or a type: `explain <address> 4`, `explain <address> i32`".to_string()); }
+            let of = match ops.get(1) {
+                None => Err(8),
+                Some(t) if crate::explain::primitive_size(t).is_some() && !t.starts_with(['&', '*']) => Ok(t.to_string()),
+                Some(l) => Err(l.parse::<u64>().ok().filter(|l| matches!(l, 1 | 2 | 4 | 8)).ok_or_else(|| format!("`explain` takes 1, 2, 4 or 8 bytes, or a number's type such as i32 or f64; got {l}"))?),
+            };
+            Ok(Cmd::ExplainAt(parse_operand(at), of))
+        }
         "continue"        => expect_none(Cmd::Continue, &ops),
         "reverse-continue"=> expect_none(Cmd::ReverseContinue, &ops),
         "stepi"           => { at_most_one(verb, &ops)?; Ok(Cmd::Stepi(parse_count(ops.first().copied())?)) }
@@ -328,9 +355,11 @@ fn resolve_nth(trace: &Path, cache: &mut CheckpointCache, budget: &RefCell<chase
     let mut s = checkpointed_seek(trace, cache, n, from_k)?;
     budget.borrow_mut().charge(cache.total_single_steps() - before);
     let (mut k, mut seen) = (from_k, 0u64);
+    // The caller goes there next, so the place is kept as a seek would keep it.
+    let cache = RefCell::new(cache);
     let found = |s: &ReplaySession, k: u64| -> Result<u64, String> {
         budget.borrow_mut().charge(k - from_k);
-        if s.pc() == expect_pc { Ok(k) } else { Err(format!(
+        if s.pc() == expect_pc { cache.borrow_mut().keep(n, k, s); Ok(k) } else { Err(format!(
             "resolve hit #{ordinal} in window {n}: the scan saw pc {expect_pc:#x}, the resolver reached {:#x} at K={k}",
             s.pc())) }
     };
@@ -349,12 +378,18 @@ fn resolve_nth(trace: &Path, cache: &mut CheckpointCache, budget: &RefCell<chase
                 format!("resolve breakpoint hit #{ordinal} in window {n}: {e}")
             })?;
             k += 1;
+            k += s.run_ahead(addrs, to_keep(k));
+            if k % KEEP_EVERY == 0 { cache.borrow_mut().keep(n, k, &s); }
         },
         HitKind::Watch(ranges) => {
             s.arm_watchpoints(ranges);
             loop {
                 match s.step_watched().map_err(|e| format!("resolve watch hit #{ordinal} in window {n}: {e}"))? {
-                    Stepped::Retired => k += 1,
+                    Stepped::Retired => {
+                        k += 1;
+                        k += s.run_ahead(&[], to_keep(k));
+                        if k % KEEP_EVERY == 0 { cache.borrow_mut().keep(n, k, &s); }
+                    }
                     Stepped::Watch => {
                         seen += 1;
                         if seen == ordinal { return found(&s, k); }
@@ -478,6 +513,8 @@ pub(crate) struct Exec {
     pins: Vec<(usize, u64, Rc<SessionCheckpoint>)>,
     /// The bytes `pins` may hold together.
     pin_budget: usize,
+    /// All that the program printed, its output and its errors, as of the last summary of the run.
+    printed: String,
     /// For the tests: the sentences of the `explain` that is running that named more of a word than went on, to be asked about after it.
     named: Vec<chase::Named>,
     /// `only_widens`, by the step's position.
@@ -597,7 +634,7 @@ impl Exec {
         let start_cands = crate::image::start_candidates(&session);
         let sources = std::cell::RefCell::new((0..epochs.len().max(1)).map(|_| None).collect());
         Ok(Exec {
-            trace, run, budget: Rc::new(RefCell::new(chase::Budget::unlimited())), pins: Vec::new(), pin_budget: CHECKPOINT_BYTE_BUDGET, near: Rc::default(), beside_searches: Rc::default(), asks_beside: false, named: Vec::new(), widening: Default::default(), given_whole: Default::default(), session: Some(session), n: 1, k: 0,
+            trace, run, budget: Rc::new(RefCell::new(chase::Budget::unlimited())), pins: Vec::new(), pin_budget: CHECKPOINT_BYTE_BUDGET, printed: String::new(), near: Rc::default(), beside_searches: Rc::default(), asks_beside: false, named: Vec::new(), widening: Default::default(), given_whole: Default::default(), session: Some(session), n: 1, k: 0,
             breakpoints: Vec::new(), watches: Vec::new(), phase: Phase::Bp, cache, readables, epochs,
             sources, start_cands, unconfirmed: Vec::new(), children: None, by_parent: None, nested: false, beside: false,
         })
@@ -629,6 +666,22 @@ impl Exec {
             Some(s) => PcName { offset: s.name.as_ref().map(|_| s.offset), function: s.name, library: Some(s.library) },
             None => PcName::default(),
         }
+    }
+
+    /// M70: the function and line of each pc in the cursor's epoch, which is that of `n`, and the note explaining an absence. In optimised code an
+    /// instruction of a function that was put into another one is told by the innermost such function of the program's own, and its line in it. Code
+    /// that is not optimised is told by its symbol.
+    pub(crate) fn told(&self, n: usize, pcs: &[u64]) -> (Vec<Told>, Option<String>) {
+        let none = (vec![Default::default(); pcs.len()], None);
+        let (found, note): (Vec<crate::source::Located>, _) = self.with_sources(|m| m.located(pcs)).unwrap_or(none);
+        let told = pcs.iter().zip(found).map(|(&pc, at)| {
+            let name = self.pc_name(n, pc);
+            match at.inlined.filter(|_| self.optimised(pc) != Some(false)) {
+                Some(f) => Told { inlined_into: name.function, name: PcName { function: Some(f.function), offset: None, library: None }, loc: Some((f.file, f.line)) },
+                None => Told { name, loc: at.line, inlined_into: None },
+            }
+        }).collect();
+        (told, note)
     }
 
     /// M54 §3i: the index of the epoch a position that has consumed `n` landmarks is in.
@@ -794,6 +847,7 @@ impl Exec {
             Cmd::LastWrite(op, l) => self.cmd_last_write(op, *l, out).map(|_| ()),
             Cmd::Summary          => self.cmd_summary(out).map(|_| ()),
             Cmd::Explain          => self.cmd_explain(out).map(|_| ()),
+            Cmd::ExplainAt(op, of) => self.cmd_explain_at(op, of, out).map(|_| ()),
         }
     }
 
@@ -982,12 +1036,10 @@ impl Exec {
         };
         // Where each frame is looked up: its pc for frame 0, the call (pc - 4) for a return address.
         let probes: Vec<u64> = frames.iter().enumerate().map(|(i, f)| if i == 0 { f.pc } else { f.pc.saturating_sub(4) }).collect();
-        let (lines, note) = self.source_lines(&probes);
+        let (told, note) = self.told(n, &probes);
         let mut jf = Vec::new();
-        for (i, f) in frames.iter().enumerate() {
-            let mut name = self.pc_name(n, probes[i]);
+        for (i, (f, Told { mut name, loc, inlined_into })) in frames.iter().zip(told).enumerate() {
             name.offset = name.offset.map(|o| o + (f.pc - probes[i]));
-            let loc = lines.get(i).cloned().flatten();
             let mut text = format!("#{i} {:#x}{}", f.pc, name.text());
             if let Some((file, l)) = &loc { text += &format!(" at {file}:{l}"); }
             line(out, format_args!("{text}"))?;
@@ -1000,6 +1052,7 @@ impl Exec {
                 ("line", loc.as_ref().map_or(J::Null, |(_, l)| J::UInt(u64::from(*l)))),
             ];
             if let Some(lib) = name.library { fields.push(("library", J::Str(lib))); }
+            if let Some(of) = inlined_into { fields.push(("inlined_into", J::Str(of))); }
             jf.push(J::Obj(fields));
         }
         let mut v = vec![("frames", J::Arr(jf))];
@@ -1133,7 +1186,7 @@ impl Exec {
         -> Result<Vec<(&'static str, J)>, String> {
         if from_end {
             line(out, format_args!("at the start of the recording: searching back from its end"))?;
-            self.cmd_continue(&mut std::io::sink())?;
+            self.run_to_the_end()?;
         }
         self.watches = vec![(addr, len, None)];
         let halt = self.cmd_reverse_continue(&mut std::io::sink());
@@ -1177,9 +1230,7 @@ impl Exec {
                 };
                 self.reseek(n, k)?;
                 self.phase = Phase::Watch;
-                let name = self.pc_name(n, pc);
-                let (lines, _) = self.source_lines(&[pc]);
-                let loc = lines.into_iter().next().flatten();
+                let Some(Told { name, loc, .. }) = self.told(n, &[pc]).0.pop() else { return Err(format!("last-write: nothing is told of {pc:#x}")) };
                 let mut text = format!("last write to {addr:#x} ({len} bytes): store at {pc:#x}{}", name.text());
                 let text_of = |s: &Option<String>| s.clone().map_or(J::Null, J::Str);
                 let here = J::Obj(vec![("function", text_of(&name.function)), ("library", text_of(&name.library)),
@@ -1547,6 +1598,12 @@ impl Exec {
     /// check catches a breakpoint exactly on a boundary. With nothing armed, runs to the end.
     pub(crate) fn cmd_continue<W: Write>(&mut self, out: &mut W) -> Result<Halt, String> { self.continue_until(None, out) }
 
+    /// On to the end of the recording, past every `exec` in it. Nothing is armed.
+    fn run_to_the_end(&mut self) -> Result<(), String> {
+        while let Halt::Exec { .. } = self.cmd_continue(&mut std::io::sink())? {}
+        Ok(())
+    }
+
     /// `cmd_continue`'s run, with one extra stop (M43 §3d): with `until: Some(t)`, arriving at a
     /// boundary where thread `t` is current ends the run as `Halt::Stepped`, before anything at that
     /// coordinate. `step_thread` uses it when the stepped thread blocked, and when it is not running
@@ -1912,6 +1969,41 @@ impl Exec {
         })
     }
 
+    /// The last store to one of `ws` that a thread it is watched for made before step `pk` of landmark `n`: its step, the watch and its pc. The steps
+    /// are made from the last place kept before `pk`, then from the one before that, so that a recent store costs no walk from the landmark's start.
+    /// The caller holds no session.
+    fn last_watch_in_window(&mut self, n: usize, pk: u64, ws: &[(u64, u64)]) -> Result<Option<(u64, u64, u64)>, String> {
+        let mut end = pk;
+        while end > 0 {
+            let from = end.checked_sub(WORTH_A_SESSION).and_then(|k| self.cache.kept_before(n, k)).unwrap_or(0);
+            let mut s = checkpointed_seek(&self.trace, &mut self.cache, n, from)?;
+            s.arm_watchpoints(ws);
+            let (mut k, mut last) = (from, None);
+            while k < end {
+                match s.step_watched()? {
+                    Stepped::Retired => {
+                        k += 1;
+                        k += s.run_ahead(&[], to_keep(k).min(end - k));
+                        if k % KEEP_EVERY == 0 && k < end { self.cache.keep(n, k, &s); }
+                    }
+                    Stepped::Watch => {
+                        let (watched, thread, pc) = (watched_of(ws, s.far()), s.current_thread(), s.pc());
+                        if self.watch_thread_matches(watched, thread) { last = Some((k, watched, pc)); }
+                        s.clear_watchpoints(); // step over it in place
+                        s.step_insns(1)?;
+                        s.arm_watchpoints(ws);
+                        k += 1;
+                    }
+                    Stepped::AtTrap => return Err(format!("reverse-continue: window {n} ended after {k} instruction(s), before P's {pk}")),
+                }
+            }
+            self.budget.borrow_mut().charge(end - from);
+            if last.is_some() { return Ok(last); }
+            end = from;
+        }
+        Ok(None)
+    }
+
     /// Run backward to the last hit — breakpoint, hardware watch, or syscall watch — before the
     /// cursor P = (n, k, phase) in M41's hit order (spec §3b, §3d; M40 §3b for the one pass).
     /// Replay only runs forward, so this makes ONE
@@ -1919,9 +2011,12 @@ impl Exec {
     /// - phase 1 runs every window before P's at native speed, stepping over each hit in place;
     /// - phase 2 single-steps P's own window up to P, so exactly the hits before P count.
     ///
+    /// With only watches armed, and P far into its window, that window comes first, from P back
+    /// (`last_watch_in_window`), and where it has a hit that is the answer.
+    ///
     /// Then it resolves only that one hit (`resolve_nth`, by ordinal) and parks there: at most three
-    /// seeks, however many hits the pass went through. The pre-M40 loop re-seeked and resolved at
-    /// every hit it passed, by pc, so a store that ran on other addresses first cost a full
+    /// seeks, however many hits the pass went through, and on a long way one more for each place kept on it.
+    /// The pre-M40 loop re-seeked and resolved at every hit it passed, by pc, so a store that ran on other addresses first cost a full
     /// iteration per run (t0 M2/M6: 183 runs in one window of rung 8, ~20.8 s CPU each).
     ///
     /// A scoped-out watch hit still occupies an ordinal, because the hardware fired for it. The
@@ -1933,6 +2028,17 @@ impl Exec {
         let bps = self.breakpoints.clone();
         let ws: Vec<(u64, u64)> = self.watches.iter().map(|&(a, l, _)| (a, l)).collect();
         self.session = None; // the scan and the resolution use their own transient sessions
+        // With no breakpoint the last hit in P's own window is the answer, whatever came before it. Far into a window it is looked for from P back.
+        let searched = bps.is_empty() && pk >= WORTH_A_SESSION;
+        if searched {
+            if let Some((k, watched, pc)) = self.last_watch_in_window(pn, pk, &ws)? {
+                let a = self.annot(pn, pc);
+                line(out, format_args!("hit watch {watched:#x} (write at {pc:#x}) at ({pn}, {k}){a}"))?;
+                self.reseek(pn, k)?;
+                self.phase = Phase::Watch;
+                return Ok(Halt::Watch { watched });
+            }
+        }
         let mut last: Option<(usize, RHit)> = None;
         {
             let mut s = checkpointed_seek(&self.trace, &mut self.cache, 1, 0)?;
@@ -2013,7 +2119,7 @@ impl Exec {
                 }
             }
             // Phase 2: P's own window, instruction by instruction, so exactly the hits before P count.
-            if !ended {
+            if !ended && !searched {
                 if s.landmark() != pn {
                     return Err(format!("reverse-continue: the scan overshot landmark {pn} (at {})", s.landmark()));
                 }
@@ -2029,7 +2135,7 @@ impl Exec {
                         last = Some((pn, RHit::Bp { pc, ord: bp_ord }));
                     }
                     match s.step_watched()? {
-                        Stepped::Retired => k += 1,
+                        Stepped::Retired => { k += 1; k += s.run_ahead(&bps, pk - k); }
                         Stepped::Watch => {
                             w_ord += 1;
                             // The store's pc is read AFTER the step: the guest is parked pre-retire
@@ -2186,19 +2292,23 @@ impl Exec {
         v
     }
 
-    /// From the recording's start, `continue` with only `addrs` armed until the terminal. `cap` bounds the hits kept:
-    /// one more than `cap` ends the scan early (`truncated`), and the run goes on to the terminal with nothing armed.
-    /// With `frames`, each hit carries its backtrace. The terminal's report comes back with the hits.
-    fn scan_hits(&mut self, addrs: &[u64], cap: usize, frames: bool) -> Result<(Vec<SumHit>, bool, ReplayReport), String> {
+    /// From the recording's start, `continue` with `panic_at` and `inner_at` armed until the terminal: the hits of the first, each with its backtrace,
+    /// and those of the second. More than `SUMMARY_PANIC_CAP` of the first end the scan early (`truncated`), and the run goes on to the terminal with
+    /// nothing armed. Of the second 256 are enough: the function never returns (it panics), so each hit is followed on its thread by one of the
+    /// first, and the hits the kept panics pair with are among the first `SUMMARY_PANIC_CAP` plus one per other thread inside a failing assert at
+    /// that moment. The terminal's report comes back with them.
+    fn scan_hits(&mut self, panic_at: &[u64], inner_at: &[u64]) -> Result<(Vec<SumHit>, bool, Vec<SumHit>, ReplayReport), String> {
+        const INNER_CAP: usize = 256;
         self.reseek(1, 0)?;
-        self.breakpoints = addrs.to_vec();
-        let mut hits = Vec::new();
+        self.breakpoints = [panic_at, inner_at].concat();
+        let (mut panics, mut inner) = (Vec::new(), Vec::new());
         let mut truncated = false;
         let mut sink = std::io::sink();
-        for _ in 0..(cap + 1) * 4 + 64 {
+        for _ in 0..(SUMMARY_PANIC_CAP + 1 + INNER_CAP) * 4 + 64 {
             match self.cmd_continue(&mut sink)? {
                 Halt::Break => {
-                    if hits.len() == cap {
+                    let is_inner = inner_at.contains(&self.sess().pc());
+                    if !is_inner && panics.len() == SUMMARY_PANIC_CAP {
                         truncated = true;
                         self.breakpoints.clear();
                         continue;
@@ -2207,18 +2317,21 @@ impl Exec {
                     let x = self.sess().thread_ctx(thread as usize).map_or([0; 31], |c| c.regs.x);
                     let sess = self.sess();
                     let operands = inner_operands(&x, |va| sess.read_mem(va, 8).and_then(|b| Some(u64::from_le_bytes(b.try_into().ok()?))));
-                    let (text, fr) = if frames {
+                    let (text, frames) = if is_inner { (Vec::new(), J::Null) } else {
                         let mut buf = Vec::new();
                         let f = self.cmd_bt(None, &mut buf)?;
                         let text = String::from_utf8_lossy(&buf).lines().filter(|l| l.starts_with('#')).map(str::to_string).collect();
                         (text, f.into_iter().find(|(k, _)| *k == "frames").map_or(J::Arr(Vec::new()), |(_, v)| v))
-                    } else { (Vec::new(), J::Null) };
-                    hits.push(SumHit { pos: (self.n, self.k), thread, lr: x[30], operands, text, frames: fr });
+                    };
+                    let hit = SumHit { pos: (self.n, self.k), thread, lr: x[30], operands, text, frames };
+                    if !is_inner { panics.push(hit); continue; }
+                    inner.push(hit);
+                    if inner.len() == INNER_CAP { self.breakpoints.retain(|b| panic_at.contains(b)); }
                 }
                 // The addresses are the first image's: past an exec they name whatever the new image holds there, so
                 // nothing stays armed and an exec'd program never shows a false panic.
                 Halt::Exec { .. } => self.breakpoints.clear(),
-                Halt::Terminal(r) => return Ok((hits, truncated, r)),
+                Halt::Terminal(r) => return Ok((panics, truncated, inner, r)),
                 h => return Err(format!("summary: unexpected stop {h:?}")),
             }
         }
@@ -2255,20 +2368,18 @@ impl Exec {
             notes.push(format!("{} rust_panic symbols; only the first 6 by address are armed", panic_at.len()));
             panic_at.truncate(6);
         }
-        let (mut panics, truncated, mut report) = self.scan_hits(&panic_at, SUMMARY_PANIC_CAP, true)?;
+        let mut inner_at = self.exe_addrs("assert_failed_inner", |r| r == ASSERT_FAILED_INNER);
+        inner_at.truncate(6);
+        // There are 6 breakpoints. Where both sets don't fit at once, they are looked for one after the other.
+        let together = panic_at.len() + inner_at.len() <= 6;
+        let (mut panics, truncated, mut ahits, mut report) = self.scan_hits(&panic_at, if together { &inner_at } else { &[] })?;
         let mut asserts: Vec<Option<(u64, u64)>> = vec![None; panics.len()];
         // Each panic's own `assert_failed`, from its backtrace: the instantiation that says its operand types. Its operands are read where it hands them
         // on, in `assert_failed_inner`.
         let starts: Vec<Option<u64>> = panics.iter().map(|p| assert_failed_start(&p.frames)).collect();
         let mut unconfirmed: Vec<Option<u64>> = vec![None; panics.len()];
-        let mut inner_at = self.exe_addrs("assert_failed_inner", |r| r == ASSERT_FAILED_INNER);
-        inner_at.truncate(6);
-        if starts.iter().any(Option::is_some) && !inner_at.is_empty() {
-            // `scan_hits`'s truncated flag is dropped: 256 hits is enough. `assert_failed_inner` never returns (it panics), so each hit is followed on
-            // its thread by a `rust_panic` hit. The panics listed are the first SUMMARY_PANIC_CAP, so the hits they pair with are among the first
-            // SUMMARY_PANIC_CAP plus one per other thread inside a failing assert at that moment.
-            let (ahits, _, r) = self.scan_hits(&inner_at, 256, false)?;
-            report = r;
+        if starts.iter().any(Option::is_some) && !together { (_, _, ahits, report) = self.scan_hits(&[], &inner_at)?; }
+        if starts.iter().any(Option::is_some) {
             // The instantiation a hit was called from: the function of the instruction before the one it returns to.
             let syms = self.syms_at(1);
             let callers: Vec<Option<u64>> = ahits.iter().map(|h| { let call = h.lr.checked_sub(4)?; syms.resolve(call).map(|(_, off)| call - off) }).collect();
@@ -2321,6 +2432,7 @@ impl Exec {
         // `ending` for a recording that has its ending, `ended` for one that has none; never both.
         let ending_field = match &no_ending { Some(e) => ("ended", e.json()), None => ("ending", J::Obj(ending)) };
 
+        self.printed = [&report.stdout, &report.stderr].map(|b| String::from_utf8_lossy(b)).join("\n");
         let tail_of = |b: &[u8]| -> Vec<String> {
             let s = String::from_utf8_lossy(b).into_owned();
             let all: Vec<&str> = s.lines().collect();
@@ -2549,6 +2661,7 @@ impl Exec {
         if let Cmd::LastWrite(op, len) = cmd { return self.cmd_last_write(op, *len, out); }
         if let Cmd::Summary = cmd { return self.cmd_summary(out); }
         if let Cmd::Explain = cmd { return self.cmd_explain(out); }
+        if let Cmd::ExplainAt(op, of) = cmd { return self.cmd_explain_at(op, of, out); }
         self.exec(cmd, out)?;
         Ok(Vec::new())
     }
@@ -2572,15 +2685,16 @@ impl Exec {
         let Some(pc) = pc else {
             return (vec![("pc", J::Null), ("function", J::Null), ("offset", J::Null), ("file", J::Null), ("line", J::Null)], None);
         };
-        let name = self.pc_name(self.n, pc);
-        let (lines, note) = self.source_lines(&[pc]);
-        let (file, line) = match lines.into_iter().next().flatten() {
+        let (mut told, note) = self.told(self.n, &[pc]);
+        let Some(Told { name, loc, inlined_into }) = told.pop() else { return (Vec::new(), note) };
+        let (file, line) = match loc {
             Some((f, l)) => (J::Str(f), J::UInt(u64::from(l))),
             None => (J::Null, J::Null),
         };
         let mut v = vec![("pc", hex(pc)), ("function", name.function.map_or(J::Null, J::Str)),
                          ("offset", name.offset.map_or(J::Null, J::UInt)), ("file", file), ("line", line)];
         if let Some(lib) = name.library { v.push(("library", J::Str(lib))); }
+        if let Some(of) = inlined_into { v.push(("inlined_into", J::Str(of))); }
         (v, note)
     }
 
@@ -2814,6 +2928,11 @@ mod tests {
 
     #[test]
     fn last_write_parses_len_and_alignment() {
+        assert_eq!(parse_script("explain").unwrap(), vec![Cmd::Explain]);
+        assert_eq!(parse_script("explain 0x1000").unwrap(), vec![Cmd::ExplainAt(Operand::Addr(0x1000), Err(8))]);
+        assert_eq!(parse_script("explain 0x1004 4").unwrap(), vec![Cmd::ExplainAt(Operand::Addr(0x1004), Err(4))]);
+        assert_eq!(parse_script("explain app.count i16").unwrap(), vec![Cmd::ExplainAt(Operand::Sym("app.count".into()), Ok("i16".into()))]);
+        for bad in ["explain 0x1000 3", "explain 0x1000 Vec", "explain 0x1000 &u8", "explain 0x1000 4 4"] { assert!(parse_script(bad).is_err(), "{bad}"); }
         assert_eq!(parse_script("last-write 0x1000").unwrap(), vec![Cmd::LastWrite(Operand::Addr(0x1000), None)]);
         assert_eq!(parse_script("last-write 0x1004 4").unwrap(), vec![Cmd::LastWrite(Operand::Addr(0x1004), Some(4))]);
         assert_eq!(parse_script("last-write rust_panic 1").unwrap(), vec![Cmd::LastWrite(Operand::Sym("rust_panic".into()), Some(1))]);

@@ -62,9 +62,21 @@ struct Dsym {
     arch: &'static str,
     /// Held for its `Drop`.
     _scratch: Option<Scratch>,
-    /// What `atos` said of each pc: its file and line, or that it has none.
-    located: RefCell<HashMap<u64, Option<(String, u32)>>>,
+    /// What `atos` said of each pc.
+    located: RefCell<HashMap<u64, Located>>,
 }
+
+/// What `atos -i` says of a pc.
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct Located {
+    /// The file and line in the function whose symbol holds the instruction: where code was put into it, the line of that call.
+    pub line: Option<(String, u32)>,
+    /// M70: where a function of the program's own was put into that one and holds the instruction, the innermost such.
+    pub inlined: Option<Inlined>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Inlined { pub function: String, pub file: String, pub line: u32 }
 
 /// A private temp directory (`retrace-dsym-<pid>-<n>` under `std::env::temp_dir()`), removed with everything in it
 /// on drop.
@@ -100,6 +112,19 @@ impl SourceMap {
     fn dsym(&self) -> Result<&Dsym, Option<String>> {
         let image = self.image.as_ref().map_err(|line| note_of(line))?;
         self.dsym.get_or_init(|| make_dsym(image, self.want)).as_ref().map_err(|note| Some(note.clone()))
+    }
+
+    /// M69: the types of both operands of the `assert_failed` that starts at `start`.
+    pub fn operands(&self, start: u64) -> Result<crate::shape::Operands, String> {
+        let dsym = self.dsym().map_err(|note| note.unwrap_or_else(|| "the program is not at the recorded path".into()))?;
+        let files = std::fs::read_dir(dsym.bundle.join("Contents/Resources/DWARF")).map_err(|e| format!("the dSYM could not be read: {e}"))?;
+        let mut why = "the dSYM holds no debug info".to_string();
+        for file in files.flatten().filter_map(|f| std::fs::read(f.path()).ok()) {
+            if self.want.is_some() && retrace_guest::file_uuid(&file) != self.want { continue; }
+            let bytes = retrace_guest::try_slice_native(&file).unwrap_or(&file);
+            match crate::shape::operands(bytes, start) { Ok(found) => return Ok(found), Err(e) => why = e }
+        }
+        Err(why)
     }
 
     /// Whether the compile unit that holds `pc` was built with optimisation; `None` when that is not known: a pc outside the executable or in no unit, a
@@ -268,10 +293,16 @@ impl SourceMap {
     }
 
     /// Per-pc `(absolute file, line)` for pcs inside the executable and `None` for the rest, plus at most one note
-    /// explaining an absence. One `atos` run per call at the most, over only the pcs inside the executable that it was
-    /// not asked about before: what it says of a pc is kept, that it has no line too.
+    /// explaining an absence. The line is that of the function whose symbol holds the instruction (`Located::line`).
     pub fn lines(&self, pcs: &[u64]) -> (Vec<Option<(String, u32)>>, Option<String>) {
-        let none = vec![None; pcs.len()];
+        let (found, note) = self.located(pcs);
+        (found.into_iter().map(|l| l.line).collect(), note)
+    }
+
+    /// `lines`, with the function that was put into another one and holds the pc, where there is one. One `atos` run per call at the most, over only the pcs inside the executable that it was
+    /// not asked about before: what it says of a pc is kept, that it has no line too.
+    pub fn located(&self, pcs: &[u64]) -> (Vec<Located>, Option<String>) {
+        let none = vec![Located::default(); pcs.len()];
         let inside: Vec<u64> = pcs.iter().copied().filter(|pc| (EXE_BASE..self.text_end).contains(pc)).collect();
         if inside.is_empty() { return (none, None); }
         let dsym = match self.dsym() { Ok(d) => d, Err(note) => return (none, note) };
@@ -280,7 +311,7 @@ impl SourceMap {
         new.dedup();
         if !new.is_empty() {
             let mut cmd = Command::new("/usr/bin/atos");
-            cmd.args(["-fullPath", "-o"]).arg(&dsym.bundle).args(["-arch", dsym.arch, "-l", &format!("{EXE_BASE:#x}")]);
+            cmd.args(["-fullPath", "-i", "-o"]).arg(&dsym.bundle).args(["-arch", dsym.arch, "-l", &format!("{EXE_BASE:#x}")]);
             for pc in &new { cmd.arg(format!("{pc:#x}")); }
             // Where it does not answer, the whole call has no line and says why, and the next one asks again.
             let res = match tool::run(&mut cmd, None, tool::ATOS_SECS) {
@@ -289,12 +320,12 @@ impl SourceMap {
                 Err(ToolError::Spawn(e)) => return (none, Some(format!("atos is not available: {e}"))),
                 Err(ToolError::TimedOut) => return (none, Some(format!("atos timed out after {} s", tool::ATOS_SECS))),
             };
-            let Some(found) = located(new.len(), &String::from_utf8_lossy(&res.stdout)) else { return (none, Some(NO_LINE.to_string())) };
+            let Some(found) = blocks(new.len(), &String::from_utf8_lossy(&res.stdout)) else { return (none, Some(NO_LINE.to_string())) };
             dsym.located.borrow_mut().extend(new.into_iter().zip(found));
         }
         let known = dsym.located.borrow();
-        let out: Vec<Option<(String, u32)>> = pcs.iter().map(|pc| known.get(pc).cloned().flatten()).collect();
-        let note = if out.iter().any(Option::is_some) { None } else { Some(NO_LINE.to_string()) };
+        let out: Vec<Located> = pcs.iter().map(|pc| known.get(pc).cloned().unwrap_or_default()).collect();
+        let note = if out.iter().any(|l| l.line.is_some() || l.inlined.is_some()) { None } else { Some(NO_LINE.to_string()) };
         (out, note)
     }
 }
@@ -489,11 +520,49 @@ pub const NO_LINE: &str = "no line information at this address";
 /// The note when the file at the recorded path is another program now.
 pub const REBUILT: &str = "the binary changed since the recording";
 
-/// The location in each of atos's output lines, by order, for the `asked` pcs. The match is by position alone, so
-/// output with another line count than the pcs asked for is dropped whole (`None`), rather than a line given to the
-/// wrong pc.
-fn located(asked: usize, text: &str) -> Option<Vec<Option<(String, u32)>>> {
-    (text.lines().count() == asked).then(|| text.lines().map(parse_atos_line).collect())
+/// What each block of `atos -i`'s output says, by order, for the `asked` pcs. A block is one line for each function
+/// at the pc, the innermost first, and an empty line after them; for a pc `atos` knows nothing of, the only line is
+/// empty too. The match is by position alone, so output with another count of blocks than the pcs asked for is dropped
+/// whole (`None`), rather than a line given to the wrong pc.
+fn blocks(asked: usize, text: &str) -> Option<Vec<Located>> {
+    let mut lines = text.lines();
+    let mut found = Vec::new();
+    while let Some(first) = lines.next() {
+        let mut frames = vec![first];
+        loop {
+            match lines.next()? {
+                "" => break,
+                l => frames.push(l),
+            }
+        }
+        found.push(block(&frames));
+    }
+    (found.len() == asked).then_some(found)
+}
+
+/// Of the functions at one pc, the last line is that of the symbol. The first of the others that is the program's own and
+/// has a line is named for the pc: one with line 0 is passed over, and so is one of a trait that is mostly derived.
+fn block(frames: &[&str]) -> Located {
+    let Some((symbol, put_in)) = frames.split_last() else { return Located::default() };
+    let own = |l: &&str| {
+        let (file, line) = parse_atos_line(l).filter(|(file, _)| !of_a_library(file))?;
+        let function = crate::demangle::of_atos(l.split_once(" (in ")?.0);
+        (!of_a_derived_trait(&function)).then_some(Inlined { function, file, line })
+    };
+    // Where the symbol's own function is the program's and none put into it is, that one is named, as before.
+    Located { line: parse_atos_line(symbol), inlined: put_in.iter().find_map(own) }
+}
+
+/// Whether a function is one that `#[derive]` can write. The line of such a one is that of the `#[derive]`, which says nothing: what is asked about is the
+/// line that compares or clones, as `p == q`. A written `impl` of these traits is told by the line that calls it too.
+fn of_a_derived_trait(function: &str) -> bool {
+    let of = function.split_once(" as ").map_or("", |(_, of)| of);
+    ["core::cmp::", "core::clone::Clone>", "core::hash::Hash>", "core::default::Default>", "core::fmt::Debug>"].iter().any(|t| of.starts_with(t))
+}
+
+/// Whether a source file is the Rust distribution's, a dependency's, or a header of Apple's SDK or of the compiler, as `htons` of C has its shifts in, and not the program's.
+pub fn of_a_library(file: &str) -> bool {
+    ["/rustc/", "/rustlib/", "/.cargo/registry/", "/.cargo/git/", ".sdk/usr/", ".xctoolchain/usr/", "/CommandLineTools/usr/"].iter().any(|dir| file.contains(dir))
 }
 
 /// `resolve_image`'s stderr line, as the note of a session that has no trusted image.
@@ -528,6 +597,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_innermost_own_function_of_a_block_is_named_and_the_line_is_the_symbol_s() {
+        let text = "core::hint::black_box::h97f322ce189021c2 (in t) (/u/lib/rustlib/src/rust/library/core/src/hint.rs:491)\n\
+                    t::deep::h0123456789abcdef (in t) (/w/t.rs:0)\n\
+                    t::main::_$u7b$$u7b$closure$u7d$$u7d$::h3496f17ede5c40a8 (in t) (/w/t.rs:13)\n\
+                    core::ops::function::FnOnce::call_once::h0123456789abcdef (in t) (/u/lib/rustlib/src/rust/library/core/src/ops/function.rs:250)\n\
+                    \n\
+                    \n\
+                    \n\
+                    t::main::h0123456789abcdef (in t) (/w/t.rs:11)\n\
+                    \n";
+        let found = blocks(3, text).unwrap();
+        assert_eq!(found[0].line.as_ref().map(|(_, l)| *l), Some(250));
+        assert_eq!(found[0].inlined, Some(Inlined { function: "t::main::{{closure}}".into(), file: "/w/t.rs".into(), line: 13 }));
+        assert_eq!(found[1], Located::default());
+        assert_eq!(found[2], Located { line: Some(("/w/t.rs".into(), 11)), inlined: None });
+        assert_eq!(blocks(2, text), None, "a count that does not match");
+        // `p == q` in `same`, of a type with `#[derive(PartialEq)]` at line 3: the line is that of `same`. An operator of the program's own has its own.
+        let of = |of: &str| format!("_$LT$t..Two$u20$as$u20$core..{of}::h0123456789abcdef (in t) (/w/t.rs:3)\nt::same::h0123456789abcdef (in t) (/w/t.rs:9)\n\n");
+        let eq = blocks(1, &of("cmp..PartialEq$GT$::eq")).unwrap().remove(0);
+        assert_eq!(eq, Located { line: Some(("/w/t.rs".into(), 9)), inlined: None });
+        let add = blocks(1, &of("ops..arith..Add$GT$::add")).unwrap().remove(0);
+        assert_eq!(add.inlined, Some(Inlined { function: "<t::Two as core::ops::arith::Add>::add".into(), file: "/w/t.rs".into(), line: 3 }));
+    }
+    #[test]
     fn a_located_line_gives_its_file_and_line() {
         assert_eq!(
             parse_atos_line("rt_probe::tests::fails_on_purpose::h64099bb73bd71502 (in rt_probe-92534031f5c95304) (/a/b/src/lib.rs:21)"),
@@ -559,16 +652,22 @@ mod tests {
                    Some("./p was not found"));
         assert_eq!(note_of(""), None);
     }
-    #[test]
-    fn a_symbol_without_a_location_has_no_line() {
-        assert_eq!(located(1, "__rustc::rust_panic (in x) + 0\n"), Some(vec![None]));
-        assert_eq!(located(2, "f (in x) (/a/b.rs:3)\ng (in x) + 4\n"), Some(vec![Some(("/a/b.rs".to_string(), 3)), None]));
+    /// The line of each of `asked` pcs, by what `atos -i` printed.
+    fn lines_of(asked: usize, text: &str) -> Option<Vec<Option<(String, u32)>>> {
+        blocks(asked, text).map(|found| found.into_iter().map(|l| l.line).collect())
     }
     #[test]
-    fn output_of_another_line_count_is_dropped_whole() {
-        // One line short, or one line over: no frame gets a line that might be another frame's.
-        assert_eq!(located(2, "f (in x) (/a/b.rs:3)\n"), None);
-        assert_eq!(located(2, "f (in x) (/a/b.rs:3)\ng (in x) (/a/c.rs:4)\nwarning\n"), None);
+    fn a_symbol_without_a_location_has_no_line() {
+        assert_eq!(lines_of(1, "__rustc::rust_panic (in x) + 0\n\n"), Some(vec![None]));
+        assert_eq!(lines_of(2, "f (in x) (/a/b.rs:3)\n\ng (in x) + 4\n\n"), Some(vec![Some(("/a/b.rs".to_string(), 3)), None]));
+    }
+    #[test]
+    fn output_of_another_count_of_blocks_is_dropped_whole() {
+        // One block short, or one over: no frame gets a line that might be another frame's.
+        assert_eq!(lines_of(2, "f (in x) (/a/b.rs:3)\n\n"), None);
+        assert_eq!(lines_of(2, "f (in x) (/a/b.rs:3)\n\ng (in x) (/a/c.rs:4)\n\nwarning\n\n"), None);
+        // Output that stops in a block.
+        assert_eq!(lines_of(1, "f (in x) (/a/b.rs:3)\n"), None);
     }
     #[test]
     fn what_atos_said_of_a_pc_is_kept() {
