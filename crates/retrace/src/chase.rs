@@ -1924,10 +1924,10 @@ const PINS: usize = 3;
 const WINDOW_MAX: u64 = 524_288;
 /// How much longer a window is made each time it has to grow.
 const WINDOW_GROWTH: u64 = 8;
-/// The instructions the chases of one whole `explain` may step, shared by its panics, its crossings and its arithmetic. Task 0 measured
-/// 510,000 instructions a second (a release build, a quiet Mac, small and large recordings alike), and 25 s of that is 12,750,000, taken to two
-/// digits. Nothing here may read a clock, so this is how all the chases of one `explain` end in time.
-const EXPLAIN_BUDGET: u64 = 12_000_000;
+/// The instructions the chases of one whole `explain` may step, shared by its panics, its crossings and its arithmetic. They run inside the guest
+/// (`retrace-box`'s `faststep.rs`), 24,000,000 a second on an M4 Pro, so this is 12 s of them, and twice that on a busy Mac. Nothing here may read a
+/// clock, so this is how all the chases of one `explain` end in time.
+const EXPLAIN_BUDGET: u64 = 300_000_000;
 /// The steps that the walks back of one whole `explain` may go, all together, which are no steps of the program and are not in `EXPLAIN_BUDGET`: a checksum over 3,200 numbers needs 250,000, and a
 /// loop over 60,000 of which a byte goes on 500,000,000. A walk goes 1,500,000 a second. Of the programs without a long loop that are known, not optimised, one needs 22,400,000 (`sizes`: a
 /// number of a text, which C shifts). Another needs 45,300,000 (`hostpart`: one byte of an address that a text gave) and is not followed to its end, as one with a long loop would keep its user waiting twice as long.
