@@ -503,6 +503,8 @@ pub(crate) struct Exec {
     pins: Vec<(usize, u64, Rc<SessionCheckpoint>)>,
     /// The bytes `pins` may hold together.
     pin_budget: usize,
+    /// All that the program printed, its output and its errors, as of the last summary of the run.
+    printed: String,
     /// For the tests: the sentences of the `explain` that is running that named more of a word than went on, to be asked about after it.
     named: Vec<chase::Named>,
     /// `only_widens`, by the step's position.
@@ -622,7 +624,7 @@ impl Exec {
         let start_cands = crate::image::start_candidates(&session);
         let sources = std::cell::RefCell::new((0..epochs.len().max(1)).map(|_| None).collect());
         Ok(Exec {
-            trace, run, budget: Rc::new(RefCell::new(chase::Budget::unlimited())), pins: Vec::new(), pin_budget: CHECKPOINT_BYTE_BUDGET, near: Rc::default(), beside_searches: Rc::default(), asks_beside: false, named: Vec::new(), widening: Default::default(), given_whole: Default::default(), session: Some(session), n: 1, k: 0,
+            trace, run, budget: Rc::new(RefCell::new(chase::Budget::unlimited())), pins: Vec::new(), pin_budget: CHECKPOINT_BYTE_BUDGET, printed: String::new(), near: Rc::default(), beside_searches: Rc::default(), asks_beside: false, named: Vec::new(), widening: Default::default(), given_whole: Default::default(), session: Some(session), n: 1, k: 0,
             breakpoints: Vec::new(), watches: Vec::new(), phase: Phase::Bp, cache, readables, epochs,
             sources, start_cands, unconfirmed: Vec::new(), children: None, by_parent: None, nested: false, beside: false,
         })
@@ -1159,7 +1161,7 @@ impl Exec {
         -> Result<Vec<(&'static str, J)>, String> {
         if from_end {
             line(out, format_args!("at the start of the recording: searching back from its end"))?;
-            self.cmd_continue(&mut std::io::sink())?;
+            self.to_the_end()?;
         }
         self.watches = vec![(addr, len, None)];
         let halt = self.cmd_reverse_continue(&mut std::io::sink());
@@ -1572,6 +1574,12 @@ impl Exec {
     /// watchpoints armed. A mid-window hit resolves to an exact (N, K) from `kctx`, and the landmark
     /// check catches a breakpoint exactly on a boundary. With nothing armed, runs to the end.
     pub(crate) fn cmd_continue<W: Write>(&mut self, out: &mut W) -> Result<Halt, String> { self.continue_until(None, out) }
+
+    /// On to the end of the recording, past every `exec` in it. Nothing is armed.
+    fn to_the_end(&mut self) -> Result<(), String> {
+        while let Halt::Exec { .. } = self.cmd_continue(&mut std::io::sink())? {}
+        Ok(())
+    }
 
     /// `cmd_continue`'s run, with one extra stop (M43 §3d): with `until: Some(t)`, arriving at a
     /// boundary where thread `t` is current ends the run as `Halt::Stepped`, before anything at that
@@ -2401,6 +2409,7 @@ impl Exec {
         // `ending` for a recording that has its ending, `ended` for one that has none; never both.
         let ending_field = match &no_ending { Some(e) => ("ended", e.json()), None => ("ending", J::Obj(ending)) };
 
+        self.printed = [&report.stdout, &report.stderr].map(|b| String::from_utf8_lossy(b)).join("\n");
         let tail_of = |b: &[u8]| -> Vec<String> {
             let s = String::from_utf8_lossy(b).into_owned();
             let all: Vec<&str> = s.lines().collect();

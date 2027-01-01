@@ -126,10 +126,12 @@ checking too.
   can be longer, and then `retrace test` says `no explanation within 60 s`. Set `RETRACE_EXPLAIN_SECS` higher, or
   give the test a smaller input, so that it calculates less.
 - **Of a struct, tuple, enum, `Vec` or other value with parts, the first place where the two sides differ is
-  followed**, and no second one: `it differs from right at left.rows[2].at`. Not compared are maps, sets,
-  `VecDeque`, and types of other crates that hold raw pointers; if nothing else differs, `explain` prints the type
-  and the address. So it does without debug info, for `assert_ne!`, and for a `u128`, which it shows but doesn't
-  follow. If you wrote the type's `PartialEq` yourself and it skips a field, that field can be the place named.
+  followed**, and no second one: `it differs from right at left.rows[2].at`. A place whose two values are in the
+  panic message comes before one whose values aren't. Not compared are the standard library's maps, sets and
+  `VecDeque`, types that hold raw pointers, and two different types whose fields don't lie alike; if nothing else
+  differs, `explain` prints the type and the address. So it does without debug info and for `assert_ne!`. A `u128` is
+  shown and not followed. `explain` doesn't run the type's `==`: if that skips a field and the message shows no other
+  difference, the skipped field can be the place named. An `IndexMap`'s stored hashes are such a field.
 - **Of `None`, `Ok` or another variant, `explain` names the write that made it that variant**, not why the program
   chose it. Where the variant is told by its own contents, as `Some` of a `String` is, the lines go on to where
   those were written.

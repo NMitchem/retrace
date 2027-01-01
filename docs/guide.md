@@ -517,9 +517,9 @@ function that was inlined.
 | `it was decided by a comparison`, `by which branches ran` | An `if` or a `match` chose the value. No calculation made it. |
 | `it is an address on the stack` | A pointer, not a number. |
 | `the value came from before the last system call` | It was made before the stretch that was searched. |
-| `it was written in parts` | Several stores made it. |
+| `it was written in parts` | Several stores made it, of bytes that weren't side by side before. |
 | `the store does not cover the value` | The last write changed only a part of the value, or other bytes beside it. |
-| `it was computed more than 8 times`, `copied more than 16 times`, `crossed from one program to another more than 8 times` | The chain is longer than retrace goes. |
+| `it was computed more than 8 times`, `copied more than 64 times`, `crossed from one program to another more than 8 times` | The chain is longer than retrace goes. |
 | `it was computed in too many steps`, `too far into the run` | The search would cost too much: a long loop changed the value, or it lies late in a long run. |
 
 `explain` follows how a value was calculated and copied, not why it was chosen. A comparison, a `match` or an index

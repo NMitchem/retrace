@@ -5324,7 +5324,7 @@ impl ReplaySession {
     /// Disarm every hardware watchpoint (single-step-safe again).
     pub fn clear_watchpoints(&mut self) { self.b.clear_hw_watchpoints(); }
     /// The fault/watch address of the last `Stop::Other` (for a watchpoint hit: the accessed VA).
-    pub fn far(&self) -> u64 { self.b.fault_ipa() }
+    pub fn far(&self) -> u64 { self.b.watch_far() }
     /// Bring-up register dump (x0..x30, SP, PC, ELR, FAR).
     pub fn dbg_regs(&self) -> String { self.b.dbg_regs() }
     /// M42: the box's exclusive-monitor shadow (spec §3a).

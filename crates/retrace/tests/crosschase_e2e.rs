@@ -862,15 +862,19 @@ fn constant_left(program: &str, mode: &str, tag: &str, ty: &str, right_address_h
 /// report at the end held only what came after the last one, and the first panic was told with the message of a later one.
 #[test]
 fn several_panics_are_each_told_with_their_own_message() {
-    let Some((j, text)) = explain_program(retrace_guest::OPERAND, "several", "several") else { return };
-    let shown = text.join("\n");
-    let panics = j["panics"].as_array().unwrap();
-    assert_eq!(panics.len(), 3, "{shown}");
-    for (p, left) in panics.iter().zip(["7", "8", "9"]) {
-        assert!(p["message"].as_str().is_some_and(|m| m.contains(&format!("left: {left}\n"))), "{left}: {p}\n{shown}");
+    // In `noisy` each message is further from the end of the output than `summary` shows.
+    for mode in ["several", "noisy"] {
+        let Some((j, text)) = explain_program(retrace_guest::OPERAND, mode, mode) else { return };
+        let shown = text.join("\n");
+        let panics = j["panics"].as_array().unwrap();
+        assert_eq!(panics.len(), 3, "{shown}");
+        for (p, left) in panics.iter().zip(["7", "8", "9"]) {
+            assert!(p["message"].as_str().is_some_and(|m| m.contains(&format!("left: {left}\n"))), "{left}: {p}\n{shown}");
+        }
+        let lefts: Vec<&str> = text.iter().filter_map(|l| l.strip_prefix("retrace:   left: ")).collect();
+        assert_eq!(lefts, ["7", "8", "9"], "{shown}");
+        assert!(!text.iter().any(|l| l == NOT_FOUND), "{shown}");
     }
-    let lefts: Vec<&str> = text.iter().filter_map(|l| l.strip_prefix("retrace:   left: ")).collect();
-    assert_eq!(lefts, ["7", "8", "9"], "{shown}");
 }
 
 /// A message that shows another value than the one at left's address: nothing is followed, the address is not given as left's, and the type stays.
@@ -1214,12 +1218,12 @@ fn masked(build: Build) {
 /// The steps that say nothing are counted all the same. Each stores the word that the number is in with the number unchanged, and is not named.
 #[test]
 fn a_number_handed_on_more_often_than_the_limit_stops_and_says_so() {
-    let Some((run, steps)) = alone("masked 18", Build::Optimised) else { return };
+    let Some((run, steps)) = alone("masked 66", Build::Optimised) else { return };
     assert!(steps.is_empty(), "{steps:?}");
-    assert_eq!(stopped(run), "it was copied more than 16 times");
+    assert_eq!(stopped(run), "it was copied more than 64 times");
     assert_eq!(run.text.iter().filter(|l| l.starts_with("retrace:   last write: ")).count(), 1, "the last of them:\n{}", run.text.join("\n"));
-    // 12 times are within it.
-    let Some((_, steps)) = alone("masked 12", Build::Optimised) else { return };
+    // 60 times are within it.
+    let Some((_, steps)) = alone("masked 60", Build::Optimised) else { return };
     assert_eq!(steps.iter().map(|s| (s["kind"].as_str(), s["value"].as_str())).collect::<Vec<_>>(), [(Some("constant"), Some("201"))]);
 }
 

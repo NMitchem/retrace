@@ -85,6 +85,37 @@ fn place(mode: &str, (path, kind): (&str, &str), (left, right): (&str, &str), di
 #[test] fn a_float_after_two_that_are_equal() { place("float", ("left.level", "value"), ("3", "1.5"), "left.level: 3, where right has 1.5", "FLOAT", true); }
 #[test] fn a_number_after_a_map_that_is_equal() { place("beside", ("left.count", "value"), ("23", "30"), "left.count: 23, where right has 30", "BESIDE", true); }
 
+#[test] fn a_number_after_a_shared_text_and_a_shared_list_that_are_empty() { place("counted", ("left.free", "value"), ("7", "5"), "left.free: 7, where right has 5", "COUNTED", true); }
+#[test] fn a_number_after_a_cow_that_owns_what_the_other_borrows() { place("cow", ("left.n", "value"), ("7", "8"), "left.n: 7, where right has 8", "COW", true); }
+#[test] fn a_number_after_one_that_the_message_does_not_show() { place("hidden", ("left.n", "value"), ("41", "50"), "left.n: 41, where right has 50", "HIDDEN", true); }
+#[test] fn a_number_that_was_copied_in_pieces() { place("pieces", ("left.1", "value"), ("21", "24"), "left.1: 21, where right has 24", "PIECES", true); }
+
+/// An element of a shared list, which `memcpy` brought there in pieces, and a variant with a number below 0.
+#[test]
+fn places_whose_maker_is_the_assert_or_a_copy() {
+    for (build, program) in BOTH {
+        for (mode, path, kind, left, right) in [("rclist", "left.rows[1]", "value", "2", "3"), ("negative", "left[1]", "variant", "Failed", "Fine")] {
+            let a = explained(program, mode);
+            let place = &a.operand["place"];
+            assert_eq!((place["path"].as_str(), place["kind"].as_str(), place["left"].as_str(), place["right"].as_str()), (Some(path), Some(kind), Some(left), Some(right)), "{build} {mode}: {place}\n{}", a.text());
+            assert!(!a.text().contains("it was written in parts"), "{build} {mode}:\n{}", a.text());
+        }
+    }
+}
+
+/// A text behind a counted pointer, and one in a `Cow`, by the first byte that differs.
+#[test]
+fn texts_that_are_shared_or_borrowed() {
+    for (build, program) in BOTH {
+        for (mode, path, said) in [("arctext", "left.who", "; following byte 3 ('i'), the first that differs from right"), ("cowtext", "left[1]", "; following byte 4 ('d'), the first that differs from right")] {
+            let a = explained(program, mode);
+            let place = &a.operand["place"];
+            assert_eq!((place["path"].as_str(), place["kind"].as_str()), (Some(path), Some("text")), "{build} {mode}: {place}\n{}", a.text());
+            assert!(a.text.iter().any(|l| l.starts_with(&format!("retrace:   {path} is a string of 5 bytes at ")) && l.ends_with(said)), "{build} {mode}:\n{}", a.text());
+        }
+    }
+}
+
 /// The texts of two errors are in the code, and which of them was given is no line's calculation: the byte that differs is named.
 #[test]
 fn a_text_in_an_error() {
@@ -111,7 +142,7 @@ fn a_number_of_16_bytes_is_shown() {
 #[test]
 fn what_can_not_be_compared_or_does_not_differ_has_no_place() {
     for (build, program) in BOTH {
-        for mode in ["map", "ne"] {
+        for mode in ["map", "ne", "versions"] {
             let a = explained(program, mode);
             assert!(a.operand["place"].is_null(), "{build} {mode}: {}", a.operand);
             assert!(a.text.iter().any(|l| l.starts_with("retrace:   left is a value of type ") && l.contains(": watch one of its fields with ")), "{build} {mode}:\n{}", a.text());
@@ -177,6 +208,9 @@ fn writes_on_a_long_way_are_met_backwards_as_they_are_forwards() {
     let forwards = met(format!("goto {} 0; watch {address} 4{}", at.0, "; continue; where".repeat(20)));
     let mut backwards = met(format!("goto {} {}; watch {address} 4{}", at.0, at.1, "; reverse-continue; where".repeat(forwards.len())));
     backwards.reverse();
+    // What `regs` shows at a position is the same whichever way the debugger came there.
+    let regs = |before: String| debug(&format!("{before}goto {} {}; regs", at.0, at.1 - 400_000)).last().unwrap()["output"].clone();
+    assert_eq!(regs(String::new()), regs(format!("goto {} {}; watch {address} 4; reverse-continue; ", at.0, at.1)));
     assert!(forwards.len() >= 2 && forwards.last() == Some(&(n, k)), "{forwards:?}");
     assert_eq!(backwards, forwards);
     std::fs::remove_file(&trace).unwrap();

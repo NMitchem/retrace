@@ -676,6 +676,7 @@ pub struct Box_ {
     // Fault VA (FAR) of the most recent non-syscall VM exit, for legible bring-up diagnostics
     // (describe_stop). Plain u64, declared last so the vcpu-before-vm drop order is unaffected.
     last_far: u64,
+    watch_far: u64,
     // Deterministic synthetic timebase counter (see SYNTH_TSC_*), advanced per emulated timebase
     // MRS. Plain u64; declared last, so the vcpu-before-vm drop order is unaffected.
     synthetic_tsc: u64,
@@ -2171,7 +2172,7 @@ impl Box_ {
         vcpu.set_sys(sysreg::SP_EL0, STACK_TOP_IPA).unwrap();
         vcpu.set_reg(reg::CPSR, 0x0).unwrap();                  // EL0t
         vcpu.set_reg(reg::PC, loaded.entry).unwrap();
-        Box_ { vm, vcpu, backings, reservations: Vec::new(), noaccess: Vec::new(), mmap_next: MMAP_BASE, shared: Default::default(), bootstrap_port: None, l2_host, next_l3, last_far: 0, synthetic_tsc: SYNTH_TSC_START, cache_refault_ipa: 0, cache_refault_count: 0, cache: None, bps_armed: false, wps_armed: false, watch_ranges: Vec::new(), syscall_watch_hit: None, pac_enabled: pac, stack_top: STACK_TOP_IPA, stack_size: GRANULE as u64, tlbi_stub_ready: false, fds: FdTable::new(), sigtable: SigTable::default(), threads: thread::ThreadTable::new(thread::ThreadCtx::zeroed()), thread_start_pc: None, wq_thread_pc: None, pthread_size: None, fall_throughs: 0, window_cap: PTR_WINDOW_CAP, canary_disturbances: 0, kq: kq::WorkqKqueue::default(), excl: None, gkq: gkq::GuestKqueues::default(), psynch: psynch::Psynch::default(), jit: jit::JitSet::default(), sleep: sleep::SleepModel::default(), sems: sema::Semaphores::default(), itimer: timer::RealTimer::default(), sockpark: net::SockPark::default(), children: children::Children::default(), child_rec: record_children::ChildRec::default(), stall: None, stream_log: None, faststep: None, fast_rest: Default::default(), fast_off: false, fast_miscount: false, net_held: net::Held::default(), host_clock: 0, clock_owed: 0, reclaim: None, shared_region_end: SHARED_REGION_END_MIN }
+        Box_ { vm, vcpu, backings, reservations: Vec::new(), noaccess: Vec::new(), mmap_next: MMAP_BASE, shared: Default::default(), bootstrap_port: None, l2_host, next_l3, last_far: 0, watch_far: 0, synthetic_tsc: SYNTH_TSC_START, cache_refault_ipa: 0, cache_refault_count: 0, cache: None, bps_armed: false, wps_armed: false, watch_ranges: Vec::new(), syscall_watch_hit: None, pac_enabled: pac, stack_top: STACK_TOP_IPA, stack_size: GRANULE as u64, tlbi_stub_ready: false, fds: FdTable::new(), sigtable: SigTable::default(), threads: thread::ThreadTable::new(thread::ThreadCtx::zeroed()), thread_start_pc: None, wq_thread_pc: None, pthread_size: None, fall_throughs: 0, window_cap: PTR_WINDOW_CAP, canary_disturbances: 0, kq: kq::WorkqKqueue::default(), excl: None, gkq: gkq::GuestKqueues::default(), psynch: psynch::Psynch::default(), jit: jit::JitSet::default(), sleep: sleep::SleepModel::default(), sems: sema::Semaphores::default(), itimer: timer::RealTimer::default(), sockpark: net::SockPark::default(), children: children::Children::default(), child_rec: record_children::ChildRec::default(), stall: None, stream_log: None, faststep: None, fast_rest: Default::default(), fast_off: false, fast_miscount: false, net_held: net::Held::default(), host_clock: 0, clock_owed: 0, reclaim: None, shared_region_end: SHARED_REGION_END_MIN }
     }
 
     pub fn sp(&self) -> u64 { self.vcpu.get_sys(sysreg::SP_EL0).unwrap() }
@@ -2395,6 +2396,14 @@ impl Box_ {
     /// (`Stop::Other`). The record/replay dispatch feeds this to [`page_in_cache`](Self::page_in_cache)
     /// to service cache-window stage-2 faults.
     pub fn fault_ipa(&self) -> u64 { self.last_far }
+
+    /// The address that the last armed watchpoint was hit at. It is the debugger's and no fault of the program's, so it is apart from `last_far`, which a
+    /// checkpoint carries and `regs` shows.
+    pub fn watch_far(&self) -> u64 { self.watch_far }
+
+    fn note_far(&mut self, e: &hv_sys::Exit) {
+        if matches!(ec_of(e.syndrome), Ec::Breakpoint | Ec::Watchpoint) { self.watch_far = e.virtual_address } else { self.last_far = e.virtual_address }
+    }
 
     /// M49 §3d F1: resolve a `Stop::Other` that is a stage-2 abort. This is the one copy of the
     /// chain the record loop, replay's `advance` and the four step loops each used to spell out, so
@@ -2914,7 +2923,7 @@ impl Box_ {
         Self::start_sysregs(&vcpu, &st);
         let StagedImage { l2_host, next_l3, pac, cache: cache_meta, .. } = st;
         let shared_region_end = { let (base, size) = cache_meta.window(); shared_region_end_for(base, size) };
-        let mut b = Box_ { vm, vcpu, backings, reservations: Vec::new(), noaccess: Vec::new(), mmap_next: MMAP_BASE, shared: Default::default(), bootstrap_port: None, l2_host, next_l3, last_far: 0, synthetic_tsc: SYNTH_TSC_START, cache_refault_ipa: 0, cache_refault_count: 0, cache: Some(cache_meta), bps_armed: false, wps_armed: false, watch_ranges: Vec::new(), syscall_watch_hit: None, pac_enabled: pac, stack_top: DYN_STACK_TOP, stack_size: DYN_STACK_SIZE, tlbi_stub_ready: false, fds: FdTable::new(), sigtable: SigTable::default(), threads: thread::ThreadTable::new(thread::ThreadCtx::zeroed()), thread_start_pc: None, wq_thread_pc: None, pthread_size: None, fall_throughs: 0, window_cap: PTR_WINDOW_CAP, canary_disturbances: 0, kq: kq::WorkqKqueue::default(), excl: None, gkq: gkq::GuestKqueues::default(), psynch: psynch::Psynch::default(), jit: jit::JitSet::default(), sleep: sleep::SleepModel::default(), sems: sema::Semaphores::default(), itimer: timer::RealTimer::default(), sockpark: net::SockPark::default(), children: children::Children::default(), child_rec: record_children::ChildRec::default(), stall: None, stream_log: None, faststep: None, fast_rest: Default::default(), fast_off: false, fast_miscount: false, net_held: net::Held::default(), host_clock: 0, clock_owed: 0, reclaim: None, shared_region_end };
+        let mut b = Box_ { vm, vcpu, backings, reservations: Vec::new(), noaccess: Vec::new(), mmap_next: MMAP_BASE, shared: Default::default(), bootstrap_port: None, l2_host, next_l3, last_far: 0, watch_far: 0, synthetic_tsc: SYNTH_TSC_START, cache_refault_ipa: 0, cache_refault_count: 0, cache: Some(cache_meta), bps_armed: false, wps_armed: false, watch_ranges: Vec::new(), syscall_watch_hit: None, pac_enabled: pac, stack_top: DYN_STACK_TOP, stack_size: DYN_STACK_SIZE, tlbi_stub_ready: false, fds: FdTable::new(), sigtable: SigTable::default(), threads: thread::ThreadTable::new(thread::ThreadCtx::zeroed()), thread_start_pc: None, wq_thread_pc: None, pthread_size: None, fall_throughs: 0, window_cap: PTR_WINDOW_CAP, canary_disturbances: 0, kq: kq::WorkqKqueue::default(), excl: None, gkq: gkq::GuestKqueues::default(), psynch: psynch::Psynch::default(), jit: jit::JitSet::default(), sleep: sleep::SleepModel::default(), sems: sema::Semaphores::default(), itimer: timer::RealTimer::default(), sockpark: net::SockPark::default(), children: children::Children::default(), child_rec: record_children::ChildRec::default(), stall: None, stream_log: None, faststep: None, fast_rest: Default::default(), fast_off: false, fast_miscount: false, net_held: net::Held::default(), host_clock: 0, clock_owed: 0, reclaim: None, shared_region_end };
         b.reserve_believed_stack();
         // M14: thread 0's context was zeroed above (the table exists before the vCPU does); overwrite
         // it with the real startup state just written to the vCPU so it reflects reality from the
@@ -4116,7 +4125,7 @@ impl Box_ {
                     // faults are serviced by the record/replay dispatch via `page_in_cache` (file →
                     // walk → re-sign → map, identical on record and replay), so surface the fault IPA
                     // as `Stop::Other` for it to route.
-                    self.last_far = e.virtual_address;
+                    self.note_far(&e);
                     if matches!(ec_of(e.syndrome), Ec::Breakpoint | Ec::Watchpoint) {
                         self.note_exit(true);
                         self.infer_excl(entry_pc);
@@ -4274,11 +4283,9 @@ impl Box_ {
     /// next call raises the next stop or emulates.
     fn raise_debug_stop(&mut self, pc: u64, va: u64, len: usize) -> Option<Stop> {
         if self.bp_armed_at(pc) {
-            self.last_far = pc; // no consumer reads a breakpoint's FAR (spec R5)
             return Some(Stop::Other { esr: ESR_RAISED_BP });
         }
-        let far = self.watch_hit(va, len)?;
-        self.last_far = far;
+        self.watch_far = self.watch_hit(va, len)?;
         Some(Stop::Other { esr: ESR_RAISED_WATCH })
     }
 
@@ -4425,7 +4432,7 @@ impl Box_ {
                 _ => {
                     // M42 §3a: a breakpoint or watchpoint is a debug exit; a stage-2 abort is not.
                     self.note_exit(matches!(ec_of(e.syndrome), Ec::Breakpoint | Ec::Watchpoint));
-                    self.last_far = e.virtual_address;
+                    self.note_far(&e);
                     return Stop::Other { esr: e.syndrome };
                 }
             }
@@ -4612,7 +4619,7 @@ impl Box_ {
             let h = host_cache_header();
             shared_region_end_for(h.base, h.size)
         } else { SHARED_REGION_END_MIN };
-        let mut b = Box_ { vm, vcpu, backings, reservations: Vec::new(), noaccess: Vec::new(), mmap_next: MMAP_BASE, shared: Default::default(), bootstrap_port: None, l2_host, next_l3, last_far: 0, synthetic_tsc: SYNTH_TSC_START, cache_refault_ipa: 0, cache_refault_count: 0, cache: None, bps_armed: false, wps_armed: false, watch_ranges: Vec::new(), syscall_watch_hit: None, pac_enabled: pac, stack_top, stack_size, tlbi_stub_ready: false, fds: FdTable::new(), sigtable: SigTable::default(), threads: thread::ThreadTable::new(thread::ThreadCtx::zeroed()), thread_start_pc: None, wq_thread_pc: None, pthread_size: None, fall_throughs: 0, window_cap: PTR_WINDOW_CAP, canary_disturbances: 0, kq: kq::WorkqKqueue::default(), excl: None, gkq: gkq::GuestKqueues::default(), psynch: psynch::Psynch::default(), jit: jit::JitSet::default(), sleep: sleep::SleepModel::default(), sems: sema::Semaphores::default(), itimer: timer::RealTimer::default(), sockpark: net::SockPark::default(), children: children::Children::default(), child_rec: record_children::ChildRec::default(), stall: None, stream_log: None, faststep: None, fast_rest: Default::default(), fast_off: false, fast_miscount: false, net_held: net::Held::default(), host_clock: 0, clock_owed: 0, reclaim: None, shared_region_end };
+        let mut b = Box_ { vm, vcpu, backings, reservations: Vec::new(), noaccess: Vec::new(), mmap_next: MMAP_BASE, shared: Default::default(), bootstrap_port: None, l2_host, next_l3, last_far: 0, watch_far: 0, synthetic_tsc: SYNTH_TSC_START, cache_refault_ipa: 0, cache_refault_count: 0, cache: None, bps_armed: false, wps_armed: false, watch_ranges: Vec::new(), syscall_watch_hit: None, pac_enabled: pac, stack_top, stack_size, tlbi_stub_ready: false, fds: FdTable::new(), sigtable: SigTable::default(), threads: thread::ThreadTable::new(thread::ThreadCtx::zeroed()), thread_start_pc: None, wq_thread_pc: None, pthread_size: None, fall_throughs: 0, window_cap: PTR_WINDOW_CAP, canary_disturbances: 0, kq: kq::WorkqKqueue::default(), excl: None, gkq: gkq::GuestKqueues::default(), psynch: psynch::Psynch::default(), jit: jit::JitSet::default(), sleep: sleep::SleepModel::default(), sems: sema::Semaphores::default(), itimer: timer::RealTimer::default(), sockpark: net::SockPark::default(), children: children::Children::default(), child_rec: record_children::ChildRec::default(), stall: None, stream_log: None, faststep: None, fast_rest: Default::default(), fast_off: false, fast_miscount: false, net_held: net::Held::default(), host_clock: 0, clock_owed: 0, reclaim: None, shared_region_end };
         // M21 task 2.5: replay never runs `load_dynamic`, so the believed-stack reservation it makes
         // would not exist here and the first stack-growth fault would go unserviced and report as a
         // divergence — M21 would be record-only. Re-establish it, gated on the DYNAMIC geometry so a
@@ -10330,6 +10337,7 @@ impl Box_ {
             bootstrap_port: state.bootstrap_port,
             l2_host, next_l3,
             last_far: state.last_far,
+            watch_far: 0,
             synthetic_tsc: state.synthetic_tsc,
             cache_refault_ipa: state.cache_refault_ipa,
             cache_refault_count: state.cache_refault_count,

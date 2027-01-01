@@ -66,9 +66,10 @@ fn forged() {
     assert_eq!(got, black_box("abd"));
 }
 #[inline(never)]
-fn several() {
+fn several(lines: u32) {
     for i in 7..10u8 {
         let got: u8 = black_box(i);
+        for n in 0..lines { println!("line {n} before {i}"); eprintln!("line {n} before {i}"); }
         let check = || assert_eq!(got, 100);
         if i < 9 { let _ = std::panic::catch_unwind(check); } else { check() }
     }
@@ -83,7 +84,8 @@ fn main() {
         Some("ne") => ne(),
         Some("hook") => hook(),
         Some("forged") => forged(),
-        Some("several") => several(),
+        Some("several") => several(0),
+        Some("noisy") => several(30),
         _ => direct(),
     }
 }

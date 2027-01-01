@@ -23,9 +23,20 @@
 //   compound ne        `assert_ne!` of two equal structs: nothing differs
 //   compound wide      a `u128` in a struct
 //   compound late      a number that is written twice, with some millions of instructions and no system call after each: the second write is the wrong one
+//   compound counted   an `Arc<str>` and an `Rc<[u16]>`, both empty and equal, and the number after them is not
+//   compound arctext   an `Arc<str>` that differs in a byte
+//   compound rclist    an `Rc<[u16]>`: its second element
+//   compound cow       a `Cow` that owns its text beside one that borrows the same, and the number after it is not equal
+//   compound cowtext   a `Vec` of `Cow`s, of which the first are equal and the second differ in a byte
+//   compound versions  two types of one name whose fields lie in another order: nothing is compared
+//   compound hidden    a struct with a number that neither its `==` nor its `Debug` has, and after it one that differs
+//   compound negative  an enum with numbers below 0 for its variants, which have fields
+//   compound pieces    two numbers that were put into bytes, copied with them and read back
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::hint::black_box;
 use std::rc::Rc;
+use std::sync::Arc;
 #[derive(Clone, Debug, PartialEq)]
 enum State { Ready, Waiting(u32), Held { by: String, times: u16 } }
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -42,6 +53,55 @@ struct Stock { shelves: BTreeMap<u32, u32>, count: i32 }
 struct Reading { zero: f64, level: f32 }
 #[derive(Clone, Debug, PartialEq)]
 struct Wide { small: u8, big: u128 }
+#[derive(Clone, Debug, PartialEq)]
+struct Seats { who: Arc<str>, rows: Rc<[u16]>, free: u32 }
+#[derive(Clone, Debug, PartialEq)]
+struct Token { text: Cow<'static, str>, n: u32 }
+mod v1 {
+    #[derive(Debug)]
+    pub struct Config { pub port: u16, pub retries: u16 }
+    impl PartialEq<super::v2::Config> for Config { fn eq(&self, other: &super::v2::Config) -> bool { (self.port, self.retries) == (other.port, other.retries) } }
+}
+mod v2 {
+    #[derive(Debug)]
+    #[repr(C)]
+    pub struct Config { pub retries: u16, pub port: u16 }
+}
+struct Keyed { hash: u64, n: u32 }
+impl PartialEq for Keyed { fn eq(&self, other: &Keyed) -> bool { self.n == other.n } }
+impl std::fmt::Debug for Keyed { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.debug_struct("Keyed").field("n", &self.n).finish() } }
+#[derive(Clone, Debug, PartialEq)]
+#[repr(i32)]
+enum Code { Failed(u8) = -1, Fine(u32) = 0 }
+
+fn seats(who: &str, rows: &[u16], free: u32) -> Seats { Seats { who: who.into(), rows: rows.into(), free } }
+#[inline(never)]
+fn leave(s: &mut Seats, n: u32) {
+    s.free += n; // COUNTED
+}
+#[inline(never)]
+fn turn(t: &mut Token, n: u32) {
+    t.n += n; // COW
+}
+fn token(text: &str, n: u32) -> Token { Token { text: if text.contains(' ') { Cow::Owned(text.replace(' ', "_")) } else { Cow::Borrowed("ab_cd") }, n } }
+#[inline(never)]
+fn rekey(k: &mut Keyed, n: u32) {
+    k.n -= n; // HIDDEN
+}
+#[inline(never)]
+fn put(out: &mut Vec<u8>, a: u32, b: u64) {
+    let (a, b) = (a + 4, b * 3); // PIECES
+    out.push(1);
+    out.extend_from_slice(&a.to_le_bytes());
+    out.push(2);
+    out.extend_from_slice(&b.to_le_bytes());
+    out.extend_from_slice(&[9; 20]);
+}
+#[inline(never)]
+fn read(b: &[u8]) -> (u32, u64) {
+    use std::convert::TryInto;
+    (u32::from_le_bytes(b[1..5].try_into().expect("four bytes")), u64::from_le_bytes(b[6..14].try_into().expect("eight bytes")))
+}
 
 fn row(id: u32) -> Row {
     Row { id, state: State::Held { by: "ann".to_string(), times: 2 }, at: Clock { zone: -1, nanos: 70 + u64::from(id) }, name: format!("row number {id}"), tag: Some(3) }
@@ -175,6 +235,33 @@ fn main() {
             let again = spin(60_000);
             black_box(again);
             assert_eq!(t, (t.0, 30));
+        }
+        "counted" => {
+            let mut s = seats("", &[], black_box(5));
+            leave(&mut s, black_box(2));
+            assert_eq!(s, seats("", &[], 5));
+        }
+        "arctext" => assert_eq!(seats(black_box("login"), &[5, 2], 1), seats("logout", &[5, 2], 1)),
+        "rclist" => assert_eq!(seats("ann", &[5, black_box(2)], 1), seats("ann", &[5, 3], 1)),
+        "cow" => {
+            let mut t = token(black_box("ab cd"), 5);
+            turn(&mut t, black_box(2));
+            assert_eq!(t, token("ab_cd", 8));
+        }
+        "cowtext" => assert_eq!(vec![Cow::from(black_box("x y").replace(' ', "_")), Cow::from("ab_cd")], vec![Cow::from("x_y"), Cow::from("ab_cD")]),
+        "versions" => assert_eq!(v1::Config { port: black_box(80), retries: black_box(4) }, v2::Config { port: 80, retries: 3 }),
+        "hidden" => {
+            let mut k = Keyed { hash: black_box(0x1234_5678_9abc), n: black_box(50) };
+            rekey(&mut k, black_box(9));
+            assert_eq!(k, Keyed { hash: 0x9876_5432_1000, n: 50 });
+            black_box(k.hash);
+        }
+        "negative" => assert_eq!(vec![Code::Fine(1), Code::Failed(black_box(3))], vec![Code::Fine(1), Code::Fine(3)]),
+        "pieces" => {
+            let mut out = Vec::new();
+            put(&mut out, black_box(30), black_box(7));
+            let sent = black_box(out.to_vec());
+            assert_eq!(read(&sent), (34, 24));
         }
         other => panic!("no mode {other}"),
     }
