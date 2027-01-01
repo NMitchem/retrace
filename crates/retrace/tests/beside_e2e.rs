@@ -817,13 +817,13 @@ fn a_number_that_was_taken_out_from_above_another_was_not_computed_there() {
 }
 
 /// Of another program's change to a mapped file only the bytes that differ are recorded: a child that stores 500 over a 0 changes two of the four, and one that stores 65538 over a 1 the first and
-/// the third. The number is its, and it was not `written in parts`, with the others left by `mmap`.
+/// the third. The number is its, and it was not `written in parts`, with the others left by `mmap`. On a busy Mac the child can have stored it before the call that started it is back.
 #[test]
 fn a_number_that_another_program_stored_in_a_mapped_file_is_all_its_own() {
     for program in BUILDS {
         for args in [["mapped", "0", "500"], ["mappedcopied", "0", "500"], ["mapped", "1", "65538"], ["mappedcopied", "1", "65538"]] {
             let (text, _) = said_of(program, &args);
-            let by: Vec<&str> = text.lines().filter(|l| l.contains("last write: another program changed the file, seen after wait4 on thread 0, (")).collect();
+            let by: Vec<&str> = text.lines().filter(|l| ["posix_spawn", "wait4"].iter().any(|call| l.contains(&format!("last write: another program changed the file, seen after {call} on thread 0, (")))).collect();
             assert!(matches!(by[..], [l] if l.ends_with(')')), "{program} {args:?}: all of it, and once\n{text}");
             assert!(["in parts", "last written by", "does not cover"].iter().all(|w| !text.contains(w)), "{program} {args:?}\n{text}");
         }
