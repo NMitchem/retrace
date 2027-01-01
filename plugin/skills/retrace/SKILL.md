@@ -136,9 +136,12 @@ retrace debug <trace> --script 'goto <n> <k>; last-write <address> <size>'
 size of the left side's type in bytes, from the assert line or the field's declaration (8 if omitted): 1 for `u8`,
 `i8`, `bool`; 2 for `u16`, `i16`; 4 for `u32`, `i32`, `f32`, `char`; 8 for `u64`, `i64`, `usize`, `isize`, `f64`, a
 reference or a pointer. Any other size, or an address that isn't a multiple of it, is refused (exit 5). A size larger
-than the value also watches the bytes beside it and can report a write to those. `explain` doesn't follow a `Vec`,
-struct, tuple, enum or `u128`. Of a `Vec`, `x <address> 24` shows its pointer (and, in some order, capacity and
-length): `x` that, then `last-write` one element. Of the others, watch up to 8 bytes at `<address>` or a field's `{:p}`.
+than the value also watches the bytes beside it and can report a write to those.
+
+Of a struct, tuple, enum or `Vec`, `explain` prints the address of the first place where the two sides differ
+(`left.rows[2].at is a value of type u64 at 0x…`; `operand.place` in `--json`) and follows that one. It doesn't
+compare maps, sets or a `u128`. `goto <n> <k>; explain <address> <type>` (`u32`, `f64`, `bool`, … or a size in bytes)
+explains any other number in memory the same way: what wrote it, and what it was computed from.
 
 On the example above, `l.balance` is an `i64`, and `goto 462 12447; last-write 0x304125c0 8` prints:
 

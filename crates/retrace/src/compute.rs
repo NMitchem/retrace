@@ -851,6 +851,9 @@ impl Left {
 }
 
 impl Followed {
+    /// How it is said.
+    pub(super) fn said(&self) -> &str { &self.shown }
+
     /// Whether it is known not to be below 0: it is shown as that, and in no second way, or its type has no sign.
     fn is_positive(&self) -> bool { self.shown.split(" (").next().filter(|_| self.signed == Some(false) || !self.shown.contains(" (")).is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit())) }
 
@@ -867,7 +870,7 @@ impl Followed {
     fn is_both(&self) -> bool { self.signed.is_some() && self.shown.contains(" (") }
 
     /// The same number, of which only that type says whether it has a sign.
-    fn untold(self) -> Self {
+    pub(super) fn untold(self) -> Self {
         let shown = both_ways(self.shown.clone(), self.bytes.len(), self.signed);
         self.shown_as(&shown)
     }

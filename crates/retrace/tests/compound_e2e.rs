@@ -112,3 +112,36 @@ fn what_can_not_be_compared_or_does_not_differ_has_no_place() {
         }
     }
 }
+
+/// `explain <address> <type>` at the panic says of the place what `explain` says of it, whether its type or only its size is given, and leaves the cursor
+/// where it was. An address that isn't there is an error.
+#[test]
+fn a_number_at_an_address_is_explained_as_the_place_is() {
+    let (run, trace) = util::record_dynamic_args(retrace_guest::COMPOUND, &["payload"]);
+    assert_eq!(run.code, 101, "{}", run.stderr);
+    let debug = |script: &str| {
+        let r = util::run_bounded(util::bin(), &["debug", trace.to_str().unwrap(), "--json", "--script", script], &[], 300);
+        let lines: Vec<Value> = String::from_utf8_lossy(&r.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        (r.code, lines)
+    };
+    let said = |j: &Value| -> Vec<String> {
+        j["output"].as_array().unwrap().iter().map(|l| l.as_str().unwrap().to_string()).skip_while(|l| !l.starts_with("retrace:   last write: ")).filter(|l| !l.contains("   ask: "))
+            .map(|l| l.replace(", the value the assert expected,", "")).collect()
+    };
+    let (_, whole) = debug("explain");
+    let (place, at) = (&whole[0]["panics"][0]["operand"]["place"], &whole[0]["panics"][0]["position"]);
+    let (address, n, k) = (place["address"].as_str().unwrap(), at[0].as_u64().unwrap(), at[1].as_u64().unwrap());
+    let (code, asked) = debug(&format!("goto {n} {k}; explain {address} u16; explain {address} 2; where"));
+    assert_eq!(code, Some(0));
+    for (j, size_only) in [(&asked[1], false), (&asked[2], true)] {
+        assert_eq!((j["value"].as_str(), j["size"].as_u64(), j["type"].is_null()), (Some("8"), Some(2), size_only), "{j}");
+        // The chase from the address goes on past the number that the assert expected.
+        let (here, there) = (said(j), said(&whole[0]));
+        assert!(!there.is_empty() && here.starts_with(&there), "{here:#?}\n{there:#?}");
+        assert_eq!(j["last_write"]["line"].as_u64(), Some(marker_line("PAYLOAD")), "{j}");
+    }
+    assert_eq!(asked[3]["position"], *at);
+    let (code, none) = debug(&format!("goto {n} {k}; explain 0x10 4"));
+    assert!(code != Some(0) && none[1]["error"].as_str().is_some_and(|e| e.contains("0x10 is not readable here")), "{none:?}");
+    std::fs::remove_file(&trace).unwrap();
+}

@@ -69,6 +69,8 @@ pub enum Cmd {
     /// M62 T3: a failure's cause in one command: the panic or crash, its place in the program's own code, and for a
     /// failing `assert_eq!` the last write to its left operand.
     Explain,
+    /// M69: `explain <address> [<len>|<type>]`: the number there at the cursor, by its Rust type, or by its size where no type was given.
+    ExplainAt(Operand, Result<String, u64>),
 }
 
 /// The non-empty, trimmed command segments of a script, in order. `break;;continue;` → the two
@@ -229,7 +231,16 @@ fn parse_one(seg: &str) -> Result<Cmd, String> {
         }
         "unwatch"         => { one_operand(verb, &ops)?; Ok(Cmd::Unwatch(parse_addr(ops[0])?)) }
         "summary"         => expect_none(Cmd::Summary, &ops),
-        "explain"         => expect_none(Cmd::Explain, &ops),
+        "explain"         => {
+            let Some(at) = ops.first() else { return Ok(Cmd::Explain) };
+            if ops.len() > 2 { return Err("`explain` takes an address and a length or a type: `explain <address> 4`, `explain <address> i32`".to_string()); }
+            let of = match ops.get(1) {
+                None => Err(8),
+                Some(t) if crate::explain::primitive_size(t).is_some() && !t.starts_with(['&', '*']) => Ok(t.to_string()),
+                Some(l) => Err(l.parse::<u64>().ok().filter(|l| matches!(l, 1 | 2 | 4 | 8)).ok_or_else(|| format!("`explain` takes 1, 2, 4 or 8 bytes, or a number's type such as i32 or f64; got {l}"))?),
+            };
+            Ok(Cmd::ExplainAt(parse_operand(at), of))
+        }
         "continue"        => expect_none(Cmd::Continue, &ops),
         "reverse-continue"=> expect_none(Cmd::ReverseContinue, &ops),
         "stepi"           => { at_most_one(verb, &ops)?; Ok(Cmd::Stepi(parse_count(ops.first().copied())?)) }
@@ -808,6 +819,7 @@ impl Exec {
             Cmd::LastWrite(op, l) => self.cmd_last_write(op, *l, out).map(|_| ()),
             Cmd::Summary          => self.cmd_summary(out).map(|_| ()),
             Cmd::Explain          => self.cmd_explain(out).map(|_| ()),
+            Cmd::ExplainAt(op, of) => self.cmd_explain_at(op, of, out).map(|_| ()),
         }
     }
 
@@ -2617,6 +2629,7 @@ impl Exec {
         if let Cmd::LastWrite(op, len) = cmd { return self.cmd_last_write(op, *len, out); }
         if let Cmd::Summary = cmd { return self.cmd_summary(out); }
         if let Cmd::Explain = cmd { return self.cmd_explain(out); }
+        if let Cmd::ExplainAt(op, of) = cmd { return self.cmd_explain_at(op, of, out); }
         self.exec(cmd, out)?;
         Ok(Vec::new())
     }
@@ -2882,6 +2895,11 @@ mod tests {
 
     #[test]
     fn last_write_parses_len_and_alignment() {
+        assert_eq!(parse_script("explain").unwrap(), vec![Cmd::Explain]);
+        assert_eq!(parse_script("explain 0x1000").unwrap(), vec![Cmd::ExplainAt(Operand::Addr(0x1000), Err(8))]);
+        assert_eq!(parse_script("explain 0x1004 4").unwrap(), vec![Cmd::ExplainAt(Operand::Addr(0x1004), Err(4))]);
+        assert_eq!(parse_script("explain app.count i16").unwrap(), vec![Cmd::ExplainAt(Operand::Sym("app.count".into()), Ok("i16".into()))]);
+        for bad in ["explain 0x1000 3", "explain 0x1000 Vec", "explain 0x1000 &u8", "explain 0x1000 4 4"] { assert!(parse_script(bad).is_err(), "{bad}"); }
         assert_eq!(parse_script("last-write 0x1000").unwrap(), vec![Cmd::LastWrite(Operand::Addr(0x1000), None)]);
         assert_eq!(parse_script("last-write 0x1004 4").unwrap(), vec![Cmd::LastWrite(Operand::Addr(0x1004), Some(4))]);
         assert_eq!(parse_script("last-write rust_panic 1").unwrap(), vec![Cmd::LastWrite(Operand::Sym("rust_panic".into()), Some(1))]);

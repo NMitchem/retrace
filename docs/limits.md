@@ -119,15 +119,20 @@ checking too.
 
 ### Where it stops
 
-- **A long calculation with no system call in it makes `explain` slow**, whether it ends at the failing assert or
-  at a write that `explain` has to find. retrace finds a place in the run by single steps from the last system call
-  before it. Where such a calculation ends at the assert, the 60 seconds of `retrace test` are used up after about
-  10 million instructions, roughly half a millisecond of a tight loop run natively (without optimisation), and it
-  says `no explanation within 60 s`. A simulation, a hash over much data or the parsing of a large text can be
-  enough. Set `RETRACE_EXPLAIN_SECS` higher, or give the test a smaller input, so that it calculates less. A
-  panic's position in `retrace debug` is found the same way, so it is slow there too.
-- **A whole `Vec`, struct, tuple or enum is not followed.** `explain` and `retrace test` print both sides and the
-  address. Follow one element by hand, with `x` and `last-write`.
+- **A long calculation with no system call in it makes `explain` slow.** retrace finds a place in the run by single
+  steps from the last system call before it, about 24 million a second. A loop of a million rounds (without
+  optimisation: 240 million instructions, 14 ms natively) before the failing assert took 41 s of processor time
+  to explain; one of 100,000 rounds took 4 s. A simulation, a hash over much data or the parsing of a large text
+  can be longer, and then `retrace test` says `no explanation within 60 s`. Set `RETRACE_EXPLAIN_SECS` higher, or
+  give the test a smaller input, so that it calculates less.
+- **Of a struct, tuple, enum, `Vec` or other value with parts, the first place where the two sides differ is
+  followed**, and no second one: `it differs from right at left.rows[2].at`. Not compared are maps, sets,
+  `VecDeque`, and types of other crates that hold raw pointers; if nothing else differs, `explain` prints the type
+  and the address. So it does without debug info, for `assert_ne!`, and for a `u128`, which it shows but doesn't
+  follow. If you wrote the type's `PartialEq` yourself and it skips a field, that field can be the place named.
+- **Of `None`, `Ok` or another variant, `explain` names the write that made it that variant**, not why the program
+  chose it. Where the variant is told by its own contents, as `Some` of a `String` is, the lines go on to where
+  those were written.
 - **Why a value was chosen is not followed**: a comparison, a `match`, an index. A value picked by an `if` can also
   be called a constant in the code of the function that picked it.
 - **After a long loop a list can look complete and not be:** `computed from 179 values` for a loop over 1,000 words,
@@ -158,9 +163,6 @@ checking too.
 - A constant of which only a part was kept is said `may be the low 2 bytes of a longer value`.
 - **When another program changes a number in a file that both have mapped**, `explain` says that it did, but not
   whether it wrote all of the number or only a part.
-- **If a program panics twice at the same source line, the first panic can be shown with the second one's
-  message.** `explain` then says `could not find where left is in memory`. The second panic is shown without its
-  message, and its value is followed as usual.
 
 ### Optimised builds
 

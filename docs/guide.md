@@ -342,7 +342,10 @@ time limit. A failing test that compares a number or a string and doesn't calcul
 seconds to explain; [a long computation takes longer](limits.md#where-it-stops). If the left operand is a getter's
 result or was moved, explain follows it to the field or the copy's source and names the store that wrote that. If
 the operand is a string (a response body asserted as a `&str` or `String`), explain follows its first byte that
-differs from the other side, and names that byte's index in a `left is a string` line. The copies the program's own
+differs from the other side, and names that byte's index in a `left is a string` line. If it is a struct, a tuple,
+an enum or a `Vec`, explain names the first place where the two sides differ (`it differs from right at
+left.rows[2].at: 67, where right has 72`; `place` in the operand's JSON) and follows that. If one side is longer, it
+follows the length, and if one is `None` or another variant, what made it that. The copies the program's own
 code made along the way are listed as `copied by`, in the order the chase met them, with the connections it
 crossed. A dependency's copies are not, and one made with `to_string()` can be missing. In `--json` they are
 `origin.copies` and the byte is `string` in the operand. Where the value was computed, `explain` goes on to what it
@@ -646,6 +649,7 @@ The debugger's commands, for `--script`:
 | Command | What it does |
 |---|---|
 | `summary` | what `retrace debug <trace>` prints. It leaves the cursor at the end of the recording |
+| `explain <addr> [<len>\|<type>]` | explain the number at `addr`, as it is at the cursor, as `explain` does for a failed assert: what wrote it and what it was made of. 1, 2, 4 or 8 bytes (8 if omitted), or its type: `explain 0x304125c0 i64` |
 | `last-write <addr> [<len>]` | from the cursor, run back to the last write to `len` bytes at `addr` (1, 2, 4 or 8, and 8 if omitted) and print the writer: a store with its function, file and line, thread, position and backtrace, or the system call that wrote it. The cursor moves to the write, so another `last-write` finds the one before. When the bytes came through a pipe, socket pair or TCP connection inside the program, it also names the send and the sender's last write, and when they came from another program, the connection and that program's recording (see "A byte that came across a connection"). If nothing wrote it since the program started or since an exec, it says so and the cursor stays. At the start of the recording it searches back from the end. In a C or C++ program built with `-g`, `addr` can be a global variable or a field or element of one (`app.insert`, `table[3]`), and its size is the length |
 | `bt [<thread>]` | the backtrace of the current thread or of another, a blocked one included, with file and line where the debug info has them |
 | `goto <n> <k>` | move to position `(n, k)`, as `summary`, `where` and `last-write` print it |
