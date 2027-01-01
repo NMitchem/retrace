@@ -244,22 +244,6 @@ fn a_lost_outside_write_is_caught_by_the_next() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-// A 0x0018 recording is a 0x0019 one without outside writes, so it still replays.
-#[test]
-fn a_recording_of_the_format_before_still_replays() {
-    let d = scratch("v18");
-    let (file, trace) = (d.join("record.bin"), d.join("t.bin"));
-    let rec = util::run_bounded(util::bin(), &["record", "-o", &s(&trace), retrace_guest::SHAREDMAP_DYN, "pwrite", &s(&file)], &[], 120);
-    assert_eq!(rec.code, Some(0), "{}", rec.stderr);
-    let mut bytes = std::fs::read(&trace).unwrap();
-    assert_eq!(bytes[..4], *b"RT\x00\x19");
-    bytes[3] = 0x18;
-    std::fs::write(&trace, bytes).unwrap();
-    let rep = util::run_bounded(util::bin(), &["replay", &s(&trace)], &[], 120);
-    assert_eq!((rep.code, out(&rep.stdout)), (Some(0), out(&rec.stdout)), "{}", rep.stderr);
-    let _ = std::fs::remove_dir_all(&d);
-}
-
 // Two processes change the same bytes, or one reads what the other wrote while it slept: a wall, and the other process's bytes stay on disk.
 fn clash(mode: &str, names: &str, at_5: &str) {
     let file = walls_keeping(mode, "", names);

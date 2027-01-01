@@ -8,6 +8,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use crate::json::J;
+use retrace_trace::Kind;
 
 /// `{pid}` in a path the parent passed, replaced by this recorder's own pid. The parent cannot know the pid of
 /// the process it is starting, so it passes the literal and each child recorder substitutes before it opens
@@ -179,9 +180,9 @@ pub enum Shape {
     Empty,
     /// Records, and no ending.
     Open,
-    /// An ending without the final snapshot after it.
+    /// An ending without the final memory after it.
     Cut,
-    /// An ending and its snapshot.
+    /// An ending and the final memory.
     Whole,
 }
 
@@ -190,53 +191,21 @@ pub fn shape(trace: &Path) -> Shape { records(trace).map_or(Shape::Empty, |r| r.
 /// Cut a trace with an `Exit` and no final snapshot back to just before the `Exit`: what is left is a sound recording
 /// without an ending. A crash or a fatal signal is never cut out: it is what the user needs to hear of.
 fn cut_back(trace: &Path) {
-    let Ok((Shape::Cut, Some((at, EXIT)))) = records(trace) else { return };
+    let Ok((Shape::Cut, Some((at, Kind::Exit)))) = records(trace) else { return };
     if let Err(e) = std::fs::OpenOptions::new().write(true).open(trace).and_then(|f| f.set_len(at)) {
         note(&format!("cannot cut {}: {e}", trace.display()));
     }
 }
 
-/// The variant tags an event's bytes begin with (bincode, `retrace_trace::Event`'s order), pinned against the writer's
-/// own by `a_traces_shape_is_read_from_its_records`.
-const SNAPSHOT: u32 = 0;
-const EXIT: u32 = 2;
-const CRASH: u32 = 3;
-const SIGNAL: u32 = 4;
-const ENDINGS: [u32; 3] = [EXIT, CRASH, SIGNAL];
-
-/// `shape`, reading each record's header and tag and passing over its body: a final snapshot is all of the program's
-/// memory. A record the file does not hold whole is not one, as `Reader` drops it. With it, where the first ending's
-/// record begins, and that record's tag.
-fn records(trace: &Path) -> std::io::Result<(Shape, Option<(u64, u32)>)> {
-    use std::io::Read;
-    let mut f = std::io::BufReader::new(std::fs::File::open(trace)?);
-    let len = f.get_ref().metadata()?.len();
-    // The magic, then the host record: a `u32` length, a CRC and the body.
-    let mut head = [0u8; 12];
-    f.read_exact(&mut head)?;
-    if head[..4] != retrace_trace::TRACE_MAGIC { return Ok((Shape::Empty, None)); }
-    let mut at = 12 + u64::from(u32::from_le_bytes([head[4], head[5], head[6], head[7]]));
-    // Where the reader is, so that moving on stays within its buffer.
-    let mut pos = 12;
-    let (mut last, mut ending) = (None, None);
-    loop {
-        // An event: a `u64` length, a CRC and the body.
-        let mut record = [0u8; 16];
-        if at + 16 > len { break; }
-        f.seek_relative(at as i64 - pos as i64)?;
-        f.read_exact(&mut record)?;
-        pos = at + 16;
-        let body = u64::from_le_bytes(record[..8].try_into().expect("8 bytes"));
-        if body < 4 || body > len - at - retrace_trace::FRAME_HEADER_LEN as u64 { break; }
-        let tag = u32::from_le_bytes(record[12..].try_into().expect("4 bytes"));
-        if ending.is_none() && ENDINGS.contains(&tag) { ending = Some((at, tag)); }
-        last = Some(tag);
-        at += retrace_trace::FRAME_HEADER_LEN as u64 + body;
-    }
-    let shape = match last {
+/// `shape`, from the records' headers alone. A record the file does not hold whole is not one, as `Reader` drops it. With it, where the first
+/// ending's record begins, and what it is.
+fn records(trace: &Path) -> std::io::Result<(Shape, Option<(u64, Kind)>)> {
+    let kinds = retrace_trace::Reader::kinds(trace)?;
+    let ending = kinds.iter().find(|(_, k)| matches!(k, Kind::Exit | Kind::Crash | Kind::Signal)).copied();
+    let shape = match kinds.last() {
         None => Shape::Empty,
         Some(_) if ending.is_none() => Shape::Open,
-        Some(SNAPSHOT) => Shape::Whole,
+        Some((_, Kind::FinalMemory)) => Shape::Whole,
         Some(_) => Shape::Cut,
     };
     Ok((shape, ending))
@@ -245,9 +214,9 @@ fn records(trace: &Path) -> std::io::Result<(Shape, Option<(u64, u32)>)> {
 /// Why a child its program killed, whose recording has a crash or a fatal signal and no final snapshot, is not kept.
 fn cut_reason(trace: &Path) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
-    let Ok((_, Some((at, tag)))) = records(trace) else { return None };
+    let Ok((_, Some((at, kind)))) = records(trace) else { return None };
     // The signal's number in the event's bytes: after the tag, and in a crash after `pc`, `esr` and `far` too.
-    let (what, before) = match tag { CRASH => ("crash", 4 + 3 * 8), SIGNAL => ("fatal signal", 4), _ => return None };
+    let (what, before) = match kind { Kind::Crash => ("crash", 4 + 3 * 8), Kind::Signal => ("fatal signal", 4), _ => return None };
     let mut f = std::fs::File::open(trace).ok()?;
     f.seek(SeekFrom::Start(at + retrace_trace::FRAME_HEADER_LEN as u64 + before)).ok()?;
     let mut sig = [0; 8];
@@ -525,6 +494,10 @@ mod tests {
     fn snapshot() -> retrace_trace::Event {
         retrace_trace::Event::Snapshot { regs: retrace_trace::Regs { x: [0; 31], pc: 0, sp_el0: 0, cpsr: 0 }, mem: vec![] }
     }
+    /// What a recorder writes last.
+    fn final_memory() -> retrace_trace::Event {
+        retrace_trace::Event::FinalMemory { regs: retrace_trace::Regs { x: [0; 31], pc: 0, sp_el0: 0, cpsr: 0 }, mem: vec![] }
+    }
     /// A trace a child recorder made: its opening snapshot and then `events`.
     fn write_trace(path: &Path, events: &[retrace_trace::Event]) {
         let mut w = retrace_trace::Writer::create(path).unwrap();
@@ -641,7 +614,7 @@ mod tests {
     /// Every script here puts its status in place by a rename, as a recorder does, so that none is read half written.
     fn ends_well(d: &Path, trace: &str, status: &Path) -> String {
         let whole = d.join("whole");
-        write_trace(&whole, &[exit(), snapshot()]);
+        write_trace(&whole, &[exit(), final_memory()]);
         format!("sleep 1; cp '{}' {trace}; {}; exec sleep 60", whole.display(), says(EXITED, status))
     }
 
@@ -712,7 +685,7 @@ mod tests {
             write_trace(&p, std::slice::from_ref(&ending));
             assert_eq!(shape(&p), Shape::Cut, "{ending:?}");
             let cut = std::fs::metadata(&p).unwrap().len();
-            write_trace(&p, &[ending.clone(), snapshot()]);
+            write_trace(&p, &[ending.clone(), final_memory()]);
             assert_eq!(shape(&p), Shape::Whole, "{ending:?}");
             // The final snapshot torn, in its header or in its body.
             let whole = std::fs::metadata(&p).unwrap().len();
@@ -852,7 +825,7 @@ mod tests {
             c.killed = killed;
             write_trace(&c.trace, &[]);
             let before = std::fs::metadata(&c.trace).unwrap().len();
-            write_trace(&c.trace, &[exit(), snapshot()]);
+            write_trace(&c.trace, &[exit(), final_memory()]);
             let whole = std::fs::metadata(&c.trace).unwrap().len();
             std::fs::OpenOptions::new().write(true).open(&c.trace).unwrap().set_len(whole - 1).unwrap();
             (c, before)

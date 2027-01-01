@@ -3,7 +3,7 @@
 // recording of an older format, which ends in a second `Snapshot`, still replays and is still compared byte by byte.
 mod util;
 use retrace_core::{Advance, ReplaySession};
-use retrace_trace::{Event, Reader, Writer, DIGEST_PAGE};
+use retrace_trace::{Event, Kind, Reader, Writer, DIGEST_PAGE};
 use std::path::{Path, PathBuf};
 
 fn written(like: &Path, name: &str, events: &[Event]) -> PathBuf {
@@ -31,6 +31,10 @@ fn a_changed_digest_is_a_divergence_that_names_its_page() {
         let mut events = Reader::open(&trace).unwrap();
         let last = events.len() - 1;
         let Event::FinalMemory { mem, .. } = &events[last] else { panic!("{guest}: the recording ends with the final memory") };
+        // The child recordings' bookkeeping (`childrec.rs`) knows a whole recording by this, from the headers alone.
+        let kinds = Reader::kinds(&trace).unwrap();
+        assert_eq!((kinds.len(), kinds[last].1), (events.len(), Kind::FinalMemory), "{guest}");
+        assert!(matches!(kinds[last - 1].1, Kind::Exit | Kind::Crash | Kind::Signal), "{guest}: {:?}", kinds[last - 1]);
         assert!(mem.iter().all(|d| d.pages.len() as u64 == d.len.div_ceil(DIGEST_PAGE as u64)), "{guest}: one digest for each page");
         // The first page, the last one, and eight between them, each in another region. Zero pages and others are among them.
         let places: Vec<(usize, usize)> = (0..10).map(|i| i * (mem.len() - 1) / 9).map(|r| (r, if r % 2 == 0 { 0 } else { mem[r].pages.len() - 1 })).collect();

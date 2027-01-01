@@ -116,6 +116,23 @@ pub fn closing_line(o: &Outcome) -> Option<String> {
     }
 }
 
+/// The last two records of a run that ended: how, and the memory it left. A recorder that is killed between them leaves a recording without its
+/// final memory (`childrec.rs`, `Shape::Cut`).
+fn append_ending(w: &mut Writer, ending: &Event, memory: &Event) -> Result<(), String> {
+    w.append(ending).map_err(|e| format!("append the ending: {e}"))?;
+    hold_ending();
+    w.append(memory).map_err(|e| format!("append final memory: {e}"))
+}
+
+/// Test seam, debug builds only: `RETRACE_DEBUG_HOLD_ENDING=<milliseconds>` waits between the two, so that a kill can be made to land there.
+#[cfg(debug_assertions)]
+fn hold_ending() {
+    let ms = std::env::var("RETRACE_DEBUG_HOLD_ENDING").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    std::thread::sleep(std::time::Duration::from_millis(ms));
+}
+#[cfg(not(debug_assertions))]
+fn hold_ending() {}
+
 /// The closing line's place for a crash at `pc`, from the memory the program left.
 fn crash_site_of(b: &Box_, pc: u64) -> String {
     match b.snapshot() {
@@ -505,8 +522,7 @@ fn record_raise(w: &mut Writer, b: &mut Box_, count: &mut usize, r: &RecordRaise
             let pc = b.position();
             let final_memory = b.final_memory();
             b.shared_end()?;
-            w.append(&Event::Signal { sig, pc, thread }).map_err(|e| format!("append signal: {e}"))?;
-            w.append(&final_memory).map_err(|e| format!("append final memory: {e}"))?;
+            append_ending(w, &Event::Signal { sig, pc, thread }, &final_memory)?;
             *count += 2;
             Ok(Some(Outcome::Signal { sig }))
         }
@@ -692,8 +708,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 // crash, not by a secondary guard firing on top of it.
                 b.assert_no_stranded_signals();
                 b.shared_end()?;
-                w.append(&Event::Exit { code: args[0], thread }).map_err(|e| format!("append exit: {e}"))?; count += 1;
-                w.append(&final_memory).map_err(|e| format!("append final memory: {e}"))?; count += 1;
+                append_ending(&mut w, &Event::Exit { code: args[0], thread }, &final_memory)?; count += 2;
                 outcome = Outcome::Exit { code: args[0] };
                 break;
             }
@@ -746,8 +761,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 let final_memory = b.final_memory();
                 let site = crash_site_of(&b, pc);
                 b.shared_end()?;
-                w.append(&Event::Crash { pc, esr, far, sig, thread }).map_err(|e| format!("append crash: {e}"))?; count += 1;
-                w.append(&final_memory).map_err(|e| format!("append final memory: {e}"))?; count += 1;
+                append_ending(&mut w, &Event::Crash { pc, esr, far, sig, thread }, &final_memory)?; count += 2;
                 outcome = Outcome::Crash { pc, esr, far, sig, site };
                 break;
             }
@@ -1728,9 +1742,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 let pc = b.position();
                 let final_memory = b.final_memory();
                 b.shared_end()?;
-                w.append(&Event::Signal { sig: retrace_arch::SIGABRT, pc, thread })
-                    .map_err(|e| format!("append signal: {e}"))?; count += 1;
-                w.append(&final_memory).map_err(|e| format!("append final memory: {e}"))?; count += 1;
+                append_ending(&mut w, &Event::Signal { sig: retrace_arch::SIGABRT, pc, thread }, &final_memory)?; count += 2;
                 outcome = Outcome::Signal { sig: retrace_arch::SIGABRT };
                 break;
             }
@@ -2214,9 +2226,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                     let final_memory = b.final_memory();
                     let nthread = b.threads().current() as u32;
                     b.shared_end()?;
-                    w.append(&Event::Signal { sig, pc, thread: nthread })
-                        .map_err(|e| format!("append signal: {e}"))?; count += 1;
-                    w.append(&final_memory).map_err(|e| format!("append final memory: {e}"))?; count += 1;
+                    append_ending(&mut w, &Event::Signal { sig, pc, thread: nthread }, &final_memory)?; count += 2;
                     outcome = Outcome::Signal { sig };
                     break;
                 }

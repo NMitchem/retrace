@@ -27,22 +27,12 @@ fn swarm_over(bin: &str, tag: &str, guest: &str, expected_stdout: &[u8]) {
             .output().unwrap();
         assert!(rec.status.success(), "seed {seed}: record failed: {}", String::from_utf8_lossy(&rec.stderr));
 
-        // Inject a seeded trace-IO fault. record_offsets are cumulative on-disk record
-        // boundaries computed exactly as the writer framed them (the magic and the M57 host
-        // record come first, then each record's `FRAME_HEADER_LEN` header + body), so TruncateAfter(index) cuts on a real
-        // record boundary. The accumulator starts past the host record, not at 0.
+        // Inject a seeded trace-IO fault. The offsets are where the file's own headers say each record begins, and its end, so
+        // TruncateAfter(index) cuts on a real record boundary.
         let events = retrace_trace::Reader::open(&trace).unwrap();
         let mut bytes = std::fs::read(&trace).unwrap();
-        let first = retrace_trace::first_event_offset(&bytes).unwrap();
-        let mut offsets = vec![first];
-        {
-            let mut off = first;
-            for e in &events {
-                let body = bincode::serialize(e).unwrap();
-                off += retrace_trace::FRAME_HEADER_LEN + body.len();
-                offsets.push(off);
-            }
-        }
+        let offsets: Vec<usize> = retrace_trace::Reader::kinds(&trace).unwrap().iter().map(|(at, _)| *at as usize).chain([bytes.len()]).collect();
+        assert_eq!((offsets[0], offsets.len()), (retrace_trace::first_event_offset(&bytes).unwrap(), events.len() + 1));
         let mut rng = Rng::seed(seed);
         let fault = pick_fault(&mut rng, events.len());
         apply_fault(&mut bytes, &fault, &offsets);
