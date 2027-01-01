@@ -457,7 +457,7 @@ Positions run to the last record. A command that needs a position past it (`cont
 it) stops at the last record and prints `the recording ends here: <how>`, with the same text, and `gdbserver` answers
 the same words as an exception stop on the thread that made the last record, with its registers and its stack, and keeps the session, so lldb can still go backward.
 
-A recording without an ending has no final snapshot, so replay's comparison of the program's memory at the end does not
+A recording without an ending holds nothing of the final memory, so replay's comparison of the program's memory at the end does not
 happen for it. Every recorded event is still checked as it is replayed.
 
 What a killed recording can lack is the call its process was in when its recorder died. Each record is written to the

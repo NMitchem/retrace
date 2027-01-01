@@ -270,5 +270,5 @@ run up to the wall there, or change the program so it doesn't do that under test
 
 ## Clean up
 
-Delete recordings when you finish: `rm -rf target/retrace`, or `rm <name>.retrace`. They are tens to hundreds of MiB
+Delete recordings when you finish: `rm -rf target/retrace`, or `rm <name>.retrace`. They are 5 MiB to hundreds of MiB
 each, and a recording is only valid for the retrace version that made it.
