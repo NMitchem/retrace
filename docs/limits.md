@@ -166,6 +166,12 @@ checking too.
 A wrapper such as `cargo test --release` gets much less than a build without optimisation:
 
 - A line is often `near`, and a function can be one of the standard library.
+- A function of yours that the compiler put into another one (inlined) is named by its own name and line. Only one
+  name is given for the instruction: the functions it was put into get no frame in the backtrace, so a caller can
+  be missing from `bt`. In `--json`, `inlined_into` names the outermost of them, the function that holds the
+  instruction; any in between aren't named.
+- A constant is still said to be in the function that holds the instruction, not in one that was inlined into it.
+  In a test that can be the standard library's `FnOnce::call_once`.
 - `summary` can give a wrong address for the right side of an `assert_eq!` (`assert.right`), where the compiler
   built that side into the code.
 - A number that the program did have can be `a longer value`: after `let t = a + b; println!("{t}");

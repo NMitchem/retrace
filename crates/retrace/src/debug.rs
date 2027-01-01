@@ -109,10 +109,10 @@ pub enum Operand {
 
 /// What names a pc: a function and the offset into it, and the system library it is in when it is not in the program.
 #[derive(Debug, Default)]
-struct PcName {
-    function: Option<String>,
-    offset: Option<u64>,
-    library: Option<String>,
+pub(crate) struct PcName {
+    pub(crate) function: Option<String>,
+    pub(crate) offset: Option<u64>,
+    pub(crate) library: Option<String>,
 }
 
 impl PcName {
@@ -121,12 +121,22 @@ impl PcName {
     fn text(&self) -> String {
         let off = self.offset.unwrap_or(0);
         match (&self.function, &self.library) {
+            // A function that was put into another one: the instruction's offset is into that one.
+            (Some(f), None) if self.offset.is_none() => format!(" in {f}"),
             (Some(f), None) => format!(" in {f}+{off:#x}"),
             (Some(f), Some(l)) => format!(" in {f}+{off:#x} ({l})"),
             (None, Some(l)) => format!(" in {l}"),
             (None, None) => String::new(),
         }
     }
+}
+
+/// M70: what `bt`, `where`, `last-write` and `explain` say of one pc.
+pub(crate) struct Told {
+    pub(crate) name: PcName,
+    pub(crate) loc: Option<(String, u32)>,
+    /// Where `name` and `loc` are those of a function that was put into another one, the name of that one, whose symbol holds the instruction.
+    pub(crate) inlined_into: Option<String>,
 }
 
 /// Classify a `break`/`delete` operand. **Total — never fails**, because an unknown name is not a
@@ -658,6 +668,22 @@ impl Exec {
         }
     }
 
+    /// M70: the function and line of each pc in the cursor's epoch, which is that of `n`, and the note explaining an absence. In optimised code an
+    /// instruction of a function that was put into another one is told by the innermost such function of the program's own, and its line in it. Code
+    /// that is not optimised is told by its symbol.
+    pub(crate) fn told(&self, n: usize, pcs: &[u64]) -> (Vec<Told>, Option<String>) {
+        let none = (vec![Default::default(); pcs.len()], None);
+        let (found, note): (Vec<crate::source::Located>, _) = self.with_sources(|m| m.located(pcs)).unwrap_or(none);
+        let told = pcs.iter().zip(found).map(|(&pc, at)| {
+            let name = self.pc_name(n, pc);
+            match at.inlined.filter(|_| self.optimised(pc) != Some(false)) {
+                Some(f) => Told { inlined_into: name.function, name: PcName { function: Some(f.function), offset: None, library: None }, loc: Some((f.file, f.line)) },
+                None => Told { name, loc: at.line, inlined_into: None },
+            }
+        }).collect();
+        (told, note)
+    }
+
     /// M54 §3i: the index of the epoch a position that has consumed `n` landmarks is in.
     pub(crate) fn epoch_of(&self, n: usize) -> usize {
         self.epochs.iter().rposition(|(e, _)| e.first_event < n).unwrap_or(0)
@@ -1010,12 +1036,10 @@ impl Exec {
         };
         // Where each frame is looked up: its pc for frame 0, the call (pc - 4) for a return address.
         let probes: Vec<u64> = frames.iter().enumerate().map(|(i, f)| if i == 0 { f.pc } else { f.pc.saturating_sub(4) }).collect();
-        let (lines, note) = self.source_lines(&probes);
+        let (told, note) = self.told(n, &probes);
         let mut jf = Vec::new();
-        for (i, f) in frames.iter().enumerate() {
-            let mut name = self.pc_name(n, probes[i]);
+        for (i, (f, Told { mut name, loc, inlined_into })) in frames.iter().zip(told).enumerate() {
             name.offset = name.offset.map(|o| o + (f.pc - probes[i]));
-            let loc = lines.get(i).cloned().flatten();
             let mut text = format!("#{i} {:#x}{}", f.pc, name.text());
             if let Some((file, l)) = &loc { text += &format!(" at {file}:{l}"); }
             line(out, format_args!("{text}"))?;
@@ -1028,6 +1052,7 @@ impl Exec {
                 ("line", loc.as_ref().map_or(J::Null, |(_, l)| J::UInt(u64::from(*l)))),
             ];
             if let Some(lib) = name.library { fields.push(("library", J::Str(lib))); }
+            if let Some(of) = inlined_into { fields.push(("inlined_into", J::Str(of))); }
             jf.push(J::Obj(fields));
         }
         let mut v = vec![("frames", J::Arr(jf))];
@@ -1205,9 +1230,7 @@ impl Exec {
                 };
                 self.reseek(n, k)?;
                 self.phase = Phase::Watch;
-                let name = self.pc_name(n, pc);
-                let (lines, _) = self.source_lines(&[pc]);
-                let loc = lines.into_iter().next().flatten();
+                let Some(Told { name, loc, .. }) = self.told(n, &[pc]).0.pop() else { return Err(format!("last-write: nothing is told of {pc:#x}")) };
                 let mut text = format!("last write to {addr:#x} ({len} bytes): store at {pc:#x}{}", name.text());
                 let text_of = |s: &Option<String>| s.clone().map_or(J::Null, J::Str);
                 let here = J::Obj(vec![("function", text_of(&name.function)), ("library", text_of(&name.library)),
@@ -2662,15 +2685,16 @@ impl Exec {
         let Some(pc) = pc else {
             return (vec![("pc", J::Null), ("function", J::Null), ("offset", J::Null), ("file", J::Null), ("line", J::Null)], None);
         };
-        let name = self.pc_name(self.n, pc);
-        let (lines, note) = self.source_lines(&[pc]);
-        let (file, line) = match lines.into_iter().next().flatten() {
+        let (mut told, note) = self.told(self.n, &[pc]);
+        let Some(Told { name, loc, inlined_into }) = told.pop() else { return (Vec::new(), note) };
+        let (file, line) = match loc {
             Some((f, l)) => (J::Str(f), J::UInt(u64::from(l))),
             None => (J::Null, J::Null),
         };
         let mut v = vec![("pc", hex(pc)), ("function", name.function.map_or(J::Null, J::Str)),
                          ("offset", name.offset.map_or(J::Null, J::UInt)), ("file", file), ("line", line)];
         if let Some(lib) = name.library { v.push(("library", J::Str(lib))); }
+        if let Some(of) = inlined_into { v.push(("inlined_into", J::Str(of))); }
         (v, note)
     }
 
