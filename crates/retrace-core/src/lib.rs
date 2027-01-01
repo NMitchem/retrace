@@ -5357,11 +5357,12 @@ impl ReplaySession {
         if k > 0 && self.terminal_pending().is_some() {
             return Err(format!("window {} ends after 0 instruction(s); cannot step {k}", self.idx));
         }
-        for done in 0..k {
+        let mut done = 0;
+        while done < k {
             loop {
                 match self.b.step() {
                     Stop::Unsupported(u) => return Err(u.line()),
-                    Stop::Step => break,
+                    Stop::Step => { done += 1; done += self.b.run_steps(k - done); break; }
                     Stop::Other { esr } => match self.b.resolve_stage2(esr) {
                         Stage2::Resolved { .. } => continue,
                         // M49 F2 (Ruling T3-c): the guest is parked at its EL1 vector, as a stepped
@@ -5385,6 +5386,27 @@ impl ReplaySession {
         }
         Ok(())
     }
+
+    /// Retire up to `max` more instructions, as many calls of `step_insns(1)` would, and say how many: any number from 0 up, because it stops before
+    /// whatever needs a closer look, an instruction at one of `stops` included. What is armed stays armed, and a stop it makes is left for the step
+    /// that comes next. `stops` is for breakpoints that aren't armed.
+    ///
+    /// Only right after a step that retired (`Box_::run_steps`).
+    pub fn run_ahead(&mut self, stops: &[u64], max: u64) -> u64 {
+        if stops.contains(&self.b.pc()) || stops.len() > 6 { return 0; }
+        for (slot, &va) in stops.iter().enumerate() { self.b.arm_hw_breakpoint(slot, va); }
+        let ran = self.b.run_steps(max);
+        if !stops.is_empty() { self.b.clear_hw_breakpoints(); }
+        ran
+    }
+
+    /// `run_ahead` with no stops, with what each instruction found when it ran (`Box_::run_steps_logged`).
+    pub fn run_ahead_logged(&mut self, max: u64, log: &mut Vec<retrace_box::StepRegs>) -> u64 { self.b.run_steps_logged(max, log) }
+
+    /// Every step the slow way, to compare the two.
+    pub fn set_fast_steps_for_test(&mut self, on: bool) { self.b.set_fast_steps_for_test(on); }
+
+    pub fn miscount_fast_steps_for_test(&mut self) { self.b.miscount_fast_steps_for_test(); }
 
     /// M40: single-step one instruction with whatever watchpoints are armed, and REPORT a
     /// watchpoint stop rather than treating it as a fault. `step_insns` hands every `Stop::Other`
@@ -5474,7 +5496,7 @@ impl ReplaySession {
                 // M66 (D9): an instruction retrace cannot run ends the window of a recording that stopped at that
                 // wall, as a fault ends a crash's. A complete recording never reaches one: record ended at it.
                 Stop::Unsupported(_) => return Ok(n),
-                Stop::Step => n += 1,
+                Stop::Step => { n += 1; n += self.b.run_steps(u64::MAX); }
                 Stop::Other { esr } => match self.b.resolve_stage2(esr) {
                     Stage2::Resolved { .. } => continue,
                     // M49 F2 (Ruling T3-c): a converted fault ends the window as a stage-1 crash does.
