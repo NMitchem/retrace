@@ -63,15 +63,16 @@ test again to record them.
 
 ## What it costs
 
-Median of 5 runs with `tools/bench.py`, Apple M4 Pro, release build, macOS 27.2 (26B123), 2027-01-01:
+Median of 5 runs with `tools/bench.py` (the 30M-step loop: 7 runs, native and recorded in turn), Apple M4 Pro,
+release build, macOS 27.2 (26B123), 2027-01-01:
 
 | workload | native | record | replay | recorder RSS | trace |
 |---|---|---|---|---|---|
 | `/bin/echo hi` | 0.002 s | 0.029 s | 0.023 s | 79 MiB | 4 MiB |
 | `/bin/ls /usr/bin` | 0.005 s | 0.046 s | 0.037 s | 80 MiB | 5 MiB |
-| `jq` filtering a 5 MB JSON file | 0.082 s | 0.213 s | 0.156 s | 247 MiB | 16 MiB |
+| `jq` filtering a 5 MB JSON file | 0.082 s | 0.213 s | 0.156 s | 247 MiB | 11 or 16 MiB |
 | CPython `-c 'print(1)'` | 0.015 s | 0.092 s | 0.059 s | 134 MiB | 10 MiB |
-| CPython, a 30M-step loop | 0.954 s | 1.156 s | 1.116 s | 134 MiB | 10 MiB |
+| CPython, a 30M-step loop | 0.979 s | 1.134 s | 1.095 s | 134 MiB | 10 MiB |
 | node `-e 'console.log(1)'` | 0.051 s | 0.393 s | 0.226 s | 530 MiB | 115 MiB |
 
 Building the VM and paging in the shared cache costs about 0.03 s at startup for a program such as `echo`, 0.08 s
@@ -79,5 +80,5 @@ for CPython and 0.34 s for node (record minus native). After that, computation r
 because the program executes directly on the CPU. The slow case is a system call that moves a lot of memory:
 retrace diffs each one and stores it in the trace.
 
-Run the arithmetic on the CPython loop: 0.954 s native, 1.156 s recorded. Of the 0.202 s between them, 0.077 s is
-startup and 0.125 s is loop, about 13% on top of native.
+Run the arithmetic on the CPython loop: 0.979 s native, 1.134 s recorded. Of the 0.155 s between them, 0.077 s is
+startup and 0.078 s is loop, about 8% on top of native.
