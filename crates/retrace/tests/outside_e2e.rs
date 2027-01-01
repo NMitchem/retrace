@@ -615,7 +615,7 @@ fn a_wake_after_the_last_event_diverges() {
     let t = rewrite(&trace, "tail", |ev| {
         let w = ev.iter().rev().find(|e| matches!(e, Event::OutsideWake(_))).cloned().expect("a wake");
         // The recording ends in the final snapshot (which a replay compares memory against), after the Exit: the wake goes after both.
-        assert!(matches!(ev.last(), Some(Event::Snapshot { .. })), "the recording ends in its final snapshot");
+        assert!(matches!(ev.last(), Some(Event::FinalMemory { .. })), "the recording ends in its final snapshot");
         ev.push(w);
     });
     assert_diverges(&t, "the recording has an outside wake after event ");

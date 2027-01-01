@@ -116,10 +116,27 @@ pub fn closing_line(o: &Outcome) -> Option<String> {
     }
 }
 
-/// The closing line's place for a crash at `pc`, from the final snapshot record appends after it.
-fn crash_site_of(final_snap: &Event, pc: u64, shared_region_end: u64) -> String {
-    match final_snap {
-        Event::Snapshot { mem, .. } => symbols::crash_site(mem, pc, shared_region_end),
+/// The last two records of a run that ended: how, and the memory it left. A recorder that is killed between them leaves a recording without its
+/// final memory (`childrec.rs`, `Shape::Cut`).
+fn append_ending(w: &mut Writer, ending: &Event, memory: &Event) -> Result<(), String> {
+    w.append(ending).map_err(|e| format!("append the ending: {e}"))?;
+    hold_ending();
+    w.append(memory).map_err(|e| format!("append final memory: {e}"))
+}
+
+/// Test seam, debug builds only: `RETRACE_DEBUG_HOLD_ENDING=<milliseconds>` waits between the two, so that a kill can be made to land there.
+#[cfg(debug_assertions)]
+fn hold_ending() {
+    let ms = std::env::var("RETRACE_DEBUG_HOLD_ENDING").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    std::thread::sleep(std::time::Duration::from_millis(ms));
+}
+#[cfg(not(debug_assertions))]
+fn hold_ending() {}
+
+/// The closing line's place for a crash at `pc`, from the memory the program left.
+fn crash_site_of(b: &Box_, pc: u64) -> String {
+    match b.snapshot() {
+        Event::Snapshot { mem, .. } => symbols::crash_site(&mem, pc, b.shared_region_end()),
         _ => String::new(),
     }
 }
@@ -231,7 +248,7 @@ fn take_pending_delivery(b: &mut Box_, tid: usize) -> Option<(u64, u64)> {
             retrace_arch::DefaultAction::Ignore => None,
             // UNMODELLED, and loud about it rather than silently dropped. A signal whose default
             // action is Terminate, pended while masked and then unblocked, must KILL the process
-            // here — which means appending `Event::Signal` plus the final full-memory snapshot and
+            // here — which means appending `Event::Signal` plus the final memory and
             // breaking the record loop, and the matching terminal mirror on the replay side, i.e.
             // the shape record's terminal raise arm already has. That is a real piece of work, not
             // a line, and no guest reaches it (nothing in dyld/libSystem startup raises a signal;
@@ -499,14 +516,13 @@ fn record_raise(w: &mut Writer, b: &mut Box_, count: &mut usize, r: &RecordRaise
             *count += 1;
             Ok(None)
         }
-        // TERMINAL: the event, then the final full-memory snapshot. `thread` is the RAISING thread
+        // TERMINAL: the event, then the final memory. `thread` is the RAISING thread
         // (`Event::Signal`'s format doc), not `target`.
         K::Terminate => {
             let pc = b.position();
-            let final_snap = b.snapshot();
+            let final_memory = b.final_memory();
             b.shared_end()?;
-            w.append(&Event::Signal { sig, pc, thread }).map_err(|e| format!("append signal: {e}"))?;
-            w.append(&final_snap).map_err(|e| format!("append final snapshot: {e}"))?;
+            append_ending(w, &Event::Signal { sig, pc, thread }, &final_memory)?;
             *count += 2;
             Ok(Some(Outcome::Signal { sig }))
         }
@@ -686,20 +702,19 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
         }
         match stop {
             Stop::Syscall { num, args } if num == SYS_EXIT => {
-                let final_snap = b.snapshot();          // final-memory landmark
+                let final_memory = b.final_memory();          // final-memory landmark
                 // M17: the clean-exit path only — see `assert_no_stranded_signals`. The crash path
                 // deliberately does not call this: a guest already dying must be diagnosed by its
                 // crash, not by a secondary guard firing on top of it.
                 b.assert_no_stranded_signals();
                 b.shared_end()?;
-                w.append(&Event::Exit { code: args[0], thread }).map_err(|e| format!("append exit: {e}"))?; count += 1;
-                w.append(&final_snap).map_err(|e| format!("append final snapshot: {e}"))?; count += 1;
+                append_ending(&mut w, &Event::Exit { code: args[0], thread }, &final_memory)?; count += 2;
                 outcome = Outcome::Exit { code: args[0] };
                 break;
             }
             // M6: a stage-1 guest fault ends the recording as a CRASH — a successful recording
             // (mirror: replay's crash verify in advance()). Same terminal shape as exit:
-            // Event::Crash, then the final full-memory snapshot.
+            // Event::Crash, then the final memory.
             //
             // M12: unless the guest installed a handler for the signal that fault maps to, in which
             // case it is DELIVERED instead. The disposition check comes FIRST. Before M12 this arm
@@ -743,11 +758,10 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                     }
                     FaultAction::Crash { sig } => sig,
                 };
-                let final_snap = b.snapshot();
-                let site = crash_site_of(&final_snap, pc, b.shared_region_end());
+                let final_memory = b.final_memory();
+                let site = crash_site_of(&b, pc);
                 b.shared_end()?;
-                w.append(&Event::Crash { pc, esr, far, sig, thread }).map_err(|e| format!("append crash: {e}"))?; count += 1;
-                w.append(&final_snap).map_err(|e| format!("append final snapshot: {e}"))?; count += 1;
+                append_ending(&mut w, &Event::Crash { pc, esr, far, sig, thread }, &final_memory)?; count += 2;
                 outcome = Outcome::Crash { pc, esr, far, sig, site };
                 break;
             }
@@ -1723,14 +1737,12 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                     deliver one to a waiting program yet", retrace_arch::syscall_display(num)))),
             // M51 §3g (R10): abort_with_payload ends the process with SIGABRT (t0 M4: 134), and dyld
             // ends a launch that cannot load a dylib through it. Recorded as the terminal a raised
-            // SIGABRT is: Event::Signal with the caller as `thread`, then the final snapshot.
+            // SIGABRT is: Event::Signal with the caller as `thread`, then the final memory.
             Stop::Syscall { num, .. } if num == retrace_arch::SYS_ABORT_WITH_PAYLOAD => {
                 let pc = b.position();
-                let final_snap = b.snapshot();
+                let final_memory = b.final_memory();
                 b.shared_end()?;
-                w.append(&Event::Signal { sig: retrace_arch::SIGABRT, pc, thread })
-                    .map_err(|e| format!("append signal: {e}"))?; count += 1;
-                w.append(&final_snap).map_err(|e| format!("append final snapshot: {e}"))?; count += 1;
+                append_ending(&mut w, &Event::Signal { sig: retrace_arch::SIGABRT, pc, thread }, &final_memory)?; count += 2;
                 outcome = Outcome::Signal { sig: retrace_arch::SIGABRT };
                 break;
             }
@@ -2208,15 +2220,13 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 if let Some(t) = txn.take() { t.commit(); }
                 if let Some(sig) = b.take_exec_release().map_err(|u| u.marked())? {
                     assert_eq!(Some(sig), release, "exec: the release the check computed is the one taken");
-                    // TERMINAL, as a raised fatal signal is: the event, the final snapshot, break. The pc is the
+                    // TERMINAL, as a raised fatal signal is: the event, the final memory, break. The pc is the
                     // new image's entry and the thread tag its only thread's.
                     let pc = b.position();
-                    let final_snap = b.snapshot();
+                    let final_memory = b.final_memory();
                     let nthread = b.threads().current() as u32;
                     b.shared_end()?;
-                    w.append(&Event::Signal { sig, pc, thread: nthread })
-                        .map_err(|e| format!("append signal: {e}"))?; count += 1;
-                    w.append(&final_snap).map_err(|e| format!("append final snapshot: {e}"))?; count += 1;
+                    append_ending(&mut w, &Event::Signal { sig, pc, thread: nthread }, &final_memory)?; count += 2;
                     outcome = Outcome::Signal { sig };
                     break;
                 }
@@ -2855,7 +2865,7 @@ impl ReplaySession {
         }
     }
 
-    /// M51 §3g (C5): consume a terminal `Event::Signal` and the final snapshot, and end the replay.
+    /// M51 §3g (C5): consume a terminal `Event::Signal` and the final memory, and end the replay.
     /// The kill mirror's fatal raise and the `abort_with_payload` arm both end here, so this holds
     /// that landmark's `verify_thread`, and the call-site count stays seven.
     fn signal_terminal(&mut self, sig: u64, pc: u64) -> Result<Advance, Divergence> {
@@ -2871,20 +2881,22 @@ impl ReplaySession {
                 // whole process, and the event pins down where it stopped. Placed after the sig/pc
                 // compare so a genuine divergence reports as itself.
                 self.verify_thread(rthread, pc)?;
-                match self.events.get(self.idx + 1) {
-                    Some(Event::Snapshot { mem: final_mem, .. }) => {
-                        if let Some(d) = self.b.diff_memory(final_mem) {
-                            return Err(Divergence { landmark: self.idx + 1, pc, detail: d });
-                        }
-                        Ok(Advance::Exited(replay_report(&mut self.console, &self.b, Outcome::Signal { sig: rsig })))
-                    }
-                    other => Err(Divergence { landmark: self.idx + 1, pc,
-                        detail: format!("expected final memory Snapshot after Signal, got {other:?}") }),
-                }
+                self.check_final_memory("Signal", pc)?;
+                Ok(Advance::Exited(replay_report(&mut self.console, &self.b, Outcome::Signal { sig: rsig })))
             }
             other => Err(Divergence { landmark: self.idx, pc,
                 detail: format!("expected recorded Signal, got {other:?} (live: sig={sig})") }),
         }
+    }
+
+    /// The end of a run, `end` in the recording: the program's memory is what the recording ended with. One made before 0x001a holds all of it.
+    fn check_final_memory(&self, end: &str, pc: u64) -> Result<(), Divergence> {
+        let detail = match self.events.get(self.idx + 1) {
+            Some(Event::FinalMemory { mem, .. }) => self.b.diff_digests(mem),
+            Some(Event::Snapshot { mem, .. }) => self.b.diff_memory(mem),
+            other => Some(format!("expected the final memory after {end}, got {other:?}")),
+        };
+        detail.map_or(Ok(()), |detail| Err(Divergence { landmark: self.idx + 1, pc, detail }))
     }
 
     /// M55 §3f: the post-classification handling of a raise, on replay: the mirror of `record_raise`, shared by
@@ -3286,17 +3298,9 @@ impl ReplaySession {
                                 // agree; it has to be caught by a guard, and the guard has to exist
                                 // on both sides. Placed AFTER verify_thread for the usual reason.
                                 self.b.assert_no_stranded_signals();
-                                match self.events.get(self.idx + 1) {
-                                    Some(Event::Snapshot { mem: final_mem, .. }) => {
-                                        if let Some(d) = self.b.diff_memory(final_mem) {
-                                            return Err(Divergence { landmark: self.idx + 1, pc, detail: d });
-                                        }
-                                        return Ok(Advance::Exited(replay_report(&mut self.console, &self.b,
-                                            Outcome::Exit { code: *code })));
-                                    }
-                                    other => return Err(Divergence { landmark: self.idx + 1, pc,
-                                        detail: format!("expected final memory Snapshot, got {other:?}") }),
-                                }
+                                self.check_final_memory("Exit", pc)?;
+                                return Ok(Advance::Exited(replay_report(&mut self.console, &self.b,
+                                    Outcome::Exit { code: *code })));
                             }
                             other => return Err(Divergence { landmark: self.idx, pc,
                                 detail: format!("expected recorded Exit, got {other:?}") }),
@@ -5076,18 +5080,10 @@ impl ReplaySession {
                             // reason: a genuine crash mismatch should be reported as itself, not
                             // masked by the thread mismatch it caused.
                             self.verify_thread(*rthread, pc)?;
-                            match self.events.get(self.idx + 1) {
-                                Some(Event::Snapshot { mem: final_mem, .. }) => {
-                                    if let Some(d) = self.b.diff_memory(final_mem) {
-                                        return Err(Divergence { landmark: self.idx + 1, pc, detail: d });
-                                    }
-                                    let site = symbols::crash_site(final_mem, pc, self.b.shared_region_end());
-                                    return Ok(Advance::Exited(replay_report(&mut self.console, &self.b,
-                                        Outcome::Crash { pc, esr, far, sig, site })));
-                                }
-                                other => return Err(Divergence { landmark: self.idx + 1, pc,
-                                    detail: format!("expected final memory Snapshot after Crash, got {other:?}") }),
-                            }
+                            self.check_final_memory("Crash", pc)?;
+                            let site = crash_site_of(&self.b, pc);
+                            return Ok(Advance::Exited(replay_report(&mut self.console, &self.b,
+                                Outcome::Crash { pc, esr, far, sig, site })));
                         }
                         other => return Err(Divergence { landmark: self.idx, pc,
                             detail: format!("expected recorded Crash, got {other:?} (live fault: pc={pc:#x} far={far:#x})") }),

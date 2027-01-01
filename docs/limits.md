@@ -351,11 +351,12 @@ retrace doesn't model (a workloop, a workqueue opcode).
 **A recording holds the program's environment.** A recording you share shares it. Run retrace under `env -i` to
 pass only what the program needs.
 
-**Traces are big:** tens of MiB to over a GiB, uncompressed. Each `ledger` recording in the guide is tens of MiB,
-and node's `console.log(1)` is about 505 MiB, because retrace backs V8's address-space reservations in full.
+**Recordings take space:** about 5 MiB for a small test, such as the guide's `ledger`, and 115 MiB for node's
+`console.log(1)`, which maps its own large binary. They aren't compressed. A recording holds every byte the program
+read, so one that reads 1 GB of files is about that long.
 `retrace test` keeps the newest 8 failing recordings per directory, and older ones only while the total stays under
 4 GiB. It never deletes one under 10 minutes old, or the one just kept, so a directory can exceed 4 GiB. Delete them
-when you're done. The format isn't stable: recordings from the format before this one still replay, and older ones are
+when you're done. The format isn't stable. Recordings of 0.5.0 and later still replay, and older ones are
 rejected.
 
 **`retrace debug` works in addresses, functions, files and lines.** It reads globals by name for `last-write`

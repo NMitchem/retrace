@@ -10,5 +10,5 @@ fn recording_fileio_emits_fixture_and_logs_writes() {
         retrace_trace::Event::Syscall { num, writes, .. } if *num == 3 && !writes.is_empty())));
     // Trace ends Exit then a final Snapshot landmark.
     assert!(matches!(events[events.len()-2], retrace_trace::Event::Exit { .. }));
-    assert!(matches!(events.last(), Some(retrace_trace::Event::Snapshot { .. })));
+    assert!(matches!(events.last(), Some(retrace_trace::Event::FinalMemory { .. })));
 }

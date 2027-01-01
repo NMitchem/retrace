@@ -946,9 +946,10 @@ fn explain_names_the_line_of_a_server_that_was_left_running() {
     remove_fixture_copy(&src);
 }
 
-/// `examples/orders` made a server that handles one request and ends with 200 MiB still allocated, then does `ending`; its
+/// `examples/orders` made a server that handles one request and then does `ending`; its
 /// test, which keeps the guard that kills the server, fails once the server's recording holds the record of tag
-/// `tag_of_ending` (`Event::Exit` is 2, `Event::Crash` 3), so the kill lands while the final snapshot is written. The copy,
+/// `tag_of_ending` (`Event::Exit` is 2, `Event::Crash` 3), so the kill lands before the final memory is written: the server's recorder waits 3 s there, as its
+/// environment is the one the test gives the server. The copy,
 /// and its test binary.
 fn oneshot_orders(cargo: &str, tag: &str, ending: &str, tag_of_ending: u32) -> (PathBuf, String) {
     let src = copy_fixture(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/orders/Cargo.toml"), tag);
@@ -960,7 +961,8 @@ fn oneshot_orders(cargo: &str, tag: &str, ending: &str, tag_of_ending: u32) -> (
     };
     edit("src/main.rs", "        handle(stream?)?;\n", "        handle(stream?)?;\n        break;\n");
     edit("src/main.rs", "    }\n    Ok(())\n}",
-        &format!("    }}\n    std::mem::forget(std::hint::black_box(vec![7u8; 200 << 20]));\n{ending}    Ok(())\n}}"));
+        &format!("    }}\n{ending}    Ok(())\n}}"));
+    edit("tests/orders.rs", "command.stdout(Stdio::piped())", "command.env(\"RETRACE_DEBUG_HOLD_ENDING\", \"3000\").stdout(Stdio::piped())");
     edit("tests/orders.rs", "    let status: u16", r#"    if let Some(dir) = std::env::var_os("ORDERS_WAIT_DIR") {
         let name = format!(".child-{}.retrace.partial", server.0.id());
         let mut at = 0;
@@ -989,7 +991,8 @@ fn has_ending(path: &std::path::Path, at: &mut u64) -> bool {
         f.seek(SeekFrom::Start(*at)).unwrap();
         f.read_exact(&mut head).unwrap();
         if u32::from_le_bytes(head[12..].try_into().unwrap()) == ENDING { return true; }
-        let body = u64::from_le_bytes(head[..8].try_into().unwrap());
+        // The top bit marks a packed record (`retrace-trace`).
+        let body = u64::from_le_bytes(head[..8].try_into().unwrap()) & !(1 << 63);
         if body > len - *at - 12 { break; }
         *at += 12 + body;
     }
@@ -1006,10 +1009,11 @@ fn has_ending(path: &std::path::Path, at: &mut u64) -> bool {
 }
 
 /// A server that exits by itself after one request, and a test whose guard kills it a moment later: the kill lands
-/// while the server's recorder is writing its final snapshot. What it had written up to its ending is kept, reads as
-/// killed by the test, and `explain` names the server's line. The window is held by the recording itself: the server
-/// ends with 200 MiB still allocated, and the test fails once that recording has its `Exit` record.
+/// before the server's recorder has written its final memory. What it had written up to its ending is kept, reads as
+/// killed by the test, and `explain` names the server's line. The window is held open (`oneshot_orders`), and the test fails once that
+/// recording has its `Exit` record.
 #[test]
+#[cfg_attr(not(debug_assertions), ignore = "RETRACE_DEBUG_HOLD_ENDING is a debug-build seam, so without it the kill comes too late")]
 fn a_server_killed_while_it_writes_its_end_keeps_its_recording() {
     let name = "a_server_killed_while_it_writes_its_end_keeps_its_recording";
     let Some(cargo) = cargo_path() else { util::announce(&format!("SKIPPED {name}: cargo did not run. This gate did NOT run.")); return };
@@ -1031,7 +1035,7 @@ fn a_server_killed_while_it_writes_its_end_keeps_its_recording() {
     let (events, _) = retrace_trace::Reader::open_checked(&child).unwrap();
     assert!(!events.iter().any(|e| matches!(e, retrace_trace::Event::Exit { .. })), "its ending is cut off");
     let v = summary_json(&child);
-    assert_eq!(v["ended"]["kind"], "killed", "the kill landed in the final snapshot: {v}");
+    assert_eq!(v["ended"]["kind"], "killed", "the kill landed before the final memory: {v}");
     let listed = summary_json(&parent);
     assert!(listed["children"][0]["ended"].as_str().unwrap().starts_with("killed by the program that started it"), "{listed}");
     let replayed = replay(&child);
@@ -1046,6 +1050,7 @@ fn a_server_killed_while_it_writes_its_end_keeps_its_recording() {
 /// that crash down: the crash is not cut out of the recording to make a kill of it. The run is not kept, and the line says
 /// what the server did.
 #[test]
+#[cfg_attr(not(debug_assertions), ignore = "RETRACE_DEBUG_HOLD_ENDING is a debug-build seam, so without it the kill comes too late")]
 fn a_server_killed_while_its_crash_is_recorded_is_not_called_killed_by_the_test() {
     let name = "a_server_killed_while_its_crash_is_recorded_is_not_called_killed_by_the_test";
     let Some(cargo) = cargo_path() else { util::announce(&format!("SKIPPED {name}: cargo did not run. This gate did NOT run.")); return };

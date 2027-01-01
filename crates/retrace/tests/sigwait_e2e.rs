@@ -105,7 +105,7 @@ fn a_terminating_signal_to_a_joining_main_ends_the_process() {
     let (rec, _) = (util::run_bounded(retrace_guest::SIGBLOCKED_DYN, &["term"], &[], BOUND), ());
     assert_eq!(rec.code, Some(143), "native dies of SIGTERM");
     let ev = events(&trace);
-    let last_landmark = ev.iter().rev().find(|e| !matches!(e, Event::Snapshot { .. })).unwrap();
+    let last_landmark = ev.iter().rev().find(|e| !e.is_memory()).unwrap();
     assert!(matches!(last_landmark, Event::Signal { sig: 15, .. }), "the last landmark is the terminal: {last_landmark:?}");
 }
 
@@ -150,7 +150,7 @@ fn a_default_sigpipe_ends_the_process_with_141() {
     let native = util::run_bounded(retrace_guest::SIGBLOCKED_DYN, &["pipedfl"], &[], BOUND);
     assert_eq!(native.code, Some(141), "native dies of SIGPIPE");
     let ev = events(&trace);
-    let last = ev.iter().rev().find(|e| !matches!(e, Event::Snapshot { .. })).unwrap();
+    let last = ev.iter().rev().find(|e| !e.is_memory()).unwrap();
     assert!(matches!(last, Event::Signal { sig: 13, thread, .. } if *thread != 0), "the terminal is SIGPIPE, tagged with the writer: {last:?}");
 }
 

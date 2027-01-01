@@ -2022,7 +2022,7 @@ fn a_line_that_only_moved_a_number_cut_nothing_of_it() {
             assert!(a.text().contains("could not follow it further: 93 may have been a number of its own in a longer value"), "{}", a.text());
         }
         // Without optimisation nothing cuts the number before it is doubled: the register has 605, and the program calculates with 44.
-        assert!(!a.text().contains("605"), "{build}: {}", a.text());
+        assert!(!a.has_number("605"), "{build}: {}", a.text());
         assert!(build != "debug" || !a.text().contains("computed from 300"), "{}", a.text());
         if build == "debug" { assert_eq!(a.line_said("93 was computed from 44, the low byte of 300, at "), marker_line(CUTS, "TWICELOW"), "{}", a.text()); }
     }

@@ -9,7 +9,12 @@ traps out to retrace.
 While recording, retrace forwards each system call to the real macOS kernel, diffs the guest memory the kernel
 could have written, and appends the result to the trace. Replay starts from the opening snapshot and runs the same
 instructions, but it never executes a system call. It checks each one against the recording, applies the recorded
-writes and return values, and compares the final memory byte for byte. The first mismatch stops it, loudly.
+writes and return values, and at the end compares all of the program's memory with what the recording ended with. The
+first mismatch stops it, loudly.
+
+A recording keeps a checksum (half a SHA-256) of each 4 KiB of that final memory and not the memory itself, which replay
+makes again. A page that the recording already holds, from a file the program mapped twice for example, is not written
+a second time.
 
 Anything that could differ between runs is regenerated the same way on both sides instead of recorded. The shared
 cache is paged in from disk and re-signed with fixed keys. The clock is synthetic: it advances with the program's
@@ -58,21 +63,22 @@ test again to record them.
 
 ## What it costs
 
-Median of 5 runs with `tools/bench.py`, Apple M4 Pro, release build, macOS 27.2 (26B123), 2026-12-26:
+Median of 5 runs with `tools/bench.py` (the 30M-step loop: 7 runs, native and recorded in turn), Apple M4 Pro,
+release build, macOS 27.2 (26B123), 2027-01-01:
 
 | workload | native | record | replay | recorder RSS | trace |
 |---|---|---|---|---|---|
-| `/bin/echo hi` | 0.002 s | 0.048 s | 0.056 s | 136 MiB | 41 MiB |
-| `/bin/ls /usr/bin` | 0.005 s | 0.064 s | 0.069 s | 138 MiB | 41 MiB |
-| `jq` filtering a 5 MB JSON file | 0.081 s | 0.247 s | 0.239 s | 478 MiB | 130 MiB |
-| CPython `-c 'print(1)'` | 0.014 s | 0.122 s | 0.124 s | 236 MiB | 82 MiB |
-| CPython, a 30M-step loop | 0.965 s | 1.169 s | 1.159 s | 238 MiB | 82 MiB |
-| node `-e 'console.log(1)'` | 0.048 s | 0.488 s | 0.533 s | 755 MiB | 505 MiB |
+| `/bin/echo hi` | 0.002 s | 0.029 s | 0.023 s | 79 MiB | 4 MiB |
+| `/bin/ls /usr/bin` | 0.005 s | 0.046 s | 0.037 s | 80 MiB | 5 MiB |
+| `jq` filtering a 5 MB JSON file | 0.082 s | 0.213 s | 0.156 s | 247 MiB | 11 or 16 MiB |
+| CPython `-c 'print(1)'` | 0.015 s | 0.092 s | 0.059 s | 134 MiB | 10 MiB |
+| CPython, a 30M-step loop | 0.979 s | 1.134 s | 1.095 s | 134 MiB | 10 MiB |
+| node `-e 'console.log(1)'` | 0.051 s | 0.393 s | 0.226 s | 530 MiB | 115 MiB |
 
-Building the VM and paging in the shared cache costs about 0.05 s at startup for a program such as `echo`, 0.11 s
-for CPython and 0.44 s for node (record minus native). After that, computation runs within about 10% of native,
+Building the VM and paging in the shared cache costs about 0.03 s at startup for a program such as `echo`, 0.08 s
+for CPython and 0.34 s for node (record minus native). After that, computation runs within about 10% of native,
 because the program executes directly on the CPU. The slow case is a system call that moves a lot of memory:
 retrace diffs each one and stores it in the trace.
 
-Run the arithmetic on the CPython loop: 0.965 s native, 1.169 s recorded. Of the 0.204 s between them, 0.108 s is
-startup and 0.096 s is loop, about 10% on top of native.
+Run the arithmetic on the CPython loop: 0.979 s native, 1.134 s recorded. Of the 0.155 s between them, 0.077 s is
+startup and 0.078 s is loop, about 8% on top of native.

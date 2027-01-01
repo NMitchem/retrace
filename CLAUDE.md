@@ -54,7 +54,8 @@ programs it runs can have many threads).
 - `hv-sys`: bindgen bindings for Hypervisor.framework, and thin wrappers (`Vm`, `Vcpu`, registers).
 - `retrace-arch`: arm64 and macOS facts with no dependencies: syscall numbers and argument kinds, exception
   decoding, PAC instruction decoding, Mach-O constants, and the wall type.
-- `retrace-trace`: the trace format: `Event`, `Writer` and `Reader`, a versioned header and a CRC per record.
+- `retrace-trace`: the trace format: `Event`, `Writer` and `Reader`, a versioned header and a CRC per record. A page
+  the file already holds is written as a reference to it (`pages.rs`); `Reader::kinds` reads the headers alone.
 - `retrace-guest`: the Mach-O loader, and the test programs (assembly, C, C++, Rust, Swift, Python, node) that
   its `build.rs` compiles.
 - `retrace-box`: the VM. Guest memory and page tables, PAC, the vCPU loop (`Box_::run`), syscall forwarding with

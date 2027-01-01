@@ -55,7 +55,7 @@ fn a_faulting_rust_guest_runs_its_own_handler_and_records_its_death() {
     let ti = events.iter().position(|e| matches!(e, Event::Crash { .. }))
         .expect("the re-fault must terminate the guest");
     assert!(ti > si, "the terminal crash follows the sigreturn");
-    assert!(matches!(events.last(), Some(Event::Snapshot { .. })),
+    assert!(matches!(events.last(), Some(Event::FinalMemory { .. })),
         "terminal events are followed by the final full-memory snapshot");
 
     // (4) the store re-executed rather than being skipped.

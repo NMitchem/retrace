@@ -8,6 +8,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use crate::json::J;
+use retrace_trace::Kind;
 
 /// `{pid}` in a path the parent passed, replaced by this recorder's own pid. The parent cannot know the pid of
 /// the process it is starting, so it passes the literal and each child recorder substitutes before it opens
@@ -179,75 +180,43 @@ pub enum Shape {
     Empty,
     /// Records, and no ending.
     Open,
-    /// An ending without the final snapshot after it.
+    /// An ending without the final memory after it.
     Cut,
-    /// An ending and its snapshot.
+    /// An ending and the final memory.
     Whole,
 }
 
 pub fn shape(trace: &Path) -> Shape { records(trace).map_or(Shape::Empty, |r| r.0) }
 
-/// Cut a trace with an `Exit` and no final snapshot back to just before the `Exit`: what is left is a sound recording
+/// Cut a trace with an `Exit` and no final memory back to just before the `Exit`: what is left is a sound recording
 /// without an ending. A crash or a fatal signal is never cut out: it is what the user needs to hear of.
 fn cut_back(trace: &Path) {
-    let Ok((Shape::Cut, Some((at, EXIT)))) = records(trace) else { return };
+    let Ok((Shape::Cut, Some((at, Kind::Exit)))) = records(trace) else { return };
     if let Err(e) = std::fs::OpenOptions::new().write(true).open(trace).and_then(|f| f.set_len(at)) {
         note(&format!("cannot cut {}: {e}", trace.display()));
     }
 }
 
-/// The variant tags an event's bytes begin with (bincode, `retrace_trace::Event`'s order), pinned against the writer's
-/// own by `a_traces_shape_is_read_from_its_records`.
-const SNAPSHOT: u32 = 0;
-const EXIT: u32 = 2;
-const CRASH: u32 = 3;
-const SIGNAL: u32 = 4;
-const ENDINGS: [u32; 3] = [EXIT, CRASH, SIGNAL];
-
-/// `shape`, reading each record's header and tag and passing over its body: a final snapshot is all of the program's
-/// memory. A record the file does not hold whole is not one, as `Reader` drops it. With it, where the first ending's
-/// record begins, and that record's tag.
-fn records(trace: &Path) -> std::io::Result<(Shape, Option<(u64, u32)>)> {
-    use std::io::Read;
-    let mut f = std::io::BufReader::new(std::fs::File::open(trace)?);
-    let len = f.get_ref().metadata()?.len();
-    // The magic, then the host record: a `u32` length, a CRC and the body.
-    let mut head = [0u8; 12];
-    f.read_exact(&mut head)?;
-    if head[..4] != retrace_trace::TRACE_MAGIC { return Ok((Shape::Empty, None)); }
-    let mut at = 12 + u64::from(u32::from_le_bytes([head[4], head[5], head[6], head[7]]));
-    // Where the reader is, so that moving on stays within its buffer.
-    let mut pos = 12;
-    let (mut last, mut ending) = (None, None);
-    loop {
-        // An event: a `u64` length, a CRC and the body.
-        let mut record = [0u8; 16];
-        if at + 16 > len { break; }
-        f.seek_relative(at as i64 - pos as i64)?;
-        f.read_exact(&mut record)?;
-        pos = at + 16;
-        let body = u64::from_le_bytes(record[..8].try_into().expect("8 bytes"));
-        if body < 4 || body > len - at - retrace_trace::FRAME_HEADER_LEN as u64 { break; }
-        let tag = u32::from_le_bytes(record[12..].try_into().expect("4 bytes"));
-        if ending.is_none() && ENDINGS.contains(&tag) { ending = Some((at, tag)); }
-        last = Some(tag);
-        at += retrace_trace::FRAME_HEADER_LEN as u64 + body;
-    }
-    let shape = match last {
+/// `shape`, from the records' headers alone. A record the file does not hold whole is not one, as `Reader` drops it. With it, where the first
+/// ending's record begins, and what it is.
+fn records(trace: &Path) -> std::io::Result<(Shape, Option<(u64, Kind)>)> {
+    let kinds = retrace_trace::Reader::kinds(trace)?;
+    let ending = kinds.iter().find(|(_, k)| matches!(k, Kind::Exit | Kind::Crash | Kind::Signal)).copied();
+    let shape = match kinds.last() {
         None => Shape::Empty,
         Some(_) if ending.is_none() => Shape::Open,
-        Some(SNAPSHOT) => Shape::Whole,
+        Some((_, Kind::FinalMemory)) => Shape::Whole,
         Some(_) => Shape::Cut,
     };
     Ok((shape, ending))
 }
 
-/// Why a child its program killed, whose recording has a crash or a fatal signal and no final snapshot, is not kept.
+/// Why a child its program killed, whose recording has a crash or a fatal signal and no final memory, is not kept.
 fn cut_reason(trace: &Path) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
-    let Ok((_, Some((at, tag)))) = records(trace) else { return None };
+    let Ok((_, Some((at, kind)))) = records(trace) else { return None };
     // The signal's number in the event's bytes: after the tag, and in a crash after `pc`, `esr` and `far` too.
-    let (what, before) = match tag { CRASH => ("crash", 4 + 3 * 8), SIGNAL => ("fatal signal", 4), _ => return None };
+    let (what, before) = match kind { Kind::Crash => ("crash", 4 + 3 * 8), Kind::Signal => ("fatal signal", 4), _ => return None };
     let mut f = std::fs::File::open(trace).ok()?;
     f.seek(SeekFrom::Start(at + retrace_trace::FRAME_HEADER_LEN as u64 + before)).ok()?;
     let mut sig = [0; 8];
@@ -271,7 +240,7 @@ const STILL_RUNNING_AT_STOP: &str = "it was still running when the recording of 
 /// The reason of a child whose only fault is below it: a program it started, or one below that, was still running.
 const STILL_BELOW: &str = "a child process of it was still running";
 const NOT_BELOW: &str = "a child process of it was not fully recorded";
-const CUT_OFF: &str = "its recording was cut off before its final snapshot";
+const CUT_OFF: &str = "its recording was cut off before its final memory";
 /// How long a killed recorder that is still writing its end is given to be gone.
 const DYING: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -371,7 +340,7 @@ fn remove(f: &Path) {
 
 /// At a recording's end (R2, R3): read each child's status and remove the status files; a child whose status is
 /// a wall, a stall, an incomplete recording, missing or unreadable, or that itself reports a child not fully
-/// recorded, or whose trace has an ending without its final snapshot, is a `Gap`. A child the program killed (M66, D9)
+/// recorded, or whose trace has an ending without its final memory, is a `Gap`. A child the program killed (M66, D9)
 /// whose recorder left no status is no gap: its recording ends where the signal tore it, and is kept like any other (one
 /// torn in the snapshot after its exit, cut back to before the exit). So,
 /// at the end of a run of `retrace test`, is a child that is still running: the runner ends it, and its recording ends
@@ -406,7 +375,7 @@ pub fn finish_children(out: &Path, children: &[retrace_core::RecordedChild], end
                 hold(pid, &trace, &status, end.runner, || !in_our_group(pid));
                 under |= status_at(&status).1.as_ref().and_then(not_whole).is_some_and(|r| !only_still_running(&r));
                 if !in_our_group(pid) && shape(&trace) == Shape::Cut {
-                    // Below a server left running, one it killed (or that died) in its final snapshot costs the run
+                    // Below a server left running, one it killed (or that died) in its final memory costs the run
                     // nothing: an exit is cut back, and a crash's file is not one the runner keeps.
                     if !ends_with_the_run {
                         under = true;
@@ -435,12 +404,12 @@ pub fn finish_children(out: &Path, children: &[retrace_core::RecordedChild], end
         // A child the program killed, whose recording the signal tore, is not a gap (final review I3), and since
         // M66 (D9) its recording is kept: it is a whole run that natively ended by the signal, and `debug` opens it.
         let torn_by_parent = c.killed && status.is_none();
-        // A program that had ended by itself may be writing its final snapshot when its parent's `kill` lands, which is
+        // A program that had ended by itself may be writing its final memory when its parent's `kill` lands, which is
         // a far longer write than the parent takes to go on: what was written up to the ending is kept, and reads as
         // killed. Only an exit: a crash stays in the file and makes it a gap that names the crash. A recorder that failed
         // says so in its status, and one nothing killed stays a gap.
         if torn_by_parent && !written && !running { cut_back(&c.trace); }
-        // However it came about, a recording with an ending and no final snapshot replays to a divergence. A recorder
+        // However it came about, a recording with an ending and no final memory replays to a divergence. A recorder
         // writes its status last, so once that is there the file is final, though the recorder may not have exited.
         let cut = || ((written || !running) && shape(&c.trace) == Shape::Cut)
             .then(|| cut_reason(&c.trace).filter(|_| torn_by_parent).unwrap_or_else(|| CUT_OFF.to_string()));
@@ -524,6 +493,10 @@ mod tests {
 
     fn snapshot() -> retrace_trace::Event {
         retrace_trace::Event::Snapshot { regs: retrace_trace::Regs { x: [0; 31], pc: 0, sp_el0: 0, cpsr: 0 }, mem: vec![] }
+    }
+    /// What a recorder writes last.
+    fn final_memory() -> retrace_trace::Event {
+        retrace_trace::Event::FinalMemory { regs: retrace_trace::Regs { x: [0; 31], pc: 0, sp_el0: 0, cpsr: 0 }, mem: vec![] }
     }
     /// A trace a child recorder made: its opening snapshot and then `events`.
     fn write_trace(path: &Path, events: &[retrace_trace::Event]) {
@@ -616,7 +589,7 @@ mod tests {
     const STILL: &str = "it was still running when the program that started it ended";
     const GONE: &str = "no status was written: the child recorder did not finish";
     const BELOW: &str = "a child process of it was not fully recorded";
-    const CUT: &str = "its recording was cut off before its final snapshot";
+    const CUT: &str = "its recording was cut off before its final memory";
     const EXITED: &str = r#"{"kind":"exit","code":0,"line":""}"#;
 
     fn exit() -> retrace_trace::Event { retrace_trace::Event::Exit { code: 0, thread: 0 } }
@@ -636,12 +609,12 @@ mod tests {
     /// The shell words that write `text` as the status.
     fn says(text: &str, status: &Path) -> String { format!("printf '{text}' > '{0}.tmp'; mv '{0}.tmp' '{0}'", status.display()) }
 
-    /// A script that, a second on, appends the final snapshot to `trace` and writes `status`, and stays.
+    /// A script that, a second on, appends the final memory to `trace` and writes `status`, and stays.
     /// `trace` is a shell word: a script may name it by its own pid.
     /// Every script here puts its status in place by a rename, as a recorder does, so that none is read half written.
     fn ends_well(d: &Path, trace: &str, status: &Path) -> String {
         let whole = d.join("whole");
-        write_trace(&whole, &[exit(), snapshot()]);
+        write_trace(&whole, &[exit(), final_memory()]);
         format!("sleep 1; cp '{}' {trace}; {}; exec sleep 60", whole.display(), says(EXITED, status))
     }
 
@@ -712,9 +685,9 @@ mod tests {
             write_trace(&p, std::slice::from_ref(&ending));
             assert_eq!(shape(&p), Shape::Cut, "{ending:?}");
             let cut = std::fs::metadata(&p).unwrap().len();
-            write_trace(&p, &[ending.clone(), snapshot()]);
+            write_trace(&p, &[ending.clone(), final_memory()]);
             assert_eq!(shape(&p), Shape::Whole, "{ending:?}");
-            // The final snapshot torn, in its header or in its body.
+            // The final memory torn, in its header or in its body.
             let whole = std::fs::metadata(&p).unwrap().len();
             for len in [whole - 1, cut + 5] {
                 std::fs::OpenOptions::new().write(true).open(&p).unwrap().set_len(len).unwrap();
@@ -725,7 +698,7 @@ mod tests {
     }
 
     /// The ways out of the wait for a child that is just ending: its status arrives and its recording is whole; its status
-    /// arrives and says a wall; it is gone without a status; it is gone with a status and no final snapshot.
+    /// arrives and says a wall; it is gone without a status; it is gone with a status and no final memory.
     #[test]
     fn a_child_that_is_just_ending_is_waited_for_under_the_runner() {
         let d = tmpdir("ending");
@@ -826,7 +799,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// An ending without its final snapshot is never kept, nor is a trace with no readable record.
+    /// An ending without its final memory is never kept, nor is a trace with no readable record.
     #[test]
     fn a_trace_that_cannot_be_opened_whole_is_not_kept() {
         let d = tmpdir("unkept");
@@ -842,7 +815,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// A server that has ended by itself is writing its final snapshot when the test's guard kills it: what is left of
+    /// A server that has ended by itself is writing its final memory when the test's guard kills it: what is left of
     /// the file up to its ending is a sound recording, and is kept. A recorder that says it could not write stays a gap.
     #[test]
     fn a_child_killed_in_its_final_snapshot_is_kept_without_its_ending() {
@@ -852,7 +825,7 @@ mod tests {
             c.killed = killed;
             write_trace(&c.trace, &[]);
             let before = std::fs::metadata(&c.trace).unwrap().len();
-            write_trace(&c.trace, &[exit(), snapshot()]);
+            write_trace(&c.trace, &[exit(), final_memory()]);
             let whole = std::fs::metadata(&c.trace).unwrap().len();
             std::fs::OpenOptions::new().write(true).open(&c.trace).unwrap().set_len(whole - 1).unwrap();
             (c, before)
@@ -907,7 +880,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// A program that a server left running had killed, or that died below it, in its final snapshot: it costs the run
+    /// A program that a server left running had killed, or that died below it, in its final memory: it costs the run
     /// nothing. An exit is cut back; a crash is left as it is, which `keepable` refuses.
     #[test]
     fn a_torn_ending_below_a_server_left_running_does_not_cost_the_run() {

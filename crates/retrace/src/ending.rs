@@ -342,7 +342,7 @@ mod tests {
             Some("landmark 2, where its process was killed by the program that started it (t.retrace at landmark 2)"));
         // A child that has its ending is not asked.
         write(&d.join("t.retrace"), &[snap(), spawn(55), exit()]);
-        write(&child, &[snap(), Event::Exit { code: 0, thread: 0 }, snap()]);
+        write(&child, &[snap(), Event::Exit { code: 0, thread: 0 }, Event::FinalMemory { regs: Regs { x: [0; 31], pc: 0, sp_el0: 0, cpsr: 0 }, mem: vec![] }]);
         assert_eq!(by_parent(&child), None);
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -364,7 +364,7 @@ mod tests {
         // A kill of a recording that did end is not what ended it.
         write(&d.join("v.bin"), &[snap(), sys(37, 6, 9, false)]);
         let done = d.join("v.bin.child-6.retrace");
-        write(&done, &[snap(), Event::Exit { code: 0, thread: 0 }, snap()]);
+        write(&done, &[snap(), Event::Exit { code: 0, thread: 0 }, Event::FinalMemory { regs: Regs { x: [0; 31], pc: 0, sp_el0: 0, cpsr: 0 }, mem: vec![] }]);
         assert_eq!(by_parent(&done), None);
         // An exit is not an incomplete ending at all.
         assert_eq!(ended_with(&Outcome::Exit { code: 0 }, None, 2), None);
