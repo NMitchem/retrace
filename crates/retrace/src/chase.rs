@@ -2326,10 +2326,10 @@ mod budget_tests {
     #[test]
     fn one_budget_is_shared_by_two_chases() {
         let mut b = begun(EXPLAIN_BUDGET);
-        b.fits(7_000_000).unwrap();
-        b.charge(7_000_000);
-        assert_eq!(b.fits(7_000_000), Err("too far into the run (14000000 instructions)".into()));
-        b.fits(5_000_000).unwrap();
+        b.fits(200_000_000).unwrap();
+        b.charge(200_000_000);
+        assert_eq!(b.fits(200_000_000), Err("too far into the run (400000000 instructions)".into()));
+        b.fits(100_000_000).unwrap();
     }
 
     /// A window starts where it would if it had grown, and the longest is `WINDOW_MAX`.

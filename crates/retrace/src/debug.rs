@@ -27,6 +27,12 @@ const MAX_EXAMINE_LEN: usize = 65536;
 /// excluded from this count).
 const CHECKPOINT_BYTE_BUDGET: usize = 256 * 1024 * 1024;
 const CHECKPOINT_COST_GATE_STEPS: u64 = 64;
+/// How far apart checkpoints are kept on a long way through one landmark: a sixth of a second of steps.
+const KEEP_EVERY: u64 = 4_000_000;
+/// The least that is worth starting from a kept place for: making its session takes as long as so many steps.
+const WORTH_A_SESSION: u64 = 500_000;
+/// The steps from `k` to the next place to keep.
+fn to_keep(k: u64) -> u64 { KEEP_EVERY - k % KEEP_EVERY }
 /// M67: the budget of a recording opened `beside` another. A command that follows a value into other programs' recordings holds
 /// the cursors of several at once; the first keeps today's budget and each of the others a quarter of it.
 const BESIDE_CHECKPOINT_BYTE_BUDGET: usize = 64 * 1024 * 1024;
@@ -329,9 +335,10 @@ fn resolve_nth(trace: &Path, cache: &mut CheckpointCache, budget: &RefCell<chase
     budget.borrow_mut().charge(cache.total_single_steps() - before);
     let (mut k, mut seen) = (from_k, 0u64);
     // The caller goes there next, so the place is kept as a seek would keep it.
-    let mut found = |s: &ReplaySession, k: u64| -> Result<u64, String> {
+    let cache = RefCell::new(cache);
+    let found = |s: &ReplaySession, k: u64| -> Result<u64, String> {
         budget.borrow_mut().charge(k - from_k);
-        if s.pc() == expect_pc { cache.record_and_maybe_insert(n, k, k - from_k, Rc::new(s.checkpoint())); Ok(k) } else { Err(format!(
+        if s.pc() == expect_pc { cache.borrow_mut().keep(n, k, s); Ok(k) } else { Err(format!(
             "resolve hit #{ordinal} in window {n}: the scan saw pc {expect_pc:#x}, the resolver reached {:#x} at K={k}",
             s.pc())) }
     };
@@ -350,13 +357,18 @@ fn resolve_nth(trace: &Path, cache: &mut CheckpointCache, budget: &RefCell<chase
                 format!("resolve breakpoint hit #{ordinal} in window {n}: {e}")
             })?;
             k += 1;
-            k += s.run_ahead(addrs, u64::MAX);
+            k += s.run_ahead(addrs, to_keep(k));
+            if k % KEEP_EVERY == 0 { cache.borrow_mut().keep(n, k, &s); }
         },
         HitKind::Watch(ranges) => {
             s.arm_watchpoints(ranges);
             loop {
                 match s.step_watched().map_err(|e| format!("resolve watch hit #{ordinal} in window {n}: {e}"))? {
-                    Stepped::Retired => { k += 1; k += s.run_ahead(&[], u64::MAX); }
+                    Stepped::Retired => {
+                        k += 1;
+                        k += s.run_ahead(&[], to_keep(k));
+                        if k % KEEP_EVERY == 0 { cache.borrow_mut().keep(n, k, &s); }
+                    }
                     Stepped::Watch => {
                         seen += 1;
                         if seen == ordinal { return found(&s, k); }
@@ -1914,6 +1926,41 @@ impl Exec {
         })
     }
 
+    /// The last store to one of `ws` that a thread it is watched for made before step `pk` of landmark `n`: its step, the watch and its pc. The steps
+    /// are made from the last place kept before `pk`, then from the one before that, so that a recent store costs no walk from the landmark's start.
+    /// The caller holds no session.
+    fn last_watch_in_window(&mut self, n: usize, pk: u64, ws: &[(u64, u64)]) -> Result<Option<(u64, u64, u64)>, String> {
+        let mut end = pk;
+        while end > 0 {
+            let from = end.checked_sub(WORTH_A_SESSION).and_then(|k| self.cache.kept_before(n, k)).unwrap_or(0);
+            let mut s = checkpointed_seek(&self.trace, &mut self.cache, n, from)?;
+            s.arm_watchpoints(ws);
+            let (mut k, mut last) = (from, None);
+            while k < end {
+                match s.step_watched()? {
+                    Stepped::Retired => {
+                        k += 1;
+                        k += s.run_ahead(&[], to_keep(k).min(end - k));
+                        if k % KEEP_EVERY == 0 && k < end { self.cache.keep(n, k, &s); }
+                    }
+                    Stepped::Watch => {
+                        let (watched, thread, pc) = (watched_of(ws, s.far()), s.current_thread(), s.pc());
+                        if self.watch_thread_matches(watched, thread) { last = Some((k, watched, pc)); }
+                        s.clear_watchpoints(); // step over it in place
+                        s.step_insns(1)?;
+                        s.arm_watchpoints(ws);
+                        k += 1;
+                    }
+                    Stepped::AtTrap => return Err(format!("reverse-continue: window {n} ended after {k} instruction(s), before P's {pk}")),
+                }
+            }
+            self.budget.borrow_mut().charge(end - from);
+            if last.is_some() { return Ok(last); }
+            end = from;
+        }
+        Ok(None)
+    }
+
     /// Run backward to the last hit — breakpoint, hardware watch, or syscall watch — before the
     /// cursor P = (n, k, phase) in M41's hit order (spec §3b, §3d; M40 §3b for the one pass).
     /// Replay only runs forward, so this makes ONE
@@ -1921,8 +1968,11 @@ impl Exec {
     /// - phase 1 runs every window before P's at native speed, stepping over each hit in place;
     /// - phase 2 single-steps P's own window up to P, so exactly the hits before P count.
     ///
+    /// With only watches armed P's own window comes first, from P back (`last_watch_in_window`), and where
+    /// it has a hit that is the answer.
+    ///
     /// Then it resolves only that one hit (`resolve_nth`, by ordinal) and parks there: at most three
-    /// seeks, however many hits the pass went through. The pre-M40 loop re-seeked and resolved at
+    /// seeks, however many hits the pass went through, and one more for each place kept on a long way. The pre-M40 loop re-seeked and resolved at
     /// every hit it passed, by pc, so a store that ran on other addresses first cost a full
     /// iteration per run (t0 M2/M6: 183 runs in one window of rung 8, ~20.8 s CPU each).
     ///
@@ -1935,6 +1985,17 @@ impl Exec {
         let bps = self.breakpoints.clone();
         let ws: Vec<(u64, u64)> = self.watches.iter().map(|&(a, l, _)| (a, l)).collect();
         self.session = None; // the scan and the resolution use their own transient sessions
+        // With no breakpoint the last hit in P's own window is the answer, whatever came before it, and it is looked for from P back.
+        let searched = bps.is_empty();
+        if searched {
+            if let Some((k, watched, pc)) = self.last_watch_in_window(pn, pk, &ws)? {
+                let a = self.annot(pn, pc);
+                line(out, format_args!("hit watch {watched:#x} (write at {pc:#x}) at ({pn}, {k}){a}"))?;
+                self.reseek(pn, k)?;
+                self.phase = Phase::Watch;
+                return Ok(Halt::Watch { watched });
+            }
+        }
         let mut last: Option<(usize, RHit)> = None;
         {
             let mut s = checkpointed_seek(&self.trace, &mut self.cache, 1, 0)?;
@@ -2015,7 +2076,7 @@ impl Exec {
                 }
             }
             // Phase 2: P's own window, instruction by instruction, so exactly the hits before P count.
-            if !ended {
+            if !ended && !searched {
                 if s.landmark() != pn {
                     return Err(format!("reverse-continue: the scan overshot landmark {pn} (at {})", s.landmark()));
                 }
@@ -2188,19 +2249,23 @@ impl Exec {
         v
     }
 
-    /// From the recording's start, `continue` with only `addrs` armed until the terminal. `cap` bounds the hits kept:
-    /// one more than `cap` ends the scan early (`truncated`), and the run goes on to the terminal with nothing armed.
-    /// With `frames`, each hit carries its backtrace. The terminal's report comes back with the hits.
-    fn scan_hits(&mut self, addrs: &[u64], cap: usize, frames: bool) -> Result<(Vec<SumHit>, bool, ReplayReport), String> {
+    /// From the recording's start, `continue` with `panic_at` and `inner_at` armed until the terminal: the hits of the first, each with its backtrace,
+    /// and those of the second. More than `SUMMARY_PANIC_CAP` of the first end the scan early (`truncated`), and the run goes on to the terminal with
+    /// nothing armed. Of the second 256 are enough: the function never returns (it panics), so each hit is followed on its thread by one of the
+    /// first, and the hits the kept panics pair with are among the first `SUMMARY_PANIC_CAP` plus one per other thread inside a failing assert at
+    /// that moment. The terminal's report comes back with them.
+    fn scan_hits(&mut self, panic_at: &[u64], inner_at: &[u64]) -> Result<(Vec<SumHit>, bool, Vec<SumHit>, ReplayReport), String> {
+        const INNER_CAP: usize = 256;
         self.reseek(1, 0)?;
-        self.breakpoints = addrs.to_vec();
-        let mut hits = Vec::new();
+        self.breakpoints = [panic_at, inner_at].concat();
+        let (mut panics, mut inner) = (Vec::new(), Vec::new());
         let mut truncated = false;
         let mut sink = std::io::sink();
-        for _ in 0..(cap + 1) * 4 + 64 {
+        for _ in 0..(SUMMARY_PANIC_CAP + 1 + INNER_CAP) * 4 + 64 {
             match self.cmd_continue(&mut sink)? {
                 Halt::Break => {
-                    if hits.len() == cap {
+                    let is_inner = inner_at.contains(&self.sess().pc());
+                    if !is_inner && panics.len() == SUMMARY_PANIC_CAP {
                         truncated = true;
                         self.breakpoints.clear();
                         continue;
@@ -2209,18 +2274,21 @@ impl Exec {
                     let x = self.sess().thread_ctx(thread as usize).map_or([0; 31], |c| c.regs.x);
                     let sess = self.sess();
                     let operands = inner_operands(&x, |va| sess.read_mem(va, 8).and_then(|b| Some(u64::from_le_bytes(b.try_into().ok()?))));
-                    let (text, fr) = if frames {
+                    let (text, frames) = if is_inner { (Vec::new(), J::Null) } else {
                         let mut buf = Vec::new();
                         let f = self.cmd_bt(None, &mut buf)?;
                         let text = String::from_utf8_lossy(&buf).lines().filter(|l| l.starts_with('#')).map(str::to_string).collect();
                         (text, f.into_iter().find(|(k, _)| *k == "frames").map_or(J::Arr(Vec::new()), |(_, v)| v))
-                    } else { (Vec::new(), J::Null) };
-                    hits.push(SumHit { pos: (self.n, self.k), thread, lr: x[30], operands, text, frames: fr });
+                    };
+                    let hit = SumHit { pos: (self.n, self.k), thread, lr: x[30], operands, text, frames };
+                    if !is_inner { panics.push(hit); continue; }
+                    inner.push(hit);
+                    if inner.len() == INNER_CAP { self.breakpoints.retain(|b| panic_at.contains(b)); }
                 }
                 // The addresses are the first image's: past an exec they name whatever the new image holds there, so
                 // nothing stays armed and an exec'd program never shows a false panic.
                 Halt::Exec { .. } => self.breakpoints.clear(),
-                Halt::Terminal(r) => return Ok((hits, truncated, r)),
+                Halt::Terminal(r) => return Ok((panics, truncated, inner, r)),
                 h => return Err(format!("summary: unexpected stop {h:?}")),
             }
         }
@@ -2257,20 +2325,18 @@ impl Exec {
             notes.push(format!("{} rust_panic symbols; only the first 6 by address are armed", panic_at.len()));
             panic_at.truncate(6);
         }
-        let (mut panics, truncated, mut report) = self.scan_hits(&panic_at, SUMMARY_PANIC_CAP, true)?;
+        let mut inner_at = self.exe_addrs("assert_failed_inner", |r| r == ASSERT_FAILED_INNER);
+        inner_at.truncate(6);
+        // There are 6 breakpoints. Where both sets don't fit at once, they are looked for one after the other.
+        let together = panic_at.len() + inner_at.len() <= 6;
+        let (mut panics, truncated, mut ahits, mut report) = self.scan_hits(&panic_at, if together { &inner_at } else { &[] })?;
         let mut asserts: Vec<Option<(u64, u64)>> = vec![None; panics.len()];
         // Each panic's own `assert_failed`, from its backtrace: the instantiation that says its operand types. Its operands are read where it hands them
         // on, in `assert_failed_inner`.
         let starts: Vec<Option<u64>> = panics.iter().map(|p| assert_failed_start(&p.frames)).collect();
         let mut unconfirmed: Vec<Option<u64>> = vec![None; panics.len()];
-        let mut inner_at = self.exe_addrs("assert_failed_inner", |r| r == ASSERT_FAILED_INNER);
-        inner_at.truncate(6);
-        if starts.iter().any(Option::is_some) && !inner_at.is_empty() {
-            // `scan_hits`'s truncated flag is dropped: 256 hits is enough. `assert_failed_inner` never returns (it panics), so each hit is followed on
-            // its thread by a `rust_panic` hit. The panics listed are the first SUMMARY_PANIC_CAP, so the hits they pair with are among the first
-            // SUMMARY_PANIC_CAP plus one per other thread inside a failing assert at that moment.
-            let (ahits, _, r) = self.scan_hits(&inner_at, 256, false)?;
-            report = r;
+        if starts.iter().any(Option::is_some) && !together { (_, _, ahits, report) = self.scan_hits(&[], &inner_at)?; }
+        if starts.iter().any(Option::is_some) {
             // The instantiation a hit was called from: the function of the instruction before the one it returns to.
             let syms = self.syms_at(1);
             let callers: Vec<Option<u64>> = ahits.iter().map(|h| { let call = h.lr.checked_sub(4)?; syms.resolve(call).map(|(_, off)| call - off) }).collect();

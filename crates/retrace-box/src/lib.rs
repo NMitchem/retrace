@@ -10454,6 +10454,8 @@ impl Box_ {
     /// silent until a runtime exec-mmap promotion on replay mints an L3 at an IPA record never used.
     #[doc(hidden)]
     pub fn dbg_next_l3(&self) -> u64 { self.next_l3 }
+    /// How much memory the program has here, which is what a checkpoint copies.
+    pub fn memory_bytes(&self) -> usize { self.backings.iter().map(|b| b.len).sum() }
 
     /// Test-only (M32 Task 1): the diff-window length `forward_and_diff` would compute for a
     /// pointer argument at `ipa`, exposed so a measurement can ask "where does the window end"

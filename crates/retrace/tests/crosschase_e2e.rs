@@ -858,6 +858,21 @@ fn constant_left(program: &str, mode: &str, tag: &str, ty: &str, right_address_h
 #[test] fn a_constant_left_of_assert_ne_is_not_given_right_s_history() { constant_left(retrace_guest::OPERAND_O, "ne", "ne", "u32", "200"); }
 #[test] fn a_constant_left_with_no_message_to_compare_is_not_given_right_s_history() { constant_left(retrace_guest::OPERAND_O, "hook", "hook", "isize", "201"); }
 
+/// Each panic of a run is told with its own message and its own left. What the program had printed by then goes with a checkpoint: without it the
+/// report at the end held only what came after the last one, and the first panic was told with the message of a later one.
+#[test]
+fn several_panics_are_each_told_with_their_own_message() {
+    let Some((j, text)) = explain_program(retrace_guest::OPERAND, "several", "several") else { return };
+    let shown = text.join("\n");
+    let panics = j["panics"].as_array().unwrap();
+    assert_eq!(panics.len(), 3, "{shown}");
+    for (p, left) in panics.iter().zip(["7", "8", "9"]) {
+        assert!(p["message"].as_str().is_some_and(|m| m.contains(&format!("left: {left}\n"))), "{left}: {p}\n{shown}");
+    }
+    let lefts: Vec<&str> = text.iter().filter_map(|l| l.strip_prefix("retrace:   left: ")).collect();
+    assert_eq!(lefts, ["7", "8", "9"], "{shown}");
+}
+
 /// A message that shows another value than the one at left's address: nothing is followed, the address is not given as left's, and the type stays.
 #[test]
 fn a_string_whose_bytes_are_not_the_message_s_is_not_followed() {
