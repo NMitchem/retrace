@@ -550,7 +550,7 @@ fn block(frames: &[&str]) -> Located {
         Some(Inlined { function, file, line })
     };
     // Where the symbol's own function is the program's and none put into it is, that one is named, as before.
-    Located { line: parse_atos_line(symbol), inlined: put_in.iter().find_map(|l| own(&l)) }
+    Located { line: parse_atos_line(symbol), inlined: put_in.iter().find_map(own) }
 }
 
 /// Whether a source file is the Rust distribution's, a dependency's, or a header of Apple's SDK or of the compiler, as `htons` of C has its shifts in, and not the program's.
