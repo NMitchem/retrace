@@ -983,6 +983,18 @@ fn main() {
         assert!(status.success(), "{name} guest build failed");
     }
 
+    // inlined: M70 — functions that an optimised build puts into their callers, `-g` and `-g -C opt-level=3`.
+    for (name, flags) in [("inlined", &["-g"][..]), ("inlined_o", &["-g", "-C", "opt-level=3"][..])] {
+        let src = format!("{}/rs/inlined.rs", env!("CARGO_MANIFEST_DIR"));
+        let bin = format!("{out}/{name}");
+        println!("cargo:rerun-if-changed={src}");
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+        let status = Command::new(rustc)
+            .args(["--target", "aarch64-apple-darwin"]).args(flags).args(["-o", &bin, &src])
+            .status().unwrap_or_else(|e| panic!("rustc {name}: {e}"));
+        assert!(status.success(), "{name} guest build failed");
+    }
+
     // compound: M69 — values with parts, of which an assert finds one to be wrong.
     for (name, flags) in [("compound", &["-g"][..]), ("compound_o", &["-g", "-C", "opt-level=3"][..])] {
         let src = format!("{}/rs/compound.rs", env!("CARGO_MANIFEST_DIR"));

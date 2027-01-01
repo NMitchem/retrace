@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::bits::low;
+use crate::source::of_a_library;
 use crate::a64::{decode, Addr, Insn, Reg};
 use crate::cuts;
 use crate::explain::Step;
@@ -911,6 +912,8 @@ struct Place {
     /// The function whose symbol holds the instruction, and whether it is the program's own.
     function: String,
     own: bool,
+    /// That function by the symbol, where `function` is one that was put into it: two instructions of one such are of one function.
+    symbol: String,
     /// The program's nearest function, else the instruction's own. Empty where nobody knows which step it was.
     nearest: String,
     /// Where `line` is none because no proof says that the number was cut there: the line of the instruction, by which it had been cut, there or earlier (T5-ee).
@@ -946,7 +949,7 @@ impl Place {
     }
 
     /// The place of a step that isn't known, which was after the one at `k`.
-    fn unknown(k: u64) -> Place { Place { k, line: None, function: String::new(), own: false, nearest: String::new(), by: None } }
+    fn unknown(k: u64) -> Place { Place { k, line: None, function: String::new(), own: false, nearest: String::new(), symbol: String::new(), by: None } }
 
     /// ` in F`, F the instruction's own function, and how the program got there. `what` is the words before F.
     fn within(&self, what: &str) -> String {
@@ -980,11 +983,6 @@ const AROUND: u64 = 22;
 /// the formatter wrote; and where no block was copied, every place the byte lay, whose neighbours can be of another variable.
 fn texts_of(seen: &[Seen]) -> &[Seen] {
     match seen.iter().rposition(|s| s.block.is_some()) { Some(i) => &seen[i..=i], None => seen }
-}
-
-/// Whether a source file is the Rust distribution's, a dependency's, or a header of Apple's SDK or of the compiler, as `htons` of C has its shifts in, and not the program's.
-fn of_a_library(file: &str) -> bool {
-    ["/rustc/", "/rustlib/", "/.cargo/registry/", "/.cargo/git/", ".sdk/usr/", ".xctoolchain/usr/", "/CommandLineTools/usr/"].iter().any(|dir| file.contains(dir))
 }
 
 /// The general registers that the instruction of `step` reads. `None` for one of which that isn't known.
@@ -3979,12 +3977,12 @@ impl Exec {
     /// `{function, file, line}` of the program for each of `at`'s instructions that is in the program's own code and has a line to go by, by its pc.
     fn own_lines(&self, w: &Window, at: &[usize]) -> HashMap<u64, J> {
         let pcs: Vec<u64> = at.iter().filter(|&&i| self.has_line(&w.steps, i)).map(|&i| w.steps[i].pc).collect::<BTreeSet<_>>().into_iter().collect();
-        let (located, _) = self.source_lines(&pcs);
-        let frames: Vec<J> = pcs.iter().zip(located).map(|(&pc, loc)| {
-            let name = self.pc_name(w.n, pc);
-            let (file, l) = loc.map_or((J::Null, J::Null), |(file, l)| (J::Str(file), J::UInt(u64::from(l))));
-            J::Obj(vec![("pc", hex(pc)), ("function", name.function.map_or(J::Null, J::Str)), ("offset", name.offset.map_or(J::Null, J::UInt)),
-                        ("library", name.library.map_or(J::Null, J::Str)), ("file", file), ("line", l)])
+        let frames: Vec<J> = pcs.iter().zip(self.told(w.n, &pcs).0).map(|(&pc, told)| {
+            let (file, l) = told.loc.map_or((J::Null, J::Null), |(file, l)| (J::Str(file), J::UInt(u64::from(l))));
+            let mut v = vec![("pc", hex(pc)), ("function", told.name.function.map_or(J::Null, J::Str)), ("offset", told.name.offset.map_or(J::Null, J::UInt)),
+                             ("library", told.name.library.map_or(J::Null, J::Str)), ("file", file), ("line", l)];
+            if let Some(of) = told.inlined_into { v.push(("inlined_into", J::Str(of))); }
+            J::Obj(v)
         }).collect();
         let own = self.are_programs(&frames);
         pcs.iter().zip(frames.iter().zip(own)).filter(|(_, (f, own))| *own && crate::explain::frame_loc(f).is_some()).map(|(&pc, (f, _))| (pc, self.line_at(pc, f))).collect()
@@ -3992,6 +3990,7 @@ impl Exec {
 
     /// Whether the instruction at `pc` is in the program's own code: `Place::own` of a step there, which is the same for each of them and needs no look at the program as it was then.
     pub(super) fn is_programs(&self, n: usize, pc: u64) -> bool {
+        if self.told(n, &[pc]).0.pop().is_some_and(|t| t.inlined_into.is_some()) { return true; }
         let name = self.pc_name(n, pc);
         let frame = J::Obj(vec![("pc", hex(pc)), ("function", name.function.map_or(J::Null, J::Str)), ("offset", name.offset.map_or(J::Null, J::UInt)), ("library", name.library.map_or(J::Null, J::Str))]);
         self.are_programs(&[frame])[0]
@@ -4001,7 +4000,8 @@ impl Exec {
     fn are_programs(&self, frames: &[J]) -> Vec<bool> {
         let starts: Vec<u64> = frames.iter().map(|f| address_of(f, "pc").unwrap_or(0).saturating_sub(crate::explain::get_u64(f, "offset").unwrap_or(0))).collect();
         let (files, _) = self.source_lines(&starts);
-        frames.iter().zip(files).map(|(f, file)| programs(f, file.as_ref().map(|(file, _)| file.as_str()))).collect()
+        // A function that was put into another one is named only where it is the program's.
+        frames.iter().zip(files).map(|(f, file)| get_of(f, "inlined_into").is_some() || programs(f, file.as_ref().map(|(file, _)| file.as_str()))).collect()
     }
 
     /// Whether the line that the debug info gives for the instruction of step `i` is one to go by. It has none of its own for one that makes a constant. A compare or a select
@@ -4049,7 +4049,15 @@ impl Exec {
         use crate::explain::{frame_loc, get_str};
         self.cmd_goto(w.n, k, &mut std::io::sink())?;
         let bt = self.cmd_bt(Some(w.thread), &mut std::io::sink())?;
-        let frames = match bt.into_iter().find(|(k, _)| *k == "frames") { Some((_, J::Arr(f))) => f, _ => Vec::new() };
+        let mut frames = match bt.into_iter().find(|(k, _)| *k == "frames") { Some((_, J::Arr(f))) => f, _ => Vec::new() };
+        // A constant is the code of the function whose symbol holds it: the innermost function that was put into it is the wrong one often.
+        let symbol = frames.first().and_then(|f| get_str(f, "function").map(str::to_string));
+        let symbol = frames.first().and_then(|f| get_str(f, "inlined_into").map(str::to_string)).or(symbol);
+        if let Some(top) = frames.first_mut().filter(|f| !lined && get_of(f, "inlined_into").is_some()) {
+            let pc = w.steps[w.at(k)].pc;
+            let name = self.pc_name(w.n, pc);
+            *top = J::Obj(vec![("pc", hex(pc)), ("function", name.function.map_or(J::Null, J::Str)), ("offset", name.offset.map_or(J::Null, J::UInt))]);
+        }
         let name = |f: Option<&J>| f.and_then(|f| get_str(f, "function")).unwrap_or("an unknown function").to_string();
         let nearest = self.are_programs(&frames).iter().position(|&own| own);
         let frame = nearest.map(|i| &frames[i]);
@@ -4061,6 +4069,7 @@ impl Exec {
             function: name(frames.first()),
             own: nearest == Some(0),
             nearest: name(frame.or(frames.first())),
+            symbol: symbol.unwrap_or_default(),
             by: None,
         })
     }

@@ -395,6 +395,10 @@ pub const CROSSCHASE_R: &str = concat!(env!("OUT_DIR"), "/crosschase_r");
 pub const SHAREDLINE: &str = concat!(env!("OUT_DIR"), "/sharedline");
 /// M67: `SHAREDLINE` built `-g -O`, where one `stp` writes both fields.
 pub const SHAREDLINE_O: &str = concat!(env!("OUT_DIR"), "/sharedline_o");
+/// M70: functions that an optimised build puts into their callers, `-g`.
+pub const INLINED: &str = concat!(env!("OUT_DIR"), "/inlined");
+/// M70: `INLINED` built `-g -C opt-level=3`.
+pub const INLINED_O: &str = concat!(env!("OUT_DIR"), "/inlined_o");
 /// M67: the addresses of a failed assert's operands, built `-g`.
 pub const OPERAND: &str = concat!(env!("OUT_DIR"), "/operand");
 /// M69: failing asserts on values with parts, by mode (see the source's header), built `-g`.
