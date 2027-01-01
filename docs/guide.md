@@ -264,7 +264,9 @@ From the summary's object and from `last-write`'s (excerpts):
 ```
 
 `function` is the readable name alone, and `offset` is how far into it the instruction is (the text's
-`+0x78`). `kind` is `store` for an instruction, `syscall` for a kernel write, `another_program` for bytes of a shared file mapping that another process changed (`syscall` then names the call after which the program saw them, which did not write them), and `received` for a read of bytes
+`+0x78`). In an optimised build, where a function of your program was inlined into another, `function`, `file`
+and `line` are the inlined one's, `inlined_into` names the function that holds the instruction, `offset` is null,
+and the text has no `+0x…`. `bt` gives one frame for that instruction, not one for each function. `kind` is `store` for an instruction, `syscall` for a kernel write, `another_program` for bytes of a shared file mapping that another process changed (`syscall` then names the call after which the program saw them, which did not write them), and `received` for a read of bytes
 that came across a connection inside the program (below). Bytes from another program over a connection keep `syscall`, with
 `received` beside it. `value_before` and
 `value_after` are the watched bytes in memory order, in hex. Apple Silicon is little-endian, so
@@ -505,7 +507,8 @@ from the lowest. The memory holds the longer value. In `explain`'s JSON that ste
 `bits_after` and `bits_before`, and no `value_after` or `value_before`.
 
 **"near FILE:LINE"**: the code is optimised, so the line can be a neighbouring statement's, or the call of a
-function that was inlined.
+function that was inlined. A function of your own that was inlined is named with its own name and line; a function
+of the standard library or of a dependency that was inlined into yours is told by the line of the call.
 
 **"could not follow it further"** gives the reason. What is above that line stands.
 
