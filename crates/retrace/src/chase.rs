@@ -865,8 +865,14 @@ impl Exec {
             steps.push(step);
             if j == k { break; }
             j += 1;
+            // A run logs what the instructions after its first found, and its first is the one here.
+            let (mut first, word) = self.step_here(t)?;
             log.clear();
-            j += self.sess_mut().run_ahead_logged(k - j, &mut log);
+            let ran = self.sess_mut().run_ahead_logged(k - j, &mut log);
+            if ran == 0 { continue; }
+            first.word = word.ok_or_else(|| bug(format_args!("the instruction at {:#x} ran and is not readable", first.pc)))?;
+            steps.push(first);
+            j += ran;
             steps.extend(log.iter().map(|r| {
                 let mut x = [0u64; 32];
                 x[..31].copy_from_slice(&r.x);
@@ -874,6 +880,7 @@ impl Exec {
                 crate::explain::Step { pc: r.pc, word: r.word, x, nzcv: ((r.pstate >> 28) & 0xf) as u8 }
             }));
         }
+        if steps.len() as u64 != k - k0 + 1 { return Err(bug(format_args!("a window of {} steps holds {}", k - k0 + 1, steps.len()))); }
         self.budget.borrow_mut().charge(k - k0);
         Ok(steps)
     }
@@ -2112,7 +2119,34 @@ mod window_tests {
     }
 
     /// The steps of the landmark's second that have a window kept from them, and the bytes all the kept ones hold.
-    fn pins_of(e: &Exec) -> (Vec<u64>, usize) {
+/// The steps of a window are the same whether they run inside the guest or one exit at a time.
+    fn a_window(slow: bool) -> Vec<crate::explain::Step> {
+        let mut e = Exec::new(&longspin(if slow { "windowslow" } else { "windowfast" })).unwrap();
+        e.reseek(1, 0).unwrap();
+        e.sess_mut().set_fast_steps_for_test(!slow);
+        let end = 210;
+        let mut steps = Vec::new();
+        if slow {
+            for j in 0..=end {
+                let (mut step, word) = e.step_here(0).unwrap();
+                step.word = word.unwrap();
+                steps.push(step);
+                if j < end { e.sess_mut().step_insns(1).unwrap(); }
+            }
+        } else {
+            steps = e.stepped(1, 0, 0, end).unwrap();
+        }
+        steps
+    }
+
+    #[test]
+    fn a_window_holds_every_step_whichever_way_they_ran() {
+        let (slow, fast) = (a_window(true), a_window(false));
+        assert_eq!(slow.len(), 211);
+        assert_eq!(format!("{slow:?}"), format!("{fast:?}"));
+    }
+
+        fn pins_of(e: &Exec) -> (Vec<u64>, usize) {
         let mut at: Vec<u64> = e.pins.iter().map(|p| p.1).collect();
         at.sort_unstable();
         (at, e.pins.iter().map(|p| p.2.approx_bytes()).sum())

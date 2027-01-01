@@ -328,9 +328,10 @@ fn resolve_nth(trace: &Path, cache: &mut CheckpointCache, budget: &RefCell<chase
     let mut s = checkpointed_seek(trace, cache, n, from_k)?;
     budget.borrow_mut().charge(cache.total_single_steps() - before);
     let (mut k, mut seen) = (from_k, 0u64);
-    let found = |s: &ReplaySession, k: u64| -> Result<u64, String> {
+    // The caller goes there next, so the place is kept as a seek would keep it.
+    let mut found = |s: &ReplaySession, k: u64| -> Result<u64, String> {
         budget.borrow_mut().charge(k - from_k);
-        if s.pc() == expect_pc { Ok(k) } else { Err(format!(
+        if s.pc() == expect_pc { cache.record_and_maybe_insert(n, k, k - from_k, Rc::new(s.checkpoint())); Ok(k) } else { Err(format!(
             "resolve hit #{ordinal} in window {n}: the scan saw pc {expect_pc:#x}, the resolver reached {:#x} at K={k}",
             s.pc())) }
     };
