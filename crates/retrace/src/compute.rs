@@ -3990,7 +3990,6 @@ impl Exec {
 
     /// Whether the instruction at `pc` is in the program's own code: `Place::own` of a step there, which is the same for each of them and needs no look at the program as it was then.
     pub(super) fn is_programs(&self, n: usize, pc: u64) -> bool {
-        if self.told(n, &[pc]).0.pop().is_some_and(|t| t.inlined_into.is_some()) { return true; }
         let name = self.pc_name(n, pc);
         let frame = J::Obj(vec![("pc", hex(pc)), ("function", name.function.map_or(J::Null, J::Str)), ("offset", name.offset.map_or(J::Null, J::UInt)), ("library", name.library.map_or(J::Null, J::Str))]);
         self.are_programs(&[frame])[0]
