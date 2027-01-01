@@ -121,7 +121,7 @@ checking too.
 
 - **A long calculation with no system call in it makes `explain` slow.** retrace finds a place in the run by single
   steps from the last system call before it, about 24 million a second. A loop of a million rounds (without
-  optimisation: 240 million instructions, 14 ms natively) before the failing assert took 41 s of processor time
+  optimisation: 240 million instructions, 14 ms natively) before the failing assert took 25 s of processor time
   to explain; one of 100,000 rounds took 4 s. A simulation, a hash over much data or the parsing of a large text
   can be longer, and then `retrace test` says `no explanation within 60 s`. Set `RETRACE_EXPLAIN_SECS` higher, or
   give the test a smaller input, so that it calculates less.
@@ -141,13 +141,12 @@ checking too.
   where one entry is the running total the loop had reached and the earlier words are not listed.
 - **A long calculation ends at `it was computed in too many steps`.** In test programs without optimisation, an FNV
   hash over 30,000 bytes was followed; a sum over 5,000 numbers, an Adler checksum over 300 bytes, the sum of 1,000
-  parsed lines and `t * 31 + (x >> 4)` over 500 numbers ended there, after 6 to 13 s of processor time, with the
-  function that calculated them and its line. So did a sum
-  over 500 atomics in a `static` array; 300 were followed. An optimised loop of millions of instructions can end at
-  `too far into the run`.
+  parsed lines and `t * 31 + (x >> 4)` over 500 numbers ended there, after 5 to 13 s of processor time, mostly
+  with the function that calculated them and its line. So did a sum over 500 atomics in a `static` array; 300 were
+  followed. An optimised loop of millions of instructions can end at `too far into the run`.
 - **It can also take long.** A failing test that compares a number or a string and doesn't calculate for long usually
   takes a few seconds. In optimised test programs a hash or a sum over 20,000 numbers, compared as fewer bits than it
-  has, took up to 31 s of processor time and 0.8 GB, and a sum over 60,000 was not done after two minutes.
+  has, took up to 34 s of processor time and 0.9 GB, and a sum over 60,000 was not done after two minutes.
   `retrace test` ends `explain` after 60 seconds (`RETRACE_EXPLAIN_SECS` changes that), and the test's own result
   stays. Started by hand, it has no limit. Ctrl-C ends it; the lines printed until then stand, but with `--json`
   nothing is printed before the end.
