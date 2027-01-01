@@ -8,7 +8,7 @@ impl Drop for Cleanup {
 }
 
 #[test]
-fn a_snapshot_over_four_gib_records_and_replays() {
+fn a_program_with_over_four_gib_of_memory_records_and_replays() {
     let (rec, trace) = util::record_dynamic(retrace_guest::BIGSNAP_DYN);
     let _guard = Cleanup(trace.clone());
     assert_eq!(rec.code, 0, "record failed: {}", rec.stderr);

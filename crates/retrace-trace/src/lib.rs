@@ -140,7 +140,7 @@ pub enum Event {
     /// code is `128 + sig`.
     Crash { pc: u64, esr: u64, far: u64, sig: u64, thread: u32 },
     /// M11: the guest raised a signal on itself whose disposition is the default fatal action.
-    /// Terminal, exactly like `Crash` — followed by the final full-memory `Snapshot`.
+    /// Terminal, exactly like `Crash` — followed by the final memory.
     ///
     /// Deliberately NOT folded into `Crash` with a synthetic ESR: a signal is not a fault, and a
     /// SIGABRT printing as a fault bearing an ESR the hardware never produced is a lie the debug
@@ -357,7 +357,7 @@ impl Writer {
             Some(body) => (PACKED, body),
             None => (0, bincode::serialize(e).expect("serialize event")),
         };
-        // Two writes, so a long body is never copied into a second buffer.
+        // Two writes, so the whole body isn't copied into a second buffer.
         self.inner.write_all(&event_header(body.len() as u64 | packed, crc32(&body)))?;
         self.inner.write_all(&body)?;
         self.at += (FRAME_HEADER_LEN + body.len()) as u64;
@@ -385,6 +385,13 @@ pub struct Reader;
 pub fn without_clock(mut events: Vec<Event>) -> Vec<Event> {
     for e in &mut events { if let Event::Syscall { clock, .. } = e { *clock = 0; } }
     events
+}
+
+/// The event of a record that isn't packed, which is all of its body: a packed one that has lost its mark goes on after the event, and would be
+/// read without its pages. The checksum is the body's, so it doesn't see that.
+fn plain(mut body: &[u8]) -> Option<Event> {
+    let e = bincode::deserialize_from(&mut body).ok()?;
+    body.is_empty().then_some(e)
 }
 
 /// What a record is, as far as a reader of the headers alone can want to know.
@@ -446,7 +453,7 @@ impl Reader {
             let len = len as usize;
             let body = &buf[start..start+len];
             if crc32(body) != crc { truncated = true; break; }              // torn body
-            match if packed { pages::unpack(&buf, start, start + len) } else { bincode::deserialize::<Event>(body).ok() } {
+            match if packed { pages::unpack(&buf, start, start + len) } else { plain(body) } {
                 Some(e) => out.push(e),
                 None => { truncated = true; break; }
             }
@@ -584,6 +591,47 @@ mod tests {
         std::fs::write(&f, &bad).unwrap();
         assert_eq!(Reader::open_checked(&f).unwrap(), (vec![], true));
         std::fs::remove_file(&f).ok();
+    }
+
+    /// One bit changed: each of every header, and some of every body. What is read is what was written, as far as it goes, and a file of which
+    /// anything is missing says so.
+    #[test]
+    fn a_changed_bit_is_never_read_as_another_recording() {
+        let events = with_repeats();
+        let f = write("repeatsbit", &events);
+        let whole = std::fs::read(&f).unwrap();
+        let starts: Vec<usize> = Reader::kinds(&f).unwrap().iter().map(|(at, _)| *at as usize).collect();
+        let bits = starts.iter().flat_map(|at| at * 8..(at + FRAME_HEADER_LEN + 4) * 8).chain((starts[0] * 8..whole.len() * 8).step_by(4099));
+        for bit in bits {
+            let mut bad = whole.clone();
+            bad[bit / 8] ^= 1 << (bit % 8);
+            std::fs::write(&f, &bad).unwrap();
+            let (got, torn) = Reader::open_checked(&f).unwrap();
+            assert!(torn && got.len() < events.len() && got == events[..got.len()], "bit {} of byte {}: {} events, torn {torn}", bit % 8, bit / 8, got.len());
+        }
+        std::fs::remove_file(&f).ok();
+    }
+
+    /// A file as 0.5.0 to 0.7.0 wrote it: every record plain, whatever is in it, and a copy of the memory at the end.
+    #[test]
+    fn a_file_without_packed_records_is_read() {
+        let mut events = with_repeats();
+        let last = events.len() - 1;
+        events[last] = events[0].clone();
+        for version in [0x18, 0x19] {
+            let mut file = vec![b'R', b'T', 0, version];
+            file.extend(frame(&bincode::serialize(&host()).unwrap()));
+            for e in &events {
+                let body = bincode::serialize(e).unwrap();
+                file.extend(event_header(body.len() as u64, crc32(&body)));
+                file.extend(&body);
+            }
+            let f = named_tempfile("plain");
+            std::fs::write(&f, &file).unwrap();
+            assert_eq!(Reader::open_checked(&f).unwrap(), (events.clone(), false));
+            assert_eq!(Reader::host(&f).unwrap(), Some(host()));
+            std::fs::remove_file(&f).ok();
+        }
     }
 
     /// A table whose checksum is right and whose places can't be is refused, without a panic.

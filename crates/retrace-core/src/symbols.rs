@@ -392,7 +392,7 @@ impl Symbols {
     }
 }
 
-/// M51 §3c (C2): where a crash's pc is, for the closing line, from the recording's final snapshot.
+/// M51 §3c (C2): where a crash's pc is, for the closing line, from the memory the program left.
 /// The executable's or dyld's symbol, `name+0xoff` (`name` at offset 0); inside the shared-cache
 /// window, whose symbols the recording does not hold, the system library's function as
 /// [`system_symbol`] names it, or `a system library` when it names none; otherwise empty, and the

@@ -248,7 +248,7 @@ fn take_pending_delivery(b: &mut Box_, tid: usize) -> Option<(u64, u64)> {
             retrace_arch::DefaultAction::Ignore => None,
             // UNMODELLED, and loud about it rather than silently dropped. A signal whose default
             // action is Terminate, pended while masked and then unblocked, must KILL the process
-            // here — which means appending `Event::Signal` plus the final full-memory snapshot and
+            // here — which means appending `Event::Signal` plus the final memory and
             // breaking the record loop, and the matching terminal mirror on the replay side, i.e.
             // the shape record's terminal raise arm already has. That is a real piece of work, not
             // a line, and no guest reaches it (nothing in dyld/libSystem startup raises a signal;
@@ -516,7 +516,7 @@ fn record_raise(w: &mut Writer, b: &mut Box_, count: &mut usize, r: &RecordRaise
             *count += 1;
             Ok(None)
         }
-        // TERMINAL: the event, then the final full-memory snapshot. `thread` is the RAISING thread
+        // TERMINAL: the event, then the final memory. `thread` is the RAISING thread
         // (`Event::Signal`'s format doc), not `target`.
         K::Terminate => {
             let pc = b.position();
@@ -714,7 +714,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
             }
             // M6: a stage-1 guest fault ends the recording as a CRASH — a successful recording
             // (mirror: replay's crash verify in advance()). Same terminal shape as exit:
-            // Event::Crash, then the final full-memory snapshot.
+            // Event::Crash, then the final memory.
             //
             // M12: unless the guest installed a handler for the signal that fault maps to, in which
             // case it is DELIVERED instead. The disposition check comes FIRST. Before M12 this arm
@@ -1737,7 +1737,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                     deliver one to a waiting program yet", retrace_arch::syscall_display(num)))),
             // M51 §3g (R10): abort_with_payload ends the process with SIGABRT (t0 M4: 134), and dyld
             // ends a launch that cannot load a dylib through it. Recorded as the terminal a raised
-            // SIGABRT is: Event::Signal with the caller as `thread`, then the final snapshot.
+            // SIGABRT is: Event::Signal with the caller as `thread`, then the final memory.
             Stop::Syscall { num, .. } if num == retrace_arch::SYS_ABORT_WITH_PAYLOAD => {
                 let pc = b.position();
                 let final_memory = b.final_memory();
@@ -2220,7 +2220,7 @@ fn record_box(mut b: Box_, trace_path: &Path, sink: Option<Box<dyn OutputSink>>,
                 if let Some(t) = txn.take() { t.commit(); }
                 if let Some(sig) = b.take_exec_release().map_err(|u| u.marked())? {
                     assert_eq!(Some(sig), release, "exec: the release the check computed is the one taken");
-                    // TERMINAL, as a raised fatal signal is: the event, the final snapshot, break. The pc is the
+                    // TERMINAL, as a raised fatal signal is: the event, the final memory, break. The pc is the
                     // new image's entry and the thread tag its only thread's.
                     let pc = b.position();
                     let final_memory = b.final_memory();
@@ -2865,7 +2865,7 @@ impl ReplaySession {
         }
     }
 
-    /// M51 §3g (C5): consume a terminal `Event::Signal` and the final snapshot, and end the replay.
+    /// M51 §3g (C5): consume a terminal `Event::Signal` and the final memory, and end the replay.
     /// The kill mirror's fatal raise and the `abort_with_payload` arm both end here, so this holds
     /// that landmark's `verify_thread`, and the call-site count stays seven.
     fn signal_terminal(&mut self, sig: u64, pc: u64) -> Result<Advance, Divergence> {
