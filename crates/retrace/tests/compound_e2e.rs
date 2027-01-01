@@ -10,10 +10,16 @@ struct Answer { text: Vec<String>, operand: Value }
 impl Answer {
     fn text(&self) -> String { self.text.join("\n") }
 
-    /// The lines of the fixture that are named for what was written, copied or calculated, in their order, each once.
+    /// The lines of the fixture that are named for what was written, copied or calculated, in their order, each once; where the store is the library's own,
+    /// those of its callers.
     fn lines(&self) -> Vec<u64> {
+        let own = self.lines_where(|l| !l.contains("called from"));
+        if own.is_empty() { self.lines_where(|l| l.contains("called from")) } else { own }
+    }
+
+    fn lines_where(&self, is: impl Fn(&str) -> bool) -> Vec<u64> {
         let mut lines = Vec::new();
-        for l in self.text.iter().skip_while(|l| !l.starts_with("retrace:   left is ")).filter(|l| !l.contains("called from")) {
+        for l in self.text.iter().skip_while(|l| !l.starts_with("retrace:   left is ")).filter(|l| is(l)) {
             for after in l.split("compound.rs:").skip(1) {
                 let n = after.chars().take_while(char::is_ascii_digit).collect::<String>().parse().unwrap();
                 if !lines.contains(&n) { lines.push(n); }
@@ -143,5 +149,35 @@ fn a_number_at_an_address_is_explained_as_the_place_is() {
     assert_eq!(asked[3]["position"], *at);
     let (code, none) = debug(&format!("goto {n} {k}; explain 0x10 4"));
     assert!(code != Some(0) && none[1]["error"].as_str().is_some_and(|e| e.contains("0x10 is not readable here")), "{none:?}");
+    std::fs::remove_file(&trace).unwrap();
+}
+
+/// M68: where millions of instructions lie behind the cursor with no system call in them, the writes that are met backwards are those met forwards, in the
+/// other order, each at the same position; and `explain` names the last one.
+#[test]
+fn writes_on_a_long_way_are_met_backwards_as_they_are_forwards() {
+    let (run, trace) = util::record_dynamic_args(retrace_guest::COMPOUND, &["late"]);
+    assert_eq!(run.code, 101, "{}", run.stderr);
+    let debug = |script: &str| -> Vec<Value> {
+        let r = util::run_bounded(util::bin(), &["debug", trace.to_str().unwrap(), "--json", "--script", script], &[], 300);
+        String::from_utf8_lossy(&r.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+    };
+    let operand = &debug("explain")[0]["panics"][0]["operand"];
+    assert_eq!((operand["place"]["path"].as_str(), operand["place"]["left"].as_str()), (Some("left.1"), Some("34")), "{operand}");
+    assert_eq!(operand["last_write"]["line"].as_u64(), Some(marker_line("LATE")), "{operand}");
+    // The cursor is farther behind the write, and the write from the start, than two places that are kept lie from one another (4,000,000 steps).
+    let (n, k) = (operand["last_write"]["position"][0].as_u64().unwrap(), operand["last_write"]["position"][1].as_u64().unwrap());
+    let at = (n, k + 5_000_000);
+    assert!(k > 4_000_000, "{k}");
+
+    let address = operand["place"]["address"].as_str().unwrap();
+    let met = |script: String| -> Vec<(u64, u64)> {
+        debug(&script).iter().filter(|j| j["command"] == "where").map(|j| (j["position"][0].as_u64().unwrap(), j["position"][1].as_u64().unwrap())).take_while(|&p| p < at).collect()
+    };
+    let forwards = met(format!("goto {} 0; watch {address} 4{}", at.0, "; continue; where".repeat(20)));
+    let mut backwards = met(format!("goto {} {}; watch {address} 4{}", at.0, at.1, "; reverse-continue; where".repeat(forwards.len())));
+    backwards.reverse();
+    assert!(forwards.len() >= 2 && forwards.last() == Some(&(n, k)), "{forwards:?}");
+    assert_eq!(backwards, forwards);
     std::fs::remove_file(&trace).unwrap();
 }

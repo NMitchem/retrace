@@ -1980,12 +1980,12 @@ impl Exec {
     /// - phase 1 runs every window before P's at native speed, stepping over each hit in place;
     /// - phase 2 single-steps P's own window up to P, so exactly the hits before P count.
     ///
-    /// With only watches armed P's own window comes first, from P back (`last_watch_in_window`), and where
-    /// it has a hit that is the answer.
+    /// With only watches armed, and P far into its window, that window comes first, from P back
+    /// (`last_watch_in_window`), and where it has a hit that is the answer.
     ///
     /// Then it resolves only that one hit (`resolve_nth`, by ordinal) and parks there: at most three
-    /// seeks, however many hits the pass went through, and one more for each place kept on a long way. The pre-M40 loop re-seeked and resolved at
-    /// every hit it passed, by pc, so a store that ran on other addresses first cost a full
+    /// seeks, however many hits the pass went through, and on a long way one more for each place kept on it.
+    /// The pre-M40 loop re-seeked and resolved at every hit it passed, by pc, so a store that ran on other addresses first cost a full
     /// iteration per run (t0 M2/M6: 183 runs in one window of rung 8, ~20.8 s CPU each).
     ///
     /// A scoped-out watch hit still occupies an ordinal, because the hardware fired for it. The
@@ -1997,8 +1997,8 @@ impl Exec {
         let bps = self.breakpoints.clone();
         let ws: Vec<(u64, u64)> = self.watches.iter().map(|&(a, l, _)| (a, l)).collect();
         self.session = None; // the scan and the resolution use their own transient sessions
-        // With no breakpoint the last hit in P's own window is the answer, whatever came before it, and it is looked for from P back.
-        let searched = bps.is_empty();
+        // With no breakpoint the last hit in P's own window is the answer, whatever came before it. Far into a window it is looked for from P back.
+        let searched = bps.is_empty() && pk >= WORTH_A_SESSION;
         if searched {
             if let Some((k, watched, pc)) = self.last_watch_in_window(pn, pk, &ws)? {
                 let a = self.annot(pn, pc);

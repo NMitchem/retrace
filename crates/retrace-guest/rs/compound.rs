@@ -22,6 +22,7 @@
 //   compound map       a map: nothing in it can be compared
 //   compound ne        `assert_ne!` of two equal structs: nothing differs
 //   compound wide      a `u128` in a struct
+//   compound late      a number that is written twice, with some millions of instructions and no system call after each: the second write is the wrong one
 use std::collections::BTreeMap;
 use std::hint::black_box;
 use std::rc::Rc;
@@ -120,6 +121,16 @@ fn take(stock: &mut Stock, n: i32) {
 fn widen(w: &mut Wide, by: u128) {
     w.big += by; // WIDE
 }
+#[inline(never)]
+fn early(t: &mut (u32, u32), n: u32) {
+    t.1 = n; // EARLY
+}
+#[inline(never)]
+fn late(t: &mut (u32, u32), by: u32) {
+    t.1 += by; // LATE
+}
+#[inline(never)]
+fn spin(rounds: u32) -> u32 { (0..rounds).fold(7u32, |h, i| black_box(h.rotate_left(5) ^ i)) }
 
 fn main() {
     let good = rows();
@@ -156,6 +167,15 @@ fn main() {
         "map" => assert_eq!(stock.shelves, BTreeMap::from([(1, 10), (2, 21)])),
         "ne" => assert_ne!(bad, good),
         "wide" => { let mut w = Wide { small: 1, big: black_box(1 << 70) }; widen(&mut w, black_box(5)); assert_eq!(w, Wide { small: 1, big: 1 << 70 }); }
+        "late" => {
+            let mut t = (1, 0);
+            early(&mut t, black_box(30));
+            t.0 = spin(60_000) | 1;
+            late(&mut t, black_box(4));
+            let again = spin(60_000);
+            black_box(again);
+            assert_eq!(t, (t.0, 30));
+        }
         other => panic!("no mode {other}"),
     }
 }
