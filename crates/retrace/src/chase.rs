@@ -854,12 +854,25 @@ impl Exec {
         self.reach(n, k0)?;
         if self.sess().current_thread() != t { return Err(format!("thread {t} is not the one running at ({n}, {k0})")); }
         let mut steps = Vec::with_capacity((k - k0 + 1) as usize);
-        for j in k0..=k {
+        let (mut j, mut log) = (k0, Vec::new());
+        loop {
             let (mut step, word) = self.step_here(t)?;
-            if j < k { self.sess_mut().step_insns(1)?; }
+            if j < k {
+                if self.sess_mut().step_watched()? != Stepped::Retired { return Err(format!("window {n} ends after {} instruction(s); cannot step {}", j - k0, k - k0)); }
+            }
             // The first instruction to run in a page of a system library is not in memory before it runs, and is after.
             step.word = word.or_else(|| self.word_at(step.pc)).ok_or_else(|| format!("the instruction at {:#x} is not readable", step.pc))?;
             steps.push(step);
+            if j == k { break; }
+            j += 1;
+            log.clear();
+            j += self.sess_mut().run_ahead_logged(k - j, &mut log);
+            steps.extend(log.iter().map(|r| {
+                let mut x = [0u64; 32];
+                x[..31].copy_from_slice(&r.x);
+                x[31] = r.sp;
+                crate::explain::Step { pc: r.pc, word: r.word, x, nzcv: ((r.pstate >> 28) & 0xf) as u8 }
+            }));
         }
         self.budget.borrow_mut().charge(k - k0);
         Ok(steps)

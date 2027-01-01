@@ -349,12 +349,13 @@ fn resolve_nth(trace: &Path, cache: &mut CheckpointCache, budget: &RefCell<chase
                 format!("resolve breakpoint hit #{ordinal} in window {n}: {e}")
             })?;
             k += 1;
+            k += s.run_ahead(addrs, u64::MAX);
         },
         HitKind::Watch(ranges) => {
             s.arm_watchpoints(ranges);
             loop {
                 match s.step_watched().map_err(|e| format!("resolve watch hit #{ordinal} in window {n}: {e}"))? {
-                    Stepped::Retired => k += 1,
+                    Stepped::Retired => { k += 1; k += s.run_ahead(&[], u64::MAX); }
                     Stepped::Watch => {
                         seen += 1;
                         if seen == ordinal { return found(&s, k); }
@@ -2029,7 +2030,7 @@ impl Exec {
                         last = Some((pn, RHit::Bp { pc, ord: bp_ord }));
                     }
                     match s.step_watched()? {
-                        Stepped::Retired => k += 1,
+                        Stepped::Retired => { k += 1; k += s.run_ahead(&bps, pk - k); }
                         Stepped::Watch => {
                             w_ord += 1;
                             // The store's pc is read AFTER the step: the guest is parked pre-retire
