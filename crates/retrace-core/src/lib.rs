@@ -5527,9 +5527,15 @@ impl ReplaySession {
                             guest_task_port: checkpoint.guest_task_port, truncated: trace.truncated })
     }
 
+    /// How much memory the program has, which is what a checkpoint holds.
+    pub fn memory_bytes(&self) -> usize { self.b.memory_bytes() }
+
     /// Capture this session's current position as a `SessionCheckpoint`.
-    pub fn checkpoint(&self) -> SessionCheckpoint {
-        SessionCheckpoint { box_state: self.b.checkpoint(), idx: self.idx, guest_task_port: self.guest_task_port,
+    pub fn checkpoint(&self) -> SessionCheckpoint { self.checkpoint_like(None) }
+
+    /// M68: the same, which shares with `like` the memory that is the same in both.
+    pub fn checkpoint_like(&self, like: Option<&SessionCheckpoint>) -> SessionCheckpoint {
+        SessionCheckpoint { box_state: self.b.checkpoint_like(like.map(|l| &l.box_state)), idx: self.idx, guest_task_port: self.guest_task_port,
                             stdout: self.console.stdout.clone(), stderr: self.console.stderr.clone() }
     }
 
@@ -5551,9 +5557,19 @@ pub struct SessionCheckpoint {
 }
 
 impl SessionCheckpoint {
+    /// How much it holds, what it shares included.
     pub fn approx_bytes(&self) -> usize {
-        self.box_state.mem.iter().map(|r| r.bytes.len()).sum::<usize>() + self.stdout.len() + self.stderr.len()
+        self.box_state.mem.iter().map(|r| r.len()).sum::<usize>() + self.stdout.len() + self.stderr.len()
     }
+}
+
+fn unique_bytes<'a>(checkpoints: impl Iterator<Item = &'a SessionCheckpoint>) -> usize {
+    let (mut seen, mut held) = (std::collections::HashSet::new(), 0);
+    for c in checkpoints {
+        held += c.stdout.len() + c.stderr.len();
+        for (at, len) in c.box_state.mem.iter().flat_map(|r| r.held()) { if seen.insert(at) { held += len; } }
+    }
+    held
 }
 
 /// A session-scoped, single-trace cache of `SessionCheckpoint`s keyed by trace-execution-order
@@ -5638,11 +5654,18 @@ impl CheckpointCache {
     /// Total single-steps ever paid by `window_len`'s discovery probes against this cache.
     pub fn window_probe_steps(&self) -> u64 { self.window_probe_steps }
 
-    /// Keep `s`, which stands at step `k` of landmark `n`, whatever it took to get there: the steps are counted by whoever made them. Not where two
-    /// of its size don't fit, since each copies the program's memory and the next would push it out.
+    /// Keep `s`, which stands at step `k` of landmark `n`, whatever it took to get there: the steps are counted by whoever made them. Not where the
+    /// program's memory has no room: what one shares with the last is known only once it is made.
     pub fn keep(&mut self, n: usize, k: u64, s: &ReplaySession) {
-        if s.b.memory_bytes() > self.byte_budget / 2 || self.entries.contains_key(&(n, k)) { return; }
-        self.insert(n, k, Rc::new(s.checkpoint()));
+        if s.memory_bytes() > self.byte_budget || self.entries.contains_key(&(n, k)) { return; }
+        let checkpoint = Rc::new(self.checkpoint_of(n, k, s));
+        self.insert(n, k, checkpoint);
+    }
+
+    /// A checkpoint of `s`, which stands at `(n, k)`. It shares its memory with the one before it, where there is one.
+    pub fn checkpoint_of(&self, n: usize, k: u64, s: &ReplaySession) -> SessionCheckpoint {
+        let near = self.entries.range(..=(n, k)).next_back().or_else(|| self.entries.iter().next());
+        s.checkpoint_like(near.map(|(_, entry)| &**entry))
     }
 
     /// The last step at or before `k` of landmark `n` that is kept.
@@ -5663,25 +5686,33 @@ impl CheckpointCache {
 
     /// Record `steps_paid` toward the running total, and — only if it clears the cost gate — store
     /// `checkpoint` at `(n, k)`, evicting least-recently-used entries first while over budget.
-    pub fn record_and_maybe_insert(&mut self, n: usize, k: u64, steps_paid: u64, checkpoint: Rc<SessionCheckpoint>) {
+    pub fn record_and_maybe_insert(&mut self, n: usize, k: u64, steps_paid: u64, checkpoint: impl FnOnce(&Self) -> Rc<SessionCheckpoint>) {
         self.total_single_steps += steps_paid;
         if steps_paid < self.cost_gate_steps { return; }
+        let checkpoint = checkpoint(self);
         self.insert(n, k, checkpoint);
     }
 
     fn insert(&mut self, n: usize, k: u64, checkpoint: Rc<SessionCheckpoint>) {
-        let bytes = checkpoint.approx_bytes();
-        while self.used_bytes + bytes > self.byte_budget && !self.recency.is_empty() {
+        self.entries.remove(&(n, k)); // same-key overwrite: retire the old entry first
+        self.recency.retain(|&key| key != (n, k));
+        while self.held_with(&checkpoint) > self.byte_budget && !self.recency.is_empty() {
             let oldest = self.recency.remove(0);
-            if let Some(evicted) = self.entries.remove(&oldest) { self.used_bytes -= evicted.approx_bytes(); }
+            self.entries.remove(&oldest);
         }
-        if bytes > self.byte_budget { return; } // a single entry over budget is never cached
-        if let Some(old) = self.entries.insert((n, k), checkpoint) {
-            self.used_bytes -= old.approx_bytes(); // same-key overwrite: retire the old entry's bytes
+        // A single entry over budget is never cached.
+        if self.held_with(&checkpoint) <= self.byte_budget {
+            self.entries.insert((n, k), checkpoint);
+            self.touch((n, k));
         }
-        self.used_bytes += bytes;
-        self.touch((n, k));
+        self.used_bytes = self.held();
     }
+
+    /// The bytes that the entries hold, each block once however many of them share it.
+    fn held(&self) -> usize { unique_bytes(self.entries.values().map(|entry| &**entry)) }
+
+    /// The same with `another` among them.
+    fn held_with(&self, another: &SessionCheckpoint) -> usize { unique_bytes(self.entries.values().map(|entry| &**entry).chain([another])) }
 }
 
 /// Same contract as `seek` — the cache is purely an accelerator; a miss falls back to the cold path,
@@ -5714,7 +5745,7 @@ pub fn checkpointed_seek(trace_path: &Path, cache: &mut CheckpointCache, n: usiz
             (s, k)
         }
     };
-    cache.record_and_maybe_insert(n, k, steps_paid, Rc::new(s.checkpoint()));
+    cache.record_and_maybe_insert(n, k, steps_paid, |cache| Rc::new(cache.checkpoint_of(n, k, &s)));
     Ok(s)
 }
 

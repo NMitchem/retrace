@@ -849,9 +849,9 @@ impl Exec {
         for (i, &s) in starts.iter().enumerate() {
             let stepped = self.reach(n, s)?;
             if i == 0 { self.pins.retain(|p| p.0 == n && older.contains(&p.1)); }
-            let checkpoint = Rc::new(self.sess().checkpoint());
+            let checkpoint = Rc::new(self.cache.checkpoint_of(n, s, self.sess()));
             // The cache has it too, as it has what a seek steps to: what seeks on its own, as a search does, then starts from it.
-            if stepped > 0 { self.cache.record_and_maybe_insert(n, s, stepped, checkpoint.clone()); }
+            if stepped > 0 { self.cache.record_and_maybe_insert(n, s, stepped, |_| checkpoint.clone()); }
             self.pins.push((n, s, checkpoint));
         }
         let steps = self.stepped(n, t, k0, k)?;
@@ -864,10 +864,10 @@ impl Exec {
     }
 
     /// How many checkpoints of landmark `n` `pin_budget` holds, up to `PINS`. No system call falls inside a landmark, so all of one have about the
-    /// same memory, and the one that is taken to measure it is where the cursor is, or at the landmark's start, which no step is run to reach.
+    /// same memory, which is measured where the cursor is, or at the landmark's start, which no step is run to reach.
     fn pin_room(&mut self, n: usize) -> Result<usize, String> {
         if self.session.is_none() || self.n != n { self.reseek(n, 0)?; }
-        let each = self.sess().checkpoint().approx_bytes().max(1);
+        let each = self.sess().memory_bytes().max(1);
         Ok((self.pin_budget / each).min(PINS))
     }
 

@@ -1342,6 +1342,33 @@ impl FdTable {
     }
 }
 
+/// How much of a checkpoint's memory is one block, which two checkpoints can share.
+const BLOCK: usize = 4 * GRANULE;
+
+/// M68: one stretch of the guest's memory as a checkpoint holds it, in blocks that it shares with others where they hold the same.
+#[derive(Clone)]
+pub struct Kept { pub ipa: u64, blocks: Vec<std::rc::Rc<[u8]>> }
+
+impl Kept {
+    fn of(ipa: u64, bytes: &[u8], like: Option<&Kept>) -> Kept {
+        let mut zero: Option<std::rc::Rc<[u8]>> = None;
+        let blocks = bytes.chunks(BLOCK).enumerate().map(|(i, block)| {
+            if let Some(same) = like.and_then(|l| l.blocks.get(i)).filter(|b| ***b == *block) { return same.clone(); }
+            if block.len() < BLOCK || block.iter().any(|&b| b != 0) { return std::rc::Rc::from(block); }
+            zero.get_or_insert_with(|| std::rc::Rc::from(block)).clone()
+        }).collect();
+        Kept { ipa, blocks }
+    }
+
+    pub fn len(&self) -> usize { self.blocks.iter().map(|b| b.len()).sum() }
+    pub fn is_empty(&self) -> bool { self.blocks.is_empty() }
+
+    fn copy_to(&self, to: &mut [u8]) { for (block, to) in self.blocks.iter().zip(to.chunks_mut(BLOCK)) { to[..block.len()].copy_from_slice(block); } }
+
+    /// Each block by where it lies, which is one place however many share it, with its size.
+    pub fn held(&self) -> impl Iterator<Item = (*const u8, usize)> + '_ { self.blocks.iter().map(|b| (b.as_ptr(), b.len())) }
+}
+
 /// A mid-run capture of `Box_`, restored by `from_checkpoint`.
 ///
 /// **Most fields below exist for one reason** — a mid-run capture cannot re-derive them, so
@@ -1384,7 +1411,7 @@ pub struct BoxState {
     // carry them (a fresh vcpu does not reproduce them, unlike landmark-0 where they are dead/0).
     pub elr: u64,
     pub spsr: u64,
-    pub mem: Vec<Region>,
+    pub mem: Vec<Kept>,
     pub reservations: Vec<(u64, u64)>,
     // M13: carried for the same reason as `reservations` — a mid-run capture cannot re-derive it.
     // The page-table STAMPS ride along inside `mem` (the L2/L3 tables are backings, exactly as M9's
@@ -10158,11 +10185,15 @@ impl Box_ {
     /// Capture COMPLETE internal state at the current (arbitrary) position — the M4 checkpoint
     /// primitive. Unlike `snapshot()` (trace format, landmark-0-only-correct on restore), this
     /// additionally captures FP/SIMD state and the true values of every field `restore()` defaults.
-    pub fn checkpoint(&self) -> BoxState {
+    pub fn checkpoint(&self) -> BoxState { self.checkpoint_like(None) }
+
+    /// M68: the same, in which a block of memory that holds what it held in `like` is that one's: a debugger keeps many of one stretch, of which each has changed little.
+    pub fn checkpoint_like(&self, like: Option<&BoxState>) -> BoxState {
         let mut mem = Vec::new();
         for bk in self.backings.iter() {
-            let bytes = unsafe { std::slice::from_raw_parts(bk.host, bk.len) }.to_vec();
-            mem.push(Region { ipa: bk.ipa, bytes });
+            // SAFETY: a backing is `len` bytes of retrace's own memory, and no vCPU runs while this is read.
+            let bytes = unsafe { std::slice::from_raw_parts(bk.host, bk.len) };
+            mem.push(Kept::of(bk.ipa, bytes, like.and_then(|l| l.mem.iter().find(|k| k.ipa == bk.ipa))));
         }
         let mut fp = [0u128; 32];
         for (i, fi) in fp.iter_mut().enumerate() { *fi = self.vcpu.get_simd(simd::q(i as u32)).unwrap(); }
@@ -10235,8 +10266,9 @@ impl Box_ {
         let vm = Vm::create_with_ipa(IPA_BITS).expect("hv_vm_create");
         let vcpu = Vcpu::create(&vm).expect("hv_vcpu_create");
         for r in &state.mem {
-            let (host, len) = alloc_pages(r.bytes.len().max(GRANULE));
-            unsafe { std::ptr::copy_nonoverlapping(r.bytes.as_ptr(), host, r.bytes.len()); }
+            let (host, len) = alloc_pages(r.len().max(GRANULE));
+            // SAFETY: `alloc_pages` gave at least `r.len()` bytes that nothing else uses.
+            r.copy_to(unsafe { std::slice::from_raw_parts_mut(host, len) });
             vm.map(host, r.ipa, len, MemFlags::RWX).expect("hv_vm_map (from_checkpoint)");
             backings.push(Backing { host, ipa: r.ipa, len });
         }
