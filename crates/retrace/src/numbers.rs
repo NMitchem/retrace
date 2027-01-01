@@ -371,7 +371,8 @@ impl Exec {
         for i in stored_at(w, i, addr).into_iter().chain([i]) {
             if !self.is_in_its_frame(w, i, addr)? { continue; }
             let by = self.place(w, w.k(i))?;
-            if by.own { return Ok(Some(by.nearest)); }
+            // The frame is that of the function whose symbol holds the instruction, and not of one that was put into it, if that function is the program's.
+            if by.own { return Ok(Some(if self.is_programs(w.n, w.steps[i].pc) { by.symbol } else { by.nearest })); }
         }
         Ok(None)
     }

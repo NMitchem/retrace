@@ -170,6 +170,8 @@ A wrapper such as `cargo test --release` gets much less than a build without opt
   name is given for the instruction: the functions it was put into get no frame in the backtrace, so a caller can
   be missing from `bt`. In `--json`, `inlined_into` names the outermost of them, the function that holds the
   instruction; any in between aren't named.
+- An inlined method of `PartialEq`, `PartialOrd`, `Ord`, `Clone`, `Hash`, `Default` or `Debug` is told by the line that
+  calls it, whether it was derived or you wrote it.
 - A constant is still said to be in the function that holds the instruction, not in one that was inlined into it.
   In a test that can be the standard library's `FnOnce::call_once`.
 - `summary` can give a wrong address for the right side of an `assert_eq!` (`assert.right`), where the compiler

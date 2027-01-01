@@ -541,16 +541,23 @@ fn blocks(asked: usize, text: &str) -> Option<Vec<Located>> {
 }
 
 /// Of the functions at one pc, the last line is that of the symbol. The first of the others that is the program's own and
-/// has a line is named for the pc: one with line 0 is passed over.
+/// has a line is named for the pc: one with line 0 is passed over, and so is one of a trait that is mostly derived.
 fn block(frames: &[&str]) -> Located {
     let Some((symbol, put_in)) = frames.split_last() else { return Located::default() };
     let own = |l: &&str| {
         let (file, line) = parse_atos_line(l).filter(|(file, _)| !of_a_library(file))?;
         let function = crate::demangle::of_atos(l.split_once(" (in ")?.0);
-        Some(Inlined { function, file, line })
+        (!of_a_derived_trait(&function)).then_some(Inlined { function, file, line })
     };
     // Where the symbol's own function is the program's and none put into it is, that one is named, as before.
     Located { line: parse_atos_line(symbol), inlined: put_in.iter().find_map(own) }
+}
+
+/// Whether a function is one that `#[derive]` can write. The line of such a one is that of the `#[derive]`, which says nothing: what is asked about is the
+/// line that compares or clones, as `p == q`. A written `impl` of these traits is told by the line that calls it too.
+fn of_a_derived_trait(function: &str) -> bool {
+    let of = function.split_once(" as ").map_or("", |(_, of)| of);
+    ["core::cmp::", "core::clone::Clone>", "core::hash::Hash>", "core::default::Default>", "core::fmt::Debug>"].iter().any(|t| of.starts_with(t))
 }
 
 /// Whether a source file is the Rust distribution's, a dependency's, or a header of Apple's SDK or of the compiler, as `htons` of C has its shifts in, and not the program's.
@@ -606,6 +613,12 @@ mod tests {
         assert_eq!(found[1], Located::default());
         assert_eq!(found[2], Located { line: Some(("/w/t.rs".into(), 11)), inlined: None });
         assert_eq!(blocks(2, text), None, "a count that does not match");
+        // `p == q` in `same`, of a type with `#[derive(PartialEq)]` at line 3: the line is that of `same`. An operator of the program's own has its own.
+        let of = |of: &str| format!("_$LT$t..Two$u20$as$u20$core..{of}::h0123456789abcdef (in t) (/w/t.rs:3)\nt::same::h0123456789abcdef (in t) (/w/t.rs:9)\n\n");
+        let eq = blocks(1, &of("cmp..PartialEq$GT$::eq")).unwrap().remove(0);
+        assert_eq!(eq, Located { line: Some(("/w/t.rs".into(), 9)), inlined: None });
+        let add = blocks(1, &of("ops..arith..Add$GT$::add")).unwrap().remove(0);
+        assert_eq!(add.inlined, Some(Inlined { function: "<t::Two as core::ops::arith::Add>::add".into(), file: "/w/t.rs".into(), line: 3 }));
     }
     #[test]
     fn a_located_line_gives_its_file_and_line() {
