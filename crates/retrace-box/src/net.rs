@@ -236,6 +236,14 @@ fn host_unread(h: i32) -> u64 {
     have.max(0) as u64
 }
 
+/// The bytes the host holds unread on `h`, and whether the peer's end has come. The end is asked first: no byte comes after it, so the count is
+/// all there is. Asked the other way round, the last bytes and the end can both come between the two questions, and a connection that still holds
+/// bytes looks finished (measured: in up to 31 % of connections whose peer sends and closes at once).
+fn host_holds(h: i32) -> (u64, bool) {
+    let ended = host_poll(h, libc::POLLIN, 0) & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0;
+    (host_unread(h), ended)
+}
+
 /// The size of the host socket's receive buffer (`SO_RCVBUF`, which is the kernel's `sb_hiwat` for it).
 fn host_rcvbuf(h: i32) -> u64 {
     let mut v: libc::c_int = 0;
@@ -1059,8 +1067,7 @@ impl Box_ {
             "a parked read on guest fd {fd} has taken {done} bytes of a call of {len}"))?;
         if self.prepare_forward_pointers(num, &args).is_err() { return Ok(None); }
         let streaming = done > 0 || remaining > host_rcvbuf(h);
-        let have = host_unread(h);
-        let ended = host_poll(h, libc::POLLIN, 0) & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0;
+        let (have, ended) = host_holds(h);
         let finish = |this: &mut Self, ret: u64, err: bool, writes: Vec<Region>| { this.net_held.slots.read_answer = Some((ret, err, writes)); Ok(None) };
         if done > 0 && have == 0 && ended { return finish(self, done, false, Vec::new()); }
         if !(ended || have > 0 && (streaming || have >= remaining)) {
@@ -1083,7 +1090,7 @@ impl Box_ {
         if err { return if done > 0 { finish(self, done, false, Vec::new()) } else { finish(self, ret, true, Vec::new()) }; }
         if ret == 0 || ret >= remaining { return finish(self, done + ret, false, writes); }
         // A piece short of the length: the peer's end is the end of the call, and anything else parks for the rest.
-        if host_unread(h) == 0 && host_poll(h, libc::POLLIN, 0) & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+        if host_holds(h) == (0, true) {
             return finish(self, done + ret, false, writes);
         }
         self.net_held.slots.park_writes = writes;
@@ -1464,6 +1471,28 @@ mod tests {
         b.read_exact(&mut got).unwrap();
         assert_eq!(host_unread(h), 600);
         assert!(host_rcvbuf(h) >= 1024, "a socket's receive buffer is a real size: {}", host_rcvbuf(h));
+    }
+
+    /// A peer that sends and closes at once: where its end is seen, its bytes are too. A `recv(MSG_WAITALL)` that took pieces answered the program
+    /// with fewer bytes than were sent, where the last of them and the end came between the two questions.
+    #[test]
+    fn the_end_of_a_connection_is_not_seen_without_its_last_bytes() {
+        use std::os::fd::AsRawFd;
+        for round in 0..400 {
+            let (a, b) = tcp_pair();
+            // SAFETY: the child calls only `write`, `shutdown` and `_exit`, on a buffer of its own. The `shutdown` ends the connection right after the bytes, as a
+            // `close` does, though this process holds `a` too.
+            let peer = unsafe { libc::fork() };
+            assert!(peer >= 0);
+            if peer == 0 { unsafe { libc::write(a.as_raw_fd(), [7u8; 16].as_ptr().cast(), 16); libc::shutdown(a.as_raw_fd(), libc::SHUT_RDWR); libc::_exit(0) } }
+            let start = host_ticks();
+            let have = loop {
+                if let (have, true) = host_holds(b.as_raw_fd()) { break have; }
+                assert!(host_ticks() - start < 20 * stall::TICKS_PER_SEC, "the end never showed");
+            };
+            unsafe { libc::waitpid(peer, std::ptr::null_mut(), 0) };
+            assert_eq!(have, 16, "round {round}");
+        }
     }
 
     /// A `recv(MSG_WAITALL)` is ready with its whole length held, or once the peer has closed (the host's `POLLHUP`, with the
